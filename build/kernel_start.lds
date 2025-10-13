@@ -1,12 +1,7 @@
-/* 
-  objdump -i and objdump -f 
-  print out all available options
-*/
-
-/*
-    OUTPUT_FORMAT(elf64-aarch64)
-    OUTPUT_ARCH(aarch64)
-*/
+/* Relocatable upper-half kernel linker script (base 0xffff810000000000).
+ * Keeps `.rela.dyn` and `.dynamic` sections alongside a 128 KiB stack section
+ * with a bottom canary word; superseded by `build/kernel.lds` for static builds.
+ */
 
 ENTRY(kernel_start)
 _stack_size = 0x20000;

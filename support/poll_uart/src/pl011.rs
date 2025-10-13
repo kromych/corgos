@@ -1,36 +1,40 @@
-//! UART PL011 driver implementation.
+//! Polling-only ARM PrimeCell PL011 UART driver.
 //!
-//! Can run in an interrupt-free single thread environment only. Follows
-//! [PrimeCell UART (PL011) Technical Reference Manual](https://developer.arm.com/documentation/ddi0183/g/)
-
+//! Intended for single-threaded, interrupt-free early boot environments.
+//! Follows the
+//! [PrimeCell UART (PL011) Technical Reference Manual](https://developer.arm.com/documentation/ddi0183/g/).
+//!
+//! Known limitation: baud rate divisors are hardcoded during initialization
+//! and receive is not implemented.
+//!
 //! PL011 Registers:
 //!
-//! Offset  Name              Type Reset        Bits    Description
+//! Offset  Name                   Type  Reset        Bits  Description
 //! ----------------------------------------------------------------------
-//! 0x000   UARTDR            RW   0x---        12/8    Data Register
-//! 0x004   UARTRSR/UARTECR   RW   0x0          4/0     Receive Status Register/Error Clear Register
-//! 0x018   UARTFR            RO   0b-10010---  9       Flag Register
-//! 0x020   UARTILPR          RW   0x00         8       IrDA Low-Power Counter Register
-//! 0x024   UARTIBRD          RW   0x0000       16      Integer Baud Rate Register
-//! 0x028   UARTFBRD          RW   0x00         6       Fractional Baud Rate Register
-//! 0x02C   UARTLCR_H         RW   0x00         8       Line Control Register
-//! 0x030   UARTCR            RW   0x0300       16      Control Register
-//! 0x034   UARTIFLS          RW   0x12         6       Interrupt FIFO Level Select Register
-//! 0x038   UARTIMSC          RW   0x000        11      Interrupt Mask Set/Clear Register
-//! 0x03C   UARTRIS           RO   0x00-        11      Raw Interrupt Status Register
-//! 0x040   UARTMIS           RO   0x00-        11      Masked Interrupt Status Register
-//! 0x044   UARTICR           WO   -            11      Interrupt Clear Register
-//! 0x048   UARTDMACR         RW   0x00         3       DMA Control Register
-//! 0xFE0   UARTPeriphID0     RO   0x11         8       UARTPeriphID0 Register
-//! 0xFE4   UARTPeriphID1     RO   0x10         8       UARTPeriphID1 Register
-//! 0xFE8   UARTPeriphID2     RO   0x_4a        8       UARTPeriphID2 Register
-//! 0xFEC   UARTPeriphID3     RO   0x00         8       UARTPeriphID3 Register
-//! 0xFF0   UARTPCellID0      RO   0x0D         8       UARTPCellID0 Register
-//! 0xFF4   UARTPCellID1      RO   0xF0         8       UARTPCellID1 Register
-//! 0xFF8   UARTPCellID2      RO   0x05         8       UARTPCellID2 Register
-//! 0xFFC   UARTPCellID3      RO   0xB1         8       UARTPCellID3 Register
+//! 0x000   `UARTDR`               RW    0x---        12/8  Data Register
+//! 0x004   `UARTRSR`/`UARTECR`    RW    0x0          4/0   Receive Status / Error Clear Register
+//! 0x018   `UARTFR`               RO    0b-10010---  9     Flag Register
+//! 0x020   `UARTILPR`             RW    0x00         8     IrDA Low-Power Counter Register
+//! 0x024   `UARTIBRD`             RW    0x0000       16    Integer Baud Rate Register
+//! 0x028   `UARTFBRD`             RW    0x00         6     Fractional Baud Rate Register
+//! 0x02C   `UARTLCR_H`            RW    0x00         8     Line Control Register
+//! 0x030   `UARTCR`               RW    0x0300       16    Control Register
+//! 0x034   `UARTIFLS`             RW    0x12         6     Interrupt FIFO Level Select Register
+//! 0x038   `UARTIMSC`             RW    0x000        11    Interrupt Mask Set/Clear Register
+//! 0x03C   `UARTRIS`              RO    0x00-        11    Raw Interrupt Status Register
+//! 0x040   `UARTMIS`              RO    0x00-        11    Masked Interrupt Status Register
+//! 0x044   `UARTICR`              `WO`  -            11    Interrupt Clear Register
+//! 0x048   `UARTDMACR`            RW    0x00         3     DMA Control Register
+//! 0xFE0   `UARTPeriphID0`        RO    0x11         8     Peripheral ID 0 Register
+//! 0xFE4   `UARTPeriphID1`        RO    0x10         8     Peripheral ID 1 Register
+//! 0xFE8   `UARTPeriphID2`        RO    0x_4a        8     Peripheral ID 2 Register
+//! 0xFEC   `UARTPeriphID3`        RO    0x00         8     Peripheral ID 3 Register
+//! 0xFF0   `UARTPCellID0`         RO    0x0D         8     PrimeCell ID 0 Register
+//! 0xFF4   `UARTPCellID1`         RO    0xF0         8     PrimeCell ID 1 Register
+//! 0xFF8   `UARTPCellID2`         RO    0x05         8     PrimeCell ID 2 Register
+//! 0xFFC   `UARTPCellID3`         RO    0xB1         8     PrimeCell ID 3 Register
 
-// TODO: worth replacing with a structure and storing the pointer to it?
+// Byte offsets relative to the PL011 MMIO base address.
 #[derive(Debug, Clone, Copy)]
 #[repr(u16)]
 enum Pl011Register {
@@ -48,7 +52,7 @@ enum Pl011Register {
     LcrHigh = 0x02c,
     /// Control Register
     Cr = 0x030,
-    /// Masked Interrupt Status Register
+    /// Interrupt Mask Set/Clear Register
     Imsc = 0x038,
     /// Interrupt Clear Register
     Icr = 0x044,
@@ -92,9 +96,7 @@ pub struct Pl011 {
 }
 
 fn id(pl011: &Pl011) -> u64 {
-    // This can easily be rewritten employing
-    // bare ariphmetic yet the compiler does a very good job
-    // so using the domain abstractions.
+    // Pack the 8 peripheral and PrimeCell ID byte registers into one u64.
     [
         Pl011Register::PeriphID0,
         Pl011Register::PeriphID1,
@@ -132,13 +134,11 @@ fn reset_and_init(pl011: &mut Pl011) {
     // Disable Rx, Tx, and UART.
     write_register(pl011, Pl011Register::Cr, 0x00000000);
 
-    // Set integer and fractional parts of the baud rate,
-    // harcoded for now
+    // Configure hardcoded baud rate divisor (`UARTIBRD=0x27`, `UARTFBRD=0x04`).
     write_register(pl011, Pl011Register::Fbrd, 0x00000004);
     write_register(pl011, Pl011Register::Ibrd, 0x00000027);
-    // The UARTLCR_H, UARTIBRD, and UARTFBRD registers form the single 30-bit
-    // wide UARTLCR Register that is updated on a single write strobe generated by a
-    // UARTLCR_H write
+    // `UARTLCR_H`, `UARTIBRD`, and `UARTFBRD` form a single 30-bit `UARTLCR`
+    // register that latches all three values on the write to `UARTLCR_H`.
     write_register(pl011, Pl011Register::LcrHigh, LCR_H_FIFO_EN | LCR_H_8BITS);
 
     // Clear the errors
@@ -160,10 +160,12 @@ fn reset_and_init(pl011: &mut Pl011) {
 }
 
 fn read_register(pl011: &Pl011, reg: Pl011Register) -> u32 {
+    // SAFETY: `pl011.base_addr` is the bootloader's configured 4 KiB PL011 Device MMIO register page.
     unsafe { core::ptr::read_volatile((pl011.base_addr + reg as u64) as *const u32) }
 }
 
 fn write_register(pl011: &mut Pl011, reg: Pl011Register, val: u32) {
+    // SAFETY: `pl011.base_addr` is the bootloader's configured 4 KiB PL011 Device MMIO register page.
     unsafe {
         core::ptr::write_volatile((pl011.base_addr + reg as u64) as *mut u32, val);
     }
@@ -171,19 +173,13 @@ fn write_register(pl011: &mut Pl011, reg: Pl011Register, val: u32) {
 
 fn poll_tx_not_full(pl011: &Pl011) {
     while read_register(pl011, Pl011Register::Fr) & FR_TX_FULL != 0 {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            core::arch::asm!("yield");
-        }
+        core::hint::spin_loop();
     }
 }
 
 fn poll_not_busy(pl011: &Pl011) {
     while read_register(pl011, Pl011Register::Fr) & FR_BUSY != 0 {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            core::arch::asm!("yield");
-        }
+        core::hint::spin_loop();
     }
 }
 

@@ -1,11 +1,21 @@
+//! Host semihosting helpers for QEMU and compatible debuggers.
+//!
+//! - On AArch64, uses ARM semihosting (`hlt #0xF000`) for host exit and debug
+//!   console output.
+//! - On x86_64, writes to QEMU's `isa-debug-exit` I/O port (`0x501`) for host
+//!   exit only.
+//!
+//! Known limitation: issuing semihosting traps outside a supporting emulator
+//! or debugger causes a hardware fault (AArch64) or has no effect (x86_64).
+
 #![no_std]
 
 pub struct Semihosting;
 
-/// Semihosting for Aarch64
+/// Semihosting for AArch64.
 ///
-/// See [Reference](https://github.com/ARM-software/abi-aa/blob/main/semihosting/semihosting.rst)
-/// for futher details.
+/// See the [ARM Semihosting Specification](https://github.com/ARM-software/abi-aa/blob/main/semihosting/semihosting.rst)
+/// for further details.
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64 {
     use crate::Semihosting;
@@ -21,6 +31,8 @@ pub mod aarch64 {
     // Base case for no additional parameters (just the number).
     ($number:expr) => {{
         let r: u64;
+        // SAFETY: ARM AArch64 semihosting `hlt #0xF000` follows the ARM semihosting ABI
+        // and only clobbers `x0` as declared in the `asm!` constraints.
         unsafe {
             asm!(
                 host_trap!(),
@@ -35,6 +47,7 @@ pub mod aarch64 {
     // For 1 parameter.
     ($number:expr, $p1:expr) => {{
         let r: u64;
+        // SAFETY: ARM semihosting call with 1 parameter; pointer/value validity is upheld by caller.
         unsafe {
             asm!(
                 host_trap!(),
@@ -50,6 +63,7 @@ pub mod aarch64 {
     // For 2 parameters.
     ($number:expr, $p1:expr, $p2:expr) => {{
         let r: u64;
+        // SAFETY: ARM semihosting call with 2 parameters; ABI constraints match `hlt #0xF000`.
         unsafe {
             asm!(
                 host_trap!(),
@@ -66,6 +80,7 @@ pub mod aarch64 {
     // For 3 parameters.
     ($number:expr, $p1:expr, $p2:expr, $p3:expr) => {{
         let r: u64;
+        // SAFETY: ARM semihosting call with 3 parameters; ABI constraints match `hlt #0xF000`.
         unsafe {
             asm!(
                 host_trap!(),
@@ -83,6 +98,7 @@ pub mod aarch64 {
     // For 4 parameters.
     ($number:expr, $p1:expr, $p2:expr, $p3:expr, $p4:expr) => {{
         let r: u64;
+        // SAFETY: ARM semihosting call with 4 parameters; ABI constraints match `hlt #0xF000`.
         unsafe {
             asm!(
                 host_trap!(),
@@ -139,8 +155,9 @@ pub mod aarch64 {
         }
 
         pub fn write_dbg_hex(&self, h: u64) {
-            let mut hs = [0_u16; 11];
-            hs[0] = u16::from_le_bytes([b'0', b'x']);
+            let mut hs = [0u8; 19];
+            hs[0] = b'0';
+            hs[1] = b'x';
 
             let hexn = |nibble| match nibble {
                 0..=9 => nibble + b'0',
@@ -148,24 +165,22 @@ pub mod aarch64 {
                 _ => panic!("Nibble out of range"),
             };
             for (n, &b) in h.to_be_bytes().iter().enumerate() {
-                hs[n + 1] = ((hexn(b & 0xf) as u16) << 8) | (hexn(b >> 4) as u16);
+                hs[2 + n * 2] = hexn(b >> 4);
+                hs[2 + n * 2 + 1] = hexn(b & 0xf);
             }
-            let hs = unsafe { core::slice::from_raw_parts(hs.as_ptr() as *const u8, hs.len() * 2) };
-            self.write_dbg_str0(hs);
+            self.write_dbg_str0(&hs);
         }
     }
 
     impl core::fmt::Write for Semihosting {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let buf = core::mem::MaybeUninit::<[u8; 512]>::uninit();
-
             let bytes = s.as_bytes();
-            let mut buf = unsafe { buf.assume_init() };
+            let mut buf = [0u8; 512];
 
             let mut printed = 0;
-            while printed < s.len() {
-                let available = core::cmp::min(buf.len() - 2, s.len() - printed);
-                buf[0..available].copy_from_slice(&bytes[..available]);
+            while printed < bytes.len() {
+                let available = core::cmp::min(buf.len() - 1, bytes.len() - printed);
+                buf[0..available].copy_from_slice(&bytes[printed..printed + available]);
                 buf[available] = 0;
 
                 self.write_dbg_str0(&buf);
@@ -178,11 +193,11 @@ pub mod aarch64 {
     }
 }
 
-/// Semihosting for x86_64 supported by qemu.
+/// Semihosting for x86_64 via QEMU's `isa-debug-exit` device.
 ///
-/// Only exits are supported. The device specification might specify a custom I/O port,
-/// and I/O size, e.g.: `-device isa-debug-exit,iobase=0xf4,iosize=0x04`. Here, the
-/// defaults are used.
+/// Only host exits are supported. Uses QEMU's default I/O base (`0x501`);
+/// custom `-device isa-debug-exit,iobase=...,iosize=...` configurations are
+/// not currently parameterized.
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
     use crate::Semihosting;
@@ -193,6 +208,8 @@ mod x86_64 {
 
     macro_rules! host_trap {
         ($code:expr) => {
+            // SAFETY: Port `IO_BASE` (0x501) is QEMU's `isa-debug-exit` I/O port; writing a byte
+            // cleanly terminates the VM in QEMU without touching guest RAM or stack state.
             unsafe {
                 core::arch::asm!(
                     "out dx, al",

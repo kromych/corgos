@@ -1,24 +1,16 @@
-//! Hierarchical bitmap of free physical pages.
+//! Hierarchical radix-8 bitmap for tracking free 4 KiB physical pages.
 //!
-//! Each level is a bitmap and tracks a progressively smaller
-//! range of memory, with the highest level tracking the largest
-//! blocks and the lowest level (Level 0) tracking individual
-//! 4 KiB pages.
+//! Each level summarizes 8 child blocks from the level below (fan-out 8), with
+//! Level 0 tracking individual 4 KiB pages and Level 7 tracking 8 GiB blocks
+//! (up to 64 GiB with the default 8 levels):
 //!
-//! When a page is allocated or freed, all levels above it are
-//! updated to reflect the change. `1` means that the block is
-//! not available, while `0` indicates that the block (or one
-//! of its sub-blocks) is.
-//! In other words, bit 1 at a given level means that all sub-blocks
-//! in that large block are allocated whereas bit 0 means at least
-//! one sub-block is free.
-//!
+//! ```text
 //! +--------------------------------------------------+
-//! | Level 7 (8 GiB blocks, 1 byte = 8 blocks)        | <- Highest level
+//! | Level 7 (8 GiB blocks, 1 byte = 8 blocks)        | <- Coarsest level
 //! +--------------------------------------------------+
 //! | Level 6 (1 GiB blocks, 1 byte = 8 blocks)        |
 //! +--------------------------------------------------+
-//! | Level 5 (128 GiB blocks, 1 byte = 8 blocks)      |
+//! | Level 5 (128 MiB blocks, 1 byte = 8 blocks)      |
 //! +--------------------------------------------------+
 //! | Level 4 (16 MiB blocks, 1 byte = 8 blocks)       |
 //! +--------------------------------------------------+
@@ -28,20 +20,21 @@
 //! +--------------------------------------------------+
 //! | Level 1 (32 KiB blocks, 1 byte = 8 blocks)       |
 //! +--------------------------------------------------+
-//! | Level 0 (4 KiB pages, 1 byte = 8 pages)          | <- Tracks individual pages
+//! | Level 0 (4 KiB pages, 1 byte = 8 pages)          | <- Individual pages
 //! +--------------------------------------------------+
+//! ```
 //!
-//! That is, the bitmap is a tree with the root at the top
-//! and the leaves at the bottom. The root tracks the largest
-//! blocks and the leaves track the smallest blocks, in fact,
-//! individual pages. Every non-leaf node fans out to 8 children.
+//! Bit `1` indicates that every sub-block under that entry is allocated or
+//! reserved; bit `0` indicates that at least one 4 KiB page below it is free.
+//! Single-page allocation walks top-down from the coarsest level using
+//! bit-search operations, and updates propagate bottom-up via
+//! [`collapse_8bit_and`].
 //!
-//! Nothing of this is really new and is remiscent of the buddy
-//! allocators. This implementation uses hierarchical tracking,
-//! bitmaps, and fast bit-searching.
-//!
-//! TODO: store the coarsest levels first in hopes to be
-//! more cache-friendly.
+//! Known limitations:
+//! - Levels are laid out finest-first (level 0 at offset 0); storing coarsest
+//!   levels first could improve top-down scan locality.
+//! - Multi-page contiguous allocation (`allocate_contiguous`) scans Level 0
+//!   linearly (skipping full 64-page words).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -71,21 +64,18 @@ const fn block_size_for_level(level: usize) -> usize {
     BLOCK_SIZE * (1 << (3 * level))
 }
 
-/// For each of the 8 bytes if that byte is 0b1111_1111 then the corresponding bit
-/// in the result is set to 1, otherwise it is set to 0 (i.e. bitwise AND for the bits
-/// of each byte). The result is a byte where each bit corresponds to a byte in the input.
-pub fn collapse_8bit_and(x: u64) -> u8 {
-    // This function is branchless in hopes to be more performant
-    let nx = !x;
+/// Reduces each of the 8 bytes in `x` to one bit of the returned `u8`: bit `i`
+/// is `1` if and only if byte `i` of `x` is `0xFF` (all 8 bits set).
+///
+/// Uses a carry-free intra-byte parallel bitwise reduction so adjacent bytes
+/// cannot borrow across byte boundaries. Proven exact over all 2^64 inputs in
+/// `formal/src/bitvector_proofs.rs`.
+pub const fn collapse_8bit_and(mut x: u64) -> u8 {
+    x &= x >> 4;
+    x &= x >> 2;
+    x &= x >> 1;
+    let bits = x & 0x0101_0101_0101_0101;
 
-    // Use the "has-zero-byte" bit twiddling in parallel for each byte
-    let tmp = nx.wrapping_sub(0x0101010101010101) & !nx & 0x8080808080808080;
-
-    // Shift each byte right by 7 so that each byte now contains either 0 or 1
-    let bits = tmp >> 7;
-
-    // Extract the bits from each byte and combine them into a single byte.
-    // Probably can figure out a constant for doing that with multiplication?
     let b0 = bits & 1;
     let b1 = ((bits >> 8) & 1) << 1;
     let b2 = ((bits >> 16) & 1) << 2;
@@ -168,9 +158,8 @@ impl PageBitmapRelocation {
     }
 }
 
-/// Calculate the size of the page bitmap levels in bytes for a given
-/// `max_memory` size in bytes. The result is can store a whole
-/// number of u64's.
+/// Calculates the byte size of each bitmap level for `max_memory`.
+/// Each level size is rounded up to a whole number of `u64` words (8 bytes).
 pub const fn page_bitmap_level_size<const N: usize>(max_memory: usize) -> [usize; N] {
     assert!(
         max_memory <= MAX_MEMORY_SUPPORTED_BYTES,
@@ -201,9 +190,8 @@ pub const fn page_bitmap_level_size<const N: usize>(max_memory: usize) -> [usize
     bitmap_size_bytes
 }
 
-/// Calculate the size of the page bitmap in bytes for a given
-/// `max_memory` size in bytes. The result is can store a whole
-/// number of u64's.
+/// Calculates the total bitmap storage size in bytes for `max_memory`.
+/// The returned size is a multiple of 8 bytes (`u64`).
 pub const fn page_bitmap_size<const N: usize>(max_memory: usize) -> usize {
     let level_sizes = page_bitmap_level_size::<N>(max_memory);
     let mut bitmap_size_bytes = 0;
@@ -251,7 +239,7 @@ pub struct PageBitmap<const N: usize = PAGE_BITMAP_LEVEL_NUMBER> {
     bitmap_size: usize,
 
     signature4: u64,
-    // Using u64 to ensure 8-byte alignment, the higher levels come first for cache-friendliness.
+    // Backing storage pointers aligned to 8 bytes (`u64`); level 0 begins at offset 0.
     alloc_bitmap: *mut u64,
     reserved_bitmap: *mut u64,
 
@@ -263,11 +251,11 @@ pub struct PageBitmap<const N: usize = PAGE_BITMAP_LEVEL_NUMBER> {
 }
 
 impl<const N: usize> PageBitmap<N> {
-    /// Creates a new `PageBitmap` with provided slices for each level.
-    /// Use `page_bitmap_size()` to provide the correct storage size
-    /// to track `max_memory` bytes.
-    /// The `available_ram_map_iter` "iterator" provides data on the
-    /// available memory ranges, must be RAM, not ROM, MMIO, etc.
+    /// Creates a new `PageBitmap` using caller-supplied backing storage.
+    ///
+    /// Use `page_bitmap_size()` to size each backing buffer for `max_memory`.
+    /// `available_ram_map_iter` yields usable RAM ranges (excluding ROM, MMIO,
+    /// and reserved firmware memory).
     fn build<F>(
         bitmap_size: usize,
         storage: [*mut u64; 2],
@@ -294,7 +282,7 @@ impl<const N: usize> PageBitmap<N> {
             let size = level_size[level];
             assert!(size != 0, "Level {level} size is 0");
             assert!(
-                level_size[level] % 8 == 0,
+                level_size[level].is_multiple_of(8),
                 "Level {level} size of {size} is not a multiple of 8",
             );
 
@@ -383,14 +371,13 @@ impl<const N: usize> PageBitmap<N> {
                 }
 
                 start_bit /= 8;
-                end_bit /= 8;
-                if end_bit == start_bit {
-                    end_bit = start_bit + 1;
-                }
+                end_bit = end_bit.div_ceil(8);
             }
         }
 
         // Copy the alloc_bitmap to the reserved_bitmap
+        // SAFETY: `build` requires `storage[0]` and `storage[1]` to be disjoint, 8-byte aligned
+        // buffers each at least `self.bitmap_size` bytes (`bitmap_size / 8` u64 words) long.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self.alloc_bitmap,
@@ -403,12 +390,15 @@ impl<const N: usize> PageBitmap<N> {
     /// Reinterprets the pointer as the bitmap.
     ///
     /// # Safety
-    /// TODO
+    /// `ptr` must be 8-byte aligned and point to a valid, initialized `PageBitmap<N>` whose
+    /// `alloc_bitmap` and `reserved_bitmap` pointers (after adding `relocation.amount()`) point to
+    /// disjoint, exclusively owned, valid `u64` buffers of length `bitmap_size / 8` for `'a`.
     pub unsafe fn from_ptr<'a>(
         ptr: *mut u64,
         relocation: PageBitmapRelocation,
     ) -> Option<&'a mut Self> {
-        let maybe_page_bitmap = &mut *(ptr as *mut Self);
+        // SAFETY: Caller guarantees `ptr` is valid, aligned, and exclusively accessible for `'a`.
+        let maybe_page_bitmap = unsafe { &mut *(ptr as *mut Self) };
         if maybe_page_bitmap.signature0 == PAGE_BITMAP_SIGNATURE0
             && maybe_page_bitmap.signature1 == PAGE_BITMAP_SIGNATURE1
             && maybe_page_bitmap.signature2 == PAGE_BITMAP_SIGNATURE2
@@ -430,13 +420,15 @@ impl<const N: usize> PageBitmap<N> {
         }
     }
 
-    /// Convert the bitmap to a pointer, useful for passing to from the bootloader
-    /// to the kernel. The poiners inside the bitmap might need to be updated.
-    ///
-    /// # Safety
-    /// TODO
-    pub unsafe fn to_ptr(self) -> *const u64 {
-        &self as *const Self as *const u64
+    /// Convert the bitmap reference to a pointer, useful for passing from the
+    /// bootloader to the kernel. The internal pointers may need relocation.
+    pub fn as_ptr(&self) -> *const u64 {
+        self as *const Self as *const u64
+    }
+
+    /// Maximum number of 4 KiB pages tracked by this bitmap.
+    pub fn total_pages(&self) -> usize {
+        self.max_memory / BLOCK_SIZE
     }
 
     /// Maximum memory supported by the bitmap
@@ -463,6 +455,8 @@ impl<const N: usize> PageBitmap<N> {
         let level_start = self.level_start[level];
         let level_size = self.level_size[level];
 
+        // SAFETY: `level_start + level_size <= bitmap_size / 8` is upheld by `build`, and
+        // `self.alloc_bitmap` is valid and non-aliased for the lifetime of `&self`.
         unsafe { core::slice::from_raw_parts(self.alloc_bitmap.add(level_start), level_size) }
     }
 
@@ -470,6 +464,8 @@ impl<const N: usize> PageBitmap<N> {
         let level_start = self.level_start[level];
         let level_size = self.level_size[level];
 
+        // SAFETY: `level_start + level_size <= bitmap_size / 8` is upheld by `build`, and
+        // `&mut self` guarantees exclusive access to `self.alloc_bitmap`.
         unsafe { core::slice::from_raw_parts_mut(self.alloc_bitmap.add(level_start), level_size) }
     }
 
@@ -481,7 +477,7 @@ impl<const N: usize> PageBitmap<N> {
         block & (1 << bit_offset) == 0
     }
 
-    /// Check if a page is allocated
+    /// Returns `true` if `pfn` is currently free.
     pub fn is_page_free(&self, pfn: PageFrameNumber) -> bool {
         self.is_block_free(0, pfn.pfn())
     }
@@ -491,6 +487,8 @@ impl<const N: usize> PageBitmap<N> {
         let block_index = pfn.pfn();
         let bitmap_index = block_index / 64;
         let bit_offset = block_index % 64;
+        // SAFETY: `bitmap_index < self.level_size[0]` for any valid `pfn < total_pages`, and
+        // `self.reserved_bitmap` is initialized with `bitmap_size / 8` valid `u64` words.
         let block = unsafe { *self.reserved_bitmap.add(bitmap_index) };
 
         block & (1 << bit_offset) != 0
@@ -575,6 +573,79 @@ impl<const N: usize> PageBitmap<N> {
         self.mark_all_levels(pfn, false);
     }
 
+    /// Allocate `count` contiguous 4 KiB physical pages.
+    pub fn allocate_contiguous(&mut self, count: usize) -> Result<PageFrameNumber, PageBitmapError> {
+        if count == 0 {
+            return Err(PageBitmapError::OutOfMemory);
+        }
+        if count == 1 {
+            return self.allocate_page();
+        }
+        if count > self.available_pages {
+            return Err(PageBitmapError::OutOfMemory);
+        }
+
+        let total_pages = self.total_pages();
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let mut pfn = 0usize;
+
+        while pfn < total_pages {
+            // Fast skip completely full 64-page words when not inside a run.
+            if run_len == 0 && pfn.is_multiple_of(64) {
+                let word = self.level_map(0)[pfn / 64];
+                if word == !0 {
+                    pfn += 64;
+                    continue;
+                }
+            }
+            let frame = PageFrameNumber(pfn);
+            if self.is_page_free(frame) && !self.is_page_reserved(frame) {
+                if run_len == 0 {
+                    run_start = pfn;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for i in 0..count {
+                        self.mark_page_as_allocated(PageFrameNumber(run_start + i));
+                    }
+                    self.available_pages -= count;
+                    return Ok(PageFrameNumber(run_start));
+                }
+            } else {
+                run_len = 0;
+            }
+            pfn += 1;
+        }
+        Err(PageBitmapError::OutOfMemory)
+    }
+
+    /// Free `count` contiguous 4 KiB physical pages.
+    pub fn free_contiguous(
+        &mut self,
+        start: PageFrameNumber,
+        count: usize,
+    ) -> Result<(), PageBitmapError> {
+        let end = start.pfn().checked_add(count).ok_or(PageBitmapError::PageIsReserved)?;
+        if end > self.total_pages() {
+            return Err(PageBitmapError::PageIsReserved);
+        }
+        for i in 0..count {
+            let p = PageFrameNumber(start.pfn() + i);
+            if self.is_page_free(p) {
+                return Err(PageBitmapError::PageIsNotAllocated);
+            }
+            if self.is_page_reserved(p) {
+                return Err(PageBitmapError::PageIsReserved);
+            }
+        }
+        for i in 0..count {
+            self.mark_page_as_free(PageFrameNumber(start.pfn() + i));
+        }
+        self.available_pages += count;
+        Ok(())
+    }
+
     /// Allocate a page
     pub fn allocate_page(&mut self) -> Result<PageFrameNumber, PageBitmapError> {
         if let Some(p) = self.find_free_page() {
@@ -595,6 +666,9 @@ impl<const N: usize> PageBitmap<N> {
 
     /// Free a page
     pub fn free_page(&mut self, page: PageFrameNumber) -> Result<(), PageBitmapError> {
+        if page.pfn() >= self.total_pages() {
+            return Err(PageBitmapError::PageIsReserved);
+        }
         if self.is_page_free(page) {
             return Err(PageBitmapError::PageIsNotAllocated);
         }

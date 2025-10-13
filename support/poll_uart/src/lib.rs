@@ -1,3 +1,9 @@
+//! Polling-only serial UART drivers (`Pl011` and `ComPort`) for early boot and
+//! panic output where interrupts are disabled.
+//!
+//! Runtime kernel and userspace code should use interrupt-driven drivers
+//! instead of this crate.
+
 #![no_std]
 
 mod pl011;

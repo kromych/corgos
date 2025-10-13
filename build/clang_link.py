@@ -1,3 +1,9 @@
+"""Thin linker wrapper that invokes `clang --target=<triple>` with forwarded arguments.
+
+On macOS (`Darwin`), uses the Homebrew LLVM path (`/opt/homebrew/opt/llvm/bin/clang`);
+on other platforms, invokes `clang` from `PATH`.
+"""
+
 import os
 import platform
 import subprocess

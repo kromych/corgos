@@ -1,4 +1,8 @@
-//! UEFI Table GUIDs
+//! UEFI configuration table GUID lookup.
+//!
+//! By default embeds a small sorted table of common EDK2/UEFI table GUIDs for
+//! binary-search lookup. Enable the `all_uefi_table_guids` feature to include
+//! the full chunked GUID database under `src/all_guids/`.
 
 #![no_std]
 
@@ -9,7 +13,7 @@ pub struct UefiTableGuidName {
     pub name: &'static str,
 }
 
-// Some tables EDK II uses.
+// Common UEFI/EDK2 configuration table GUIDs.
 
 pub const EFI_DXE_SERVICES_TABLE_GUID: uefi::Guid = guid!("05ad34ba-6f02-4214-952e-4da0398e2bb9");
 pub const MEMORY_STATUS_CODE_RECORD_GUID: uefi::Guid =
@@ -29,8 +33,7 @@ pub const EFI_SMBIOS3_TABLE_GUID: uefi::Guid = guid!("f2fd1544-9794-4a2c-992e-e5
 pub const EFI_CRC32_GUIDED_SECTION_EXTRACTION_GUID: uefi::Guid =
     guid!("fc1bcdb0-7d31-49aa-936a-a4600d9dd083");
 
-/// Known UEFI table GUIDs.
-/// NOTE: Keep sorted by the GUID!
+/// Known UEFI table GUIDs, kept sorted by GUID for binary search.
 #[cfg(not(feature = "all_uefi_table_guids"))]
 const UEFI_TABLE_GUIDS: &[UefiTableGuidName] = &[
     UefiTableGuidName {
@@ -84,16 +87,59 @@ const UEFI_TABLE_GUIDS: &[UefiTableGuidName] = &[
 ];
 
 #[cfg(feature = "all_uefi_table_guids")]
-const UEFI_TABLE_GUIDS: &[UefiTableGuidName] = include!("all_uefi_table_guids.irs");
+const UEFI_TABLE_GUID_CHUNKS: &[&[UefiTableGuidName]] = &[
+    include!("all_guids/chunk_0.irs"),
+    include!("all_guids/chunk_1.irs"),
+    include!("all_guids/chunk_2.irs"),
+    include!("all_guids/chunk_3.irs"),
+    include!("all_guids/chunk_4.irs"),
+    include!("all_guids/chunk_5.irs"),
+    include!("all_guids/chunk_6.irs"),
+    include!("all_guids/chunk_7.irs"),
+];
 
 pub fn get_uefi_table_name(guid: &uefi::Guid) -> &'static str {
-    if let Ok(i) = UEFI_TABLE_GUIDS.binary_search_by_key(guid, |x: &UefiTableGuidName| x.guid) {
-        UEFI_TABLE_GUIDS[i].name
-    } else {
+    #[cfg(not(feature = "all_uefi_table_guids"))]
+    {
+        if let Ok(i) = UEFI_TABLE_GUIDS.binary_search_by_key(guid, |x: &UefiTableGuidName| x.guid) {
+            UEFI_TABLE_GUIDS[i].name
+        } else {
+            "Unknown table GUID"
+        }
+    }
+    #[cfg(feature = "all_uefi_table_guids")]
+    {
+        for chunk in UEFI_TABLE_GUID_CHUNKS {
+            if let (Some(first), Some(last)) = (chunk.first(), chunk.last()) {
+                if *guid < first.guid {
+                    break;
+                }
+                if *guid <= last.guid {
+                    if let Ok(i) = chunk.binary_search_by_key(guid, |x: &UefiTableGuidName| x.guid)
+                    {
+                        return chunk[i].name;
+                    }
+                    break;
+                }
+            }
+        }
         "Unknown table GUID"
     }
 }
 
 pub fn get_uefi_known_guids_count() -> usize {
-    UEFI_TABLE_GUIDS.len()
+    #[cfg(not(feature = "all_uefi_table_guids"))]
+    {
+        UEFI_TABLE_GUIDS.len()
+    }
+    #[cfg(feature = "all_uefi_table_guids")]
+    {
+        let mut total = 0;
+        let mut i = 0;
+        while i < UEFI_TABLE_GUID_CHUNKS.len() {
+            total += UEFI_TABLE_GUID_CHUNKS[i].len();
+            i += 1;
+        }
+        total
+    }
 }

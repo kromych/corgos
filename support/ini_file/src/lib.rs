@@ -1,25 +1,23 @@
-//! This is the tiniest parser for the simplest form of the ini files possible.
+//! Minimal `no_std` parser for flat `key = value` INI configuration files.
 //!
-//! The file is expected to consist of ASCII characters. Everything after '#'
-//!  is a comment, and it is ignored until the '\n' (new line) character is
-//! encountered.
+//! Input consists of ASCII lines with `key = value` or `key = "value"` pairs.
+//! Comments start with `#` and extend to the next `\n`.
 //!
-//! Well-formed input consists of lines each of which carries a key-value pair
-//! delimited with '=':
-//! ```ignore
-//! brick_c.o.u.n.t-0 = "infinite infinity"
-//! brick_density = 1000e10
-//!```
+//! Callers invoke [`Parser::parse`] repeatedly until it returns `Ok(None)`
+//! (end of input) or an [`Error`]; semantic validation of keys and values is
+//! left to the caller.
 //!
-//! The users code calls `[Parser::parse()]` until it either returns an error or
-//! indicates that the parser is at the end of the input returning `Ok(None)`.
-//!
-//! The semantics checks are done by the calling code.
+//! Known limitations:
+//! - INI sections (`[section]`), multiline values, and escaped quotes inside
+//!   quoted strings are not supported.
+//! - Keys and whitespace handling assume ASCII; the `&str` implementation uses
+//!   `chars().nth()` (`O(n)` per lookup) and byte slicing, so non-ASCII `&str`
+//!   input is unsupported.
 //!
 //! Example:
 //! ```ignore
-//! let mut parser = corg_ini::Parser::new(bytes);
-//! while let Ok(Some(corg_ini::KeyValue { key, value })) = parser.parse() {
+//! let mut parser = ini_file::Parser::new(bytes);
+//! while let Ok(Some(ini_file::KeyValue { key, value })) = parser.parse() {
 //!     match key {
 //!         b"log_device" => match value {
 //!             b"serial" => config.log_device = LogDevice::Serial,
@@ -118,7 +116,8 @@ impl<'a> Input<&'a [u8]> for &'a [u8] {
     }
 }
 
-// TODO: slow and broken for non-ASCII
+// Known limitation: `chars().nth(index)` is O(n) per lookup and `slice` indexes bytes,
+// so `&str` input is ASCII-only; prefer `&[u8]` when performance matters.
 impl<'a> Input<&'a str> for &'a str {
     fn count(self) -> usize {
         self.chars().count()
@@ -293,7 +292,7 @@ where
 
                 let start_loc = loc;
                 while loc.pos < self.input_len {
-                    // TODO: escaped quotes
+                    // Known limitation: escaped quotes inside quoted strings are not handled.
                     if self.input.quote(loc.pos) {
                         tok = Token::Quoted(start_loc, loc);
                         loc.advance();
