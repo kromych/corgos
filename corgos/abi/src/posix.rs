@@ -1,0 +1,244 @@
+//! POSIX wire protocol, errno values, stat/dirent/poll/socket types shared
+//! between `posixd`, `vfsd`, `seriald`, `blkdevd`, `netd`, and `libposix`.
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+
+pub const SEEK_SET: i32 = 0;
+pub const SEEK_CUR: i32 = 1;
+pub const SEEK_END: i32 = 2;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFSOCK: u32 = 0o140000;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLPRI: i16 = 0x0002;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
+pub const SIGUSR1: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+pub const SIGUSR2: i32 = 12;
+pub const SIGPIPE: i32 = 13;
+pub const SIGALRM: i32 = 14;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
+pub const SIGXCPU: i32 = 24;
+
+pub const AF_INET: u16 = 2;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const IPPROTO_ICMP: i32 = 1;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+
+pub const PROT_NONE: i32 = 0;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+pub const PROT_EXEC: i32 = 4;
+pub const MAP_SHARED: i32 = 0x01;
+pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_ANONYMOUS: i32 = 0x20;
+
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const ESRCH: i32 = 3;
+pub const EINTR: i32 = 4;
+pub const EIO: i32 = 5;
+pub const EBADF: i32 = 9;
+pub const ECHILD: i32 = 10;
+pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
+pub const EFAULT: i32 = 14;
+pub const EEXIST: i32 = 17;
+pub const ENODEV: i32 = 19;
+pub const ENOTDIR: i32 = 20;
+pub const EISDIR: i32 = 21;
+pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
+pub const ENOTTY: i32 = 25;
+pub const ENOSPC: i32 = 28;
+pub const ESPIPE: i32 = 29;
+pub const EPIPE: i32 = 32;
+pub const ENAMETOOLONG: i32 = 36;
+pub const ENOSYS: i32 = 38;
+pub const ENOTEMPTY: i32 = 39;
+pub const ELOOP: i32 = 40;
+pub const ENODATA: i32 = 61;
+pub const EOPNOTSUPP: i32 = 95;
+pub const EADDRINUSE: i32 = 98;
+pub const ECONNREFUSED: i32 = 111;
+pub const ENOTCONN: i32 = 107;
+pub const ETIMEDOUT: i32 = 110;
+pub const EDQUOT: i32 = 122;
+
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+/// Sentinel timestamp values for `PosixOp::Utimens` IPC calls.
+pub const UTIME_NOW_IPC: u32 = u32::MAX;
+pub const UTIME_OMIT_IPC: u32 = u32::MAX - 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PosixStat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u64,
+    pub st_size: i64,
+    pub st_blksize: i64,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_mtime: i64,
+    pub st_ctime: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PosixDirent {
+    pub d_ino: u64,
+    pub d_type: u8,
+    pub d_namlen: u8,
+    pub _pad: [u8; 6],
+    pub d_name: [u8; 64],
+}
+
+impl Default for PosixDirent {
+    fn default() -> Self {
+        Self {
+            d_ino: 0,
+            d_type: 0,
+            d_namlen: 0,
+            _pad: [0; 6],
+            d_name: [0; 64],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SockAddrIn {
+    pub sin_family: u16,
+    pub sin_port: u16, // Big-endian network byte order
+    pub sin_addr: u32, // Big-endian IPv4 address
+    pub sin_zero: [u8; 8],
+}
+
+/// Shared IPC opcodes sent to `posixd`, `vfsd`, `seriald`, `blkdevd`, and `netd`.
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PosixOp {
+    // Process & identity
+    GetPid = 1,
+    GetPPid = 2,
+    Fork = 3,
+    ExecVe = 4,
+    Exit = 5,
+    WaitPid = 6,
+    Kill = 7,
+    SigAction = 8,
+    Uname = 9,
+    GetCwd = 10,
+    Chdir = 11,
+
+    // File descriptors & VFS
+    Open = 20,
+    Close = 21,
+    Read = 22,
+    Write = 23,
+    Lseek = 24,
+    Stat = 25,
+    Fstat = 26,
+    Mkdir = 27,
+    Rmdir = 28,
+    Unlink = 29,
+    Rename = 30,
+    GetDents = 31,
+    Dup = 32,
+    Dup2 = 33,
+    Pipe = 34,
+    Poll = 35,
+    Ioctl = 36,
+    Isatty = 37,
+    Fcntl = 38,
+    ReadLink = 39,
+    Symlink = 40,
+    Link = 41,
+    Lstat = 42,
+    Truncate = 43,
+    Chmod = 44,
+    Sync = 45,
+    Utimens = 46,
+    DirUsage = 47,
+
+    // Sockets
+    Socket = 50,
+    Bind = 51,
+    Listen = 52,
+    Accept = 53,
+    Connect = 54,
+    SendTo = 55,
+    RecvFrom = 56,
+    Shutdown = 57,
+
+    // Driver-internal RPCs
+    BlkInfo = 80,
+    BlkRead = 81,
+    BlkWrite = 82,
+    NetInfo = 90,
+    NetPing = 91,
+    DnsResolve = 92,
+    NtpSync = 93,
+    SerialRead = 100,
+    SerialWrite = 101,
+    SerialSetMode = 102,
+    JailCreate = 110,
+    JailSetLimits = 111,
+    JailStat = 112,
+    JailList = 113,
+    JailExec = 114,
+    JailSetFilter = 115,
+    JailGetFilter = 116,
+    RegisterService = 120,
+    LookupService = 121,
+}

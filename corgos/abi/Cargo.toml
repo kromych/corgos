@@ -1,0 +1,8 @@
+[package]
+name = "corgos_abi"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+bitflags = { version = "2", default-features = false }

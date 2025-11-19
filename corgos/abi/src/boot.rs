@@ -1,0 +1,108 @@
+//! Boot handoff contract from the UEFI `boot_loader` to the upper-half microkernel.
+//!
+//! Memory maps are bounded to `MAX_BOOT_MEM_REGIONS` entries.
+
+pub const BOOT_INFO_MAGIC: u64 = 0x434F_5247_424F_4F54; // ASCII `"CORGBOOT"`
+pub const BOOT_INFO_VERSION: u32 = 1;
+
+pub const ARCH_X86_64_V3: u32 = 1;
+pub const ARCH_AARCH64_V8_4: u32 = 2;
+
+pub const SERIAL_NONE: u32 = 0;
+pub const SERIAL_UART16550_IO: u32 = 1;
+pub const SERIAL_PL011_MMIO: u32 = 2;
+pub const SERIAL_XHCI_DBC: u32 = 3;
+pub const SERIAL_VIRTIO_CONSOLE: u32 = 4;
+
+pub const BOOT_FLAG_GDB_WAIT: u32 = 1 << 0;
+
+pub const MAX_BOOT_MEM_REGIONS: usize = 256;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemRegionKind {
+    Usable = 1,
+    Reserved = 2,
+    AcpiReclaim = 3,
+    AcpiNvs = 4,
+    Mmio = 5,
+    KernelImage = 6,
+    Initrd = 7,
+    BootData = 8,
+    PageTables = 9,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MemRegion {
+    pub phys_start: u64,
+    pub page_count: u64,
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+impl MemRegion {
+    pub const ZERO: Self = Self {
+        phys_start: 0,
+        page_count: 0,
+        kind: 0,
+        _pad: 0,
+    };
+}
+
+/// Physical and virtual metadata passed in `rdi` (x86_64) or `x0` (aarch64)
+/// as an HHDM virtual pointer when jumping to upper-half `kernel_start`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BootInfo {
+    pub magic: u64,
+    pub version: u32,
+    pub arch: u32,
+
+    pub hhdm_offset: u64,
+    pub rsdp_phys: u64,
+    pub dtb_phys: u64,
+
+    pub kernel_phys_base: u64,
+    pub kernel_virt_base: u64,
+    pub kernel_size: u64,
+
+    pub initrd_phys: u64,
+    pub initrd_size: u64,
+
+    pub page_bitmap_phys: u64,
+    pub page_bitmap_alloc_phys: u64,
+    pub page_bitmap_reserved_phys: u64,
+    pub page_bitmap_max_mem: u64,
+
+    pub root_pt_phys: u64,
+    pub kernel_stack_top: u64,
+
+    pub serial_kind: u32,
+    pub serial_irq: u32,
+    pub serial_base: u64,
+
+    pub cpu_features_lo: u64,
+    pub cpu_features_hi: u64,
+
+    pub total_ram_bytes: u64,
+    pub usable_ram_bytes: u64,
+
+    pub boot_unix_secs: u64,
+    pub boot_unix_nsec: u32,
+    pub boot_time_source: u32,
+
+    pub mem_region_count: u32,
+    pub boot_flags: u32,
+    pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
+}
+
+impl BootInfo {
+    pub fn validate(&self) -> bool {
+        self.magic == BOOT_INFO_MAGIC
+            && self.version == BOOT_INFO_VERSION
+            && (self.arch == ARCH_X86_64_V3 || self.arch == ARCH_AARCH64_V8_4)
+            && self.hhdm_offset == crate::vm::KERNEL_HHDM_BASE
+            && (self.mem_region_count as usize) <= MAX_BOOT_MEM_REGIONS
+    }
+}

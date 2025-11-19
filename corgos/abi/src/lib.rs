@@ -1,0 +1,19 @@
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Shared ABI between the UEFI bootloader, upper-half microkernel,
+//! userspace servers/drivers, POSIX runtime, and formal verification suite.
+
+pub mod acpi;
+pub mod boot;
+pub mod cap;
+pub mod elf64;
+pub mod ipc;
+pub mod jail;
+pub mod perf;
+pub mod posix;
+pub mod syscall;
+pub mod tar;
+pub mod time;
+pub mod toposort;
+pub mod vm;
