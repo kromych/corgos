@@ -7,7 +7,6 @@ edition = "2021"
 [dependencies]
 uefi.workspace = true
 log.workspace = true
-spinning_top.workspace = true
-conquer-once.workspace = true
+spin.workspace = true
 
 poll_uart.workspace = true

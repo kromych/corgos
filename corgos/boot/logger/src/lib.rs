@@ -1,14 +1,13 @@
 #![no_std]
 
-//! Logging facilities for the bootloader.
+//! Bootloader logging over UEFI stdout or polling UARTs (COM1/COM2/PL011).
 //!
-//! While UEFI offers the serial output, that works only when
-//! the boot services are still active. Due to this, a UART with
-//! polling is used.
+//! UEFI console output stops working after `ExitBootServices`, so serial logging
+//! writes directly to a polling UART.
 
 use core::fmt::Write;
 
-use conquer_once::spin::OnceCell;
+use spin::Once;
 use log::LevelFilter;
 use poll_uart::BaudDivisor;
 use poll_uart::ComPort;
@@ -34,7 +33,7 @@ pub struct BootLoaderConfig {
     pub wait_for_start: bool,
     /// Walk the page tables, and dump the page table entries.
     pub walk_page_tables: bool,
-    /// TImeout in seconds for the UEFI watchdog.
+    /// Timeout in seconds for the UEFI watchdog.
     pub watchdog_seconds: Option<usize>,
 }
 
@@ -59,7 +58,7 @@ impl BootLoaderConfig {
             .iter()
             .position(|&x| x == 0)
             .unwrap_or(self.revision.len());
-        unsafe { core::str::from_utf8_unchecked(&self.revision[..len]) }
+        core::str::from_utf8(&self.revision[..len]).unwrap_or("<invalid-utf8>")
     }
 }
 
@@ -106,7 +105,10 @@ impl BootLogger {
     }
 }
 
+// SAFETY: UEFI bootloader execution is strictly single-threaded on the BSP with no concurrent
+// threads; `log::set_logger` requires `Send + Sync` on the static `BootLogger`.
 unsafe impl Send for BootLogger {}
+// SAFETY: Single-threaded UEFI BSP execution guarantees serialized access to `BootLogger`.
 unsafe impl Sync for BootLogger {}
 
 impl log::Log for BootLogger {
@@ -119,7 +121,7 @@ impl log::Log for BootLogger {
             None => {}
             Some(LogOutput::Stdout) => {
                 if table::system_table_raw().is_some() {
-                    // Boot services are still acive.
+                    // Boot services are still active.
                     let stdout =
                         boot::get_handle_for_protocol::<Output>().expect("can get stdout handle");
                     let mut stdout =
@@ -148,7 +150,7 @@ pub enum LogDevice {
     Pl011(u64),
 }
 
-static BOOT_LOGGER: OnceCell<BootLogger> = OnceCell::uninit();
+static BOOT_LOGGER: Once<BootLogger> = Once::new();
 
 pub fn setup_logger(config: &BootLoaderConfig) {
     let stdout_logger = || {
@@ -158,7 +160,7 @@ pub fn setup_logger(config: &BootLoaderConfig) {
         Some(LogOutput::Stdout)
     };
 
-    let logger = BOOT_LOGGER.get_or_init(move || {
+    let logger = BOOT_LOGGER.call_once(move || {
         let output = match config.log_device {
             LogDevice::StdOut => stdout_logger(),
             LogDevice::Com1 => {

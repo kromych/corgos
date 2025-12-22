@@ -8,16 +8,15 @@ edition = "2021"
 all_uefi_table_guids = ["uefi_guids/all_uefi_table_guids"]
 
 [dependencies]
-acpi.workspace = true
-bitfield-struct.workspace = true
 uefi.workspace = true
 log.workspace = true
-elf.workspace = true
 
-raw-cpuid.workspace = true
-
+corgos_abi.workspace = true
 boot_logger.workspace = true
 ini_file.workspace = true
 page_bitmap.workspace = true
 semihosting.workspace = true
 uefi_guids.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+bitfield-struct.workspace = true

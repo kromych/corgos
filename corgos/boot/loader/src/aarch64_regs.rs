@@ -1,3 +1,5 @@
+//! AArch64 EL1 system register bitfield definitions and accessor macros.
+
 #![allow(dead_code)]
 
 use bitfield_struct::bitfield;
@@ -167,8 +169,7 @@ impl Default for SystemControlEl1 {
             .with_eis(1)
             .with_n_tlsmd(1)
             .with_lsmaoe(1)
-            // Disable support for SETEND and IT of Aarch32
-            // in EL0
+            // Disable AArch32 `SETEND` and `IT` instructions in EL0.
             .with_sed(1)
             .with_itd(1)
     }
@@ -655,7 +656,6 @@ impl MmfTGran4KBStage2 {
 #[derive(Debug)]
 #[repr(u64)]
 #[allow(non_camel_case_types)]
-
 pub enum MmfTGran16KBStage2 {
     AsStage1 = 0b0000,
     No = 0b0001,
@@ -688,7 +688,6 @@ impl From<MmfTGran16KBStage2> for u64 {
 #[derive(Debug)]
 #[repr(u64)]
 #[allow(non_camel_case_types)]
-
 pub enum MmfTGran64KBStage2 {
     AsStage1 = 0b0000,
     No = 0b0001,
@@ -713,7 +712,6 @@ impl MmfTGran64KBStage2 {
 #[derive(Debug)]
 #[repr(u64)]
 #[allow(non_camel_case_types)]
-
 pub enum MmfTGran4KB {
     Yes = 0b0000,
     Yes_52bit = 0b0001,
@@ -738,7 +736,6 @@ impl MmfTGran4KB {
 #[derive(Debug)]
 #[repr(u64)]
 #[allow(non_camel_case_types)]
-
 pub enum MmfTGran16KB {
     No = 0b0000,
     Yes = 0b0001,
@@ -763,7 +760,6 @@ impl MmfTGran16KB {
 #[derive(Debug)]
 #[repr(u64)]
 #[allow(non_camel_case_types)]
-
 pub enum MmfTGran64KB {
     Yes = 0b0000,
     No = 0b1111,
@@ -998,6 +994,7 @@ pub mod access {
     macro_rules! load_sys_reg {
         ($reg:ident) => {{
             let reg_val: u64;
+            // SAFETY: Bootloader runs at EL1; reading architectural AArch64 system registers is side-effect free.
             unsafe {
                 asm!(concat!("mrs {}, ", stringify!($reg)), out(reg) reg_val);
             }
@@ -1009,6 +1006,7 @@ pub mod access {
     macro_rules! store_sys_reg {
         ($reg:ident, $val:expr) => {{
             let val: u64 = $val;
+            // SAFETY: Bootloader runs at EL1; caller supplies a valid register value for `$reg`.
             unsafe {
                 asm!(concat!("msr ", stringify!($reg), ", {}; ", "dsb ishst; dsb ish; isb"), in(reg) val);
             }
