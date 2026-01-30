@@ -1,0 +1,7 @@
+[package]
+name = "corgos_usb"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]

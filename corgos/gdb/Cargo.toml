@@ -1,0 +1,10 @@
+[package]
+name = "corgos_gdb"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+corgos_usb.workspace = true
+gdbstub = { version = "0.7", default-features = false, features = ["alloc"] }
+gdbstub_arch = { version = "0.3", default-features = false }
