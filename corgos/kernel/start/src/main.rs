@@ -1,32 +1,170 @@
 #![no_std]
 #![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
 
-mod image_layout;
+extern crate alloc;
 
+mod arch;
+mod boot_user;
+mod cap;
+mod console;
+mod gdb;
+mod ipc;
+mod irq;
+mod jail;
+mod mm;
+mod perf;
+mod percpu;
+mod sched;
+mod sync;
+mod syscall;
+mod time;
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use corgos_abi::acpi::{self, AcpiPlatformInfo};
+use corgos_abi::boot::{BootInfo, MemRegion, BOOT_FLAG_GDB_WAIT, MAX_BOOT_MEM_REGIONS};
+use corgos_abi::vm::phys_to_hhdm;
+use spin::Mutex;
+
+static BOOT_INFO_COPY: Mutex<Option<BootInfo>> = Mutex::new(None);
+static PLATFORM_INFO: Mutex<Option<AcpiPlatformInfo>> = Mutex::new(None);
+static KERNEL_READY_FOR_APS: AtomicBool = AtomicBool::new(false);
+
+pub fn boot_info_snapshot() -> BootInfo {
+    *BOOT_INFO_COPY.lock().as_ref().expect("BootInfo not initialized")
+}
+
+pub fn platform_info() -> AcpiPlatformInfo {
+    *PLATFORM_INFO.lock().as_ref().unwrap_or(&AcpiPlatformInfo::default())
+}
+
+#[panic_handler]
+fn panic_handler(info: &core::panic::PanicInfo<'_>) -> ! {
+    arch::irq_disable();
+    console::write_panic_str("\n[KERNEL PANIC] ");
+    let _ = core::fmt::Write::write_fmt(&mut PanicWriter, format_args!("{info}\n"));
+    semihosting::Semihosting.exit_host_failure();
+    loop {
+        arch::cpu_idle_halt();
+    }
+}
+
+struct PanicWriter;
+impl core::fmt::Write for PanicWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        console::write_panic_str(s);
+        Ok(())
+    }
+}
+
+/// Entry point for Application Processors (APs) once brought online in the upper half.
+pub extern "C" fn ap_kernel_main(cpu_id: u32) -> ! {
+    arch::init_ap_cpu(cpu_id);
+    mm::pt_protect::activate_cpu_ro_root(cpu_id);
+    arch::upgrade_fault_stacks_guarded(cpu_id);
+    perf::init_current_cpu();
+    sched::init_cpu_idle();
+    percpu::mark_cpu_online(cpu_id);
+    kprintln!(
+        "[smp] CPU {cpu_id} online (hw_id={:#x}, independent scheduler + PMU active)",
+        percpu::current_cpu().hw_id.load(Ordering::Relaxed)
+    );
+    sched::enter_idle_loop()
+}
+
+/// Upper-half microkernel entry point called by UEFI `boot_loader`.
+/// Receives HHDM virtual pointer to `BootInfo` in `rdi` (x86_64) or `x0` (aarch64).
+///
+/// # Safety
+/// Must be called exactly once by `boot_loader` on the BSP with `boot_info_ptr` pointing to a
+/// valid, initialized `BootInfo` structure mapped via HHDM.
 #[no_mangle]
-pub extern "C" fn kernel_start() -> ! {
-    todo!("Kernel stub");
+#[link_section = ".text.entry"]
+pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
+    assert!(!boot_info_ptr.is_null(), "Null BootInfo pointer");
+    // SAFETY: Caller (`boot_loader`) guarantees `boot_info_ptr` points to a valid `BootInfo` in HHDM.
+    let boot_info = unsafe { *boot_info_ptr };
+    assert!(boot_info.validate(), "Invalid BootInfo magic/version");
+
+    console::init(boot_info.serial_kind, boot_info.serial_base);
+    kprintln!(
+        "\n=== CorgOS Upper-Half Microkernel ({}) ===",
+        if cfg!(target_arch = "x86_64") {
+            "x86-64-v3"
+        } else {
+            "ARMv8.4-A"
+        }
+    );
+    kprintln!(
+        "[boot] Kernel VA={:#018x}, PA={:#012x}, size={} KiB, HHDM={:#018x}",
+        boot_info.kernel_virt_base,
+        boot_info.kernel_phys_base,
+        boot_info.kernel_size / 1024,
+        boot_info.hhdm_offset
+    );
+
+    *BOOT_INFO_COPY.lock() = Some(boot_info);
+
+    // 1. Initialize upper-half page tables & purge bootloader lower-half trampoline.
+    mm::virt::init_kernel_root_pt(boot_info.root_pt_phys);
+    mm::virt::unmap_boot_trampoline();
+    mm::phys::init(&boot_info);
+
+    // 2. Parse ACPI 2.0 platform tables via HHDM.
+    let platform = if boot_info.rsdp_phys != 0 {
+        // SAFETY: `boot_info.rsdp_phys` was validated by `boot_loader` and all ACPI physical
+        // tables are mapped readable through upper-half HHDM.
+        unsafe { acpi::parse_platform(boot_info.rsdp_phys, |p| phys_to_hhdm(p) as *const u8) }
+            .unwrap_or_default()
+    } else {
+        AcpiPlatformInfo::default()
+    };
+    kprintln!(
+        "[acpi] CPUs={}, IOAPICs={}, ECAMs={}, GICv{} (GICD={:#x}, GICR={:#x}), LAPIC={:#x}",
+        platform.cpu_count,
+        platform.ioapic_count,
+        platform.ecam_count,
+        platform.gic_version,
+        platform.gicd_base,
+        platform.gicr_base,
+        platform.lapic_base
+    );
+    *PLATFORM_INFO.lock() = Some(platform);
+
+    // 3. Initialize BSP CPU, interrupt controller, local timer, and hardware PMU.
+    let cpu_total = (platform.cpu_count as u32).clamp(1, percpu::MAX_CPUS as u32);
+    percpu::set_total_cpus(cpu_total);
+    arch::init_bsp(&boot_info, &platform);
+    time::init(&boot_info);
+    mm::virt::init_guarded_kstack_root();
+    mm::pt_protect::init_recursive_roots(boot_info.root_pt_phys);
+    arch::upgrade_fault_stacks_guarded(0);
+    mm::pt_protect::verify_boot_self_test();
+    perf::init_current_cpu();
+    sched::init_cpu_idle();
+    percpu::mark_cpu_online(0);
+
+    // 4. Bring up Application Processors (SMP).
+    KERNEL_READY_FOR_APS.store(true, Ordering::Release);
+    arch::start_secondary_cpus(&platform);
+
+    kprintln!(
+        "[smp] Online CPUs: {}/{} (usable RAM: {} MiB, free: {} MiB)",
+        percpu::online_cpus(),
+        percpu::total_cpus(),
+        boot_info.usable_ram_bytes >> 20,
+        mm::phys::free_bytes_approx() >> 20
+    );
+    kprintln!(
+        "[gdb] gdbstub 0.7 ready over {} (dedicated debug fault stack active)",
+        console::active_transport_name()
+    );
+    if (boot_info.boot_flags & BOOT_FLAG_GDB_WAIT) != 0 {
+        gdb::run_boot_debug_demo();
+    }
+
+    // 5. Spawn root userspace server `/init` from initrd and enter event-driven scheduler.
+    boot_user::spawn_root_init(&boot_info);
+    let _ = (MemRegion::ZERO, MAX_BOOT_MEM_REGIONS);
+    sched::enter_idle_loop()
 }
-
-#[no_mangle]
-extern "C" fn rust_eh_personality() {
-    core::hint::spin_loop();
-}
-
-#[no_mangle]
-extern "C" fn rust_eh_unwind_resume(_: &i8) {
-    core::hint::spin_loop();
-}
-
-#[cfg_attr(feature = "kernel_build", panic_handler)]
-#[cfg_attr(not(feature = "kernel_build"), allow(unused))]
-fn panic_handler(_pi: &core::panic::PanicInfo<'_>) -> ! {
-    core::hint::spin_loop();
-    unsafe { core::hint::unreachable_unchecked() }
-}
-
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(include_str!("start-aarch64.S"));
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(include_str!("start-x86_64.S"));

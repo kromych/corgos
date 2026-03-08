@@ -1,0 +1,241 @@
+//! Early boot and panic-safe kernel debug serial output.
+//!
+//! Runtime interactive serial TTY is owned by userspace `seriald` via interrupts;
+//! this module is used during early kernel boot, `SYS_DEBUG_WRITE`, and fatal panics.
+
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use corgos_abi::boot::{SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC};
+#[cfg(target_arch = "aarch64")]
+use corgos_abi::vm::KERNEL_MMIO_BASE;
+use spin::Mutex;
+
+static SERIAL_KIND: AtomicU32 = AtomicU32::new(0);
+static SERIAL_BASE: AtomicU64 = AtomicU64::new(0);
+static SERIAL_HANDED_OFF: AtomicBool = AtomicBool::new(false);
+static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn init(kind: u32, base: u64) {
+    SERIAL_KIND.store(kind, Ordering::Release);
+    SERIAL_BASE.store(base, Ordering::Release);
+    SERIAL_HANDED_OFF.store(false, Ordering::Release);
+}
+
+#[allow(dead_code)]
+pub fn mark_handed_off() {
+    SERIAL_HANDED_OFF.store(true, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn enable_xhci_dbc(dbc_phys: u64) {
+    SERIAL_KIND.store(SERIAL_XHCI_DBC, Ordering::Release);
+    SERIAL_BASE.store(dbc_phys, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_byte_raw(byte: u8) {
+    let port = SERIAL_BASE.load(Ordering::Relaxed) as u16;
+    if port == 0 {
+        return;
+    }
+    // SAFETY: Kernel runs in Ring 0 and `port` is the validated 16550A COM base from `BootInfo`.
+    unsafe {
+        let mut status: u8;
+        // Bounded hardware TX FIFO readiness guard (early boot / panic only).
+        for _ in 0..100_000 {
+            core::arch::asm!(
+                "in al, dx",
+                out("al") status,
+                in("dx") (port + 5),
+                options(nomem, nostack)
+            );
+            if (status & 0x20) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        core::arch::asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") byte,
+            options(nomem, nostack)
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn write_byte_raw(byte: u8) {
+    let base = SERIAL_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let va = (KERNEL_MMIO_BASE + base) as *mut u32;
+    // SAFETY: `base` is the validated PL011 UART MMIO base from `BootInfo`, mapped Device_nGnRnE under `KERNEL_MMIO_BASE`.
+    unsafe {
+        let fr = va.byte_add(0x18) as *const u32;
+        for _ in 0..100_000 {
+            if (core::ptr::read_volatile(fr) & 0x20) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(va, byte as u32);
+    }
+}
+
+pub fn active_transport_name() -> &'static str {
+    match SERIAL_KIND.load(Ordering::Acquire) {
+        SERIAL_XHCI_DBC => "xhci-usb3-dbc",
+        SERIAL_UART16550_IO => "uart-16550a",
+        SERIAL_PL011_MMIO => "uart-pl011",
+        _ => "none",
+    }
+}
+
+/// Write a single raw byte with no newline conversion (used by GDB RSP stub).
+#[allow(dead_code)]
+pub fn write_raw_byte(byte: u8) {
+    let kind = SERIAL_KIND.load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    if kind == SERIAL_XHCI_DBC {
+        crate::arch::x86_64::xhci_dbc::write_bytes(&[byte]);
+        return;
+    }
+    if kind == SERIAL_UART16550_IO || kind == SERIAL_PL011_MMIO {
+        write_byte_raw(byte);
+    }
+}
+
+/// Write raw byte slice without `\n` -> `\r\n` translation (used by GDB RSP stub flush).
+pub fn write_raw_bytes(bytes: &[u8]) {
+    let kind = SERIAL_KIND.load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    if kind == SERIAL_XHCI_DBC {
+        crate::arch::x86_64::xhci_dbc::write_bytes(bytes);
+        return;
+    }
+    if kind == SERIAL_UART16550_IO || kind == SERIAL_PL011_MMIO {
+        for &b in bytes {
+            write_byte_raw(b);
+        }
+    }
+}
+
+/// Non-blocking read of one raw byte from Serial UART or xHCI DbC (used inside halted GDB trap).
+pub fn try_read_raw_byte() -> Option<u8> {
+    let kind = SERIAL_KIND.load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if kind == SERIAL_XHCI_DBC {
+            return crate::arch::x86_64::xhci_dbc::try_read_byte();
+        }
+        if kind == SERIAL_UART16550_IO {
+            let port = SERIAL_BASE.load(Ordering::Relaxed) as u16;
+            if port == 0 {
+                return None;
+            }
+            // SAFETY: Kernel runs in Ring 0 and `port` is the validated 16550A COM base from `BootInfo`.
+            unsafe {
+                let mut lsr: u8;
+                core::arch::asm!("in al, dx", out("al") lsr, in("dx") (port + 5), options(nomem, nostack));
+                if (lsr & 0x01) != 0 {
+                    let mut b: u8;
+                    core::arch::asm!("in al, dx", out("al") b, in("dx") port, options(nomem, nostack));
+                    return Some(b);
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if kind == SERIAL_PL011_MMIO {
+            let base = SERIAL_BASE.load(Ordering::Relaxed);
+            if base == 0 {
+                return None;
+            }
+            let va = (KERNEL_MMIO_BASE + base) as *const u32;
+            // SAFETY: `base` is the validated PL011 UART MMIO base mapped Device_nGnRnE under `KERNEL_MMIO_BASE`.
+            unsafe {
+                let fr = core::ptr::read_volatile(va.byte_add(0x18));
+                if (fr & (1 << 4)) == 0 {
+                    return Some((core::ptr::read_volatile(va) & 0xFF) as u8);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_bytes_unlocked(bytes: &[u8]) {
+    let kind = SERIAL_KIND.load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    if kind == SERIAL_XHCI_DBC {
+        crate::arch::x86_64::xhci_dbc::write_bytes(bytes);
+        return;
+    }
+    if kind != SERIAL_UART16550_IO && kind != SERIAL_PL011_MMIO {
+        return;
+    }
+    for &b in bytes {
+        if b == b'\n' {
+            write_byte_raw(b'\r');
+        }
+        write_byte_raw(b);
+    }
+}
+
+pub fn write_bytes(bytes: &[u8]) {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    write_bytes_unlocked(bytes);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+}
+
+/// Lock-free emergency panic write (never deadlocks even if panic occurred inside console lock).
+pub fn write_panic_str(s: &str) {
+    let kind = SERIAL_KIND.load(Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if kind == SERIAL_XHCI_DBC {
+        crate::arch::x86_64::xhci_dbc::write_bytes(s.as_bytes());
+        return;
+    }
+    if kind != SERIAL_UART16550_IO && kind != SERIAL_PL011_MMIO {
+        return;
+    }
+    for b in s.bytes() {
+        if b == b'\n' {
+            write_byte_raw(b'\r');
+        }
+        write_byte_raw(b);
+    }
+}
+
+struct LockedKernelWriter;
+
+impl Write for LockedKernelWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        write_bytes_unlocked(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Format a complete log line while holding `CONSOLE_LOCK` so SMP CPUs do not interleave mid-line.
+pub fn _print(args: fmt::Arguments<'_>) {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    let _ = LockedKernelWriter.write_fmt(args);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+}
+
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => ($crate::console::_print(format_args!($($arg)*)));
+}
+
+#[macro_export]
+macro_rules! kprintln {
+    () => ($crate::kprint!("\n"));
+    ($($arg:tt)*) => ($crate::kprint!("{}\n", format_args!($($arg)*)));
+}

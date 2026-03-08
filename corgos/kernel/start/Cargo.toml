@@ -1,8 +1,21 @@
 [package]
 name = "kernel_start"
-version = "0.0.0"
+version = "0.1.0"
 authors = ["kromych"]
 edition = "2021"
 
 [features]
+default = []
 kernel_build = []
+debug_pt_protect = []
+
+[dependencies]
+bitflags.workspace = true
+corgos_abi.workspace = true
+corgos_gdb.workspace = true
+corgos_usb.workspace = true
+gdbstub = { version = "0.7", default-features = false, features = ["alloc"] }
+gdbstub_arch = { version = "0.3", default-features = false }
+page_bitmap.workspace = true
+semihosting.workspace = true
+spin.workspace = true

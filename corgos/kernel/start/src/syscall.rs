@@ -1,0 +1,1065 @@
+//! Capability-checked microkernel syscall dispatcher and personality reflection hook.
+//!
+//! Native processes invoke CorgOS microkernel syscalls directly; address spaces bound to
+//! a personality endpoint (such as `posixd`) have all syscalls reflected over synchronous IPC.
+
+use crate::cap::CapEntry;
+use crate::console;
+use crate::ipc;
+use crate::irq;
+use crate::mm::phys;
+use crate::mm::virt::{copy_from_user, copy_to_user};
+use crate::perf;
+use crate::percpu::{current_cpu, current_cpu_id, online_cpus, total_cpus};
+use crate::sched;
+use core::sync::atomic::Ordering;
+use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_NULL};
+use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
+use corgos_abi::perf::{
+    PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_RESET,
+    PERF_PROF_SET_NAME, PERF_PROF_START, PERF_PROF_STATUS, PERF_PROF_STOP, PERF_RING_CAP,
+};
+use corgos_abi::syscall::*;
+use corgos_abi::vm::{align_down, checked_align_up, VmPerms, PAGE_SIZE};
+
+fn copy_struct_from_user<T: Copy + Default>(aspace_id: u64, va: u64) -> Result<T, SysError> {
+    let mut val = T::default();
+    // SAFETY: `val` is initialized via `T::default()`, all callers pass `#[repr(C)]` POD ABI
+    // structs (`IpcMsg`, `EventWaitItem`, `u64`), and `bytes` lives strictly within this call.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(&mut val as *mut T as *mut u8, core::mem::size_of::<T>())
+    };
+    sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, va, bytes))?;
+    Ok(val)
+}
+
+fn copy_struct_to_user<T: Copy>(aspace_id: u64, va: u64, val: &T) -> Result<(), SysError> {
+    // SAFETY: All callers pass initialized `#[repr(C)]` POD ABI structs (`IpcMsg`, `EventWaitItem`,
+    // `PerfReadout`, `SysInfo`, `u64`) with no uninitialized padding bytes.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(val as *const T as *const u8, core::mem::size_of::<T>())
+    };
+    sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, va, bytes))
+}
+
+fn extract_transfer_caps(
+    aspace_id: u64,
+    msg: &IpcMsg,
+) -> Result<([CapEntry; IPC_MAX_CAPS], usize), SysError> {
+    let count = (msg.cap_count as usize).min(IPC_MAX_CAPS);
+    let mut out = [CapEntry::EMPTY; IPC_MAX_CAPS];
+    if count == 0 {
+        return Ok((out, 0));
+    }
+    sched::with_aspace(aspace_id, |pa| {
+        let cs = pa.cspace.lock();
+        for i in 0..count {
+            let entry = cs.get_any(msg.caps[i])?;
+            if !entry.rights.contains(CapRights::GRANT) {
+                return Err(SysError::AccessDenied);
+            }
+            out[i] = entry;
+        }
+        Ok((out, count))
+    })
+}
+
+fn sys_ipc_send_or_call(
+    aspace_id: u64,
+    ep_cap: CapId,
+    msg_va: u64,
+    reply_va: u64,
+    is_call: bool,
+) -> Result<u64, SysError> {
+    let entry = sched::get_current_cap(ep_cap, CapKind::Endpoint, CapRights::SEND)?;
+    let msg: IpcMsg = copy_struct_from_user(aspace_id, msg_va)?;
+    let (caps, cap_count) = extract_transfer_caps(aspace_id, &msg)?;
+    let reply = ipc::endpoint_send_or_call(
+        entry.object_id,
+        entry.badge,
+        msg,
+        caps,
+        cap_count,
+        is_call,
+    )?;
+    if is_call && reply_va != 0 {
+        copy_struct_to_user(aspace_id, reply_va, &reply)?;
+    }
+    Ok(0)
+}
+
+fn sys_ipc_recv(aspace_id: u64, ep_cap: CapId, out_msg_va: u64) -> Result<u64, SysError> {
+    let entry = sched::get_current_cap(ep_cap, CapKind::Endpoint, CapRights::RECV)?;
+    let (msg, reply_cap) = ipc::endpoint_recv(entry.object_id)?;
+    copy_struct_to_user(aspace_id, out_msg_va, &msg)?;
+    Ok(reply_cap.unwrap_or(0))
+}
+
+fn sys_ipc_reply(aspace_id: u64, reply_cap: CapId, msg_va: u64) -> Result<u64, SysError> {
+    let entry = sched::with_aspace(aspace_id, |pa| {
+        let mut cs = pa.cspace.lock();
+        let e = cs.get(reply_cap, CapKind::Reply, CapRights::SEND)?;
+        let _ = cs.delete(reply_cap);
+        Ok::<_, SysError>(e)
+    })?;
+    let msg: IpcMsg = copy_struct_from_user(aspace_id, msg_va)?;
+    let (caps, cap_count) = extract_transfer_caps(aspace_id, &msg)?;
+    ipc::endpoint_reply(entry.object_id, msg, caps, cap_count)?;
+    Ok(0)
+}
+
+fn sys_event_wait(
+    aspace_id: u64,
+    items_va: u64,
+    count: usize,
+    timeout_ns: u64,
+) -> Result<u64, SysError> {
+    if count == 0 || count > EVENT_SET_MAX {
+        return Err(SysError::InvalidArg);
+    }
+    let mut items = [EventWaitItem::default(); EVENT_SET_MAX];
+    let mut resolved = [(0u64, 0u32); EVENT_SET_MAX];
+    for (i, item) in items.iter_mut().enumerate().take(count) {
+        let off = (i * core::mem::size_of::<EventWaitItem>()) as u64;
+        let va = items_va.checked_add(off).ok_or(SysError::Fault)?;
+        *item = copy_struct_from_user(aspace_id, va)?;
+        item.triggered_badge = 0;
+    }
+    sched::with_aspace(aspace_id, |pa| {
+        let cs = pa.cspace.lock();
+        for i in 0..count {
+            let e = cs.get_any(items[i].cap)?;
+            match e.kind {
+                CapKind::Notification if e.rights.contains(CapRights::WAIT) => {
+                    resolved[i] = (e.object_id, 0);
+                    items[i].kind = 0;
+                }
+                CapKind::Endpoint if e.rights.contains(CapRights::RECV) => {
+                    resolved[i] = (e.object_id, 1);
+                    items[i].kind = 1;
+                }
+                _ => return Err(SysError::AccessDenied),
+            }
+        }
+        Ok(())
+    })?;
+
+    let ready = ipc::event_wait(&mut items[..count], &resolved[..count], timeout_ns)?;
+    for (i, item) in items.iter().enumerate().take(count) {
+        let off = (i * core::mem::size_of::<EventWaitItem>()) as u64;
+        copy_struct_to_user(aspace_id, items_va + off, item)?;
+    }
+    Ok(ready as u64)
+}
+
+fn sys_cap_create(
+    aspace_id: u64,
+    kind_raw: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+) -> Result<u64, SysError> {
+    let kind = CapKind::from_u8(kind_raw as u8).ok_or(SysError::InvalidArg)?;
+    let entry = match kind {
+        CapKind::Endpoint => CapEntry {
+            kind: CapKind::Endpoint,
+            rights: CapRights::all(),
+            object_id: ipc::create_endpoint()?,
+            badge: 0,
+            extra: 0,
+            generation: 0,
+            parent_gen: 0,
+        },
+        CapKind::Notification => CapEntry {
+            kind: CapKind::Notification,
+            rights: CapRights::all(),
+            object_id: ipc::create_notification()?,
+            badge: 0,
+            extra: 0,
+            generation: 0,
+            parent_gen: 0,
+        },
+        CapKind::AddressSpace => CapEntry {
+            kind: CapKind::AddressSpace,
+            rights: CapRights::all(),
+            object_id: sched::create_aspace(1)?,
+            badge: 0,
+            extra: 0,
+            generation: 0,
+            parent_gen: 0,
+        },
+        CapKind::Irq => {
+            let _ = sched::get_current_cap(arg1 as CapId, CapKind::CpuControl, CapRights::CONTROL)?;
+            CapEntry {
+                kind: CapKind::Irq,
+                rights: CapRights::CONTROL | CapRights::GRANT | CapRights::DERIVE | CapRights::REVOKE,
+                object_id: arg2,
+                badge: 0,
+                extra: 0,
+                generation: 0,
+                parent_gen: 0,
+            }
+        }
+        CapKind::MmioRegion => {
+            let _ = sched::get_current_cap(arg1 as CapId, CapKind::CpuControl, CapRights::CONTROL)?;
+            let phys = align_down(arg2, PAGE_SIZE as u64);
+            let size =
+                checked_align_up(arg3.max(PAGE_SIZE as u64), PAGE_SIZE as u64).ok_or(SysError::InvalidArg)?;
+            CapEntry {
+                kind: CapKind::MmioRegion,
+                rights: CapRights::READ
+                    | CapRights::WRITE
+                    | CapRights::MAP
+                    | CapRights::GRANT
+                    | CapRights::DERIVE,
+                object_id: phys,
+                badge: 0,
+                extra: size,
+                generation: 0,
+                parent_gen: 0,
+            }
+        }
+        CapKind::IoPort => {
+            let _ = sched::get_current_cap(arg1 as CapId, CapKind::CpuControl, CapRights::CONTROL)?;
+            CapEntry {
+                kind: CapKind::IoPort,
+                rights: CapRights::READ
+                    | CapRights::WRITE
+                    | CapRights::GRANT
+                    | CapRights::DERIVE,
+                object_id: arg2,
+                badge: 0,
+                extra: arg3.max(1),
+                generation: 0,
+                parent_gen: 0,
+            }
+        }
+        CapKind::ClockControl => {
+            let _ = sched::get_current_cap(arg1 as CapId, CapKind::CpuControl, CapRights::CONTROL)?;
+            CapEntry {
+                kind: CapKind::ClockControl,
+                rights: CapRights::CONTROL | CapRights::GRANT | CapRights::DERIVE,
+                object_id: 1,
+                badge: 0,
+                extra: 0,
+                generation: 0,
+                parent_gen: 0,
+            }
+        }
+        CapKind::JailControl => {
+            let _ = sched::get_current_cap(arg1 as CapId, CapKind::CpuControl, CapRights::CONTROL)?;
+            CapEntry {
+                kind: CapKind::JailControl,
+                rights: CapRights::CONTROL | CapRights::GRANT | CapRights::DERIVE,
+                object_id: 1,
+                badge: 0,
+                extra: 0,
+                generation: 0,
+                parent_gen: 0,
+            }
+        }
+        _ => return Err(SysError::InvalidArg),
+    };
+    match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(entry)) {
+        Ok(slot) => Ok(slot as u64),
+        Err(e) => {
+            // Roll back kernel object allocation so a full CSpace does not leak objects.
+            match entry.kind {
+                CapKind::Endpoint => ipc::free_endpoint(entry.object_id),
+                CapKind::Notification => ipc::free_notification(entry.object_id),
+                CapKind::AddressSpace => sched::dec_aspace_external_ref(entry.object_id),
+                _ => {}
+            }
+            Err(e)
+        }
+    }
+}
+
+/// RAII rollback guard ensuring newly allocated physical frames are freed if user copy or
+/// CSpace insertion fails.
+struct ContigFrameGuard {
+    pa: u64,
+    pages: usize,
+}
+
+impl ContigFrameGuard {
+    fn defuse(mut self) -> u64 {
+        let pa = self.pa;
+        self.pa = 0;
+        pa
+    }
+}
+
+impl Drop for ContigFrameGuard {
+    fn drop(&mut self) {
+        if self.pa != 0 {
+            phys::free_contiguous(self.pa, self.pages);
+        }
+    }
+}
+
+fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64) -> Result<u64, SysError> {
+    if pages == 0 || pages > 1024 {
+        return Err(SysError::InvalidArg);
+    }
+    let frame_guard = ContigFrameGuard {
+        pa: phys::alloc_contiguous_zeroed(pages).ok_or(SysError::OutOfMemory)?,
+        pages,
+    };
+    if out_phys_va != 0 {
+        copy_struct_to_user(aspace_id, out_phys_va, &frame_guard.pa)?;
+    }
+    let entry = CapEntry {
+        kind: if is_dma {
+            CapKind::DmaFrame
+        } else {
+            CapKind::Frame
+        },
+        rights: CapRights::READ
+            | CapRights::WRITE
+            | CapRights::EXEC
+            | CapRights::MAP
+            | CapRights::GRANT
+            | CapRights::DERIVE
+            | CapRights::REVOKE,
+        object_id: frame_guard.pa,
+        badge: 0,
+        extra: (pages * PAGE_SIZE) as u64,
+        generation: 0,
+        parent_gen: 0,
+    };
+    let slot = sched::with_aspace(aspace_id, |p| p.cspace.lock().alloc_slot(entry))?;
+    let _ = frame_guard.defuse();
+    Ok(slot as u64)
+}
+
+fn sys_vm_map(
+    cur_aspace_id: u64,
+    aspace_cap: CapId,
+    frame_cap: CapId,
+    va: u64,
+    perms_raw: u64,
+    page_count: u64,
+) -> Result<u64, SysError> {
+    let target_aspace = sched::get_current_cap(aspace_cap, CapKind::AddressSpace, CapRights::MAP)?;
+    let mut perms = VmPerms::from_bits_truncate(perms_raw) | VmPerms::USER;
+    // Demand-zero anonymous mapping (`frame_cap == CAP_NULL`): maps shared CoW zero pages
+    // into `target_aspace`, reclaiming private copies on unmap or exit.
+    if frame_cap == CAP_NULL {
+        if !perms.is_valid() || perms.contains(VmPerms::DEVICE) {
+            return Err(SysError::WxViolation);
+        }
+        let count = page_count.max(1);
+        let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(SysError::OutOfMemory)?;
+        let jid = sched::with_aspace(target_aspace.object_id, |pa| pa.jail_id.load(Ordering::Acquire));
+        if jid != 0 && !crate::jail::try_charge_mem(jid, bytes) {
+            return Err(SysError::OutOfMemory);
+        }
+        let res = sched::with_aspace(target_aspace.object_id, |pa| {
+            let r = pa.aspace.map_anon_user_range(va, count, perms);
+            if r.is_ok() {
+                pa.jail_charged_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            r
+        });
+        if res.is_err() && jid != 0 {
+            crate::jail::release_mem(jid, bytes);
+        }
+        res?;
+        return Ok(0);
+    }
+    let frame = sched::with_aspace(cur_aspace_id, |pa| pa.cspace.lock().get_any(frame_cap))?;
+    if !frame.rights.contains(CapRights::MAP) {
+        return Err(SysError::AccessDenied);
+    }
+    match frame.kind {
+        CapKind::Frame => {}
+        CapKind::DmaFrame => {
+            perms |= VmPerms::UNCACHED;
+        }
+        CapKind::MmioRegion => {
+            perms |= VmPerms::DEVICE;
+            perms.remove(VmPerms::EXEC);
+        }
+        _ => return Err(SysError::InvalidCap),
+    }
+    if !perms.is_valid() {
+        return Err(SysError::WxViolation);
+    }
+    if perms.contains(VmPerms::WRITE) && !frame.rights.contains(CapRights::WRITE) {
+        return Err(SysError::AccessDenied);
+    }
+    if perms.contains(VmPerms::EXEC) && !frame.rights.contains(CapRights::EXEC) {
+        return Err(SysError::AccessDenied);
+    }
+    let max_pages = frame.extra / PAGE_SIZE as u64;
+    let count = if page_count == 0 { max_pages } else { page_count };
+    if count == 0 || count > max_pages {
+        return Err(SysError::InvalidArg);
+    }
+    let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(SysError::OutOfMemory)?;
+    let jid = if matches!(frame.kind, CapKind::Frame) {
+        sched::with_aspace(target_aspace.object_id, |pa| pa.jail_id.load(Ordering::Acquire))
+    } else {
+        0
+    };
+    if jid != 0 && !crate::jail::try_charge_mem(jid, bytes) {
+        return Err(SysError::OutOfMemory);
+    }
+    let res = sched::with_aspace(target_aspace.object_id, |pa| {
+        let r = pa.aspace.map_user_range(va, frame.object_id, count, perms);
+        if r.is_ok() && matches!(frame.kind, CapKind::Frame) {
+            pa.jail_charged_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        r
+    });
+    if res.is_err() && jid != 0 {
+        crate::jail::release_mem(jid, bytes);
+    }
+    res?;
+    Ok(0)
+}
+
+fn sys_jail_config(
+    aspace_id: u64,
+    ctrl_cap: CapId,
+    jail_id: u32,
+    op: u64,
+    ptr_va: u64,
+) -> Result<u64, SysError> {
+    let _ = sched::get_current_cap(ctrl_cap, CapKind::JailControl, CapRights::CONTROL)?;
+    match op {
+        corgos_abi::jail::JAIL_OP_SET => {
+            let cfg: corgos_abi::jail::JailKernelConfig = copy_struct_from_user(aspace_id, ptr_va)?;
+            crate::jail::set_config(jail_id, cfg)?;
+            Ok(0)
+        }
+        corgos_abi::jail::JAIL_OP_STAT => {
+            let usage = crate::jail::get_usage(jail_id)?;
+            copy_struct_to_user(aspace_id, ptr_va, &usage)?;
+            Ok(0)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
+fn sys_aspace_set_jail(
+    target_aspace_cap: CapId,
+    ctrl_cap: CapId,
+    jail_id: u32,
+) -> Result<u64, SysError> {
+    let _ = sched::get_current_cap(ctrl_cap, CapKind::JailControl, CapRights::CONTROL)?;
+    let target = sched::get_current_cap(target_aspace_cap, CapKind::AddressSpace, CapRights::CONTROL)?;
+    sched::set_aspace_jail(target.object_id, jail_id)?;
+    Ok(0)
+}
+
+fn sys_boot_info_map(
+    aspace_cap: CapId,
+    ctrl_cap: CapId,
+    phys_addr: u64,
+    va: u64,
+    size: u64,
+) -> Result<u64, SysError> {
+    let _ = sched::get_current_cap(ctrl_cap, CapKind::CpuControl, CapRights::CONTROL)?;
+    let target = sched::get_current_cap(aspace_cap, CapKind::AddressSpace, CapRights::MAP)?;
+    let base_pa = align_down(phys_addr, PAGE_SIZE as u64);
+    let clamped_size = size.max(PAGE_SIZE as u64);
+    let aligned_size = checked_align_up(clamped_size, PAGE_SIZE as u64).ok_or(SysError::InvalidArg)?;
+    let pages = aligned_size / PAGE_SIZE as u64;
+    sched::with_aspace(target.object_id, |pa| {
+        pa.aspace
+            .map_user_range(va, base_pa, pages, VmPerms::READ | VmPerms::USER)
+    })?;
+    pages.checked_mul(PAGE_SIZE as u64).ok_or(SysError::InvalidArg)
+}
+
+fn sys_clock_realtime(aspace_id: u64, out_snap_va: u64) -> Result<u64, SysError> {
+    let snap = crate::time::snapshot();
+    let rt_ns = (snap.unix_sec.max(0) as u64)
+        .saturating_mul(corgos_abi::time::NS_PER_SEC)
+        .saturating_add(snap.unix_nsec as u64);
+    if out_snap_va != 0 {
+        copy_struct_to_user(aspace_id, out_snap_va, &snap).map(|()| rt_ns)
+    } else {
+        Ok(rt_ns)
+    }
+}
+
+fn sys_clock_set(cap: CapId, mode: u64, a2: u64, a3: u64, a4: u64) -> Result<u64, SysError> {
+    let _ = sched::get_current_cap(cap, CapKind::ClockControl, CapRights::CONTROL)?;
+    match mode {
+        corgos_abi::time::CLOCK_OP_STEP => {
+            let unix_secs = a2;
+            let unix_nsec = (a3 & 0xFFFF_FFFF) as u32;
+            let src = corgos_abi::time::ClockSource::from_u32(((a3 >> 32) & 0xFF) as u32);
+            let stratum = ((a3 >> 40) & 0xFF) as u32;
+            crate::time::step(unix_secs, unix_nsec, src, stratum, a4);
+            Ok(0)
+        }
+        corgos_abi::time::CLOCK_OP_ADJ_OFFSET => {
+            let offset_ns = a2 as i64;
+            let src = corgos_abi::time::ClockSource::from_u32((a3 & 0xFF) as u32);
+            let stratum = ((a3 >> 8) & 0xFF) as u32;
+            crate::time::adjust_offset(offset_ns, src, stratum, a4);
+            Ok(0)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
+fn sys_perf_profile(
+    aspace_id: u64,
+    op: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Result<u64, SysError> {
+    match op {
+        PERF_PROF_START => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            perf::profile_start(a2 as u32);
+            Ok(0)
+        }
+        PERF_PROF_STOP => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            perf::profile_stop();
+            Ok(0)
+        }
+        PERF_PROF_RESET => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            perf::profile_reset();
+            Ok(0)
+        }
+        PERF_PROF_STATUS => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let hdr: PerfProfileHeader = perf::profile_status();
+            copy_struct_to_user(aspace_id, a2, &hdr)?;
+            Ok(0)
+        }
+        PERF_PROF_READ => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let cpu_id = (a2 & 0xFFFF_FFFF) as u32;
+            let max_cnt = ((a2 >> 32) as usize).clamp(1, PERF_RING_CAP);
+            let min_seq = a3;
+            let out_buf_va = a4;
+            let out_meta_va = a5;
+            let mut tmp = alloc::vec![PerfStackSample::default(); max_cnt];
+            let (count, next_seq, dropped) =
+                perf::profile_read_cpu(cpu_id, min_seq, &mut tmp).ok_or(SysError::InvalidArg)?;
+            if count > 0 {
+                let sample_sz = core::mem::size_of::<PerfStackSample>();
+                let byte_len = count * sample_sz;
+                // SAFETY: `PerfStackSample` is `#[repr(C)]` POD with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(tmp.as_ptr() as *const u8, byte_len)
+                };
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, out_buf_va, bytes))?;
+            }
+            if out_meta_va != 0 {
+                let meta: [u64; 2] = [next_seq, dropped];
+                copy_struct_to_user(aspace_id, out_meta_va, &meta)?;
+            }
+            Ok(count as u64)
+        }
+        PERF_PROF_SET_NAME => {
+            let target =
+                sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::CONTROL)?;
+            sched::set_aspace_name(target.object_id, a2, a3);
+            Ok(0)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
+fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
+    let bi = crate::boot_info_snapshot();
+    let info = SysInfo {
+        arch: bi.arch,
+        cpu_count: total_cpus(),
+        online_cpus: online_cpus(),
+        current_cpu: current_cpu_id(),
+        total_ram_bytes: phys::total_ram_bytes(),
+        free_ram_bytes: phys::free_bytes_approx(),
+        uptime_ns: crate::arch::monotonic_ns(),
+        rsdp_phys: bi.rsdp_phys,
+        initrd_phys: bi.initrd_phys,
+        initrd_size: bi.initrd_size,
+        serial_kind: bi.serial_kind,
+        serial_irq: bi.serial_irq,
+        serial_base: bi.serial_base,
+        cpu_features_lo: bi.cpu_features_lo,
+        cpu_features_hi: bi.cpu_features_hi,
+    };
+    copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
+}
+
+/// Primary syscall entry point invoked from `SYSCALL` (x86_64) or `SVC #0` (aarch64).
+pub fn dispatch(
+    num: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 {
+    current_cpu().perf.syscalls.fetch_add(1, Ordering::Relaxed);
+    let aspace_id = sched::current_aspace_id();
+
+    // Personality reflection: if this AddressSpace is bound to a userspace personality
+    // server (e.g., Linux ELF64 ABI via `posixd`), forward all syscalls as synchronous IPC
+    // calls so foreign-OS syscall handling stays in userspace.
+    let (p_ep, p_badge) = sched::with_aspace(aspace_id, |pa| {
+        (
+            pa.personality_ep.load(Ordering::Acquire),
+            pa.personality_badge.load(Ordering::Acquire),
+        )
+    });
+    if p_ep != 0 {
+        let cur_tid = sched::current_tid();
+        let saved_tf = sched::current_trap_frame();
+        sched::save_thread_reflected_tf(cur_tid, saved_tf);
+        sched::with_aspace(aspace_id, |pa| *pa.reflected_tf.lock() = saved_tf);
+        let full_badge = (p_badge & 0xFFFF_FFFF) | ((cur_tid as u64) << 32);
+        let req = IpcMsg {
+            tag: num,
+            badge: full_badge,
+            words: [a0, a1, a2, a3, a4, a5],
+            caps: [0; IPC_MAX_CAPS],
+            cap_count: 0,
+            _pad: [0; 7],
+        };
+        let empty_caps = [CapEntry::EMPTY; IPC_MAX_CAPS];
+        match ipc::endpoint_send_or_call(p_ep, full_badge, req, empty_caps, 0, true) {
+            Ok(rep) => {
+                if rep.tag == 0xDEAD_E001 {
+                    sched::exit_current_thread();
+                }
+                let t_tls = sched::get_thread_tls(cur_tid);
+                let tls = if t_tls != 0 {
+                    t_tls
+                } else {
+                    sched::with_aspace(aspace_id, |pa| pa.user_tls.load(Ordering::Acquire))
+                };
+                if tls != 0 {
+                    crate::arch::set_user_tls(tls);
+                }
+                return rep.words[0];
+            }
+            Err(_) => sched::exit_current_thread(),
+        }
+    }
+
+    let res: Result<u64, SysError> = match num {
+        SYS_IPC_CALL => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, a2, true),
+        SYS_IPC_SEND => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, 0, false),
+        SYS_IPC_RECV => sys_ipc_recv(aspace_id, a0 as CapId, a1),
+        SYS_IPC_REPLY => sys_ipc_reply(aspace_id, a0 as CapId, a1),
+        SYS_IPC_REPLY_RECV => {
+            if a0 as CapId != CAP_NULL {
+                let _ = sys_ipc_reply(aspace_id, a0 as CapId, a1);
+            }
+            sys_ipc_recv(aspace_id, a2 as CapId, a3)
+        }
+        SYS_NOTIFY_SIGNAL => {
+            let entry = sched::get_current_cap(a0 as CapId, CapKind::Notification, CapRights::SIGNAL);
+            match entry {
+                Ok(e) => {
+                    ipc::notification_signal(e.object_id, if a1 == 0 { e.badge } else { a1 });
+                    Ok(0)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        SYS_NOTIFY_WAIT => {
+            let entry = sched::get_current_cap(a0 as CapId, CapKind::Notification, CapRights::WAIT);
+            entry.and_then(|e| ipc::notification_wait(e.object_id, 0))
+        }
+        SYS_NOTIFY_WAIT_TIMEOUT => {
+            let entry = sched::get_current_cap(a0 as CapId, CapKind::Notification, CapRights::WAIT);
+            entry.and_then(|e| ipc::notification_wait(e.object_id, a1))
+        }
+        SYS_EVENT_WAIT => sys_event_wait(aspace_id, a0, a1 as usize, a2),
+
+        SYS_CAP_CREATE => sys_cap_create(aspace_id, a0, a1, a2, a3),
+        SYS_CAP_DERIVE => {
+            let mask = CapRights::from_bits_truncate(a1 as u32);
+            let badge = if a2 == 0 { None } else { Some(a2) };
+            let (slot, derived_entry) = match sched::with_aspace(aspace_id, |pa| {
+                let mut cs = pa.cspace.lock();
+                let s = cs.derive(a0 as CapId, mask, badge)?;
+                let e = cs.get_any(s)?;
+                Ok::<_, SysError>((s, e))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e.as_raw(),
+            };
+            sched::on_cap_inserted(aspace_id, &derived_entry);
+            Ok(slot as u64)
+        }
+        SYS_CAP_COPY => {
+            let dst_as = sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::WRITE);
+            dst_as.and_then(|dst| {
+                let src = sched::with_aspace(aspace_id, |pa| {
+                    let e = pa.cspace.lock().get_any(a0 as CapId)?;
+                    if !e.rights.contains(CapRights::GRANT) {
+                        return Err(SysError::AccessDenied);
+                    }
+                    Ok(e)
+                })?;
+                let slot = a2 as CapId;
+                let (out_slot, replaced) = sched::with_aspace(dst.object_id, |pa| {
+                    let mut cs = pa.cspace.lock();
+                    if slot == CAP_NULL {
+                        cs.alloc_slot(src).map(|c| (c as u64, None))
+                    } else {
+                        cs.insert_at(slot, src).map(|prev| (slot as u64, prev))
+                    }
+                })?;
+                if let Some(old) = replaced {
+                    sched::on_cap_removed(dst.object_id, &old);
+                }
+                sched::on_cap_inserted(dst.object_id, &src);
+                Ok(out_slot)
+            })
+        }
+        SYS_CAP_DELETE => {
+            let removed = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(a0 as CapId));
+            removed.map(|old| {
+                sched::on_cap_removed(aspace_id, &old);
+                0
+            })
+        }
+        SYS_CAP_REVOKE => {
+            let mut removed_caps = alloc::vec::Vec::new();
+            let res = sched::with_aspace(aspace_id, |pa| {
+                pa.cspace
+                    .lock()
+                    .revoke_children_with(a0 as CapId, |e| removed_caps.push(e))
+                    .map(|n| n as u64)
+            });
+            for old in &removed_caps {
+                sched::on_cap_removed(aspace_id, old);
+            }
+            res
+        }
+
+        SYS_FRAME_ALLOC => sys_frame_alloc(aspace_id, a0 as usize, false, a1),
+        SYS_DMA_ALLOC => sys_frame_alloc(aspace_id, a0 as usize, true, a1),
+        SYS_FRAME_PHYS => sched::with_aspace(aspace_id, |pa| {
+            let e = pa.cspace.lock().get_any(a0 as CapId)?;
+            if matches!(e.kind, CapKind::Frame | CapKind::DmaFrame | CapKind::MmioRegion) {
+                Ok(e.object_id)
+            } else {
+                Err(SysError::InvalidCap)
+            }
+        }),
+        SYS_VM_READ => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::READ);
+            target.and_then(|t| {
+                let len = (a3 as usize).min(65536);
+                let mut tmp = alloc::vec![0u8; len];
+                sched::with_aspace(t.object_id, |pa| copy_from_user(&pa.aspace, a1, &mut tmp))?;
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a2, &tmp))?;
+                Ok(len as u64)
+            })
+        }
+        SYS_VM_WRITE => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::WRITE);
+            target.and_then(|t| {
+                let len = (a3 as usize).min(65536);
+                let mut tmp = alloc::vec![0u8; len];
+                sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, a2, &mut tmp))?;
+                sched::with_aspace(t.object_id, |pa| copy_to_user(&pa.aspace, a1, &tmp))?;
+                Ok(len as u64)
+            })
+        }
+        SYS_VM_MAP => sys_vm_map(aspace_id, a0 as CapId, a1 as CapId, a2, a3, a4),
+        SYS_VM_UNMAP => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::MAP);
+            target.and_then(|t| {
+                let count = a2.clamp(1, 65536);
+                let bytes = count.saturating_mul(PAGE_SIZE as u64);
+                let (jid, released) = sched::with_aspace(t.object_id, |pa| {
+                    pa.aspace.unmap_user_range(a1, count)?;
+                    let jid = pa.jail_id.load(Ordering::Acquire);
+                    let mut rel = 0u64;
+                    let _ = pa.jail_charged_bytes.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| {
+                            rel = cur.min(bytes);
+                            Some(cur - rel)
+                        },
+                    );
+                    Ok((jid, rel))
+                })?;
+                if jid != 0 && released > 0 {
+                    crate::jail::release_mem(jid, released);
+                }
+                Ok(0)
+            })
+        }
+        SYS_VM_PROTECT => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::MAP);
+            let perms = VmPerms::from_bits_truncate(a3);
+            target.and_then(|t| {
+                let count = a2.clamp(1, 65536);
+                sched::with_aspace(t.object_id, |pa| {
+                    pa.aspace.protect_user_range(a1, count, perms)?;
+                    Ok(0)
+                })
+            })
+        }
+        SYS_VM_CLONE => {
+            let src = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::READ);
+            src.and_then(|s| {
+                let new_id = sched::clone_aspace_for_fork(s.object_id, 1)?;
+                let entry = CapEntry {
+                    kind: CapKind::AddressSpace,
+                    rights: CapRights::all(),
+                    object_id: new_id,
+                    badge: 0,
+                    extra: 0,
+                    generation: 0,
+                    parent_gen: 0,
+                };
+                match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(entry)) {
+                    Ok(c) => Ok(c as u64),
+                    Err(e) => {
+                        sched::dec_aspace_external_ref(new_id);
+                        Err(e)
+                    }
+                }
+            })
+        }
+
+        SYS_THREAD_SPAWN => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::CONTROL);
+            target.and_then(|t| {
+                let cpu = (a4 & 0xFFFF) as u32;
+                let tid = if a1 == 0 {
+                    // Fork / clone spawn: `a2` is source aspace cap (low 32) | optional source tid (high 32),
+                    // `a3` is optional custom child_sp (`!= 0` for `CLONE_VM | CLONE_THREAD`),
+                    // `a4 >> 16` is optional `child_tls` (or inherited from aspace if 0).
+                    let src_as_cap = (a2 & 0xFFFF_FFFF) as CapId;
+                    let src_tid = (a2 >> 32) as u32;
+                    let tf = if src_tid != 0 {
+                        sched::get_thread_reflected_tf(src_tid).ok_or(SysError::NotFound)?
+                    } else if src_as_cap != 0 {
+                        let src = sched::get_current_cap(
+                            src_as_cap,
+                            CapKind::AddressSpace,
+                            CapRights::READ,
+                        )?;
+                        sched::with_aspace(src.object_id, |pa| *pa.reflected_tf.lock())
+                    } else {
+                        sched::current_trap_frame()
+                    };
+                    if a3 != 0 || a5 != 0 {
+                        let tls = if a5 != 0 {
+                            a5
+                        } else {
+                            sched::with_aspace(t.object_id, |pa| pa.user_tls.load(Ordering::Acquire))
+                        };
+                        sched::spawn_cloned_thread(t.object_id, &tf, a3, tls, cpu)?
+                    } else {
+                        sched::spawn_forked_thread(t.object_id, &tf, cpu)?
+                    }
+                } else {
+                    sched::spawn_user_thread(t.object_id, a1, a2, a3, cpu)?
+                };
+                Ok(tid as u64)
+            })
+        }
+        SYS_THREAD_EXIT => sched::exit_current_thread(),
+        SYS_THREAD_YIELD => {
+            sched::yield_now();
+            Ok(0)
+        }
+        SYS_THREAD_SLEEP_NS => {
+            sched::sleep_ns(a0);
+            Ok(0)
+        }
+        SYS_THREAD_SET_AFFINITY => sched::set_thread_affinity(sched::current_tid(), a0 as u32).map(|()| 0),
+        SYS_THREAD_SELF => Ok(sched::current_tid() as u64),
+        SYS_THREAD_SET_TLS => {
+            sched::set_thread_tls(sched::current_tid(), a0);
+            crate::arch::set_user_tls(a0);
+            Ok(0)
+        }
+        SYS_THREAD_FORK => {
+            // Atomically clone current AddressSpace + CSpace at the exact syscall TrapFrame,
+            // optionally replace `replace_slot` in child CSpace with `replace_cap`, and spawn child.
+            let replace_cap = a0 as CapId;
+            let replace_slot = a1 as CapId;
+            let target_cpu = a2 as u32;
+            let replacement = if replace_cap != CAP_NULL && replace_slot != CAP_NULL {
+                let e = sched::with_aspace(aspace_id, |pa| {
+                    let e = pa.cspace.lock().get_any(replace_cap)?;
+                    if !e.rights.contains(CapRights::GRANT) {
+                        return Err(SysError::AccessDenied);
+                    }
+                    Ok(e)
+                });
+                match e {
+                    Ok(v) => Some(v),
+                    Err(err) => return err.as_raw(),
+                }
+            } else {
+                None
+            };
+            sched::clone_aspace_for_fork(aspace_id, 1).and_then(|new_aspace_id| {
+                if let Some(entry) = replacement {
+                    let (replaced, deleted) = sched::with_aspace(new_aspace_id, |pa| {
+                        let mut cs = pa.cspace.lock();
+                        let rep = cs.insert_at(replace_slot, entry).ok().flatten();
+                        let del = if replace_cap != replace_slot {
+                            cs.delete(replace_cap).ok()
+                        } else {
+                            None
+                        };
+                        (rep, del)
+                    });
+                    sched::on_cap_inserted(new_aspace_id, &entry);
+                    if let Some(old) = replaced {
+                        sched::on_cap_removed(new_aspace_id, &old);
+                    }
+                    if let Some(old) = deleted {
+                        sched::on_cap_removed(new_aspace_id, &old);
+                    }
+                }
+                let tf = sched::current_trap_frame();
+                let res = sched::spawn_forked_thread(new_aspace_id, &tf, target_cpu);
+                sched::dec_aspace_external_ref(new_aspace_id);
+                res.map(|tid| tid as u64)
+            })
+        }
+        SYS_PERSONALITY_BIND => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::CONTROL);
+            let ep = sched::get_current_cap(a1 as CapId, CapKind::Endpoint, CapRights::SEND);
+            target.and_then(|t| {
+                let e = ep?;
+                let badge = if a2 == 0 { e.badge } else { a2 };
+                sched::with_aspace(t.object_id, |pa| {
+                    pa.personality_ep.store(e.object_id, Ordering::Release);
+                    pa.personality_badge.store(badge, Ordering::Release);
+                });
+                Ok(0)
+            })
+        }
+        SYS_ASPACE_SET_TLS => {
+            let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::CONTROL);
+            target.map(|t| {
+                if a2 != 0 {
+                    sched::set_thread_tls(a2 as u32, a1);
+                } else {
+                    sched::with_aspace(t.object_id, |pa| {
+                        pa.user_tls.store(a1, Ordering::Release);
+                    });
+                }
+                0
+            })
+        }
+
+        SYS_IRQ_BIND => {
+            let irq_e = sched::get_current_cap(a0 as CapId, CapKind::Irq, CapRights::CONTROL);
+            let notif_e = sched::get_current_cap(a1 as CapId, CapKind::Notification, CapRights::SIGNAL);
+            irq_e.and_then(|ie| {
+                let ne = notif_e?;
+                let cpu = (a3 as u32) % total_cpus().max(1);
+                irq::bind(ie.object_id as u32, ne.object_id, a2, cpu).map(|()| 0)
+            })
+        }
+        SYS_IRQ_ACK => {
+            let irq_e = sched::get_current_cap(a0 as CapId, CapKind::Irq, CapRights::CONTROL);
+            irq_e.and_then(|ie| irq::ack(ie.object_id as u32).map(|()| 0))
+        }
+        SYS_MMIO_MAP => sys_vm_map(
+            aspace_id,
+            a0 as CapId,
+            a1 as CapId,
+            a2,
+            (VmPerms::READ | VmPerms::WRITE | VmPerms::DEVICE).bits(),
+            a3,
+        ),
+        SYS_IOPORT_IN => {
+            let cap = sched::get_current_cap(a0 as CapId, CapKind::IoPort, CapRights::READ);
+            cap.and_then(|c| {
+                if !matches!(a2, 1 | 2 | 4) || a1 >= c.extra {
+                    return Err(SysError::AccessDenied);
+                }
+                let port = c
+                    .object_id
+                    .checked_add(a1)
+                    .filter(|&p| p <= u16::MAX as u64)
+                    .ok_or(SysError::InvalidArg)?;
+                Ok(crate::arch::ioport_in(port as u16, a2 as u8) as u64)
+            })
+        }
+        SYS_IOPORT_OUT => {
+            let cap = sched::get_current_cap(a0 as CapId, CapKind::IoPort, CapRights::WRITE);
+            cap.and_then(|c| {
+                if !matches!(a2, 1 | 2 | 4) || a1 >= c.extra {
+                    return Err(SysError::AccessDenied);
+                }
+                let port = c
+                    .object_id
+                    .checked_add(a1)
+                    .filter(|&p| p <= u16::MAX as u64)
+                    .ok_or(SysError::InvalidArg)?;
+                crate::arch::ioport_out(port as u16, a2 as u8, a3 as u32);
+                Ok(0)
+            })
+        }
+
+        SYS_PERF_READ => {
+            let cap = sched::get_current_cap(a0 as CapId, CapKind::PerfReader, CapRights::READ);
+            cap.and_then(|_| {
+                let readout: PerfReadout =
+                    perf::read_cpu_perf(a1 as u32).ok_or(SysError::InvalidArg)?;
+                copy_struct_to_user(aspace_id, a2, &readout)?;
+                Ok(0)
+            })
+        }
+        SYS_PERF_PROFILE => sys_perf_profile(aspace_id, a0, a1, a2, a3, a4, a5),
+        SYS_SYSINFO => sys_sysinfo(aspace_id, a0),
+        SYS_CLOCK_NS => Ok(crate::arch::monotonic_ns()),
+        SYS_CLOCK_REALTIME => sys_clock_realtime(aspace_id, a0),
+        SYS_CLOCK_SET => sys_clock_set(a0 as CapId, a1, a2, a3, a4),
+        SYS_JAIL_CONFIG => sys_jail_config(aspace_id, a0 as CapId, a1 as u32, a2, a3),
+        SYS_ASPACE_SET_JAIL => sys_aspace_set_jail(a0 as CapId, a1 as CapId, a2 as u32),
+        SYS_DEBUG_WRITE => {
+            let len = (a1 as usize).min(512);
+            let mut buf = [0u8; 512];
+            sched::with_aspace(aspace_id, |pa| {
+                copy_from_user(&pa.aspace, a0, &mut buf[..len])
+            })
+            .map(|()| {
+                console::write_bytes(&buf[..len]);
+                len as u64
+            })
+        }
+        SYS_BOOT_INFO_MAP => sys_boot_info_map(a0 as CapId, a1 as CapId, a2, a3, a4),
+        SYS_SHUTDOWN => {
+            let smh = semihosting::Semihosting;
+            if a0 == 0 {
+                smh.exit_host_success();
+            } else {
+                smh.exit_host_failure();
+            }
+            loop {
+                crate::arch::cpu_idle_halt();
+            }
+        }
+        _ => Err(SysError::InvalidSyscall),
+    };
+
+    match res {
+        Ok(v) => v,
+        Err(e) => e.as_raw(),
+    }
+}
