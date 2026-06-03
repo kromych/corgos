@@ -1,0 +1,389 @@
+//! ELF64 `ET_EXEC`, `ET_DYN` (PIE), and `PT_INTERP` load planner and System V `auxv` stack builder.
+//!
+//! Enforces W^X, rejects overlapping `PT_LOAD` ranges and segments larger than
+//! `MAX_ELF_SEG_BYTES`, and places PIE/interpreter images at fixed biases (no address-space randomization).
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use corgos_abi::elf64::{Elf64, ElfError, PT_INTERP, PT_LOAD, PT_PHDR};
+use corgos_abi::vm::{
+    align_down, align_up, checked_align_up, is_user_mappable_va, VmPerms, PAGE_SIZE,
+    USER_STACK_GUARD_LOWER,
+};
+
+pub const ET_EXEC: u16 = 2;
+pub const ET_DYN: u16 = 3;
+
+pub const ELFOSABI_SYSV: u8 = 0;
+pub const ELFOSABI_LINUX: u8 = 3;
+
+pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
+pub const INTERP_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
+/// Upper bound on any single `PT_LOAD` segment (256 MiB) to defend against OOM DoS from hostile ELFs.
+pub const MAX_ELF_SEG_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Standard Linux/SysV ELF Auxiliary Vector tags.
+pub const AT_NULL: u64 = 0;
+pub const AT_PHDR: u64 = 3;
+pub const AT_PHENT: u64 = 4;
+pub const AT_PHNUM: u64 = 5;
+pub const AT_PAGESZ: u64 = 6;
+pub const AT_BASE: u64 = 7;
+pub const AT_FLAGS: u64 = 8;
+pub const AT_ENTRY: u64 = 9;
+pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
+pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_HWCAP: u64 = 16;
+pub const AT_CLKTCK: u64 = 17;
+pub const AT_SECURE: u64 = 23;
+pub const AT_RANDOM: u64 = 25;
+pub const AT_HWCAP2: u64 = 26;
+pub const AT_EXECFN: u64 = 31;
+
+#[derive(Debug, Clone)]
+pub struct MappedSegment {
+    pub va_start: u64,
+    pub perms: VmPerms,
+    pub pages: Vec<Vec<u8>>, // 4 KiB page-aligned backing images ready to copy into frames
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedElfPlan {
+    pub entry_va: u64,
+    pub program_entry_va: u64,
+    pub phdr_va: u64,
+    pub phent: u64,
+    pub phnum: u64,
+    pub interp_base: u64,
+    pub brk_initial: u64,
+    pub is_foreign_linux: bool,
+    pub segments: Vec<MappedSegment>,
+}
+
+/// Inspect raw ELF64 header/phdrs to extract `PT_INTERP` path (if dynamically linked).
+pub fn extract_interp_path(elf_bytes: &[u8], expected_machine: u16) -> Result<Option<String>, ElfError> {
+    let elf = Elf64::parse(elf_bytes, expected_machine)?;
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i)?;
+        if ph.p_type == PT_INTERP && ph.p_filesz > 0 {
+            let raw = elf.segment_bytes(&ph)?;
+            let trimmed = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            if let Ok(s) = core::str::from_utf8(trimmed) {
+                if !s.is_empty() {
+                    return Ok(Some(String::from(s)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Detect whether an ELF64 image expects the Foreign Linux syscall personality
+/// (e.g. Debian/Fedora `.deb`/`.rpm` ELF64 binaries, `PT_INTERP`, `ET_DYN` PIE, or `EI_OSABI == Linux`).
+pub fn is_foreign_linux_elf(elf_bytes: &[u8], expected_machine: u16) -> bool {
+    if elf_bytes.len() < 64 {
+        return false;
+    }
+    if elf_bytes[7] == ELFOSABI_LINUX {
+        return true;
+    }
+    if let Ok(elf) = Elf64::parse(elf_bytes, expected_machine) {
+        if elf.header().e_type == ET_DYN {
+            return true;
+        }
+        for i in 0..elf.phdr_count() {
+            if let Ok(ph) = elf.phdr(i) {
+                if ph.p_type == PT_INTERP {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_load_segments(
+    elf: &Elf64<'_>,
+    load_bias: u64,
+    occupied_ranges: &mut Vec<(u64, u64)>,
+) -> Result<(Vec<MappedSegment>, u64, u64), ElfError> {
+    let mut segs = Vec::new();
+    let mut max_end = 0u64;
+    let mut phdr_va = 0u64;
+    let mut first_load_va = None;
+
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i)?;
+        if ph.p_type == PT_PHDR {
+            phdr_va = load_bias
+                .checked_add(ph.p_vaddr)
+                .ok_or(ElfError::InvalidAddress)?;
+            continue;
+        }
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        if ph.p_memsz > MAX_ELF_SEG_BYTES {
+            return Err(ElfError::SegmentOutOfBounds);
+        }
+        let perms = ph.vm_perms(true)?;
+        let vaddr = load_bias
+            .checked_add(ph.p_vaddr)
+            .ok_or(ElfError::InvalidAddress)?;
+        if first_load_va.is_none() {
+            first_load_va = Some(vaddr.saturating_sub(ph.p_offset));
+        }
+        let seg_start = align_down(vaddr, PAGE_SIZE as u64);
+        let raw_end = vaddr
+            .checked_add(ph.p_memsz)
+            .ok_or(ElfError::InvalidAddress)?;
+        let seg_end = checked_align_up(raw_end, PAGE_SIZE as u64).ok_or(ElfError::InvalidAddress)?;
+        if seg_end <= seg_start
+            || !is_user_mappable_va(seg_start)
+            || seg_end > USER_STACK_GUARD_LOWER
+        {
+            return Err(ElfError::InvalidAddress);
+        }
+        // Reject overlapping `PT_LOAD` page ranges to prevent W^X bypass and silent clobbering.
+        for &(occ_s, occ_e) in occupied_ranges.iter() {
+            if seg_start < occ_e && occ_s < seg_end {
+                return Err(ElfError::OverlappingSegments);
+            }
+        }
+        occupied_ranges.push((seg_start, seg_end));
+
+        max_end = max_end.max(seg_end);
+        let src = elf.segment_bytes(&ph)?;
+        let file_end = vaddr
+            .checked_add(ph.p_filesz)
+            .ok_or(ElfError::InvalidAddress)?;
+
+        let mut pages = Vec::new();
+        let mut va = seg_start;
+        while va < seg_end {
+            let mut page = vec![0u8; PAGE_SIZE];
+            let cs = va.max(vaddr);
+            let ce = (va + PAGE_SIZE as u64).min(file_end);
+            if ce > cs {
+                let doff = (cs - va) as usize;
+                let soff = (cs - vaddr) as usize;
+                let len = (ce - cs) as usize;
+                page[doff..doff + len].copy_from_slice(&src[soff..soff + len]);
+            }
+            pages.push(page);
+            va += PAGE_SIZE as u64;
+        }
+        segs.push(MappedSegment {
+            va_start: seg_start,
+            perms,
+            pages,
+        });
+    }
+
+    if segs.is_empty() {
+        return Err(ElfError::BadProgramHeader);
+    }
+
+    if phdr_va == 0 {
+        if let Some(base) = first_load_va {
+            phdr_va = base
+                .checked_add(elf.header().e_phoff)
+                .ok_or(ElfError::InvalidAddress)?;
+        }
+    }
+    Ok((segs, phdr_va, max_end))
+}
+
+fn entry_in_executable_segment(entry_va: u64, segments: &[MappedSegment]) -> bool {
+    segments.iter().any(|s| {
+        if !s.perms.contains(VmPerms::EXEC) {
+            return false;
+        }
+        let end = s
+            .va_start
+            .saturating_add((s.pages.len() as u64).saturating_mul(PAGE_SIZE as u64));
+        entry_va >= s.va_start && entry_va < end
+    })
+}
+
+/// Build a complete W^X-validated memory layout plan for a static, PIE, or dynamically linked ELF64.
+pub fn plan_elf64_load(
+    elf_bytes: &[u8],
+    interp_bytes: Option<&[u8]>,
+    expected_machine: u16,
+) -> Result<LoadedElfPlan, ElfError> {
+    let elf = Elf64::parse(elf_bytes, expected_machine)?;
+    let main_bias = if elf.header().e_type == ET_DYN {
+        PIE_LOAD_BIAS
+    } else {
+        0
+    };
+    let mut occupied: Vec<(u64, u64)> = Vec::new();
+    let (mut segments, phdr_va, max_end) = collect_load_segments(&elf, main_bias, &mut occupied)?;
+    let program_entry_va = main_bias
+        .checked_add(elf.header().e_entry)
+        .ok_or(ElfError::InvalidAddress)?;
+    if !entry_in_executable_segment(program_entry_va, &segments) {
+        return Err(ElfError::InvalidAddress);
+    }
+    let mut entry_va = program_entry_va;
+    let mut interp_base = 0u64;
+
+    if let Some(ibytes) = interp_bytes {
+        let interp = Elf64::parse(ibytes, expected_machine)?;
+        let ibias = if interp.header().e_type == ET_DYN {
+            INTERP_LOAD_BIAS
+        } else {
+            0
+        };
+        let (isegs, _, _) = collect_load_segments(&interp, ibias, &mut occupied)?;
+        let ientry = ibias
+            .checked_add(interp.header().e_entry)
+            .ok_or(ElfError::InvalidAddress)?;
+        if !entry_in_executable_segment(ientry, &isegs) {
+            return Err(ElfError::InvalidAddress);
+        }
+        segments.extend(isegs);
+        entry_va = ientry;
+        interp_base = ibias;
+    }
+
+    Ok(LoadedElfPlan {
+        entry_va,
+        program_entry_va,
+        phdr_va,
+        phent: elf.header().e_phentsize as u64,
+        phnum: elf.header().e_phnum as u64,
+        interp_base,
+        brk_initial: align_up(max_end.max(0x0000_0000_0080_0000), PAGE_SIZE as u64),
+        is_foreign_linux: is_foreign_linux_elf(elf_bytes, expected_machine),
+        segments,
+    })
+}
+
+/// Build a multi-page Linux / System V ABI initial user stack (`num_pages * 4 KiB`) with
+/// `argc`, `argv`, `envp`, `auxv` (`AT_EXECFN`, `AT_CLKTCK`, `AT_RANDOM`, etc.), and
+/// 16-byte SP alignment on x86-64 and AArch64.
+///
+/// Caps `argv` at 4096 entries and `envp` at 512 entries, stopping early if string data
+/// would encroach on the pointer/auxv reservation.
+pub fn build_initial_stack_pages(
+    stack_top_va: u64,
+    num_pages: usize,
+    args: &[String],
+    envs: &[String],
+    plan: &LoadedElfPlan,
+    random_seed: [u8; 16],
+) -> (Vec<u8>, u64) {
+    let total_size = num_pages.max(1) * PAGE_SIZE;
+    let mut buf = vec![0u8; total_size];
+    let base_va = stack_top_va - total_size as u64;
+    let mut cursor = total_size;
+
+    // 1. Place 16 bytes of AT_RANDOM entropy near top of stack.
+    cursor -= 16;
+    buf[cursor..cursor + 16].copy_from_slice(&random_seed);
+    let at_random_va = base_va + cursor as u64;
+
+    // Reserve conservative headroom for pointers + auxv (17 auxv pairs + AT_NULL = 288 B + ptrs).
+    let max_args = args.len().min(4096);
+    let max_envs = envs.len().min(512);
+    let table_reserve = (1 + max_args + 1 + max_envs + 1 + 40) * 8 + 64;
+
+    // 2. Place NUL-terminated envp strings.
+    let mut env_ptrs = Vec::new();
+    for e in envs.iter().take(max_envs) {
+        let b = e.as_bytes();
+        let need = b.len() + 1;
+        if cursor < need + table_reserve {
+            break;
+        }
+        cursor -= need;
+        buf[cursor..cursor + b.len()].copy_from_slice(b);
+        buf[cursor + b.len()] = 0;
+        env_ptrs.push(base_va + cursor as u64);
+    }
+
+    // 3. Place NUL-terminated argv strings (pushed in reverse so argv[0] is lowest or preserves order).
+    let mut arg_ptrs = Vec::new();
+    for a in args.iter().take(max_args) {
+        let b = a.as_bytes();
+        let need = b.len() + 1;
+        if cursor < need + table_reserve {
+            break;
+        }
+        cursor -= need;
+        buf[cursor..cursor + b.len()].copy_from_slice(b);
+        buf[cursor + b.len()] = 0;
+        arg_ptrs.push(base_va + cursor as u64);
+    }
+    let execfn_va = arg_ptrs.first().copied().unwrap_or(at_random_va);
+
+    let hwcap: u64 = if cfg!(target_arch = "aarch64") {
+        0x3 // HWCAP_FP | HWCAP_ASIMD (baseline ARMv8.4-A)
+    } else {
+        0
+    };
+    let auxv: [(u64, u64); 17] = [
+        (AT_PHDR, plan.phdr_va),
+        (AT_PHENT, plan.phent),
+        (AT_PHNUM, plan.phnum),
+        (AT_PAGESZ, PAGE_SIZE as u64),
+        (AT_BASE, plan.interp_base),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, plan.program_entry_va),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        (AT_HWCAP, hwcap),
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
+        (AT_RANDOM, at_random_va),
+        (AT_HWCAP2, 0),
+        (AT_EXECFN, execfn_va),
+    ];
+
+    // Total 64-bit slots: argc (1) + argv + null (1) + envp + null (1) + auxv (34) + AT_NULL pair (2).
+    let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + (auxv.len() + 1) * 2;
+    let total_bytes = words * 8;
+    cursor = cursor.saturating_sub(total_bytes) & !0xF; // 16-byte ABI stack alignment.
+
+    let mut off = cursor;
+    let mut push_u64 = |val: u64| {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        off += 8;
+    };
+
+    push_u64(arg_ptrs.len() as u64);
+    for p in arg_ptrs {
+        push_u64(p);
+    }
+    push_u64(0);
+    for p in env_ptrs {
+        push_u64(p);
+    }
+    push_u64(0);
+    for (k, v) in auxv {
+        push_u64(k);
+        push_u64(v);
+    }
+    push_u64(AT_NULL);
+    push_u64(0);
+
+    (buf, base_va + cursor as u64)
+}
+
+/// Single-page convenience wrapper (4 KiB top of stack).
+pub fn build_initial_stack_page(
+    stack_top_va: u64,
+    args: &[String],
+    envs: &[String],
+    plan: &LoadedElfPlan,
+    random_seed: [u8; 16],
+) -> (Vec<u8>, u64) {
+    build_initial_stack_pages(stack_top_va, 1, args, envs, plan, random_seed)
+}

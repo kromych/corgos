@@ -1,0 +1,8 @@
+[package]
+name = "corgos_elf_posix"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+corgos_abi.workspace = true

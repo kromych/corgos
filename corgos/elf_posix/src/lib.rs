@@ -1,0 +1,13 @@
+//! `no_std + alloc` ELF64 loader planner, System V `auxv` stack builder,
+//! jail path canonicalizer, ELF64/`nm` symbol table resolver, and Linux
+//! x86-64 / AArch64 syscall ABI translation library for `posixd`.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+pub mod elf_loader;
+pub mod jail;
+pub mod linux_abi;
+pub mod symtab;
