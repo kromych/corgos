@@ -1,0 +1,1009 @@
+//! Host integration tests for `corgos_net`:
+//! 1. RFC 8439 ChaCha20-Poly1305 official test vector verification
+//! 2. FIPS 186-4 ECDSA P-256 SHA-256 sign/verify + tamper rejection
+//! 3. Virtual Ethernet cable connecting two `smoltcp 0.14` stacks:
+//!    ARP + ICMPv4 Echo Ping + UDP + RFC 793 TCP 3-way handshake + 12 KiB stream + FIN
+//! 4. End-to-end `no_std` `rustls 0.23` Unbuffered TLS 1.3 handshake and encrypted HTTPS
+//!    request/response over `smoltcp 0.14` TCP
+
+use corgos_abi::posix::{SOCK_DGRAM, SOCK_STREAM};
+use corgos_net::poly1305;
+use corgos_net::stack::CorgosNetStack;
+use corgos_net::tls::{
+    self, build_default_tls_client_config, crypto_provider, verify_ecdsa_p256_sha256,
+    CorgosTimeProvider, P256TlsSigningKey,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::UnbufferedClientConnection;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::UnbufferedServerConnection;
+use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
+use rustls::{ClientConfig, DigitallySignedStruct, Error, ServerConfig, SignatureScheme};
+use std::sync::Arc;
+
+fn pump_wire(a: &mut CorgosNetStack, b: &mut CorgosNetStack, now_ns: &mut u64, rounds: usize) {
+    for _ in 0..rounds {
+        *now_ns += 5_000_000;
+        a.poll(*now_ns);
+        b.poll(*now_ns);
+        while let Some(f) = a.pop_tx_frame() {
+            b.ingest_rx_frame(f);
+        }
+        while let Some(f) = b.pop_tx_frame() {
+            a.ingest_rx_frame(f);
+        }
+        a.poll(*now_ns);
+        b.poll(*now_ns);
+    }
+}
+
+#[test]
+fn test_rfc8439_chacha20_poly1305_and_ecdsa_p256() {
+    // Official RFC 8439 §2.8.2 test vector.
+    let key: [u8; 32] = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
+        0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d,
+        0x9e, 0x9f,
+    ];
+    let nonce: [u8; 12] = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ];
+    let aad: [u8; 12] = [
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    ];
+    let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let expected_tag: [u8; 16] = [
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06,
+        0x91,
+    ];
+
+    let mut buf = plaintext.to_vec();
+    let tag = poly1305::seal_in_place(&key, &nonce, &aad, &mut buf);
+    assert_eq!(tag, expected_tag, "RFC 8439 Poly1305 tag mismatch!");
+    assert!(poly1305::open_in_place(&key, &nonce, &aad, &mut buf, &tag));
+    assert_eq!(buf.as_slice(), plaintext.as_slice());
+
+    let mut bad_tag = tag;
+    bad_tag[0] ^= 1;
+    assert!(!poly1305::open_in_place(&key, &nonce, &aad, &mut buf, &bad_tag));
+
+    // FIPS 186-4 ECDSA P-256 SHA-256 sign/verify and tamper check.
+    let sk = P256TlsSigningKey::from_raw_bytes(&[0x37; 32]).unwrap();
+    let pk = sk.verifying_key_sec1();
+    let sig = sk.sign_sha256_der(b"CorgOS-TLS13-Transcript").unwrap();
+    assert!(verify_ecdsa_p256_sha256(&pk, b"CorgOS-TLS13-Transcript", &sig));
+    assert!(!verify_ecdsa_p256_sha256(&pk, b"Tampered-Transcript", &sig));
+}
+
+#[test]
+fn test_smoltcp_virtual_wire_arp_icmp_udp_and_rfc793_tcp() {
+    let mut client =
+        CorgosNetStack::new([0x52, 0x54, 0x00, 0x00, 0x00, 0x01], [10, 0, 2, 15], [10, 0, 2, 2]);
+    let mut server =
+        CorgosNetStack::new([0x52, 0x54, 0x00, 0x00, 0x00, 0x02], [10, 0, 2, 2], [10, 0, 2, 15]);
+    let mut now = 1_000_000u64;
+
+    client.send_icmp_ping([10, 0, 2, 2], 7, now);
+    pump_wire(&mut client, &mut server, &mut now, 6);
+    assert!(client.take_ping_reply(7), "ICMP Echo Reply must arrive via smoltcp!");
+    assert_eq!(client.icmp_replies, 1);
+
+    let srv_ip = u32::from_be_bytes([10, 0, 2, 2]);
+    let cli_ip = u32::from_be_bytes([10, 0, 2, 15]);
+    let u_srv = server.create_socket(SOCK_DGRAM).unwrap();
+    server.bind(u_srv, srv_ip, 5353).unwrap();
+    let u_cli = client.create_socket(SOCK_DGRAM).unwrap();
+    client
+        .send_data(u_cli, srv_ip, 5353, b"dns-query-payload", now)
+        .unwrap();
+    pump_wire(&mut client, &mut server, &mut now, 4);
+    let (rx_udp, sip, _) = server.try_recv_now(u_srv, 256, now).unwrap().expect("udp rx");
+    assert_eq!(rx_udp, b"dns-query-payload");
+    assert_eq!(sip, cli_ip);
+
+    let t_srv = server.create_socket(SOCK_STREAM).unwrap();
+    server.bind(t_srv, srv_ip, 8080).unwrap();
+    server.listen(t_srv).unwrap();
+
+    let t_cli = client.create_socket(SOCK_STREAM).unwrap();
+    client.connect(t_cli, srv_ip, 8080, now).unwrap();
+    pump_wire(&mut client, &mut server, &mut now, 8);
+    assert!(client.is_tcp_established(t_cli));
+    assert!(server.is_tcp_established(t_srv));
+
+    let payload: Vec<u8> = (0..12000).map(|i| (i * 31) as u8).collect();
+    let mut sent = 0usize;
+    let mut received = Vec::new();
+    while received.len() < payload.len() {
+        if sent < payload.len() {
+            let chunk = (payload.len() - sent).min(1400);
+            if let Ok((n, _)) = client.send_data(t_cli, 0, 0, &payload[sent..sent + chunk], now) {
+                sent += n;
+            }
+        }
+        pump_wire(&mut client, &mut server, &mut now, 3);
+        if let Ok(Some((data, _, _))) = server.try_recv_now(t_srv, 4096, now) {
+            received.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(received, payload);
+    client.close_socket(t_cli, now);
+    pump_wire(&mut client, &mut server, &mut now, 6);
+}
+
+#[derive(Debug)]
+struct PinnedKeyVerifier {
+    expected_pub_sec1: Vec<u8>,
+}
+
+impl ServerCertVerifier for PinnedKeyVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::InvalidCertificate(rustls::CertificateError::BadSignature))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        _cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        // Verify the TLS 1.3 ServerVerify signature using ECDSA P-256 SHA-256.
+        if verify_ecdsa_p256_sha256(&self.expected_pub_sec1, message, dss.signature()) {
+            Ok(HandshakeSignatureValid::assertion())
+        } else {
+            Err(Error::InvalidCertificate(rustls::CertificateError::BadSignature))
+        }
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+#[test]
+fn test_nostd_rustls_tls13_over_smoltcp_tcp_end_to_end() {
+    tls::mix_entropy(b"host-test-seed-2026");
+
+    // Verify the Mozilla WebPKI root CA ClientConfig builds in `no_std`.
+    let _prod_cfg = build_default_tls_client_config(1_760_000_000).expect("Mozilla root CA config");
+
+    let provider = Arc::new(crypto_provider());
+    let time_prov = Arc::new(CorgosTimeProvider(1_760_000_000));
+    let sk = Arc::new(P256TlsSigningKey::from_raw_bytes(&[0x42; 32]).unwrap());
+    let expected_pub = sk.verifying_key_sec1();
+    let dummy_cert = CertificateDer::from(vec![0x30, 0x00]);
+
+    struct FixedCertResolver(Arc<rustls::sign::CertifiedKey>);
+    impl std::fmt::Debug for FixedCertResolver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FixedCertResolver")
+        }
+    }
+    impl rustls::server::ResolvesServerCert for FixedCertResolver {
+        fn resolve(
+            &self,
+            _ch: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+    let ck = Arc::new(rustls::sign::CertifiedKey::new(vec![dummy_cert], sk));
+
+    let srv_cfg = ServerConfig::builder_with_details(provider.clone(), time_prov.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedCertResolver(ck)));
+
+    let cli_cfg = ClientConfig::builder_with_details(provider, time_prov)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedKeyVerifier {
+            expected_pub_sec1: expected_pub,
+        }))
+        .with_no_client_auth();
+
+    let mut tls_cli = UnbufferedClientConnection::new(
+        Arc::new(cli_cfg),
+        ServerName::try_from("git.corgos.local").unwrap(),
+    )
+    .unwrap();
+    let mut tls_srv = UnbufferedServerConnection::new(Arc::new(srv_cfg)).unwrap();
+
+    // Establish a `smoltcp 0.14` TCP connection across virtual Ethernet.
+    let mut net_cli =
+        CorgosNetStack::new([0x52, 0x54, 0x00, 0x00, 0x00, 0x11], [10, 0, 2, 15], [10, 0, 2, 2]);
+    let mut net_srv =
+        CorgosNetStack::new([0x52, 0x54, 0x00, 0x00, 0x00, 0x22], [10, 0, 2, 2], [10, 0, 2, 15]);
+    let mut now = 10_000_000u64;
+    let srv_ip = u32::from_be_bytes([10, 0, 2, 2]);
+
+    let s_sock = net_srv.create_socket(SOCK_STREAM).unwrap();
+    net_srv.bind(s_sock, srv_ip, 443).unwrap();
+    net_srv.listen(s_sock).unwrap();
+
+    let c_sock = net_cli.create_socket(SOCK_STREAM).unwrap();
+    net_cli.connect(c_sock, srv_ip, 443, now).unwrap();
+    pump_wire(&mut net_cli, &mut net_srv, &mut now, 8);
+    assert!(net_cli.is_tcp_established(c_sock));
+
+    let mut cli_in = Vec::new();
+    let mut srv_in = Vec::new();
+    let mut cli_out_pending = Vec::new();
+    let mut srv_out_pending = Vec::new();
+    let mut cli_sent_req = false;
+    let mut srv_sent_resp = false;
+    let mut srv_plain = Vec::new();
+    let mut cli_plain = Vec::new();
+    let mut out_buf = vec![0u8; 16384];
+
+    for _ in 0..120 {
+        // Drive client unbuffered TLS 1.3 state machine
+        let UnbufferedStatus { discard, state } = tls_cli.process_tls_records(&mut cli_in);
+        match state.expect("client TLS error") {
+            ConnectionState::EncodeTlsData(mut enc) => {
+                match enc.encode(&mut out_buf) {
+                    Ok(n) => cli_out_pending.extend_from_slice(&out_buf[..n]),
+                    Err(EncodeError::InsufficientSize(_)) => {}
+                    Err(e) => panic!("cli encode: {e:?}"),
+                }
+            }
+            ConnectionState::TransmitTlsData(mut state) => {
+                if let Some(mut enc) = state.may_encrypt_app_data() {
+                    if !cli_sent_req {
+                        let n = enc
+                            .encrypt(b"GET /git-2.48.1.tar.gz HTTP/1.1\r\n\r\n", &mut out_buf)
+                            .expect("enc req");
+                        cli_out_pending.extend_from_slice(&out_buf[..n]);
+                        cli_sent_req = true;
+                    }
+                }
+                if !cli_out_pending.is_empty() {
+                    net_cli.send_data(c_sock, 0, 0, &cli_out_pending, now).unwrap();
+                    cli_out_pending.clear();
+                }
+                state.done();
+            }
+            ConnectionState::WriteTraffic(mut wt) => {
+                if !cli_sent_req {
+                    let n = wt
+                        .encrypt(b"GET /git-2.48.1.tar.gz HTTP/1.1\r\n\r\n", &mut out_buf)
+                        .expect("enc req");
+                    net_cli.send_data(c_sock, 0, 0, &out_buf[..n], now).unwrap();
+                    cli_sent_req = true;
+                }
+            }
+            ConnectionState::ReadTraffic(mut rt) => {
+                while let Some(Ok(rec)) = rt.next_record() {
+                    cli_plain.extend_from_slice(rec.payload);
+                }
+            }
+            _ => {}
+        }
+        if discard > 0 {
+            cli_in.drain(..discard);
+        }
+
+        // Drive server unbuffered TLS 1.3 state machine
+        let UnbufferedStatus { discard, state } = tls_srv.process_tls_records(&mut srv_in);
+        match state.expect("server TLS error") {
+            ConnectionState::EncodeTlsData(mut enc) => {
+                match enc.encode(&mut out_buf) {
+                    Ok(n) => srv_out_pending.extend_from_slice(&out_buf[..n]),
+                    Err(EncodeError::InsufficientSize(_)) => {}
+                    Err(e) => panic!("srv encode: {e:?}"),
+                }
+            }
+            ConnectionState::TransmitTlsData(state) => {
+                if !srv_out_pending.is_empty() {
+                    net_srv.send_data(s_sock, 0, 0, &srv_out_pending, now).unwrap();
+                    srv_out_pending.clear();
+                }
+                state.done();
+            }
+            ConnectionState::WriteTraffic(mut wt) => {
+                if !srv_sent_resp && srv_plain.starts_with(b"GET /git-2.48.1.tar.gz") {
+                    let n = wt
+                        .encrypt(b"HTTP/1.1 200 OK\r\n\r\nTLS13-OK!", &mut out_buf)
+                        .expect("enc resp");
+                    net_srv.send_data(s_sock, 0, 0, &out_buf[..n], now).unwrap();
+                    srv_sent_resp = true;
+                }
+            }
+            ConnectionState::ReadTraffic(mut rt) => {
+                while let Some(Ok(rec)) = rt.next_record() {
+                    srv_plain.extend_from_slice(rec.payload);
+                }
+            }
+            _ => {}
+        }
+        if discard > 0 {
+            srv_in.drain(..discard);
+        }
+
+        pump_wire(&mut net_cli, &mut net_srv, &mut now, 3);
+        if let Ok(Some((rx, _, _))) = net_srv.try_recv_now(s_sock, 8192, now) {
+            srv_in.extend_from_slice(&rx);
+        }
+        if let Ok(Some((rx, _, _))) = net_cli.try_recv_now(c_sock, 8192, now) {
+            cli_in.extend_from_slice(&rx);
+        }
+        if cli_plain.ends_with(b"TLS13-OK!") {
+            break;
+        }
+    }
+
+    assert_eq!(srv_plain, b"GET /git-2.48.1.tar.gz HTTP/1.1\r\n\r\n");
+    assert_eq!(cli_plain, b"HTTP/1.1 200 OK\r\n\r\nTLS13-OK!");
+}
+
+struct StdTcpStream(std::net::TcpStream);
+
+impl corgos_net::http::HttpStream for StdTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, corgos_net::http::HttpError> {
+        use std::io::Read;
+        self.0.read(buf).map_err(|_| corgos_net::http::HttpError::IoError)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), corgos_net::http::HttpError> {
+        use std::io::Write;
+        self.0
+            .write_all(buf)
+            .map_err(|_| corgos_net::http::HttpError::IoError)
+    }
+}
+
+struct StdConnector;
+
+impl corgos_net::http::HttpConnector for StdConnector {
+    type Stream = StdTcpStream;
+    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, corgos_net::http::HttpError> {
+        let s = std::net::TcpStream::connect((host, port))
+            .map_err(|_| corgos_net::http::HttpError::ConnectFailed)?;
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+        Ok(StdTcpStream(s))
+    }
+}
+
+#[test]
+fn test_http_client_redirect_and_chunked_loopback() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_thread = std::thread::spawn(move || {
+        // First request: 302 redirect to `/chunked`
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /chunked\r\nContent-Length: 0\r\n\r\n");
+        }
+        // Second request: chunked response body
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nCorgOS\r\n9\r\n-HTTP-OK!\r\n0\r\n\r\n",
+            );
+        }
+    });
+
+    let mut conn = StdConnector;
+    let mut body = Vec::new();
+    let meta = corgos_net::http::http_get_stream(
+        &mut conn,
+        &format!("http://127.0.0.1:{port}/start"),
+        1_760_000_000,
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .expect("http_get_stream redirect+chunked");
+    server_thread.join().unwrap();
+
+    assert_eq!(meta.status, 200);
+    assert_eq!(meta.total_bytes, 15);
+    assert_eq!(body, b"CorgOS-HTTP-OK!");
+}
+
+/// External HTTPS TLS 1.3 and Mozilla WebPKI verification test against live upstream servers.
+/// Marked `#[ignore]` so offline CI never requires network; run manually with `--ignored`.
+#[test]
+#[ignore]
+fn test_live_https_tls13_upstream_servers() {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    tls::mix_entropy(&now_secs.to_le_bytes());
+
+    let mut conn = StdConnector;
+    for url in [
+        "https://deb.debian.org/debian/dists/bookworm/Release",
+        "https://mirrors.edge.kernel.org/pub/software/scm/git/sha256sums.asc",
+        "https://zlib.net/",
+    ] {
+        let mut got = 0usize;
+        let meta = corgos_net::http::http_get_stream(&mut conn, url, now_secs, |chunk| {
+            got += chunk.len();
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("HTTPS fetch failed for {url}: {e:?}"));
+        assert_eq!(meta.status, 200);
+        assert!(got > 256, "Expected non-empty HTTPS body from {url}");
+        eprintln!("[HTTPS OK] {url} -> {got} bytes verified via CorgOS no_std rustls TLS 1.3!");
+    }
+}
+
+#[test]
+fn test_pki_trust_store_mozilla_and_pem_parsing() {
+    use corgos_net::pki::{decode_base64, parse_pem_certificates, TrustStore, MOZILLA_ROOT_COUNT};
+    use corgos_net::tls::build_tls_client_config_with_store;
+
+    const { assert!(MOZILLA_ROOT_COUNT >= 100) };
+    let store = TrustStore::with_mozilla_roots();
+    assert_eq!(store.root_count(), MOZILLA_ROOT_COUNT);
+    assert_eq!(store.custom_root_count(), 0);
+    let _cfg = build_tls_client_config_with_store(&store, 1_798_010_000)
+        .expect("rustls ClientConfig from TrustStore");
+
+    // Verify `no_std` Base64 decoding and PEM block extraction.
+    assert_eq!(decode_base64("Q29yZ09T"), Some(b"CorgOS".to_vec()));
+    assert_eq!(decode_base64("invalid!"), None);
+    let sample_pem = "header\n-----BEGIN CERTIFICATE-----\nQ29y\nZ09T\n-----END CERTIFICATE-----\n";
+    let certs = parse_pem_certificates(sample_pem);
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0].as_ref(), b"CorgOS");
+}
+
+#[test]
+fn test_smoltcp_dhcpv4_discover_offer_request_ack_and_dns_reconfig() {
+    use smoltcp::wire::{
+        DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+        EthernetRepr, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+    };
+
+    let cli_mac = [0x52, 0x54, 0x00, 0xCA, 0xFE, 0x01];
+    let srv_mac = [0x52, 0x54, 0x00, 0xCA, 0xFE, 0xFE];
+    let srv_ip = Ipv4Address::new(192, 168, 77, 1);
+    let lease_ip = Ipv4Address::new(192, 168, 77, 42);
+    let dns_ip = Ipv4Address::new(192, 168, 77, 53);
+
+    let mut client = CorgosNetStack::new_with_dhcp(cli_mac, [10, 0, 2, 15], [10, 0, 2, 2], true);
+    assert!(!client.dhcp_configured());
+
+    let build_dhcp_reply = |xid: u32, msg_type: DhcpMessageType| -> Vec<u8> {
+        let mut dns_vec = [None; 3];
+        dns_vec[0] = Some(dns_ip);
+        let dhcp = DhcpRepr {
+            message_type: msg_type,
+            transaction_id: xid,
+            secs: 0,
+            client_hardware_address: EthernetAddress(cli_mac),
+            client_ip: Ipv4Address::UNSPECIFIED,
+            your_ip: lease_ip,
+            server_ip: srv_ip,
+            router: Some(srv_ip),
+            subnet_mask: Some(Ipv4Address::new(255, 255, 255, 0)),
+            relay_agent_ip: Ipv4Address::UNSPECIFIED,
+            broadcast: true,
+            requested_ip: None,
+            client_identifier: None,
+            server_identifier: Some(srv_ip),
+            parameter_request_list: None,
+            dns_servers: Some(dns_vec.into_iter().flatten().collect()),
+            max_size: None,
+            lease_duration: Some(3600),
+            renew_duration: Some(1800),
+            rebind_duration: Some(3150),
+            additional_options: &[],
+        };
+        let udp = UdpRepr {
+            src_port: 67,
+            dst_port: 68,
+        };
+        let ip = Ipv4Repr {
+            src_addr: srv_ip,
+            dst_addr: Ipv4Address::BROADCAST,
+            next_header: IpProtocol::Udp,
+            payload_len: udp.header_len() + dhcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let eth = EthernetRepr {
+            src_addr: EthernetAddress(srv_mac),
+            dst_addr: EthernetAddress::BROADCAST,
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let total = eth.buffer_len() + ip.buffer_len() + ip.payload_len;
+        let mut frame = vec![0u8; total];
+        let mut ef = EthernetFrame::new_unchecked(&mut frame);
+        eth.emit(&mut ef);
+        let mut ip_pkt = Ipv4Packet::new_unchecked(ef.payload_mut());
+        ip.emit(&mut ip_pkt, &smoltcp::phy::ChecksumCapabilities::default());
+        let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+        udp.emit(
+            &mut udp_pkt,
+            &ip.src_addr.into(),
+            &ip.dst_addr.into(),
+            dhcp.buffer_len(),
+            |buf| {
+                let mut dp = DhcpPacket::new_unchecked(buf);
+                dhcp.emit(&mut dp).unwrap();
+            },
+            &smoltcp::phy::ChecksumCapabilities::default(),
+        );
+        frame
+    };
+
+    let mut now = 1_000_000u64;
+    let mut saw_discover = false;
+    let mut saw_request = false;
+    for _ in 0..10 {
+        now += 50_000_000;
+        client.poll(now);
+        while let Some(tx) = client.pop_tx_frame() {
+            if let Ok(ef) = EthernetFrame::new_checked(&tx) {
+                if ef.ethertype() == EthernetProtocol::Ipv4 {
+                    if let Ok(ip_pkt) = Ipv4Packet::new_checked(ef.payload()) {
+                        if ip_pkt.next_header() == IpProtocol::Udp {
+                            if let Ok(udp_pkt) = UdpPacket::new_checked(ip_pkt.payload()) {
+                                if udp_pkt.dst_port() == 67 {
+                                    if let Ok(dp) = DhcpPacket::new_checked(udp_pkt.payload()) {
+                                        if let Ok(repr) = DhcpRepr::parse(&dp) {
+                                            match repr.message_type {
+                                                DhcpMessageType::Discover => {
+                                                    saw_discover = true;
+                                                    client.ingest_rx_frame(build_dhcp_reply(
+                                                        repr.transaction_id,
+                                                        DhcpMessageType::Offer,
+                                                    ));
+                                                }
+                                                DhcpMessageType::Request => {
+                                                    saw_request = true;
+                                                    client.ingest_rx_frame(build_dhcp_reply(
+                                                        repr.transaction_id,
+                                                        DhcpMessageType::Ack,
+                                                    ));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if client.dhcp_configured() {
+            break;
+        }
+    }
+
+    assert!(saw_discover, "DHCPv4 client must emit DHCPDISCOVER");
+    assert!(saw_request, "DHCPv4 client must emit DHCPREQUEST");
+    assert!(client.dhcp_configured(), "DHCPv4 client must complete lease");
+    assert_eq!(client.local_ip(), [192, 168, 77, 42]);
+    assert_eq!(client.gateway_ip(), [192, 168, 77, 1]);
+    assert_eq!(client.primary_dns(), [192, 168, 77, 53]);
+}
+
+#[test]
+fn test_smoltcp_dns_query_response_and_ttl_cache() {
+    use smoltcp::wire::{
+        ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+        EthernetRepr, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+    };
+
+    let cli_mac = [0x52, 0x54, 0x00, 0xD1, 0x50, 0x01];
+    let dns_mac = [0x52, 0x54, 0x00, 0xD1, 0x50, 0x53];
+    let cli_ip = Ipv4Address::new(10, 0, 2, 15);
+    let dns_ip = Ipv4Address::new(10, 0, 2, 3);
+
+    let mut client = CorgosNetStack::new(cli_mac, [10, 0, 2, 15], [10, 0, 2, 2]);
+    client.set_dns_servers(&[[10, 0, 2, 3]]);
+    let mut now = 1_000_000u64;
+    let qh = client.dns_start("git.corgos.local", now).expect("dns_start");
+
+    let mut resolved = None;
+    for _ in 0..10 {
+        now += 10_000_000;
+        client.poll(now);
+        while let Some(tx) = client.pop_tx_frame() {
+            let Ok(ef) = EthernetFrame::new_checked(&tx) else { continue };
+            if ef.ethertype() == EthernetProtocol::Arp {
+                if let Ok(ap) = ArpPacket::new_checked(ef.payload()) {
+                    if let Ok(ArpRepr::EthernetIpv4 {
+                        operation: ArpOperation::Request,
+                        source_hardware_addr,
+                        source_protocol_addr,
+                        target_protocol_addr,
+                        ..
+                    }) = ArpRepr::parse(&ap)
+                    {
+                        let rep = ArpRepr::EthernetIpv4 {
+                            operation: ArpOperation::Reply,
+                            source_hardware_addr: EthernetAddress(dns_mac),
+                            source_protocol_addr: target_protocol_addr,
+                            target_hardware_addr: source_hardware_addr,
+                            target_protocol_addr: source_protocol_addr,
+                        };
+                        let eth = EthernetRepr {
+                            src_addr: EthernetAddress(dns_mac),
+                            dst_addr: source_hardware_addr,
+                            ethertype: EthernetProtocol::Arp,
+                        };
+                        let mut frame = vec![0u8; eth.buffer_len() + rep.buffer_len()];
+                        let mut f = EthernetFrame::new_unchecked(&mut frame);
+                        eth.emit(&mut f);
+                        rep.emit(&mut ArpPacket::new_unchecked(f.payload_mut()));
+                        client.ingest_rx_frame(frame);
+                    }
+                }
+            } else if ef.ethertype() == EthernetProtocol::Ipv4 {
+                if let Ok(ip_pkt) = Ipv4Packet::new_checked(ef.payload()) {
+                    if ip_pkt.next_header() == IpProtocol::Udp {
+                        if let Ok(udp_pkt) = UdpPacket::new_checked(ip_pkt.payload()) {
+                            if udp_pkt.dst_port() == 53 && udp_pkt.payload().len() >= 12 {
+                                let req = udp_pkt.payload();
+                                // Build minimal RFC 1035 DNS A-record response (`203.0.113.42`).
+                                let mut resp = req.to_vec();
+                                resp[2] = 0x81; // `QR=1`, `RD=1`
+                                resp[3] = 0x80; // `RA=1`, `NOERROR`
+                                resp[6] = 0;
+                                resp[7] = 1; // `ANCOUNT` = 1
+                                resp.extend_from_slice(&[
+                                    0xC0, 0x0C, // Name pointer to `QNAME` at offset 12
+                                    0x00, 0x01, // `TYPE` A
+                                    0x00, 0x01, // `CLASS` `IN`
+                                    0x00, 0x00, 0x01, 0x2C, // TTL = 300s
+                                    0x00, 0x04, // `RDLENGTH` = 4
+                                    203, 0, 113, 42,
+                                ]);
+                                let udp = UdpRepr {
+                                    src_port: 53,
+                                    dst_port: udp_pkt.src_port(),
+                                };
+                                let ip = Ipv4Repr {
+                                    src_addr: dns_ip,
+                                    dst_addr: cli_ip,
+                                    next_header: IpProtocol::Udp,
+                                    payload_len: udp.header_len() + resp.len(),
+                                    hop_limit: 64,
+                                };
+                                let eth = EthernetRepr {
+                                    src_addr: EthernetAddress(dns_mac),
+                                    dst_addr: EthernetAddress(cli_mac),
+                                    ethertype: EthernetProtocol::Ipv4,
+                                };
+                                let mut frame =
+                                    vec![0u8; eth.buffer_len() + ip.buffer_len() + ip.payload_len];
+                                let mut f = EthernetFrame::new_unchecked(&mut frame);
+                                eth.emit(&mut f);
+                                let mut ip_out = Ipv4Packet::new_unchecked(f.payload_mut());
+                                ip.emit(&mut ip_out, &smoltcp::phy::ChecksumCapabilities::default());
+                                let mut udp_out = UdpPacket::new_unchecked(ip_out.payload_mut());
+                                udp.emit(
+                                    &mut udp_out,
+                                    &ip.src_addr.into(),
+                                    &ip.dst_addr.into(),
+                                    resp.len(),
+                                    |b| b.copy_from_slice(&resp),
+                                    &smoltcp::phy::ChecksumCapabilities::default(),
+                                );
+                                client.ingest_rx_frame(frame);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(ip)) = client.dns_poll(qh, now) {
+            client.dns_cache_insert("git.corgos.local", ip, now);
+            resolved = Some(ip);
+            break;
+        }
+    }
+
+    let expected = u32::from_be_bytes([203, 0, 113, 42]);
+    assert_eq!(resolved, Some(expected), "DNS A-record resolution failed");
+    assert_eq!(
+        client.dns_lookup_cached("git.corgos.local", now + 1_000_000),
+        Some(expected)
+    );
+    // Expired cache entry must miss.
+    assert_eq!(
+        client.dns_lookup_cached("git.corgos.local", now + 400_000_000_000),
+        None
+    );
+}
+
+#[test]
+fn test_openssh_compatible_ssh2_server_live_client() {
+    use corgos_net::ssh::{SshEvent, SshServerConfig, SshServerSession};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    // Skip gracefully only if host has no OpenSSH client installed.
+    if Command::new("ssh").arg("-V").output().is_err()
+        || Command::new("ssh-keygen").arg("-?").output().is_err()
+    {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("corgos-ssh-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_path = tmp_dir.join("id_ecdsa");
+    let pub_path = tmp_dir.join("id_ecdsa.pub");
+    let st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f"])
+        .arg(&key_path)
+        .status()
+        .expect("ssh-keygen");
+    assert!(st.success(), "ssh-keygen failed");
+    let pub_text = std::fs::read_to_string(&pub_path).expect("read .pub");
+
+    let mut cfg = SshServerConfig::default_dev([0x5A; 32]);
+    assert_eq!(cfg.load_authorized_keys(&pub_text), 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ssh test listener");
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut sess = SshServerSession::new(cfg);
+        let init_tx = sess.take_tx();
+        stream.write_all(&init_tx).unwrap();
+
+        let mut buf = [0u8; 4096];
+        let mut ran_exec = false;
+        while !sess.is_closed() {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    sess.feed_rx(&buf[..n]);
+                    for ev in sess.take_events() {
+                        if let SshEvent::Exec { command, .. } = ev {
+                            ran_exec = true;
+                            let reply = format!("CORGOS_SSH_EXEC:{command}\n");
+                            sess.send_channel_data(reply.as_bytes());
+                            sess.send_exit_and_close(0);
+                        }
+                    }
+                    let tx = sess.take_tx();
+                    if !tx.is_empty() {
+                        stream.write_all(&tx).unwrap();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        ran_exec
+    });
+
+    let out = Command::new("ssh")
+        .args([
+            "-i",
+            key_path.to_str().unwrap(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            &port.to_string(),
+            "root@127.0.0.1",
+            "uname -a",
+        ])
+        .output()
+        .expect("run host ssh client");
+
+    let ran_exec = srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && ran_exec,
+        "OpenSSH client failed (status={:?}): stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+    assert_eq!(stdout.trim(), "CORGOS_SSH_EXEC:uname -a");
+}
+
+#[test]
+fn test_sntp_rfc4330_packet_encoding_validation_and_offset() {
+    use corgos_net::ntp::{
+        build_sntp_request, build_sntp_server_reply, ntp64_to_unix_ns,
+        parse_and_validate_sntp_reply, unix_ns_to_ntp64, NtpError, NTP_PACKET_LEN,
+    };
+
+    // 1. Round-trip precision check across Era 0 (2026) and Era 1 (2040).
+    for &ts_ns in &[
+        1_798_085_677_123_456_789u64,
+        1_700_000_000_000_000_000u64,
+        2_220_000_000_987_654_321u64, // Post-2036 Era 1
+    ] {
+        let ntp = unix_ns_to_ntp64(ts_ns);
+        let back = ntp64_to_unix_ns(ntp) as u64;
+        let err = ts_ns.abs_diff(back);
+        assert!(err <= 1, "NTP64 round-trip error {err} ns for {ts_ns}");
+    }
+
+    // 2. 4-timestamp offset and round-trip delay recovery:
+    //    Client is 3.250s behind true server time, one-way network delay = 15ms, server proc = 2ms.
+    let true_err_ns: i128 = 3_250_000_000;
+    let one_way_ns: i128 = 15_000_000;
+    let server_proc_ns: i128 = 2_000_000;
+
+    let t1_local: i128 = 1_798_000_000_000_000_000;
+    let t2_server = t1_local + true_err_ns + one_way_ns;
+    let t3_server = t2_server + server_proc_ns;
+    let t4_local = t1_local + 2 * one_way_ns + server_proc_ns;
+
+    let t1_ntp = unix_ns_to_ntp64(t1_local as u64);
+    let req = build_sntp_request(t1_ntp);
+    assert_eq!(req.len(), NTP_PACKET_LEN);
+    assert_eq!(req[0], 0x23); // LI=0, VN=4, Mode=3 (Client)
+
+    let reply = build_sntp_server_reply(
+        t1_ntp,
+        unix_ns_to_ntp64(t2_server as u64),
+        unix_ns_to_ntp64(t3_server as u64),
+        1,
+        *b"GPS\0",
+    );
+    let sample = parse_and_validate_sntp_reply(&reply, t1_ntp, t1_local, t4_local)
+        .expect("valid SNTP reply");
+    assert_eq!(sample.stratum, 1);
+    assert_eq!(sample.ref_id, *b"GPS\0");
+    assert!((sample.offset_ns as i128 - true_err_ns).abs() <= 2);
+    assert!((sample.rtt_ns as i128 - 2 * one_way_ns).abs() <= 2);
+
+    // 3. Adversarial RFC 4330 §5 rejections:
+    assert_eq!(
+        parse_and_validate_sntp_reply(&reply[..40], t1_ntp, t1_local, t4_local),
+        Err(NtpError::PacketTooShort)
+    );
+    // Spoofed Originate Timestamp must be rejected.
+    assert_eq!(
+        parse_and_validate_sntp_reply(&reply, t1_ntp ^ 1, t1_local, t4_local),
+        Err(NtpError::OriginateMismatch)
+    );
+    // Unsynchronized server alarm (LI=3) must be rejected.
+    let mut alarm = reply;
+    alarm[0] |= 0xC0;
+    assert_eq!(
+        parse_and_validate_sntp_reply(&alarm, t1_ntp, t1_local, t4_local),
+        Err(NtpError::UnsynchronizedAlarm)
+    );
+    // Kiss-o'-Death (Stratum=0, `"RATE"`) must be rejected.
+    let kod = build_sntp_server_reply(
+        t1_ntp,
+        unix_ns_to_ntp64(t2_server as u64),
+        unix_ns_to_ntp64(t3_server as u64),
+        0,
+        *b"RATE",
+    );
+    assert_eq!(
+        parse_and_validate_sntp_reply(&kod, t1_ntp, t1_local, t4_local),
+        Err(NtpError::KissOfDeath(*b"RATE"))
+    );
+}
+
+#[test]
+fn test_smoltcp_udp_sntp_end_to_end() {
+    use corgos_abi::posix::SOCK_DGRAM;
+    use corgos_abi::time::{ClockSource, RealtimeClockAnchor};
+    use corgos_net::ntp::{
+        build_sntp_request, build_sntp_server_reply, parse_and_validate_sntp_reply,
+        unix_ns_to_ntp64, NTP_PORT,
+    };
+
+    let client_ip = [10, 0, 2, 15];
+    let ntp_srv_ip = [10, 0, 2, 123];
+    let mut client = CorgosNetStack::new([0x52, 0x54, 0x00, 0xAA, 0x01, 0x01], client_ip, ntp_srv_ip);
+    let mut server = CorgosNetStack::new([0x52, 0x54, 0x00, 0xBB, 0x02, 0x02], ntp_srv_ip, client_ip);
+
+    // Bind mock Stratum-1 NTP server on UDP port 123.
+    let srv_sid = server.create_socket(SOCK_DGRAM).unwrap();
+    server
+        .bind(srv_sid, u32::from_be_bytes(ntp_srv_ip), NTP_PORT)
+        .unwrap();
+
+    // Client starts 42 seconds behind server UTC time.
+    let mut clock = RealtimeClockAnchor::new(1_798_000_000, 0, 0, ClockSource::FallbackEpoch);
+    let server_true_offset_ns: i128 = 42_000_000_000;
+
+    let cli_sid = client.create_socket(SOCK_DGRAM).unwrap();
+    let mut now_ns = 10_000_000u64; // 10 ms monotonic
+
+    // Prime ARP + send SNTP request (resend once after ARP completes if first UDP dropped).
+    let mut synced = false;
+    let mut orig_ntp = 0u64;
+    let mut t1_ns = 0i128;
+    for round in 0..40 {
+        now_ns += 5_000_000; // +5 ms per simulated wire step
+        if round == 0 || round == 6 {
+            t1_ns = clock.realtime_ns_at(now_ns) as i128;
+            orig_ntp = unix_ns_to_ntp64(t1_ns as u64);
+            let req = build_sntp_request(orig_ntp);
+            client
+                .send_data(cli_sid, u32::from_be_bytes(ntp_srv_ip), NTP_PORT, &req, now_ns)
+                .unwrap();
+        }
+        pump_wire(&mut client, &mut server, &mut now_ns, 2);
+
+        // Mock Stratum-1 NTP server receives request and emits an RFC 4330 reply.
+        if let Ok(Some((pkt, sip, sport))) = server.try_recv_now(srv_sid, 128, now_ns) {
+            assert_eq!(pkt.len(), 48);
+            let req_tx = u64::from_be_bytes(pkt[40..48].try_into().unwrap());
+            let srv_rx_ns = (clock.realtime_ns_at(now_ns) as i128 + server_true_offset_ns) as u64;
+            let srv_tx_ns = srv_rx_ns + 500_000;
+            let rep = build_sntp_server_reply(
+                req_tx,
+                unix_ns_to_ntp64(srv_rx_ns),
+                unix_ns_to_ntp64(srv_tx_ns),
+                1,
+                *b"CF01",
+            );
+            server.send_data(srv_sid, sip, sport, &rep, now_ns).unwrap();
+        }
+        pump_wire(&mut client, &mut server, &mut now_ns, 2);
+
+        if let Ok(Some((pkt, _, sport))) = client.try_recv_now(cli_sid, 128, now_ns) {
+            assert_eq!(sport, NTP_PORT);
+            let t4_ns = clock.realtime_ns_at(now_ns) as i128;
+            let sample = parse_and_validate_sntp_reply(&pkt, orig_ntp, t1_ns, t4_ns)
+                .expect("client validates SNTP reply");
+            clock.adjust_offset(
+                sample.offset_ns,
+                now_ns,
+                ClockSource::NtpSntp,
+                sample.stratum as u32,
+                sample.rtt_ns,
+            );
+            synced = true;
+            break;
+        }
+    }
+
+    assert!(synced, "SNTP end-to-end exchange over smoltcp UDP did not complete");
+    let snap = clock.snapshot_at(now_ns);
+    assert_eq!(snap.source, ClockSource::NtpSntp as u32);
+    assert_eq!(snap.stratum, 1);
+    assert_eq!(snap.sync_count, 1);
+    let expected_sec = 1_798_000_042i64;
+    assert!(
+        (snap.unix_sec - expected_sec).abs() <= 1,
+        "Synced clock {}s should match server {}s",
+        snap.unix_sec,
+        expected_sec
+    );
+}

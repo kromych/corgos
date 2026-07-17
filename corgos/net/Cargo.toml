@@ -1,0 +1,51 @@
+[package]
+name = "corgos_net"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[features]
+default = ["tls"]
+tls = [
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:webpki-roots",
+    "dep:sha2",
+    "dep:hmac",
+    "dep:chacha20",
+    "dep:p256",
+    "dep:p384",
+    "dep:rsa",
+    "dep:subtle",
+]
+
+[dependencies]
+corgos_abi.workspace = true
+spin.workspace = true
+
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dns",
+    "proto-dhcpv4",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dns",
+    "socket-dhcpv4",
+    "auto-icmp-echo-reply",
+] }
+
+rustls = { version = "0.23", default-features = false, features = ["custom-provider", "hashbrown"], optional = true }
+rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"], optional = true }
+webpki-roots = { version = "1.0", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+hmac = { version = "0.13", default-features = false, optional = true }
+chacha20 = { version = "0.10", default-features = false, features = ["cipher"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "alloc"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic", "alloc"], optional = true }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "encoding"], optional = true }
+subtle = { version = "2.5", default-features = false, optional = true }

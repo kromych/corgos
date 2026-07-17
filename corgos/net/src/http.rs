@@ -1,0 +1,534 @@
+//! `no_std + alloc` streaming HTTP/1.1 and HTTPS (TLS 1.3 via `rustls`) client.
+//!
+//! Parameterized over [`HttpConnector`] and [`HttpStream`] so the same implementation runs
+//! on the host under `cargo test` (`std::net::TcpStream`) and inside CorgOS (`/bin/pkgget`)
+//! over `libposix` BSD sockets.
+//!
+//! Limitations: supports `GET` requests with redirect following (up to `MAX_REDIRECTS`),
+//! `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies; does not pool
+//! keep-alive connections across requests or support other HTTP methods or request bodies.
+
+use crate::tls::build_default_tls_client_config;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use rustls::client::UnbufferedClientConnection;
+use rustls::pki_types::ServerName;
+use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
+
+pub const MAX_REDIRECTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpError {
+    InvalidUrl,
+    ConnectFailed,
+    TlsError(String),
+    IoError,
+    BadResponse,
+    HttpStatus(u16),
+    TooManyRedirects,
+    CallbackFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponseMeta {
+    pub status: u16,
+    pub content_length: Option<u64>,
+    pub total_bytes: u64,
+    pub final_url: String,
+}
+
+/// Transport stream trait (implemented by `libposix` TCP sockets in CorgOS and `TcpStream` on host).
+pub trait HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError>;
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError>;
+}
+
+/// Transport connector trait resolving `host` and opening a TCP stream to `(host, port)`.
+pub trait HttpConnector {
+    type Stream: HttpStream;
+    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError>;
+}
+
+/// Parse an `http://` or `https://` URL into `(https, host, port, path_and_query)`.
+pub fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(HttpError::InvalidUrl);
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(HttpError::InvalidUrl);
+    }
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = match authority.rfind(':') {
+        Some(colon) => {
+            let p = authority[colon + 1..]
+                .parse::<u16>()
+                .map_err(|_| HttpError::InvalidUrl)?;
+            (&authority[..colon], p)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty() {
+        return Err(HttpError::InvalidUrl);
+    }
+    Ok(ParsedUrl {
+        https,
+        host: String::from(host),
+        port,
+        path: String::from(path),
+    })
+}
+
+fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, HttpError> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(String::from(location));
+    }
+    let scheme = if base.https { "https" } else { "http" };
+    let default_port = if base.https { 443 } else { 80 };
+    let host_part = if base.port == default_port {
+        base.host.clone()
+    } else {
+        format!("{}:{}", base.host, base.port)
+    };
+    if location.starts_with("//") {
+        return Ok(format!("{scheme}:{location}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{scheme}://{host_part}{location}"));
+    }
+    let dir = match base.path.rfind('/') {
+        Some(idx) => &base.path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{scheme}://{host_part}{dir}{location}"))
+}
+
+/// `no_std` wrapper driving a `rustls::client::UnbufferedClientConnection` over an [`HttpStream`].
+struct TlsHttpStream<S: HttpStream> {
+    inner: S,
+    tls: UnbufferedClientConnection,
+    net_in: Vec<u8>,
+    net_out: Vec<u8>,
+    plain_in: VecDeque<u8>,
+    plain_out: VecDeque<u8>,
+    out_scratch: Vec<u8>,
+    closed: bool,
+}
+
+impl<S: HttpStream> TlsHttpStream<S> {
+    fn connect(inner: S, host: &str, unix_secs: u64) -> Result<Self, HttpError> {
+        let cfg = build_default_tls_client_config(unix_secs)
+            .map_err(|e| HttpError::TlsError(format!("{e}")))?;
+        let server_name =
+            ServerName::try_from(String::from(host)).map_err(|_| HttpError::InvalidUrl)?;
+        let tls = UnbufferedClientConnection::new(cfg, server_name)
+            .map_err(|e| HttpError::TlsError(format!("{e}")))?;
+
+        let mut s = Self {
+            inner,
+            tls,
+            net_in: Vec::with_capacity(16384),
+            net_out: Vec::with_capacity(16384),
+            plain_in: VecDeque::new(),
+            plain_out: VecDeque::new(),
+            out_scratch: vec![0u8; 20480],
+            closed: false,
+        };
+        s.drive(true)?;
+        Ok(s)
+    }
+
+    fn drive(&mut self, handshake_only: bool) -> Result<(), HttpError> {
+        let mut net_tmp = vec![0u8; 16384];
+        loop {
+            let UnbufferedStatus { discard, state } = self.tls.process_tls_records(&mut self.net_in);
+            let mut need_read = false;
+            let mut done_step = false;
+
+            match state.map_err(|e| HttpError::TlsError(format!("{e}")))? {
+                ConnectionState::EncodeTlsData(mut enc) => match enc.encode(&mut self.out_scratch) {
+                    Ok(n) => self.net_out.extend_from_slice(&self.out_scratch[..n]),
+                    Err(EncodeError::InsufficientSize(e)) => {
+                        self.out_scratch.resize(e.required_size, 0);
+                        let n = enc
+                            .encode(&mut self.out_scratch)
+                            .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
+                        self.net_out.extend_from_slice(&self.out_scratch[..n]);
+                    }
+                    Err(e) => return Err(HttpError::TlsError(format!("{e:?}"))),
+                },
+                ConnectionState::TransmitTlsData(mut st) => {
+                    if !self.plain_out.is_empty() {
+                        if let Some(mut enc) = st.may_encrypt_app_data() {
+                            let take = self.plain_out.len().min(16384);
+                            let chunk: Vec<u8> = self.plain_out.drain(..take).collect();
+                            let n = enc
+                                .encrypt(&chunk, &mut self.out_scratch)
+                                .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
+                            self.net_out.extend_from_slice(&self.out_scratch[..n]);
+                        }
+                    }
+                    if !self.net_out.is_empty() {
+                        self.inner.write_all(&self.net_out)?;
+                        self.net_out.clear();
+                    }
+                    st.done();
+                }
+                ConnectionState::BlockedHandshake => {
+                    need_read = true;
+                }
+                ConnectionState::WriteTraffic(mut wt) => {
+                    if handshake_only {
+                        done_step = true;
+                    } else if !self.plain_out.is_empty() {
+                        let take = self.plain_out.len().min(16384);
+                        let chunk: Vec<u8> = self.plain_out.drain(..take).collect();
+                        let n = wt
+                            .encrypt(&chunk, &mut self.out_scratch)
+                            .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
+                        self.inner.write_all(&self.out_scratch[..n])?;
+                        if self.plain_out.is_empty() {
+                            done_step = true;
+                        }
+                    } else if !self.plain_in.is_empty() {
+                        done_step = true;
+                    } else {
+                        need_read = true;
+                    }
+                }
+                ConnectionState::ReadTraffic(mut rt) => {
+                    while let Some(rec) = rt.next_record() {
+                        let r = rec.map_err(|e| HttpError::TlsError(format!("{e}")))?;
+                        self.plain_in.extend(r.payload);
+                    }
+                    if !handshake_only && !self.plain_in.is_empty() {
+                        done_step = true;
+                    }
+                }
+                ConnectionState::Closed => {
+                    self.closed = true;
+                    done_step = true;
+                }
+                _ => {
+                    need_read = true;
+                }
+            }
+
+            if discard > 0 {
+                self.net_in.drain(..discard);
+            }
+            if done_step {
+                return Ok(());
+            }
+            if need_read {
+                let n = self.inner.read(&mut net_tmp)?;
+                if n == 0 {
+                    self.closed = true;
+                    if handshake_only {
+                        return Err(HttpError::TlsError(String::from(
+                            "unexpected EOF in TLS handshake",
+                        )));
+                    }
+                    return Ok(());
+                }
+                self.net_in.extend_from_slice(&net_tmp[..n]);
+            }
+        }
+    }
+}
+
+impl<S: HttpStream> HttpStream for TlsHttpStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        while self.plain_in.is_empty() && !self.closed {
+            self.drive(false)?;
+        }
+        let n = buf.len().min(self.plain_in.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = self.plain_in.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+        self.plain_out.extend(buf);
+        while !self.plain_out.is_empty() {
+            if self.closed {
+                return Err(HttpError::IoError);
+            }
+            self.drive(false)?;
+        }
+        Ok(())
+    }
+}
+
+enum AnyStream<S: HttpStream> {
+    Plain(S),
+    Tls(alloc::boxed::Box<TlsHttpStream<S>>),
+}
+
+impl<S: HttpStream> HttpStream for AnyStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+        match self {
+            Self::Plain(s) => s.write_all(buf),
+            Self::Tls(s) => s.write_all(buf),
+        }
+    }
+}
+
+struct ParsedHeaders {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+    location: Option<String>,
+}
+
+fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
+    let text = core::str::from_utf8(raw).map_err(|_| HttpError::BadResponse)?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().ok_or(HttpError::BadResponse)?;
+    let mut parts = status_line.split_whitespace();
+    let _http_ver = parts.next().ok_or(HttpError::BadResponse)?;
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(HttpError::BadResponse)?;
+
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut location = None;
+
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if key.eq_ignore_ascii_case("location") {
+                location = Some(String::from(val));
+            }
+        }
+    }
+    Ok(ParsedHeaders {
+        status,
+        content_length,
+        chunked,
+        location,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+}
+
+fn stream_chunked_body<S: HttpStream, F>(
+    stream: &mut S,
+    mut leftover: Vec<u8>,
+    on_chunk: &mut F,
+) -> Result<u64, HttpError>
+where
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    let mut tmp = vec![0u8; 16384];
+    let mut total = 0u64;
+
+    loop {
+        // Ensure we have the chunk-size line ending in `\r\n`.
+        let crlf = loop {
+            if let Some(pos) = leftover.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(HttpError::BadResponse);
+            }
+            leftover.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = core::str::from_utf8(&leftover[..crlf])
+            .map_err(|_| HttpError::BadResponse)?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpError::BadResponse)?;
+        leftover.drain(..crlf + 2);
+
+        if chunk_len == 0 {
+            return Ok(total);
+        }
+
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            if !leftover.is_empty() {
+                let take = remaining.min(leftover.len());
+                on_chunk(&leftover[..take])?;
+                leftover.drain(..take);
+                remaining -= take;
+                total += take as u64;
+                continue;
+            }
+            let want = remaining.min(tmp.len());
+            let n = stream.read(&mut tmp[..want])?;
+            if n == 0 {
+                return Err(HttpError::IoError);
+            }
+            on_chunk(&tmp[..n])?;
+            remaining -= n;
+            total += n as u64;
+        }
+
+        // Consume trailing `\r\n` after chunk payload.
+        while leftover.len() < 2 {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(HttpError::BadResponse);
+            }
+            leftover.extend_from_slice(&tmp[..n]);
+        }
+        if &leftover[..2] != b"\r\n" {
+            return Err(HttpError::BadResponse);
+        }
+        leftover.drain(..2);
+    }
+}
+
+/// Perform an HTTP/1.1 or verified HTTPS (TLS 1.3) `GET` request with redirect following,
+/// streaming response body chunks directly to `on_chunk`.
+pub fn http_get_stream<C, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    mut on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    let mut current_url = String::from(initial_url);
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let parsed = parse_url(&current_url)?;
+        let tcp = connector.connect(&parsed.host, parsed.port)?;
+        let mut stream = if parsed.https {
+            AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect(
+                tcp,
+                &parsed.host,
+                unix_secs,
+            )?))
+        } else {
+            AnyStream::Plain(tcp)
+        };
+
+        let host_hdr = if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80)
+        {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
+            parsed.path, host_hdr
+        );
+        stream.write_all(req.as_bytes())?;
+
+        // Read until end of HTTP response headers (`\r\n\r\n`).
+        let mut hdr_buf = Vec::with_capacity(4096);
+        let mut tmp = vec![0u8; 65536];
+        let hdr_end = loop {
+            if let Some(pos) = find_header_end(&hdr_buf) {
+                break pos;
+            }
+            if hdr_buf.len() > 65536 {
+                return Err(HttpError::BadResponse);
+            }
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(HttpError::BadResponse);
+            }
+            hdr_buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let headers = parse_response_headers(&hdr_buf[..hdr_end - 4])?;
+        let leftover = hdr_buf[hdr_end..].to_vec();
+
+        if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
+            let loc = headers.location.ok_or(HttpError::BadResponse)?;
+            current_url = resolve_redirect(&parsed, &loc)?;
+            continue;
+        }
+        if headers.status != 200 {
+            return Err(HttpError::HttpStatus(headers.status));
+        }
+
+        let total_bytes = if headers.chunked {
+            stream_chunked_body(&mut stream, leftover, &mut on_chunk)?
+        } else if let Some(cl) = headers.content_length {
+            let mut got = 0u64;
+            if !leftover.is_empty() {
+                let take = (cl as usize).min(leftover.len());
+                on_chunk(&leftover[..take])?;
+                got += take as u64;
+            }
+            while got < cl {
+                let want = ((cl - got) as usize).min(tmp.len());
+                let n = stream.read(&mut tmp[..want])?;
+                if n == 0 {
+                    return Err(HttpError::IoError);
+                }
+                on_chunk(&tmp[..n])?;
+                got += n as u64;
+            }
+            got
+        } else {
+            let mut got = 0u64;
+            if !leftover.is_empty() {
+                on_chunk(&leftover)?;
+                got += leftover.len() as u64;
+            }
+            loop {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                on_chunk(&tmp[..n])?;
+                got += n as u64;
+            }
+            got
+        };
+
+        return Ok(HttpResponseMeta {
+            status: headers.status,
+            content_length: headers.content_length,
+            total_bytes,
+            final_url: current_url,
+        });
+    }
+
+    Err(HttpError::TooManyRedirects)
+}

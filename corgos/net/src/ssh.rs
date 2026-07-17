@@ -1,0 +1,934 @@
+//! `no_std + alloc` OpenSSH-compatible SSH-2 server protocol state machine
+//! (RFC 4251, RFC 4252, RFC 4253, RFC 4254, RFC 5656, `chacha20-poly1305@openssh.com`).
+//!
+//! Cryptographic suite (reusing `corgos_net::tls` and `corgos_net::poly1305`):
+//! - Key Exchange: `ecdh-sha2-nistp256` (RFC 5656)
+//! - Host Key:     `ecdsa-sha2-nistp256` (RFC 5656)
+//! - AEAD Cipher:  `chacha20-poly1305@openssh.com`
+//! - Auth:         `publickey` (ECDSA P-256) and `password` (constant-time `subtle` compare)
+//! - Channels:     `session` (`pty-req`, `env`, `exec`, `shell`, `window-adjust`, `data`, `eof`, `close`)
+//!
+//! Limitations: supports a single `session` channel per connection; does not implement key
+//! re-exchange (`rekey`), port forwarding, SFTP subsystems, or Ed25519/RSA host/user keys.
+
+#![forbid(unsafe_code)]
+
+use crate::poly1305;
+use crate::tls::{fill_random, verify_ecdsa_p256_sha256_rs, P256TlsSigningKey};
+use alloc::string::String;
+use alloc::vec::Vec;
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::ChaCha20;
+use p256::ecdh::diffie_hellman;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::{PublicKey, SecretKey};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub const SERVER_BANNER: &str = "SSH-2.0-CorgOS_1.0";
+
+const SSH_MSG_DISCONNECT: u8 = 1;
+const SSH_MSG_IGNORE: u8 = 2;
+const SSH_MSG_UNIMPLEMENTED: u8 = 3;
+const SSH_MSG_DEBUG: u8 = 4;
+const SSH_MSG_SERVICE_REQUEST: u8 = 5;
+const SSH_MSG_SERVICE_ACCEPT: u8 = 6;
+const SSH_MSG_EXT_INFO: u8 = 7;
+const SSH_MSG_KEXINIT: u8 = 20;
+const SSH_MSG_NEWKEYS: u8 = 21;
+const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
+const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
+const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
+const SSH_MSG_USERAUTH_FAILURE: u8 = 51;
+const SSH_MSG_USERAUTH_SUCCESS: u8 = 52;
+const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
+const SSH_MSG_GLOBAL_REQUEST: u8 = 80;
+const SSH_MSG_REQUEST_FAILURE: u8 = 82;
+const SSH_MSG_CHANNEL_OPEN: u8 = 90;
+const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const SSH_MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
+const SSH_MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
+const SSH_MSG_CHANNEL_DATA: u8 = 94;
+const SSH_MSG_CHANNEL_EOF: u8 = 96;
+const SSH_MSG_CHANNEL_CLOSE: u8 = 97;
+const SSH_MSG_CHANNEL_REQUEST: u8 = 98;
+const SSH_MSG_CHANNEL_SUCCESS: u8 = 99;
+const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
+
+const MAX_PACKET_LEN: usize = 262_144;
+const DEFAULT_WINDOW: u32 = 2 * 1024 * 1024;
+const MAX_CHANNEL_PACKET: u32 = 32768;
+
+/// High-level events emitted by [`SshServerSession`] to the daemon (`/bin/sshd` or host tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshEvent {
+    Authenticated { username: String },
+    Exec { channel_id: u32, command: String },
+    Shell { channel_id: u32 },
+    ChannelData { channel_id: u32, data: Vec<u8> },
+    ChannelEof { channel_id: u32 },
+    ChannelClose { channel_id: u32 },
+    Disconnected,
+}
+
+/// Configuration for authenticating SSH users and identifying the server host key.
+#[derive(Clone)]
+pub struct SshServerConfig {
+    pub host_key: P256TlsSigningKey,
+    pub allowed_user: String,
+    pub password: String,
+    /// Optional list of authorized ECDSA P-256 uncompressed SEC1 public keys (65 bytes each).
+    pub authorized_p256_keys: Vec<Vec<u8>>,
+}
+
+impl SshServerConfig {
+    pub fn default_dev(host_seed: [u8; 32]) -> Self {
+        let host_key = P256TlsSigningKey::from_raw_bytes(&host_seed)
+            .expect("valid non-zero P-256 host key seed");
+        Self {
+            host_key,
+            allowed_user: String::from("root"),
+            password: String::from("corgos"),
+            authorized_p256_keys: Vec::new(),
+        }
+    }
+
+    /// Parse and append all `ecdsa-sha2-nistp256` entries from an OpenSSH `authorized_keys` file.
+    pub fn load_authorized_keys(&mut self, text: &str) -> usize {
+        let mut loaded = 0usize;
+        for line in text.lines() {
+            if let Some(sec1) = parse_openssh_authorized_p256_line(line) {
+                self.authorized_p256_keys.push(sec1);
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+}
+
+/// Parse a single OpenSSH `authorized_keys` line (`ecdsa-sha2-nistp256 <base64> [comment]`)
+/// into its 65-byte uncompressed SEC1 P-256 public key.
+pub fn parse_openssh_authorized_p256_line(line: &str) -> Option<Vec<u8>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let kind = parts.next()?;
+    let b64 = parts.next()?;
+    if kind != "ecdsa-sha2-nistp256" {
+        return None;
+    }
+    let blob = crate::pki::decode_base64(b64)?;
+    let mut r = WireReader::new(&blob);
+    let alg = r.read_str()?;
+    let curve = r.read_str()?;
+    let q = r.read_bytes()?;
+    if alg == "ecdsa-sha2-nistp256" && curve == "nistp256" && q.len() == 65 && q[0] == 0x04 {
+        Some(q.to_vec())
+    } else {
+        None
+    }
+}
+
+// --- Wire encoding/decoding helpers (RFC 4251 §5) ---
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, b: &[u8]) {
+    put_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+
+fn put_mpint(out: &mut Vec<u8>, be_bytes: &[u8]) {
+    let mut start = 0usize;
+    while start < be_bytes.len() && be_bytes[start] == 0 {
+        start += 1;
+    }
+    let slice = &be_bytes[start..];
+    if slice.is_empty() {
+        put_u32(out, 0);
+        return;
+    }
+    if (slice[0] & 0x80) != 0 {
+        put_u32(out, (slice.len() + 1) as u32);
+        out.push(0);
+        out.extend_from_slice(slice);
+    } else {
+        put_u32(out, slice.len() as u32);
+        out.extend_from_slice(slice);
+    }
+}
+
+struct WireReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        if self.pos + 4 > self.buf.len() {
+            return None;
+        }
+        let v = u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().ok()?);
+        self.pos += 4;
+        Some(v)
+    }
+
+    fn read_bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.read_u32()? as usize;
+        if self.pos.checked_add(len)? > self.buf.len() {
+            return None;
+        }
+        let s = &self.buf[self.pos..self.pos + len];
+        self.pos += len;
+        Some(s)
+    }
+
+    fn read_str(&mut self) -> Option<&'a str> {
+        core::str::from_utf8(self.read_bytes()?).ok()
+    }
+}
+
+/// Convert a positive SSH mpint byte slice into a fixed 32-byte big-endian integer.
+fn mpint_to_fixed32(mp: &[u8]) -> Option<[u8; 32]> {
+    let stripped = if !mp.is_empty() && mp[0] == 0 {
+        &mp[1..]
+    } else {
+        mp
+    };
+    if stripped.len() > 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out[32 - stripped.len()..].copy_from_slice(stripped);
+    Some(out)
+}
+
+// --- OpenSSH `chacha20-poly1305@openssh.com` AEAD Cipher ---
+
+#[derive(Clone)]
+struct OpenSshChaChaPoly {
+    k_main: [u8; 32], // K_2: payload cipher + Poly1305 one-time key
+    k_hdr: [u8; 32],  // K_1: 4-byte packet length header cipher
+}
+
+impl OpenSshChaChaPoly {
+    fn from_64(key64: &[u8; 64]) -> Self {
+        let mut k_main = [0u8; 32];
+        let mut k_hdr = [0u8; 32];
+        // Per OpenSSH `PROTOCOL.chacha20poly1305` / `cipher-chachapoly-libcrypto.c`:
+        // bytes 0..32 = K_2 (main/poly1305), bytes 32..64 = K_1 (packet_length header).
+        k_main.copy_from_slice(&key64[0..32]);
+        k_hdr.copy_from_slice(&key64[32..64]);
+        Self { k_main, k_hdr }
+    }
+
+    #[inline]
+    fn ietf_nonce(seqno: u32) -> [u8; 12] {
+        // Place the 32-bit BE sequence number in ChaCha20 words 14..15 (word 13 = 0) to match OpenSSH.
+        let s = seqno.to_be_bytes();
+        [0, 0, 0, 0, 0, 0, 0, 0, s[0], s[1], s[2], s[3]]
+    }
+
+    fn decrypt_len(&self, seqno: u32, enc_len: [u8; 4]) -> u32 {
+        let nonce = Self::ietf_nonce(seqno);
+        let mut c = ChaCha20::new((&self.k_hdr).into(), (&nonce).into());
+        let mut plain = enc_len;
+        c.apply_keystream(&mut plain);
+        u32::from_be_bytes(plain)
+    }
+
+    fn seal_packet(&self, seqno: u32, payload: &[u8]) -> Vec<u8> {
+        let block_align = 8usize;
+        let mut pad_len = block_align - ((1 + payload.len()) % block_align);
+        if pad_len < 4 {
+            pad_len += block_align;
+        }
+        let pkt_len = (1 + payload.len() + pad_len) as u32;
+        let nonce = Self::ietf_nonce(seqno);
+
+        // Encrypt 4-byte length with K_1 at block counter 0.
+        let mut enc_len = pkt_len.to_be_bytes();
+        let mut hdr_cipher = ChaCha20::new((&self.k_hdr).into(), (&nonce).into());
+        hdr_cipher.apply_keystream(&mut enc_len);
+
+        // Derive Poly1305 one-time key from K_2 block counter 0, then encrypt body at counter 1.
+        let mut main_cipher = ChaCha20::new((&self.k_main).into(), (&nonce).into());
+        let mut poly_key = [0u8; 32];
+        main_cipher.apply_keystream(&mut poly_key);
+        main_cipher.seek(64u32);
+
+        let mut body = Vec::with_capacity(pkt_len as usize);
+        body.push(pad_len as u8);
+        body.extend_from_slice(payload);
+        let pad_start = body.len();
+        body.resize(pad_start + pad_len, 0);
+        fill_random(&mut body[pad_start..]);
+        main_cipher.apply_keystream(&mut body);
+
+        let mut wire = Vec::with_capacity(4 + body.len() + 16);
+        wire.extend_from_slice(&enc_len);
+        wire.extend_from_slice(&body);
+        let tag = poly1305::mac_raw(&poly_key, &wire);
+        wire.extend_from_slice(&tag);
+        wire
+    }
+
+    fn open_packet(&self, seqno: u32, wire: &[u8]) -> Option<Vec<u8>> {
+        if wire.len() < 4 + 16 {
+            return None;
+        }
+        let nonce = Self::ietf_nonce(seqno);
+        let mut main_cipher = ChaCha20::new((&self.k_main).into(), (&nonce).into());
+        let mut poly_key = [0u8; 32];
+        main_cipher.apply_keystream(&mut poly_key);
+
+        let ct_len = wire.len() - 16;
+        let expected_tag = poly1305::mac_raw(&poly_key, &wire[..ct_len]);
+        let got_tag: [u8; 16] = wire[ct_len..].try_into().ok()?;
+        if !poly1305::ct_eq_16(&expected_tag, &got_tag) {
+            return None;
+        }
+
+        let mut body = wire[4..ct_len].to_vec();
+        main_cipher.seek(64u32);
+        main_cipher.apply_keystream(&mut body);
+        let pad_len = *body.first()? as usize;
+        if pad_len < 4 || 1 + pad_len > body.len() {
+            return None;
+        }
+        Some(body[1..body.len() - pad_len].to_vec())
+    }
+}
+
+/// Derive `out_len` bytes of RFC 4253 §7.2 SSH-2 key material using SHA-256.
+fn derive_ssh_key(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len + 32);
+    let mut d = Sha256::new();
+    d.update(k_mpint);
+    d.update(h);
+    d.update([letter]);
+    d.update(session_id);
+    out.extend_from_slice(&d.finalize());
+    while out.len() < out_len {
+        let mut d2 = Sha256::new();
+        d2.update(k_mpint);
+        d2.update(h);
+        d2.update(&out);
+        out.extend_from_slice(&d2.finalize());
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn encode_host_key_blob(host_key: &P256TlsSigningKey) -> Vec<u8> {
+    let pub_sec1 = host_key.verifying_key_sec1();
+    let mut blob = Vec::with_capacity(128);
+    put_str(&mut blob, b"ecdsa-sha2-nistp256");
+    put_str(&mut blob, b"nistp256");
+    put_str(&mut blob, &pub_sec1);
+    blob
+}
+
+fn build_server_kexinit() -> Vec<u8> {
+    let mut p = Vec::with_capacity(256);
+    p.push(SSH_MSG_KEXINIT);
+    let mut cookie = [0u8; 16];
+    fill_random(&mut cookie);
+    p.extend_from_slice(&cookie);
+    put_str(&mut p, b"ecdh-sha2-nistp256");
+    put_str(&mut p, b"ecdsa-sha2-nistp256");
+    put_str(&mut p, b"chacha20-poly1305@openssh.com");
+    put_str(&mut p, b"chacha20-poly1305@openssh.com");
+    put_str(&mut p, b"hmac-sha2-256");
+    put_str(&mut p, b"hmac-sha2-256");
+    put_str(&mut p, b"none");
+    put_str(&mut p, b"none");
+    put_str(&mut p, b"");
+    put_str(&mut p, b"");
+    p.push(0); // first_kex_packet_follows = false
+    put_u32(&mut p, 0);
+    p
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    AwaitBanner,
+    Kex,
+    Authenticated,
+    Closed,
+}
+
+/// Sans-I/O SSH-2 server session state machine (`no_std`, `#![forbid(unsafe_code)]`).
+pub struct SshServerSession {
+    cfg: SshServerConfig,
+    phase: Phase,
+    rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
+    events: Vec<SshEvent>,
+    client_banner: String,
+    client_kexinit: Vec<u8>,
+    server_kexinit: Vec<u8>,
+    session_id: Option<[u8; 32]>,
+    pending_c2s: Option<OpenSshChaChaPoly>,
+    rx_cipher: Option<OpenSshChaChaPoly>,
+    tx_cipher: Option<OpenSshChaChaPoly>,
+    rx_seq: u32,
+    tx_seq: u32,
+    authed: bool,
+    peer_channel_id: Option<u32>,
+}
+
+impl SshServerSession {
+    /// Start a new SSH-2 server session; immediately queues the `SSH-2.0-CorgOS_1.0\r\n` banner.
+    pub fn new(cfg: SshServerConfig) -> Self {
+        let mut s = Self {
+            cfg,
+            phase: Phase::AwaitBanner,
+            rx_buf: Vec::new(),
+            tx_buf: Vec::new(),
+            events: Vec::new(),
+            client_banner: String::new(),
+            client_kexinit: Vec::new(),
+            server_kexinit: Vec::new(),
+            session_id: None,
+            pending_c2s: None,
+            rx_cipher: None,
+            tx_cipher: None,
+            rx_seq: 0,
+            tx_seq: 0,
+            authed: false,
+            peer_channel_id: None,
+        };
+        s.tx_buf.extend_from_slice(SERVER_BANNER.as_bytes());
+        s.tx_buf.extend_from_slice(b"\r\n");
+        s
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authed
+    }
+
+    /// Take all pending encrypted/raw bytes queued to transmit to the TCP socket.
+    pub fn take_tx(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.tx_buf)
+    }
+
+    /// Drain all decoded SSH events generated by incoming TCP bytes.
+    pub fn take_events(&mut self) -> Vec<SshEvent> {
+        core::mem::take(&mut self.events)
+    }
+
+    /// Feed incoming TCP bytes from the SSH client into the protocol engine.
+    pub fn feed_rx(&mut self, data: &[u8]) {
+        if self.phase == Phase::Closed || data.is_empty() {
+            return;
+        }
+        self.rx_buf.extend_from_slice(data);
+        if self.phase == Phase::AwaitBanner {
+            if let Some(pos) = self.rx_buf.iter().position(|&b| b == b'\n') {
+                let mut line = self.rx_buf[..pos].to_vec();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                self.rx_buf.drain(..=pos);
+                let Ok(banner) = core::str::from_utf8(&line) else {
+                    self.disconnect(2, "invalid banner");
+                    return;
+                };
+                if !banner.starts_with("SSH-2.0-") {
+                    self.disconnect(8, "SSH-2.0 required");
+                    return;
+                }
+                self.client_banner = String::from(banner);
+                self.phase = Phase::Kex;
+                self.server_kexinit = build_server_kexinit();
+                let kex = self.server_kexinit.clone();
+                self.send_packet(&kex);
+            } else if self.rx_buf.len() > 256 {
+                self.disconnect(2, "banner too long");
+                return;
+            }
+        }
+        while self.phase != Phase::AwaitBanner && self.phase != Phase::Closed {
+            let Some(payload) = self.try_pop_packet() else {
+                break;
+            };
+            self.handle_packet(&payload);
+        }
+    }
+
+    /// Send application output (`stdout`/`stderr`) on the active SSH session channel.
+    pub fn send_channel_data(&mut self, data: &[u8]) {
+        let Some(peer_ch) = self.peer_channel_id else {
+            return;
+        };
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(MAX_CHANNEL_PACKET as usize - 64);
+            let mut p = Vec::with_capacity(9 + chunk);
+            p.push(SSH_MSG_CHANNEL_DATA);
+            put_u32(&mut p, peer_ch);
+            put_str(&mut p, &data[off..off + chunk]);
+            self.send_packet(&p);
+            off += chunk;
+        }
+    }
+
+    /// Send `"exit-status"`, `SSH_MSG_CHANNEL_EOF`, and `SSH_MSG_CHANNEL_CLOSE` for the session.
+    pub fn send_exit_and_close(&mut self, exit_code: u32) {
+        let Some(peer_ch) = self.peer_channel_id.take() else {
+            return;
+        };
+        let mut exit_req = Vec::with_capacity(32);
+        exit_req.push(SSH_MSG_CHANNEL_REQUEST);
+        put_u32(&mut exit_req, peer_ch);
+        put_str(&mut exit_req, b"exit-status");
+        exit_req.push(0); // want_reply = false
+        put_u32(&mut exit_req, exit_code);
+        self.send_packet(&exit_req);
+
+        let mut eof = Vec::with_capacity(5);
+        eof.push(SSH_MSG_CHANNEL_EOF);
+        put_u32(&mut eof, peer_ch);
+        self.send_packet(&eof);
+
+        let mut close = Vec::with_capacity(5);
+        close.push(SSH_MSG_CHANNEL_CLOSE);
+        put_u32(&mut close, peer_ch);
+        self.send_packet(&close);
+    }
+
+    fn disconnect(&mut self, reason: u32, desc: &str) {
+        let mut p = Vec::with_capacity(16 + desc.len());
+        p.push(SSH_MSG_DISCONNECT);
+        put_u32(&mut p, reason);
+        put_str(&mut p, desc.as_bytes());
+        put_str(&mut p, b"");
+        self.send_packet(&p);
+        self.phase = Phase::Closed;
+        self.events.push(SshEvent::Disconnected);
+    }
+
+    fn send_packet(&mut self, payload: &[u8]) {
+        let seq = self.tx_seq;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        if let Some(ref cipher) = self.tx_cipher {
+            let wire = cipher.seal_packet(seq, payload);
+            self.tx_buf.extend_from_slice(&wire);
+        } else {
+            let mut pad_len = 8 - ((4 + 1 + payload.len()) % 8);
+            if pad_len < 4 {
+                pad_len += 8;
+            }
+            let pkt_len = (1 + payload.len() + pad_len) as u32;
+            self.tx_buf.extend_from_slice(&pkt_len.to_be_bytes());
+            self.tx_buf.push(pad_len as u8);
+            self.tx_buf.extend_from_slice(payload);
+            let start = self.tx_buf.len();
+            self.tx_buf.resize(start + pad_len, 0);
+            fill_random(&mut self.tx_buf[start..]);
+        }
+    }
+
+    fn try_pop_packet(&mut self) -> Option<Vec<u8>> {
+        if self.rx_buf.len() < 4 {
+            return None;
+        }
+        let seq = self.rx_seq;
+        if let Some(ref cipher) = self.rx_cipher {
+            let enc_len: [u8; 4] = self.rx_buf[0..4].try_into().ok()?;
+            let pkt_len = cipher.decrypt_len(seq, enc_len) as usize;
+            if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
+                self.disconnect(2, "bad encrypted packet length");
+                return None;
+            }
+            let total = 4 + pkt_len + 16;
+            if self.rx_buf.len() < total {
+                return None;
+            }
+            let wire: Vec<u8> = self.rx_buf.drain(..total).collect();
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+            match cipher.open_packet(seq, &wire) {
+                Some(p) => Some(p),
+                None => {
+                    self.disconnect(2, "MAC verification failed");
+                    None
+                }
+            }
+        } else {
+            let pkt_len = u32::from_be_bytes(self.rx_buf[0..4].try_into().ok()?) as usize;
+            if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
+                self.disconnect(2, "bad plaintext packet length");
+                return None;
+            }
+            let total = 4 + pkt_len;
+            if self.rx_buf.len() < total {
+                return None;
+            }
+            let raw: Vec<u8> = self.rx_buf.drain(..total).collect();
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+            let pad_len = raw[4] as usize;
+            if pad_len < 4 || 1 + pad_len > pkt_len {
+                self.disconnect(2, "bad padding length");
+                return None;
+            }
+            Some(raw[5..4 + pkt_len - pad_len].to_vec())
+        }
+    }
+
+    fn handle_packet(&mut self, payload: &[u8]) {
+        let Some(&msg_type) = payload.first() else {
+            return;
+        };
+        match msg_type {
+            SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_EXT_INFO | SSH_MSG_UNIMPLEMENTED => {}
+            SSH_MSG_DISCONNECT => {
+                self.phase = Phase::Closed;
+                self.events.push(SshEvent::Disconnected);
+            }
+            SSH_MSG_KEXINIT => {
+                self.client_kexinit = payload.to_vec();
+            }
+            SSH_MSG_KEX_ECDH_INIT => self.handle_kex_ecdh_init(&payload[1..]),
+            SSH_MSG_NEWKEYS => {
+                if let Some(c2s) = self.pending_c2s.take() {
+                    self.rx_cipher = Some(c2s);
+                }
+            }
+            SSH_MSG_SERVICE_REQUEST => {
+                let mut r = WireReader::new(&payload[1..]);
+                if let Some(svc) = r.read_str() {
+                    if svc == "ssh-userauth" {
+                        let mut rep = Vec::with_capacity(24);
+                        rep.push(SSH_MSG_SERVICE_ACCEPT);
+                        put_str(&mut rep, b"ssh-userauth");
+                        self.send_packet(&rep);
+                    } else {
+                        self.disconnect(7, "unsupported service");
+                    }
+                }
+            }
+            SSH_MSG_USERAUTH_REQUEST => self.handle_userauth(&payload[1..]),
+            SSH_MSG_GLOBAL_REQUEST => {
+                let mut r = WireReader::new(&payload[1..]);
+                let _ = r.read_str();
+                if r.read_u8() == Some(1) {
+                    self.send_packet(&[SSH_MSG_REQUEST_FAILURE]);
+                }
+            }
+            SSH_MSG_CHANNEL_OPEN => self.handle_channel_open(&payload[1..]),
+            SSH_MSG_CHANNEL_WINDOW_ADJUST => {}
+            SSH_MSG_CHANNEL_REQUEST => self.handle_channel_request(&payload[1..]),
+            SSH_MSG_CHANNEL_DATA => {
+                let mut r = WireReader::new(&payload[1..]);
+                if let (Some(ch), Some(data)) = (r.read_u32(), r.read_bytes()) {
+                    self.events.push(SshEvent::ChannelData {
+                        channel_id: ch,
+                        data: data.to_vec(),
+                    });
+                }
+            }
+            SSH_MSG_CHANNEL_EOF => {
+                let mut r = WireReader::new(&payload[1..]);
+                if let Some(ch) = r.read_u32() {
+                    self.events.push(SshEvent::ChannelEof { channel_id: ch });
+                }
+            }
+            SSH_MSG_CHANNEL_CLOSE => {
+                let mut r = WireReader::new(&payload[1..]);
+                if let Some(ch) = r.read_u32() {
+                    self.events.push(SshEvent::ChannelClose { channel_id: ch });
+                    if let Some(peer_ch) = self.peer_channel_id.take() {
+                        let mut rep = Vec::with_capacity(5);
+                        rep.push(SSH_MSG_CHANNEL_CLOSE);
+                        put_u32(&mut rep, peer_ch);
+                        self.send_packet(&rep);
+                    }
+                }
+            }
+            _ => {
+                let mut rep = Vec::with_capacity(5);
+                rep.push(SSH_MSG_UNIMPLEMENTED);
+                put_u32(&mut rep, self.rx_seq.wrapping_sub(1));
+                self.send_packet(&rep);
+            }
+        }
+    }
+
+    fn handle_kex_ecdh_init(&mut self, body: &[u8]) {
+        let mut r = WireReader::new(body);
+        let Some(q_c) = r.read_bytes() else {
+            self.disconnect(2, "bad KEX_ECDH_INIT");
+            return;
+        };
+        let Ok(client_pub) = PublicKey::from_sec1_bytes(q_c) else {
+            self.disconnect(3, "invalid P-256 client key");
+            return;
+        };
+
+        // Generate ephemeral P-256 server keypair using CSPRNG.
+        let mut eph_seed = [0u8; 32];
+        let server_eph = loop {
+            fill_random(&mut eph_seed);
+            if let Ok(sk) = SecretKey::from_bytes((&eph_seed).into()) {
+                break sk;
+            }
+        };
+        let q_s = server_eph.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let shared = diffie_hellman(server_eph.to_nonzero_scalar(), client_pub.as_affine());
+        let mut k_mpint = Vec::with_capacity(40);
+        put_mpint(&mut k_mpint, shared.raw_secret_bytes().as_slice());
+
+        let k_s = encode_host_key_blob(&self.cfg.host_key);
+
+        // Exchange hash H = SHA-256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K).
+        let mut hash_in = Vec::with_capacity(1024);
+        put_str(&mut hash_in, self.client_banner.as_bytes());
+        put_str(&mut hash_in, SERVER_BANNER.as_bytes());
+        put_str(&mut hash_in, &self.client_kexinit);
+        put_str(&mut hash_in, &self.server_kexinit);
+        put_str(&mut hash_in, &k_s);
+        put_str(&mut hash_in, q_c);
+        put_str(&mut hash_in, &q_s);
+        hash_in.extend_from_slice(&k_mpint);
+        let h_bytes: [u8; 32] = Sha256::digest(&hash_in).into();
+        let sid = *self.session_id.get_or_insert(h_bytes);
+
+        let Ok((r_be, s_be)) = self.cfg.host_key.sign_sha256_rs(&h_bytes) else {
+            self.disconnect(3, "host key sign failed");
+            return;
+        };
+        let mut rs_blob = Vec::with_capacity(80);
+        put_mpint(&mut rs_blob, &r_be);
+        put_mpint(&mut rs_blob, &s_be);
+        let mut sig_blob = Vec::with_capacity(128);
+        put_str(&mut sig_blob, b"ecdsa-sha2-nistp256");
+        put_str(&mut sig_blob, &rs_blob);
+
+        let mut reply = Vec::with_capacity(k_s.len() + q_s.len() + sig_blob.len() + 16);
+        reply.push(SSH_MSG_KEX_ECDH_REPLY);
+        put_str(&mut reply, &k_s);
+        put_str(&mut reply, &q_s);
+        put_str(&mut reply, &sig_blob);
+        self.send_packet(&reply);
+        self.send_packet(&[SSH_MSG_NEWKEYS]);
+
+        let c2s_raw = derive_ssh_key(&k_mpint, &h_bytes, b'C', &sid, 64);
+        let s2c_raw = derive_ssh_key(&k_mpint, &h_bytes, b'D', &sid, 64);
+        let c2s_arr: [u8; 64] = c2s_raw.try_into().unwrap();
+        let s2c_arr: [u8; 64] = s2c_raw.try_into().unwrap();
+        self.pending_c2s = Some(OpenSshChaChaPoly::from_64(&c2s_arr));
+        self.tx_cipher = Some(OpenSshChaChaPoly::from_64(&s2c_arr));
+    }
+
+    fn handle_userauth(&mut self, body: &[u8]) {
+        let mut r = WireReader::new(body);
+        let (Some(user), Some(service), Some(method)) = (r.read_str(), r.read_str(), r.read_str())
+        else {
+            self.send_auth_failure();
+            return;
+        };
+        if service != "ssh-connection" || user != self.cfg.allowed_user {
+            self.send_auth_failure();
+            return;
+        }
+        match method {
+            "password" => {
+                let _change = r.read_u8();
+                let Some(pw) = r.read_bytes() else {
+                    self.send_auth_failure();
+                    return;
+                };
+                let expected = self.cfg.password.as_bytes();
+                let ok = pw.len() == expected.len() && bool::from(pw.ct_eq(expected));
+                if ok {
+                    self.accept_auth(user);
+                } else {
+                    self.send_auth_failure();
+                }
+            }
+            "publickey" => {
+                let has_sig = r.read_u8().unwrap_or(0) != 0;
+                let (Some(alg), Some(pk_blob)) = (r.read_str(), r.read_bytes()) else {
+                    self.send_auth_failure();
+                    return;
+                };
+                if alg != "ecdsa-sha2-nistp256" {
+                    self.send_auth_failure();
+                    return;
+                }
+                let mut pr = WireReader::new(pk_blob);
+                let (Some(kalg), Some(curve), Some(q_bytes)) =
+                    (pr.read_str(), pr.read_str(), pr.read_bytes())
+                else {
+                    self.send_auth_failure();
+                    return;
+                };
+                if kalg != "ecdsa-sha2-nistp256"
+                    || curve != "nistp256"
+                    || !self.cfg.authorized_p256_keys.iter().any(|k| k.as_slice() == q_bytes)
+                {
+                    self.send_auth_failure();
+                    return;
+                }
+                if !has_sig {
+                    let mut pk_ok = Vec::with_capacity(64 + pk_blob.len());
+                    pk_ok.push(SSH_MSG_USERAUTH_PK_OK);
+                    put_str(&mut pk_ok, alg.as_bytes());
+                    put_str(&mut pk_ok, pk_blob);
+                    self.send_packet(&pk_ok);
+                    return;
+                }
+                let Some(sig_outer) = r.read_bytes() else {
+                    self.send_auth_failure();
+                    return;
+                };
+                let Some(sid) = self.session_id else {
+                    self.send_auth_failure();
+                    return;
+                };
+                let mut sr = WireReader::new(sig_outer);
+                let (Some(salg), Some(rs_bytes)) = (sr.read_str(), sr.read_bytes()) else {
+                    self.send_auth_failure();
+                    return;
+                };
+                if salg != "ecdsa-sha2-nistp256" {
+                    self.send_auth_failure();
+                    return;
+                }
+                let mut rsr = WireReader::new(rs_bytes);
+                let (Some(r_mp), Some(s_mp)) = (rsr.read_bytes(), rsr.read_bytes()) else {
+                    self.send_auth_failure();
+                    return;
+                };
+                let (Some(r_be), Some(s_be)) = (mpint_to_fixed32(r_mp), mpint_to_fixed32(s_mp))
+                else {
+                    self.send_auth_failure();
+                    return;
+                };
+                // Signed payload per RFC 4252 §7: string(session_id) || byte(50) || user || svc || "publickey" || true || alg || pk_blob
+                let mut signed = Vec::with_capacity(256 + pk_blob.len());
+                put_str(&mut signed, &sid);
+                signed.push(SSH_MSG_USERAUTH_REQUEST);
+                put_str(&mut signed, user.as_bytes());
+                put_str(&mut signed, service.as_bytes());
+                put_str(&mut signed, b"publickey");
+                signed.push(1);
+                put_str(&mut signed, alg.as_bytes());
+                put_str(&mut signed, pk_blob);
+                if verify_ecdsa_p256_sha256_rs(q_bytes, &signed, &r_be, &s_be) {
+                    self.accept_auth(user);
+                } else {
+                    self.send_auth_failure();
+                }
+            }
+            _ => self.send_auth_failure(),
+        }
+    }
+
+    fn accept_auth(&mut self, user: &str) {
+        self.authed = true;
+        self.phase = Phase::Authenticated;
+        self.send_packet(&[SSH_MSG_USERAUTH_SUCCESS]);
+        self.events.push(SshEvent::Authenticated {
+            username: String::from(user),
+        });
+    }
+
+    fn send_auth_failure(&mut self) {
+        let mut rep = Vec::with_capacity(32);
+        rep.push(SSH_MSG_USERAUTH_FAILURE);
+        put_str(&mut rep, b"publickey,password");
+        rep.push(0); // partial_success = false
+        self.send_packet(&rep);
+    }
+
+    fn handle_channel_open(&mut self, body: &[u8]) {
+        if !self.authed {
+            self.disconnect(2, "channel open before auth");
+            return;
+        }
+        let mut r = WireReader::new(body);
+        let (Some(kind), Some(sender_ch), Some(_init_win), Some(_max_pkt)) =
+            (r.read_str(), r.read_u32(), r.read_u32(), r.read_u32())
+        else {
+            return;
+        };
+        if kind != "session" || self.peer_channel_id.is_some() {
+            let mut fail = Vec::with_capacity(32);
+            fail.push(SSH_MSG_CHANNEL_OPEN_FAILURE);
+            put_u32(&mut fail, sender_ch);
+            put_u32(&mut fail, 3); // SSH_OPEN_UNKNOWN_CHANNEL_TYPE
+            put_str(&mut fail, b"only single session channel supported");
+            put_str(&mut fail, b"");
+            self.send_packet(&fail);
+            return;
+        }
+        self.peer_channel_id = Some(sender_ch);
+        let mut ok = Vec::with_capacity(17);
+        ok.push(SSH_MSG_CHANNEL_OPEN_CONFIRMATION);
+        put_u32(&mut ok, sender_ch);
+        put_u32(&mut ok, 0); // local channel id = 0
+        put_u32(&mut ok, DEFAULT_WINDOW);
+        put_u32(&mut ok, MAX_CHANNEL_PACKET);
+        self.send_packet(&ok);
+    }
+
+    fn handle_channel_request(&mut self, body: &[u8]) {
+        let mut r = WireReader::new(body);
+        let (Some(ch), Some(req_type), Some(want_reply)) = (r.read_u32(), r.read_str(), r.read_u8())
+        else {
+            return;
+        };
+        let Some(peer_ch) = self.peer_channel_id else {
+            return;
+        };
+        let ok = match req_type {
+            "pty-req" | "env" | "window-change" => true,
+            "exec" => {
+                if let Some(cmd) = r.read_str() {
+                    self.events.push(SshEvent::Exec {
+                        channel_id: ch,
+                        command: String::from(cmd),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            "shell" => {
+                self.events.push(SshEvent::Shell { channel_id: ch });
+                true
+            }
+            _ => false,
+        };
+        if want_reply != 0 {
+            let mut rep = Vec::with_capacity(5);
+            rep.push(if ok {
+                SSH_MSG_CHANNEL_SUCCESS
+            } else {
+                SSH_MSG_CHANNEL_FAILURE
+            });
+            put_u32(&mut rep, peer_ch);
+            self.send_packet(&rep);
+        }
+    }
+}
