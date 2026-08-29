@@ -1,0 +1,12 @@
+[package]
+name = "corgos_pkg"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+corgos_elf_posix.workspace = true
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["xz", "optimization"] }
+ruzstd = { version = "0.8", default-features = false }
+sha2 = { version = "0.11", default-features = false }
