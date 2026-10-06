@@ -1,0 +1,890 @@
+//! Userspace POSIX client library (`libposix`).
+//!
+//! Wraps IPC calls to `posixd` over the process's PID-badged `CAP_POSIX_ENDPOINT`
+//! capability. Bulk payloads (paths, file data, stat/dirent arrays, socket buffers)
+//! are exchanged through a lazily allocated 64 KiB shared-memory scratch window
+//! (`SHM`) serialized by a spin mutex.
+//!
+//! Limitations: `SHM` is global per address space so concurrent calls serialize on
+//! its lock; single-call `read`/`sendto`/`recvfrom` payloads are capped at 64 KiB
+//! (while `write` loops in 64 KiB chunks); and `poll` supports at most 32 descriptors.
+
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Write};
+use corgos_abi::cap::{CapId, CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE};
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::posix::*;
+use corgos_abi::vm::VmPerms;
+use libcorgo::{heap, sys};
+use spin::Mutex;
+
+struct ShmScratch {
+    cap: CapId,
+    va: u64,
+}
+
+static SHM: Mutex<Option<ShmScratch>> = Mutex::new(None);
+
+#[inline]
+fn posix_msg(op: PosixOp) -> IpcMsg {
+    IpcMsg {
+        tag: op as u64,
+        ..IpcMsg::default()
+    }
+}
+
+const SHM_PAGES: usize = 16;
+const SHM_BYTES: usize = SHM_PAGES * 4096; // 64 KiB bulk IPC window
+
+/// Safe exclusive handle to the per-process 64 KiB IPC shared-memory scratch buffer.
+struct ShmBuf<'a> {
+    cap: CapId,
+    bytes: &'a mut [u8; SHM_BYTES],
+}
+
+impl ShmBuf<'_> {
+    fn write_bytes(&mut self, src: &[u8]) -> usize {
+        let n = src.len().min(self.bytes.len());
+        self.bytes[..n].copy_from_slice(&src[..n]);
+        n
+    }
+
+    fn write_path(&mut self, path: &str) -> usize {
+        let b = path.as_bytes();
+        let n = b.len().min(4095);
+        self.bytes[..n].copy_from_slice(&b[..n]);
+        n
+    }
+
+    fn read_pod<T: Copy>(&self) -> T {
+        assert!(core::mem::size_of::<T>() <= self.bytes.len());
+        // SAFETY: `self.bytes` is a 4 KiB-aligned, exclusively borrowed, initialized page large
+        // enough for `T`, and `T` is a plain-old-data ABI struct (`PosixStat`, etc.).
+        unsafe { core::ptr::read_unaligned(self.bytes.as_ptr() as *const T) }
+    }
+
+    fn read_pod_vec<T: Copy>(&self, count: usize) -> Vec<T> {
+        let max_cnt = self.bytes.len() / core::mem::size_of::<T>();
+        let cnt = count.min(max_cnt);
+        let mut out = Vec::with_capacity(cnt);
+        for i in 0..cnt {
+            let off = i * core::mem::size_of::<T>();
+            // SAFETY: `off + size_of::<T>() <= self.bytes.len()` and `T` is `#[repr(C)]` POD.
+            out.push(unsafe { core::ptr::read_unaligned(self.bytes.as_ptr().add(off) as *const T) });
+        }
+        out
+    }
+
+    fn write_pod_slice<T: Copy>(&mut self, items: &[T]) -> usize {
+        let max_cnt = self.bytes.len() / core::mem::size_of::<T>();
+        let cnt = items.len().min(max_cnt);
+        for (i, item) in items.iter().take(cnt).enumerate() {
+            let off = i * core::mem::size_of::<T>();
+            // SAFETY: `off + size_of::<T>() <= self.bytes.len()` and `self.bytes` is exclusively owned.
+            unsafe { core::ptr::write_unaligned(self.bytes.as_mut_ptr().add(off) as *mut T, *item) };
+        }
+        cnt
+    }
+
+    fn read_pod_into<T: Copy>(&self, dst: &mut [T]) {
+        let max_cnt = self.bytes.len() / core::mem::size_of::<T>();
+        for (i, slot) in dst.iter_mut().take(max_cnt).enumerate() {
+            let off = i * core::mem::size_of::<T>();
+            // SAFETY: `off + size_of::<T>() <= self.bytes.len()` and `T` is `#[repr(C)]` POD.
+            *slot = unsafe { core::ptr::read_unaligned(self.bytes.as_ptr().add(off) as *const T) };
+        }
+    }
+}
+
+fn with_shm<R>(f: impl FnOnce(&mut ShmBuf<'_>) -> R) -> R {
+    let mut g = SHM.lock();
+    if g.is_none() {
+        let (cap, _) = sys::frame_alloc(SHM_PAGES).expect("libposix shm alloc");
+        let va = heap::reserve_va_range(SHM_BYTES as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            cap,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            SHM_PAGES as u64,
+        )
+        .expect("libposix shm map");
+        *g = Some(ShmScratch { cap, va });
+    }
+    let s = g.as_ref().unwrap();
+    // SAFETY: `s.va` points to a mapped `SHM_BYTES` (64 KiB) read/write zero-initialized buffer
+    // owned by `SHM`, and holding `SHM.lock()` guarantees exclusive access for the duration of `f`.
+    let bytes = unsafe { &mut *(s.va as *mut [u8; SHM_BYTES]) };
+    let mut shm = ShmBuf { cap: s.cap, bytes };
+    f(&mut shm)
+}
+
+/// Parse standard POSIX initial stack `(argc, argv[])` passed via `arg0` (`init_sp`).
+pub fn read_args(init_sp: u64) -> Vec<String> {
+    if init_sp == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // SAFETY: When non-zero, `init_sp` is the kernel/posixd-constructed POSIX initial stack
+    // layout (`argc: u64`, followed by `argc` NUL-terminated C string pointers).
+    unsafe {
+        let argc = *(init_sp as *const u64) as usize;
+        let argv = (init_sp + 8) as *const u64;
+        for i in 0..argc.min(256) {
+            let ptr = *argv.add(i) as *const u8;
+            if ptr.is_null() {
+                break;
+            }
+            let mut len = 0usize;
+            while len < 65536 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = core::slice::from_raw_parts(ptr, len);
+            if let Ok(s) = core::str::from_utf8(slice) {
+                out.push(String::from(s));
+            }
+        }
+    }
+    out
+}
+
+pub fn getpid() -> u32 {
+    let req = posix_msg(PosixOp::GetPid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(0, |r| r.words[0] as u32)
+}
+
+pub fn getppid() -> u32 {
+    let req = posix_msg(PosixOp::GetPPid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(0, |r| r.words[0] as u32)
+}
+
+pub fn getcwd() -> String {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::GetCwd);
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
+            return String::from("/");
+        };
+        let n = (rep.words[0] as usize).min(4096);
+        String::from(core::str::from_utf8(&shm.bytes[..n]).unwrap_or("/"))
+    })
+}
+
+pub fn chdir(path: &str) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Chdir);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn open(path: &str, flags: u32, mode: u32) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Open);
+        req.words[0] = n as u64;
+        req.words[1] = flags as u64;
+        req.words[2] = mode as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn close(fd: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Close);
+    req.words[0] = fd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn read(fd: i32, buf: &mut [u8]) -> isize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let chunk = buf.len().min(SHM_BYTES);
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::Read);
+        req.words[0] = fd as u64;
+        req.words[1] = chunk as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
+            return -EIO as isize;
+        };
+        let n = rep.words[0] as i64;
+        if n > 0 {
+            let take = (n as usize).min(chunk);
+            buf[..take].copy_from_slice(&shm.bytes[..take]);
+            take as isize
+        } else {
+            n as isize
+        }
+    })
+}
+
+pub fn write(fd: i32, buf: &[u8]) -> isize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    while total < buf.len() {
+        let chunk = (buf.len() - total).min(SHM_BYTES);
+        let res = with_shm(|shm| {
+            shm.write_bytes(&buf[total..total + chunk]);
+            let mut req = posix_msg(PosixOp::Write);
+            req.words[0] = fd as u64;
+            req.words[1] = chunk as u64;
+            req.caps[0] = shm.cap;
+            req.cap_count = 1;
+            sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO as isize, |r| r.words[0] as i64 as isize)
+        });
+        if res <= 0 {
+            return if total > 0 { total as isize } else { res };
+        }
+        total += res as usize;
+    }
+    total as isize
+}
+
+pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    let mut req = posix_msg(PosixOp::Lseek);
+    req.words[0] = fd as u64;
+    req.words[1] = offset as u64;
+    req.words[2] = whence as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO as i64, |r| r.words[0] as i64)
+}
+
+pub fn dup(fd: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Dup);
+    req.words[0] = fd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn dup2(oldfd: i32, newfd: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Dup2);
+    req.words[0] = oldfd as u64;
+    req.words[1] = newfd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn pipe() -> Result<(i32, i32), i32> {
+    let req = posix_msg(PosixOp::Pipe);
+    let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    let rc = rep.words[0] as i64 as i32;
+    if rc < 0 {
+        Err(rc)
+    } else {
+        Ok((rep.words[1] as i32, rep.words[2] as i32))
+    }
+}
+
+pub fn stat(path: &str) -> Result<PosixStat, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Stat);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            return Err(rc);
+        }
+        Ok(shm.read_pod::<PosixStat>())
+    })
+}
+
+pub fn mkdir(path: &str, mode: u32) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Mkdir);
+        req.words[0] = n as u64;
+        req.words[1] = mode as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn unlink(path: &str) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Unlink);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn rmdir(path: &str) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Rmdir);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+fn two_path_op(op: PosixOp, p1: &str, p2: &str) -> i32 {
+    with_shm(|shm| {
+        let mut buf = Vec::with_capacity(p1.len() + 1 + p2.len());
+        buf.extend_from_slice(p1.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(p2.as_bytes());
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(op);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn symlink(target: &str, linkpath: &str) -> i32 {
+    two_path_op(PosixOp::Symlink, linkpath, target)
+}
+
+pub fn link(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::Link, oldpath, newpath)
+}
+
+pub fn rename(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::Rename, oldpath, newpath)
+}
+
+pub fn readlink(path: &str) -> Result<String, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::ReadLink);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let got = rep.words[0] as i64;
+        if got < 0 {
+            return Err(got as i32);
+        }
+        let len = (got as usize).min(4096);
+        Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
+    })
+}
+
+pub fn chmod(path: &str, mode: u32) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Chmod);
+        req.words[0] = n as u64;
+        req.words[1] = mode as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn truncate(path: &str, size: u64) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Truncate);
+        req.words[0] = n as u64;
+        req.words[1] = size;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn sync() -> i32 {
+    let req = posix_msg(PosixOp::Sync);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn dns_resolve(host: &str) -> Result<u32, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(host);
+        let mut req = posix_msg(PosixOp::DnsResolve);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let raw = rep.words[0] as i64;
+        if raw < 0 {
+            Err(raw as i32)
+        } else {
+            Ok(rep.words[0] as u32)
+        }
+    })
+}
+
+pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::GetDents);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let cnt = rep.words[0] as i64;
+        if cnt < 0 {
+            return Err(cnt as i32);
+        }
+        Ok(shm.read_pod_vec::<PosixDirent>(cnt as usize))
+    })
+}
+
+pub fn poll(fds: &mut [PollFd]) -> i32 {
+    let nfds = fds.len().min(32);
+    with_shm(|shm| {
+        let written = shm.write_pod_slice(&fds[..nfds]);
+        let mut req = posix_msg(PosixOp::Poll);
+        req.words[0] = written as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
+            return -EIO;
+        };
+        shm.read_pod_into(&mut fds[..written]);
+        rep.words[0] as i64 as i32
+    })
+}
+
+pub fn isatty(fd: i32) -> bool {
+    let mut req = posix_msg(PosixOp::Isatty);
+    req.words[0] = fd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
+}
+
+/// Fork the calling process via `posixd` and `SYS_THREAD_FORK`:
+/// 1. Registers a child PID and cloned FD table in `posixd`, receiving a badged endpoint cap.
+/// 2. Tears down the local `SHM` mapping so parent and child do not share a scratch buffer.
+/// 3. Calls `sys::thread_fork`, which clones the address space, CSpace, and trap frame,
+///    installs `child_ep` at `CAP_POSIX_ENDPOINT`, and schedules the child on `target_cpu`
+///    (returning `0` in the child and the child PID in the parent).
+pub fn fork() -> i32 {
+    let req = posix_msg(PosixOp::Fork);
+    let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
+        return -ENOMEM;
+    };
+    let child_pid = rep.words[0] as i64 as i32;
+    if child_pid <= 0 || rep.cap_count == 0 {
+        return child_pid;
+    }
+    let target_cpu = rep.words[1] as u32;
+    let child_ep = rep.caps[0];
+
+    // Unmap the local SHM cache before forking so the child allocates its own buffer.
+    {
+        let mut g = SHM.lock();
+        if let Some(s) = g.take() {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64);
+            let _ = sys::cap_delete(s.cap);
+        }
+    }
+
+    // Clone address space, CSpace, and trap frame, replacing `CAP_POSIX_ENDPOINT` with `child_ep` in the child.
+    let res = sys::thread_fork(child_ep, CAP_POSIX_ENDPOINT, target_cpu);
+    match res {
+        Ok(0) => 0, // Child path: kernel already replaced `CAP_POSIX_ENDPOINT` and removed the source slot.
+        Ok(_) => {
+            let _ = sys::cap_delete(child_ep);
+            child_pid
+        }
+        Err(_) => {
+            let _ = sys::cap_delete(child_ep);
+            -ENOMEM
+        }
+    }
+}
+
+pub fn execve(path: &str, args: &[&str]) -> i32 {
+    let rc = with_shm(|shm| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+        for a in args {
+            buf.extend_from_slice(a.as_bytes());
+            buf.push(0);
+        }
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::ExecVe);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    });
+    if rc >= 0 {
+        sys::thread_exit(0);
+    }
+    rc
+}
+
+pub fn exit(code: i32) -> ! {
+    let mut req = posix_msg(PosixOp::Exit);
+    req.words[0] = code as u64;
+    let _ = sys::ipc_call(CAP_POSIX_ENDPOINT, &req);
+    sys::thread_exit(code)
+}
+
+pub fn waitpid(pid: i32, options: i32) -> Result<(u32, i32), i32> {
+    let mut req = posix_msg(PosixOp::WaitPid);
+    req.words[0] = pid as i64 as u64;
+    req.words[1] = options as u64;
+    let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    let r = rep.words[0] as i64 as i32;
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok((r as u32, rep.words[1] as i32))
+    }
+}
+
+pub fn kill(pid: u32, sig: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Kill);
+    req.words[0] = pid as u64;
+    req.words[1] = sig as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn socket(domain: u16, sock_type: i32, proto: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Socket);
+    req.words[0] = domain as u64;
+    req.words[1] = sock_type as u64;
+    req.words[2] = proto as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn bind(fd: i32, ip_be: u32, port: u16) -> i32 {
+    let mut req = posix_msg(PosixOp::Bind);
+    req.words[0] = fd as u64;
+    req.words[1] = ip_be as u64;
+    req.words[2] = port as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn listen(fd: i32, backlog: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Listen);
+    req.words[0] = fd as u64;
+    req.words[1] = backlog as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn accept(fd: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Accept);
+    req.words[0] = fd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn connect(fd: i32, ip_be: u32, port: u16) -> i32 {
+    let mut req = posix_msg(PosixOp::Connect);
+    req.words[0] = fd as u64;
+    req.words[1] = ip_be as u64;
+    req.words[2] = port as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn sendto(fd: i32, data: &[u8], ip_be: u32, port: u16) -> isize {
+    with_shm(|shm| {
+        let n = shm.write_bytes(data);
+        let mut req = posix_msg(PosixOp::SendTo);
+        req.words[0] = fd as u64;
+        req.words[1] = n as u64;
+        req.words[2] = ip_be as u64;
+        req.words[3] = port as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO as isize, |r| r.words[0] as i64 as isize)
+    })
+}
+
+pub fn recvfrom(fd: i32, buf: &mut [u8]) -> Result<(usize, u32, u16), i32> {
+    let max_len = buf.len().min(SHM_BYTES);
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::RecvFrom);
+        req.words[0] = fd as u64;
+        req.words[1] = max_len as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let n = rep.words[0] as i64;
+        if n < 0 {
+            return Err(n as i32);
+        }
+        let take = (n as usize).min(max_len);
+        buf[..take].copy_from_slice(&shm.bytes[..take]);
+        Ok((take, rep.words[1] as u32, rep.words[2] as u16))
+    })
+}
+
+pub fn net_info() -> (u32, u64, u64, u64, bool) {
+    let req = posix_msg(PosixOp::NetInfo);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => (r.words[0] as u32, r.words[1], r.words[2], r.words[3], r.words[4] != 0),
+        Err(_) => (0, 0, 0, 0, false),
+    }
+}
+
+pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
+    let mut req = posix_msg(PosixOp::NetPing);
+    req.words[0] = dst_ip_be as u64;
+    req.words[1] = seq as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
+}
+
+pub fn mmap_anon(pages: usize, perms: VmPerms) -> Result<u64, i32> {
+    let (cap, _) = sys::frame_alloc(pages).map_err(|_| -ENOMEM)?;
+    let va = heap::reserve_va_range((pages * 4096) as u64);
+    let res = sys::vm_map(CAP_SELF_ASPACE, cap, va, perms, pages as u64);
+    let _ = sys::cap_delete(cap);
+    res.map(|()| va).map_err(|_| -EACCES)
+}
+
+pub fn munmap(va: u64, pages: usize) -> i32 {
+    sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64).map_or(-EINVAL, |()| 0)
+}
+
+pub fn clock_gettime(clk_id: i32) -> Timespec {
+    let ns = if clk_id == CLOCK_REALTIME {
+        sys::clock_realtime_ns()
+    } else {
+        sys::clock_ns()
+    };
+    Timespec {
+        tv_sec: (ns / 1_000_000_000) as i64,
+        tv_nsec: (ns % 1_000_000_000) as i64,
+    }
+}
+
+pub fn clock_snapshot() -> corgos_abi::time::RealtimeClockSnapshot {
+    sys::clock_realtime_snapshot()
+}
+
+pub fn ntp_sync(server: &str) -> Result<corgos_abi::time::RealtimeClockSnapshot, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(server);
+        let mut req = posix_msg(PosixOp::NtpSync);
+        req.words[0] = n as u64;
+        req.words[1] = 0;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(sys::clock_realtime_snapshot())
+        }
+    })
+}
+
+pub fn jail_create(
+    name: &str,
+    root_path: &str,
+    limits: &corgos_abi::jail::JailRlimits,
+) -> Result<u32, i32> {
+    with_shm(|shm| {
+        let lim_sz = core::mem::size_of::<corgos_abi::jail::JailRlimits>();
+        let mut buf = Vec::with_capacity(lim_sz + name.len() + 1 + root_path.len() + 1);
+        // SAFETY: `JailRlimits` is `#[repr(C)]` POD with no uninitialized padding.
+        let lim_bytes = unsafe {
+            core::slice::from_raw_parts(limits as *const corgos_abi::jail::JailRlimits as *const u8, lim_sz)
+        };
+        buf.extend_from_slice(lim_bytes);
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(root_path.as_bytes());
+        buf.push(0);
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::JailCreate);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 { Err(rc) } else { Ok(rc as u32) }
+    })
+}
+
+pub fn jail_set_limits(
+    name: &str,
+    limits: &corgos_abi::jail::JailRlimits,
+) -> Result<u32, i32> {
+    with_shm(|shm| {
+        let lim_sz = core::mem::size_of::<corgos_abi::jail::JailRlimits>();
+        let mut buf = Vec::with_capacity(lim_sz + name.len() + 1);
+        // SAFETY: `JailRlimits` is `#[repr(C)]` POD with no uninitialized padding.
+        let lim_bytes = unsafe {
+            core::slice::from_raw_parts(limits as *const corgos_abi::jail::JailRlimits as *const u8, lim_sz)
+        };
+        buf.extend_from_slice(lim_bytes);
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::JailSetLimits);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 { Err(rc) } else { Ok(rc as u32) }
+    })
+}
+
+pub fn jail_set_filter(
+    name: &str,
+    policy: &corgos_abi::jail::JailFilterPolicy,
+) -> Result<u32, i32> {
+    with_shm(|shm| {
+        let pol_sz = core::mem::size_of::<corgos_abi::jail::JailFilterPolicy>();
+        let mut buf = Vec::with_capacity(pol_sz + name.len() + 1);
+        // SAFETY: `JailFilterPolicy` is `#[repr(C)]` POD with no uninitialized padding.
+        let pol_bytes = unsafe {
+            core::slice::from_raw_parts(
+                policy as *const corgos_abi::jail::JailFilterPolicy as *const u8,
+                pol_sz,
+            )
+        };
+        buf.extend_from_slice(pol_bytes);
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::JailSetFilter);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 { Err(rc) } else { Ok(rc as u32) }
+    })
+}
+
+pub fn jail_get_filter(name: &str) -> Result<corgos_abi::jail::JailFilterPolicy, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(name);
+        let mut req = posix_msg(PosixOp::JailGetFilter);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(shm.read_pod::<corgos_abi::jail::JailFilterPolicy>())
+        }
+    })
+}
+
+pub fn jail_stat(name: &str) -> Result<corgos_abi::jail::JailInfo, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(name);
+        let mut req = posix_msg(PosixOp::JailStat);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(shm.read_pod::<corgos_abi::jail::JailInfo>())
+        }
+    })
+}
+
+pub fn jail_list() -> Result<Vec<corgos_abi::jail::JailInfo>, i32> {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::JailList);
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let cnt = rep.words[0] as i64;
+        if cnt < 0 {
+            Err(cnt as i32)
+        } else {
+            Ok(shm.read_pod_vec::<corgos_abi::jail::JailInfo>(cnt as usize))
+        }
+    })
+}
+
+pub fn jail_exec(name: &str, virt_cmd: &str, args: &[&str]) -> i32 {
+    let rc = with_shm(|shm| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(virt_cmd.as_bytes());
+        buf.push(0);
+        for a in args {
+            buf.extend_from_slice(a.as_bytes());
+            buf.push(0);
+        }
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::JailExec);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    });
+    if rc >= 0 {
+        sys::thread_exit(0);
+    }
+    rc
+}
+
+pub fn nanosleep(ns: u64) {
+    sys::thread_sleep_ns(ns);
+}
+
+pub fn read_file_to_string(path: &str) -> Result<String, i32> {
+    let fd = open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let n = read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    close(fd);
+    Ok(String::from(core::str::from_utf8(&out).unwrap_or("")))
+}
+
+pub struct StdoutWriter;
+
+impl Write for StdoutWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        write(1, s.as_bytes());
+        Ok(())
+    }
+}
+
+pub fn _print(args: fmt::Arguments<'_>) {
+    let _ = StdoutWriter.write_fmt(args);
+}
+
+#[macro_export]
+macro_rules! pprint {
+    ($($arg:tt)*) => ($crate::_print(format_args!($($arg)*)));
+}
+
+#[macro_export]
+macro_rules! pprintln {
+    () => ($crate::pprint!("\n"));
+    ($($arg:tt)*) => ($crate::pprint!("{}\n", format_args!($($arg)*)));
+}

@@ -1,0 +1,159 @@
+//! Linux ELF64 syscall personality dispatcher for confined guest processes (`x86_64` and `aarch64`).
+//!
+//! Receives reflected Linux syscalls on `posixd`'s `linux_ep` (bound per address space via
+//! `SYS_PERSONALITY_BIND`) and delegates them to `mem`, `proc`, `fs`, and `net`. Guest
+//! address spaces hold no CorgOS capabilities and have all filesystem paths confined to
+//! their jail root (default `/linux`).
+//!
+//! Limitations: implements the Linux syscall subset needed by common toolchains and CLI
+//! utilities; unsupported syscalls log once and return `-ENOSYS`.
+
+mod fs;
+mod mem;
+mod net;
+mod proc;
+
+use crate::posix_state::PosixState;
+use corgos_abi::cap::CapId;
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::posix::ENOSYS;
+use corgos_elf_posix::linux_abi::{decode_linux_syscall, LinuxArch, LinuxSyscall};
+use libcorgo::{sys, uprintln};
+
+/// Primary Linux ELF64 syscall reflection dispatcher invoked by `posixd`.
+pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
+    let pid = (msg.badge & 0xFFFF_FFFF) as u32;
+    let caller_tid = (msg.badge >> 32) as u32;
+    let aspace = st.procs.get(&pid).and_then(|p| p.aspace_cap).unwrap_or(0);
+    st.pending_bw_delay_ns = 0;
+    // Synthetic kernel fault notification (`tag == u64::MAX`): exit the guest group and wake any parent `wait4`.
+    if msg.tag == u64::MAX {
+        proc::handle_linux_exit(st, pid, caller_tid, aspace, msg.words[0] as i32, true, reply_cap);
+        return;
+    }
+    let arch = if cfg!(target_arch = "x86_64") {
+        LinuxArch::X86_64
+    } else {
+        LinuxArch::Aarch64
+    };
+    let sc = decode_linux_syscall(arch, msg.tag);
+    let [a0, a1, a2, a3, _, _] = msg.words;
+
+    // 1. Syscalls that may defer reply or terminate the calling thread (`read`, `execve`, `wait4`, `futex`, `exit`).
+    match sc {
+        LinuxSyscall::Read => {
+            if let Some(r) = fs::handle_linux_read(
+                st,
+                pid,
+                aspace,
+                a0 as usize,
+                a1,
+                a2 as usize,
+                reply_cap,
+            ) {
+                finish_reply(st, reply_cap, r);
+            }
+            return;
+        }
+        LinuxSyscall::ExecVe => {
+            if let Some(err) = proc::handle_linux_execve(st, pid, aspace, msg.words, reply_cap) {
+                reply_i64(reply_cap, err);
+            }
+            return;
+        }
+        LinuxSyscall::Wait4 => {
+            if let Some(r) = proc::handle_linux_wait4(
+                st,
+                pid,
+                aspace,
+                a0 as i64 as i32,
+                a1,
+                a2,
+                reply_cap,
+            ) {
+                reply_i64(reply_cap, r);
+            }
+            return;
+        }
+        LinuxSyscall::WaitId => {
+            // Map `waitid(idtype, id, infop, options)` for `P_PID` (1) or `P_ALL` (0) onto `wait4` (does not populate `siginfo_t`).
+            let target = if a0 == 1 { a1 as i32 } else { -1 };
+            if let Some(r) = proc::handle_linux_wait4(st, pid, aspace, target, 0, a3, reply_cap) {
+                reply_i64(reply_cap, if r > 0 { 0 } else { r });
+            }
+            return;
+        }
+        LinuxSyscall::Futex => {
+            if let Some(r) = proc::handle_linux_futex(st, aspace, msg.words, reply_cap) {
+                reply_i64(reply_cap, r);
+            }
+            return;
+        }
+        LinuxSyscall::Exit | LinuxSyscall::ExitGroup => {
+            proc::handle_linux_exit(
+                st,
+                pid,
+                caller_tid,
+                aspace,
+                a0 as i32,
+                sc == LinuxSyscall::ExitGroup,
+                reply_cap,
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    // 2. Synchronous memory, process, filesystem, and network handlers.
+    let ret: i64 = match sc {
+        LinuxSyscall::Brk => mem::handle_linux_brk(st, pid, aspace, a0),
+        LinuxSyscall::Mmap => mem::handle_linux_mmap(st, pid, aspace, msg.words),
+        LinuxSyscall::Mprotect => mem::handle_linux_mprotect(aspace, a0, a1, a2 as i32),
+        LinuxSyscall::Munmap => mem::handle_linux_munmap(aspace, a0, a1),
+        LinuxSyscall::Mremap => mem::handle_linux_mremap(st, pid, aspace, msg.words),
+        LinuxSyscall::Madvise => mem::handle_linux_madvise(aspace, a0, a1, a2),
+        LinuxSyscall::Mincore => mem::handle_linux_mincore(aspace, a0, a1, a2),
+        LinuxSyscall::Msync => 0,
+        LinuxSyscall::Fork | LinuxSyscall::Vfork => {
+            proc::handle_linux_clone(st, arch, pid, caller_tid, aspace, [0; 6])
+        }
+        LinuxSyscall::Clone => {
+            proc::handle_linux_clone(st, arch, pid, caller_tid, aspace, msg.words)
+        }
+        LinuxSyscall::Unknown(nr) => {
+            if st.warned_syscalls.insert(nr) {
+                uprintln!("[linux-jail] unimplemented syscall nr={nr} (pid={pid}) -> -ENOSYS");
+            }
+            -ENOSYS as i64
+        }
+        _ => fs::handle_linux_io_and_fds(st, pid, aspace, sc, msg.words)
+            .or_else(|| fs::handle_linux_path_ops(st, arch, pid, aspace, sc, msg.words))
+            .or_else(|| proc::handle_linux_proc_misc(st, arch, pid, caller_tid, aspace, sc, msg.words))
+            .or_else(|| net::handle_linux_net(st, pid, aspace, sc, msg.words))
+            .unwrap_or(-ENOSYS as i64),
+    };
+
+    finish_reply(st, reply_cap, ret);
+}
+
+#[inline]
+fn finish_reply(st: &mut PosixState, reply_cap: CapId, val: i64) {
+    let delay = st.pending_bw_delay_ns;
+    st.pending_bw_delay_ns = 0;
+    if delay > 0 {
+        st.deferred_io.push(crate::posix_state::DeferredIo::LinuxDelayReply {
+            reply_cap,
+            wake_ns: sys::clock_ns().saturating_add(delay),
+            ret_val: val,
+        });
+    } else {
+        reply_i64(reply_cap, val);
+    }
+}
+
+#[inline]
+fn reply_i64(reply_cap: CapId, val: i64) {
+    let mut reply = IpcMsg::default();
+    reply.words[0] = val as u64;
+    let _ = sys::ipc_reply(reply_cap, &reply);
+}

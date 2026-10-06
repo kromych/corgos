@@ -1,0 +1,1965 @@
+//! Core process, file-descriptor, pipe, ELF64 loader, and deferred-I/O state for `posixd`.
+//!
+//! Holds the runtime tables shared between native `libposix` IPC handlers (`bin/posixd.rs`)
+//! and the Linux syscall personality (`linux_jail/`): process entries, open file
+//! descriptions, pipes, socket metadata, futex wait queues, jail quotas/filters,
+//! symlink and parsed-ELF caches, and `vfsd` shared-memory IPC helpers.
+//!
+//! Limitations: each process is limited to `MAX_FDS` (256) open descriptors; pipes buffer
+//! up to 2 MiB in memory; and unlinked-while-open files are snapshotted into memory up to
+//! 16 MiB instead of relying on on-disk orphan inodes.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use corgos_abi::cap::{
+    CapId, CapKind, CapRights, CAP_NULL, CAP_PERF_READER, CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE,
+};
+use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::posix::*;
+use corgos_abi::vm::{
+    VmPerms, PAGE_SIZE, USER_MMAP_BASE, USER_STACK_PAGES, USER_STACK_TOP,
+};
+use corgos_elf_posix::elf_loader::{
+    build_initial_stack_pages, extract_interp_path, plan_elf64_load, LoadedElfPlan,
+};
+use corgos_elf_posix::jail::{
+    is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
+};
+use corgos_elf_posix::linux_abi::*;
+use crate::jail_mgr::JailManager;
+use crate::{serial_ep_for_tty, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP};
+use libcorgo::{heap, sys};
+
+pub const MAX_FDS: usize = 256;
+pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
+pub const IPC_SHM_MAX: usize = 65536;
+pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
+const ENOEXEC_OR_INVAL: i32 = 8; // `ENOEXEC`
+
+#[derive(Clone)]
+pub enum FdKind {
+    SerialTty(u8),
+    NullDev,
+    ZeroDev,
+    RandomDev,
+    VirtualFile { content: Vec<u8>, offset: usize },
+    /// Handle into `PosixState::open_files` (shared across `fork`/`dup`/`dup2` per POSIX).
+    VfsFile(u32),
+    PipeRead(u32),
+    PipeWrite(u32),
+    Socket(u32),
+}
+
+/// Shared POSIX Open File Description (`struct file`) referenced by one or more FDs across processes.
+pub struct OpenFileDesc {
+    pub path: String,
+    pub offset: usize,
+    pub flags: u32,
+    pub refs: usize,
+    /// When unlinked while still open (`tmpfile()`, shell here-docs), holds the live file payload
+    /// in memory until the final referencing FD closes.
+    pub unlinked_data: Option<Vec<u8>>,
+}
+
+pub struct ThreadMeta {
+    pub tid: u32,
+    pub pid: u32,
+    pub clear_child_tid: u64,
+}
+
+pub struct PendingFutex {
+    pub reply_cap: CapId,
+    pub deadline_ns: u64,
+}
+
+pub struct PendingPipeRead {
+    pub pid: u32,
+    pub reply_cap: CapId,
+    pub shm_cap: CapId,
+    pub max_len: usize,
+    /// When set, deliver pipe bytes directly to a foreign Linux guest VA via `sys::vm_write`.
+    pub linux_dst: Option<(CapId, u64)>,
+}
+
+pub struct Pipe {
+    pub buf: VecDeque<u8>,
+    pub readers: usize,
+    pub writers: usize,
+    pub waiting_reads: VecDeque<PendingPipeRead>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SocketMeta {
+    pub proto: u8,
+    pub local_port: u16,
+    pub peer_ip: u32,
+    pub peer_port: u16,
+}
+
+pub struct PendingWaitPid {
+    pub target_pid: i32,
+    pub reply_cap: CapId,
+    /// When set, write Linux `wstatus` (i32) into `(aspace_cap, status_va)` upon child exit.
+    pub linux_status_out: Option<(CapId, u64)>,
+}
+
+pub enum DeferredIo {
+    SerialRead { tty: u8, reply_cap: CapId, shm_cap: CapId, max_len: usize },
+    NetAccept { pid: u32, sid: u32, reply_cap: CapId },
+    NetConnect { sid: u32, reply_cap: CapId },
+    NetSend { sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
+    NetRecv { sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
+    NetPing { dst_ip: u32, seq: u16, reply_cap: CapId },
+    NetDns { reply_cap: CapId, shm_cap: CapId, len: usize },
+    NetNtpSync { reply_cap: CapId, req_gen: u64 },
+    /// Delayed reply used for jail network bandwidth token-bucket shaping.
+    LinuxDelayReply { reply_cap: CapId, wake_ns: u64, ret_val: i64 },
+}
+
+pub struct PosixProc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub cwd: String,
+    pub exe_path: String,
+    pub envp: Vec<String>,
+    pub umask: u32,
+    pub jail_id: u32,
+    pub jail_root: Option<String>,
+    pub exited: bool,
+    pub exit_status: i32,
+    pub pending_signals: u64,
+    pub sigchld_handled: bool,
+    pub fds: Vec<Option<FdKind>>,
+    pub fd_cloexec: Vec<bool>,
+    pub fd_nonblock: Vec<bool>,
+    pub waiters: Vec<PendingWaitPid>,
+    pub aspace_cap: Option<CapId>,
+    pub brk_cur: u64,
+    pub mmap_next: u64,
+}
+
+impl PosixProc {
+    pub fn new(pid: u32, ppid: u32, cwd: String) -> Self {
+        Self::new_on_tty(pid, ppid, cwd, 0)
+    }
+
+    pub fn new_on_tty(pid: u32, ppid: u32, cwd: String, tty: u8) -> Self {
+        let mut fds = vec![None; MAX_FDS];
+        fds[0] = Some(FdKind::SerialTty(tty));
+        fds[1] = Some(FdKind::SerialTty(tty));
+        fds[2] = Some(FdKind::SerialTty(tty));
+        Self {
+            pid,
+            ppid,
+            cwd,
+            exe_path: String::from("/bin/sh"),
+            envp: vec![
+                String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                String::from("HOME=/root"),
+                String::from("TERM=vt100"),
+                String::from("LANG=C"),
+                String::from("LC_ALL=C"),
+                String::from("TMPDIR=/tmp"),
+            ],
+            umask: 0o022,
+            jail_id: 0,
+            jail_root: None,
+            exited: false,
+            exit_status: 0,
+            pending_signals: 0,
+            sigchld_handled: false,
+            fds,
+            fd_cloexec: vec![false; MAX_FDS],
+            fd_nonblock: vec![false; MAX_FDS],
+            waiters: Vec::new(),
+            aspace_cap: None,
+            brk_cur: 0x0000_0000_0080_0000,
+            mmap_next: USER_MMAP_BASE + 0x1000_0000,
+        }
+    }
+
+    pub fn alloc_fd(&mut self, kind: FdKind) -> Result<i32, i32> {
+        self.alloc_fd_with_cloexec(kind, false)
+    }
+
+    pub fn alloc_fd_with_cloexec(&mut self, kind: FdKind, cloexec: bool) -> Result<i32, i32> {
+        for (i, slot) in self.fds.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(kind);
+                if i < self.fd_cloexec.len() {
+                    self.fd_cloexec[i] = cloexec;
+                    self.fd_nonblock[i] = false;
+                }
+                return Ok(i as i32);
+            }
+        }
+        Err(-EMFILE)
+    }
+}
+
+/// Pre-parsed ELF64 segment with non-zero pages grouped into <= 64 KiB `sys::vm_write` runs.
+pub struct CachedSeg {
+    pub va_start: u64,
+    pub total_pages: u64,
+    pub perms: VmPerms,
+    pub write_runs: Vec<(u64, Vec<u8>)>,
+}
+
+/// `(st_mtime, st_size)`-validated parsed ELF64 load plan cached across `execve` calls.
+pub struct CachedElf {
+    pub mtime: i64,
+    pub size: usize,
+    pub total_bytes: usize,
+    pub entry_va: u64,
+    pub program_entry_va: u64,
+    pub phdr_va: u64,
+    pub phent: u64,
+    pub phnum: u64,
+    pub interp_base: u64,
+    pub brk_initial: u64,
+    pub is_foreign_linux: bool,
+    pub segs: Vec<CachedSeg>,
+}
+
+impl CachedElf {
+    fn from_plan(mtime: i64, size: usize, plan: LoadedElfPlan) -> Self {
+        let mut segs = Vec::with_capacity(plan.segments.len());
+        let mut total_bytes = 0usize;
+        for seg in plan.segments {
+            let total_pages = seg.pages.len() as u64;
+            let mut write_runs = Vec::new();
+            let mut idx = 0usize;
+            while idx < seg.pages.len() {
+                if seg.pages[idx].iter().all(|&b| b == 0) {
+                    idx += 1;
+                    continue;
+                }
+                let run_start = idx;
+                let mut run_buf = Vec::new();
+                while idx < seg.pages.len()
+                    && run_buf.len() + PAGE_SIZE <= IPC_SHM_MAX
+                    && !seg.pages[idx].iter().all(|&b| b == 0)
+                {
+                    run_buf.extend_from_slice(&seg.pages[idx]);
+                    idx += 1;
+                }
+                total_bytes += run_buf.len();
+                let va = seg.va_start + (run_start * PAGE_SIZE) as u64;
+                write_runs.push((va, run_buf));
+            }
+            segs.push(CachedSeg {
+                va_start: seg.va_start,
+                total_pages,
+                perms: seg.perms,
+                write_runs,
+            });
+        }
+        Self {
+            mtime,
+            size,
+            total_bytes,
+            entry_va: plan.entry_va,
+            program_entry_va: plan.program_entry_va,
+            phdr_va: plan.phdr_va,
+            phent: plan.phent,
+            phnum: plan.phnum,
+            interp_base: plan.interp_base,
+            brk_initial: plan.brk_initial,
+            is_foreign_linux: plan.is_foreign_linux,
+            segs,
+        }
+    }
+
+    fn meta_plan(&self) -> LoadedElfPlan {
+        LoadedElfPlan {
+            entry_va: self.entry_va,
+            program_entry_va: self.program_entry_va,
+            phdr_va: self.phdr_va,
+            phent: self.phent,
+            phnum: self.phnum,
+            interp_base: self.interp_base,
+            brk_initial: self.brk_initial,
+            is_foreign_linux: self.is_foreign_linux,
+            segments: Vec::new(),
+        }
+    }
+}
+
+pub struct PosixState {
+    pub procs: BTreeMap<u32, PosixProc>,
+    pub threads: BTreeMap<u32, ThreadMeta>,
+    pub futex_waiters: BTreeMap<(CapId, u64), VecDeque<PendingFutex>>,
+    pub open_files: BTreeMap<u32, OpenFileDesc>,
+    pub pipes: BTreeMap<u32, Pipe>,
+    pub socket_refs: BTreeMap<u32, usize>,
+    pub socket_meta: BTreeMap<u32, SocketMeta>,
+    pub deferred_io: Vec<DeferredIo>,
+    pub warned_syscalls: BTreeSet<u64>,
+    pub next_pid: u32,
+    pub next_file_id: u32,
+    pub next_pipe: u32,
+    pub cpu_count: u32,
+    pub linux_ep: CapId,
+    pub scratch_va: u64,
+    pub shm_path: CapId,
+    pub shm_path_va: u64,
+    pub shm_data: CapId,
+    pub shm_data_va: u64,
+    /// Cache of `host_path -> Option<symlink_target>`, invalidated on namespace mutations.
+    pub symlink_cache: BTreeMap<String, Option<String>>,
+    /// Parsed ELF load plan cache (`host_path -> Arc<CachedElf>`), revalidated via `(st_mtime, st_size)`.
+    pub plan_cache: BTreeMap<String, Arc<CachedElf>>,
+    pub plan_cache_bytes: usize,
+    pub plan_cache_limit: usize,
+    /// Small cache for raw `PT_INTERP` dynamic linker bytes (`ld-linux-*.so.1`).
+    pub interp_cache: BTreeMap<String, (i64, usize, Vec<u8>)>,
+    /// Multi-jail registry and rlimit manager (disk, net bandwidth, proc count, kernel CPU/mem).
+    pub jails: JailManager,
+    /// Temporary per-syscall bandwidth shaping delay set by socket handlers in `linux_jail`.
+    pub pending_bw_delay_ns: u64,
+}
+
+impl PosixState {
+    pub fn new(cpu_count: u32, linux_ep: CapId) -> Self {
+        let (shm_path, _) = sys::frame_alloc(1).expect("posixd path shm");
+        let shm_path_va = heap::reserve_va_range(4096);
+        sys::vm_map(CAP_SELF_ASPACE, shm_path, shm_path_va, VmPerms::READ | VmPerms::WRITE, 1)
+            .expect("posixd map path shm");
+
+        let (shm_data, _) = sys::frame_alloc(IPC_SHM_PAGES).expect("posixd data shm");
+        let shm_data_va = heap::reserve_va_range(IPC_SHM_MAX as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm_data,
+            shm_data_va,
+            VmPerms::READ | VmPerms::WRITE,
+            IPC_SHM_PAGES as u64,
+        )
+        .expect("posixd map data shm");
+
+        let ram_mib = sys::sysinfo().map_or(256, |i| i.total_ram_bytes / (1024 * 1024));
+        let plan_cache_limit = if ram_mib >= 1024 {
+            96 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+        Self {
+            procs: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            futex_waiters: BTreeMap::new(),
+            open_files: BTreeMap::new(),
+            pipes: BTreeMap::new(),
+            socket_refs: BTreeMap::new(),
+            socket_meta: BTreeMap::new(),
+            deferred_io: Vec::new(),
+            warned_syscalls: BTreeSet::new(),
+            next_pid: 1,
+            next_file_id: 1,
+            next_pipe: 1,
+            cpu_count: cpu_count.max(1),
+            linux_ep,
+            scratch_va: heap::reserve_va_range(IPC_SHM_MAX as u64),
+            shm_path,
+            shm_path_va,
+            shm_data,
+            shm_data_va,
+            symlink_cache: BTreeMap::new(),
+            plan_cache: BTreeMap::new(),
+            plan_cache_bytes: 0,
+            plan_cache_limit,
+            interp_cache: BTreeMap::new(),
+            jails: JailManager::new(),
+            pending_bw_delay_ns: 0,
+        }
+    }
+
+    pub fn jail_dir_usage(&self, root_path: &str) -> u64 {
+        self.vfs_call(PosixOp::DirUsage, root_path, 0, 0)
+            .ok()
+            .filter(|r| (r.words[0] as i64) >= 0)
+            .map_or(0, |r| r.words[0])
+    }
+
+    pub fn account_jail_unlink(&mut self, host_path: &str) {
+        if let Some(jid) = self.jails.find_by_host_path(host_path) {
+            if let Ok(sr) = self.vfs_call(PosixOp::Stat, host_path, 0, 0) {
+                if (sr.words[0] as i64) >= 0 {
+                    let st = self.read_shm_stat();
+                    if (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0 {
+                        self.jails.release_disk(jid, st.st_size as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn account_jail_truncate(&mut self, host_path: &str, new_size: u64) -> Result<(), i32> {
+        let Some(jid) = self.jails.find_by_host_path(host_path) else {
+            return Ok(());
+        };
+        let old_size = self
+            .vfs_call(PosixOp::Stat, host_path, 0, 0)
+            .ok()
+            .filter(|r| (r.words[0] as i64) >= 0)
+            .map_or(0, |_| self.read_shm_stat().st_size.max(0) as u64);
+        if new_size > old_size {
+            if !self.jails.charge_disk(jid, new_size - old_size) {
+                return Err(-EDQUOT);
+            }
+        } else if old_size > new_size {
+            self.jails.release_disk(jid, old_size - new_size);
+        }
+        Ok(())
+    }
+
+    /// Next event-driven wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
+    pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
+        let mut best: Option<u64> = None;
+        if self.has_timed_futexes() {
+            best = Some(5_000_000);
+        }
+        for item in &self.deferred_io {
+            if let DeferredIo::LinuxDelayReply { wake_ns, .. } = item {
+                let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
+                best = Some(best.map_or(rem, |b| b.min(rem)));
+            }
+        }
+        best.unwrap_or(0)
+    }
+
+    pub fn flush_bw_delays(&mut self, now_ns: u64) {
+        let mut i = 0;
+        while i < self.deferred_io.len() {
+            if let DeferredIo::LinuxDelayReply { wake_ns, .. } = self.deferred_io[i] {
+                if now_ns >= wake_ns {
+                    let DeferredIo::LinuxDelayReply {
+                        reply_cap,
+                        ret_val,
+                        ..
+                    } = self.deferred_io.remove(i)
+                    else {
+                        unreachable!()
+                    };
+                    let mut rep = IpcMsg::default();
+                    rep.words[0] = ret_val as u64;
+                    let _ = sys::ipc_reply(reply_cap, &rep);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn has_timed_futexes(&self) -> bool {
+        self.futex_waiters
+            .values()
+            .any(|q| q.iter().any(|w| w.deadline_ns != 0))
+    }
+
+    pub fn wake_futex(&mut self, aspace: CapId, uaddr: u64, max_wake: usize) -> usize {
+        let mut woken = 0usize;
+        if let Some(q) = self.futex_waiters.get_mut(&(aspace, uaddr)) {
+            while woken < max_wake {
+                let Some(waiter) = q.pop_front() else {
+                    break;
+                };
+                let mut rep = IpcMsg::default();
+                rep.words[0] = 0;
+                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
+                woken += 1;
+            }
+            if q.is_empty() {
+                self.futex_waiters.remove(&(aspace, uaddr));
+            }
+        }
+        woken
+    }
+
+    pub fn expire_timed_futexes(&mut self, now_ns: u64) {
+        let mut empty_keys = Vec::new();
+        for (key, q) in self.futex_waiters.iter_mut() {
+            let mut kept = VecDeque::new();
+            while let Some(w) = q.pop_front() {
+                if w.deadline_ns != 0 && now_ns >= w.deadline_ns {
+                    let mut rep = IpcMsg::default();
+                    rep.words[0] = (-ETIMEDOUT as i64) as u64;
+                    let _ = sys::ipc_reply(w.reply_cap, &rep);
+                } else {
+                    kept.push_back(w);
+                }
+            }
+            *q = kept;
+            if q.is_empty() {
+                empty_keys.push(*key);
+            }
+        }
+        for k in empty_keys {
+            self.futex_waiters.remove(&k);
+        }
+    }
+
+    pub fn invalidate_symlink_cache(&mut self) {
+        self.symlink_cache.clear();
+    }
+
+    pub fn readlink_host_cached(&mut self, host_path: &str) -> Option<String> {
+        if let Some(cached) = self.symlink_cache.get(host_path) {
+            return cached.clone();
+        }
+        let target = match self.vfs_call(PosixOp::ReadLink, host_path, 0, 0) {
+            Ok(r) if (r.words[0] as i64) > 0 => {
+                let n = (r.words[0] as usize).min(4096);
+                let bytes = self.read_shm_data(n);
+                core::str::from_utf8(bytes).ok().map(String::from)
+            }
+            _ => None,
+        };
+        if self.symlink_cache.len() >= 4096 {
+            self.symlink_cache.clear();
+        }
+        self.symlink_cache
+            .insert(String::from(host_path), target.clone());
+        target
+    }
+
+    /// Two-path VFS RPC (`Rename`, `Symlink`, `Link`) placing `path1` in `shm_path` and `path2` in `shm_data`.
+    pub fn vfs_call_two_paths(&mut self, op: PosixOp, path1: &str, path2: &str) -> Result<IpcMsg, i32> {
+        self.invalidate_symlink_cache();
+        let len1 = self.write_shm_path(path1.as_bytes());
+        let len2 = self.write_shm_data(path2.as_bytes());
+        let mut req = IpcMsg {
+            tag: op as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = len1 as u64;
+        req.words[1] = len2 as u64;
+        req.caps[0] = self.shm_path;
+        req.caps[1] = self.shm_data;
+        req.cap_count = 2;
+        sys::ipc_call(SLOT_VFS_EP, &req).map_err(|_| -EIO)
+    }
+
+    pub fn normalize_path(&self, pid: u32, raw: &str) -> String {
+        let full = if raw.starts_with('/') {
+            String::from(raw)
+        } else {
+            let cwd = self.procs.get(&pid).map_or("/", |p| p.cwd.as_str());
+            if cwd == "/" {
+                format!("/{raw}")
+            } else {
+                format!("{cwd}/{raw}")
+            }
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in full.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                parts.pop();
+            } else {
+                parts.push(comp);
+            }
+        }
+        if parts.is_empty() {
+            String::from("/")
+        } else {
+            let mut out = String::new();
+            for p in parts {
+                out.push('/');
+                out.push_str(p);
+            }
+            out
+        }
+    }
+
+    fn write_shm_path(&self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(4095);
+        // SAFETY: `self.shm_path_va` is a mapped 4 KiB RW page exclusively owned by `posixd`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.shm_path_va as *mut u8, n) };
+        dst.copy_from_slice(&bytes[..n]);
+        n
+    }
+
+    fn write_shm_data(&self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(IPC_SHM_MAX);
+        // SAFETY: `self.shm_data_va` is a mapped `IPC_SHM_MAX` RW buffer exclusively owned by `posixd`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.shm_data_va as *mut u8, n) };
+        dst.copy_from_slice(&bytes[..n]);
+        n
+    }
+
+    pub fn read_shm_data(&self, len: usize) -> &[u8] {
+        let n = len.min(IPC_SHM_MAX);
+        // SAFETY: `self.shm_data_va` is a mapped `IPC_SHM_MAX` initialized buffer exclusively owned by `posixd`.
+        unsafe { core::slice::from_raw_parts(self.shm_data_va as *const u8, n) }
+    }
+
+    pub fn read_shm_stat(&self) -> PosixStat {
+        // SAFETY: `self.shm_data_va` is 4 KiB-aligned and populated by `vfsd` with `PosixStat` (`#[repr(C)]` POD).
+        unsafe { core::ptr::read_unaligned(self.shm_data_va as *const PosixStat) }
+    }
+
+    pub fn vfs_call(&self, op: PosixOp, path: &str, w1: u64, w2: u64) -> Result<IpcMsg, i32> {
+        let plen = self.write_shm_path(path.as_bytes());
+        let mut req = IpcMsg {
+            tag: op as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = plen as u64;
+        req.words[1] = w1;
+        req.words[2] = w2;
+        req.caps[0] = self.shm_path;
+        req.caps[1] = self.shm_data;
+        req.cap_count = 2;
+        sys::ipc_call(SLOT_VFS_EP, &req).map_err(|_| -EIO)
+    }
+
+    fn stat_file_meta(&self, path: &str) -> Result<(i64, usize), i32> {
+        let st_rep = self.vfs_call(PosixOp::Stat, path, 0, 0)?;
+        if (st_rep.words[0] as i64) < 0 {
+            return Err(st_rep.words[0] as i64 as i32);
+        }
+        let st = self.read_shm_stat();
+        let size = st.st_size.max(0) as usize;
+        if size == 0 || size > 128 * 1024 * 1024 {
+            return Err(-ENOENT);
+        }
+        Ok((st.st_mtime, size))
+    }
+
+    pub fn load_elf_from_vfs(&self, path: &str, size: usize) -> Result<Vec<u8>, i32> {
+        let mut buf = Vec::with_capacity(size);
+        let mut off = 0usize;
+        while off < size {
+            let chunk = (size - off).min(IPC_SHM_MAX);
+            let rep = self.vfs_call(PosixOp::Read, path, off as u64, chunk as u64)?;
+            let got = rep.words[0] as i64;
+            if got <= 0 {
+                break;
+            }
+            buf.extend_from_slice(self.read_shm_data(got as usize));
+            off += got as usize;
+        }
+        Ok(buf)
+    }
+
+    fn load_interp_cached(&mut self, path: &str) -> Result<Vec<u8>, i32> {
+        let (mtime, size) = self.stat_file_meta(path)?;
+        if let Some((cm, cs, bytes)) = self.interp_cache.get(path) {
+            if *cm == mtime && *cs == size {
+                return Ok(bytes.clone());
+            }
+        }
+        let bytes = self.load_elf_from_vfs(path, size)?;
+        if bytes.len() == size && size <= 2 * 1024 * 1024 {
+            if self.interp_cache.len() >= 8 {
+                self.interp_cache.clear();
+            }
+            self.interp_cache.insert(String::from(path), (mtime, size, bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    fn load_or_plan_elf(
+        &mut self,
+        host_path: &str,
+        jail_root: &str,
+        expected_machine: u16,
+    ) -> Result<Arc<CachedElf>, i32> {
+        let (mtime, size) = self.stat_file_meta(host_path)?;
+        if let Some(cached) = self.plan_cache.get(host_path) {
+            if cached.mtime == mtime && cached.size == size {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let elf_bytes = self.load_elf_from_vfs(host_path, size)?;
+        let interp_bytes =
+            match extract_interp_path(&elf_bytes, expected_machine).map_err(|_| -EINVAL)? {
+                Some(interp_path) => {
+                    let (jailed_interp, _) = resolve_in_jail_with_symlinks_opt(
+                        jail_root,
+                        "/",
+                        &interp_path,
+                        true,
+                        |hp| self.readlink_host_cached(hp),
+                    )?;
+                    if !is_confined_to_jail(jail_root, &jailed_interp) {
+                        return Err(-EACCES);
+                    }
+                    Some(self.load_interp_cached(&jailed_interp)?)
+                }
+                None => None,
+            };
+        let plan = plan_elf64_load(&elf_bytes, interp_bytes.as_deref(), expected_machine)
+            .map_err(|_| -EINVAL)?;
+        let cached = Arc::new(CachedElf::from_plan(mtime, size, plan));
+        let bytes_cost = cached.total_bytes;
+        if bytes_cost > 0 && bytes_cost <= self.plan_cache_limit / 2 {
+            if let Some(old) = self.plan_cache.remove(host_path) {
+                self.plan_cache_bytes = self.plan_cache_bytes.saturating_sub(old.total_bytes);
+            }
+            while self.plan_cache_bytes + bytes_cost > self.plan_cache_limit {
+                let Some(first_key) = self.plan_cache.keys().next().cloned() else {
+                    break;
+                };
+                if let Some(ev) = self.plan_cache.remove(&first_key) {
+                    self.plan_cache_bytes = self.plan_cache_bytes.saturating_sub(ev.total_bytes);
+                }
+            }
+            self.plan_cache.insert(String::from(host_path), Arc::clone(&cached));
+            self.plan_cache_bytes += bytes_cost;
+        }
+        Ok(cached)
+    }
+
+    /// Load a static, PIE (`ET_DYN`), dynamically linked (`PT_INTERP`) ELF64 binary, or `#!`
+    /// shebang script into a new W^X `AddressSpace`. Foreign Linux ELF64 binaries are confined
+    /// to their jail root (`/linux` by default) with no CorgOS capabilities and bound to
+    /// `self.linux_ep` via `SYS_PERSONALITY_BIND`.
+    pub fn spawn_elf_process(&mut self, pid: u32, path: &str, args: &[String]) -> Result<u32, i32> {
+        let envs = self
+            .procs
+            .get(&pid)
+            .map(|p| p.envp.clone())
+            .unwrap_or_else(|| {
+                vec![
+                    String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                    String::from("HOME=/root"),
+                    String::from("TERM=vt100"),
+                    String::from("LANG=C"),
+                    String::from("LC_ALL=C"),
+                    String::from("TMPDIR=/tmp"),
+                ]
+            });
+        self.spawn_elf_process_with_env(pid, path, args, &envs)
+    }
+
+    pub fn spawn_elf_process_with_env(
+        &mut self,
+        pid: u32,
+        path: &str,
+        args: &[String],
+        envs: &[String],
+    ) -> Result<u32, i32> {
+        let existing_jid = self.procs.get(&pid).map_or(0, |p| p.jail_id);
+        let (target_jail_id, jail_root) = if existing_jid != 0 {
+            let jr = self
+                .procs
+                .get(&pid)
+                .and_then(|p| p.jail_root.clone())
+                .or_else(|| self.jails.get(existing_jid).map(|j| j.root_path.clone()))
+                .unwrap_or_else(|| String::from(DEFAULT_LINUX_JAIL_ROOT));
+            (existing_jid, jr)
+        } else if let Some(matched_jid) = self.jails.find_by_host_path(path) {
+            let jr = self
+                .jails
+                .get(matched_jid)
+                .map(|j| j.root_path.clone())
+                .unwrap_or_else(|| String::from(DEFAULT_LINUX_JAIL_ROOT));
+            (matched_jid, jr)
+        } else {
+            let jr = self
+                .procs
+                .get(&pid)
+                .and_then(|p| p.jail_root.clone())
+                .unwrap_or_else(|| String::from(DEFAULT_LINUX_JAIL_ROOT));
+            (1, jr)
+        };
+
+        // Resolve symlinks inside `jail_root` when applicable, then follow `#!` shebangs.
+        let mut cur_host = String::from(path);
+        let mut cur_virt = path
+            .strip_prefix(&jail_root)
+            .map(|s| if s.is_empty() { String::from("/") } else { String::from(s) })
+            .unwrap_or_else(|| String::from(path));
+        if path == jail_root || path.starts_with(&format!("{jail_root}/")) {
+            if let Ok((h, v)) = resolve_in_jail_with_symlinks_opt(
+                &jail_root,
+                "/",
+                &cur_virt,
+                true,
+                |hp| self.readlink_host_cached(hp),
+            ) {
+                cur_host = h;
+                cur_virt = v;
+            }
+        }
+        let mut cur_args: Vec<String> = args.to_vec();
+        // Check for a `#!` shebang using only the first 256 bytes so `plan_cache` hits avoid reading the whole ELF.
+        for _hop in 0..4 {
+            let hdr_rep = self.vfs_call(PosixOp::Read, &cur_host, 0, 256)?;
+            let got = hdr_rep.words[0] as i64;
+            if got < 2 {
+                if got < 0 {
+                    return Err(got as i32);
+                }
+                break;
+            }
+            let hdr = self.read_shm_data(got as usize).to_vec();
+            if &hdr[..2] == b"#!" {
+                let nl = hdr
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                    .unwrap_or(hdr.len());
+                let line = core::str::from_utf8(&hdr[2..nl]).unwrap_or("").trim();
+                let mut parts = line.split_whitespace();
+                let Some(interp) = parts.next() else {
+                    return Err(-ENOEXEC_OR_INVAL);
+                };
+                let opt_arg = parts.next();
+                let (next_host, next_virt) = resolve_in_jail_with_symlinks_opt(
+                    &jail_root,
+                    "/",
+                    interp,
+                    true,
+                    |hp| self.readlink_host_cached(hp),
+                )?;
+                if !is_confined_to_jail(&jail_root, &next_host) {
+                    return Err(-EACCES);
+                }
+                let mut next_args = Vec::with_capacity(cur_args.len() + 2);
+                next_args.push(String::from(interp));
+                if let Some(oa) = opt_arg {
+                    next_args.push(String::from(oa));
+                }
+                next_args.push(cur_virt.clone());
+                if cur_args.len() > 1 {
+                    next_args.extend_from_slice(&cur_args[1..]);
+                }
+                cur_host = next_host;
+                cur_virt = next_virt;
+                cur_args = next_args;
+            } else {
+                break;
+            }
+        }
+
+        let expected_machine = if cfg!(target_arch = "x86_64") {
+            EM_X86_64
+        } else {
+            EM_AARCH64
+        };
+        let plan = self.load_or_plan_elf(&cur_host, &jail_root, expected_machine)?;
+
+        let aspace = sys::cap_create(CapKind::AddressSpace, 0, 0, 0).map_err(|_| -ENOMEM)?;
+        let _ = sys::aspace_set_name(aspace, &cur_virt);
+        if plan.is_foreign_linux {
+            if existing_jid == 0 && !self.jails.inc_proc(target_jail_id) {
+                let _ = sys::cap_delete(aspace);
+                return Err(-EAGAIN);
+            }
+            if sys::aspace_set_jail(aspace, SLOT_JAIL_CTRL, target_jail_id).is_err() {
+                if existing_jid == 0 {
+                    self.jails.dec_proc(target_jail_id);
+                }
+                let _ = sys::cap_delete(aspace);
+                return Err(-ENOMEM);
+            }
+        }
+        let stack_pages = if plan.is_foreign_linux {
+            let mem_lim = self
+                .jails
+                .get(target_jail_id)
+                .map_or(0, |j| j.limits.max_mem_bytes);
+            if mem_lim > 0 && mem_lim < 4 * 1024 * 1024 {
+                64 // 256 KiB stack for tightly memory-bounded jails (< 4 MiB)
+            } else {
+                USER_STACK_PAGES
+            }
+        } else {
+            USER_STACK_PAGES
+        };
+
+        // Map each segment demand-zero RW (`CAP_NULL`), populate non-zero runs via `vm_write`, then apply W^X perms.
+        let map_res: Result<u64, i32> = (|| {
+            for seg in &plan.segs {
+                let total_pages = seg.total_pages;
+                if total_pages == 0 {
+                    continue;
+                }
+                let mut rem = total_pages;
+                let mut cur_va = seg.va_start;
+                while rem > 0 {
+                    let chunk = rem.min(65536);
+                    sys::vm_map(
+                        aspace,
+                        CAP_NULL,
+                        cur_va,
+                        VmPerms::READ | VmPerms::WRITE,
+                        chunk,
+                    )
+                    .map_err(|_| -ENOMEM)?;
+                    cur_va += chunk * PAGE_SIZE as u64;
+                    rem -= chunk;
+                }
+                for (va, run_buf) in &seg.write_runs {
+                    sys::vm_write(aspace, *va, run_buf).map_err(|_| -ENOMEM)?;
+                }
+                if seg.perms != (VmPerms::READ | VmPerms::WRITE) {
+                    let mut rem_p = total_pages;
+                    let mut cur_p = seg.va_start;
+                    while rem_p > 0 {
+                        let chunk = rem_p.min(65536);
+                        sys::vm_protect(aspace, cur_p, chunk, seg.perms).map_err(|_| -ENOMEM)?;
+                        cur_p += chunk * PAGE_SIZE as u64;
+                        rem_p -= chunk;
+                    }
+                }
+            }
+
+            // Map the demand-zero user stack in a single `vm_map` call and populate the initial SysV/Linux stack frame.
+            let seed_ts = sys::clock_ns().to_le_bytes();
+            let mut seed = [0xC0u8; 16];
+            seed[..8].copy_from_slice(&seed_ts);
+            let str_bytes: usize = cur_args.iter().map(|s| s.len() + 1).sum::<usize>()
+                + envs.iter().map(|s| s.len() + 1).sum::<usize>()
+                + (cur_args.len() + envs.len() + 48) * 8;
+            let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
+            let meta = plan.meta_plan();
+            let (top_pages, init_sp) = build_initial_stack_pages(
+                USER_STACK_TOP,
+                init_stack_pages,
+                &cur_args,
+                envs,
+                &meta,
+                seed,
+            );
+            let stack_bottom = USER_STACK_TOP - (stack_pages * PAGE_SIZE) as u64;
+            sys::vm_map(
+                aspace,
+                CAP_NULL,
+                stack_bottom,
+                VmPerms::READ | VmPerms::WRITE,
+                stack_pages as u64,
+            )
+            .map_err(|_| -ENOMEM)?;
+            let first_init_va = USER_STACK_TOP - (init_stack_pages * PAGE_SIZE) as u64;
+            let mut soff = 0usize;
+            while soff < top_pages.len() {
+                let chunk = (top_pages.len() - soff).min(IPC_SHM_MAX);
+                sys::vm_write(aspace, first_init_va + soff as u64, &top_pages[soff..soff + chunk])
+                    .map_err(|_| -ENOMEM)?;
+                soff += chunk;
+            }
+            Ok(init_sp)
+        })();
+        let init_sp = match map_res {
+            Ok(sp) => sp,
+            Err(e) => {
+                if plan.is_foreign_linux && existing_jid == 0 {
+                    self.jails.dec_proc(target_jail_id);
+                }
+                let _ = sys::cap_delete(aspace);
+                return Err(e);
+            }
+        };
+
+        // Close `O_CLOEXEC` file descriptors across `execve`.
+        let mut to_close = Vec::new();
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            for i in 0..proc.fds.len() {
+                if i < proc.fd_cloexec.len() && proc.fd_cloexec[i] {
+                    proc.fd_cloexec[i] = false;
+                    proc.fd_nonblock[i] = false;
+                    if let Some(k) = proc.fds[i].take() {
+                        to_close.push(k);
+                    }
+                }
+            }
+            proc.exe_path = cur_virt;
+            proc.envp = envs.to_vec();
+            proc.sigchld_handled = false;
+        }
+        for k in to_close {
+            self.close_fd_kind(k);
+        }
+
+        if plan.is_foreign_linux {
+            // Bind foreign Linux ELF64 address space to the syscall reflection endpoint with no CorgOS caps.
+            sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
+            if let Some(proc) = self.procs.get_mut(&pid) {
+                if let Some(old_as) = proc.aspace_cap.replace(aspace) {
+                    let _ = sys::cap_delete(old_as);
+                }
+                if proc.jail_root.is_none() {
+                    proc.cwd = String::from("/"); // Virtual jail root on initial entry into jail
+                }
+                proc.jail_id = target_jail_id;
+                proc.jail_root = Some(jail_root);
+                proc.brk_cur = plan.brk_initial;
+                proc.mmap_next = USER_MMAP_BASE + 0x1000_0000;
+            }
+        } else {
+            let badged_ep = sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, pid as u64)
+                .map_err(|_| -ENOMEM)?;
+            sys::cap_copy(badged_ep, aspace, CAP_POSIX_ENDPOINT).map_err(|_| -ENOMEM)?;
+            let _ = sys::cap_delete(badged_ep);
+            let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
+        }
+
+        let target_cpu = pid % self.cpu_count;
+        let tid = sys::thread_spawn(aspace, plan.entry_va, init_sp, init_sp, target_cpu)
+            .map_err(|_| -ENOMEM)?;
+        if plan.is_foreign_linux {
+            self.threads.retain(|_, m| m.pid != pid);
+            self.threads.insert(
+                tid,
+                ThreadMeta {
+                    tid,
+                    pid,
+                    clear_child_tid: 0,
+                },
+            );
+        } else {
+            let _ = sys::cap_delete(aspace);
+        }
+        Ok(tid)
+    }
+
+    pub fn flush_pipe_readers(&mut self, pipe_id: u32) {
+        let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
+            return;
+        };
+        while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
+            let pr = pipe.waiting_reads.pop_front().unwrap();
+            let cap_lim = if pr.linux_dst.is_some() { IPC_SHM_MAX } else { 4096 };
+            let take = pr.max_len.min(pipe.buf.len()).min(cap_lim);
+            if take > 0 {
+                let mut tmp = Vec::with_capacity(take);
+                for _ in 0..take {
+                    tmp.push(pipe.buf.pop_front().unwrap_or(0));
+                }
+                if let Some((aspace, dst_va)) = pr.linux_dst {
+                    let _ = sys::vm_write(aspace, dst_va, &tmp);
+                } else if pr.shm_cap != 0
+                    && sys::vm_map(
+                        CAP_SELF_ASPACE,
+                        pr.shm_cap,
+                        self.scratch_va,
+                        VmPerms::READ | VmPerms::WRITE,
+                        1,
+                    )
+                    .is_ok()
+                {
+                    // SAFETY: `self.scratch_va` maps `pr.shm_cap` RW for 4096 bytes (`take <= 4096`).
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take)
+                    };
+                    dst.copy_from_slice(&tmp);
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
+                }
+            }
+            if pr.shm_cap != 0 {
+                let _ = sys::cap_delete(pr.shm_cap);
+            }
+            let mut reply = IpcMsg::default();
+            reply.words[0] = take as u64;
+            let _ = sys::ipc_reply(pr.reply_cap, &reply);
+        }
+    }
+
+    pub fn alloc_vfs_file(&mut self, path: String, flags: u32) -> FdKind {
+        let fid = self.next_file_id;
+        self.next_file_id += 1;
+        self.open_files.insert(
+            fid,
+            OpenFileDesc {
+                path,
+                offset: 0,
+                flags,
+                refs: 1,
+                unlinked_data: None,
+            },
+        );
+        FdKind::VfsFile(fid)
+    }
+
+    pub fn dup_fd_kind(&mut self, kind: &FdKind) {
+        match kind {
+            FdKind::VfsFile(fid) => {
+                if let Some(f) = self.open_files.get_mut(fid) {
+                    f.refs += 1;
+                }
+            }
+            FdKind::PipeRead(id) => {
+                if let Some(p) = self.pipes.get_mut(id) {
+                    p.readers += 1;
+                }
+            }
+            FdKind::PipeWrite(id) => {
+                if let Some(p) = self.pipes.get_mut(id) {
+                    p.writers += 1;
+                }
+            }
+            FdKind::Socket(sid) => {
+                *self.socket_refs.entry(*sid).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Snapshot any currently open file descriptions referencing `host_path` before unlinking
+    /// or replacing it, preserving POSIX `open() + unlink()` anonymous temp-file semantics.
+    pub fn detach_unlinked_open_files(&mut self, host_path: &str) {
+        let fids: Vec<u32> = self
+            .open_files
+            .iter()
+            .filter(|(_, f)| f.unlinked_data.is_none() && f.path == host_path)
+            .map(|(&fid, _)| fid)
+            .collect();
+        if fids.is_empty() {
+            return;
+        }
+        let payload = self.load_file_capped(host_path, 16 * 1024 * 1024).unwrap_or_default();
+        for fid in fids {
+            if let Some(f) = self.open_files.get_mut(&fid) {
+                f.unlinked_data = Some(payload.clone());
+            }
+        }
+    }
+
+    fn load_file_capped(&self, path: &str, limit: usize) -> Option<Vec<u8>> {
+        let st_rep = self.vfs_call(PosixOp::Stat, path, 0, 0).ok()?;
+        if (st_rep.words[0] as i64) < 0 {
+            return None;
+        }
+        let st = self.read_shm_stat();
+        if (st.st_mode & S_IFMT) != S_IFREG {
+            return None;
+        }
+        let size = (st.st_size.max(0) as usize).min(limit);
+        let mut buf = Vec::with_capacity(size);
+        let mut off = 0usize;
+        while off < size {
+            let chunk = (size - off).min(IPC_SHM_MAX);
+            let rep = self.vfs_call(PosixOp::Read, path, off as u64, chunk as u64).ok()?;
+            let got = rep.words[0] as i64;
+            if got <= 0 {
+                break;
+            }
+            buf.extend_from_slice(self.read_shm_data(got as usize));
+            off += got as usize;
+        }
+        Some(buf)
+    }
+
+    pub fn vfs_file_read(
+        &mut self,
+        fid: u32,
+        explicit_off: Option<usize>,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        let max_len = max_len.min(IPC_SHM_MAX);
+        let (path, off) = match self.open_files.get_mut(&fid) {
+            None => return Err(-EBADF),
+            Some(f) => {
+                let off = explicit_off.unwrap_or(f.offset);
+                if let Some(ref data) = f.unlinked_data {
+                    let take = data.len().saturating_sub(off).min(max_len);
+                    let out = data[off..off + take].to_vec();
+                    if explicit_off.is_none() {
+                        f.offset = off + take;
+                    }
+                    return Ok(out);
+                }
+                (f.path.clone(), off)
+            }
+        };
+        match self.vfs_call(PosixOp::Read, &path, off as u64, max_len as u64) {
+            Ok(r) if (r.words[0] as i64) >= 0 => {
+                let n = (r.words[0] as usize).min(max_len);
+                let out = self.read_shm_data(n).to_vec();
+                if explicit_off.is_none() {
+                    if let Some(f) = self.open_files.get_mut(&fid) {
+                        f.offset = off + n;
+                    }
+                }
+                Ok(out)
+            }
+            Ok(r) => Err(r.words[0] as i64 as i32),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn vfs_file_write(
+        &mut self,
+        fid: u32,
+        explicit_off: Option<usize>,
+        data: &[u8],
+    ) -> i64 {
+        let (path, mut off, flags) = match self.open_files.get_mut(&fid) {
+            None => return -EBADF as i64,
+            Some(f) => {
+                if let Some(ref mut buf) = f.unlinked_data {
+                    let pos = if let Some(eo) = explicit_off {
+                        eo
+                    } else if (f.flags & O_APPEND) != 0 {
+                        buf.len()
+                    } else {
+                        f.offset
+                    };
+                    let end = pos.saturating_add(data.len());
+                    if end > buf.len() {
+                        buf.resize(end, 0);
+                    }
+                    buf[pos..end].copy_from_slice(data);
+                    if explicit_off.is_none() {
+                        f.offset = end;
+                    }
+                    return data.len() as i64;
+                }
+                (f.path.clone(), explicit_off.unwrap_or(f.offset), f.flags)
+            }
+        };
+        let mut old_size = 0u64;
+        let check_stat = (explicit_off.is_none() && (flags & O_APPEND) != 0)
+            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
+                self.jails
+                    .get(jid)
+                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
+            });
+        if check_stat {
+            if let Ok(sr) = self.vfs_call(PosixOp::Stat, &path, 0, 0) {
+                if (sr.words[0] as i64) >= 0 {
+                    old_size = self.read_shm_stat().st_size.max(0) as u64;
+                    if explicit_off.is_none() && (flags & O_APPEND) != 0 {
+                        off = old_size as usize;
+                    }
+                }
+            }
+        }
+        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
+            let new_end = (off as u64).saturating_add(data.len() as u64);
+            let growth = new_end.saturating_sub(old_size);
+            if growth > 0 {
+                if !self.jails.charge_disk(jid, growth) {
+                    return -EDQUOT as i64;
+                }
+                Some((jid, growth))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let n = self.write_shm_data(data);
+        match self.vfs_call(PosixOp::Write, &path, off as u64, n as u64) {
+            Ok(r) if (r.words[0] as i64) >= 0 => {
+                let written = r.words[0] as usize;
+                if explicit_off.is_none() {
+                    if let Some(f) = self.open_files.get_mut(&fid) {
+                        f.offset = off + written;
+                    }
+                }
+                written as i64
+            }
+            Ok(r) => {
+                if let Some((jid, g)) = charged {
+                    self.jails.release_disk(jid, g);
+                }
+                r.words[0] as i64
+            }
+            Err(e) => {
+                if let Some((jid, g)) = charged {
+                    self.jails.release_disk(jid, g);
+                }
+                e as i64
+            }
+        }
+    }
+
+    pub fn vfs_file_lseek(&mut self, fid: u32, delta: i64, whence: i32) -> i64 {
+        let (path, cur_off, unlinked_len) = match self.open_files.get(&fid) {
+            None => return -EBADF as i64,
+            Some(f) => (f.path.clone(), f.offset, f.unlinked_data.as_ref().map(|v| v.len())),
+        };
+        let base: i64 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => cur_off as i64,
+            SEEK_END => match unlinked_len {
+                Some(len) => len as i64,
+                None => self
+                    .vfs_call(PosixOp::Stat, &path, 0, 0)
+                    .ok()
+                    .filter(|r| (r.words[0] as i64) >= 0)
+                    .map_or(0, |_| self.read_shm_stat().st_size),
+            },
+            _ => -1,
+        };
+        if base < 0 || base + delta < 0 {
+            -EINVAL as i64
+        } else {
+            let new_off = (base + delta) as usize;
+            if let Some(f) = self.open_files.get_mut(&fid) {
+                f.offset = new_off;
+            }
+            new_off as i64
+        }
+    }
+
+    pub fn vfs_file_stat(&self, fid: u32) -> Result<PosixStat, i32> {
+        let f = self.open_files.get(&fid).ok_or(-EBADF)?;
+        if let Some(ref data) = f.unlinked_data {
+            return Ok(PosixStat {
+                st_dev: 1,
+                st_ino: (fid as u64) | 0x8000_0000,
+                st_mode: S_IFREG | 0o600,
+                st_nlink: 0,
+                st_size: data.len() as i64,
+                st_blksize: 4096,
+                ..PosixStat::default()
+            });
+        }
+        match self.vfs_call(PosixOp::Stat, &f.path, 0, 0) {
+            Ok(r) if (r.words[0] as i64) >= 0 => Ok(self.read_shm_stat()),
+            Ok(r) => Err(r.words[0] as i64 as i32),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn vfs_file_truncate(&mut self, fid: u32, new_size: u64) -> i64 {
+        let path = match self.open_files.get_mut(&fid) {
+            None => return -EBADF as i64,
+            Some(f) => {
+                if let Some(ref mut data) = f.unlinked_data {
+                    data.resize((new_size as usize).min(16 * 1024 * 1024), 0);
+                    return 0;
+                }
+                f.path.clone()
+            }
+        };
+        if let Err(e) = self.account_jail_truncate(&path, new_size) {
+            return e as i64;
+        }
+        self.vfs_call(PosixOp::Truncate, &path, new_size, 0)
+            .map_or(-EIO as i64, |r| r.words[0] as i64)
+    }
+
+    pub fn close_net_socket(&self, sid: u32) {
+        let mut req = IpcMsg {
+            tag: PosixOp::Close as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = sid as u64;
+        let _ = sys::ipc_call(SLOT_NET_EP, &req);
+    }
+
+    pub fn close_fd_kind(&mut self, kind: FdKind) {
+        match kind {
+            FdKind::VfsFile(fid) => {
+                let remove = if let Some(f) = self.open_files.get_mut(&fid) {
+                    f.refs = f.refs.saturating_sub(1);
+                    f.refs == 0
+                } else {
+                    false
+                };
+                if remove {
+                    self.open_files.remove(&fid);
+                }
+            }
+            FdKind::PipeRead(id) => {
+                if let Some(p) = self.pipes.get_mut(&id) {
+                    p.readers = p.readers.saturating_sub(1);
+                }
+            }
+            FdKind::PipeWrite(id) => {
+                if let Some(p) = self.pipes.get_mut(&id) {
+                    p.writers = p.writers.saturating_sub(1);
+                }
+                self.flush_pipe_readers(id);
+            }
+            FdKind::Socket(sid) => {
+                let rem = if let Some(c) = self.socket_refs.get_mut(&sid) {
+                    if *c > 1 {
+                        *c -= 1;
+                        *c
+                    } else {
+                        self.socket_refs.remove(&sid);
+                        0
+                    }
+                } else {
+                    0
+                };
+                if rem == 0 {
+                    self.socket_meta.remove(&sid);
+                    self.close_net_socket(sid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn read_client_bytes(&self, shm: CapId, len: usize) -> Vec<u8> {
+        let n = len.min(IPC_SHM_MAX);
+        let pages = n.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
+        let mut out = vec![0u8; n];
+        if shm != 0
+            && n > 0
+            && sys::vm_map(CAP_SELF_ASPACE, shm, self.scratch_va, VmPerms::READ, pages).is_ok()
+        {
+            // SAFETY: `self.scratch_va` maps `shm` readable for `pages * 4096 >= n` bytes.
+            let src = unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, n) };
+            out.copy_from_slice(src);
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+        }
+        out
+    }
+
+    pub fn write_client_bytes(&self, shm: CapId, data: &[u8]) -> usize {
+        let n = data.len().min(IPC_SHM_MAX);
+        if shm == 0 || n == 0 {
+            return 0;
+        }
+        let pages = n.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm,
+            self.scratch_va,
+            VmPerms::READ | VmPerms::WRITE,
+            pages,
+        )
+        .is_ok()
+        {
+            // SAFETY: `self.scratch_va` maps `shm` RW for `pages * 4096 >= n` bytes.
+            let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, n) };
+            dst.copy_from_slice(&data[..n]);
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+            return n;
+        }
+        0
+    }
+
+    pub fn notify_parent_exit(&mut self, child_pid: u32, status: i32) {
+        let ppid = match self.procs.get(&child_pid) {
+            Some(p) => p.ppid,
+            None => return,
+        };
+        let mut wake_sigchld_pipe = false;
+        if let Some(parent) = self.procs.get_mut(&ppid) {
+            parent.pending_signals |= 1u64 << (SIGCHLD as u32);
+            if let Some(pos) = parent
+                .waiters
+                .iter()
+                .position(|w| w.target_pid == -1 || w.target_pid == child_pid as i32)
+            {
+                let waiter = parent.waiters.remove(pos);
+                if let Some((aspace, st_va)) = waiter.linux_status_out {
+                    if aspace != 0 && st_va != 0 {
+                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
+                    }
+                }
+                let mut rep = IpcMsg::default();
+                rep.words[0] = child_pid as u64;
+                rep.words[1] = status as u64;
+                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
+                if let Some(old_proc) = self.procs.remove(&child_pid) {
+                    if let Some(as_cap) = old_proc.aspace_cap {
+                        let _ = sys::cap_delete(as_cap);
+                    }
+                }
+            } else if parent.sigchld_handled {
+                wake_sigchld_pipe = true;
+            }
+        }
+        // Interrupt any blocked pipe read (such as GNU Make's `-jN` jobserver pipe) with `-EINTR`
+        // when the parent has a `SIGCHLD` handler installed so it can reap the exited child.
+        if wake_sigchld_pipe {
+            let mut interrupted = false;
+            for pipe in self.pipes.values_mut() {
+                if let Some(pos) = pipe.waiting_reads.iter().position(|w| w.pid == ppid) {
+                    let pr = pipe.waiting_reads.remove(pos).unwrap();
+                    if pr.shm_cap != 0 {
+                        let _ = sys::cap_delete(pr.shm_cap);
+                    }
+                    let mut rep = IpcMsg::default();
+                    rep.words[0] = (-EINTR as i64) as u64;
+                    let _ = sys::ipc_reply(pr.reply_cap, &rep);
+                    interrupted = true;
+                }
+            }
+            if interrupted {
+                if let Some(parent) = self.procs.get_mut(&ppid) {
+                    parent.pending_signals &= !(1u64 << (SIGCHLD as u32));
+                }
+            }
+        }
+    }
+
+    pub fn retry_deferred_io(&mut self) {
+        let pending = core::mem::take(&mut self.deferred_io);
+        for item in pending {
+            match item {
+                DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::SerialRead as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = max_len as u64;
+                    req.words[1] = 1;
+                    req.caps[0] = shm_cap;
+                    req.cap_count = if shm_cap != 0 { 1 } else { 0 };
+                    match sys::ipc_call(serial_ep_for_tty(tty), &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len });
+                        }
+                        Ok(r) => {
+                            if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::NetAccept { pid, sid, reply_cap } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::Accept as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[1] = 1;
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
+                        }
+                        Ok(r) if (r.words[0] as i64) > 0 => {
+                            let peer_sid = r.words[0] as u32;
+                            let peer_ip = r.words[1] as u32;
+                            let peer_port = r.words[2] as u16;
+                            let jid = self.procs.get(&pid).map_or(0, |p| p.jail_id);
+                            let local_port = self.socket_meta.get(&sid).map_or(0, |m| m.local_port);
+                            if jid != 0
+                                && !self.jails.check_net_ingress(
+                                    jid,
+                                    corgos_abi::jail::FILTER_PROTO_TCP,
+                                    peer_ip,
+                                    local_port,
+                                )
+                            {
+                                self.close_net_socket(peer_sid);
+                                self.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
+                                continue;
+                            }
+                            *self.socket_refs.entry(peer_sid).or_insert(0) += 1;
+                            self.socket_meta.insert(
+                                peer_sid,
+                                SocketMeta {
+                                    proto: corgos_abi::jail::FILTER_PROTO_TCP,
+                                    local_port,
+                                    peer_ip,
+                                    peer_port,
+                                },
+                            );
+                            let mut rep = IpcMsg::default();
+                            rep.words[0] = match self
+                                .procs
+                                .get_mut(&pid)
+                                .ok_or(-ESRCH)
+                                .and_then(|p| p.alloc_fd(FdKind::Socket(peer_sid)))
+                            {
+                                Ok(nfd) => nfd as u64,
+                                Err(e) => (e as i64) as u64,
+                            };
+                            let _ = sys::ipc_reply(reply_cap, &rep);
+                        }
+                        Ok(r) => { let _ = sys::ipc_reply(reply_cap, &r); }
+                        Err(_) => {
+                            let mut rep = IpcMsg::default();
+                            rep.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &rep);
+                        }
+                    }
+                }
+                DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::RecvFrom as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[1] = max_len as u64;
+                    req.words[2] = 1;
+                    req.caps[0] = shm_cap;
+                    req.cap_count = if shm_cap != 0 { 1 } else { 0 };
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len });
+                        }
+                        Ok(r) => {
+                            if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::NetConnect { sid, reply_cap } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::Connect as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[3] = 1; // poll handshake progress
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                        }
+                        Ok(r) => {
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::NetSend { sid, reply_cap, shm_cap, len, dst_ip, dst_port } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::SendTo as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[1] = len as u64;
+                    req.words[2] = dst_ip as u64;
+                    req.words[3] = dst_port as u64;
+                    req.caps[0] = shm_cap;
+                    req.cap_count = if shm_cap != 0 { 1 } else { 0 };
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetSend {
+                                sid,
+                                reply_cap,
+                                shm_cap,
+                                len,
+                                dst_ip,
+                                dst_port,
+                            });
+                        }
+                        Ok(r) => {
+                            if shm_cap != 0 {
+                                let _ = sys::cap_delete(shm_cap);
+                            }
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            if shm_cap != 0 {
+                                let _ = sys::cap_delete(shm_cap);
+                            }
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::NetDns { reply_cap, shm_cap, len } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::DnsResolve as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = len as u64;
+                    req.caps[0] = shm_cap;
+                    req.cap_count = if shm_cap != 0 { 1 } else { 0 };
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetDns {
+                                reply_cap,
+                                shm_cap,
+                                len,
+                            });
+                        }
+                        Ok(r) => {
+                            if shm_cap != 0 {
+                                let _ = sys::cap_delete(shm_cap);
+                            }
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            if shm_cap != 0 {
+                                let _ = sys::cap_delete(shm_cap);
+                            }
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-ENOENT as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::NetNtpSync { reply_cap, req_gen } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::NtpSync as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[1] = req_gen;
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetNtpSync {
+                                reply_cap,
+                                req_gen,
+                            });
+                        }
+                        Ok(r) => {
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                        Err(_) => {
+                            let mut r = IpcMsg::default();
+                            r.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+                DeferredIo::LinuxDelayReply {
+                    reply_cap,
+                    wake_ns,
+                    ret_val,
+                } => {
+                    if sys::clock_ns() >= wake_ns {
+                        let mut r = IpcMsg::default();
+                        r.words[0] = ret_val as u64;
+                        let _ = sys::ipc_reply(reply_cap, &r);
+                    } else {
+                        self.deferred_io.push(DeferredIo::LinuxDelayReply {
+                            reply_cap,
+                            wake_ns,
+                            ret_val,
+                        });
+                    }
+                }
+                DeferredIo::NetPing { dst_ip, seq, reply_cap } => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::NetPing as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = dst_ip as u64;
+                    req.words[1] = seq as u64;
+                    req.words[2] = 1;
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            self.deferred_io.push(DeferredIo::NetPing { dst_ip, seq, reply_cap });
+                        }
+                        Ok(r) => { let _ = sys::ipc_reply(reply_cap, &r); }
+                        Err(_) => {
+                            let mut r = IpcMsg::default();
+                            r.words[0] = 0;
+                            let _ = sys::ipc_reply(reply_cap, &r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn write_fd_bytes(&mut self, pid: u32, fd: usize, data: &[u8]) -> i64 {
+        let kind = self.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+        match kind {
+            None => -EBADF as i64,
+            Some(FdKind::NullDev | FdKind::ZeroDev | FdKind::RandomDev) => data.len() as i64,
+            Some(FdKind::SerialTty(tty)) => {
+                let n = self.write_shm_data(&data[..data.len().min(4096)]);
+                let mut req = IpcMsg {
+                    tag: PosixOp::SerialWrite as u64,
+                    ..IpcMsg::default()
+                };
+                req.words[0] = n as u64;
+                req.caps[0] = self.shm_data;
+                req.cap_count = 1;
+                sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(-EIO as i64, |r| r.words[0] as i64)
+            }
+            Some(FdKind::VfsFile(fid)) => self.vfs_file_write(fid, None, data),
+            Some(FdKind::PipeWrite(pipe_id)) => {
+                let res = match self.pipes.get_mut(&pipe_id) {
+                    None => Err(-EBADF),
+                    Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
+                    Some(pipe) => {
+                        let mut written = 0usize;
+                        for &b in data {
+                            if pipe.buf.len() < PIPE_BUF_CAP {
+                                pipe.buf.push_back(b);
+                                written += 1;
+                            }
+                        }
+                        Ok(written)
+                    }
+                };
+                if res.is_ok() {
+                    self.flush_pipe_readers(pipe_id);
+                }
+                match res {
+                    Ok(n) => n as i64,
+                    Err(e) => e as i64,
+                }
+            }
+            Some(FdKind::Socket(sid)) => {
+                let jid = self.procs.get(&pid).map_or(0, |p| p.jail_id);
+                if jid != 0 {
+                    if let Some(meta) = self.socket_meta.get(&sid).copied() {
+                        if meta.peer_ip != 0
+                            && !self.jails.check_net_egress(
+                                jid,
+                                meta.proto,
+                                meta.peer_ip,
+                                meta.peer_port,
+                            )
+                        {
+                            return -EACCES as i64;
+                        }
+                    }
+                }
+                let max_chunk = self
+                    .jails
+                    .net_max_chunk(jid)
+                    .map_or(data.len(), |c| data.len().min(c));
+                let n = self.write_shm_data(&data[..max_chunk]);
+                let mut req = IpcMsg {
+                    tag: PosixOp::SendTo as u64,
+                    ..IpcMsg::default()
+                };
+                req.words[0] = sid as u64;
+                req.words[1] = n as u64;
+                req.caps[0] = self.shm_data;
+                req.cap_count = 1;
+                let sent = sys::ipc_call(SLOT_NET_EP, &req)
+                    .map_or(-EIO as i64, |r| r.words[0] as i64);
+                if sent > 0 && jid != 0 {
+                    if let Err(wait_ns) = self.jails.consume_net_bw(jid, sent as u64, true, sys::clock_ns()) {
+                        self.pending_bw_delay_ns = self.pending_bw_delay_ns.max(wait_ns);
+                    }
+                }
+                sent
+            }
+            _ => -EBADF as i64,
+        }
+    }
+
+    pub fn read_remote_cstr(&self, aspace: CapId, va: u64) -> String {
+        if va == 0 {
+            return String::new();
+        }
+        // Read up to 128 KiB (Linux `MAX_ARG_STRLEN`) without crossing unmapped trailing pages.
+        let mut out = Vec::new();
+        let mut cur = va;
+        let mut chunk_buf = [0u8; 512];
+        while out.len() < 131_072 {
+            let page_rem = PAGE_SIZE - ((cur as usize) & (PAGE_SIZE - 1));
+            let chunk = page_rem.min(chunk_buf.len()).min(131_072 - out.len());
+            if sys::vm_read(aspace, cur, &mut chunk_buf[..chunk]).is_err() {
+                break;
+            }
+            if let Some(pos) = chunk_buf[..chunk].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&chunk_buf[..pos]);
+                break;
+            }
+            out.extend_from_slice(&chunk_buf[..chunk]);
+            cur = cur.saturating_add(chunk as u64);
+        }
+        String::from(core::str::from_utf8(&out).unwrap_or(""))
+    }
+
+    /// Resolve a Linux guest path relative to `dirfd` (`AT_FDCWD` or an open directory FD),
+    /// confined within the process's jail root.
+    pub fn resolve_linux_at(
+        &mut self,
+        pid: u32,
+        dirfd: i32,
+        raw: &str,
+        follow_final: bool,
+    ) -> Result<(String, String), i32> {
+        let (jail_root, base_virt) = match self.procs.get(&pid) {
+            Some(p) => {
+                let jr = String::from(p.jail_root.as_deref().unwrap_or(DEFAULT_LINUX_JAIL_ROOT));
+                let bv = if raw.starts_with('/') || dirfd == AT_FDCWD {
+                    p.cwd.clone()
+                } else {
+                    match p.fds.get(dirfd as usize).and_then(|s| s.as_ref()) {
+                        Some(FdKind::VfsFile(fid)) => {
+                            let path = self.open_files.get(fid).map_or("/", |f| f.path.as_str());
+                            let stripped = path.strip_prefix(&jr).unwrap_or("/");
+                            if stripped.is_empty() {
+                                String::from("/")
+                            } else {
+                                String::from(stripped)
+                            }
+                        }
+                        _ => return Err(-EBADF),
+                    }
+                };
+                (jr, bv)
+            }
+            None => (String::from(DEFAULT_LINUX_JAIL_ROOT), String::from("/")),
+        };
+        let (host, virt) = resolve_in_jail_with_symlinks_opt(
+            &jail_root,
+            &base_virt,
+            raw,
+            follow_final,
+            |hp| self.readlink_host_cached(hp),
+        )?;
+        if !is_confined_to_jail(&jail_root, &host) {
+            return Err(-EACCES);
+        }
+        Ok((host, virt))
+    }
+
+    /// Resolve a Linux guest path within the process's jail root, expanding on-disk
+    /// symlinks component-by-component inside `jail_root` (modeled in `formal/src/models/jail_path.rs`).
+    pub fn resolve_linux_path(&mut self, pid: u32, raw: &str) -> Result<(String, String), i32> {
+        self.resolve_linux_at(pid, AT_FDCWD, raw, true)
+    }
+
+    pub fn resolve_linux_path_nofollow(
+        &mut self,
+        pid: u32,
+        raw: &str,
+    ) -> Result<(String, String), i32> {
+        self.resolve_linux_at(pid, AT_FDCWD, raw, false)
+    }
+
+    pub fn resolve_linux_path_opt(
+        &mut self,
+        pid: u32,
+        raw: &str,
+        follow_final: bool,
+    ) -> Result<(String, String), i32> {
+        self.resolve_linux_at(pid, AT_FDCWD, raw, follow_final)
+    }
+
+    pub fn linux_stat_to_user(&self, arch: LinuxArch, aspace: CapId, host_path: &str, out_va: u64) -> i64 {
+        self.linux_stat_to_user_opt(arch, aspace, host_path, out_va, false)
+    }
+
+    pub fn linux_stat_to_user_opt(
+        &self,
+        arch: LinuxArch,
+        aspace: CapId,
+        host_path: &str,
+        out_va: u64,
+        nofollow: bool,
+    ) -> i64 {
+        let op = if nofollow { PosixOp::Lstat } else { PosixOp::Stat };
+        match self.vfs_call(op, host_path, 0, 0) {
+            Ok(r) if (r.words[0] as i64) >= 0 => {
+                let st = self.read_shm_stat();
+                let wire = serialize_linux_stat(arch, &st);
+                if sys::vm_write(aspace, out_va, &wire).is_ok() { 0 } else { -EFAULT as i64 }
+            }
+            Ok(r) => r.words[0] as i64,
+            Err(e) => e as i64,
+        }
+    }
+
+    /// Dispatch a reflected Linux ELF64 syscall to `crate::linux_jail`.
+    pub fn handle_linux_syscall(&mut self, msg: IpcMsg, reply_cap: CapId) {
+        crate::linux_jail::dispatch_linux_syscall(self, msg, reply_cap);
+    }
+}

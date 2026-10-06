@@ -1,0 +1,356 @@
+//! Userspace VirtIO-Blk PCI Modern storage driver (`blkdevd`).
+//!
+//! Services `BlkInfo`, `BlkRead`, and `BlkWrite` IPC requests over `SLOT_SVC_EP` by
+//! submitting 3-descriptor DMA chains (`header -> data -> status`) to VirtQueue 0,
+//! saving each caller's one-shot reply capability, and waiting in
+//! `SYS_EVENT_WAIT([irq_notif, svc_ep])` for hardware completion interrupts or new IPCs.
+//!
+//! Limitations: uses a fixed 8-slot DMA pool (up to 8 concurrent in-flight requests,
+//! each capped at 8 sectors / 4 KiB per IPC call) and does not implement flush/barrier
+//! or discard commands. Runs in stub mode (returning `-ENODEV`) if no VirtIO-Blk device
+//! was discovered by `init`.
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use core::ptr::read_volatile;
+use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
+use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::posix::{PosixOp, EIO, ENODEV, ENOSYS};
+use corgos_abi::vm::VmPerms;
+use corgos_servers::{read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP};
+use libcorgo::virtio::{self, VirtQueue};
+use libcorgo::{heap, sys, uprintln};
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const MAX_INFLIGHT: usize = 64;
+const SECTOR_SIZE: usize = 512;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtioBlkReqHdr {
+    req_type: u32,
+    reserved: u32,
+    sector: u64,
+}
+
+#[derive(Clone, Copy)]
+struct InflightReq {
+    active: bool,
+    is_write: bool,
+    bytes: usize,
+    reply_cap: CapId,
+    client_shm: CapId,
+    slot_idx: usize,
+}
+
+impl InflightReq {
+    const EMPTY: Self = Self {
+        active: false,
+        is_write: false,
+        bytes: 0,
+        reply_cap: 0,
+        client_shm: 0,
+        slot_idx: 0,
+    };
+}
+
+/// Pre-allocated per-slot DMA buffers (header + 4 KiB sector buffer + status byte).
+struct DmaSlotPool {
+    va_base: u64,
+    pa_base: u64,
+    in_use: [bool; 8],
+}
+
+impl DmaSlotPool {
+    fn new() -> Self {
+        // 8 slots * 2 pages each (page 0 = hdr + status, page 1 = 4 KiB data buffer) = 16 contiguous pages
+        let (cap, pa_base) = sys::dma_alloc(16).expect("blkdevd dma_alloc pool");
+        let va_base = heap::reserve_va_range(16 * 4096);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            cap,
+            va_base,
+            VmPerms::READ | VmPerms::WRITE,
+            16,
+        )
+        .expect("blkdevd map dma pool");
+        Self {
+            va_base,
+            pa_base,
+            in_use: [false; 8],
+        }
+    }
+
+    fn alloc(&mut self) -> Option<usize> {
+        let idx = self.in_use.iter().position(|&u| !u)?;
+        self.in_use[idx] = true;
+        Some(idx)
+    }
+
+    fn free(&mut self, idx: usize) {
+        if idx < self.in_use.len() {
+            self.in_use[idx] = false;
+        }
+    }
+
+    fn hdr_va(&self, idx: usize) -> *mut VirtioBlkReqHdr {
+        (self.va_base + (idx as u64) * 8192) as *mut VirtioBlkReqHdr
+    }
+    fn hdr_pa(&self, idx: usize) -> u64 {
+        self.pa_base + (idx as u64) * 8192
+    }
+    fn status_va(&self, idx: usize) -> *mut u8 {
+        (self.va_base + (idx as u64) * 8192 + 64) as *mut u8
+    }
+    fn status_pa(&self, idx: usize) -> u64 {
+        self.pa_base + (idx as u64) * 8192 + 64
+    }
+    fn data_va(&self, idx: usize) -> *mut u8 {
+        (self.va_base + (idx as u64) * 8192 + 4096) as *mut u8
+    }
+    fn data_pa(&self, idx: usize) -> u64 {
+        self.pa_base + (idx as u64) * 8192 + 4096
+    }
+}
+
+fn drain_completions(
+    vq: &mut VirtQueue,
+    inflight: &mut [InflightReq; MAX_INFLIGHT],
+    pool: &mut DmaSlotPool,
+    scratch_va: u64,
+) {
+    while let Some((head, _used_len)) = vq.pop_used() {
+        let idx = (head as usize) % MAX_INFLIGHT;
+        let req = inflight[idx];
+        inflight[idx] = InflightReq::EMPTY;
+        vq.free_chain(head);
+
+        if !req.active {
+            continue;
+        }
+        // SAFETY: `req.slot_idx < 8` points into our mapped 16-page DMA pool; volatile read observes device status byte.
+        let status = unsafe { read_volatile(pool.status_va(req.slot_idx)) };
+        let mut reply = IpcMsg::default();
+        if status == 0 {
+            if !req.is_write
+                && req.client_shm != 0
+                && sys::vm_map(
+                    CAP_SELF_ASPACE,
+                    req.client_shm,
+                    scratch_va,
+                    VmPerms::READ | VmPerms::WRITE,
+                    1,
+                )
+                .is_ok()
+            {
+                let n = req.bytes.min(4096);
+                // SAFETY: `pool.data_va(slot_idx)` and `scratch_va` are distinct mapped 4 KiB pages (`n <= 4096`).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        pool.data_va(req.slot_idx),
+                        scratch_va as *mut u8,
+                        n,
+                    );
+                }
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
+            }
+            reply.words[0] = req.bytes as u64;
+        } else {
+            reply.words[0] = (-EIO as i64) as u64;
+        }
+        if req.client_shm != 0 {
+            let _ = sys::cap_delete(req.client_shm);
+        }
+        pool.free(req.slot_idx);
+        let _ = sys::ipc_reply(req.reply_cap, &reply);
+    }
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let cfg = read_boot_config(arg0);
+    let _ = sys::thread_set_affinity(cfg.target_cpu);
+
+    let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("blkdevd notif");
+    let scratch_va = heap::reserve_va_range(4096);
+
+    let mut vq_opt: Option<VirtQueue> = None;
+    let mut isr_va = 0u64;
+    let mut capacity_sectors = 0u64;
+
+    if cfg.hw_present != 0 {
+        let bar_pages = cfg.bar_size.max(65536).div_ceil(4096);
+        let bar_va = heap::reserve_va_range(bar_pages * 4096);
+        sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages)
+            .expect("blkdevd: map VirtIO BAR");
+
+        let common_va = bar_va + cfg.common_off as u64;
+        let notify_va = bar_va + cfg.notify_off as u64;
+        isr_va = bar_va + cfg.isr_off as u64;
+        let dev_cfg_va = bar_va + cfg.device_cfg_off as u64;
+
+        // SAFETY: `bar_va..bar_va + bar_pages * 4096` was just mapped from `SLOT_HW_REG` (VirtIO-Blk BAR).
+        unsafe {
+            assert!(
+                virtio::init_modern_device(common_va, 0),
+                "blkdevd: VirtIO-Blk FEATURES_OK failed"
+            );
+            let cap_lo = virtio::mmio_r32(dev_cfg_va, 0) as u64;
+            let cap_hi = virtio::mmio_r32(dev_cfg_va, 4) as u64;
+            capacity_sectors = cap_lo | (cap_hi << 32);
+
+            let msix_vec = if cfg.use_msix != 0 { 0 } else { 0xFFFF };
+            let vq = VirtQueue::setup(common_va, notify_va, cfg.notify_mult, 0, msix_vec)
+                .expect("blkdevd: VirtQueue 0 setup failed");
+            sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("blkdevd: irq_bind");
+            virtio::set_driver_ok(common_va);
+            vq_opt = Some(vq);
+        }
+        uprintln!(
+            "[blkdevd] Event-driven VirtIO-Blk online on CPU {} (irq={}, capacity={} sectors / {} KiB)",
+            cfg.target_cpu,
+            cfg.irq_num,
+            capacity_sectors,
+            (capacity_sectors * 512) / 1024
+        );
+    } else {
+        uprintln!("[blkdevd] No VirtIO-Blk PCI device present; running in stub mode");
+    }
+
+    let mut pool = DmaSlotPool::new();
+    let mut inflight = [InflightReq::EMPTY; MAX_INFLIGHT];
+
+    let mut wait_items = [
+        EventWaitItem {
+            cap: irq_notif,
+            kind: 0,
+            user_data: 1,
+            triggered_badge: 0,
+        },
+        EventWaitItem {
+            cap: SLOT_SVC_EP,
+            kind: 1,
+            user_data: 2,
+            triggered_badge: 0,
+        },
+    ];
+
+    loop {
+        if sys::event_wait(&mut wait_items, 0).is_err() {
+            continue;
+        }
+
+        // 1. Hardware PCI IRQ wakeup: read ISR to clear INTx, drain used ring, ACK IRQ, and re-drain.
+        if wait_items[0].triggered_badge != 0 {
+            if let Some(vq) = vq_opt.as_mut() {
+                // SAFETY: `isr_va` lies inside the mapped VirtIO-Blk MMIO BAR (`cfg.hw_present != 0`).
+                let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
+                drain_completions(vq, &mut inflight, &mut pool, scratch_va);
+                let _ = sys::irq_ack(SLOT_HW_IRQ);
+                drain_completions(vq, &mut inflight, &mut pool, scratch_va);
+            }
+        }
+
+        // 2. Storage IPC requests (`BlkInfo`, `BlkRead`, `BlkWrite`):
+        if wait_items[1].triggered_badge != 0 {
+            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+                let op = msg.tag;
+                if op == PosixOp::BlkInfo as u64 {
+                    let mut reply = IpcMsg::default();
+                    reply.words[0] = capacity_sectors;
+                    reply.words[1] = SECTOR_SIZE as u64;
+                    let _ = sys::ipc_reply(reply_cap, &reply);
+                } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
+                    let is_write = op == PosixOp::BlkWrite as u64;
+                    let lba = msg.words[0];
+                    let sector_count = (msg.words[1] as usize).clamp(1, 8);
+                    let bytes = sector_count * SECTOR_SIZE;
+                    let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+
+                    let Some(vq) = vq_opt.as_mut() else {
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
+                        let mut reply = IpcMsg::default();
+                        reply.words[0] = (-ENODEV as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                        continue;
+                    };
+
+                    let Some(slot_idx) = pool.alloc() else {
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
+                        let mut reply = IpcMsg::default();
+                        reply.words[0] = (-EIO as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                        continue;
+                    };
+
+                    if is_write
+                        && client_shm != 0
+                        && sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, 1)
+                            .is_ok()
+                    {
+                        // SAFETY: `scratch_va` maps `client_shm` readable and `pool.data_va(slot_idx)` is a distinct 4 KiB DMA page (`bytes <= 4096`).
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                scratch_va as *const u8,
+                                pool.data_va(slot_idx),
+                                bytes,
+                            );
+                        }
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
+                    }
+
+                    // SAFETY: `slot_idx < 8` points into our mapped 16-page `DmaSlotPool` owned exclusively by `blkdevd`.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            pool.hdr_va(slot_idx),
+                            VirtioBlkReqHdr {
+                                req_type: if is_write { VIRTIO_BLK_T_OUT } else { VIRTIO_BLK_T_IN },
+                                reserved: 0,
+                                sector: lba,
+                            },
+                        );
+                        core::ptr::write_volatile(pool.status_va(slot_idx), 0xFF);
+                    }
+
+                    let chain = [
+                        (pool.hdr_pa(slot_idx), 16, false),
+                        (pool.data_pa(slot_idx), bytes as u32, !is_write),
+                        (pool.status_pa(slot_idx), 1, true),
+                    ];
+                    if let Some(head) = vq.submit_chain(&chain) {
+                        inflight[(head as usize) % MAX_INFLIGHT] = InflightReq {
+                            active: true,
+                            is_write,
+                            bytes,
+                            reply_cap,
+                            client_shm,
+                            slot_idx,
+                        };
+                    } else {
+                        pool.free(slot_idx);
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
+                        let mut reply = IpcMsg::default();
+                        reply.words[0] = (-EIO as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                    }
+                } else {
+                    let mut reply = IpcMsg::default();
+                    reply.words[0] = (-ENOSYS as i64) as u64;
+                    let _ = sys::ipc_reply(reply_cap, &reply);
+                }
+            }
+        }
+    }
+}

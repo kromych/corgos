@@ -1,0 +1,74 @@
+//! Shared infrastructure for CorgOS userspace system servers (`init`, `seriald`,
+//! `blkdevd`, `netd`, `vfsd`, `posixd`).
+//!
+//! Defines well-known capability slot indices populated by `init`, the read-only
+//! `ServerBootConfig` page layout, and shared server modules (`ext2`, `jail_mgr`,
+//! `linux_jail`, `posix_state`, `sntp_client`).
+
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+pub mod ext2;
+pub mod jail_mgr;
+pub mod linux_jail;
+pub mod posix_state;
+pub mod sntp_client;
+
+use corgos_abi::cap::CapId;
+
+/// Well-known capability slots populated by `init` in each server's isolated CSpace.
+pub const SLOT_SVC_EP: CapId = 10;
+pub const SLOT_HW_REG: CapId = 11; // IoPort (x86_64 serial) or MmioRegion (PL011 / VirtIO BAR)
+pub const SLOT_HW_IRQ: CapId = 12; // Irq capability for hardware device
+pub const SLOT_BLK_EP: CapId = 13;
+pub const SLOT_NET_EP: CapId = 14;
+pub const SLOT_SERIAL_EP: CapId = 15;
+pub const SLOT_VFS_EP: CapId = 16;
+pub const SLOT_POSIX_EP: CapId = 17;
+pub const SLOT_WAKE_NOTIF: CapId = 18;
+pub const SLOT_CLOCK_CTRL: CapId = 19;
+pub const SLOT_JAIL_CTRL: CapId = 20;
+pub const SLOT_SERIAL1_EP: CapId = 21;
+
+#[inline]
+pub const fn serial_ep_for_tty(tty: u8) -> CapId {
+    if tty == 1 {
+        SLOT_SERIAL1_EP
+    } else {
+        SLOT_SERIAL_EP
+    }
+}
+
+pub const SERVER_CFG_VA: u64 = 0x0000_0003_0000_0000;
+
+/// Read-only configuration page mapped at `SERVER_CFG_VA` for each driver/server.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerBootConfig {
+    pub magic: u64,
+    pub serial_kind: u32,
+    pub irq_num: u32,
+    pub target_cpu: u32,
+    pub hw_present: u32,
+    pub bar_phys: u64,
+    pub bar_size: u64,
+    pub common_off: u32,
+    pub notify_off: u32,
+    pub notify_mult: u32,
+    pub isr_off: u32,
+    pub device_cfg_off: u32,
+    pub use_msix: u32,
+}
+
+pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
+
+/// Helper to read `ServerBootConfig` from `arg0`.
+pub fn read_boot_config(arg0: u64) -> ServerBootConfig {
+    if arg0 == 0 {
+        return ServerBootConfig::default();
+    }
+    // SAFETY: When non-zero, `init` mapped a read-only 4 KiB-aligned `ServerBootConfig` page at `arg0` (`SERVER_CFG_VA`).
+    unsafe { *(arg0 as *const ServerBootConfig) }
+}

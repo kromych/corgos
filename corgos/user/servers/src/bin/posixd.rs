@@ -1,0 +1,1043 @@
+//! Userspace POSIX and Linux ELF64 personality server (`posixd`).
+//!
+//! Multiplexes three wait items in a single `SYS_EVENT_WAIT` loop:
+//!   0. `SLOT_WAKE_NOTIF` — readiness notifications from `seriald` and `netd`
+//!   1. `SLOT_SVC_EP`     — native CorgOS POSIX IPC requests from `libposix`
+//!   2. `linux_ep`        — reflected Linux ELF64 syscalls bound via `SYS_PERSONALITY_BIND`
+//!
+//! Maintains process tables, file descriptors, pipes, deferred I/O waiters, jail
+//! policies, and ELF64 loading (delegated to `posix_state` and `linux_jail`).
+//!
+//! Limitations: single-threaded server loop; synchronous IPC calls to `vfsd`, `netd`,
+//! and `seriald` serialize across clients while in flight; and only a subset of POSIX
+//! signals (`SIGKILL`, `SIGTERM`, `SIGCHLD` wakeup) is implemented.
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use corgos_abi::cap::{CapId, CapKind, CapRights};
+use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::jail::{
+    JailFilterPolicy, JailInfo, JailRlimits, FILTER_PROTO_ICMP, FILTER_PROTO_TCP, FILTER_PROTO_UDP,
+};
+use corgos_abi::posix::*;
+use corgos_servers::posix_state::{
+    DeferredIo, FdKind, Pipe, PendingPipeRead, PendingWaitPid, PosixProc, PosixState, SocketMeta,
+    IPC_SHM_MAX, MAX_FDS, PIPE_BUF_CAP,
+};
+use corgos_servers::{
+    read_boot_config, serial_ep_for_tty, SLOT_NET_EP, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+};
+use libcorgo::{sys, uprintln};
+
+fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> Option<(IpcMsg, bool, bool)> {
+    let mut reply = IpcMsg::default();
+    let mut deferred = false;
+    match msg.tag {
+        x if x == PosixOp::GetPid as u64 => reply.words[0] = pid as u64,
+        x if x == PosixOp::GetPPid as u64 => {
+            reply.words[0] = st.procs.get(&pid).map_or(0, |p| p.ppid as u64);
+        }
+        x if x == PosixOp::Fork as u64 => {
+            let child_pid = st.next_pid;
+            st.next_pid += 1;
+            let (cwd, jail_root, fds) = st
+                .procs
+                .get(&pid)
+                .map(|p| (p.cwd.clone(), p.jail_root.clone(), p.fds.clone()))
+                .unwrap_or_else(|| (String::from("/"), None, vec![None; MAX_FDS]));
+            for fd in fds.iter().flatten() {
+                st.dup_fd_kind(fd);
+            }
+            let mut child = PosixProc::new(child_pid, pid, cwd);
+            child.jail_root = jail_root;
+            child.fds = fds;
+            st.procs.insert(child_pid, child);
+
+            if let Ok(badged) = sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, child_pid as u64) {
+                reply.words[0] = child_pid as u64;
+                reply.words[1] = (child_pid % st.cpu_count) as u64;
+                reply.caps[0] = badged;
+                reply.cap_count = 1;
+                let _ = sys::ipc_reply(reply_cap, &reply);
+                let _ = sys::cap_delete(badged);
+                return Some((reply, true, false));
+            }
+            reply.words[0] = (-ENOMEM as i64) as u64;
+        }
+        x if x == PosixOp::ExecVe as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let parts: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from(core::str::from_utf8(s).unwrap_or("")))
+                .collect();
+            if parts.is_empty() {
+                reply.words[0] = (-EINVAL as i64) as u64;
+            } else {
+                let target_pid = if pid == 0 {
+                    let np = st.next_pid;
+                    st.next_pid += 1;
+                    let tty = if msg.words[1] == 1 { 1 } else { 0 };
+                    st.procs.insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
+                    np
+                } else {
+                    pid
+                };
+                let norm = st.normalize_path(target_pid, &parts[0]);
+                let args = if parts.len() > 1 { &parts[1..] } else { &parts[..1] };
+                match st.spawn_elf_process(target_pid, &norm, args) {
+                    Ok(_) => reply.words[0] = target_pid as u64,
+                    Err(e) => reply.words[0] = (e as i64) as u64,
+                }
+            }
+        }
+        x if x == PosixOp::Exit as u64 => {
+            let status = ((msg.words[0] as i32) & 0xFF) << 8;
+            if let Some(proc) = st.procs.get_mut(&pid) {
+                let old_fds = core::mem::take(&mut proc.fds);
+                proc.exited = true;
+                proc.exit_status = status;
+                for fd in old_fds.into_iter().flatten() {
+                    st.close_fd_kind(fd);
+                }
+            }
+            let _ = sys::ipc_reply(reply_cap, &reply);
+            st.notify_parent_exit(pid, status);
+            return Some((reply, true, false));
+        }
+        x if x == PosixOp::WaitPid as u64 => {
+            let target = msg.words[0] as i64 as i32;
+            let nohang = (msg.words[1] & 1) != 0;
+            let zombie = st
+                .procs
+                .values()
+                .find(|p| p.ppid == pid && p.exited && (target == -1 || p.pid as i32 == target))
+                .map(|p| (p.pid, p.exit_status));
+            if let Some((zpid, zst)) = zombie {
+                if let Some(old_proc) = st.procs.remove(&zpid) {
+                    if let Some(as_cap) = old_proc.aspace_cap {
+                        let _ = sys::cap_delete(as_cap);
+                    }
+                }
+                reply.words[0] = zpid as u64;
+                reply.words[1] = zst as u64;
+            } else {
+                let has_children = st
+                    .procs
+                    .values()
+                    .any(|p| p.ppid == pid && (target == -1 || p.pid as i32 == target));
+                if !has_children {
+                    reply.words[0] = (-ECHILD as i64) as u64;
+                } else if nohang {
+                    reply.words[0] = 0;
+                } else if let Some(parent) = st.procs.get_mut(&pid) {
+                    parent.waiters.push(PendingWaitPid {
+                        target_pid: target,
+                        reply_cap,
+                        linux_status_out: None,
+                    });
+                    deferred = true;
+                }
+            }
+        }
+        x if x == PosixOp::Kill as u64 => {
+            let target_pid = msg.words[0] as u32;
+            let sig = msg.words[1] as i32;
+            if let Some(p) = st.procs.get_mut(&target_pid) {
+                p.pending_signals |= 1u64 << ((sig as u32) & 63);
+                if sig == SIGKILL || sig == SIGTERM {
+                    let old_fds = core::mem::take(&mut p.fds);
+                    p.exited = true;
+                    p.exit_status = sig & 0x7F;
+                    for fd in old_fds.into_iter().flatten() {
+                        st.close_fd_kind(fd);
+                    }
+                    st.notify_parent_exit(target_pid, sig & 0x7F);
+                }
+                reply.words[0] = 0;
+            } else {
+                reply.words[0] = (-ESRCH as i64) as u64;
+            }
+        }
+        x if x == PosixOp::GetCwd as u64 => {
+            let cwd = st.procs.get(&pid).map_or("/", |p| p.cwd.as_str()).as_bytes().to_vec();
+            reply.words[0] = st.write_client_bytes(shm0, &cwd) as u64;
+        }
+        x if x == PosixOp::Chdir as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let s = core::str::from_utf8(&raw).unwrap_or("");
+            let norm = st.normalize_path(pid, s);
+            match st.vfs_call(PosixOp::Stat, &norm, 0, 0) {
+                Ok(rep) if (rep.words[0] as i64) >= 0 => {
+                    let stat = st.read_shm_stat();
+                    if (stat.st_mode & S_IFMT) == S_IFDIR {
+                        if let Some(p) = st.procs.get_mut(&pid) { p.cwd = norm; }
+                        reply.words[0] = 0;
+                    } else {
+                        reply.words[0] = (-ENOTDIR as i64) as u64;
+                    }
+                }
+                _ => reply.words[0] = (-ENOENT as i64) as u64,
+            }
+        }
+        _ => return None,
+    }
+    Some((reply, deferred, false))
+}
+
+fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> Option<(IpcMsg, bool, bool)> {
+    let mut reply = IpcMsg::default();
+    let mut deferred = false;
+    let mut keep_shm0 = false;
+
+    match msg.tag {
+        x if x == PosixOp::Open as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let s = core::str::from_utf8(&raw).unwrap_or("");
+            let flags = msg.words[1] as u32;
+            let mode = msg.words[2] as u32;
+            let norm = st.normalize_path(pid, s);
+            let kind_res: Result<FdKind, i32> = match norm.as_str() {
+                "/dev/ttyS0" | "/dev/console" => Ok(FdKind::SerialTty(0)),
+                "/dev/ttyS1" => Ok(FdKind::SerialTty(1)),
+                "/dev/null" => Ok(FdKind::NullDev),
+                "/dev/zero" => Ok(FdKind::ZeroDev),
+                _ => match st.vfs_call(PosixOp::Open, &norm, flags as u64, mode as u64) {
+                    Ok(r) if (r.words[0] as i64) >= 0 => Ok(st.alloc_vfs_file(norm, flags)),
+                    Ok(r) => Err(r.words[0] as i64 as i32),
+                    Err(e) => Err(e),
+                },
+            };
+            reply.words[0] = match kind_res {
+                Ok(k) => match st.procs.get_mut(&pid).ok_or(-ESRCH).and_then(|p| p.alloc_fd(k)) {
+                    Ok(fd) => fd as u64,
+                    Err(e) => (e as i64) as u64,
+                },
+                Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::Close as u64 => {
+            let old = st.procs.get_mut(&pid).and_then(|p| p.fds.get_mut(msg.words[0] as usize)).and_then(|s| s.take());
+            match old {
+                Some(k) => { st.close_fd_kind(k); reply.words[0] = 0; }
+                None => reply.words[0] = (-EBADF as i64) as u64,
+            }
+        }
+        x if x == PosixOp::Dup as u64 || x == PosixOp::Dup2 as u64 => {
+            let dup_kind = st.procs.get(&pid).and_then(|p| p.fds.get(msg.words[0] as usize)).and_then(|s| s.clone());
+            match dup_kind {
+                None => reply.words[0] = (-EBADF as i64) as u64,
+                Some(k) => {
+                    st.dup_fd_kind(&k);
+                    if x == PosixOp::Dup as u64 {
+                        reply.words[0] = match st.procs.get_mut(&pid).unwrap().alloc_fd(k) {
+                            Ok(nfd) => nfd as u64,
+                            Err(e) => (e as i64) as u64,
+                        };
+                    } else {
+                        let newfd = msg.words[1] as usize;
+                        if newfd >= MAX_FDS {
+                            reply.words[0] = (-EBADF as i64) as u64;
+                        } else {
+                            let prev = st.procs.get_mut(&pid).unwrap().fds[newfd].replace(k);
+                            if let Some(pk) = prev { st.close_fd_kind(pk); }
+                            reply.words[0] = newfd as u64;
+                        }
+                    }
+                }
+            }
+        }
+        x if x == PosixOp::Pipe as u64 => {
+            let pipe_id = st.next_pipe;
+            st.next_pipe += 1;
+            st.pipes.insert(pipe_id, Pipe { buf: VecDeque::new(), readers: 1, writers: 1, waiting_reads: VecDeque::new() });
+            let proc = st.procs.get_mut(&pid).unwrap();
+            match (proc.alloc_fd(FdKind::PipeRead(pipe_id)), proc.alloc_fd(FdKind::PipeWrite(pipe_id))) {
+                (Ok(rfd), Ok(wfd)) => {
+                    reply.words[0] = 0;
+                    reply.words[1] = rfd as u64;
+                    reply.words[2] = wfd as u64;
+                }
+                _ => reply.words[0] = (-EMFILE as i64) as u64,
+            }
+        }
+        x if x == PosixOp::Read as u64 => {
+            let fd = msg.words[0] as usize;
+            let max_len = (msg.words[1] as usize).min(IPC_SHM_MAX);
+            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+            match kind {
+                None | Some(FdKind::PipeWrite(_)) => reply.words[0] = (-EBADF as i64) as u64,
+                Some(FdKind::NullDev) => reply.words[0] = 0,
+                Some(FdKind::ZeroDev) => reply.words[0] = st.write_client_bytes(shm0, &vec![0u8; max_len]) as u64,
+                Some(FdKind::RandomDev) => {
+                    let mut out = vec![0u8; max_len];
+                    let mut x = sys::clock_ns() ^ 0x9E37_79B9_7F4A_7C15;
+                    for b in &mut out {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        *b = x as u8;
+                    }
+                    reply.words[0] = st.write_client_bytes(shm0, &out) as u64;
+                }
+                Some(FdKind::VirtualFile { content, offset }) => {
+                    let take = content.len().saturating_sub(offset).min(max_len);
+                    if take > 0 {
+                        st.write_client_bytes(shm0, &content[offset..offset + take]);
+                    }
+                    if let Some(p) = st.procs.get_mut(&pid) {
+                        p.fds[fd] = Some(FdKind::VirtualFile { content, offset: offset + take });
+                    }
+                    reply.words[0] = take as u64;
+                }
+                Some(FdKind::SerialTty(tty)) => {
+                    let tty_len = max_len.min(4096);
+                    let mut req = IpcMsg {
+                        tag: PosixOp::SerialRead as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = tty_len as u64;
+                    req.words[1] = 1;
+                    req.caps[0] = shm0;
+                    req.cap_count = if shm0 != 0 { 1 } else { 0 };
+                    match sys::ipc_call(serial_ep_for_tty(tty), &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            st.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap: shm0, max_len: tty_len });
+                            deferred = true;
+                            keep_shm0 = true;
+                        }
+                        Ok(r) => reply.words[0] = r.words[0],
+                        Err(_) => reply.words[0] = (-EIO as i64) as u64,
+                    }
+                }
+                Some(FdKind::VfsFile(fid)) => match st.vfs_file_read(fid, None, max_len) {
+                    Ok(bytes) => {
+                        st.write_client_bytes(shm0, &bytes);
+                        reply.words[0] = bytes.len() as u64;
+                    }
+                    Err(e) => reply.words[0] = (e as i64) as u64,
+                },
+                Some(FdKind::PipeRead(pipe_id)) => {
+                    if let Some(pipe) = st.pipes.get_mut(&pipe_id) {
+                        if !pipe.buf.is_empty() || pipe.writers == 0 {
+                            let take = max_len.min(pipe.buf.len());
+                            let mut tmp = Vec::with_capacity(take);
+                            for _ in 0..take { tmp.push(pipe.buf.pop_front().unwrap()); }
+                            st.write_client_bytes(shm0, &tmp);
+                            reply.words[0] = take as u64;
+                        } else {
+                            pipe.waiting_reads.push_back(PendingPipeRead {
+                                pid,
+                                reply_cap,
+                                shm_cap: shm0,
+                                max_len,
+                                linux_dst: None,
+                            });
+                            deferred = true;
+                            keep_shm0 = true;
+                        }
+                    } else {
+                        reply.words[0] = (-EBADF as i64) as u64;
+                    }
+                }
+                Some(FdKind::Socket(sid)) => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::RecvFrom as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[1] = max_len as u64;
+                    req.words[2] = 1;
+                    req.caps[0] = shm0;
+                    req.cap_count = if shm0 != 0 { 1 } else { 0 };
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            st.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap: shm0, max_len });
+                            deferred = true;
+                            keep_shm0 = true;
+                        }
+                        Ok(r) => reply = r,
+                        Err(_) => reply.words[0] = (-EIO as i64) as u64,
+                    }
+                }
+            }
+        }
+        x if x == PosixOp::Write as u64 => {
+            let fd = msg.words[0] as usize;
+            let len = (msg.words[1] as usize).min(IPC_SHM_MAX);
+            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+            match kind {
+                Some(FdKind::Socket(sid)) => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::SendTo as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    req.words[1] = len as u64;
+                    req.caps[0] = shm0;
+                    req.cap_count = if shm0 != 0 { 1 } else { 0 };
+                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            st.deferred_io.push(DeferredIo::NetSend {
+                                sid,
+                                reply_cap,
+                                shm_cap: shm0,
+                                len,
+                                dst_ip: 0,
+                                dst_port: 0,
+                            });
+                            deferred = true;
+                            keep_shm0 = true;
+                        }
+                        Ok(r) => reply = r,
+                        Err(_) => reply.words[0] = (-EIO as i64) as u64,
+                    }
+                }
+                _ => {
+                    let data = st.read_client_bytes(shm0, len);
+                    reply.words[0] = st.write_fd_bytes(pid, fd, &data) as u64;
+                }
+            }
+        }
+        x if x == PosixOp::Lseek as u64 => {
+            let fd = msg.words[0] as usize;
+            let delta = msg.words[1] as i64;
+            let whence = msg.words[2] as i32;
+            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+            match kind {
+                Some(FdKind::VfsFile(fid)) => {
+                    reply.words[0] = st.vfs_file_lseek(fid, delta, whence) as u64;
+                }
+                Some(_) => reply.words[0] = (-ESPIPE as i64) as u64,
+                None => reply.words[0] = (-EBADF as i64) as u64,
+            }
+        }
+        _ => return None,
+    }
+    Some((reply, deferred, keep_shm0))
+}
+
+fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> (IpcMsg, bool, bool) {
+    let mut reply = IpcMsg::default();
+    let mut deferred = false;
+    let mut keep_shm0 = false;
+
+    match msg.tag {
+        x if x == PosixOp::Stat as u64
+            || x == PosixOp::Lstat as u64
+            || x == PosixOp::Mkdir as u64
+            || x == PosixOp::Unlink as u64
+            || x == PosixOp::Rmdir as u64
+            || x == PosixOp::GetDents as u64
+            || x == PosixOp::ReadLink as u64
+            || x == PosixOp::Truncate as u64
+            || x == PosixOp::Chmod as u64 =>
+        {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let norm = st.normalize_path(pid, core::str::from_utf8(&raw).unwrap_or(""));
+            let op = match x {
+                v if v == PosixOp::Stat as u64 => PosixOp::Stat,
+                v if v == PosixOp::Lstat as u64 => PosixOp::Lstat,
+                v if v == PosixOp::Mkdir as u64 => PosixOp::Mkdir,
+                v if v == PosixOp::Unlink as u64 => PosixOp::Unlink,
+                v if v == PosixOp::Rmdir as u64 => PosixOp::Rmdir,
+                v if v == PosixOp::ReadLink as u64 => PosixOp::ReadLink,
+                v if v == PosixOp::Truncate as u64 => PosixOp::Truncate,
+                v if v == PosixOp::Chmod as u64 => PosixOp::Chmod,
+                _ => PosixOp::GetDents,
+            };
+            if matches!(op, PosixOp::Unlink | PosixOp::Rmdir) {
+                if op == PosixOp::Unlink {
+                    st.detach_unlinked_open_files(&norm);
+                }
+                st.invalidate_symlink_cache();
+            }
+            match st.vfs_call(op, &norm, msg.words[1], msg.words[2]) {
+                Ok(r) => {
+                    if (r.words[0] as i64) >= 0
+                        && matches!(
+                            op,
+                            PosixOp::Stat | PosixOp::Lstat | PosixOp::GetDents | PosixOp::ReadLink
+                        )
+                    {
+                        let copy_len = match op {
+                            PosixOp::Stat | PosixOp::Lstat => core::mem::size_of::<PosixStat>(),
+                            PosixOp::GetDents => {
+                                (r.words[0] as usize) * core::mem::size_of::<PosixDirent>()
+                            }
+                            _ => r.words[0] as usize,
+                        };
+                        st.write_client_bytes(shm0, st.read_shm_data(copy_len));
+                    }
+                    reply.words[0] = r.words[0];
+                }
+                Err(e) => reply.words[0] = (e as i64) as u64,
+            }
+        }
+        x if x == PosixOp::Symlink as u64
+            || x == PosixOp::Link as u64
+            || x == PosixOp::Rename as u64 =>
+        {
+            // Two NUL-separated strings packed in `shm0`: `path1\0path2`
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let mut parts = raw.splitn(2, |&b| b == 0);
+            let s1 = core::str::from_utf8(parts.next().unwrap_or(&[])).unwrap_or("");
+            let s2 = core::str::from_utf8(parts.next().unwrap_or(&[])).unwrap_or("");
+            let p1 = st.normalize_path(pid, s1);
+            let p2 = if x == PosixOp::Symlink as u64 {
+                String::from(s2) // Store symlink target verbatim without normalizing.
+            } else {
+                st.normalize_path(pid, s2)
+            };
+            let op = if x == PosixOp::Symlink as u64 {
+                PosixOp::Symlink
+            } else if x == PosixOp::Link as u64 {
+                PosixOp::Link
+            } else {
+                st.detach_unlinked_open_files(&p2);
+                PosixOp::Rename
+            };
+            reply.words[0] = st
+                .vfs_call_two_paths(op, &p1, &p2)
+                .map_or((-EIO as i64) as u64, |r| r.words[0]);
+        }
+        x if x == PosixOp::Poll as u64 => {
+            let nfds = (msg.words[0] as usize).min(32);
+            let bytes = st.read_client_bytes(shm0, nfds * core::mem::size_of::<PollFd>());
+            let mut pfds = vec![PollFd::default(); nfds];
+            // SAFETY: `PollFd` is `#[repr(C)]` POD (`8` bytes) and `bytes.len() == nfds * size_of::<PollFd>()`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), pfds.as_mut_ptr() as *mut u8, bytes.len());
+            }
+            let mut ready = 0usize;
+            for pfd in pfds.iter_mut() {
+                pfd.revents = 0;
+                if pfd.fd < 0 { continue; }
+                let kind = st.procs.get(&pid).and_then(|p| p.fds.get(pfd.fd as usize)).and_then(|s| s.clone());
+                let avail: i16 = match kind {
+                    None => POLLNVAL,
+                    Some(FdKind::VfsFile(_) | FdKind::VirtualFile { .. } | FdKind::NullDev | FdKind::ZeroDev | FdKind::RandomDev) => POLLIN | POLLOUT,
+                    Some(FdKind::PipeRead(id)) => st.pipes.get(&id).map_or(POLLHUP, |p| {
+                        let mut e = 0;
+                        if !p.buf.is_empty() { e |= POLLIN; }
+                        if p.writers == 0 { e |= POLLHUP; }
+                        e
+                    }),
+                    Some(FdKind::PipeWrite(id)) => st.pipes.get(&id).map_or(POLLERR, |p| {
+                        if p.readers == 0 { POLLERR } else if p.buf.len() < PIPE_BUF_CAP { POLLOUT } else { 0 }
+                    }),
+                    Some(FdKind::SerialTty(tty)) => {
+                        let req = IpcMsg {
+                            tag: PosixOp::Poll as u64,
+                            ..IpcMsg::default()
+                        };
+                        sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                    }
+                    Some(FdKind::Socket(sid)) => {
+                        let mut req = IpcMsg {
+                            tag: PosixOp::Poll as u64,
+                            ..IpcMsg::default()
+                        };
+                        req.words[0] = sid as u64;
+                        sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                    }
+                };
+                pfd.revents = avail & (pfd.events | POLLERR | POLLHUP | POLLNVAL);
+                if pfd.revents != 0 { ready += 1; }
+            }
+            // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
+            let out_bytes = unsafe {
+                core::slice::from_raw_parts(pfds.as_ptr() as *const u8, pfds.len() * core::mem::size_of::<PollFd>())
+            };
+            st.write_client_bytes(shm0, out_bytes);
+            reply.words[0] = ready as u64;
+        }
+        x if x == PosixOp::Isatty as u64 => {
+            let is_tty = matches!(
+                st.procs.get(&pid).and_then(|p| p.fds.get(msg.words[0] as usize)).and_then(|s| s.as_ref()),
+                Some(FdKind::SerialTty(_))
+            );
+            reply.words[0] = if is_tty { 1 } else { 0 };
+        }
+        x if x == PosixOp::Socket as u64 => {
+            let sock_type = msg.words[1] as i32;
+            let proto = if sock_type == SOCK_DGRAM {
+                FILTER_PROTO_UDP
+            } else {
+                FILTER_PROTO_TCP
+            };
+            let mut req = IpcMsg {
+                tag: PosixOp::Socket as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = msg.words[1];
+            match sys::ipc_call(SLOT_NET_EP, &req) {
+                Ok(r) if (r.words[0] as i64) > 0 => {
+                    let sid = r.words[0] as u32;
+                    *st.socket_refs.entry(sid).or_insert(0) += 1;
+                    st.socket_meta.insert(
+                        sid,
+                        SocketMeta {
+                            proto,
+                            local_port: 0,
+                            peer_ip: 0,
+                            peer_port: 0,
+                        },
+                    );
+                    reply.words[0] = match st.procs.get_mut(&pid).unwrap().alloc_fd(FdKind::Socket(sid)) {
+                        Ok(fd) => fd as u64,
+                        Err(e) => (e as i64) as u64,
+                    };
+                }
+                Ok(r) => reply.words[0] = r.words[0],
+                Err(_) => reply.words[0] = (-EIO as i64) as u64,
+            }
+        }
+        x if matches!(
+            x,
+            v if v == PosixOp::Bind as u64
+                || v == PosixOp::Listen as u64
+                || v == PosixOp::Accept as u64
+                || v == PosixOp::Connect as u64
+                || v == PosixOp::SendTo as u64
+                || v == PosixOp::RecvFrom as u64
+        ) =>
+        {
+            let sid_opt = match st.procs.get(&pid).and_then(|p| p.fds.get(msg.words[0] as usize)).and_then(|s| s.as_ref()) {
+                Some(FdKind::Socket(sid)) => Some(*sid),
+                _ => None,
+            };
+            let Some(sid) = sid_opt else {
+                reply.words[0] = (-EBADF as i64) as u64;
+                return (reply, false, false);
+            };
+            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            let meta = st.socket_meta.get(&sid).copied().unwrap_or(SocketMeta {
+                proto: FILTER_PROTO_TCP,
+                local_port: 0,
+                peer_ip: 0,
+                peer_port: 0,
+            });
+            if jid != 0 {
+                let allowed = if x == PosixOp::Bind as u64 {
+                    st.jails.check_net_bind(jid, meta.proto, msg.words[2] as u16)
+                } else if x == PosixOp::Connect as u64 {
+                    st.jails.check_net_egress(jid, meta.proto, msg.words[1] as u32, msg.words[2] as u16)
+                } else if x == PosixOp::SendTo as u64 {
+                    let dip = if msg.words[2] != 0 { msg.words[2] as u32 } else { meta.peer_ip };
+                    let dport = if msg.words[3] != 0 { msg.words[3] as u16 } else { meta.peer_port };
+                    dip == 0 || st.jails.check_net_egress(jid, meta.proto, dip, dport)
+                } else {
+                    true
+                };
+                if !allowed {
+                    reply.words[0] = (-EACCES as i64) as u64;
+                    return (reply, false, false);
+                }
+            }
+            let mut req = msg;
+            req.words[0] = sid as u64;
+            if x == PosixOp::Accept as u64 { req.words[1] = 1; }
+            if x == PosixOp::RecvFrom as u64 { req.words[2] = 1; }
+            match sys::ipc_call(SLOT_NET_EP, &req) {
+                Ok(r) if x == PosixOp::Accept as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
+                    deferred = true;
+                }
+                Ok(r) if x == PosixOp::Accept as u64 && (r.words[0] as i64) > 0 => {
+                    let peer_sid = r.words[0] as u32;
+                    let peer_ip = r.words[1] as u32;
+                    let peer_port = r.words[2] as u16;
+                    if jid != 0
+                        && !st.jails.check_net_ingress(jid, FILTER_PROTO_TCP, peer_ip, meta.local_port)
+                    {
+                        st.close_net_socket(peer_sid);
+                        st.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
+                        deferred = true;
+                    } else {
+                        *st.socket_refs.entry(peer_sid).or_insert(0) += 1;
+                        st.socket_meta.insert(
+                            peer_sid,
+                            SocketMeta {
+                                proto: FILTER_PROTO_TCP,
+                                local_port: meta.local_port,
+                                peer_ip,
+                                peer_port,
+                            },
+                        );
+                        reply.words[0] = match st.procs.get_mut(&pid).unwrap().alloc_fd(FdKind::Socket(peer_sid)) {
+                            Ok(nfd) => nfd as u64,
+                            Err(e) => (e as i64) as u64,
+                        };
+                    }
+                }
+                Ok(r) if x == PosixOp::Connect as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    if let Some(m) = st.socket_meta.get_mut(&sid) {
+                        m.peer_ip = msg.words[1] as u32;
+                        m.peer_port = msg.words[2] as u16;
+                    }
+                    st.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                    deferred = true;
+                }
+                Ok(r) if x == PosixOp::SendTo as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetSend {
+                        sid,
+                        reply_cap,
+                        shm_cap: shm0,
+                        len: (msg.words[1] as usize).min(IPC_SHM_MAX),
+                        dst_ip: msg.words[2] as u32,
+                        dst_port: msg.words[3] as u16,
+                    });
+                    deferred = true;
+                    keep_shm0 = true;
+                }
+                Ok(r) if x == PosixOp::RecvFrom as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetRecv {
+                        sid,
+                        reply_cap,
+                        shm_cap: shm0,
+                        max_len: (msg.words[1] as usize).min(IPC_SHM_MAX),
+                    });
+                    deferred = true;
+                    keep_shm0 = true;
+                }
+                Ok(r) => {
+                    if (r.words[0] as i64) == 0 {
+                        if x == PosixOp::Bind as u64 {
+                            if let Some(m) = st.socket_meta.get_mut(&sid) {
+                                m.local_port = msg.words[2] as u16;
+                            }
+                        } else if x == PosixOp::Connect as u64 {
+                            if let Some(m) = st.socket_meta.get_mut(&sid) {
+                                m.peer_ip = msg.words[1] as u32;
+                                m.peer_port = msg.words[2] as u16;
+                            }
+                        }
+                    }
+                    reply = r;
+                }
+                Err(_) => reply.words[0] = (-EIO as i64) as u64,
+            }
+        }
+        x if x == PosixOp::Sync as u64 => {
+            reply.words[0] = st
+                .vfs_call(PosixOp::Sync, "/", 0, 0)
+                .map_or((-EIO as i64) as u64, |r| r.words[0]);
+        }
+        x if x == PosixOp::DnsResolve as u64 => {
+            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if jid != 0 {
+                let info_req = IpcMsg {
+                    tag: PosixOp::NetInfo as u64,
+                    ..IpcMsg::default()
+                };
+                let dns_ip = sys::ipc_call(SLOT_NET_EP, &info_req)
+                    .map_or(u32::from_be_bytes([10, 0, 2, 3]), |r| (r.words[5] >> 32) as u32);
+                let eff_dns = if dns_ip == 0 { u32::from_be_bytes([10, 0, 2, 3]) } else { dns_ip };
+                if !st.jails.check_net_egress(jid, FILTER_PROTO_UDP, eff_dns, 53) {
+                    reply.words[0] = (-EACCES as i64) as u64;
+                    return (reply, false, false);
+                }
+            }
+            match sys::ipc_call(SLOT_NET_EP, &msg) {
+                Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetDns {
+                        reply_cap,
+                        shm_cap: shm0,
+                        len: msg.words[0] as usize,
+                    });
+                    deferred = true;
+                    keep_shm0 = true;
+                }
+                Ok(r) => reply = r,
+                Err(_) => reply.words[0] = (-ENOENT as i64) as u64,
+            }
+        }
+        x if x == PosixOp::NtpSync as u64 => {
+            match sys::ipc_call(SLOT_NET_EP, &msg) {
+                Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetNtpSync {
+                        reply_cap,
+                        req_gen: r.words[1],
+                    });
+                    deferred = true;
+                }
+                Ok(r) => reply = r,
+                Err(_) => reply.words[0] = (-EIO as i64) as u64,
+            }
+        }
+        x if x == PosixOp::NetInfo as u64 => {
+            reply = sys::ipc_call(SLOT_NET_EP, &msg).unwrap_or_default();
+        }
+        x if x == PosixOp::NetPing as u64 => {
+            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if jid != 0 && !st.jails.check_net_egress(jid, FILTER_PROTO_ICMP, msg.words[0] as u32, 0) {
+                reply.words[0] = (-EACCES as i64) as u64;
+                return (reply, false, false);
+            }
+            let mut req = msg;
+            req.words[2] = 1;
+            match sys::ipc_call(SLOT_NET_EP, &req) {
+                Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                    st.deferred_io.push(DeferredIo::NetPing {
+                        dst_ip: msg.words[0] as u32,
+                        seq: msg.words[1] as u16,
+                        reply_cap,
+                    });
+                    deferred = true;
+                }
+                Ok(r) => reply = r,
+                Err(_) => reply.words[0] = 0,
+            }
+        }
+        _ => reply.words[0] = (-ENOSYS as i64) as u64,
+    }
+    (reply, deferred, keep_shm0)
+}
+
+fn handle_jail_ops(
+    st: &mut PosixState,
+    pid: u32,
+    msg: IpcMsg,
+    shm0: CapId,
+) -> Option<IpcMsg> {
+    let mut reply = IpcMsg::default();
+    let caller_jailed = st.procs.get(&pid).is_some_and(|p| p.jail_id != 0);
+    match msg.tag {
+        x if x == PosixOp::JailCreate as u64 => {
+            if caller_jailed {
+                reply.words[0] = (-EPERM as i64) as u64;
+                return Some(reply);
+            }
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let lim_sz = core::mem::size_of::<JailRlimits>();
+            if raw.len() < lim_sz {
+                reply.words[0] = (-EINVAL as i64) as u64;
+                return Some(reply);
+            }
+            // SAFETY: `JailRlimits` is `#[repr(C)]` POD and `raw.len() >= size_of::<JailRlimits>()`.
+            let limits = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const JailRlimits) };
+            let mut strs = raw[lim_sz..].split(|&b| b == 0);
+            let name = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
+            let root = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
+            let disk_used = st.jail_dir_usage(root);
+            reply.words[0] = match st.jails.create(name, root, limits, disk_used, sys::clock_ns()) {
+                Ok(id) => id as u64,
+                Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::JailSetLimits as u64 => {
+            if caller_jailed {
+                reply.words[0] = (-EPERM as i64) as u64;
+                return Some(reply);
+            }
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let lim_sz = core::mem::size_of::<JailRlimits>();
+            if raw.len() < lim_sz {
+                reply.words[0] = (-EINVAL as i64) as u64;
+                return Some(reply);
+            }
+            // SAFETY: `JailRlimits` is `#[repr(C)]` POD and `raw.len() >= size_of::<JailRlimits>()`.
+            let limits = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const JailRlimits) };
+            let name = core::str::from_utf8(&raw[lim_sz..]).unwrap_or("").trim_end_matches('\0');
+            let disk_opt = st
+                .jails
+                .find_by_name(name)
+                .and_then(|id| st.jails.get(id).map(|j| j.root_path.clone()))
+                .map(|r| st.jail_dir_usage(&r));
+            reply.words[0] = match st.jails.set_limits(name, limits, disk_opt, sys::clock_ns()) {
+                Ok(id) => id as u64,
+                Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::JailStat as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let name = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+            match st.jails.stat_by_name(name) {
+                Some(info) => {
+                    // SAFETY: `JailInfo` is `#[repr(C)]` POD with no uninitialized padding.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            &info as *const JailInfo as *const u8,
+                            core::mem::size_of::<JailInfo>(),
+                        )
+                    };
+                    st.write_client_bytes(shm0, bytes);
+                    reply.words[0] = 0;
+                }
+                None => reply.words[0] = (-ENOENT as i64) as u64,
+            }
+        }
+        x if x == PosixOp::JailList as u64 => {
+            let list = st.jails.list_all();
+            let entry_sz = core::mem::size_of::<JailInfo>();
+            let max_cnt = (IPC_SHM_MAX / entry_sz).min(list.len());
+            let mut buf = Vec::with_capacity(max_cnt * entry_sz);
+            for info in list.iter().take(max_cnt) {
+                // SAFETY: `JailInfo` is `#[repr(C)]` POD with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        info as *const JailInfo as *const u8,
+                        entry_sz,
+                    )
+                };
+                buf.extend_from_slice(bytes);
+            }
+            st.write_client_bytes(shm0, &buf);
+            reply.words[0] = max_cnt as u64;
+        }
+        x if x == PosixOp::JailExec as u64 => {
+            if caller_jailed {
+                reply.words[0] = (-EPERM as i64) as u64;
+                return Some(reply);
+            }
+            // Wire format in shm0: `jail_name\0virt_cmd_path\0arg0\0arg1\0...`
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let parts: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from(core::str::from_utf8(s).unwrap_or("")))
+                .collect();
+            if parts.len() < 2 {
+                reply.words[0] = (-EINVAL as i64) as u64;
+                return Some(reply);
+            }
+            let Some(jid) = st.jails.find_by_name(&parts[0]) else {
+                reply.words[0] = (-ENOENT as i64) as u64;
+                return Some(reply);
+            };
+            let Some(root_path) = st.jails.get(jid).map(|j| j.root_path.clone()) else {
+                reply.words[0] = (-ENOENT as i64) as u64;
+                return Some(reply);
+            };
+            let (host_cmd, _) = corgos_elf_posix::jail::resolve_in_jail(&root_path, "/", &parts[1]);
+            let args = if parts.len() > 2 { &parts[2..] } else { &parts[1..2] };
+            match st.spawn_elf_process(pid, &host_cmd, args) {
+                Ok(_) => reply.words[0] = pid as u64,
+                Err(e) => reply.words[0] = (e as i64) as u64,
+            }
+        }
+        x if x == PosixOp::JailSetFilter as u64 => {
+            if caller_jailed {
+                reply.words[0] = (-EPERM as i64) as u64;
+                return Some(reply);
+            }
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let pol_sz = core::mem::size_of::<JailFilterPolicy>();
+            if raw.len() < pol_sz {
+                reply.words[0] = (-EINVAL as i64) as u64;
+                return Some(reply);
+            }
+            // SAFETY: `JailFilterPolicy` is `#[repr(C)]` POD and `raw.len() >= size_of::<JailFilterPolicy>()`.
+            let policy = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const JailFilterPolicy) };
+            let name = core::str::from_utf8(&raw[pol_sz..])
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            reply.words[0] = match st.jails.set_filter(name, policy) {
+                Ok(id) => id as u64,
+                Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::JailGetFilter as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let name = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+            match st.jails.get_filter(name) {
+                Some(policy) => {
+                    // SAFETY: `JailFilterPolicy` is `#[repr(C)]` POD with no uninitialized padding.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            &policy as *const JailFilterPolicy as *const u8,
+                            core::mem::size_of::<JailFilterPolicy>(),
+                        )
+                    };
+                    st.write_client_bytes(shm0, bytes);
+                    reply.words[0] = 0;
+                }
+                None => reply.words[0] = (-ENOENT as i64) as u64,
+            }
+        }
+        _ => return None,
+    }
+    Some(reply)
+}
+
+fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
+    let pid = msg.badge as u32;
+    let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+    if let Some(reply) = handle_jail_ops(st, pid, msg, shm0) {
+        if shm0 != 0 {
+            let _ = sys::cap_delete(shm0);
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        return;
+    }
+    let (reply, deferred, keep_shm0) = handle_proc_ops(st, pid, msg, shm0, reply_cap)
+        .or_else(|| handle_fd_io_ops(st, pid, msg, shm0, reply_cap))
+        .unwrap_or_else(|| handle_vfs_poll_net_ops(st, pid, msg, shm0, reply_cap));
+
+    if !keep_shm0 && shm0 != 0 {
+        let _ = sys::cap_delete(shm0);
+    }
+    if !deferred {
+        let _ = sys::ipc_reply(reply_cap, &reply);
+    }
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let cfg = read_boot_config(arg0);
+    let _ = sys::thread_set_affinity(cfg.target_cpu);
+    let info = sys::sysinfo().unwrap_or_default();
+    let linux_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posixd linux_ep");
+    let mut state = PosixState::new(info.cpu_count, linux_ep);
+    uprintln!(
+        "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs)",
+        cfg.target_cpu,
+        info.cpu_count
+    );
+
+    let mut wait_items = [
+        EventWaitItem { cap: SLOT_WAKE_NOTIF, kind: 0, user_data: 1, triggered_badge: 0 },
+        EventWaitItem { cap: SLOT_SVC_EP, kind: 1, user_data: 2, triggered_badge: 0 },
+        EventWaitItem { cap: linux_ep, kind: 1, user_data: 3, triggered_badge: 0 },
+    ];
+
+    loop {
+        let now = sys::clock_ns();
+        let timeout_ns = state.next_timer_timeout_ns(now);
+        for item in &mut wait_items {
+            item.triggered_badge = 0;
+        }
+        let _ = sys::event_wait(&mut wait_items, timeout_ns);
+        let after = sys::clock_ns();
+        if state.has_timed_futexes() {
+            state.expire_timed_futexes(after);
+        }
+        state.flush_bw_delays(after);
+        if wait_items[0].triggered_badge != 0 {
+            state.retry_deferred_io();
+        }
+        if wait_items[1].triggered_badge != 0 {
+            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+                handle_request(&mut state, msg, reply_cap);
+                if !state.deferred_io.is_empty() {
+                    state.retry_deferred_io();
+                }
+            }
+        }
+        if wait_items[2].triggered_badge != 0 {
+            if let Ok((msg, reply_cap)) = sys::ipc_recv(linux_ep) {
+                state.handle_linux_syscall(msg, reply_cap);
+            }
+        }
+    }
+}

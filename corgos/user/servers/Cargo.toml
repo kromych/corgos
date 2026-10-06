@@ -1,0 +1,41 @@
+[package]
+name = "corgos_servers"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[lib]
+name = "corgos_servers"
+path = "src/lib.rs"
+
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+
+[[bin]]
+name = "seriald"
+path = "src/bin/seriald.rs"
+
+[[bin]]
+name = "blkdevd"
+path = "src/bin/blkdevd.rs"
+
+[[bin]]
+name = "netd"
+path = "src/bin/netd.rs"
+
+[[bin]]
+name = "vfsd"
+path = "src/bin/vfsd.rs"
+
+[[bin]]
+name = "posixd"
+path = "src/bin/posixd.rs"
+
+[dependencies]
+corgos_abi.workspace = true
+corgos_elf_posix.workspace = true
+corgos_fs.workspace = true
+corgos_net = { path = "../../net", default-features = false }
+libcorgo = { path = "../libcorgo" }
+spin.workspace = true
