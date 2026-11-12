@@ -1,0 +1,613 @@
+//! End-to-end verification suite (`/bin/posixtest`) covering 8 subsystems:
+//! 1. Target ISA features and SMP CPU count.
+//! 2. Periodic per-CPU PMU reads, `CLOCK_REALTIME`, and the sampling stack profiler.
+//! 3. Persistent ext2/3/4 storage over VirtIO-Blk.
+//! 4. POSIX `fork`, `pipe`, `poll`, `execve`, and `waitpid`.
+//! 5. `mmap`/`munmap`, W^X, stack guard pages, RO `copy_to_user`, and capability isolation.
+//! 6. Networking (`smoltcp` UDP, TCP across `fork`, and VirtIO-Net ICMP echo).
+//! 7. Linux-ABI ELF64 jail confinement, resource limits, and packet filtering.
+//! 8. Topological build-order planning via `/bin/buildgit --plan`.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec;
+use corgos_abi::boot::ARCH_X86_64_V3;
+use corgos_abi::cap::{CAP_PERF_READER, CAP_SELF_ASPACE};
+use corgos_abi::posix::*;
+use corgos_abi::vm::VmPerms;
+use libcorgo::sys;
+use libposix::{self as posix, pprintln};
+
+fn test_isa_and_smp() {
+    let info = sys::sysinfo().expect("SYS_SYSINFO");
+    let isa = if info.arch == ARCH_X86_64_V3 {
+        // Exercise x86-64-v3 instructions (BMI2/POPCNT/LZCNT/AVX2) in Ring 3.
+        let x: u64 = 0x0F0F_F0F0_1234_5678;
+        assert_eq!(x.count_ones(), 29);
+        assert_eq!(x.leading_zeros(), 4);
+        "x86-64-v3"
+    } else {
+        // Exercise ARMv8.4-A instructions (LSE atomics / NEON) in EL0.
+        let a = core::sync::atomic::AtomicU64::new(40);
+        let prev = a.fetch_add(2, core::sync::atomic::Ordering::AcqRel);
+        assert_eq!(prev, 40);
+        assert_eq!(a.load(core::sync::atomic::Ordering::Acquire), 42);
+        "ARMv8.4-A"
+    };
+    assert!(info.online_cpus >= 2, "Expected SMP CPUs online");
+    pprintln!(
+        "[TEST 1/8 PASS] ISA={isa}, SMP CPUs={}/{}, RAM={} MiB",
+        info.online_cpus,
+        info.cpu_count,
+        info.total_ram_bytes >> 20
+    );
+}
+
+#[inline(never)]
+fn prof_leaf(iters: u32) -> u64 {
+    let mut acc = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..iters {
+        acc = core::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(i as u64));
+    }
+    acc
+}
+
+#[inline(never)]
+fn prof_mid(rounds: u32) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+        acc ^= core::hint::black_box(prof_leaf(2048));
+    }
+    acc
+}
+
+#[inline(never)]
+fn prof_outer(deadline_ns: u64) -> u64 {
+    let mut acc = 0u64;
+    while sys::clock_ns() < deadline_ns {
+        acc = acc.wrapping_add(core::hint::black_box(prof_mid(8)));
+    }
+    acc
+}
+
+fn test_periodic_perf_reads() {
+    let info = sys::sysinfo().expect("SYS_SYSINFO");
+    let mut seq_before = vec![0u64; info.cpu_count as usize];
+    for c in 0..info.cpu_count {
+        let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read before");
+        seq_before[c as usize] = ro.latest.sample_seq;
+    }
+    // Sleep longer than one 250 ms perf period so every CPU's local timer records a new PMU sample.
+    posix::nanosleep(350_000_000);
+
+    let mut advanced_cpus = 0u32;
+    for c in 0..info.cpu_count {
+        let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read after");
+        if ro.latest.sample_seq > seq_before[c as usize] {
+            advanced_cpus += 1;
+        }
+    }
+    assert!(
+        advanced_cpus == info.cpu_count,
+        "Expected periodic perf reads to advance on all {} CPUs (advanced={advanced_cpus})",
+        info.cpu_count
+    );
+    let r0 = sys::perf_read(CAP_PERF_READER, 0).unwrap();
+    // Verify lock-free wall-clock timekeeping (`CLOCK_REALTIME` seeded from UEFI RTC / SNTP)
+    // and `/proc/time` telemetry.
+    let rt0 = posix::clock_gettime(CLOCK_REALTIME);
+    assert!(
+        rt0.tv_sec >= corgos_abi::time::MIN_VALID_RTC_SECS as i64,
+        "CLOCK_REALTIME must be seeded to a valid post-2020 UTC epoch, got {}",
+        rt0.tv_sec
+    );
+    posix::nanosleep(20_000_000);
+    let rt1 = posix::clock_gettime(CLOCK_REALTIME);
+    let rt0_ns = (rt0.tv_sec as i128) * 1_000_000_000 + (rt0.tv_nsec as i128);
+    let rt1_ns = (rt1.tv_sec as i128) * 1_000_000_000 + (rt1.tv_nsec as i128);
+    assert!(rt1_ns >= rt0_ns, "CLOCK_REALTIME moved backward without step");
+    let proc_time = posix::read_file_to_string("/proc/time").expect("read /proc/time");
+    assert!(proc_time.contains("utc:") && proc_time.contains("source:"));
+
+    // Verify lock-free sampling stack-backtrace profiler (`SYS_PERF_PROFILE`):
+    // 1. Unprivileged call without `CAP_PERF_READER` should fail.
+    assert!(
+        sys::perf_profile_start(CAP_SELF_ASPACE, 100).is_err(),
+        "Unprivileged SYS_PERF_PROFILE without PerfReader cap MUST fail!"
+    );
+    // 2. Start 200 Hz sampling, burn ~160 ms in a 3-deep frame-pointer call chain, stop, and drain.
+    let _ = sys::perf_profile_reset(CAP_PERF_READER);
+    sys::perf_profile_start(CAP_PERF_READER, 200).expect("perf_profile_start");
+    let burn = prof_outer(sys::clock_ns().saturating_add(160_000_000));
+    core::hint::black_box(burn);
+    let hdr = sys::perf_profile_status(CAP_PERF_READER).expect("perf_profile_status");
+    assert_eq!(hdr.sample_hz, 200);
+    let _ = sys::perf_profile_stop(CAP_PERF_READER);
+    let proc_prof = posix::read_file_to_string("/proc/profile").expect("read /proc/profile");
+    assert!(proc_prof.contains("active:") && proc_prof.contains("total_samples:"));
+
+    let mut total_prof_samples = 0usize;
+    let mut self_samples = 0usize;
+    let mut max_depth = 0usize;
+    let mut sbuf = vec![corgos_abi::perf::PerfStackSample::default(); corgos_abi::perf::PERF_RING_CAP];
+    for c in 0..info.cpu_count {
+        if let Ok((got, _next_seq, _dropped)) =
+            sys::perf_profile_read(CAP_PERF_READER, c, 0, &mut sbuf)
+        {
+            total_prof_samples += got;
+            for s in &sbuf[..got] {
+                let d = s.depth as usize;
+                if d > max_depth {
+                    max_depth = d;
+                }
+                let end = s.comm.iter().position(|&b| b == 0).unwrap_or(s.comm.len());
+                if &s.comm[..end] == b"posixtest" && d >= 2 {
+                    self_samples += 1;
+                }
+            }
+        }
+    }
+    let _ = sys::perf_profile_reset(CAP_PERF_READER);
+    assert!(
+        total_prof_samples >= 5 && self_samples >= 3 && max_depth >= 2,
+        "Expected live stack-backtrace samples for posixtest (total={total_prof_samples}, self_deep={self_samples}, max_depth={max_depth})"
+    );
+    pprintln!(
+        "[TEST 2/8 PASS] Periodic PMU perf reads active on {advanced_cpus}/{} CPUs (cpu0 seq={}->{}, cycles={}, irqs={}, syscalls={}) + CLOCK_REALTIME unix={} + stack profiler (samples={total_prof_samples}, self_deep={self_samples}, max_depth={max_depth})",
+        info.cpu_count,
+        seq_before[0],
+        r0.latest.sample_seq,
+        r0.latest.cycles,
+        r0.latest.irqs,
+        r0.latest.syscalls,
+        rt1.tv_sec
+    );
+}
+
+fn test_ext2_storage_driver() {
+    let _ = posix::unlink("/testdir/file.txt");
+    let _ = posix::unlink("/testdir");
+    assert_eq!(posix::mkdir("/testdir", 0o755), 0, "mkdir /testdir failed");
+
+    let fd = posix::open("/testdir/file.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    assert!(fd >= 0, "open create failed: {fd}");
+    let payload = b"CorgOS event-driven VirtIO-Blk + ext2 persistence OK!";
+    assert_eq!(posix::write(fd, payload) as usize, payload.len());
+    assert_eq!(posix::lseek(fd, 0, SEEK_SET), 0);
+
+    let mut rb = [0u8; 128];
+    let got = posix::read(fd, &mut rb);
+    assert_eq!(got as usize, payload.len());
+    assert_eq!(&rb[..payload.len()], payload);
+    assert_eq!(posix::close(fd), 0);
+
+    let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
+    assert_eq!(st.st_size as usize, payload.len());
+    let ents = posix::getdents("/testdir").expect("getdents /testdir");
+    assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
+
+    assert_eq!(posix::unlink("/testdir/file.txt"), 0);
+    assert!(posix::stat("/testdir/file.txt").is_err());
+    assert_eq!(posix::unlink("/testdir"), 0);
+    pprintln!("[TEST 3/8 PASS] Persistent ext2/3/4 storage over event-driven VirtIO-Blk (mkdir/open/write/lseek/read/stat/getdents/unlink)");
+}
+
+fn test_fork_pipe_poll_exec_waitpid() {
+    let (rfd, wfd) = posix::pipe().expect("pipe()");
+    let pid = posix::fork();
+    assert!(pid >= 0, "fork() failed: {pid}");
+    if pid == 0 {
+        posix::close(rfd);
+        let msg = b"hello-across-cpus-via-pipe";
+        let _ = posix::write(wfd, msg);
+        posix::close(wfd);
+        posix::exit(42);
+    }
+    posix::close(wfd);
+
+    let mut buf = [0u8; 64];
+    let n = posix::read(rfd, &mut buf);
+    assert_eq!(&buf[..n as usize], b"hello-across-cpus-via-pipe");
+
+    // Verify poll() reports POLLHUP once child closes write end.
+    let (wpid, status) = posix::waitpid(pid, 0).expect("waitpid");
+    assert_eq!(wpid, pid as u32);
+    assert_eq!((status >> 8) & 0xFF, 42);
+    let mut pfds = [PollFd {
+        fd: rfd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let pr = posix::poll(&mut pfds);
+    assert!(pr >= 1 && (pfds[0].revents & POLLHUP) != 0);
+    posix::close(rfd);
+
+    // Verify `fork()` + `execve("/bin/echo")` piped back into the parent.
+    let (er, ew) = posix::pipe().expect("pipe exec");
+    let epid = posix::fork();
+    if epid == 0 {
+        posix::close(er);
+        posix::dup2(ew, 1);
+        posix::close(ew);
+        posix::execve("/bin/echo", &["echo", "execve-elf-ok"]);
+        posix::exit(99);
+    }
+    posix::close(ew);
+    let mut ebuf = [0u8; 64];
+    let mut total = 0usize;
+    while total < ebuf.len() {
+        let en = posix::read(er, &mut ebuf[total..]);
+        if en <= 0 {
+            break;
+        }
+        total += en as usize;
+    }
+    posix::close(er);
+    let (_, est) = posix::waitpid(epid, 0).expect("waitpid exec");
+    assert_eq!((est >> 8) & 0xFF, 0);
+    assert_eq!(&ebuf[..total], b"execve-elf-ok\n");
+    pprintln!("[TEST 4/8 PASS] POSIX fork + pipe + poll + execve(/bin/echo) + waitpid (exit=42, SMP child)");
+}
+
+fn test_mmap_and_wx_enforcement() {
+    let va = posix::mmap_anon(2, VmPerms::READ | VmPerms::WRITE).expect("mmap RW");
+    // SAFETY: `mmap_anon(2, READ | WRITE)` just mapped 2 page-aligned RW pages at `va` owned by this test.
+    unsafe {
+        *(va as *mut u64) = 0xCAFE_BABE_1234_5678;
+        assert_eq!(*(va as *const u64), 0xCAFE_BABE_1234_5678);
+    }
+    assert_eq!(posix::munmap(va, 2), 0);
+
+    // Verify the microkernel rejects W^X (`VmPerms::WRITE | VmPerms::EXEC`) and
+    // rejects mapping either user stack guard page (lower overflow and upper underflow).
+    let (frame, _) = sys::frame_alloc(1).expect("frame");
+    let bad_va = libcorgo::heap::reserve_va_range(4096);
+    let wx_res = sys::vm_map(
+        CAP_SELF_ASPACE,
+        frame,
+        bad_va,
+        VmPerms::READ | VmPerms::WRITE | VmPerms::EXEC,
+        1,
+    );
+    let ov_guard_res = sys::vm_map(
+        CAP_SELF_ASPACE,
+        frame,
+        corgos_abi::vm::USER_STACK_GUARD_LOWER,
+        VmPerms::READ | VmPerms::WRITE,
+        1,
+    );
+    let un_guard_res = sys::vm_map(
+        CAP_SELF_ASPACE,
+        frame,
+        corgos_abi::vm::USER_STACK_GUARD_UPPER,
+        VmPerms::READ | VmPerms::WRITE,
+        1,
+    );
+    let _ = sys::cap_delete(frame);
+    assert_eq!(wx_res, Err(corgos_abi::syscall::SysError::WxViolation));
+    assert_eq!(ov_guard_res, Err(corgos_abi::syscall::SysError::InvalidArg));
+    assert_eq!(un_guard_res, Err(corgos_abi::syscall::SysError::InvalidArg));
+
+    // Adversarial kernel boundary checks:
+    // 1. Confused-deputy write check: `SYS_SYSINFO` writing to a read-only page should fault cleanly.
+    let ro_va = posix::mmap_anon(1, VmPerms::READ).expect("mmap RO");
+    let ro_write_res = sys::raw_syscall(corgos_abi::syscall::SYS_SYSINFO, ro_va, 0, 0, 0, 0);
+    assert_eq!(
+        ro_write_res,
+        corgos_abi::syscall::SysError::Fault.as_raw(),
+        "Kernel copy_to_user MUST reject writing to Read-Only user page!"
+    );
+    assert_eq!(posix::munmap(ro_va, 1), 0);
+
+    // 2. Capability badge immutability: attempting to forge another PID's badge via `SYS_CAP_DERIVE`
+    //    on an already-badged endpoint capability should be rejected with `AccessDenied`.
+    let spoof_ep = sys::cap_create(corgos_abi::cap::CapKind::Endpoint, 0, 0, 0).expect("ep");
+    let badged = sys::cap_derive(
+        spoof_ep,
+        corgos_abi::cap::CapRights::SEND | corgos_abi::cap::CapRights::DERIVE,
+        777,
+    )
+    .expect("mint initial badge from unbadged cap");
+    let forge = sys::cap_derive(badged, corgos_abi::cap::CapRights::SEND, 1);
+    assert_eq!(
+        forge,
+        Err(corgos_abi::syscall::SysError::AccessDenied),
+        "Badge spoofing on an already-badged capability MUST be rejected!"
+    );
+    let _ = sys::cap_delete(badged);
+    let _ = sys::cap_delete(spoof_ep);
+
+    // 3. Least-privilege clock & jail control: an unprivileged process without `ClockControl`
+    //    or `JailControl` should not be able to step the clock or modify jail rlimits.
+    let clk_tamper = sys::clock_step(
+        CAP_SELF_ASPACE,
+        1_000_000_000,
+        0,
+        corgos_abi::time::ClockSource::Manual,
+        0,
+        0,
+    );
+    assert!(
+        clk_tamper.is_err(),
+        "Unprivileged SYS_CLOCK_SET without ClockControl cap MUST fail!"
+    );
+    let jail_tamper = sys::jail_set_config(
+        CAP_SELF_ASPACE,
+        1,
+        &corgos_abi::jail::JailKernelConfig::default(),
+    );
+    assert!(
+        jail_tamper.is_err(),
+        "Unprivileged SYS_JAIL_CONFIG without JailControl cap MUST fail!"
+    );
+
+    pprintln!("[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified");
+}
+
+fn test_networking_sockets_and_virtio_net() {
+    // 1. Loopback UDP socket test
+    let lo_ip = u32::from_be_bytes([127, 0, 0, 1]);
+    let s_rx = posix::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    let s_tx = posix::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert!(s_rx >= 0 && s_tx >= 0);
+    assert_eq!(posix::bind(s_rx, lo_ip, 5000), 0);
+    assert_eq!(posix::sendto(s_tx, b"udp-datagram-ok", lo_ip, 5000), 15);
+    let mut ubuf = [0u8; 64];
+    let (un, _, _) = posix::recvfrom(s_rx, &mut ubuf).expect("udp recvfrom");
+    assert_eq!(&ubuf[..un], b"udp-datagram-ok");
+    posix::close(s_rx);
+    posix::close(s_tx);
+
+    // 2. Loopback TCP stream test across forked client and server processes.
+    let srv = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert!(srv >= 0);
+    assert_eq!(posix::bind(srv, lo_ip, 6000), 0);
+    assert_eq!(posix::listen(srv, 4), 0);
+    let cpid = posix::fork();
+    if cpid == 0 {
+        posix::close(srv);
+        let cli = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert_eq!(posix::connect(cli, lo_ip, 6000), 0);
+        assert_eq!(posix::write(cli, b"tcp-stream-ok"), 13);
+        posix::close(cli);
+        posix::exit(0);
+    }
+    let conn = posix::accept(srv);
+    assert!(conn >= 0, "accept failed: {conn}");
+    let mut tbuf = [0u8; 64];
+    let tn = posix::read(conn, &mut tbuf);
+    assert_eq!(&tbuf[..tn as usize], b"tcp-stream-ok");
+    posix::close(conn);
+    posix::close(srv);
+    let _ = posix::waitpid(cpid, 0);
+
+    // 3. VirtIO-Net ICMP echo ping to the QEMU user-net gateway 10.0.2.2.
+    let (_, rx_before, tx_before, _, hw_present) = posix::net_info();
+    let gw_ip = u32::from_be_bytes([10, 0, 2, 2]);
+    let ping_ok = if hw_present {
+        posix::nanosleep(50_000_000); // allow initial ARP reply to land
+        posix::net_ping(gw_ip, 1)
+    } else {
+        true
+    };
+    let (_, rx_after, tx_after, icmp_replies, _) = posix::net_info();
+    assert!(ping_ok, "VirtIO-Net ICMP ping to 10.0.2.2 failed");
+    pprintln!(
+        "[TEST 6/8 PASS] Networking (smoltcp 0.14): UDP + TCP fork/accept + VirtIO-Net hw={hw_present} (tx={tx_before}->{tx_after}, rx={rx_before}->{rx_after}, icmp_replies={icmp_replies})"
+    );
+}
+
+fn capture_exec_stdout(path: &str, args: &[&str]) -> (i32, alloc::string::String) {
+    let (rfd, wfd) = posix::pipe().expect("pipe capture");
+    let pid = posix::fork();
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        posix::close(rfd);
+        posix::dup2(wfd, 1);
+        posix::close(wfd);
+        posix::execve(path, args);
+        posix::exit(127);
+    }
+    posix::close(wfd);
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let n = posix::read(rfd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    posix::close(rfd);
+    let (_, st) = posix::waitpid(pid, 0).expect("waitpid capture");
+    let code = (st >> 8) & 0xFF;
+    (code, alloc::string::String::from(core::str::from_utf8(&out).unwrap_or("")))
+}
+
+fn test_foreign_linux_elf64_personality() {
+    let (code, out) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe"]);
+    assert_eq!(code, 0, "linux_elf_probe exited with {code}, out={out}");
+    assert_eq!(out.trim(), "LINUX-JAIL-ELF64-OK");
+
+    // Verify all 4 jail rlimits live (memory, CPU, disk space, network bandwidth + prlimit64 ceiling):
+    let _ = posix::jail_set_limits("linux", &corgos_abi::jail::JailRlimits::UNLIMITED);
+    let base_disk = posix::jail_stat("linux").map_or(0, |j| j.usage.disk_bytes);
+    let lim = corgos_abi::jail::JailRlimits {
+        max_mem_bytes: 5 * 1024 * 1024, // 5 MiB ceiling -> 8 MiB mmap fails with -ENOMEM.
+        max_cpu_ns: 150_000_000,        // 150 ms hard CPU limit -> spin loop killed with SIGXCPU.
+        cpu_quota_ns: 0,
+        cpu_period_ns: 0,
+        max_disk_bytes: base_disk + 24 * 1024, // +24 KiB quota -> 256 KiB write hits -EDQUOT.
+        max_net_bps: 32 * 1024,                // 32 KiB/s with 4 KiB burst -> 32 KiB TX+RX shaped >= 400 ms.
+        max_net_burst_bytes: 4096,
+        max_procs: 8,
+        _pad: 0,
+    };
+    posix::jail_set_limits("linux", &lim).expect("jail_set_limits(linux)");
+
+    // 7a. Memory rlimit enforcement (-ENOMEM) + prlimit64 ceiling non-escalation (-EPERM)
+    let (mc, mo) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-mem"]);
+    assert_eq!(mc, 0, "mem limit probe failed: code={mc}, out={mo}");
+    assert_eq!(mo.trim(), "MEM_LIMIT_ENFORCED");
+    let (rc, ro) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-rlimit-esc"]);
+    assert_eq!(rc, 0, "prlimit64 ceiling probe failed: code={rc}, out={ro}");
+    assert_eq!(ro.trim(), "RLIMIT_CEILING_OK");
+
+    // 7b. Disk space quota enforcement (-EDQUOT) + unlink reclaim
+    let (dc, do_out) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-disk"]);
+    assert_eq!(dc, 0, "disk quota probe failed: code={dc}, out={do_out}");
+    assert_eq!(do_out.trim(), "DISK_QUOTA_ENFORCED");
+
+    // 7c. Event-driven network bandwidth token-bucket shaping (16 KiB TX + 16 KiB RX @ 32 KiB/s)
+    let t0 = sys::clock_ns();
+    let (nc, no) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-net"]);
+    let net_elapsed_ms = sys::clock_ns().saturating_sub(t0) / 1_000_000;
+    assert_eq!(nc, 0, "net bw probe failed: code={nc}, out={no}");
+    assert_eq!(no.trim(), "NET_BW_SHAPED_OK");
+    assert!(
+        net_elapsed_ms >= 350,
+        "Expected network bandwidth shaper to delay 32 KiB @ 32 KiB/s (elapsed={net_elapsed_ms}ms)"
+    );
+
+    // 7d. Preemptive hard CPU limit (150 ms) kills the infinite spin loop with SIGXCPU (128+24=152).
+    let (cc, _) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-cpu"]);
+    assert_eq!(
+        cc,
+        128 + SIGXCPU,
+        "Expected infinite CPU loop to be killed with SIGXCPU (152), got {cc}"
+    );
+
+    let jstat = posix::jail_stat("linux").expect("jail_stat(linux)");
+    assert!(jstat.usage.mem_denied_count >= 1, "expected mem_denied_count >= 1");
+    assert!(jstat.usage.disk_denied_count >= 1, "expected disk_denied_count >= 1");
+    assert!(jstat.usage.net_throttled_ns > 0, "expected net_throttled_ns > 0");
+    assert!(jstat.usage.cpu_ns >= 100_000_000, "expected cpu_ns >= 100ms");
+
+    // Restore unlimited rlimits before the firewall test so traffic filtering runs without throttling.
+    posix::jail_set_limits("linux", &corgos_abi::jail::JailRlimits::UNLIMITED)
+        .expect("restore linux jail limits");
+
+    // 7e. Per-jail traffic filtering (default-deny egress/ingress, CIDR + port ACLs, ingress drop)
+    let lo_ip = u32::from_be_bytes([127, 0, 0, 1]);
+    let net10_ip = u32::from_be_bytes([10, 0, 2, 0]);
+    let fw_tcp_srv = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    let fw_udp_srv = posix::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert!(fw_tcp_srv >= 0 && fw_udp_srv >= 0);
+    assert_eq!(posix::bind(fw_tcp_srv, lo_ip, 7101), 0);
+    assert_eq!(posix::listen(fw_tcp_srv, 4), 0);
+    assert_eq!(posix::bind(fw_udp_srv, lo_ip, 7102), 0);
+
+    let mut fw = corgos_abi::jail::JailFilterPolicy::deny_all();
+    assert!(fw.add_rule(corgos_abi::jail::JailFilterRule::new(
+        corgos_abi::jail::FILTER_ACTION_ALLOW,
+        corgos_abi::jail::FILTER_DIR_EGRESS,
+        corgos_abi::jail::FILTER_PROTO_TCP,
+        lo_ip,
+        32,
+        7101,
+        7101,
+    )));
+    assert!(fw.add_rule(corgos_abi::jail::JailFilterRule::new(
+        corgos_abi::jail::FILTER_ACTION_ALLOW,
+        corgos_abi::jail::FILTER_DIR_EGRESS,
+        corgos_abi::jail::FILTER_PROTO_UDP,
+        lo_ip,
+        32,
+        7102,
+        7102,
+    )));
+    assert!(fw.add_rule(corgos_abi::jail::JailFilterRule::new(
+        corgos_abi::jail::FILTER_ACTION_ALLOW,
+        corgos_abi::jail::FILTER_DIR_INGRESS,
+        corgos_abi::jail::FILTER_PROTO_TCP,
+        lo_ip,
+        32,
+        7103,
+        7103,
+    )));
+    assert!(fw.add_rule(corgos_abi::jail::JailFilterRule::new(
+        corgos_abi::jail::FILTER_ACTION_ALLOW,
+        corgos_abi::jail::FILTER_DIR_EGRESS,
+        corgos_abi::jail::FILTER_PROTO_UDP,
+        lo_ip,
+        32,
+        7104,
+        7104,
+    )));
+    assert!(fw.add_rule(corgos_abi::jail::JailFilterRule::new(
+        corgos_abi::jail::FILTER_ACTION_ALLOW,
+        corgos_abi::jail::FILTER_DIR_INGRESS,
+        corgos_abi::jail::FILTER_PROTO_UDP,
+        net10_ip,
+        24,
+        7104,
+        7104,
+    )));
+    posix::jail_set_filter("linux", &fw).expect("jail_set_filter(linux)");
+
+    let (fc, fo) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-fw"]);
+    assert_eq!(fc, 0, "fw filter probe failed: code={fc}, out={fo}");
+    assert_eq!(fo.trim(), "FW_FILTER_ENFORCED");
+
+    let tcp_conn = posix::accept(fw_tcp_srv);
+    assert!(tcp_conn >= 0, "fw allowed TCP accept failed");
+    let mut tbuf = [0u8; 32];
+    let tn = posix::read(tcp_conn, &mut tbuf);
+    assert_eq!(&tbuf[..tn as usize], b"fw-tcp-ok");
+    posix::close(tcp_conn);
+    posix::close(fw_tcp_srv);
+
+    let mut ubuf = [0u8; 32];
+    let (un, _, _) = posix::recvfrom(fw_udp_srv, &mut ubuf).expect("fw allowed UDP recvfrom");
+    assert_eq!(&ubuf[..un], b"fw-udp-ok");
+    posix::close(fw_udp_srv);
+
+    let fw_after = posix::jail_get_filter("linux").expect("jail_get_filter(linux)");
+    assert!(fw_after.egress_allowed >= 3, "expected egress_allowed >= 3");
+    assert!(fw_after.egress_denied >= 3, "expected egress_denied >= 3");
+    assert!(fw_after.ingress_denied >= 2, "expected ingress_denied >= 2");
+    let jstat_fw = posix::jail_stat("linux").expect("jail_stat(linux) fw");
+    assert!(jstat_fw.usage.net_filtered_count >= 5, "expected net_filtered_count >= 5");
+
+    // Restore the allow-all filter policy on `/linux` after the firewall test.
+    posix::jail_set_filter("linux", &corgos_abi::jail::JailFilterPolicy::allow_all())
+        .expect("restore linux jail filter");
+
+    pprintln!(
+        "[TEST 7/8 PASS] Foreign Linux-ABI ELF64 chroot/jail confinement, rlimits & firewall verified (mem_denied={}, disk_denied={}, net_shaped={}ms, cpu_killed={}ms, fw_denied={})",
+        jstat.usage.mem_denied_count,
+        jstat.usage.disk_denied_count,
+        net_elapsed_ms,
+        jstat.usage.cpu_ns / 1_000_000,
+        jstat_fw.usage.net_filtered_count
+    );
+}
+
+fn test_git_toposort_orchestrator() {
+    let (code, out) = capture_exec_stdout("/bin/buildgit", &["buildgit", "--plan"]);
+    assert_eq!(code, 0, "buildgit --plan failed with {code}");
+    assert!(
+        out.contains("TOPO_ORDER: expat -> zlib -> openssl -> curl -> pcre2 -> git"),
+        "unexpected topo order: {out}"
+    );
+    pprintln!("[TEST 8/8 PASS] Self-hosting git topological DAG verified (/bin/buildgit --plan: expat -> zlib -> openssl -> curl -> pcre2 -> git)");
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(_arg0: u64) -> ! {
+    pprintln!("=== CorgOS End-to-End POSIX & Microkernel Verification Suite ===");
+    test_isa_and_smp();
+    test_periodic_perf_reads();
+    test_ext2_storage_driver();
+    test_fork_pipe_poll_exec_waitpid();
+    test_mmap_and_wx_enforcement();
+    test_networking_sockets_and_virtio_net();
+    test_foreign_linux_elf64_personality();
+    test_git_toposort_orchestrator();
+    pprintln!("[POSIXTEST] ALL 8/8 SUITES PASSED");
+    posix::exit(0);
+}

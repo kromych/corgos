@@ -1,0 +1,85 @@
+[package]
+name = "corgos_apps"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[[bin]]
+name = "sh"
+path = "src/bin/sh.rs"
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+
+[[bin]]
+name = "stat"
+path = "src/bin/stat.rs"
+
+[[bin]]
+name = "uname"
+path = "src/bin/uname.rs"
+
+[[bin]]
+name = "perf"
+path = "src/bin/perf.rs"
+
+[[bin]]
+name = "posixtest"
+path = "src/bin/posixtest.rs"
+
+[[bin]]
+name = "stresstest"
+path = "src/bin/stresstest.rs"
+
+[[bin]]
+name = "buildgit"
+path = "src/bin/buildgit.rs"
+
+[[bin]]
+name = "pkgget"
+path = "src/bin/pkgget.rs"
+
+[[bin]]
+name = "linux_elf_probe"
+path = "src/bin/linux_elf_probe.rs"
+
+[[bin]]
+name = "sshd"
+path = "src/bin/sshd.rs"
+
+[[bin]]
+name = "date"
+path = "src/bin/date.rs"
+
+[[bin]]
+name = "ntpdate"
+path = "src/bin/ntpdate.rs"
+
+[[bin]]
+name = "jail"
+path = "src/bin/jail.rs"
+
+[dependencies]
+corgos_abi.workspace = true
+corgos_elf_posix = { path = "../../elf_posix" }
+corgos_net = { path = "../../net" }
+corgos_pkg.workspace = true
+libcorgo = { path = "../libcorgo" }
+libposix = { path = "../libposix" }
