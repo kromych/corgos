@@ -1,0 +1,13 @@
+//! Explicit-state protocol models and production-code verification suites.
+
+pub mod asid_allocator;
+pub mod capability_system;
+pub mod cow_refcount;
+pub mod elf_layout;
+pub mod event_driver_ring;
+pub mod jail_path;
+pub mod microkernel_ipc;
+pub mod page_allocator;
+pub mod percpu_scheduler;
+pub mod thread_reclaim;
+pub mod topo_deps;

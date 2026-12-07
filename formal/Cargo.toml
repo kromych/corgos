@@ -1,0 +1,13 @@
+[package]
+name = "corgos_formal"
+version = "0.1.0"
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+corgos_abi.workspace = true
+corgos_elf_posix = { path = "../corgos/elf_posix" }
+page_bitmap.workspace = true
+
+[dev-dependencies]
+loom = "0.7"
