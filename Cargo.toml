@@ -11,6 +11,7 @@ members = [
   "corgos/net",
   "corgos/pkg",
   "corgos/usb",
+  "corgos/wifi",
   "corgos/user/apps",
   "corgos/user/libcorgo",
   "corgos/user/libposix",
@@ -36,6 +37,7 @@ corgos_fs = { path = "corgos/fs" }
 corgos_gdb = { path = "corgos/gdb" }
 corgos_pkg = { path = "corgos/pkg" }
 corgos_usb = { path = "corgos/usb" }
+corgos_wifi = { path = "corgos/wifi" }
 boot_logger = { path = "corgos/boot/logger" }
 ini_file = { path = "support/ini_file" }
 page_bitmap = { path = "support/page_bitmap" }

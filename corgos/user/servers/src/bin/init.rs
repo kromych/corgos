@@ -31,33 +31,76 @@ use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{
     align_down, align_up, VmPerms, PAGE_SIZE, USER_STACK_BOTTOM, USER_STACK_PAGES, USER_STACK_TOP,
 };
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     ServerBootConfig, SERVER_CFG_MAGIC, SERVER_CFG_VA, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ,
-    SLOT_HW_REG, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
-    SLOT_VFS_EP, SLOT_WAKE_NOTIF,
+    SLOT_HW_REG, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_SERIAL1_EP,
+    SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
-    self, DiscoveredVirtioDev, VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS,
-    VIRTIO_DEV_CONSOLE_MODERN, VIRTIO_DEV_CONSOLE_TRANS, VIRTIO_DEV_NET_MODERN,
-    VIRTIO_DEV_NET_TRANS,
+    self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_DEV_IWL7265,
+    PCI_DEV_IWL7265_B, PCI_DEV_RTL8168, PCI_PROGIF_AHCI, PCI_SUBCLASS_SATA, PCI_VENDOR_INTEL,
+    PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN,
+    VIRTIO_DEV_CONSOLE_TRANS, VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
 };
 use libcorgo::{heap, sys, uprintln};
 
 const CAP_ROOT_CPU_CONTROL: CapId = 6;
+/// Dedicated MSI/MSI-X IRQ range (`>= 128`, IDT vectors `0xA0..0xCF`), disjoint from
+/// both legacy 24-pin and 120-pin Intel PCH IOAPIC GSIs.
+const MSI_IRQ_BLK: u32 = 128;
+const MSI_IRQ_NET: u32 = 129;
+const MSI_IRQ_CON0: u32 = 130;
+const MSI_IRQ_CON1: u32 = 131;
+const MSI_IRQ_WIFI: u32 = 132;
 
-fn discover_ecam_base(rsdp_phys: u64) -> Option<u64> {
+/// Allocate and initialize one shared-memory Ethernet frame channel (`shm`, `rx_sig`, `rx_wait`,
+/// `tx_sig`, `tx_wait`) bridging a demand-loaded NIC driver to `netd`.
+fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
+    let (shm, _) = sys::frame_alloc(NIC_RING_PAGES).expect("alloc nic shm ring");
+    let va = heap::reserve_va_range((NIC_RING_PAGES * PAGE_SIZE) as u64);
+    sys::vm_map(
+        CAP_SELF_ASPACE,
+        shm,
+        va,
+        VmPerms::READ | VmPerms::WRITE,
+        NIC_RING_PAGES as u64,
+    )
+    .expect("map nic shm init");
+    // SAFETY: `va` maps freshly allocated `NIC_RING_PAGES` RW exclusively in `init`.
+    let ring = unsafe { NicShmRing::from_mapped(va) };
+    ring.init_header();
+    let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64);
+
+    let rx_n = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("nic rx notif");
+    let rx_sig = sys::cap_derive(rx_n, CapRights::SIGNAL | CapRights::GRANT, 0).expect("rx sig");
+    let rx_wait = sys::cap_derive(rx_n, CapRights::WAIT | CapRights::GRANT, 0).expect("rx wait");
+    let tx_n = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("nic tx notif");
+    let tx_sig = sys::cap_derive(tx_n, CapRights::SIGNAL | CapRights::GRANT, 0).expect("tx sig");
+    let tx_wait = sys::cap_derive(tx_n, CapRights::WAIT | CapRights::GRANT, 0).expect("tx wait");
+    (shm, rx_sig, rx_wait, tx_sig, tx_wait)
+}
+
+/// Parse ACPI MCFG + MADT tables to discover PCIe ECAM base and per-CPU hardware LAPIC IDs
+/// (critical on bare-metal platforms with non-contiguous APIC IDs such as `0, 2, 4, 6`).
+fn discover_acpi_platform(rsdp_phys: u64) -> (Option<u64>, [u32; 8]) {
+    let mut lapic_ids = [0, 1, 2, 3, 4, 5, 6, 7];
     if rsdp_phys == 0 {
-        return None;
+        return (None, lapic_ids);
     }
-    // Map ACPI tables in 64 KiB slices on demand around RSDP/XSDT.
+    // Map ACPI tables in 2 MiB window around RSDP/XSDT.
     let acpi_va = heap::reserve_va_range(2 * 1024 * 1024);
     let base_pa = align_down(rsdp_phys, 1024 * 1024);
-    sys::boot_info_map(CAP_SELF_ASPACE, CAP_ROOT_CPU_CONTROL, base_pa, acpi_va, 2 * 1024 * 1024)
-        .ok()?;
+    if sys::boot_info_map(CAP_SELF_ASPACE, CAP_ROOT_CPU_CONTROL, base_pa, acpi_va, 2 * 1024 * 1024)
+        .is_err()
+    {
+        return (None, lapic_ids);
+    }
 
     // SAFETY: The closure maps firmware ACPI physical pages read-only via `SYS_BOOT_INFO_MAP`
     // before returning their virtual addresses.
-    let info = unsafe {
+    let Some(info) = (unsafe {
         acpi::parse_platform(rsdp_phys, |phys| {
             if phys >= base_pa && phys < base_pa + 2 * 1024 * 1024 {
                 (acpi_va + (phys - base_pa)) as *const u8
@@ -69,13 +112,23 @@ fn discover_ecam_base(rsdp_phys: u64) -> Option<u64> {
                 (va + (phys - aligned)) as *const u8
             }
         })
-    }?;
+    }) else {
+        return (None, lapic_ids);
+    };
 
-    if info.ecam_count > 0 {
+    let mut idx = 0usize;
+    for c in &info.cpus[..info.cpu_count] {
+        if c.enabled && idx < lapic_ids.len() {
+            lapic_ids[idx] = c.hw_id as u32;
+            idx += 1;
+        }
+    }
+    let ecam = if info.ecam_count > 0 {
         Some(info.ecams[0].base_phys)
     } else {
         None
-    }
+    };
+    (ecam, lapic_ids)
 }
 
 fn spawn_server_from_initrd(
@@ -190,7 +243,7 @@ fn virtio_cfg(dev: &DiscoveredVirtioDev, irq_num: u32, cpu: u32, use_msix: bool)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn setup_x64_msix(ecam_va: u64, dev: &DiscoveredVirtioDev, irq_num: u32, target_cpu: u32) -> bool {
+fn setup_x64_msix(ecam_va: u64, dev: &DiscoveredVirtioDev, irq_num: u32, dest_lapic_id: u32) -> bool {
     if dev.msix_cap_off == 0 || ecam_va == 0 {
         return false;
     }
@@ -211,7 +264,7 @@ fn setup_x64_msix(ecam_va: u64, dev: &DiscoveredVirtioDev, irq_num: u32, target_
     }
     // SAFETY: `ecam_va` maps bus-0 PCIe ECAM and `va + page_off` maps `dev`'s MSI-X table page.
     unsafe {
-        pci::enable_msix_entry0(ecam_va, dev, va + page_off, target_cpu, (0x20 + irq_num) as u8);
+        pci::enable_msix_entry0(ecam_va, dev, va + page_off, dest_lapic_id, (0x20 + irq_num) as u8);
     }
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, 1);
     let _ = sys::cap_delete(mmio);
@@ -219,7 +272,21 @@ fn setup_x64_msix(ecam_va: u64, dev: &DiscoveredVirtioDev, irq_num: u32, target_
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn setup_x64_msix(_ecam_va: u64, _dev: &DiscoveredVirtioDev, _irq_num: u32, _target_cpu: u32) -> bool {
+fn setup_x64_msix(_ecam_va: u64, _dev: &DiscoveredVirtioDev, _irq_num: u32, _dest_lapic_id: u32) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn setup_x64_msi(ecam_va: u64, dev: &DiscoveredPciDev, irq_num: u32, dest_lapic_id: u32) -> bool {
+    if ecam_va == 0 || dev.msi_cap_off == 0 {
+        return false;
+    }
+    // SAFETY: `ecam_va` maps PCIe buses `0..=4` covering `(dev.bus, dev.dev, dev.func)`.
+    unsafe { pci::enable_msi_x64(ecam_va, dev, dest_lapic_id, (0x20 + irq_num) as u8) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn setup_x64_msi(_ecam_va: u64, _dev: &DiscoveredPciDev, _irq_num: u32, _dest_lapic_id: u32) -> bool {
     false
 }
 
@@ -239,26 +306,35 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // SAFETY: Kernel mapped the read-only initrd image at `initrd_va` with length `info.initrd_size`.
     let initrd = unsafe { core::slice::from_raw_parts(initrd_va as *const u8, info.initrd_size as usize) };
 
-    // 1. Discover PCIe ECAM via ACPI MCFG and scan bus 0 for VirtIO-Blk, VirtIO-Net, and VirtIO-Console.
+    // 1. Discover PCIe ECAM via ACPI MCFG + LAPIC IDs via MADT, and scan buses 0..=4 for
+    //    VirtIO, SATA AHCI, Realtek RTL8168 Ethernet, and Intel 7265 Wi-Fi devices.
     let mut blk_dev: Option<DiscoveredVirtioDev> = None;
     let mut net_dev: Option<DiscoveredVirtioDev> = None;
     let mut console_dev: Option<DiscoveredVirtioDev> = None;
     let mut console_dev_1: Option<DiscoveredVirtioDev> = None;
+    let mut ahci_dev: Option<DiscoveredPciDev> = None;
+    let mut rtl8168_dev: Option<DiscoveredPciDev> = None;
+    let mut iwl7265_dev: Option<DiscoveredPciDev> = None;
     let mut ecam_mapped_va = 0u64;
-    if let Some(ecam_phys) = discover_ecam_base(info.rsdp_phys) {
-        uprintln!("[init] ACPI MCFG PCIe ECAM @ {ecam_phys:#012x}");
+    let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
+    let hw_lapic = |cpu: u32| lapic_ids[(cpu as usize).min(7)];
+    if let Some(ecam_phys) = ecam_opt {
+        const ECAM_BUSES: u8 = 4; // Buses 0..=4 (5 MiB)
+        let ecam_bytes = ((ECAM_BUSES as u64) + 1) * 1024 * 1024;
+        uprintln!("[init] ACPI MCFG PCIe ECAM @ {ecam_phys:#012x} (scanning buses 0..={ECAM_BUSES})");
         let ecam_cap = sys::cap_create(
             CapKind::MmioRegion,
             CAP_ROOT_CPU_CONTROL as u64,
             ecam_phys,
-            1024 * 1024,
+            ecam_bytes,
         )
         .expect("mint ECAM mmio cap");
-        let ecam_va = heap::reserve_va_range(1024 * 1024);
-        sys::mmio_map(CAP_SELF_ASPACE, ecam_cap, ecam_va, 256).expect("map ECAM");
+        let ecam_va = heap::reserve_va_range(ecam_bytes);
+        sys::mmio_map(CAP_SELF_ASPACE, ecam_cap, ecam_va, ecam_bytes / PAGE_SIZE as u64)
+            .expect("map ECAM");
         ecam_mapped_va = ecam_va;
 
-        // SAFETY: `ecam_va` was just mapped to 1 MiB of PCIe bus-0 ECAM Device MMIO.
+        // SAFETY: `ecam_va` was just mapped to 5 MiB of PCIe ECAM Device MMIO (buses 0..=4).
         let (devs, cnt) = unsafe { pci::scan_bus0_virtio(ecam_va) };
         for d in devs.iter().take(cnt).flatten() {
             let irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
@@ -283,6 +359,56 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 }
             }
         }
+
+        // SAFETY: `ecam_va` maps 5 MiB covering buses `0..=ECAM_BUSES`.
+        let (pci_devs, pci_cnt) = unsafe { pci::scan_ecam_buses(ecam_va, ECAM_BUSES) };
+        for d in pci_devs.iter().take(pci_cnt).flatten() {
+            if d.class_code == PCI_CLASS_MASS_STORAGE
+                && d.subclass == PCI_SUBCLASS_SATA
+                && d.prog_if == PCI_PROGIF_AHCI
+                && d.bar_phys[5] != 0
+                && ahci_dev.is_none()
+            {
+                uprintln!(
+                    "[init] PCIe {:02x}:{:02x}.{} SATA AHCI ({:#06x}:{:#06x}) BAR5={:#x} MSI={:#x}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.vendor_id,
+                    d.device_id,
+                    d.bar_phys[5],
+                    d.msi_cap_off
+                );
+                ahci_dev = Some(*d);
+            } else if d.vendor_id == PCI_VENDOR_REALTEK
+                && d.device_id == PCI_DEV_RTL8168
+                && rtl8168_dev.is_none()
+            {
+                uprintln!(
+                    "[init] PCIe {:02x}:{:02x}.{} Realtek RTL8168 GbE BAR2={:#x} MSI={:#x}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.bar_phys[2],
+                    d.msi_cap_off
+                );
+                rtl8168_dev = Some(*d);
+            } else if d.vendor_id == PCI_VENDOR_INTEL
+                && matches!(d.device_id, PCI_DEV_IWL7265 | PCI_DEV_IWL7265_B)
+                && iwl7265_dev.is_none()
+            {
+                uprintln!(
+                    "[init] PCIe {:02x}:{:02x}.{} Intel Wireless-AC 7265 ({:#06x}) BAR0={:#x} MSI={:#x}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.device_id,
+                    d.bar_phys[0],
+                    d.msi_cap_off
+                );
+                iwl7265_dev = Some(*d);
+            }
+        }
     }
 
     // 2. Create all service IPC endpoints up front so servers can hold peer caps before launch.
@@ -304,8 +430,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     //    otherwise fall back to 16550A COM1 or PrimeCell PL011 UART.
     let (serial_cfg, serial_hw, serial_irq) = if let Some(d) = console_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
-        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, 34, 0) {
-            irq = 34;
+        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, MSI_IRQ_CON0, hw_lapic(0)) {
+            irq = MSI_IRQ_CON0;
             true
         } else {
             false
@@ -360,8 +486,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     if let (Some(d1), Some(ep1)) = (console_dev_1, serial1_ep) {
         let ser1_cpu = 3 % n_cpus;
         let mut irq1 = pci::resolve_pci_irq(d1.dev, d1.irq_pin, d1.irq_line);
-        let use_msix1 = if setup_x64_msix(ecam_mapped_va, &d1, 35, ser1_cpu) {
-            irq1 = 35;
+        let use_msix1 = if setup_x64_msix(ecam_mapped_va, &d1, MSI_IRQ_CON1, hw_lapic(ser1_cpu)) {
+            irq1 = MSI_IRQ_CON1;
             true
         } else {
             false
@@ -390,12 +516,14 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         );
     }
 
-    // 4. Spawn `blkdevd` on CPU 1 with only the VirtIO-Blk BAR MMIO and IRQ caps.
+    // 4. Demand-load storage driver on CPU 1:
+    //    - `blkdevd` when VirtIO-Blk is present
+    //    - `ahcid` (GPT-confined to `CorgOS-Scratch`) when bare-metal SATA AHCI is present
     let blk_cpu = 1 % n_cpus;
-    let (blk_cfg, blk_mmio, blk_irq_cap) = if let Some(d) = blk_dev {
+    let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap) = if let Some(d) = blk_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
-        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, 32, blk_cpu) {
-            irq = 32;
+        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, MSI_IRQ_BLK, hw_lapic(blk_cpu)) {
+            irq = MSI_IRQ_BLK;
             true
         } else {
             false
@@ -405,9 +533,36 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             .expect("mint blk mmio");
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint blk irq");
-        (c, mmio, ic)
+        ("blkdevd", c, mmio, ic)
+    } else if let Some(ad) = ahci_dev {
+        let msi_ok = setup_x64_msi(ecam_mapped_va, &ad, MSI_IRQ_BLK, hw_lapic(blk_cpu));
+        let irq = if msi_ok { MSI_IRQ_BLK } else { ad.irq_line as u32 };
+        let bar5_phys = align_down(ad.bar_phys[5], PAGE_SIZE as u64);
+        let c = ServerBootConfig {
+            magic: SERVER_CFG_MAGIC,
+            irq_num: irq,
+            target_cpu: blk_cpu,
+            hw_present: 1,
+            bar_phys: bar5_phys,
+            bar_size: 4096,
+            use_msix: if msi_ok { 1 } else { 0 },
+            ..Default::default()
+        };
+        let mmio = sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar5_phys, 4096)
+            .expect("mint ahci bar5 mmio");
+        let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+            .expect("mint ahci irq");
+        uprintln!(
+            "[init] Demand-loading ahcid on CPU {} (LAPIC={}, BAR5={:#x}, MSI={})",
+            blk_cpu,
+            hw_lapic(blk_cpu),
+            bar5_phys,
+            msi_ok
+        );
+        ("ahcid", c, mmio, ic)
     } else {
         (
+            "blkdevd",
             ServerBootConfig {
                 magic: SERVER_CFG_MAGIC,
                 target_cpu: blk_cpu,
@@ -419,7 +574,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     };
     spawn_server_from_initrd(
         initrd,
-        "blkdevd",
+        blk_driver_name,
         &blk_cfg,
         &[
             (blk_ep, SLOT_SVC_EP),
@@ -428,12 +583,15 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         ],
     );
 
-    // 5. Spawn `netd` on CPU 2 with only the VirtIO-Net BAR MMIO, IRQ, wakeup, and clock caps.
+    // 5. Spawn `netd` on CPU 2 (VirtIO-Net directly in QEMU, or bridged to demand-loaded
+    //    `rtl8168d` Ethernet and/or `iwlwifid` Wi-Fi drivers on bare metal).
     let net_cpu = 2 % n_cpus;
-    let (net_cfg, net_mmio, net_irq_cap) = if let Some(d) = net_dev {
+    let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId); // (shm, rx_wait, tx_sig) for netd
+    let mut nic1_caps = (0 as CapId, 0 as CapId, 0 as CapId);
+    let (mut net_cfg, net_mmio, net_irq_cap) = if let Some(d) = net_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
-        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, 33, net_cpu) {
-            irq = 33;
+        let use_msix = if setup_x64_msix(ecam_mapped_va, &d, MSI_IRQ_NET, hw_lapic(net_cpu)) {
+            irq = MSI_IRQ_NET;
             true
         } else {
             false
@@ -455,6 +613,101 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             0,
         )
     };
+
+    if net_dev.is_none() {
+        if let Some(rd) = rtl8168_dev {
+            if rd.bar_phys[2] != 0 {
+                let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
+                let eth_cpu = 2 % n_cpus;
+                let msi_ok = setup_x64_msi(ecam_mapped_va, &rd, MSI_IRQ_NET, hw_lapic(eth_cpu));
+                let irq = if msi_ok { MSI_IRQ_NET } else { rd.irq_line as u32 };
+                let bar2 = align_down(rd.bar_phys[2], PAGE_SIZE as u64);
+                let mmio = sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar2, 4096)
+                    .expect("mint rtl8168 bar2");
+                let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+                    .expect("mint rtl8168 irq");
+                let eth_cfg = ServerBootConfig {
+                    magic: SERVER_CFG_MAGIC,
+                    irq_num: irq,
+                    target_cpu: eth_cpu,
+                    hw_present: 1,
+                    bar_phys: bar2,
+                    bar_size: 4096,
+                    use_msix: if msi_ok { 1 } else { 0 },
+                    ..Default::default()
+                };
+                uprintln!(
+                    "[init] Demand-loading rtl8168d on CPU {} (LAPIC={}, BAR2={:#x}, MSI={})",
+                    eth_cpu,
+                    hw_lapic(eth_cpu),
+                    bar2,
+                    msi_ok
+                );
+                spawn_server_from_initrd(
+                    initrd,
+                    "rtl8168d",
+                    &eth_cfg,
+                    &[
+                        (mmio, SLOT_HW_REG),
+                        (ic, SLOT_HW_IRQ),
+                        (shm, SLOT_NIC0_SHM),
+                        (rx_sig, SLOT_NIC0_RX_NOTIF),
+                        (tx_wait, SLOT_NIC0_TX_NOTIF),
+                    ],
+                );
+                nic0_caps = (shm, rx_wait, tx_sig);
+                net_cfg.hw_present |= 2;
+            }
+        }
+        if let Some(wd) = iwl7265_dev {
+            if wd.bar_phys[0] != 0 {
+                let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
+                let wifi_cpu = 3 % n_cpus;
+                let msi_ok = setup_x64_msi(ecam_mapped_va, &wd, MSI_IRQ_WIFI, hw_lapic(wifi_cpu));
+                let irq = if msi_ok { MSI_IRQ_WIFI } else { wd.irq_line as u32 };
+                let bar0 = align_down(wd.bar_phys[0], PAGE_SIZE as u64);
+                let mmio = sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar0, 8192)
+                    .expect("mint iwl7265 bar0");
+                let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+                    .expect("mint iwl7265 irq");
+                let vfs_wifi = sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0)
+                    .expect("vfs wifi send");
+                let wifi_cfg = ServerBootConfig {
+                    magic: SERVER_CFG_MAGIC,
+                    irq_num: irq,
+                    target_cpu: wifi_cpu,
+                    hw_present: 1,
+                    bar_phys: bar0,
+                    bar_size: 8192,
+                    use_msix: if msi_ok { 1 } else { 0 },
+                    ..Default::default()
+                };
+                uprintln!(
+                    "[init] Demand-loading iwlwifid on CPU {} (LAPIC={}, BAR0={:#x}, MSI={})",
+                    wifi_cpu,
+                    hw_lapic(wifi_cpu),
+                    bar0,
+                    msi_ok
+                );
+                spawn_server_from_initrd(
+                    initrd,
+                    "iwlwifid",
+                    &wifi_cfg,
+                    &[
+                        (mmio, SLOT_HW_REG),
+                        (ic, SLOT_HW_IRQ),
+                        (vfs_wifi, SLOT_VFS_EP),
+                        (shm, SLOT_NIC0_SHM),
+                        (rx_sig, SLOT_NIC0_RX_NOTIF),
+                        (tx_wait, SLOT_NIC0_TX_NOTIF),
+                    ],
+                );
+                nic1_caps = (shm, rx_wait, tx_sig);
+                net_cfg.hw_present |= 4;
+            }
+        }
+    }
+
     let clock_ctrl = sys::cap_create(CapKind::ClockControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint clock ctrl");
     spawn_server_from_initrd(
@@ -467,6 +720,12 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (net_irq_cap, SLOT_HW_IRQ),
             (wake_sig, SLOT_WAKE_NOTIF),
             (clock_ctrl, SLOT_CLOCK_CTRL),
+            (nic0_caps.0, SLOT_NIC0_SHM),
+            (nic0_caps.1, SLOT_NIC0_RX_NOTIF),
+            (nic0_caps.2, SLOT_NIC0_TX_NOTIF),
+            (nic1_caps.0, SLOT_NIC1_SHM),
+            (nic1_caps.1, SLOT_NIC1_RX_NOTIF),
+            (nic1_caps.2, SLOT_NIC1_TX_NOTIF),
         ],
     );
 
@@ -519,8 +778,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         ],
     );
 
-    // Allow drivers & vfsd to mount root ext2 before launching `/bin/sh`.
-    sys::thread_sleep_ns(150_000_000);
+    // Allow drivers & vfsd to mount root ext2 (including AHCI GPT probe) before launching `/bin/sh`.
+    sys::thread_sleep_ns(300_000_000);
 
     // 8. Launch `/bin/sh` via `posixd` as PID 1.
     let (shm, _) = sys::frame_alloc(1).expect("init exec shm");

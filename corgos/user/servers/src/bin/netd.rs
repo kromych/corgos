@@ -22,15 +22,20 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapKind, CAP_SELF_ASPACE};
+use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, EAGAIN, ENOENT, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_net::stack::{
     parse_ipv4_literal, CorgosNetStack, DnsQueryHandle, DEFAULT_GATEWAY_IP, DEFAULT_LOCAL_IP,
 };
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
 use corgos_servers::sntp_client::SntpClient;
-use corgos_servers::{read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP, SLOT_WAKE_NOTIF};
+use corgos_servers::{
+    read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_SVC_EP,
+    SLOT_WAKE_NOTIF,
+};
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
 
@@ -73,37 +78,70 @@ impl NetDma {
     }
 }
 
-fn flush_tx_frames(stack: &mut CorgosNetStack, tx_vq: Option<&mut VirtQueue>, dma: &mut NetDma) {
-    let Some(vq) = tx_vq else {
-        while stack.pop_tx_frame().is_some() {}
-        return;
-    };
-    while let Some((head, _)) = vq.pop_used() {
-        vq.free_chain(head);
+struct ShmNicPort {
+    name: &'static str,
+    ring: NicShmRing,
+    rx_notif: CapId,
+    tx_notif: CapId,
+}
+
+struct NetTxSink {
+    tx_vq: Option<VirtQueue>,
+    dma: NetDma,
+    shm_nics: [Option<ShmNicPort>; 2],
+    active_shm: Option<usize>,
+}
+
+impl NetTxSink {
+    fn has_hw_link(&self) -> bool {
+        self.tx_vq.is_some() || self.active_shm.is_some()
     }
-    while let Some(frame) = stack.pop_tx_frame() {
-        while let Some((head, _)) = vq.pop_used() {
-            vq.free_chain(head);
+
+    fn flush_tx(&mut self, stack: &mut CorgosNetStack) {
+        if let Some(vq) = self.tx_vq.as_mut() {
+            while let Some((head, _)) = vq.pop_used() {
+                vq.free_chain(head);
+            }
+            while let Some(frame) = stack.pop_tx_frame() {
+                while let Some((head, _)) = vq.pop_used() {
+                    vq.free_chain(head);
+                }
+                let len = frame.len().min(PKT_STRIDE - VIRTIO_NET_HDR_LEN);
+                let slot = self.dma.tx_next % TX_BUF_COUNT;
+                self.dma.tx_next = self.dma.tx_next.wrapping_add(1);
+                let va = (self.dma.tx_va + (slot * PKT_STRIDE) as u64) as *mut u8;
+                let pa = self.dma.tx_pa + (slot * PKT_STRIDE) as u64;
+                // SAFETY: `slot < TX_BUF_COUNT` lies within `self.dma.tx_va`, and `VIRTIO_NET_HDR_LEN + len <= PKT_STRIDE`.
+                unsafe {
+                    core::ptr::write_bytes(va, 0, VIRTIO_NET_HDR_LEN);
+                    core::ptr::copy_nonoverlapping(frame.as_ptr(), va.add(VIRTIO_NET_HDR_LEN), len);
+                }
+                let total = (VIRTIO_NET_HDR_LEN + len) as u32;
+                let _ = vq.submit_chain(&[(pa, total, false)]);
+            }
+            return;
         }
-        let len = frame.len().min(PKT_STRIDE - VIRTIO_NET_HDR_LEN);
-        let slot = dma.tx_next % TX_BUF_COUNT;
-        dma.tx_next = dma.tx_next.wrapping_add(1);
-        let va = (dma.tx_va + (slot * PKT_STRIDE) as u64) as *mut u8;
-        let pa = dma.tx_pa + (slot * PKT_STRIDE) as u64;
-        // SAFETY: `slot < TX_BUF_COUNT` lies within `dma.tx_va`, and `VIRTIO_NET_HDR_LEN + len <= PKT_STRIDE`.
-        unsafe {
-            core::ptr::write_bytes(va, 0, VIRTIO_NET_HDR_LEN);
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), va.add(VIRTIO_NET_HDR_LEN), len);
+        if let Some(idx) = self.active_shm {
+            if let Some(port) = self.shm_nics[idx].as_ref() {
+                let mut pushed = false;
+                while let Some(frame) = stack.pop_tx_frame() {
+                    if port.ring.push_tx(&frame) {
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    let _ = sys::notify_signal(port.tx_notif, 1);
+                }
+                return;
+            }
         }
-        let total = (VIRTIO_NET_HDR_LEN + len) as u32;
-        let _ = vq.submit_chain(&[(pa, total, false)]);
+        while stack.pop_tx_frame().is_some() {}
     }
 }
 
 fn drain_rx_ring(
     rx_vq: &mut VirtQueue,
-    tx_vq: &mut VirtQueue,
-    dma: &mut NetDma,
+    sink: &mut NetTxSink,
     rx_slot_by_head: &mut [usize; 256],
     stack: &mut CorgosNetStack,
 ) {
@@ -114,8 +152,8 @@ fn drain_rx_ring(
 
         let total = (used_len as usize).min(PKT_STRIDE);
         if total > VIRTIO_NET_HDR_LEN {
-            let va = (dma.rx_va + (slot * PKT_STRIDE) as u64) as *const u8;
-            // SAFETY: `slot < RX_BUF_COUNT` lies within `dma.rx_va` and `total <= PKT_STRIDE`.
+            let va = (sink.dma.rx_va + (slot * PKT_STRIDE) as u64) as *const u8;
+            // SAFETY: `slot < RX_BUF_COUNT` lies within `sink.dma.rx_va` and `total <= PKT_STRIDE`.
             let frame = unsafe {
                 core::slice::from_raw_parts(va.add(VIRTIO_NET_HDR_LEN), total - VIRTIO_NET_HDR_LEN)
             };
@@ -123,7 +161,7 @@ fn drain_rx_ring(
             got_any = true;
         }
 
-        let pa = dma.rx_pa + (slot * PKT_STRIDE) as u64;
+        let pa = sink.dma.rx_pa + (slot * PKT_STRIDE) as u64;
         if let Some(new_head) = rx_vq.submit_chain(&[(pa, PKT_STRIDE as u32, true)]) {
             rx_slot_by_head[(new_head as usize) % 256] = slot;
         }
@@ -132,8 +170,79 @@ fn drain_rx_ring(
     if got_any {
         let now = sys::clock_ns();
         stack.poll(now);
-        flush_tx_frames(stack, Some(tx_vq), dma);
+        sink.flush_tx(stack);
         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+    }
+}
+
+/// Inspect demand-loaded SHM NICs (`rtl8168d` / `iwlwifid`), promote the first link-up NIC
+/// as the active `smoltcp` interface with its real hardware MAC, and ingest received frames.
+fn service_shm_nics(
+    sink: &mut NetTxSink,
+    stack: &mut CorgosNetStack,
+    dhcp_logged: &mut bool,
+    now: u64,
+) {
+    if sink.tx_vq.is_some() {
+        return;
+    }
+    // Check if currently active SHM NIC went link-down.
+    if let Some(cur) = sink.active_shm {
+        let still_up = sink.shm_nics[cur]
+            .as_ref()
+            .is_some_and(|p| p.ring.is_link_up());
+        if !still_up {
+            if let Some(p) = sink.shm_nics[cur].as_ref() {
+                uprintln!("[netd] Demand-loaded NIC {} link down", p.name);
+            }
+            sink.active_shm = None;
+            *dhcp_logged = false;
+        }
+    }
+    // Promote any link-up NIC with a valid MAC when no SHM NIC is active.
+    if sink.active_shm.is_none() {
+        for idx in 0..2 {
+            if let Some(port) = sink.shm_nics[idx].as_ref() {
+                if port.ring.is_link_up() {
+                    if let Some(mac) = port.ring.read_mac() {
+                        uprintln!(
+                            "[netd] Activating demand-loaded {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
+                            port.name,
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                        );
+                        *stack = CorgosNetStack::new_with_dhcp(
+                            mac,
+                            DEFAULT_LOCAL_IP,
+                            DEFAULT_GATEWAY_IP,
+                            true,
+                        );
+                        sink.active_shm = Some(idx);
+                        *dhcp_logged = false;
+                        stack.poll(now);
+                        sink.flush_tx(stack);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Drain RX frames from the active SHM NIC into `smoltcp`.
+    if let Some(idx) = sink.active_shm {
+        let mut buf = [0u8; NIC_SLOT_STRIDE];
+        let mut got_any = false;
+        if let Some(port) = sink.shm_nics[idx].as_ref() {
+            while let Some(n) = port.ring.pop_rx(&mut buf) {
+                if n >= 14 {
+                    stack.ingest_rx_frame(buf[..n].to_vec());
+                    got_any = true;
+                }
+            }
+        }
+        if got_any {
+            stack.poll(now);
+            sink.flush_tx(stack);
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+        }
     }
 }
 
@@ -144,11 +253,10 @@ fn handle_net_ipc(
     sent_pings: &mut Vec<(u16, u64)>,
     pending_dns: &mut BTreeMap<String, DnsQueryHandle>,
     sntp: &mut SntpClient,
-    tx_vq_opt: &mut Option<VirtQueue>,
-    dma: &mut NetDma,
+    sink: &mut NetTxSink,
     scratch_va: u64,
-    hw_present: bool,
 ) -> IpcMsg {
+    let hw_present = sink.has_hw_link();
     let now = sys::clock_ns();
     let mut reply = IpcMsg::default();
     match msg.tag {
@@ -185,7 +293,7 @@ fn handle_net_ipc(
                 };
                 if should_send {
                     stack.send_icmp_ping(dst, seq, now);
-                    flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                    sink.flush_tx(stack);
                 }
                 reply.words[0] = (-EAGAIN as i64) as u64;
             }
@@ -254,7 +362,7 @@ fn handle_net_ipc(
                     match stack.dns_start(host, now) {
                         Ok(qh) => {
                             pending_dns.insert(String::from(host), qh);
-                            flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                            sink.flush_tx(stack);
                             Ok(qh)
                         }
                         Err(e) => Err(e),
@@ -268,7 +376,7 @@ fn handle_net_ipc(
                             reply.words[0] = ip as u64;
                         }
                         Ok(None) => {
-                            flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                            sink.flush_tx(stack);
                             reply.words[0] = (-EAGAIN as i64) as u64;
                         }
                         Err(e) => {
@@ -306,7 +414,7 @@ fn handle_net_ipc(
             } else if req_gen == 0 {
                 let host = core::str::from_utf8(&host_bytes).unwrap_or("").trim();
                 let gen = sntp.start_sync(stack, host, now);
-                flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                sink.flush_tx(stack);
                 if let Some(rc) = sntp.poll_result(gen) {
                     reply.words[0] = (rc as i64) as u64;
                 } else {
@@ -325,7 +433,7 @@ fn handle_net_ipc(
             let is_retry = msg.words[3] != 0;
             if is_retry {
                 stack.poll(now);
-                flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                sink.flush_tx(stack);
                 reply.words[0] = match stack.connect_state(sid) {
                     Ok(true) => 0,
                     Ok(false) => (-EAGAIN as i64) as u64,
@@ -339,7 +447,7 @@ fn handle_net_ipc(
                     now,
                 ) {
                     Ok(()) => {
-                        flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                        sink.flush_tx(stack);
                         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                         match stack.connect_state(sid) {
                             Ok(true) => 0,
@@ -371,7 +479,7 @@ fn handle_net_ipc(
             }
             reply.words[0] = match stack.send_data(sid, dst_ip, dst_port, &data, now) {
                 Ok((sent, woke)) => {
-                    flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                    sink.flush_tx(stack);
                     if woke.is_some() {
                         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                     }
@@ -387,7 +495,7 @@ fn handle_net_ipc(
             match stack.try_recv_now(sid, max_len, now) {
                 Ok(Some((data, sip, sport))) => {
                     // Flush any TCP ACK or window-update frames emitted by `try_recv_now`.
-                    flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+                    sink.flush_tx(stack);
                     if shm_cap != 0 {
                         let copy_len = data.len().min(max_len);
                         if copy_len > 0 {
@@ -434,7 +542,7 @@ fn handle_net_ipc(
         }
         x if x == PosixOp::Close as u64 => {
             stack.close_socket(msg.words[0] as u32, now);
-            flush_tx_frames(stack, tx_vq_opt.as_mut(), dma);
+            sink.flush_tx(stack);
             reply.words[0] = 0;
         }
         x if x == PosixOp::Poll as u64 => {
@@ -453,7 +561,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("netd notif");
     let scratch_va = heap::reserve_va_range(NET_SHM_MAX as u64);
-    let mut dma = NetDma::new();
+    let virtio_present = (cfg.hw_present & 1) != 0;
+    let nic0_present = (cfg.hw_present & 2) != 0;
+    let nic1_present = (cfg.hw_present & 4) != 0;
+
+    let dma = NetDma::new();
     let mut rx_slot_by_head = [0usize; 256];
 
     let mut rx_vq_opt: Option<VirtQueue> = None;
@@ -461,7 +573,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut isr_va = 0u64;
     let mut mac = [0x52u8, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-    if cfg.hw_present != 0 {
+    if virtio_present {
         let bar_pages = cfg.bar_size.max(65536).div_ceil(4096);
         let bar_va = heap::reserve_va_range(bar_pages * 4096);
         sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages)
@@ -504,45 +616,126 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             cfg.irq_num,
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
         );
-    } else {
-        uprintln!("[netd] smoltcp 0.14 loopback networking active (no VirtIO-Net device)");
     }
+
+    let map_shm_nic = |name: &'static str, shm_cap: CapId, rx_n: CapId, tx_n: CapId| -> ShmNicPort {
+        let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm_cap,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            NIC_RING_PAGES as u64,
+        )
+        .expect("netd: map shm nic ring");
+        // SAFETY: `va` was just mapped RW to `NIC_RING_PAGES` shared memory pages for this NIC.
+        let ring = unsafe { NicShmRing::from_mapped(va) };
+        ShmNicPort {
+            name,
+            ring,
+            rx_notif: rx_n,
+            tx_notif: tx_n,
+        }
+    };
+
+    let shm_nic0 = if nic0_present {
+        Some(map_shm_nic(
+            "rtl8168-eth0",
+            SLOT_NIC0_SHM,
+            SLOT_NIC0_RX_NOTIF,
+            SLOT_NIC0_TX_NOTIF,
+        ))
+    } else {
+        None
+    };
+    let shm_nic1 = if nic1_present {
+        Some(map_shm_nic(
+            "iwlwifi-wlan0",
+            SLOT_NIC1_SHM,
+            SLOT_NIC1_RX_NOTIF,
+            SLOT_NIC1_TX_NOTIF,
+        ))
+    } else {
+        None
+    };
+
+    if !virtio_present {
+        if shm_nic0.is_some() || shm_nic1.is_some() {
+            uprintln!(
+                "[netd] smoltcp 0.14 online on CPU {} awaiting link-up from demand-loaded NIC drivers (eth={}, wifi={})",
+                cfg.target_cpu,
+                shm_nic0.is_some(),
+                shm_nic1.is_some()
+            );
+        } else {
+            uprintln!("[netd] smoltcp 0.14 loopback networking active (no NIC device)");
+        }
+    }
+
+    let mut sink = NetTxSink {
+        tx_vq: tx_vq_opt,
+        dma,
+        shm_nics: [shm_nic0, shm_nic1],
+        active_shm: None,
+    };
 
     let mut stack = CorgosNetStack::new_with_dhcp(
         mac,
         DEFAULT_LOCAL_IP,
         DEFAULT_GATEWAY_IP,
-        cfg.hw_present != 0,
+        virtio_present,
     );
     let boot_ns = sys::clock_ns();
     let mut dhcp_logged = false;
     let mut sent_pings: Vec<(u16, u64)> = Vec::new();
     let mut pending_dns: BTreeMap<String, DnsQueryHandle> = BTreeMap::new();
     let mut sntp = SntpClient::new();
-    if cfg.hw_present != 0 {
+    if virtio_present {
         // Trigger the initial RFC 2131 `DHCPDISCOVER` frame over VirtIO-Net.
         stack.poll(boot_ns);
-        flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
+        sink.flush_tx(&mut stack);
+    } else {
+        service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, boot_ns);
     }
 
-    let mut wait_items = [
-        EventWaitItem {
-            cap: irq_notif,
+    let mut wait_items = [EventWaitItem::default(); 4];
+    let mut wait_count = 2usize;
+    wait_items[0] = EventWaitItem {
+        cap: irq_notif,
+        kind: 0,
+        user_data: 1,
+        triggered_badge: 0,
+    };
+    wait_items[1] = EventWaitItem {
+        cap: SLOT_SVC_EP,
+        kind: 1,
+        user_data: 2,
+        triggered_badge: 0,
+    };
+    if let Some(p0) = sink.shm_nics[0].as_ref() {
+        wait_items[wait_count] = EventWaitItem {
+            cap: p0.rx_notif,
             kind: 0,
-            user_data: 1,
+            user_data: 3,
             triggered_badge: 0,
-        },
-        EventWaitItem {
-            cap: SLOT_SVC_EP,
-            kind: 1,
-            user_data: 2,
+        };
+        wait_count += 1;
+    }
+    if let Some(p1) = sink.shm_nics[1].as_ref() {
+        wait_items[wait_count] = EventWaitItem {
+            cap: p1.rx_notif,
+            kind: 0,
+            user_data: 4,
             triggered_badge: 0,
-        },
-    ];
+        };
+        wait_count += 1;
+    }
 
     loop {
         let now = sys::clock_ns();
-        if cfg.hw_present != 0 {
+        service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, now);
+
+        if sink.has_hw_link() {
             if stack.dhcp_configured() && !dhcp_logged {
                 dhcp_logged = true;
                 let ip = stack.local_ip();
@@ -555,20 +748,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     dns[0], dns[1], dns[2], dns[3],
                 );
                 sntp.maybe_start_auto(&mut stack, now);
-                flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
-            } else if !stack.dhcp_configured() && now.saturating_sub(boot_ns) >= 1_500_000_000 {
+                sink.flush_tx(&mut stack);
+            } else if virtio_present
+                && !stack.dhcp_configured()
+                && now.saturating_sub(boot_ns) >= 1_500_000_000
+            {
                 stack.ensure_fallback_config();
             } else if stack.dhcp_configured() {
                 sntp.maybe_start_auto(&mut stack, now);
                 if sntp.step(&mut stack, now) {
-                    flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
+                    sink.flush_tx(&mut stack);
                     let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                 }
             }
         }
         if let Some(0) = stack.poll_delay_ns(now) {
             let changed = stack.poll(now);
-            flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
+            sink.flush_tx(&mut stack);
             if changed {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
@@ -582,16 +778,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         {
             timeout_ns = 100_000_000;
         }
-        wait_items[0].triggered_badge = 0;
-        wait_items[1].triggered_badge = 0;
-        let wait_res = sys::event_wait(&mut wait_items, timeout_ns);
+        for wi in wait_items.iter_mut().take(wait_count) {
+            wi.triggered_badge = 0;
+        }
+        let wait_res = sys::event_wait(&mut wait_items[..wait_count], timeout_ns);
 
         if wait_res.is_err() {
             // Event wait timed out: advance `smoltcp` protocol timers and pending ARP/DNS/SNTP state.
             let now2 = sys::clock_ns();
+            service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, now2);
             let changed = stack.poll(now2);
             let sntp_changed = sntp.step(&mut stack, now2);
-            flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
+            sink.flush_tx(&mut stack);
             if changed || sntp_changed || !sent_pings.is_empty() || !pending_dns.is_empty() {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
@@ -599,15 +797,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
 
         if wait_items[0].triggered_badge != 0 {
-            if let (Some(rx_vq), Some(tx_vq)) = (rx_vq_opt.as_mut(), tx_vq_opt.as_mut()) {
-                // SAFETY: `isr_va` lies inside the mapped VirtIO-Net MMIO BAR (`cfg.hw_present != 0`).
+            if let Some(rx_vq) = rx_vq_opt.as_mut() {
+                // SAFETY: `isr_va` lies inside the mapped VirtIO-Net MMIO BAR (`virtio_present`).
                 let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
-                drain_rx_ring(rx_vq, tx_vq, &mut dma, &mut rx_slot_by_head, &mut stack);
+                drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                drain_rx_ring(rx_vq, tx_vq, &mut dma, &mut rx_slot_by_head, &mut stack);
+                drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
             }
             if sntp.step(&mut stack, sys::clock_ns()) {
-                flush_tx_frames(&mut stack, tx_vq_opt.as_mut(), &mut dma);
+                sink.flush_tx(&mut stack);
+                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+            }
+        }
+
+        if wait_items[2..wait_count].iter().any(|w| w.triggered_badge != 0) {
+            let now2 = sys::clock_ns();
+            service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, now2);
+            if sntp.step(&mut stack, now2) {
+                sink.flush_tx(&mut stack);
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
         }
@@ -620,10 +827,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     &mut sent_pings,
                     &mut pending_dns,
                     &mut sntp,
-                    &mut tx_vq_opt,
-                    &mut dma,
+                    &mut sink,
                     scratch_va,
-                    cfg.hw_present != 0,
                 );
                 let _ = sys::ipc_reply(reply_cap, &reply);
             }

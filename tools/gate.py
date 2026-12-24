@@ -38,6 +38,7 @@ HOST_CRATES = [
     ("corgos/abi", "corgos_abi"),
     ("corgos/fs", "corgos_fs"),
     ("corgos/usb", "corgos_usb"),
+    ("corgos/wifi", "corgos_wifi"),
     ("corgos/net", "corgos_net"),
     ("corgos/pkg", "corgos_pkg"),
     ("corgos/elf_posix", "corgos_elf_posix"),

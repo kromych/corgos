@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::vec;
-use corgos_abi::boot::ARCH_X86_64_V3;
+use corgos_abi::boot::{is_x86_64_arch, ARCH_X86_64_V2};
 use corgos_abi::cap::{CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
@@ -23,12 +23,16 @@ use libposix::{self as posix, pprintln};
 
 fn test_isa_and_smp() {
     let info = sys::sysinfo().expect("SYS_SYSINFO");
-    let isa = if info.arch == ARCH_X86_64_V3 {
-        // Exercise x86-64-v3 instructions (BMI2/POPCNT/LZCNT/AVX2) in Ring 3.
+    let isa = if is_x86_64_arch(info.arch) {
+        // Exercise target x86-64 instructions (`POPCNT` and bit scan/count) in Ring 3.
         let x: u64 = 0x0F0F_F0F0_1234_5678;
         assert_eq!(x.count_ones(), 29);
         assert_eq!(x.leading_zeros(), 4);
-        "x86-64-v3"
+        if info.arch == ARCH_X86_64_V2 {
+            "x86-64-v2"
+        } else {
+            "x86-64-v3"
+        }
     } else {
         // Exercise ARMv8.4-A instructions (LSE atomics / NEON) in EL0.
         let a = core::sync::atomic::AtomicU64::new(40);
@@ -384,9 +388,14 @@ fn test_networking_sockets_and_virtio_net() {
     posix::close(srv);
     let _ = posix::waitpid(cpid, 0);
 
-    // 3. VirtIO-Net ICMP echo ping to the QEMU user-net gateway 10.0.2.2.
+    // 3. Hardware NIC ICMP echo ping to the active DHCPv4/default gateway.
     let (_, rx_before, tx_before, _, hw_present) = posix::net_info();
-    let gw_ip = u32::from_be_bytes([10, 0, 2, 2]);
+    let gw_raw = posix::net_gateway();
+    let gw_ip = if gw_raw != 0 {
+        gw_raw
+    } else {
+        u32::from_be_bytes([10, 0, 2, 2])
+    };
     let ping_ok = if hw_present {
         posix::nanosleep(50_000_000); // allow initial ARP reply to land
         posix::net_ping(gw_ip, 1)
@@ -394,9 +403,9 @@ fn test_networking_sockets_and_virtio_net() {
         true
     };
     let (_, rx_after, tx_after, icmp_replies, _) = posix::net_info();
-    assert!(ping_ok, "VirtIO-Net ICMP ping to 10.0.2.2 failed");
+    assert!(ping_ok, "Hardware NIC ICMP ping to gateway {gw_ip:#010x} failed");
     pprintln!(
-        "[TEST 6/8 PASS] Networking (smoltcp 0.14): UDP + TCP fork/accept + VirtIO-Net hw={hw_present} (tx={tx_before}->{tx_after}, rx={rx_before}->{rx_after}, icmp_replies={icmp_replies})"
+        "[TEST 6/8 PASS] Networking (smoltcp 0.14): UDP + TCP fork/accept + hw={hw_present} (tx={tx_before}->{tx_after}, rx={rx_before}->{rx_after}, icmp_replies={icmp_replies})"
     );
 }
 

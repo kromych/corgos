@@ -21,6 +21,18 @@ name = "blkdevd"
 path = "src/bin/blkdevd.rs"
 
 [[bin]]
+name = "ahcid"
+path = "src/bin/ahcid.rs"
+
+[[bin]]
+name = "rtl8168d"
+path = "src/bin/rtl8168d.rs"
+
+[[bin]]
+name = "iwlwifid"
+path = "src/bin/iwlwifid.rs"
+
+[[bin]]
 name = "netd"
 path = "src/bin/netd.rs"
 
@@ -36,6 +48,7 @@ path = "src/bin/posixd.rs"
 corgos_abi.workspace = true
 corgos_elf_posix.workspace = true
 corgos_fs.workspace = true
+corgos_wifi.workspace = true
 corgos_net = { path = "../../net", default-features = false }
 libcorgo = { path = "../libcorgo" }
 spin.workspace = true

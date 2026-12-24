@@ -648,6 +648,14 @@ pub fn net_info() -> (u32, u64, u64, u64, bool) {
     }
 }
 
+pub fn net_gateway() -> u32 {
+    let req = posix_msg(PosixOp::NetInfo);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => r.words[5] as u32,
+        Err(_) => 0,
+    }
+}
+
 pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
     let mut req = posix_msg(PosixOp::NetPing);
     req.words[0] = dst_ip_be as u64;

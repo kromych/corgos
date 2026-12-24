@@ -247,12 +247,17 @@ dependencies = [
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_net",
+ "corgos_wifi",
  "libcorgo",
  "spin",
 ]
 
 [[package]]
 name = "corgos_usb"
+version = "0.1.0"
+
+[[package]]
+name = "corgos_wifi"
 version = "0.1.0"
 
 [[package]]

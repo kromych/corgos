@@ -33,11 +33,13 @@ logger = logging.getLogger(__name__)
 TOOLCHAIN = os.environ.get("CORGOS_TOOLCHAIN", "stable-aarch64-apple-darwin")
 SYSROOT = ROOT / "target" / "sysroot"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
+KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
+USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 
 NUM_PROC = 4
 MEMORY = "512M"
 
-SERVERS = ["init", "seriald", "blkdevd", "netd", "vfsd", "posixd"]
+SERVERS = ["init", "seriald", "blkdevd", "ahcid", "rtl8168d", "iwlwifid", "netd", "vfsd", "posixd"]
 APPS = [
     "sh",
     "ls",
@@ -90,7 +92,11 @@ ARCH_CONFIG = {
 
 
 def ensure_sysroot() -> None:
-    if not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists():
+    if (
+        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
+        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
+    ):
         subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 
 
@@ -101,24 +107,33 @@ def run_cargo(args: list[str], rustflags: str) -> None:
     subprocess.run(["cargo", "build", "--offline"] + args, cwd=ROOT, env=env, check=True)
 
 
-def build_arch(arch: str, release: bool, debug_pt_protect: bool = False) -> None:
+def build_arch(
+    arch: str,
+    release: bool,
+    debug_pt_protect: bool = False,
+    x86_v2: bool = False,
+) -> None:
     ensure_sysroot()
     profile = ["--release"] if release else []
+    use_v2 = arch == "x86_64" and x86_v2
+    isa_tag = "x86-64-v2" if use_v2 else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
     logger.info(
-        f"Building CorgOS for {arch} (release={release}, debug_pt_protect={debug_pt_protect})..."
+        f"Building CorgOS for {arch} ({isa_tag}, release={release}, debug_pt_protect={debug_pt_protect})..."
     )
 
     # 1. UEFI bootloader
-    run_cargo(
-        profile + ["--target", f"{arch}-unknown-uefi", "-p", "boot_loader"],
-        f"--sysroot {SYSROOT}",
-    )
+    boot_args = profile + ["--target", f"{arch}-unknown-uefi", "-p", "boot_loader"]
+    if use_v2:
+        boot_args += ["--features", "x86_64_v2"]
+    run_cargo(boot_args, f"--sysroot {SYSROOT}")
 
     # 2. Upper-half microkernel (preserve frame pointers + DWARF debuginfo for GDB/LLDB backtraces)
     k_lds = ROOT / "build" / "kernel.lds"
     if arch == "x86_64":
+        k_sysroot = KERNEL_X64_V2_SYSROOT if use_v2 else SYSROOT
+        k_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
         kflags = (
-            f"--sysroot {SYSROOT} -C target-cpu=x86-64-v3 "
+            f"--sysroot {k_sysroot} -C target-cpu={k_cpu} "
             f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
             f"-C force-frame-pointers=yes -C debuginfo=2 "
             f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{k_lds}"
@@ -129,7 +144,12 @@ def build_arch(arch: str, release: bool, debug_pt_protect: bool = False) -> None
             f"-C force-frame-pointers=yes -C debuginfo=2 "
             f"-C relocation-model=static -C link-arg=-T{k_lds}"
         )
-    kfeatures = "kernel_build,debug_pt_protect" if debug_pt_protect else "kernel_build"
+    kfeat_list = ["kernel_build"]
+    if debug_pt_protect:
+        kfeat_list.append("debug_pt_protect")
+    if use_v2:
+        kfeat_list.append("x86_64_v2")
+    kfeatures = ",".join(kfeat_list)
     run_cargo(
         profile
         + [
@@ -146,8 +166,10 @@ def build_arch(arch: str, release: bool, debug_pt_protect: bool = False) -> None
     # 3. Userspace servers and POSIX apps (x86-64-v3 AVX2 / ARMv8.4-A NEON with frame pointers for `perf`)
     u_lds = ROOT / "build" / "user.lds"
     if arch == "x86_64":
+        u_sysroot = USER_X64_V2_SYSROOT if use_v2 else USER_X64_SYSROOT
+        u_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
         uflags = (
-            f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
+            f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
             f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
         )
     else:
@@ -321,6 +343,7 @@ def run_qemu(
     console2_port: int | None = None,
     kvm_host: str | None = None,
     disk_img_override: Path | None = None,
+    x86_v2: bool = False,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -337,7 +360,10 @@ def run_qemu(
 
     remote_kvm = kvm_host is not None and arch == "x86_64"
     eff_accel = accel or remote_kvm
-    cpu = "host" if eff_accel else cfg["cpu"]
+    if arch == "x86_64" and x86_v2:
+        cpu = "Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid"
+    else:
+        cpu = "host" if eff_accel else cfg["cpu"]
     accel_args: list[str] = []
     if eff_accel:
         if remote_kvm or platform.system() != "Darwin":
@@ -539,17 +565,18 @@ def main() -> int:
     parser.add_argument("--ssh-port", type=int, default=None, help="Forward host 127.0.0.1:PORT -> guest TCP port 22 (SSH)")
     parser.add_argument("--console2-port", type=int, default=None, help="Attach secondary VirtIO-Console (tty1) on TCP 127.0.0.1:PORT for live perf")
     parser.add_argument("--kvm-host", type=str, default=None, help="Run x86_64 QEMU with KVM acceleration over SSH on remote host (e.g. xps-8930.local)")
+    parser.add_argument("--x86-v2", action="store_true", help="Build and target x86-64-v2 (no AVX/AVX2/BMI2, e.g. Intel Celeron N4100)")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
     release = not args.debug
     if args.build_all:
         for a in ("x86_64", "aarch64"):
-            build_arch(a, release, args.debug_pt_protect)
+            build_arch(a, release, args.debug_pt_protect, x86_v2=(args.x86_v2 and a == "x86_64"))
         return 0
     if not args.arch:
         parser.error("Specify -a x86_64 | aarch64 or -b")
-    build_arch(args.arch, release, args.debug_pt_protect)
+    build_arch(args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2)
     if args.build_only:
         return 0
     eff_timeout = args.timeout if (args.test or args.rc_cmd is not None or args.stdin_cmd is not None) else None
@@ -572,6 +599,7 @@ def main() -> int:
         console2_port=args.console2_port,
         kvm_host=args.kvm_host,
         disk_img_override=args.disk_img,
+        x86_v2=args.x86_v2,
     )
 
 
