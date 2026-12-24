@@ -57,10 +57,10 @@ const SSH_MSG_CHANNEL_SUCCESS: u8 = 99;
 const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
 
 const MAX_PACKET_LEN: usize = 262_144;
-const DEFAULT_WINDOW: u32 = 2 * 1024 * 1024;
-const WINDOW_ADJUST_THRESHOLD: u32 = 256 * 1024;
+const DEFAULT_WINDOW: u32 = 4 * 1024 * 1024;
+const WINDOW_ADJUST_THRESHOLD: u32 = 512 * 1024;
 const MAX_CHANNEL_PACKET: u32 = 32768;
-const RX_COMPACT_THRESHOLD: usize = 32768;
+const RX_COMPACT_THRESHOLD: usize = 65536;
 
 /// High-level events emitted by [`SshServerSession`] to the daemon (`/bin/sshd` or host tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,13 +255,15 @@ impl OpenSshChaChaPoly {
         u32::from_be_bytes(plain)
     }
 
-    fn seal_packet(&self, seqno: u32, payload: &[u8]) -> Vec<u8> {
+    /// Seal a multi-slice SSH packet directly into `out` in-place with zero intermediate heap allocations.
+    fn seal_packet_parts_into(&self, seqno: u32, parts: &[&[u8]], out: &mut Vec<u8>, pad_rng: &mut u64) {
+        let payload_len: usize = parts.iter().map(|s| s.len()).sum();
         let block_align = 8usize;
-        let mut pad_len = block_align - ((1 + payload.len()) % block_align);
+        let mut pad_len = block_align - ((1 + payload_len) % block_align);
         if pad_len < 4 {
             pad_len += block_align;
         }
-        let pkt_len = (1 + payload.len() + pad_len) as u32;
+        let pkt_len = (1 + payload_len + pad_len) as u32;
         let nonce = Self::ietf_nonce(seqno);
 
         // Encrypt 4-byte length with K_1 at block counter 0.
@@ -275,23 +277,32 @@ impl OpenSshChaChaPoly {
         main_cipher.apply_keystream(&mut poly_key);
         main_cipher.seek(64u32);
 
-        let mut body = Vec::with_capacity(pkt_len as usize);
-        body.push(pad_len as u8);
-        body.extend_from_slice(payload);
-        let pad_start = body.len();
-        body.resize(pad_start + pad_len, 0);
-        fill_random(&mut body[pad_start..]);
-        main_cipher.apply_keystream(&mut body);
-
-        let mut wire = Vec::with_capacity(4 + body.len() + 16);
-        wire.extend_from_slice(&enc_len);
-        wire.extend_from_slice(&body);
-        let tag = poly1305::mac_raw(&poly_key, &wire);
-        wire.extend_from_slice(&tag);
-        wire
+        let hdr_start = out.len();
+        out.reserve(4 + pkt_len as usize + 16);
+        out.extend_from_slice(&enc_len);
+        let body_start = out.len();
+        out.push(pad_len as u8);
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+        // Fast xorshift64* padding seeded from CSPRNG (avoids SHA-256 per 32 KiB packet).
+        let mut x = *pad_rng;
+        for _ in 0..pad_len {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            out.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+        }
+        *pad_rng = x;
+        let body_end = out.len();
+        main_cipher.apply_keystream(&mut out[body_start..body_end]);
+        let tag = poly1305::mac_raw(&poly_key, &out[hdr_start..body_end]);
+        out.extend_from_slice(&tag);
     }
 
-    fn open_packet(&self, seqno: u32, wire: &[u8]) -> Option<Vec<u8>> {
+    /// Authenticate and decrypt `wire` in-place inside `wire`, returning the unpadded payload range
+    /// `(start, end)` relative to `wire` with zero extra allocations or copies.
+    fn open_packet_in_place(&self, seqno: u32, wire: &mut [u8]) -> Option<(usize, usize)> {
         if wire.len() < 4 + 16 {
             return None;
         }
@@ -307,14 +318,14 @@ impl OpenSshChaChaPoly {
             return None;
         }
 
-        let mut body = wire[4..ct_len].to_vec();
         main_cipher.seek(64u32);
-        main_cipher.apply_keystream(&mut body);
-        let pad_len = *body.first()? as usize;
-        if pad_len < 4 || 1 + pad_len > body.len() {
+        main_cipher.apply_keystream(&mut wire[4..ct_len]);
+        let pad_len = *wire.get(4)? as usize;
+        let body_len = ct_len - 4;
+        if pad_len < 4 || 1 + pad_len > body_len {
             return None;
         }
-        Some(body[1..body.len() - pad_len].to_vec())
+        Some((5, ct_len - pad_len))
     }
 }
 
@@ -400,17 +411,22 @@ pub struct SshServerSession {
     peer_max_pkt: u32,
     tx_channel_queue: VecDeque<u8>,
     pending_exit_code: Option<u32>,
+    rx_pkt_scratch: Vec<u8>,
+    pad_rng: u64,
 }
 
 impl SshServerSession {
     /// Start a new SSH-2 server session; immediately queues the `SSH-2.0-CorgOS_1.0\r\n` banner.
     pub fn new(cfg: SshServerConfig) -> Self {
+        let mut seed = [0u8; 8];
+        fill_random(&mut seed);
+        let pad_rng = u64::from_le_bytes(seed) | 1;
         let mut s = Self {
             cfg,
             phase: Phase::AwaitBanner,
-            rx_buf: Vec::new(),
+            rx_buf: Vec::with_capacity(65536),
             rx_off: 0,
-            tx_buf: Vec::new(),
+            tx_buf: Vec::with_capacity(65536),
             events: Vec::new(),
             client_banner: String::new(),
             client_kexinit: Vec::new(),
@@ -426,8 +442,10 @@ impl SshServerSession {
             local_win_consumed: 0,
             peer_window: 0,
             peer_max_pkt: MAX_CHANNEL_PACKET,
-            tx_channel_queue: VecDeque::new(),
+            tx_channel_queue: VecDeque::with_capacity(65536),
             pending_exit_code: None,
+            rx_pkt_scratch: Vec::with_capacity(36864),
+            pad_rng,
         };
         s.tx_buf.extend_from_slice(SERVER_BANNER.as_bytes());
         s.tx_buf.extend_from_slice(b"\r\n");
@@ -444,12 +462,28 @@ impl SshServerSession {
 
     /// Returns true when the outbound channel queue has room for more application bytes.
     pub fn can_send_channel_data(&self) -> bool {
-        self.tx_channel_queue.len() < 256 * 1024
+        self.tx_channel_queue.len() < 512 * 1024
     }
 
     /// Take all pending encrypted/raw bytes queued to transmit to the TCP socket.
     pub fn take_tx(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.tx_buf)
+        let out = core::mem::take(&mut self.tx_buf);
+        self.tx_buf.reserve(65536);
+        out
+    }
+
+    /// Borrow pending outbound encrypted bytes directly without allocating a replacement buffer.
+    pub fn tx_pending(&self) -> &[u8] {
+        &self.tx_buf
+    }
+
+    /// Consume `n` transmitted bytes from the front of `tx_buf`.
+    pub fn consume_tx(&mut self, n: usize) {
+        if n >= self.tx_buf.len() {
+            self.tx_buf.clear();
+        } else if n > 0 {
+            self.tx_buf.drain(..n);
+        }
     }
 
     /// Drain all decoded SSH events generated by incoming TCP bytes.
@@ -467,8 +501,23 @@ impl SshServerSession {
         }
     }
 
-    /// Feed incoming TCP bytes from the SSH client into the protocol engine.
+    /// Feed incoming TCP bytes from the SSH client into the protocol engine, delivering
+    /// `SSH_MSG_CHANNEL_DATA` payloads zero-copy via `on_channel_data`.
+    pub fn feed_rx_with<F: FnMut(u32, &[u8])>(&mut self, data: &[u8], on_channel_data: F) {
+        self.feed_rx_inner(data, Some(on_channel_data));
+    }
+
+    /// Feed incoming TCP bytes from the SSH client into the protocol engine, queuing
+    /// all events (including `ChannelData` and `ChannelEof`) in strict wire arrival order.
     pub fn feed_rx(&mut self, data: &[u8]) {
+        self.feed_rx_inner(data, None::<fn(u32, &[u8])>);
+    }
+
+    fn feed_rx_inner<F: FnMut(u32, &[u8])>(
+        &mut self,
+        data: &[u8],
+        mut on_channel_data: Option<F>,
+    ) {
         if self.phase == Phase::Closed || data.is_empty() {
             return;
         }
@@ -501,10 +550,43 @@ impl SshServerSession {
             }
         }
         while self.phase != Phase::AwaitBanner && self.phase != Phase::Closed {
-            let Some(payload) = self.try_pop_packet() else {
+            let Some((abs_start, abs_end)) = self.try_pop_packet_in_place() else {
                 break;
             };
-            self.handle_packet(&payload);
+            // Fast path: handle `SSH_MSG_CHANNEL_DATA` directly from `self.rx_buf` without copying.
+            if abs_start < abs_end && self.rx_buf[abs_start] == SSH_MSG_CHANNEL_DATA {
+                let mut r = WireReader::new(&self.rx_buf[abs_start + 1..abs_end]);
+                if let (Some(ch), Some(payload_data)) = (r.read_u32(), r.read_bytes()) {
+                    let len = payload_data.len() as u32;
+                    if let Some(ref mut cb) = on_channel_data {
+                        cb(ch, payload_data);
+                    } else {
+                        self.events.push(SshEvent::ChannelData {
+                            channel_id: ch,
+                            data: payload_data.to_vec(),
+                        });
+                    }
+                    self.local_win_consumed = self.local_win_consumed.saturating_add(len);
+                    if self.local_win_consumed >= WINDOW_ADJUST_THRESHOLD {
+                        if let Some(peer_ch) = self.peer_channel_id {
+                            let adj = self.local_win_consumed;
+                            self.local_win_consumed = 0;
+                            let mut win = [0u8; 9];
+                            win[0] = SSH_MSG_CHANNEL_WINDOW_ADJUST;
+                            win[1..5].copy_from_slice(&peer_ch.to_be_bytes());
+                            win[5..9].copy_from_slice(&adj.to_be_bytes());
+                            self.send_packet(&win);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Control/handshake packets: copy small payload into reusable scratch buffer.
+            let mut pkt_buf = core::mem::take(&mut self.rx_pkt_scratch);
+            pkt_buf.clear();
+            pkt_buf.extend_from_slice(&self.rx_buf[abs_start..abs_end]);
+            self.handle_packet(&pkt_buf);
+            self.rx_pkt_scratch = pkt_buf;
         }
         self.compact_rx();
     }
@@ -513,6 +595,32 @@ impl SshServerSession {
     /// respecting the peer's advertised SSH channel flow-control window.
     pub fn send_channel_data(&mut self, data: &[u8]) {
         if self.peer_channel_id.is_none() || data.is_empty() {
+            return;
+        }
+        // Fast path: when queue is empty and peer window covers data, seal directly from `data`
+        // without staging through `tx_channel_queue`.
+        if self.tx_channel_queue.is_empty() && self.peer_window > 0 {
+            let Some(peer_ch) = self.peer_channel_id else {
+                return;
+            };
+            let pkt_cap = self.peer_max_pkt.clamp(1024, MAX_CHANNEL_PACKET) as usize;
+            let max_chunk = pkt_cap.saturating_sub(64).max(512);
+            let mut off = 0usize;
+            while off < data.len() && self.peer_window > 0 {
+                let chunk = (data.len() - off)
+                    .min(max_chunk)
+                    .min(self.peer_window as usize);
+                let mut hdr = [0u8; 9];
+                hdr[0] = SSH_MSG_CHANNEL_DATA;
+                hdr[1..5].copy_from_slice(&peer_ch.to_be_bytes());
+                hdr[5..9].copy_from_slice(&(chunk as u32).to_be_bytes());
+                self.peer_window = self.peer_window.saturating_sub(chunk as u32);
+                self.send_packet_parts(&[&hdr, &data[off..off + chunk]]);
+                off += chunk;
+            }
+            if off < data.len() {
+                self.tx_channel_queue.extend(&data[off..]);
+            }
             return;
         }
         self.tx_channel_queue.extend(data);
@@ -531,17 +639,38 @@ impl SshServerSession {
                 .len()
                 .min(max_chunk)
                 .min(self.peer_window as usize);
-            let mut p = Vec::with_capacity(9 + chunk);
-            p.push(SSH_MSG_CHANNEL_DATA);
-            put_u32(&mut p, peer_ch);
-            put_u32(&mut p, chunk as u32);
-            for _ in 0..chunk {
-                if let Some(b) = self.tx_channel_queue.pop_front() {
-                    p.push(b);
-                }
-            }
+            let mut hdr = [0u8; 9];
+            hdr[0] = SSH_MSG_CHANNEL_DATA;
+            hdr[1..5].copy_from_slice(&peer_ch.to_be_bytes());
+            hdr[5..9].copy_from_slice(&(chunk as u32).to_be_bytes());
+            let (s1, s2) = self.tx_channel_queue.as_slices();
+            let n1 = chunk.min(s1.len());
+            let n2 = chunk - n1;
+            let seq = self.tx_seq;
+            self.tx_seq = self.tx_seq.wrapping_add(1);
             self.peer_window = self.peer_window.saturating_sub(chunk as u32);
-            self.send_packet(&p);
+            if let Some(ref cipher) = self.tx_cipher {
+                if n2 == 0 {
+                    cipher.seal_packet_parts_into(seq, &[&hdr, &s1[..n1]], &mut self.tx_buf, &mut self.pad_rng);
+                } else {
+                    cipher.seal_packet_parts_into(
+                        seq,
+                        &[&hdr, &s1[..n1], &s2[..n2]],
+                        &mut self.tx_buf,
+                        &mut self.pad_rng,
+                    );
+                }
+            } else {
+                let mut plain = Vec::with_capacity(9 + chunk);
+                plain.extend_from_slice(&hdr);
+                plain.extend_from_slice(&s1[..n1]);
+                if n2 > 0 {
+                    plain.extend_from_slice(&s2[..n2]);
+                }
+                self.tx_seq = self.tx_seq.wrapping_sub(1);
+                self.send_packet(&plain);
+            }
+            self.tx_channel_queue.drain(..chunk);
         }
         if self.tx_channel_queue.is_empty() {
             if let Some(code) = self.pending_exit_code.take() {
@@ -595,36 +724,42 @@ impl SshServerSession {
         self.events.push(SshEvent::Disconnected);
     }
 
-    fn send_packet(&mut self, payload: &[u8]) {
+    fn send_packet_parts(&mut self, parts: &[&[u8]]) {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         if let Some(ref cipher) = self.tx_cipher {
-            let wire = cipher.seal_packet(seq, payload);
-            self.tx_buf.extend_from_slice(&wire);
+            cipher.seal_packet_parts_into(seq, parts, &mut self.tx_buf, &mut self.pad_rng);
         } else {
-            let mut pad_len = 8 - ((4 + 1 + payload.len()) % 8);
+            let payload_len: usize = parts.iter().map(|s| s.len()).sum();
+            let mut pad_len = 8 - ((4 + 1 + payload_len) % 8);
             if pad_len < 4 {
                 pad_len += 8;
             }
-            let pkt_len = (1 + payload.len() + pad_len) as u32;
+            let pkt_len = (1 + payload_len + pad_len) as u32;
             self.tx_buf.extend_from_slice(&pkt_len.to_be_bytes());
             self.tx_buf.push(pad_len as u8);
-            self.tx_buf.extend_from_slice(payload);
+            for p in parts {
+                self.tx_buf.extend_from_slice(p);
+            }
             let start = self.tx_buf.len();
             self.tx_buf.resize(start + pad_len, 0);
             fill_random(&mut self.tx_buf[start..]);
         }
     }
 
-    fn try_pop_packet(&mut self) -> Option<Vec<u8>> {
-        let avail = self.rx_buf.len().saturating_sub(self.rx_off);
+    fn send_packet(&mut self, payload: &[u8]) {
+        self.send_packet_parts(&[payload]);
+    }
+
+    fn try_pop_packet_in_place(&mut self) -> Option<(usize, usize)> {
+        let off = self.rx_off;
+        let avail = self.rx_buf.len().saturating_sub(off);
         if avail < 4 {
             return None;
         }
         let seq = self.rx_seq;
         if let Some(ref cipher) = self.rx_cipher {
-            let unread = &self.rx_buf[self.rx_off..];
-            let enc_len: [u8; 4] = unread[0..4].try_into().ok()?;
+            let enc_len: [u8; 4] = self.rx_buf[off..off + 4].try_into().ok()?;
             let pkt_len = cipher.decrypt_len(seq, enc_len) as usize;
             if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
                 self.disconnect(2, "bad encrypted packet length");
@@ -634,19 +769,18 @@ impl SshServerSession {
             if avail < total {
                 return None;
             }
-            let opened = cipher.open_packet(seq, &unread[..total]);
-            self.rx_off += total;
+            let opened = cipher.open_packet_in_place(seq, &mut self.rx_buf[off..off + total]);
+            self.rx_off = off + total;
             self.rx_seq = self.rx_seq.wrapping_add(1);
             match opened {
-                Some(p) => Some(p),
+                Some((s, e)) => Some((off + s, off + e)),
                 None => {
                     self.disconnect(2, "MAC verification failed");
                     None
                 }
             }
         } else {
-            let unread = &self.rx_buf[self.rx_off..];
-            let pkt_len = u32::from_be_bytes(unread[0..4].try_into().ok()?) as usize;
+            let pkt_len = u32::from_be_bytes(self.rx_buf[off..off + 4].try_into().ok()?) as usize;
             if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
                 self.disconnect(2, "bad plaintext packet length");
                 return None;
@@ -655,15 +789,14 @@ impl SshServerSession {
             if avail < total {
                 return None;
             }
-            let pad_len = unread[4] as usize;
+            let pad_len = self.rx_buf[off + 4] as usize;
             if pad_len < 4 || 1 + pad_len > pkt_len {
                 self.disconnect(2, "bad padding length");
                 return None;
             }
-            let payload = unread[5..4 + pkt_len - pad_len].to_vec();
-            self.rx_off += total;
+            self.rx_off = off + total;
             self.rx_seq = self.rx_seq.wrapping_add(1);
-            Some(payload)
+            Some((off + 5, off + 4 + pkt_len - pad_len))
         }
     }
 

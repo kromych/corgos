@@ -932,9 +932,9 @@ pub fn wake_thread(tid: u32) {
         // Wait-free atomic wake_bitmap: one bit per TID so wakeups cannot overflow under IPI load.
         dst.wake_bitmap[word].fetch_or(bit, Ordering::AcqRel);
         // SeqCst fence pairs with the idle loop's `is_idle.store(true); fence(SeqCst); has_pending_wakes()`
-        // check to avoid lost wakeups.
+        // check to avoid lost wakeups; `swap(false)` coalesces concurrent wakeups into a single IPI.
         core::sync::atomic::fence(Ordering::SeqCst);
-        if dst.is_idle.load(Ordering::Acquire) {
+        if dst.is_idle.swap(false, Ordering::AcqRel) {
             crate::arch::send_resched_ipi(target_cpu);
         }
     }
@@ -1466,8 +1466,10 @@ pub fn enter_idle_loop() -> ! {
             .lock()
             .next_timer_deadline()
             .map_or(next_perf, |t| t.min(next_perf));
+        perf::account_time(crate::arch::monotonic_ns(), false);
         crate::arch::timer_program_deadline_ns(next_dl);
         crate::arch::cpu_enable_irqs_and_halt();
+        perf::account_time(crate::arch::monotonic_ns(), true);
         cpu.is_idle.store(false, Ordering::Release);
     }
 }

@@ -96,7 +96,10 @@ def ensure_sysroots(members: set[str]) -> None:
     )
     if not needs_cross:
         return
-    if not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists():
+    if not (
+        (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
+    ):
         run_step("Build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
 
 
@@ -163,8 +166,12 @@ def run_commit_gate() -> None:
             p_args += ["-p", pkg]
         run_step(
             "Clippy userspace x86-64-v3 (-D warnings)",
-            ["cargo", "clippy", *offline, "--target", "x86_64-unknown-none", *p_args, "--", "-D", "warnings"],
-            rustflags=f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 -C relocation-model=static -C link-arg=-T{U_LDS}",
+            ["cargo", "clippy", *offline, "--target", "x86_64-unknown-linux-none", *p_args, "--", "-D", "warnings"],
+            rustflags=(
+                f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
+                f'--cfg chacha20_backend="avx2" '
+                f"-C relocation-model=static -C link-arg=-T{U_LDS}"
+            ),
         )
         run_step(
             "Clippy userspace ARMv8.4-A (-D warnings)",

@@ -20,6 +20,9 @@ pub const PCI_DEV_IWL7265_B: u16 = 0x095B;
 pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
 pub const PCI_SUBCLASS_SATA: u8 = 0x06;
 pub const PCI_PROGIF_AHCI: u8 = 0x01;
+pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
+pub const PCI_SUBCLASS_USB: u8 = 0x03;
+pub const PCI_PROGIF_XHCI: u8 = 0x30;
 
 pub const VIRTIO_DEV_NET_TRANS: u16 = 0x1000;
 pub const VIRTIO_DEV_BLK_TRANS: u16 = 0x1001;
@@ -502,6 +505,64 @@ pub unsafe fn enable_msi_x64(
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
     }
     true
+}
+
+/// Enable PCIe Memory Space (bit 1) and Bus Master (bit 2) for legacy INTx fallback.
+///
+/// # Safety
+/// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
+pub unsafe fn enable_pci_bus_master(ecam_va: u64, dev: &DiscoveredPciDev) {
+    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s PCI Command register (`0x04`).
+    unsafe {
+        let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
+        cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x0006) & !0x0400);
+    }
+}
+
+/// Enable single-vector x86_64 PCI MSI-X (entry 0) for a generic [`DiscoveredPciDev`],
+/// targeting Local APIC `dest_lapic_id` and IDT vector `vector`.
+///
+/// # Safety
+/// `ecam_va` must map `(dev.bus, dev.dev, dev.func)` and `table_entry0_va` must map entry 0
+/// of `dev`'s MSI-X table as Device MMIO.
+pub unsafe fn enable_msix_entry0_pci(
+    ecam_va: u64,
+    dev: &DiscoveredPciDev,
+    table_entry0_va: u64,
+    dest_lapic_id: u32,
+    vector: u8,
+) {
+    if dev.msix_cap_off == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `ecam_va` and `table_entry0_va` map valid Device MMIO for `dev`.
+    unsafe {
+        let ctrl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, dev.msix_cap_off + 2);
+        cfg_write16(
+            ecam_va,
+            dev.bus,
+            dev.dev,
+            dev.func,
+            dev.msix_cap_off + 2,
+            ctrl | 0xC000,
+        );
+        let msg_addr_lo = 0xFEE0_0000u32 | ((dest_lapic_id & 0xFF) << 12);
+        let entry = table_entry0_va as *mut u32;
+        write_volatile(entry.add(0), msg_addr_lo);
+        write_volatile(entry.add(1), 0);
+        write_volatile(entry.add(2), vector as u32);
+        write_volatile(entry.add(3), 0);
+        cfg_write16(
+            ecam_va,
+            dev.bus,
+            dev.dev,
+            dev.func,
+            dev.msix_cap_off + 2,
+            (ctrl | 0x8000) & !0x4000,
+        );
+        let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
+        cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
+    }
 }
 
 /// Resolve legacy PCI INTx to the platform interrupt number (IOAPIC `GSI` on QEMU Q35

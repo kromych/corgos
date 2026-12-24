@@ -484,8 +484,19 @@ fn run_rlimit_mode(flag: &[u8]) -> ! {
     die(60);
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .text.entry,\"ax\",@progbits",
+    ".global _start",
+    "_start:",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call linux_probe_main",
+    "ud2",
+);
+
+#[cfg_attr(target_arch = "x86_64", export_name = "linux_probe_main")]
+#[cfg_attr(not(target_arch = "x86_64"), no_mangle, link_section = ".text.entry")]
 pub extern "C" fn _start(init_sp: u64) -> ! {
     // Dispatch `--child` or `--test-*` sub-modes when invoked via `execve`.
     if init_sp != 0 {

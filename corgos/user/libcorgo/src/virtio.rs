@@ -17,6 +17,7 @@ use corgos_abi::vm::VmPerms;
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
+pub const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 
 pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 pub const VIRTIO_STATUS_DRIVER: u8 = 2;
@@ -314,8 +315,9 @@ impl VirtQueue {
         }
     }
 
-    /// Enqueue a descriptor chain `(phys_addr, len, device_writable)` and ring MMIO doorbell.
-    pub fn submit_chain(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u16> {
+    /// Enqueue a descriptor chain `(phys_addr, len, device_writable)` without ringing the MMIO
+    /// doorbell. Call [`Self::kick`] once after submitting a burst to coalesce KVM VM exits.
+    pub fn submit_chain_no_kick(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u16> {
         if bufs.is_empty() || bufs.len() > 8 || (bufs.len() as u16) > self.num_free {
             return None;
         }
@@ -348,18 +350,52 @@ impl VirtQueue {
 
         let head = indices[0];
         let ring_slot = (self.avail_idx % self.size) as usize;
-        // SAFETY: `avail_va` is a 4 KiB DMA page (ring_slot < 256 => offset <= 516) and
-        // `notify_va` is the mapped VirtIO notify register established in `VirtQueue::setup`.
+        // SAFETY: `avail_va` is a 4 KiB DMA page (ring_slot < 256 => offset <= 516).
         unsafe {
             // avail ring layout: flags(u16) @0, idx(u16) @2, ring[size](u16) @4
             write_volatile((self.avail_va as usize + 4 + ring_slot * 2) as *mut u16, head);
             fence(Ordering::Release);
             self.avail_idx = self.avail_idx.wrapping_add(1);
             write_volatile((self.avail_va as usize + 2) as *mut u16, self.avail_idx);
-            fence(Ordering::SeqCst);
-            write_volatile(self.notify_va as *mut u16, self.queue_idx);
         }
         Some(head)
+    }
+
+    /// Suppress or enable device-to-driver completion interrupts via `avail.flags`.
+    #[inline]
+    pub fn set_no_interrupt(&self, suppress: bool) {
+        let flags = if suppress { VRING_AVAIL_F_NO_INTERRUPT } else { 0 };
+        // SAFETY: `avail_va` is our 4 KiB DMA available ring page; offset 0 is `avail.flags` (`u16`).
+        unsafe {
+            write_volatile(self.avail_va as *mut u16, flags);
+        }
+        fence(Ordering::Release);
+    }
+
+    /// Ring the VirtIO MMIO queue doorbell once after one or more [`Self::submit_chain_no_kick`] calls.
+    #[inline]
+    pub fn kick(&self) {
+        fence(Ordering::SeqCst);
+        // SAFETY: `notify_va` is the mapped VirtIO notify register established in `VirtQueue::setup`.
+        unsafe {
+            write_volatile(self.notify_va as *mut u16, self.queue_idx);
+        }
+    }
+
+    /// Enqueue a descriptor chain `(phys_addr, len, device_writable)` and ring MMIO doorbell.
+    pub fn submit_chain(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u16> {
+        let head = self.submit_chain_no_kick(bufs)?;
+        self.kick();
+        Some(head)
+    }
+
+    /// Check whether the device has placed any unconsumed completion entries in the used ring.
+    #[inline]
+    pub fn has_used(&self) -> bool {
+        fence(Ordering::Acquire);
+        // SAFETY: `used_va` is a 4 KiB DMA page owned by `VirtQueue`; offset 2 is `used.idx`.
+        let used_idx = unsafe { read_volatile((self.used_va as usize + 2) as *const u16) };
+        self.last_used_idx != used_idx
     }
 
     /// Pop the next completed descriptor chain from the used ring.

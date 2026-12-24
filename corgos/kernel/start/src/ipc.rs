@@ -19,7 +19,7 @@ use corgos_abi::syscall::SysError;
 pub const MAX_ENDPOINTS: usize = 256;
 pub const MAX_NOTIFICATIONS: usize = 256;
 pub const MAX_REPLIES: usize = 256;
-const WAIT_Q_CAP: usize = 32;
+const WAIT_Q_CAP: usize = 128;
 
 #[derive(Clone, Copy)]
 struct PendingSend {
@@ -125,23 +125,24 @@ impl EndpointInner {
         Some(item)
     }
 
+    fn reset_in_place(&mut self, allocated: bool) {
+        self.allocated = allocated;
+        self.s_head = 0;
+        self.s_tail = 0;
+        self.s_len = 0;
+        self.r_head = 0;
+        self.r_tail = 0;
+        self.r_len = 0;
+    }
+
     fn remove_receiver(&mut self, tid: u32) {
         let count = self.r_len;
-        let mut kept = 0usize;
-        let mut tmp = [WaitingReceiver {
-            tid: 0,
-            event_item_idx: None,
-        }; WAIT_Q_CAP];
         for _ in 0..count {
             if let Some(r) = self.pop_receiver() {
                 if r.tid != tid {
-                    tmp[kept] = r;
-                    kept += 1;
+                    let _ = self.push_receiver(r);
                 }
             }
-        }
-        for item in tmp.iter().take(kept) {
-            let _ = self.push_receiver(*item);
         }
     }
 }
@@ -189,8 +190,7 @@ pub fn create_endpoint() -> Result<u64, SysError> {
     for (idx, ep_lock) in ENDPOINTS.iter().enumerate().skip(1) {
         let mut ep = ep_lock.lock();
         if !ep.allocated {
-            *ep = EndpointInner::new();
-            ep.allocated = true;
+            ep.reset_in_place(true);
             return Ok(idx as u64);
         }
     }
@@ -201,7 +201,7 @@ pub fn free_endpoint(ep_id: u64) {
     let idx = ep_id as usize;
     if idx > 0 && idx < MAX_ENDPOINTS {
         let mut ep = ENDPOINTS[idx].lock();
-        *ep = EndpointInner::new();
+        ep.reset_in_place(false);
     }
 }
 

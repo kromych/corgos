@@ -1217,3 +1217,36 @@ fn test_http_range_206_resume_and_200_fallback() {
     assert_eq!(meta2.total_bytes, 16);
     assert_eq!(body2, b"0123456789ABCDEF");
 }
+
+#[test]
+fn test_concurrent_16_external_tcp_accepts_and_list_sockets() {
+    let mut net_srv = CorgosNetStack::new([0x02, 0, 0, 0, 0, 0x10], [10, 0, 2, 15], [10, 0, 2, 2]);
+    let mut net_cli = CorgosNetStack::new([0x02, 0, 0, 0, 0, 0x20], [10, 0, 2, 2], [10, 0, 2, 15]);
+    let mut now = 1_000_000u64;
+
+    let lsid = net_srv.create_socket(SOCK_STREAM).unwrap();
+    net_srv.bind(lsid, 0, 22).unwrap();
+    net_srv.listen(lsid).unwrap();
+
+    let srv_ip = u32::from_be_bytes([10, 0, 2, 15]);
+    let mut cli_sids = Vec::new();
+    for _ in 0..16 {
+        let cs = net_cli.create_socket(SOCK_STREAM).unwrap();
+        net_cli.connect(cs, srv_ip, 22, now).unwrap();
+        cli_sids.push(cs);
+    }
+
+    let mut accepted = Vec::new();
+    for _ in 0..40 {
+        pump_wire(&mut net_cli, &mut net_srv, &mut now, 4);
+        while let Ok(Some(psid)) = net_srv.accept_try(lsid) {
+            accepted.push(psid);
+        }
+        if accepted.len() == 16 {
+            break;
+        }
+    }
+    assert_eq!(accepted.len(), 16, "all 16 simultaneous external TCP connections must be accepted");
+    let listed = net_srv.list_sockets();
+    assert!(listed.len() >= 17, "list_sockets must report listener + 16 established connections");
+}

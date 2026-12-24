@@ -20,7 +20,7 @@ use corgos_abi::posix::{
     POLLOUT, SOCK_DGRAM, SOCK_STREAM,
 };
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
 pub use smoltcp::socket::dns::QueryHandle as DnsQueryHandle;
 use smoltcp::time::Instant;
@@ -29,7 +29,10 @@ use smoltcp::wire::{
     IpListenEndpoint, Ipv4Address,
 };
 
-pub const TCP_BUF_SIZE: usize = 262_144;
+pub const TCP_BUF_SIZE: usize = 524_288;
+/// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
+/// bursts of concurrent inbound connections (e.g. 16 parallel `scp` streams) never hit RST.
+pub const TCP_LISTEN_BACKLOG: usize = 24;
 const DNS_CACHE_TTL_NS: u64 = 300_000_000_000; // 5-minute RFC 1035 resolver cache
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -42,20 +45,55 @@ pub const LOOPBACK_IP: [u8; 4] = [127, 0, 0, 1];
 pub struct VirtEthDevice {
     pub rx_queue: VecDeque<Vec<u8>>,
     pub tx_queue: VecDeque<Vec<u8>>,
+    pub free_frames: Vec<Vec<u8>>,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub rx_csum_offload: bool,
     mtu: usize,
 }
 
 impl VirtEthDevice {
     pub fn new(mtu: usize) -> Self {
         Self {
-            rx_queue: VecDeque::new(),
-            tx_queue: VecDeque::new(),
+            rx_queue: VecDeque::with_capacity(256),
+            tx_queue: VecDeque::with_capacity(256),
+            free_frames: Vec::with_capacity(128),
             rx_packets: 0,
             tx_packets: 0,
+            rx_csum_offload: false,
             mtu,
         }
+    }
+
+    pub fn alloc_frame_buf(&mut self, len: usize) -> Vec<u8> {
+        if let Some(mut v) = self.free_frames.pop() {
+            v.clear();
+            v.resize(len, 0);
+            v
+        } else {
+            let mut v = Vec::with_capacity(len.max(1536));
+            v.resize(len, 0);
+            v
+        }
+    }
+
+    pub fn recycle_frame(&mut self, mut buf: Vec<u8>) {
+        if self.free_frames.len() < 128 && buf.capacity() >= 1536 && buf.capacity() <= 4096 {
+            buf.clear();
+            self.free_frames.push(buf);
+        }
+    }
+
+    pub fn push_rx_slice(&mut self, frame: &[u8]) {
+        let mut buf = if let Some(mut v) = self.free_frames.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(frame.len().max(1536))
+        };
+        buf.extend_from_slice(frame);
+        self.rx_packets += 1;
+        self.rx_queue.push_back(buf);
     }
 
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
@@ -69,7 +107,7 @@ impl VirtEthDevice {
 }
 
 pub struct VirtRxToken(Vec<u8>);
-pub struct VirtTxToken<'a>(&'a mut VecDeque<Vec<u8>>, &'a mut u64);
+pub struct VirtTxToken<'a>(&'a mut VecDeque<Vec<u8>>, &'a mut Vec<Vec<u8>>, &'a mut u64);
 
 impl RxToken for VirtRxToken {
     fn consume<R, F>(self, f: F) -> R
@@ -85,9 +123,17 @@ impl<'a> TxToken for VirtTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = if let Some(mut v) = self.1.pop() {
+            v.clear();
+            v.resize(len, 0);
+            v
+        } else {
+            let mut v = Vec::with_capacity(len.max(1536));
+            v.resize(len, 0);
+            v
+        };
         let res = f(&mut buf);
-        *self.1 += 1;
+        *self.2 += 1;
         self.0.push_back(buf);
         res
     }
@@ -99,18 +145,32 @@ impl Device for VirtEthDevice {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx_queue.pop_front()?;
-        Some((VirtRxToken(frame), VirtTxToken(&mut self.tx_queue, &mut self.tx_packets)))
+        Some((
+            VirtRxToken(frame),
+            VirtTxToken(&mut self.tx_queue, &mut self.free_frames, &mut self.tx_packets),
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(VirtTxToken(&mut self.tx_queue, &mut self.tx_packets))
+        Some(VirtTxToken(
+            &mut self.tx_queue,
+            &mut self.free_frames,
+            &mut self.tx_packets,
+        ))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.mtu;
-        caps.max_burst_size = Some(64);
+        caps.max_burst_size = Some(128);
+        if self.rx_csum_offload {
+            let mut cs = ChecksumCapabilities::default();
+            cs.ipv4 = Checksum::Tx;
+            cs.tcp = Checksum::Tx;
+            cs.udp = Checksum::Tx;
+            caps.checksum = cs;
+        }
         caps
     }
 }
@@ -129,14 +189,27 @@ enum SockBackend {
         peer_sid: Option<u32>,
         accept_queue: VecDeque<u32>,
         rx_stream: VecDeque<u8>,
-        /// External `smoltcp` TCP listener when bound to `INADDR_ANY` (`0.0.0.0`).
-        ext_listener: Option<SocketHandle>,
+        /// Pool of external `smoltcp` TCP listeners when bound to `INADDR_ANY` (`0.0.0.0`).
+        ext_listeners: Vec<SocketHandle>,
     },
     LoopUdp {
         rx_dgrams: VecDeque<LoopDatagram>,
     },
     SmolTcp(SocketHandle),
     SmolUdp(SocketHandle),
+}
+
+/// Snapshot of one active TCP or UDP socket for `netstat` inspection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SocketStatEntry {
+    pub proto: u8, // 6=TCP, 17=UDP
+    pub state: u8, // 1=CLOSED, 2=LISTEN, 3=SYN_SENT, 4=SYN_RECV, 5=ESTABLISHED, 6..11=FIN/CLOSE/TIME_WAIT
+    pub local_ip: u32,
+    pub local_port: u16,
+    pub peer_ip: u32,
+    pub peer_port: u16,
+    pub rx_queued: u32,
+    pub tx_queued: u32,
 }
 
 struct ManagedSocket {
@@ -373,12 +446,24 @@ impl CorgosNetStack {
         ip == 0 || ip == u32::from_be_bytes(LOOPBACK_IP)
     }
 
+    pub fn set_rx_checksum_offload(&mut self, enabled: bool) {
+        self.dev.rx_csum_offload = enabled;
+    }
+
     pub fn ingest_rx_frame(&mut self, frame: Vec<u8>) {
         self.dev.push_rx_frame(frame);
     }
 
+    pub fn ingest_rx_slice(&mut self, frame: &[u8]) {
+        self.dev.push_rx_slice(frame);
+    }
+
     pub fn pop_tx_frame(&mut self) -> Option<Vec<u8>> {
         self.dev.pop_tx_frame()
+    }
+
+    pub fn recycle_frame(&mut self, frame: Vec<u8>) {
+        self.dev.recycle_frame(frame);
     }
 
     /// Drive `smoltcp` state machines (ARP, IPv4, ICMP, UDP, RFC 793 TCP timers & retransmits).
@@ -516,7 +601,7 @@ impl CorgosNetStack {
                 peer_sid: None,
                 accept_queue: VecDeque::new(),
                 rx_stream: VecDeque::new(),
-                ext_listener: None,
+                ext_listeners: Vec::new(),
             }
         } else {
             SockBackend::LoopUdp {
@@ -605,33 +690,32 @@ impl CorgosNetStack {
         if stype != SOCK_STREAM {
             return Err(-EINVAL);
         }
-        let need_ext_listener = match self.sock_ref(sid)?.backend {
-            SockBackend::LoopTcp { ext_listener, .. } => local_ip == 0 && ext_listener.is_none(),
-            _ => false,
+        let existing_cnt = match self.sock_ref(sid)?.backend {
+            SockBackend::LoopTcp { ref ext_listeners, .. } if local_ip == 0 => ext_listeners.len(),
+            _ => TCP_LISTEN_BACKLOG,
         };
-        let new_ext = if need_ext_listener {
-            let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-            let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-            let mut sock = tcp::Socket::new(rx, tx);
-            if sock.listen(port).is_ok() {
-                Some(self.sockets.add(sock))
-            } else {
-                None
+        let mut new_exts = Vec::new();
+        if existing_cnt < TCP_LISTEN_BACKLOG {
+            for _ in existing_cnt..TCP_LISTEN_BACKLOG {
+                let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+                let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+                let mut sock = tcp::Socket::new(rx, tx);
+                if sock.listen(port).is_ok() {
+                    new_exts.push(self.sockets.add(sock));
+                } else {
+                    break;
+                }
             }
-        } else {
-            None
-        };
+        }
         let s = self.sock_mut(sid)?;
         match s.backend {
             SockBackend::LoopTcp {
                 ref mut listening,
-                ref mut ext_listener,
+                ref mut ext_listeners,
                 ..
             } => {
                 *listening = true;
-                if new_ext.is_some() {
-                    *ext_listener = new_ext;
-                }
+                ext_listeners.extend(new_exts);
                 Ok(())
             }
             SockBackend::SmolTcp(h) => {
@@ -686,7 +770,7 @@ impl CorgosNetStack {
                         peer_sid: Some(sid),
                         accept_queue: VecDeque::new(),
                         rx_stream: VecDeque::new(),
-                        ext_listener: None,
+                        ext_listeners: Vec::new(),
                     };
                 }
                 {
@@ -699,7 +783,7 @@ impl CorgosNetStack {
                         peer_sid: Some(server_peer_id),
                         accept_queue: VecDeque::new(),
                         rx_stream: VecDeque::new(),
-                        ext_listener: None,
+                        ext_listeners: Vec::new(),
                     };
                 }
                 if let SockBackend::LoopTcp { ref mut accept_queue, .. } =
@@ -769,7 +853,12 @@ impl CorgosNetStack {
         }
     }
 
-    fn accept_smol_handle(&mut self, lid: u32, h: SocketHandle, is_loop_ext: bool) -> Result<Option<u32>, i32> {
+    fn accept_smol_handle(
+        &mut self,
+        lid: u32,
+        h: SocketHandle,
+        loop_ext_idx: Option<usize>,
+    ) -> Result<Option<u32>, i32> {
         let active = self.sockets.get::<tcp::Socket>(h).may_recv();
         if !active {
             return Ok(None);
@@ -787,16 +876,20 @@ impl CorgosNetStack {
                 (u32::from_be_bytes(v4.octets()), ep.port)
             });
 
-        // Immediately re-arm the listening socket with a fresh `smoltcp::tcp::Socket`.
+        // Immediately re-arm the listening pool with a fresh `smoltcp::tcp::Socket`.
         let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
         let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
         let mut next_listen = tcp::Socket::new(rx, tx);
         let _ = next_listen.listen(local_port);
         let next_h = self.sockets.add(next_listen);
 
-        if is_loop_ext {
-            if let SockBackend::LoopTcp { ref mut ext_listener, .. } = self.sock_mut(lid)?.backend {
-                *ext_listener = Some(next_h);
+        if let Some(idx) = loop_ext_idx {
+            if let SockBackend::LoopTcp { ref mut ext_listeners, .. } = self.sock_mut(lid)?.backend {
+                if idx < ext_listeners.len() {
+                    ext_listeners[idx] = next_h;
+                } else {
+                    ext_listeners.push(next_h);
+                }
             }
         } else {
             self.sock_mut(lid)?.backend = SockBackend::SmolTcp(next_h);
@@ -813,25 +906,34 @@ impl CorgosNetStack {
     }
 
     pub fn accept_try(&mut self, lid: u32) -> Result<Option<u32>, i32> {
-        let (loop_ext, smol_only) = match self.sock_ref(lid)?.backend {
+        let (ready_ext, smol_only) = match self.sock_ref(lid)?.backend {
             SockBackend::LoopTcp {
                 listening: true,
-                ext_listener,
+                ref ext_listeners,
                 ..
-            } => (ext_listener, None),
+            } => {
+                let mut found = None;
+                for (i, &h) in ext_listeners.iter().enumerate() {
+                    if self.sockets.get::<tcp::Socket>(h).may_recv() {
+                        found = Some((i, h));
+                        break;
+                    }
+                }
+                (found, None)
+            }
             SockBackend::SmolTcp(h) => (None, Some(h)),
             _ => return Err(-EINVAL),
         };
         if let Some(h) = smol_only {
-            return self.accept_smol_handle(lid, h, false);
+            return self.accept_smol_handle(lid, h, None);
         }
         if let SockBackend::LoopTcp { ref mut accept_queue, .. } = self.sock_mut(lid)?.backend {
             if let Some(peer) = accept_queue.pop_front() {
                 return Ok(Some(peer));
             }
         }
-        if let Some(h) = loop_ext {
-            return self.accept_smol_handle(lid, h, true);
+        if let Some((idx, h)) = ready_ext {
+            return self.accept_smol_handle(lid, h, Some(idx));
         }
         Ok(None)
     }
@@ -1029,12 +1131,11 @@ impl CorgosNetStack {
         }
         if let Some(Some(s)) = self.managed.get_mut((sid - 1) as usize).map(|x| x.take()) {
             match s.backend {
-                SockBackend::LoopTcp {
-                    ext_listener: Some(h),
-                    ..
-                } => {
-                    self.sockets.get_mut::<tcp::Socket>(h).abort();
-                    self.sockets.remove(h);
+                SockBackend::LoopTcp { ext_listeners, .. } => {
+                    for h in ext_listeners {
+                        self.sockets.get_mut::<tcp::Socket>(h).abort();
+                        self.sockets.remove(h);
+                    }
                 }
                 SockBackend::SmolTcp(h) => {
                     self.sockets.get_mut::<tcp::Socket>(h).close();
@@ -1090,15 +1191,16 @@ impl CorgosNetStack {
             SockBackend::LoopTcp {
                 ref rx_stream,
                 ref accept_queue,
-                ext_listener,
+                ref ext_listeners,
                 ..
             } => {
                 if !rx_stream.is_empty() || !accept_queue.is_empty() {
                     ev |= POLLIN;
                 }
-                if let Some(h) = ext_listener {
+                for &h in ext_listeners {
                     if self.sockets.get::<tcp::Socket>(h).may_recv() {
                         ev |= POLLIN;
+                        break;
                     }
                 }
             }
@@ -1121,5 +1223,100 @@ impl CorgosNetStack {
             }
         }
         ev
+    }
+
+    /// Snapshot all active TCP/UDP sockets for `netstat` reporting.
+    pub fn list_sockets(&self) -> Vec<SocketStatEntry> {
+        let mut out = Vec::new();
+        for s in self.managed.iter().flatten() {
+            match s.backend {
+                SockBackend::LoopTcp {
+                    listening,
+                    connected,
+                    ref rx_stream,
+                    ..
+                } => {
+                    let state = if listening {
+                        2
+                    } else if connected {
+                        5
+                    } else {
+                        1
+                    };
+                    out.push(SocketStatEntry {
+                        proto: 6,
+                        state,
+                        local_ip: s.local_ip,
+                        local_port: s.local_port,
+                        peer_ip: s.peer_ip,
+                        peer_port: s.peer_port,
+                        rx_queued: rx_stream.len() as u32,
+                        tx_queued: 0,
+                    });
+                }
+                SockBackend::SmolTcp(h) => {
+                    let sock = self.sockets.get::<tcp::Socket>(h);
+                    let state = match sock.state() {
+                        tcp::State::Closed => 1,
+                        tcp::State::Listen => 2,
+                        tcp::State::SynSent => 3,
+                        tcp::State::SynReceived => 4,
+                        tcp::State::Established => 5,
+                        tcp::State::FinWait1 => 6,
+                        tcp::State::FinWait2 => 7,
+                        tcp::State::CloseWait => 8,
+                        tcp::State::Closing => 9,
+                        tcp::State::LastAck => 10,
+                        tcp::State::TimeWait => 11,
+                    };
+                    let lip = if s.local_ip != 0 {
+                        s.local_ip
+                    } else {
+                        u32::from_be_bytes(self.local_ip)
+                    };
+                    out.push(SocketStatEntry {
+                        proto: 6,
+                        state,
+                        local_ip: lip,
+                        local_port: s.local_port,
+                        peer_ip: s.peer_ip,
+                        peer_port: s.peer_port,
+                        rx_queued: sock.recv_queue() as u32,
+                        tx_queued: sock.send_queue() as u32,
+                    });
+                }
+                SockBackend::LoopUdp { ref rx_dgrams } => {
+                    out.push(SocketStatEntry {
+                        proto: 17,
+                        state: 2,
+                        local_ip: s.local_ip,
+                        local_port: s.local_port,
+                        peer_ip: s.peer_ip,
+                        peer_port: s.peer_port,
+                        rx_queued: rx_dgrams.len() as u32,
+                        tx_queued: 0,
+                    });
+                }
+                SockBackend::SmolUdp(h) => {
+                    let sock = self.sockets.get::<udp::Socket>(h);
+                    let lip = if s.local_ip != 0 {
+                        s.local_ip
+                    } else {
+                        u32::from_be_bytes(self.local_ip)
+                    };
+                    out.push(SocketStatEntry {
+                        proto: 17,
+                        state: 2,
+                        local_ip: lip,
+                        local_port: s.local_port,
+                        peer_ip: s.peer_ip,
+                        peer_port: s.peer_port,
+                        rx_queued: sock.recv_queue() as u32,
+                        tx_queued: sock.send_queue() as u32,
+                    });
+                }
+            }
+        }
+        out
     }
 }

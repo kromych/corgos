@@ -22,7 +22,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSROOT = ROOT / "target" / "sysroot"
-TOOLCHAIN = os.environ.get("CORGOS_TOOLCHAIN", "stable-aarch64-apple-darwin")
+def detect_host_triple() -> str:
+    try:
+        out = subprocess.check_output(["rustc", "-vV"], text=True)
+        for line in out.splitlines():
+            if line.startswith("host:"):
+                return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
+
+
+HOST_TRIPLE = detect_host_triple()
+TOOLCHAIN = os.environ.get("CORGOS_TOOLCHAIN", f"stable-{HOST_TRIPLE}")
 
 TARGETS: dict[str, list[str]] = {
     "x86_64-unknown-uefi": ["-C", "opt-level=2"],
@@ -68,7 +80,7 @@ def link_host_rustlib(sysroot: Path, tc_root: Path) -> None:
     src_rustlib = tc_root / "lib" / "rustlib"
     dst_rustlib = sysroot / "lib" / "rustlib"
     dst_rustlib.mkdir(parents=True, exist_ok=True)
-    host = "aarch64-apple-darwin"
+    host = HOST_TRIPLE
     for item in [host, "etc"]:
         src = src_rustlib / item
         dst = dst_rustlib / item
@@ -194,7 +206,7 @@ def main() -> int:
     build_target(
         USER_X64_SYSROOT,
         tc_root,
-        "x86_64-unknown-none",
+        "x86_64-unknown-linux-none",
         ["-C", "opt-level=2", "-C", "target-cpu=x86-64-v3"],
     )
     build_target(
@@ -213,7 +225,7 @@ def main() -> int:
     build_target(
         USER_X64_V2_SYSROOT,
         tc_root,
-        "x86_64-unknown-none",
+        "x86_64-unknown-linux-none",
         ["-C", "opt-level=2", "-C", "target-cpu=x86-64-v2"],
     )
     print("[sysroot] All offline sysroots ready.")

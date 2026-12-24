@@ -1,220 +1,182 @@
 //! RFC 8439 ChaCha20-Poly1305 AEAD built on `chacha20 0.10` (`no_std`) and `subtle`.
 //!
-//! Poly1305 uses five 26-bit limbs (poly1305-donna layout) modulo `2^130 - 5`, keeping
-//! intermediate products within 64-bit arithmetic without requiring 128-bit multiplication.
+//! Poly1305 uses three 44/44/42-bit radix-2^44 limbs with 128-bit multiply-accumulate
+//! (`poly1305-donna-64` layout) modulo `2^130 - 5`, requiring only 9 multiplications
+//! per 16-byte block and processing aligned full-block slices directly without copies.
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
 use subtle::ConstantTimeEq;
 
+const MASK44: u64 = 0x0000_0FFF_FFFF_FFFF;
+const MASK42: u64 = 0x0000_03FF_FFFF_FFFF;
+
 #[inline]
-fn le32(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+fn le64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 /// RFC 8439 §2.5 Poly1305 one-time authenticator modulo `2^130 - 5`.
 pub struct Poly1305 {
-    r: [u32; 5],
-    s: [u32; 4],
-    h: [u32; 5],
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    s1: u64, // r1 * 20 (since 2^132 == 4 * 2^130 == 20 mod (2^130 - 5))
+    s2: u64, // r2 * 20
+    pad: u128,
+    h0: u64,
+    h1: u64,
+    h2: u64,
 }
 
 impl Poly1305 {
     pub fn new(key: &[u8; 32]) -> Self {
-        let t0 = le32(&key[0..4]);
-        let t1 = le32(&key[4..8]);
-        let t2 = le32(&key[8..12]);
-        let t3 = le32(&key[12..16]);
+        let t0 = le64(&key[0..8]) & 0x0FFF_FFFC_0FFF_FFFF;
+        let t1 = le64(&key[8..16]) & 0x0FFF_FFFC_0FFF_FFFC;
 
-        // Clamp r and split into five 26-bit limbs (RFC 8439 / poly1305-donna).
-        let r = [
-            t0 & 0x03FF_FFFF,
-            ((t0 >> 26) | (t1 << 6)) & 0x03FF_FF03,
-            ((t1 >> 20) | (t2 << 12)) & 0x03FF_C0FF,
-            ((t2 >> 14) | (t3 << 18)) & 0x03F0_3FFF,
-            (t3 >> 8) & 0x000F_FFFF,
-        ];
-        let s = [
-            le32(&key[16..20]),
-            le32(&key[20..24]),
-            le32(&key[24..28]),
-            le32(&key[28..32]),
-        ];
-        Self { r, s, h: [0; 5] }
+        let r0 = t0 & MASK44;
+        let r1 = ((t0 >> 44) | (t1 << 20)) & MASK44;
+        let r2 = t1 >> 24;
+
+        let p0 = le64(&key[16..24]) as u128;
+        let p1 = le64(&key[24..32]) as u128;
+
+        Self {
+            r0,
+            r1,
+            r2,
+            s1: r1 * 20,
+            s2: r2 * 20,
+            pad: p0 | (p1 << 64),
+            h0: 0,
+            h1: 0,
+            h2: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn absorb_words(&mut self, t0: u64, t1: u64, hibit: u64) {
+        let h0 = self.h0 + (t0 & MASK44);
+        let h1 = self.h1 + (((t0 >> 44) | (t1 << 20)) & MASK44);
+        let h2 = self.h2 + (t1 >> 24) + hibit;
+
+        let r0 = self.r0 as u128;
+        let r1 = self.r1 as u128;
+        let r2 = self.r2 as u128;
+        let s1 = self.s1 as u128;
+        let s2 = self.s2 as u128;
+
+        let d0 = (h0 as u128) * r0 + (h1 as u128) * s2 + (h2 as u128) * s1;
+        let mut d1 = (h0 as u128) * r1 + (h1 as u128) * r0 + (h2 as u128) * s2;
+        let mut d2 = (h0 as u128) * r2 + (h1 as u128) * r1 + (h2 as u128) * r0;
+
+        let mut c = (d0 >> 44) as u64;
+        let mut out0 = (d0 as u64) & MASK44;
+        d1 += c as u128;
+        c = (d1 >> 44) as u64;
+        let mut out1 = (d1 as u64) & MASK44;
+        d2 += c as u128;
+        c = (d2 >> 42) as u64;
+        let out2 = (d2 as u64) & MASK42;
+
+        out0 += c * 5;
+        c = out0 >> 44;
+        out0 &= MASK44;
+        out1 += c;
+
+        self.h0 = out0;
+        self.h1 = out1;
+        self.h2 = out2;
     }
 
     pub fn update_block(&mut self, block: &[u8], full_block: bool) {
         if block.is_empty() {
             return;
         }
+        if full_block && block.len() >= 16 {
+            self.absorb_words(le64(&block[0..8]), le64(&block[8..16]), 1u64 << 40);
+            return;
+        }
         let mut padded = [0u8; 16];
         let n = block.len().min(16);
         padded[..n].copy_from_slice(&block[..n]);
         let hibit = if full_block {
-            1u32 << 24
+            1u64 << 40
         } else {
             if n < 16 {
                 padded[n] = 1;
             }
-            0u32
+            0u64
         };
-
-        let t0 = le32(&padded[0..4]);
-        let t1 = le32(&padded[4..8]);
-        let t2 = le32(&padded[8..12]);
-        let t3 = le32(&padded[12..16]);
-
-        let h0 = self.h[0] + (t0 & 0x03FF_FFFF);
-        let h1 = self.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03FF_FFFF);
-        let h2 = self.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03FF_FFFF);
-        let h3 = self.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03FF_FFFF);
-        let h4 = self.h[4] + (t3 >> 8) + hibit;
-
-        let r0 = self.r[0] as u64;
-        let r1 = self.r[1] as u64;
-        let r2 = self.r[2] as u64;
-        let r3 = self.r[3] as u64;
-        let r4 = self.r[4] as u64;
-        let s1 = r1 * 5;
-        let s2 = r2 * 5;
-        let s3 = r3 * 5;
-        let s4 = r4 * 5;
-
-        let d0 = (h0 as u64) * r0
-            + (h1 as u64) * s4
-            + (h2 as u64) * s3
-            + (h3 as u64) * s2
-            + (h4 as u64) * s1;
-        let mut d1 = (h0 as u64) * r1
-            + (h1 as u64) * r0
-            + (h2 as u64) * s4
-            + (h3 as u64) * s3
-            + (h4 as u64) * s2;
-        let mut d2 = (h0 as u64) * r2
-            + (h1 as u64) * r1
-            + (h2 as u64) * r0
-            + (h3 as u64) * s4
-            + (h4 as u64) * s3;
-        let mut d3 = (h0 as u64) * r3
-            + (h1 as u64) * r2
-            + (h2 as u64) * r1
-            + (h3 as u64) * r0
-            + (h4 as u64) * s4;
-        let mut d4 = (h0 as u64) * r4
-            + (h1 as u64) * r3
-            + (h2 as u64) * r2
-            + (h3 as u64) * r1
-            + (h4 as u64) * r0;
-
-        let mut c = (d0 >> 26) as u32;
-        let mut h0 = (d0 as u32) & 0x03FF_FFFF;
-        d1 += c as u64;
-        c = (d1 >> 26) as u32;
-        let mut h1 = (d1 as u32) & 0x03FF_FFFF;
-        d2 += c as u64;
-        c = (d2 >> 26) as u32;
-        let h2 = (d2 as u32) & 0x03FF_FFFF;
-        d3 += c as u64;
-        c = (d3 >> 26) as u32;
-        let h3 = (d3 as u32) & 0x03FF_FFFF;
-        d4 += c as u64;
-        c = (d4 >> 26) as u32;
-        let h4 = (d4 as u32) & 0x03FF_FFFF;
-        h0 += c * 5;
-        c = h0 >> 26;
-        h0 &= 0x03FF_FFFF;
-        h1 += c;
-
-        self.h = [h0, h1, h2, h3, h4];
+        self.absorb_words(le64(&padded[0..8]), le64(&padded[8..16]), hibit);
     }
 
     pub fn update_padded(&mut self, data: &[u8]) {
-        let mut off = 0;
-        while off < data.len() {
-            let chunk = (data.len() - off).min(16);
-            if chunk == 16 {
-                self.update_block(&data[off..off + 16], true);
-            } else {
-                let mut padded = [0u8; 16];
-                padded[..chunk].copy_from_slice(&data[off..off + chunk]);
-                self.update_block(&padded, true);
-            }
-            off += chunk;
+        let (chunks, rem) = data.as_chunks::<16>();
+        for blk in chunks {
+            self.absorb_words(le64(&blk[0..8]), le64(&blk[8..16]), 1u64 << 40);
+        }
+        if !rem.is_empty() {
+            let mut padded = [0u8; 16];
+            padded[..rem.len()].copy_from_slice(rem);
+            self.absorb_words(le64(&padded[0..8]), le64(&padded[8..16]), 1u64 << 40);
         }
     }
 
     /// Feed raw unpadded bytes into Poly1305 (RFC 8439 §2.5 / OpenSSH `chacha20-poly1305@openssh.com`).
     pub fn update_raw(&mut self, data: &[u8]) {
-        let mut off = 0;
-        while off < data.len() {
-            let chunk = (data.len() - off).min(16);
-            self.update_block(&data[off..off + chunk], chunk == 16);
-            off += chunk;
+        let (chunks, rem) = data.as_chunks::<16>();
+        for blk in chunks {
+            self.absorb_words(le64(&blk[0..8]), le64(&blk[8..16]), 1u64 << 40);
+        }
+        if !rem.is_empty() {
+            self.update_block(rem, false);
         }
     }
 
     pub fn finish(self) -> [u8; 16] {
-        let mut h0 = self.h[0];
-        let mut h1 = self.h[1];
-        let mut h2 = self.h[2];
-        let mut h3 = self.h[3];
-        let mut h4 = self.h[4];
+        let mut h0 = self.h0;
+        let mut h1 = self.h1;
+        let mut h2 = self.h2;
 
-        let mut c = h1 >> 26;
-        h1 &= 0x03FF_FFFF;
+        let mut c = h1 >> 44;
+        h1 &= MASK44;
         h2 += c;
-        c = h2 >> 26;
-        h2 &= 0x03FF_FFFF;
-        h3 += c;
-        c = h3 >> 26;
-        h3 &= 0x03FF_FFFF;
-        h4 += c;
-        c = h4 >> 26;
-        h4 &= 0x03FF_FFFF;
+        c = h2 >> 42;
+        h2 &= MASK42;
         h0 += c * 5;
-        c = h0 >> 26;
-        h0 &= 0x03FF_FFFF;
+        c = h0 >> 44;
+        h0 &= MASK44;
+        h1 += c;
+        c = h1 >> 44;
+        h1 &= MASK44;
+        h2 += c;
+        c = h2 >> 42;
+        h2 &= MASK42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= MASK44;
         h1 += c;
 
-        // Compute h + 5 - 2^130 to conditionally reduce mod (2^130 - 5).
+        // Compute g = h + 5 - 2^130 to conditionally reduce mod (2^130 - 5).
         let mut g0 = h0.wrapping_add(5);
-        c = g0 >> 26;
-        g0 &= 0x03FF_FFFF;
+        c = g0 >> 44;
+        g0 &= MASK44;
         let mut g1 = h1.wrapping_add(c);
-        c = g1 >> 26;
-        g1 &= 0x03FF_FFFF;
-        let mut g2 = h2.wrapping_add(c);
-        c = g2 >> 26;
-        g2 &= 0x03FF_FFFF;
-        let mut g3 = h3.wrapping_add(c);
-        c = g3 >> 26;
-        g3 &= 0x03FF_FFFF;
-        let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
+        c = g1 >> 44;
+        g1 &= MASK44;
+        let g2 = h2.wrapping_add(c).wrapping_sub(1u64 << 42);
 
-        let mask = (g4 >> 31).wrapping_sub(1);
-        g0 &= mask;
-        g1 &= mask;
-        g2 &= mask;
-        g3 &= mask;
-        let g4 = g4 & mask;
+        let mask = (g2 >> 63).wrapping_sub(1);
         let nmask = !mask;
-        h0 = (h0 & nmask) | g0;
-        h1 = (h1 & nmask) | g1;
-        h2 = (h2 & nmask) | g2;
-        h3 = (h3 & nmask) | g3;
-        h4 = (h4 & nmask) | g4;
+        h0 = (h0 & nmask) | (g0 & mask);
+        h1 = (h1 & nmask) | (g1 & mask);
+        h2 = (h2 & nmask) | (g2 & mask);
 
-        let f0 = (h0 | (h1 << 26)) as u64 + self.s[0] as u64;
-        let f1 = ((h1 >> 6) | (h2 << 20)) as u64 + self.s[1] as u64 + (f0 >> 32);
-        let f2 = ((h2 >> 12) | (h3 << 14)) as u64 + self.s[2] as u64 + (f1 >> 32);
-        let f3 = ((h3 >> 18) | (h4 << 8)) as u64 + self.s[3] as u64 + (f2 >> 32);
-
-        let mut tag = [0u8; 16];
-        tag[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
-        tag[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
-        tag[8..12].copy_from_slice(&(f2 as u32).to_le_bytes());
-        tag[12..16].copy_from_slice(&(f3 as u32).to_le_bytes());
-        tag
+        let lo = h0 | (h1 << 44);
+        let hi = (h1 >> 20) | (h2 << 24);
+        let f = ((lo as u128) | ((hi as u128) << 64)).wrapping_add(self.pad);
+        f.to_le_bytes()
     }
 }
 
@@ -251,7 +213,7 @@ pub fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8
     poly1305_tag(&otk, aad, buf)
 }
 
-/// Authenticate & decrypt `buf` in-place with ChaCha20-Poly1305 (RFC 8439).
+/// Decrypt `buf` in-place with ChaCha20-Poly1305 (RFC 8439), verifying `tag` in constant time.
 pub fn open_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],

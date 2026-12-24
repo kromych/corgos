@@ -41,9 +41,9 @@ use corgos_wifi::iwl7265_fw::{
     build_mac_context_cmd, build_mac_power_cmd, build_mcast_filter_pass_all_cmd,
     build_mcc_update_cmd, build_mvm_tx_cmd_hdr, build_nvm_read_cmd, build_phy_cfg_cmd,
     build_phy_context_cmd, build_phy_db_cmd, build_power_table_cmd, build_scd_txq_cfg_cmd,
-    build_sf_cfg_cmd, build_time_event_cmd, build_time_quota_cmd, build_tx_ant_cfg_cmd,
-    parse_alive_resp, parse_nvm_hw_mac, parse_tlv_firmware, FwSection, MacContextCfg,
-    ParsedIwlFirmware,
+    build_sf_cfg_cmd, build_time_event_cmd, build_time_event_remove_cmd, build_time_quota_cmd,
+    build_tx_ant_cfg_cmd, parse_alive_resp, parse_nvm_hw_mac, parse_tlv_firmware, FwSection,
+    MacContextCfg, ParsedIwlFirmware,
 };
 use corgos_wifi::{parse_wifi_conf, WifiConfig};
 use libcorgo::{heap, sys, uprintln};
@@ -1508,6 +1508,7 @@ fn run_sta_loop(
     let mut mgmt_seq = 1u16;
     let mut data_seq = 1u16;
     let mut assoc_aid = 0u16;
+    let mut auth_te_uid: Option<u32> = None;
 
     let mut next_step_ns = sys::clock_ns();
     let mut wait_items = [
@@ -1786,9 +1787,16 @@ fn run_sta_loop(
                         )
                         .is_some();
                     hw.te_started = false;
-                    let t_ok = hw
-                        .send_cmd_sync(0, fw::MVM_TIME_EVENT_CMD, &build_time_event_cmd(0, 1500))
-                        .is_some();
+                    let te_resp =
+                        hw.send_cmd_sync(0, fw::MVM_TIME_EVENT_CMD, &build_time_event_cmd(0, 1500));
+                    let t_ok = te_resp.is_some();
+                    auth_te_uid = te_resp.and_then(|r| {
+                        if r.len() >= 12 {
+                            Some(u32::from_le_bytes([r[8], r[9], r[10], r[11]]))
+                        } else {
+                            None
+                        }
+                    });
                     let _ = hw.send_cmd_sync(0, fw::MVM_TIME_QUOTA_CMD, &build_time_quota_cmd(0, true));
                     // Wait briefly for `TIME_EVENT_NOTIFICATION` START so channel is active before Auth TX.
                     let t_te = sys::clock_ns().saturating_add(150_000_000);
@@ -1812,6 +1820,13 @@ fn run_sta_loop(
                     );
                 }
                 if entered_assoc_done {
+                    if let Some(uid) = auth_te_uid.take() {
+                        let _ = hw.send_cmd_sync(
+                            0,
+                            fw::MVM_TIME_EVENT_CMD,
+                            &build_time_event_remove_cmd(0, uid),
+                        );
+                    }
                     let sta_ok = hw
                         .send_cmd_sync(
                             0,

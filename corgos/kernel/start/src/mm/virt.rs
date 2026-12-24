@@ -795,7 +795,7 @@ impl AddressSpace {
             for p in 0..page_count {
                 let va = va_base + p * PAGE_SIZE as u64;
                 match Self::map_one_in_guard_ex(&mut guard, va, zero_pa, leaf_perms, false, is_writable) {
-                    Ok(old_pa) => {
+                    Ok((old_pa, _)) => {
                         if let Some(old) = old_pa {
                             displaced.push(old);
                         }
@@ -838,7 +838,7 @@ impl AddressSpace {
         pa: u64,
         user_perms: VmPerms,
         owned_exclusive: bool,
-    ) -> Result<Option<u64>, SysError> {
+    ) -> Result<(Option<u64>, bool), SysError> {
         Self::map_one_in_guard_ex(guard, va, pa, user_perms, owned_exclusive, false)
     }
 
@@ -849,7 +849,7 @@ impl AddressSpace {
         user_perms: VmPerms,
         owned_exclusive: bool,
         cow: bool,
-    ) -> Result<Option<u64>, SysError> {
+    ) -> Result<(Option<u64>, bool), SysError> {
         let [i0, i1, i2, i3] = page_indices_4level(va);
         if !pte::is_valid(guard.target_l0_mut()[i0]) {
             let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
@@ -871,7 +871,8 @@ impl AddressSpace {
         }
         let l3 = guard.target_l3_mut(i0, i1, i2);
         let old = l3[i3];
-        let displaced = if pte::is_valid(old)
+        let was_valid = pte::is_valid(old);
+        let displaced = if was_valid
             && pte::is_owned_exclusive(old)
             && !pte::decode_perms(old).contains(VmPerms::DEVICE)
         {
@@ -880,7 +881,7 @@ impl AddressSpace {
             None
         };
         l3[i3] = pte::leaf_entry_ex(pa, user_perms, owned_exclusive, cow);
-        Ok(displaced)
+        Ok((displaced, was_valid))
     }
 
     fn map_user_range_internal(
@@ -909,6 +910,7 @@ impl AddressSpace {
         let user_perms = perms | VmPerms::USER;
         let _g = self.lock.lock();
         let mut displaced_exclusive: Vec<u64> = Vec::new();
+        let mut had_existing = false;
         let mut mapped = 0u64;
         let mut map_err: Option<SysError> = None;
         {
@@ -922,7 +924,10 @@ impl AddressSpace {
                     user_perms,
                     owned_exclusive,
                 ) {
-                    Ok(old_pa) => {
+                    Ok((old_pa, was_valid)) => {
+                        if was_valid {
+                            had_existing = true;
+                        }
                         if let Some(old) = old_pa {
                             displaced_exclusive.push(old);
                         }
@@ -942,9 +947,15 @@ impl AddressSpace {
             }
             publish_pt_store_barrier();
         }
-        if self.active_cpus.load(Ordering::Acquire) != 0 {
-            for p in 0..mapped {
-                self.shootdown_page(va_base + p * PAGE_SIZE as u64);
+        // Only invalidate TLB entries when overwriting existing PTEs or rolling back;
+        // newly mapped previously-invalid PTEs cannot reside in hardware TLBs.
+        if (had_existing || map_err.is_some()) && self.active_cpus.load(Ordering::Acquire) != 0 {
+            if mapped <= 16 {
+                for p in 0..mapped {
+                    self.shootdown_page(va_base + p * PAGE_SIZE as u64);
+                }
+            } else {
+                self.shootdown_aspace_all();
             }
         }
         for old_pa in displaced_exclusive {
@@ -1012,7 +1023,7 @@ impl AddressSpace {
                     self.shootdown_page(va);
                 }
             } else {
-                shootdown_kernel_tlb_all();
+                self.shootdown_aspace_all();
             }
         }
         for pa in to_release {
@@ -1501,6 +1512,29 @@ impl AddressSpace {
         // Broadcast a TLB flush for `self.asid` across all CPUs before releasing the ASID.
         shootdown_kernel_tlb_all();
         free_asid(self.asid);
+    }
+
+    /// Targeted full-ASID TLB shootdown: interrupts only remote CPUs currently active in this ASID.
+    fn shootdown_aspace_all(&self) {
+        let my_cpu = current_cpu_id();
+        crate::arch::flush_tlb_all();
+
+        let mask = self.active_cpus.load(Ordering::Acquire);
+        let n_cpus = total_cpus();
+        for cpu_id in 0..n_cpus {
+            if cpu_id == my_cpu {
+                continue;
+            }
+            if (mask & (1u64 << cpu_id)) != 0 {
+                let target = cpu_by_id(cpu_id);
+                if target.online.load(Ordering::Acquire) {
+                    let _ = target
+                        .inbox
+                        .push(CrossCpuMsg::TlbShootdownAll { asid: self.asid });
+                    crate::arch::send_tlb_ipi(cpu_id);
+                }
+            }
+        }
     }
 
     /// Targeted TLB shootdown: interrupts only remote CPUs currently active in this ASID.

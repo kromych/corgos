@@ -582,3 +582,77 @@ fn test_cached_block_dev_batches_contiguous_dirty_writes() {
     assert_eq!(fs2.stat_path("/stream.bin").unwrap().st_size, 512 * 1024);
     assert_eq!(fs2.read_file("/stream.bin", 512 * 1024 - 16, 16).unwrap(), &[0x5Au8; 16]);
 }
+
+#[test]
+fn test_enospc_preserves_filesystem_integrity() {
+    let raw = MemBlockDev::format_ext2(64);
+    let mut fs = ExtFs::mount(raw).expect("mount");
+    fs.create_file("/keep.txt", 0o644).unwrap();
+    fs.write_file("/keep.txt", 0, b"MUST-SURVIVE-ENOSPC").unwrap();
+
+    fs.create_file("/fill.bin", 0o644).unwrap();
+    let chunk = vec![0xAAu8; BLOCK_SIZE];
+    let mut hit_nospace = false;
+    for i in 0..128usize {
+        match fs.write_file("/fill.bin", i * BLOCK_SIZE, &chunk) {
+            Ok(_) => {}
+            Err(e) if e == -corgos_abi::posix::ENOSPC => {
+                hit_nospace = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error while filling disk: {e}"),
+        }
+    }
+    assert!(hit_nospace, "expected FsError::NoSpace on full volume");
+    assert_eq!(fs.read_file("/keep.txt", 0, 19).unwrap(), b"MUST-SURVIVE-ENOSPC");
+    fs.unlink("/fill.bin").unwrap();
+    assert!(fs.free_blocks() > 20);
+}
+
+#[test]
+fn test_iso9660_rock_ridge_and_el_torito_roundtrip() {
+    use corgos_fs::iso9660::{
+        parse_volume, read_dir_entries, read_file_slice, resolve_path, Iso9660Builder,
+        ISO_SECTOR_SIZE,
+    };
+
+    let mut builder = Iso9660Builder::new("CORGOS_LIVE");
+    builder.add_dir("/boot/efi", 0o755);
+    builder.add_file("/README.txt", 0o644, b"Hello CorgOS ISO 9660 + Rock Ridge\n".to_vec());
+    let big_payload: Vec<u8> = (0..10_000usize).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    builder.add_file("/boot/efi/kernel-image.bin", 0o755, big_payload.clone());
+    // Embed a mock 4 KiB UEFI ESP image to verify El Torito catalog checksum & descriptor.
+    builder.set_efi_boot_image(vec![0xEBu8; 4096]);
+
+    let iso = builder.build();
+    assert_eq!(iso.len() % ISO_SECTOR_SIZE, 0);
+
+    let vol = parse_volume(&iso).expect("parse PVD");
+    assert_eq!(vol.volume_id, "CORGOS_LIVE");
+    assert_eq!(vol.block_size, 2048);
+    assert!(vol.has_el_torito);
+
+    // Verify El Torito Boot Catalog validation checksum sums to 0 mod 2^16.
+    let cat = &iso[19 * ISO_SECTOR_SIZE..19 * ISO_SECTOR_SIZE + 32];
+    assert_eq!(cat[0], 0x01);
+    assert_eq!(cat[1], 0xEF);
+    assert_eq!((cat[30], cat[31]), (0x55, 0xAA));
+    let mut sum = 0u16;
+    for w in 0..16 {
+        sum = sum.wrapping_add(u16::from_le_bytes([cat[w * 2], cat[w * 2 + 1]]));
+    }
+    assert_eq!(sum, 0, "El Torito validation entry checksum must sum to 0");
+
+    // Verify Rock Ridge case-preserved filenames and file readback.
+    let root_entries = read_dir_entries(&iso, vol.root_lba, vol.root_size).unwrap();
+    assert!(root_entries.iter().any(|e| e.name == "README.txt" && !e.is_dir));
+    assert!(root_entries.iter().any(|e| e.name == "boot" && e.is_dir));
+
+    let k = resolve_path(&iso, &vol, "/boot/efi/kernel-image.bin").expect("resolve nested");
+    assert_eq!(k.size as usize, big_payload.len());
+    assert_eq!(k.mode & 0o777, 0o755);
+    let mut readback = vec![0u8; big_payload.len()];
+    let n = read_file_slice(&iso, &k, 0, &mut readback).unwrap();
+    assert_eq!(n, big_payload.len());
+    assert_eq!(readback, big_payload);
+}

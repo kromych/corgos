@@ -134,10 +134,16 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     let (init_lo, init_hi) = corgos_abi::perf::comm_to_u64s("init");
     sched::set_aspace_name(aspace_id, init_lo, init_hi);
 
+    // x86-64 System V ABI expects `rsp % 16 == 8` on entry to an `extern "C" fn` (as after `call`).
+    let init_sp = if cfg!(target_arch = "x86_64") {
+        USER_STACK_TOP - 24
+    } else {
+        USER_STACK_TOP - 16
+    };
     let tid = sched::spawn_user_thread(
         aspace_id,
         entry_va,
-        USER_STACK_TOP - 16,
+        init_sp,
         INITRD_USER_MAP_VA,
         0,
     )

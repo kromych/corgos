@@ -954,6 +954,15 @@ pub fn build_time_event_cmd(mac_id: u32, duration_tu: u32) -> Vec<u8> {
     b
 }
 
+/// Build an MVM `TIME_EVENT_CMD` (`0x29`, 36 bytes) removing an active time event by `uid`.
+pub fn build_time_event_remove_cmd(mac_id: u32, uid: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 36];
+    b[0..4].copy_from_slice(&mac_id.to_le_bytes());
+    b[4..8].copy_from_slice(&FW_CTXT_ACTION_REMOVE.to_le_bytes());
+    b[8..12].copy_from_slice(&uid.to_le_bytes());
+    b
+}
+
 /// Build an MVM `TX_CMD` (`0x1C`) 56-byte header (`struct iwm_tx_cmd`, VER_6) for an 802.11 frame.
 #[allow(clippy::too_many_arguments)]
 pub fn build_mvm_tx_cmd_hdr(
