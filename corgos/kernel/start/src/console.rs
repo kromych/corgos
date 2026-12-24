@@ -14,6 +14,98 @@ static SERIAL_KIND: AtomicU32 = AtomicU32::new(0);
 static SERIAL_BASE: AtomicU64 = AtomicU64::new(0);
 static SERIAL_HANDED_OFF: AtomicBool = AtomicBool::new(false);
 static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+static CONSOLE_LOG_NOTIF: AtomicU64 = AtomicU64::new(0);
+static SIGNALING_LOG_NOTIF: AtomicBool = AtomicBool::new(false);
+
+const CONSOLE_RING_CAP: usize = 65536;
+
+struct ConsoleRing {
+    buf: [u8; CONSOLE_RING_CAP],
+    write_pos: u64,
+}
+
+static CONSOLE_RING: Mutex<ConsoleRing> = Mutex::new(ConsoleRing {
+    buf: [0; CONSOLE_RING_CAP],
+    write_pos: 0,
+});
+
+fn append_ring(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(mut ring) = CONSOLE_RING.try_lock() {
+        for &b in bytes {
+            let idx = (ring.write_pos as usize) & (CONSOLE_RING_CAP - 1);
+            ring.buf[idx] = b;
+            ring.write_pos = ring.write_pos.wrapping_add(1);
+        }
+    }
+}
+
+fn maybe_signal_log_notif() {
+    let notif_id = CONSOLE_LOG_NOTIF.load(Ordering::Acquire);
+    if notif_id != 0 && !SIGNALING_LOG_NOTIF.swap(true, Ordering::AcqRel) {
+        crate::ipc::notification_signal(notif_id, 1);
+        SIGNALING_LOG_NOTIF.store(false, Ordering::Release);
+    }
+}
+
+pub fn active_kind() -> u32 {
+    SERIAL_KIND.load(Ordering::Acquire)
+}
+
+pub fn active_base() -> u64 {
+    SERIAL_BASE.load(Ordering::Acquire)
+}
+
+pub fn bind_log_notif(notif_obj_id: u64) {
+    CONSOLE_LOG_NOTIF.store(notif_obj_id, Ordering::Release);
+    if notif_obj_id != 0 {
+        let has_data = CONSOLE_RING.lock().write_pos > 0;
+        if has_data {
+            maybe_signal_log_notif();
+        }
+    }
+}
+
+/// Copy unread bytes from `CONSOLE_RING` starting at monotonic `cursor` into `dst`.
+/// Returns `(copied_bytes, next_cursor)`. If the reader fell behind by more than `CONSOLE_RING_CAP`,
+/// advances `cursor` to the oldest retained byte.
+pub fn read_log(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
+    let irq = crate::arch::irq_save_disable();
+    let ring = CONSOLE_RING.lock();
+    let wpos = ring.write_pos;
+    let oldest = wpos.saturating_sub(CONSOLE_RING_CAP as u64);
+    let mut cur = cursor.max(oldest).min(wpos);
+    let avail = (wpos - cur) as usize;
+    let take = avail.min(dst.len());
+    for slot in dst.iter_mut().take(take) {
+        *slot = ring.buf[(cur as usize) & (CONSOLE_RING_CAP - 1)];
+        cur = cur.wrapping_add(1);
+    }
+    drop(ring);
+    crate::arch::irq_restore(irq);
+    (take, cur)
+}
+
+/// Non-blocking `try_lock` read from `CONSOLE_RING` safe to call inside `write_bytes_unlocked`
+/// (used by xHCI USB3 DbC to replay early-boot lines upon host enumeration without deadlocking).
+#[cfg(target_arch = "x86_64")]
+pub fn read_log_nonblocking(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
+    let Some(ring) = CONSOLE_RING.try_lock() else {
+        return (0, cursor);
+    };
+    let wpos = ring.write_pos;
+    let oldest = wpos.saturating_sub(CONSOLE_RING_CAP as u64);
+    let mut cur = cursor.max(oldest).min(wpos);
+    let avail = (wpos - cur) as usize;
+    let take = avail.min(dst.len());
+    for slot in dst.iter_mut().take(take) {
+        *slot = ring.buf[(cur as usize) & (CONSOLE_RING_CAP - 1)];
+        cur = cur.wrapping_add(1);
+    }
+    (take, cur)
+}
 
 pub fn init(kind: u32, base: u64) {
     SERIAL_KIND.store(kind, Ordering::Release);
@@ -167,10 +259,11 @@ pub fn try_read_raw_byte() -> Option<u8> {
 }
 
 fn write_bytes_unlocked(bytes: &[u8]) {
+    append_ring(bytes);
     let kind = SERIAL_KIND.load(Ordering::Acquire);
     #[cfg(target_arch = "x86_64")]
     if kind == SERIAL_XHCI_DBC {
-        crate::arch::x86_64::xhci_dbc::write_bytes(bytes);
+        crate::arch::x86_64::xhci_dbc::write_console_bytes(bytes);
         return;
     }
     if kind != SERIAL_UART16550_IO && kind != SERIAL_PL011_MMIO {
@@ -190,14 +283,16 @@ pub fn write_bytes(bytes: &[u8]) {
     write_bytes_unlocked(bytes);
     drop(_guard);
     crate::arch::irq_restore(irq);
+    maybe_signal_log_notif();
 }
 
 /// Lock-free emergency panic write (never deadlocks even if panic occurred inside console lock).
 pub fn write_panic_str(s: &str) {
+    append_ring(s.as_bytes());
     let kind = SERIAL_KIND.load(Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     if kind == SERIAL_XHCI_DBC {
-        crate::arch::x86_64::xhci_dbc::write_bytes(s.as_bytes());
+        crate::arch::x86_64::xhci_dbc::write_console_bytes(s.as_bytes());
         return;
     }
     if kind != SERIAL_UART16550_IO && kind != SERIAL_PL011_MMIO {
@@ -227,6 +322,7 @@ pub fn _print(args: fmt::Arguments<'_>) {
     let _ = LockedKernelWriter.write_fmt(args);
     drop(_guard);
     crate::arch::irq_restore(irq);
+    maybe_signal_log_notif();
 }
 
 #[macro_export]

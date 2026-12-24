@@ -78,6 +78,7 @@ APPS = [
     "ip",
     "ping",
     "ps",
+    "kill",
     "free",
     "du",
     "tree",
@@ -267,6 +268,7 @@ def assemble_images(
     rc_cmd: str | None = None,
     reuse_disk: bool = False,
     disk_img_override: Path | None = None,
+    netconsole: str | None = None,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -355,8 +357,9 @@ def assemble_images(
     # Write boot configuration INI
     rev = get_git_rev()
     wait_line = "wait_for_start = true\n" if gdb_wait else ""
+    nc_line = f'netconsole = "{netconsole}"\n' if netconsole else ""
     (esp / cfg["boot_ini"]).write_text(
-        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}',
+        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}{nc_line}',
         encoding="utf-8",
     )
     return esp, ovmf, disk_img
@@ -385,6 +388,8 @@ def run_qemu(
     usb_storage: Path | None = None,
     usb_net: bool = False,
     no_virtio_net: bool = False,
+    usb_rootfs: bool = False,
+    netconsole: str | None = None,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -397,9 +402,10 @@ def run_qemu(
         rc_cmd=rc_cmd,
         reuse_disk=reuse_disk,
         disk_img_override=disk_img_override,
+        netconsole=netconsole,
     )
 
-    remote_kvm = kvm_host is not None and arch == "x86_64"
+    remote_kvm = kvm_host is not None
     eff_accel = accel or remote_kvm
     if arch == "x86_64" and x86_v2:
         cpu = "Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid"
@@ -490,6 +496,16 @@ def run_qemu(
             "virtio-net-pci,netdev=net0,disable-legacy=on",
         ]
     usb_args: list[str] = []
+    blk_args: list[str] = []
+    if usb_rootfs:
+        usb_disk_path = disk_path
+    else:
+        blk_args += [
+            "-drive",
+            f"id=disk0,file={disk_path},format=raw,if=none",
+            "-device",
+            "virtio-blk-pci,drive=disk0,disable-legacy=on",
+        ]
     if usb_disk_path is not None or usb_net:
         usb_args += ["-device", "qemu-xhci,id=xhci"]
         if usb_disk_path is not None:
@@ -530,10 +546,7 @@ def run_qemu(
         f"if=pflash,format=raw,file={ovmf_code_path},readonly=on",
         "-drive",
         f"if=pflash,format=raw,file={ovmf_vars_path}",
-        "-drive",
-        f"id=disk0,file={disk_path},format=raw,if=none",
-        "-device",
-        "virtio-blk-pci,drive=disk0,disable-legacy=on",
+        *blk_args,
         *net_args,
         *usb_args,
         "-nographic",
@@ -645,6 +658,8 @@ def main() -> int:
     parser.add_argument("--usb-storage", type=Path, default=None, help="Attach a raw disk image via qemu-xhci + usb-storage")
     parser.add_argument("--usb-net", action="store_true", help="Attach a CDC-ECM USB Ethernet adapter via qemu-xhci + usb-net")
     parser.add_argument("--no-virtio-net", action="store_true", help="Omit virtio-net-pci (use USB NIC or loopback instead)")
+    parser.add_argument("--usb-rootfs", action="store_true", help="Attach root ext2 disk over qemu-xhci + usb-storage instead of virtio-blk-pci")
+    parser.add_argument("--netconsole", type=str, default=None, help="Stream kernel/console logs over UDP to IP:PORT (e.g. 10.0.2.2:16666)")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
@@ -682,6 +697,8 @@ def main() -> int:
         usb_storage=args.usb_storage,
         usb_net=args.usb_net,
         no_virtio_net=args.no_virtio_net,
+        usb_rootfs=args.usb_rootfs,
+        netconsole=args.netconsole,
     )
 
 

@@ -89,8 +89,11 @@ fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
 
 /// Parse ACPI MCFG + MADT tables to discover PCIe ECAM base and per-CPU hardware LAPIC IDs
 /// (critical on bare-metal platforms with non-contiguous APIC IDs such as `0, 2, 4, 6`).
-fn discover_acpi_platform(rsdp_phys: u64) -> (Option<u64>, [u32; 8]) {
-    let mut lapic_ids = [0, 1, 2, 3, 4, 5, 6, 7];
+fn discover_acpi_platform(rsdp_phys: u64) -> (Option<u64>, [u32; 64]) {
+    let mut lapic_ids = [0u32; 64];
+    for (i, slot) in lapic_ids.iter_mut().enumerate() {
+        *slot = i as u32;
+    }
     if rsdp_phys == 0 {
         return (None, lapic_ids);
     }
@@ -282,6 +285,7 @@ fn virtio_cfg(dev: &DiscoveredVirtioDev, irq_num: u32, cpu: u32, use_msix: bool)
         isr_off: dev.isr.offset,
         device_cfg_off: dev.device_cfg.offset,
         use_msix: if use_msix { 1 } else { 0 },
+        ..Default::default()
     }
 }
 
@@ -408,7 +412,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut pci_table = String::new();
     let mut ecam_mapped_va = 0u64;
     let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
-    let hw_lapic = |cpu: u32| lapic_ids[(cpu as usize).min(7)];
+    let hw_lapic = |cpu: u32| lapic_ids[(cpu as usize).min(63)];
     if let Some(ecam_phys) = ecam_opt {
         const ECAM_BUSES: u8 = 4; // Buses 0..=4 (5 MiB)
         let ecam_bytes = ((ECAM_BUSES as u64) + 1) * 1024 * 1024;
@@ -519,18 +523,33 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 && d.bar_phys[0] != 0
                 && xhci_dev.is_none()
             {
-                uprintln!(
-                    "[init] PCIe {:02x}:{:02x}.{} USB xHCI ({:#06x}:{:#06x}) BAR0={:#x} MSI={:#x} MSI-X={:#x}",
-                    d.bus,
-                    d.dev,
-                    d.func,
-                    d.vendor_id,
-                    d.device_id,
-                    d.bar_phys[0],
-                    d.msi_cap_off,
-                    d.msix_cap_off
-                );
-                xhci_dev = Some(*d);
+                let dbc_active_bar = if info.serial_kind == corgos_abi::boot::SERIAL_XHCI_DBC {
+                    align_down(info.serial_base, 65536)
+                } else {
+                    0
+                };
+                if dbc_active_bar != 0 && align_down(d.bar_phys[0], 65536) == dbc_active_bar {
+                    uprintln!(
+                        "[init] PCIe {:02x}:{:02x}.{} USB xHCI BAR0={:#x} reserved for kernel USB3 DbC console; skipping xhcid",
+                        d.bus,
+                        d.dev,
+                        d.func,
+                        d.bar_phys[0]
+                    );
+                } else {
+                    uprintln!(
+                        "[init] PCIe {:02x}:{:02x}.{} USB xHCI ({:#06x}:{:#06x}) BAR0={:#x} MSI={:#x} MSI-X={:#x}",
+                        d.bus,
+                        d.dev,
+                        d.func,
+                        d.vendor_id,
+                        d.device_id,
+                        d.bar_phys[0],
+                        d.msi_cap_off,
+                        d.msix_cap_off
+                    );
+                    xhci_dev = Some(*d);
+                }
             }
         }
     }
@@ -911,6 +930,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         usb_blk_ep = uep;
     }
 
+    net_cfg.netconsole_ip = info.netconsole_ip;
+    net_cfg.netconsole_port = info.netconsole_port;
     let clock_ctrl = sys::cap_create(CapKind::ClockControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint clock ctrl");
     spawn_server_from_initrd(
@@ -923,6 +944,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (net_irq_cap, SLOT_HW_IRQ),
             (wake_sig, SLOT_WAKE_NOTIF),
             (clock_ctrl, SLOT_CLOCK_CTRL),
+            (CAP_PERF_READER, CAP_PERF_READER),
             (nic0_caps.0, SLOT_NIC0_SHM),
             (nic0_caps.1, SLOT_NIC0_RX_NOTIF),
             (nic0_caps.2, SLOT_NIC0_TX_NOTIF),

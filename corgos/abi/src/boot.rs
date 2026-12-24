@@ -104,6 +104,11 @@ pub struct BootInfo {
     pub boot_flags: u32,
     pub watchdog_sec: u32,
     pub auto_reboot_sec: u32,
+    /// Optional UDP netconsole destination IPv4 (big-endian; `0` = disabled).
+    pub netconsole_ip: u32,
+    /// Optional UDP netconsole destination port (host byte order; default `6666`).
+    pub netconsole_port: u16,
+    pub _netconsole_pad: u16,
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 
@@ -116,5 +121,58 @@ impl BootInfo {
                 || self.arch == ARCH_AARCH64_V8_4)
             && self.hhdm_offset == crate::vm::KERNEL_HHDM_BASE
             && (self.mem_region_count as usize) <= MAX_BOOT_MEM_REGIONS
+    }
+}
+
+/// Parse an IPv4 endpoint `"a.b.c.d"` or `"a.b.c.d:port"` into `(ipv4_be, port)`.
+pub fn parse_ipv4_port(spec: &str, default_port: u16) -> Option<(u32, u16)> {
+    let s = spec.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    let (ip_str, port) = match s.split_once(':') {
+        Some((ip, p)) => {
+            let port = p.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (ip, port)
+        }
+        None => (s, default_port),
+    };
+    let mut octets = [0u8; 4];
+    let mut parts = ip_str.split('.');
+    for slot in &mut octets {
+        let tok = parts.next()?;
+        *slot = tok.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let ip_be = u32::from_be_bytes(octets);
+    if ip_be == 0 {
+        return None;
+    }
+    Some((ip_be, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ipv4_port() {
+        assert_eq!(
+            parse_ipv4_port("192.168.1.10:6666", 6666),
+            Some((u32::from_be_bytes([192, 168, 1, 10]), 6666))
+        );
+        assert_eq!(
+            parse_ipv4_port("\"10.0.2.2\"", 6666),
+            Some((u32::from_be_bytes([10, 0, 2, 2]), 6666))
+        );
+        assert_eq!(parse_ipv4_port("0.0.0.0:6666", 6666), None);
+        assert_eq!(parse_ipv4_port("192.168.1.1:0", 6666), None);
+        assert_eq!(parse_ipv4_port("192.168.1", 6666), None);
+        assert_eq!(parse_ipv4_port("192.168.1.1.2:6666", 6666), None);
     }
 }

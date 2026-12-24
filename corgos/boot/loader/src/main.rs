@@ -21,9 +21,10 @@ use core::arch::asm;
 use core::num::NonZero;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
-    BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4, ARCH_X86_64_V2, ARCH_X86_64_V3,
-    BOOT_FLAG_GDB_WAIT, BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_INFO_MAGIC,
-    BOOT_INFO_VERSION, MAX_BOOT_MEM_REGIONS, SERIAL_PL011_MMIO, SERIAL_UART16550_IO,
+    parse_ipv4_port, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4, ARCH_X86_64_V2,
+    ARCH_X86_64_V3, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC,
+    BOOT_INFO_MAGIC, BOOT_INFO_VERSION, MAX_BOOT_MEM_REGIONS, SERIAL_NONE, SERIAL_PL011_MMIO,
+    SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
 };
 use corgos_abi::time::{civil_to_unix_secs, ClockSource, FALLBACK_UNIX_SECS, MIN_VALID_RTC_SECS};
 use corgos_abi::vm::{align_up, phys_to_hhdm, KERNEL_HHDM_BASE, MAX_PHYS_MEMORY, PAGE_SIZE};
@@ -78,6 +79,7 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                 b"null" => config.log_device = LogDevice::Null,
                 b"com1" => config.log_device = LogDevice::Com1,
                 b"com2" => config.log_device = LogDevice::Com2,
+                b"dbc" => config.log_device = LogDevice::Dbc,
                 b"stdout" => config.log_device = LogDevice::StdOut,
                 _ => {
                     if let Some(rest) = value.strip_prefix(b"pl011@") {
@@ -126,6 +128,14 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                         if sec > 0 {
                             config.auto_reboot_seconds = Some(sec);
                         }
+                    }
+                }
+            }
+            b"netconsole" => {
+                if let Ok(s) = core::str::from_utf8(value) {
+                    if let Some((ip_be, port)) = parse_ipv4_port(s, 6666) {
+                        config.netconsole_ip = ip_be;
+                        config.netconsole_port = port;
                     }
                 }
             }
@@ -322,6 +332,8 @@ fn serial_descriptor(cfg: &BootLoaderConfig) -> (u32, u64, u32) {
     match cfg.log_device {
         LogDevice::Com1 => (SERIAL_UART16550_IO, 0x3F8, 4),
         LogDevice::Com2 => (SERIAL_UART16550_IO, 0x2F8, 3),
+        LogDevice::Dbc => (SERIAL_XHCI_DBC, 0, 0),
+        LogDevice::Null => (SERIAL_NONE, 0, 0),
         LogDevice::Pl011(addr) => (SERIAL_PL011_MMIO, addr, 33),
         _ => {
             #[cfg(target_arch = "x86_64")]
@@ -668,6 +680,9 @@ fn main() -> Status {
         boot_flags,
         watchdog_sec: config.watchdog_seconds.unwrap_or(0) as u32,
         auto_reboot_sec: config.auto_reboot_seconds.unwrap_or(0) as u32,
+        netconsole_ip: config.netconsole_ip,
+        netconsole_port: config.netconsole_port,
+        _netconsole_pad: 0,
         mem_regions: regions,
     };
     // SAFETY: `boot_info_phys` is a freshly allocated, 4 KiB-aligned buffer sized for `BootInfo`.

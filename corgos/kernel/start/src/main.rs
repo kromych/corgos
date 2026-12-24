@@ -89,6 +89,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     let boot_info = unsafe { *boot_info_ptr };
     assert!(boot_info.validate(), "Invalid BootInfo magic/version");
 
+    arch::init_bsp_early();
     console::init(boot_info.serial_kind, boot_info.serial_base);
     kprintln!(
         "\n=== CorgOS Upper-Half Microkernel ({}) ===",

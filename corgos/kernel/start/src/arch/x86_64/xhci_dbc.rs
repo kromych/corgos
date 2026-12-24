@@ -23,6 +23,7 @@ struct DbcState {
     rx_head: usize,
     rx_tail: usize,
     rx_armed: bool,
+    boot_replayed: bool,
 }
 
 // SAFETY: `DbcState` is exclusively accessed through `XHCI_DBC: Mutex<Option<DbcState>>`.
@@ -80,77 +81,131 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
     let ecam_phys = platform.ecams[0].base_phys;
     let ecam_va = KERNEL_MMIO_BASE + ecam_phys;
 
-    for dev in 0..32u8 {
-        for func in 0..8u8 {
-            let id = ecam_read32(ecam_va, 0, dev, func, 0x00);
-            if (id & 0xFFFF) == 0xFFFF {
-                if func == 0 {
-                    break;
+    for bus in 0..=4u8 {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let id = ecam_read32(ecam_va, bus, dev, func, 0x00);
+                if (id & 0xFFFF) == 0xFFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                let class_reg = ecam_read32(ecam_va, bus, dev, func, 0x08);
+                let class = ((class_reg >> 24) & 0xFF) as u8;
+                let subclass = ((class_reg >> 16) & 0xFF) as u8;
+                let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+                if class != PCI_CLASS_SERIAL_BUS
+                    || subclass != PCI_SUBCLASS_USB
+                    || prog_if != PCI_PROGIF_XHCI
+                {
+                    continue;
+                }
+
+                // Enable Memory Space + Bus Master on the xHCI controller.
+                let cmd = (ecam_read32(ecam_va, bus, dev, func, 0x04) & 0xFFFF) as u16;
+                ecam_write16(ecam_va, bus, dev, func, 0x04, cmd | 0x0006);
+
+                let bar0_lo = ecam_read32(ecam_va, bus, dev, func, 0x10);
+                let is_64 = ((bar0_lo >> 1) & 0x3) == 2;
+                let bar0_hi = if is_64 {
+                    ecam_read32(ecam_va, bus, dev, func, 0x14) as u64
+                } else {
+                    0
+                };
+                let bar_phys = ((bar0_lo & !0xF) as u64) | (bar0_hi << 32);
+                // Match bootloader's `KERNEL_MMIO_BASE` map: up to 512 GiB when 1 GiB pages are active, else 4 GiB.
+                let max_mmio = {
+                    let mut ext_edx: u32;
+                    // SAFETY: `cpuid` leaf `0x8000_0001` is read-only; `rbx` is preserved around the instruction.
+                    unsafe {
+                        core::arch::asm!(
+                            "push rbx",
+                            "cpuid",
+                            "pop rbx",
+                            inout("eax") 0x8000_0001u32 => _,
+                            inout("ecx") 0u32 => _,
+                            lateout("edx") ext_edx,
+                            options(preserves_flags),
+                        );
+                    }
+                    if (ext_edx & (1 << 26)) != 0 {
+                        512u64 << 30
+                    } else {
+                        4u64 << 30
+                    }
+                };
+                if bar_phys == 0 || bar_phys.saturating_add(65536) > max_mmio {
+                    continue;
+                }
+
+                // SAFETY: `bar_phys` is the validated PCIe BAR0 of the xHCI controller mapped uncached under `KERNEL_MMIO_BASE`.
+                let mmio = unsafe { RawMmio::new((KERNEL_MMIO_BASE + bar_phys) as usize, 65536) };
+                let Some(caps) = probe_xhci_caps(&mmio) else {
+                    continue;
+                };
+                let Some(dbc_offset) = caps.dbc_offset else {
+                    continue;
+                };
+
+                let dma_pages = DMA_BYTES / 4096;
+                let arena_pa = phys::alloc_contiguous_zeroed(dma_pages)?;
+                let arena_va = phys_to_hhdm(arena_pa) as usize;
+                // SAFETY: `arena_pa`/`arena_va` is a freshly allocated, zeroed, 4 KiB-aligned `DMA_BYTES`
+                // contiguous allocation owned exclusively by `DbcState` in `XHCI_DBC`.
+                let dbc = unsafe { XhciDbc::init(&mmio, dbc_offset, arena_va, arena_pa) };
+
+                *XHCI_DBC.lock() = Some(DbcState {
+                    mmio,
+                    dbc,
+                    bar_phys,
+                    dbc_offset,
+                    rx_fifo: [0; 512],
+                    rx_head: 0,
+                    rx_tail: 0,
+                    rx_armed: false,
+                    boot_replayed: false,
+                });
+                return Some((bar_phys, dbc_offset));
             }
-            let class_reg = ecam_read32(ecam_va, 0, dev, func, 0x08);
-            let class = ((class_reg >> 24) & 0xFF) as u8;
-            let subclass = ((class_reg >> 16) & 0xFF) as u8;
-            let prog_if = ((class_reg >> 8) & 0xFF) as u8;
-            if class != PCI_CLASS_SERIAL_BUS
-                || subclass != PCI_SUBCLASS_USB
-                || prog_if != PCI_PROGIF_XHCI
-            {
-                continue;
-            }
-
-            // Enable Memory Space + Bus Master on the xHCI controller.
-            let cmd = (ecam_read32(ecam_va, 0, dev, func, 0x04) & 0xFFFF) as u16;
-            ecam_write16(ecam_va, 0, dev, func, 0x04, cmd | 0x0006);
-
-            let bar0_lo = ecam_read32(ecam_va, 0, dev, func, 0x10);
-            let is_64 = ((bar0_lo >> 1) & 0x3) == 2;
-            let bar0_hi = if is_64 {
-                ecam_read32(ecam_va, 0, dev, func, 0x14) as u64
-            } else {
-                0
-            };
-            let bar_phys = ((bar0_lo & !0xF) as u64) | (bar0_hi << 32);
-            if bar_phys == 0 || bar_phys >= (1u64 << 40) {
-                continue;
-            }
-
-            // SAFETY: `bar_phys` is the validated PCIe BAR0 of the xHCI controller mapped uncached under `KERNEL_MMIO_BASE`.
-            let mmio = unsafe { RawMmio::new((KERNEL_MMIO_BASE + bar_phys) as usize, 65536) };
-            let Some(caps) = probe_xhci_caps(&mmio) else {
-                continue;
-            };
-            let Some(dbc_offset) = caps.dbc_offset else {
-                continue;
-            };
-
-            let dma_pages = DMA_BYTES / 4096;
-            let arena_pa = phys::alloc_contiguous_zeroed(dma_pages)?;
-            let arena_va = phys_to_hhdm(arena_pa) as usize;
-            // SAFETY: `arena_pa`/`arena_va` is a freshly allocated, zeroed, 4 KiB-aligned `DMA_BYTES`
-            // contiguous allocation owned exclusively by `DbcState` in `XHCI_DBC`.
-            let dbc = unsafe { XhciDbc::init(&mmio, dbc_offset, arena_va, arena_pa) };
-
-            *XHCI_DBC.lock() = Some(DbcState {
-                mmio,
-                dbc,
-                bar_phys,
-                dbc_offset,
-                rx_fifo: [0; 512],
-                rx_head: 0,
-                rx_tail: 0,
-                rx_armed: false,
-            });
-            return Some((bar_phys, dbc_offset));
         }
     }
     None
 }
 
+pub fn write_console_bytes(bytes: &[u8]) {
+    if let Some(mut guard) = XHCI_DBC.try_lock() {
+        if let Some(ref mut st) = *guard {
+            if !st.boot_replayed && st.dbc.is_connected(&st.mmio) {
+                // Replay retained early-boot log lines captured before the host enumerated DbC.
+                let mut cur = 0u64;
+                let mut tmp = [0u8; 512];
+                let mut replayed = false;
+                for _ in 0..128 {
+                    let (n, next) = crate::console::read_log_nonblocking(cur, &mut tmp);
+                    if n == 0 {
+                        break;
+                    }
+                    replayed = true;
+                    let _ = st.dbc.write_bytes(&st.mmio, &tmp[..n]);
+                    let _ = st.dbc.drain_events(&st.mmio, |_| {});
+                    cur = next;
+                }
+                if replayed {
+                    st.boot_replayed = true;
+                    return;
+                }
+            }
+            let _ = st.dbc.write_bytes(&st.mmio, bytes);
+            let _ = st.dbc.drain_events(&st.mmio, |_| {});
+        }
+    }
+}
+
 pub fn write_bytes(bytes: &[u8]) {
     if let Some(mut guard) = XHCI_DBC.try_lock() {
         if let Some(ref mut st) = *guard {
+            st.boot_replayed = true;
             let _ = st.dbc.write_bytes(&st.mmio, bytes);
             let _ = st.dbc.drain_events(&st.mmio, |_| {});
         }

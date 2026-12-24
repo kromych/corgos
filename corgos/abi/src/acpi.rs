@@ -104,6 +104,7 @@ pub struct AcpiPlatformInfo {
     pub psci_compliant: bool,
     pub psci_use_hvc: bool,
     pub pm_timer_port: u32,
+    pub pm1a_evt_blk: u32,
     pub fadt_reset_space: u8,
     pub fadt_reset_val: u8,
     pub fadt_reset_addr: u64,
@@ -135,6 +136,7 @@ impl Default for AcpiPlatformInfo {
             psci_compliant: false,
             psci_use_hvc: false,
             pm_timer_port: 0,
+            pm1a_evt_blk: 0,
             fadt_reset_space: 0,
             fadt_reset_val: 0,
             fadt_reset_addr: 0,
@@ -376,6 +378,9 @@ fn parse_mcfg(table: &[u8], out: &mut AcpiPlatformInfo) {
 }
 
 fn parse_fadt(table: &[u8], out: &mut AcpiPlatformInfo) {
+    if table.len() >= 60 {
+        out.pm1a_evt_blk = read_u32_le(table, 56);
+    }
     if table.len() >= 80 {
         out.pm_timer_port = read_u32_le(table, 76);
     }

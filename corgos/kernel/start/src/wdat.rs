@@ -5,7 +5,7 @@
 //! explicit `reboot` requests, pulses the ACPI `FADT` reset register (for example
 //! Intel PCH port `0xCF9` value `0x06`) with legacy 8042 and triple-fault fallbacks.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicU64, Ordering};
 use corgos_abi::acpi::{
     AcpiPlatformInfo, AcpiWdatInfo, WDAT_ACTION_RESET, WDAT_ACTION_SET_COUNTDOWN,
     WDAT_ACTION_SET_RUNNING, WDAT_ACTION_SET_STATUS, WDAT_ACTION_SET_STOPPED,
@@ -39,6 +39,7 @@ static WDAT_STATE: Mutex<AcpiWdatInfo> = Mutex::new(AcpiWdatInfo {
     }; corgos_abi::acpi::MAX_WDAT_ENTRIES],
 });
 static WDAT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OC_WDT_PORT: AtomicU16 = AtomicU16::new(0);
 static AUTO_REBOOT_NS: AtomicU64 = AtomicU64::new(0);
 static FADT_RESET_SPACE: AtomicU8 = AtomicU8::new(0);
 static FADT_RESET_VAL: AtomicU8 = AtomicU8::new(0);
@@ -106,7 +107,57 @@ fn exec_action(wdat: &AcpiWdatInfo, action: u8, countdown: u32) {
 #[cfg(not(target_arch = "x86_64"))]
 fn exec_action(_wdat: &AcpiWdatInfo, _action: u8, _countdown: u32) {}
 
-/// Record ACPI `WDAT` and `FADT` reset metadata; re-arm `WDAT` if `watchdog_sec > 0`.
+#[cfg(target_arch = "x86_64")]
+const INTEL_OC_WDT_TOV_MASK: u32 = 0x3FF;
+#[cfg(target_arch = "x86_64")]
+const INTEL_OC_WDT_CTL_LCK: u32 = 1 << 12;
+#[cfg(target_arch = "x86_64")]
+const INTEL_OC_WDT_EN: u32 = 1 << 14;
+#[cfg(target_arch = "x86_64")]
+const INTEL_OC_WDT_RLD: u32 = 1 << 31;
+
+/// Probe and arm the Intel Overclocking Watchdog (`INT3F0D` at `PM1a_EVT_BLK + 0x54`) when
+/// ACPI `WDAT` is absent (such as on Intel 100/200/300-series Z370 desktops like Dell XPS 8930).
+#[cfg(target_arch = "x86_64")]
+fn try_init_intel_oc_wdt(pm1a_evt_blk: u32, watchdog_sec: u32) -> bool {
+    use core::arch::asm;
+    if pm1a_evt_blk == 0 || pm1a_evt_blk + 0x54 > 0xFFFF {
+        return false;
+    }
+    let port = (pm1a_evt_blk + 0x54) as u16;
+    let tov = watchdog_sec.clamp(2, 1024) - 1;
+    // SAFETY: Probing Intel PCH `OC_WDT_CTL` I/O port derived from ACPI FADT `PM1a_EVT_BLK + 0x54`
+    // in Ring 0; floating I/O buses read `0xFFFF_FFFF` and are rejected without side effects.
+    unsafe {
+        let mut cur: u32;
+        asm!("in eax, dx", out("eax") cur, in("dx") port, options(nomem, nostack));
+        if cur == 0xFFFF_FFFF || (cur & INTEL_OC_WDT_CTL_LCK) != 0 {
+            return false;
+        }
+        let next = (cur & !INTEL_OC_WDT_TOV_MASK) | tov;
+        asm!("out dx, eax", in("dx") port, in("eax") next, options(nomem, nostack));
+        let mut verify: u32;
+        asm!("in eax, dx", out("eax") verify, in("dx") port, options(nomem, nostack));
+        if (verify & INTEL_OC_WDT_TOV_MASK) != tov {
+            return false;
+        }
+        let armed = (verify & !INTEL_OC_WDT_TOV_MASK) | tov | INTEL_OC_WDT_EN | INTEL_OC_WDT_RLD;
+        asm!("out dx, eax", in("dx") port, in("eax") armed, options(nomem, nostack));
+    }
+    OC_WDT_PORT.store(port, Ordering::Release);
+    crate::kprintln!(
+        "[wdat] Intel OC hardware watchdog active @ port {port:#06x}: {}s",
+        tov + 1
+    );
+    true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn try_init_intel_oc_wdt(_pm1a_evt_blk: u32, _watchdog_sec: u32) -> bool {
+    false
+}
+
+/// Record ACPI `WDAT` and `FADT` reset metadata; re-arm `WDAT` (or Intel OC WDT) if `watchdog_sec > 0`.
 pub fn init(platform: &AcpiPlatformInfo, watchdog_sec: u32, auto_reboot_sec: u32) {
     FADT_RESET_SPACE.store(platform.fadt_reset_space, Ordering::Release);
     FADT_RESET_VAL.store(platform.fadt_reset_val, Ordering::Release);
@@ -117,6 +168,9 @@ pub fn init(platform: &AcpiPlatformInfo, watchdog_sec: u32, auto_reboot_sec: u32
     }
 
     if !platform.wdat.present || platform.wdat.timer_period_ms == 0 {
+        if watchdog_sec > 0 {
+            let _ = try_init_intel_oc_wdt(platform.pm1a_evt_blk, watchdog_sec);
+        }
         return;
     }
     *WDAT_STATE.lock() = platform.wdat;
@@ -147,6 +201,21 @@ pub fn ping() {
         AUTO_REBOOT_NS.store(0, Ordering::Release);
         crate::kprintln!("\n[wdat] auto_reboot_sec limit reached; triggering hardware reset...");
         hardware_reset();
+    }
+    let oc_port = OC_WDT_PORT.load(Ordering::Relaxed);
+    if oc_port != 0 {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `oc_port` was validated and armed during `try_init_intel_oc_wdt`.
+        unsafe {
+            let mut v: u32;
+            core::arch::asm!("in eax, dx", out("eax") v, in("dx") oc_port, options(nomem, nostack));
+            core::arch::asm!(
+                "out dx, eax",
+                in("dx") oc_port,
+                in("eax") (v | INTEL_OC_WDT_RLD),
+                options(nomem, nostack)
+            );
+        }
     }
     if !WDAT_ACTIVE.load(Ordering::Relaxed) {
         return;

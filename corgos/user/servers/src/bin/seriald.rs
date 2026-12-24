@@ -243,7 +243,7 @@ impl SerialHw {
         if self.kind == SERIAL_UART16550_IO {
             // Drain pending 16550A IIR interrupt latches (bounded) and pulse `IER` low -> active.
             // On bare-metal x86_64 edge-triggered ISA IRQs (such as COM2 IRQ 3), toggling `IER`
-            // forces the UART's `INTR` pin low and cleanly generates a fresh rising edge if any
+            // forces the UART's `INTR` pin low and generates a fresh rising edge if any
             // RX byte or TX-empty condition became pending while the IOAPIC pin was masked.
             for _ in 0..16 {
                 let iir = sys::ioport_in(SLOT_HW_REG, 2, 1);
@@ -532,10 +532,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 2. Service IPC requests (`SerialWrite`, `SerialRead`, `SerialSetMode`):
         if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
                 let op = msg.tag;
                 if op == PosixOp::SerialWrite as u64 {
                     let len = (msg.words[0] as usize).min(4096);
+                    let mirror_debug = cfg.hw_present == 0;
                     if msg.cap_count > 0 && len > 0 {
                         let shm = msg.caps[0];
                         if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
@@ -543,7 +544,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             let src = unsafe {
                                 core::slice::from_raw_parts(scratch_va as *const u8, len)
                             };
-                            tty.enqueue_tx(src);
+                            if mirror_debug {
+                                let mut off = 0usize;
+                                while off < src.len() {
+                                    let chunk = (src.len() - off).min(512);
+                                    sys::debug_write(&src[off..off + chunk]);
+                                    off += chunk;
+                                }
+                            } else {
+                                tty.enqueue_tx(src);
+                            }
                             let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
                         }
                         let _ = sys::cap_delete(shm);
@@ -554,7 +564,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             inline[w * 8..(w + 1) * 8]
                                 .copy_from_slice(&msg.words[w + 1].to_le_bytes());
                         }
-                        tty.enqueue_tx(&inline[..len]);
+                        if mirror_debug {
+                            sys::debug_write(&inline[..len]);
+                        } else {
+                            tty.enqueue_tx(&inline[..len]);
+                        }
                     }
                     hw.pump_tx(&mut tty.tx_q);
                     let mut reply = IpcMsg::default();

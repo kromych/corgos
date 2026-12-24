@@ -41,6 +41,10 @@ pub struct BootLoaderConfig {
     pub test_panic: bool,
     /// Optional automatic reboot timeout in seconds for unattended bare-metal testing.
     pub auto_reboot_seconds: Option<usize>,
+    /// Optional UDP netconsole destination IPv4 (big-endian; `0` = disabled).
+    pub netconsole_ip: u32,
+    /// Optional UDP netconsole destination port (default `6666`).
+    pub netconsole_port: u16,
 }
 
 impl Default for BootLoaderConfig {
@@ -56,6 +60,8 @@ impl Default for BootLoaderConfig {
             test_hang: false,
             test_panic: false,
             auto_reboot_seconds: None,
+            netconsole_ip: 0,
+            netconsole_port: 6666,
         }
     }
 }
@@ -156,6 +162,7 @@ pub enum LogDevice {
     StdOut,
     Com1,
     Com2,
+    Dbc,
     Pl011(u64),
 }
 
@@ -199,7 +206,7 @@ pub fn setup_logger(config: &BootLoaderConfig) {
                     stdout_logger()
                 }
             }
-            LogDevice::Null => None,
+            LogDevice::Null | LogDevice::Dbc => None,
         };
 
         BootLogger {

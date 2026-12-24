@@ -76,6 +76,9 @@ pub struct ServerBootConfig {
     pub isr_off: u32,
     pub device_cfg_off: u32,
     pub use_msix: u32,
+    pub netconsole_ip: u32,
+    pub netconsole_port: u16,
+    pub _netconsole_pad: u16,
 }
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
