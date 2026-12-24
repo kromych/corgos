@@ -18,9 +18,28 @@ pub mod gpt;
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};
 
+/// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (64 KiB).
+pub const MAX_BATCH_BLOCKS: usize = 16;
+
 /// 4 KiB-block storage backend trait.
 pub trait BlockDevice {
     fn block_count(&self) -> u64;
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32>;
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32>;
+
+    /// Write `blocks.len()` contiguous 4 KiB blocks starting at `start_blk`.
+    fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        for (i, blk) in blocks.iter().enumerate() {
+            self.write_block(start_blk.wrapping_add(i as u32), blk)?;
+        }
+        Ok(())
+    }
+
+    /// Read `dst.len()` contiguous 4 KiB blocks starting at `start_blk`.
+    fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        for (i, blk) in dst.iter_mut().enumerate() {
+            self.read_block(start_blk.wrapping_add(i as u32), blk)?;
+        }
+        Ok(())
+    }
 }

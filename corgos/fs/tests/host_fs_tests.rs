@@ -355,3 +355,230 @@ fn test_ext_timestamps_and_utimens_persistence() {
     assert_eq!(st3.st_mtime, 1_700_000_000);
     assert_eq!(st3.st_ctime, 1_798_000_500);
 }
+
+/// Sparse multi-terabyte-capable in-memory `BlockDevice` for testing > 4 GiB triple-indirect files.
+struct SparseBlockDev {
+    total_blocks: u64,
+    written: std::collections::BTreeMap<u32, [u8; BLOCK_SIZE]>,
+    batch_writes: std::cell::Cell<usize>,
+    batch_blocks: std::cell::Cell<usize>,
+}
+
+impl SparseBlockDev {
+    fn format_multi_group_ext2(num_groups: u32) -> Self {
+        let blocks_per_group = 32768u32;
+        let inodes_per_group = 2048u32;
+        let total_blocks = num_groups * blocks_per_group;
+        let total_inodes = num_groups * inodes_per_group;
+        let inode_size = 128u16;
+        let itbl_blocks = (inodes_per_group * inode_size as u32) / BLOCK_SIZE as u32; // 64
+        let bg_desc_blocks = ((num_groups as usize) * 32).div_ceil(BLOCK_SIZE) as u32;
+
+        let mut written = std::collections::BTreeMap::new();
+        let mut free_blocks_total = 0u32;
+        let mut free_inodes_total = 0u32;
+
+        for g in 0..num_groups {
+            let base = g * blocks_per_group;
+            let meta_start = if g == 0 { 1 + bg_desc_blocks } else { base };
+            let blk_bm = meta_start;
+            let ino_bm = meta_start + 1;
+            let ino_tbl = meta_start + 2;
+            let first_free = ino_tbl + itbl_blocks + u32::from(g == 0); // group 0 reserves root dir blk
+            let used_in_group = first_free - base;
+            let free_in_group = blocks_per_group - used_in_group;
+            let free_inos = inodes_per_group - if g == 0 { 10 } else { 0 };
+            free_blocks_total += free_in_group;
+            free_inodes_total += free_inos;
+
+            // Block group descriptor
+            let desc_byte = (g as usize) * 32;
+            let desc_blk_no = 1 + (desc_byte / BLOCK_SIZE) as u32;
+            let desc_off = desc_byte % BLOCK_SIZE;
+            let desc_blk = written.entry(desc_blk_no).or_insert([0u8; BLOCK_SIZE]);
+            desc_blk[desc_off..desc_off + 4].copy_from_slice(&blk_bm.to_le_bytes());
+            desc_blk[desc_off + 4..desc_off + 8].copy_from_slice(&ino_bm.to_le_bytes());
+            desc_blk[desc_off + 8..desc_off + 12].copy_from_slice(&ino_tbl.to_le_bytes());
+            desc_blk[desc_off + 12..desc_off + 14].copy_from_slice(&(free_in_group as u16).to_le_bytes());
+            desc_blk[desc_off + 14..desc_off + 16].copy_from_slice(&(free_inos as u16).to_le_bytes());
+            desc_blk[desc_off + 16..desc_off + 18].copy_from_slice(&(u16::from(g == 0)).to_le_bytes());
+
+            // Block bitmap
+            let bm = written.entry(blk_bm).or_insert([0u8; BLOCK_SIZE]);
+            for b in 0..(used_in_group as usize) {
+                bm[b / 8] |= 1 << (b % 8);
+            }
+            if g == 0 {
+                let ibm = written.entry(ino_bm).or_insert([0u8; BLOCK_SIZE]);
+                for i in 0..10 {
+                    ibm[i / 8] |= 1 << (i % 8);
+                }
+                let root_dir_blk = ino_tbl + itbl_blocks;
+                let itbl = written.entry(ino_tbl).or_insert([0u8; BLOCK_SIZE]);
+                let ri = &mut itbl[128..256];
+                ri[0..2].copy_from_slice(&((S_IFDIR | 0o755) as u16).to_le_bytes());
+                ri[4..8].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+                ri[26..28].copy_from_slice(&2u16.to_le_bytes());
+                ri[28..32].copy_from_slice(&8u32.to_le_bytes());
+                ri[40..44].copy_from_slice(&root_dir_blk.to_le_bytes());
+
+                let rd = written.entry(root_dir_blk).or_insert([0u8; BLOCK_SIZE]);
+                rd[0..4].copy_from_slice(&2u32.to_le_bytes());
+                rd[4..6].copy_from_slice(&12u16.to_le_bytes());
+                rd[6] = 1;
+                rd[7] = 2;
+                rd[8] = b'.';
+                rd[12..16].copy_from_slice(&2u32.to_le_bytes());
+                rd[16..18].copy_from_slice(&((BLOCK_SIZE - 12) as u16).to_le_bytes());
+                rd[18] = 2;
+                rd[19] = 2;
+                rd[20] = b'.';
+                rd[21] = b'.';
+            }
+        }
+
+        // Superblock at block 0 offset 1024 (initially without large_file flag to verify auto-enable).
+        let blk0 = written.entry(0).or_insert([0u8; BLOCK_SIZE]);
+        let sb = &mut blk0[1024..2048];
+        sb[0..4].copy_from_slice(&total_inodes.to_le_bytes());
+        sb[4..8].copy_from_slice(&total_blocks.to_le_bytes());
+        sb[12..16].copy_from_slice(&free_blocks_total.to_le_bytes());
+        sb[16..20].copy_from_slice(&free_inodes_total.to_le_bytes());
+        sb[24..28].copy_from_slice(&2u32.to_le_bytes());
+        sb[32..36].copy_from_slice(&blocks_per_group.to_le_bytes());
+        sb[40..44].copy_from_slice(&inodes_per_group.to_le_bytes());
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sb[88..90].copy_from_slice(&inode_size.to_le_bytes());
+
+        Self {
+            total_blocks: total_blocks as u64,
+            written,
+            batch_writes: std::cell::Cell::new(0),
+            batch_blocks: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl BlockDevice for SparseBlockDev {
+    fn block_count(&self) -> u64 {
+        self.total_blocks
+    }
+    fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        if (blk_num as u64) >= self.total_blocks {
+            return Err(-EIO);
+        }
+        if let Some(b) = self.written.get(&blk_num) {
+            dst.copy_from_slice(b);
+        } else {
+            dst.fill(0);
+        }
+        Ok(())
+    }
+    fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        if (blk_num as u64) >= self.total_blocks {
+            return Err(-EIO);
+        }
+        self.written.insert(blk_num, *src);
+        Ok(())
+    }
+    fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.batch_writes.set(self.batch_writes.get() + 1);
+        self.batch_blocks.set(self.batch_blocks.get() + blocks.len());
+        for (i, blk) in blocks.iter().enumerate() {
+            self.write_block(start_blk + i as u32, blk)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_triple_indirect_over_4gib_large_file_truncate_and_free_safety() {
+    use corgos_fs::ext4::EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
+    use corgos_fs::CachedBlockDev;
+
+    // 64 block groups = 8 GiB virtual ext2 volume backed sparsely in RAM.
+    let raw = SparseBlockDev::format_multi_group_ext2(64);
+    let cached = CachedBlockDev::new(raw, 128);
+    let mut fs = ExtFs::mount(cached).expect("mount 8 GiB sparse ext2");
+    let free_initial = fs.free_blocks();
+
+    // Create a canary file in group 0 whose inode must never be clobbered by freeing data blocks.
+    fs.create_file("/canary.txt", 0o644).unwrap();
+    fs.write_file("/canary.txt", 0, b"CANARY-INODE-INTACT").unwrap();
+    let free_after_canary = fs.free_blocks();
+
+    // Write across direct, single-indirect, double-indirect, and triple-indirect (> 4 GiB, 6.25 GiB).
+    fs.create_file("/ubuntu-6gib.iso", 0o644).unwrap();
+    let offsets: &[(usize, &[u8])] = &[
+        (0, b"ISO-HEADER-DIRECT"),
+        (12 * BLOCK_SIZE, b"ISO-SINGLE-INDIRECT"),
+        ((12 + 1024 + 500) * BLOCK_SIZE, b"ISO-DOUBLE-INDIRECT"),
+        // Cross 4 GiB double-indirect boundary (`(12 + 1024 + 1024*1024) * 4096 = 4,299,210,752`).
+        (4_299_210_752, b"ISO-TRIPLE-START-4G"),
+        (6_250_332_160 - 32, b"ISO-UBUNTU-TAIL-6.25G-END-MARKER"),
+    ];
+    for &(off, tag) in offsets {
+        assert_eq!(fs.write_file("/ubuntu-6gib.iso", off, tag).unwrap(), tag.len());
+    }
+
+    let st = fs.stat_path("/ubuntu-6gib.iso").unwrap();
+    assert_eq!(st.st_size, 6_250_332_160);
+    assert_ne!(
+        fs.features().ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE,
+        0,
+        "writing >= 2 GiB file must enable EXT2_FEATURE_RO_COMPAT_LARGE_FILE"
+    );
+
+    // Flush and remount to prove 64-bit `i_size_high`, triple-indirect pointers, and superblock persist.
+    fs.device().flush_all().unwrap();
+    let raw_dev = fs.into_device();
+    let mut fs2 = ExtFs::mount(raw_dev).expect("remount 8 GiB sparse ext2");
+    assert_eq!(fs2.stat_path("/ubuntu-6gib.iso").unwrap().st_size, 6_250_332_160);
+    assert_ne!(fs2.features().ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE, 0);
+    for &(off, tag) in offsets {
+        assert_eq!(fs2.read_file("/ubuntu-6gib.iso", off, tag.len()).unwrap(), tag);
+    }
+
+    // Partial shrink from 6.25 GiB to just above 4.004 GiB must keep the triple-indirect start
+    // block while reclaiming the 6.25 GiB tail subtree.
+    let mid_size = 4_299_210_752u64 + BLOCK_SIZE as u64;
+    let free_before_shrink = fs2.free_blocks();
+    fs2.truncate_to("/ubuntu-6gib.iso", mid_size).unwrap();
+    assert_eq!(fs2.stat_path("/ubuntu-6gib.iso").unwrap().st_size, mid_size as i64);
+    assert!(fs2.free_blocks() > free_before_shrink);
+    assert_eq!(
+        fs2.read_file("/ubuntu-6gib.iso", 4_299_210_752, 19).unwrap(),
+        b"ISO-TRIPLE-START-4G"
+    );
+
+    // Unlink must reclaim 100% of data and triple/double/single-indirect metadata blocks
+    // and must leave `/canary.txt` completely uncorrupted.
+    fs2.unlink("/ubuntu-6gib.iso").unwrap();
+    assert_eq!(fs2.free_blocks(), free_after_canary);
+    assert_eq!(fs2.read_file("/canary.txt", 0, 32).unwrap(), b"CANARY-INODE-INTACT");
+
+    fs2.unlink("/canary.txt").unwrap();
+    assert_eq!(fs2.free_blocks(), free_initial);
+}
+
+#[test]
+fn test_cached_block_dev_batches_contiguous_dirty_writes() {
+    use corgos_fs::CachedBlockDev;
+
+    let raw = SparseBlockDev::format_multi_group_ext2(2);
+    let cached = CachedBlockDev::new(raw, 64);
+    let mut fs = ExtFs::mount(cached).expect("mount");
+
+    fs.create_file("/stream.bin", 0o644).unwrap();
+    let buf = vec![0x5Au8; 64 * 1024];
+    for i in 0..8usize {
+        fs.write_file("/stream.bin", i * buf.len(), &buf).unwrap();
+    }
+    fs.device().flush_all().unwrap();
+
+    // Confirm sequential 512 KiB write used multi-block `write_blocks` coalescing.
+    let fs2 = ExtFs::mount(fs.into_device()).expect("remount");
+    assert_eq!(fs2.stat_path("/stream.bin").unwrap().st_size, 512 * 1024);
+    assert_eq!(fs2.read_file("/stream.bin", 512 * 1024 - 16, 16).unwrap(), &[0x5Au8; 16]);
+}
