@@ -47,32 +47,107 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             reply.words[0] = st.procs.get(&pid).map_or(0, |p| p.ppid as u64);
         }
         x if x == PosixOp::Fork as u64 => {
-            let child_pid = st.next_pid;
-            st.next_pid += 1;
-            let (cwd, exe_path, jail_root, fds) = st
+            let (cwd, exe_path, envp, umask, jail_id, jail_root, fds, fd_cloexec, fd_nonblock) = st
                 .procs
                 .get(&pid)
-                .map(|p| (p.cwd.clone(), p.exe_path.clone(), p.jail_root.clone(), p.fds.clone()))
-                .unwrap_or_else(|| (String::from("/"), String::from("/bin/sh"), None, vec![None; MAX_FDS]));
+                .map(|p| {
+                    (
+                        p.cwd.clone(),
+                        p.exe_path.clone(),
+                        p.envp.clone(),
+                        p.umask,
+                        p.jail_id,
+                        p.jail_root.clone(),
+                        p.fds.clone(),
+                        p.fd_cloexec.clone(),
+                        p.fd_nonblock.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        String::from("/"),
+                        String::from("/bin/sh"),
+                        Vec::new(),
+                        0o022,
+                        0,
+                        None,
+                        vec![None; MAX_FDS],
+                        vec![false; MAX_FDS],
+                        vec![false; MAX_FDS],
+                    )
+                });
+            if jail_id != 0 && !st.jails.inc_proc(jail_id) {
+                reply.words[0] = (-EAGAIN as i64) as u64;
+                return Some((reply, false, false));
+            }
+            let child_pid = st.next_pid;
+            st.next_pid += 1;
+            let Ok(badged) =
+                sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, child_pid as u64)
+            else {
+                if jail_id != 0 {
+                    st.jails.dec_proc(jail_id);
+                }
+                reply.words[0] = (-ENOMEM as i64) as u64;
+                return Some((reply, false, false));
+            };
             for fd in fds.iter().flatten() {
                 st.dup_fd_kind(fd);
             }
             let mut child = PosixProc::new(child_pid, pid, cwd);
             child.exe_path = exe_path;
+            if !envp.is_empty() {
+                child.envp = envp;
+            }
+            child.umask = umask;
+            child.jail_id = jail_id;
             child.jail_root = jail_root;
             child.fds = fds;
+            child.fd_cloexec = fd_cloexec;
+            child.fd_nonblock = fd_nonblock;
             st.procs.insert(child_pid, child);
 
-            if let Ok(badged) = sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, child_pid as u64) {
-                reply.words[0] = child_pid as u64;
-                reply.words[1] = pick_user_cpu(child_pid, st.cpu_count) as u64;
-                reply.caps[0] = badged;
-                reply.cap_count = 1;
-                let _ = sys::ipc_reply(reply_cap, &reply);
-                let _ = sys::cap_delete(badged);
-                return Some((reply, true, false));
+            reply.words[0] = child_pid as u64;
+            reply.words[1] = pick_user_cpu(child_pid, st.cpu_count) as u64;
+            reply.caps[0] = badged;
+            reply.cap_count = 1;
+            let _ = sys::ipc_reply(reply_cap, &reply);
+            let _ = sys::cap_delete(badged);
+            return Some((reply, true, false));
+        }
+        x if x == PosixOp::ForkBind as u64 => {
+            let child_pid = msg.words[0] as u32;
+            if shm0 != 0 {
+                match st.procs.get_mut(&child_pid) {
+                    Some(p) if !p.exited => {
+                        if p.aspace_cap.is_none() {
+                            p.aspace_cap = Some(shm0);
+                        } else {
+                            // Child already replaced its address space via `execve`.
+                            let _ = sys::cap_delete(shm0);
+                        }
+                    }
+                    _ => {
+                        // Child exited or was killed before `ForkBind` arrived: shoot down & drop cap.
+                        let _ = sys::aspace_kill(shm0);
+                        let _ = sys::cap_delete(shm0);
+                    }
+                }
             }
-            reply.words[0] = (-ENOMEM as i64) as u64;
+            reply.words[0] = 0;
+            return Some((reply, false, true));
+        }
+        x if x == PosixOp::ForkAbort as u64 => {
+            let child_pid = msg.words[0] as u32;
+            if st
+                .procs
+                .get(&child_pid)
+                .is_some_and(|p| p.ppid == pid && !p.exited)
+            {
+                st.cleanup_proc_resources(child_pid, false);
+                st.procs.remove(&child_pid);
+            }
+            reply.words[0] = 0;
         }
         x if x == PosixOp::ExecVe as u64 => {
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -103,16 +178,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         }
         x if x == PosixOp::Exit as u64 => {
             let status = ((msg.words[0] as i32) & 0xFF) << 8;
+            st.cleanup_proc_resources(pid, false);
             if let Some(proc) = st.procs.get_mut(&pid) {
-                let old_fds = core::mem::take(&mut proc.fds);
                 proc.exited = true;
                 proc.exit_status = status;
-                for fd in old_fds.into_iter().flatten() {
-                    st.close_fd_kind(fd);
-                }
             }
             let _ = sys::ipc_reply(reply_cap, &reply);
             st.notify_parent_exit(pid, status);
+            st.reap_if_orphaned(pid);
             return Some((reply, true, false));
         }
         x if x == PosixOp::WaitPid as u64 => {
@@ -153,21 +226,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::Kill as u64 => {
             let target_pid = msg.words[0] as u32;
             let sig = msg.words[1] as i32;
-            if let Some(p) = st.procs.get_mut(&target_pid) {
-                p.pending_signals |= 1u64 << ((sig as u32) & 63);
-                if sig == SIGKILL || sig == SIGTERM {
-                    let old_fds = core::mem::take(&mut p.fds);
-                    p.exited = true;
-                    p.exit_status = sig & 0x7F;
-                    for fd in old_fds.into_iter().flatten() {
-                        st.close_fd_kind(fd);
-                    }
-                    st.notify_parent_exit(target_pid, sig & 0x7F);
-                }
-                reply.words[0] = 0;
-            } else {
-                reply.words[0] = (-ESRCH as i64) as u64;
-            }
+            reply.words[0] = (st.kill_process(pid, target_pid, sig) as i64) as u64;
         }
         x if x == PosixOp::ProcList as u64 => {
             let mut text = String::new();
@@ -330,7 +389,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
                     match sys::ipc_call(serial_ep_for_tty(tty), &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            st.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap: shm0, max_len: tty_len });
+                            st.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap: shm0, max_len: tty_len });
                             deferred = true;
                             keep_shm0 = true;
                         }
@@ -379,7 +438,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            st.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap: shm0, max_len });
+                            st.deferred_io.push(DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap: shm0, max_len });
                             deferred = true;
                             keep_shm0 = true;
                         }
@@ -406,6 +465,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::NetSend {
+                                pid,
                                 sid,
                                 reply_cap,
                                 shm_cap: shm0,
@@ -692,11 +752,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         m.peer_ip = msg.words[1] as u32;
                         m.peer_port = msg.words[2] as u16;
                     }
-                    st.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                    st.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
                     deferred = true;
                 }
                 Ok(r) if x == PosixOp::SendTo as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetSend {
+                        pid,
                         sid,
                         reply_cap,
                         shm_cap: shm0,
@@ -709,6 +770,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 }
                 Ok(r) if x == PosixOp::RecvFrom as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetRecv {
+                        pid,
                         sid,
                         reply_cap,
                         shm_cap: shm0,
@@ -758,6 +820,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match sys::ipc_call(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetDns {
+                        pid,
                         reply_cap,
                         shm_cap: shm0,
                         len: msg.words[0] as usize,
@@ -773,6 +836,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match sys::ipc_call(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetNtpSync {
+                        pid,
                         reply_cap,
                         req_gen: r.words[1],
                     });
@@ -825,6 +889,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match sys::ipc_call(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetPing {
+                        pid,
                         dst_ip: msg.words[0] as u32,
                         seq: msg.words[1] as u16,
                         reply_cap,
@@ -1001,6 +1066,12 @@ fn handle_jail_ops(
                 None => reply.words[0] = (-ENOENT as i64) as u64,
             }
         }
+        x if x == PosixOp::JailKill as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let spec = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+            let sig = msg.words[1] as i32;
+            reply.words[0] = (st.kill_jail(pid, spec, sig) as i64) as u64;
+        }
         _ => return None,
     }
     Some(reply)
@@ -1073,15 +1144,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 .map(|p| p.pid)
                 .max();
             if let Some(vpid) = victim {
-                if let Some(p) = state.procs.get_mut(&vpid) {
-                    let old_fds = core::mem::take(&mut p.fds);
-                    p.exited = true;
-                    p.exit_status = SIGINT & 0x7F;
-                    for fd in old_fds.into_iter().flatten() {
-                        state.close_fd_kind(fd);
-                    }
-                }
-                state.notify_parent_exit(vpid, SIGINT & 0x7F);
+                let _ = state.kill_process(0, vpid, SIGINT);
             }
         }
         let mut wake_mask = 0u32;
@@ -1101,7 +1164,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let batch = (wait_items[1].triggered_badge as usize).clamp(1, 16);
             let mut pipe_touched = false;
             for _ in 0..batch {
-                let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
+                let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
                 let tag = msg.tag;
@@ -1110,6 +1173,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     || tag == PosixOp::Close as u64
                     || tag == PosixOp::Exit as u64
                     || tag == PosixOp::Kill as u64
+                    || tag == PosixOp::JailKill as u64
                 {
                     pipe_touched = true;
                 }
@@ -1120,7 +1184,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
         if wait_items[2].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(linux_ep) {
+            let batch = (wait_items[2].triggered_badge as usize).clamp(1, 32);
+            for _ in 0..batch {
+                let Ok((msg, reply_cap)) = sys::ipc_try_recv(linux_ep) else {
+                    break;
+                };
                 state.handle_linux_syscall(msg, reply_cap);
             }
         }

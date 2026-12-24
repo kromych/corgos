@@ -63,7 +63,7 @@ pub fn set_config(jail_id: u32, cfg: JailKernelConfig) -> Result<(), SysError> {
     let idx = valid_slot(jail_id).ok_or(SysError::InvalidArg)?;
     let mut g = JAILS[idx].lock();
     g.cfg = cfg;
-    // Reset window counters when reconfiguring limits cleanly.
+    // Reset window counters when reconfiguring limits.
     g.cpu.period_start_ns = 0;
     g.cpu.period_used_ns = 0;
     CPU_LIMITED[idx].store(cfg.max_cpu_ns > 0 || cfg.cpu_quota_ns > 0, Ordering::Release);

@@ -307,7 +307,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 2. Storage IPC requests (`BlkInfo`, `BlkRead`, `BlkWrite`):
         if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
                 let op = msg.tag;
                 if op == PosixOp::BlkInfo as u64 {
                     let mut reply = IpcMsg::default();

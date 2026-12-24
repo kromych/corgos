@@ -5,7 +5,7 @@ use bitflags::bitflags;
 pub type CapId = u32;
 
 pub const CAP_NULL: CapId = 0;
-pub const MAX_CSPACE_SLOTS: usize = 512;
+pub const MAX_CSPACE_SLOTS: usize = 1024;
 
 /// Well-known bootstrap capability slots placed in every userspace task's CSpace.
 pub const CAP_SELF_ASPACE: CapId = 1;

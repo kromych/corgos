@@ -2,7 +2,7 @@
 //!
 //! Spawned by `init` only when a PCIe SATA AHCI controller is discovered and no
 //! VirtIO-Blk device is present. Speaks the identical `BlkInfo`/`BlkRead`/`BlkWrite`
-//! IPC protocol on `SLOT_SVC_EP` so `vfsd` mounts Ext2/3/4 transparently.
+//! IPC protocol on `SLOT_SVC_EP` so `vfsd` mounts Ext2/3/4 without driver-specific paths.
 //!
 //! Safety confinement: on startup, performs interrupt-driven reads of the GPT primary
 //! header (LBA 1) and partition entry array (LBA 2..9) to locate the dedicated
@@ -611,7 +611,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 2. Storage IPC requests (`BlkInfo`, `BlkRead`, `BlkWrite`).
         if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
                 let op = msg.tag;
                 if op == PosixOp::BlkInfo as u64 {
                     let mut reply = IpcMsg::default();

@@ -35,6 +35,7 @@ pub const POLLNVAL: i16 = 0x0020;
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGABRT: i32 = 6;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
 pub const SIGSEGV: i32 = 11;
@@ -44,6 +45,55 @@ pub const SIGALRM: i32 = 14;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
 pub const SIGXCPU: i32 = 24;
+
+/// Named POSIX signals supported by `kill` and `jail kill`.
+pub const NAMED_SIGNALS: &[(i32, &str)] = &[
+    (SIGHUP, "HUP"),
+    (SIGINT, "INT"),
+    (SIGQUIT, "QUIT"),
+    (SIGABRT, "ABRT"),
+    (SIGKILL, "KILL"),
+    (SIGUSR1, "USR1"),
+    (SIGSEGV, "SEGV"),
+    (SIGUSR2, "USR2"),
+    (SIGPIPE, "PIPE"),
+    (SIGALRM, "ALRM"),
+    (SIGTERM, "TERM"),
+    (SIGCHLD, "CHLD"),
+    (SIGXCPU, "XCPU"),
+];
+
+/// Parse a numeric signal (`0..=64`) or case-insensitive signal name with or without a `SIG` prefix.
+pub fn parse_signal(spec: &str) -> Option<i32> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<i32>() {
+        return if (0..=64).contains(&num) { Some(num) } else { None };
+    }
+    let name = if trimmed.len() > 3 && trimmed[..3].eq_ignore_ascii_case("SIG") {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    for &(sig, canonical) in NAMED_SIGNALS {
+        if name.eq_ignore_ascii_case(canonical) {
+            return Some(sig);
+        }
+    }
+    None
+}
+
+/// Return the canonical short name (without `SIG` prefix) for a known signal number.
+pub fn signal_name(sig: i32) -> Option<&'static str> {
+    for &(num, name) in NAMED_SIGNALS {
+        if num == sig {
+            return Some(name);
+        }
+    }
+    None
+}
 
 pub const AF_INET: u16 = 2;
 pub const SOCK_STREAM: i32 = 1;
@@ -183,6 +233,8 @@ pub enum PosixOp {
     GetCwd = 10,
     Chdir = 11,
     ProcList = 12,
+    ForkBind = 13,
+    ForkAbort = 14,
 
     // File descriptors & VFS
     Open = 20,
@@ -246,7 +298,37 @@ pub enum PosixOp {
     JailExec = 114,
     JailSetFilter = 115,
     JailGetFilter = 116,
+    JailKill = 117,
     RegisterService = 120,
     LookupService = 121,
     ProcPublish = 122,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_signal_numeric_and_named() {
+        assert_eq!(parse_signal("0"), Some(0));
+        assert_eq!(parse_signal("9"), Some(SIGKILL));
+        assert_eq!(parse_signal("15"), Some(SIGTERM));
+        assert_eq!(parse_signal("64"), Some(64));
+        assert_eq!(parse_signal("65"), None);
+        assert_eq!(parse_signal("-1"), None);
+        assert_eq!(parse_signal(""), None);
+
+        assert_eq!(parse_signal("KILL"), Some(SIGKILL));
+        assert_eq!(parse_signal("SIGKILL"), Some(SIGKILL));
+        assert_eq!(parse_signal("sigterm"), Some(SIGTERM));
+        assert_eq!(parse_signal("int"), Some(SIGINT));
+        assert_eq!(parse_signal("SIGHUP"), Some(SIGHUP));
+        assert_eq!(parse_signal("abrt"), Some(SIGABRT));
+        assert_eq!(parse_signal("xcpu"), Some(SIGXCPU));
+        assert_eq!(parse_signal("BOGUS"), None);
+
+        assert_eq!(signal_name(SIGKILL), Some("KILL"));
+        assert_eq!(signal_name(SIGTERM), Some("TERM"));
+        assert_eq!(signal_name(99), None);
+    }
 }

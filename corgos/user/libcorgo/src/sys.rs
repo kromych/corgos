@@ -150,6 +150,19 @@ pub fn ipc_recv(ep: CapId) -> Result<(IpcMsg, CapId), SysError> {
     Ok((msg, reply_cap as CapId))
 }
 
+pub fn ipc_try_recv(ep: CapId) -> Result<(IpcMsg, CapId), SysError> {
+    let mut msg = IpcMsg::default();
+    let reply_cap = SysError::from_raw(raw_syscall(
+        SYS_IPC_RECV,
+        ep as u64,
+        &mut msg as *mut IpcMsg as u64,
+        1,
+        0,
+        0,
+    ))?;
+    Ok((msg, reply_cap as CapId))
+}
+
 pub fn ipc_reply(reply_cap: CapId, msg: &IpcMsg) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_IPC_REPLY,
@@ -373,6 +386,28 @@ pub fn thread_fork(replace_cap: CapId, replace_slot: CapId, target_cpu: u32) -> 
     Ok(tid as u32)
 }
 
+pub fn thread_fork_with_aspace(
+    replace_cap: CapId,
+    replace_slot: CapId,
+    target_cpu: u32,
+) -> Result<(u32, CapId), SysError> {
+    let mut child_aspace: CapId = 0;
+    let tid = SysError::from_raw(raw_syscall(
+        SYS_THREAD_FORK,
+        replace_cap as u64,
+        replace_slot as u64,
+        target_cpu as u64,
+        &mut child_aspace as *mut CapId as u64,
+        0,
+    ))?;
+    Ok((tid as u32, child_aspace))
+}
+
+pub fn aspace_kill(aspace: CapId) -> Result<u32, SysError> {
+    let killed = SysError::from_raw(raw_syscall(SYS_ASPACE_KILL, aspace as u64, 0, 0, 0, 0))?;
+    Ok(killed as u32)
+}
+
 pub fn personality_bind(aspace: CapId, ep: CapId, badge: u64) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERSONALITY_BIND,
@@ -474,6 +509,34 @@ pub fn perf_read(perf_cap: CapId, cpu_id: u32) -> Result<PerfReadout, SysError> 
         0,
     ))?;
     Ok(out)
+}
+
+pub fn console_log_read(
+    auth_cap: CapId,
+    cursor: &mut u64,
+    dst: &mut [u8],
+) -> Result<usize, SysError> {
+    let n = SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        0,
+        cursor as *mut u64 as u64,
+        dst.as_mut_ptr() as u64,
+        dst.len() as u64,
+    ))?;
+    Ok(n as usize)
+}
+
+pub fn console_log_bind(auth_cap: CapId, notif: CapId) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        1,
+        notif as u64,
+        0,
+        0,
+    ))?;
+    Ok(())
 }
 
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {

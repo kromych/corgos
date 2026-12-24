@@ -88,9 +88,14 @@ fn sys_ipc_send_or_call(
     Ok(0)
 }
 
-fn sys_ipc_recv(aspace_id: u64, ep_cap: CapId, out_msg_va: u64) -> Result<u64, SysError> {
+fn sys_ipc_recv(
+    aspace_id: u64,
+    ep_cap: CapId,
+    out_msg_va: u64,
+    nonblocking: bool,
+) -> Result<u64, SysError> {
     let entry = sched::get_current_cap(ep_cap, CapKind::Endpoint, CapRights::RECV)?;
-    let (msg, reply_cap) = ipc::endpoint_recv(entry.object_id)?;
+    let (msg, reply_cap) = ipc::endpoint_recv(entry.object_id, nonblocking)?;
     copy_struct_to_user(aspace_id, out_msg_va, &msg)?;
     Ok(reply_cap.unwrap_or(0))
 }
@@ -406,15 +411,29 @@ fn sys_vm_map(
     if jid != 0 && !crate::jail::try_charge_mem(jid, bytes) {
         return Err(SysError::OutOfMemory);
     }
+    let is_refcounted_frame = matches!(frame.kind, CapKind::Frame);
+    if is_refcounted_frame {
+        phys::cow_share_inc_range(frame.object_id, count as usize);
+    }
     let res = sched::with_aspace(target_aspace.object_id, |pa| {
-        let r = pa.aspace.map_user_range(va, frame.object_id, count, perms);
-        if r.is_ok() && matches!(frame.kind, CapKind::Frame) {
+        let r = if is_refcounted_frame {
+            pa.aspace
+                .map_user_range_owned(va, frame.object_id, count, perms)
+        } else {
+            pa.aspace.map_user_range(va, frame.object_id, count, perms)
+        };
+        if r.is_ok() && is_refcounted_frame {
             pa.jail_charged_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
         r
     });
-    if res.is_err() && jid != 0 {
-        crate::jail::release_mem(jid, bytes);
+    if res.is_err() {
+        if is_refcounted_frame {
+            phys::release_owned_range(frame.object_id, count as usize);
+        }
+        if jid != 0 {
+            crate::jail::release_mem(jid, bytes);
+        }
     }
     res?;
     Ok(0)
@@ -574,6 +593,46 @@ fn sys_perf_profile(
     }
 }
 
+fn sys_console_log(
+    aspace_id: u64,
+    auth_cap: CapId,
+    op: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Result<u64, SysError> {
+    let authorized = sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
+        .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL));
+    authorized?;
+    match op {
+        0 => {
+            // Read unread bytes from kernel console ring: `a2` = `&mut cursor`, `a3` = `dst_va`, `a4` = `dst_len`.
+            let cursor: u64 = copy_struct_from_user(aspace_id, a2)?;
+            let want = (a4 as usize).min(1024);
+            let mut tmp = [0u8; 1024];
+            let (got, next_cursor) = console::read_log(cursor, &mut tmp[..want]);
+            if got > 0 {
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a3, &tmp[..got]))?;
+            }
+            copy_struct_to_user(aspace_id, a2, &next_cursor)?;
+            Ok(got as u64)
+        }
+        1 => {
+            // Bind a Notification cap (`a2`, or `CAP_NULL` to unbind) for event-driven log wakeups.
+            if a2 == 0 {
+                console::bind_log_notif(0);
+                Ok(0)
+            } else {
+                let notif =
+                    sched::get_current_cap(a2 as CapId, CapKind::Notification, CapRights::SIGNAL)?;
+                console::bind_log_notif(notif.object_id);
+                Ok(0)
+            }
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
 fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
     let bi = crate::boot_info_snapshot();
     let info = SysInfo {
@@ -587,13 +646,104 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
         rsdp_phys: bi.rsdp_phys,
         initrd_phys: bi.initrd_phys,
         initrd_size: bi.initrd_size,
-        serial_kind: bi.serial_kind,
+        serial_kind: console::active_kind(),
         serial_irq: bi.serial_irq,
-        serial_base: bi.serial_base,
+        serial_base: console::active_base(),
         cpu_features_lo: bi.cpu_features_lo,
         cpu_features_hi: bi.cpu_features_hi,
+        netconsole_ip: bi.netconsole_ip,
+        netconsole_port: bi.netconsole_port,
+        _netconsole_pad: 0,
     };
     copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
+}
+
+/// Atomically clone the calling AddressSpace and CSpace at the current syscall TrapFrame,
+/// optionally replace `replace_slot` with `replace_cap` in the child CSpace, optionally
+/// return a parent-side child `AddressSpace` capability at `out_aspace_va`, and spawn the child.
+fn sys_thread_fork(
+    aspace_id: u64,
+    replace_cap: CapId,
+    replace_slot: CapId,
+    target_cpu: u32,
+    out_aspace_va: u64,
+) -> Result<u64, SysError> {
+    let replacement = if replace_cap != CAP_NULL && replace_slot != CAP_NULL {
+        let e = sched::with_aspace(aspace_id, |pa| {
+            let e = pa.cspace.lock().get_any(replace_cap)?;
+            if !e.rights.contains(CapRights::GRANT) {
+                return Err(SysError::AccessDenied);
+            }
+            Ok(e)
+        })?;
+        Some(e)
+    } else {
+        None
+    };
+    sched::clone_aspace_for_fork(aspace_id, 1).and_then(|new_aspace_id| {
+        if let Some(entry) = replacement {
+            let (replaced, deleted) = sched::with_aspace(new_aspace_id, |pa| {
+                let mut cs = pa.cspace.lock();
+                let rep = cs.insert_at(replace_slot, entry).ok().flatten();
+                let del = if replace_cap != replace_slot {
+                    cs.delete(replace_cap).ok()
+                } else {
+                    None
+                };
+                (rep, del)
+            });
+            sched::on_cap_inserted(new_aspace_id, &entry);
+            if let Some(old) = replaced {
+                sched::on_cap_removed(new_aspace_id, &old);
+            }
+            if let Some(old) = deleted {
+                sched::on_cap_removed(new_aspace_id, &old);
+            }
+        }
+        let parent_as_slot = if out_aspace_va != 0 {
+            let as_entry = CapEntry {
+                kind: CapKind::AddressSpace,
+                rights: CapRights::all(),
+                object_id: new_aspace_id,
+                badge: 0,
+                extra: 0,
+                generation: 0,
+                parent_gen: 0,
+            };
+            let slot = match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(as_entry)) {
+                Ok(s) => s,
+                Err(e) => {
+                    sched::dec_aspace_external_ref(new_aspace_id);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = copy_struct_to_user(aspace_id, out_aspace_va, &slot) {
+                let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(slot));
+                sched::dec_aspace_external_ref(new_aspace_id);
+                return Err(e);
+            }
+            Some(slot)
+        } else {
+            None
+        };
+        let tf = sched::current_trap_frame();
+        let res = sched::spawn_forked_thread(new_aspace_id, &tf, target_cpu);
+        match res {
+            Ok(tid) => {
+                if parent_as_slot.is_none() {
+                    sched::dec_aspace_external_ref(new_aspace_id);
+                }
+                Ok(tid as u64)
+            }
+            Err(e) => {
+                if let Some(slot) = parent_as_slot {
+                    let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(slot));
+                }
+                sched::dec_aspace_external_ref(new_aspace_id);
+                Err(e)
+            }
+        }
+    })
 }
 
 /// Primary syscall entry point invoked from `SYSCALL` (x86_64) or `SVC #0` (aarch64).
@@ -607,6 +757,9 @@ pub fn dispatch(
     a5: u64,
 ) -> u64 {
     current_cpu().perf.syscalls.fetch_add(1, Ordering::Relaxed);
+    if sched::is_current_killed() {
+        sched::exit_current_thread();
+    }
     let aspace_id = sched::current_aspace_id();
 
     // Personality reflection: if this AddressSpace is bound to a userspace personality
@@ -635,7 +788,7 @@ pub fn dispatch(
         let empty_caps = [CapEntry::EMPTY; IPC_MAX_CAPS];
         match ipc::endpoint_send_or_call(p_ep, full_badge, req, empty_caps, 0, true) {
             Ok(rep) => {
-                if rep.tag == 0xDEAD_E001 {
+                if rep.tag == 0xDEAD_E001 || sched::is_current_killed() {
                     sched::exit_current_thread();
                 }
                 let t_tls = sched::get_thread_tls(cur_tid);
@@ -656,13 +809,13 @@ pub fn dispatch(
     let res: Result<u64, SysError> = match num {
         SYS_IPC_CALL => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, a2, true),
         SYS_IPC_SEND => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, 0, false),
-        SYS_IPC_RECV => sys_ipc_recv(aspace_id, a0 as CapId, a1),
+        SYS_IPC_RECV => sys_ipc_recv(aspace_id, a0 as CapId, a1, a2 != 0),
         SYS_IPC_REPLY => sys_ipc_reply(aspace_id, a0 as CapId, a1),
         SYS_IPC_REPLY_RECV => {
             if a0 as CapId != CAP_NULL {
                 let _ = sys_ipc_reply(aspace_id, a0 as CapId, a1);
             }
-            sys_ipc_recv(aspace_id, a2 as CapId, a3)
+            sys_ipc_recv(aspace_id, a2 as CapId, a3, false)
         }
         SYS_NOTIFY_SIGNAL => {
             let entry = sched::get_current_cap(a0 as CapId, CapKind::Notification, CapRights::SIGNAL);
@@ -730,6 +883,9 @@ pub fn dispatch(
             let removed = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(a0 as CapId));
             removed.map(|old| {
                 sched::on_cap_removed(aspace_id, &old);
+                if old.kind == CapKind::AddressSpace {
+                    sched::reap_dead_resources();
+                }
                 0
             })
         }
@@ -891,53 +1047,7 @@ pub fn dispatch(
             crate::arch::set_user_tls(a0);
             Ok(0)
         }
-        SYS_THREAD_FORK => {
-            // Atomically clone current AddressSpace + CSpace at the exact syscall TrapFrame,
-            // optionally replace `replace_slot` in child CSpace with `replace_cap`, and spawn child.
-            let replace_cap = a0 as CapId;
-            let replace_slot = a1 as CapId;
-            let target_cpu = a2 as u32;
-            let replacement = if replace_cap != CAP_NULL && replace_slot != CAP_NULL {
-                let e = sched::with_aspace(aspace_id, |pa| {
-                    let e = pa.cspace.lock().get_any(replace_cap)?;
-                    if !e.rights.contains(CapRights::GRANT) {
-                        return Err(SysError::AccessDenied);
-                    }
-                    Ok(e)
-                });
-                match e {
-                    Ok(v) => Some(v),
-                    Err(err) => return err.as_raw(),
-                }
-            } else {
-                None
-            };
-            sched::clone_aspace_for_fork(aspace_id, 1).and_then(|new_aspace_id| {
-                if let Some(entry) = replacement {
-                    let (replaced, deleted) = sched::with_aspace(new_aspace_id, |pa| {
-                        let mut cs = pa.cspace.lock();
-                        let rep = cs.insert_at(replace_slot, entry).ok().flatten();
-                        let del = if replace_cap != replace_slot {
-                            cs.delete(replace_cap).ok()
-                        } else {
-                            None
-                        };
-                        (rep, del)
-                    });
-                    sched::on_cap_inserted(new_aspace_id, &entry);
-                    if let Some(old) = replaced {
-                        sched::on_cap_removed(new_aspace_id, &old);
-                    }
-                    if let Some(old) = deleted {
-                        sched::on_cap_removed(new_aspace_id, &old);
-                    }
-                }
-                let tf = sched::current_trap_frame();
-                let res = sched::spawn_forked_thread(new_aspace_id, &tf, target_cpu);
-                sched::dec_aspace_external_ref(new_aspace_id);
-                res.map(|tid| tid as u64)
-            })
-        }
+        SYS_THREAD_FORK => sys_thread_fork(aspace_id, a0 as CapId, a1 as CapId, a2 as u32, a3),
         SYS_PERSONALITY_BIND => {
             let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::CONTROL);
             let ep = sched::get_current_cap(a1 as CapId, CapKind::Endpoint, CapRights::SEND);
@@ -1032,6 +1142,17 @@ pub fn dispatch(
         SYS_CLOCK_SET => sys_clock_set(a0 as CapId, a1, a2, a3, a4),
         SYS_JAIL_CONFIG => sys_jail_config(aspace_id, a0 as CapId, a1 as u32, a2, a3),
         SYS_ASPACE_SET_JAIL => sys_aspace_set_jail(a0 as CapId, a1 as CapId, a2 as u32),
+        SYS_ASPACE_KILL => {
+            let target =
+                sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::CONTROL);
+            target.and_then(|t| {
+                if t.object_id == aspace_id {
+                    return Err(SysError::InvalidArg);
+                }
+                Ok(sched::kill_aspace(t.object_id) as u64)
+            })
+        }
+        SYS_CONSOLE_LOG => sys_console_log(aspace_id, a0 as CapId, a1, a2, a3, a4),
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
@@ -1060,6 +1181,9 @@ pub fn dispatch(
         _ => Err(SysError::InvalidSyscall),
     };
 
+    if sched::is_current_killed() {
+        sched::exit_current_thread();
+    }
     match res {
         Ok(v) => v,
         Err(e) => e.as_raw(),

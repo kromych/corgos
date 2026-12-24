@@ -14,6 +14,19 @@
 #![no_main]
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_FS: u64 = 0x0000_0200;
+const CLONE_FILES: u64 = 0x0000_0400;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const FUTEX_WAKE_PRIVATE: u64 = 129;
+
+static THREAD_FUTEX: AtomicU32 = AtomicU32::new(0);
+static THREAD_LIVE: AtomicU32 = AtomicU32::new(0);
+static THREAD_ENTERED: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "x86_64")]
 mod linux {
@@ -27,19 +40,24 @@ mod linux {
     pub const NR_MUNMAP: u64 = 11;
     pub const NR_BRK: u64 = 12;
     pub const NR_PREAD64: u64 = 17;
+    pub const NR_SCHED_YIELD: u64 = 24;
     pub const NR_DUP2: u64 = 33;
+    pub const NR_NANOSLEEP: u64 = 35;
     pub const NR_GETPID: u64 = 39;
     pub const NR_SOCKET: u64 = 41;
     pub const NR_CONNECT: u64 = 42;
     pub const NR_SENDTO: u64 = 44;
     pub const NR_RECVFROM: u64 = 45;
     pub const NR_BIND: u64 = 49;
+    pub const NR_CLONE: u64 = 56;
     pub const NR_FORK: u64 = 57;
     pub const NR_EXECVE: u64 = 59;
+    pub const NR_EXIT: u64 = 60;
     pub const NR_WAIT4: u64 = 61;
     pub const NR_UNAME: u64 = 63;
     pub const NR_GETCWD: u64 = 79;
     pub const NR_CHDIR: u64 = 80;
+    pub const NR_FUTEX: u64 = 202;
     pub const NR_GETDENTS64: u64 = 217;
     pub const NR_EXIT_GROUP: u64 = 231;
     pub const NR_OPENAT: u64 = 257;
@@ -91,6 +109,49 @@ mod linux {
         // SAFETY: Standard Linux x86-64 `dup2` syscall.
         unsafe { sc6(NR_DUP2, oldfd, newfd, 0, 0, 0, 0) }
     }
+
+    /// Spawn a Linux sibling thread on `stack_top` jumping directly to `entry(arg)`.
+    ///
+    /// # Safety
+    /// `stack_top` must point to the high end of an exclusively owned RW stack mapping >= 4096 bytes.
+    #[inline(never)]
+    pub unsafe fn spawn_thread(
+        flags: u64,
+        stack_top: u64,
+        entry: extern "C" fn(u64) -> !,
+        arg: u64,
+    ) -> i64 {
+        let child_sp = (stack_top & !15) - 16;
+        // SAFETY: Caller guarantees `[child_sp, stack_top)` is writable private stack memory.
+        unsafe {
+            *(child_sp as *mut u64) = arg;
+            *((child_sp + 8) as *mut u64) = entry as usize as u64;
+        }
+        let ret: i64;
+        // SAFETY: Parent returns immediately via `2:` without touching `child_sp`; child pops
+        // `arg` and `entry` from `child_sp` (restoring 16-byte alignment) and calls `entry(arg)`.
+        unsafe {
+            asm!(
+                "syscall",
+                "test rax, rax",
+                "jnz 2f",
+                "pop rdi",
+                "pop rax",
+                "call rax",
+                "ud2",
+                "2:",
+                inlateout("rax") NR_CLONE => ret,
+                in("rdi") flags,
+                in("rsi") child_sp,
+                in("rdx") 0u64,
+                in("r10") 0u64,
+                in("r8") 0u64,
+                out("rcx") _,
+                out("r11") _,
+            );
+        }
+        ret
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -109,7 +170,11 @@ mod linux {
     pub const NR_READ: u64 = 63;
     pub const NR_WRITE: u64 = 64;
     pub const NR_PREAD64: u64 = 67;
+    pub const NR_EXIT: u64 = 93;
     pub const NR_EXIT_GROUP: u64 = 94;
+    pub const NR_FUTEX: u64 = 98;
+    pub const NR_NANOSLEEP: u64 = 101;
+    pub const NR_SCHED_YIELD: u64 = 124;
     pub const NR_UNAME: u64 = 160;
     pub const NR_GETPID: u64 = 172;
     pub const NR_SOCKET: u64 = 198;
@@ -166,6 +231,47 @@ mod linux {
     pub unsafe fn do_dup2(oldfd: u64, newfd: u64) -> i64 {
         // SAFETY: Standard Linux AArch64 `dup3(oldfd, newfd, 0)` syscall.
         unsafe { sc6(NR_DUP3, oldfd, newfd, 0, 0, 0, 0) }
+    }
+
+    /// Spawn a Linux sibling thread on `stack_top` jumping directly to `entry(arg)`.
+    ///
+    /// # Safety
+    /// `stack_top` must point to the high end of an exclusively owned RW stack mapping >= 4096 bytes.
+    #[inline(never)]
+    pub unsafe fn spawn_thread(
+        flags: u64,
+        stack_top: u64,
+        entry: extern "C" fn(u64) -> !,
+        arg: u64,
+    ) -> i64 {
+        let child_sp = (stack_top & !15) - 16;
+        // SAFETY: Caller guarantees `[child_sp, stack_top)` is writable private stack memory.
+        unsafe {
+            *(child_sp as *mut u64) = entry as usize as u64;
+            *((child_sp + 8) as *mut u64) = arg;
+        }
+        let ret: i64;
+        // SAFETY: Parent returns via `2:` with parent stack intact; child loads `entry` and
+        // `arg` from `child_sp`, restores 16-byte alignment, and branches to `entry(arg)`.
+        unsafe {
+            asm!(
+                "svc #0",
+                "cbnz x0, 2f",
+                "ldr x1, [sp, #0]",
+                "ldr x0, [sp, #8]",
+                "add sp, sp, #16",
+                "blr x1",
+                "brk #0",
+                "2:",
+                in("x8") NR_CLONE,
+                inlateout("x0") flags => ret,
+                in("x1") child_sp,
+                in("x2") 0u64,
+                in("x3") 0u64,
+                in("x4") 0u64,
+            );
+        }
+        ret
     }
 }
 
@@ -289,11 +395,278 @@ fn write_str(s: &[u8]) {
     }
 }
 
+fn write_u64(mut val: u64) {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    if val == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while val > 0 {
+            i -= 1;
+            buf[i] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+    }
+    write_str(&buf[i..]);
+}
+
+extern "C" fn futex_waiter_thread(_arg: u64) -> ! {
+    THREAD_LIVE.fetch_add(1, Ordering::AcqRel);
+    THREAD_ENTERED.fetch_add(1, Ordering::AcqRel);
+    while THREAD_FUTEX.load(Ordering::Acquire) == 0 {
+        // SAFETY: `THREAD_FUTEX` is a valid static 4-byte aligned `AtomicU32`.
+        unsafe {
+            linux::sc6(
+                linux::NR_FUTEX,
+                &THREAD_FUTEX as *const AtomicU32 as u64,
+                FUTEX_WAIT_PRIVATE,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+    THREAD_LIVE.fetch_sub(1, Ordering::AcqRel);
+    // SAFETY: Terminate only this sibling thread via `NR_EXIT`.
+    unsafe {
+        linux::sc6(linux::NR_EXIT, 0, 0, 0, 0, 0, 0);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn spinner_thread(seed: u64) -> ! {
+    THREAD_LIVE.fetch_add(1, Ordering::AcqRel);
+    let mut acc = seed.wrapping_add(1);
+    loop {
+        for _ in 0..4096 {
+            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+            core::hint::black_box(acc);
+        }
+        // SAFETY: Cooperative yield syscall with no pointer arguments.
+        unsafe {
+            linux::sc6(linux::NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    let ts = [(ms / 1000) as i64, ((ms % 1000) * 1_000_000) as i64];
+    // SAFETY: `ts` is a valid 16-byte `timespec` struct on the stack.
+    unsafe {
+        linux::sc6(linux::NR_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0);
+    }
+}
+
+fn run_thread_exhaust() -> ! {
+    const MAX_ATTEMPTS: usize = 260;
+    const STACK_SZ: usize = 16384;
+    const FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+
+    THREAD_FUTEX.store(0, Ordering::Release);
+    THREAD_LIVE.store(0, Ordering::Release);
+    THREAD_ENTERED.store(0, Ordering::Release);
+
+    // SAFETY: Standard anonymous `mmap` + `clone` + `futex` + `munmap` syscalls.
+    unsafe {
+        let arena_len = (MAX_ATTEMPTS * STACK_SZ) as u64;
+        let base = linux::sc6(linux::NR_MMAP, 0, arena_len, 1 | 2, 0x22, (-1i64) as u64, 0);
+        if base <= 0 {
+            die(80);
+        }
+        let mut spawned = 0u32;
+        let mut last_err = 0i64;
+        for i in 0..MAX_ATTEMPTS {
+            let top = (base as u64) + ((i + 1) * STACK_SZ) as u64;
+            let tid = linux::spawn_thread(FLAGS, top, futex_waiter_thread, i as u64);
+            if tid < 0 {
+                last_err = tid;
+                break;
+            }
+            spawned += 1;
+        }
+        for _ in 0..200 {
+            if THREAD_ENTERED.load(Ordering::Acquire) >= spawned {
+                break;
+            }
+            sleep_ms(5);
+        }
+        if spawned < 64 || last_err >= 0 {
+            die(81);
+        }
+        // Wake every parked thread and wait for all sibling threads to exit.
+        THREAD_FUTEX.store(1, Ordering::Release);
+        for _ in 0..400 {
+            linux::sc6(
+                linux::NR_FUTEX,
+                &THREAD_FUTEX as *const AtomicU32 as u64,
+                FUTEX_WAKE_PRIVATE,
+                1024,
+                0,
+                0,
+                0,
+            );
+            if THREAD_LIVE.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            sleep_ms(5);
+        }
+        if THREAD_LIVE.load(Ordering::Acquire) != 0 {
+            die(82);
+        }
+        // Recovery wave: spawn 16 new threads after exhaustion to prove thread slots were reclaimed.
+        THREAD_FUTEX.store(0, Ordering::Release);
+        THREAD_ENTERED.store(0, Ordering::Release);
+        let mut recovered = 0u32;
+        for i in 0..16usize {
+            let top = (base as u64) + ((i + 1) * STACK_SZ) as u64;
+            let tid = linux::spawn_thread(FLAGS, top, futex_waiter_thread, i as u64);
+            if tid <= 0 {
+                die(83);
+            }
+            recovered += 1;
+        }
+        for _ in 0..100 {
+            if THREAD_ENTERED.load(Ordering::Acquire) >= recovered {
+                break;
+            }
+            sleep_ms(5);
+        }
+        THREAD_FUTEX.store(1, Ordering::Release);
+        for _ in 0..200 {
+            linux::sc6(
+                linux::NR_FUTEX,
+                &THREAD_FUTEX as *const AtomicU32 as u64,
+                FUTEX_WAKE_PRIVATE,
+                64,
+                0,
+                0,
+                0,
+            );
+            if THREAD_LIVE.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            sleep_ms(5);
+        }
+        linux::sc6(linux::NR_MUNMAP, base as u64, arena_len, 0, 0, 0, 0);
+        if THREAD_LIVE.load(Ordering::Acquire) != 0 {
+            die(84);
+        }
+        write_str(b"THREAD_EXHAUST_OK spawned=");
+        write_u64(spawned as u64);
+        write_str(b" recovered=");
+        write_u64(recovered as u64);
+        write_str(b"\n");
+        die(0);
+    }
+}
+
+fn run_thread_kill_victim() -> ! {
+    const N_THREADS: usize = 16;
+    const STACK_SZ: usize = 16384;
+    const FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+
+    THREAD_FUTEX.store(0, Ordering::Release);
+    THREAD_LIVE.store(0, Ordering::Release);
+    THREAD_ENTERED.store(0, Ordering::Release);
+
+    // SAFETY: Standard anonymous `mmap`, `clone`, `futex`, and `write` syscalls.
+    unsafe {
+        let arena_len = (N_THREADS * STACK_SZ) as u64;
+        let base = linux::sc6(linux::NR_MMAP, 0, arena_len, 1 | 2, 0x22, (-1i64) as u64, 0);
+        if base <= 0 {
+            die(85);
+        }
+        for i in 0..N_THREADS {
+            let top = (base as u64) + ((i + 1) * STACK_SZ) as u64;
+            let entry: extern "C" fn(u64) -> ! = if i < 8 {
+                spinner_thread
+            } else {
+                futex_waiter_thread
+            };
+            if linux::spawn_thread(FLAGS, top, entry, i as u64) <= 0 {
+                die(86);
+            }
+        }
+        for _ in 0..200 {
+            if THREAD_LIVE.load(Ordering::Acquire) >= N_THREADS as u32 {
+                break;
+            }
+            sleep_ms(5);
+        }
+        write_str(b"THREAD_KILL_READY\n");
+        loop {
+            linux::sc6(
+                linux::NR_FUTEX,
+                &THREAD_FUTEX as *const AtomicU32 as u64,
+                FUTEX_WAIT_PRIVATE,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+fn run_jail_bomb() -> ! {
+    // SAFETY: Forks jailed processes until `max_procs` fails with `-EAGAIN`, then spins until killed.
+    unsafe {
+        let mut children = 0u32;
+        for _ in 0..64 {
+            let pid = linux::do_fork();
+            if pid < 0 {
+                break;
+            }
+            if pid == 0 {
+                // Touch 2 anonymous pages and burn CPU until killed by `kill --jail`.
+                let p = linux::sc6(linux::NR_MMAP, 0, 8192, 1 | 2, 0x22, (-1i64) as u64, 0);
+                if p > 0 {
+                    core::ptr::write_volatile(p as *mut u64, 0xBEEF);
+                    core::ptr::write_volatile((p as u64 + 4096) as *mut u64, 0xCAFE);
+                }
+                let mut acc = 1u64;
+                loop {
+                    for _ in 0..4096 {
+                        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        core::hint::black_box(acc);
+                    }
+                    linux::sc6(linux::NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            children += 1;
+        }
+        write_str(b"JAIL_BOMB_READY children=");
+        write_u64(children as u64);
+        write_str(b"\n");
+        let mut acc = 1u64;
+        loop {
+            for _ in 0..4096 {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                core::hint::black_box(acc);
+            }
+            linux::sc6(linux::NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
 fn run_rlimit_mode(flag: &[u8]) -> ! {
     const AT_FDCWD: u64 = (-100i64) as u64;
     const O_CREAT_RDWR_TRUNC: u64 = 0x242;
     // SAFETY: All pointers point to valid stack buffers or static byte slices in this process.
     unsafe {
+        if flag == b"--test-thread-exhaust" {
+            run_thread_exhaust();
+        }
+        if flag == b"--test-thread-kill-victim" {
+            run_thread_kill_victim();
+        }
+        if flag == b"--test-jail-bomb" {
+            run_jail_bomb();
+        }
         if flag == b"--test-mem" {
             // Mapping 8 MiB of anonymous RAM inside a memory-limited jail should fail with -ENOMEM (-12).
             let r = linux::sc6(linux::NR_MMAP, 0, 8 * 1024 * 1024, 1 | 2, 0x22, (-1i64) as u64, 0);

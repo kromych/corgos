@@ -200,7 +200,7 @@ pub fn handle_linux_mprotect(aspace: CapId, addr: u64, len: u64, prot: i32) -> i
         0
     } else {
         // Linux permits mprotect over sparse/unmapped reservation gaps in some allocators;
-        // tolerate NotFound on multi-page calls gracefully.
+        // tolerate NotFound on multi-page calls.
         0
     }
 }

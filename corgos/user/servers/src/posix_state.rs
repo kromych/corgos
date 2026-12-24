@@ -154,18 +154,62 @@ pub struct PendingWaitPid {
 }
 
 pub enum DeferredIo {
-    SerialRead { tty: u8, reply_cap: CapId, shm_cap: CapId, max_len: usize },
+    SerialRead { pid: u32, tty: u8, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetAccept { pid: u32, sid: u32, reply_cap: CapId },
-    NetConnect { sid: u32, reply_cap: CapId },
-    NetSend { sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
-    NetRecv { sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
-    NetPing { dst_ip: u32, seq: u16, reply_cap: CapId },
-    NetDns { reply_cap: CapId, shm_cap: CapId, len: usize },
-    NetNtpSync { reply_cap: CapId, req_gen: u64 },
+    NetConnect { pid: u32, sid: u32, reply_cap: CapId },
+    NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
+    NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
+    NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
+    NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize },
+    NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
-    LinuxDelayReply { reply_cap: CapId, wake_ns: u64, ret_val: i64 },
+    LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
     /// Event-driven blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
     PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
+}
+
+impl DeferredIo {
+    pub fn owner_pid(&self) -> u32 {
+        match *self {
+            DeferredIo::SerialRead { pid, .. }
+            | DeferredIo::NetAccept { pid, .. }
+            | DeferredIo::NetConnect { pid, .. }
+            | DeferredIo::NetSend { pid, .. }
+            | DeferredIo::NetRecv { pid, .. }
+            | DeferredIo::NetPing { pid, .. }
+            | DeferredIo::NetDns { pid, .. }
+            | DeferredIo::NetNtpSync { pid, .. }
+            | DeferredIo::LinuxDelayReply { pid, .. }
+            | DeferredIo::PollWait { pid, .. } => pid,
+        }
+    }
+
+    /// Release capability slots held by a cancelled deferred I/O operation.
+    pub fn discard_caps(self) {
+        match self {
+            DeferredIo::SerialRead { reply_cap, shm_cap, .. }
+            | DeferredIo::NetSend { reply_cap, shm_cap, .. }
+            | DeferredIo::NetRecv { reply_cap, shm_cap, .. }
+            | DeferredIo::NetDns { reply_cap, shm_cap, .. }
+            | DeferredIo::PollWait { reply_cap, shm_cap, .. } => {
+                if shm_cap != 0 {
+                    let _ = sys::cap_delete(shm_cap);
+                }
+                if reply_cap != 0 {
+                    let _ = sys::cap_delete(reply_cap);
+                }
+            }
+            DeferredIo::NetAccept { reply_cap, .. }
+            | DeferredIo::NetConnect { reply_cap, .. }
+            | DeferredIo::NetPing { reply_cap, .. }
+            | DeferredIo::NetNtpSync { reply_cap, .. }
+            | DeferredIo::LinuxDelayReply { reply_cap, .. } => {
+                if reply_cap != 0 {
+                    let _ = sys::cap_delete(reply_cap);
+                }
+            }
+        }
+    }
 }
 
 pub struct PosixProc {
@@ -1040,9 +1084,49 @@ impl PosixState {
             }
         };
 
-        // Close `O_CLOEXEC` file descriptors across `execve`.
+        // Bind capabilities/personality and spawn the new thread before mutating `proc`,
+        // so OOM or thread exhaustion leaves the caller intact and leaks no address spaces.
+        let spawn_res: Result<u32, i32> = (|| {
+            if plan.is_foreign_linux {
+                sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
+            } else {
+                let badged_ep =
+                    sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, pid as u64)
+                        .map_err(|_| -ENOMEM)?;
+                let cp_res = sys::cap_copy(badged_ep, aspace, CAP_POSIX_ENDPOINT);
+                let _ = sys::cap_delete(badged_ep);
+                cp_res.map_err(|_| -ENOMEM)?;
+                let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
+            }
+
+            let target_cpu = pick_user_cpu(pid, self.cpu_count);
+            // Native CorgOS ELF binaries enter a Rust `extern "C" fn _start(arg0)` directly,
+            // which on x86-64 System V ABI assumes `rsp % 16 == 8` (as after a `call` instruction).
+            // Foreign Linux ELF binaries enter crt0 assembly expecting `rsp == init_sp` (`rsp % 16 == 0`).
+            let spawn_sp = if !plan.is_foreign_linux && cfg!(target_arch = "x86_64") {
+                init_sp - 8
+            } else {
+                init_sp
+            };
+            sys::thread_spawn(aspace, plan.entry_va, spawn_sp, init_sp, target_cpu)
+                .map_err(|_| -ENOMEM)
+        })();
+        let tid = match spawn_res {
+            Ok(tid) => tid,
+            Err(e) => {
+                if plan.is_foreign_linux && existing_jid == 0 {
+                    self.jails.dec_proc(target_jail_id);
+                }
+                let _ = sys::cap_delete(aspace);
+                return Err(e);
+            }
+        };
+
+        // Close `O_CLOEXEC` file descriptors across `execve` and adopt the new address space.
         let mut to_close = Vec::new();
+        let mut adopted = false;
         if let Some(proc) = self.procs.get_mut(&pid) {
+            adopted = true;
             for i in 0..proc.fds.len() {
                 if i < proc.fd_cloexec.len() && proc.fd_cloexec[i] {
                     proc.fd_cloexec[i] = false;
@@ -1055,18 +1139,10 @@ impl PosixState {
             proc.exe_path = cur_virt;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
-        }
-        for k in to_close {
-            self.close_fd_kind(k);
-        }
-
-        if plan.is_foreign_linux {
-            // Bind foreign Linux ELF64 address space to the syscall reflection endpoint with no CorgOS caps.
-            sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
-            if let Some(proc) = self.procs.get_mut(&pid) {
-                if let Some(old_as) = proc.aspace_cap.replace(aspace) {
-                    let _ = sys::cap_delete(old_as);
-                }
+            if let Some(old_as) = proc.aspace_cap.replace(aspace) {
+                let _ = sys::cap_delete(old_as);
+            }
+            if plan.is_foreign_linux {
                 if proc.jail_root.is_none() {
                     proc.cwd = String::from("/"); // Virtual jail root on initial entry into jail
                 }
@@ -1075,25 +1151,13 @@ impl PosixState {
                 proc.brk_cur = plan.brk_initial;
                 proc.mmap_next = USER_MMAP_BASE + 0x1000_0000;
             }
-        } else {
-            let badged_ep = sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, pid as u64)
-                .map_err(|_| -ENOMEM)?;
-            sys::cap_copy(badged_ep, aspace, CAP_POSIX_ENDPOINT).map_err(|_| -ENOMEM)?;
-            let _ = sys::cap_delete(badged_ep);
-            let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
         }
-
-        let target_cpu = pick_user_cpu(pid, self.cpu_count);
-        // Native CorgOS ELF binaries enter a Rust `extern "C" fn _start(arg0)` directly,
-        // which on x86-64 System V ABI assumes `rsp % 16 == 8` (as after a `call` instruction).
-        // Foreign Linux ELF binaries enter crt0 assembly expecting `rsp == init_sp` (`rsp % 16 == 0`).
-        let spawn_sp = if !plan.is_foreign_linux && cfg!(target_arch = "x86_64") {
-            init_sp - 8
-        } else {
-            init_sp
-        };
-        let tid = sys::thread_spawn(aspace, plan.entry_va, spawn_sp, init_sp, target_cpu)
-            .map_err(|_| -ENOMEM)?;
+        if !adopted {
+            let _ = sys::cap_delete(aspace);
+        }
+        for k in to_close {
+            self.close_fd_kind(k);
+        }
         if plan.is_foreign_linux {
             self.threads.retain(|_, m| m.pid != pid);
             self.threads.insert(
@@ -1104,8 +1168,6 @@ impl PosixState {
                     clear_child_tid: 0,
                 },
             );
-        } else {
-            let _ = sys::cap_delete(aspace);
         }
         Ok(tid)
     }
@@ -1698,6 +1760,216 @@ impl PosixState {
         0
     }
 
+    /// Tear down all server-side and kernel resources owned by `target_pid` (address space,
+    /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
+    /// and any already-exited orphan children).
+    pub fn cleanup_proc_resources(&mut self, target_pid: u32, kill_aspace: bool) {
+        let (aspace_cap, old_fds, old_waiters, was_alive, jail_id) = match self.procs.get_mut(&target_pid) {
+            Some(p) => {
+                let was_alive = !p.exited;
+                let jid = p.jail_id;
+                let as_cap = p.aspace_cap.take();
+                let fds = core::mem::take(&mut p.fds);
+                let waiters = core::mem::take(&mut p.waiters);
+                (as_cap, fds, waiters, was_alive, jid)
+            }
+            None => return,
+        };
+
+        if let Some(as_cap) = aspace_cap {
+            if kill_aspace {
+                let _ = sys::aspace_kill(as_cap);
+            }
+            let futex_keys: Vec<(CapId, u64)> = self
+                .futex_waiters
+                .keys()
+                .filter(|&&(as_id, _)| as_id == as_cap)
+                .copied()
+                .collect();
+            for key in futex_keys {
+                if let Some(mut q) = self.futex_waiters.remove(&key) {
+                    while let Some(w) = q.pop_front() {
+                        if w.reply_cap != 0 {
+                            let _ = sys::cap_delete(w.reply_cap);
+                        }
+                    }
+                }
+            }
+            let _ = sys::cap_delete(as_cap);
+        }
+
+        // Cancel deferred I/O owned by `target_pid` and release held reply/SHM caps.
+        let mut kept_io = Vec::with_capacity(self.deferred_io.len());
+        for item in self.deferred_io.drain(..) {
+            if item.owner_pid() == target_pid {
+                item.discard_caps();
+            } else {
+                kept_io.push(item);
+            }
+        }
+        self.deferred_io = kept_io;
+
+        // Cancel blocked pipe reads owned by `target_pid`.
+        for pipe in self.pipes.values_mut() {
+            let mut kept = VecDeque::with_capacity(pipe.waiting_reads.len());
+            while let Some(w) = pipe.waiting_reads.pop_front() {
+                if w.pid == target_pid {
+                    if w.shm_cap != 0 {
+                        let _ = sys::cap_delete(w.shm_cap);
+                    }
+                    if w.reply_cap != 0 {
+                        let _ = sys::cap_delete(w.reply_cap);
+                    }
+                } else {
+                    kept.push_back(w);
+                }
+            }
+            pipe.waiting_reads = kept;
+        }
+
+        for w in old_waiters {
+            if w.reply_cap != 0 {
+                let _ = sys::cap_delete(w.reply_cap);
+            }
+        }
+
+        self.threads.retain(|_, m| m.pid != target_pid);
+        for fd in old_fds.into_iter().flatten() {
+            self.close_fd_kind(fd);
+        }
+        if was_alive && jail_id != 0 {
+            self.jails.dec_proc(jail_id);
+        }
+
+        // Reap any already-exited zombie children of `target_pid` so they cannot leak in `procs`.
+        let orphan_zombies: Vec<u32> = self
+            .procs
+            .values()
+            .filter(|p| p.ppid == target_pid && p.exited)
+            .map(|p| p.pid)
+            .collect();
+        for zpid in orphan_zombies {
+            if let Some(old_proc) = self.procs.remove(&zpid) {
+                if let Some(as_cap) = old_proc.aspace_cap {
+                    let _ = sys::cap_delete(as_cap);
+                }
+            }
+        }
+    }
+
+    /// Remove `child_pid` from `procs` if it is already exited and its parent is gone or exited.
+    pub fn reap_if_orphaned(&mut self, child_pid: u32) {
+        let should_reap = match self.procs.get(&child_pid) {
+            Some(p) if p.exited => {
+                p.ppid == 0
+                    || match self.procs.get(&p.ppid) {
+                        None => true,
+                        Some(parent) => parent.exited,
+                    }
+            }
+            _ => false,
+        };
+        if should_reap {
+            if let Some(old_proc) = self.procs.remove(&child_pid) {
+                if let Some(as_cap) = old_proc.aspace_cap {
+                    let _ = sys::cap_delete(as_cap);
+                }
+            }
+        }
+    }
+
+    /// Deliver POSIX signal `sig` from `caller_pid` (`0` = kernel/TTY) to `target_pid`.
+    /// Enforces jail isolation and protects PID 1 from fatal signals.
+    pub fn kill_process(&mut self, caller_pid: u32, target_pid: u32, sig: i32) -> i32 {
+        if !(0..=64).contains(&sig) {
+            return -EINVAL;
+        }
+        let caller_jail = if caller_pid == 0 {
+            0
+        } else {
+            self.procs.get(&caller_pid).map_or(0, |p| p.jail_id)
+        };
+        let (target_jail, target_exited) = match self.procs.get(&target_pid) {
+            Some(p) => (p.jail_id, p.exited),
+            None => return -ESRCH,
+        };
+        if target_exited {
+            return -ESRCH;
+        }
+        if caller_jail != 0 && target_jail != caller_jail {
+            return -EPERM;
+        }
+        if sig == 0 {
+            return 0;
+        }
+        let is_fatal = sig != SIGCHLD;
+        if is_fatal && target_pid <= 1 {
+            return -EPERM;
+        }
+        if let Some(p) = self.procs.get_mut(&target_pid) {
+            p.pending_signals |= 1u64 << ((sig as u32) & 63);
+        }
+        if is_fatal {
+            self.cleanup_proc_resources(target_pid, true);
+            let status = sig & 0x7F;
+            if let Some(p) = self.procs.get_mut(&target_pid) {
+                p.exited = true;
+                p.exit_status = status;
+            }
+            self.notify_parent_exit(target_pid, status);
+            self.reap_if_orphaned(target_pid);
+        }
+        0
+    }
+
+    /// Deliver POSIX signal `sig` to all live processes confined to the jail identified by
+    /// `jail_spec` (either jail name or numeric jail ID > 0). Returns signaled process count
+    /// or negative errno.
+    pub fn kill_jail(&mut self, caller_pid: u32, jail_spec: &str, sig: i32) -> i32 {
+        if caller_pid != 0 && self.procs.get(&caller_pid).is_some_and(|p| p.jail_id != 0) {
+            return -EPERM;
+        }
+        if !(0..=64).contains(&sig) {
+            return -EINVAL;
+        }
+        let spec = jail_spec.trim();
+        if spec.is_empty() {
+            return -EINVAL;
+        }
+        let jail_id = if let Some(id) = self.jails.find_by_name(spec) {
+            id
+        } else if let Ok(id) = spec.parse::<u32>() {
+            if id == 0 {
+                return -EPERM;
+            }
+            if self.jails.get(id).is_some() {
+                id
+            } else {
+                return -ENOENT;
+            }
+        } else {
+            return -ENOENT;
+        };
+
+        let mut victims: Vec<u32> = self
+            .procs
+            .values()
+            .filter(|p| !p.exited && p.jail_id == jail_id && p.pid > 1)
+            .map(|p| p.pid)
+            .collect();
+        victims.sort_unstable_by(|a, b| b.cmp(a));
+        if sig == 0 {
+            return victims.len() as i32;
+        }
+        let mut killed = 0i32;
+        for vpid in victims {
+            if self.kill_process(caller_pid, vpid, sig) == 0 {
+                killed += 1;
+            }
+        }
+        killed
+    }
+
     pub fn notify_parent_exit(&mut self, child_pid: u32, status: i32) {
         let ppid = match self.procs.get(&child_pid) {
             Some(p) => p.ppid,
@@ -1830,9 +2102,9 @@ impl PosixState {
         let pending = core::mem::take(&mut self.deferred_io);
         for item in pending {
             match item {
-                DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len } => {
+                DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap, max_len } => {
                     if !do_serial {
-                        self.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len });
+                        self.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap, max_len });
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -1845,7 +2117,7 @@ impl PosixState {
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match sys::ipc_call(serial_ep_for_tty(tty), &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len });
+                            self.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap, max_len });
                         }
                         Ok(r) => {
                             if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
@@ -1922,9 +2194,9 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len } => {
+                DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap, max_len } => {
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len });
+                        self.deferred_io.push(DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap, max_len });
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -1938,7 +2210,7 @@ impl PosixState {
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len });
+                            self.deferred_io.push(DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap, max_len });
                         }
                         Ok(r) => {
                             if shm_cap != 0 { let _ = sys::cap_delete(shm_cap); }
@@ -1952,9 +2224,9 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetConnect { sid, reply_cap } => {
+                DeferredIo::NetConnect { pid, sid, reply_cap } => {
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                        self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -1965,7 +2237,7 @@ impl PosixState {
                     req.words[3] = 1; // poll handshake progress
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                            self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
                         }
                         Ok(r) => {
                             let _ = sys::ipc_reply(reply_cap, &r);
@@ -1977,9 +2249,10 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetSend { sid, reply_cap, shm_cap, len, dst_ip, dst_port } => {
+                DeferredIo::NetSend { pid, sid, reply_cap, shm_cap, len, dst_ip, dst_port } => {
                     if !do_net {
                         self.deferred_io.push(DeferredIo::NetSend {
+                            pid,
                             sid,
                             reply_cap,
                             shm_cap,
@@ -2002,6 +2275,7 @@ impl PosixState {
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetSend {
+                                pid,
                                 sid,
                                 reply_cap,
                                 shm_cap,
@@ -2026,9 +2300,10 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetDns { reply_cap, shm_cap, len } => {
+                DeferredIo::NetDns { pid, reply_cap, shm_cap, len } => {
                     if !do_net {
                         self.deferred_io.push(DeferredIo::NetDns {
+                            pid,
                             reply_cap,
                             shm_cap,
                             len,
@@ -2045,6 +2320,7 @@ impl PosixState {
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetDns {
+                                pid,
                                 reply_cap,
                                 shm_cap,
                                 len,
@@ -2066,9 +2342,10 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetNtpSync { reply_cap, req_gen } => {
+                DeferredIo::NetNtpSync { pid, reply_cap, req_gen } => {
                     if !do_net {
                         self.deferred_io.push(DeferredIo::NetNtpSync {
+                            pid,
                             reply_cap,
                             req_gen,
                         });
@@ -2082,6 +2359,7 @@ impl PosixState {
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetNtpSync {
+                                pid,
                                 reply_cap,
                                 req_gen,
                             });
@@ -2097,6 +2375,7 @@ impl PosixState {
                     }
                 }
                 DeferredIo::LinuxDelayReply {
+                    pid,
                     reply_cap,
                     wake_ns,
                     ret_val,
@@ -2107,15 +2386,16 @@ impl PosixState {
                         let _ = sys::ipc_reply(reply_cap, &r);
                     } else {
                         self.deferred_io.push(DeferredIo::LinuxDelayReply {
+                            pid,
                             reply_cap,
                             wake_ns,
                             ret_val,
                         });
                     }
                 }
-                DeferredIo::NetPing { dst_ip, seq, reply_cap } => {
+                DeferredIo::NetPing { pid, dst_ip, seq, reply_cap } => {
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetPing { dst_ip, seq, reply_cap });
+                        self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -2127,7 +2407,7 @@ impl PosixState {
                     req.words[2] = 1;
                     match sys::ipc_call(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetPing { dst_ip, seq, reply_cap });
+                            self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
                         }
                         Ok(r) => { let _ = sys::ipc_reply(reply_cap, &r); }
                         Err(_) => {

@@ -37,7 +37,7 @@ static CPU_ROOT_RW: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CP
 static RECURSIVE_ROOTS_READY: AtomicBool = AtomicBool::new(false);
 
 // Live boot self-test state verifying that an unauthorized write to a R/O recursive page table
-// genuinely triggers a hardware write page-fault / Data Abort and recovers cleanly.
+// genuinely triggers a hardware write page-fault / Data Abort and recovers.
 static PT_RO_PROBE_EXPECTED_VA: AtomicU64 = AtomicU64::new(0);
 static PT_RO_PROBE_RESUME_PC: AtomicU64 = AtomicU64::new(0);
 static PT_RO_PROBE_FAULTED: AtomicBool = AtomicBool::new(false);

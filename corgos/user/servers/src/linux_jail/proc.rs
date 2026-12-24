@@ -7,9 +7,9 @@
 //! - `execve` with `#!` shebang resolution and `O_CLOEXEC` cleanup.
 //! - Per-jail `prlimit64`/`getrlimit`, `wait4`, `clock_gettime`, `nanosleep`, and `getrandom`.
 //!
-//! Limitations: signals are mostly stubbed (only `SIGKILL`, `SIGTERM`, and `SIGCHLD`
+//! Limitations: signals are mostly stubbed (only fatal termination and `SIGCHLD`
 //! handler tracking for interrupting blocked pipe reads are active); `clone3` and `rseq`
-//! return `-ENOSYS`; `nanosleep` blocks the `posixd` thread (capped at 5 s); and
+//! return `-ENOSYS`; `nanosleep` is capped at 60 s via `LinuxDelayReply`; and
 //! `getrandom` uses a non-cryptographic xorshift64 PRNG seeded from the monotonic clock.
 
 use crate::posix_state::{
@@ -197,6 +197,9 @@ pub fn handle_linux_clone(
         }
         Err(_) => {
             if let Some(dead) = st.procs.remove(&child_pid) {
+                if dead.jail_id != 0 {
+                    st.jails.dec_proc(dead.jail_id);
+                }
                 for fd in dead.fds.into_iter().flatten() {
                     st.close_fd_kind(fd);
                 }
@@ -334,26 +337,11 @@ pub fn handle_linux_exit(
         }
     }
 
-    let siblings_alive = !is_group && st.threads.values().any(|m| m.pid == pid);
-    if !siblings_alive {
-        st.threads.retain(|_, m| m.pid != pid);
-        let mut dec_jid = 0u32;
-        if let Some(proc) = st.procs.get_mut(&pid) {
-            let old_fds = core::mem::take(&mut proc.fds);
-            if !proc.exited {
-                dec_jid = proc.jail_id;
-            }
-            proc.exited = true;
-            proc.exit_status = status;
-            for fd in old_fds.into_iter().flatten() {
-                st.close_fd_kind(fd);
-            }
-        }
-        if dec_jid != 0 {
-            st.jails.dec_proc(dec_jid);
-        }
-    }
+    let had_siblings = st.threads.values().any(|m| m.pid == pid);
+    let siblings_alive = !is_group && had_siblings;
 
+    // Reply `REFLECT_REPLY_EXIT` before tearing down the address space so the exiting thread
+    // terminates on its own reply and `aspace_kill` only needs to run for remaining siblings.
     let reply = IpcMsg {
         tag: REFLECT_REPLY_EXIT,
         ..IpcMsg::default()
@@ -361,7 +349,13 @@ pub fn handle_linux_exit(
     let _ = sys::ipc_reply(reply_cap, &reply);
 
     if !siblings_alive {
+        st.cleanup_proc_resources(pid, is_group && had_siblings);
+        if let Some(proc) = st.procs.get_mut(&pid) {
+            proc.exited = true;
+            proc.exit_status = status;
+        }
         st.notify_parent_exit(pid, status);
+        st.reap_if_orphaned(pid);
     }
 }
 
@@ -641,24 +635,7 @@ pub fn handle_linux_proc_misc(
             } else {
                 (a0 as u32, a1 as i32)
             };
-            if sig == 0 {
-                return Some(if st.procs.contains_key(&target_pid) { 0 } else { -ESRCH as i64 });
-            }
-            if let Some(p) = st.procs.get_mut(&target_pid) {
-                p.pending_signals |= 1u64 << ((sig as u32) & 63);
-                if sig == SIGKILL || sig == SIGTERM {
-                    let old_fds = core::mem::take(&mut p.fds);
-                    p.exited = true;
-                    p.exit_status = sig & 0x7F;
-                    for fd in old_fds.into_iter().flatten() {
-                        st.close_fd_kind(fd);
-                    }
-                    st.notify_parent_exit(target_pid, sig & 0x7F);
-                }
-                Some(0)
-            } else {
-                Some(-ESRCH as i64)
-            }
+            Some(st.kill_process(pid, target_pid, sig) as i64)
         }
         LinuxSyscall::ClockGetTime => {
             // CLOCK_REALTIME (0) & CLOCK_REALTIME_COARSE (5) read the lock-free kernel wall clock
@@ -712,7 +689,10 @@ pub fn handle_linux_proc_misc(
                 let sec = i64::from_le_bytes(ts_buf[0..8].try_into().unwrap()).max(0) as u64;
                 let nsec = i64::from_le_bytes(ts_buf[8..16].try_into().unwrap()).max(0) as u64;
                 let total_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
-                sys::thread_sleep_ns(total_ns.min(5_000_000_000));
+                if total_ns > 0 {
+                    st.pending_bw_delay_ns =
+                        st.pending_bw_delay_ns.max(total_ns.min(60_000_000_000));
+                }
                 Some(0)
             } else {
                 Some(-EFAULT as i64)

@@ -169,7 +169,7 @@ impl CSpace {
             return Err(SysError::AccessDenied);
         }
         let mut revoked = 0usize;
-        let mut target_gens = [0u32; MAX_CSPACE_SLOTS];
+        let mut target_gens = alloc::vec![0u32; MAX_CSPACE_SLOTS];
         let mut q_len = 1usize;
         target_gens[0] = root.generation;
         let mut q_pos = 0usize;

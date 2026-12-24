@@ -147,6 +147,153 @@ impl FormalModel for MicrokernelIpcModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbaClientPc {
+    Ready,
+    BlockedOnCall,
+    GotReply(u8),
+    Killed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbaServerPc {
+    Idle,
+    Processing { client_id: u8, slot: u8, gen: u8 },
+    Done,
+}
+
+/// Models generation-tagged `ReplySlot` reuse under `SYS_ASPACE_KILL` (`cancel_thread_waiters`):
+/// 1 shared reply slot (`MAX_REPLIES = 1`) forces immediate slot reuse when client 0 is killed
+/// while the server still holds client 0's `(slot, gen)` capability.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplyAbaState {
+    pub clients: [AbaClientPc; 2],
+    pub server: AbaServerPc,
+    pub sender_q: Vec<(u8, u8, u8)>, // (client_id, slot, gen)
+    pub slot_active: bool,
+    pub slot_owner: u8,
+    pub slot_gen: u8,
+    pub next_gen: u8,
+}
+
+pub struct ReplyTokenAbaModel;
+
+impl FormalModel for ReplyTokenAbaModel {
+    type State = ReplyAbaState;
+
+    fn name(&self) -> &'static str {
+        "MicrokernelIpc(GenerationTaggedReplySlotAbaImmunity)"
+    }
+
+    fn initial_states(&self) -> Vec<Self::State> {
+        vec![ReplyAbaState {
+            clients: [AbaClientPc::Ready, AbaClientPc::Ready],
+            server: AbaServerPc::Idle,
+            sender_q: Vec::new(),
+            slot_active: false,
+            slot_owner: 0,
+            slot_gen: 0,
+            next_gen: 1,
+        }]
+    }
+
+    fn next_states(&self, s: &Self::State) -> Vec<(&'static str, Self::State)> {
+        let mut out = Vec::new();
+
+        // Client i executes SYS_IPC_CALL whenever the shared reply slot is free.
+        for cid in 0..2usize {
+            if s.clients[cid] == AbaClientPc::Ready && !s.slot_active {
+                let mut n = s.clone();
+                let gen = n.next_gen;
+                n.next_gen = n.next_gen.saturating_add(1);
+                n.slot_active = true;
+                n.slot_owner = cid as u8;
+                n.slot_gen = gen;
+                n.clients[cid] = AbaClientPc::BlockedOnCall;
+                n.sender_q.push((cid as u8, 0, gen));
+                out.push(("client:call_alloc_slot", n));
+            }
+        }
+
+        // Asynchronous `SYS_ASPACE_KILL` (`cancel_thread_waiters`) on client 0 while blocked.
+        if s.clients[0] == AbaClientPc::BlockedOnCall {
+            let mut n = s.clone();
+            n.clients[0] = AbaClientPc::Killed;
+            n.sender_q.retain(|&(cid, _, _)| cid != 0);
+            if n.slot_active && n.slot_owner == 0 {
+                n.slot_active = false;
+                n.slot_owner = 0;
+            }
+            out.push(("kill:cancel_client0_waiters", n));
+        }
+
+        // Server transitions:
+        match s.server {
+            AbaServerPc::Idle => {
+                if !s.sender_q.is_empty() {
+                    let mut n = s.clone();
+                    let (cid, slot, gen) = n.sender_q.remove(0);
+                    n.server = AbaServerPc::Processing {
+                        client_id: cid,
+                        slot,
+                        gen,
+                    };
+                    out.push(("server:recv", n));
+                } else if matches!(s.clients[0], AbaClientPc::GotReply(_) | AbaClientPc::Killed)
+                    && matches!(s.clients[1], AbaClientPc::GotReply(_))
+                {
+                    let mut n = s.clone();
+                    n.server = AbaServerPc::Done;
+                    out.push(("server:finish", n));
+                }
+            }
+            AbaServerPc::Processing {
+                client_id,
+                slot: _,
+                gen,
+            } => {
+                let mut n = s.clone();
+                if n.slot_active && n.slot_gen == gen {
+                    // Valid generation: consume slot and deliver reply to exact owner.
+                    n.slot_active = false;
+                    let owner = n.slot_owner as usize;
+                    n.clients[owner] = AbaClientPc::GotReply(client_id + 10);
+                    n.server = AbaServerPc::Idle;
+                    out.push(("server:reply_valid_gen", n));
+                } else {
+                    // Stale/revoked generation (e.g. client 0 killed & client 1 reused slot 0):
+                    // reject without disturbing any live slot holder.
+                    n.server = AbaServerPc::Idle;
+                    out.push(("server:reply_reject_stale_gen", n));
+                }
+            }
+            AbaServerPc::Done => {}
+        }
+
+        out
+    }
+
+    fn check_invariants(&self, s: &Self::State) -> Result<(), String> {
+        for (cid, &pc) in s.clients.iter().enumerate() {
+            if let AbaClientPc::GotReply(tag) = pc {
+                if tag != (cid as u8 + 10) {
+                    return Err(format!(
+                        "ABA cross-talk: client {cid} received reply tag {tag} meant for another caller"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_valid_terminal(&self, s: &Self::State) -> bool {
+        s.server == AbaServerPc::Done
+            && !s.slot_active
+            && matches!(s.clients[0], AbaClientPc::GotReply(10) | AbaClientPc::Killed)
+            && s.clients[1] == AbaClientPc::GotReply(11)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +304,12 @@ mod tests {
         let stats = check_model(&MicrokernelIpcModel, 50_000)
             .expect("MicrokernelIpc formal model check failed");
         assert!(stats.states_explored >= 15);
+    }
+
+    #[test]
+    fn formal_model_reply_token_aba_immunity() {
+        let stats = check_model(&ReplyTokenAbaModel, 50_000)
+            .expect("ReplyTokenAbaModel formal model check failed");
+        assert!(stats.states_explored >= 20);
     }
 }

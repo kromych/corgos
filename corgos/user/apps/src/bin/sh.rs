@@ -129,7 +129,7 @@ fn run_builtin(cmd: &SimpleCmd) -> bool {
             pprintln!("CorgOS POSIX Shell (event-driven serial TTY)");
             pprintln!("Builtins: cd, pwd, help, exit, sync, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf,");
-            pprintln!("           ip, ping, ps, free, du, tree, uptime, iostat, netstat, lspci, lsusb,");
+            pprintln!("           ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat, lspci, lsusb,");
             pprintln!("           lsblk, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true
@@ -147,7 +147,7 @@ fn run_builtin(cmd: &SimpleCmd) -> bool {
             true
         }
         "shutdown" => {
-            pprintln!("Syncing filesystems and shutting down CorgOS cleanly...");
+            pprintln!("Syncing filesystems and shutting down CorgOS...");
             let _ = posix::sync();
             sys::shutdown(0);
         }

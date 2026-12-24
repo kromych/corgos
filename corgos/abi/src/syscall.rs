@@ -56,6 +56,8 @@ pub const SYS_CLOCK_SET: u64 = 67;
 pub const SYS_JAIL_CONFIG: u64 = 68;
 pub const SYS_ASPACE_SET_JAIL: u64 = 69;
 pub const SYS_PERF_PROFILE: u64 = 70;
+pub const SYS_ASPACE_KILL: u64 = 71;
+pub const SYS_CONSOLE_LOG: u64 = 72;
 
 /// Kernel syscall error codes (returned as negative `isize` / `i64`).
 #[repr(i64)]
@@ -128,4 +130,7 @@ pub struct SysInfo {
     pub serial_base: u64,
     pub cpu_features_lo: u64,
     pub cpu_features_hi: u64,
+    pub netconsole_ip: u32,
+    pub netconsole_port: u16,
+    pub _netconsole_pad: u16,
 }

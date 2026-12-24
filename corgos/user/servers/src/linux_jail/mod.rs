@@ -51,7 +51,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
                 a2 as usize,
                 reply_cap,
             ) {
-                finish_reply(st, reply_cap, r);
+                finish_reply(st, pid, reply_cap, r);
             }
             return;
         }
@@ -133,15 +133,16 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
             .unwrap_or(-ENOSYS as i64),
     };
 
-    finish_reply(st, reply_cap, ret);
+    finish_reply(st, pid, reply_cap, ret);
 }
 
 #[inline]
-fn finish_reply(st: &mut PosixState, reply_cap: CapId, val: i64) {
+fn finish_reply(st: &mut PosixState, pid: u32, reply_cap: CapId, val: i64) {
     let delay = st.pending_bw_delay_ns;
     st.pending_bw_delay_ns = 0;
     if delay > 0 {
         st.deferred_io.push(crate::posix_state::DeferredIo::LinuxDelayReply {
+            pid,
             reply_cap,
             wake_ns: sys::clock_ns().saturating_add(delay),
             ret_val: val,

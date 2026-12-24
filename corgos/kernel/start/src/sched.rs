@@ -79,17 +79,23 @@ pub fn dec_aspace_external_ref(aspace_id: u64) {
     });
 }
 
-/// Helper: update `external_refs` whenever an `AddressSpace` capability pointing to a
-/// *different* `ProcessAspace` is inserted or removed from `owner_aspace_id`.
+/// Helper: update kernel object reference counts whenever a capability is inserted into or
+/// removed from `owner_aspace_id` (`AddressSpace` external refs and `Frame` page refs).
 pub fn on_cap_inserted(owner_aspace_id: u64, entry: &CapEntry) {
     if entry.kind == CapKind::AddressSpace && entry.object_id != owner_aspace_id {
         inc_aspace_external_ref(entry.object_id);
+    } else if entry.kind == CapKind::Frame {
+        let pages = (entry.extra as usize) / corgos_abi::vm::PAGE_SIZE;
+        crate::mm::phys::cow_share_inc_range(entry.object_id, pages);
     }
 }
 
 pub fn on_cap_removed(owner_aspace_id: u64, entry: &CapEntry) {
     if entry.kind == CapKind::AddressSpace && entry.object_id != owner_aspace_id {
         dec_aspace_external_ref(entry.object_id);
+    } else if entry.kind == CapKind::Frame {
+        let pages = (entry.extra as usize) / corgos_abi::vm::PAGE_SIZE;
+        crate::mm::phys::release_owned_range(entry.object_id, pages);
     }
 }
 
@@ -123,14 +129,17 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
 
 pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<u64, SysError> {
     reap_dead_resources();
-    let (cloned_vm, cloned_cs, p_ep, p_badge, tls, parent_jail_id, comm_lo, comm_hi, copied_ext_as) =
+    let (cloned_vm, cloned_cs, p_ep, p_badge, tls, parent_jail_id, comm_lo, comm_hi, copied_ext_as, copied_frames) =
         with_aspace(src_id, |pa| {
             let vm = pa.aspace.clone_for_fork()?;
             let mut ext_refs: Vec<u64> = Vec::new();
+            let mut frame_refs: Vec<(u64, usize)> = Vec::new();
             let cs = pa.cspace.lock().clone_for_fork(|slot, e| {
-                // CAP_SELF_ASPACE is immediately replaced with the child's own id; track any other AddressSpace caps.
+                // CAP_SELF_ASPACE is immediately replaced with the child's own id; track other AddressSpace and Frame caps.
                 if slot != CAP_SELF_ASPACE as usize && e.kind == CapKind::AddressSpace {
                     ext_refs.push(e.object_id);
+                } else if e.kind == CapKind::Frame {
+                    frame_refs.push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
                 }
             });
             Ok((
@@ -143,6 +152,7 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
                 pa.comm_lo.load(Ordering::Acquire),
                 pa.comm_hi.load(Ordering::Acquire),
                 ext_refs,
+                frame_refs,
             ))
         })?;
     let mut table = ASPACES.lock();
@@ -168,6 +178,9 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
                 if target_id != new_id {
                     inc_aspace_external_ref(target_id);
                 }
+            }
+            for (pa, pages) in copied_frames {
+                crate::mm::phys::cow_share_inc_range(pa, pages);
             }
             return Ok(new_id);
         }
@@ -226,6 +239,7 @@ pub struct Thread {
     pub reflected_tf: Mutex<TrapFrame>,
     pub sleep_deadline_ns: AtomicU64,
     pub wake_pending: AtomicU8,
+    pub killed: AtomicBool,
     pub ipc_done: AtomicBool,
     pub ipc_msg: Mutex<IpcMsg>,
     pub ipc_reply_cap: AtomicU64,
@@ -259,6 +273,7 @@ impl Thread {
             reflected_tf: Mutex::new(TrapFrame::default()),
             sleep_deadline_ns: AtomicU64::new(0),
             wake_pending: AtomicU8::new(0),
+            killed: AtomicBool::new(false),
             ipc_done: AtomicBool::new(false),
             ipc_msg: Mutex::new(IpcMsg::default()),
             ipc_reply_cap: AtomicU64::new(0),
@@ -269,8 +284,11 @@ impl Thread {
     }
 }
 
-static THREADS: CheckedIrqMutex<[Option<Arc<Thread>>; MAX_THREADS]> =
-    CheckedIrqMutex::new("THREADS", [const { None }; MAX_THREADS]);
+#[repr(align(64))]
+struct ThreadSlot(CheckedIrqMutex<Option<Arc<Thread>>>);
+
+static THREADS: [ThreadSlot; MAX_THREADS] =
+    [const { ThreadSlot(CheckedIrqMutex::new("THREAD_SLOT", None)) }; MAX_THREADS];
 
 /// Atomic reservation bitmap for `tid in 1..MAX_THREADS` so guarded kernel stacks are mapped
 /// and unmapped outside `THREADS.lock()`, avoiding page-table mutations while holding the lock.
@@ -301,8 +319,8 @@ fn get_thread(tid: u32) -> Option<Arc<Thread>> {
     if idx == 0 || idx >= MAX_THREADS {
         return None;
     }
-    let table = THREADS.lock();
-    table[idx].as_ref().map(Arc::clone)
+    let slot = THREADS[idx].0.lock();
+    slot.as_ref().map(Arc::clone)
 }
 
 fn require_thread(tid: u32) -> Arc<Thread> {
@@ -315,23 +333,21 @@ fn require_thread(tid: u32) -> Arc<Thread> {
 pub fn reap_dead_resources() {
     // 1. Collect and detach safely-reclaimable dead threads.
     let mut dead_threads: Vec<(u32, u64)> = Vec::new();
-    {
-        let mut table = THREADS.lock();
-        for tid in 1..MAX_THREADS {
-            let can_reap = match table[tid].as_ref() {
-                Some(t) => {
-                    !t.is_idle
-                        && t.state.load(Ordering::Acquire) == STATE_DEAD
-                        && t.running_on_cpu.load(Ordering::Acquire) == NO_CPU
-                        && Arc::strong_count(t) == 1
-                }
-                None => false,
-            };
-            if can_reap {
-                if let Some(dead) = table[tid].take() {
-                    dead_threads.push((dead.tid, dead.aspace_id));
-                    drop(dead);
-                }
+    for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let mut slot = slot_lock.0.lock();
+        let can_reap = match slot.as_ref() {
+            Some(t) => {
+                !t.is_idle
+                    && t.state.load(Ordering::Acquire) == STATE_DEAD
+                    && t.running_on_cpu.load(Ordering::Acquire) == NO_CPU
+                    && Arc::strong_count(t) == 1
+            }
+            None => false,
+        };
+        if can_reap {
+            if let Some(dead) = slot.take() {
+                dead_threads.push((tid as u32, dead.aspace_id));
+                drop(dead);
             }
         }
     }
@@ -383,13 +399,20 @@ pub fn reap_dead_resources() {
         }
         for (dead_id, dead_pa) in dead_aspaces {
             let mut ext_to_dec: Vec<u64> = Vec::new();
+            let mut frames_to_release: Vec<(u64, usize)> = Vec::new();
             dead_pa.cspace.lock().drain_all(|e| {
                 if e.kind == CapKind::AddressSpace && e.object_id != dead_id {
                     ext_to_dec.push(e.object_id);
+                } else if e.kind == CapKind::Frame {
+                    frames_to_release
+                        .push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
                 }
             });
             for target_id in ext_to_dec {
                 dec_aspace_external_ref(target_id);
+            }
+            for (pa, pages) in frames_to_release {
+                crate::mm::phys::release_owned_range(pa, pages);
             }
             let dead_jid = dead_pa.jail_id.load(Ordering::Acquire);
             let dead_bytes = dead_pa.jail_charged_bytes.swap(0, Ordering::AcqRel);
@@ -523,7 +546,7 @@ pub fn init_cpu_idle() {
     t.running_on_cpu.store(cpu_id, Ordering::Release);
     t.is_idle = true;
     t.kstack_top = kstack_top;
-    THREADS.lock()[tid as usize] = Some(Arc::new(t));
+    *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
 
     let cpu = current_cpu();
     cpu.idle_tid.store(tid, Ordering::Release);
@@ -564,7 +587,7 @@ pub fn spawn_user_thread(
 
     let aspace_jail = with_aspace(aspace_id, |pa| pa.jail_id.load(Ordering::Acquire));
     t.jail_id.store(aspace_jail, Ordering::Release);
-    THREADS.lock()[tid as usize] = Some(Arc::new(t));
+    *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
 
     // Populate self capabilities and increment `active_threads` before making the thread runnable.
     with_aspace(aspace_id, |pa| {
@@ -667,7 +690,7 @@ pub fn spawn_cloned_thread(
 
     let aspace_jail = with_aspace(aspace_id, |pa| pa.jail_id.load(Ordering::Acquire));
     t.jail_id.store(aspace_jail, Ordering::Release);
-    THREADS.lock()[tid as usize] = Some(Arc::new(t));
+    *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
     with_aspace(aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
     });
@@ -744,7 +767,7 @@ pub fn spawn_forked_thread(
         kstack_top,
     );
 
-    THREADS.lock()[tid as usize] = Some(Arc::new(t));
+    *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
 
     with_aspace(child_aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
@@ -794,6 +817,10 @@ extern "C" fn user_thread_trampoline() -> ! {
     finish_context_switch();
     let tid = current_tid();
     let t = require_thread(tid);
+    if t.killed.load(Ordering::Acquire) {
+        drop(t);
+        exit_current_thread();
+    }
     let tls = with_aspace(t.aspace_id, |pa| {
         pa.aspace.activate();
         let t_tls = t.user_tls.load(Ordering::Acquire);
@@ -940,12 +967,57 @@ pub fn wake_thread(tid: u32) {
     }
 }
 
+pub fn is_current_killed() -> bool {
+    get_thread(current_tid()).is_some_and(|t| t.killed.load(Ordering::Acquire))
+}
+
+/// Forcibly mark every live user thread belonging to `target_aspace_id` as killed, scrub any
+/// blocked IPC/notification wait registrations, wake blocked threads so they unwind on
+/// their own stacks, and send reschedule IPIs to any CPU actively executing them.
+pub fn kill_aspace(target_aspace_id: u64) -> u32 {
+    if target_aspace_id == 0 {
+        return 0;
+    }
+    let mut victims: Vec<(u32, u32)> = Vec::new();
+    for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let slot = slot_lock.0.lock();
+        if let Some(t) = slot.as_ref() {
+            if !t.is_idle
+                && t.aspace_id == target_aspace_id
+                && t.state.load(Ordering::Acquire) != STATE_DEAD
+            {
+                t.killed.store(true, Ordering::Release);
+                t.ipc_done.store(true, Ordering::Release);
+                let run_cpu = t.running_on_cpu.load(Ordering::Acquire);
+                victims.push((tid as u32, run_cpu));
+            }
+        }
+    }
+    let my_cpu = current_cpu_id();
+    for &(tid, run_cpu) in &victims {
+        ipc::cancel_thread_waiters(tid);
+        wake_thread(tid);
+        if run_cpu != NO_CPU && run_cpu < total_cpus() {
+            if run_cpu == my_cpu {
+                current_cpu().need_resched.store(true, Ordering::Release);
+            } else {
+                cpu_by_id(run_cpu).need_resched.store(true, Ordering::Release);
+                crate::arch::send_resched_ipi(run_cpu);
+            }
+        }
+    }
+    victims.len() as u32
+}
+
 pub fn sleep_ns(duration_ns: u64) {
     let dl = crate::arch::monotonic_ns().saturating_add(duration_ns);
     let tid = current_tid();
     while crate::arch::monotonic_ns() < dl {
+        if is_current_killed() {
+            break;
+        }
         prepare_block(tid);
-        if crate::arch::monotonic_ns() >= dl {
+        if crate::arch::monotonic_ns() >= dl || is_current_killed() {
             cancel_block(tid);
             break;
         }
@@ -1216,6 +1288,11 @@ pub fn maybe_preempt() {
     let tid = current_tid();
     if tid != current_cpu().idle_tid.load(Ordering::Acquire) {
         if let Some(t) = get_thread(tid) {
+            if t.killed.load(Ordering::Acquire) {
+                drop(t);
+                current_cpu().need_resched.store(false, Ordering::Release);
+                exit_current_thread();
+            }
             let act = t.pending_cpu_action.swap(0, Ordering::AcqRel);
             if act == u64::MAX {
                 let (p_ep, p_badge) = try_with_aspace(t.aspace_id, |pa| {
@@ -1269,10 +1346,12 @@ pub fn set_aspace_jail(aspace_id: u64, jail_id: u32) -> Result<(), SysError> {
         Ok(prev)
     })?;
     if old_jail != jail_id {
-        let table = THREADS.lock();
-        for t in table.iter().flatten() {
-            if t.aspace_id == aspace_id {
-                t.jail_id.store(jail_id, Ordering::Release);
+        for slot_lock in THREADS.iter().skip(1) {
+            let slot = slot_lock.0.lock();
+            if let Some(t) = slot.as_ref() {
+                if t.aspace_id == aspace_id {
+                    t.jail_id.store(jail_id, Ordering::Release);
+                }
             }
         }
     }

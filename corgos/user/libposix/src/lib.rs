@@ -522,17 +522,29 @@ pub fn fork() -> i32 {
         }
     }
 
-    // Clone address space, CSpace, and trap frame, replacing `CAP_POSIX_ENDPOINT` with `child_ep` in the child.
-    let res = sys::thread_fork(child_ep, CAP_POSIX_ENDPOINT, target_cpu);
+    // Clone address space, CSpace, and trap frame, replacing `CAP_POSIX_ENDPOINT` with `child_ep` in the child,
+    // and receiving a parent-side child `AddressSpace` capability so `posixd` can enforce `kill()`.
+    let res = sys::thread_fork_with_aspace(child_ep, CAP_POSIX_ENDPOINT, target_cpu);
     match res {
-        Ok(0) => 0, // Child path: kernel already replaced `CAP_POSIX_ENDPOINT` and removed the source slot.
-        Ok(_) => {
+        Ok((0, _)) => 0, // Child path: kernel already replaced `CAP_POSIX_ENDPOINT` and removed the source slot.
+        Ok((_, child_aspace)) => {
+            if child_aspace != 0 {
+                let mut bind = posix_msg(PosixOp::ForkBind);
+                bind.words[0] = child_pid as u64;
+                bind.caps[0] = child_aspace;
+                bind.cap_count = 1;
+                let _ = sys::ipc_call(CAP_POSIX_ENDPOINT, &bind);
+                let _ = sys::cap_delete(child_aspace);
+            }
             let _ = sys::cap_delete(child_ep);
             child_pid
         }
         Err(_) => {
+            let mut abort = posix_msg(PosixOp::ForkAbort);
+            abort.words[0] = child_pid as u64;
+            let _ = sys::ipc_call(CAP_POSIX_ENDPOINT, &abort);
             let _ = sys::cap_delete(child_ep);
-            -ENOMEM
+            -EAGAIN
         }
     }
 }
@@ -734,11 +746,13 @@ pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
 }
 
 pub fn mmap_anon(pages: usize, perms: VmPerms) -> Result<u64, i32> {
-    let (cap, _) = sys::frame_alloc(pages).map_err(|_| -ENOMEM)?;
+    if pages == 0 {
+        return Err(-EINVAL);
+    }
     let va = heap::reserve_va_range((pages * 4096) as u64);
-    let res = sys::vm_map(CAP_SELF_ASPACE, cap, va, perms, pages as u64);
-    let _ = sys::cap_delete(cap);
-    res.map(|()| va).map_err(|_| -EACCES)
+    sys::vm_map(CAP_SELF_ASPACE, corgos_abi::cap::CAP_NULL, va, perms, pages as u64)
+        .map(|()| va)
+        .map_err(|_| -ENOMEM)
 }
 
 pub fn munmap(va: u64, pages: usize) -> i32 {
@@ -931,6 +945,18 @@ pub fn jail_exec(name: &str, virt_cmd: &str, args: &[&str]) -> i32 {
         sys::thread_exit(0);
     }
     rc
+}
+
+pub fn jail_kill(name_or_id: &str, sig: i32) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(name_or_id);
+        let mut req = posix_msg(PosixOp::JailKill);
+        req.words[0] = n as u64;
+        req.words[1] = sig as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
 }
 
 pub fn nanosleep(ns: u64) {

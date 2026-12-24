@@ -757,6 +757,57 @@ fn cmd_fw(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_kill(args: &[String]) -> i32 {
+    if args.is_empty() {
+        pprintln!("usage: jail kill <name|id> [-s SIG | -SIG]");
+        return 1;
+    }
+    let mut target: Option<&str> = None;
+    let mut sig = SIGTERM;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-s" || a == "--signal" {
+            let Some(spec) = args.get(i + 1) else {
+                pprintln!("[jail] kill: missing signal argument");
+                return 1;
+            };
+            let Some(parsed) = parse_signal(spec) else {
+                pprintln!("[jail] kill: invalid signal '{spec}'");
+                return 1;
+            };
+            sig = parsed;
+            i += 2;
+        } else if let Some(spec) = a.strip_prefix('-') {
+            let Some(parsed) = parse_signal(spec) else {
+                pprintln!("[jail] kill: invalid signal '{a}'");
+                return 1;
+            };
+            sig = parsed;
+            i += 1;
+        } else if target.is_none() {
+            target = Some(a);
+            i += 1;
+        } else {
+            pprintln!("[jail] kill: unexpected argument '{a}'");
+            return 1;
+        }
+    }
+    let Some(name_or_id) = target else {
+        pprintln!("usage: jail kill <name|id> [-s SIG | -SIG]");
+        return 1;
+    };
+    let rc = posix::jail_kill(name_or_id, sig);
+    if rc < 0 {
+        pprintln!("[jail] kill '{name_or_id}' failed: errno={rc}");
+        1
+    } else {
+        let label = signal_name(sig).unwrap_or("SIG");
+        pprintln!("[jail] Signaled {rc} process(es) in jail '{name_or_id}' ({label}/{sig})");
+        0
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -767,6 +818,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "limits" => cmd_limits(&args[2..]),
         "fw" => cmd_fw(&args[2..]),
         "exec" => cmd_exec(&args[2..]),
+        "kill" => cmd_kill(&args[2..]),
         "stat" => {
             let name = args.get(2).map(|s| s.as_str()).unwrap_or("linux");
             match posix::jail_stat(name) {
@@ -798,6 +850,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("  jail limits <name> [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]");
             pprintln!("  jail fw     <show|policy|add|del|flush> <name> ...");
             pprintln!("  jail exec   <name> <cmd> [args...]");
+            pprintln!("  jail kill   <name|id> [-s SIG | -9 | -15]");
             pprintln!("  jail stat   <name>");
             pprintln!("  jail list");
             0

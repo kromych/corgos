@@ -1307,7 +1307,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let batch = (wait_items[0].triggered_badge as usize).clamp(1, 16);
         let now_sec = (sys::clock_realtime_ns() / 1_000_000_000) as u32;
         for _ in 0..batch {
-            let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
+            let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                 break;
             };
             if let Some(ref mut fs) = st.ext2 {

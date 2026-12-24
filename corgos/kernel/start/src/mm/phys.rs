@@ -90,6 +90,54 @@ pub fn release_owned_page(pa: u64) {
     }
 }
 
+/// Increment reference counts for `pages` contiguous 4 KiB pages starting at `base_pa`
+/// in a single `COW_REFS` lock acquisition (used for `CapKind::Frame` cap and PTE sharing).
+pub fn cow_share_inc_range(base_pa: u64, pages: usize) {
+    if base_pa == 0 || pages == 0 {
+        return;
+    }
+    let zero_pa = ZERO_PAGE_PHYS.load(Ordering::Relaxed);
+    let mut map = COW_REFS.lock();
+    for i in 0..pages {
+        let pa = base_pa + (i * PAGE_SIZE) as u64;
+        if pa != 0 && pa != zero_pa {
+            let entry = map.entry(pa).or_insert(1);
+            *entry = entry.saturating_add(1);
+        }
+    }
+}
+
+/// Release one reference for each of `pages` contiguous 4 KiB pages starting at `base_pa`,
+/// freeing any page whose final reference drops.
+pub fn release_owned_range(base_pa: u64, pages: usize) {
+    if base_pa == 0 || pages == 0 {
+        return;
+    }
+    let zero_pa = ZERO_PAGE_PHYS.load(Ordering::Relaxed);
+    let mut to_free = alloc::vec::Vec::new();
+    {
+        let mut map = COW_REFS.lock();
+        for i in 0..pages {
+            let pa = base_pa + (i * PAGE_SIZE) as u64;
+            if pa == 0 || pa == zero_pa {
+                continue;
+            }
+            if let Some(cnt) = map.get_mut(&pa) {
+                if *cnt > 2 {
+                    *cnt -= 1;
+                } else {
+                    map.remove(&pa);
+                }
+            } else {
+                to_free.push(pa);
+            }
+        }
+    }
+    for pa in to_free {
+        free_page(pa);
+    }
+}
+
 struct GlobalPhys {
     bitmap: Option<&'static mut DefaultPageBitmap>,
     total_ram: u64,

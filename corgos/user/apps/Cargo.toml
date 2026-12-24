@@ -89,6 +89,10 @@ name = "ps"
 path = "src/bin/ps.rs"
 
 [[bin]]
+name = "kill"
+path = "src/bin/kill.rs"
+
+[[bin]]
 name = "free"
 path = "src/bin/free.rs"
 

@@ -4,9 +4,12 @@
 //! - `event_wait` multiplexing across Notifications and Endpoints.
 //!
 //! Limitations: fixed global pools (`MAX_ENDPOINTS`, `MAX_NOTIFICATIONS`, `MAX_REPLIES`)
-//! and fixed 32-entry wait queues (`WAIT_Q_CAP`); signaling a `Notification` wakes all
+//! and wait queues bounded by `WAIT_Q_CAP` (`MAX_THREADS`); signaling a `Notification` wakes all
 //! registered waiters.
 
+extern crate alloc;
+
+use alloc::collections::VecDeque;
 use crate::cap::CapEntry;
 use crate::percpu::current_cpu;
 use crate::sched;
@@ -18,8 +21,8 @@ use corgos_abi::syscall::SysError;
 
 pub const MAX_ENDPOINTS: usize = 256;
 pub const MAX_NOTIFICATIONS: usize = 256;
-pub const MAX_REPLIES: usize = 256;
-const WAIT_Q_CAP: usize = 128;
+pub const MAX_REPLIES: usize = 512;
+const WAIT_Q_CAP: usize = sched::MAX_THREADS;
 
 #[derive(Clone, Copy)]
 struct PendingSend {
@@ -31,24 +34,6 @@ struct PendingSend {
     reply_id: u64,
 }
 
-impl PendingSend {
-    const EMPTY: Self = Self {
-        sender_tid: 0,
-        msg: IpcMsg {
-            tag: 0,
-            badge: 0,
-            words: [0; 6],
-            caps: [0; 4],
-            cap_count: 0,
-            _pad: [0; 7],
-        },
-        caps: [CapEntry::EMPTY; IPC_MAX_CAPS],
-        cap_count: 0,
-        needs_reply: false,
-        reply_id: 0,
-    };
-}
-
 #[derive(Clone, Copy)]
 struct WaitingReceiver {
     tid: u32,
@@ -57,99 +42,62 @@ struct WaitingReceiver {
 
 struct EndpointInner {
     allocated: bool,
-    senders: [PendingSend; WAIT_Q_CAP],
-    s_head: usize,
-    s_tail: usize,
-    s_len: usize,
-    receivers: [WaitingReceiver; WAIT_Q_CAP],
-    r_head: usize,
-    r_tail: usize,
-    r_len: usize,
+    senders: VecDeque<PendingSend>,
+    receivers: VecDeque<WaitingReceiver>,
 }
 
 impl EndpointInner {
     const fn new() -> Self {
         Self {
             allocated: false,
-            senders: [PendingSend::EMPTY; WAIT_Q_CAP],
-            s_head: 0,
-            s_tail: 0,
-            s_len: 0,
-            receivers: [WaitingReceiver {
-                tid: 0,
-                event_item_idx: None,
-            }; WAIT_Q_CAP],
-            r_head: 0,
-            r_tail: 0,
-            r_len: 0,
+            senders: VecDeque::new(),
+            receivers: VecDeque::new(),
         }
     }
 
     fn push_sender(&mut self, item: PendingSend) -> bool {
-        if self.s_len >= WAIT_Q_CAP {
+        if self.senders.len() >= WAIT_Q_CAP {
             return false;
         }
-        self.senders[self.s_tail] = item;
-        self.s_tail = (self.s_tail + 1) % WAIT_Q_CAP;
-        self.s_len += 1;
+        self.senders.push_back(item);
         true
     }
 
     fn pop_sender(&mut self) -> Option<PendingSend> {
-        if self.s_len == 0 {
-            return None;
-        }
-        let item = self.senders[self.s_head];
-        self.s_head = (self.s_head + 1) % WAIT_Q_CAP;
-        self.s_len -= 1;
-        Some(item)
+        self.senders.pop_front()
     }
 
     fn push_receiver(&mut self, item: WaitingReceiver) -> bool {
-        if self.r_len >= WAIT_Q_CAP {
+        if self.receivers.len() >= WAIT_Q_CAP {
             return false;
         }
-        self.receivers[self.r_tail] = item;
-        self.r_tail = (self.r_tail + 1) % WAIT_Q_CAP;
-        self.r_len += 1;
+        self.receivers.push_back(item);
         true
     }
 
     fn pop_receiver(&mut self) -> Option<WaitingReceiver> {
-        if self.r_len == 0 {
-            return None;
-        }
-        let item = self.receivers[self.r_head];
-        self.r_head = (self.r_head + 1) % WAIT_Q_CAP;
-        self.r_len -= 1;
-        Some(item)
+        self.receivers.pop_front()
     }
 
     fn reset_in_place(&mut self, allocated: bool) {
         self.allocated = allocated;
-        self.s_head = 0;
-        self.s_tail = 0;
-        self.s_len = 0;
-        self.r_head = 0;
-        self.r_tail = 0;
-        self.r_len = 0;
+        self.senders.clear();
+        self.receivers.clear();
     }
 
     fn remove_receiver(&mut self, tid: u32) {
-        let count = self.r_len;
-        for _ in 0..count {
-            if let Some(r) = self.pop_receiver() {
-                if r.tid != tid {
-                    let _ = self.push_receiver(r);
-                }
-            }
-        }
+        self.receivers.retain(|r| r.tid != tid);
+    }
+
+    fn remove_sender(&mut self, tid: u32) {
+        self.senders.retain(|s| s.sender_tid != tid);
     }
 }
 
 struct ReplySlot {
     active: bool,
     caller_tid: u32,
+    gen: u64,
 }
 
 impl ReplySlot {
@@ -157,9 +105,15 @@ impl ReplySlot {
         Self {
             active: false,
             caller_tid: 0,
+            gen: 0,
         }
     }
 }
+
+const REPLY_IDX_MASK: u64 = 0xFFFF;
+const REPLY_GEN_SHIFT: u32 = 16;
+const REPLY_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+static NEXT_REPLY_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct NotificationSlot {
     allocated: AtomicBool,
@@ -187,10 +141,20 @@ static REPLIES: CheckedIrqMutex<[ReplySlot; MAX_REPLIES]> =
     CheckedIrqMutex::new("REPLIES", [const { ReplySlot::new() }; MAX_REPLIES]);
 
 pub fn create_endpoint() -> Result<u64, SysError> {
+    // Pre-allocate wait queues outside the `ENDPOINT` lock so `push_sender`/`push_receiver`
+    // never invoke the heap allocator with IRQs disabled.
+    let mut pre_senders = VecDeque::with_capacity(WAIT_Q_CAP);
+    let mut pre_receivers = VecDeque::with_capacity(WAIT_Q_CAP);
     for (idx, ep_lock) in ENDPOINTS.iter().enumerate().skip(1) {
         let mut ep = ep_lock.lock();
         if !ep.allocated {
             ep.reset_in_place(true);
+            if ep.senders.capacity() < WAIT_Q_CAP {
+                core::mem::swap(&mut ep.senders, &mut pre_senders);
+            }
+            if ep.receivers.capacity() < WAIT_Q_CAP {
+                core::mem::swap(&mut ep.receivers, &mut pre_receivers);
+            }
             return Ok(idx as u64);
         }
     }
@@ -226,12 +190,15 @@ pub fn free_notification(notif_id: u64) {
     }
 }
 
-fn free_reply_token(reply_id: u64) {
-    let idx = reply_id as usize;
+fn free_reply_token(reply_token: u64) {
+    let idx = (reply_token & REPLY_IDX_MASK) as usize;
+    let gen = reply_token >> REPLY_GEN_SHIFT;
     if idx > 0 && idx < MAX_REPLIES {
         let mut table = REPLIES.lock();
-        table[idx].active = false;
-        table[idx].caller_tid = 0;
+        if table[idx].active && table[idx].gen == gen {
+            table[idx].active = false;
+            table[idx].caller_tid = 0;
+        }
     }
 }
 
@@ -258,9 +225,12 @@ fn alloc_reply_token(caller_tid: u32) -> Result<u64, SysError> {
     let mut table = REPLIES.lock();
     for (idx, slot) in table.iter_mut().enumerate().skip(1) {
         if !slot.active {
+            let raw = NEXT_REPLY_GEN.fetch_add(1, Ordering::Relaxed) & REPLY_GEN_MASK;
+            let gen = if raw == 0 { 1 } else { raw };
             slot.active = true;
             slot.caller_tid = caller_tid;
-            return Ok(idx as u64);
+            slot.gen = gen;
+            return Ok((gen << REPLY_GEN_SHIFT) | (idx as u64));
         }
     }
     Err(SysError::OutOfMemory)
@@ -355,6 +325,9 @@ pub fn notification_wait(notif_id: u64, timeout_ns: u64) -> Result<u64, SysError
     };
 
     loop {
+        if sched::is_current_killed() {
+            return Err(SysError::Revoked);
+        }
         let bits = slot.badge.swap(0, Ordering::AcqRel);
         if bits != 0 {
             return Ok(bits);
@@ -394,6 +367,9 @@ pub fn event_wait(
     };
 
     loop {
+        if sched::is_current_killed() {
+            return Err(SysError::Revoked);
+        }
         let mut ready = 0usize;
         for i in 0..n {
             let (obj_id, kind) = resolved[i];
@@ -407,8 +383,8 @@ pub fn event_wait(
                 }
             } else if kind == 1 {
                 let ep = ENDPOINTS[obj_id as usize].lock();
-                if ep.s_len > 0 {
-                    items[i].triggered_badge = ep.s_len as u64;
+                if !ep.senders.is_empty() {
+                    items[i].triggered_badge = ep.senders.len() as u64;
                     ready += 1;
                 }
             }
@@ -446,7 +422,7 @@ pub fn event_wait(
                 immediate = true;
                 break;
             }
-            if kind == 1 && ENDPOINTS[obj_id as usize].lock().s_len > 0 {
+            if kind == 1 && !ENDPOINTS[obj_id as usize].lock().senders.is_empty() {
                 immediate = true;
                 break;
             }
@@ -559,13 +535,19 @@ pub fn endpoint_send_or_call(
 
     if need_wait {
         while !sched::is_ipc_done(tid) {
+            if sched::is_current_killed() {
+                return Err(SysError::Revoked);
+            }
             sched::prepare_block(tid);
             core::sync::atomic::fence(Ordering::SeqCst);
-            if sched::is_ipc_done(tid) {
+            if sched::is_ipc_done(tid) || sched::is_current_killed() {
                 sched::cancel_block(tid);
                 break;
             }
             sched::commit_block(None);
+        }
+        if sched::is_current_killed() {
+            return Err(SysError::Revoked);
         }
     }
 
@@ -628,7 +610,8 @@ pub fn endpoint_notify_fault(ep_id: u64, badge: u64, exit_code: i32) {
 }
 
 /// Receive a message from `ep_id`, installing transferred capabilities and optional one-shot Reply cap.
-pub fn endpoint_recv(ep_id: u64) -> Result<(IpcMsg, Option<u64>), SysError> {
+/// When `nonblocking` is true, returns `Err(SysError::WouldBlock)` immediately if no sender is queued.
+pub fn endpoint_recv(ep_id: u64, nonblocking: bool) -> Result<(IpcMsg, Option<u64>), SysError> {
     let idx = ep_id as usize;
     if idx == 0 || idx >= MAX_ENDPOINTS {
         return Err(SysError::InvalidCap);
@@ -668,6 +651,12 @@ pub fn endpoint_recv(ep_id: u64) -> Result<(IpcMsg, Option<u64>), SysError> {
         return Ok((msg, reply_cap));
     }
 
+    if nonblocking {
+        drop(ep);
+        crate::arch::irq_restore(irq);
+        return Err(SysError::WouldBlock);
+    }
+
     sched::reset_ipc_done(tid);
     sched::prepare_block(tid);
     if !ep.push_receiver(WaitingReceiver {
@@ -683,41 +672,91 @@ pub fn endpoint_recv(ep_id: u64) -> Result<(IpcMsg, Option<u64>), SysError> {
     crate::arch::irq_restore(irq);
 
     while !sched::is_ipc_done(tid) {
+        if sched::is_current_killed() {
+            let irq = crate::arch::irq_save_disable();
+            ENDPOINTS[idx].lock().remove_receiver(tid);
+            crate::arch::irq_restore(irq);
+            return Err(SysError::Revoked);
+        }
         sched::prepare_block(tid);
         core::sync::atomic::fence(Ordering::SeqCst);
-        if sched::is_ipc_done(tid) {
+        if sched::is_ipc_done(tid) || sched::is_current_killed() {
             sched::cancel_block(tid);
             break;
         }
         sched::commit_block(None);
     }
+    if sched::is_current_killed() {
+        let irq = crate::arch::irq_save_disable();
+        ENDPOINTS[idx].lock().remove_receiver(tid);
+        crate::arch::irq_restore(irq);
+        return Err(SysError::Revoked);
+    }
     Ok(sched::take_thread_ipc_recv(tid))
 }
 
-/// Consume a one-shot `Reply` token and wake the blocked `Call`er with `reply_msg`.
+/// Consume a one-shot generation-tagged `Reply` token and wake the blocked `Call`er with `reply_msg`.
 pub fn endpoint_reply(
-    reply_id: u64,
+    reply_token: u64,
     reply_msg: IpcMsg,
     caps: [CapEntry; IPC_MAX_CAPS],
     cap_count: usize,
 ) -> Result<(), SysError> {
-    let idx = reply_id as usize;
-    if idx == 0 || idx >= MAX_REPLIES {
+    let idx = (reply_token & REPLY_IDX_MASK) as usize;
+    let gen = reply_token >> REPLY_GEN_SHIFT;
+    if idx == 0 || idx >= MAX_REPLIES || gen == 0 {
         return Err(SysError::InvalidCap);
     }
     let caller_tid = {
         let mut table = REPLIES.lock();
         let slot = &mut table[idx];
-        if !slot.active {
+        if !slot.active || slot.gen != gen {
             return Err(SysError::Revoked);
         }
         slot.active = false;
-        slot.caller_tid
+        let tid = slot.caller_tid;
+        slot.caller_tid = 0;
+        tid
     };
 
     sched::deliver_ipc_reply(caller_tid, reply_msg, caps, cap_count);
     sched::wake_thread(caller_tid);
     Ok(())
+}
+
+/// Remove `tid` from all kernel Endpoint wait queues, Notification waiter lists, and Reply slots
+/// when forcibly terminating a thread via `SYS_ASPACE_KILL`.
+pub fn cancel_thread_waiters(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    {
+        let irq = crate::arch::irq_save_disable();
+        let mut table = REPLIES.lock();
+        for slot in table.iter_mut().skip(1) {
+            if slot.active && slot.caller_tid == tid {
+                slot.active = false;
+                slot.caller_tid = 0;
+            }
+        }
+        drop(table);
+        crate::arch::irq_restore(irq);
+    }
+    for ep_lock in ENDPOINTS.iter().skip(1) {
+        let irq = crate::arch::irq_save_disable();
+        let mut ep = ep_lock.lock();
+        if ep.allocated {
+            ep.remove_sender(tid);
+            ep.remove_receiver(tid);
+        }
+        drop(ep);
+        crate::arch::irq_restore(irq);
+    }
+    for (idx, slot) in NOTIFICATIONS.iter().enumerate().skip(1) {
+        if slot.allocated.load(Ordering::Acquire) && slot.waiter_count.load(Ordering::Acquire) > 0 {
+            notif_unregister_waiter(idx as u64, tid);
+        }
+    }
 }
 
 /// Helper to build a Reply capability entry when receiving a Call.
