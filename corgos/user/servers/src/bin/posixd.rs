@@ -30,7 +30,7 @@ use corgos_abi::jail::{
 use corgos_abi::posix::*;
 use corgos_servers::posix_state::{
     DeferredIo, FdKind, Pipe, PendingPipeRead, PendingWaitPid, PosixProc, PosixState, SocketMeta,
-    IPC_SHM_MAX, MAX_FDS, PIPE_BUF_CAP,
+    IPC_SHM_MAX, MAX_FDS,
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, SLOT_NET_EP, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
@@ -511,54 +511,37 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         }
         x if x == PosixOp::Poll as u64 => {
             let nfds = (msg.words[0] as usize).min(32);
+            let timeout_ms = msg.words[1];
             let bytes = st.read_client_bytes(shm0, nfds * core::mem::size_of::<PollFd>());
             let mut pfds = vec![PollFd::default(); nfds];
             // SAFETY: `PollFd` is `#[repr(C)]` POD (`8` bytes) and `bytes.len() == nfds * size_of::<PollFd>()`.
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), pfds.as_mut_ptr() as *mut u8, bytes.len());
             }
-            let mut ready = 0usize;
-            for pfd in pfds.iter_mut() {
-                pfd.revents = 0;
-                if pfd.fd < 0 { continue; }
-                let kind = st.procs.get(&pid).and_then(|p| p.fds.get(pfd.fd as usize)).and_then(|s| s.clone());
-                let avail: i16 = match kind {
-                    None => POLLNVAL,
-                    Some(FdKind::VfsFile(_) | FdKind::VirtualFile { .. } | FdKind::NullDev | FdKind::ZeroDev | FdKind::RandomDev) => POLLIN | POLLOUT,
-                    Some(FdKind::PipeRead(id)) => st.pipes.get(&id).map_or(POLLHUP, |p| {
-                        let mut e = 0;
-                        if !p.buf.is_empty() { e |= POLLIN; }
-                        if p.writers == 0 { e |= POLLHUP; }
-                        e
-                    }),
-                    Some(FdKind::PipeWrite(id)) => st.pipes.get(&id).map_or(POLLERR, |p| {
-                        if p.readers == 0 { POLLERR } else if p.buf.len() < PIPE_BUF_CAP { POLLOUT } else { 0 }
-                    }),
-                    Some(FdKind::SerialTty(tty)) => {
-                        let req = IpcMsg {
-                            tag: PosixOp::Poll as u64,
-                            ..IpcMsg::default()
-                        };
-                        sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(POLLOUT, |r| r.words[0] as i16)
-                    }
-                    Some(FdKind::Socket(sid)) => {
-                        let mut req = IpcMsg {
-                            tag: PosixOp::Poll as u64,
-                            ..IpcMsg::default()
-                        };
-                        req.words[0] = sid as u64;
-                        sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
-                    }
+            let ready = st.eval_poll_fds(pid, &mut pfds);
+            if ready == 0 && timeout_ms != 0 {
+                let deadline_ns = if timeout_ms == u64::MAX {
+                    u64::MAX
+                } else {
+                    sys::clock_ns().saturating_add(timeout_ms.saturating_mul(1_000_000))
                 };
-                pfd.revents = avail & (pfd.events | POLLERR | POLLHUP | POLLNVAL);
-                if pfd.revents != 0 { ready += 1; }
+                st.deferred_io.push(DeferredIo::PollWait {
+                    pid,
+                    reply_cap,
+                    shm_cap: shm0,
+                    pfds,
+                    deadline_ns,
+                });
+                deferred = true;
+                keep_shm0 = true;
+            } else {
+                // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
+                let out_bytes = unsafe {
+                    core::slice::from_raw_parts(pfds.as_ptr() as *const u8, pfds.len() * core::mem::size_of::<PollFd>())
+                };
+                st.write_client_bytes(shm0, out_bytes);
+                reply.words[0] = ready as u64;
             }
-            // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
-            let out_bytes = unsafe {
-                core::slice::from_raw_parts(pfds.as_ptr() as *const u8, pfds.len() * core::mem::size_of::<PollFd>())
-            };
-            st.write_client_bytes(shm0, out_bytes);
-            reply.words[0] = ready as u64;
         }
         x if x == PosixOp::Isatty as u64 => {
             let is_tty = matches!(
@@ -1023,7 +1006,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             state.expire_timed_futexes(after);
         }
         state.flush_bw_delays(after);
-        if wait_items[0].triggered_badge != 0 {
+        if wait_items[0].triggered_badge != 0 || (timeout_ns > 0 && !state.deferred_io.is_empty()) {
             state.retry_deferred_io();
         }
         if wait_items[1].triggered_badge != 0 {

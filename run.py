@@ -54,6 +54,8 @@ APPS = [
     "pkgget",
     "linux_elf_probe",
     "sshd",
+    "scp",
+    "sftp_server",
     "date",
     "ntpdate",
     "jail",

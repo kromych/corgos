@@ -838,6 +838,122 @@ fn test_openssh_compatible_ssh2_server_live_client() {
 }
 
 #[test]
+fn test_openssh_ssh2_bulk_window_adjust_and_sftp_subsystem() {
+    use corgos_net::ssh::{SshEvent, SshServerConfig, SshServerSession};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    if Command::new("ssh").arg("-V").output().is_err()
+        || Command::new("ssh-keygen").arg("-?").output().is_err()
+    {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("corgos_ssh_bulk_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_path = tmp_dir.join("id_ecdsa");
+    let kg = Command::new("ssh-keygen")
+        .args(["-t", "ecdsa", "-b", "256", "-N", "", "-f", key_path.to_str().unwrap()])
+        .output()
+        .expect("ssh-keygen");
+    assert!(kg.status.success());
+    let pub_text = std::fs::read_to_string(tmp_dir.join("id_ecdsa.pub")).unwrap();
+
+    let mut cfg = SshServerConfig::default_dev([0x5A; 32]);
+    assert_eq!(cfg.load_authorized_keys(&pub_text), 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Stream 3 MiB (> 2 MiB DEFAULT_WINDOW) through the host OpenSSH client into SshServerSession
+    // and verify both local window replenishment (client -> server) and peer window flow control
+    // (server -> client) transfer all bytes without stalling.
+    let payload_len = 3 * 1024 * 1024usize;
+    let payload: Vec<u8> = (0..payload_len).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8).collect();
+
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut sess = SshServerSession::new(cfg);
+        stream.write_all(&sess.take_tx()).unwrap();
+        let mut buf = [0u8; 32768];
+        let mut received = 0usize;
+        let mut saw_subsys = false;
+        while !sess.is_closed() {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    sess.feed_rx(&buf[..n]);
+                    for ev in sess.take_events() {
+                        match ev {
+                            SshEvent::Subsystem { name, .. } if name == "sftp" => {
+                                saw_subsys = true;
+                            }
+                            SshEvent::ChannelData { data, .. } => {
+                                received += data.len();
+                                sess.send_channel_data(&data);
+                            }
+                            SshEvent::ChannelEof { .. } => {
+                                sess.send_exit_and_close(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let tx = sess.take_tx();
+                    if !tx.is_empty() {
+                        stream.write_all(&tx).unwrap();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (saw_subsys, received)
+    });
+
+    let mut child = Command::new("ssh")
+        .args([
+            "-s",
+            "-i",
+            key_path.to_str().unwrap(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            &port.to_string(),
+            "root@127.0.0.1",
+            "sftp",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ssh -s sftp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let payload_for_tx = payload.clone();
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(&payload_for_tx).unwrap();
+    });
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    let (saw_subsys, received) = srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(out.status.success(), "ssh -s sftp failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(saw_subsys, "expected SshEvent::Subsystem(\"sftp\")");
+    assert_eq!(received, payload_len);
+    assert_eq!(out.stdout, payload);
+}
+
+#[test]
 fn test_sntp_rfc4330_packet_encoding_validation_and_offset() {
     use corgos_net::ntp::{
         build_sntp_request, build_sntp_server_reply, ntp64_to_unix_ns,

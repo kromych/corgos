@@ -5,13 +5,14 @@
 //! code:
 //! - Authenticates via `publickey` (`/etc/ssh/authorized_keys`, ECDSA-P256) or
 //!   constant-time `password` (`/etc/ssh/password`, default `"corgos"` for `root`).
-//! - Supports `exec` remote commands and interactive `shell` channels bridged
-//!   to child pipes via a `poll()` loop.
+//! - Supports `exec` remote commands, interactive `shell` channels, legacy
+//!   `scp -O` (via `/bin/scp`), and the SFTP v3 `sftp` subsystem (via
+//!   `/bin/sftp_server`), bridged over event-driven blocking `poll_timeout()`.
 //!
 //! Known limitations:
 //! - Handles one client session at a time sequentially (no concurrent sessions).
-//! - Uses a fixed development host key seed (`[0xC0; 32]`); SFTP, port
-//!   forwarding, and pseudo-terminal allocation are not implemented.
+//! - Uses a fixed development host key seed (`[0xC0; 32]`); port forwarding and
+//!   pseudo-terminal allocation are not implemented.
 
 #![no_std]
 #![no_main]
@@ -23,7 +24,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
-    AF_INET, EAGAIN, IPPROTO_TCP, POLLHUP, POLLIN, PollFd, SOCK_STREAM,
+    AF_INET, EAGAIN, IPPROTO_TCP, POLLHUP, POLLIN, POLLOUT, PollFd, SOCK_STREAM,
 };
 use corgos_net::ssh::{SshEvent, SshServerConfig, SshServerSession};
 use corgos_net::tls;
@@ -37,12 +38,46 @@ fn send_all(fd: i32, data: &[u8]) -> bool {
         if n > 0 {
             off += n as usize;
         } else if n == -EAGAIN as isize {
-            posix::nanosleep(2_000_000);
+            let mut pfd = [PollFd {
+                fd,
+                events: POLLOUT,
+                revents: 0,
+            }];
+            let _ = posix::poll_timeout(&mut pfd, 50);
         } else {
             return false;
         }
     }
     true
+}
+
+fn spawn_subsystem(name: &str) -> Option<(u32, i32, i32)> {
+    if name != "sftp" {
+        return None;
+    }
+    let (in_r, in_w) = posix::pipe().ok()?;
+    let (out_r, out_w) = posix::pipe().ok()?;
+    let pid = posix::fork();
+    if pid == 0 {
+        let _ = posix::dup2(in_r, 0);
+        let _ = posix::dup2(out_w, 1);
+        posix::close(in_r);
+        posix::close(in_w);
+        posix::close(out_r);
+        posix::close(out_w);
+        posix::execve("/bin/sftp_server", &["sftp-server"]);
+        posix::exit(127);
+    } else if pid > 0 {
+        posix::close(in_r);
+        posix::close(out_w);
+        Some((pid as u32, in_w, out_r))
+    } else {
+        posix::close(in_r);
+        posix::close(in_w);
+        posix::close(out_r);
+        posix::close(out_w);
+        None
+    }
 }
 
 fn spawn_remote_cmd(cmd: Option<&str>) -> Option<(u32, i32, i32)> {
@@ -97,8 +132,8 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
     }
 
     let mut child: Option<(u32, i32, i32)> = None; // (pid, stdin_w, stdout_r)
-    let mut rx_buf = vec![0u8; 4096];
-    let mut pipe_buf = vec![0u8; 4096];
+    let mut rx_buf = vec![0u8; 32768];
+    let mut pipe_buf = vec![0u8; 32768];
 
     while !sess.is_closed() {
         let mut pfds = Vec::with_capacity(2);
@@ -107,16 +142,18 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
             events: POLLIN,
             revents: 0,
         });
-        if let Some((_, _, out_r)) = child {
-            pfds.push(PollFd {
-                fd: out_r,
-                events: POLLIN,
-                revents: 0,
-            });
+        let poll_child_out = child.is_some() && sess.can_send_channel_data();
+        if poll_child_out {
+            if let Some((_, _, out_r)) = child {
+                pfds.push(PollFd {
+                    fd: out_r,
+                    events: POLLIN,
+                    revents: 0,
+                });
+            }
         }
-        let ready = posix::poll(&mut pfds);
-        if ready == 0 {
-            posix::nanosleep(5_000_000);
+        let ready = posix::poll_timeout(&mut pfds, 250);
+        if ready <= 0 {
             continue;
         }
 
@@ -150,9 +187,19 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
                             sess.send_exit_and_close(127);
                         }
                     }
+                    SshEvent::Subsystem { name, .. } => {
+                        pprintln!("[sshd] subsystem: {name}");
+                        if let Some(c) = spawn_subsystem(&name) {
+                            child = Some(c);
+                        } else {
+                            sess.send_exit_and_close(127);
+                        }
+                    }
                     SshEvent::ChannelData { data, .. } => {
                         if let Some((_, in_w, _)) = child {
-                            let _ = posix::write(in_w, &data);
+                            if in_w >= 0 {
+                                let _ = send_all(in_w, &data);
+                            }
                         }
                     }
                     SshEvent::ChannelEof { .. } => {
@@ -169,7 +216,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
         }
 
         // 2. Drain stdout/stderr from running child process and encrypt into SSH channel.
-        if pfds.len() > 1 && (pfds[1].revents & (POLLIN | POLLHUP)) != 0 {
+        if poll_child_out && pfds.len() > 1 && (pfds[1].revents & (POLLIN | POLLHUP)) != 0 {
             if let Some((pid, in_w, out_r)) = child {
                 let n = posix::read(out_r, &mut pipe_buf);
                 if n > 0 {

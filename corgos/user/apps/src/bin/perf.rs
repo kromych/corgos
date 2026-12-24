@@ -129,6 +129,7 @@ fn comm_str(raw: &[u8; 16]) -> &str {
 
 #[derive(Default)]
 struct ProfileAgg {
+    include_idle: bool,
     total_samples: u64,
     busy_samples: u64,
     idle_samples: u64,
@@ -143,6 +144,13 @@ struct ProfileAgg {
 }
 
 impl ProfileAgg {
+    fn with_idle(include_idle: bool) -> Self {
+        Self {
+            include_idle,
+            ..Self::default()
+        }
+    }
+
     fn ingest(&mut self, s: &PerfStackSample) {
         self.total_samples += 1;
         let is_idle = (s.flags & PERF_FLAG_IDLE) != 0;
@@ -151,14 +159,17 @@ impl ProfileAgg {
         cpu_ent.1 += 1;
         if is_idle {
             self.idle_samples += 1;
-            return;
-        }
-        cpu_ent.0 += 1;
-        self.busy_samples += 1;
-        if is_user {
-            self.user_samples += 1;
+            if !self.include_idle {
+                return;
+            }
         } else {
-            self.kernel_samples += 1;
+            cpu_ent.0 += 1;
+            self.busy_samples += 1;
+            if is_user {
+                self.user_samples += 1;
+            } else {
+                self.kernel_samples += 1;
+            }
         }
 
         let cname = String::from(comm_str(&s.comm));
@@ -191,6 +202,11 @@ impl ProfileAgg {
     }
 
     fn render_report(&self, syms: &mut SymbolCache, top_k: usize, hz: u32, elapsed_ms: u64) {
+        let denom = if self.include_idle {
+            self.total_samples
+        } else {
+            self.busy_samples
+        };
         let (bp, bt) = Self::pct(self.busy_samples, self.total_samples);
         let (up, ut) = Self::pct(self.user_samples, self.busy_samples);
         let (kp, kt) = Self::pct(self.kernel_samples, self.busy_samples);
@@ -205,7 +221,7 @@ impl ProfileAgg {
             let mut procs: Vec<(&String, &(u64, u64, u64))> = self.by_comm.iter().collect();
             procs.sort_by_key(|a| core::cmp::Reverse(a.1 .0));
             for (name, &(tot, usr, krn)) in procs.into_iter().take(top_k.min(10)) {
-                let (p, t) = Self::pct(tot, self.busy_samples);
+                let (p, t) = Self::pct(tot, denom);
                 pprintln!(
                     "  {:>3}.{}%  ({:>4} samples: {:>4} user, {:>4} kernel)  {}",
                     p, t, tot, usr, krn, name
@@ -220,8 +236,8 @@ impl ProfileAgg {
             fns.sort_by_key(|a| core::cmp::Reverse(*a.1));
             for ((comm, pc), &hits) in fns.into_iter().take(top_k) {
                 let incl = self.incl_pc.get(&(comm.clone(), *pc)).copied().unwrap_or(hits);
-                let (sp, st) = Self::pct(hits, self.busy_samples);
-                let (ip, it) = Self::pct(incl, self.busy_samples);
+                let (sp, st) = Self::pct(hits, denom);
+                let (ip, it) = Self::pct(incl, denom);
                 let label = syms.resolve(comm, *pc);
                 pprintln!(
                     "  self {:>3}.{}%  incl {:>3}.{}%  ({:>4})  {}",
@@ -236,7 +252,7 @@ impl ProfileAgg {
             let mut stks: Vec<(&(String, Vec<u64>), &u64)> = self.stacks.iter().collect();
             stks.sort_by_key(|a| core::cmp::Reverse(*a.1));
             for (rank, ((comm, frames), &hits)) in stks.into_iter().take(top_k).enumerate() {
-                let (p, t) = Self::pct(hits, self.busy_samples);
+                let (p, t) = Self::pct(hits, denom);
                 pprintln!(
                     "  #{:<2} {:>3}.{}% ({} samples, depth={}) [{}]",
                     rank + 1, p, t, hits, frames.len(), comm
@@ -291,42 +307,58 @@ fn drain_all_cpus(
     }
 }
 
-fn parse_prof_opts(args: &[String], def_secs: u64) -> (u64, u32, usize, u64, Option<String>) {
-    let mut secs = def_secs;
-    let mut hz = PERF_DEFAULT_PROFILE_HZ;
-    let mut top_k = 10usize;
-    let mut interval_ms = 1000u64;
-    let mut out_path = None;
+struct ProfOpts {
+    secs: u64,
+    hz: u32,
+    top_k: usize,
+    interval_ms: u64,
+    out_path: Option<String>,
+    include_idle: bool,
+}
+
+fn parse_prof_opts(args: &[String], def_secs: u64) -> ProfOpts {
+    let mut opts = ProfOpts {
+        secs: def_secs,
+        hz: PERF_DEFAULT_PROFILE_HZ,
+        top_k: 10,
+        interval_ms: 1000,
+        out_path: None,
+        include_idle: false,
+    };
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         let next = args.get(i + 1).map(|s| s.as_str()).unwrap_or("");
         match a {
             "--hz" | "-F" if !next.is_empty() => {
-                hz = next.parse::<u32>().unwrap_or(PERF_DEFAULT_PROFILE_HZ).clamp(10, 1000);
+                opts.hz = next.parse::<u32>().unwrap_or(PERF_DEFAULT_PROFILE_HZ).clamp(10, 1000);
                 i += 2;
             }
             "--top" | "-n" if !next.is_empty() => {
-                top_k = next.parse::<usize>().unwrap_or(10).clamp(1, 50);
+                opts.top_k = next.parse::<usize>().unwrap_or(10).clamp(1, 50);
                 i += 2;
             }
             "--interval" if !next.is_empty() => {
-                interval_ms = next.parse::<u64>().unwrap_or(1000).clamp(200, 10000);
+                opts.interval_ms = next.parse::<u64>().unwrap_or(1000).clamp(200, 10000);
                 i += 2;
             }
             "--out" | "-o" if !next.is_empty() => {
-                out_path = Some(String::from(next));
+                opts.out_path = Some(String::from(next));
                 i += 2;
+            }
+            "--include-idle" => {
+                opts.include_idle = true;
+                i += 1;
             }
             _ => {
                 if let Ok(v) = a.parse::<u64>() {
-                    secs = v;
+                    opts.secs = v;
                 }
                 i += 1;
             }
         }
     }
-    (secs, hz, top_k, interval_ms, out_path)
+    opts
 }
 
 fn cmd_stat() -> i32 {
@@ -343,19 +375,19 @@ fn cmd_stat() -> i32 {
 }
 
 fn cmd_record_or_stacks(args: &[String]) -> i32 {
-    let (secs, hz, top_k, _, out_path) = parse_prof_opts(args, 3);
-    let dur_ms = secs.clamp(1, 300) * 1000;
+    let opts = parse_prof_opts(args, 3);
+    let dur_ms = opts.secs.clamp(1, 300) * 1000;
     let cpu_count = sys::sysinfo().map_or(1, |i| i.cpu_count).max(1);
 
     let _ = sys::perf_profile_reset(CAP_PERF_READER);
-    if let Err(e) = sys::perf_profile_start(CAP_PERF_READER, hz) {
+    if let Err(e) = sys::perf_profile_start(CAP_PERF_READER, opts.hz) {
         pprintln!("perf: failed to start kernel profiler: {e:?}");
         return 1;
     }
 
     let mut cursors = vec![1u64; cpu_count as usize];
     let mut scratch = vec![PerfStackSample::default(); PERF_RING_CAP];
-    let mut agg = ProfileAgg::default();
+    let mut agg = ProfileAgg::with_idle(opts.include_idle);
     let t0 = sys::clock_ns();
     let deadline = t0.saturating_add(dur_ms * 1_000_000);
     while sys::clock_ns() < deadline {
@@ -367,8 +399,8 @@ fn cmd_record_or_stacks(args: &[String]) -> i32 {
     let elapsed_ms = sys::clock_ns().saturating_sub(t0) / 1_000_000;
 
     let mut syms = SymbolCache::new();
-    agg.render_report(&mut syms, top_k, hz, elapsed_ms);
-    if let Some(ref path) = out_path {
+    agg.render_report(&mut syms, opts.top_k, opts.hz, elapsed_ms);
+    if let Some(ref path) = opts.out_path {
         match agg.write_folded_stacks(&mut syms, path) {
             Ok(n) => pprintln!("[perf] Wrote {n} folded stack traces to {path}"),
             Err(e) => pprintln!("[perf] Failed to write {path}: errno={e}"),
@@ -378,10 +410,10 @@ fn cmd_record_or_stacks(args: &[String]) -> i32 {
 }
 
 fn cmd_top(args: &[String]) -> i32 {
-    let (secs, hz, top_k, interval_ms, _) = parse_prof_opts(args, 5);
+    let opts = parse_prof_opts(args, 5);
     let cpu_count = sys::sysinfo().map_or(1, |i| i.cpu_count).max(1);
     let _ = sys::perf_profile_reset(CAP_PERF_READER);
-    if let Err(e) = sys::perf_profile_start(CAP_PERF_READER, hz) {
+    if let Err(e) = sys::perf_profile_start(CAP_PERF_READER, opts.hz) {
         pprintln!("perf: failed to start kernel profiler: {e:?}");
         return 1;
     }
@@ -390,30 +422,30 @@ fn cmd_top(args: &[String]) -> i32 {
     let mut cursors = vec![1u64; cpu_count as usize];
     let mut scratch = vec![PerfStackSample::default(); PERF_RING_CAP];
     let start_ns = sys::clock_ns();
-    let end_ns = if secs == 0 {
+    let end_ns = if opts.secs == 0 {
         u64::MAX
     } else {
-        start_ns.saturating_add(secs * 1_000_000_000)
+        start_ns.saturating_add(opts.secs * 1_000_000_000)
     };
 
     while sys::clock_ns() < end_ns {
-        let mut window = ProfileAgg::default();
+        let mut window = ProfileAgg::with_idle(opts.include_idle);
         let w0 = sys::clock_ns();
-        let w_end = w0.saturating_add(interval_ms * 1_000_000).min(end_ns);
+        let w_end = w0.saturating_add(opts.interval_ms * 1_000_000).min(end_ns);
         while sys::clock_ns() < w_end {
             posix::nanosleep(40_000_000);
             drain_all_cpus(cpu_count, &mut cursors, &mut scratch, &mut window);
         }
         let elapsed = sys::clock_ns().saturating_sub(w0) / 1_000_000;
         pprintln!("\n--- [perf top @ t={}ms] ---", sys::clock_ns().saturating_sub(start_ns) / 1_000_000);
-        window.render_report(&mut syms, top_k.min(6), hz, elapsed);
+        window.render_report(&mut syms, opts.top_k.min(6), opts.hz, elapsed);
     }
     let _ = sys::perf_profile_stop(CAP_PERF_READER);
     0
 }
 
 fn cmd_report(args: &[String]) -> i32 {
-    let (_, _, top_k, _, out_path) = parse_prof_opts(args, 1);
+    let opts = parse_prof_opts(args, 1);
     let hdr = match sys::perf_profile_status(CAP_PERF_READER) {
         Ok(h) => h,
         Err(e) => {
@@ -424,11 +456,11 @@ fn cmd_report(args: &[String]) -> i32 {
     let cpu_count = hdr.cpu_count.max(1);
     let mut cursors = vec![1u64; cpu_count as usize];
     let mut scratch = vec![PerfStackSample::default(); PERF_RING_CAP];
-    let mut agg = ProfileAgg::default();
+    let mut agg = ProfileAgg::with_idle(opts.include_idle);
     drain_all_cpus(cpu_count, &mut cursors, &mut scratch, &mut agg);
     let mut syms = SymbolCache::new();
-    agg.render_report(&mut syms, top_k, hdr.sample_hz, 0);
-    if let Some(ref path) = out_path {
+    agg.render_report(&mut syms, opts.top_k, hdr.sample_hz, 0);
+    if let Some(ref path) = opts.out_path {
         match agg.write_folded_stacks(&mut syms, path) {
             Ok(n) => pprintln!("[perf] Wrote {n} folded stack traces to {path}"),
             Err(e) => pprintln!("[perf] Failed to write {path}: errno={e}"),
@@ -447,11 +479,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "stacks" | "record" | "profile" => cmd_record_or_stacks(&args[2..]),
         "top" => cmd_top(&args[2..]),
         "start" => {
-            let (_, hz, _, _, _) = parse_prof_opts(&args[2..], 0);
+            let opts = parse_prof_opts(&args[2..], 0);
             let _ = sys::perf_profile_reset(CAP_PERF_READER);
-            match sys::perf_profile_start(CAP_PERF_READER, hz) {
+            match sys::perf_profile_start(CAP_PERF_READER, opts.hz) {
                 Ok(()) => {
-                    pprintln!("[perf] Kernel stack-backtrace profiler started at {hz} Hz");
+                    pprintln!("[perf] Kernel stack-backtrace profiler started at {} Hz", opts.hz);
                     0
                 }
                 Err(e) => {
@@ -473,11 +505,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "report" => cmd_report(&args[2..]),
         _ => {
             pprintln!("CorgOS Profiler (/bin/perf):");
-            pprintln!("  perf [stat]                                   - Hardware PMU & per-CPU telemetry");
-            pprintln!("  perf stacks [secs] [--hz N] [--top K]         - Capture & display stack backtrace stats");
-            pprintln!("  perf top [secs] [--hz N] [--interval MS]      - Live console stack profiler (0 = continuous)");
-            pprintln!("  perf record [secs] [--hz N] [--out FILE]      - Record & export FlameGraph folded stacks");
-            pprintln!("  perf start [--hz N] | stop | report           - Background sampling & snapshot report");
+            pprintln!("  perf [stat]                                             - Hardware PMU & per-CPU telemetry");
+            pprintln!("  perf stacks [secs] [--hz N] [--top K] [--include-idle]  - Capture & display stack backtrace stats");
+            pprintln!("  perf top [secs] [--hz N] [--interval MS] [--include-idle] - Live console stack profiler (0 = continuous)");
+            pprintln!("  perf record [secs] [--hz N] [--out FILE]                - Record & export FlameGraph folded stacks");
+            pprintln!("  perf start [--hz N] | stop | report [--include-idle]    - Background sampling & snapshot report");
             0
         }
     };

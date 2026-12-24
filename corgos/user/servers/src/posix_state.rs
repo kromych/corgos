@@ -119,6 +119,8 @@ pub enum DeferredIo {
     NetNtpSync { reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { reply_cap: CapId, wake_ns: u64, ret_val: i64 },
+    /// Event-driven blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
+    PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
 }
 
 pub struct PosixProc {
@@ -424,9 +426,16 @@ impl PosixState {
             best = Some(5_000_000);
         }
         for item in &self.deferred_io {
-            if let DeferredIo::LinuxDelayReply { wake_ns, .. } = item {
-                let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
-                best = Some(best.map_or(rem, |b| b.min(rem)));
+            match item {
+                DeferredIo::LinuxDelayReply { wake_ns, .. } => {
+                    let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
+                    best = Some(best.map_or(rem, |b| b.min(rem)));
+                }
+                DeferredIo::PollWait { deadline_ns, .. } if *deadline_ns != u64::MAX => {
+                    let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
+                    best = Some(best.map_or(rem, |b| b.min(rem)));
+                }
+                _ => {}
             }
         }
         best.unwrap_or(0)
@@ -1028,13 +1037,13 @@ impl PosixState {
         };
         while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
             let pr = pipe.waiting_reads.pop_front().unwrap();
-            let cap_lim = if pr.linux_dst.is_some() { IPC_SHM_MAX } else { 4096 };
-            let take = pr.max_len.min(pipe.buf.len()).min(cap_lim);
+            let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
             if take > 0 {
                 let mut tmp = Vec::with_capacity(take);
                 for _ in 0..take {
                     tmp.push(pipe.buf.pop_front().unwrap_or(0));
                 }
+                let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
                 if let Some((aspace, dst_va)) = pr.linux_dst {
                     let _ = sys::vm_write(aspace, dst_va, &tmp);
                 } else if pr.shm_cap != 0
@@ -1043,16 +1052,16 @@ impl PosixState {
                         pr.shm_cap,
                         self.scratch_va,
                         VmPerms::READ | VmPerms::WRITE,
-                        1,
+                        pages,
                     )
                     .is_ok()
                 {
-                    // SAFETY: `self.scratch_va` maps `pr.shm_cap` RW for 4096 bytes (`take <= 4096`).
+                    // SAFETY: `self.scratch_va` maps `pr.shm_cap` RW for `pages * 4096 >= take` bytes.
                     let dst = unsafe {
                         core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take)
                     };
                     dst.copy_from_slice(&tmp);
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
                 }
             }
             if pr.shm_cap != 0 {
@@ -1756,8 +1765,107 @@ impl PosixState {
                         }
                     }
                 }
+                DeferredIo::PollWait {
+                    pid,
+                    reply_cap,
+                    shm_cap,
+                    mut pfds,
+                    deadline_ns,
+                } => {
+                    let ready = self.eval_poll_fds(pid, &mut pfds);
+                    let expired = deadline_ns != u64::MAX && sys::clock_ns() >= deadline_ns;
+                    if ready > 0 || expired {
+                        // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
+                        let out_bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                pfds.as_ptr() as *const u8,
+                                pfds.len() * core::mem::size_of::<PollFd>(),
+                            )
+                        };
+                        self.write_client_bytes(shm_cap, out_bytes);
+                        if shm_cap != 0 {
+                            let _ = sys::cap_delete(shm_cap);
+                        }
+                        let mut r = IpcMsg::default();
+                        r.words[0] = ready as u64;
+                        let _ = sys::ipc_reply(reply_cap, &r);
+                    } else {
+                        self.deferred_io.push(DeferredIo::PollWait {
+                            pid,
+                            reply_cap,
+                            shm_cap,
+                            pfds,
+                            deadline_ns,
+                        });
+                    }
+                }
             }
         }
+    }
+
+    /// Evaluate current readiness flags for a slice of `PollFd` descriptors owned by `pid`.
+    pub fn eval_poll_fds(&self, pid: u32, pfds: &mut [PollFd]) -> usize {
+        let mut ready = 0usize;
+        for pfd in pfds.iter_mut() {
+            pfd.revents = 0;
+            if pfd.fd < 0 {
+                continue;
+            }
+            let kind = self
+                .procs
+                .get(&pid)
+                .and_then(|p| p.fds.get(pfd.fd as usize))
+                .and_then(|s| s.clone());
+            let avail: i16 = match kind {
+                None => POLLNVAL,
+                Some(
+                    FdKind::VfsFile(_)
+                    | FdKind::VirtualFile { .. }
+                    | FdKind::NullDev
+                    | FdKind::ZeroDev
+                    | FdKind::RandomDev,
+                ) => POLLIN | POLLOUT,
+                Some(FdKind::PipeRead(id)) => self.pipes.get(&id).map_or(POLLHUP, |p| {
+                    let mut e = 0;
+                    if !p.buf.is_empty() {
+                        e |= POLLIN;
+                    }
+                    if p.writers == 0 {
+                        e |= POLLHUP;
+                    }
+                    e
+                }),
+                Some(FdKind::PipeWrite(id)) => self.pipes.get(&id).map_or(POLLERR, |p| {
+                    if p.readers == 0 {
+                        POLLERR
+                    } else if p.buf.len() < PIPE_BUF_CAP {
+                        POLLOUT
+                    } else {
+                        0
+                    }
+                }),
+                Some(FdKind::SerialTty(tty)) => {
+                    let req = IpcMsg {
+                        tag: PosixOp::Poll as u64,
+                        ..IpcMsg::default()
+                    };
+                    sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                }
+                Some(FdKind::Socket(sid)) => {
+                    let mut req = IpcMsg {
+                        tag: PosixOp::Poll as u64,
+                        ..IpcMsg::default()
+                    };
+                    req.words[0] = sid as u64;
+                    sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                }
+            };
+            pfd.revents = avail & (pfd.events | POLLERR | POLLHUP | POLLNVAL);
+            if pfd.revents != 0 {
+                ready += 1;
+            }
+        }
+        ready
     }
 
     pub fn write_fd_bytes(&mut self, pid: u32, fd: usize, data: &[u8]) -> i64 {
@@ -1789,7 +1897,11 @@ impl PosixState {
                                 written += 1;
                             }
                         }
-                        Ok(written)
+                        if written == 0 && !data.is_empty() {
+                            Err(-EAGAIN)
+                        } else {
+                            Ok(written)
+                        }
                     }
                 };
                 if res.is_ok() {

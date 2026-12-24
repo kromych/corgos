@@ -232,9 +232,9 @@ impl SymbolTable {
     }
 }
 
-/// Compact long Rust/C++ mangled names for terminal display.
+/// Compact long Rust (legacy `_ZN` and v0 `_R`) or C++ mangled names for terminal display.
 fn shorten_symbol(raw: &str) -> String {
-    let trimmed = if let Some(rest) = raw.strip_prefix("_ZN") {
+    if let Some(rest) = raw.strip_prefix("_ZN") {
         // Basic Rust/Itanium legacy mangling extraction: `_ZN<len><seg>...17h<hash>E`
         let mut out = String::new();
         let bytes = rest.as_bytes();
@@ -262,11 +262,68 @@ fn shorten_symbol(raw: &str) -> String {
         if !out.is_empty() {
             return truncate_sym(out, 56);
         }
-        raw
-    } else {
-        raw
-    };
-    truncate_sym(String::from(trimmed), 56)
+    } else if let Some(rest) = raw.strip_prefix("_R") {
+        if let Some(demangled) = demangle_rust_v0(rest) {
+            return truncate_sym(demangled, 56);
+        }
+    }
+    truncate_sym(String::from(raw), 56)
+}
+
+/// Extract readable `::`-separated path identifiers from a Rust v0 mangled symbol (RFC 2603).
+/// Skips disambiguators (`s<base62>_`), backrefs (`B<base62>_`), and trailing crate hashes.
+fn demangle_rust_v0(body: &str) -> Option<String> {
+    let b = body.as_bytes();
+    let mut i = 0usize;
+    let mut segs: Vec<&str> = Vec::new();
+    while i < b.len() && segs.len() < 12 {
+        match b[i] {
+            // Disambiguator `s<base62>_` or backref `B<base62>_`
+            b's' | b'B' => {
+                i += 1;
+                while i < b.len() && b[i] != b'_' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+            }
+            // Punycode identifier `u<len>_<bytes>` or ASCII identifier `<len>[_]<bytes>`
+            b'0'..=b'9' => {
+                let mut len = 0usize;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    len = len.saturating_mul(10).saturating_add((b[i] - b'0') as usize);
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b'_' {
+                    i += 1;
+                }
+                if len == 0 || i + len > b.len() {
+                    break;
+                }
+                if let Ok(seg) = core::str::from_utf8(&b[i..i + len]) {
+                    if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_graphic()) {
+                        segs.push(seg);
+                    }
+                }
+                i += len;
+            }
+            // Stop at instantiation crate hash suffix if we already extracted the symbol path.
+            b'C' if !segs.is_empty() => break,
+            _ => i += 1,
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, s) in segs.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("::");
+        }
+        out.push_str(s);
+    }
+    Some(out)
 }
 
 fn truncate_sym(mut s: String, max_len: usize) -> String {
@@ -365,5 +422,17 @@ ffffffff8001c000 kernel_start::syscall::dispatch
         assert_eq!(tbl.lookup(0x401040), Some(("corgos::work", 0x40)));
         assert_eq!(tbl.lookup(0x401210), Some(("my_c_func", 0x10)));
         assert_eq!(tbl.lookup(0x401300), None); // past my_c_func size
+    }
+
+    #[test]
+    fn test_rust_v0_symbol_demangling() {
+        assert_eq!(
+            shorten_symbol("_RNvNtCsilkz5udL1Sr_17compiler_builtins3mem6memcpy"),
+            "compiler_builtins::mem::memcpy"
+        );
+        assert_eq!(
+            shorten_symbol("_RNvMs1_NtCsdsmiNEoNz9k_10corgos_net3sshNtB5_16SshServerSession7feed_rx"),
+            "corgos_net::ssh::SshServerSession::feed_rx"
+        );
     }
 }

@@ -6,15 +6,16 @@
 //! - Host Key:     `ecdsa-sha2-nistp256` (RFC 5656)
 //! - AEAD Cipher:  `chacha20-poly1305@openssh.com`
 //! - Auth:         `publickey` (ECDSA P-256) and `password` (constant-time `subtle` compare)
-//! - Channels:     `session` (`pty-req`, `env`, `exec`, `shell`, `window-adjust`, `data`, `eof`, `close`)
+//! - Channels:     `session` (`pty-req`, `env`, `exec`, `shell`, `subsystem`, `window-adjust`, `data`, `eof`, `close`)
 //!
 //! Limitations: supports a single `session` channel per connection; does not implement key
-//! re-exchange (`rekey`), port forwarding, SFTP subsystems, or Ed25519/RSA host/user keys.
+//! re-exchange (`rekey`), port forwarding, or Ed25519/RSA host/user keys.
 
 #![forbid(unsafe_code)]
 
 use crate::poly1305;
 use crate::tls::{fill_random, verify_ecdsa_p256_sha256_rs, P256TlsSigningKey};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -57,7 +58,9 @@ const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
 
 const MAX_PACKET_LEN: usize = 262_144;
 const DEFAULT_WINDOW: u32 = 2 * 1024 * 1024;
+const WINDOW_ADJUST_THRESHOLD: u32 = 256 * 1024;
 const MAX_CHANNEL_PACKET: u32 = 32768;
+const RX_COMPACT_THRESHOLD: usize = 32768;
 
 /// High-level events emitted by [`SshServerSession`] to the daemon (`/bin/sshd` or host tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub enum SshEvent {
     Authenticated { username: String },
     Exec { channel_id: u32, command: String },
     Shell { channel_id: u32 },
+    Subsystem { channel_id: u32, name: String },
     ChannelData { channel_id: u32, data: Vec<u8> },
     ChannelEof { channel_id: u32 },
     ChannelClose { channel_id: u32 },
@@ -377,6 +381,7 @@ pub struct SshServerSession {
     cfg: SshServerConfig,
     phase: Phase,
     rx_buf: Vec<u8>,
+    rx_off: usize,
     tx_buf: Vec<u8>,
     events: Vec<SshEvent>,
     client_banner: String,
@@ -390,6 +395,11 @@ pub struct SshServerSession {
     tx_seq: u32,
     authed: bool,
     peer_channel_id: Option<u32>,
+    local_win_consumed: u32,
+    peer_window: u32,
+    peer_max_pkt: u32,
+    tx_channel_queue: VecDeque<u8>,
+    pending_exit_code: Option<u32>,
 }
 
 impl SshServerSession {
@@ -399,6 +409,7 @@ impl SshServerSession {
             cfg,
             phase: Phase::AwaitBanner,
             rx_buf: Vec::new(),
+            rx_off: 0,
             tx_buf: Vec::new(),
             events: Vec::new(),
             client_banner: String::new(),
@@ -412,6 +423,11 @@ impl SshServerSession {
             tx_seq: 0,
             authed: false,
             peer_channel_id: None,
+            local_win_consumed: 0,
+            peer_window: 0,
+            peer_max_pkt: MAX_CHANNEL_PACKET,
+            tx_channel_queue: VecDeque::new(),
+            pending_exit_code: None,
         };
         s.tx_buf.extend_from_slice(SERVER_BANNER.as_bytes());
         s.tx_buf.extend_from_slice(b"\r\n");
@@ -426,6 +442,11 @@ impl SshServerSession {
         self.authed
     }
 
+    /// Returns true when the outbound channel queue has room for more application bytes.
+    pub fn can_send_channel_data(&self) -> bool {
+        self.tx_channel_queue.len() < 256 * 1024
+    }
+
     /// Take all pending encrypted/raw bytes queued to transmit to the TCP socket.
     pub fn take_tx(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.tx_buf)
@@ -436,6 +457,16 @@ impl SshServerSession {
         core::mem::take(&mut self.events)
     }
 
+    fn compact_rx(&mut self) {
+        if self.rx_off >= self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_off = 0;
+        } else if self.rx_off >= RX_COMPACT_THRESHOLD {
+            self.rx_buf.drain(..self.rx_off);
+            self.rx_off = 0;
+        }
+    }
+
     /// Feed incoming TCP bytes from the SSH client into the protocol engine.
     pub fn feed_rx(&mut self, data: &[u8]) {
         if self.phase == Phase::Closed || data.is_empty() {
@@ -443,12 +474,14 @@ impl SshServerSession {
         }
         self.rx_buf.extend_from_slice(data);
         if self.phase == Phase::AwaitBanner {
-            if let Some(pos) = self.rx_buf.iter().position(|&b| b == b'\n') {
-                let mut line = self.rx_buf[..pos].to_vec();
+            let unread = &self.rx_buf[self.rx_off..];
+            if let Some(pos) = unread.iter().position(|&b| b == b'\n') {
+                let mut line = unread[..pos].to_vec();
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                self.rx_buf.drain(..=pos);
+                self.rx_off += pos + 1;
+                self.compact_rx();
                 let Ok(banner) = core::str::from_utf8(&line) else {
                     self.disconnect(2, "invalid banner");
                     return;
@@ -462,7 +495,7 @@ impl SshServerSession {
                 self.server_kexinit = build_server_kexinit();
                 let kex = self.server_kexinit.clone();
                 self.send_packet(&kex);
-            } else if self.rx_buf.len() > 256 {
+            } else if unread.len() > 256 {
                 self.disconnect(2, "banner too long");
                 return;
             }
@@ -473,27 +506,62 @@ impl SshServerSession {
             };
             self.handle_packet(&payload);
         }
+        self.compact_rx();
     }
 
-    /// Send application output (`stdout`/`stderr`) on the active SSH session channel.
+    /// Send application output (`stdout`/`stderr`) on the active SSH session channel,
+    /// respecting the peer's advertised SSH channel flow-control window.
     pub fn send_channel_data(&mut self, data: &[u8]) {
+        if self.peer_channel_id.is_none() || data.is_empty() {
+            return;
+        }
+        self.tx_channel_queue.extend(data);
+        self.flush_channel_tx();
+    }
+
+    fn flush_channel_tx(&mut self) {
         let Some(peer_ch) = self.peer_channel_id else {
             return;
         };
-        let mut off = 0usize;
-        while off < data.len() {
-            let chunk = (data.len() - off).min(MAX_CHANNEL_PACKET as usize - 64);
+        let pkt_cap = self.peer_max_pkt.clamp(1024, MAX_CHANNEL_PACKET) as usize;
+        let max_chunk = pkt_cap.saturating_sub(64).max(512);
+        while !self.tx_channel_queue.is_empty() && self.peer_window > 0 {
+            let chunk = self
+                .tx_channel_queue
+                .len()
+                .min(max_chunk)
+                .min(self.peer_window as usize);
             let mut p = Vec::with_capacity(9 + chunk);
             p.push(SSH_MSG_CHANNEL_DATA);
             put_u32(&mut p, peer_ch);
-            put_str(&mut p, &data[off..off + chunk]);
+            put_u32(&mut p, chunk as u32);
+            for _ in 0..chunk {
+                if let Some(b) = self.tx_channel_queue.pop_front() {
+                    p.push(b);
+                }
+            }
+            self.peer_window = self.peer_window.saturating_sub(chunk as u32);
             self.send_packet(&p);
-            off += chunk;
+        }
+        if self.tx_channel_queue.is_empty() {
+            if let Some(code) = self.pending_exit_code.take() {
+                self.emit_exit_and_close(code);
+            }
         }
     }
 
-    /// Send `"exit-status"`, `SSH_MSG_CHANNEL_EOF`, and `SSH_MSG_CHANNEL_CLOSE` for the session.
+    /// Send `"exit-status"`, `SSH_MSG_CHANNEL_EOF`, and `SSH_MSG_CHANNEL_CLOSE` once all
+    /// queued channel data has been sent within the peer's flow-control window.
     pub fn send_exit_and_close(&mut self, exit_code: u32) {
+        self.flush_channel_tx();
+        if !self.tx_channel_queue.is_empty() {
+            self.pending_exit_code = Some(exit_code);
+            return;
+        }
+        self.emit_exit_and_close(exit_code);
+    }
+
+    fn emit_exit_and_close(&mut self, exit_code: u32) {
         let Some(peer_ch) = self.peer_channel_id.take() else {
             return;
         };
@@ -549,24 +617,27 @@ impl SshServerSession {
     }
 
     fn try_pop_packet(&mut self) -> Option<Vec<u8>> {
-        if self.rx_buf.len() < 4 {
+        let avail = self.rx_buf.len().saturating_sub(self.rx_off);
+        if avail < 4 {
             return None;
         }
         let seq = self.rx_seq;
         if let Some(ref cipher) = self.rx_cipher {
-            let enc_len: [u8; 4] = self.rx_buf[0..4].try_into().ok()?;
+            let unread = &self.rx_buf[self.rx_off..];
+            let enc_len: [u8; 4] = unread[0..4].try_into().ok()?;
             let pkt_len = cipher.decrypt_len(seq, enc_len) as usize;
             if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
                 self.disconnect(2, "bad encrypted packet length");
                 return None;
             }
             let total = 4 + pkt_len + 16;
-            if self.rx_buf.len() < total {
+            if avail < total {
                 return None;
             }
-            let wire: Vec<u8> = self.rx_buf.drain(..total).collect();
+            let opened = cipher.open_packet(seq, &unread[..total]);
+            self.rx_off += total;
             self.rx_seq = self.rx_seq.wrapping_add(1);
-            match cipher.open_packet(seq, &wire) {
+            match opened {
                 Some(p) => Some(p),
                 None => {
                     self.disconnect(2, "MAC verification failed");
@@ -574,23 +645,25 @@ impl SshServerSession {
                 }
             }
         } else {
-            let pkt_len = u32::from_be_bytes(self.rx_buf[0..4].try_into().ok()?) as usize;
+            let unread = &self.rx_buf[self.rx_off..];
+            let pkt_len = u32::from_be_bytes(unread[0..4].try_into().ok()?) as usize;
             if !(5..=MAX_PACKET_LEN).contains(&pkt_len) {
                 self.disconnect(2, "bad plaintext packet length");
                 return None;
             }
             let total = 4 + pkt_len;
-            if self.rx_buf.len() < total {
+            if avail < total {
                 return None;
             }
-            let raw: Vec<u8> = self.rx_buf.drain(..total).collect();
-            self.rx_seq = self.rx_seq.wrapping_add(1);
-            let pad_len = raw[4] as usize;
+            let pad_len = unread[4] as usize;
             if pad_len < 4 || 1 + pad_len > pkt_len {
                 self.disconnect(2, "bad padding length");
                 return None;
             }
-            Some(raw[5..4 + pkt_len - pad_len].to_vec())
+            let payload = unread[5..4 + pkt_len - pad_len].to_vec();
+            self.rx_off += total;
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+            Some(payload)
         }
     }
 
@@ -635,15 +708,34 @@ impl SshServerSession {
                 }
             }
             SSH_MSG_CHANNEL_OPEN => self.handle_channel_open(&payload[1..]),
-            SSH_MSG_CHANNEL_WINDOW_ADJUST => {}
+            SSH_MSG_CHANNEL_WINDOW_ADJUST => {
+                let mut r = WireReader::new(&payload[1..]);
+                if let (Some(_ch), Some(add)) = (r.read_u32(), r.read_u32()) {
+                    self.peer_window = self.peer_window.saturating_add(add);
+                    self.flush_channel_tx();
+                }
+            }
             SSH_MSG_CHANNEL_REQUEST => self.handle_channel_request(&payload[1..]),
             SSH_MSG_CHANNEL_DATA => {
                 let mut r = WireReader::new(&payload[1..]);
                 if let (Some(ch), Some(data)) = (r.read_u32(), r.read_bytes()) {
+                    let len = data.len() as u32;
                     self.events.push(SshEvent::ChannelData {
                         channel_id: ch,
                         data: data.to_vec(),
                     });
+                    self.local_win_consumed = self.local_win_consumed.saturating_add(len);
+                    if self.local_win_consumed >= WINDOW_ADJUST_THRESHOLD {
+                        if let Some(peer_ch) = self.peer_channel_id {
+                            let adj = self.local_win_consumed;
+                            self.local_win_consumed = 0;
+                            let mut win = Vec::with_capacity(9);
+                            win.push(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+                            put_u32(&mut win, peer_ch);
+                            put_u32(&mut win, adj);
+                            self.send_packet(&win);
+                        }
+                    }
                 }
             }
             SSH_MSG_CHANNEL_EOF => {
@@ -867,7 +959,7 @@ impl SshServerSession {
             return;
         }
         let mut r = WireReader::new(body);
-        let (Some(kind), Some(sender_ch), Some(_init_win), Some(_max_pkt)) =
+        let (Some(kind), Some(sender_ch), Some(init_win), Some(max_pkt)) =
             (r.read_str(), r.read_u32(), r.read_u32(), r.read_u32())
         else {
             return;
@@ -883,6 +975,11 @@ impl SshServerSession {
             return;
         }
         self.peer_channel_id = Some(sender_ch);
+        self.local_win_consumed = 0;
+        self.peer_window = init_win;
+        self.peer_max_pkt = max_pkt.clamp(1024, MAX_CHANNEL_PACKET);
+        self.tx_channel_queue.clear();
+        self.pending_exit_code = None;
         let mut ok = Vec::with_capacity(17);
         ok.push(SSH_MSG_CHANNEL_OPEN_CONFIRMATION);
         put_u32(&mut ok, sender_ch);
@@ -917,6 +1014,21 @@ impl SshServerSession {
             "shell" => {
                 self.events.push(SshEvent::Shell { channel_id: ch });
                 true
+            }
+            "subsystem" => {
+                if let Some(name) = r.read_str() {
+                    if name == "sftp" {
+                        self.events.push(SshEvent::Subsystem {
+                            channel_id: ch,
+                            name: String::from(name),
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             }
             _ => false,
         };

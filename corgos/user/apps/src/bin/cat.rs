@@ -11,13 +11,13 @@ use corgos_abi::posix::O_RDONLY;
 use libposix::{self as posix, pprintln};
 
 fn cat_fd(fd: i32) {
-    let mut buf = [0u8; 1024];
+    let mut buf = alloc::vec![0u8; 32768];
     loop {
         let n = posix::read(fd, &mut buf);
         if n <= 0 {
             break;
         }
-        posix::write(1, &buf[..n as usize]);
+        let _ = posix::write(1, &buf[..n as usize]);
     }
 }
 

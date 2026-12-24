@@ -446,11 +446,23 @@ pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
 }
 
 pub fn poll(fds: &mut [PollFd]) -> i32 {
+    poll_timeout(fds, 0)
+}
+
+/// Poll up to 32 descriptors, optionally blocking in `posixd` (`timeout_ms < 0` waits indefinitely,
+/// `0` returns immediately, `> 0` waits up to `timeout_ms` milliseconds).
+pub fn poll_timeout(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
     let nfds = fds.len().min(32);
+    let wire_timeout = if timeout_ms < 0 {
+        u64::MAX
+    } else {
+        timeout_ms as u64
+    };
     with_shm(|shm| {
         let written = shm.write_pod_slice(&fds[..nfds]);
         let mut req = posix_msg(PosixOp::Poll);
         req.words[0] = written as u64;
+        req.words[1] = wire_timeout;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
