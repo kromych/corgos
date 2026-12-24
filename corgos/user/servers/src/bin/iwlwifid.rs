@@ -31,18 +31,19 @@ use corgos_servers::{
     SLOT_NIC0_TX_NOTIF, SLOT_VFS_EP,
 };
 use corgos_wifi::ieee80211::{
-    build_assoc_req, build_auth_req, data_80211_to_eth, eth_to_80211_data, frame_type_subtype,
-    header_len_80211, parse_assoc_resp, parse_auth_resp, parse_beacon_or_probe_resp, ScannedBss,
-    Wpa2Handshake, Wpa2State, ETH_TYPE_EAPOL, LLC_SNAP_HDR,
+    build_assoc_req, build_auth_req, data_80211_to_eth, eth_to_80211_data_with_key,
+    frame_type_subtype, header_len_80211, parse_assoc_resp, parse_auth_resp,
+    parse_beacon_or_probe_resp, ScannedBss, Wpa2Handshake, Wpa2State, ETH_TYPE_EAPOL, LLC_SNAP_HDR,
 };
 use corgos_wifi::iwl7265_fw::{
     self as fw, build_add_sta_cmd, build_beacon_filter_disable_cmd, build_binding_cmd,
-    build_bt_coex_cmd, build_dqa_enable_cmd, build_lmac_scan_cmd, build_mac_context_cmd,
-    build_mcast_filter_pass_all_cmd, build_mcc_update_cmd, build_mvm_tx_cmd_hdr,
-    build_nvm_read_cmd, build_phy_cfg_cmd, build_phy_context_cmd, build_phy_db_cmd,
-    build_power_table_cmd, build_scd_txq_cfg_cmd, build_sf_cfg_cmd, build_time_event_cmd,
-    build_time_quota_cmd, build_tx_ant_cfg_cmd, parse_alive_resp, parse_nvm_hw_mac,
-    parse_tlv_firmware, FwSection, MacContextCfg, ParsedIwlFirmware,
+    build_bt_coex_cmd, build_dqa_enable_cmd, build_lmac_scan_cmd, build_lq_cmd,
+    build_mac_context_cmd, build_mac_power_cmd, build_mcast_filter_pass_all_cmd,
+    build_mcc_update_cmd, build_mvm_tx_cmd_hdr, build_nvm_read_cmd, build_phy_cfg_cmd,
+    build_phy_context_cmd, build_phy_db_cmd, build_power_table_cmd, build_scd_txq_cfg_cmd,
+    build_sf_cfg_cmd, build_time_event_cmd, build_time_quota_cmd, build_tx_ant_cfg_cmd,
+    parse_alive_resp, parse_nvm_hw_mac, parse_tlv_firmware, FwSection, MacContextCfg,
+    ParsedIwlFirmware,
 };
 use corgos_wifi::{parse_wifi_conf, WifiConfig};
 use libcorgo::{heap, sys, uprintln};
@@ -179,6 +180,9 @@ struct Iwl7265Hw {
     fw_stage_pa: u64,
     // Live MVM state updated inside `service_irq`
     int_mask: u32,
+    lq_ready: bool,
+    tx_in_flight: usize,
+    tx_fail_logs: u32,
     fw_chunk_done: bool,
     alive_ok: bool,
     sched_base: u32,
@@ -301,7 +305,10 @@ impl Iwl7265Hw {
         let mut tx_buf_pa = [0u64; 3];
         for s in 0..3 {
             let (tv, tp) = Self::alloc_dma_zeroed((TX_TFD_COUNT * TX_TFD_SIZE) / 4096);
-            let (bv, bp) = Self::alloc_dma_zeroed(16);
+            // Data TX queue gets 64 pages (128 x 2 KiB slots) so sustained TCP ACK bursts
+            // never overwrite an in-flight DMA buffer before hardware completes it.
+            let buf_pages = if s == SLOT_DATA { 64 } else { 16 };
+            let (bv, bp) = Self::alloc_dma_zeroed(buf_pages);
             tx_tfd_va[s] = tv;
             tx_tfd_pa[s] = tp;
             tx_buf_va[s] = bv;
@@ -337,6 +344,9 @@ impl Iwl7265Hw {
             fw_stage_va,
             fw_stage_pa,
             int_mask: 0,
+            lq_ready: false,
+            tx_in_flight: 0,
+            tx_fail_logs: 0,
             fw_chunk_done: false,
             alive_ok: false,
             sched_base: 0,
@@ -559,7 +569,7 @@ impl Iwl7265Hw {
             | (fw::FH_RX_RB_TIMEOUT << 4)
             | (8u32 << 20); // RB_SIZE = 4K (0), RBDCB_SIZE = 2^8 = 256
         self.w32(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, rx_cfg);
-        self.w8(fw::CSR_INT_COALESCING, fw::CSR_HOST_INT_TIMEOUT_DEF);
+        self.w8(fw::CSR_INT_COALESCING, fw::CSR_HOST_INT_TIMEOUT_LOW);
         self.w32(fw::FH_MEM_RSSR_RX_ENABLE_ERR_IRQ2DRV, 0xFFFF_FFFF);
 
         // Program Keep-Warm page and TX TFD ring bases (`FH_MEM_CBBC_QUEUE`).
@@ -904,16 +914,17 @@ impl Iwl7265Hw {
             sta_id,
             is_5ghz,
             is_mgmt,
+            self.lq_ready,
             self.tx_scratch_pa,
         );
 
         let qid = self.qids[SLOT_DATA];
         let idx = self.tx_wptr[SLOT_DATA] % TX_TFD_COUNT;
-        let slot_off = ((idx % 32) * 2048) as u64;
+        let slot_off = ((idx % 128) * 2048) as u64;
         let buf_va = self.tx_buf_va[SLOT_DATA] + slot_off;
         let buf_pa = self.tx_buf_pa[SLOT_DATA] + slot_off;
 
-        // SAFETY: `buf_va` lies within our 64 KiB DMA buffer (`total <= 2048`)
+        // SAFETY: `buf_va` lies within our 256 KiB data DMA buffer (`128 x 2048 B`, `total <= 2048`)
         // and `tfd_ptr` lies within our 32 KiB TFD ring (`idx < 256`).
         unsafe {
             let p = buf_va as *mut u8;
@@ -958,148 +969,202 @@ impl Iwl7265Hw {
         if self.grab_nic_access() {
             self.w32(fw::HBUS_TARG_WRPTR, (qid << 8) | (self.tx_wptr[SLOT_DATA] as u32));
             self.release_nic_access();
+            self.tx_in_flight = self.tx_in_flight.saturating_add(1);
+            true
+        } else {
+            if self.tx_fail_logs < 8 {
+                self.tx_fail_logs += 1;
+                uprintln!(
+                    "[iwlwifid] TX grab_nic_access failed (gp={:#x})",
+                    self.r32(fw::CSR_GP_CNTRL)
+                );
+            }
+            false
         }
-        true
     }
 
-    /// Service pending PCIe MSI interrupts and drain coalesced MVM RX packets.
-    fn service_irq<F: FnMut(u8, &[u8])>(&mut self, mut cb: F) {
-        self.w32(fw::CSR_INT_MASK, 0);
-        let inta = self.r32(fw::CSR_INT);
-        let fh_int = self.r32(fw::CSR_FH_INT_STATUS);
-        if inta == 0xFFFF_FFFF || (inta & 0xFFFF_FFF0) == 0xA5A5_A5A0 {
-            let _ = sys::irq_ack(SLOT_HW_IRQ);
-            return;
-        }
-        if inta != 0 {
-            self.w32(fw::CSR_INT, inta | !self.int_mask);
-        }
-        if (inta & fw::CSR_INT_BIT_FH_TX) != 0 {
-            self.w32(fw::CSR_FH_INT_STATUS, fw::CSR_FH_INT_TX_MASK);
-            self.fw_chunk_done = true;
-        }
-        if (inta & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX)) != 0 {
-            self.w32(fw::CSR_FH_INT_STATUS, fw::CSR_FH_INT_RX_MASK);
-        } else if fh_int != 0 && fh_int != 0xFFFF_FFFF {
-            self.w32(fw::CSR_FH_INT_STATUS, fh_int);
-        }
-        if (inta & fw::CSR_INT_BIT_RX_PERIODIC) != 0 {
-            self.w32(fw::CSR_INT, fw::CSR_INT_BIT_RX_PERIODIC);
-        }
-        self.w8(fw::CSR_INT_PERIODIC_REG, 0x00);
-        if (inta & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX)) != 0 {
-            self.w8(fw::CSR_INT_PERIODIC_REG, 0xFF);
-        }
-        if (inta & (fw::CSR_INT_BIT_HW_ERR | fw::CSR_INT_BIT_SW_ERR)) != 0 {
-            uprintln!("[iwlwifid] Firmware/HW error IRQ inta={inta:#x} fh={fh_int:#x}");
-            self.dump_fw_error_table();
-        }
-
-        // Drain all closed RX buffers, walking coalesced 64-byte-aligned packets in each buffer.
+    #[inline]
+    fn closed_rx_idx(&self) -> usize {
         fence(Ordering::Acquire);
         // SAFETY: `self.rx_stts_va` maps our 4 KiB RX status DMA page (`closed_rb_num` at offset 0).
         let closed = (unsafe { read_volatile(self.rx_stts_va as *const u16) } & 0x0FFF) as usize;
-        let hw_idx = closed % RX_RING_COUNT;
-        let mut advanced = false;
+        closed % RX_RING_COUNT
+    }
 
-        while self.rx_read_idx != hw_idx {
-            let idx = self.rx_read_idx;
-            self.rx_read_idx = (idx + 1) % RX_RING_COUNT;
-            advanced = true;
-            let buf_va = self.rx_buf_vas[idx];
-            // SAFETY: `buf_va` maps our 4 KiB RX DMA buffer populated by hardware.
-            let raw = unsafe { core::slice::from_raw_parts(buf_va as *const u8, RX_BUF_SIZE) };
-            let mut off = 0usize;
-            while off + 8 < RX_BUF_SIZE {
-                let len_n_flags = u32::from_le_bytes([
-                    raw[off],
-                    raw[off + 1],
-                    raw[off + 2],
-                    raw[off + 3],
-                ]);
-                let cmd_id = raw[off + 4];
-                let flags = raw[off + 5];
-                let pkt_idx = raw[off + 6];
-                let pkt_qid = raw[off + 7];
-                if len_n_flags == fw::FH_RSCSR_FRAME_INVALID
-                    || ((pkt_qid & 0x7F) == 0 && pkt_idx == 0 && cmd_id == 0 && flags == 0)
-                {
-                    break;
-                }
-                let pkt_len = (len_n_flags & 0x3FFF) as usize;
-                let total_len = 4 + pkt_len;
-                if pkt_len < 4 || off + total_len > RX_BUF_SIZE {
-                    break;
-                }
-                let payload = &raw[off + 8..off + total_len];
+    /// Service pending PCIe MSI interrupts and drain coalesced MVM RX packets without
+    /// leaving latched edge-MSI bits or unconsumed buffers before unmasking.
+    fn service_irq<F: FnMut(u8, &[u8])>(&mut self, mut cb: F) {
+        self.w32(fw::CSR_INT_MASK, 0);
 
-                match cmd_id {
-                    fw::MVM_ALIVE if flags == 0 => {
-                        if let Some((ok, scd, err_tbl)) = parse_alive_resp(payload) {
-                            self.alive_ok = ok;
-                            self.sched_base = scd;
-                            self.err_tbl_base = err_tbl;
+        for _pass in 0..32usize {
+            let inta = self.r32(fw::CSR_INT);
+            let fh_int = self.r32(fw::CSR_FH_INT_STATUS);
+            if inta == 0xFFFF_FFFF || (inta & 0xFFFF_FFF0) == 0xA5A5_A5A0 {
+                let _ = sys::irq_ack(SLOT_HW_IRQ);
+                return;
+            }
+            if inta != 0 {
+                self.w32(fw::CSR_INT, inta | !self.int_mask);
+            }
+            if (inta & fw::CSR_INT_BIT_FH_TX) != 0 {
+                self.w32(fw::CSR_FH_INT_STATUS, fw::CSR_FH_INT_TX_MASK);
+                self.fw_chunk_done = true;
+            }
+            if (inta & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX)) != 0 {
+                self.w32(fw::CSR_FH_INT_STATUS, fw::CSR_FH_INT_RX_MASK);
+            } else if fh_int != 0 && fh_int != 0xFFFF_FFFF {
+                self.w32(fw::CSR_FH_INT_STATUS, fh_int);
+            }
+            if (inta & fw::CSR_INT_BIT_RX_PERIODIC) != 0 {
+                self.w32(fw::CSR_INT, fw::CSR_INT_BIT_RX_PERIODIC);
+            }
+            self.w8(fw::CSR_INT_PERIODIC_REG, 0x00);
+            if (inta & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX)) != 0 {
+                self.w8(fw::CSR_INT_PERIODIC_REG, 0xFF);
+            }
+            if (inta & (fw::CSR_INT_BIT_HW_ERR | fw::CSR_INT_BIT_SW_ERR)) != 0 {
+                uprintln!("[iwlwifid] Firmware/HW error IRQ inta={inta:#x} fh={fh_int:#x}");
+                self.dump_fw_error_table();
+            }
+
+            let hw_idx = self.closed_rx_idx();
+            let mut advanced = false;
+
+            while self.rx_read_idx != hw_idx {
+                let idx = self.rx_read_idx;
+                self.rx_read_idx = (idx + 1) % RX_RING_COUNT;
+                advanced = true;
+                let buf_va = self.rx_buf_vas[idx];
+                // SAFETY: `buf_va` maps our 4 KiB RX DMA buffer populated by hardware.
+                let raw = unsafe { core::slice::from_raw_parts(buf_va as *const u8, RX_BUF_SIZE) };
+                let mut off = 0usize;
+                while off + 8 < RX_BUF_SIZE {
+                    let len_n_flags = u32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]);
+                    let cmd_id = raw[off + 4];
+                    let flags = raw[off + 5];
+                    let pkt_idx = raw[off + 6];
+                    let pkt_qid = raw[off + 7];
+                    if len_n_flags == fw::FH_RSCSR_FRAME_INVALID
+                        || ((pkt_qid & 0x7F) == 0 && pkt_idx == 0 && cmd_id == 0 && flags == 0)
+                    {
+                        break;
+                    }
+                    let pkt_len = (len_n_flags & 0x3FFF) as usize;
+                    let total_len = 4 + pkt_len;
+                    if pkt_len < 4 || off + total_len > RX_BUF_SIZE {
+                        break;
+                    }
+                    let payload = &raw[off + 8..off + total_len];
+
+                    match cmd_id {
+                        fw::MVM_ALIVE if flags == 0 => {
+                            if let Some((ok, scd, err_tbl)) = parse_alive_resp(payload) {
+                                self.alive_ok = ok;
+                                self.sched_base = scd;
+                                self.err_tbl_base = err_tbl;
+                            }
+                        }
+                        fw::MVM_CALIB_RES_NOTIF_PHY_DB if flags == 0 && payload.len() >= 4 => {
+                            let ptype = u16::from_le_bytes([payload[0], payload[1]]);
+                            let plen = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+                            if 4 + plen <= payload.len() {
+                                self.phy_db_blobs.push((ptype, payload[4..4 + plen].to_vec()));
+                            }
+                        }
+                        fw::MVM_INIT_COMPLETE_NOTIF if flags == 0 => {
+                            self.init_complete = true;
+                        }
+                        fw::MVM_SCAN_ITERATION_COMPLETE if flags == 0 => {
+                            self.scan_complete = true;
+                        }
+                        fw::MVM_TIME_EVENT_NOTIFICATION if flags == 0 && payload.len() >= 24 => {
+                            let act = u32::from_le_bytes([
+                                payload[16], payload[17], payload[18], payload[19],
+                            ]);
+                            if (act & 1) != 0 {
+                                self.te_started = true;
+                            }
+                        }
+                        fw::MVM_REPLY_RX_PHY_CMD if flags == 0 && payload.len() >= 24 => {
+                            self.last_rx_channel = u16::from_le_bytes([payload[22], payload[23]]) as u8;
+                        }
+                        fw::MVM_TX_CMD if u32::from(pkt_qid & 0x7F) == self.qids[SLOT_DATA] => {
+                            self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                            if payload.len() >= 40 {
+                                // `iwm_tx_resp.status.status` sits at offset 36 (low 8 bits = TX_STATUS_*).
+                                let st = u16::from_le_bytes([payload[36], payload[37]]) & fw::TX_STATUS_MSK;
+                                if st != fw::TX_STATUS_SUCCESS && st != fw::TX_STATUS_DIRECT_DONE && self.tx_fail_logs < 8 {
+                                    self.tx_fail_logs += 1;
+                                    uprintln!(
+                                        "[iwlwifid] TX_RESP non-ok status={st:#x} fail_frame={} rate={:#x}",
+                                        payload[3],
+                                        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+                                    );
+                                }
+                            }
+                        }
+                        fw::MVM_ERROR if flags == 0 && payload.len() >= 8 => {
+                            let err_type = u32::from_le_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            uprintln!("[iwlwifid] FW REPLY_ERROR type={err_type:#x} cmd={:#x}", payload[4]);
+                        }
+                        _ => {}
+                    }
+
+                    // Match synchronous host command response (bit 7 of `pkt_qid` is clear).
+                    if (pkt_qid & 0x80) == 0 {
+                        if let Some((wq, wi)) = self.wait_cmd_idx {
+                            if u32::from(pkt_qid) == wq && pkt_idx == wi {
+                                self.wait_cmd_failed = (flags & 0x40) != 0;
+                                self.wait_cmd_resp = payload.to_vec();
+                                self.wait_cmd_done = true;
+                            }
                         }
                     }
-                    fw::MVM_CALIB_RES_NOTIF_PHY_DB if flags == 0 && payload.len() >= 4 => {
-                        let ptype = u16::from_le_bytes([payload[0], payload[1]]);
-                        let plen = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-                        if 4 + plen <= payload.len() {
-                            self.phy_db_blobs.push((ptype, payload[4..4 + plen].to_vec()));
-                        }
-                    }
-                    fw::MVM_INIT_COMPLETE_NOTIF if flags == 0 => {
-                        self.init_complete = true;
-                    }
-                    fw::MVM_SCAN_ITERATION_COMPLETE if flags == 0 => {
-                        self.scan_complete = true;
-                    }
-                    fw::MVM_TIME_EVENT_NOTIFICATION if flags == 0 && payload.len() >= 24 => {
-                        let act = u32::from_le_bytes([
-                            payload[16], payload[17], payload[18], payload[19],
-                        ]);
-                        if (act & 1) != 0 {
-                            self.te_started = true;
-                        }
-                    }
-                    fw::MVM_REPLY_RX_PHY_CMD if flags == 0 && payload.len() >= 24 => {
-                        self.last_rx_channel = u16::from_le_bytes([payload[22], payload[23]]) as u8;
-                    }
-                    fw::MVM_ERROR if flags == 0 && payload.len() >= 8 => {
-                        let err_type = u32::from_le_bytes([
-                            payload[0], payload[1], payload[2], payload[3],
-                        ]);
-                        uprintln!("[iwlwifid] FW REPLY_ERROR type={err_type:#x} cmd={:#x}", payload[4]);
-                    }
-                    _ => {}
-                }
 
-                // Match synchronous host command response (bit 7 of `pkt_qid` is clear).
-                if (pkt_qid & 0x80) == 0 {
-                    if let Some((wq, wi)) = self.wait_cmd_idx {
-                        if u32::from(pkt_qid) == wq && pkt_idx == wi {
-                            self.wait_cmd_failed = (flags & 0x40) != 0;
-                            self.wait_cmd_resp = payload.to_vec();
-                            self.wait_cmd_done = true;
-                        }
-                    }
+                    cb(cmd_id, payload);
+                    off += total_len.div_ceil(fw::FH_RSCSR_FRAME_ALIGN) * fw::FH_RSCSR_FRAME_ALIGN;
                 }
+                // Clear all consumed bytes (preventing stale coalesced packets at nonzero 64-byte
+                // offsets when this 4 KiB slot is reused) and poison offset 0 before returning to HW.
+                let clear_len = off.saturating_add(64).clamp(8, RX_BUF_SIZE);
+                // SAFETY: `buf_va` maps our exclusive 4 KiB RX DMA buffer (`clear_len <= RX_BUF_SIZE`).
+                unsafe {
+                    core::ptr::write_bytes(buf_va as *mut u8, 0, clear_len);
+                    write_volatile(buf_va as *mut u32, fw::FH_RSCSR_FRAME_INVALID);
+                }
+            }
 
-                cb(cmd_id, payload);
-                off += total_len.div_ceil(fw::FH_RSCSR_FRAME_ALIGN) * fw::FH_RSCSR_FRAME_ALIGN;
+            if advanced {
+                let new_wptr = if hw_idx == 0 {
+                    RX_RING_COUNT - 1
+                } else {
+                    hw_idx - 1
+                } & !7;
+                self.w32(fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, new_wptr as u32);
+            }
+
+            // Exit the masked drain loop once no new RX buffers or CSR_INT bits are pending.
+            if self.closed_rx_idx() == self.rx_read_idx && (self.r32(fw::CSR_INT) & self.int_mask) == 0 {
+                break;
             }
         }
 
-        if advanced {
-            let new_wptr = if hw_idx == 0 {
-                RX_RING_COUNT - 1
-            } else {
-                hw_idx - 1
-            } & !7;
-            self.w32(fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, new_wptr as u32);
-        }
         self.w32(fw::CSR_INT_MASK, self.int_mask);
         let _ = sys::irq_ack(SLOT_HW_IRQ);
+        fence(Ordering::SeqCst);
+        // Edge-MSI lost-wakeup barrier: if hardware posted a new RX buffer or CSR_INT bit
+        // while `CSR_INT_MASK` was zero (or right at our 32-pass budget), self-signal our IRQ
+        // notification so `event_wait` resumes immediately after flushing RX/TX rings.
+        if self.closed_rx_idx() != self.rx_read_idx || (self.r32(fw::CSR_INT) & self.int_mask) != 0 {
+            let _ = sys::notify_signal(self.irq_notif, 1);
+        }
     }
 
     /// Run INIT firmware (NVM MAC + RF calibrations) followed by RUNTIME firmware + PHY_DB replay.
@@ -1627,13 +1692,17 @@ fn run_sta_loop(
                                 eth_eapol[14..].copy_from_slice(&eapol_reply);
                                 let enc_key = if prev == Wpa2State::Established {
                                     let pn = hs.next_tx_pn();
-                                    Some((&hs.tk, pn))
+                                    Some((&hs.tk_sched, pn))
                                 } else {
                                     None
                                 };
-                                if let Some(w80211) =
-                                    eth_to_80211_data(&eth_eapol, bss.bssid, our_mac, data_seq, enc_key)
-                                {
+                                if let Some(w80211) = eth_to_80211_data_with_key(
+                                    &eth_eapol,
+                                    bss.bssid,
+                                    our_mac,
+                                    data_seq,
+                                    enc_key,
+                                ) {
                                     data_seq = data_seq.wrapping_add(1);
                                     pending_tx_80211.push(w80211);
                                 }
@@ -1743,32 +1812,57 @@ fn run_sta_loop(
                     );
                 }
                 if entered_assoc_done {
-                    let _ = hw.send_cmd_sync(
-                        0,
-                        fw::MVM_ADD_STA,
-                        &build_add_sta_cmd(fw::STATION_ID, 0, bss.bssid, data_q_msk, true),
+                    let sta_ok = hw
+                        .send_cmd_sync(
+                            0,
+                            fw::MVM_ADD_STA,
+                            &build_add_sta_cmd(fw::STATION_ID, 0, bss.bssid, data_q_msk, true),
+                        )
+                        .is_some();
+                    let mac_ok = hw
+                        .send_cmd_sync(
+                            0,
+                            fw::MVM_MAC_CONTEXT_CMD,
+                            &build_mac_context_cmd(MacContextCfg {
+                                mac_id: 0,
+                                action: fw::FW_CTXT_ACTION_MODIFY,
+                                node_mac: hw.mac,
+                                bssid: bss.bssid,
+                                associated: true,
+                                aid: assoc_aid,
+                                beacon_interval: bss.beacon_interval,
+                                scan_listen: false,
+                            }),
+                        )
+                        .is_some();
+                    // Keep Smart FIFO disabled (`SF_INIT_OFF`) so RX MPDUs DMA immediately without buffering.
+                    let sf_ok = hw
+                        .send_cmd_sync(0, fw::MVM_REPLY_SF_CFG_CMD, &build_sf_cfg_cmd(fw::SF_INIT_OFF))
+                        .is_some();
+                    let mcast_ok = hw
+                        .send_cmd_sync(
+                            0,
+                            fw::MVM_MCAST_FILTER_CMD,
+                            &build_mcast_filter_pass_all_cmd(bss.bssid),
+                        )
+                        .is_some();
+                    let pm_ok = hw
+                        .send_cmd_sync(0, fw::MVM_MAC_PM_POWER_TABLE, &build_mac_power_cmd(0, 10))
+                        .is_some();
+                    let lq_ok = hw
+                        .send_cmd_sync(
+                            0,
+                            fw::MVM_LQ_CMD,
+                            &build_lq_cmd(fw::STATION_ID, bss.channel > 14, tx_chains),
+                        )
+                        .is_some();
+                    hw.lq_ready = lq_ok;
+                    let q_ok = hw
+                        .send_cmd_sync(0, fw::MVM_TIME_QUOTA_CMD, &build_time_quota_cmd(0, true))
+                        .is_some();
+                    uprintln!(
+                        "[iwlwifid] Assoc ctx: sta={sta_ok} mac={mac_ok} sf_off={sf_ok} pm={pm_ok} lq={lq_ok} mcast={mcast_ok} quota={q_ok}"
                     );
-                    let _ = hw.send_cmd_sync(
-                        0,
-                        fw::MVM_MAC_CONTEXT_CMD,
-                        &build_mac_context_cmd(MacContextCfg {
-                            mac_id: 0,
-                            action: fw::FW_CTXT_ACTION_MODIFY,
-                            node_mac: hw.mac,
-                            bssid: bss.bssid,
-                            associated: true,
-                            aid: assoc_aid,
-                            beacon_interval: bss.beacon_interval,
-                            scan_listen: false,
-                        }),
-                    );
-                    let _ = hw.send_cmd_sync(0, fw::MVM_REPLY_SF_CFG_CMD, &build_sf_cfg_cmd(1));
-                    let _ = hw.send_cmd_sync(
-                        0,
-                        fw::MVM_MCAST_FILTER_CMD,
-                        &build_mcast_filter_pass_all_cmd(bss.bssid),
-                    );
-                    let _ = hw.send_cmd_sync(0, fw::MVM_TIME_QUOTA_CMD, &build_time_quota_cmd(0, true));
                 }
                 for wframe in pending_tx_80211 {
                     let _ = hw.send_80211_frame(&wframe, fw::STATION_ID, bss.channel > 14, false);
@@ -1779,14 +1873,18 @@ fn run_sta_loop(
             }
         }
 
-        if wait_items[1].triggered_badge != 0 && phase == StaPhase::Connected {
+        // Drain outgoing frames from `netd` whenever TX was signalled or TX completions freed slots.
+        if phase == StaPhase::Connected && (wait_items[1].triggered_badge != 0 || hw.tx_in_flight < 48) {
             if let Some(ref bss) = target_bss {
-                while let Some(len) = ring.pop_tx(&mut tx_frame_buf) {
+                while hw.tx_in_flight < 48 {
+                    let Some(len) = ring.pop_tx(&mut tx_frame_buf) else {
+                        break;
+                    };
                     let enc_key = wpa2.as_mut().map(|hs| {
                         let pn = hs.next_tx_pn();
-                        (&hs.tk, pn)
+                        (&hs.tk_sched, pn)
                     });
-                    if let Some(w80211) = eth_to_80211_data(
+                    if let Some(w80211) = eth_to_80211_data_with_key(
                         &tx_frame_buf[..len],
                         bss.bssid,
                         hw.mac,

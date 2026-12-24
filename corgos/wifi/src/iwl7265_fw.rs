@@ -66,6 +66,7 @@ pub const CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX: u32 = 0x0080_0000;
 pub const CSR_GIO_CHICKEN_BITS_DIS_L0S_EXIT_TIMER: u32 = 0x2000_0000;
 pub const CSR_DBG_HPET_MEM_REG_VAL: u32 = 0xFFFF_0000;
 pub const CSR_HOST_INT_TIMEOUT_DEF: u8 = 0x40;
+pub const CSR_HOST_INT_TIMEOUT_LOW: u8 = 0x08; // 8 * 32 us = 256 us low-latency coalescing
 
 pub const CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY: u32 = 1 << 0;
 pub const CSR_GP_CNTRL_REG_FLAG_INIT_DONE: u32 = 1 << 2;
@@ -239,6 +240,7 @@ pub const MVM_TIME_EVENT_CMD: u8 = 0x29;
 pub const MVM_TIME_EVENT_NOTIFICATION: u8 = 0x2A;
 pub const MVM_BINDING_CONTEXT_CMD: u8 = 0x2B;
 pub const MVM_TIME_QUOTA_CMD: u8 = 0x2C;
+pub const MVM_LQ_CMD: u8 = 0x4E;
 pub const MVM_SCAN_OFFLOAD_REQUEST_CMD: u8 = 0x51;
 pub const MVM_SCAN_OFFLOAD_ABORT_CMD: u8 = 0x52;
 pub const MVM_PHY_CONFIGURATION_CMD: u8 = 0x6A;
@@ -248,6 +250,7 @@ pub const MVM_POWER_TABLE_CMD: u8 = 0x77;
 pub const MVM_NVM_ACCESS_CMD: u8 = 0x88;
 pub const MVM_TX_ANT_CONFIGURATION_CMD: u8 = 0x98;
 pub const MVM_BT_CONFIG: u8 = 0x9B;
+pub const MVM_MAC_PM_POWER_TABLE: u8 = 0xA9;
 pub const MVM_REPLY_RX_PHY_CMD: u8 = 0xC0;
 pub const MVM_REPLY_RX_MPDU_CMD: u8 = 0xC1;
 pub const MVM_MCC_UPDATE_CMD: u8 = 0xC8;
@@ -260,6 +263,14 @@ pub const MVM_DATA_PATH_GROUP: u8 = 0x05;
 pub const MVM_DQA_ENABLE_CMD: u8 = 0x00;
 pub const MVM_ALIVE_STATUS_OK: u16 = 0xCAFE;
 pub const NVM_SECTION_TYPE_HW: u16 = 0;
+
+pub const SF_FULL_ON: u32 = 1;
+pub const SF_UNINIT: u32 = 2;
+pub const SF_INIT_OFF: u32 = 3;
+
+pub const TX_STATUS_MSK: u16 = 0x00FF;
+pub const TX_STATUS_SUCCESS: u16 = 0x01;
+pub const TX_STATUS_DIRECT_DONE: u16 = 0x02;
 
 pub const FW_CTXT_ACTION_ADD: u32 = 1;
 pub const FW_CTXT_ACTION_MODIFY: u32 = 2;
@@ -506,10 +517,85 @@ pub fn build_bt_coex_cmd() -> Vec<u8> {
     b
 }
 
-/// Build an MVM `REPLY_SF_CFG_CMD` (`0xD1`, 92 bytes; `state = 3` INIT_OFF or `1` FULL_ON).
+/// Build an MVM `REPLY_SF_CFG_CMD` (`0xD1`, 92 bytes; `SF_INIT_OFF = 3` disables Smart FIFO
+/// RX buffering, `SF_FULL_ON = 1` enables it with valid watermarks and aging/idle timeouts).
 pub fn build_sf_cfg_cmd(state: u32) -> Vec<u8> {
     let mut b = vec![0u8; 92];
     b[0..4].copy_from_slice(&state.to_le_bytes());
+    // `watermark[2]`: LONG_DELAY_ON (4096 B), FULL_ON (4096 B)
+    b[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    b[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    // `long_delay_timeouts[5][2]` at offsets 12..52: 1,000,000 us (1 s)
+    for i in 0..10usize {
+        let off = 12 + i * 4;
+        b[off..off + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
+    }
+    // `full_on_timeouts[5][2]` at offsets 52..92: (aging_us, idle_us) per scenario
+    let full_on: [(u32, u32); 5] = [
+        (2016, 320),   // single unicast
+        (2016, 320),   // aggregated unicast
+        (10016, 2016), // multicast
+        (2016, 320),   // BA response
+        (2016, 320),   // TX response
+    ];
+    for (s, &(aging, idle)) in full_on.iter().enumerate() {
+        let off = 52 + s * 8;
+        b[off..off + 4].copy_from_slice(&aging.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&idle.to_le_bytes());
+    }
+    b
+}
+
+/// Build an MVM `MAC_PM_POWER_TABLE` (`0xA9`, 38 bytes) disabling MAC power save (always-awake
+/// CAM mode) while configuring the required firmware keep-alive period in seconds.
+pub fn build_mac_power_cmd(mac_id: u32, keep_alive_secs: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 38];
+    b[0..4].copy_from_slice(&mac_id.to_le_bytes()); // id_and_color
+    b[4..6].copy_from_slice(&0u16.to_le_bytes()); // flags = 0 (PM disabled, CAM awake)
+    b[6..8].copy_from_slice(&keep_alive_secs.max(10).to_le_bytes());
+    b
+}
+
+/// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) populating the firmware TX rate-scaling retry table
+/// for `sta_id` in descending OFDM order (54 -> 6 Mbps) with 2.4 GHz CCK fallback.
+pub fn build_lq_cmd(sta_id: u8, is_5ghz: bool, tx_chains: u32) -> Vec<u8> {
+    const ANT_A_MSK: u32 = 1 << 14;
+    const CCK_MSK: u32 = 1 << 9;
+    // 802.11a/g OFDM PLCPs (54, 48, 36, 24, 18, 12, 9, 6 Mbps)
+    const OFDM_PLCPS: [u32; 8] = [3, 1, 11, 9, 7, 5, 15, 13];
+    // 802.11b CCK PLCPs (11, 5.5, 2, 1 Mbps)
+    const CCK_PLCPS: [u32; 4] = [110, 55, 20, 10];
+
+    let mut b = vec![0u8; 88];
+    b[0] = sta_id;
+    b[6] = 1; // single_stream_ant_msk = ANT_A
+    b[7] = (tx_chains as u8 & 0x3).max(1); // dual_stream_ant_msk
+    // `initial_rate_index[4]` at 8..12 = 0 (start at 54 Mbps OFDM)
+    b[12..14].copy_from_slice(&4000u16.to_le_bytes()); // agg_time_limit (4 ms)
+    b[14] = 3; // agg_disable_start_th
+    b[15] = 1; // agg_frame_cnt_limit = 1 (non-aggregated)
+
+    let mut rs = [0u32; 16];
+    let mut idx = 0usize;
+    for &p in &OFDM_PLCPS {
+        rs[idx] = p | ANT_A_MSK;
+        idx += 1;
+    }
+    if !is_5ghz {
+        for &p in &CCK_PLCPS {
+            rs[idx] = p | CCK_MSK | ANT_A_MSK;
+            idx += 1;
+        }
+    }
+    let lowest = rs[idx - 1];
+    while idx < 16 {
+        rs[idx] = lowest;
+        idx += 1;
+    }
+    for (i, &entry) in rs.iter().enumerate() {
+        let off = 20 + i * 4;
+        b[off..off + 4].copy_from_slice(&entry.to_le_bytes());
+    }
     b
 }
 
@@ -815,7 +901,7 @@ pub fn build_mac_context_cmd(cfg: MacContextCfg) -> Vec<u8> {
         b[120..124].copy_from_slice(&recip.to_le_bytes()); // bi_reciprocal
         b[124..128].copy_from_slice(&bi.to_le_bytes()); // dtim_interval (dtim_period=1)
         b[128..132].copy_from_slice(&recip.to_le_bytes()); // dtim_reciprocal
-        b[132..136].copy_from_slice(&10u32.to_le_bytes()); // listen_interval
+        b[132..136].copy_from_slice(&1u32.to_le_bytes()); // listen_interval = 1 (always awake)
         b[136..140].copy_from_slice(&(cfg.aid as u32).to_le_bytes()); // assoc_id
     }
     b
@@ -869,6 +955,7 @@ pub fn build_time_event_cmd(mac_id: u32, duration_tu: u32) -> Vec<u8> {
 }
 
 /// Build an MVM `TX_CMD` (`0x1C`) 56-byte header (`struct iwm_tx_cmd`, VER_6) for an 802.11 frame.
+#[allow(clippy::too_many_arguments)]
 pub fn build_mvm_tx_cmd_hdr(
     frame_len: usize,
     hdr_len: usize,
@@ -876,6 +963,7 @@ pub fn build_mvm_tx_cmd_hdr(
     sta_id: u8,
     is_5ghz: bool,
     is_mgmt: bool,
+    use_sta_rate: bool,
     scratch_pa: u64,
 ) -> [u8; 56] {
     let mut b = [0u8; 56];
@@ -884,14 +972,17 @@ pub fn build_mvm_tx_cmd_hdr(
     if !is_bcast {
         tx_flags |= 1 << 3; // TX_CMD_FLG_ACK
     }
+    if use_sta_rate && !is_bcast && !is_mgmt {
+        tx_flags |= 1 << 4; // TX_CMD_FLG_STA_RATE (use MVM_LQ_CMD retry table)
+    }
     if (hdr_len & 3) != 0 {
         tx_flags |= 1 << 20; // TX_CMD_FLG_MH_PAD
         b[2..4].copy_from_slice(&1u16.to_le_bytes()); // offload_assist: TX_CMD_OFFLD_PAD
     }
     b[4..8].copy_from_slice(&tx_flags.to_le_bytes());
 
-    // `rate_n_flags` at offset 12: 6 Mbps OFDM (0x0D) for 5 GHz/data, 1 Mbps CCK (0x0A | bit 9) for 2.4 GHz mgmt.
-    // Antenna A mask = `1 << 14`.
+    // `rate_n_flags` at offset 12: used when `TX_CMD_FLG_STA_RATE` is clear (mgmt/broadcast/pre-LQ).
+    // 6 Mbps OFDM (0x0D) for 5 GHz/data, 1 Mbps CCK (0x0A | bit 9) for 2.4 GHz mgmt; Antenna A = `1 << 14`.
     let rate_n_flags: u32 = if is_5ghz || !is_mgmt {
         0x0Du32 | (1 << 14)
     } else {
@@ -1004,7 +1095,12 @@ mod tests {
             .len(),
             148
         );
-        assert_eq!(build_mvm_tx_cmd_hdr(64, 24, false, 0, false, false, 0x1000).len(), 56);
+        assert_eq!(build_mvm_tx_cmd_hdr(64, 24, false, 0, false, false, true, 0x1000).len(), 56);
+        let tx_sta = build_mvm_tx_cmd_hdr(64, 24, false, 0, false, false, true, 0x1000);
+        assert_ne!(u32::from_le_bytes([tx_sta[4], tx_sta[5], tx_sta[6], tx_sta[7]]) & (1 << 4), 0);
+        assert_eq!(build_sf_cfg_cmd(SF_INIT_OFF).len(), 92);
+        assert_eq!(build_mac_power_cmd(0, 10).len(), 38);
+        assert_eq!(build_lq_cmd(0, false, 3).len(), 88);
 
         // Verify NVM HW MAC parsing matches GPD MicroPC Intel 7265 MAC layout.
         let mut nvm = vec![0u8; 0x40];

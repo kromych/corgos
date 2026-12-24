@@ -1,7 +1,10 @@
 //! IEEE 802.11 STA management frame builders/parsers, LLC/SNAP <-> 802.3 Ethernet
 //! bridging, and WPA2-PSK 4-way handshake (EAPOL-Key) state machine.
 
-use crate::crypto::{aes_key_unwrap, ccmp_decrypt, ccmp_encrypt, hmac_sha1, wpa2_derive_pmk, wpa2_derive_ptk};
+use crate::crypto::{
+    aes_key_unwrap, ccmp_decrypt_with_key, ccmp_encrypt_with_key, hmac_sha1, wpa2_derive_pmk,
+    wpa2_derive_ptk, Aes128EncKey,
+};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -201,7 +204,7 @@ pub fn build_assoc_req(
     f.extend_from_slice(&(seq << 4).to_le_bytes());
     let cap: u16 = if include_rsn { 0x0431 } else { 0x0421 }; // ESS | ShortPreamble | ShortSlot | [Privacy]
     f.extend_from_slice(&cap.to_le_bytes());
-    f.extend_from_slice(&10u16.to_le_bytes()); // Listen interval
+    f.extend_from_slice(&1u16.to_le_bytes()); // Listen interval = 1 (CAM always awake)
     // Tag 0: SSID
     let sb = ssid.as_bytes();
     let slen = sb.len().min(32);
@@ -256,14 +259,13 @@ pub fn data_80211_to_eth(hdr_80211: &[u8], llc_payload: &[u8]) -> Option<Vec<u8>
     Some(eth)
 }
 
-/// Wrap an 802.3 Ethernet frame (or EAPOL payload) into an 802.11 ToDS Data frame,
-/// optionally encrypting with software AES-CCMP if `ccmp_tk_pn` is `Some((tk, pn))`.
-pub fn eth_to_80211_data(
+/// Wrap an 802.3 Ethernet frame into an 802.11 ToDS Data frame using a pre-expanded AES-128 key.
+pub fn eth_to_80211_data_with_key(
     eth: &[u8],
     bssid: [u8; 6],
     src_mac: [u8; 6],
     seq: u16,
-    ccmp_tk_pn: Option<(&[u8; 16], u64)>,
+    ccmp_tk_pn: Option<(&Aes128EncKey, u64)>,
 ) -> Option<Vec<u8>> {
     if eth.len() < 14 {
         return None;
@@ -288,12 +290,26 @@ pub fn eth_to_80211_data(
     let mut out = Vec::with_capacity(24 + llc.len() + 16);
     out.extend_from_slice(&hdr);
     if let Some((tk, pn)) = ccmp_tk_pn {
-        let enc = ccmp_encrypt(tk, &hdr, 0, pn, &llc)?;
+        let enc = ccmp_encrypt_with_key(tk, &hdr, 0, pn, &llc)?;
         out.extend_from_slice(&enc);
     } else {
         out.extend_from_slice(&llc);
     }
     Some(out)
+}
+
+/// Wrap an 802.3 Ethernet frame (or EAPOL payload) into an 802.11 ToDS Data frame,
+/// optionally encrypting with software AES-CCMP if `ccmp_tk_pn` is `Some((tk, pn))`.
+pub fn eth_to_80211_data(
+    eth: &[u8],
+    bssid: [u8; 6],
+    src_mac: [u8; 6],
+    seq: u16,
+    ccmp_tk_pn: Option<(&[u8; 16], u64)>,
+) -> Option<Vec<u8>> {
+    let sched = ccmp_tk_pn.map(|(tk, pn)| (Aes128EncKey::new(tk), pn));
+    let key_ref = sched.as_ref().map(|(k, pn)| (k, *pn));
+    eth_to_80211_data_with_key(eth, bssid, src_mac, seq, key_ref)
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +334,8 @@ pub struct Wpa2Handshake {
     pub kek: [u8; 16],
     pub tk: [u8; 16],
     pub gtk: [u8; 16],
+    pub tk_sched: Aes128EncKey,
+    pub gtk_sched: Aes128EncKey,
     pub gtk_key_id: u8,
     pub tx_pn: u64,
 }
@@ -347,6 +365,8 @@ impl Wpa2Handshake {
             kek: [0; 16],
             tk: [0; 16],
             gtk: [0; 16],
+            tk_sched: Aes128EncKey::new(&[0; 16]),
+            gtk_sched: Aes128EncKey::new(&[0; 16]),
             gtk_key_id: 1,
             tx_pn: 1,
         }
@@ -394,6 +414,7 @@ impl Wpa2Handshake {
             self.kck.copy_from_slice(&ptk[0..16]);
             self.kek.copy_from_slice(&ptk[16..32]);
             self.tk.copy_from_slice(&ptk[32..48]);
+            self.tk_sched = Aes128EncKey::new(&self.tk);
             self.state = Wpa2State::AwaitingMsg3;
             return Some(self.build_eapol_msg(0x010A, replay_ctr, &self.snonce, &WPA2_CCMP_RSN_IE));
         }
@@ -408,6 +429,7 @@ impl Wpa2Handshake {
                     if let Some((gid, gtk)) = extract_gtk_kde(&plain_kd) {
                         self.gtk_key_id = gid;
                         self.gtk = gtk;
+                        self.gtk_sched = Aes128EncKey::new(&self.gtk);
                     }
                 }
             }
@@ -425,6 +447,7 @@ impl Wpa2Handshake {
                     if let Some((gid, gtk)) = extract_gtk_kde(&plain_kd) {
                         self.gtk_key_id = gid;
                         self.gtk = gtk;
+                        self.gtk_sched = Aes128EncKey::new(&self.gtk);
                     }
                 }
             }
@@ -471,14 +494,18 @@ impl Wpa2Handshake {
         f
     }
 
-    /// Decrypt an incoming protected 802.11 Data frame using PTK (unicast) or GTK (multicast/broadcast).
+    /// Decrypt an incoming protected 802.11 Data frame using pre-expanded PTK or GTK schedule.
     pub fn decrypt_rx_data(&self, hdr: &[u8], body: &[u8]) -> Option<Vec<u8>> {
         if self.state != Wpa2State::Established || hdr.len() < 24 {
             return None;
         }
         let is_group = (hdr[4] & 1) != 0; // DA multicast/broadcast bit
-        let key = if is_group { &self.gtk } else { &self.tk };
-        let (plain, _pn) = ccmp_decrypt(key, hdr, body)?;
+        let key = if is_group {
+            &self.gtk_sched
+        } else {
+            &self.tk_sched
+        };
+        let (plain, _pn) = ccmp_decrypt_with_key(key, hdr, body)?;
         Some(plain)
     }
 }
@@ -515,7 +542,7 @@ fn extract_gtk_kde(data: &[u8]) -> Option<(u8, [u8; 16])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::aes_key_wrap;
+    use crate::crypto::{aes_key_wrap, ccmp_decrypt};
 
     #[test]
     fn test_full_wpa2_4way_handshake_and_ccmp_bridge() {

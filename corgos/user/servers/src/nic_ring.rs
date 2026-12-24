@@ -1,21 +1,20 @@
 //! Lock-free shared-memory Ethernet frame ring between demand-loaded NIC drivers
 //! (`rtl8168d`, `iwlwifid`) and `netd` (`smoltcp`).
 //!
-//! Layout over 32 contiguous 4 KiB pages (128 KiB):
+//! Layout over 257 contiguous 4 KiB pages (1,028 KiB):
 //! - Page 0 (`+0x0000`, 4 KiB): `NicRingHeader` (atomic MAC, link status, RX/TX indices, slot lengths)
-//! - Pages 1..=15 (`+0x1000`, 60 KiB): 30 RX Ethernet frame slots (`2048` B each, driver -> `netd`)
-//! - Pages 16..=30 (`+0x10000`, 60 KiB): 30 TX Ethernet frame slots (`2048` B each, `netd` -> driver)
-//! - Page 31 (`+0x1F000`): spare guard/metadata page
+//! - Pages 1..=128 (`+0x1000`, 512 KiB): 256 RX Ethernet frame slots (`2048` B each, driver -> `netd`)
+//! - Pages 129..=256 (`+0x81000`, 512 KiB): 256 TX Ethernet frame slots (`2048` B each, `netd` -> driver)
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-pub const NIC_RING_PAGES: usize = 32;
+pub const NIC_RING_PAGES: usize = 257;
 pub const NIC_RING_BYTES: usize = NIC_RING_PAGES * 4096;
 pub const NIC_RING_MAGIC: u32 = 0x4E49_4352; // "NICR"
-pub const NIC_RING_SLOTS: usize = 30;
+pub const NIC_RING_SLOTS: usize = 256;
 pub const NIC_SLOT_STRIDE: usize = 2048;
 pub const NIC_RX_DATA_OFF: usize = 4096;
-pub const NIC_TX_DATA_OFF: usize = 16 * 4096;
+pub const NIC_TX_DATA_OFF: usize = 129 * 4096;
 
 #[repr(C)]
 pub struct NicRingHeader {
@@ -32,17 +31,17 @@ pub struct NicRingHeader {
     pub tx_len: [AtomicU32; NIC_RING_SLOTS],
 }
 
-/// Safe handle over a mapped 32-page (`NIC_RING_BYTES`) shared-memory NIC ring.
+/// Safe handle over a mapped 257-page (`NIC_RING_BYTES`) shared-memory NIC ring.
 #[derive(Clone, Copy)]
 pub struct NicShmRing {
     base_va: u64,
 }
 
 impl NicShmRing {
-    /// Wrap an already-mapped 32-page shared memory region at `base_va`.
+    /// Wrap an already-mapped 257-page shared memory region at `base_va`.
     ///
     /// # Safety
-    /// `base_va` must be 4 KiB-aligned and point to `NIC_RING_BYTES` (128 KiB) of valid,
+    /// `base_va` must be 4 KiB-aligned and point to `NIC_RING_BYTES` (1,028 KiB) of valid,
     /// readable and writable shared RAM mapped for the lifetime of this process.
     pub unsafe fn from_mapped(base_va: u64) -> Self {
         Self { base_va }

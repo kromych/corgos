@@ -219,8 +219,125 @@ const INV_SBOX: [u8; 256] = [
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 #[inline]
-fn xtime(x: u8) -> u8 {
+const fn xtime(x: u8) -> u8 {
     (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 }
+}
+
+const fn build_te0() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let s = SBOX[i];
+        let s2 = xtime(s);
+        let s3 = s2 ^ s;
+        t[i] = u32::from_be_bytes([s2, s, s, s3]);
+        i += 1;
+    }
+    t
+}
+
+const fn build_te_rot(shift: u32) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = TE0[i].rotate_right(shift);
+        i += 1;
+    }
+    t
+}
+
+const TE0: [u32; 256] = build_te0();
+const TE1: [u32; 256] = build_te_rot(8);
+const TE2: [u32; 256] = build_te_rot(16);
+const TE3: [u32; 256] = build_te_rot(24);
+
+/// Pre-expanded AES-128 encryption key schedule using `u32` T-tables (FIPS 197).
+#[derive(Clone, Copy)]
+pub struct Aes128EncKey {
+    rk: [[u32; 4]; 11],
+}
+
+impl Aes128EncKey {
+    pub fn new(key: &[u8; 16]) -> Self {
+        let raw = aes128_expand_key(key);
+        let mut rk = [[0u32; 4]; 11];
+        for (dst, src) in rk.iter_mut().zip(raw.iter()) {
+            for (c, slot) in dst.iter_mut().enumerate() {
+                let o = c * 4;
+                *slot = u32::from_be_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+            }
+        }
+        Self { rk }
+    }
+
+    #[inline]
+    pub fn encrypt_block(&self, input: [u8; 16]) -> [u8; 16] {
+        let mut s0 = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) ^ self.rk[0][0];
+        let mut s1 = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) ^ self.rk[0][1];
+        let mut s2 =
+            u32::from_be_bytes([input[8], input[9], input[10], input[11]]) ^ self.rk[0][2];
+        let mut s3 =
+            u32::from_be_bytes([input[12], input[13], input[14], input[15]]) ^ self.rk[0][3];
+
+        for round_key in &self.rk[1..10] {
+            let t0 = TE0[(s0 >> 24) as usize]
+                ^ TE1[((s1 >> 16) & 0xFF) as usize]
+                ^ TE2[((s2 >> 8) & 0xFF) as usize]
+                ^ TE3[(s3 & 0xFF) as usize]
+                ^ round_key[0];
+            let t1 = TE0[(s1 >> 24) as usize]
+                ^ TE1[((s2 >> 16) & 0xFF) as usize]
+                ^ TE2[((s3 >> 8) & 0xFF) as usize]
+                ^ TE3[(s0 & 0xFF) as usize]
+                ^ round_key[1];
+            let t2 = TE0[(s2 >> 24) as usize]
+                ^ TE1[((s3 >> 16) & 0xFF) as usize]
+                ^ TE2[((s0 >> 8) & 0xFF) as usize]
+                ^ TE3[(s1 & 0xFF) as usize]
+                ^ round_key[2];
+            let t3 = TE0[(s3 >> 24) as usize]
+                ^ TE1[((s0 >> 16) & 0xFF) as usize]
+                ^ TE2[((s1 >> 8) & 0xFF) as usize]
+                ^ TE3[(s2 & 0xFF) as usize]
+                ^ round_key[3];
+            s0 = t0;
+            s1 = t1;
+            s2 = t2;
+            s3 = t3;
+        }
+
+        let o0 = u32::from_be_bytes([
+            SBOX[(s0 >> 24) as usize],
+            SBOX[((s1 >> 16) & 0xFF) as usize],
+            SBOX[((s2 >> 8) & 0xFF) as usize],
+            SBOX[(s3 & 0xFF) as usize],
+        ]) ^ self.rk[10][0];
+        let o1 = u32::from_be_bytes([
+            SBOX[(s1 >> 24) as usize],
+            SBOX[((s2 >> 16) & 0xFF) as usize],
+            SBOX[((s3 >> 8) & 0xFF) as usize],
+            SBOX[(s0 & 0xFF) as usize],
+        ]) ^ self.rk[10][1];
+        let o2 = u32::from_be_bytes([
+            SBOX[(s2 >> 24) as usize],
+            SBOX[((s3 >> 16) & 0xFF) as usize],
+            SBOX[((s0 >> 8) & 0xFF) as usize],
+            SBOX[(s1 & 0xFF) as usize],
+        ]) ^ self.rk[10][2];
+        let o3 = u32::from_be_bytes([
+            SBOX[(s3 >> 24) as usize],
+            SBOX[((s0 >> 16) & 0xFF) as usize],
+            SBOX[((s1 >> 8) & 0xFF) as usize],
+            SBOX[(s2 & 0xFF) as usize],
+        ]) ^ self.rk[10][3];
+
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&o0.to_be_bytes());
+        out[4..8].copy_from_slice(&o1.to_be_bytes());
+        out[8..12].copy_from_slice(&o2.to_be_bytes());
+        out[12..16].copy_from_slice(&o3.to_be_bytes());
+        out
+    }
 }
 
 #[inline]
@@ -258,46 +375,7 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
 }
 
 pub fn aes128_encrypt_block(key: &[u8; 16], input: [u8; 16]) -> [u8; 16] {
-    let rk = aes128_expand_key(key);
-    let mut s = input;
-    for i in 0..16 {
-        s[i] ^= rk[0][i];
-    }
-    for (round, round_key) in rk.iter().enumerate().skip(1) {
-        for b in &mut s {
-            *b = SBOX[*b as usize];
-        }
-        // ShiftRows
-        let t = s;
-        s[1] = t[5];
-        s[5] = t[9];
-        s[9] = t[13];
-        s[13] = t[1];
-        s[2] = t[10];
-        s[6] = t[14];
-        s[10] = t[2];
-        s[14] = t[6];
-        s[3] = t[15];
-        s[7] = t[3];
-        s[11] = t[7];
-        s[15] = t[11];
-
-        if round < 10 {
-            for c in 0..4 {
-                let i = c * 4;
-                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-                let x = a0 ^ a1 ^ a2 ^ a3;
-                s[i] ^= x ^ xtime(a0 ^ a1);
-                s[i + 1] ^= x ^ xtime(a1 ^ a2);
-                s[i + 2] ^= x ^ xtime(a2 ^ a3);
-                s[i + 3] ^= x ^ xtime(a3 ^ a0);
-            }
-        }
-        for i in 0..16 {
-            s[i] ^= round_key[i];
-        }
-    }
-    s
+    Aes128EncKey::new(key).encrypt_block(input)
 }
 
 pub fn aes128_decrypt_block(key: &[u8; 16], input: [u8; 16]) -> [u8; 16] {
@@ -404,8 +482,8 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Construct IEEE 802.11i CCMP 13-byte nonce (`priority || A2 || PN5..PN0`) and AAD (22 or 24 bytes).
-fn build_ccmp_nonce_and_aad(hdr: &[u8], pn: u64) -> Option<([u8; 13], Vec<u8>)> {
+/// Construct IEEE 802.11i CCMP 13-byte nonce (`priority || A2 || PN5..PN0`) and stack AAD (22 or 24 bytes).
+fn build_ccmp_nonce_and_aad(hdr: &[u8], pn: u64) -> Option<([u8; 13], [u8; 24], usize)> {
     if hdr.len() < 24 {
         return None;
     }
@@ -432,20 +510,23 @@ fn build_ccmp_nonce_and_aad(hdr: &[u8], pn: u64) -> Option<([u8; 13], Vec<u8>)> 
     // FC byte 0: mask subtype bits 4..6 for data frames (`& 0x8F`)
     // FC byte 1: mask Retry(3), PwrMgt(4), MoreData(5), force Protected(6)=1 -> `(fc1 & 0xC7) | 0x40`
     // Sequence Control: mask fragment number bits 15:4 -> `sc0 & 0x0F`, `0x00`
-    let mut aad = Vec::with_capacity(24);
-    aad.push(fc0 & 0x8F);
-    aad.push((fc1 & 0xC7) | 0x40);
-    aad.extend_from_slice(&hdr[4..22]); // A1, A2, A3
-    aad.push(hdr[22] & 0x0F);
-    aad.push(0);
-    if is_qos && hdr.len() >= 26 {
-        aad.push(hdr[24] & 0x0F);
-        aad.push(0);
-    }
-    Some((nonce, aad))
+    let mut aad = [0u8; 24];
+    aad[0] = fc0 & 0x8F;
+    aad[1] = (fc1 & 0xC7) | 0x40;
+    aad[2..20].copy_from_slice(&hdr[4..22]); // A1, A2, A3
+    aad[20] = hdr[22] & 0x0F;
+    aad[21] = 0;
+    let aad_len = if is_qos && hdr.len() >= 26 {
+        aad[22] = hdr[24] & 0x0F;
+        aad[23] = 0;
+        24
+    } else {
+        22
+    };
+    Some((nonce, aad, aad_len))
 }
 
-fn ccm_cbc_mac(key: &[u8; 16], nonce: &[u8; 13], aad: &[u8], plain: &[u8]) -> [u8; 8] {
+fn ccm_cbc_mac(key: &Aes128EncKey, nonce: &[u8; 13], aad: &[u8], plain: &[u8]) -> [u8; 8] {
     // B0: flags = Adata(64) | M'=((8-2)/2 << 3 = 24) | L'=(2-1 = 1) = 0x59
     let mut b0 = [0u8; 16];
     b0[0] = 0x59;
@@ -453,20 +534,17 @@ fn ccm_cbc_mac(key: &[u8; 16], nonce: &[u8; 13], aad: &[u8], plain: &[u8]) -> [u
     let plen = plain.len() as u16;
     b0[14] = (plen >> 8) as u8;
     b0[15] = (plen & 0xFF) as u8;
-    let mut x = aes128_encrypt_block(key, b0);
+    let mut x = key.encrypt_block(b0);
 
-    // AAD block(s) prefixed with 2-byte big-endian AAD length.
-    let mut aad_stream = Vec::with_capacity(2 + aad.len() + 16);
-    aad_stream.extend_from_slice(&(aad.len() as u16).to_be_bytes());
-    aad_stream.extend_from_slice(aad);
-    while !aad_stream.len().is_multiple_of(16) {
-        aad_stream.push(0);
-    }
-    for blk in aad_stream.as_chunks::<16>().0 {
+    // AAD block(s) prefixed with 2-byte big-endian AAD length (2 + 22/24 = 24/26 <= 32 bytes).
+    let mut aad_blocks = [0u8; 32];
+    aad_blocks[0..2].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+    aad_blocks[2..2 + aad.len()].copy_from_slice(aad);
+    for blk in [&aad_blocks[0..16], &aad_blocks[16..32]] {
         for i in 0..16 {
             x[i] ^= blk[i];
         }
-        x = aes128_encrypt_block(key, x);
+        x = key.encrypt_block(x);
     }
 
     // Plaintext blocks (zero-padded to 16 bytes).
@@ -474,14 +552,14 @@ fn ccm_cbc_mac(key: &[u8; 16], nonce: &[u8; 13], aad: &[u8], plain: &[u8]) -> [u
         for (i, &b) in chunk.iter().enumerate() {
             x[i] ^= b;
         }
-        x = aes128_encrypt_block(key, x);
+        x = key.encrypt_block(x);
     }
 
     // Encrypt MIC with counter block A0 (`flags = 0x01`, counter = 0).
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(nonce);
-    let s0 = aes128_encrypt_block(key, a0);
+    let s0 = key.encrypt_block(a0);
     let mut mic = [0u8; 8];
     for i in 0..8 {
         mic[i] = x[i] ^ s0[i];
@@ -489,15 +567,15 @@ fn ccm_cbc_mac(key: &[u8; 16], nonce: &[u8; 13], aad: &[u8], plain: &[u8]) -> [u
     mic
 }
 
-fn ccm_ctr_xor(key: &[u8; 16], nonce: &[u8; 13], data: &mut [u8]) {
+fn ccm_ctr_xor(key: &Aes128EncKey, nonce: &[u8; 13], data: &mut [u8]) {
     let mut ctr = 1u16;
+    let mut ai = [0u8; 16];
+    ai[0] = 0x01;
+    ai[1..14].copy_from_slice(nonce);
     for chunk in data.chunks_mut(16) {
-        let mut ai = [0u8; 16];
-        ai[0] = 0x01;
-        ai[1..14].copy_from_slice(nonce);
         ai[14] = (ctr >> 8) as u8;
         ai[15] = (ctr & 0xFF) as u8;
-        let si = aes128_encrypt_block(key, ai);
+        let si = key.encrypt_block(ai);
         for (i, b) in chunk.iter_mut().enumerate() {
             *b ^= si[i];
         }
@@ -505,18 +583,16 @@ fn ccm_ctr_xor(key: &[u8; 16], nonce: &[u8; 13], data: &mut [u8]) {
     }
 }
 
-/// Encrypt an 802.11 payload into `[8-byte CCMP header || ciphertext || 8-byte MIC]`.
-pub fn ccmp_encrypt(
-    tk: &[u8; 16],
+/// Encrypt an 802.11 payload using a pre-expanded [`Aes128EncKey`].
+pub fn ccmp_encrypt_with_key(
+    tk: &Aes128EncKey,
     hdr_80211: &[u8],
     key_id: u8,
     pn: u64,
     plaintext: &[u8],
 ) -> Option<Vec<u8>> {
-    let (nonce, aad) = build_ccmp_nonce_and_aad(hdr_80211, pn)?;
-    let mic = ccm_cbc_mac(tk, &nonce, &aad, plaintext);
-    let mut cipher = plaintext.to_vec();
-    ccm_ctr_xor(tk, &nonce, &mut cipher);
+    let (nonce, aad, aad_len) = build_ccmp_nonce_and_aad(hdr_80211, pn)?;
+    let mic = ccm_cbc_mac(tk, &nonce, &aad[..aad_len], plaintext);
 
     // 8-byte CCMP header: PN0, PN1, 0, ExtIV(0x20)|(KeyID<<6), PN2, PN3, PN4, PN5.
     let ccmp_hdr = [
@@ -529,15 +605,32 @@ pub fn ccmp_encrypt(
         ((pn >> 32) & 0xFF) as u8,
         ((pn >> 40) & 0xFF) as u8,
     ];
-    let mut out = Vec::with_capacity(8 + cipher.len() + 8);
+    let mut out = Vec::with_capacity(8 + plaintext.len() + 8);
     out.extend_from_slice(&ccmp_hdr);
-    out.extend_from_slice(&cipher);
+    out.extend_from_slice(plaintext);
+    ccm_ctr_xor(tk, &nonce, &mut out[8..]);
     out.extend_from_slice(&mic);
     Some(out)
 }
 
-/// Decrypt and authenticate an 802.11 protected body `[8-byte CCMP hdr || ciphertext || 8-byte MIC]`.
-pub fn ccmp_decrypt(tk: &[u8; 16], hdr_80211: &[u8], body: &[u8]) -> Option<(Vec<u8>, u64)> {
+/// Encrypt an 802.11 payload into `[8-byte CCMP header || ciphertext || 8-byte MIC]`.
+pub fn ccmp_encrypt(
+    tk: &[u8; 16],
+    hdr_80211: &[u8],
+    key_id: u8,
+    pn: u64,
+    plaintext: &[u8],
+) -> Option<Vec<u8>> {
+    let sched = Aes128EncKey::new(tk);
+    ccmp_encrypt_with_key(&sched, hdr_80211, key_id, pn, plaintext)
+}
+
+/// Decrypt and authenticate an 802.11 protected body using a pre-expanded [`Aes128EncKey`].
+pub fn ccmp_decrypt_with_key(
+    tk: &Aes128EncKey,
+    hdr_80211: &[u8],
+    body: &[u8],
+) -> Option<(Vec<u8>, u64)> {
     if body.len() < 16 || (body[3] & 0x20) == 0 {
         return None;
     }
@@ -547,11 +640,11 @@ pub fn ccmp_decrypt(tk: &[u8; 16], hdr_80211: &[u8], body: &[u8]) -> Option<(Vec
         | ((body[5] as u64) << 24)
         | ((body[6] as u64) << 32)
         | ((body[7] as u64) << 40);
-    let (nonce, aad) = build_ccmp_nonce_and_aad(hdr_80211, pn)?;
+    let (nonce, aad, aad_len) = build_ccmp_nonce_and_aad(hdr_80211, pn)?;
     let cipher_end = body.len() - 8;
     let mut plain = body[8..cipher_end].to_vec();
     ccm_ctr_xor(tk, &nonce, &mut plain);
-    let expected_mic = ccm_cbc_mac(tk, &nonce, &aad, &plain);
+    let expected_mic = ccm_cbc_mac(tk, &nonce, &aad[..aad_len], &plain);
     let mut diff = 0u8;
     for i in 0..8 {
         diff |= expected_mic[i] ^ body[cipher_end + i];
@@ -560,6 +653,12 @@ pub fn ccmp_decrypt(tk: &[u8; 16], hdr_80211: &[u8], body: &[u8]) -> Option<(Vec
         return None;
     }
     Some((plain, pn))
+}
+
+/// Decrypt and authenticate an 802.11 protected body `[8-byte CCMP hdr || ciphertext || 8-byte MIC]`.
+pub fn ccmp_decrypt(tk: &[u8; 16], hdr_80211: &[u8], body: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let sched = Aes128EncKey::new(tk);
+    ccmp_decrypt_with_key(&sched, hdr_80211, body)
 }
 
 #[cfg(test)]
