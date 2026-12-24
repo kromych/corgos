@@ -469,9 +469,29 @@ fn finish_req_err(req: PendingIpcReq, err: i32) {
     let _ = sys::ipc_reply(req.reply_cap, &reply);
 }
 
-fn complete_active_req(port: &AhciPort, req: PendingIpcReq, ok: bool, scratch_va: u64) {
+struct BlkStats {
+    read_ops: u64,
+    write_ops: u64,
+    sectors_read: u64,
+    sectors_written: u64,
+}
+
+fn complete_active_req(
+    port: &AhciPort,
+    req: PendingIpcReq,
+    ok: bool,
+    scratch_va: u64,
+    stats: &mut BlkStats,
+) {
     let mut reply = IpcMsg::default();
     if ok {
+        if req.is_write {
+            stats.write_ops += 1;
+            stats.sectors_written += req.sector_count as u64;
+        } else {
+            stats.read_ops += 1;
+            stats.sectors_read += req.sector_count as u64;
+        }
         if !req.is_write && req.client_shm != 0 {
             let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
             if sys::vm_map(
@@ -549,6 +569,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let capacity_sectors = bounds_opt.map_or(0, |b| b.sector_count);
     let mut active: Option<PendingIpcReq> = None;
     let mut queue: VecDeque<PendingIpcReq> = VecDeque::with_capacity(16);
+    let mut stats = BlkStats {
+        read_ops: 0,
+        write_ops: 0,
+        sectors_read: 0,
+        sectors_written: 0,
+    };
 
     let mut wait_items = [
         EventWaitItem {
@@ -575,7 +601,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if let Some(port) = port_opt.as_ref() {
                 if let Some(ok) = port.check_completion() {
                     if let Some(req) = active.take() {
-                        complete_active_req(port, req, ok, scratch_va);
+                        complete_active_req(port, req, ok, scratch_va, &mut stats);
                     }
                     start_next_request(port, &mut queue, &mut active, scratch_va);
                 }
@@ -590,7 +616,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if op == PosixOp::BlkInfo as u64 {
                     let mut reply = IpcMsg::default();
                     reply.words[0] = capacity_sectors;
-                    reply.words[1] = SECTOR_SIZE as u64;
+                    reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32); // backend 2 = ahci-sata
+                    reply.words[2] = stats.read_ops;
+                    reply.words[3] = stats.write_ops;
+                    reply.words[4] = stats.sectors_read;
+                    reply.words[5] = stats.sectors_written;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;

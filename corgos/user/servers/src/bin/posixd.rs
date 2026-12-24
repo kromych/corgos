@@ -19,6 +19,7 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -29,8 +30,8 @@ use corgos_abi::jail::{
 };
 use corgos_abi::posix::*;
 use corgos_servers::posix_state::{
-    DeferredIo, FdKind, Pipe, PendingPipeRead, PendingWaitPid, PosixProc, PosixState, SocketMeta,
-    IPC_SHM_MAX, MAX_FDS,
+    pick_user_cpu, DeferredIo, FdKind, Pipe, PendingPipeRead, PendingWaitPid, PosixProc,
+    PosixState, SocketMeta, IPC_SHM_MAX, MAX_FDS, WAKE_NET, WAKE_PIPE, WAKE_SERIAL, WAKE_TIMER,
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, SLOT_NET_EP, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
@@ -48,22 +49,23 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::Fork as u64 => {
             let child_pid = st.next_pid;
             st.next_pid += 1;
-            let (cwd, jail_root, fds) = st
+            let (cwd, exe_path, jail_root, fds) = st
                 .procs
                 .get(&pid)
-                .map(|p| (p.cwd.clone(), p.jail_root.clone(), p.fds.clone()))
-                .unwrap_or_else(|| (String::from("/"), None, vec![None; MAX_FDS]));
+                .map(|p| (p.cwd.clone(), p.exe_path.clone(), p.jail_root.clone(), p.fds.clone()))
+                .unwrap_or_else(|| (String::from("/"), String::from("/bin/sh"), None, vec![None; MAX_FDS]));
             for fd in fds.iter().flatten() {
                 st.dup_fd_kind(fd);
             }
             let mut child = PosixProc::new(child_pid, pid, cwd);
+            child.exe_path = exe_path;
             child.jail_root = jail_root;
             child.fds = fds;
             st.procs.insert(child_pid, child);
 
             if let Ok(badged) = sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, child_pid as u64) {
                 reply.words[0] = child_pid as u64;
-                reply.words[1] = (child_pid % st.cpu_count) as u64;
+                reply.words[1] = pick_user_cpu(child_pid, st.cpu_count) as u64;
                 reply.caps[0] = badged;
                 reply.cap_count = 1;
                 let _ = sys::ipc_reply(reply_cap, &reply);
@@ -166,6 +168,24 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             } else {
                 reply.words[0] = (-ESRCH as i64) as u64;
             }
+        }
+        x if x == PosixOp::ProcList as u64 => {
+            let mut text = String::new();
+            for p in st.procs.values() {
+                let state = if p.exited {
+                    "Z"
+                } else if !p.waiters.is_empty() {
+                    "S"
+                } else {
+                    "R"
+                };
+                let open_fds = p.fds.iter().filter(|f| f.is_some()).count();
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {}\n",
+                    p.pid, p.ppid, state, p.jail_id, open_fds, p.cwd, p.exe_path
+                ));
+            }
+            reply.words[0] = st.write_client_bytes(shm0, text.as_bytes()) as u64;
         }
         x if x == PosixOp::GetCwd as u64 => {
             let cwd = st.procs.get(&pid).map_or("/", |p| p.cwd.as_str()).as_bytes().to_vec();
@@ -322,26 +342,29 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     reply.words[0] = st.vfs_file_read_to_shm(fid, max_len, shm0) as u64;
                 }
                 Some(FdKind::PipeRead(pipe_id)) => {
-                    if let Some(pipe) = st.pipes.get_mut(&pipe_id) {
-                        if !pipe.buf.is_empty() || pipe.writers == 0 {
-                            let take = max_len.min(pipe.buf.len());
-                            let mut tmp = Vec::with_capacity(take);
-                            for _ in 0..take { tmp.push(pipe.buf.pop_front().unwrap()); }
-                            st.write_client_bytes(shm0, &tmp);
-                            reply.words[0] = take as u64;
-                        } else {
-                            pipe.waiting_reads.push_back(PendingPipeRead {
-                                pid,
-                                reply_cap,
-                                shm_cap: shm0,
-                                max_len,
-                                linux_dst: None,
-                            });
-                            deferred = true;
-                            keep_shm0 = true;
+                    let ready_or_eof = st
+                        .pipes
+                        .get(&pipe_id)
+                        .map(|pipe| !pipe.buf.is_empty() || pipe.writers == 0);
+                    match ready_or_eof {
+                        Some(true) => {
+                            let got = st.pipe_read_to_shm(pipe_id, max_len, shm0);
+                            reply.words[0] = got as u64;
                         }
-                    } else {
-                        reply.words[0] = (-EBADF as i64) as u64;
+                        Some(false) => {
+                            if let Some(pipe) = st.pipes.get_mut(&pipe_id) {
+                                pipe.waiting_reads.push_back(PendingPipeRead {
+                                    pid,
+                                    reply_cap,
+                                    shm_cap: shm0,
+                                    max_len,
+                                    linux_dst: None,
+                                });
+                                deferred = true;
+                                keep_shm0 = true;
+                            }
+                        }
+                        None => reply.words[0] = (-EBADF as i64) as u64,
                     }
                 }
                 Some(FdKind::Socket(sid)) => {
@@ -399,6 +422,9 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 }
                 Some(FdKind::VfsFile(fid)) => {
                     reply.words[0] = st.vfs_file_write_from_shm(fid, shm0, len) as u64;
+                }
+                Some(FdKind::PipeWrite(pipe_id)) => {
+                    reply.words[0] = st.pipe_write_from_shm(pipe_id, shm0, len) as u64;
                 }
                 _ => {
                     let data = st.read_client_bytes(shm0, len);
@@ -756,6 +782,35 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 Err(_) => reply.words[0] = (-EIO as i64) as u64,
             }
         }
+        x if x == PosixOp::Mount as u64 => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+                let mut parts = raw.splitn(2, |&b| b == 0);
+                let s1 = core::str::from_utf8(parts.next().unwrap_or(&[])).unwrap_or("");
+                let s2 = core::str::from_utf8(parts.next().unwrap_or(&[])).unwrap_or("");
+                let src = st.normalize_path(pid, s1);
+                let tgt = st.normalize_path(pid, s2);
+                reply.words[0] = st
+                    .vfs_call_two_paths(PosixOp::Mount, &src, &tgt)
+                    .map_or((-EIO as i64) as u64, |r| r.words[0]);
+            }
+        }
+        x if x == PosixOp::Umount as u64 => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+                let tgt = st.normalize_path(pid, core::str::from_utf8(&raw).unwrap_or(""));
+                reply.words[0] = st
+                    .vfs_call(PosixOp::Umount, &tgt, 0, 0)
+                    .map_or((-EIO as i64) as u64, |r| r.words[0]);
+            }
+        }
+        x if x == PosixOp::NetStat as u64 => {
+            reply = sys::ipc_call(SLOT_NET_EP, &msg).unwrap_or_default();
+        }
         x if x == PosixOp::NetInfo as u64 => {
             reply = sys::ipc_call(SLOT_NET_EP, &msg).unwrap_or_default();
         }
@@ -1005,15 +1060,63 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             state.expire_timed_futexes(after);
         }
         state.flush_bw_delays(after);
-        if wait_items[0].triggered_badge != 0 || (timeout_ns > 0 && !state.deferred_io.is_empty()) {
-            state.retry_deferred_io();
+        if (wait_items[0].triggered_badge & (1 << 3)) != 0 {
+            // Ctrl-C (`SIGINT`) from serial TTY: terminate newest foreground non-shell child on TTY 0.
+            let victim = state
+                .procs
+                .values()
+                .filter(|p| {
+                    p.pid > 1
+                        && !p.exited
+                        && matches!(p.fds.first().and_then(|f| f.as_ref()), Some(FdKind::SerialTty(0)))
+                })
+                .map(|p| p.pid)
+                .max();
+            if let Some(vpid) = victim {
+                if let Some(p) = state.procs.get_mut(&vpid) {
+                    let old_fds = core::mem::take(&mut p.fds);
+                    p.exited = true;
+                    p.exit_status = SIGINT & 0x7F;
+                    for fd in old_fds.into_iter().flatten() {
+                        state.close_fd_kind(fd);
+                    }
+                }
+                state.notify_parent_exit(vpid, SIGINT & 0x7F);
+            }
+        }
+        let mut wake_mask = 0u32;
+        if (wait_items[0].triggered_badge & 1) != 0 {
+            wake_mask |= WAKE_SERIAL;
+        }
+        if (wait_items[0].triggered_badge & 2) != 0 {
+            wake_mask |= WAKE_NET;
+        }
+        if state.has_expired_timers(after) {
+            wake_mask |= WAKE_TIMER;
+        }
+        if wake_mask != 0 {
+            state.retry_deferred_io(wake_mask);
         }
         if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
-                handle_request(&mut state, msg, reply_cap);
-                if !state.deferred_io.is_empty() {
-                    state.retry_deferred_io();
+            let batch = (wait_items[1].triggered_badge as usize).clamp(1, 16);
+            let mut pipe_touched = false;
+            for _ in 0..batch {
+                let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
+                    break;
+                };
+                let tag = msg.tag;
+                if tag == PosixOp::Write as u64
+                    || tag == PosixOp::Read as u64
+                    || tag == PosixOp::Close as u64
+                    || tag == PosixOp::Exit as u64
+                    || tag == PosixOp::Kill as u64
+                {
+                    pipe_touched = true;
                 }
+                handle_request(&mut state, msg, reply_cap);
+            }
+            if pipe_touched && !state.deferred_io.is_empty() {
+                state.retry_deferred_io(WAKE_PIPE);
             }
         }
         if wait_items[2].triggered_badge != 0 {

@@ -289,6 +289,22 @@ pub fn pipe() -> Result<(i32, i32), i32> {
     }
 }
 
+pub fn lstat(path: &str) -> Result<PosixStat, i32> {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Lstat);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            return Err(rc);
+        }
+        Ok(shm.read_pod::<PosixStat>())
+    })
+}
+
 pub fn stat(path: &str) -> Result<PosixStat, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);
@@ -645,6 +661,60 @@ pub fn net_info() -> (u32, u64, u64, u64, bool) {
     match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
         Ok(r) => (r.words[0] as u32, r.words[1], r.words[2], r.words[3], r.words[4] != 0),
         Err(_) => (0, 0, 0, 0, false),
+    }
+}
+
+pub fn mount(source: &str, target: &str) -> i32 {
+    two_path_op(PosixOp::Mount, source, target)
+}
+
+pub fn umount(target: &str) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(target);
+        let mut req = posix_msg(PosixOp::Umount);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn proc_list() -> Result<String, i32> {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::ProcList);
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let n = rep.words[0] as i64;
+        if n < 0 {
+            return Err(n as i32);
+        }
+        let len = (n as usize).min(SHM_BYTES);
+        Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
+    })
+}
+
+pub fn net_stat(mode: u64) -> Result<String, i32> {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::NetStat);
+        req.words[0] = mode;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let n = rep.words[0] as i64;
+        if n < 0 {
+            return Err(n as i32);
+        }
+        let len = (n as usize).min(SHM_BYTES);
+        Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
+    })
+}
+
+pub fn net_dns() -> u32 {
+    let req = posix_msg(PosixOp::NetInfo);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => (r.words[5] >> 32) as u32,
+        Err(_) => 0,
     }
 }
 

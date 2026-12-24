@@ -30,7 +30,10 @@ import mkext2  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-TOOLCHAIN = os.environ.get("CORGOS_TOOLCHAIN", "stable-aarch64-apple-darwin")
+TOOLCHAIN = os.environ.get(
+    "CORGOS_TOOLCHAIN",
+    "stable-aarch64-apple-darwin" if sys.platform == "darwin" else "",
+)
 SYSROOT = ROOT / "target" / "sysroot"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
@@ -39,7 +42,18 @@ USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 NUM_PROC = 4
 MEMORY = "512M"
 
-SERVERS = ["init", "seriald", "blkdevd", "ahcid", "rtl8168d", "iwlwifid", "netd", "vfsd", "posixd"]
+SERVERS = [
+    "init",
+    "seriald",
+    "blkdevd",
+    "ahcid",
+    "rtl8168d",
+    "iwlwifid",
+    "xhcid",
+    "netd",
+    "vfsd",
+    "posixd",
+]
 APPS = [
     "sh",
     "ls",
@@ -61,6 +75,24 @@ APPS = [
     "date",
     "ntpdate",
     "jail",
+    "ip",
+    "ping",
+    "ps",
+    "free",
+    "du",
+    "tree",
+    "uptime",
+    "iostat",
+    "netstat",
+    "lspci",
+    "lsusb",
+    "lsblk",
+    "iso",
+    "dd",
+    "mount",
+    "umount",
+    "reboot",
+    "poweroff",
 ]
 
 ARCH_CONFIG = {
@@ -74,7 +106,7 @@ ARCH_CONFIG = {
         "boot_efi": "bootx64.efi",
         "boot_ini": "corgos-boot-x86_64.ini",
         "kernel_target": "x86_64-unknown-none",
-        "user_target": "x86_64-unknown-none",
+        "user_target": "x86_64-unknown-linux-none",
     },
     "aarch64": {
         "cpu": "neoverse-v1",
@@ -95,16 +127,18 @@ def ensure_sysroot() -> None:
     if (
         not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
         or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
-        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
+        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
     ):
         subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 
 
 def run_cargo(args: list[str], rustflags: str) -> None:
     env = os.environ.copy()
-    env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
+    if TOOLCHAIN:
+        env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
     env["RUSTFLAGS"] = rustflags
-    subprocess.run(["cargo", "build", "--offline"] + args, cwd=ROOT, env=env, check=True)
+    offline = [] if os.environ.get("CORGOS_ONLINE") == "1" else ["--offline"]
+    subprocess.run(["cargo", "build", *offline] + args, cwd=ROOT, env=env, check=True)
 
 
 def build_arch(
@@ -168,8 +202,10 @@ def build_arch(
     if arch == "x86_64":
         u_sysroot = USER_X64_V2_SYSROOT if use_v2 else USER_X64_SYSROOT
         u_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
+        chacha_cfg = "sse2" if use_v2 else "avx2"
         uflags = (
             f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
+            f'--cfg chacha20_backend="{chacha_cfg}" '
             f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
         )
     else:
@@ -292,6 +328,8 @@ def assemble_images(
             dst = rootfs / "bin" / app
         dst.write_bytes(raw)
         os.chmod(dst, 0o755)
+        if app in ("sshd", "scp"):
+            extract_nm_syms(user_dir / app, rootfs / "etc" / "syms" / f"{app}.syms")
     (rootfs / "etc" / "motd").write_text(
         f"CorgOS 0.1.0 ({arch}) — Upper-Half Microkernel + POSIX\n", encoding="utf-8"
     )
@@ -344,6 +382,9 @@ def run_qemu(
     kvm_host: str | None = None,
     disk_img_override: Path | None = None,
     x86_v2: bool = False,
+    usb_storage: Path | None = None,
+    usb_net: bool = False,
+    no_virtio_net: bool = False,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -425,11 +466,48 @@ def run_qemu(
         ovmf_code_path = f"{rdir}/ovmf/{cfg['ovmf_code'].name}"
         ovmf_vars_path = f"{rdir}/ovmf/{cfg['ovmf_vars'].name}"
         disk_path = f"{rdir}/{disk_img.name}"
+        if usb_storage is not None:
+            subprocess.run(
+                ["rsync", "-az", str(usb_storage), f"{kvm_host}:{rdir}/{usb_storage.name}"],
+                check=True,
+            )
+            usb_disk_path = f"{rdir}/{usb_storage.name}"
+        else:
+            usb_disk_path = None
     else:
         esp_path = str(esp)
         ovmf_code_path = str(ovmf / cfg["ovmf_code"].name)
         ovmf_vars_path = str(ovmf / cfg["ovmf_vars"].name)
         disk_path = str(disk_img)
+        usb_disk_path = str(usb_storage) if usb_storage is not None else None
+
+    net_args: list[str] = []
+    if not no_virtio_net:
+        net_args += [
+            "-netdev",
+            netdev_arg,
+            "-device",
+            "virtio-net-pci,netdev=net0,disable-legacy=on",
+        ]
+    usb_args: list[str] = []
+    if usb_disk_path is not None or usb_net:
+        usb_args += ["-device", "qemu-xhci,id=xhci"]
+        if usb_disk_path is not None:
+            usb_args += [
+                "-drive",
+                f"id=usbdisk0,file={usb_disk_path},format=raw,if=none",
+                "-device",
+                "usb-storage,bus=xhci.0,drive=usbdisk0",
+            ]
+        if usb_net:
+            usb_netdev = netdev_arg.replace("id=net0", "id=usbnet0") if not no_virtio_net else netdev_arg
+            usb_net_id = "usbnet0" if not no_virtio_net else "net0"
+            usb_args += [
+                "-netdev",
+                usb_netdev,
+                "-device",
+                f"usb-net,bus=xhci.0,netdev={usb_net_id}",
+            ]
 
     qemu_cmd = [
         f"qemu-system-{arch}",
@@ -456,10 +534,8 @@ def run_qemu(
         f"id=disk0,file={disk_path},format=raw,if=none",
         "-device",
         "virtio-blk-pci,drive=disk0,disable-legacy=on",
-        "-netdev",
-        netdev_arg,
-        "-device",
-        "virtio-net-pci,netdev=net0,disable-legacy=on",
+        *net_args,
+        *usb_args,
         "-nographic",
     ]
     if remote_kvm:
@@ -566,6 +642,9 @@ def main() -> int:
     parser.add_argument("--console2-port", type=int, default=None, help="Attach secondary VirtIO-Console (tty1) on TCP 127.0.0.1:PORT for live perf")
     parser.add_argument("--kvm-host", type=str, default=None, help="Run x86_64 QEMU with KVM acceleration over SSH on remote host (e.g. xps-8930.local)")
     parser.add_argument("--x86-v2", action="store_true", help="Build and target x86-64-v2 (no AVX/AVX2/BMI2, e.g. Intel Celeron N4100)")
+    parser.add_argument("--usb-storage", type=Path, default=None, help="Attach a raw disk image via qemu-xhci + usb-storage")
+    parser.add_argument("--usb-net", action="store_true", help="Attach a CDC-ECM USB Ethernet adapter via qemu-xhci + usb-net")
+    parser.add_argument("--no-virtio-net", action="store_true", help="Omit virtio-net-pci (use USB NIC or loopback instead)")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
@@ -600,6 +679,9 @@ def main() -> int:
         kvm_host=args.kvm_host,
         disk_img_override=args.disk_img,
         x86_v2=args.x86_v2,
+        usb_storage=args.usb_storage,
+        usb_net=args.usb_net,
+        no_virtio_net=args.no_virtio_net,
     )
 
 

@@ -168,6 +168,7 @@ version = "0.1.0"
 dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
+ "corgos_fs",
  "corgos_net",
  "corgos_pkg",
  "libcorgo",
@@ -247,6 +248,7 @@ dependencies = [
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_net",
+ "corgos_usb",
  "corgos_wifi",
  "libcorgo",
  "spin",

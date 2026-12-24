@@ -2,12 +2,14 @@
 //!
 //! Routes filesystem IPC requests (`Stat`, `Lstat`, `Open`, `Read`, `Write`, `Mkdir`,
 //! `Unlink`, `Rmdir`, `ReadLink`, `Symlink`, `Link`, `Rename`, `Truncate`, `Chmod`,
-//! `Sync`, `Utimens`, `DirUsage`, `GetDents`) across four namespaces:
-//! - `/`     : Persistent ext2/ext3/ext4 root filesystem over `blkdevd` IPC
+//! `Sync`, `Utimens`, `DirUsage`, `GetDents`, `Mount`, `Umount`, `ProcPublish`) across:
+//! - `/`     : Persistent ext2/ext3/ext4 root filesystem over `blkdevd`/`ahcid` IPC
 //! - `/dev`  : Static device nodes (`/dev/ttyS0`, `/dev/console`, `/dev/null`, `/dev/zero`)
 //! - `/proc` : Dynamic kernel/system views (`/proc/perf`, `/proc/profile`, `/proc/cpuinfo`,
-//!   `/proc/meminfo`, `/proc/uptime`, `/proc/time`)
+//!   `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/iostat`,
+//!   `/proc/blk`, `/proc/pci`, `/proc/usb`, plus driver-published tables)
 //! - `/tmp`  : In-memory `tmpfs` backed by a flat map of byte buffers
+//! - Loop-mounted ISO 9660 images mounted via `PosixOp::Mount` (read-only streaming reads)
 //!
 //! Limitations: single-threaded request loop with 64 KiB max IPC transfer per call;
 //! `/tmp` stores flat key-value files without subdirectories or metadata; and dirty
@@ -24,97 +26,79 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
-use corgos_abi::cap::{CAP_PERF_READER, CAP_SELF_ASPACE};
+use corgos_abi::cap::{CapId, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
-use corgos_servers::ext2::mount_ipc_ext;
-use corgos_servers::{read_boot_config, SLOT_BLK_EP, SLOT_SVC_EP};
+use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
+use corgos_servers::ext2::{mount_ipc_ext, Ext2Fs};
+use corgos_servers::{read_boot_config, SLOT_BLK_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP};
 use libcorgo::{heap, sys, uprintln};
 
-fn render_proc_file(name: &str) -> Option<String> {
-    match name {
-        "perf" => {
-            let info = sys::sysinfo().ok()?;
-            let mut out = String::from(
-                "CPU  HW_PMU  SAMPLES  CYCLES          INSTRUCTIONS    SYSCALLS  IPC       IRQS      IPIS_TX   IPIS_RX   CTX_SW    PF    BUSY_MS  IDLE_MS  FREE_MAG\n"
-            );
-            for cpu in 0..info.cpu_count {
-                if let Ok(ro) = sys::perf_read(CAP_PERF_READER, cpu) {
-                    let s = ro.latest;
-                    out.push_str(&format!(
-                        "{:<4} {:<7} {:<8} {:<15} {:<15} {:<9} {:<9} {:<9} {:<9} {:<9} {:<9} {:<5} {:<8} {:<8} {}\n",
-                        s.cpu_id,
-                        if s.pmu_hw_enabled != 0 { "yes" } else { "tsc" },
-                        s.sample_seq,
-                        s.cycles,
-                        s.instructions,
-                        s.syscalls,
-                        s.ipc_calls,
-                        s.irqs,
-                        s.ipis_sent,
-                        s.ipis_recv,
-                        s.ctx_switches,
-                        s.page_faults,
-                        s.busy_ns / 1_000_000,
-                        s.idle_ns / 1_000_000,
-                        s.local_free_pages,
-                    ));
-                }
-            }
-            Some(out)
-        }
-        "profile" => {
-            let hdr = sys::perf_profile_status(CAP_PERF_READER).ok()?;
-            Some(format!(
-                "active: {}\nsample_hz: {}\ncpu_count: {}\nring_cap: {}\ntotal_samples: {}\n",
-                hdr.active, hdr.sample_hz, hdr.cpu_count, hdr.ring_cap, hdr.total_samples
-            ))
-        }
-        "cpuinfo" => {
-            let info = sys::sysinfo().ok()?;
-            let isa = if info.arch == ARCH_X86_64_V3 {
-                "x86-64-v3"
-            } else if info.arch == ARCH_X86_64_V2 {
-                "x86-64-v2"
-            } else {
-                "ARMv8.4-A"
-            };
-            Some(format!(
-                "arch: {isa}\ncpus_total: {}\ncpus_online: {}\nfeatures_lo: {:#018x}\nfeatures_hi: {:#018x}\n",
-                info.cpu_count, info.online_cpus, info.cpu_features_lo, info.cpu_features_hi
-            ))
-        }
-        "meminfo" => {
-            let info = sys::sysinfo().ok()?;
-            Some(format!(
-                "MemTotal: {} KiB\nMemFree:  {} KiB\n",
-                info.total_ram_bytes / 1024,
-                info.free_ram_bytes / 1024
-            ))
-        }
-        "uptime" => {
-            let ns = sys::clock_ns();
-            Some(format!("{}.{:03}s\n", ns / 1_000_000_000, (ns % 1_000_000_000) / 1_000_000))
-        }
-        "time" => {
-            let snap = sys::clock_realtime_snapshot();
-            let civil = corgos_abi::time::CivilTime::from_unix(snap.unix_sec, snap.unix_nsec);
-            let src = corgos_abi::time::ClockSource::from_u32(snap.source).as_str();
-            Some(format!(
-                "utc: {civil}\nunix_sec: {}\nunix_nsec: {}\nuptime_ns: {}\nsource: {src}\nstratum: {}\nfreq_ppb: {}\nlast_offset_ns: {}\nlast_rtt_ns: {}\nsync_count: {}\n",
-                snap.unix_sec,
-                snap.unix_nsec,
-                snap.mono_ns,
-                snap.stratum,
-                snap.freq_ppb,
-                snap.last_offset_ns,
-                snap.last_rtt_ns,
-                snap.sync_count,
-            ))
-        }
-        _ => None,
+const VFS_SHM_MAX: usize = 65536;
+const VFS_SHM_PAGES: usize = VFS_SHM_MAX / 4096;
+
+struct IsoMount {
+    mountpoint: String,
+    source: String,
+    source_size: u64,
+    vol: IsoVolumeInfo,
+}
+
+struct ExtIsoSource<'a> {
+    fs: &'a Ext2Fs,
+    path: &'a str,
+    size: u64,
+}
+
+impl IsoSource for ExtIsoSource<'_> {
+    fn byte_len(&self) -> u64 {
+        self.size
     }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
+        self.fs.read_file_into(self.path, offset as usize, dst)
+    }
+}
+
+struct VfsState {
+    ext2: Option<Ext2Fs>,
+    tmpfs: BTreeMap<String, Vec<u8>>,
+    proc_tables: BTreeMap<String, Vec<u8>>,
+    iso_mounts: Vec<IsoMount>,
+    io_buf: Vec<u8>,
+    scratch_va: u64,
+    has_usb_blk: bool,
+    root_on_usb: bool,
+    usb_shm_cap: CapId,
+    usb_shm_va: u64,
+}
+
+fn query_blk_ep(ep: CapId) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+    let req = IpcMsg {
+        tag: PosixOp::BlkInfo as u64,
+        ..IpcMsg::default()
+    };
+    let rep = sys::ipc_call(ep, &req).ok()?;
+    let sectors = rep.words[0];
+    if sectors == 0 {
+        return None;
+    }
+    let sec_sz = (rep.words[1] & 0xFFFF_FFFF) as u32;
+    let backend = (rep.words[1] >> 32) as u32;
+    Some((
+        sectors,
+        if sec_sz == 0 { 512 } else { sec_sz },
+        backend,
+        rep.words[2],
+        rep.words[3],
+        rep.words[4],
+        rep.words[5],
+    ))
+}
+
+fn query_primary_blk() -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+    query_blk_ep(SLOT_BLK_EP)
 }
 
 fn read_shm_str(shm_cap: u32, len: usize, scratch_va: u64) -> String {
@@ -134,8 +118,22 @@ fn read_shm_str(shm_cap: u32, len: usize, scratch_va: u64) -> String {
     out
 }
 
-const VFS_SHM_MAX: usize = 65536;
-const VFS_SHM_PAGES: usize = VFS_SHM_MAX / 4096;
+fn read_shm_bytes(shm_cap: u32, len: usize, dst: &mut [u8], scratch_va: u64) -> usize {
+    if shm_cap == 0 || len == 0 {
+        return 0;
+    }
+    let n = len.min(VFS_SHM_MAX).min(dst.len());
+    let pages = n.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
+    if sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, VmPerms::READ, pages).is_ok() {
+        // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= n` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(scratch_va as *const u8, dst.as_mut_ptr(), n);
+        }
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+        return n;
+    }
+    0
+}
 
 fn write_shm_bytes(shm_cap: u32, data: &[u8], scratch_va: u64) -> usize {
     if shm_cap == 0 || data.is_empty() {
@@ -162,7 +160,12 @@ fn write_shm_bytes(shm_cap: u32, data: &[u8], scratch_va: u64) -> usize {
     0
 }
 
-fn write_dirents_to_shm(shm_cap: u32, entries: &[(u64, u8, &str)], start_idx: usize, scratch_va: u64) -> usize {
+fn write_dirents_to_shm(
+    shm_cap: u32,
+    entries: &[(u64, u8, &str)],
+    start_idx: usize,
+    scratch_va: u64,
+) -> usize {
     let entry_sz = core::mem::size_of::<PosixDirent>();
     let max_entries = VFS_SHM_MAX / entry_sz;
     if shm_cap == 0 || start_idx >= entries.len() {
@@ -184,10 +187,8 @@ fn write_dirents_to_shm(shm_cap: u32, entries: &[(u64, u8, &str)], start_idx: us
     )
     .is_ok()
     {
-        // SAFETY: `scratch_va` is 4 KiB-aligned and maps `shm_cap` RW for `pages * 4096 >= count * size_of::<PosixDirent>()`.
-        let out = unsafe {
-            core::slice::from_raw_parts_mut(scratch_va as *mut PosixDirent, count)
-        };
+        // SAFETY: `scratch_va` is 4 KiB-aligned and maps `shm_cap` RW for `pages * 4096 >= total_bytes`.
+        let out = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut PosixDirent, count) };
         for (i, &(ino, dtype, name)) in slice.iter().take(count).enumerate() {
             let mut d = PosixDirent {
                 d_ino: ino,
@@ -207,60 +208,314 @@ fn write_dirents_to_shm(shm_cap: u32, entries: &[(u64, u8, &str)], start_idx: us
     0
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn _start(arg0: u64) -> ! {
-    let cfg = read_boot_config(arg0);
-    let _ = sys::thread_set_affinity(cfg.target_cpu);
-    let scratch_va = heap::reserve_va_range(VFS_SHM_MAX as u64);
-
-    let mut ext2 = mount_ipc_ext(SLOT_BLK_EP);
-    if let Some(ref fs) = ext2 {
-        let feat = fs.features();
-        uprintln!(
-            "[vfsd] Mounted persistent read/write ext2/3/4 root filesystem on CPU {} (journal={}, extents={})",
-            cfg.target_cpu,
-            feat.has_journal(),
-            feat.has_extents()
-        );
-    } else {
-        uprintln!("[vfsd] No ext2 disk detected; running with devfs + procfs + tmpfs on CPU {}", cfg.target_cpu);
+impl VfsState {
+    fn query_usb_blk(&self) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+        if !self.has_usb_blk {
+            return None;
+        }
+        query_blk_ep(SLOT_USB_BLK_EP)
     }
 
-    let mut tmpfs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut io_buf: Vec<u8> = alloc::vec![0u8; VFS_SHM_MAX];
-    let mut wait_items = [EventWaitItem {
-        cap: SLOT_SVC_EP,
-        kind: 1,
-        user_data: 1,
-        triggered_badge: 0,
-    }];
-
-    loop {
-        let is_dirty = ext2.as_ref().is_some_and(|fs| fs.device().has_dirty());
-        // Block indefinitely when the block cache is clean, or wait up to 500 ms when dirty
-        // blocks exist so pending writes flush once IPC traffic goes idle.
-        wait_items[0].triggered_badge = 0;
-        let timeout_ns = if is_dirty { 500_000_000 } else { 0 };
-        let wait_res = sys::event_wait(&mut wait_items, timeout_ns);
-        if wait_res.is_err() || wait_items[0].triggered_badge == 0 {
-            if let Some(ref fs) = ext2 {
-                let _ = fs.device().flush_all();
-            }
-            continue;
-        }
-        let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
-            continue;
+    fn usb_blk_xfer(&self, op: PosixOp, sector: u64, count: u64) -> Result<usize, i32> {
+        let mut req = IpcMsg {
+            tag: op as u64,
+            ..IpcMsg::default()
         };
-        if let Some(ref mut fs) = ext2 {
-            fs.set_now((sys::clock_realtime_ns() / 1_000_000_000) as u32);
+        req.words[0] = sector;
+        req.words[1] = count;
+        req.caps[0] = self.usb_shm_cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(SLOT_USB_BLK_EP, &req).map_err(|_| -EIO)?;
+        let rv = rep.words[0] as i64;
+        if rv < 0 {
+            Err(rv as i32)
+        } else {
+            Ok(rv as usize)
         }
-        let path_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-        let data_shm = if msg.cap_count > 1 { msg.caps[1] } else { 0 };
-        let path = read_shm_str(path_shm, msg.words[0] as usize, scratch_va);
-        let mut reply = IpcMsg::default();
+    }
 
-        match msg.tag {
+    fn read_usb_blk_into_io_buf(&mut self, offset: usize, max_len: usize) -> Result<usize, i32> {
+        let (sectors, sec_sz, _, _, _, _, _) = self.query_usb_blk().ok_or(-ENODEV)?;
+        let sec_sz = sec_sz as usize;
+        let total_bytes = (sectors as usize).saturating_mul(sec_sz);
+        let req_len = max_len.min(self.io_buf.len());
+        if offset >= total_bytes || req_len == 0 {
+            return Ok(0);
+        }
+        let to_read = req_len.min(total_bytes - offset);
+        let mut done = 0usize;
+        while done < to_read {
+            let pos = offset + done;
+            let start_sec = (pos / sec_sz) as u64;
+            let sec_off = pos % sec_sz;
+            let max_secs = (VFS_SHM_MAX / sec_sz).max(1) as u64;
+            let need_secs = ((sec_off + (to_read - done)).div_ceil(sec_sz) as u64)
+                .min(max_secs)
+                .min(sectors - start_sec);
+            let got = self.usb_blk_xfer(PosixOp::BlkRead, start_sec, need_secs)?;
+            let take = (to_read - done).min(got.saturating_sub(sec_off));
+            if take == 0 {
+                break;
+            }
+            // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX` RW exclusively in `vfsd`; `sec_off + take <= got <= VFS_SHM_MAX`.
+            let src = unsafe {
+                core::slice::from_raw_parts((self.usb_shm_va as *const u8).add(sec_off), take)
+            };
+            self.io_buf[done..done + take].copy_from_slice(src);
+            done += take;
+        }
+        Ok(done)
+    }
+
+    fn write_usb_blk(&self, offset: usize, src: &[u8]) -> Result<usize, i32> {
+        let (sectors, sec_sz, _, _, _, _, _) = self.query_usb_blk().ok_or(-ENODEV)?;
+        let sec_sz = sec_sz as usize;
+        let total_bytes = (sectors as usize).saturating_mul(sec_sz);
+        if offset >= total_bytes || src.is_empty() {
+            return Ok(0);
+        }
+        let to_write = src.len().min(total_bytes - offset);
+        let mut done = 0usize;
+        while done < to_write {
+            let pos = offset + done;
+            let start_sec = (pos / sec_sz) as u64;
+            let sec_off = pos % sec_sz;
+            let max_secs = (VFS_SHM_MAX / sec_sz).max(1) as u64;
+            let chunk_bytes = (to_write - done).min(VFS_SHM_MAX - sec_off);
+            let need_secs = ((sec_off + chunk_bytes).div_ceil(sec_sz) as u64)
+                .min(max_secs)
+                .min(sectors - start_sec);
+            let span_bytes = (need_secs as usize) * sec_sz;
+            let actual = chunk_bytes.min(span_bytes - sec_off);
+            if sec_off != 0 || actual < span_bytes {
+                // Read-modify-write for sub-sector boundaries.
+                let _ = self.usb_blk_xfer(PosixOp::BlkRead, start_sec, need_secs)?;
+            }
+            // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX` RW exclusively in `vfsd`; `sec_off + actual <= span_bytes <= VFS_SHM_MAX`.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut((self.usb_shm_va as *mut u8).add(sec_off), actual)
+            };
+            dst.copy_from_slice(&src[done..done + actual]);
+            self.usb_blk_xfer(PosixOp::BlkWrite, start_sec, need_secs)?;
+            done += actual;
+        }
+        Ok(done)
+    }
+
+    fn find_iso_mount<'a>(&'a self, path: &'a str) -> Option<(&'a IsoMount, &'a str)> {
+        for m in &self.iso_mounts {
+            if path == m.mountpoint {
+                return Some((m, ""));
+            }
+            if let Some(rest) = path.strip_prefix(&m.mountpoint) {
+                if let Some(sub) = rest.strip_prefix('/') {
+                    return Some((m, sub));
+                }
+            }
+        }
+        None
+    }
+
+    fn render_proc_file(&self, name: &str) -> Option<String> {
+        match name {
+            "perf" => {
+                let info = sys::sysinfo().ok()?;
+                let mut out = String::from(
+                    "CPU  HW_PMU  SAMPLES  CYCLES          INSTRUCTIONS    SYSCALLS  IPC       IRQS      IPIS_TX   IPIS_RX   CTX_SW    PF    BUSY_MS  IDLE_MS  FREE_MAG\n",
+                );
+                for cpu in 0..info.cpu_count {
+                    if let Ok(ro) = sys::perf_read(CAP_PERF_READER, cpu) {
+                        let s = ro.latest;
+                        out.push_str(&format!(
+                            "{:<4} {:<7} {:<8} {:<15} {:<15} {:<9} {:<9} {:<9} {:<9} {:<9} {:<9} {:<5} {:<8} {:<8} {}\n",
+                            s.cpu_id,
+                            if s.pmu_hw_enabled != 0 { "yes" } else { "tsc" },
+                            s.sample_seq,
+                            s.cycles,
+                            s.instructions,
+                            s.syscalls,
+                            s.ipc_calls,
+                            s.irqs,
+                            s.ipis_sent,
+                            s.ipis_recv,
+                            s.ctx_switches,
+                            s.page_faults,
+                            s.busy_ns / 1_000_000,
+                            s.idle_ns / 1_000_000,
+                            s.local_free_pages,
+                        ));
+                    }
+                }
+                Some(out)
+            }
+            "profile" => {
+                let hdr = sys::perf_profile_status(CAP_PERF_READER).ok()?;
+                Some(format!(
+                    "active: {}\nsample_hz: {}\ncpu_count: {}\nring_cap: {}\ntotal_samples: {}\n",
+                    hdr.active, hdr.sample_hz, hdr.cpu_count, hdr.ring_cap, hdr.total_samples
+                ))
+            }
+            "cpuinfo" => {
+                let info = sys::sysinfo().ok()?;
+                let isa = if info.arch == ARCH_X86_64_V3 {
+                    "x86-64-v3"
+                } else if info.arch == ARCH_X86_64_V2 {
+                    "x86-64-v2"
+                } else {
+                    "ARMv8.4-A"
+                };
+                Some(format!(
+                    "arch: {isa}\ncpus_total: {}\ncpus_online: {}\nfeatures_lo: {:#018x}\nfeatures_hi: {:#018x}\n",
+                    info.cpu_count, info.online_cpus, info.cpu_features_lo, info.cpu_features_hi
+                ))
+            }
+            "meminfo" => {
+                let info = sys::sysinfo().ok()?;
+                Some(format!(
+                    "MemTotal: {} KiB\nMemFree:  {} KiB\n",
+                    info.total_ram_bytes / 1024,
+                    info.free_ram_bytes / 1024
+                ))
+            }
+            "uptime" => {
+                let ns = sys::clock_ns();
+                Some(format!(
+                    "{}.{:03}s\n",
+                    ns / 1_000_000_000,
+                    (ns % 1_000_000_000) / 1_000_000
+                ))
+            }
+            "time" => {
+                let snap = sys::clock_realtime_snapshot();
+                let civil = corgos_abi::time::CivilTime::from_unix(snap.unix_sec, snap.unix_nsec);
+                let src = corgos_abi::time::ClockSource::from_u32(snap.source).as_str();
+                Some(format!(
+                    "utc: {civil}\nunix_sec: {}\nunix_nsec: {}\nuptime_ns: {}\nsource: {src}\nstratum: {}\nfreq_ppb: {}\nlast_offset_ns: {}\nlast_rtt_ns: {}\nsync_count: {}\n",
+                    snap.unix_sec,
+                    snap.unix_nsec,
+                    snap.mono_ns,
+                    snap.stratum,
+                    snap.freq_ppb,
+                    snap.last_offset_ns,
+                    snap.last_rtt_ns,
+                    snap.sync_count,
+                ))
+            }
+            "mounts" => {
+                let mut out = String::new();
+                if let Some(ref fs) = self.ext2 {
+                    let fstype = if fs.features().has_extents() {
+                        "ext4"
+                    } else if fs.features().has_journal() {
+                        "ext3"
+                    } else {
+                        "ext2"
+                    };
+                    let dev = if self.root_on_usb {
+                        "/dev/usb0"
+                    } else {
+                        match query_primary_blk().map(|b| b.2) {
+                            Some(2) => "/dev/sda",
+                            Some(4) => "/dev/ram0",
+                            _ => "/dev/vda",
+                        }
+                    };
+                    out.push_str(&format!("{dev} / {fstype} rw 0 0\n"));
+                }
+                out.push_str("proc /proc procfs ro 0 0\n");
+                out.push_str("devfs /dev devfs rw 0 0\n");
+                out.push_str("tmpfs /tmp tmpfs rw 0 0\n");
+                for m in &self.iso_mounts {
+                    out.push_str(&format!(
+                        "{} {} iso9660 ro 0 0\n",
+                        m.source, m.mountpoint
+                    ));
+                }
+                Some(out)
+            }
+            "iostat" => {
+                let mut out = String::new();
+                if let Some((sectors, sec_sz, backend, r_ops, w_ops, r_sec, w_sec)) =
+                    query_primary_blk()
+                {
+                    let (dev, kind) = match backend {
+                        2 => ("sda", "ahci-sata"),
+                        4 => ("ram0", "ramdisk"),
+                        _ => ("vda", "virtio-blk"),
+                    };
+                    out.push_str(&format!(
+                        "{dev} {kind} {sectors} {sec_sz} {r_ops} {w_ops} {r_sec} {w_sec}\n"
+                    ));
+                }
+                if let Some((sectors, sec_sz, _, r_ops, w_ops, r_sec, w_sec)) = self.query_usb_blk() {
+                    out.push_str(&format!(
+                        "usb0 usb-scsi {sectors} {sec_sz} {r_ops} {w_ops} {r_sec} {w_sec}\n"
+                    ));
+                }
+                if let Some(extra) = self.proc_tables.get("iostat_extra") {
+                    if let Ok(s) = core::str::from_utf8(extra) {
+                        out.push_str(s);
+                    }
+                }
+                Some(out)
+            }
+            "blk" => {
+                let mut out = String::new();
+                if let Some((sectors, sec_sz, backend, _, _, _, _)) = query_primary_blk() {
+                    let (dev, transport) = match backend {
+                        2 => ("sda", "sata"),
+                        4 => ("ram0", "ramdisk"),
+                        _ => ("vda", "virtio"),
+                    };
+                    let fstype = match self.ext2.as_ref() {
+                        Some(fs) if !self.root_on_usb && fs.features().has_extents() => "ext4",
+                        Some(fs) if !self.root_on_usb && fs.features().has_journal() => "ext3",
+                        Some(_) if !self.root_on_usb => "ext2",
+                        _ => "raw",
+                    };
+                    let mount = if self.ext2.is_some() && !self.root_on_usb { "/" } else { "-" };
+                    let bytes = sectors.saturating_mul(sec_sz as u64);
+                    out.push_str(&format!("{dev} disk {transport} {bytes} {fstype} {mount}\n"));
+                }
+                if let Some((sectors, sec_sz, _, _, _, _, _)) = self.query_usb_blk() {
+                    let bytes = sectors.saturating_mul(sec_sz as u64);
+                    let (fstype, mount) = if self.root_on_usb {
+                        ("ext2", "/")
+                    } else {
+                        ("raw", "/dev/usb0")
+                    };
+                    out.push_str(&format!("usb0 disk usb {bytes} {fstype} {mount}\n"));
+                }
+                for (i, m) in self.iso_mounts.iter().enumerate() {
+                    out.push_str(&format!(
+                        "loop{i} loop iso {} iso9660 {}\n",
+                        m.source_size, m.mountpoint
+                    ));
+                }
+                if let Some(extra) = self.proc_tables.get("blk_extra") {
+                    if let Ok(s) = core::str::from_utf8(extra) {
+                        out.push_str(s);
+                    }
+                }
+                Some(out)
+            }
+            other => self
+                .proc_tables
+                .get(other)
+                .and_then(|v| core::str::from_utf8(v).ok())
+                .map(String::from),
+        }
+    }
+
+    fn handle_stat_open_read(
+        &mut self,
+        op: u64,
+        path: &str,
+        msg: &IpcMsg,
+        data_shm: u32,
+    ) -> Option<IpcMsg> {
+        let mut reply = IpcMsg::default();
+        match op {
             x if x == PosixOp::Stat as u64 || x == PosixOp::Lstat as u64 => {
                 let nofollow = x == PosixOp::Lstat as u64;
                 let st_res: Result<PosixStat, i32> = if path == "/proc" || path == "/dev" || path == "/tmp" {
@@ -271,7 +526,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         ..Default::default()
                     })
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
-                    render_proc_file(sub)
+                    self.render_proc_file(sub)
                         .map(|s| PosixStat {
                             st_mode: S_IFREG | 0o444,
                             st_nlink: 1,
@@ -280,14 +535,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             ..Default::default()
                         })
                         .ok_or(-ENOENT)
-                } else if matches!(path.as_str(), "/dev/ttyS0" | "/dev/console" | "/dev/null" | "/dev/zero") {
+                } else if path == "/dev/usb0" {
+                    if let Some((sectors, sec_sz, _, _, _, _, _)) = self.query_usb_blk() {
+                        Ok(PosixStat {
+                            st_mode: S_IFBLK | 0o660,
+                            st_nlink: 1,
+                            st_size: sectors.saturating_mul(sec_sz as u64) as i64,
+                            st_blksize: sec_sz as i64,
+                            st_blocks: sectors as i64,
+                            ..Default::default()
+                        })
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if matches!(path, "/dev/ttyS0" | "/dev/ttyS1" | "/dev/console" | "/dev/null" | "/dev/zero") {
                     Ok(PosixStat {
                         st_mode: S_IFCHR | 0o666,
                         st_nlink: 1,
                         ..Default::default()
                     })
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
-                    tmpfs
+                    self.tmpfs
                         .get(sub)
                         .map(|v| PosixStat {
                             st_mode: S_IFREG | 0o644,
@@ -297,11 +565,30 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             ..Default::default()
                         })
                         .ok_or(-ENOENT)
-                } else if let Some(fs) = ext2.as_ref() {
+                } else if let Some((m, sub)) = self.find_iso_mount(path) {
+                    let Some(fs) = self.ext2.as_ref() else {
+                        reply.words[0] = (-ENOENT as i64) as u64;
+                        return Some(reply);
+                    };
+                    let src = ExtIsoSource {
+                        fs,
+                        path: &m.source,
+                        size: m.source_size,
+                    };
+                    iso9660::resolve_path(&src, &m.vol, sub).map(|e| PosixStat {
+                        st_ino: e.extent_lba as u64,
+                        st_mode: if e.is_dir { S_IFDIR | 0o555 } else { S_IFREG | 0o444 },
+                        st_nlink: if e.is_dir { 2 } else { 1 },
+                        st_size: e.size as i64,
+                        st_blksize: 2048,
+                        st_blocks: (e.size as u64).div_ceil(512) as i64,
+                        ..Default::default()
+                    })
+                } else if let Some(fs) = self.ext2.as_ref() {
                     if nofollow {
-                        fs.lstat_path(&path)
+                        fs.lstat_path(path)
                     } else {
-                        fs.stat_path(&path)
+                        fs.stat_path(path)
                     }
                 } else {
                     Err(-ENOENT)
@@ -316,7 +603,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 core::mem::size_of::<PosixStat>(),
                             )
                         };
-                        write_shm_bytes(data_shm, bytes, scratch_va);
+                        write_shm_bytes(data_shm, bytes, self.scratch_va);
                         reply.words[0] = 0;
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
@@ -327,36 +614,59 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let flags = msg.words[1] as u32;
                 let mode = msg.words[2] as u32;
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    if !tmpfs.contains_key(sub) {
+                    if !self.tmpfs.contains_key(sub) {
                         if (flags & O_CREAT) != 0 {
-                            tmpfs.insert(String::from(sub), Vec::new());
+                            self.tmpfs.insert(String::from(sub), Vec::new());
                             Ok(0)
                         } else {
                             Err(-ENOENT)
                         }
                     } else {
                         if (flags & O_TRUNC) != 0 {
-                            if let Some(v) = tmpfs.get_mut(sub) {
+                            if let Some(v) = self.tmpfs.get_mut(sub) {
                                 v.clear();
                             }
                         }
                         Ok(0)
                     }
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
-                    if render_proc_file(sub).is_some() { Ok(0) } else { Err(-ENOENT) }
+                    if self.render_proc_file(sub).is_some() {
+                        Ok(0)
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if path == "/dev/usb0" {
+                    if self.query_usb_blk().is_some() {
+                        Ok(0)
+                    } else {
+                        Err(-ENOENT)
+                    }
                 } else if path == "/" || path == "/proc" || path == "/dev" || path == "/tmp" {
                     Ok(0)
-                } else if let Some(fs) = ext2.as_mut() {
-                    match fs.resolve_path(&path) {
+                } else if let Some((m, sub)) = self.find_iso_mount(path) {
+                    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0 {
+                        Err(-EROFS)
+                    } else if let Some(fs) = self.ext2.as_ref() {
+                        let src = ExtIsoSource {
+                            fs,
+                            path: &m.source,
+                            size: m.source_size,
+                        };
+                        iso9660::resolve_path(&src, &m.vol, sub).map(|_| 0)
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    match fs.resolve_path(path) {
                         Ok(_) => {
                             if (flags & O_TRUNC) != 0 {
-                                fs.truncate_file(&path).map(|()| 0)
+                                fs.truncate_file(path).map(|()| 0)
                             } else {
                                 Ok(0)
                             }
                         }
                         Err(e) if e == -ENOENT && (flags & O_CREAT) != 0 => {
-                            fs.create_file(&path, mode).map(|_| 0)
+                            fs.create_file(path, mode).map(|_| 0)
                         }
                         Err(e) => Err(e),
                     }
@@ -372,8 +682,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             x if x == PosixOp::Read as u64 => {
                 let offset = msg.words[1] as usize;
                 let max_len = (msg.words[2] as usize).min(VFS_SHM_MAX);
-                let res: Result<usize, i32> = if let Some(sub) = path.strip_prefix("/proc/") {
-                    match render_proc_file(sub) {
+                let res: Result<usize, i32> = if path == "/dev/usb0" {
+                    self.read_usb_blk_into_io_buf(offset, max_len)
+                } else if let Some(sub) = path.strip_prefix("/proc/") {
+                    match self.render_proc_file(sub) {
                         Some(s) => {
                             let b = s.as_bytes();
                             if offset >= b.len() {
@@ -381,68 +693,348 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             } else {
                                 let end = (offset + max_len).min(b.len());
                                 let n = end - offset;
-                                io_buf[..n].copy_from_slice(&b[offset..end]);
+                                self.io_buf[..n].copy_from_slice(&b[offset..end]);
                                 Ok(n)
                             }
                         }
                         None => Err(-ENOENT),
                     }
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
-                    match tmpfs.get(sub) {
+                    match self.tmpfs.get(sub) {
                         Some(v) => {
                             if offset >= v.len() {
                                 Ok(0)
                             } else {
                                 let end = (offset + max_len).min(v.len());
                                 let n = end - offset;
-                                io_buf[..n].copy_from_slice(&v[offset..end]);
+                                self.io_buf[..n].copy_from_slice(&v[offset..end]);
                                 Ok(n)
                             }
                         }
                         None => Err(-ENOENT),
                     }
-                } else if let Some(fs) = ext2.as_ref() {
-                    fs.read_file_into(&path, offset, &mut io_buf[..max_len])
+                } else if let Some((m_idx, sub_str)) = self
+                    .iso_mounts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, m)| {
+                        if path == m.mountpoint {
+                            Some((i, String::new()))
+                        } else {
+                            path.strip_prefix(&m.mountpoint)
+                                .and_then(|r| r.strip_prefix('/'))
+                                .map(|s| (i, String::from(s)))
+                        }
+                    })
+                {
+                    if let Some(fs) = self.ext2.as_ref() {
+                        let m = &self.iso_mounts[m_idx];
+                        let src = ExtIsoSource {
+                            fs,
+                            path: &m.source,
+                            size: m.source_size,
+                        };
+                        iso9660::resolve_path(&src, &m.vol, &sub_str).and_then(|e| {
+                            iso9660::read_file_slice(
+                                &src,
+                                &e,
+                                offset as u64,
+                                &mut self.io_buf[..max_len],
+                            )
+                        })
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if let Some(fs) = self.ext2.as_ref() {
+                    if data_shm != 0 && max_len > 0 {
+                        let pages = max_len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
+                        if sys::vm_map(
+                            CAP_SELF_ASPACE,
+                            data_shm,
+                            self.scratch_va,
+                            VmPerms::READ | VmPerms::WRITE,
+                            pages,
+                        )
+                        .is_ok()
+                        {
+                            // SAFETY: `self.scratch_va` maps `data_shm` RW for `pages * 4096 >= max_len` bytes.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, max_len)
+                            };
+                            let direct_res = fs.read_file_into(path, offset, dst);
+                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                            reply.words[0] = match direct_res {
+                                Ok(n) => n as u64,
+                                Err(e) => (e as i64) as u64,
+                            };
+                            return Some(reply);
+                        }
+                    }
+                    fs.read_file_into(path, offset, &mut self.io_buf[..max_len])
                 } else {
                     Err(-ENOENT)
                 };
                 match res {
                     Ok(n) => {
-                        let written = write_shm_bytes(data_shm, &io_buf[..n], scratch_va);
+                        let written = write_shm_bytes(data_shm, &self.io_buf[..n], self.scratch_va);
                         reply.words[0] = written as u64;
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
                 }
             }
 
+            _ => return None,
+        }
+        Some(reply)
+    }
+
+    fn handle_mount_and_dents(
+        &mut self,
+        op: u64,
+        path: &str,
+        msg: &IpcMsg,
+        data_shm: u32,
+    ) -> Option<IpcMsg> {
+        let mut reply = IpcMsg::default();
+        match op {
+            x if x == PosixOp::ProcPublish as u64 => {
+                let len = (msg.words[1] as usize).min(VFS_SHM_MAX);
+                let mut buf = alloc::vec![0u8; len];
+                let got = read_shm_bytes(data_shm, len, &mut buf, self.scratch_va);
+                buf.truncate(got);
+                let key = path.trim_start_matches("/proc/").trim_start_matches('/');
+                if !key.is_empty() {
+                    self.proc_tables.insert(String::from(key), buf);
+                    reply.words[0] = 0;
+                } else {
+                    reply.words[0] = (-EINVAL as i64) as u64;
+                }
+            }
+
+            x if x == PosixOp::Mount as u64 => {
+                let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                let target_clean = target.trim_end_matches('/');
+                if target_clean.is_empty()
+                    || !target_clean.starts_with('/')
+                    || matches!(target_clean, "/proc" | "/dev" | "/tmp")
+                {
+                    reply.words[0] = (-EINVAL as i64) as u64;
+                    return Some(reply);
+                }
+                if self.iso_mounts.iter().any(|m| m.mountpoint == target_clean) {
+                    reply.words[0] = (-EBUSY as i64) as u64;
+                    return Some(reply);
+                }
+                let res: Result<(), i32> = if let Some(fs) = self.ext2.as_ref() {
+                    let st = fs.stat_path(path);
+                    match st {
+                        Ok(s) if (s.st_mode & S_IFMT) == S_IFREG => {
+                            let src_size = s.st_size.max(0) as u64;
+                            let src = ExtIsoSource {
+                                fs,
+                                path,
+                                size: src_size,
+                            };
+                            match iso9660::parse_volume(&src) {
+                                Ok(vol) => {
+                                    self.iso_mounts.push(IsoMount {
+                                        mountpoint: String::from(target_clean),
+                                        source: String::from(path),
+                                        source_size: src_size,
+                                        vol,
+                                    });
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Ok(_) => Err(-EINVAL),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(-ENODEV)
+                };
+                reply.words[0] = match res {
+                    Ok(()) => 0,
+                    Err(e) => (e as i64) as u64,
+                };
+            }
+
+            x if x == PosixOp::Umount as u64 => {
+                let clean = path.trim_end_matches('/');
+                if let Some(pos) = self.iso_mounts.iter().position(|m| m.mountpoint == clean) {
+                    self.iso_mounts.remove(pos);
+                    reply.words[0] = 0;
+                } else {
+                    reply.words[0] = (-ENOENT as i64) as u64;
+                }
+            }
+
+            x if x == PosixOp::GetDents as u64 => {
+                let start_idx = msg.words[1] as usize;
+                let count = if path == "/proc" {
+                    let mut names: Vec<&str> = alloc::vec![
+                        "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
+                        "iostat", "blk",
+                    ];
+                    for k in self.proc_tables.keys() {
+                        if !names.contains(&k.as_str()) {
+                            names.push(k.as_str());
+                        }
+                    }
+                    let list: Vec<(u64, u8, &str)> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &n)| ((i + 1) as u64, 1, n))
+                        .collect();
+                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                } else if path == "/dev" {
+                    let mut list = alloc::vec![
+                        (1, 3, "ttyS0"),
+                        (2, 3, "console"),
+                        (3, 3, "null"),
+                        (4, 3, "zero"),
+                    ];
+                    if self.query_usb_blk().is_some() {
+                        list.push((5, 3, "usb0"));
+                    }
+                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                } else if path == "/tmp" {
+                    let list: Vec<(u64, u8, &str)> = self
+                        .tmpfs
+                        .keys()
+                        .enumerate()
+                        .map(|(i, k)| ((i + 1) as u64, 1, k.as_str()))
+                        .collect();
+                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                } else if let Some((m, sub)) = self.find_iso_mount(path) {
+                    if let Some(fs) = self.ext2.as_ref() {
+                        let src = ExtIsoSource {
+                            fs,
+                            path: &m.source,
+                            size: m.source_size,
+                        };
+                        iso9660::resolve_path(&src, &m.vol, sub).and_then(|dir| {
+                            if !dir.is_dir {
+                                return Err(-ENOTDIR);
+                            }
+                            let ents = iso9660::read_dir_entries(&src, dir.extent_lba, dir.size)?;
+                            let refs: Vec<(u64, u8, &str)> = ents
+                                .iter()
+                                .map(|e| {
+                                    (
+                                        e.extent_lba as u64,
+                                        if e.is_dir { 2 } else { 1 },
+                                        e.name.as_str(),
+                                    )
+                                })
+                                .collect();
+                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                        })
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if let Some(fs) = self.ext2.as_ref() {
+                    match fs.resolve_path(path).and_then(|ino| fs.read_dir_entries(ino)) {
+                        Ok(mut ents) => {
+                            if path == "/" {
+                                for virt in ["dev", "proc", "tmp"] {
+                                    if !ents.iter().any(|(_, _, n)| n == virt) {
+                                        ents.push((0, 2, String::from(virt)));
+                                    }
+                                }
+                            }
+                            let refs: Vec<(u64, u8, &str)> = ents
+                                .iter()
+                                .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
+                                .collect();
+                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(-ENOENT)
+                };
+                reply.words[0] = match count {
+                    Ok(n) => n as u64,
+                    Err(e) => (e as i64) as u64,
+                };
+            }
+
+            _ => return None,
+        }
+        Some(reply)
+    }
+
+    fn handle_mutate_ops(&mut self, op: u64, path: &str, msg: &IpcMsg, data_shm: u32) -> IpcMsg {
+        let mut reply = IpcMsg::default();
+        if self.find_iso_mount(path).is_some()
+            && matches!(
+                op,
+                v if v == PosixOp::Write as u64
+                    || v == PosixOp::Mkdir as u64
+                    || v == PosixOp::Unlink as u64
+                    || v == PosixOp::Rmdir as u64
+                    || v == PosixOp::Symlink as u64
+                    || v == PosixOp::Link as u64
+                    || v == PosixOp::Rename as u64
+                    || v == PosixOp::Truncate as u64
+                    || v == PosixOp::Chmod as u64
+                    || v == PosixOp::Utimens as u64
+            )
+        {
+            reply.words[0] = (-EROFS as i64) as u64;
+            return reply;
+        }
+
+        match op {
             x if x == PosixOp::Write as u64 => {
                 let offset = msg.words[1] as usize;
                 let len = (msg.words[2] as usize).min(VFS_SHM_MAX);
-                let pages = len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
-                if data_shm != 0
-                    && len > 0
-                    && sys::vm_map(CAP_SELF_ASPACE, data_shm, scratch_va, VmPerms::READ, pages).is_ok()
-                {
-                    // SAFETY: `scratch_va` maps `data_shm` readable for `pages * 4096 >= len` bytes.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            scratch_va as *const u8,
-                            io_buf.as_mut_ptr(),
-                            len,
-                        );
+                if data_shm != 0 && len > 0 {
+                    let pages = len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
+                    if sys::vm_map(CAP_SELF_ASPACE, data_shm, self.scratch_va, VmPerms::READ, pages)
+                        .is_ok()
+                    {
+                        // SAFETY: `self.scratch_va` maps `data_shm` readable for `pages * 4096 >= len` bytes.
+                        let payload = unsafe {
+                            core::slice::from_raw_parts(self.scratch_va as *const u8, len)
+                        };
+                        let res: Result<usize, i32> = if path == "/dev/usb0" {
+                            self.write_usb_blk(offset, payload)
+                        } else if let Some(sub) = path.strip_prefix("/tmp/") {
+                            let v = self.tmpfs.entry(String::from(sub)).or_default();
+                            if offset + payload.len() > v.len() {
+                                v.resize(offset + payload.len(), 0);
+                            }
+                            v[offset..offset + payload.len()].copy_from_slice(payload);
+                            Ok(payload.len())
+                        } else if let Some(fs) = self.ext2.as_mut() {
+                            fs.write_file(path, offset, payload)
+                        } else {
+                            Err(-ENOENT)
+                        };
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                        reply.words[0] = match res {
+                            Ok(n) => n as u64,
+                            Err(e) => (e as i64) as u64,
+                        };
+                        return reply;
                     }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                 }
-                let payload = &io_buf[..len];
-                let res: Result<usize, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    let v = tmpfs.entry(String::from(sub)).or_default();
+                let got = read_shm_bytes(data_shm, len, &mut self.io_buf, self.scratch_va);
+                let payload = &self.io_buf[..got];
+                let res: Result<usize, i32> = if path == "/dev/usb0" {
+                    self.write_usb_blk(offset, payload)
+                } else if let Some(sub) = path.strip_prefix("/tmp/") {
+                    let v = self.tmpfs.entry(String::from(sub)).or_default();
                     if offset + payload.len() > v.len() {
                         v.resize(offset + payload.len(), 0);
                     }
                     v[offset..offset + payload.len()].copy_from_slice(payload);
                     Ok(payload.len())
-                } else if let Some(fs) = ext2.as_mut() {
-                    fs.write_file(&path, offset, payload)
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    fs.write_file(path, offset, payload)
                 } else {
                     Err(-ENOENT)
                 };
@@ -454,8 +1046,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
             x if x == PosixOp::Mkdir as u64 => {
                 let mode = msg.words[1] as u32;
-                let res = match ext2.as_mut() {
-                    Some(fs) => fs.mkdir(&path, mode).map(|_| 0u64),
+                let res = match self.ext2.as_mut() {
+                    Some(fs) => fs.mkdir(path, mode).map(|_| 0u64),
                     None => Err(-ENODEV),
                 };
                 reply.words[0] = match res {
@@ -466,9 +1058,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
             x if x == PosixOp::Unlink as u64 => {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
-                } else if let Some(fs) = ext2.as_mut() {
-                    fs.unlink(&path).map(|()| 0)
+                    self.tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    fs.unlink(path).map(|()| 0)
                 } else {
                     Err(-ENOENT)
                 };
@@ -480,9 +1072,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
             x if x == PosixOp::Rmdir as u64 => {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
-                } else if let Some(fs) = ext2.as_mut() {
-                    fs.rmdir(&path).map(|()| 0)
+                    self.tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    fs.rmdir(path).map(|()| 0)
                 } else {
                     Err(-ENOENT)
                 };
@@ -493,13 +1085,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::ReadLink as u64 => {
-                let res = match ext2.as_ref() {
-                    Some(fs) => fs.readlink_path(&path),
+                let res = match self.ext2.as_ref() {
+                    Some(fs) => fs.readlink_path(path),
                     None => Err(-ENOENT),
                 };
                 match res {
                     Ok(target) => {
-                        let written = write_shm_bytes(data_shm, target.as_bytes(), scratch_va);
+                        let written = write_shm_bytes(data_shm, target.as_bytes(), self.scratch_va);
                         reply.words[0] = written as u64;
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
@@ -507,9 +1099,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::Symlink as u64 => {
-                let target = read_shm_str(data_shm, msg.words[1] as usize, scratch_va);
-                let res = match ext2.as_mut() {
-                    Some(fs) => fs.create_symlink(&path, &target).map(|_| 0u64),
+                let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                let res = match self.ext2.as_mut() {
+                    Some(fs) => fs.create_symlink(path, &target).map(|_| 0u64),
                     None => Err(-ENODEV),
                 };
                 reply.words[0] = match res {
@@ -519,9 +1111,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::Link as u64 => {
-                let new_path = read_shm_str(data_shm, msg.words[1] as usize, scratch_va);
-                let res = match ext2.as_mut() {
-                    Some(fs) => fs.create_hard_link(&path, &new_path).map(|()| 0u64),
+                let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                let res = match self.ext2.as_mut() {
+                    Some(fs) => fs.create_hard_link(path, &new_path).map(|()| 0u64),
                     None => Err(-ENODEV),
                 };
                 reply.words[0] = match res {
@@ -531,19 +1123,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::Rename as u64 => {
-                let new_path = read_shm_str(data_shm, msg.words[1] as usize, scratch_va);
+                let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
                 let res: Result<u64, i32> = if let (Some(old_sub), Some(new_sub)) =
                     (path.strip_prefix("/tmp/"), new_path.strip_prefix("/tmp/"))
                 {
-                    match tmpfs.remove(old_sub) {
+                    match self.tmpfs.remove(old_sub) {
                         Some(v) => {
-                            tmpfs.insert(String::from(new_sub), v);
+                            self.tmpfs.insert(String::from(new_sub), v);
                             Ok(0)
                         }
                         None => Err(-ENOENT),
                     }
-                } else if let Some(fs) = ext2.as_mut() {
-                    fs.rename(&path, &new_path).map(|()| 0)
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    fs.rename(path, &new_path).map(|()| 0)
                 } else {
                     Err(-ENOENT)
                 };
@@ -556,15 +1148,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             x if x == PosixOp::Truncate as u64 => {
                 let new_size = msg.words[1];
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    match tmpfs.get_mut(sub) {
+                    match self.tmpfs.get_mut(sub) {
                         Some(v) => {
                             v.resize(new_size as usize, 0);
                             Ok(0)
                         }
                         None => Err(-ENOENT),
                     }
-                } else if let Some(fs) = ext2.as_mut() {
-                    fs.truncate_to(&path, new_size).map(|()| 0)
+                } else if let Some(fs) = self.ext2.as_mut() {
+                    fs.truncate_to(path, new_size).map(|()| 0)
                 } else {
                     Err(-ENOENT)
                 };
@@ -576,8 +1168,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
             x if x == PosixOp::Chmod as u64 => {
                 let mode = msg.words[1] as u32;
-                let res = match ext2.as_mut() {
-                    Some(fs) => fs.chmod(&path, mode).map(|()| 0u64),
+                let res = match self.ext2.as_mut() {
+                    Some(fs) => fs.chmod(path, mode).map(|()| 0u64),
                     None => Ok(0),
                 };
                 reply.words[0] = match res {
@@ -587,7 +1179,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::Sync as u64 => {
-                let res = match ext2.as_ref() {
+                let res = match self.ext2.as_ref() {
                     Some(fs) => fs.device().flush_all().map(|()| 0u64),
                     None => Ok(0),
                 };
@@ -601,8 +1193,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let atime = msg.words[1] as u32;
                 let mtime = (msg.words[2] & 0xFFFF_FFFF) as u32;
                 let nofollow = (msg.words[2] >> 32) != 0;
-                let res = match ext2.as_mut() {
-                    Some(fs) => fs.set_times(&path, atime, mtime, nofollow).map(|()| 0u64),
+                let res = match self.ext2.as_mut() {
+                    Some(fs) => fs.set_times(path, atime, mtime, nofollow).map(|()| 0u64),
                     None => Ok(0),
                 };
                 reply.words[0] = match res {
@@ -612,8 +1204,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             x if x == PosixOp::DirUsage as u64 => {
-                let res = match ext2.as_ref() {
-                    Some(fs) => fs.dir_usage_bytes(&path),
+                let res = match self.ext2.as_ref() {
+                    Some(fs) => fs.dir_usage_bytes(path),
                     None => Ok(0),
                 };
                 reply.words[0] = match res {
@@ -622,68 +1214,121 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 };
             }
 
-            x if x == PosixOp::GetDents as u64 => {
-                let start_idx = msg.words[1] as usize;
-                let count = if path == "/proc" {
-                    let list = [
-                        (1, 1, "perf"),
-                        (2, 1, "cpuinfo"),
-                        (3, 1, "meminfo"),
-                        (4, 1, "uptime"),
-                        (5, 1, "time"),
-                    ];
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, scratch_va))
-                } else if path == "/dev" {
-                    let list = [
-                        (1, 3, "ttyS0"),
-                        (2, 3, "console"),
-                        (3, 3, "null"),
-                        (4, 3, "zero"),
-                    ];
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, scratch_va))
-                } else if path == "/tmp" {
-                    let list: Vec<(u64, u8, &str)> = tmpfs
-                        .keys()
-                        .enumerate()
-                        .map(|(i, k)| ((i + 1) as u64, 1, k.as_str()))
-                        .collect();
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, scratch_va))
-                } else if let Some(fs) = ext2.as_ref() {
-                    match fs.resolve_path(&path).and_then(|ino| fs.read_dir_entries(ino)) {
-                        Ok(mut ents) => {
-                            if path == "/" {
-                                for virt in ["dev", "proc", "tmp"] {
-                                    if !ents.iter().any(|(_, _, n)| n == virt) {
-                                        ents.push((0, 2, String::from(virt)));
-                                    }
-                                }
-                            }
-                            let refs: Vec<(u64, u8, &str)> = ents
-                                .iter()
-                                .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
-                                .collect();
-                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, scratch_va))
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Err(-ENOENT)
-                };
-                reply.words[0] = match count {
-                    Ok(n) => n as u64,
-                    Err(e) => (e as i64) as u64,
-                };
-            }
-
             _ => reply.words[0] = (-ENOSYS as i64) as u64,
         }
+        reply
+    }
+}
 
-        if path_shm != 0 {
-            let _ = sys::cap_delete(path_shm);
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let cfg = read_boot_config(arg0);
+    let _ = sys::thread_set_affinity(cfg.target_cpu);
+    let scratch_va = heap::reserve_va_range(VFS_SHM_MAX as u64);
+
+    let has_usb_blk = (cfg.hw_present & 1) != 0;
+    let mut root_on_usb = false;
+    let mut ext2 = mount_ipc_ext(SLOT_BLK_EP);
+    if ext2.is_none() && has_usb_blk {
+        // Bootable USB flash fallback: wait briefly for `xhcid` to finish SCSI `READ CAPACITY`,
+        // then mount the GPT ext2 root partition directly off `SLOT_USB_BLK_EP`.
+        for _ in 0..15 {
+            if let Some(usb_fs) = mount_ipc_ext(SLOT_USB_BLK_EP) {
+                ext2 = Some(usb_fs);
+                root_on_usb = true;
+                break;
+            }
+            sys::thread_sleep_ns(100_000_000);
         }
-        if data_shm != 0 {
-            let _ = sys::cap_delete(data_shm);
+    }
+    if let Some(ref fs) = ext2 {
+        let feat = fs.features();
+        let src_label = if root_on_usb { "USB SCSI" } else { "primary" };
+        uprintln!(
+            "[vfsd] Mounted persistent read/write ext2/3/4 root filesystem ({src_label}) on CPU {} (journal={}, extents={})",
+            cfg.target_cpu,
+            feat.has_journal(),
+            feat.has_extents()
+        );
+    } else {
+        uprintln!(
+            "[vfsd] No ext2 disk detected; running with devfs + procfs + tmpfs on CPU {}",
+            cfg.target_cpu
+        );
+    }
+
+    let (usb_shm_cap, usb_shm_va) = if has_usb_blk {
+        let (cap, _) = sys::frame_alloc(VFS_SHM_PAGES).expect("vfsd usb shm");
+        let va = heap::reserve_va_range(VFS_SHM_MAX as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            cap,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            VFS_SHM_PAGES as u64,
+        )
+        .expect("vfsd map usb shm");
+        (cap, va)
+    } else {
+        (0, 0)
+    };
+
+    let mut st = VfsState {
+        ext2,
+        tmpfs: BTreeMap::new(),
+        proc_tables: BTreeMap::new(),
+        iso_mounts: Vec::new(),
+        io_buf: alloc::vec![0u8; VFS_SHM_MAX],
+        scratch_va,
+        has_usb_blk,
+        root_on_usb,
+        usb_shm_cap,
+        usb_shm_va,
+    };
+    let mut wait_items = [EventWaitItem {
+        cap: SLOT_SVC_EP,
+        kind: 1,
+        user_data: 1,
+        triggered_badge: 0,
+    }];
+
+    loop {
+        let is_dirty = st.ext2.as_ref().is_some_and(|fs| fs.device().has_dirty());
+        wait_items[0].triggered_badge = 0;
+        let timeout_ns = if is_dirty { 500_000_000 } else { 0 };
+        let wait_res = sys::event_wait(&mut wait_items, timeout_ns);
+        if wait_res.is_err() || wait_items[0].triggered_badge == 0 {
+            if let Some(ref fs) = st.ext2 {
+                let _ = fs.device().flush_all();
+            }
+            continue;
         }
-        let _ = sys::ipc_reply(reply_cap, &reply);
+        let batch = (wait_items[0].triggered_badge as usize).clamp(1, 16);
+        let now_sec = (sys::clock_realtime_ns() / 1_000_000_000) as u32;
+        for _ in 0..batch {
+            let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
+                break;
+            };
+            if let Some(ref mut fs) = st.ext2 {
+                fs.set_now(now_sec);
+            }
+            let path_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+            let data_shm = if msg.cap_count > 1 { msg.caps[1] } else { 0 };
+            let path = read_shm_str(path_shm, msg.words[0] as usize, st.scratch_va);
+
+            let reply = st
+                .handle_stat_open_read(msg.tag, &path, &msg, data_shm)
+                .or_else(|| st.handle_mount_and_dents(msg.tag, &path, &msg, data_shm))
+                .unwrap_or_else(|| st.handle_mutate_ops(msg.tag, &path, &msg, data_shm));
+
+            if path_shm != 0 {
+                let _ = sys::cap_delete(path_shm);
+            }
+            if data_shm != 0 {
+                let _ = sys::cap_delete(data_shm);
+            }
+            let _ = sys::ipc_reply(reply_cap, &reply);
+        }
     }
 }

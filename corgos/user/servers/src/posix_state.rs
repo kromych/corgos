@@ -39,7 +39,23 @@ pub const MAX_FDS: usize = 256;
 pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
 pub const IPC_SHM_MAX: usize = 65536;
 pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
+pub const WAKE_SERIAL: u32 = 1 << 0;
+pub const WAKE_NET: u32 = 1 << 1;
+pub const WAKE_PIPE: u32 = 1 << 2;
+pub const WAKE_TIMER: u32 = 1 << 3;
 const ENOEXEC_OR_INVAL: i32 = 8; // `ENOEXEC`
+
+/// Spread user processes across CPUs favoring less-loaded CPUs (1 and 3) over CPU 0 (`posixd`)
+/// and CPU 2 (`netd`) on 4+ CPU systems.
+#[inline]
+pub fn pick_user_cpu(pid: u32, cpu_count: u32) -> u32 {
+    if cpu_count >= 4 {
+        const ORDER: [u32; 6] = [1, 3, 1, 3, 2, 0];
+        ORDER[(pid as usize) % ORDER.len()] % cpu_count
+    } else {
+        pid % cpu_count.max(1)
+    }
+}
 
 #[derive(Clone)]
 pub enum FdKind {
@@ -91,6 +107,35 @@ pub struct Pipe {
     pub readers: usize,
     pub writers: usize,
     pub waiting_reads: VecDeque<PendingPipeRead>,
+}
+
+impl Pipe {
+    /// Bulk-append as many bytes of `src` as fit within `PIPE_BUF_CAP` using slice copies.
+    pub fn push_slice(&mut self, src: &[u8]) -> usize {
+        let avail = PIPE_BUF_CAP.saturating_sub(self.buf.len());
+        let n = src.len().min(avail);
+        if n > 0 {
+            self.buf.extend(&src[..n]);
+        }
+        n
+    }
+
+    /// Bulk-pop up to `dst.len()` bytes from the pipe ring into `dst` using at most two memcpys.
+    pub fn pop_into_slice(&mut self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(self.buf.len());
+        if n == 0 {
+            return 0;
+        }
+        let (s1, s2) = self.buf.as_slices();
+        let n1 = n.min(s1.len());
+        dst[..n1].copy_from_slice(&s1[..n1]);
+        let n2 = n - n1;
+        if n2 > 0 {
+            dst[n1..n].copy_from_slice(&s2[..n2]);
+        }
+        self.buf.drain(..n);
+        n
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -419,6 +464,21 @@ impl PosixState {
         Ok(())
     }
 
+    pub fn has_expired_timers(&self, now_ns: u64) -> bool {
+        for item in &self.deferred_io {
+            match item {
+                DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
+                DeferredIo::PollWait { deadline_ns, .. }
+                    if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Next event-driven wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
     pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
         let mut best: Option<u64> = None;
@@ -615,6 +675,17 @@ impl PosixState {
     }
 
     pub fn vfs_call(&self, op: PosixOp, path: &str, w1: u64, w2: u64) -> Result<IpcMsg, i32> {
+        self.vfs_call_with_shm(op, path, w1, w2, self.shm_data)
+    }
+
+    pub fn vfs_call_with_shm(
+        &self,
+        op: PosixOp,
+        path: &str,
+        w1: u64,
+        w2: u64,
+        data_shm: CapId,
+    ) -> Result<IpcMsg, i32> {
         let plen = self.write_shm_path(path.as_bytes());
         let mut req = IpcMsg {
             tag: op as u64,
@@ -624,7 +695,7 @@ impl PosixState {
         req.words[1] = w1;
         req.words[2] = w2;
         req.caps[0] = self.shm_path;
-        req.caps[1] = self.shm_data;
+        req.caps[1] = data_shm;
         req.cap_count = 2;
         sys::ipc_call(SLOT_VFS_EP, &req).map_err(|_| -EIO)
     }
@@ -1012,8 +1083,16 @@ impl PosixState {
             let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
         }
 
-        let target_cpu = pid % self.cpu_count;
-        let tid = sys::thread_spawn(aspace, plan.entry_va, init_sp, init_sp, target_cpu)
+        let target_cpu = pick_user_cpu(pid, self.cpu_count);
+        // Native CorgOS ELF binaries enter a Rust `extern "C" fn _start(arg0)` directly,
+        // which on x86-64 System V ABI assumes `rsp % 16 == 8` (as after a `call` instruction).
+        // Foreign Linux ELF binaries enter crt0 assembly expecting `rsp == init_sp` (`rsp % 16 == 0`).
+        let spawn_sp = if !plan.is_foreign_linux && cfg!(target_arch = "x86_64") {
+            init_sp - 8
+        } else {
+            init_sp
+        };
+        let tid = sys::thread_spawn(aspace, plan.entry_va, spawn_sp, init_sp, target_cpu)
             .map_err(|_| -ENOMEM)?;
         if plan.is_foreign_linux {
             self.threads.retain(|_, m| m.pid != pid);
@@ -1031,6 +1110,78 @@ impl PosixState {
         Ok(tid)
     }
 
+    /// Zero-allocation pipe read directly from `Pipe::buf` into `client_shm`.
+    pub fn pipe_read_to_shm(&mut self, pipe_id: u32, max_len: usize, client_shm: CapId) -> usize {
+        let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
+            return 0;
+        };
+        let take = max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
+        if take == 0 || client_shm == 0 {
+            return 0;
+        }
+        let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            client_shm,
+            self.scratch_va,
+            VmPerms::READ | VmPerms::WRITE,
+            pages,
+        )
+        .is_ok()
+        {
+            // SAFETY: `self.scratch_va` maps `client_shm` RW for `pages * 4096 >= take` bytes.
+            let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take) };
+            let got = pipe.pop_into_slice(dst);
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+            return got;
+        }
+        0
+    }
+
+    /// Zero-allocation pipe write directly from `client_shm` into `Pipe::buf`, then wakes readers.
+    pub fn pipe_write_from_shm(&mut self, pipe_id: u32, client_shm: CapId, len: usize) -> i64 {
+        let n = len.min(IPC_SHM_MAX);
+        let res = match self.pipes.get_mut(&pipe_id) {
+            None => Err(-EBADF),
+            Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
+            Some(pipe) => {
+                let avail = PIPE_BUF_CAP.saturating_sub(pipe.buf.len());
+                let to_copy = n.min(avail);
+                if to_copy == 0 {
+                    if n > 0 {
+                        Err(-EAGAIN)
+                    } else {
+                        Ok(0)
+                    }
+                } else if client_shm != 0 {
+                    let pages = to_copy.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
+                    if sys::vm_map(CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages)
+                        .is_ok()
+                    {
+                        // SAFETY: `self.scratch_va` maps `client_shm` RO for `pages * 4096 >= to_copy` bytes.
+                        let src = unsafe {
+                            core::slice::from_raw_parts(self.scratch_va as *const u8, to_copy)
+                        };
+                        let written = pipe.push_slice(src);
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                        Ok(written)
+                    } else {
+                        Err(-EIO)
+                    }
+                } else {
+                    Ok(0)
+                }
+            }
+        };
+        if res.is_ok() {
+            self.flush_pipe_readers(pipe_id);
+        }
+        match res {
+            Ok(w) => w as i64,
+            Err(e) => e as i64,
+        }
+    }
+
     pub fn flush_pipe_readers(&mut self, pipe_id: u32) {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
             return;
@@ -1039,13 +1190,11 @@ impl PosixState {
             let pr = pipe.waiting_reads.pop_front().unwrap();
             let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
             if take > 0 {
-                let mut tmp = Vec::with_capacity(take);
-                for _ in 0..take {
-                    tmp.push(pipe.buf.pop_front().unwrap_or(0));
-                }
                 let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
                 if let Some((aspace, dst_va)) = pr.linux_dst {
-                    let _ = sys::vm_write(aspace, dst_va, &tmp);
+                    let mut tmp = vec![0u8; take];
+                    let got = pipe.pop_into_slice(&mut tmp);
+                    let _ = sys::vm_write(aspace, dst_va, &tmp[..got]);
                 } else if pr.shm_cap != 0
                     && sys::vm_map(
                         CAP_SELF_ASPACE,
@@ -1060,7 +1209,7 @@ impl PosixState {
                     let dst = unsafe {
                         core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take)
                     };
-                    dst.copy_from_slice(&tmp);
+                    let _ = pipe.pop_into_slice(dst);
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
                 }
             }
@@ -1215,12 +1364,11 @@ impl PosixState {
                 (f.path.clone(), f.offset)
             }
         };
-        match self.vfs_call(PosixOp::Read, &path, off as u64, max_len as u64) {
+        // Zero-copy SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
+        let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
+        match self.vfs_call_with_shm(PosixOp::Read, &path, off as u64, max_len as u64, target_shm) {
             Ok(r) if (r.words[0] as i64) >= 0 => {
                 let n = (r.words[0] as usize).min(max_len);
-                if n > 0 {
-                    self.write_client_bytes(client_shm, self.read_shm_data(n));
-                }
                 if let Some(f) = self.open_files.get_mut(&fid) {
                     f.offset = off + n;
                 }
@@ -1277,24 +1425,9 @@ impl PosixState {
         } else {
             None
         };
-        if client_shm != 0 && n > 0 {
-            let pages = n.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-            if sys::vm_map(CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages)
-                .is_ok()
-            {
-                // SAFETY: `self.scratch_va` maps `client_shm` readable and `self.shm_data_va` is
-                // our distinct mapped 64 KiB RW `vfsd` transfer buffer (`n <= IPC_SHM_MAX`).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        self.scratch_va as *const u8,
-                        self.shm_data_va as *mut u8,
-                        n,
-                    );
-                }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-            }
-        }
-        match self.vfs_call(PosixOp::Write, &path, off as u64, n as u64) {
+        // Zero-copy SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
+        let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
+        match self.vfs_call_with_shm(PosixOp::Write, &path, off as u64, n as u64, target_shm) {
             Ok(r) if (r.words[0] as i64) >= 0 => {
                 let written = r.words[0] as usize;
                 if let Some(f) = self.open_files.get_mut(&fid) {
@@ -1621,11 +1754,87 @@ impl PosixState {
         }
     }
 
-    pub fn retry_deferred_io(&mut self) {
+    /// Batch-query `netd` for socket readiness across up to all waiting sockets (24 per IPC)
+    /// so `retry_deferred_io` performs 1 cross-CPU IPC instead of N individual `PosixOp::Poll` calls.
+    fn batch_poll_net_sockets(&self, sids: &[u32]) -> BTreeMap<u32, i16> {
+        let mut out = BTreeMap::new();
+        let mut idx = 0usize;
+        while idx < sids.len() {
+            let chunk = (sids.len() - idx).min(24);
+            let mut req = IpcMsg {
+                tag: PosixOp::NetPollBatch as u64,
+                ..IpcMsg::default()
+            };
+            for i in 0..chunk {
+                let sid = sids[idx + i];
+                if sid <= 0xFFFF {
+                    req.words[i / 4] |= (sid as u64) << ((i % 4) * 16);
+                }
+            }
+            if let Ok(rep) = sys::ipc_call(SLOT_NET_EP, &req) {
+                for i in 0..chunk {
+                    let sid = sids[idx + i];
+                    if sid <= 0xFFFF {
+                        let rev = ((rep.words[i / 4] >> ((i % 4) * 16)) & 0xFFFF) as u16 as i16;
+                        out.insert(sid, rev);
+                    }
+                }
+            }
+            idx += chunk;
+        }
+        out
+    }
+
+    pub fn retry_deferred_io(&mut self, wake_mask: u32) {
+        if self.deferred_io.is_empty() || wake_mask == 0 {
+            return;
+        }
+        let now_ns = if (wake_mask & WAKE_TIMER) != 0 {
+            sys::clock_ns()
+        } else {
+            0
+        };
+        let do_serial = (wake_mask & WAKE_SERIAL) != 0;
+        let do_net = (wake_mask & WAKE_NET) != 0;
+        let do_pipe = (wake_mask & WAKE_PIPE) != 0;
+        let do_timer = (wake_mask & WAKE_TIMER) != 0;
+
+        // Pre-fetch all waiting socket revents in a single batched IPC when network events fired.
+        let net_revents: BTreeMap<u32, i16> = if do_net {
+            let mut sids: Vec<u32> = Vec::new();
+            for item in &self.deferred_io {
+                if let DeferredIo::PollWait { pid, pfds, .. } = item {
+                    if let Some(proc) = self.procs.get(pid) {
+                        for pfd in pfds {
+                            if pfd.fd >= 0 {
+                                if let Some(Some(FdKind::Socket(sid))) = proc.fds.get(pfd.fd as usize)
+                                {
+                                    if !sids.contains(sid) {
+                                        sids.push(*sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if sids.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.batch_poll_net_sockets(&sids)
+            }
+        } else {
+            BTreeMap::new()
+        };
+
         let pending = core::mem::take(&mut self.deferred_io);
         for item in pending {
             match item {
                 DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len } => {
+                    if !do_serial {
+                        self.deferred_io.push(DeferredIo::SerialRead { tty, reply_cap, shm_cap, max_len });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::SerialRead as u64,
                         ..IpcMsg::default()
@@ -1651,6 +1860,10 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetAccept { pid, sid, reply_cap } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::Accept as u64,
                         ..IpcMsg::default()
@@ -1710,6 +1923,10 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetRecv { sid, reply_cap, shm_cap, max_len });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::RecvFrom as u64,
                         ..IpcMsg::default()
@@ -1736,6 +1953,10 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetConnect { sid, reply_cap } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetConnect { sid, reply_cap });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::Connect as u64,
                         ..IpcMsg::default()
@@ -1757,6 +1978,17 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetSend { sid, reply_cap, shm_cap, len, dst_ip, dst_port } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetSend {
+                            sid,
+                            reply_cap,
+                            shm_cap,
+                            len,
+                            dst_ip,
+                            dst_port,
+                        });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::SendTo as u64,
                         ..IpcMsg::default()
@@ -1795,6 +2027,14 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetDns { reply_cap, shm_cap, len } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetDns {
+                            reply_cap,
+                            shm_cap,
+                            len,
+                        });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::DnsResolve as u64,
                         ..IpcMsg::default()
@@ -1827,6 +2067,13 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetNtpSync { reply_cap, req_gen } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetNtpSync {
+                            reply_cap,
+                            req_gen,
+                        });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::NtpSync as u64,
                         ..IpcMsg::default()
@@ -1854,7 +2101,7 @@ impl PosixState {
                     wake_ns,
                     ret_val,
                 } => {
-                    if sys::clock_ns() >= wake_ns {
+                    if do_timer && now_ns >= wake_ns {
                         let mut r = IpcMsg::default();
                         r.words[0] = ret_val as u64;
                         let _ = sys::ipc_reply(reply_cap, &r);
@@ -1867,6 +2114,10 @@ impl PosixState {
                     }
                 }
                 DeferredIo::NetPing { dst_ip, seq, reply_cap } => {
+                    if !do_net {
+                        self.deferred_io.push(DeferredIo::NetPing { dst_ip, seq, reply_cap });
+                        continue;
+                    }
                     let mut req = IpcMsg {
                         tag: PosixOp::NetPing as u64,
                         ..IpcMsg::default()
@@ -1893,8 +2144,12 @@ impl PosixState {
                     mut pfds,
                     deadline_ns,
                 } => {
-                    let ready = self.eval_poll_fds(pid, &mut pfds);
-                    let expired = deadline_ns != u64::MAX && sys::clock_ns() >= deadline_ns;
+                    let expired = do_timer && deadline_ns != u64::MAX && now_ns >= deadline_ns;
+                    let ready = if do_net || do_pipe || do_serial {
+                        self.eval_poll_fds_scoped(pid, &mut pfds, wake_mask, Some(&net_revents))
+                    } else {
+                        0
+                    };
                     if ready > 0 || expired {
                         // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
                         let out_bytes = unsafe {
@@ -1926,6 +2181,16 @@ impl PosixState {
 
     /// Evaluate current readiness flags for a slice of `PollFd` descriptors owned by `pid`.
     pub fn eval_poll_fds(&self, pid: u32, pfds: &mut [PollFd]) -> usize {
+        self.eval_poll_fds_scoped(pid, pfds, WAKE_SERIAL | WAKE_NET | WAKE_PIPE, None)
+    }
+
+    fn eval_poll_fds_scoped(
+        &self,
+        pid: u32,
+        pfds: &mut [PollFd],
+        wake_mask: u32,
+        net_cache: Option<&BTreeMap<u32, i16>>,
+    ) -> usize {
         let mut ready = 0usize;
         for pfd in pfds.iter_mut() {
             pfd.revents = 0;
@@ -1966,19 +2231,30 @@ impl PosixState {
                     }
                 }),
                 Some(FdKind::SerialTty(tty)) => {
-                    let req = IpcMsg {
-                        tag: PosixOp::Poll as u64,
-                        ..IpcMsg::default()
-                    };
-                    sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                    if (wake_mask & WAKE_SERIAL) == 0 {
+                        0
+                    } else {
+                        let req = IpcMsg {
+                            tag: PosixOp::Poll as u64,
+                            ..IpcMsg::default()
+                        };
+                        sys::ipc_call(serial_ep_for_tty(tty), &req)
+                            .map_or(POLLOUT, |r| r.words[0] as i16)
+                    }
                 }
                 Some(FdKind::Socket(sid)) => {
-                    let mut req = IpcMsg {
-                        tag: PosixOp::Poll as u64,
-                        ..IpcMsg::default()
-                    };
-                    req.words[0] = sid as u64;
-                    sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                    if let Some(cache) = net_cache {
+                        cache.get(&sid).copied().unwrap_or(0)
+                    } else if (wake_mask & WAKE_NET) == 0 {
+                        0
+                    } else {
+                        let mut req = IpcMsg {
+                            tag: PosixOp::Poll as u64,
+                            ..IpcMsg::default()
+                        };
+                        req.words[0] = sid as u64;
+                        sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                    }
                 }
             };
             pfd.revents = avail & (pfd.events | POLLERR | POLLHUP | POLLNVAL);
@@ -2011,13 +2287,7 @@ impl PosixState {
                     None => Err(-EBADF),
                     Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
                     Some(pipe) => {
-                        let mut written = 0usize;
-                        for &b in data {
-                            if pipe.buf.len() < PIPE_BUF_CAP {
-                                pipe.buf.push_back(b);
-                                written += 1;
-                            }
-                        }
+                        let written = pipe.push_slice(data);
                         if written == 0 && !data.is_empty() {
                             Err(-EAGAIN)
                         } else {

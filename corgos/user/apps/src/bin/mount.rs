@@ -1,0 +1,65 @@
+//! Filesystem mount utility (`/bin/mount`).
+//!
+//! With no arguments, displays active mounts from `/proc/mounts`. With a source
+//! ISO 9660 image and target mountpoint (`mount [-t iso9660] <source> <target>`),
+//! asks `vfsd` to attach a read-only streaming ISO 9660 loop mount. Also accepts
+//! `mount -u <target>` to unmount.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use libposix::{self as posix, pprint, pprintln};
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let args = posix::read_args(arg0);
+    if args.len() <= 1 {
+        match posix::read_file_to_string("/proc/mounts") {
+            Ok(s) => {
+                pprint!("{s}");
+                posix::exit(0);
+            }
+            Err(e) => {
+                pprintln!("mount: cannot read /proc/mounts (err={e})");
+                posix::exit(1);
+            }
+        }
+    }
+
+    if args.len() == 3 && args[1] == "-u" {
+        let rc = posix::umount(&args[2]);
+        if rc < 0 {
+            pprintln!("mount: umount '{}' failed (err={rc})", args[2]);
+            posix::exit(1);
+        }
+        posix::exit(0);
+    }
+
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "-o" if i + 1 < args.len() => i += 2,
+            s if s.starts_with('-') => i += 1,
+            s => {
+                pos.push(s);
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 2 {
+        pprintln!("Usage: mount [-t iso9660] <source.iso> <mountpoint> | mount -u <mountpoint>");
+        posix::exit(1);
+    }
+    let rc = posix::mount(pos[0], pos[1]);
+    if rc < 0 {
+        pprintln!("mount: failed to mount '{}' on '{}' (err={rc})", pos[0], pos[1]);
+        posix::exit(1);
+    }
+    pprintln!("mounted {} on {} (iso9660, ro)", pos[0], pos[1]);
+    posix::exit(0);
+}

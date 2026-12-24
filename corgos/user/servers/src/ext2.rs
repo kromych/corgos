@@ -22,7 +22,81 @@ pub struct BlkIpcDevice {
     blk_ep: CapId,
     shm_cap: CapId,
     shm_va: u64,
+    part_start_sector: u64,
     total_blocks: u64,
+}
+
+/// Probe LBA 1 (`EFI PART`) for a GPT Linux/CorgOS ext2 root partition (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`),
+/// verifying the ext2 magic (`0xEF53`) at `first_lba + 2`. Returns `(first_lba, sector_count)`.
+fn probe_gpt_ext2_partition(
+    blk_ep: CapId,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    const LINUX_FS_GUID: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
+        0xE4,
+    ];
+    let read_secs = |lba: u64, cnt: u64| -> bool {
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkRead as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = lba;
+        req.words[1] = cnt;
+        req.caps[0] = shm_cap;
+        req.cap_count = 1;
+        sys::ipc_call(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
+    };
+
+    if disk_sectors < 64 || !read_secs(1, 1) {
+        return None;
+    }
+    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 4096` RW owned exclusively by `BlkIpcDevice::connect`.
+    let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+    if &hdr[0..8] != b"EFI PART" {
+        return None;
+    }
+    let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+    let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(32) as usize;
+    let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+    if !(128..=512).contains(&entry_sz) || part_lba == 0 || part_lba + 8 >= disk_sectors {
+        return None;
+    }
+    let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
+    if !read_secs(part_lba, table_secs) {
+        return None;
+    }
+    let mut candidates = alloc::vec::Vec::new();
+    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
+    let table = unsafe { core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512) };
+    for i in 0..num_parts {
+        let off = i * entry_sz;
+        if off + 128 > table.len() {
+            break;
+        }
+        let ent = &table[off..off + 128];
+        if ent[0..16] != LINUX_FS_GUID {
+            continue;
+        }
+        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
+        let last_lba = u64::from_le_bytes(ent[40..48].try_into().ok()?);
+        if first_lba >= 34 && last_lba > first_lba + 16 && last_lba < disk_sectors {
+            candidates.push((first_lba, last_lba - first_lba + 1));
+        }
+    }
+    for (first_lba, part_secs) in candidates {
+        if read_secs(first_lba + 2, 2) {
+            // SAFETY: `shm_va` maps at least 1024 bytes holding the ext2 superblock at `first_lba + 2`.
+            let sb = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 1024) };
+            let magic = u16::from_le_bytes([sb[56], sb[57]]);
+            if magic == 0xEF53 {
+                return Some((first_lba, part_secs));
+            }
+        }
+    }
+    None
 }
 
 impl BlkIpcDevice {
@@ -47,11 +121,14 @@ impl BlkIpcDevice {
         if sectors < 16 {
             return None;
         }
+        let (part_start_sector, eff_sectors) =
+            probe_gpt_ext2_partition(blk_ep, shm_cap, shm_va, sectors).unwrap_or((0, sectors));
         Some(Self {
             blk_ep,
             shm_cap,
             shm_va,
-            total_blocks: sectors / SECTORS_PER_BLOCK,
+            part_start_sector,
+            total_blocks: eff_sectors / SECTORS_PER_BLOCK,
         })
     }
 }
@@ -78,7 +155,8 @@ impl BlockDevice for BlkIpcDevice {
                 tag: PosixOp::BlkRead as u64,
                 ..IpcMsg::default()
             };
-            req.words[0] = (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
+            req.words[0] =
+                self.part_start_sector + (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
@@ -111,7 +189,8 @@ impl BlockDevice for BlkIpcDevice {
                 tag: PosixOp::BlkWrite as u64,
                 ..IpcMsg::default()
             };
-            req.words[0] = (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
+            req.words[0] =
+                self.part_start_sector + (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;

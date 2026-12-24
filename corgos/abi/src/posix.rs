@@ -72,6 +72,7 @@ pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
 pub const EEXIST: i32 = 17;
+pub const EBUSY: i32 = 16;
 pub const ENODEV: i32 = 19;
 pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
@@ -80,6 +81,7 @@ pub const EMFILE: i32 = 24;
 pub const ENOTTY: i32 = 25;
 pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
+pub const EROFS: i32 = 30;
 pub const EPIPE: i32 = 32;
 pub const ENAMETOOLONG: i32 = 36;
 pub const ENOSYS: i32 = 38;
@@ -180,6 +182,7 @@ pub enum PosixOp {
     Uname = 9,
     GetCwd = 10,
     Chdir = 11,
+    ProcList = 12,
 
     // File descriptors & VFS
     Open = 20,
@@ -210,6 +213,8 @@ pub enum PosixOp {
     Sync = 45,
     Utimens = 46,
     DirUsage = 47,
+    Mount = 48,
+    Umount = 49,
 
     // Sockets
     Socket = 50,
@@ -229,6 +234,8 @@ pub enum PosixOp {
     NetPing = 91,
     DnsResolve = 92,
     NtpSync = 93,
+    NetStat = 94,
+    NetPollBatch = 95,
     SerialRead = 100,
     SerialWrite = 101,
     SerialSetMode = 102,
@@ -241,4 +248,5 @@ pub enum PosixOp {
     JailGetFilter = 116,
     RegisterService = 120,
     LookupService = 121,
+    ProcPublish = 122,
 }

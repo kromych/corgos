@@ -48,6 +48,7 @@ struct VirtioConsoleHw {
     rx_vq: VirtQueue,
     tx_vq: VirtQueue,
     isr_va: u64,
+    use_msix: bool,
     rx_va: u64,
     rx_pa: u64,
     tx_va: u64,
@@ -107,6 +108,7 @@ impl VirtioConsoleHw {
             rx_vq,
             tx_vq,
             isr_va,
+            use_msix: cfg.use_msix != 0,
             rx_va,
             rx_pa,
             tx_va,
@@ -128,8 +130,10 @@ impl VirtioConsoleHw {
     }
 
     fn drain_rx(&mut self, out: &mut VecDeque<u8>) -> bool {
-        // SAFETY: `self.isr_va` lies inside the mapped VirtIO-Console MMIO BAR.
-        let _isr = unsafe { virtio::mmio_r8(self.isr_va, 0) };
+        if !self.use_msix {
+            // SAFETY: `self.isr_va` lies inside the mapped VirtIO-Console MMIO BAR.
+            let _isr = unsafe { virtio::mmio_r8(self.isr_va, 0) };
+        }
         self.reclaim_tx();
         let mut got_any = false;
         while let Some((head, used_len)) = self.rx_vq.pop_used() {
@@ -342,6 +346,7 @@ impl SerialHw {
 struct TtyState {
     canonical: bool,
     echo: bool,
+    sigint_pending: bool,
     line_edit: VecDeque<u8>,
     ready_rx: VecDeque<u8>,
     tx_q: VecDeque<u8>,
@@ -353,6 +358,7 @@ impl TtyState {
         Self {
             canonical: true,
             echo: true,
+            sigint_pending: false,
             line_edit: VecDeque::new(),
             ready_rx: VecDeque::new(),
             tx_q: VecDeque::new(),
@@ -376,6 +382,15 @@ impl TtyState {
             if !self.canonical {
                 if self.ready_rx.len() < UART_RX_BUF_CAP {
                     self.ready_rx.push_back(b);
+                }
+                continue;
+            }
+            if b == 0x03 {
+                // Ctrl-C in canonical mode: discard partial line and signal foreground SIGINT.
+                self.line_edit.clear();
+                self.sigint_pending = true;
+                if self.echo {
+                    self.enqueue_tx(b"^C\n");
                 }
                 continue;
             }
@@ -491,6 +506,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if !tty.ready_rx.is_empty() {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
             }
+            if tty.sigint_pending {
+                tty.sigint_pending = false;
+                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
+            }
             if cfg.hw_present != 0 {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
                 // Re-drain after IRQ unmask and pulse 16550A `IER` so edge-triggered ISA IRQs
@@ -500,6 +519,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     tty.satisfy_readers(scratch_va);
                     if !tty.ready_rx.is_empty() {
                         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
+                    }
+                    if tty.sigint_pending {
+                        tty.sigint_pending = false;
+                        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
                     }
                 }
                 hw.pump_tx(&mut tty.tx_q);

@@ -76,9 +76,82 @@ path = "src/bin/ntpdate.rs"
 name = "jail"
 path = "src/bin/jail.rs"
 
+[[bin]]
+name = "ip"
+path = "src/bin/ip.rs"
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+
+[[bin]]
+name = "free"
+path = "src/bin/free.rs"
+
+[[bin]]
+name = "du"
+path = "src/bin/du.rs"
+
+[[bin]]
+name = "tree"
+path = "src/bin/tree.rs"
+
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+
+[[bin]]
+name = "iostat"
+path = "src/bin/iostat.rs"
+
+[[bin]]
+name = "netstat"
+path = "src/bin/netstat.rs"
+
+[[bin]]
+name = "lspci"
+path = "src/bin/lspci.rs"
+
+[[bin]]
+name = "lsusb"
+path = "src/bin/lsusb.rs"
+
+[[bin]]
+name = "lsblk"
+path = "src/bin/lsblk.rs"
+
+[[bin]]
+name = "iso"
+path = "src/bin/iso.rs"
+
+[[bin]]
+name = "dd"
+path = "src/bin/dd.rs"
+
+[[bin]]
+name = "mount"
+path = "src/bin/mount.rs"
+
+[[bin]]
+name = "umount"
+path = "src/bin/umount.rs"
+
+[[bin]]
+name = "reboot"
+path = "src/bin/reboot.rs"
+
+[[bin]]
+name = "poweroff"
+path = "src/bin/poweroff.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }
+corgos_fs.workspace = true
 corgos_net = { path = "../../net" }
 corgos_pkg.workspace = true
 libcorgo = { path = "../libcorgo" }

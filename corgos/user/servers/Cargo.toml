@@ -33,6 +33,10 @@ name = "iwlwifid"
 path = "src/bin/iwlwifid.rs"
 
 [[bin]]
+name = "xhcid"
+path = "src/bin/xhcid.rs"
+
+[[bin]]
 name = "netd"
 path = "src/bin/netd.rs"
 
@@ -48,6 +52,7 @@ path = "src/bin/posixd.rs"
 corgos_abi.workspace = true
 corgos_elf_posix.workspace = true
 corgos_fs.workspace = true
+corgos_usb.workspace = true
 corgos_wifi.workspace = true
 corgos_net = { path = "../../net", default-features = false }
 libcorgo = { path = "../libcorgo" }

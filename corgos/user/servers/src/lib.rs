@@ -41,6 +41,12 @@ pub const SLOT_NIC0_TX_NOTIF: CapId = 24;
 pub const SLOT_NIC1_SHM: CapId = 25;
 pub const SLOT_NIC1_RX_NOTIF: CapId = 26;
 pub const SLOT_NIC1_TX_NOTIF: CapId = 27;
+/// Shared-memory NIC bridge slot for demand-loaded USB Ethernet NICs (`xhcid` -> `netd`).
+pub const SLOT_NIC2_SHM: CapId = 28;
+pub const SLOT_NIC2_RX_NOTIF: CapId = 29;
+pub const SLOT_NIC2_TX_NOTIF: CapId = 30;
+/// Block IPC endpoint for USB Mass Storage SCSI drives (`vfsd` -> `xhcid`).
+pub const SLOT_USB_BLK_EP: CapId = 31;
 
 #[inline]
 pub const fn serial_ep_for_tty(tty: u8) -> CapId {

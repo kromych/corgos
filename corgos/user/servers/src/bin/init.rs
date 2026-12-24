@@ -19,6 +19,8 @@
 
 extern crate alloc;
 
+use alloc::format;
+use alloc::string::String;
 use corgos_abi::acpi;
 use corgos_abi::boot::{SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE};
 use corgos_abi::cap::{
@@ -35,13 +37,15 @@ use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     ServerBootConfig, SERVER_CFG_MAGIC, SERVER_CFG_VA, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ,
     SLOT_HW_REG, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_SERIAL1_EP,
-    SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
+    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
+    SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_SERIAL1_EP, SLOT_SERIAL_EP,
+    SLOT_SVC_EP, SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
-    self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_DEV_IWL7265,
-    PCI_DEV_IWL7265_B, PCI_DEV_RTL8168, PCI_PROGIF_AHCI, PCI_SUBCLASS_SATA, PCI_VENDOR_INTEL,
-    PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN,
+    self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
+    PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_RTL8168, PCI_PROGIF_AHCI, PCI_PROGIF_XHCI,
+    PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL, PCI_VENDOR_REALTEK,
+    VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN,
     VIRTIO_DEV_CONSOLE_TRANS, VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
 };
 use libcorgo::{heap, sys, uprintln};
@@ -54,6 +58,7 @@ const MSI_IRQ_NET: u32 = 129;
 const MSI_IRQ_CON0: u32 = 130;
 const MSI_IRQ_CON1: u32 = 131;
 const MSI_IRQ_WIFI: u32 = 132;
+const MSI_IRQ_XHCI: u32 = 133;
 
 /// Allocate and initialize one shared-memory Ethernet frame channel (`shm`, `rx_sig`, `rx_wait`,
 /// `tx_sig`, `tx_wait`) bridging a demand-loaded NIC driver to `netd`.
@@ -137,6 +142,18 @@ fn spawn_server_from_initrd(
     cfg: &ServerBootConfig,
     caps: &[(CapId, CapId)], // (src_cap_in_init, dst_slot_in_child)
 ) -> u32 {
+    spawn_server_from_initrd_with_ramdisk(initrd, name, cfg, caps, None)
+}
+
+const LIVE_RAMDISK_VA: u64 = 0x0000_0004_0000_0000;
+
+fn spawn_server_from_initrd_with_ramdisk(
+    initrd: &[u8],
+    name: &str,
+    cfg: &ServerBootConfig,
+    caps: &[(CapId, CapId)],
+    ramdisk: Option<&[u8]>,
+) -> u32 {
     let entry = TarIter::find(initrd, name).expect("Missing server binary in initrd.tar");
     let expected_machine = if cfg!(target_arch = "x86_64") {
         EM_X86_64
@@ -201,6 +218,26 @@ fn spawn_server_from_initrd(
     sys::vm_map(aspace, cfg_frame, SERVER_CFG_VA, VmPerms::READ, 1).expect("map server cfg");
     let _ = sys::cap_delete(cfg_frame);
 
+    // Optional Live ISO RAM disk mapped directly RW at `LIVE_RAMDISK_VA` via demand-zero pages.
+    if let Some(rd) = ramdisk {
+        let rd_pages = rd.len().div_ceil(PAGE_SIZE);
+        sys::vm_map(
+            aspace,
+            0,
+            LIVE_RAMDISK_VA,
+            VmPerms::READ | VmPerms::WRITE,
+            rd_pages as u64,
+        )
+        .expect("map live ramdisk in blkdevd");
+        let mut off = 0usize;
+        while off < rd.len() {
+            let chunk = (rd.len() - off).min(65536);
+            sys::vm_write(aspace, LIVE_RAMDISK_VA + off as u64, &rd[off..off + chunk])
+                .expect("populate live ramdisk");
+            off += chunk;
+        }
+    }
+
     // Copy only the explicitly listed capabilities into the server's CSpace.
     let _ = sys::aspace_set_name(aspace, name);
     for &(src_cap, dst_slot) in caps {
@@ -209,10 +246,16 @@ fn spawn_server_from_initrd(
         }
     }
 
+    // x86-64 System V ABI expects `rsp % 16 == 8` on entry to an `extern "C" fn` (as after `call`).
+    let srv_sp = if cfg!(target_arch = "x86_64") {
+        USER_STACK_TOP - 24
+    } else {
+        USER_STACK_TOP - 16
+    };
     let tid = sys::thread_spawn(
         aspace,
         elf.header().e_entry,
-        USER_STACK_TOP - 16,
+        srv_sp,
         SERVER_CFG_VA,
         cfg.target_cpu,
     )
@@ -277,6 +320,52 @@ fn setup_x64_msix(_ecam_va: u64, _dev: &DiscoveredVirtioDev, _irq_num: u32, _des
 }
 
 #[cfg(target_arch = "x86_64")]
+fn setup_x64_msix_pci(
+    ecam_va: u64,
+    dev: &DiscoveredPciDev,
+    irq_num: u32,
+    dest_lapic_id: u32,
+) -> bool {
+    if ecam_va == 0 || dev.msix_cap_off == 0 {
+        return false;
+    }
+    let bar_phys = dev.bar_phys[(dev.msix_table_bar as usize).min(5)];
+    if bar_phys == 0 {
+        return false;
+    }
+    let table_phys = bar_phys + dev.msix_table_off as u64;
+    let page_phys = align_down(table_phys, PAGE_SIZE as u64);
+    let page_off = table_phys - page_phys;
+    let Ok(mmio) =
+        sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, page_phys, 4096)
+    else {
+        return false;
+    };
+    let va = heap::reserve_va_range(4096);
+    if sys::mmio_map(CAP_SELF_ASPACE, mmio, va, 1).is_err() {
+        let _ = sys::cap_delete(mmio);
+        return false;
+    }
+    // SAFETY: `ecam_va` maps PCIe ECAM for `dev` and `va + page_off` maps its MSI-X table entry 0.
+    unsafe {
+        pci::enable_msix_entry0_pci(ecam_va, dev, va + page_off, dest_lapic_id, (0x20 + irq_num) as u8);
+    }
+    let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, 1);
+    let _ = sys::cap_delete(mmio);
+    true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn setup_x64_msix_pci(
+    _ecam_va: u64,
+    _dev: &DiscoveredPciDev,
+    _irq_num: u32,
+    _dest_lapic_id: u32,
+) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn setup_x64_msi(ecam_va: u64, dev: &DiscoveredPciDev, irq_num: u32, dest_lapic_id: u32) -> bool {
     if ecam_va == 0 || dev.msi_cap_off == 0 {
         return false;
@@ -315,6 +404,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut ahci_dev: Option<DiscoveredPciDev> = None;
     let mut rtl8168_dev: Option<DiscoveredPciDev> = None;
     let mut iwl7265_dev: Option<DiscoveredPciDev> = None;
+    let mut xhci_dev: Option<DiscoveredPciDev> = None;
+    let mut pci_table = String::new();
     let mut ecam_mapped_va = 0u64;
     let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
     let hw_lapic = |cpu: u32| lapic_ids[(cpu as usize).min(7)];
@@ -363,6 +454,21 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         // SAFETY: `ecam_va` maps 5 MiB covering buses `0..=ECAM_BUSES`.
         let (pci_devs, pci_cnt) = unsafe { pci::scan_ecam_buses(ecam_va, ECAM_BUSES) };
         for d in pci_devs.iter().take(pci_cnt).flatten() {
+            pci_table.push_str(&format!(
+                "{:02x}:{:02x}.{} {:04x}:{:04x} {:02x}{:02x}{:02x} {} {:x} {:x} {:x}\n",
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor_id,
+                d.device_id,
+                d.class_code,
+                d.subclass,
+                d.prog_if,
+                d.irq_line,
+                d.bar_phys[0],
+                d.bar_phys[2],
+                d.bar_phys[5],
+            ));
             if d.class_code == PCI_CLASS_MASS_STORAGE
                 && d.subclass == PCI_SUBCLASS_SATA
                 && d.prog_if == PCI_PROGIF_AHCI
@@ -407,6 +513,24 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                     d.msi_cap_off
                 );
                 iwl7265_dev = Some(*d);
+            } else if d.class_code == PCI_CLASS_SERIAL_BUS
+                && d.subclass == PCI_SUBCLASS_USB
+                && d.prog_if == PCI_PROGIF_XHCI
+                && d.bar_phys[0] != 0
+                && xhci_dev.is_none()
+            {
+                uprintln!(
+                    "[init] PCIe {:02x}:{:02x}.{} USB xHCI ({:#06x}:{:#06x}) BAR0={:#x} MSI={:#x} MSI-X={:#x}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.vendor_id,
+                    d.device_id,
+                    d.bar_phys[0],
+                    d.msi_cap_off,
+                    d.msix_cap_off
+                );
+                xhci_dev = Some(*d);
             }
         }
     }
@@ -520,6 +644,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     //    - `blkdevd` when VirtIO-Blk is present
     //    - `ahcid` (GPT-confined to `CorgOS-Scratch`) when bare-metal SATA AHCI is present
     let blk_cpu = 1 % n_cpus;
+    let mut live_ramdisk: Option<&[u8]> = None;
     let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap) = if let Some(d) = blk_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix = if setup_x64_msix(ecam_mapped_va, &d, MSI_IRQ_BLK, hw_lapic(blk_cpu)) {
@@ -534,6 +659,21 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint blk irq");
         ("blkdevd", c, mmio, ic)
+    } else if let Some(live_img) = TarIter::find(initrd, "live_rootfs.img") {
+        live_ramdisk = Some(live_img.data);
+        let c = ServerBootConfig {
+            magic: SERVER_CFG_MAGIC,
+            target_cpu: blk_cpu,
+            hw_present: 2, // Live ISO RAM disk pre-mapped at `LIVE_RAMDISK_VA`
+            bar_phys: LIVE_RAMDISK_VA,
+            bar_size: live_img.data.len() as u64,
+            ..Default::default()
+        };
+        uprintln!(
+            "[init] Starting live ISO RAM disk in blkdevd ({} KiB from initrd)",
+            live_img.data.len() / 1024
+        );
+        ("blkdevd", c, 0, 0)
     } else if let Some(ad) = ahci_dev {
         let msi_ok = setup_x64_msi(ecam_mapped_va, &ad, MSI_IRQ_BLK, hw_lapic(blk_cpu));
         let irq = if msi_ok { MSI_IRQ_BLK } else { ad.irq_line as u32 };
@@ -572,7 +712,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             0,
         )
     };
-    spawn_server_from_initrd(
+    spawn_server_from_initrd_with_ramdisk(
         initrd,
         blk_driver_name,
         &blk_cfg,
@@ -581,6 +721,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (blk_mmio, SLOT_HW_REG),
             (blk_irq_cap, SLOT_HW_IRQ),
         ],
+        live_ramdisk,
     );
 
     // 5. Spawn `netd` on CPU 2 (VirtIO-Net directly in QEMU, or bridged to demand-loaded
@@ -588,6 +729,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let net_cpu = 2 % n_cpus;
     let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId); // (shm, rx_wait, tx_sig) for netd
     let mut nic1_caps = (0 as CapId, 0 as CapId, 0 as CapId);
+    let mut nic2_caps = (0 as CapId, 0 as CapId, 0 as CapId);
+    let mut usb_blk_ep: CapId = 0;
     let (mut net_cfg, net_mmio, net_irq_cap) = if let Some(d) = net_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix = if setup_x64_msix(ecam_mapped_va, &d, MSI_IRQ_NET, hw_lapic(net_cpu)) {
@@ -708,6 +851,66 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         }
     }
 
+    if let Some(xd) = xhci_dev {
+        let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
+        let xhci_cpu = 1 % n_cpus;
+        let msix_ok = setup_x64_msix_pci(ecam_mapped_va, &xd, MSI_IRQ_XHCI, hw_lapic(xhci_cpu));
+        let msi_ok = !msix_ok && setup_x64_msi(ecam_mapped_va, &xd, MSI_IRQ_XHCI, hw_lapic(xhci_cpu));
+        let irq = if msix_ok || msi_ok {
+            MSI_IRQ_XHCI
+        } else {
+            if ecam_mapped_va != 0 {
+                // SAFETY: `ecam_mapped_va` covers `xd`'s PCI configuration space.
+                unsafe { pci::enable_pci_bus_master(ecam_mapped_va, &xd) };
+            }
+            pci::resolve_pci_irq(xd.dev, xd.irq_pin, xd.irq_line)
+        };
+        let bar0 = align_down(xd.bar_phys[0], PAGE_SIZE as u64);
+        let bar_size = 65536u64;
+        let mmio = sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar0, bar_size)
+            .expect("mint xhci bar0");
+        let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+            .expect("mint xhci irq");
+        let uep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("usb blk ep");
+        let vfs_usb = sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0)
+            .expect("vfs usb send");
+        let xhci_cfg = ServerBootConfig {
+            magic: SERVER_CFG_MAGIC,
+            irq_num: irq,
+            target_cpu: xhci_cpu,
+            hw_present: 1 | 2, // bit 0: xHCI MMIO, bit 1: USB NIC SHM channel
+            bar_phys: bar0,
+            bar_size,
+            use_msix: if msix_ok || msi_ok { 1 } else { 0 },
+            ..Default::default()
+        };
+        uprintln!(
+            "[init] Demand-loading xhcid on CPU {} (BAR0={:#x}, IRQ={}, MSI-X={}, MSI={})",
+            xhci_cpu,
+            bar0,
+            irq,
+            msix_ok,
+            msi_ok
+        );
+        spawn_server_from_initrd(
+            initrd,
+            "xhcid",
+            &xhci_cfg,
+            &[
+                (uep, SLOT_SVC_EP),
+                (mmio, SLOT_HW_REG),
+                (ic, SLOT_HW_IRQ),
+                (vfs_usb, SLOT_VFS_EP),
+                (shm, SLOT_NIC0_SHM),
+                (rx_sig, SLOT_NIC0_RX_NOTIF),
+                (tx_wait, SLOT_NIC0_TX_NOTIF),
+            ],
+        );
+        nic2_caps = (shm, rx_wait, tx_sig);
+        net_cfg.hw_present |= 8;
+        usb_blk_ep = uep;
+    }
+
     let clock_ctrl = sys::cap_create(CapKind::ClockControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint clock ctrl");
     spawn_server_from_initrd(
@@ -726,6 +929,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (nic1_caps.0, SLOT_NIC1_SHM),
             (nic1_caps.1, SLOT_NIC1_RX_NOTIF),
             (nic1_caps.2, SLOT_NIC1_TX_NOTIF),
+            (nic2_caps.0, SLOT_NIC2_SHM),
+            (nic2_caps.1, SLOT_NIC2_RX_NOTIF),
+            (nic2_caps.2, SLOT_NIC2_TX_NOTIF),
         ],
     );
 
@@ -734,9 +940,15 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let vfs_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: vfs_cpu,
+        hw_present: if usb_blk_ep != 0 { 1 } else { 0 },
         ..Default::default()
     };
     let blk_send = sys::cap_derive(blk_ep, CapRights::SEND | CapRights::GRANT, 0).expect("blk send");
+    let usb_blk_send = if usb_blk_ep != 0 {
+        sys::cap_derive(usb_blk_ep, CapRights::SEND | CapRights::GRANT, 0).expect("usb blk send")
+    } else {
+        0
+    };
     spawn_server_from_initrd(
         initrd,
         "vfsd",
@@ -744,6 +956,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         &[
             (vfs_ep, SLOT_SVC_EP),
             (blk_send, SLOT_BLK_EP),
+            (usb_blk_send, SLOT_USB_BLK_EP),
             (CAP_PERF_READER, CAP_PERF_READER),
         ],
     );
@@ -780,6 +993,51 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     // Allow drivers & vfsd to mount root ext2 (including AHCI GPT probe) before launching `/bin/sh`.
     sys::thread_sleep_ns(300_000_000);
+
+    // Publish hardware PCIe ECAM inventory and default USB bus table into `vfsd` `/proc`.
+    let publish_proc = |key: &str, payload: &[u8]| {
+        let (kcap, _) = sys::frame_alloc(1).expect("init proc key shm");
+        let kva = heap::reserve_va_range(4096);
+        let _ = sys::vm_map(CAP_SELF_ASPACE, kcap, kva, VmPerms::READ | VmPerms::WRITE, 1);
+        let klen = key.len().min(4095);
+        // SAFETY: `kva` maps 4 KiB RW exclusively in `init` (`klen < 4096`).
+        unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), kva as *mut u8, klen) };
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, kva, 1);
+
+        let dlen = payload.len().min(65536);
+        let dpages = dlen.div_ceil(4096).clamp(1, 16);
+        let (dcap, _) = sys::frame_alloc(dpages).expect("init proc data shm");
+        let dva = heap::reserve_va_range((dpages * 4096) as u64);
+        let _ = sys::vm_map(
+            CAP_SELF_ASPACE,
+            dcap,
+            dva,
+            VmPerms::READ | VmPerms::WRITE,
+            dpages as u64,
+        );
+        if dlen > 0 {
+            // SAFETY: `dva` maps `dpages * 4096 >= dlen` bytes RW exclusively in `init`.
+            unsafe { core::ptr::copy_nonoverlapping(payload.as_ptr(), dva as *mut u8, dlen) };
+        }
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, dva, dpages as u64);
+
+        let mut msg = IpcMsg {
+            tag: PosixOp::ProcPublish as u64,
+            ..IpcMsg::default()
+        };
+        msg.words[0] = klen as u64;
+        msg.words[1] = dlen as u64;
+        msg.caps[0] = kcap;
+        msg.caps[1] = dcap;
+        msg.cap_count = 2;
+        let _ = sys::ipc_call(vfs_ep, &msg);
+        let _ = sys::cap_delete(kcap);
+        let _ = sys::cap_delete(dcap);
+    };
+    publish_proc("pci", pci_table.as_bytes());
+    if xhci_dev.is_none() {
+        publish_proc("usb", b"");
+    }
 
     // 8. Launch `/bin/sh` via `posixd` as PID 1.
     let (shm, _) = sys::frame_alloc(1).expect("init exec shm");

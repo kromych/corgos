@@ -32,7 +32,7 @@ const SECTOR_SIZE: usize = 512;
 const MAX_SECTORS_PER_REQ: usize = 128; // 64 KiB (16 x 4 KiB blocks)
 const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
-const DMA_SLOTS: usize = 4;
+const DMA_SLOTS: usize = 16;
 const SLOT_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page hdr/status + 16 pages (64 KiB) data
 
 #[repr(C)]
@@ -128,11 +128,19 @@ impl DmaSlotPool {
     }
 }
 
+struct BlkStats {
+    read_ops: u64,
+    write_ops: u64,
+    sectors_read: u64,
+    sectors_written: u64,
+}
+
 fn drain_completions(
     vq: &mut VirtQueue,
     inflight: &mut [InflightReq; MAX_INFLIGHT],
     pool: &mut DmaSlotPool,
     scratch_va: u64,
+    stats: &mut BlkStats,
 ) {
     while let Some((head, _used_len)) = vq.pop_used() {
         let idx = (head as usize) % MAX_INFLIGHT;
@@ -147,6 +155,14 @@ fn drain_completions(
         let status = unsafe { read_volatile(pool.status_va(req.slot_idx)) };
         let mut reply = IpcMsg::default();
         if status == 0 {
+            let secs = (req.bytes / SECTOR_SIZE) as u64;
+            if req.is_write {
+                stats.write_ops += 1;
+                stats.sectors_written += secs;
+            } else {
+                stats.read_ops += 1;
+                stats.sectors_read += secs;
+            }
             if !req.is_write && req.client_shm != 0 {
                 let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
                 if sys::vm_map(
@@ -194,8 +210,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut vq_opt: Option<VirtQueue> = None;
     let mut isr_va = 0u64;
     let mut capacity_sectors = 0u64;
+    let mut ramdisk_va = 0u64;
+    let mut ramdisk_bytes = 0usize;
 
-    if cfg.hw_present != 0 {
+    if cfg.hw_present == 1 {
         let bar_pages = cfg.bar_size.max(65536).div_ceil(4096);
         let bar_va = heap::reserve_va_range(bar_pages * 4096);
         sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages)
@@ -230,12 +248,29 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             capacity_sectors,
             (capacity_sectors * 512) / 1024
         );
+    } else if cfg.hw_present == 2 && cfg.bar_phys != 0 && cfg.bar_size >= 4096 {
+        // `init` pre-mapped the Live ISO ext2 RAM disk RW at `cfg.bar_phys`.
+        ramdisk_va = cfg.bar_phys;
+        ramdisk_bytes = cfg.bar_size as usize;
+        capacity_sectors = (ramdisk_bytes / SECTOR_SIZE) as u64;
+        uprintln!(
+            "[blkdevd] Live ISO RAM disk online on CPU {} ({} sectors / {} KiB)",
+            cfg.target_cpu,
+            capacity_sectors,
+            ramdisk_bytes / 1024
+        );
     } else {
         uprintln!("[blkdevd] No VirtIO-Blk PCI device present; running in stub mode");
     }
 
     let mut pool = DmaSlotPool::new();
     let mut inflight = [InflightReq::EMPTY; MAX_INFLIGHT];
+    let mut stats = BlkStats {
+        read_ops: 0,
+        write_ops: 0,
+        sectors_read: 0,
+        sectors_written: 0,
+    };
 
     let mut wait_items = [
         EventWaitItem {
@@ -257,14 +292,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             continue;
         }
 
-        // 1. Hardware PCI IRQ wakeup: read ISR to clear INTx, drain used ring, ACK IRQ, and re-drain.
+        // 1. Hardware PCI IRQ wakeup: clear legacy INTx ISR only when MSI-X is inactive, drain used ring, ACK IRQ, and re-drain.
         if wait_items[0].triggered_badge != 0 {
             if let Some(vq) = vq_opt.as_mut() {
-                // SAFETY: `isr_va` lies inside the mapped VirtIO-Blk MMIO BAR (`cfg.hw_present != 0`).
-                let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
-                drain_completions(vq, &mut inflight, &mut pool, scratch_va);
+                if cfg.use_msix == 0 {
+                    // SAFETY: `isr_va` lies inside the mapped VirtIO-Blk MMIO BAR (`cfg.hw_present != 0`).
+                    let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
+                }
+                drain_completions(vq, &mut inflight, &mut pool, scratch_va, &mut stats);
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                drain_completions(vq, &mut inflight, &mut pool, scratch_va);
+                drain_completions(vq, &mut inflight, &mut pool, scratch_va, &mut stats);
             }
         }
 
@@ -274,8 +311,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let op = msg.tag;
                 if op == PosixOp::BlkInfo as u64 {
                     let mut reply = IpcMsg::default();
+                    let backend: u64 = if ramdisk_va != 0 { 4 } else { 1 };
                     reply.words[0] = capacity_sectors;
-                    reply.words[1] = SECTOR_SIZE as u64;
+                    reply.words[1] = (SECTOR_SIZE as u64) | (backend << 32);
+                    reply.words[2] = stats.read_ops;
+                    reply.words[3] = stats.write_ops;
+                    reply.words[4] = stats.sectors_read;
+                    reply.words[5] = stats.sectors_written;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
@@ -283,6 +325,56 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let sector_count = (msg.words[1] as usize).clamp(1, MAX_SECTORS_PER_REQ);
                     let bytes = sector_count * SECTOR_SIZE;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+
+                    if ramdisk_va != 0 {
+                        let byte_off = (lba as usize).saturating_mul(SECTOR_SIZE);
+                        let mut reply = IpcMsg::default();
+                        if byte_off.saturating_add(bytes) <= ramdisk_bytes && client_shm != 0 {
+                            let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+                            let perms = if is_write {
+                                VmPerms::READ
+                            } else {
+                                VmPerms::READ | VmPerms::WRITE
+                            };
+                            if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, perms, pages)
+                                .is_ok()
+                            {
+                                // SAFETY: `ramdisk_va + byte_off..+bytes` lies inside the mapped RW ramdisk
+                                // and `scratch_va..+bytes` maps the distinct `client_shm` frame buffer.
+                                unsafe {
+                                    let ram_ptr = (ramdisk_va as *mut u8).add(byte_off);
+                                    if is_write {
+                                        core::ptr::copy_nonoverlapping(
+                                            scratch_va as *const u8,
+                                            ram_ptr,
+                                            bytes,
+                                        );
+                                        stats.write_ops += 1;
+                                        stats.sectors_written += sector_count as u64;
+                                    } else {
+                                        core::ptr::copy_nonoverlapping(
+                                            ram_ptr as *const u8,
+                                            scratch_va as *mut u8,
+                                            bytes,
+                                        );
+                                        stats.read_ops += 1;
+                                        stats.sectors_read += sector_count as u64;
+                                    }
+                                }
+                                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                                reply.words[0] = bytes as u64;
+                            } else {
+                                reply.words[0] = (-EIO as i64) as u64;
+                            }
+                        } else {
+                            reply.words[0] = (-EIO as i64) as u64;
+                        }
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                        continue;
+                    }
 
                     let Some(vq) = vq_opt.as_mut() else {
                         if client_shm != 0 {

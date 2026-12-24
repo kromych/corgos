@@ -239,14 +239,12 @@ pub fn handle_linux_read(
             };
             if !pipe.buf.is_empty() || pipe.writers == 0 {
                 let take = max_len.min(pipe.buf.len());
-                let mut tmp = Vec::with_capacity(take);
-                for _ in 0..take {
-                    tmp.push(pipe.buf.pop_front().unwrap());
-                }
-                if take > 0 && sys::vm_write(aspace, dst_va, &tmp).is_err() {
+                let mut tmp = vec![0u8; take];
+                let got = pipe.pop_into_slice(&mut tmp);
+                if got > 0 && sys::vm_write(aspace, dst_va, &tmp[..got]).is_err() {
                     return Some(-EFAULT as i64);
                 }
-                Some(take as i64)
+                Some(got as i64)
             } else if is_nonblock {
                 Some(-EAGAIN as i64)
             } else if has_pending_chld {
