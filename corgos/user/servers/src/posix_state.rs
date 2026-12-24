@@ -654,7 +654,7 @@ impl PosixState {
         req.caps[0] = self.shm_path;
         req.caps[1] = self.shm_data;
         req.cap_count = 2;
-        sys::ipc_call(SLOT_VFS_EP, &req).map_err(|_| -EIO)
+        crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)
     }
 
     pub fn normalize_path(&self, pid: u32, raw: &str) -> String {
@@ -741,7 +741,7 @@ impl PosixState {
         req.caps[0] = self.shm_path;
         req.caps[1] = data_shm;
         req.cap_count = 2;
-        sys::ipc_call(SLOT_VFS_EP, &req).map_err(|_| -EIO)
+        crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)
     }
 
     fn stat_file_meta(&self, path: &str) -> Result<(i64, usize), i32> {
@@ -1672,7 +1672,7 @@ impl PosixState {
             ..IpcMsg::default()
         };
         req.words[0] = sid as u64;
-        let _ = sys::ipc_call(SLOT_NET_EP, &req);
+        let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
     }
 
     pub fn close_fd_kind(&mut self, kind: FdKind) {
@@ -2043,7 +2043,7 @@ impl PosixState {
                     req.words[i / 4] |= (sid as u64) << ((i % 4) * 16);
                 }
             }
-            if let Ok(rep) = sys::ipc_call(SLOT_NET_EP, &req) {
+            if let Ok(rep) = crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                 for i in 0..chunk {
                     let sid = sids[idx + i];
                     if sid <= 0xFFFF {
@@ -2115,7 +2115,7 @@ impl PosixState {
                     req.words[1] = 1;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
-                    match sys::ipc_call(serial_ep_for_tty(tty), &req) {
+                    match crate::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap, max_len });
                         }
@@ -2142,7 +2142,7 @@ impl PosixState {
                     };
                     req.words[0] = sid as u64;
                     req.words[1] = 1;
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
                         }
@@ -2208,7 +2208,7 @@ impl PosixState {
                     req.words[2] = 1;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap, max_len });
                         }
@@ -2235,7 +2235,7 @@ impl PosixState {
                     };
                     req.words[0] = sid as u64;
                     req.words[3] = 1; // poll handshake progress
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
                         }
@@ -2272,7 +2272,7 @@ impl PosixState {
                     req.words[3] = dst_port as u64;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetSend {
                                 pid,
@@ -2317,7 +2317,7 @@ impl PosixState {
                     req.words[0] = len as u64;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetDns {
                                 pid,
@@ -2356,7 +2356,7 @@ impl PosixState {
                         ..IpcMsg::default()
                     };
                     req.words[1] = req_gen;
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetNtpSync {
                                 pid,
@@ -2405,7 +2405,7 @@ impl PosixState {
                     req.words[0] = dst_ip as u64;
                     req.words[1] = seq as u64;
                     req.words[2] = 1;
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
                         }
@@ -2518,7 +2518,7 @@ impl PosixState {
                             tag: PosixOp::Poll as u64,
                             ..IpcMsg::default()
                         };
-                        sys::ipc_call(serial_ep_for_tty(tty), &req)
+                        crate::ipc_call_resilient(serial_ep_for_tty(tty), &req)
                             .map_or(POLLOUT, |r| r.words[0] as i16)
                     }
                 }
@@ -2533,7 +2533,7 @@ impl PosixState {
                             ..IpcMsg::default()
                         };
                         req.words[0] = sid as u64;
-                        sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                        crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
                     }
                 }
             };
@@ -2559,7 +2559,7 @@ impl PosixState {
                 req.words[0] = n as u64;
                 req.caps[0] = self.shm_data;
                 req.cap_count = 1;
-                sys::ipc_call(serial_ep_for_tty(tty), &req).map_or(-EIO as i64, |r| r.words[0] as i64)
+                crate::ipc_call_resilient(serial_ep_for_tty(tty), &req).map_or(-EIO as i64, |r| r.words[0] as i64)
             }
             Some(FdKind::VfsFile(fid)) => self.vfs_file_write(fid, None, data),
             Some(FdKind::PipeWrite(pipe_id)) => {
@@ -2612,7 +2612,7 @@ impl PosixState {
                 req.words[1] = n as u64;
                 req.caps[0] = self.shm_data;
                 req.cap_count = 1;
-                let sent = sys::ipc_call(SLOT_NET_EP, &req)
+                let sent = crate::ipc_call_resilient(SLOT_NET_EP, &req)
                     .map_or(-EIO as i64, |r| r.words[0] as i64);
                 if sent > 0 && jid != 0 {
                     if let Err(wait_ns) = self.jails.consume_net_bw(jid, sent as u64, true, sys::clock_ns()) {

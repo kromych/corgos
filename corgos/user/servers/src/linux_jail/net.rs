@@ -67,7 +67,7 @@ pub fn handle_linux_net(
                 ..IpcMsg::default()
             };
             req.words[0] = sock_type as u64;
-            match sys::ipc_call(SLOT_NET_EP, &req) {
+            match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let sid = r.words[0] as u32;
                     *st.socket_refs.entry(sid).or_insert(0) += 1;
@@ -165,7 +165,7 @@ pub fn handle_linux_net(
             req.words[0] = sid as u64;
             req.words[1] = ip as u64;
             req.words[2] = port as u64;
-            let rc = sys::ipc_call(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64);
+            let rc = crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64);
             if rc == 0 || rc == (-EAGAIN as i64) {
                 let meta = st.socket_meta.entry(sid).or_insert(SocketMeta {
                     proto,
@@ -198,7 +198,7 @@ pub fn handle_linux_net(
             };
             req.words[0] = sid as u64;
             req.words[1] = a1;
-            Some(sys::ipc_call(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64))
+            Some(crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64))
         }
         LinuxSyscall::Accept | LinuxSyscall::Accept4 => {
             let cloexec = sc == LinuxSyscall::Accept4 && (_a3 as i32 & SOCK_CLOEXEC) != 0;
@@ -220,7 +220,7 @@ pub fn handle_linux_net(
                 };
                 req.words[0] = sid as u64;
                 req.words[1] = 0;
-                match sys::ipc_call(SLOT_NET_EP, &req) {
+                match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                     Ok(r) if (r.words[0] as i64) > 0 => {
                         let peer_sid = r.words[0] as u32;
                         let peer_ip = r.words[1] as u32;
@@ -311,7 +311,7 @@ pub fn handle_linux_net(
             req.words[3] = port as u64;
             req.caps[0] = st.shm_data;
             req.cap_count = 1;
-            let sent = sys::ipc_call(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64);
+            let sent = crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(-EIO as i64, |r| r.words[0] as i64);
             if sent > 0 && jid != 0 {
                 if let Err(wait_ns) =
                     st.jails.consume_net_bw(jid, sent as u64, true, sys::clock_ns())
@@ -352,7 +352,7 @@ pub fn handle_linux_net(
                 req.words[2] = 0;
                 req.caps[0] = st.shm_data;
                 req.cap_count = 1;
-                match sys::ipc_call(SLOT_NET_EP, &req) {
+                match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                     Ok(r) if (r.words[0] as i64) >= 0 => {
                         let src_ip = r.words[1] as u32;
                         let src_port = r.words[2] as u16;

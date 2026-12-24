@@ -16,8 +16,11 @@ pub mod linux_jail;
 pub mod nic_ring;
 pub mod posix_state;
 pub mod sntp_client;
+pub mod supervisor;
 
 use corgos_abi::cap::CapId;
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::syscall::SysError;
 
 /// Well-known capability slots populated by `init` in each server's isolated CSpace.
 pub const SLOT_SVC_EP: CapId = 10;
@@ -47,6 +50,28 @@ pub const SLOT_NIC2_RX_NOTIF: CapId = 29;
 pub const SLOT_NIC2_TX_NOTIF: CapId = 30;
 /// Block IPC endpoint for USB Mass Storage SCSI drives (`vfsd` -> `xhcid`).
 pub const SLOT_USB_BLK_EP: CapId = 31;
+/// Badged Notification capability signaled by each daemon once initialization completes.
+pub const SLOT_READY_NOTIF: CapId = 32;
+
+/// Notify root `/init` that this daemon finished startup and is ready to serve dependents.
+pub fn signal_daemon_ready() {
+    let _ = libcorgo::sys::notify_signal(SLOT_READY_NOTIF, 0);
+}
+
+/// Perform a synchronous IPC `Call`, retrying briefly on `Err(SysError::Revoked)` which
+/// occurs when the target daemon exited mid-request and is being restarted by `/init`.
+pub fn ipc_call_resilient(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
+    for attempt in 0..40u32 {
+        match libcorgo::sys::ipc_call(ep, msg) {
+            Ok(rep) => return Ok(rep),
+            Err(SysError::Revoked) if attempt + 1 < 40 => {
+                libcorgo::sys::thread_sleep_ns(50_000_000);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(SysError::Revoked)
+}
 
 #[inline]
 pub const fn serial_ep_for_tty(tty: u8) -> CapId {

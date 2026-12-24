@@ -33,8 +33,8 @@ use corgos_net::stack::{
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
 use corgos_servers::sntp_client::SntpClient;
 use corgos_servers::{
-    read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
     SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::virtio::{self, VirtQueue};
@@ -1100,6 +1100,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     } else {
         None
     };
+
+    signal_daemon_ready();
 
     loop {
         let now = sys::clock_ns();

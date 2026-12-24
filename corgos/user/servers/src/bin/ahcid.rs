@@ -29,7 +29,9 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::gpt::{find_corgos_scratch_partition, parse_gpt_header, GptPartitionBounds};
-use corgos_servers::{read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP};
+use corgos_servers::{
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP,
+};
 use libcorgo::{heap, sys, uprintln};
 
 const SECTOR_SIZE: usize = 512;
@@ -590,6 +592,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             triggered_badge: 0,
         },
     ];
+
+    signal_daemon_ready();
 
     loop {
         if sys::event_wait(&mut wait_items, 0).is_err() {

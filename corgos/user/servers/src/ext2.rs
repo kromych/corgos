@@ -47,7 +47,7 @@ fn probe_gpt_ext2_partition(
         req.words[1] = cnt;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
-        sys::ipc_call(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
+        crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
     };
 
     if disk_sectors < 64 || !read_secs(1, 1) {
@@ -116,7 +116,7 @@ impl BlkIpcDevice {
             tag: PosixOp::BlkInfo as u64,
             ..IpcMsg::default()
         };
-        let info_rep = sys::ipc_call(blk_ep, &info_req).ok()?;
+        let info_rep = crate::ipc_call_resilient(blk_ep, &info_req).ok()?;
         let sectors = info_rep.words[0];
         if sectors < 16 {
             return None;
@@ -160,7 +160,7 @@ impl BlockDevice for BlkIpcDevice {
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
-            let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
+            let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
             if (rep.words[0] as i64) < 0 {
                 return Err(rep.words[0] as i64 as i32);
             }
@@ -194,7 +194,7 @@ impl BlockDevice for BlkIpcDevice {
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
-            let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
+            let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
             if (rep.words[0] as i64) < 0 {
                 return Err(rep.words[0] as i64 as i32);
             }

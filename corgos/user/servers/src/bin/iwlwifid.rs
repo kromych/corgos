@@ -27,8 +27,8 @@ use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
 use corgos_servers::{
-    read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF, SLOT_VFS_EP,
+    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG,
+    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_VFS_EP,
 };
 use corgos_wifi::ieee80211::{
     build_addba_req, build_addba_resp, build_assoc_req_ht, build_auth_req, build_compressed_bar,
@@ -111,7 +111,7 @@ fn vfs_read_all(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
         rreq.caps[0] = p_shm;
         rreq.caps[1] = buf_shm;
         rreq.cap_count = 2;
-        let Ok(rrep) = sys::ipc_call(SLOT_VFS_EP, &rreq) else {
+        let Ok(rrep) = ipc_call_resilient(SLOT_VFS_EP, &rreq) else {
             break;
         };
         let n = rrep.words[0] as i64;
@@ -1585,19 +1585,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         cfg.irq_num
     );
 
-    sys::thread_sleep_ns(250_000_000);
+    // `init` starts `iwlwifid` only after `vfsd` has signaled readiness; read config and firmware directly.
     let wifi_cfg: Option<WifiConfig> = vfs_read_all("/etc/wifi.conf", 4096)
         .and_then(|b| core::str::from_utf8(&b).ok().and_then(parse_wifi_conf));
     let fw_bytes = vfs_read_all("/lib/firmware/iwlwifi-7265D-29.ucode", 2 * 1024 * 1024);
 
     let (Some(wcfg), Some(fw_raw)) = (wifi_cfg, fw_bytes) else {
         uprintln!("[iwlwifid] Missing /etc/wifi.conf or /lib/firmware/iwlwifi-7265D-29.ucode; idling");
+        signal_daemon_ready();
         loop {
             let _ = sys::notify_wait(irq_notif);
         }
     };
     let Some(parsed_fw) = parse_tlv_firmware(&fw_raw) else {
         uprintln!("[iwlwifid] Invalid Intel TLV firmware header ({} bytes)", fw_raw.len());
+        signal_daemon_ready();
         loop {
             let _ = sys::notify_wait(irq_notif);
         }
@@ -1615,6 +1617,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     if !hw.bringup_firmware(&parsed_fw) {
         uprintln!("[iwlwifid] Firmware bringup incomplete; remaining idle on IRQ wait");
+        signal_daemon_ready();
         loop {
             let _ = sys::notify_wait(irq_notif);
         }
@@ -1626,6 +1629,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         );
         ring.publish_mac(hw.mac);
     }
+    signal_daemon_ready();
 
     run_sta_loop(&mut hw, &ring, &wcfg, &parsed_fw, irq_notif);
 }

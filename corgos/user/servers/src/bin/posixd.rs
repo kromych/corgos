@@ -387,7 +387,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.words[1] = 1;
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
-                    match sys::ipc_call(serial_ep_for_tty(tty), &req) {
+                    match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap: shm0, max_len: tty_len });
                             deferred = true;
@@ -436,7 +436,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.words[2] = 1;
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::NetRecv { pid, sid, reply_cap, shm_cap: shm0, max_len });
                             deferred = true;
@@ -462,7 +462,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.words[1] = len as u64;
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
-                    match sys::ipc_call(SLOT_NET_EP, &req) {
+                    match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::NetSend {
                                 pid,
@@ -647,7 +647,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 ..IpcMsg::default()
             };
             req.words[0] = msg.words[1];
-            match sys::ipc_call(SLOT_NET_EP, &req) {
+            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let sid = r.words[0] as u32;
                     *st.socket_refs.entry(sid).or_insert(0) += 1;
@@ -715,7 +715,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             req.words[0] = sid as u64;
             if x == PosixOp::Accept as u64 { req.words[1] = 1; }
             if x == PosixOp::RecvFrom as u64 { req.words[2] = 1; }
-            match sys::ipc_call(SLOT_NET_EP, &req) {
+            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if x == PosixOp::Accept as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetAccept { pid, sid, reply_cap });
                     deferred = true;
@@ -809,7 +809,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     tag: PosixOp::NetInfo as u64,
                     ..IpcMsg::default()
                 };
-                let dns_ip = sys::ipc_call(SLOT_NET_EP, &info_req)
+                let dns_ip = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &info_req)
                     .map_or(u32::from_be_bytes([10, 0, 2, 3]), |r| (r.words[5] >> 32) as u32);
                 let eff_dns = if dns_ip == 0 { u32::from_be_bytes([10, 0, 2, 3]) } else { dns_ip };
                 if !st.jails.check_net_egress(jid, FILTER_PROTO_UDP, eff_dns, 53) {
@@ -817,7 +817,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     return (reply, false, false);
                 }
             }
-            match sys::ipc_call(SLOT_NET_EP, &msg) {
+            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetDns {
                         pid,
@@ -833,7 +833,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::NtpSync as u64 => {
-            match sys::ipc_call(SLOT_NET_EP, &msg) {
+            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetNtpSync {
                         pid,
@@ -873,10 +873,10 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::NetStat as u64 => {
-            reply = sys::ipc_call(SLOT_NET_EP, &msg).unwrap_or_default();
+            reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
         }
         x if x == PosixOp::NetInfo as u64 => {
-            reply = sys::ipc_call(SLOT_NET_EP, &msg).unwrap_or_default();
+            reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
         }
         x if x == PosixOp::NetPing as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
@@ -886,7 +886,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
             let mut req = msg;
             req.words[2] = 1;
-            match sys::ipc_call(SLOT_NET_EP, &req) {
+            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetPing {
                         pid,
@@ -1118,6 +1118,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         EventWaitItem { cap: SLOT_SVC_EP, kind: 1, user_data: 2, triggered_badge: 0 },
         EventWaitItem { cap: linux_ep, kind: 1, user_data: 3, triggered_badge: 0 },
     ];
+    corgos_servers::signal_daemon_ready();
 
     loop {
         let now = sys::clock_ns();

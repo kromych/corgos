@@ -21,8 +21,8 @@ use corgos_abi::ipc::EventWaitItem;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
-    read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -413,6 +413,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             triggered_badge: 0,
         },
     ];
+
+    signal_daemon_ready();
 
     loop {
         wait_items[0].triggered_badge = 0;

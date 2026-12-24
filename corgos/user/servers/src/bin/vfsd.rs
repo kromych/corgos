@@ -12,8 +12,9 @@
 //! - Loop-mounted ISO 9660 images mounted via `PosixOp::Mount` (read-only streaming reads)
 //!
 //! Limitations: single-threaded request loop with 64 KiB max IPC transfer per call;
-//! `/tmp` stores flat key-value files without subdirectories or metadata; and dirty
-//! ext2/3/4 blocks are flushed lazily after 500 ms of idle time or on explicit `Sync`.
+//! `/tmp` stores flat key-value files without subdirectories or metadata. Mutating ext2/3/4
+//! operations flush dirty blocks to the block driver synchronously before replying so
+//! acknowledged writes survive daemon crashes and kernel panics.
 
 #![no_std]
 #![no_main]
@@ -32,7 +33,10 @@ use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_servers::ext2::{mount_ipc_ext, Ext2Fs};
-use corgos_servers::{read_boot_config, SLOT_BLK_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP};
+use corgos_servers::{
+    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_BLK_EP, SLOT_SVC_EP,
+    SLOT_USB_BLK_EP,
+};
 use libcorgo::{heap, sys, uprintln};
 
 const VFS_SHM_MAX: usize = 65536;
@@ -79,7 +83,7 @@ fn query_blk_ep(ep: CapId) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
         tag: PosixOp::BlkInfo as u64,
         ..IpcMsg::default()
     };
-    let rep = sys::ipc_call(ep, &req).ok()?;
+    let rep = ipc_call_resilient(ep, &req).ok()?;
     let sectors = rep.words[0];
     if sectors == 0 {
         return None;
@@ -225,7 +229,7 @@ impl VfsState {
         req.words[1] = count;
         req.caps[0] = self.usb_shm_cap;
         req.cap_count = 1;
-        let rep = sys::ipc_call(SLOT_USB_BLK_EP, &req).map_err(|_| -EIO)?;
+        let rep = ipc_call_resilient(SLOT_USB_BLK_EP, &req).map_err(|_| -EIO)?;
         let rv = rep.words[0] as i64;
         if rv < 0 {
             Err(rv as i32)
@@ -657,7 +661,7 @@ impl VfsState {
                         Err(-ENOENT)
                     }
                 } else if let Some(fs) = self.ext2.as_mut() {
-                    match fs.resolve_path(path) {
+                    let op_res = match fs.resolve_path(path) {
                         Ok(_) => {
                             if (flags & O_TRUNC) != 0 {
                                 fs.truncate_file(path).map(|()| 0)
@@ -669,6 +673,11 @@ impl VfsState {
                             fs.create_file(path, mode).map(|_| 0)
                         }
                         Err(e) => Err(e),
+                    };
+                    if op_res.is_ok() && fs.device().has_dirty() {
+                        fs.device().flush_all().and(op_res)
+                    } else {
+                        op_res
                     }
                 } else {
                     Err(-ENOENT)
@@ -1010,7 +1019,10 @@ impl VfsState {
                             v[offset..offset + payload.len()].copy_from_slice(payload);
                             Ok(payload.len())
                         } else if let Some(fs) = self.ext2.as_mut() {
-                            fs.write_file(path, offset, payload)
+                            match fs.write_file(path, offset, payload) {
+                                Ok(n) => fs.device().flush_all().map(|()| n),
+                                Err(e) => Err(e),
+                            }
                         } else {
                             Err(-ENOENT)
                         };
@@ -1216,6 +1228,17 @@ impl VfsState {
 
             _ => reply.words[0] = (-ENOSYS as i64) as u64,
         }
+        // Flush any dirty ext2/3/4 metadata or data blocks synchronously before acknowledging
+        // mutating filesystem operations so acknowledged writes are not lost if `vfsd` crashes.
+        if (reply.words[0] as i64) >= 0 {
+            if let Some(ref fs) = self.ext2 {
+                if fs.device().has_dirty() {
+                    if let Err(e) = fs.device().flush_all() {
+                        reply.words[0] = (e as i64) as u64;
+                    }
+                }
+            }
+        }
         reply
     }
 }
@@ -1231,15 +1254,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut root_on_usb = false;
     let mut ext2 = mount_ipc_ext(SLOT_BLK_EP);
     if ext2.is_none() && has_usb_blk {
-        // Bootable USB flash fallback: wait briefly for `xhcid` to finish SCSI `READ CAPACITY`,
-        // then mount the GPT ext2 root partition directly off `SLOT_USB_BLK_EP`.
-        for _ in 0..15 {
-            if let Some(usb_fs) = mount_ipc_ext(SLOT_USB_BLK_EP) {
-                ext2 = Some(usb_fs);
-                root_on_usb = true;
-                break;
-            }
-            sys::thread_sleep_ns(100_000_000);
+        // `init` starts `vfsd` only after both `PrimaryBlk` and `Xhci` signaled readiness.
+        if let Some(usb_fs) = mount_ipc_ext(SLOT_USB_BLK_EP) {
+            ext2 = Some(usb_fs);
+            root_on_usb = true;
         }
     }
     if let Some(ref fs) = ext2 {
@@ -1292,6 +1310,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         user_data: 1,
         triggered_badge: 0,
     }];
+
+    signal_daemon_ready();
 
     loop {
         let is_dirty = st.ext2.as_ref().is_some_and(|fs| fs.device().has_dirty());

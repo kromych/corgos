@@ -269,6 +269,8 @@ def assemble_images(
     reuse_disk: bool = False,
     disk_img_override: Path | None = None,
     netconsole: str | None = None,
+    panic_reboot: bool = False,
+    test_resilience: bool = False,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -358,8 +360,10 @@ def assemble_images(
     rev = get_git_rev()
     wait_line = "wait_for_start = true\n" if gdb_wait else ""
     nc_line = f'netconsole = "{netconsole}"\n' if netconsole else ""
+    pr_line = "panic_reboot = true\n" if (panic_reboot or test_resilience) else ""
+    tr_line = "test_resilience = true\n" if test_resilience else ""
     (esp / cfg["boot_ini"]).write_text(
-        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}{nc_line}',
+        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}{nc_line}{pr_line}{tr_line}',
         encoding="utf-8",
     )
     return esp, ovmf, disk_img
@@ -390,6 +394,8 @@ def run_qemu(
     no_virtio_net: bool = False,
     usb_rootfs: bool = False,
     netconsole: str | None = None,
+    panic_reboot: bool = False,
+    test_resilience: bool = False,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -403,6 +409,8 @@ def run_qemu(
         reuse_disk=reuse_disk,
         disk_img_override=disk_img_override,
         netconsole=netconsole,
+        panic_reboot=panic_reboot,
+        test_resilience=test_resilience,
     )
 
     remote_kvm = kvm_host is not None
@@ -660,6 +668,8 @@ def main() -> int:
     parser.add_argument("--no-virtio-net", action="store_true", help="Omit virtio-net-pci (use USB NIC or loopback instead)")
     parser.add_argument("--usb-rootfs", action="store_true", help="Attach root ext2 disk over qemu-xhci + usb-storage instead of virtio-blk-pci")
     parser.add_argument("--netconsole", type=str, default=None, help="Stream kernel/console logs over UDP to IP:PORT (e.g. 10.0.2.2:16666)")
+    parser.add_argument("--panic-reboot", action="store_true", help="Reboot via hardware reset on kernel panic instead of exiting QEMU")
+    parser.add_argument("--test-resilience", action="store_true", help="Run automated live daemon-crash + kernel-panic reboot resilience test")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
@@ -673,7 +683,7 @@ def main() -> int:
     build_arch(args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2)
     if args.build_only:
         return 0
-    eff_timeout = args.timeout if (args.test or args.rc_cmd is not None or args.stdin_cmd is not None) else None
+    eff_timeout = args.timeout if (args.test or args.test_resilience or args.rc_cmd is not None or args.stdin_cmd is not None) else None
     return run_qemu(
         args.arch,
         args.accel,
@@ -699,6 +709,8 @@ def main() -> int:
         no_virtio_net=args.no_virtio_net,
         usb_rootfs=args.usb_rootfs,
         netconsole=args.netconsole,
+        panic_reboot=args.panic_reboot,
+        test_resilience=args.test_resilience,
     )
 
 

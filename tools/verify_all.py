@@ -158,7 +158,7 @@ def main() -> int:
             required_substrings=["[PASS]"],
         )
         run_step(
-            "4. Host Crates + 37-Proof Formal Verification Suite",
+            "4. Host Crates + 40-Proof Formal Verification Suite",
             [
                 "cargo",
                 "test",
@@ -176,7 +176,13 @@ def main() -> int:
                 "-p", "corgos_abi",
             ],
             required_substrings=[
-                "37 passed; 0 failed",
+                "40 passed; 0 failed",
+                "formal_model_daemon_supervision_dag_and_escalation ... ok",
+                "formal_model_reply_abort_on_server_death_no_deadlock ... ok",
+                "test_crash_record_crc_and_tamper_detection ... ok",
+                "test_disk_crash_record_roundtrip_and_format ... ok",
+                "test_dependency_ordered_startup ... ok",
+                "test_cascade_restart_and_storm_escalation ... ok",
                 "test_xps8970_xhci_dbc_gdbstub_rsp_session ... ok",
                 "test_nostd_rustls_tls13_over_smoltcp_tcp_end_to_end ... ok",
                 "test_pki_trust_store_mozilla_and_pem_parsing ... ok",
@@ -257,8 +263,50 @@ def main() -> int:
         ],
         ok_codes={0},
     )
+    x64_res_cmd = [
+        sys.executable, str(ROOT / "run.py"),
+        "-a", "x86_64", "--test-resilience", "--timeout", "45",
+        "--disk-img", str(ROOT / "target" / "verify-resilience-x86_64.img"),
+    ]
+    if args.kvm_host:
+        x64_res_cmd += ["--kvm-host", args.kvm_host]
+    run_step(
+        "8. Live Daemon Resilience & Durable Kernel Panic Reboot Test (x86-64-v3)",
+        x64_res_cmd,
+        required_substrings=[
+            "[init] Validated 5-daemon dependency DAG:",
+            "[RESILIENCE-TEST] PASS: vfsd recovered",
+            "[RESILIENCE-TEST] PASS: blkdevd recovered",
+            "[RESILIENCE-TEST] PASS: netd recovered",
+            "[RESILIENCE-TEST] PASS: seriald recovered",
+            "Recovered durable crash from previous boot:",
+            "Archived crash report",
+            "[RESILIENCE-TEST] ALL PASS",
+        ],
+        ok_codes={0, 15},
+    )
+    arm64_res_cmd = [
+        sys.executable, str(ROOT / "run.py"),
+        "-a", "aarch64", "--test-resilience", "--timeout", "45",
+        "--disk-img", str(ROOT / "target" / "verify-resilience-aarch64.img"),
+    ]
+    run_step(
+        "9. Live Daemon Resilience & Durable Kernel Panic Reboot Test (ARMv8.4-A)",
+        arm64_res_cmd,
+        required_substrings=[
+            "[init] Validated 5-daemon dependency DAG:",
+            "[RESILIENCE-TEST] PASS: vfsd recovered",
+            "[RESILIENCE-TEST] PASS: blkdevd recovered",
+            "[RESILIENCE-TEST] PASS: netd recovered",
+            "[RESILIENCE-TEST] PASS: seriald recovered",
+            "Recovered durable crash from previous boot:",
+            "Archived crash report",
+            "[RESILIENCE-TEST] ALL PASS",
+        ],
+        ok_codes={0},
+    )
     print("\n============================================================")
-    print("[ALL PASS] CorgOS limits+SAFETY, 7-target Clippy, formal (37/37), host tests (PKI/DHCP/DNS/SNTP/SSH-2/BZip2/Jail-Rlimits+FW/Profiler), live GDB/LLDB, and dual-arch SMP R/O PT + VirtIO-Console + UEFI RTC + stack profiler + jail rlimits/firewall + stresstest verified!")
+    print("[ALL PASS] CorgOS limits+SAFETY, 7-target Clippy, formal (40/40), host tests, live GDB/LLDB, dual-arch SMP R/O PT + POSIX + stresstest, and dual-arch daemon resilience + durable crash-event reboot recovery verified.")
     print("============================================================")
     return 0
 

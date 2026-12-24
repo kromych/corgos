@@ -28,8 +28,8 @@ use corgos_abi::posix::{PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
-    read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP, SLOT_VFS_EP,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP, SLOT_VFS_EP,
 };
 use corgos_usb::descriptors::{
     decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
@@ -963,6 +963,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::thread_set_affinity(cfg.target_cpu);
 
     if cfg.hw_present == 0 || cfg.bar_phys == 0 {
+        signal_daemon_ready();
         loop {
             let mut wi = [EventWaitItem {
                 cap: SLOT_SVC_EP,
@@ -1013,6 +1014,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         Ok(c) => c,
         Err(e) => {
             uprintln!("[xhcid] xHCI init failed (err={e})");
+            signal_daemon_ready();
             loop {
                 sys::thread_sleep_ns(1_000_000_000);
             }
@@ -1100,6 +1102,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     // Publish `/proc/usb` once `xhcid` is already serving `SLOT_SVC_EP` and becomes briefly idle,
     // avoiding any circular IPC wait when `vfsd` mounts a USB flash root filesystem from `xhcid`.
     let mut usb_published = false;
+    signal_daemon_ready();
 
     loop {
         for wi in wait_items.iter_mut().take(wait_count) {

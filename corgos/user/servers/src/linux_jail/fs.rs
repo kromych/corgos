@@ -106,7 +106,7 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
                 tag: PosixOp::NetInfo as u64,
                 ..IpcMsg::default()
             };
-            let rep = sys::ipc_call(SLOT_NET_EP, &req).unwrap_or_default();
+            let rep = crate::ipc_call_resilient(SLOT_NET_EP, &req).unwrap_or_default();
             let ip = (rep.words[0] as u32).to_be_bytes();
             let gw = (rep.words[5] as u32).to_be_bytes();
             let dns = ((rep.words[5] >> 32) as u32).to_be_bytes();
@@ -127,7 +127,7 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
                 tag: PosixOp::NetInfo as u64,
                 ..IpcMsg::default()
             };
-            let rep = sys::ipc_call(SLOT_NET_EP, &req).unwrap_or_default();
+            let rep = crate::ipc_call_resilient(SLOT_NET_EP, &req).unwrap_or_default();
             let dns = ((rep.words[5] >> 32) as u32).to_be_bytes();
             let d = if dns == [0, 0, 0, 0] { [10, 0, 2, 3] } else { dns };
             Some(format!("nameserver {}.{}.{}.{}\n", d[0], d[1], d[2], d[3]).into_bytes())
@@ -280,7 +280,7 @@ pub fn handle_linux_read(
                 req.words[2] = 0;
                 req.caps[0] = st.shm_data;
                 req.cap_count = 1;
-                match sys::ipc_call(SLOT_NET_EP, &req) {
+                match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                     Ok(r) if (r.words[0] as i64) >= 0 => {
                         let src_ip = r.words[1] as u32;
                         if jid != 0
@@ -342,7 +342,7 @@ pub fn handle_linux_read(
             req.words[1] = 1;
             req.caps[0] = st.shm_data;
             req.cap_count = 1;
-            match sys::ipc_call(serial_ep_for_tty(tty), &req) {
+            match crate::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let n = (r.words[0] as usize).min(tty_len);
                     let bytes = st.read_shm_data(n);
@@ -957,7 +957,7 @@ pub fn handle_linux_io_and_fds(
                             ..IpcMsg::default()
                         };
                         req.words[0] = sid as u64;
-                        sys::ipc_call(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
+                        crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
                     }
                 };
                 let revents = avail & (events | POLLERR | POLLHUP | POLLNVAL);

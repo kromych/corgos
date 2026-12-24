@@ -28,7 +28,8 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::{
-    read_boot_config, ServerBootConfig, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+    read_boot_config, signal_daemon_ready, ServerBootConfig, SLOT_HW_IRQ, SLOT_HW_REG,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
@@ -490,6 +491,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             triggered_badge: 0,
         },
     ];
+
+    signal_daemon_ready();
 
     loop {
         if sys::event_wait(&mut wait_items, 0).is_err() {
