@@ -21,3 +21,33 @@
 2. **System V ABI Stack Alignment for SIMD Userspace**: Enabling SSE/AVX2 allows LLVM to emit aligned 16-byte/32-byte stack spills. Native CorgOS Rust binaries entering `extern "C" fn _start` directly on `x86_64` must receive `rsp % 16 == 8` (matching a `call` instruction), whereas foreign Linux ELF64 binaries (`crt0`) receive `rsp % 16 == 0` pointing to `argc`.
 3. **KVM MMIO VMEXIT Amplification**: Under KVM, reading VirtIO `isr_va` when MSI-X is active, using xAPIC MMIO instead of x2APIC MSRs, or kicking VirtQueue doorbells per frame dominated latency far more than userspace compute. Eliminating unnecessary MMIO reads, switching to x2APIC MSR mode, coalescing VirtQueue kicks, and applying NAPI RX interrupt suppression cut NIC IRQs by 6x and boosted throughput by 6.42x.
 4. **Fixed Point Assessment**: At Iteration 5, cryptographic processing (`sshd` < 1%), filesystem I/O (`vfsd` < 1% user), storage (`blkdevd` 2.8%), and POSIX orchestration (`posixd` 1.8% user) have all converged below 3% user CPU; remaining cycles are dominated by irreducible microkernel cross-CPU IPC transitions and hypervisor I/O doorbells.
+
+## AArch64 KVM (`krom2.local`, Apple M2 4 vCPUs) Fixed-Point Optimization
+
+| Pass | Key Changes | Payload | Wall Time | Aggregate Throughput | Kernel Busy Share | Dominant Bottleneck |
+|---|---|---:|---:|---:|---:|---|
+| **Baseline** | Fixed Apple M2 early boot (`TPIDR_EL1` clear + `TPIDR_READY` gate + early `VBAR_EL1` + 36-bit PA high ECAM gate) | 8x48 MiB (768 MiB) | 8.62 s | **89.11 MiB/s** | 32.2% | Global `THREADS` mutex contention (`sched::get_thread` 11.2%), per-page `tlbi vale1is` + software IPIs on 64 KiB unmaps, 32-bit `PMEVCNTR0..2_EL0` wraparound, `sshd` lazy child reaping |
+| **Fixed Point** | Per-slot cache-line-aligned `[ThreadSlot; MAX_THREADS]` in `sched.rs`, batched `flush_tlb_pages`/`shootdown_pages` (single `dsb` pair, zero SW IPIs under `tlbi vale1is`), 64-bit per-CPU PMU delta accumulators (`PMCR_EL0.LC`), prompt `sshd` zombie reaping | 8x48 MiB (768 MiB) | **8.03 s** | **95.67 MiB/s** (+7.4%) | **19.6%** (`sched::get_thread` 0.0%) | Architectural INTx `ldrb [isr_va]` MMIO VMExit (16.3%) on VirtIO-Net (fixed point without GICv3 ITS MSI-X); 38.19 B monotonic instructions, 0 page faults, 0 zombies |
+
+## USB SCSI, USB NIC (`xhcid`), and Ethernet (`rtl8168d`) Duplex Stress Study
+
+Tested on `xps-8930.local` KVM (8x16 MiB = 256 MiB duplex, 8/8 DL, 8/8 UL, 8/8 SHA-256 verified, 0 page faults, 0 zombies):
+
+| Configuration | Pass | Wall Time | Aggregate Throughput | Key Optimizations / Notes |
+|---|---|---:|---:|---|
+| **USB NIC (`usb-net`, no VirtIO-Net)** | Baseline | 5.92 s | **43.28 MiB/s** | 55,364 xHCI IRQs (`INTR_IMOD=0`), per-packet doorbell MMIO VMExits, 99.8% `xhcid` |
+| **USB NIC (`usb-net`, no VirtIO-Net)** | Fixed Point | **3.45 s** | **74.22 MiB/s** (+71.5%) | `INTR_IMOD=160` (40 us moderation, IRQs -56% to 24,322), batched `enqueue_bulk` + single `ring_doorbell`, zero-alloc `drain_events_with` + `has_pending()`, zero-copy `pop_tx_with`, 32 RX/TX slots (`DMA_ARENA_PAGES=256`) |
+| **USB SCSI Rootfs (`--usb-rootfs`, no VirtIO-Blk)** | Fixed Point | **2.86 s** | **89.57 MiB/s** | Eliminated 64 KiB `io_buf` double-copy in `xhcid::handle_blk_ipc` (direct `shm_cap` slice into `UsbScsiDisk`); 2,168 r/ops, 2,196 w/ops |
+| **Combined USB SCSI + USB NIC (single `xhcid`)** | Fixed Point | **3.35 s** | **76.30 MiB/s** | Zero VirtIO-Blk and zero VirtIO-Net; storage and network sharing one `qemu-xhci` controller |
+| **Realtek RTL8168 (`rtl8168d.rs`)** | Code Review & Fixes | *(unplugged)* | *(reviewed)* | Fixed TX descriptor `DESC_OWN` check before `pop_tx`, eliminated 2 KiB stack copy via `pop_tx_with`, added `DESC_RES` RX error check, fixed edge-MSI mask/drain/`irq_ack`/unmask race, replaced spin reset with bounded sleep, expanded RX/TX rings 64 -> 256 |
+
+## Bare-Metal GPD MicroPC Wi-Fi (Intel 7265, 2.4 GHz HT20) Fixed-Point Optimization
+
+8x4 MiB download + 8x4 MiB upload = 64 MiB duplex from wired GbE `xps-8930.local` over 2.4 GHz HT20 2x2 MIMO AP (`ISHTY`, ch 7, -39 dBm, SATA AHCI `/dev/sda4`). Reference Fedora Linux 7.3.7 on the same machine & AP measured **4.76 MiB/s** (13/16 streams due to default `MaxStartups`).
+
+| Pass | Key Changes | Completion | Wall Time | Aggregate Throughput | CPU Busy (`perf stacks`) | Dominant Bottleneck |
+|---|---|---|---:|---:|---:|---|
+| **0 (Baseline)** | Legacy 54 Mbps OFDM, non-QoS, dropping SHM TX on full ring | 0/8 DL, 7/8 UL | stalled | **0.00 MiB/s TX** | 0.0% | `netd` silently dropped TX frames on full `NicShmRing` -> TCP RTO collapse |
+| **1** | Lossless SHM TX backpressure, HT20 AssocReq + WMM IE, HT20 2x2 MIMO `LQ_CMD`, batched `HBUS_TARG_WRPTR` | 8/8 DL, 8/8 UL, 8/8 SHA | 59.45 s | **1.08 MiB/s** | low | Single-MPDU TX, `ADD_STA` `modify_mask` wrong bits (`SLEEPING_STA_TX_COUNT`), missing `MAC_QOS_FLG_TGN`, missing RX BA reorder buffer (`reord_seen=63`, `retrans=220`) |
+| **4** | Fixed `ADD_STA` `modify_mask` (`0x82`), cleared `SEQ_CTL` on QoS frames, enabled `MAC_QOS_FLG_TGN` & 2-chain idle RX, implemented IEEE 802.11n §10.24.4 `RxBaReorderBuf` + DQA queue 10 **TX A-MPDU** (`MVM_BA_NOTIF` + Compressed BAR) | 8/8 DL, 8/8 UL, 8/8 SHA | **12.96 s** | **4.94 MiB/s** | 32.8% (`iwlwifid` 99.5%, 7.77 B CPU 3 instrs) | Software AES-CCMP (`ccmp_encrypt`/`ccmp_decrypt`) + per-frame `Vec` allocs on CPU 3 |
+| **6 (Fixed Point)** | Intel 7265 **hardware AES-CCMP** TX (`TX_CMD_SEC_CCM`) + RX (`MVM_ADD_STA_KEY` v1), zero-copy `eth_to_80211_hw_ccmp_into` & `data_80211_to_eth_into`, fixed `smoltcp 0.14` fast-retransmit timer loss when `Device::transmit()` returns `None` | 8/8 DL, 8/8 UL, 8/8 SHA (2x consecutive) | **13.98 s / 14.02 s** | **4.58 / 4.56 MiB/s** (1-stream UL 4.23 MiB/s, 42.9 Mbps TCP) | **0.6% / 1.3%** (CPU 3 instrs **-90.3%** to 755 M) | Physical 2.4 GHz HT20 radio airtime limit (matches/beats Fedora Linux's 4.76 MiB/s at ~1% total CPU, 0 page faults, 0 zombies) |

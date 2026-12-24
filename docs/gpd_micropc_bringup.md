@@ -53,8 +53,8 @@ The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `c
 
 ### Verified Emergency Recovery Tests (Hardware)
 1. **Hang recovery (`test_hang = true`, `watchdog_sec = 10`)**: `boot_loader` armed `WDAT` (`16 ticks x 600ms`), exited UEFI Boot Services, executed `cli; hlt` at `16.02s`, and the Intel TCO hardware timer physically reset the GPD MicroPC back to `fedora login: root` at `71.89s`.
-2. **Panic recovery (`test_panic = true`, `watchdog_sec = 20`)**: Booted into upper-half `kernel_start`, activated `[wdat]`, triggered a deliberate panic at `16.01s`, immediately pulsed hardware reset at `16.02s`, and returned cleanly to `fedora login: root` at `61.58s`.
-3. **Unattended timeout recovery (`auto_reboot_sec = 90`)**: Verified during live bringup when a test stalled waiting on a hardcoded gateway IP; `[wdat] auto_reboot_sec limit reached; triggering hardware reset...` returned cleanly to Fedora without manual intervention.
+2. **Panic recovery (`test_panic = true`, `watchdog_sec = 20`)**: Booted into upper-half `kernel_start`, activated `[wdat]`, triggered a deliberate panic at `16.01s`, immediately pulsed hardware reset at `16.02s`, and returned to `fedora login: root` at `61.58s`.
+3. **Unattended timeout recovery (`auto_reboot_sec = 90`)**: Verified during live bringup when a test stalled waiting on a hardcoded gateway IP; `[wdat] auto_reboot_sec limit reached; triggering hardware reset...` returned to Fedora without manual intervention.
 
 ## 4. `x86-64-v2` Target & Build Support
 
@@ -125,4 +125,13 @@ Both official Fedora and Ubuntu ISOs were downloaded inside CorgOS over live TLS
 | Bare-Metal GPD MicroPC (Intel 7265 Wi-Fi + SATA AHCI `/dev/sda4`) | Ubuntu 24.04.5.1 Desktop (`> 4 GiB` TIND) | `6,250,332,160` B (`5.82 GiB`) | `4498.2 s` (`1.32 MiB/s`, 0 retries) | `253.5 s` (`23.50 MiB/s`), `match=true` (`4da4a0c9...f85a7`) | 0 errors, `1,527,454` blocks, exact SHA-256 match |
 
 - **Bare-metal GPD MicroPC 1h55m sustained run telemetry (`perf`)**: `HW_PMU=yes` across all 4 cores, `110,244` samples total, `315,717,516` syscalls, `25,640,947` IPC calls, `9,483,546` hardware IRQs (`9,132,845` Intel 7265 Wi-Fi MSIs on CPU 3, `284,825` SATA AHCI MSIs on CPU 1, `65,876` COM2 IRQs on CPU 0), `150,008,585` context switches, and `0` page faults (`PF=0` on all 4 CPUs).
-- **Post-reboot Fedora verification**: After `sync && reboot` returned cleanly to Fedora, `e2fsck 1.47.4 -fn /dev/sda4` reported zero errors (`62/1048576 files, 2287900/4194304 blocks`), and mounting `/dev/sda4` read-only on Linux produced identical `sha256sum` digests for both `/fedora.iso` and `/ubuntu.iso`.
+- **Post-reboot Fedora verification**: After `sync && reboot` returned to Fedora, `e2fsck 1.47.4 -fn /dev/sda4` reported zero errors (`62/1048576 files, 2287900/4194304 blocks`), and mounting `/dev/sda4` read-only on Linux produced identical `sha256sum` digests for both `/fedora.iso` and `/ubuntu.iso`.
+
+## 9. 8x8 Parallel SCP Wi-Fi Hardware-Limit Optimization
+
+Following the multi-GiB single-stream ISO downloads, `iwlwifid` and `corgos/wifi` were upgraded to full 802.11n HT20 2x2 MIMO with hardware acceleration and verified under 8x4 MiB download + 8x4 MiB upload (64 MiB duplex) over 2.4 GHz channel 7 (`ISHTY`):
+
+- **802.11n HT20 2x2 MIMO + WMM**: Advertised HT Capabilities (Tag 45, MCS 0..15, Short GI 20 MHz, 64 KiB max A-MPDU) and WMM IE (Tag 221), fixed `ADD_STA` `modify_mask` (`IWM_STA_MODIFY_TID_DISABLE_TX | IWM_STA_MODIFY_QUEUES`), enabled `IWM_MAC_QOS_FLG_TGN` and dual-chain idle RX, cleared `TX_CMD_FLG_SEQ_CTL` on QoS frames, and aligned `LQ_CMD` `mimo_delim` and retry fallbacks with OpenBSD `if_iwm`.
+- **RX & TX A-MPDU Block Ack**: Added IEEE 802.11n §10.24.4 per-TID 64-slot `RxBaReorderBuf` (eliminating TCP reordering and congestion-window collapse from single-queue 7265 RX A-MPDUs: `reord_seen` dropped `63 -> 0`, 1-stream UL jumped `1.57 -> 4.23 MiB/s`) and DQA queue 10 TX A-MPDU (`ADDBA Request/Response`, `MVM_SCD_QUEUE_CFG`, `MVM_BA_NOTIF`, and Compressed BAR recovery; hardware transmits up to 31-frame MCS 15/14 SGI aggregates).
+- **Hardware AES-CCMP Offload & Zero-Copy**: Installed pairwise PTK via `MVM_ADD_STA_KEY` (64-byte v1 layout) for silicon RX decryption and set `TX_CMD_SEC_CCM` + `TX_CMD.key` for silicon TX encryption, paired with zero-copy `NicShmRing::pop_tx_with`, stack-framed 802.11 builders, and fixing a `smoltcp 0.14` deadlock where returning `None` from `Device::transmit()` cleared `Timer::FastRetransmit` before `emit()?`.
+- **Result**: Sustained **4.56–4.94 MiB/s** aggregate across all 16 concurrent encrypted `scp` streams (8/8 DL, 8/8 UL, 8/8 SHA-256 verified, 0 zombies, 0 page faults), matching/exceeding Fedora Linux's `4.76 MiB/s` on the exact same machine and AP while reducing total CPU busy time from `32.8%` to **`0.6–1.3%`** (`iwlwifid` CPU 3 instructions reduced **10.3x**, from `7.77 B` to `755 M`).

@@ -152,6 +152,10 @@ impl Device for VirtEthDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        // Always succeed inside `smoltcp::Interface::poll`: returning `None` triggers
+        // `EgressError::Exhausted` after `smoltcp 0.14` has already cleared `Timer::FastRetransmit`
+        // and `pending_fast_retransmit`, which can permanently stall a TCP socket. Lossless TX
+        // backpressure is enforced in `netd` between `poll()` calls instead.
         Some(VirtTxToken(
             &mut self.tx_queue,
             &mut self.free_frames,
@@ -163,7 +167,7 @@ impl Device for VirtEthDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.mtu;
-        caps.max_burst_size = Some(128);
+        caps.max_burst_size = Some(64);
         if self.rx_csum_offload {
             let mut cs = ChecksumCapabilities::default();
             cs.ipv4 = Checksum::Tx;

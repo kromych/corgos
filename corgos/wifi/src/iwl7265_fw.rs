@@ -211,6 +211,7 @@ pub const fn fh_mem_cbbc_queue(q: u32) -> u32 {
 pub const DQA_CMD_QUEUE: u32 = 0;
 pub const DQA_AUX_QUEUE: u32 = 1;
 pub const DQA_DATA_BE_QUEUE: u32 = 5;
+pub const DQA_AGG_TID0_QUEUE: u32 = 10; // IWM_DQA_MIN_DATA_QUEUE (TID 0 TX A-MPDU)
 pub const LEGACY_CMD_QUEUE: u32 = 9;
 pub const LEGACY_AUX_QUEUE: u32 = 15;
 pub const LEGACY_DATA_BE_QUEUE: u32 = 0;
@@ -253,6 +254,7 @@ pub const MVM_BT_CONFIG: u8 = 0x9B;
 pub const MVM_MAC_PM_POWER_TABLE: u8 = 0xA9;
 pub const MVM_REPLY_RX_PHY_CMD: u8 = 0xC0;
 pub const MVM_REPLY_RX_MPDU_CMD: u8 = 0xC1;
+pub const MVM_BA_NOTIF: u8 = 0xC5;
 pub const MVM_MCC_UPDATE_CMD: u8 = 0xC8;
 pub const MVM_MCAST_FILTER_CMD: u8 = 0xD0;
 pub const MVM_REPLY_SF_CFG_CMD: u8 = 0xD1;
@@ -284,6 +286,13 @@ pub const MAC_FILTER_IN_BEACON: u32 = 1 << 6;
 
 pub const RX_MPDU_RES_STATUS_CRC_OK: u32 = 1 << 0;
 pub const RX_MPDU_RES_STATUS_OVERRUN_OK: u32 = 1 << 1;
+pub const RX_MPDU_RES_STATUS_MIC_OK: u32 = 1 << 6;
+pub const RX_MPDU_RES_STATUS_SEC_ENC_MSK: u32 = 7 << 8;
+pub const RX_MPDU_RES_STATUS_SEC_CCM_ENC: u32 = 2 << 8;
+pub const RX_MPDU_RES_STATUS_DEC_DONE: u32 = 1 << 11;
+
+pub const TX_CMD_SEC_CCM: u8 = 0x02;
+pub const IWM_UCODE_TLV_API_TKIP_MIC_KEYS: u32 = 29;
 
 /// One loadable firmware section extracted from `iwlwifi-7265D-29.ucode`.
 #[derive(Debug, Clone)]
@@ -310,6 +319,7 @@ pub struct ParsedIwlFirmware<'a> {
     pub dqa_support: bool,
     pub lar_support: bool,
     pub mcc_v2: bool,
+    pub tkip_mic_keys: bool,
     pub n_scan_channels: usize,
     pub init_calib: DefCalib,
     pub rt_calib: DefCalib,
@@ -345,6 +355,7 @@ pub fn parse_tlv_firmware(bytes: &[u8]) -> Option<ParsedIwlFirmware<'_>> {
     let mut dqa_support = false;
     let mut lar_support = false;
     let mut mcc_v2 = false;
+    let mut tkip_mic_keys = false;
     let mut n_scan_channels = 40usize;
     let mut init_calib = DefCalib::default();
     let mut rt_calib = DefCalib::default();
@@ -415,6 +426,9 @@ pub fn parse_tlv_firmware(bytes: &[u8]) -> Option<ParsedIwlFirmware<'_>> {
                 if bit_in_tlv_set(idx, flg, IWL_UCODE_TLV_API_WIFI_MCC_UPDATE) {
                     mcc_v2 = true;
                 }
+                if bit_in_tlv_set(idx, flg, IWM_UCODE_TLV_API_TKIP_MIC_KEYS) {
+                    tkip_mic_keys = true;
+                }
             }
             IWL_UCODE_TLV_ENABLED_CAPABILITIES if tlv_len >= 8 => {
                 let idx = r32(body, 0);
@@ -448,6 +462,7 @@ pub fn parse_tlv_firmware(bytes: &[u8]) -> Option<ParsedIwlFirmware<'_>> {
         dqa_support,
         lar_support,
         mcc_v2,
+        tkip_mic_keys,
         n_scan_channels,
         init_calib,
         rt_calib,
@@ -557,46 +572,112 @@ pub fn build_mac_power_cmd(mac_id: u32, keep_alive_secs: u16) -> Vec<u8> {
 }
 
 /// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) populating the firmware TX rate-scaling retry table
-/// for `sta_id` in descending OFDM order (54 -> 6 Mbps) with 2.4 GHz CCK fallback.
-pub fn build_lq_cmd(sta_id: u8, is_5ghz: bool, tx_chains: u32) -> Vec<u8> {
-    const ANT_A_MSK: u32 = 1 << 14;
+/// for `sta_id`. Matches OpenBSD `iwm_set_rate_table`: when `use_ht` is true, populates
+/// descending 802.11n HT20 2x2 MIMO (MCS 15..8, SGI on first two attempts) followed directly
+/// by legacy OFDM/CCK fallback without mixing MIMO and SISO HT entries; enables hardware TX
+/// A-MPDU aggregation (`agg_frame_cnt_limit = 63`) in HT mode.
+pub fn build_lq_cmd_ex(sta_id: u8, is_5ghz: bool, tx_chains: u32, use_ht: bool) -> Vec<u8> {
+    const HT_MSK: u32 = 1 << 8;
     const CCK_MSK: u32 = 1 << 9;
+    const SGI_MSK: u32 = 1 << 13;
+    const ANT_A_MSK: u32 = 1 << 14;
+    const ANT_AB_MSK: u32 = 3 << 14;
     // 802.11a/g OFDM PLCPs (54, 48, 36, 24, 18, 12, 9, 6 Mbps)
     const OFDM_PLCPS: [u32; 8] = [3, 1, 11, 9, 7, 5, 15, 13];
     // 802.11b CCK PLCPs (11, 5.5, 2, 1 Mbps)
     const CCK_PLCPS: [u32; 4] = [110, 55, 20, 10];
 
+    let mimo = (tx_chains & 0x3) == 0x3;
     let mut b = vec![0u8; 88];
     b[0] = sta_id;
+    // `mimo_delim` (offset 5): index of first non-MIMO entry separating leading MIMO entries.
+    b[5] = if use_ht && mimo { 9 } else { 0 };
     b[6] = 1; // single_stream_ant_msk = ANT_A
     b[7] = (tx_chains as u8 & 0x3).max(1); // dual_stream_ant_msk
-    // `initial_rate_index[4]` at 8..12 = 0 (start at 54 Mbps OFDM)
+    // `initial_rate_index[4]` at 8..12 = 0 (start at highest entry in `rs_table`)
     b[12..14].copy_from_slice(&4000u16.to_le_bytes()); // agg_time_limit (4 ms)
     b[14] = 3; // agg_disable_start_th
-    b[15] = 1; // agg_frame_cnt_limit = 1 (non-aggregated)
+    b[15] = if use_ht { 0x3F } else { 1 }; // agg_frame_cnt_limit (63 for HT A-MPDU)
 
     let mut rs = [0u32; 16];
     let mut idx = 0usize;
-    for &p in &OFDM_PLCPS {
-        rs[idx] = p | ANT_A_MSK;
-        idx += 1;
-    }
-    if !is_5ghz {
-        for &p in &CCK_PLCPS {
-            rs[idx] = p | CCK_MSK | ANT_A_MSK;
+    let lowest_basic = if is_5ghz {
+        13 | ANT_A_MSK // 6 Mbps OFDM
+    } else {
+        10 | CCK_MSK | ANT_A_MSK // 1 Mbps CCK
+    };
+    if use_ht {
+        if mimo {
+            // Descending 802.11n HT20 2x2 MIMO (SGI on first two attempts per OpenBSD `iwm_set_rate_table`),
+            // transitioning at `mimo_delim = 9` to legacy OFDM/CCK fallback.
+            rs = [
+                15 | HT_MSK | SGI_MSK | ANT_AB_MSK,
+                14 | HT_MSK | SGI_MSK | ANT_AB_MSK,
+                15 | HT_MSK | ANT_AB_MSK,
+                14 | HT_MSK | ANT_AB_MSK,
+                13 | HT_MSK | ANT_AB_MSK,
+                12 | HT_MSK | ANT_AB_MSK,
+                11 | HT_MSK | ANT_AB_MSK,
+                10 | HT_MSK | ANT_AB_MSK,
+                8 | HT_MSK | ANT_AB_MSK,
+                9 | ANT_A_MSK,  // 24 Mbps OFDM
+                7 | ANT_A_MSK,  // 18 Mbps OFDM
+                5 | ANT_A_MSK,  // 12 Mbps OFDM
+                15 | ANT_A_MSK, // 9 Mbps OFDM
+                13 | ANT_A_MSK, // 6 Mbps OFDM
+                lowest_basic,
+                lowest_basic,
+            ];
+            idx = 16;
+        } else {
+            rs = [
+                7 | HT_MSK | SGI_MSK | ANT_A_MSK,
+                6 | HT_MSK | SGI_MSK | ANT_A_MSK,
+                7 | HT_MSK | ANT_A_MSK,
+                6 | HT_MSK | ANT_A_MSK,
+                5 | HT_MSK | ANT_A_MSK,
+                4 | HT_MSK | ANT_A_MSK,
+                3 | HT_MSK | ANT_A_MSK,
+                2 | HT_MSK | ANT_A_MSK,
+                1 | HT_MSK | ANT_A_MSK,
+                HT_MSK | ANT_A_MSK, // MCS 0
+                9 | ANT_A_MSK,  // 24 Mbps OFDM
+                7 | ANT_A_MSK,  // 18 Mbps OFDM
+                5 | ANT_A_MSK,  // 12 Mbps OFDM
+                13 | ANT_A_MSK, // 6 Mbps OFDM
+                lowest_basic,
+                lowest_basic,
+            ];
+            idx = 16;
+        }
+    } else {
+        for &p in &OFDM_PLCPS {
+            rs[idx] = p | ANT_A_MSK;
+            idx += 1;
+        }
+        if !is_5ghz {
+            for &p in &CCK_PLCPS {
+                rs[idx] = p | CCK_MSK | ANT_A_MSK;
+                idx += 1;
+            }
+        }
+        let lowest = rs[idx - 1];
+        while idx < 16 {
+            rs[idx] = lowest;
             idx += 1;
         }
     }
-    let lowest = rs[idx - 1];
-    while idx < 16 {
-        rs[idx] = lowest;
-        idx += 1;
-    }
+    let _ = idx;
     for (i, &entry) in rs.iter().enumerate() {
         let off = 20 + i * 4;
         b[off..off + 4].copy_from_slice(&entry.to_le_bytes());
     }
     b
+}
+
+/// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) in legacy OFDM/CCK mode.
+pub fn build_lq_cmd(sta_id: u8, is_5ghz: bool, tx_chains: u32) -> Vec<u8> {
+    build_lq_cmd_ex(sta_id, is_5ghz, tx_chains, false)
 }
 
 /// Build an MVM `TX_ANT_CONFIGURATION_CMD` (`0x98`, 4 bytes).
@@ -618,13 +699,16 @@ pub fn build_dqa_enable_cmd(cmd_queue: u32) -> Vec<u8> {
     cmd_queue.to_le_bytes().to_vec()
 }
 
-/// Build an MVM `SCD_QUEUE_CFG` (`0x1D`, 12 bytes) command enabling or disabling a DQA TX queue.
-pub fn build_scd_txq_cfg_cmd(
+/// Build an MVM `SCD_QUEUE_CFG` (`0x1D`, 12 bytes) command enabling/disabling a DQA TX queue,
+/// supporting both non-aggregated queues and TX A-MPDU aggregation queues (`aggregate = true`).
+pub fn build_scd_txq_cfg_cmd_ex(
     sta_id: u8,
     tid: u8,
     scd_queue: u8,
     enable: bool,
+    aggregate: bool,
     tx_fifo: u8,
+    ssn: u16,
 ) -> Vec<u8> {
     let mut b = vec![0u8; 12];
     b[0] = 0; // token
@@ -632,10 +716,22 @@ pub fn build_scd_txq_cfg_cmd(
     b[2] = tid;
     b[3] = scd_queue;
     b[4] = u8::from(enable);
-    b[5] = 0; // aggregate = false
+    b[5] = u8::from(aggregate);
     b[6] = tx_fifo;
     b[7] = SCD_FRAME_LIMIT as u8;
+    b[8..10].copy_from_slice(&(ssn & 0x0FFF).to_le_bytes());
     b
+}
+
+/// Build an MVM `SCD_QUEUE_CFG` (`0x1D`, 12 bytes) command for a non-aggregated DQA TX queue.
+pub fn build_scd_txq_cfg_cmd(
+    sta_id: u8,
+    tid: u8,
+    scd_queue: u8,
+    enable: bool,
+    tx_fifo: u8,
+) -> Vec<u8> {
+    build_scd_txq_cfg_cmd_ex(sta_id, tid, scd_queue, enable, false, tx_fifo, 0)
 }
 
 /// Build an MVM `POWER_TABLE_CMD` (`0x77`, 4 bytes) keeping radio awake (`flags = 0`).
@@ -703,8 +799,11 @@ pub fn build_phy_context_cmd(
     b[18] = 0; // 20 MHz
     b[19] = 0; // CTRL_POS_1_BELOW
     // `txchain_info`: valid TX antenna bitmask; `rxchain_info`: valid<<1 | idle<<10 | active<<12
+    // Keep both RX chains active during idle (`idle == active == 2` on 2x2 MIMO), matching OpenBSD
+    // `iwm_run()`, so incoming MIMO A-MPDU preambles never drop their leading subframes.
     let tx_val = tx_chains & 0x7;
-    let rx_val = ((rx_chains & 0x7) << 1) | (1 << 10) | (1 << 12);
+    let rx_active = (rx_chains & 0x7).count_ones().clamp(1, 2);
+    let rx_val = ((rx_chains & 0x7) << 1) | (rx_active << 10) | (rx_active << 12);
     b[20..24].copy_from_slice(&tx_val.to_le_bytes());
     b[24..28].copy_from_slice(&rx_val.to_le_bytes());
     b
@@ -843,6 +942,7 @@ pub struct MacContextCfg {
     pub node_mac: [u8; 6],
     pub bssid: [u8; 6],
     pub associated: bool,
+    pub has_ht: bool,
     pub aid: u16,
     pub beacon_interval: u16,
     pub scan_listen: bool,
@@ -874,6 +974,12 @@ pub fn build_mac_context_cmd(cfg: MacContextCfg) -> Vec<u8> {
         filter_flags |= MAC_FILTER_IN_CONTROL_AND_MGMT;
     }
     b[52..56].copy_from_slice(&filter_flags.to_le_bytes());
+
+    // `qos_flags` at offset 56: enable WMM EDCA (`1 << 0`) and 802.11n HT (`1 << 1`, TGN) once associated.
+    if cfg.associated {
+        let qos_flags: u32 = 1 | if cfg.has_ht { 1 << 1 } else { 0 };
+        b[56..60].copy_from_slice(&qos_flags.to_le_bytes());
+    }
 
     // Populate default EDCA parameters for TX FIFOs 0..4 (BK=0, BE=1, VI=2, VO=3) at offset 60.
     let edca: [(u16, u16, u8, u16); 4] = [
@@ -907,6 +1013,51 @@ pub fn build_mac_context_cmd(cfg: MacContextCfg) -> Vec<u8> {
     b
 }
 
+/// Build an MVM `ADD_STA` (`0x18`, 44 bytes, v7 layout) command with explicit HT/MIMO flags,
+/// `tid_disable_tx` bitmask (`0xFFFF` = no TX A-MPDU, `!(1<<tid)` = TX A-MPDU on `tid`), and `assoc_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_add_sta_ht_cmd(
+    sta_id: u8,
+    mac_id: u32,
+    addr: [u8; 6],
+    tfd_queue_msk: u32,
+    tid_disable_tx: u16,
+    assoc_id: u16,
+    use_ht: bool,
+    mimo_2x2: bool,
+    update: bool,
+) -> Vec<u8> {
+    let mut b = vec![0u8; 44];
+    b[0] = u8::from(update); // add_modify: 0=ADD, 1=MODIFY
+    b[1] = 0; // awake_acs
+    b[2..4].copy_from_slice(&tid_disable_tx.to_le_bytes());
+    b[4..8].copy_from_slice(&mac_id.to_le_bytes());
+    if !update {
+        b[8..14].copy_from_slice(&addr);
+    }
+    b[16] = sta_id;
+    let mut flags: u32 = 0;
+    let mut mask: u32 = (0x3 << 26) | (0x3 << 28); // FAT_EN_MSK | MIMO_EN_MSK
+    if update {
+        // Exact `IWM_STA_MODIFY_*` bitmasks (`if_iwmreg.h`):
+        // TID_DISABLE_TX (`1 << 1`) | QUEUES (`1 << 7`).
+        b[17] = (1 << 1) | (1 << 7);
+        if use_ht {
+            // MAX_AGG_SIZE_64K (`3 << 19`) | AGG_MPDU_DENS_4US (`5 << 23`) | FAT_EN_20MHZ (`0 << 26`)
+            mask |= (0x7 << 19) | (0x7 << 23);
+            flags |= (3 << 19) | (5 << 23);
+            if mimo_2x2 {
+                flags |= 1 << 28; // IWM_STA_FLG_MIMO_EN_MIMO2
+            }
+        }
+    }
+    b[20..24].copy_from_slice(&flags.to_le_bytes());
+    b[24..28].copy_from_slice(&mask.to_le_bytes());
+    b[36..38].copy_from_slice(&(assoc_id & 0x07FF).to_le_bytes());
+    b[40..44].copy_from_slice(&tfd_queue_msk.to_le_bytes());
+    b
+}
+
 /// Build an MVM `ADD_STA` (`0x18`, 44 bytes, v7 layout) command.
 pub fn build_add_sta_cmd(
     sta_id: u8,
@@ -915,19 +1066,49 @@ pub fn build_add_sta_cmd(
     tfd_queue_msk: u32,
     update: bool,
 ) -> Vec<u8> {
+    build_add_sta_ht_cmd(sta_id, mac_id, addr, tfd_queue_msk, 0xFFFF, 0, true, true, update)
+}
+
+/// Build an MVM `ADD_STA` MODIFY command registering (`add = true`) or removing (`add = false`)
+/// an RX Immediate Block Ack (A-MPDU) session on `tid` starting at sequence number `ssn`.
+pub fn build_add_sta_rx_ba_cmd(
+    sta_id: u8,
+    mac_id: u32,
+    tid: u8,
+    ssn: u16,
+    add: bool,
+) -> Vec<u8> {
     let mut b = vec![0u8; 44];
-    b[0] = u8::from(update); // add_modify: 0=ADD, 1=MODIFY
-    b[1] = 0; // awake_acs
-    b[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes()); // tid_disable_tx (no AMPDU)
+    b[0] = 1; // MODIFY
     b[4..8].copy_from_slice(&mac_id.to_le_bytes());
-    if !update {
-        b[8..14].copy_from_slice(&addr);
-    }
     b[16] = sta_id;
-    if update {
-        b[17] = (1 << 5) | (1 << 6); // MODIFY_QUEUES | MODIFY_TID_DISABLE_TX
+    if add {
+        b[17] = 1 << 3; // STA_MODIFY_ADD_BA_TID
+        b[28] = tid & 0x0F;
+        b[30..32].copy_from_slice(&(ssn & 0x0FFF).to_le_bytes());
+    } else {
+        b[17] = 1 << 4; // STA_MODIFY_REMOVE_BA_TID
+        b[29] = tid & 0x0F;
     }
-    b[40..44].copy_from_slice(&tfd_queue_msk.to_le_bytes());
+    b
+}
+
+/// Build an MVM `ADD_STA_KEY` (`0x17`, 64 B v1 or 76 B v2) command installing a 16-byte
+/// unicast AES-CCMP pairwise temporal key (`tk`) into Intel 7265 hardware crypto storage.
+pub fn build_add_sta_key_ccmp_cmd(
+    sta_id: u8,
+    key_id: u8,
+    tk: &[u8; 16],
+    v2_layout: bool,
+) -> Vec<u8> {
+    // `struct iwm_add_sta_key_common` (52 bytes) + 12 bytes (v1) or 24 bytes (v2).
+    let mut b = vec![0u8; if v2_layout { 76 } else { 64 }];
+    b[0] = sta_id;
+    b[1] = 0; // key_offset = 0 (unicast PTK slot)
+    // IWM_STA_KEY_FLG_CCM (2) | IWM_STA_KEY_FLG_WEP_KEY_MAP (1<<3) | (key_id << 8)
+    let key_flags: u16 = 2 | (1 << 3) | ((u16::from(key_id & 3)) << 8);
+    b[2..4].copy_from_slice(&key_flags.to_le_bytes());
+    b[4..20].copy_from_slice(tk);
     b
 }
 
@@ -964,6 +1145,75 @@ pub fn build_time_event_remove_cmd(mac_id: u32, uid: u32) -> Vec<u8> {
 }
 
 /// Build an MVM `TX_CMD` (`0x1C`) 56-byte header (`struct iwm_tx_cmd`, VER_6) for an 802.11 frame.
+/// When `hw_ccmp_tk` is `Some(tk)`, configures Intel 7265 hardware AES-CCMP encryption
+/// (`sec_ctl = TX_CMD_SEC_CCM`, `key[0..16] = tk`); the caller places the 8-byte CCMP IV and
+/// plaintext LLC/SNAP after the MAC header, and hardware encrypts and appends the 8-byte MIC.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mvm_tx_cmd_hdr_ex(
+    frame_len: usize,
+    hdr_len: usize,
+    is_bcast: bool,
+    sta_id: u8,
+    is_5ghz: bool,
+    is_mgmt: bool,
+    is_bar: bool,
+    tid: u8,
+    use_sta_rate: bool,
+    hw_ccmp_tk: Option<&[u8; 16]>,
+    scratch_pa: u64,
+) -> [u8; 56] {
+    let mut b = [0u8; 56];
+    b[0..2].copy_from_slice(&(frame_len as u16).to_le_bytes());
+    let is_qos = !is_mgmt && !is_bar && hdr_len >= 26;
+    // Match OpenBSD `iwm_tx`: only let firmware overwrite sequence numbers (`TX_CMD_FLG_SEQ_CTL`)
+    // on non-QoS frames; QoS Data frames carry driver-assigned per-TID sequence numbers.
+    let mut tx_flags: u32 = 1 << 12; // TX_CMD_FLG_BT_DIS
+    if !is_qos && !is_bar {
+        tx_flags |= 1 << 13; // TX_CMD_FLG_SEQ_CTL
+    }
+    if !is_bcast {
+        tx_flags |= 1 << 3; // TX_CMD_FLG_ACK
+    }
+    if is_bar {
+        tx_flags |= 1 << 6; // TX_CMD_FLG_BAR
+    }
+    if use_sta_rate && !is_bcast && !is_mgmt && !is_bar {
+        tx_flags |= 1 << 4; // TX_CMD_FLG_STA_RATE (use MVM_LQ_CMD retry table)
+    }
+    if (hdr_len & 3) != 0 {
+        tx_flags |= 1 << 20; // IWM_TX_CMD_FLG_MH_PAD
+        b[2..4].copy_from_slice(&(1u16 << 13).to_le_bytes()); // IWM_TX_CMD_OFFLD_PAD (bit 13)
+    }
+    b[4..8].copy_from_slice(&tx_flags.to_le_bytes());
+
+    // `rate_n_flags` at offset 12: used when `TX_CMD_FLG_STA_RATE` is clear (mgmt/BAR/broadcast/pre-LQ).
+    // 6 Mbps OFDM (0x0D) for 5 GHz/data, 1 Mbps CCK (0x0A | bit 9) for 2.4 GHz mgmt/BAR; Antenna A = `1 << 14`.
+    let rate_n_flags: u32 = if is_5ghz || (!is_mgmt && !is_bar) {
+        0x0Du32 | (1 << 14)
+    } else {
+        0x0Au32 | (1 << 9) | (1 << 14)
+    };
+    b[12..16].copy_from_slice(&rate_n_flags.to_le_bytes());
+    b[16] = sta_id;
+    if let Some(tk) = hw_ccmp_tk {
+        b[17] = TX_CMD_SEC_CCM;
+        b[20..36].copy_from_slice(tk);
+    } else {
+        b[17] = 0; // software CCMP or plaintext mgmt/EAPOL/BAR
+    }
+    b[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // life_time = INFINITE
+    b[44..48].copy_from_slice(&(scratch_pa as u32).to_le_bytes());
+    b[48] = ((scratch_pa >> 32) & 0xF) as u8;
+    b[49] = 7; // rts_retry_limit
+    b[50] = if is_bar { 7 } else { 15 }; // data_retry_limit
+    b[51] = if is_mgmt { MAX_TID_COUNT } else { tid };
+    if is_mgmt {
+        b[52..54].copy_from_slice(&3u16.to_le_bytes()); // pm_frame_timeout
+    }
+    b
+}
+
+/// Build an MVM `TX_CMD` (`0x1C`) 56-byte header for a standard non-BAR management or data frame.
 #[allow(clippy::too_many_arguments)]
 pub fn build_mvm_tx_cmd_hdr(
     frame_len: usize,
@@ -975,41 +1225,19 @@ pub fn build_mvm_tx_cmd_hdr(
     use_sta_rate: bool,
     scratch_pa: u64,
 ) -> [u8; 56] {
-    let mut b = [0u8; 56];
-    b[0..2].copy_from_slice(&(frame_len as u16).to_le_bytes());
-    let mut tx_flags: u32 = (1 << 12) | (1 << 13); // TX_CMD_FLG_BT_DIS | TX_CMD_FLG_SEQ_CTL
-    if !is_bcast {
-        tx_flags |= 1 << 3; // TX_CMD_FLG_ACK
-    }
-    if use_sta_rate && !is_bcast && !is_mgmt {
-        tx_flags |= 1 << 4; // TX_CMD_FLG_STA_RATE (use MVM_LQ_CMD retry table)
-    }
-    if (hdr_len & 3) != 0 {
-        tx_flags |= 1 << 20; // TX_CMD_FLG_MH_PAD
-        b[2..4].copy_from_slice(&1u16.to_le_bytes()); // offload_assist: TX_CMD_OFFLD_PAD
-    }
-    b[4..8].copy_from_slice(&tx_flags.to_le_bytes());
-
-    // `rate_n_flags` at offset 12: used when `TX_CMD_FLG_STA_RATE` is clear (mgmt/broadcast/pre-LQ).
-    // 6 Mbps OFDM (0x0D) for 5 GHz/data, 1 Mbps CCK (0x0A | bit 9) for 2.4 GHz mgmt; Antenna A = `1 << 14`.
-    let rate_n_flags: u32 = if is_5ghz || !is_mgmt {
-        0x0Du32 | (1 << 14)
-    } else {
-        0x0Au32 | (1 << 9) | (1 << 14)
-    };
-    b[12..16].copy_from_slice(&rate_n_flags.to_le_bytes());
-    b[16] = sta_id;
-    b[17] = 0; // sec_ctl = 0 (software CCMP or plaintext mgmt/EAPOL)
-    b[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // life_time = INFINITE
-    b[44..48].copy_from_slice(&(scratch_pa as u32).to_le_bytes());
-    b[48] = ((scratch_pa >> 32) & 0xF) as u8;
-    b[49] = 7; // rts_retry_limit
-    b[50] = 15; // data_retry_limit
-    b[51] = if is_mgmt { MAX_TID_COUNT } else { TID_NON_QOS };
-    if is_mgmt {
-        b[52..54].copy_from_slice(&3u16.to_le_bytes()); // pm_frame_timeout
-    }
-    b
+    build_mvm_tx_cmd_hdr_ex(
+        frame_len,
+        hdr_len,
+        is_bcast,
+        sta_id,
+        is_5ghz,
+        is_mgmt,
+        false,
+        TID_NON_QOS,
+        use_sta_rate,
+        None,
+        scratch_pa,
+    )
 }
 
 #[cfg(test)]
@@ -1090,26 +1318,51 @@ mod tests {
         assert_eq!(build_time_event_cmd(0, 300).len(), 36);
         assert_eq!(build_lmac_scan_cmd([0; 6], "TestAP", &[7, 1, 6, 11], 40, 3).len(), 1772);
         assert_eq!(build_add_sta_cmd(0, 0, [0; 6], 1 << 5, false).len(), 44);
-        assert_eq!(
-            build_mac_context_cmd(MacContextCfg {
-                mac_id: 0,
-                action: FW_CTXT_ACTION_ADD,
-                node_mac: [0; 6],
-                bssid: [0; 6],
-                associated: false,
-                aid: 0,
-                beacon_interval: 100,
-                scan_listen: false,
-            })
-            .len(),
-            148
-        );
+        let sta_upd = build_add_sta_ht_cmd(0, 0, [0; 6], (1 << 5) | (1 << 10), !(1u16 << 0), 4, true, true, true);
+        assert_eq!(sta_upd[17], (1 << 1) | (1 << 7)); // MODIFY_TID_DISABLE_TX | MODIFY_QUEUES
+        assert_eq!(u16::from_le_bytes([sta_upd[2], sta_upd[3]]), 0xFFFE);
+        assert_eq!(u16::from_le_bytes([sta_upd[36], sta_upd[37]]), 4);
+        let mac_ht = build_mac_context_cmd(MacContextCfg {
+            mac_id: 0,
+            action: FW_CTXT_ACTION_MODIFY,
+            node_mac: [0; 6],
+            bssid: [0; 6],
+            associated: true,
+            has_ht: true,
+            aid: 4,
+            beacon_interval: 100,
+            scan_listen: false,
+        });
+        assert_eq!(mac_ht.len(), 148);
+        assert_eq!(u32::from_le_bytes([mac_ht[56], mac_ht[57], mac_ht[58], mac_ht[59]]), 3); // UPDATE_EDCA | TGN
+        let scd_agg = build_scd_txq_cfg_cmd_ex(0, 0, 10, true, true, TX_FIFO_BE, 512);
+        assert_eq!(scd_agg[5], 1);
+        assert_eq!(u16::from_le_bytes([scd_agg[8], scd_agg[9]]), 512);
         assert_eq!(build_mvm_tx_cmd_hdr(64, 24, false, 0, false, false, true, 0x1000).len(), 56);
         let tx_sta = build_mvm_tx_cmd_hdr(64, 24, false, 0, false, false, true, 0x1000);
         assert_ne!(u32::from_le_bytes([tx_sta[4], tx_sta[5], tx_sta[6], tx_sta[7]]) & (1 << 4), 0);
-        assert_eq!(build_sf_cfg_cmd(SF_INIT_OFF).len(), 92);
+        // QoS 26-byte data frame must set MH_PAD + OFFLD_PAD(1<<13) and clear SEQ_CTL(1<<13).
+        let tx_qos = build_mvm_tx_cmd_hdr(64, 26, false, 0, false, false, true, 0x1000);
+        let qos_flags = u32::from_le_bytes([tx_qos[4], tx_qos[5], tx_qos[6], tx_qos[7]]);
+        assert_ne!(qos_flags & (1 << 20), 0);
+        assert_eq!(qos_flags & (1 << 13), 0);
+        assert_eq!(u16::from_le_bytes([tx_qos[2], tx_qos[3]]), 1 << 13);
+        let key_cmd = build_add_sta_key_ccmp_cmd(0, 0, &[0x55; 16], false);
+        assert_eq!(key_cmd.len(), 64);
+        assert_eq!(u16::from_le_bytes([key_cmd[2], key_cmd[3]]), 0x000A);
+        assert_eq!(&key_cmd[4..20], &[0x55; 16]);
+        let tx_hw = build_mvm_tx_cmd_hdr_ex(100, 26, false, 0, false, false, false, 0, true, Some(&[0x33; 16]), 0x1000);
+        assert_eq!(tx_hw[17], TX_CMD_SEC_CCM);
+        assert_eq!(&tx_hw[20..36], &[0x33; 16]);
+        assert!(!parsed.tkip_mic_keys); // 7265D-29 uses v1 64-byte ADD_STA_KEY layout
         assert_eq!(build_mac_power_cmd(0, 10).len(), 38);
         assert_eq!(build_lq_cmd(0, false, 3).len(), 88);
+        let lq_ht = build_lq_cmd_ex(0, false, 3, true);
+        assert_eq!(lq_ht.len(), 88);
+        assert_eq!(lq_ht[5], 9); // mimo_delim
+        assert_eq!(lq_ht[15], 0x3F); // agg_frame_cnt_limit
+        let first_rate = u32::from_le_bytes([lq_ht[20], lq_ht[21], lq_ht[22], lq_ht[23]]);
+        assert_eq!(first_rate, 15 | (1 << 8) | (1 << 13) | (3 << 14)); // MCS 15 SGI 2x2 MIMO
 
         // Verify NVM HW MAC parsing matches GPD MicroPC Intel 7265 MAC layout.
         let mut nvm = vec![0u8; 0x40];
