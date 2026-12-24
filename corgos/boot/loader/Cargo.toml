@@ -6,6 +6,7 @@ edition = "2021"
 
 [features]
 all_uefi_table_guids = ["uefi_guids/all_uefi_table_guids"]
+x86_64_v2 = []
 
 [dependencies]
 uefi.workspace = true

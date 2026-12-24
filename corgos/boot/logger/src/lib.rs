@@ -33,8 +33,14 @@ pub struct BootLoaderConfig {
     pub wait_for_start: bool,
     /// Walk the page tables, and dump the page table entries.
     pub walk_page_tables: bool,
-    /// Timeout in seconds for the UEFI watchdog.
+    /// Timeout in seconds for the hardware `WDAT` watchdog (reboots on hang/stall).
     pub watchdog_seconds: Option<usize>,
+    /// Deliberately halt after arming `WDAT` to verify hardware watchdog reboot recovery.
+    pub test_hang: bool,
+    /// Deliberately trigger a kernel panic to verify immediate panic reboot recovery.
+    pub test_panic: bool,
+    /// Optional automatic reboot timeout in seconds for unattended bare-metal testing.
+    pub auto_reboot_seconds: Option<usize>,
 }
 
 impl Default for BootLoaderConfig {
@@ -47,6 +53,9 @@ impl Default for BootLoaderConfig {
             wait_for_start: false,
             walk_page_tables: false,
             watchdog_seconds: None,
+            test_hang: false,
+            test_panic: false,
+            auto_reboot_seconds: None,
         }
     }
 }
@@ -201,4 +210,21 @@ pub fn setup_logger(config: &BootLoaderConfig) {
 
     log::set_logger(logger).unwrap();
     log::set_max_level(config.log_level);
+}
+
+/// Re-initialize polling 16550A COM1/COM2 hardware registers after `ExitBootServices`
+/// in case firmware serial drivers reset the UART divisor or control lines during teardown.
+pub fn reinit_serial_after_ebs(config: &BootLoaderConfig) {
+    #[cfg(target_arch = "x86_64")]
+    match config.log_device {
+        LogDevice::Com1 => {
+            let _ = ComPort::new(ComPortIo::Com1, BaudDivisor::Baud115200);
+        }
+        LogDevice::Com2 => {
+            let _ = ComPort::new(ComPortIo::Com2, BaudDivisor::Baud115200);
+        }
+        _ => {}
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = config;
 }

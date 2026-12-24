@@ -1045,15 +1045,17 @@ pub fn dispatch(
         }
         SYS_BOOT_INFO_MAP => sys_boot_info_map(a0 as CapId, a1 as CapId, a2, a3, a4),
         SYS_SHUTDOWN => {
+            if a0 == 2 {
+                crate::wdat::hardware_reset();
+            }
             let smh = semihosting::Semihosting;
             if a0 == 0 {
                 smh.exit_host_success();
             } else {
                 smh.exit_host_failure();
             }
-            loop {
-                crate::arch::cpu_idle_halt();
-            }
+            // On bare metal where QEMU semihosting / isa-debug-exit is absent, trigger hardware reset.
+            crate::wdat::hardware_reset();
         }
         _ => Err(SysError::InvalidSyscall),
     };

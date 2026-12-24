@@ -1,4 +1,4 @@
-//! `no_std` ACPI 2.0 table parser for RSDP, XSDT/RSDT, MADT, MCFG, FADT, `GTDT`, and `SPCR`.
+//! `no_std` ACPI 2.0 table parser for RSDP, XSDT/RSDT, MADT, MCFG, FADT, `GTDT`, `SPCR`, and `WDAT`.
 //!
 //! Uses a caller-supplied physical-to-virtual translation function so the same
 //! parser works under UEFI identity mapping and upper-half HHDM. Output lists
@@ -8,6 +8,60 @@ pub const MAX_ACPI_CPUS: usize = 64;
 pub const MAX_ACPI_IOAPICS: usize = 8;
 pub const MAX_ACPI_ISOS: usize = 24;
 pub const MAX_ACPI_ECAMS: usize = 8;
+pub const MAX_WDAT_ENTRIES: usize = 16;
+
+pub const ACPI_GAS_SYSTEM_MEM: u8 = 0;
+pub const ACPI_GAS_SYSTEM_IO: u8 = 1;
+
+pub const WDAT_ACTION_RESET: u8 = 0x01;
+pub const WDAT_ACTION_SET_COUNTDOWN: u8 = 0x06;
+pub const WDAT_ACTION_SET_RUNNING: u8 = 0x09;
+pub const WDAT_ACTION_SET_STOPPED: u8 = 0x0B;
+pub const WDAT_ACTION_QUERY_STATUS: u8 = 0x20;
+pub const WDAT_ACTION_SET_STATUS: u8 = 0x21;
+
+pub const WDAT_INST_READ_VALUE: u8 = 0x00;
+pub const WDAT_INST_WRITE_VALUE: u8 = 0x02;
+pub const WDAT_INST_WRITE_COUNTDOWN: u8 = 0x03;
+pub const WDAT_INST_PRESERVE_REG: u8 = 0x80;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpiWdatEntry {
+    pub action: u8,
+    pub instruction: u8,
+    pub gas_space: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_size: u8,
+    pub addr: u64,
+    pub value: u32,
+    pub mask: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AcpiWdatInfo {
+    pub present: bool,
+    pub timer_period_ms: u32,
+    pub min_count: u32,
+    pub max_count: u32,
+    pub flags: u8,
+    pub entry_count: usize,
+    pub entries: [AcpiWdatEntry; MAX_WDAT_ENTRIES],
+}
+
+impl Default for AcpiWdatInfo {
+    fn default() -> Self {
+        Self {
+            present: false,
+            timer_period_ms: 0,
+            min_count: 0,
+            max_count: 0,
+            flags: 0,
+            entry_count: 0,
+            entries: [AcpiWdatEntry::default(); MAX_WDAT_ENTRIES],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AcpiCpu {
@@ -50,6 +104,10 @@ pub struct AcpiPlatformInfo {
     pub psci_compliant: bool,
     pub psci_use_hvc: bool,
     pub pm_timer_port: u32,
+    pub fadt_reset_space: u8,
+    pub fadt_reset_val: u8,
+    pub fadt_reset_addr: u64,
+    pub wdat: AcpiWdatInfo,
     pub gtdt_el1_phys_gsiv: u32,
     pub gtdt_el1_virt_gsiv: u32,
     pub spcr_base: u64,
@@ -77,6 +135,10 @@ impl Default for AcpiPlatformInfo {
             psci_compliant: false,
             psci_use_hvc: false,
             pm_timer_port: 0,
+            fadt_reset_space: 0,
+            fadt_reset_val: 0,
+            fadt_reset_addr: 0,
+            wdat: AcpiWdatInfo::default(),
             gtdt_el1_phys_gsiv: 30,
             gtdt_el1_virt_gsiv: 27,
             spcr_base: 0,
@@ -317,11 +379,68 @@ fn parse_fadt(table: &[u8], out: &mut AcpiPlatformInfo) {
     if table.len() >= 80 {
         out.pm_timer_port = read_u32_le(table, 76);
     }
+    if table.len() >= 129 {
+        let flags = read_u32_le(table, 112);
+        // FADT flag bit 10 (`RESET_REG_SUP`) indicates a valid reset register at offset 116..129.
+        if (flags & (1 << 10)) != 0 {
+            out.fadt_reset_space = table[116];
+            out.fadt_reset_addr = read_u64_le(table, 120);
+            out.fadt_reset_val = table[128];
+        }
+    }
     if table.len() >= 131 {
         let arm_boot_flags = read_u16_le(table, 129);
         out.psci_compliant = (arm_boot_flags & 1) != 0;
         out.psci_use_hvc = (arm_boot_flags & 2) != 0;
     }
+}
+
+/// Parse an ACPI `WDAT` (Watchdog Action Table) byte slice into `AcpiWdatInfo`.
+pub fn parse_wdat_table(table: &[u8]) -> Option<AcpiWdatInfo> {
+    if table.len() < 68 || &table[0..4] != b"WDAT" || !checksum_ok(table) {
+        return None;
+    }
+    let wdat_hdr_len = read_u32_le(table, 36) as usize;
+    // In ACPI WDAT, `WatchdogHeaderLength` (typically 32) spans bytes `36..36+wdat_hdr_len`
+    // and includes the 4-byte `NumberWatchdogInstructionEntries` field at its end (`+wdat_hdr_len-4`).
+    if wdat_hdr_len < 32 || 36 + wdat_hdr_len > table.len() {
+        return None;
+    }
+    let timer_period_ms = read_u32_le(table, 48);
+    let max_count = read_u32_le(table, 52);
+    let min_count = read_u32_le(table, 56);
+    let flags = table[60];
+    let count_off = 36 + wdat_hdr_len - 4;
+    let total_entries = read_u32_le(table, count_off) as usize;
+    let mut off = 36 + wdat_hdr_len;
+    let mut info = AcpiWdatInfo {
+        present: true,
+        timer_period_ms,
+        min_count,
+        max_count,
+        flags,
+        entry_count: 0,
+        entries: [AcpiWdatEntry::default(); MAX_WDAT_ENTRIES],
+    };
+    for _ in 0..total_entries {
+        if off + 24 > table.len() || info.entry_count >= MAX_WDAT_ENTRIES {
+            break;
+        }
+        info.entries[info.entry_count] = AcpiWdatEntry {
+            action: table[off],
+            instruction: table[off + 1],
+            gas_space: table[off + 4],
+            bit_width: table[off + 5],
+            bit_offset: table[off + 6],
+            access_size: table[off + 7],
+            addr: read_u64_le(table, off + 8),
+            value: read_u32_le(table, off + 16),
+            mask: read_u32_le(table, off + 20),
+        };
+        info.entry_count += 1;
+        off += 24;
+    }
+    Some(info)
 }
 
 fn parse_gtdt(table: &[u8], out: &mut AcpiPlatformInfo) {
@@ -397,8 +516,66 @@ pub unsafe fn parse_platform<F: Fn(u64) -> *const u8>(
             b"FACP" => parse_fadt(table, &mut info),
             b"GTDT" => parse_gtdt(table, &mut info),
             b"SPCR" => parse_spcr(table, &mut info),
+            b"WDAT" => {
+                if let Some(w) = parse_wdat_table(table) {
+                    info.wdat = w;
+                }
+            }
             _ => {}
         }
     }
     Some(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_gpd_micropc_wdat_table() {
+        // Real 260-byte ACPI WDAT table captured from the GPD MicroPC (Intel Gemini Lake).
+        const HEX: &str = "574441540401000001ca00000000000000000000000000000000000000000000\
+0000000020000000ff00ffffff00000058020000ff0300000200000081000000\
+0800000001820000010a0003600400000000000004000000ff03000006830000\
+010a10037004000000000000ff030000ff0300000800000001010b0368040000\
+0000000000000000010000000982000001010b03680400000000000000000000\
+010000000a00000001010b03680400000000000001000000010000000b820000\
+01010b0368040000000000000100000001000000200000000101110364040000\
+0000000001000000010000002182000001011103640400000000000001000000\
+01000000";
+        let mut raw = [0u8; 260];
+        let hb = HEX.as_bytes();
+        let hex_val = |c: u8| match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => 0,
+        };
+        for i in 0..260 {
+            raw[i] = (hex_val(hb[i * 2]) << 4) | hex_val(hb[i * 2 + 1]);
+        }
+        let w = parse_wdat_table(&raw).expect("valid GPD MicroPC WDAT");
+        assert!(w.present);
+        assert_eq!(w.timer_period_ms, 600);
+        assert_eq!(w.min_count, 2);
+        assert_eq!(w.max_count, 1023);
+        assert_eq!(w.entry_count, 8);
+        assert_eq!(w.entries[0].action, WDAT_ACTION_RESET);
+        assert_eq!(w.entries[0].addr, 0x0460);
+        assert_eq!(w.entries[0].value, 4);
+        assert_eq!(w.entries[0].mask, 0x3ff);
+        assert_eq!(w.entries[1].action, WDAT_ACTION_SET_COUNTDOWN);
+        assert_eq!(w.entries[1].addr, 0x0470);
+        assert_eq!(w.entries[1].bit_offset, 16);
+        assert_eq!(w.entries[1].mask, 0x3ff);
+        assert_eq!(w.entries[3].action, WDAT_ACTION_SET_RUNNING);
+        assert_eq!(w.entries[3].addr, 0x0468);
+        assert_eq!(w.entries[3].bit_offset, 11);
+        assert_eq!(w.entries[3].value, 0);
+        assert_eq!(w.entries[5].action, WDAT_ACTION_SET_STOPPED);
+        assert_eq!(w.entries[5].addr, 0x0468);
+        assert_eq!(w.entries[5].value, 1);
+        assert_eq!(w.entries[7].action, WDAT_ACTION_SET_STATUS);
+        assert_eq!(w.entries[7].addr, 0x0464);
+        assert_eq!(w.entries[7].bit_offset, 17);
+    }
 }

@@ -60,9 +60,17 @@ mod x64 {
             (0, 0, 0, 0)
         };
 
-        // Required x86-64-v3 feature bits:
-        // Leaf 1 `ECX`: `SSE3`(0), `SSSE3`(9), `FMA`(12), `CX16`(13), `SSE4.1`(19), `SSE4.2`(20),
-        //               `MOVBE`(22), `POPCNT`(23), `XSAVE`(26), `AVX`(28), `F16C`(29).
+        // Required x86-64 baseline feature bits (`x86-64-v2` when `feature = "x86_64_v2"` is set,
+        // otherwise `x86-64-v3`).
+        #[cfg(feature = "x86_64_v2")]
+        const REQ_ECX1: u32 = (1 << 0) // `SSE3`
+            | (1 << 9)  // `SSSE3`
+            | (1 << 13) // `CX16`
+            | (1 << 19) // `SSE4.1`
+            | (1 << 20) // `SSE4.2`
+            | (1 << 23) // `POPCNT`
+            | (1 << 26); // `XSAVE`
+        #[cfg(not(feature = "x86_64_v2"))]
         const REQ_ECX1: u32 = (1 << 0)
             | (1 << 9)
             | (1 << 12)
@@ -74,10 +82,17 @@ mod x64 {
             | (1 << 26)
             | (1 << 28)
             | (1 << 29);
-        // Leaf 7.0 `EBX`: `BMI1`(3), `AVX2`(5), `BMI2`(8).
+
+        #[cfg(feature = "x86_64_v2")]
+        const REQ_EBX7: u32 = 0;
+        #[cfg(not(feature = "x86_64_v2"))]
         const REQ_EBX7: u32 = (1 << 3) | (1 << 5) | (1 << 8);
-        // Extended leaf 0x80000001 `ECX`: `LAHF`/`SAHF`(0), `LZCNT`(5).
+
+        #[cfg(feature = "x86_64_v2")]
+        const REQ_EXT_ECX1: u32 = 1 << 0; // `LAHF`/`SAHF`
+        #[cfg(not(feature = "x86_64_v2"))]
         const REQ_EXT_ECX1: u32 = (1 << 0) | (1 << 5);
+
         // Extended leaf 0x80000001 `EDX`: `NX`(20), `LongMode`(29).
         const REQ_EXT_EDX1: u32 = (1 << 20) | (1 << 29);
 
@@ -86,13 +101,19 @@ mod x64 {
         let missing_ext_ecx1 = REQ_EXT_ECX1 & !ext_ecx1;
         let missing_ext_edx1 = REQ_EXT_EDX1 & !ext_edx1;
 
+        let isa_label = if cfg!(feature = "x86_64_v2") {
+            "x86-64-v2"
+        } else {
+            "x86-64-v3"
+        };
+
         if missing_ecx1 != 0
             || missing_ebx7 != 0
             || missing_ext_ecx1 != 0
             || missing_ext_edx1 != 0
         {
             panic!(
-                "CPU does not meet x86-64-v3 requirement! missing ecx1={missing_ecx1:#x} ebx7={missing_ebx7:#x} ext_ecx1={missing_ext_ecx1:#x} ext_edx1={missing_ext_edx1:#x}"
+                "CPU does not meet {isa_label} requirement: missing ecx1={missing_ecx1:#x} ebx7={missing_ebx7:#x} ext_ecx1={missing_ext_ecx1:#x} ext_edx1={missing_ext_edx1:#x}"
             );
         }
 
@@ -107,7 +128,7 @@ mod x64 {
         let has_smap = (ebx7 & (1 << 20)) != 0;
 
         log::info!(
-            "x86-64-v3 verified: 1GiB_pages={has_1gib_pages}, PA_bits={pa_bits}, x2APIC={has_x2apic}, SMEP={has_smep}, SMAP={has_smap}"
+            "{isa_label} verified: 1GiB_pages={has_1gib_pages}, PA_bits={pa_bits}, x2APIC={has_x2apic}, SMEP={has_smep}, SMAP={has_smap}"
         );
 
         let lo = (ecx1 as u64) | ((edx1 as u64) << 32);

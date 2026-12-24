@@ -23,7 +23,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::boot::ARCH_X86_64_V3;
+use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
 use corgos_abi::cap::{CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::*;
@@ -75,6 +75,8 @@ fn render_proc_file(name: &str) -> Option<String> {
             let info = sys::sysinfo().ok()?;
             let isa = if info.arch == ARCH_X86_64_V3 {
                 "x86-64-v3"
+            } else if info.arch == ARCH_X86_64_V2 {
+                "x86-64-v2"
             } else {
                 "ARMv8.4-A"
             };

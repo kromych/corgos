@@ -19,10 +19,14 @@ mod sched;
 mod sync;
 mod syscall;
 mod time;
+mod wdat;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use corgos_abi::acpi::{self, AcpiPlatformInfo};
-use corgos_abi::boot::{BootInfo, MemRegion, BOOT_FLAG_GDB_WAIT, MAX_BOOT_MEM_REGIONS};
+use corgos_abi::boot::{
+    BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_TEST_PANIC,
+    MAX_BOOT_MEM_REGIONS,
+};
 use corgos_abi::vm::phys_to_hhdm;
 use spin::Mutex;
 
@@ -44,9 +48,8 @@ fn panic_handler(info: &core::panic::PanicInfo<'_>) -> ! {
     console::write_panic_str("\n[KERNEL PANIC] ");
     let _ = core::fmt::Write::write_fmt(&mut PanicWriter, format_args!("{info}\n"));
     semihosting::Semihosting.exit_host_failure();
-    loop {
-        arch::cpu_idle_halt();
-    }
+    console::write_panic_str("[KERNEL PANIC] Triggering hardware reset...\n");
+    wdat::hardware_reset();
 }
 
 struct PanicWriter;
@@ -90,7 +93,11 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     kprintln!(
         "\n=== CorgOS Upper-Half Microkernel ({}) ===",
         if cfg!(target_arch = "x86_64") {
-            "x86-64-v3"
+            if boot_info.arch == ARCH_X86_64_V2 {
+                "x86-64-v2"
+            } else {
+                "x86-64-v3"
+            }
         } else {
             "ARMv8.4-A"
         }
@@ -130,6 +137,10 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         platform.lapic_base
     );
     *PLATFORM_INFO.lock() = Some(platform);
+    wdat::init(&platform, boot_info.watchdog_sec, boot_info.auto_reboot_sec);
+    if (boot_info.boot_flags & BOOT_FLAG_TEST_PANIC) != 0 {
+        panic!("deliberate test_panic=true reboot verification");
+    }
 
     // 3. Initialize BSP CPU, interrupt controller, local timer, and hardware PMU.
     let cpu_total = (platform.cpu_count as u32).clamp(1, percpu::MAX_CPUS as u32);

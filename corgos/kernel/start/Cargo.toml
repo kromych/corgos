@@ -8,6 +8,7 @@ edition = "2021"
 default = []
 kernel_build = []
 debug_pt_protect = []
+x86_64_v2 = []
 
 [dependencies]
 bitflags.workspace = true

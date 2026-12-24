@@ -117,7 +117,11 @@ fn disable_legacy_pic() {
 
 fn enable_local_apic() {
     let base_msr = rdmsr(MSR_APIC_BASE);
-    wrmsr(MSR_APIC_BASE, base_msr | (1 << 11)); // Global APIC enable
+    // If firmware left x2APIC enabled (bit 10), transition through APIC-disabled back to xAPIC MMIO mode.
+    if (base_msr & (1 << 10)) != 0 {
+        wrmsr(MSR_APIC_BASE, base_msr & !((1 << 11) | (1 << 10)));
+    }
+    wrmsr(MSR_APIC_BASE, (base_msr & !(1 << 10)) | (1 << 11)); // Global xAPIC enable
     lapic_write(LAPIC_SVR, (1 << 8) | (VEC_LAPIC_SPURIOUS as u32));
     lapic_write(LAPIC_TIMER_DIV, 0x3); // Divide by 16
     lapic_write(LAPIC_LVT_TIMER, (1 << 16) | (VEC_LAPIC_TIMER as u32)); // Masked initially

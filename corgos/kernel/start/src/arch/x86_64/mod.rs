@@ -10,11 +10,16 @@ pub mod xhci_dbc;
 use crate::perf::HwPmuCounters;
 use crate::percpu::{cpu_by_id, current_cpu, init_cpu_slot};
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use corgos_abi::acpi::AcpiPlatformInfo;
 use corgos_abi::boot::BootInfo;
 
 pub(crate) static GS_BASE_READY: AtomicBool = AtomicBool::new(false);
+static XCR0_ACTIVE_MASK: AtomicU32 = AtomicU32::new(3);
+
+pub(crate) fn set_xcr0_mask(mask: u32) {
+    XCR0_ACTIVE_MASK.store(mask, Ordering::Release);
+}
 
 pub const KERNEL_CS: u64 = 0x08;
 #[allow(dead_code)]
@@ -120,34 +125,36 @@ impl FpState {
     }
 }
 
-/// Save the running user thread's live x87/SSE/AVX2 state into `dst` via `xsave64`.
+/// Save the running user thread's live x87/SSE (and AVX if supported) state into `dst` via `xsave64`.
 ///
 /// # Safety
 /// `dst` must point to a valid, exclusively owned, 64-byte-aligned `FpState` with interrupts disabled.
 pub unsafe fn save_fp_state(dst: *mut FpState) {
-    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = 7`; `dst` is 64-byte aligned and 1024 B.
+    let mask = XCR0_ACTIVE_MASK.load(Ordering::Relaxed);
+    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = mask`; `dst` is 64-byte aligned and 1024 B.
     unsafe {
         asm!(
             "xsave64 [{p}]",
             p = in(reg) dst,
-            in("eax") 7u32,
+            in("eax") mask,
             in("edx") 0u32,
             options(nostack, preserves_flags),
         );
     }
 }
 
-/// Restore a user thread's x87/SSE/AVX2 state from `src` via `xrstor64`.
+/// Restore a user thread's x87/SSE (and AVX if supported) state from `src` via `xrstor64`.
 ///
 /// # Safety
 /// `src` must point to a valid, 64-byte-aligned `FpState` with interrupts disabled.
 pub unsafe fn restore_fp_state(src: *const FpState) {
-    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = 7`; `src` is 64-byte aligned and 1024 B.
+    let mask = XCR0_ACTIVE_MASK.load(Ordering::Relaxed);
+    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = mask`; `src` is 64-byte aligned and 1024 B.
     unsafe {
         asm!(
             "xrstor64 [{p}]",
             p = in(reg) src,
-            in("eax") 7u32,
+            in("eax") mask,
             in("edx") 0u32,
             options(nostack, preserves_flags),
         );
@@ -314,16 +321,24 @@ pub fn send_tlb_ipi(target_cpu: u32) {
 }
 
 pub fn irq_configure_and_unmask(irq: u32, target_cpu: u32) {
-    let hw_id = cpu_by_id(target_cpu).hw_id.load(Ordering::Acquire) as u8;
-    apic::ioapic_route_irq(irq, (idt::VEC_IRQ_BASE as u32 + irq) as u8, hw_id, false);
+    // IRQs >= 128 (`vectors 0xA0..0xDF`) are dedicated to direct Local APIC MSI/MSI-X
+    // delivery and must never touch IOAPIC redirection entries (e.g., 120-pin Intel PCH IOAPICs).
+    if irq < 128 {
+        let hw_id = cpu_by_id(target_cpu).hw_id.load(Ordering::Acquire) as u8;
+        apic::ioapic_route_irq(irq, (idt::VEC_IRQ_BASE as u32 + irq) as u8, hw_id, false);
+    }
 }
 
 pub fn irq_mask(irq: u32) {
-    apic::ioapic_set_mask(irq, true);
+    if irq < 128 {
+        apic::ioapic_set_mask(irq, true);
+    }
 }
 
 pub fn irq_unmask(irq: u32) {
-    apic::ioapic_set_mask(irq, false);
+    if irq < 128 {
+        apic::ioapic_set_mask(irq, false);
+    }
 }
 
 pub fn monotonic_ns() -> u64 {

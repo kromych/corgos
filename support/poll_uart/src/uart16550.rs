@@ -94,21 +94,6 @@ fn outp8(port: u16, val: u8) {
 }
 
 #[inline]
-fn outp16(port: u16, val: u16) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: Bootloader/early-boot runs in Ring 0 with direct 16550A COM port I/O privileges.
-        unsafe {
-            asm!("outw %ax, %dx", in("ax") val, in("dx") port, options(att_syntax, nostack, nomem));
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = (port, val);
-    }
-}
-
-#[inline]
 fn inp8(port: u16) -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -147,61 +132,37 @@ fn inp16(port: u16) -> u16 {
 
 fn detect(port: ComPortIo) -> UartKind {
     let base_addr = port as u16;
-    let iir = base_addr + 2; // Interrupt Id Register:  +2
-    let mcr = base_addr + 4; // Modem Control Register: +4
-    let msr = base_addr + 6; // Modem Status Register:  +6
-    let scr = base_addr + 6; // Scratch probe address (note: hardware `SCR` is at +7)
+    let iir = base_addr + 2; // Interrupt Id Register: +2
+    let lsr = base_addr + 5; // Line Status Register:  +5
+    let scr = base_addr + 7; // Scratch Register:      +7
 
-    // See if a UART is present anyway
-
-    let mut old_data = inp8(mcr);
-    outp8(mcr, 0x10); // Bit 5: Loop
-
-    if inp8(msr) & 0xf0 == 0xf0 {
-        // Four MSB bits are set
+    // An unpopulated x86 I/O port floats high (`0xFF`) across all registers.
+    if inp8(lsr) == 0xFF && inp8(iir) == 0xFF {
         return UartKind::None;
     }
 
-    outp8(mcr, 0x1f); // Set `Loop=1`, `OUT2=1`, `OUT1=1`, `RTS=1`, `DTR=1`
-    if (inp8(msr) & 0xf0) != 0xf0 {
-        // Expect looped-back status bits (`DCD`, `RI`, `DSR`, `CTS`) to read high.
-        return UartKind::None;
-    }
-
-    outp8(mcr, old_data);
-
-    // Now look for the scratch register
-
-    old_data = inp8(scr);
+    // Probe the 16450+ scratch register (`+7`) non-destructively.
+    let old_scr = inp8(scr);
     outp8(scr, 0x55);
-
-    if inp8(scr) != 0x55 {
+    let has_scr = inp8(scr) == 0x55 && {
+        outp8(scr, 0xAA);
+        inp8(scr) == 0xAA
+    };
+    outp8(scr, old_scr);
+    if !has_scr {
         return UartKind::Uart8250;
     }
 
-    outp8(scr, 0xaa);
-    if inp8(scr) != 0xaa {
-        return UartKind::Uart8250;
-    }
-
-    outp8(scr, old_data); // We don't need to restore it if it's not there
-
-    // Check if there's a FIFO
-
-    outp8(iir, 1);
+    // Enable FIFO briefly and read `IIR[7:6]` to distinguish 16450 / 16550 / 16550A.
+    outp8(iir, 0x01);
     let data = inp8(iir);
-
-    // Clear FCR after probing so legacy software sees FIFOs disabled.
-
-    outp8(iir, 0x0);
+    outp8(iir, 0x00);
     if (data & 0x80) == 0 {
         return UartKind::Uart16450;
     }
-
     if (data & 0x40) == 0 {
         return UartKind::Uart16550;
     }
-
     UartKind::Uart16550a
 }
 
@@ -211,45 +172,39 @@ fn init(port: ComPortIo, kind: UartKind, baud: BaudDivisor) {
     let fcr = base_addr + 2; // FIFO Control Register
     let lcr = base_addr + 3; // Line Control Register
     let mcr = base_addr + 4; // Modem Control Register
-    let lsr = base_addr + 5; // Line Status Register
 
-    // Access TX/RX 0x00 | 0x03 = 1-stop bit, 8 bit of data, no parity
-    outp8(lcr, 0x03);
-    // No support for interrupts
+    // Disable interrupts and set 8N1 with DLAB clear.
     outp8(ier, 0x00);
-    // Disable FIFO
+    outp8(lcr, 0x03);
     outp8(fcr, 0x00);
-    // Reset FIFO if present
     if kind > UartKind::Uart8250 {
         outp8(fcr, 0x06);
     }
 
-    // Access DLAB 0x80 | 0x03 = 1-stop bit, 8 bit of data, no parity
+    // Program 16-bit baud divisor using two 8-bit I/O writes for LPC/SuperIO compatibility.
+    let div = baud as u16;
     outp8(lcr, 0x83);
+    outp8(base_addr, (div & 0xFF) as u8);
+    outp8(ier, ((div >> 8) & 0xFF) as u8);
 
-    // Set rate
-    outp16(base_addr, baud as u16);
-
-    // Access TX/RX (0x00), 0x03 = 1-stop bit, 8 bit of data, no parity
+    // Clear DLAB (8N1), keep interrupts masked, enable FIFO if available, assert DTR | RTS.
     outp8(lcr, 0x03);
-    // No support for interrupts
     outp8(ier, 0x00);
     if kind > UartKind::Uart8250 {
-        // Enable FIFO if present
-        outp8(fcr, 0x01);
+        outp8(fcr, 0x07);
     }
-
-    outp8(mcr, 0x03); // Ready: `DTR` | `RTS`
-    outp8(lsr, 0x21); // `THRE` | `RBF`
+    outp8(mcr, 0x03);
 }
 
 fn send_byte(port: ComPortIo, byte: u8) {
     let base_addr = port as u16;
     let lsr = base_addr + 5; // Line Status Register
 
-    // Wait until Transmitter Holding Register is empty
-    // (new data can be written to THR)
-    while (inp8(lsr) & 0x20) == 0 {
+    // Bounded wait for Transmitter Holding Register Empty (`THRE`, bit 5).
+    for _ in 0..100_000u32 {
+        if (inp8(lsr) & 0x20) != 0 {
+            break;
+        }
         core::hint::spin_loop();
     }
 

@@ -356,6 +356,9 @@ pub fn sample_if_due(now_ns: u64) -> u64 {
     let deadline = cpu.perf.next_sample_ns.load(Ordering::Acquire);
     if now_ns >= deadline {
         take_sample_now(now_ns);
+        if cpu.cpu_id == 0 {
+            crate::wdat::ping();
+        }
         let next = now_ns + PERF_PERIOD_NS;
         cpu.perf.next_sample_ns.store(next, Ordering::Release);
         next

@@ -51,6 +51,9 @@ TARGETS: dict[str, list[str]] = {
 
 # Separate user sysroot for x86_64-v3 with AVX2, SSE, and `fma` enabled.
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
+# Separate x86-64-v2 sysroots for CPUs without AVX/AVX2/BMI2 (such as Intel Celeron N4100).
+KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
+USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 
 
 def find_toolchain_root() -> Path:
@@ -182,8 +185,8 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
 
 def main() -> int:
     tc_root = find_toolchain_root()
-    link_host_rustlib(SYSROOT, tc_root)
-    link_host_rustlib(USER_X64_SYSROOT, tc_root)
+    for sr in (SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
+        link_host_rustlib(sr, tc_root)
 
     for target, flags in TARGETS.items():
         build_target(SYSROOT, tc_root, target, flags)
@@ -193,6 +196,25 @@ def main() -> int:
         tc_root,
         "x86_64-unknown-none",
         ["-C", "opt-level=2", "-C", "target-cpu=x86-64-v3"],
+    )
+    build_target(
+        KERNEL_X64_V2_SYSROOT,
+        tc_root,
+        "x86_64-unknown-none",
+        [
+            "-C",
+            "opt-level=2",
+            "-C",
+            "target-cpu=x86-64-v2",
+            "-C",
+            "target-feature=-mmx,-sse,-sse2,-avx,-avx2,-fma,-f16c,-x87",
+        ],
+    )
+    build_target(
+        USER_X64_V2_SYSROOT,
+        tc_root,
+        "x86_64-unknown-none",
+        ["-C", "opt-level=2", "-C", "target-cpu=x86-64-v2"],
     )
     print("[sysroot] All offline sysroots ready.")
     return 0

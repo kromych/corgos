@@ -23,7 +23,7 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::boot::ARCH_X86_64_V3;
+use corgos_abi::boot::is_x86_64_arch;
 use corgos_abi::posix::*;
 use corgos_net::http::{http_get_stream, HttpConnector, HttpError, HttpStream};
 use corgos_net::tls;
@@ -371,7 +371,7 @@ fn ensure_jail_postinstall(sink: &mut PosixFsSink, jail_root: &str) {
 
 fn install_deb_packages(mirror: &str, jail_root: &str, seeds: &[&str]) -> i32 {
     let info = sys::sysinfo().expect("sysinfo");
-    let deb_arch = if info.arch == ARCH_X86_64_V3 {
+    let deb_arch = if is_x86_64_arch(info.arch) {
         "amd64"
     } else {
         "arm64"

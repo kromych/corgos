@@ -7,6 +7,12 @@ pub const BOOT_INFO_VERSION: u32 = 1;
 
 pub const ARCH_X86_64_V3: u32 = 1;
 pub const ARCH_AARCH64_V8_4: u32 = 2;
+pub const ARCH_X86_64_V2: u32 = 3;
+
+#[inline]
+pub const fn is_x86_64_arch(arch: u32) -> bool {
+    arch == ARCH_X86_64_V3 || arch == ARCH_X86_64_V2
+}
 
 pub const SERIAL_NONE: u32 = 0;
 pub const SERIAL_UART16550_IO: u32 = 1;
@@ -15,6 +21,8 @@ pub const SERIAL_XHCI_DBC: u32 = 3;
 pub const SERIAL_VIRTIO_CONSOLE: u32 = 4;
 
 pub const BOOT_FLAG_GDB_WAIT: u32 = 1 << 0;
+pub const BOOT_FLAG_TEST_HANG: u32 = 1 << 1;
+pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
 
 pub const MAX_BOOT_MEM_REGIONS: usize = 256;
 
@@ -94,6 +102,8 @@ pub struct BootInfo {
 
     pub mem_region_count: u32,
     pub boot_flags: u32,
+    pub watchdog_sec: u32,
+    pub auto_reboot_sec: u32,
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 
@@ -101,7 +111,9 @@ impl BootInfo {
     pub fn validate(&self) -> bool {
         self.magic == BOOT_INFO_MAGIC
             && self.version == BOOT_INFO_VERSION
-            && (self.arch == ARCH_X86_64_V3 || self.arch == ARCH_AARCH64_V8_4)
+            && (self.arch == ARCH_X86_64_V3
+                || self.arch == ARCH_X86_64_V2
+                || self.arch == ARCH_AARCH64_V8_4)
             && self.hhdm_offset == crate::vm::KERNEL_HHDM_BASE
             && (self.mem_region_count as usize) <= MAX_BOOT_MEM_REGIONS
     }

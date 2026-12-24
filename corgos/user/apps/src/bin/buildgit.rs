@@ -17,7 +17,7 @@
 extern crate alloc;
 
 use alloc::format;
-use corgos_abi::boot::ARCH_X86_64_V3;
+use corgos_abi::boot::is_x86_64_arch;
 use corgos_abi::toposort::{topo_sort, BuildSystem, GIT_SOURCE_DAG, MAX_PACKAGES};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -105,7 +105,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     let info = sys::sysinfo().unwrap_or_default();
-    let openssl_target = if info.arch == ARCH_X86_64_V3 {
+    let openssl_target = if is_x86_64_arch(info.arch) {
         "linux-x86_64"
     } else {
         "linux-aarch64"

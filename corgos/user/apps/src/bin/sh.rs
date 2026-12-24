@@ -149,6 +149,11 @@ fn run_builtin(cmd: &SimpleCmd) -> bool {
             let _ = posix::sync();
             sys::shutdown(0);
         }
+        "reboot" => {
+            pprintln!("Syncing filesystems and rebooting...");
+            let _ = posix::sync();
+            sys::shutdown(2);
+        }
         _ => false,
     }
 }

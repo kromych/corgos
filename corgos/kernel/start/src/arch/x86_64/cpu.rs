@@ -228,13 +228,17 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     wrmsr(MSR_KERNEL_GS_BASE, 0);
     crate::arch::x86_64::GS_BASE_READY.store(true, core::sync::atomic::Ordering::Release);
 
-    // Enable x86-64-v3 user SIMD/AVX/XSAVE + hardware hardening (SMEP/SMAP/PGE/WP/NXE).
+    // Enable x86-64 user SIMD/XSAVE (+ AVX when CPUID advertises it) and SMEP/SMAP/PGE/WP/NXE.
+    let (_, _, ecx1, _) = cpuid(1, 0);
     let (_, ebx7, _, _) = cpuid(7, 0);
+    let has_avx = (ecx1 & (1 << 28)) != 0;
     let has_smep = (ebx7 & (1 << 7)) != 0;
     let has_smap = (ebx7 & (1 << 20)) != 0;
+    let xcr0_bits: u32 = if has_avx { 7 } else { 3 }; // x87 | SSE [| AVX]
+    crate::arch::x86_64::set_xcr0_mask(xcr0_bits);
 
     // SAFETY: Executes in Ring 0 during CPU init to enable WP, SMEP, SMAP, PGE, `OSXSAVE`, and
-    // x87/SSE/AVX XCR0 bits verified supported by `boot_loader`'s x86-64-v3 CPU check.
+    // x87/SSE (plus AVX when supported by CPUID) XCR0 bits.
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -253,12 +257,14 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
         }
         asm!("mov cr4, {}", in(reg) cr4, options(nostack));
 
-        // Enable x87 (bit 0) + SSE (bit 1) + AVX (bit 2) in XCR0 for x86-64-v3 userspace.
+        // Enable x87 (bit 0) + SSE (bit 1) [+ AVX (bit 2) if supported] in XCR0.
+        // Pin `xcr0_bits` to `esi` so it cannot alias `eax`/`ecx`/`edx` written by `xgetbv`.
         asm!(
             "xor ecx, ecx",
             "xgetbv",
-            "or eax, 7",
+            "or eax, esi",
             "xsetbv",
+            in("esi") xcr0_bits,
             out("eax") _,
             out("ecx") _,
             out("edx") _,

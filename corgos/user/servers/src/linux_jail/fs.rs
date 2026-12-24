@@ -70,9 +70,16 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
                         "processor\t: {c}\nFeatures\t: fp asimd evtstrm crc32 atomics\nCPU architecture: 8\n\n"
                     ));
                 } else {
-                    s.push_str(&format!(
-                        "processor\t: {c}\nmodel name\t: CorgOS x86-64-v3\nflags\t\t: sse4_2 avx avx2 bmi1 bmi2\n\n"
-                    ));
+                    let info = sys::sysinfo().unwrap_or_default();
+                    if info.arch == corgos_abi::boot::ARCH_X86_64_V2 {
+                        s.push_str(&format!(
+                            "processor\t: {c}\nmodel name\t: CorgOS x86-64-v2\nflags\t\t: sse4_1 sse4_2 popcnt cx16\n\n"
+                        ));
+                    } else {
+                        s.push_str(&format!(
+                            "processor\t: {c}\nmodel name\t: CorgOS x86-64-v3\nflags\t\t: sse4_2 avx avx2 bmi1 bmi2\n\n"
+                        ));
+                    }
                 }
             }
             Some(s.into_bytes())

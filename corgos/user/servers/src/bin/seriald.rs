@@ -235,6 +235,33 @@ impl SerialHw {
         }
     }
 
+    fn rearm_edge_irq(&self, tx_q: &VecDeque<u8>) {
+        if self.kind == SERIAL_UART16550_IO {
+            // Drain pending 16550A IIR interrupt latches (bounded) and pulse `IER` low -> active.
+            // On bare-metal x86_64 edge-triggered ISA IRQs (such as COM2 IRQ 3), toggling `IER`
+            // forces the UART's `INTR` pin low and cleanly generates a fresh rising edge if any
+            // RX byte or TX-empty condition became pending while the IOAPIC pin was masked.
+            for _ in 0..16 {
+                let iir = sys::ioport_in(SLOT_HW_REG, 2, 1);
+                if (iir & 0x01) != 0 {
+                    break;
+                }
+                match (iir >> 1) & 0x07 {
+                    0x03 => {
+                        let _ = sys::ioport_in(SLOT_HW_REG, 5, 1); // Clear RLS (`LSR`)
+                    }
+                    0x00 => {
+                        let _ = sys::ioport_in(SLOT_HW_REG, 6, 1); // Clear MS (`MSR`)
+                    }
+                    _ => break,
+                }
+            }
+            let ier = if !tx_q.is_empty() { 0x03 } else { 0x01 };
+            sys::ioport_out(SLOT_HW_REG, 1, 1, 0x00);
+            sys::ioport_out(SLOT_HW_REG, 1, 1, ier);
+        }
+    }
+
     fn drain_rx(&mut self, out: &mut VecDeque<u8>) -> bool {
         if let Some(ref mut vcon) = self.vcon {
             return vcon.drain_rx(out);
@@ -466,7 +493,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             if cfg.hw_present != 0 {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                // Re-drain after IRQ unmask to handle bytes that arrived before `irq_ack`.
+                // Re-drain after IRQ unmask and pulse 16550A `IER` so edge-triggered ISA IRQs
+                // cannot stall if RX/TX activity occurred while the IOAPIC pin was masked.
                 if hw.drain_rx(&mut raw_rx) {
                     tty.process_raw_rx(&mut raw_rx);
                     tty.satisfy_readers(scratch_va);
@@ -475,6 +503,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                 }
                 hw.pump_tx(&mut tty.tx_q);
+                hw.rearm_edge_irq(&tty.tx_q);
             }
         }
 

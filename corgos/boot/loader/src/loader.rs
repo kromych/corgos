@@ -5,8 +5,9 @@
 
 use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
 use corgos_abi::vm::{align_down, align_up, is_kernel_va, VmPerms, PAGE_SIZE};
-use uefi::boot::{self, AllocateType, MemoryType};
-use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
+use uefi::boot::{self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
+use uefi::proto::loaded_image::LoadedImage;
+use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::CStr16;
 
@@ -50,14 +51,68 @@ pub struct LoadedBlob {
     pub size: u64,
 }
 
-fn read_esp_file(path: &CStr16, mem_type: MemoryType) -> Option<(&'static mut [u8], usize)> {
+/// Open the EFI System Partition volume that loaded `boot_loader.efi`, using
+/// `GetProtocol` (non-exclusive) so firmware drivers holding the volume do not reject
+/// the open with `ACCESS_DENIED`, with fallback to `get_handle_for_protocol`.
+pub fn open_boot_esp_root() -> Option<Directory> {
+    let agent = boot::image_handle();
+    // SAFETY: Non-exclusive `GetProtocol` reads the UEFI `LoadedImage` and `SimpleFileSystem`
+    // protocols in the single-threaded bootloader before `ExitBootServices`.
+    let dev_handle = unsafe {
+        boot::open_protocol::<LoadedImage>(
+            OpenProtocolParams {
+                handle: agent,
+                agent,
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+        .ok()
+        .and_then(|li| li.device())
+    };
+    if let Some(handle) = dev_handle {
+        // SAFETY: Non-exclusive `GetProtocol` opens the ESP `SimpleFileSystem` on our boot device.
+        if let Ok(mut sfs) = unsafe {
+            boot::open_protocol::<SimpleFileSystem>(
+                OpenProtocolParams {
+                    handle,
+                    agent,
+                    controller: None,
+                },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        } {
+            if let Ok(root) = sfs.open_volume() {
+                return Some(root);
+            }
+        }
+    }
     let sfs_handle = boot::get_handle_for_protocol::<SimpleFileSystem>().ok()?;
-    let mut sfs = boot::open_protocol_exclusive::<SimpleFileSystem>(sfs_handle).ok()?;
-    let mut root = sfs.open_volume().ok()?;
-    let file = root
-        .open(path, FileMode::Read, FileAttribute::empty())
-        .ok()?;
-    let mut regular = file.into_regular_file()?;
+    // SAFETY: Non-exclusive `GetProtocol` fallback on the first available `SimpleFileSystem` handle.
+    let mut sfs = unsafe {
+        boot::open_protocol::<SimpleFileSystem>(
+            OpenProtocolParams {
+                handle: sfs_handle,
+                agent,
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+        .ok()?
+    };
+    sfs.open_volume().ok()
+}
+
+fn read_esp_file(paths: &[&CStr16], mem_type: MemoryType) -> Option<(&'static mut [u8], usize)> {
+    let mut root = open_boot_esp_root()?;
+    let mut opened = None;
+    for &path in paths {
+        if let Ok(file) = root.open(path, FileMode::Read, FileAttribute::empty()) {
+            opened = Some(file);
+            break;
+        }
+    }
+    let mut regular = opened?.into_regular_file()?;
 
     let mut info_buf = [0u8; 512];
     let info = regular.get_info::<FileInfo>(&mut info_buf).ok()?;
@@ -83,8 +138,8 @@ fn read_esp_file(path: &CStr16, mem_type: MemoryType) -> Option<(&'static mut [u
     Some((slice, exact_size))
 }
 
-pub fn load_kernel_elf(path: &CStr16) -> LoadedKernel {
-    let (elf_buf, exact_size) = read_esp_file(path, MemoryType::LOADER_DATA)
+pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
+    let (elf_buf, exact_size) = read_esp_file(paths, MemoryType::LOADER_DATA)
         .expect("Failed to read /corgos kernel ELF from ESP");
     log::info!("Read kernel ELF ({exact_size} bytes)");
 
@@ -122,7 +177,7 @@ pub fn load_kernel_elf(path: &CStr16) -> LoadedKernel {
 
     let phys_ptr = boot::allocate_pages(
         AllocateType::AnyPages,
-        MemoryType::custom(CORGOS_KERNEL_IMAGE_MEMORY_TYPE),
+        MemoryType::LOADER_DATA,
         total_pages,
     )
     .expect("Failed to allocate physical pages for kernel image")
@@ -179,8 +234,8 @@ pub fn load_kernel_elf(path: &CStr16) -> LoadedKernel {
     }
 }
 
-pub fn load_initrd(path: &CStr16) -> Option<LoadedBlob> {
-    let (buf, exact_size) = read_esp_file(path, MemoryType::custom(CORGOS_INITRD_MEMORY_TYPE))?;
+pub fn load_initrd(paths: &[&CStr16]) -> Option<LoadedBlob> {
+    let (buf, exact_size) = read_esp_file(paths, MemoryType::LOADER_DATA)?;
     let phys_addr = buf.as_ptr() as u64;
     log::info!("Loaded initrd: PA={phys_addr:#012x}, size={exact_size} bytes");
     Some(LoadedBlob {
