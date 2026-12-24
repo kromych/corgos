@@ -311,6 +311,12 @@ impl<D: BlockDevice> ExtFs<D> {
         w32(raw, 8, inode.atime);
         w32(raw, 12, inode.ctime);
         w32(raw, 16, inode.mtime);
+        let dtime = if inode.links_count > 0 {
+            0
+        } else {
+            self.now_unix.max(1)
+        };
+        w32(raw, 20, dtime);
         w16(raw, 26, inode.links_count);
         w32(raw, 28, inode.blocks_512);
         w32(raw, 32, inode.flags);
@@ -365,6 +371,18 @@ impl<D: BlockDevice> ExtFs<D> {
         let mut bm = [0u8; BLOCK_SIZE];
         self.dev.read_block(bm_blk, &mut bm)?;
         if (bm[bit / 8] & (1 << (bit % 8))) != 0 {
+            // Record non-zero deletion timestamp (`i_dtime`) and zero link count so `e2fsck`
+            // accepts freed inodes cleanly.
+            let byte_off = bit * (self.sb.inode_size as usize);
+            let itbl_blk = self.groups[g_idx].inode_table + (byte_off / BLOCK_SIZE) as u32;
+            let in_blk = byte_off % BLOCK_SIZE;
+            let mut itbl = [0u8; BLOCK_SIZE];
+            if self.dev.read_block(itbl_blk, &mut itbl).is_ok() && in_blk + 128 <= BLOCK_SIZE {
+                let raw = &mut itbl[in_blk..in_blk + 128];
+                w32(raw, 20, self.now_unix.max(1));
+                w16(raw, 26, 0);
+                let _ = self.dev.write_block(itbl_blk, &itbl);
+            }
             bm[bit / 8] &= !(1 << (bit % 8));
             self.dev.write_block(bm_blk, &bm)?;
             self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_add(1);
@@ -414,6 +432,18 @@ impl<D: BlockDevice> ExtFs<D> {
         let mut bm = [0u8; BLOCK_SIZE];
         self.dev.read_block(bm_blk, &mut bm)?;
         if (bm[bit / 8] & (1 << (bit % 8))) != 0 {
+            // Record non-zero deletion timestamp (`i_dtime`) and zero link count so `e2fsck`
+            // accepts freed inodes cleanly.
+            let byte_off = bit * (self.sb.inode_size as usize);
+            let itbl_blk = self.groups[g_idx].inode_table + (byte_off / BLOCK_SIZE) as u32;
+            let in_blk = byte_off % BLOCK_SIZE;
+            let mut itbl = [0u8; BLOCK_SIZE];
+            if self.dev.read_block(itbl_blk, &mut itbl).is_ok() && in_blk + 128 <= BLOCK_SIZE {
+                let raw = &mut itbl[in_blk..in_blk + 128];
+                w32(raw, 20, self.now_unix.max(1));
+                w16(raw, 26, 0);
+                let _ = self.dev.write_block(itbl_blk, &itbl);
+            }
             bm[bit / 8] &= !(1 << (bit % 8));
             self.dev.write_block(bm_blk, &bm)?;
             self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_add(1);

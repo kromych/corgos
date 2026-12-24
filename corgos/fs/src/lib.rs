@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod cache;
 pub mod ext4;
+pub mod gpt;
 
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};

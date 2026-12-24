@@ -11,6 +11,16 @@
 use core::ptr::{read_volatile, write_volatile};
 
 pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
+pub const PCI_VENDOR_INTEL: u16 = 0x8086;
+pub const PCI_VENDOR_REALTEK: u16 = 0x10EC;
+pub const PCI_DEV_RTL8168: u16 = 0x8168;
+pub const PCI_DEV_IWL7265: u16 = 0x095A;
+pub const PCI_DEV_IWL7265_B: u16 = 0x095B;
+
+pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
+pub const PCI_SUBCLASS_SATA: u8 = 0x06;
+pub const PCI_PROGIF_AHCI: u8 = 0x01;
+
 pub const VIRTIO_DEV_NET_TRANS: u16 = 0x1000;
 pub const VIRTIO_DEV_BLK_TRANS: u16 = 0x1001;
 pub const VIRTIO_DEV_CONSOLE_TRANS: u16 = 0x1003;
@@ -22,6 +32,28 @@ pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+/// Generic discovered PCIe endpoint (Type 0 header) across any bus/device/function.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscoveredPciDev {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub irq_line: u8,
+    pub irq_pin: u8,
+    pub bar_phys: [u64; 6],
+    pub msi_cap_off: u16,
+    pub msi_is_64: bool,
+    pub msi_maskable: bool,
+    pub msix_cap_off: u16,
+    pub msix_table_bar: u8,
+    pub msix_table_off: u32,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VirtioPciCap {
@@ -303,6 +335,173 @@ pub unsafe fn enable_msix_entry0(
         let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
     }
+}
+
+/// Scan PCIe buses `0..=max_bus` across all devices and functions via mapped ECAM,
+/// returning discovered Type-0 endpoint devices (skipping bridges).
+///
+/// # Safety
+/// `ecam_va` must map `(max_bus as usize + 1) * 1 MiB` of valid PCIe ECAM Device MMIO.
+pub unsafe fn scan_ecam_buses(
+    ecam_va: u64,
+    max_bus: u8,
+) -> ([Option<DiscoveredPciDev>; 32], usize) {
+    let mut found = [None; 32];
+    let mut count = 0usize;
+
+    for bus in 0..=max_bus {
+        for dev in 0..32u8 {
+            // SAFETY: Caller guarantees `ecam_va` covers `bus <= max_bus`, `dev < 32`, `func < 8`.
+            let vendor0 = unsafe { cfg_read16(ecam_va, bus, dev, 0, 0x00) };
+            if vendor0 == 0xFFFF {
+                continue;
+            }
+            // SAFETY: Function 0 exists (`vendor0 != 0xFFFF`) within mapped ECAM.
+            let hdr0 = unsafe { cfg_read8(ecam_va, bus, dev, 0, 0x0E) };
+            let max_func = if (hdr0 & 0x80) != 0 { 8u8 } else { 1u8 };
+
+            for func in 0..max_func {
+                // SAFETY: `(bus, dev, func)` lies within mapped ECAM (`bus <= max_bus`).
+                let vendor_id = unsafe { cfg_read16(ecam_va, bus, dev, func, 0x00) };
+                if vendor_id == 0xFFFF {
+                    continue;
+                }
+                // SAFETY: Valid PCIe function configuration header within mapped ECAM.
+                let hdr_type = unsafe { cfg_read8(ecam_va, bus, dev, func, 0x0E) } & 0x7F;
+                if hdr_type != 0 {
+                    continue; // Skip PCI-to-PCI bridges (type 1) and CardBus bridges (type 2).
+                }
+                // SAFETY: Valid Type-0 PCIe endpoint configuration space within mapped ECAM.
+                let (device_id, prog_if, subclass, class_code, irq_line, irq_pin, status) = unsafe {
+                    (
+                        cfg_read16(ecam_va, bus, dev, func, 0x02),
+                        cfg_read8(ecam_va, bus, dev, func, 0x09),
+                        cfg_read8(ecam_va, bus, dev, func, 0x0A),
+                        cfg_read8(ecam_va, bus, dev, func, 0x0B),
+                        cfg_read8(ecam_va, bus, dev, func, 0x3C),
+                        cfg_read8(ecam_va, bus, dev, func, 0x3D),
+                        cfg_read16(ecam_va, bus, dev, func, 0x06),
+                    )
+                };
+
+                let mut d = DiscoveredPciDev {
+                    bus,
+                    dev,
+                    func,
+                    vendor_id,
+                    device_id,
+                    class_code,
+                    subclass,
+                    prog_if,
+                    irq_line,
+                    irq_pin,
+                    ..Default::default()
+                };
+
+                let mut bar_i = 0usize;
+                while bar_i < 6 {
+                    let off = (0x10 + bar_i * 4) as u16;
+                    // SAFETY: Type-0 BAR registers sit at offsets `0x10..0x28` inside mapped ECAM.
+                    let raw = unsafe { cfg_read32(ecam_va, bus, dev, func, off) };
+                    if (raw & 1) == 0 && raw != 0 {
+                        let is_64 = ((raw >> 1) & 0x3) == 0x2;
+                        let lo = (raw & !0xF) as u64;
+                        let hi = if is_64 && bar_i + 1 < 6 {
+                            // SAFETY: High 32 bits of 64-bit MMIO BAR at `off + 4`.
+                            (unsafe { cfg_read32(ecam_va, bus, dev, func, off + 4) } as u64) << 32
+                        } else {
+                            0
+                        };
+                        d.bar_phys[bar_i] = lo | hi;
+                        bar_i += if is_64 { 2 } else { 1 };
+                    } else {
+                        bar_i += 1;
+                    }
+                }
+
+                if (status & (1 << 4)) != 0 {
+                    // SAFETY: Capabilities list pointer at offset `0x34` is valid when `Status[4] == 1`.
+                    let mut ptr = unsafe { cfg_read8(ecam_va, bus, dev, func, 0x34) } & !0x3;
+                    let mut hops = 0u8;
+                    while ptr != 0 && hops < 48 {
+                        hops += 1;
+                        // SAFETY: Capability header lies within the function's 256-byte legacy config space.
+                        let cap_id = unsafe { cfg_read8(ecam_va, bus, dev, func, ptr as u16) };
+                        // SAFETY: Next capability pointer at `ptr + 1`.
+                        let next = unsafe { cfg_read8(ecam_va, bus, dev, func, ptr as u16 + 1) } & !0x3;
+                        if cap_id == 0x05 {
+                            // SAFETY: MSI Message Control register at `ptr + 2`.
+                            let mctrl = unsafe { cfg_read16(ecam_va, bus, dev, func, ptr as u16 + 2) };
+                            d.msi_cap_off = ptr as u16;
+                            d.msi_is_64 = (mctrl & (1 << 7)) != 0;
+                            d.msi_maskable = (mctrl & (1 << 8)) != 0;
+                        } else if cap_id == 0x11 {
+                            // SAFETY: MSI-X Table Offset/BIR register at `ptr + 4`.
+                            let tbl = unsafe { cfg_read32(ecam_va, bus, dev, func, ptr as u16 + 4) };
+                            d.msix_cap_off = ptr as u16;
+                            d.msix_table_bar = (tbl & 0x7) as u8;
+                            d.msix_table_off = tbl & !0x7;
+                        }
+                        ptr = next;
+                    }
+                }
+
+                if count < found.len() {
+                    found[count] = Some(d);
+                    count += 1;
+                }
+            }
+        }
+    }
+    (found, count)
+}
+
+/// Enable single-vector x86_64 PCI MSI (32-bit or 64-bit capability ID `0x05`) for `dev`,
+/// targeting Local APIC `dest_lapic_id` and IDT vector `vector`, while enabling Memory Space,
+/// Bus Master, and masking legacy INTx.
+///
+/// # Safety
+/// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
+pub unsafe fn enable_msi_x64(
+    ecam_va: u64,
+    dev: &DiscoveredPciDev,
+    dest_lapic_id: u32,
+    vector: u8,
+) -> bool {
+    if dev.msi_cap_off == 0 {
+        return false;
+    }
+    let cap = dev.msi_cap_off;
+    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s validated MSI capability registers.
+    unsafe {
+        let ctrl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2);
+        // Disable MSI while reprogramming message address/data.
+        cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2, ctrl & !0x0001);
+
+        let msg_addr_lo = 0xFEE0_0000u32 | ((dest_lapic_id & 0xFF) << 12);
+        cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, cap + 4, msg_addr_lo);
+        if dev.msi_is_64 {
+            cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, cap + 8, 0);
+            cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 12, vector as u16);
+            if dev.msi_maskable {
+                cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, cap + 16, 0);
+            }
+        } else {
+            cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 8, vector as u16);
+            if dev.msi_maskable {
+                cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, cap + 12, 0);
+            }
+        }
+
+        // Select 1 MSI vector (`MME = 0`) and set `MSI Enable` (bit 0).
+        let new_ctrl = (ctrl & !0x0070) | 0x0001;
+        cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2, new_ctrl);
+
+        // Enable Memory Space (bit 1), Bus Master (bit 2), and disable legacy INTx (bit 10).
+        let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
+        cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
+    }
+    true
 }
 
 /// Resolve legacy PCI INTx to the platform interrupt number (IOAPIC `GSI` on QEMU Q35
