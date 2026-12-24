@@ -1,198 +1,577 @@
 #!/usr/bin/env python3
+"""Build, disk/initrd image assembly, and QEMU launcher for CorgOS.
 
-import os
-import platform
-import subprocess
-import shutil
+Builds the UEFI bootloader, upper-half microkernel, userspace servers, and
+POSIX apps for `x86_64` or `aarch64`, packs `initrd.tar` and a sparse ext2
+root image, and boots QEMU locally or on a remote Linux KVM host over SSH.
+
+Known limitations:
+- Defaults `CORGOS_TOOLCHAIN` to `stable-aarch64-apple-darwin` and invokes
+  Cargo with `--offline` using sysroots built by `tools/build_sysroot.py`.
+- `--accel` uses HVF on macOS and KVM on Linux or `--kvm-host`.
+"""
+
+from __future__ import annotations
+
 import argparse
 import logging
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "tools"))
+import mkext2  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-NUM_PROC = 8
-MEMORY = "8192M"
-SILENT = "silent-"
-PWD = os.getcwd()
+TOOLCHAIN = os.environ.get("CORGOS_TOOLCHAIN", "stable-aarch64-apple-darwin")
+SYSROOT = ROOT / "target" / "sysroot"
+USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
+
+NUM_PROC = 4
+MEMORY = "512M"
+
+SERVERS = ["init", "seriald", "blkdevd", "netd", "vfsd", "posixd"]
+APPS = [
+    "sh",
+    "ls",
+    "cat",
+    "echo",
+    "mkdir",
+    "rm",
+    "stat",
+    "uname",
+    "perf",
+    "posixtest",
+    "stresstest",
+    "buildgit",
+    "pkgget",
+    "linux_elf_probe",
+    "sshd",
+    "date",
+    "ntpdate",
+    "jail",
+]
 
 ARCH_CONFIG = {
     "x86_64": {
-        "cpu": "SandyBridge,-tsc-deadline",
+        "cpu": "Haswell-v2,-tsc-deadline,-pcid,-invpcid",
         "machine": "q35",
-        "semihosting": "-device isa-debug-exit",
+        "semihosting": ["-device", "isa-debug-exit"],
         "log_device": "com1",
-        "ovmf_code": f"{PWD}/edk2-uefi/ovmf-x64/OVMF_CODE.fd",
-        "ovmf_vars": f"{PWD}/edk2-uefi/ovmf-x64/OVMF_VARS.fd",
+        "ovmf_code": ROOT / "edk2-uefi/ovmf-x64/OVMF_CODE.fd",
+        "ovmf_vars": ROOT / "edk2-uefi/ovmf-x64/OVMF_VARS.fd",
         "boot_efi": "bootx64.efi",
         "boot_ini": "corgos-boot-x86_64.ini",
+        "kernel_target": "x86_64-unknown-none",
+        "user_target": "x86_64-unknown-none",
     },
     "aarch64": {
-        "cpu": "cortex-a72",
-        "machine": "virt",
-        "semihosting": "-semihosting",
-        "log_device": "\"pl011@9000000\"",
-        "ovmf_code": f"{PWD}/edk2-uefi/aarch64/QEMU_EFI-{SILENT}pflash.raw",
-        "ovmf_vars": f"{PWD}/edk2-uefi/aarch64/vars-template-pflash.raw",
+        "cpu": "neoverse-v1",
+        "machine": "virt,gic-version=3",
+        "semihosting": ["-semihosting"],
+        "log_device": '"pl011@9000000"',
+        "ovmf_code": ROOT / "edk2-uefi/aarch64/QEMU_EFI-silent-pflash.raw",
+        "ovmf_vars": ROOT / "edk2-uefi/aarch64/vars-template-pflash.raw",
         "boot_efi": "bootaa64.efi",
         "boot_ini": "corgos-boot-aarch64.ini",
-    }
+        "kernel_target": "aarch64-unknown-none-softfloat",
+        "user_target": "aarch64-unknown-none",
+    },
 }
 
-EFI_DIR = f"{PWD}/esp"
-OVMF_DIR = f"{PWD}/ovmf"
+
+def ensure_sysroot() -> None:
+    if not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists():
+        subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 
 
-def get_git_info():
-    revision = subprocess.check_output(r"git rev-parse --short HEAD".split()).strip().decode('utf-8')
-    branch = subprocess.check_output(r"git rev-parse --abbrev-ref HEAD".split()).strip().decode('utf-8')
-    date = subprocess.check_output(r"git --no-pager log -1 --pretty=format:%cd --date=format:%Y-%m-%d@%H:%M:%S".split()).strip().decode('utf-8')
-    dirty = "(dirty)" if subprocess.check_output(r"git status --porcelain".split()).strip() else ""
-    return revision, branch, dirty, date
+def run_cargo(args: list[str], rustflags: str) -> None:
+    env = os.environ.copy()
+    env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
+    env["RUSTFLAGS"] = rustflags
+    subprocess.run(["cargo", "build", "--offline"] + args, cwd=ROOT, env=env, check=True)
 
 
-def setup_directories():
-    logger.info("Setting up directories")
-    if os.path.exists(EFI_DIR):
-        shutil.rmtree(EFI_DIR)
-    if os.path.exists(OVMF_DIR):
-        shutil.rmtree(OVMF_DIR)
-    os.makedirs(f"{EFI_DIR}/efi/boot", exist_ok=True)
-    os.makedirs(OVMF_DIR, exist_ok=True)
+def build_arch(arch: str, release: bool, debug_pt_protect: bool = False) -> None:
+    ensure_sysroot()
+    profile = ["--release"] if release else []
+    logger.info(
+        f"Building CorgOS for {arch} (release={release}, debug_pt_protect={debug_pt_protect})..."
+    )
+
+    # 1. UEFI bootloader
+    run_cargo(
+        profile + ["--target", f"{arch}-unknown-uefi", "-p", "boot_loader"],
+        f"--sysroot {SYSROOT}",
+    )
+
+    # 2. Upper-half microkernel (preserve frame pointers + DWARF debuginfo for GDB/LLDB backtraces)
+    k_lds = ROOT / "build" / "kernel.lds"
+    if arch == "x86_64":
+        kflags = (
+            f"--sysroot {SYSROOT} -C target-cpu=x86-64-v3 "
+            f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
+            f"-C force-frame-pointers=yes -C debuginfo=2 "
+            f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{k_lds}"
+        )
+    else:
+        kflags = (
+            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
+            f"-C force-frame-pointers=yes -C debuginfo=2 "
+            f"-C relocation-model=static -C link-arg=-T{k_lds}"
+        )
+    kfeatures = "kernel_build,debug_pt_protect" if debug_pt_protect else "kernel_build"
+    run_cargo(
+        profile
+        + [
+            "--target",
+            ARCH_CONFIG[arch]["kernel_target"],
+            "-p",
+            "kernel_start",
+            "--features",
+            kfeatures,
+        ],
+        kflags,
+    )
+
+    # 3. Userspace servers and POSIX apps (x86-64-v3 AVX2 / ARMv8.4-A NEON with frame pointers for `perf`)
+    u_lds = ROOT / "build" / "user.lds"
+    if arch == "x86_64":
+        uflags = (
+            f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
+            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+        )
+    else:
+        uflags = (
+            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
+            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+        )
+    run_cargo(
+        profile
+        + [
+            "--target",
+            ARCH_CONFIG[arch]["user_target"],
+            "-p",
+            "corgos_servers",
+            "-p",
+            "corgos_apps",
+        ],
+        uflags,
+    )
 
 
-def copy_files(arch, release):
-    logger.info(f"Copying files for architecture {arch}, release mode: {release}")
-    config = ARCH_CONFIG[arch]
-    build_type = "release" if release else "debug"
-    loader_build_dir = f"{PWD}/target/{arch}-unknown-uefi/{build_type}"
-    kernel_build_dir = f"{PWD}/target/{arch}-unknown-linux-gnu/{build_type}"
-
-    shutil.copy(config["ovmf_code"], OVMF_DIR)
-    shutil.copy(config["ovmf_vars"], OVMF_DIR)
-    shutil.copy(f"{loader_build_dir}/boot_loader.efi", f"{EFI_DIR}/efi/boot/{config['boot_efi']}")
-    shutil.copy(f"{kernel_build_dir}/kernel_start", f"{EFI_DIR}/corgos")
-
-
-def write_boot_ini(arch):
-    logger.info(f"Writing boot.ini for architecture {arch}")
-    config = ARCH_CONFIG[arch]
-    revision, branch, dirty, date = get_git_info()
-    boot_ini_file = f"{EFI_DIR}/{config['boot_ini']}"
-    with open(boot_ini_file, 'w') as ini_file:
-        ini_file.write(f'revision = "{revision}{dirty} {date}, branch \'{branch}\'"\n')
-        ini_file.write(f'log_device = {config["log_device"]}\n')
-        ini_file.write('log_level = trace\n')
-        ini_file.write('wait_for_start = false\n')
-        ini_file.write('walk_page_tables = false\n')
-
-
-def get_arch_name_normalized(arch_name):
-    arch_normalized = arch_name.lower()
-    if arch_name == "arm64":
-        arch_normalized = "aarch64"
-    elif arch_name == "amd64":
-        arch_normalized = "x86_64"
-    elif arch_name == "x64":
-        arch_normalized = "x86_64"
-    return arch_normalized
-
-
-def get_accelerator(target_arch, accel):
-    logger.info(f"Getting accelerator for architecture {target_arch}")
-    system_arch = platform.machine().lower()
-
-    # Disable acceleration if not native architecture or user requested no acceleration
-    if not accel:
-        return ""
-    if get_arch_name_normalized(system_arch) != get_arch_name_normalized(target_arch):
-        raise Exception("Can't enable hardware acceleration for a non-native guest")
-
-    system = platform.system().lower()
-    if "linux" in system:
-        return "-enable-kvm"
-    elif "darwin" in system:
-        return "-accel hvf"
-    return ""
-
-
-def build_project(arch, release):
-    logger.info(f"Building project for {arch}, release: {release}")
+def get_git_rev() -> str:
     try:
-        release_flag = "--release" if release else ""
-        subprocess.run(f"cargo build {release_flag}".split() +
-                       ["--target", f"{arch}-unknown-uefi", "-p", "boot_loader",
-                        "--features", "boot_loader/all_uefi_table_guids"], check=True)
-        subprocess.run(f"cargo build {release_flag}".split() +
-                       ["--target", f"{arch}-unknown-linux-gnu", "-p", "kernel_start",
-                        "--features", "kernel_build"], check=True)
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Build failed for {arch}: {e}")
-        raise
+        rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
+        return rev
+    except Exception:
+        return "dev"
 
 
-def run_qemu(arch, accel, release):
-    logger.info(f"Running QEMU for {arch}, release: {release}")
-    config = ARCH_CONFIG[arch]
-
-    setup_directories()
-    copy_files(arch, release)
-    write_boot_ini(arch)
-
-    cpu = "host" if accel else config['cpu'];
-    semihosting = "" if accel else config['semihosting']
-    accel_option = get_accelerator(arch, accel)
-    qemu_command = f"""
-        qemu-system-{arch}
-            -nodefaults -s
-            -machine {config['machine']}
-            {accel_option}
-            -cpu {cpu}
-            -m {MEMORY}
-            -smp {NUM_PROC}
-            {semihosting}
-            -chardev stdio,id=char0,mux=on,logfile=serial1.log,signal=off
-            -chardev file,id=fwdebug,path=fw.log
-            -serial chardev:char0
-            -mon chardev=char0
-            -chardev file,path=serial2.log,id=char1
-            -serial chardev:char1
-            -drive format=raw,file=fat:rw:{EFI_DIR}
-            -drive if=pflash,format=raw,file={OVMF_DIR}/{os.path.basename(config['ovmf_code'])},readonly=on
-            -drive if=pflash,format=raw,file={OVMF_DIR}/{os.path.basename(config['ovmf_vars'])}
-            -nographic
-    """.split()
-    logger.info(f"Running `{" ".join(qemu_command)}`")
-    subprocess.run(qemu_command, shell=False, check=True)
+def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
+    """Extract a compact sorted `<hex_addr> <demangled_name>` text symbol table for `/bin/perf`."""
+    try:
+        nm_out = subprocess.check_output(
+            ["nm", "-n", "-C", "--defined-only", str(elf_path)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        sym_lines = []
+        for ln in nm_out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) == 3 and parts[1] in ("t", "T"):
+                sname = parts[2].split(" (.llvm.")[0][:64]
+                if not sname.startswith(("$x", "$d", ".L")):
+                    sym_lines.append(f"{parts[0]} {sname}")
+        if sym_lines:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            dst_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
 
 
-def build_all_arches(release):
-    logger.info(f"Building for all architectures, release: {release}")
-    for arch in ARCH_CONFIG:
-        build_project(arch, release)
+def assemble_images(
+    arch: str,
+    release: bool,
+    autorun_test: bool,
+    bootstrap_dir: Path | None = None,
+    gdb_wait: bool = False,
+    disk_mib: int | None = None,
+    rc_cmd: str | None = None,
+    reuse_disk: bool = False,
+    disk_img_override: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    cfg = ARCH_CONFIG[arch]
+    mode = "release" if release else "debug"
+    esp = ROOT / "esp"
+    ovmf = ROOT / "ovmf"
+    rootfs = ROOT / "target" / f"rootfs-{arch}"
+    disk_img = disk_img_override if disk_img_override is not None else (ROOT / f"disk-{arch}.img")
+    disk_img.parent.mkdir(parents=True, exist_ok=True)
+
+    for d in (esp, ovmf, rootfs):
+        if d.exists():
+            shutil.rmtree(d)
+    (esp / "efi" / "boot").mkdir(parents=True)
+    ovmf.mkdir(parents=True)
+    (rootfs / "bin").mkdir(parents=True)
+    (rootfs / "etc").mkdir(parents=True)
+
+    # Copy UEFI firmware, boot_loader, and upper-half microkernel
+    shutil.copy(cfg["ovmf_code"], ovmf)
+    shutil.copy(cfg["ovmf_vars"], ovmf)
+    shutil.copy(
+        ROOT / "target" / f"{arch}-unknown-uefi" / mode / "boot_loader.efi",
+        esp / "efi" / "boot" / cfg["boot_efi"],
+    )
+    shutil.copy(
+        ROOT / "target" / cfg["kernel_target"] / mode / "kernel_start",
+        esp / "corgos",
+    )
+
+    # Extract compact sorted kernel and server text symbol tables for `perf` backtraces.
+    extract_nm_syms(
+        ROOT / "target" / cfg["kernel_target"] / mode / "kernel_start",
+        rootfs / "etc" / "kernel.syms",
+    )
+
+    # Pack userspace microkernel servers into POSIX USTAR `initrd.tar` and export their `.syms` maps
+    user_dir = ROOT / "target" / cfg["user_target"] / mode
+    initrd_path = esp / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for srv in SERVERS:
+            tf.add(user_dir / srv, arcname=srv)
+            extract_nm_syms(user_dir / srv, rootfs / "etc" / "syms" / f"{srv}.syms")
+
+    # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
+    # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
+    linux_jail = rootfs / "linux"
+    for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
+        (linux_jail / sub).mkdir(parents=True, exist_ok=True)
+    if bootstrap_dir is not None and bootstrap_dir.exists():
+        logger.info(f"Merging bootstrap Linux ELF64 rootfs from {bootstrap_dir} into /linux jail...")
+        shutil.copytree(bootstrap_dir, linux_jail, symlinks=True, dirs_exist_ok=True)
+    for app in APPS:
+        raw = bytearray((user_dir / app).read_bytes())
+        if app == "linux_elf_probe" and len(raw) >= 16:
+            # Stamp `EI_OSABI = ELFOSABI_LINUX` (3) and install inside `/linux/bin/`.
+            raw[7] = 3
+            dst = linux_jail / "bin" / app
+        else:
+            dst = rootfs / "bin" / app
+        dst.write_bytes(raw)
+        os.chmod(dst, 0o755)
+    (rootfs / "etc" / "motd").write_text(
+        f"CorgOS 0.1.0 ({arch}) — Upper-Half Microkernel + POSIX\n", encoding="utf-8"
+    )
+    (rootfs / "etc" / "host_secret").write_text(
+        "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"
+    )
+    (linux_jail / "etc" / "motd").write_text(
+        f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
+    )
+    if rc_cmd is not None:
+        (rootfs / "etc" / "rc.sh").write_text(rc_cmd.rstrip() + "\n", encoding="utf-8")
+    elif autorun_test:
+        (rootfs / "etc" / "rc.sh").write_text(
+            "uname\nls /\nls /bin\nposixtest\nstresstest\nperf\nshutdown\n", encoding="utf-8"
+        )
+
+    eff_disk_mib = disk_mib if disk_mib is not None else (
+        128 if (bootstrap_dir is not None and bootstrap_dir.exists()) else 16
+    )
+    if not (reuse_disk and disk_img.exists()):
+        mkext2.build_ext2_image(rootfs, disk_img, size_mib=eff_disk_mib)
+
+    # Write boot configuration INI
+    rev = get_git_rev()
+    wait_line = "wait_for_start = true\n" if gdb_wait else ""
+    (esp / cfg["boot_ini"]).write_text(
+        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}',
+        encoding="utf-8",
+    )
+    return esp, ovmf, disk_img
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run QEMU for CorgOS development")
-    parser.add_argument('-r', '--release', action='store_true', help="Build in release mode")
-    parser.add_argument('--accel', action='store_true', help="Enable hardware acceleration")
-    parser.add_argument('--build-only', action='store_true', help="Only build, do not run QEMU")
-    parser.add_argument('-b', '--build-all', action='store_true', help="Build for all architectures, do not run QEMU")
-    parser.add_argument('-a', '--arch', choices=['x86_64', 'aarch64'], help="Target architecture (x86_64 or aarch64)")
+def run_qemu(
+    arch: str,
+    accel: bool,
+    release: bool,
+    autorun_test: bool,
+    timeout_s: int | None,
+    bootstrap_dir: Path | None = None,
+    gdb_port: int | None = None,
+    qemu_gdb_port: int | None = None,
+    memory: str = MEMORY,
+    disk_mib: int | None = None,
+    rc_cmd: str | None = None,
+    reuse_disk: bool = False,
+    stdin_cmd: str | None = None,
+    virtio_console: bool = True,
+    ssh_port: int | None = None,
+    console2_port: int | None = None,
+    kvm_host: str | None = None,
+    disk_img_override: Path | None = None,
+) -> int:
+    cfg = ARCH_CONFIG[arch]
+    esp, ovmf, disk_img = assemble_images(
+        arch,
+        release,
+        autorun_test,
+        bootstrap_dir,
+        gdb_wait=(gdb_port is not None),
+        disk_mib=disk_mib,
+        rc_cmd=rc_cmd,
+        reuse_disk=reuse_disk,
+        disk_img_override=disk_img_override,
+    )
+
+    remote_kvm = kvm_host is not None and arch == "x86_64"
+    eff_accel = accel or remote_kvm
+    cpu = "host" if eff_accel else cfg["cpu"]
+    accel_args: list[str] = []
+    if eff_accel:
+        if remote_kvm or platform.system() != "Darwin":
+            accel_args = ["-enable-kvm"]
+        else:
+            accel_args = ["-accel", "hvf"]
+
+    use_vcon = virtio_console and gdb_port is None
+    if gdb_port is not None:
+        console_args = ["-serial", f"tcp:127.0.0.1:{gdb_port},server=on,wait=off"]
+    elif use_vcon:
+        # Route early UEFI/kernel UART logs write-only to stdout (`uart0`) while giving
+        # VirtIO-Console exclusive, un-muxed ownership of `stdio` (`con0`) — avoids QEMU's
+        # 32-byte `mux=on` ring overflow on large single-line DMA bursts.
+        console_args = [
+            "-chardev",
+            "stdio,id=con0",
+            "-chardev",
+            "file,id=uart0,path=/dev/stdout,append=on",
+            "-device",
+            "virtio-serial-pci,disable-legacy=on",
+            "-device",
+            "virtconsole,chardev=con0",
+            "-serial",
+            "chardev:uart0",
+        ]
+    else:
+        console_args = ["-serial", "stdio"]
+    if console2_port is not None:
+        console_args += [
+            "-chardev",
+            f"socket,id=con1,host=127.0.0.1,port={console2_port},server=on,wait=off",
+            "-device",
+            "virtio-serial-pci,disable-legacy=on",
+            "-device",
+            "virtconsole,chardev=con1",
+        ]
+    qemu_gdb_args = ["-gdb", f"tcp:127.0.0.1:{qemu_gdb_port}"] if qemu_gdb_port is not None else []
+    netdev_arg = f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22" if ssh_port else "user,id=net0"
+    semihost_args = [] if (eff_accel and arch == "aarch64") else cfg["semihosting"]
+
+    if remote_kvm:
+        assert kvm_host is not None
+        rdir = "/tmp/corgos-kvm"
+        subprocess.run(["ssh", kvm_host, f"mkdir -p {rdir}/esp {rdir}/ovmf"], check=True)
+        subprocess.run(["rsync", "-az", "--delete", f"{esp}/", f"{kvm_host}:{rdir}/esp/"], check=True)
+        subprocess.run(
+            [
+                "rsync",
+                "-az",
+                str(ovmf / cfg["ovmf_code"].name),
+                str(ovmf / cfg["ovmf_vars"].name),
+                f"{kvm_host}:{rdir}/ovmf/",
+            ],
+            check=True,
+        )
+        subprocess.run(["rsync", "-az", str(disk_img), f"{kvm_host}:{rdir}/{disk_img.name}"], check=True)
+        esp_path = f"{rdir}/esp"
+        ovmf_code_path = f"{rdir}/ovmf/{cfg['ovmf_code'].name}"
+        ovmf_vars_path = f"{rdir}/ovmf/{cfg['ovmf_vars'].name}"
+        disk_path = f"{rdir}/{disk_img.name}"
+    else:
+        esp_path = str(esp)
+        ovmf_code_path = str(ovmf / cfg["ovmf_code"].name)
+        ovmf_vars_path = str(ovmf / cfg["ovmf_vars"].name)
+        disk_path = str(disk_img)
+
+    qemu_cmd = [
+        f"qemu-system-{arch}",
+        "-nodefaults",
+        "-machine",
+        cfg["machine"],
+        *accel_args,
+        "-cpu",
+        cpu,
+        "-m",
+        memory,
+        "-smp",
+        str(NUM_PROC),
+        *semihost_args,
+        *qemu_gdb_args,
+        *console_args,
+        "-drive",
+        f"format=raw,file=fat:rw:{esp_path}",
+        "-drive",
+        f"if=pflash,format=raw,file={ovmf_code_path},readonly=on",
+        "-drive",
+        f"if=pflash,format=raw,file={ovmf_vars_path}",
+        "-drive",
+        f"id=disk0,file={disk_path},format=raw,if=none",
+        "-device",
+        "virtio-blk-pci,drive=disk0,disable-legacy=on",
+        "-netdev",
+        netdev_arg,
+        "-device",
+        "virtio-net-pci,netdev=net0,disable-legacy=on",
+        "-nographic",
+    ]
+    if remote_kvm:
+        import shlex
+
+        assert kvm_host is not None
+        remote_line = " ".join(shlex.quote(a) for a in qemu_cmd)
+        ssh_opts = ["ssh", "-o", "BatchMode=yes"]
+        if console2_port is not None:
+            ssh_opts += ["-L", f"127.0.0.1:{console2_port}:127.0.0.1:{console2_port}"]
+        if ssh_port is not None:
+            ssh_opts += ["-L", f"127.0.0.1:{ssh_port}:127.0.0.1:{ssh_port}"]
+        cmd = ssh_opts + [kvm_host, remote_line]
+    else:
+        cmd = qemu_cmd
+    logger.info("Running: " + " ".join(cmd))
+    if timeout_s is None and stdin_cmd is None:
+        return subprocess.run(cmd, cwd=ROOT).returncode
+
+    if stdin_cmd is not None:
+        import select
+        import time
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        assert proc.stdout is not None and proc.stdin is not None
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + (timeout_s or 120)
+        buf = b""
+        sent_idx = 0
+        lines = [ln for ln in stdin_cmd.splitlines() if ln.strip()]
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                proc.wait()
+                return 124
+            rlist, _, _ = select.select([fd], [], [], min(rem, 0.25))
+            if rlist:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                buf = (buf + chunk)[-256:]
+                if sent_idx < len(lines) and b"corgos:" in buf and buf.rstrip().endswith(b"$"):
+                    line_bytes = (lines[sent_idx] + "\n").encode("utf-8")
+                    if use_vcon:
+                        # VirtIO-Console transfers full DMA buffers, so no 16-byte UART FIFO pacing is needed.
+                        proc.stdin.write(line_bytes)
+                        proc.stdin.flush()
+                    else:
+                        # Pace writes to respect the 16-byte PL011/16550A UART RX FIFO depth.
+                        for pos in range(0, len(line_bytes), 8):
+                            proc.stdin.write(line_bytes[pos : pos + 8])
+                            proc.stdin.flush()
+                            time.sleep(0.005)
+                    sent_idx += 1
+                    buf = b""
+            elif proc.poll() is not None:
+                break
+        return proc.wait()
+
+    proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        rc = 124
+    sys.stdout.write(out)
+    sys.stdout.flush()
+    return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build and run CorgOS on QEMU")
+    parser.add_argument("-r", "--release", action="store_true", default=True, help="Build in release mode (default)")
+    parser.add_argument("--debug", action="store_true", help="Build in debug mode")
+    parser.add_argument("--debug-pt-protect", action="store_true", help="Enable hardware R/O page-table enforcement")
+    parser.add_argument("--accel", action="store_true", help="Enable hardware acceleration")
+    parser.add_argument("--build-only", action="store_true", help="Only build, do not launch QEMU")
+    parser.add_argument("-b", "--build-all", action="store_true", help="Build for both x86_64 and aarch64")
+    parser.add_argument("--test", action="store_true", help="Run automated POSIX self-test and exit")
+    parser.add_argument("--timeout", type=int, default=30, help="Timeout in seconds for --test mode")
+    parser.add_argument("--bootstrap-dir", type=Path, default=None, help="Merge extracted .deb/.rpm bootstrap rootfs")
+    parser.add_argument("--gdb-port", type=int, default=None, help="Expose CorgOS in-kernel gdbstub over TCP serial port")
+    parser.add_argument("--qemu-gdb", type=int, default=None, help="Expose QEMU's built-in GDB stub on TCP port")
+    parser.add_argument("--mem", type=str, default=MEMORY, help="QEMU RAM size (e.g. 512M, 2048M, 4096M)")
+    parser.add_argument("--disk-mib", type=int, default=None, help="ext2 root disk image size in MiB (sparse)")
+    parser.add_argument("--disk-img", type=Path, default=None, help="Override output ext2 disk image path")
+    parser.add_argument("--rc-cmd", type=str, default=None, help="Override /etc/rc.sh commands to autorun on boot")
+    parser.add_argument("--stdin-cmd", type=str, default=None, help="Send interactive shell commands over serial stdin once prompt appears")
+    parser.add_argument("--reuse-disk", action="store_true", help="Reuse existing disk-<arch>.img without reformatting")
+    parser.add_argument("--no-virtio-console", action="store_true", help="Use legacy 16550A/PL011 UART instead of VirtIO-Console")
+    parser.add_argument("--ssh-port", type=int, default=None, help="Forward host 127.0.0.1:PORT -> guest TCP port 22 (SSH)")
+    parser.add_argument("--console2-port", type=int, default=None, help="Attach secondary VirtIO-Console (tty1) on TCP 127.0.0.1:PORT for live perf")
+    parser.add_argument("--kvm-host", type=str, default=None, help="Run x86_64 QEMU with KVM acceleration over SSH on remote host (e.g. xps-8930.local)")
+    parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
-    try:
-        if args.build_all:
-            build_all_arches(args.release)
-        else:
-            if args.arch:
-                build_project(args.arch, args.release)
-                if not args.build_only:
-                    run_qemu(args.arch, args.accel, args.release)
-            else:
-                logger.error("Please specify an architecture or use --all")
-    except Exception as e:
-        logger.error(f"Error: {e}")
+    release = not args.debug
+    if args.build_all:
+        for a in ("x86_64", "aarch64"):
+            build_arch(a, release, args.debug_pt_protect)
+        return 0
+    if not args.arch:
+        parser.error("Specify -a x86_64 | aarch64 or -b")
+    build_arch(args.arch, release, args.debug_pt_protect)
+    if args.build_only:
+        return 0
+    eff_timeout = args.timeout if (args.test or args.rc_cmd is not None or args.stdin_cmd is not None) else None
+    return run_qemu(
+        args.arch,
+        args.accel,
+        release,
+        args.test,
+        eff_timeout,
+        args.bootstrap_dir,
+        args.gdb_port,
+        args.qemu_gdb,
+        memory=args.mem,
+        disk_mib=args.disk_mib,
+        rc_cmd=args.rc_cmd,
+        reuse_disk=args.reuse_disk,
+        stdin_cmd=args.stdin_cmd,
+        virtio_console=not args.no_virtio_console,
+        ssh_port=args.ssh_port,
+        console2_port=args.console2_port,
+        kvm_host=args.kvm_host,
+        disk_img_override=args.disk_img,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

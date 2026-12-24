@@ -1,0 +1,27 @@
+name: CorgOS Formal Quality Gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  quality-gate:
+    name: Safety Proofs, 7-Target Clippy, and Formal + Host Tests
+    runs-on: ubuntu-latest
+    env:
+      CORGOS_ONLINE: "1"
+      CORGOS_SKIP_QEMU_GATE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with rust-src and clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rust-src
+          targets: x86_64-unknown-uefi, aarch64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-none, aarch64-unknown-none-softfloat
+
+      - name: Run formal quality gate (check_limits, 7-target clippy -D warnings, formal & host tests)
+        run: python3 tools/gate.py --mode commit

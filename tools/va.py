@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""Decompose 64-bit virtual addresses into 4-level 4 KiB page-table indices and page offset.
+
+Known limitation: assumes 4 KiB pages and 4-level translation tables (48-bit VA).
+"""
     
 class VirtAddr:
     def __init__(self, va):

@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Formal commit and push gate for CorgOS.
+
+Enforces three invariants before commits or pushes are accepted:
+1. Structural and safety checks via tools/check_limits.py (every unsafe item
+   documented with a SAFETY proof, files <= 200K, functions <= 500 lines, and
+   no runtime hardware busy-polling).
+2. Zero Clippy warnings (-D warnings) across every present target configuration
+   in the workspace (host crates and tests, UEFI loader, kernel, userspace).
+3. Passing test suites (host unit/integration tests, formal proofs, bootstrap
+   package extractor self-test, and in push mode optional dual-arch QEMU and
+   GDB verification).
+
+Limitations:
+- Push-mode QEMU verification requires qemu-system-x86_64 and qemu-system-aarch64
+  on PATH; if absent (for example in a container without QEMU), set
+  CORGOS_SKIP_QEMU_GATE=1 or run on a host with QEMU installed.
+- Uses --offline when a local Cargo cache is present; set CORGOS_ONLINE=1 in
+  fresh CI environments that need crates.io resolution.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SYSROOT = ROOT / "target" / "sysroot"
+USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
+K_LDS = ROOT / "build" / "kernel.lds"
+U_LDS = ROOT / "build" / "user.lds"
+
+HOST_CRATES = [
+    ("corgos/abi", "corgos_abi"),
+    ("corgos/fs", "corgos_fs"),
+    ("corgos/usb", "corgos_usb"),
+    ("corgos/net", "corgos_net"),
+    ("corgos/pkg", "corgos_pkg"),
+    ("corgos/elf_posix", "corgos_elf_posix"),
+    ("corgos/gdb", "corgos_gdb"),
+    ("formal", "corgos_formal"),
+    ("support/page_bitmap", "page_bitmap"),
+    ("support/ini_file", "ini_file"),
+    ("support/uefi_guids", "uefi_guids"),
+]
+
+
+def workspace_members() -> set[str]:
+    """Read active workspace member paths from Cargo.toml so intermediate commits gate cleanly."""
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    members: set[str] = set()
+    in_members = False
+    for raw in cargo_toml.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("members") and "[" in line:
+            in_members = True
+            continue
+        if in_members:
+            if "]" in line:
+                in_members = False
+                continue
+            token = line.strip().strip(",").strip('"').strip("'")
+            if token:
+                members.add(token)
+    return members
+
+
+def run_step(name: str, cmd: list[str], rustflags: str | None = None) -> None:
+    print(f"[gate] {name}", flush=True)
+    env = os.environ.copy()
+    if "RUSTUP_TOOLCHAIN" not in env and sys.platform == "darwin":
+        env["RUSTUP_TOOLCHAIN"] = "stable-aarch64-apple-darwin"
+    if rustflags is not None:
+        env["RUSTFLAGS"] = rustflags
+    else:
+        env.pop("RUSTFLAGS", None)
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        raise SystemExit(f"[gate] FAIL: {name} exited with {proc.returncode}")
+
+
+def cargo_offline_flag() -> list[str]:
+    return [] if os.environ.get("CORGOS_ONLINE") == "1" else ["--offline"]
+
+
+def ensure_sysroots(members: set[str]) -> None:
+    needs_cross = bool(
+        members & {"corgos/boot/loader", "corgos/kernel/start", "corgos/user/servers", "corgos/user/apps"}
+    )
+    if not needs_cross:
+        return
+    if not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists():
+        run_step("Build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
+
+
+def run_commit_gate() -> None:
+    members = workspace_members()
+    offline = cargo_offline_flag()
+
+    # 1. File size, function length, zero polling, and 100% unsafe SAFETY documentation.
+    run_step("Structural and unsafe safety check", [sys.executable, str(ROOT / "tools" / "check_limits.py")])
+
+    # 2. Clippy (-D warnings) across every workspace target present in this revision.
+    ensure_sysroots(members)
+    host_pkgs = [pkg for rel, pkg in HOST_CRATES if rel in members and (ROOT / rel / "Cargo.toml").exists()]
+    if host_pkgs:
+        cmd = ["cargo", "clippy", *offline, "--tests"]
+        for pkg in host_pkgs:
+            cmd += ["-p", pkg]
+        cmd += ["--", "-D", "warnings"]
+        run_step("Clippy host crates and tests (-D warnings)", cmd)
+
+    if "corgos/boot/loader" in members:
+        for target in ("x86_64-unknown-uefi", "aarch64-unknown-uefi"):
+            run_step(
+                f"Clippy boot_loader {target} (-D warnings)",
+                ["cargo", "clippy", *offline, "--target", target, "-p", "boot_loader", "--", "-D", "warnings"],
+                rustflags=f"--sysroot {SYSROOT}",
+            )
+
+    if "corgos/kernel/start" in members and K_LDS.exists():
+        run_step(
+            "Clippy kernel_start x86-64-v3 (-D warnings)",
+            [
+                "cargo", "clippy", *offline, "--target", "x86_64-unknown-none",
+                "-p", "kernel_start", "--features", "kernel_build,debug_pt_protect",
+                "--", "-D", "warnings",
+            ],
+            rustflags=(
+                f"--sysroot {SYSROOT} -C target-cpu=x86-64-v3 "
+                f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
+                f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{K_LDS}"
+            ),
+        )
+        run_step(
+            "Clippy kernel_start ARMv8.4-A (-D warnings)",
+            [
+                "cargo", "clippy", *offline, "--target", "aarch64-unknown-none-softfloat",
+                "-p", "kernel_start", "--features", "kernel_build,debug_pt_protect",
+                "--", "-D", "warnings",
+            ],
+            rustflags=(
+                f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
+                f"-C relocation-model=static -C link-arg=-T{K_LDS}"
+            ),
+        )
+
+    user_pkgs = [
+        pkg
+        for rel, pkg in (("corgos/user/servers", "corgos_servers"), ("corgos/user/apps", "corgos_apps"))
+        if rel in members
+    ]
+    if user_pkgs and U_LDS.exists():
+        p_args: list[str] = []
+        for pkg in user_pkgs:
+            p_args += ["-p", pkg]
+        run_step(
+            "Clippy userspace x86-64-v3 (-D warnings)",
+            ["cargo", "clippy", *offline, "--target", "x86_64-unknown-none", *p_args, "--", "-D", "warnings"],
+            rustflags=f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 -C relocation-model=static -C link-arg=-T{U_LDS}",
+        )
+        run_step(
+            "Clippy userspace ARMv8.4-A (-D warnings)",
+            ["cargo", "clippy", *offline, "--target", "aarch64-unknown-none", *p_args, "--", "-D", "warnings"],
+            rustflags=f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=static -C link-arg=-T{U_LDS}",
+        )
+
+    # 3. Host crate unit/integration tests and formal verification proofs.
+    test_pkgs = [pkg for pkg in host_pkgs if pkg != "uefi_guids"]
+    if test_pkgs:
+        cmd = ["cargo", "test", "--release", *offline]
+        for pkg in test_pkgs:
+            cmd += ["-p", pkg]
+        run_step("Host tests and formal verification suite", cmd)
+
+    bootstrap = ROOT / "tools" / "bootstrap_pkgs.py"
+    if bootstrap.exists():
+        run_step("Bootstrap extractor self-test", [sys.executable, str(bootstrap), "--self-test"])
+
+
+def run_push_gate() -> None:
+    run_commit_gate()
+    if os.environ.get("CORGOS_SKIP_QEMU_GATE") == "1":
+        print("[gate] Skipping live QEMU verification (CORGOS_SKIP_QEMU_GATE=1)", flush=True)
+        return
+    if not (shutil.which("qemu-system-x86_64") and shutil.which("qemu-system-aarch64")):
+        print("[gate] Skipping live QEMU verification (QEMU binaries not on PATH)", flush=True)
+        return
+    verify = ROOT / "tools" / "verify_all.py"
+    if not verify.exists():
+        return
+    cmd = [sys.executable, str(verify), "--skip-static"]
+    kvm_host = os.environ.get("CORGOS_KVM_HOST")
+    if kvm_host:
+        cmd += ["--kvm-host", kvm_host]
+    run_step("Live GDB/LLDB and dual-arch QEMU verification", cmd)
+
+
+def install_hooks() -> None:
+    subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=ROOT, check=True)
+    for hook in ("pre-commit", "pre-push"):
+        p = ROOT / ".githooks" / hook
+        if p.exists():
+            os.chmod(p, 0o755)
+    print("[gate] Configured git core.hooksPath = .githooks")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="CorgOS formal commit/push quality gate")
+    parser.add_argument(
+        "--mode",
+        choices=["commit", "push"],
+        default="commit",
+        help="commit: limits + unsafe proofs + 7-target clippy + host/formal tests; push: adds live GDB/QEMU",
+    )
+    parser.add_argument(
+        "--install-hooks",
+        action="store_true",
+        help="Configure git core.hooksPath to use .githooks in this repository",
+    )
+    args = parser.parse_args()
+    if args.install_hooks:
+        install_hooks()
+        return 0
+    if args.mode == "commit":
+        run_commit_gate()
+    else:
+        run_push_gate()
+    print(f"[gate] PASS ({args.mode})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

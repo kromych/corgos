@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+# Formal pre-commit gate for CorgOS:
+# - enforces unsafe SAFETY proof coverage and file/function/polling limits
+# - requires zero clippy warnings (-D warnings) across all targets
+# - requires all host tests and formal verification proofs to pass
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec python3 "$REPO_ROOT/tools/gate.py" --mode commit

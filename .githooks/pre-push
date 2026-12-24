@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+# Formal pre-push gate for CorgOS:
+# - runs all commit-gate checks (unsafe SAFETY proofs, clippy -D warnings, tests)
+# - runs live dual-arch GDB/LLDB and QEMU SMP verification when QEMU is available
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec python3 "$REPO_ROOT/tools/gate.py" --mode push

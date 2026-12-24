@@ -1,9 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
+  "corgos/abi",
   "corgos/boot/loader",
   "corgos/boot/logger",
+  "corgos/elf_posix",
+  "corgos/fs",
+  "corgos/gdb",
   "corgos/kernel/start",
+  "corgos/net",
+  "corgos/pkg",
+  "corgos/usb",
+  "corgos/user/apps",
+  "corgos/user/libcorgo",
+  "corgos/user/libposix",
+  "corgos/user/servers",
+  "formal",
   "support/ini_file",
   "support/page_bitmap",
   "support/poll_uart",
@@ -12,26 +24,32 @@ members = [
 ]
 
 [workspace.dependencies]
-acpi = { version = "5", default-features = false }
 bitfield-struct = { version = "0.11", default-features = false }
-conquer-once = { version = "0.4", default-features = false }
-elf = { version = "0.8", default-features = false }
+bitflags = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }
-raw-cpuid = { version = "11", default-features = false }
-spinning_top = "0.3"
-uefi = { version = "0.35", default-features = false }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "rwlock"] }
+uefi = { version = "0.41", default-features = false }
 
-ini_file = { path = "support/ini_file" }
-boot_loader = { path = "corgos/boot/loader" }
+corgos_abi = { path = "corgos/abi" }
+corgos_elf_posix = { path = "corgos/elf_posix" }
+corgos_fs = { path = "corgos/fs" }
+corgos_gdb = { path = "corgos/gdb" }
+corgos_pkg = { path = "corgos/pkg" }
+corgos_usb = { path = "corgos/usb" }
 boot_logger = { path = "corgos/boot/logger" }
-kernel_start = { path = "corgos/kernel/start" }
+ini_file = { path = "support/ini_file" }
 page_bitmap = { path = "support/page_bitmap" }
 poll_uart = { path = "support/poll_uart" }
 semihosting = { path = "support/semihosting" }
 uefi_guids = { path = "support/uefi_guids" }
 
+[patch.crates-io]
+ecdsa = { path = "vendor/ecdsa" }
+
 [profile.release]
 panic = "abort"
+opt-level = 2
 
 [profile.dev]
 panic = "abort"
+opt-level = 1

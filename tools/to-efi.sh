@@ -1,4 +1,7 @@
 #!/bin/bash
+# Legacy helper converting x86_64 ELF bootloader artifacts into PE/COFF `.efi`
+# binaries and detached `.efi.debugsym` files for debug and release profiles.
+# Known limitation: hardcodes macOS Homebrew GNU binutils paths and `x86_64`.
 
 OBJCOPY=/opt/homebrew/Cellar/binutils/2.40/bin/objcopy
 STRIP=/opt/homebrew/Cellar/binutils/2.40/bin/strip
