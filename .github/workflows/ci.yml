@@ -1,4 +1,4 @@
-name: CorgOS Formal Quality Gate
+name: CorgOS Formal Quality Gate and Live Media
 
 on:
   push:
@@ -25,3 +25,35 @@ jobs:
 
       - name: Run formal quality gate (check_limits, 7-target clippy -D warnings, formal & host tests)
         run: python3 tools/gate.py --mode commit
+
+  build-live-media:
+    name: Build UEFI Live ISO and Bootable USB Flash Image
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    env:
+      CORGOS_ONLINE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with rust-src
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+          targets: x86_64-unknown-uefi, aarch64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-none, aarch64-unknown-none-softfloat
+
+      - name: Build CorgOS x86_64 Live ISO and GPT USB Flash Image
+        run: python3 tools/build_live_media.py -a x86_64
+
+      - name: Build CorgOS x86_64-v2 Live ISO and GPT USB Flash Image
+        run: python3 tools/build_live_media.py -a x86_64 --x86-v2
+
+      - name: Verify image checksums
+        run: (cd target/media && sha256sum -c *.sha256)
+
+      - name: Upload Live ISO and USB Flash Image artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: corgos-live-media
+          path: target/media/corgos-live-*
+          retention-days: 14
