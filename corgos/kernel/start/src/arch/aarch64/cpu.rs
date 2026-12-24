@@ -3,7 +3,9 @@
 
 use crate::percpu::{CpuLocal, MAX_CPUS};
 use core::arch::asm;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub static TPIDR_READY: AtomicBool = AtomicBool::new(false);
 
 const ARM64_FAULT_STACK_SIZE: usize = 16384; // 16 KiB per dedicated fault stack
 
@@ -38,6 +40,23 @@ pub fn read_mpidr_affinity() -> u64 {
     raw & 0x0000_00FF_00FF_FFFF
 }
 
+/// Install upper-half `VBAR_EL1` and clear any firmware-provided `TPIDR_EL1` poison value
+/// before the bootloader lower-half trampoline is unmapped.
+pub fn init_bsp_early() {
+    let vbar = core::ptr::addr_of!(arm64_exception_vectors) as u64;
+    // SAFETY: Runs at EL1 on BSP entry before lower-half TTBR0 is cleared; installs CorgOS's
+    // 2 KiB-aligned upper-half exception vectors and clears `TPIDR_EL1` to 0.
+    unsafe {
+        asm!(
+            "msr TPIDR_EL1, xzr",
+            "msr VBAR_EL1, {vbar}",
+            "isb",
+            vbar = in(reg) vbar,
+            options(nostack),
+        );
+    }
+}
+
 pub fn init_cpu(cpu_local: &'static CpuLocal) {
     let idx = (cpu_local.cpu_id as usize).min(MAX_CPUS - 1);
     // SAFETY: Each CPU `idx` exclusively owns `ARM64_FAULT_STACKS[idx]`; computing the end-of-array
@@ -66,6 +85,7 @@ pub fn init_cpu(cpu_local: &'static CpuLocal) {
             vbar = in(reg) vbar,
             options(nostack),
         );
+        TPIDR_READY.store(true, Ordering::Release);
 
         // Enable FP/NEON for EL0 and EL1 (`CPACR_EL1.FPEN = 0b11`, bits 21:20).
         let mut cpacr: u64;

@@ -172,8 +172,17 @@ impl NicShmRing {
         true
     }
 
-    /// Driver consumer: pop one outgoing Ethernet frame into `dst`, returning byte length.
-    pub fn pop_tx(&self, dst: &mut [u8]) -> Option<usize> {
+    /// Return number of TX frames currently queued in the shared ring (`0..=NIC_RING_SLOTS`).
+    pub fn tx_used(&self) -> usize {
+        let h = self.hdr();
+        let head = h.tx_head.load(Ordering::Acquire);
+        let tail = h.tx_tail.load(Ordering::Acquire);
+        (head.wrapping_sub(tail) as usize).min(NIC_RING_SLOTS)
+    }
+
+    /// Driver consumer: inspect and consume one outgoing Ethernet frame in-place without
+    /// copying into an intermediate buffer.
+    pub fn pop_tx_with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let h = self.hdr();
         let tail = h.tx_tail.load(Ordering::Relaxed);
         let head = h.tx_head.load(Ordering::Acquire);
@@ -182,13 +191,21 @@ impl NicShmRing {
         }
         let slot = (tail as usize) % NIC_RING_SLOTS;
         let len = (h.tx_len[slot].load(Ordering::Acquire) as usize).min(NIC_SLOT_STRIDE);
-        let copy_len = len.min(dst.len());
         let src = (self.base_va as usize + NIC_TX_DATA_OFF + slot * NIC_SLOT_STRIDE) as *const u8;
-        // SAFETY: `slot < NIC_RING_SLOTS` was published by `netd` prior to `tx_head` release.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), copy_len);
-        }
+        // SAFETY: `slot < NIC_RING_SLOTS` was published by `netd` prior to `tx_head` release and
+        // stays immutable until `tx_tail` advances after `f` returns.
+        let slice = unsafe { core::slice::from_raw_parts(src, len) };
+        let res = f(slice);
         h.tx_tail.store(tail.wrapping_add(1), Ordering::Release);
-        Some(copy_len)
+        Some(res)
+    }
+
+    /// Driver consumer: pop one outgoing Ethernet frame into `dst`, returning byte length.
+    pub fn pop_tx(&self, dst: &mut [u8]) -> Option<usize> {
+        self.pop_tx_with(|src| {
+            let copy_len = src.len().min(dst.len());
+            dst[..copy_len].copy_from_slice(&src[..copy_len]);
+            copy_len
+        })
     }
 }

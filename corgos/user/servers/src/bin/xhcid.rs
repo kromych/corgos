@@ -26,7 +26,7 @@ use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
-use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
     SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP, SLOT_VFS_EP,
@@ -47,11 +47,11 @@ use corgos_usb::xhci_hcd::{
 };
 use libcorgo::{heap, sys, uprintln};
 
-const DMA_ARENA_PAGES: usize = 128; // 512 KiB contiguous DMA arena
+const DMA_ARENA_PAGES: usize = 256; // 1 MiB contiguous DMA arena
 const MAX_BLK_BYTES: usize = 65536;
 const MAX_BLK_PAGES: usize = MAX_BLK_BYTES / 4096;
-const NIC_RX_SLOTS: usize = 8;
-const NIC_TX_SLOTS: usize = 8;
+const NIC_RX_SLOTS: usize = 32;
+const NIC_TX_SLOTS: usize = 32;
 const NIC_BUF_STRIDE: usize = 2048;
 
 struct UsbNicRuntime {
@@ -93,22 +93,23 @@ struct XhciRuntime {
 
 impl XhciRuntime {
     fn drain_irq(&mut self) {
-        for ev in self.hc.drain_events() {
-            self.pending.push_back(ev);
-        }
+        let pending = &mut self.pending;
+        self.hc.drain_events_with(true, |ev| pending.push_back(ev));
         let _ = sys::irq_ack(SLOT_HW_IRQ);
-        for ev in self.hc.drain_events() {
-            self.pending.push_back(ev);
-        }
+        let pending = &mut self.pending;
+        self.hc.drain_events_with(false, |ev| pending.push_back(ev));
     }
 
     /// Dispatch any queued NIC RX/TX completion events while preserving unmatched events.
+    /// Batches all RX TRB reposts behind a single xHCI doorbell write per interrupt.
     fn service_nic_events(&mut self) {
-        let Some(nic_slot) = self.nic.as_ref().map(|n| n.slot_id) else {
+        let Some((nic_slot, ep_in_dci)) = self.nic.as_ref().map(|n| (n.slot_id, n.ep_in_dci))
+        else {
             return;
         };
         let mut keep = VecDeque::new();
         let mut pushed_rx = false;
+        let mut rx_reposted = false;
         while let Some(ev) = self.pending.pop_front() {
             match ev {
                 XhciEvent::Transfer {
@@ -118,23 +119,30 @@ impl XhciRuntime {
                     cc,
                     residual,
                 } if slot_id == nic_slot => {
-                    if self.handle_nic_transfer(dci, trb_pa, cc, residual) {
+                    let (got_rx, reposted) = self.handle_nic_transfer(dci, trb_pa, cc, residual);
+                    if got_rx {
                         pushed_rx = true;
+                    }
+                    if reposted {
+                        rx_reposted = true;
                     }
                 }
                 other => keep.push_back(other),
             }
         }
         self.pending = keep;
+        if rx_reposted {
+            self.hc.ring_doorbell(nic_slot, ep_in_dci as u32);
+        }
         if pushed_rx {
             let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
         }
         self.flush_nic_tx();
     }
 
-    fn handle_nic_transfer(&mut self, dci: u8, trb_pa: u64, cc: u8, residual: u32) -> bool {
+    fn handle_nic_transfer(&mut self, dci: u8, trb_pa: u64, cc: u8, residual: u32) -> (bool, bool) {
         let Some(nic) = self.nic.as_mut() else {
-            return false;
+            return (false, false);
         };
         if dci == nic.ep_in_dci {
             let slot = nic
@@ -162,12 +170,14 @@ impl XhciRuntime {
             let buf_pa = nic.rx_dma.pa + (slot * NIC_BUF_STRIDE) as u64;
             let s_id = nic.slot_id;
             let ep_in = nic.ep_in_dci;
-            if let Ok(new_pa) = self.hc.submit_bulk(s_id, ep_in, buf_pa, NIC_BUF_STRIDE, true) {
+            let mut reposted = false;
+            if let Ok(new_pa) = self.hc.enqueue_bulk(s_id, ep_in, buf_pa, NIC_BUF_STRIDE, true) {
                 if let Some(n) = self.nic.as_mut() {
                     n.rx_trb_pa[slot] = new_pa;
                 }
+                reposted = true;
             }
-            return got_frame;
+            return (got_frame, reposted);
         }
         if dci == nic.ep_out_dci {
             if let Some(slot) = nic.tx_trb_pa.iter().position(|&p| p == trb_pa) {
@@ -175,18 +185,18 @@ impl XhciRuntime {
                 nic.tx_trb_pa[slot] = 0;
             }
         }
-        false
+        (false, false)
     }
 
     fn flush_nic_tx(&mut self) {
-        let mut frame = [0u8; NIC_SLOT_STRIDE];
+        let mut kicked_ep: Option<(u8, u8)> = None;
         loop {
             let (slot, s_id, ep_out, kind, seq, ring, tx_va, tx_pa) = {
                 let Some(nic) = self.nic.as_mut() else {
-                    return;
+                    break;
                 };
                 let Some(slot) = nic.tx_busy.iter().position(|&b| !b) else {
-                    return;
+                    break;
                 };
                 let seq = nic.ncm_seq;
                 nic.ncm_seq = nic.ncm_seq.wrapping_add(1);
@@ -201,20 +211,25 @@ impl XhciRuntime {
                     nic.tx_dma.pa + (slot * NIC_BUF_STRIDE) as u64,
                 )
             };
-            let Some(flen) = ring.pop_tx(&mut frame) else {
-                return;
-            };
             // SAFETY: `slot < NIC_TX_SLOTS` is idle and lies inside `nic.tx_dma` (`NIC_BUF_STRIDE` bytes).
             let dst = unsafe { core::slice::from_raw_parts_mut(tx_va as *mut u8, NIC_BUF_STRIDE) };
-            let Some(wire_len) = encode_tx_frame(kind, seq, &frame[..flen], dst) else {
+            let Some(wire_len_opt) = ring.pop_tx_with(|frame| encode_tx_frame(kind, seq, frame, dst))
+            else {
+                break;
+            };
+            let Some(wire_len) = wire_len_opt else {
                 continue;
             };
-            if let Ok(trb_pa) = self.hc.submit_bulk(s_id, ep_out, tx_pa, wire_len, false) {
+            if let Ok(trb_pa) = self.hc.enqueue_bulk(s_id, ep_out, tx_pa, wire_len, false) {
                 if let Some(nic) = self.nic.as_mut() {
                     nic.tx_busy[slot] = true;
                     nic.tx_trb_pa[slot] = trb_pa;
                 }
+                kicked_ep = Some((s_id, ep_out));
             }
+        }
+        if let Some((s_id, ep_out)) = kicked_ep {
+            self.hc.ring_doorbell(s_id, ep_out as u32);
         }
     }
 
@@ -625,9 +640,10 @@ fn bind_usb_nic(
         let pa = rx_dma.pa + (slot * NIC_BUF_STRIDE) as u64;
         *trb_slot = rt
             .hc
-            .submit_bulk(slot_id, m.ep_in_dci, pa, NIC_BUF_STRIDE, true)
+            .enqueue_bulk(slot_id, m.ep_in_dci, pa, NIC_BUF_STRIDE, true)
             .ok()?;
     }
+    rt.hc.ring_doorbell(slot_id, m.ep_in_dci as u32);
 
     nic_ring.publish_mac(mac);
     nic_ring.set_link_up(true);
@@ -846,7 +862,6 @@ fn handle_blk_ipc(
     rt: &mut XhciRuntime,
     msc: &mut Option<UsbMscRuntime>,
     scratch_va: u64,
-    io_buf: &mut [u8],
 ) -> IpcMsg {
     let mut reply = IpcMsg::default();
     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -871,25 +886,19 @@ fn handle_blk_ipc(
                 };
                 let is_write = x == PosixOp::BlkWrite as u64;
                 let sector = msg.words[0];
-                let count = (msg.words[1] as usize).clamp(1, MAX_BLK_BYTES / (m.sector_size as usize).max(512));
+                let count = (msg.words[1] as usize)
+                    .clamp(1, MAX_BLK_BYTES / (m.sector_size as usize).max(512));
                 let bytes = count * (m.sector_size as usize);
-                if bytes > io_buf.len() || shm_cap == 0 {
+                if bytes > MAX_BLK_BYTES || shm_cap == 0 {
                     return Err(-EINVAL);
                 }
                 let pages = bytes.div_ceil(4096).clamp(1, MAX_BLK_PAGES) as u64;
-                if is_write {
-                    sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, VmPerms::READ, pages)
-                        .map_err(|_| -EIO)?;
-                    // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= bytes`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            scratch_va as *const u8,
-                            io_buf.as_mut_ptr(),
-                            bytes,
-                        );
-                    }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-                }
+                let perms = if is_write {
+                    VmPerms::READ
+                } else {
+                    VmPerms::READ | VmPerms::WRITE
+                };
+                sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, perms, pages).map_err(|_| -EIO)?;
 
                 let (slot_id, ep_in_addr, ep_out_addr, ep_in_dci, ep_out_dci, sec_cnt, sec_sz) = (
                     m.slot_id,
@@ -911,35 +920,25 @@ fn handle_blk_ipc(
                 disk.sector_count = sec_cnt;
                 disk.sector_size = sec_sz;
 
-                let xfer_bytes = if is_write {
-                    disk.write_sectors(sector, count as u16, &io_buf[..bytes])?
+                let io_res = if is_write {
+                    // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= bytes`.
+                    let src = unsafe { core::slice::from_raw_parts(scratch_va as *const u8, bytes) };
+                    disk.write_sectors(sector, count as u16, src)
                 } else {
-                    disk.read_sectors(sector, count as u16, &mut io_buf[..bytes])?
+                    // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= bytes`.
+                    let dst =
+                        unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, bytes) };
+                    disk.read_sectors(sector, count as u16, dst)
                 };
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                let xfer_bytes = io_res?;
 
-                if !is_write {
-                    sys::vm_map(
-                        CAP_SELF_ASPACE,
-                        shm_cap,
-                        scratch_va,
-                        VmPerms::READ | VmPerms::WRITE,
-                        pages,
-                    )
-                    .map_err(|_| -EIO)?;
-                    // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= xfer_bytes`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            io_buf.as_ptr(),
-                            scratch_va as *mut u8,
-                            xfer_bytes,
-                        );
-                    }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-                    m.r_ops += 1;
-                    m.r_sec += count as u64;
-                } else {
+                if is_write {
                     m.w_ops += 1;
                     m.w_sec += count as u64;
+                } else {
+                    m.r_ops += 1;
+                    m.r_sec += count as u64;
                 }
                 reply.words[0] = xfer_bytes as u64;
                 Ok(())
@@ -972,7 +971,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 triggered_badge: 0,
             }];
             let _ = sys::event_wait(&mut wi, 0);
-            if let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) {
+            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
                 if msg.cap_count > 0 {
                     let _ = sys::cap_delete(msg.caps[0]);
                 }
@@ -1073,7 +1072,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let (mut msc_dev, proc_table) = enumerate_root_ports(&mut rt, &mut arena, nic_ring_opt);
 
     let scratch_va = heap::reserve_va_range(MAX_BLK_BYTES as u64);
-    let mut io_buf = vec![0u8; MAX_BLK_BYTES];
 
     let mut wait_items = [EventWaitItem::default(); 3];
     let mut wait_count = 2usize;
@@ -1126,10 +1124,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         if wait_items[1].triggered_badge != 0 {
             let batch = (wait_items[1].triggered_badge as usize).clamp(1, 8);
             for _ in 0..batch {
-                let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
+                let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
-                let reply = handle_blk_ipc(msg, &mut rt, &mut msc_dev, scratch_va, &mut io_buf);
+                let reply = handle_blk_ipc(msg, &mut rt, &mut msc_dev, scratch_va);
                 let _ = sys::ipc_reply(reply_cap, &reply);
             }
         }

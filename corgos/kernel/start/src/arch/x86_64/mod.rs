@@ -186,6 +186,8 @@ pub unsafe fn enter_userspace(tf: *const TrapFrame) -> ! {
     unsafe { x64_enter_userspace(tf) }
 }
 
+pub fn init_bsp_early() {}
+
 pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     let bsp_hw_id = apic::read_initial_lapic_id();
     let cpu0 = init_cpu_slot(0, bsp_hw_id as u64);
@@ -289,6 +291,15 @@ pub fn switch_user_address_space(root_phys: u64, asid: u16) {
     // SAFETY: `root_phys` is a validated 4 KiB-aligned PML4 sharing the upper-half kernel mappings.
     unsafe {
         asm!("mov cr3, {}", in(reg) root_phys, options(nostack));
+    }
+}
+
+pub fn flush_tlb_pages(vas: &[u64], _asid: u16, _remote_active: bool) {
+    for &va in vas {
+        // SAFETY: `invlpg` in Ring 0 invalidates the local TLB entry for `va` without accessing RAM.
+        unsafe {
+            asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+        }
     }
 }
 

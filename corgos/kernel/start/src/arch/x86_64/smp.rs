@@ -107,6 +107,6 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
         }
     }
 
-    // Remove temporary low-memory identity map cleanly once AP bring-up completes.
+    // Remove temporary low-memory identity map once AP bring-up completes.
     virt::set_temp_identity_2m(0, false);
 }

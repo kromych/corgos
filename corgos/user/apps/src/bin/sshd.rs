@@ -475,14 +475,30 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
     );
 
+    let mut active_children: usize = 0;
     loop {
-        while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {}
+        while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {
+            active_children = active_children.saturating_sub(1);
+        }
+        if active_children > 0 {
+            let mut pfd = [PollFd {
+                fd: lfd,
+                events: POLLIN,
+                revents: 0,
+            }];
+            let ready = posix::poll_timeout(&mut pfd, 250);
+            if ready <= 0 || (pfd[0].revents & POLLIN) == 0 {
+                continue;
+            }
+        }
         let client_fd = posix::accept(lfd);
         if client_fd < 0 {
             posix::nanosleep(10_000_000);
             continue;
         }
-        while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {}
+        while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {
+            active_children = active_children.saturating_sub(1);
+        }
         if once {
             handle_client(client_fd, cfg.clone());
             posix::close(client_fd);
@@ -495,6 +511,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::close(client_fd);
             posix::exit(0);
         } else if pid > 0 {
+            active_children = active_children.saturating_add(1);
             posix::close(client_fd);
         } else {
             handle_client(client_fd, cfg.clone());

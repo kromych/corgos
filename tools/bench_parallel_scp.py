@@ -48,6 +48,7 @@ def send_con2_cmd(sock: socket.socket, cmd: str, timeout: float = 30.0) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="8x8 parallel ISO scp + live perf benchmark")
+    ap.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], default="x86_64")
     ap.add_argument("--kvm-host", default="xps-8930.local")
     ap.add_argument("--size-mib", type=int, default=16, help="Size of each ISO file in MiB")
     ap.add_argument("--streams", type=int, default=8, help="Downloaders AND uploaders each (8 = 16 total)")
@@ -57,6 +58,10 @@ def main() -> int:
     ap.add_argument("--console2-port", type=int, default=4448)
     ap.add_argument("--sample-sec", type=float, default=6.0, help="Profile sampling window during load")
     ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--usb-net", action="store_true", help="Benchmark over qemu-xhci + usb-net (CDC-ECM)")
+    ap.add_argument("--no-virtio-net", action="store_true", help="Omit virtio-net-pci")
+    ap.add_argument("--usb-storage", type=Path, default=None, help="Attach a USB flash disk via qemu-xhci + usb-storage")
+    ap.add_argument("--usb-rootfs", action="store_true", help="Mount rootfs over qemu-xhci + usb-storage (no virtio-blk)")
     ap.add_argument("--skip-build", action="store_true")
     args = ap.parse_args()
 
@@ -116,7 +121,7 @@ def main() -> int:
 
         if not args.skip_build:
             subprocess.run(
-                [sys.executable, str(ROOT / "run.py"), "-a", "x86_64", "--build-only"],
+                [sys.executable, str(ROOT / "run.py"), "-a", args.arch, "--build-only"],
                 cwd=ROOT,
                 check=True,
             )
@@ -128,7 +133,7 @@ def main() -> int:
             sys.executable,
             str(ROOT / "run.py"),
             "-a",
-            "x86_64",
+            args.arch,
             "--kvm-host",
             args.kvm_host,
             "--mem",
@@ -146,6 +151,14 @@ def main() -> int:
             "--rc-cmd",
             rc_cmd,
         ]
+        if args.usb_net:
+            run_cmd.append("--usb-net")
+        if args.no_virtio_net:
+            run_cmd.append("--no-virtio-net")
+        if args.usb_storage is not None:
+            run_cmd += ["--usb-storage", str(args.usb_storage)]
+        if args.usb_rootfs:
+            run_cmd.append("--usb-rootfs")
         # Note: `run.py` rebuilds quickly when cached; launch in background and stream console0.
         qemu_log = tmp / "qemu.log"
         qemu_log_f = open(qemu_log, "wb")
@@ -266,7 +279,7 @@ done
             perf_after = send_con2_cmd(con2, "perf")
             iostat_after = send_con2_cmd(con2, "iostat")
 
-            # Clean shutdown via tty1
+            # Shut down via tty1
             con2.sendall(b"poweroff\n")
             con2.close()
             try:

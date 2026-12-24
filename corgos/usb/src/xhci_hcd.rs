@@ -240,6 +240,15 @@ impl EventRing {
         self.pa + (self.deq * core::mem::size_of::<Trb>()) as u64
     }
 
+    /// Return `true` if the next Event Ring TRB in RAM is owned by software (zero MMIO reads).
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        fence(Ordering::Acquire);
+        let ptr = (self.va + self.deq * core::mem::size_of::<Trb>()) as *const Trb;
+        // SAFETY: `self.deq < PAGE_TRBS` lies within the 4 KiB Event Ring DMA page.
+        unsafe { read_volatile(ptr) }.cycle() == self.cycle
+    }
+
     pub fn pop(&mut self) -> Option<Trb> {
         fence(Ordering::Acquire);
         let ptr = (self.va + self.deq * core::mem::size_of::<Trb>()) as *const Trb;
@@ -459,7 +468,8 @@ impl<M: MmioSpace> XhciController<M> {
         mmio.write32(ir0 + INTR_ERSTSZ, 1);
         mmio.write64(ir0 + INTR_ERDP, event_ring.current_erdp() | ERDP_EHB);
         mmio.write64(ir0 + INTR_ERSTBA, erst.pa);
-        mmio.write32(ir0 + INTR_IMOD, 0);
+        // 40 us hardware interrupt moderation (160 x 250 ns, xHCI §5.5.2.2) coalesces packet bursts.
+        mmio.write32(ir0 + INTR_IMOD, 160);
         mmio.write32(ir0 + INTR_IMAN, IMAN_IE | IMAN_IP);
 
         // Clear any latched status bits, then start the controller with interrupts enabled.
@@ -548,20 +558,21 @@ impl<M: MmioSpace> XhciController<M> {
         }
     }
 
-    /// Acknowledge Interrupter 0 + `USBSTS.EINT`, drain all ready Event Ring TRBs, and advance `ERDP`.
-    pub fn drain_events(&mut self) -> Vec<XhciEvent> {
-        let sts = self.mmio.read32(self.op_base + OP_USBSTS);
-        if (sts & (USBSTS_EINT | USBSTS_PCD)) != 0 {
-            self.mmio
-                .write32(self.op_base + OP_USBSTS, sts & (USBSTS_EINT | USBSTS_PCD));
+    /// Drain ready Event Ring TRBs into `on_ev` without heap allocation, minimizing MMIO exits.
+    /// When `clear_irq` is `false` and the RAM Event Ring has no pending TRB, performs zero MMIO.
+    pub fn drain_events_with<F: FnMut(XhciEvent)>(&mut self, clear_irq: bool, mut on_ev: F) -> usize {
+        if !clear_irq && !self.event_ring.has_pending() {
+            return 0;
         }
         let ir0 = self.rt_base + INTR0_OFF;
-        let iman = self.mmio.read32(ir0 + INTR_IMAN);
-        if (iman & IMAN_IP) != 0 {
-            self.mmio.write32(ir0 + INTR_IMAN, iman | IMAN_IP | IMAN_IE);
+        if clear_irq {
+            // `USBSTS.EINT/PCD` and `IMAN.IP` are RW1C: write directly without extra MMIO reads.
+            self.mmio
+                .write32(self.op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
+            self.mmio.write32(ir0 + INTR_IMAN, IMAN_IP | IMAN_IE);
         }
 
-        let mut events = Vec::new();
+        let mut count = 0usize;
         while let Some(trb) = self.event_ring.pop() {
             let cc = trb.completion_code();
             let ev = match trb.trb_type() {
@@ -586,10 +597,20 @@ impl<M: MmioSpace> XhciController<M> {
                     cc,
                 },
             };
-            events.push(ev);
+            on_ev(ev);
+            count += 1;
         }
-        self.mmio
-            .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
+        if count > 0 || clear_irq {
+            self.mmio
+                .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
+        }
+        count
+    }
+
+    /// Acknowledge Interrupter 0 + `USBSTS.EINT`, drain all ready Event Ring TRBs, and advance `ERDP`.
+    pub fn drain_events(&mut self) -> Vec<XhciEvent> {
+        let mut events = Vec::new();
+        self.drain_events_with(true, |ev| events.push(ev));
         events
     }
 
@@ -843,9 +864,9 @@ impl<M: MmioSpace> XhciController<M> {
         Ok(status_pa)
     }
 
-    /// Enqueue a Bulk IN or Bulk OUT transfer on `(slot_id, dci)`, automatically splitting
-    /// across 64 KiB physical address boundaries per xHCI §4.11.1. Returns the final TRB PA.
-    pub fn submit_bulk(
+    /// Enqueue a Bulk IN or Bulk OUT transfer on `(slot_id, dci)` without ringing the doorbell,
+    /// allowing callers to batch multiple packets before a single [`ring_doorbell`] MMIO write.
+    pub fn enqueue_bulk(
         &mut self,
         slot_id: u8,
         dci: u8,
@@ -884,6 +905,20 @@ impl<M: MmioSpace> XhciController<M> {
             cur_pa += chunk as u64;
             rem -= chunk;
         }
+        Ok(last_pa)
+    }
+
+    /// Enqueue a Bulk IN or Bulk OUT transfer on `(slot_id, dci)`, automatically splitting
+    /// across 64 KiB physical address boundaries per xHCI §4.11.1, and ring the endpoint doorbell.
+    pub fn submit_bulk(
+        &mut self,
+        slot_id: u8,
+        dci: u8,
+        buf_pa: u64,
+        len: usize,
+        is_in: bool,
+    ) -> Result<u64, i32> {
+        let last_pa = self.enqueue_bulk(slot_id, dci, buf_pa, len, is_in)?;
         self.ring_doorbell(slot_id, dci as u32);
         Ok(last_pa)
     }

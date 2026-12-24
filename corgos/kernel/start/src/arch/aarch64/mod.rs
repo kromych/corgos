@@ -135,6 +135,10 @@ pub unsafe fn enter_userspace(tf: *const TrapFrame) -> ! {
     unsafe { arm64_enter_userspace(tf) }
 }
 
+pub fn init_bsp_early() {
+    cpu::init_bsp_early();
+}
+
 pub fn init_bsp(_boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     let mpidr = cpu::read_mpidr_affinity();
     let cpu0 = init_cpu_slot(0, mpidr);
@@ -160,8 +164,11 @@ pub fn start_secondary_cpus(platform: &AcpiPlatformInfo) {
 
 #[inline]
 pub fn read_percpu_ptr() -> usize {
+    if !cpu::TPIDR_READY.load(Ordering::Acquire) {
+        return 0;
+    }
     let ptr: usize;
-    // SAFETY: Reading `TPIDR_EL1` at EL1 is side-effect free; holds `&CpuLocal` (or 0 before init).
+    // SAFETY: Reading `TPIDR_EL1` at EL1 is side-effect free; holds `&CpuLocal` once `TPIDR_READY` is true.
     unsafe {
         asm!("mrs {}, TPIDR_EL1", out(reg) ptr, options(nomem, nostack));
     }
@@ -244,34 +251,45 @@ pub fn switch_user_address_space(root_phys: u64, asid: u16) {
     }
 }
 
-pub fn flush_tlb_page(va: u64, asid: u16) {
+pub fn flush_tlb_pages(vas: &[u64], asid: u16, remote_active: bool) {
+    if vas.is_empty() {
+        return;
+    }
     if asid == 0 {
-        let arg = (va >> 12) & 0x0000_0FFF_FFFF_FFFF;
-        // SAFETY: `tlbi vaae1is` invalidates global upper-half kernel VA across all CPUs and ASIDs.
+        // SAFETY: Batched `tlbi vaae1is` invalidates global upper-half VAs across all CPUs.
         unsafe {
-            asm!(
-                "dsb ishst",
-                "tlbi vaae1is, {}",
-                "dsb ish",
-                "isb",
-                in(reg) arg,
-                options(nostack),
-            );
+            asm!("dsb ishst", options(nostack));
+            for &va in vas {
+                let arg = (va >> 12) & 0x0000_0FFF_FFFF_FFFF;
+                asm!("tlbi vaae1is, {}", in(reg) arg, options(nostack));
+            }
+            asm!("dsb ish", "isb", options(nostack));
+        }
+    } else if remote_active {
+        // SAFETY: Batched `tlbi vale1is` broadcasts hardware TLB invalidation for `asid` to all CPUs.
+        unsafe {
+            asm!("dsb ishst", options(nostack));
+            for &va in vas {
+                let arg = ((asid as u64) << 48) | ((va >> 12) & 0x0000_0FFF_FFFF_FFFF);
+                asm!("tlbi vale1is, {}", in(reg) arg, options(nostack));
+            }
+            asm!("dsb ish", "isb", options(nostack));
         }
     } else {
-        let arg = ((asid as u64) << 48) | ((va >> 12) & 0x0000_0FFF_FFFF_FFFF);
-        // SAFETY: `tlbi vale1is` invalidates non-global user VA for `asid` across all CPUs.
+        // SAFETY: `remote_active == false` means no other CPU holds `asid`; local `tlbi vale1` suffices.
         unsafe {
-            asm!(
-                "dsb ishst",
-                "tlbi vale1is, {}",
-                "dsb ish",
-                "isb",
-                in(reg) arg,
-                options(nostack),
-            );
+            asm!("dsb nshst", options(nostack));
+            for &va in vas {
+                let arg = ((asid as u64) << 48) | ((va >> 12) & 0x0000_0FFF_FFFF_FFFF);
+                asm!("tlbi vale1, {}", in(reg) arg, options(nostack));
+            }
+            asm!("dsb nsh", "isb", options(nostack));
         }
     }
+}
+
+pub fn flush_tlb_page(va: u64, asid: u16) {
+    flush_tlb_pages(&[va], asid, true);
 }
 
 pub fn flush_tlb_all() {

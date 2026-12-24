@@ -4,7 +4,7 @@
 //! Automatically enables hardware x2APIC mode (`IA32_APIC_BASE[10]`) whenever
 //! `CPUID.01H:ECX[21]` is advertised (eliminating MMIO EPT VM exits for EOI,
 //! timer reprogramming, and IPI delivery on KVM and modern Intel CPUs), falling
-//! back seamlessly to xAPIC MMIO on platforms without x2APIC.
+//! back to xAPIC MMIO on platforms without x2APIC.
 
 use crate::arch::x86_64::cpu::{rdmsr, wrmsr};
 use crate::arch::x86_64::idt::{VEC_LAPIC_SPURIOUS, VEC_LAPIC_TIMER};

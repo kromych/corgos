@@ -151,13 +151,20 @@ mod x64 {
             features.has_1gib_pages,
         );
 
-        // 2. MMIO uncached remap window for lower 4 GiB (APIC/IOAPIC/PCIe ECAM/BARs).
+        // 2. MMIO uncached remap window: map up to 512 GiB (capped by CPU PA width) in a
+        //    single 1 GiB-page PDPT when 1 GiB pages are supported so 64-bit PCIe BARs (such as
+        //    Intel Z370 xHCI at 0x2fff010000) are directly addressable; otherwise map lower 4 GiB.
+        let mmio_gibs = if features.has_1gib_pages {
+            (1u64 << features.pa_range_bits.saturating_sub(30).min(9)).clamp(4, 512)
+        } else {
+            4
+        };
         map_phys_span(
             pool,
             pml4,
             KERNEL_MMIO_BASE,
             0,
-            4,
+            mmio_gibs,
             PTE_WRITABLE | PTE_NX | PTE_PWT | PTE_PCD,
             features.has_1gib_pages,
         );
@@ -359,10 +366,13 @@ mod arm64 {
             let off = g << 30;
             map_1g_block(pool, ttbr1_l0, KERNEL_MMIO_BASE + off, off, true);
         }
-        // Also map high PCIe ECAM window (QEMU virt puts ECAM at 0x40_1000_0000 = 256 GiB).
-        for g in 256u64..260u64 {
-            let off = g << 30;
-            map_1g_block(pool, ttbr1_l0, KERNEL_MMIO_BASE + off, off, true);
+        // Also map high PCIe ECAM window (QEMU virt puts ECAM at 0x40_1000_0000 = 256 GiB)
+        // only when the CPU's physical address width can address bit 38 (PA >= 39 bits).
+        if _features.pa_range_bits >= 39 {
+            for g in 256u64..260u64 {
+                let off = g << 30;
+                map_1g_block(pool, ttbr1_l0, KERNEL_MMIO_BASE + off, off, true);
+            }
         }
 
         // 3. Upper-half kernel ELF segments at 4 KiB granularity with strict W^X.
@@ -426,6 +436,8 @@ mod arm64 {
 
             asm!(
                 "msr daifset, #0xf",
+                "msr TPIDR_EL1, xzr",
+                "msr TPIDR_EL0, xzr",
                 "msr MAIR_EL1, {mair}",
                 "msr TTBR1_EL1, {ttbr1}",
                 "msr TCR_EL1, {tcr}",

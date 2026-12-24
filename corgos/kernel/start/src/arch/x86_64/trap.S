@@ -101,7 +101,7 @@ x64_syscall_entry:
 
 .global x64_enter_userspace
 x64_enter_userspace:
-    /* rdi = *const TrapFrame; build iretq frame cleanly on current kernel stack */
+    /* rdi = *const TrapFrame; build iretq frame on current kernel stack */
     cli
     mov rsp, rdi
     swapgs

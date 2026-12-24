@@ -283,7 +283,7 @@ pub struct ParsedConfig {
     pub interfaces: Vec<ParsedInterface>,
 }
 
-/// Safely parse a USB Configuration Descriptor bundle (header + interfaces + endpoints + CDC functional descriptors).
+/// Bounds-checked parser for a USB Configuration Descriptor bundle (header + interfaces + endpoints + CDC functional descriptors).
 pub fn parse_config_descriptor(raw: &[u8]) -> Option<ParsedConfig> {
     if raw.len() < 9 || raw[0] < 9 || raw[1] != USB_DESC_CONFIG {
         return None;

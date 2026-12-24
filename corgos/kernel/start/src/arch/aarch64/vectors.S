@@ -98,7 +98,7 @@
     str x13, [sp, #272]
 .endm
 
-/* Clean separate-stack restore without clobbering x1 */
+/* Separate-stack restore without clobbering x1 */
 .macro RESTORE_FROM_FAULT_STACK
     ldr x13, [sp, #272]
     msr TPIDR_EL0, x13
@@ -353,6 +353,8 @@ arm64_restore_fp:
 .global arm64_ap_trampoline
 arm64_ap_trampoline:
     msr daifset, #0xf
+    msr TPIDR_EL1, xzr
+    msr TPIDR_EL0, xzr
     ldr x1, [x0, #0]
     msr MAIR_EL1, x1
     ldr x1, [x0, #8]

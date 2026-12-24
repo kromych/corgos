@@ -63,7 +63,7 @@ extern "C" fn arm64_rust_sync_handler(tf: &mut TrapFrame, from_user: u64) {
             // SAFETY: `translate_kernel_va` verified `tf.elr_el1` is a mapped 4-byte aligned kernel instruction.
             let insn = unsafe { core::ptr::read_volatile(tf.elr_el1 as *const u32) };
             if insn == 0xD45E_0000 {
-                // SAFETY: PSCI SYSTEM_OFF (`0x8400_0008`) via `hvc #0` cleanly powers off QEMU `virt`.
+                // SAFETY: PSCI SYSTEM_OFF (`0x8400_0008`) via `hvc #0` powers off QEMU `virt`.
                 unsafe {
                     asm!("hvc #0", in("x0") 0x8400_0008u64, options(noreturn, nostack));
                 }

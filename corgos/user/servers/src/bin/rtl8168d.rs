@@ -6,7 +6,7 @@
 //! shared-memory ring (`SLOT_NIC0_SHM`, `SLOT_NIC0_RX_NOTIF`, `SLOT_NIC0_TX_NOTIF`).
 //!
 //! Limitations: operates without hardware checksum/TSO/VLAN offload so `smoltcp` performs
-//! uniform software framing; RX/TX ring depths are fixed at 64 descriptors each (2 KiB stride).
+//! uniform software framing; RX/TX ring depths are fixed at 256 descriptors each (2 KiB stride).
 
 #![no_std]
 #![no_main]
@@ -19,7 +19,7 @@ use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::EventWaitItem;
 use corgos_abi::vm::VmPerms;
-use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
     SLOT_NIC0_TX_NOTIF,
@@ -69,8 +69,9 @@ const DESC_OWN: u32 = 1 << 31;
 const DESC_EOR: u32 = 1 << 30;
 const DESC_FS: u32 = 1 << 29;
 const DESC_LS: u32 = 1 << 28;
+const DESC_RES: u32 = 1 << 21; // Receive Error Summary
 
-const RING_LEN: usize = 64;
+const RING_LEN: usize = 256;
 const BUF_STRIDE: usize = 2048;
 
 #[repr(C)]
@@ -124,11 +125,11 @@ impl Rtl8168Hw {
     }
 
     fn init(mmio_va: u64, irq_notif: corgos_abi::cap::CapId, target_cpu: u32) -> Self {
-        // Allocate descriptor rings (1 page = 4 KiB: 1 KiB RX ring @ +0, 1 KiB TX ring @ +2048)
-        // and packet buffers (32 pages RX + 32 pages TX = 64 x 2 KiB each).
-        let (desc_cap, desc_pa) = sys::dma_alloc(1).expect("rtl8168 desc dma");
-        let desc_va = heap::reserve_va_range(4096);
-        sys::vm_map(CAP_SELF_ASPACE, desc_cap, desc_va, VmPerms::READ | VmPerms::WRITE, 1)
+        // Allocate descriptor rings (2 contiguous pages = 8 KiB: 4 KiB RX ring @ +0, 4 KiB TX ring @ +4096)
+        // and packet buffers (128 pages RX + 128 pages TX = 256 x 2 KiB each, matching `NIC_RING_SLOTS`).
+        let (desc_cap, desc_pa) = sys::dma_alloc(2).expect("rtl8168 desc dma");
+        let desc_va = heap::reserve_va_range(8192);
+        sys::vm_map(CAP_SELF_ASPACE, desc_cap, desc_va, VmPerms::READ | VmPerms::WRITE, 2)
             .expect("rtl8168 map desc");
 
         let buf_pages = (RING_LEN * BUF_STRIDE).div_ceil(4096);
@@ -156,12 +157,12 @@ impl Rtl8168Hw {
 
         let rx_desc_va = desc_va;
         let rx_desc_pa = desc_pa;
-        let tx_desc_va = desc_va + 2048;
-        let tx_desc_pa = desc_pa + 2048;
+        let tx_desc_va = desc_va + 4096;
+        let tx_desc_pa = desc_pa + 4096;
 
-        // SAFETY: `desc_va` maps our freshly allocated 4 KiB descriptor page exclusively RW.
+        // SAFETY: `desc_va` maps our freshly allocated 8 KiB descriptor pages exclusively RW.
         unsafe {
-            core::ptr::write_bytes(desc_va as *mut u8, 0, 4096);
+            core::ptr::write_bytes(desc_va as *mut u8, 0, 8192);
             let rxd = rx_desc_va as *mut RtlDesc;
             let txd = tx_desc_va as *mut RtlDesc;
             for i in 0..RING_LEN {
@@ -203,15 +204,15 @@ impl Rtl8168Hw {
             link_up: false,
         };
 
-        // Mask interrupts and issue software reset (`CR.RST`).
+        // Mask interrupts and issue software reset (`CR.RST`), waiting bounded via timer sleep.
         hw.w16(REG_IMR, 0);
         hw.w16(REG_ISR, 0xFFFF);
         hw.w8(REG_CR, CR_RST);
-        for _ in 0..500_000u32 {
+        for _ in 0..50u32 {
             if (hw.r8(REG_CR) & CR_RST) == 0 {
                 break;
             }
-            core::hint::spin_loop();
+            sys::thread_sleep_ns(1_000_000);
         }
 
         for i in 0..6 {
@@ -286,8 +287,9 @@ impl Rtl8168Hw {
             }
             fence(Ordering::Acquire);
             let raw_len = (desc.opts1 & 0x3FFF) as usize;
-            // Strip 4-byte trailing Ethernet FCS when frame is complete (FS | LS) and valid.
-            if (desc.opts1 & (DESC_FS | DESC_LS)) == (DESC_FS | DESC_LS)
+            // Strip 4-byte trailing Ethernet FCS when frame is complete (FS | LS), error-free
+            // (`RES == 0`), and within MTU bounds.
+            if (desc.opts1 & (DESC_FS | DESC_LS | DESC_RES)) == (DESC_FS | DESC_LS)
                 && raw_len > 18
                 && raw_len <= BUF_STRIDE
             {
@@ -321,27 +323,27 @@ impl Rtl8168Hw {
     }
 
     fn pump_tx(&mut self, ring: &NicShmRing) {
-        let mut tmp = [0u8; NIC_SLOT_STRIDE];
         let mut kicked = false;
-        while let Some(len) = ring.pop_tx(&mut tmp) {
-            if len == 0 || len > 1518 {
-                continue;
-            }
+        loop {
             let idx = self.tx_cur % RING_LEN;
             let desc_ptr = (self.tx_desc_va as *mut RtlDesc).wrapping_add(idx);
             // SAFETY: `idx < RING_LEN` lies within our mapped TX descriptor ring.
             let cur = unsafe { read_volatile(desc_ptr) };
             if (cur.opts1 & DESC_OWN) != 0 {
-                break; // TX ring full; TOK IRQ will free slots.
+                break; // TX ring full; leave queued frames in `ring` until TOK IRQ frees slots.
+            }
+            let buf_ptr = (self.tx_buf_va + (idx * BUF_STRIDE) as u64) as *mut u8;
+            // SAFETY: `idx < RING_LEN` is driver-owned (`OWN == 0`) with `BUF_STRIDE` bytes mapped RW.
+            let dma_dst = unsafe { core::slice::from_raw_parts_mut(buf_ptr, BUF_STRIDE) };
+            let Some(len) = ring.pop_tx(dma_dst) else {
+                break;
+            };
+            if len == 0 || len > 1518 {
+                continue;
             }
             let wire_len = len.max(60); // Minimum 60 bytes before hardware 4-byte FCS
-            let buf_ptr = (self.tx_buf_va + (idx * BUF_STRIDE) as u64) as *mut u8;
-            // SAFETY: `idx < RING_LEN` is owned by driver (`OWN == 0`) and `wire_len <= 1518 < BUF_STRIDE`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf_ptr, len);
-                if wire_len > len {
-                    core::ptr::write_bytes(buf_ptr.add(len), 0, wire_len - len);
-                }
+            if wire_len > len {
+                dma_dst[len..wire_len].fill(0);
             }
             let eor = if idx + 1 == RING_LEN { DESC_EOR } else { 0 };
             let tpa = self.tx_buf_pa + (idx * BUF_STRIDE) as u64;
@@ -420,14 +422,29 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
 
         if wait_items[0].triggered_badge != 0 {
-            let isr = hw.r16(REG_ISR);
-            if isr != 0 {
-                hw.w16(REG_ISR, isr);
-            }
+            // Mask NIC IRQs while draining so MSI edge transitions cannot be lost across `irq_ack`.
+            hw.w16(REG_IMR, 0);
             let mut notify = false;
-            if (isr & INT_LINK_CHG) != 0 && hw.poll_link(&ring) {
-                notify = true;
+            for _ in 0..8 {
+                let isr = hw.r16(REG_ISR);
+                if isr != 0 {
+                    hw.w16(REG_ISR, isr);
+                }
+                if (isr & INT_LINK_CHG) != 0 && hw.poll_link(&ring) {
+                    notify = true;
+                }
+                let rx_got = hw.drain_rx(&ring);
+                if rx_got {
+                    notify = true;
+                }
+                hw.pump_tx(&ring);
+                if isr == 0 && !rx_got {
+                    break;
+                }
             }
+            let _ = sys::irq_ack(SLOT_HW_IRQ);
+            hw.w16(REG_IMR, IMR_ACTIVE);
+            // Re-drain once after unmasking in case a frame arrived right before `IMR` was restored.
             if hw.drain_rx(&ring) {
                 notify = true;
             }
@@ -435,7 +452,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if notify {
                 let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
             }
-            let _ = sys::irq_ack(SLOT_HW_IRQ);
         }
 
         if wait_items[1].triggered_badge != 0 {

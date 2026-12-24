@@ -758,6 +758,17 @@ impl AddressSpace {
         self.map_user_range_internal(va_base, pa_base, page_count, perms, false)
     }
 
+    /// Map `page_count` reference-counted RAM pages whose PTEs participate in `phys::release_owned_page`.
+    pub fn map_user_range_owned(
+        &self,
+        va_base: u64,
+        pa_base: u64,
+        page_count: u64,
+        perms: VmPerms,
+    ) -> Result<(), SysError> {
+        self.map_user_range_internal(va_base, pa_base, page_count, perms, true)
+    }
+
     /// Map `page_count` demand-zero anonymous user pages backed by the shared zero page
     /// (`PTE_COW`, `!OWNED_EXCLUSIVE`). Frame allocation is deferred until the first write
     /// fault, when `resolve_cow_fault()` allocates a private `OWNED_EXCLUSIVE` 4 KiB page.
@@ -816,11 +827,13 @@ impl AddressSpace {
         }
         if self.active_cpus.load(Ordering::Acquire) != 0 && (!displaced.is_empty() || map_err.is_some()) {
             if mapped <= 16 {
-                for p in 0..mapped {
-                    self.shootdown_page(va_base + p * PAGE_SIZE as u64);
+                let mut vas = [0u64; 16];
+                for (p, slot) in vas.iter_mut().enumerate().take(mapped as usize) {
+                    *slot = va_base + (p as u64) * PAGE_SIZE as u64;
                 }
+                self.shootdown_pages(&vas[..mapped as usize]);
             } else {
-                shootdown_kernel_tlb_all();
+                self.shootdown_aspace_all();
             }
         }
         for old_pa in displaced {
@@ -951,9 +964,11 @@ impl AddressSpace {
         // newly mapped previously-invalid PTEs cannot reside in hardware TLBs.
         if (had_existing || map_err.is_some()) && self.active_cpus.load(Ordering::Acquire) != 0 {
             if mapped <= 16 {
-                for p in 0..mapped {
-                    self.shootdown_page(va_base + p * PAGE_SIZE as u64);
+                let mut vas = [0u64; 16];
+                for (p, slot) in vas.iter_mut().enumerate().take(mapped as usize) {
+                    *slot = va_base + (p as u64) * PAGE_SIZE as u64;
                 }
+                self.shootdown_pages(&vas[..mapped as usize]);
             } else {
                 self.shootdown_aspace_all();
             }
@@ -1019,9 +1034,7 @@ impl AddressSpace {
         }
         if !unmapped_vas.is_empty() {
             if unmapped_vas.len() <= 16 {
-                for va in unmapped_vas {
-                    self.shootdown_page(va);
-                }
+                self.shootdown_pages(&unmapped_vas);
             } else {
                 self.shootdown_aspace_all();
             }
@@ -1145,11 +1158,9 @@ impl AddressSpace {
         Self::sync_icache_for_exec_pages(&exec_pas);
         if !updated_vas.is_empty() && self.active_cpus.load(Ordering::Acquire) != 0 {
             if updated_vas.len() <= 16 {
-                for va in updated_vas {
-                    self.shootdown_page(va);
-                }
+                self.shootdown_pages(&updated_vas);
             } else {
-                shootdown_kernel_tlb_all();
+                self.shootdown_aspace_all();
             }
         }
         Ok(())
@@ -1537,28 +1548,49 @@ impl AddressSpace {
         }
     }
 
-    /// Targeted TLB shootdown: interrupts only remote CPUs currently active in this ASID.
-    fn shootdown_page(&self, va: u64) {
+    /// Batched targeted TLB shootdown across `vas`.
+    /// On AArch64, `tlbi vale1` (local) / `tlbi vale1is` (broadcast) handles coherency in hardware
+    /// with a single barrier pair and zero software IPIs; on x86_64, batches `invlpg` and sends at
+    /// most one IPI per remote CPU active in this ASID.
+    fn shootdown_pages(&self, vas: &[u64]) {
+        if vas.is_empty() {
+            return;
+        }
         let my_cpu = current_cpu_id();
-        crate::arch::flush_tlb_page(va, self.asid);
-
         let mask = self.active_cpus.load(Ordering::Acquire);
-        let n_cpus = total_cpus();
-        for cpu_id in 0..n_cpus {
-            if cpu_id == my_cpu {
-                continue;
-            }
-            if (mask & (1u64 << cpu_id)) != 0 {
+        let remote_mask = mask & !(1u64 << my_cpu);
+        crate::arch::flush_tlb_pages(vas, self.asid, remote_mask != 0);
+
+        #[cfg(target_arch = "x86_64")]
+        if remote_mask != 0 {
+            let n_cpus = total_cpus();
+            for cpu_id in 0..n_cpus {
+                if cpu_id == my_cpu || (remote_mask & (1u64 << cpu_id)) == 0 {
+                    continue;
+                }
                 let target = cpu_by_id(cpu_id);
                 if target.online.load(Ordering::Acquire) {
-                    let _ = target.inbox.push(CrossCpuMsg::TlbShootdown {
-                        asid: self.asid,
-                        va,
-                    });
+                    if vas.len() <= 4 {
+                        for &va in vas {
+                            let _ = target.inbox.push(CrossCpuMsg::TlbShootdown {
+                                asid: self.asid,
+                                va,
+                            });
+                        }
+                    } else {
+                        let _ = target
+                            .inbox
+                            .push(CrossCpuMsg::TlbShootdownAll { asid: self.asid });
+                    }
                     crate::arch::send_tlb_ipi(cpu_id);
                 }
             }
         }
+    }
+
+    /// Targeted TLB shootdown for a single VA.
+    fn shootdown_page(&self, va: u64) {
+        self.shootdown_pages(&[va]);
     }
 
     pub fn activate(&self) {
