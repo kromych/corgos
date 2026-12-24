@@ -8,10 +8,11 @@ use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{PosixOp, EIO};
 use corgos_abi::vm::VmPerms;
-use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE};
+use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use libcorgo::{heap, sys};
 
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / 512) as u64;
+const IPC_BUF_BYTES: usize = MAX_BATCH_BLOCKS * BLOCK_SIZE;
 /// Default 8 MiB block cache for small CI VMs; scales up to 128 MiB on >= 1 GiB hosts.
 const VFSD_CACHE_BLOCKS_SMALL: usize = 2048;
 const VFSD_CACHE_BLOCKS_MEDIUM: usize = 8192;
@@ -26,9 +27,16 @@ pub struct BlkIpcDevice {
 
 impl BlkIpcDevice {
     pub fn connect(blk_ep: CapId) -> Option<Self> {
-        let (shm_cap, _) = sys::frame_alloc(1).ok()?;
-        let shm_va = heap::reserve_va_range(BLOCK_SIZE as u64);
-        sys::vm_map(CAP_SELF_ASPACE, shm_cap, shm_va, VmPerms::READ | VmPerms::WRITE, 1).ok()?;
+        let (shm_cap, _) = sys::frame_alloc(MAX_BATCH_BLOCKS).ok()?;
+        let shm_va = heap::reserve_va_range(IPC_BUF_BYTES as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm_cap,
+            shm_va,
+            VmPerms::READ | VmPerms::WRITE,
+            MAX_BATCH_BLOCKS as u64,
+        )
+        .ok()?;
 
         let info_req = IpcMsg {
             tag: PosixOp::BlkInfo as u64,
@@ -54,40 +62,64 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkRead as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = (blk_num as u64) * SECTORS_PER_BLOCK;
-        req.words[1] = SECTORS_PER_BLOCK;
-        req.caps[0] = self.shm_cap;
-        req.cap_count = 1;
-        let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
-        if (rep.words[0] as i64) < 0 {
-            return Err(rep.words[0] as i64 as i32);
-        }
-        // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `BLOCK_SIZE` (4096) bytes owned exclusively by `self`.
-        let shm_slice = unsafe { core::slice::from_raw_parts(self.shm_va as *const u8, BLOCK_SIZE) };
-        dst.copy_from_slice(shm_slice);
-        Ok(())
+        self.read_blocks(blk_num, core::slice::from_mut(dst))
     }
 
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
-        // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `BLOCK_SIZE` (4096) bytes owned exclusively by `self`.
-        let shm_slice =
-            unsafe { core::slice::from_raw_parts_mut(self.shm_va as *mut u8, BLOCK_SIZE) };
-        shm_slice.copy_from_slice(src);
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkWrite as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = (blk_num as u64) * SECTORS_PER_BLOCK;
-        req.words[1] = SECTORS_PER_BLOCK;
-        req.caps[0] = self.shm_cap;
-        req.cap_count = 1;
-        let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
-        if (rep.words[0] as i64) < 0 {
-            return Err(rep.words[0] as i64 as i32);
+        self.write_blocks(blk_num, core::slice::from_ref(src))
+    }
+
+    fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let batch = (dst.len() - done).min(MAX_BATCH_BLOCKS);
+            let bytes = batch * BLOCK_SIZE;
+            let mut req = IpcMsg {
+                tag: PosixOp::BlkRead as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
+            req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
+            req.caps[0] = self.shm_cap;
+            req.cap_count = 1;
+            let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
+            if (rep.words[0] as i64) < 0 {
+                return Err(rep.words[0] as i64 as i32);
+            }
+            // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `IPC_BUF_BYTES >= bytes` owned exclusively by `self`.
+            let shm_slice = unsafe { core::slice::from_raw_parts(self.shm_va as *const u8, bytes) };
+            for (i, blk) in dst[done..done + batch].iter_mut().enumerate() {
+                blk.copy_from_slice(&shm_slice[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
+            }
+            done += batch;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        let mut done = 0usize;
+        while done < blocks.len() {
+            let batch = (blocks.len() - done).min(MAX_BATCH_BLOCKS);
+            let bytes = batch * BLOCK_SIZE;
+            // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `IPC_BUF_BYTES >= bytes` owned exclusively by `self`.
+            let shm_slice =
+                unsafe { core::slice::from_raw_parts_mut(self.shm_va as *mut u8, bytes) };
+            for (i, blk) in blocks[done..done + batch].iter().enumerate() {
+                shm_slice[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk);
+            }
+            let mut req = IpcMsg {
+                tag: PosixOp::BlkWrite as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
+            req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
+            req.caps[0] = self.shm_cap;
+            req.cap_count = 1;
+            let rep = sys::ipc_call(self.blk_ep, &req).map_err(|_| -EIO)?;
+            if (rep.words[0] as i64) < 0 {
+                return Err(rep.words[0] as i64 as i32);
+            }
+            done += batch;
         }
         Ok(())
     }

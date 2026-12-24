@@ -12,7 +12,7 @@
 //! OS partitions cannot be read or modified.
 //!
 //! Limitations: issues one active AHCI command slot at a time (queuing additional IPC
-//! requests in a FIFO until completion IRQ) and caps transfers at 8 sectors (4 KiB) per
+//! requests in a FIFO until completion IRQ) and caps transfers at 128 sectors (64 KiB) per
 //! IPC message.
 
 #![no_std]
@@ -33,6 +33,10 @@ use corgos_servers::{read_boot_config, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP};
 use libcorgo::{heap, sys, uprintln};
 
 const SECTOR_SIZE: usize = 512;
+const MAX_SECTORS_PER_REQ: usize = 128; // 64 KiB (16 x 4 KiB filesystem blocks)
+const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
+const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
+const AHCI_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page cmd/FIS + 16 pages (64 KiB) data
 
 // HBA Generic Host Control registers (BAR5)
 const HBA_CAP: u64 = 0x00;
@@ -74,11 +78,11 @@ const SATA_SIG_ATA: u32 = 0x0000_0101;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 
-// DMA memory layout inside a single 2-page (8 KiB) physically contiguous DMA allocation:
+// DMA memory layout inside a single 17-page (68 KiB) physically contiguous DMA allocation:
 // - `+0x0000` (1024 B): Command List (32 slots x 32 B; slot 0 used)
 // - `+0x0400` (256 B):  Received FIS buffer (256-byte aligned)
 // - `+0x0800` (256 B):  Command Table for slot 0 (128-byte aligned; CFIS + PRDT[0])
-// - `+0x1000` (4096 B): 4 KiB sector transfer buffer
+// - `+0x1000` (64 KiB): 128-sector contiguous DMA transfer buffer
 const OFF_CMD_LIST: u64 = 0x0000;
 const OFF_RX_FIS: u64 = 0x0400;
 const OFF_CMD_TBL: u64 = 0x0800;
@@ -215,18 +219,18 @@ impl AhciPort {
             return None;
         }
 
-        let (dma_cap, dma_pa) = sys::dma_alloc(2).ok()?;
-        let dma_va = heap::reserve_va_range(2 * 4096);
+        let (dma_cap, dma_pa) = sys::dma_alloc(AHCI_DMA_PAGES).ok()?;
+        let dma_va = heap::reserve_va_range((AHCI_DMA_PAGES * 4096) as u64);
         sys::vm_map(
             CAP_SELF_ASPACE,
             dma_cap,
             dma_va,
             VmPerms::READ | VmPerms::WRITE,
-            2,
+            AHCI_DMA_PAGES as u64,
         )
         .ok()?;
-        // SAFETY: `dma_va` maps our freshly allocated 8 KiB DMA buffer RW.
-        unsafe { core::ptr::write_bytes(dma_va as *mut u8, 0, 2 * 4096) };
+        // SAFETY: `dma_va` maps our freshly allocated 68 KiB DMA buffer RW.
+        unsafe { core::ptr::write_bytes(dma_va as *mut u8, 0, AHCI_DMA_PAGES * 4096) };
 
         let dev = Self {
             hba_va,
@@ -270,9 +274,9 @@ impl AhciPort {
         Some(dev)
     }
 
-    /// Submit one 48-bit LBA DMA read or write on command slot 0 (1..=8 sectors).
+    /// Submit one 48-bit LBA DMA read or write on command slot 0 (1..=128 sectors / up to 64 KiB).
     fn submit_slot0(&self, is_write: bool, phys_lba: u64, sector_count: usize) -> bool {
-        if sector_count == 0 || sector_count > 8 {
+        if sector_count == 0 || sector_count > MAX_SECTORS_PER_REQ {
             return false;
         }
         // Bounded check that ATA drive is idle (`BSY=0`, `DRQ=0`) before issuing slot 0.
@@ -432,16 +436,17 @@ fn start_next_request(
             return;
         };
         if req.is_write {
+            let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
             if req.client_shm != 0
-                && sys::vm_map(CAP_SELF_ASPACE, req.client_shm, scratch_va, VmPerms::READ, 1)
+                && sys::vm_map(CAP_SELF_ASPACE, req.client_shm, scratch_va, VmPerms::READ, pages)
                     .is_ok()
             {
-                let n = req.bytes.min(4096);
-                // SAFETY: `scratch_va` maps `client_shm` (4 KiB RO) and `port.data_va()` is our 4 KiB DMA buffer.
+                let n = req.bytes.min(MAX_TRANSFER_BYTES);
+                // SAFETY: `scratch_va` maps `client_shm` RO for `pages * 4096 >= n` bytes and `port.data_va()` is our 64 KiB DMA buffer.
                 unsafe {
                     core::ptr::copy_nonoverlapping(scratch_va as *const u8, port.data_va(), n);
                 }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
             } else {
                 finish_req_err(req, -EIO);
                 continue;
@@ -467,23 +472,24 @@ fn finish_req_err(req: PendingIpcReq, err: i32) {
 fn complete_active_req(port: &AhciPort, req: PendingIpcReq, ok: bool, scratch_va: u64) {
     let mut reply = IpcMsg::default();
     if ok {
-        if !req.is_write
-            && req.client_shm != 0
-            && sys::vm_map(
+        if !req.is_write && req.client_shm != 0 {
+            let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+            if sys::vm_map(
                 CAP_SELF_ASPACE,
                 req.client_shm,
                 scratch_va,
                 VmPerms::READ | VmPerms::WRITE,
-                1,
+                pages,
             )
             .is_ok()
-        {
-            let n = req.bytes.min(4096);
-            // SAFETY: `port.data_va()` and `scratch_va` are disjoint mapped 4 KiB buffers (`n <= 4096`).
-            unsafe {
-                core::ptr::copy_nonoverlapping(port.data_va(), scratch_va as *mut u8, n);
+            {
+                let n = req.bytes.min(MAX_TRANSFER_BYTES);
+                // SAFETY: `port.data_va()` (64 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are disjoint mapped buffers.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(port.data_va(), scratch_va as *mut u8, n);
+                }
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
             }
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
         }
         reply.words[0] = req.bytes as u64;
     } else {
@@ -502,7 +508,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::thread_set_affinity(cfg.target_cpu);
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("ahcid notif");
-    let scratch_va = heap::reserve_va_range(4096);
+    let scratch_va = heap::reserve_va_range(MAX_TRANSFER_BYTES as u64);
 
     let mut port_opt: Option<AhciPort> = None;
     let mut bounds_opt: Option<GptPartitionBounds> = None;
@@ -589,7 +595,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let rel_lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).clamp(1, 8);
+                    let sector_count = (msg.words[1] as usize).clamp(1, MAX_SECTORS_PER_REQ);
                     let bytes = sector_count * SECTOR_SIZE;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
 

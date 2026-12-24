@@ -5,8 +5,8 @@
 //! saving each caller's one-shot reply capability, and waiting in
 //! `SYS_EVENT_WAIT([irq_notif, svc_ep])` for hardware completion interrupts or new IPCs.
 //!
-//! Limitations: uses a fixed 8-slot DMA pool (up to 8 concurrent in-flight requests,
-//! each capped at 8 sectors / 4 KiB per IPC call) and does not implement flush/barrier
+//! Limitations: uses a fixed 4-slot DMA pool (up to 4 concurrent in-flight requests,
+//! each capped at 128 sectors / 64 KiB per IPC call) and does not implement flush/barrier
 //! or discard commands. Runs in stub mode (returning `-ENODEV`) if no VirtIO-Blk device
 //! was discovered by `init`.
 
@@ -29,6 +29,11 @@ const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const MAX_INFLIGHT: usize = 64;
 const SECTOR_SIZE: usize = 512;
+const MAX_SECTORS_PER_REQ: usize = 128; // 64 KiB (16 x 4 KiB blocks)
+const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
+const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
+const DMA_SLOTS: usize = 4;
+const SLOT_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page hdr/status + 16 pages (64 KiB) data
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,30 +64,35 @@ impl InflightReq {
     };
 }
 
-/// Pre-allocated per-slot DMA buffers (header + 4 KiB sector buffer + status byte).
+/// Pre-allocated per-slot DMA buffers (header + status page + 64 KiB contiguous data buffer).
 struct DmaSlotPool {
-    va_base: u64,
-    pa_base: u64,
-    in_use: [bool; 8],
+    slot_va: [u64; DMA_SLOTS],
+    slot_pa: [u64; DMA_SLOTS],
+    in_use: [bool; DMA_SLOTS],
 }
 
 impl DmaSlotPool {
     fn new() -> Self {
-        // 8 slots * 2 pages each (page 0 = hdr + status, page 1 = 4 KiB data buffer) = 16 contiguous pages
-        let (cap, pa_base) = sys::dma_alloc(16).expect("blkdevd dma_alloc pool");
-        let va_base = heap::reserve_va_range(16 * 4096);
-        sys::vm_map(
-            CAP_SELF_ASPACE,
-            cap,
-            va_base,
-            VmPerms::READ | VmPerms::WRITE,
-            16,
-        )
-        .expect("blkdevd map dma pool");
+        let mut slot_va = [0u64; DMA_SLOTS];
+        let mut slot_pa = [0u64; DMA_SLOTS];
+        for i in 0..DMA_SLOTS {
+            let (cap, pa) = sys::dma_alloc(SLOT_DMA_PAGES).expect("blkdevd dma_alloc slot");
+            let va = heap::reserve_va_range((SLOT_DMA_PAGES * 4096) as u64);
+            sys::vm_map(
+                CAP_SELF_ASPACE,
+                cap,
+                va,
+                VmPerms::READ | VmPerms::WRITE,
+                SLOT_DMA_PAGES as u64,
+            )
+            .expect("blkdevd map dma slot");
+            slot_va[i] = va;
+            slot_pa[i] = pa;
+        }
         Self {
-            va_base,
-            pa_base,
-            in_use: [false; 8],
+            slot_va,
+            slot_pa,
+            in_use: [false; DMA_SLOTS],
         }
     }
 
@@ -99,22 +109,22 @@ impl DmaSlotPool {
     }
 
     fn hdr_va(&self, idx: usize) -> *mut VirtioBlkReqHdr {
-        (self.va_base + (idx as u64) * 8192) as *mut VirtioBlkReqHdr
+        self.slot_va[idx] as *mut VirtioBlkReqHdr
     }
     fn hdr_pa(&self, idx: usize) -> u64 {
-        self.pa_base + (idx as u64) * 8192
+        self.slot_pa[idx]
     }
     fn status_va(&self, idx: usize) -> *mut u8 {
-        (self.va_base + (idx as u64) * 8192 + 64) as *mut u8
+        (self.slot_va[idx] + 64) as *mut u8
     }
     fn status_pa(&self, idx: usize) -> u64 {
-        self.pa_base + (idx as u64) * 8192 + 64
+        self.slot_pa[idx] + 64
     }
     fn data_va(&self, idx: usize) -> *mut u8 {
-        (self.va_base + (idx as u64) * 8192 + 4096) as *mut u8
+        (self.slot_va[idx] + 4096) as *mut u8
     }
     fn data_pa(&self, idx: usize) -> u64 {
-        self.pa_base + (idx as u64) * 8192 + 4096
+        self.slot_pa[idx] + 4096
     }
 }
 
@@ -133,31 +143,32 @@ fn drain_completions(
         if !req.active {
             continue;
         }
-        // SAFETY: `req.slot_idx < 8` points into our mapped 16-page DMA pool; volatile read observes device status byte.
+        // SAFETY: `req.slot_idx < DMA_SLOTS` points into our mapped DMA pool; volatile read observes device status byte.
         let status = unsafe { read_volatile(pool.status_va(req.slot_idx)) };
         let mut reply = IpcMsg::default();
         if status == 0 {
-            if !req.is_write
-                && req.client_shm != 0
-                && sys::vm_map(
+            if !req.is_write && req.client_shm != 0 {
+                let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+                if sys::vm_map(
                     CAP_SELF_ASPACE,
                     req.client_shm,
                     scratch_va,
                     VmPerms::READ | VmPerms::WRITE,
-                    1,
+                    pages,
                 )
                 .is_ok()
-            {
-                let n = req.bytes.min(4096);
-                // SAFETY: `pool.data_va(slot_idx)` and `scratch_va` are distinct mapped 4 KiB pages (`n <= 4096`).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        pool.data_va(req.slot_idx),
-                        scratch_va as *mut u8,
-                        n,
-                    );
+                {
+                    let n = req.bytes.min(MAX_TRANSFER_BYTES);
+                    // SAFETY: `pool.data_va(slot_idx)` (64 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are distinct mapped buffers.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            pool.data_va(req.slot_idx),
+                            scratch_va as *mut u8,
+                            n,
+                        );
+                    }
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                 }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
             }
             reply.words[0] = req.bytes as u64;
         } else {
@@ -178,7 +189,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::thread_set_affinity(cfg.target_cpu);
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("blkdevd notif");
-    let scratch_va = heap::reserve_va_range(4096);
+    let scratch_va = heap::reserve_va_range(MAX_TRANSFER_BYTES as u64);
 
     let mut vq_opt: Option<VirtQueue> = None;
     let mut isr_va = 0u64;
@@ -269,7 +280,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).clamp(1, 8);
+                    let sector_count = (msg.words[1] as usize).clamp(1, MAX_SECTORS_PER_REQ);
                     let bytes = sector_count * SECTOR_SIZE;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
 
@@ -293,23 +304,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         continue;
                     };
 
-                    if is_write
-                        && client_shm != 0
-                        && sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, 1)
+                    if is_write && client_shm != 0 {
+                        let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+                        if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, pages)
                             .is_ok()
-                    {
-                        // SAFETY: `scratch_va` maps `client_shm` readable and `pool.data_va(slot_idx)` is a distinct 4 KiB DMA page (`bytes <= 4096`).
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                scratch_va as *const u8,
-                                pool.data_va(slot_idx),
-                                bytes,
-                            );
+                        {
+                            // SAFETY: `scratch_va` maps `client_shm` readable for `pages * 4096 >= bytes` and `pool.data_va(slot_idx)` is a distinct 64 KiB DMA buffer.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    scratch_va as *const u8,
+                                    pool.data_va(slot_idx),
+                                    bytes,
+                                );
+                            }
+                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                         }
-                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
                     }
 
-                    // SAFETY: `slot_idx < 8` points into our mapped 16-page `DmaSlotPool` owned exclusively by `blkdevd`.
+                    // SAFETY: `slot_idx < DMA_SLOTS` points into our mapped `DmaSlotPool` owned exclusively by `blkdevd`.
                     unsafe {
                         core::ptr::write_volatile(
                             pool.hdr_va(slot_idx),

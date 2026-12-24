@@ -318,13 +318,9 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                         Err(_) => reply.words[0] = (-EIO as i64) as u64,
                     }
                 }
-                Some(FdKind::VfsFile(fid)) => match st.vfs_file_read(fid, None, max_len) {
-                    Ok(bytes) => {
-                        st.write_client_bytes(shm0, &bytes);
-                        reply.words[0] = bytes.len() as u64;
-                    }
-                    Err(e) => reply.words[0] = (e as i64) as u64,
-                },
+                Some(FdKind::VfsFile(fid)) => {
+                    reply.words[0] = st.vfs_file_read_to_shm(fid, max_len, shm0) as u64;
+                }
                 Some(FdKind::PipeRead(pipe_id)) => {
                     if let Some(pipe) = st.pipes.get_mut(&pipe_id) {
                         if !pipe.buf.is_empty() || pipe.writers == 0 {
@@ -400,6 +396,9 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                         Ok(r) => reply = r,
                         Err(_) => reply.words[0] = (-EIO as i64) as u64,
                     }
+                }
+                Some(FdKind::VfsFile(fid)) => {
+                    reply.words[0] = st.vfs_file_write_from_shm(fid, shm0, len) as u64;
                 }
                 _ => {
                     let data = st.read_client_bytes(shm0, len);

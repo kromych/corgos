@@ -228,6 +228,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     let mut tmpfs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut io_buf: Vec<u8> = alloc::vec![0u8; VFS_SHM_MAX];
     let mut wait_items = [EventWaitItem {
         cap: SLOT_SVC_EP,
         kind: 1,
@@ -371,15 +372,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             x if x == PosixOp::Read as u64 => {
                 let offset = msg.words[1] as usize;
                 let max_len = (msg.words[2] as usize).min(VFS_SHM_MAX);
-                let res: Result<Vec<u8>, i32> = if let Some(sub) = path.strip_prefix("/proc/") {
+                let res: Result<usize, i32> = if let Some(sub) = path.strip_prefix("/proc/") {
                     match render_proc_file(sub) {
                         Some(s) => {
                             let b = s.as_bytes();
                             if offset >= b.len() {
-                                Ok(Vec::new())
+                                Ok(0)
                             } else {
                                 let end = (offset + max_len).min(b.len());
-                                Ok(b[offset..end].to_vec())
+                                let n = end - offset;
+                                io_buf[..n].copy_from_slice(&b[offset..end]);
+                                Ok(n)
                             }
                         }
                         None => Err(-ENOENT),
@@ -388,22 +391,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     match tmpfs.get(sub) {
                         Some(v) => {
                             if offset >= v.len() {
-                                Ok(Vec::new())
+                                Ok(0)
                             } else {
                                 let end = (offset + max_len).min(v.len());
-                                Ok(v[offset..end].to_vec())
+                                let n = end - offset;
+                                io_buf[..n].copy_from_slice(&v[offset..end]);
+                                Ok(n)
                             }
                         }
                         None => Err(-ENOENT),
                     }
                 } else if let Some(fs) = ext2.as_ref() {
-                    fs.read_file(&path, offset, max_len)
+                    fs.read_file_into(&path, offset, &mut io_buf[..max_len])
                 } else {
                     Err(-ENOENT)
                 };
                 match res {
-                    Ok(bytes) => {
-                        let written = write_shm_bytes(data_shm, &bytes, scratch_va);
+                    Ok(n) => {
+                        let written = write_shm_bytes(data_shm, &io_buf[..n], scratch_va);
                         reply.words[0] = written as u64;
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
@@ -414,7 +419,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let offset = msg.words[1] as usize;
                 let len = (msg.words[2] as usize).min(VFS_SHM_MAX);
                 let pages = len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
-                let mut payload = alloc::vec![0u8; len];
                 if data_shm != 0
                     && len > 0
                     && sys::vm_map(CAP_SELF_ASPACE, data_shm, scratch_va, VmPerms::READ, pages).is_ok()
@@ -423,21 +427,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             scratch_va as *const u8,
-                            payload.as_mut_ptr(),
+                            io_buf.as_mut_ptr(),
                             len,
                         );
                     }
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                 }
+                let payload = &io_buf[..len];
                 let res: Result<usize, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     let v = tmpfs.entry(String::from(sub)).or_default();
                     if offset + payload.len() > v.len() {
                         v.resize(offset + payload.len(), 0);
                     }
-                    v[offset..offset + payload.len()].copy_from_slice(&payload);
+                    v[offset..offset + payload.len()].copy_from_slice(payload);
                     Ok(payload.len())
                 } else if let Some(fs) = ext2.as_mut() {
-                    fs.write_file(&path, offset, &payload)
+                    fs.write_file(&path, offset, payload)
                 } else {
                     Err(-ENOENT)
                 };

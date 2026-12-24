@@ -1196,6 +1196,127 @@ impl PosixState {
         }
     }
 
+    /// Streaming zero-allocation `VfsFile` read directly from `vfsd`'s `shm_data` into `client_shm`.
+    pub fn vfs_file_read_to_shm(&mut self, fid: u32, max_len: usize, client_shm: CapId) -> i64 {
+        let max_len = max_len.min(IPC_SHM_MAX);
+        let (path, off) = match self.open_files.get_mut(&fid) {
+            None => return -EBADF as i64,
+            Some(f) => {
+                if let Some(ref data) = f.unlinked_data {
+                    let take = data.len().saturating_sub(f.offset).min(max_len);
+                    let start = f.offset;
+                    let chunk = data[start..start + take].to_vec();
+                    let written = self.write_client_bytes(client_shm, &chunk);
+                    if let Some(f2) = self.open_files.get_mut(&fid) {
+                        f2.offset = start + written;
+                    }
+                    return written as i64;
+                }
+                (f.path.clone(), f.offset)
+            }
+        };
+        match self.vfs_call(PosixOp::Read, &path, off as u64, max_len as u64) {
+            Ok(r) if (r.words[0] as i64) >= 0 => {
+                let n = (r.words[0] as usize).min(max_len);
+                if n > 0 {
+                    self.write_client_bytes(client_shm, self.read_shm_data(n));
+                }
+                if let Some(f) = self.open_files.get_mut(&fid) {
+                    f.offset = off + n;
+                }
+                n as i64
+            }
+            Ok(r) => r.words[0] as i64,
+            Err(e) => e as i64,
+        }
+    }
+
+    /// Streaming zero-allocation `VfsFile` write directly from `client_shm` into `vfsd`'s `shm_data`.
+    pub fn vfs_file_write_from_shm(&mut self, fid: u32, client_shm: CapId, len: usize) -> i64 {
+        let n = len.min(IPC_SHM_MAX);
+        let is_unlinked = self
+            .open_files
+            .get(&fid)
+            .is_some_and(|f| f.unlinked_data.is_some());
+        if is_unlinked {
+            let data = self.read_client_bytes(client_shm, n);
+            return self.vfs_file_write(fid, None, &data);
+        }
+        let (path, mut off, flags) = match self.open_files.get(&fid) {
+            None => return -EBADF as i64,
+            Some(f) => (f.path.clone(), f.offset, f.flags),
+        };
+        let mut old_size = 0u64;
+        let check_stat = (flags & O_APPEND) != 0
+            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
+                self.jails
+                    .get(jid)
+                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
+            });
+        if check_stat {
+            if let Ok(sr) = self.vfs_call(PosixOp::Stat, &path, 0, 0) {
+                if (sr.words[0] as i64) >= 0 {
+                    old_size = self.read_shm_stat().st_size.max(0) as u64;
+                    if (flags & O_APPEND) != 0 {
+                        off = old_size as usize;
+                    }
+                }
+            }
+        }
+        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
+            let new_end = (off as u64).saturating_add(n as u64);
+            let growth = new_end.saturating_sub(old_size);
+            if growth > 0 {
+                if !self.jails.charge_disk(jid, growth) {
+                    return -EDQUOT as i64;
+                }
+                Some((jid, growth))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if client_shm != 0 && n > 0 {
+            let pages = n.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
+            if sys::vm_map(CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages)
+                .is_ok()
+            {
+                // SAFETY: `self.scratch_va` maps `client_shm` readable and `self.shm_data_va` is
+                // our distinct mapped 64 KiB RW `vfsd` transfer buffer (`n <= IPC_SHM_MAX`).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.scratch_va as *const u8,
+                        self.shm_data_va as *mut u8,
+                        n,
+                    );
+                }
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+            }
+        }
+        match self.vfs_call(PosixOp::Write, &path, off as u64, n as u64) {
+            Ok(r) if (r.words[0] as i64) >= 0 => {
+                let written = r.words[0] as usize;
+                if let Some(f) = self.open_files.get_mut(&fid) {
+                    f.offset = off + written;
+                }
+                written as i64
+            }
+            Ok(r) => {
+                if let Some((jid, g)) = charged {
+                    self.jails.release_disk(jid, g);
+                }
+                r.words[0] as i64
+            }
+            Err(e) => {
+                if let Some((jid, g)) = charged {
+                    self.jails.release_disk(jid, g);
+                }
+                e as i64
+            }
+        }
+    }
+
     pub fn vfs_file_write(
         &mut self,
         fid: u32,
