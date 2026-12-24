@@ -122,14 +122,18 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, HttpErro
 }
 
 /// `no_std` wrapper driving a `rustls::client::UnbufferedClientConnection` over an [`HttpStream`].
+/// Reuses fixed-capacity buffers across reads to avoid per-record heap churn during multi-GiB transfers.
 struct TlsHttpStream<S: HttpStream> {
     inner: S,
     tls: UnbufferedClientConnection,
     net_in: Vec<u8>,
+    net_in_pos: usize,
     net_out: Vec<u8>,
-    plain_in: VecDeque<u8>,
+    plain_in: Vec<u8>,
+    plain_pos: usize,
     plain_out: VecDeque<u8>,
     out_scratch: Vec<u8>,
+    net_tmp: Vec<u8>,
     closed: bool,
 }
 
@@ -145,21 +149,40 @@ impl<S: HttpStream> TlsHttpStream<S> {
         let mut s = Self {
             inner,
             tls,
-            net_in: Vec::with_capacity(16384),
+            net_in: Vec::with_capacity(65536),
+            net_in_pos: 0,
             net_out: Vec::with_capacity(16384),
-            plain_in: VecDeque::new(),
+            plain_in: Vec::with_capacity(65536),
+            plain_pos: 0,
             plain_out: VecDeque::new(),
             out_scratch: vec![0u8; 20480],
+            net_tmp: vec![0u8; 65536],
             closed: false,
         };
         s.drive(true)?;
         Ok(s)
     }
 
+    #[inline]
+    fn compact_net_in(&mut self) {
+        if self.net_in_pos == 0 {
+            return;
+        }
+        if self.net_in_pos >= self.net_in.len() {
+            self.net_in.clear();
+            self.net_in_pos = 0;
+        } else if self.net_in_pos >= 32768 {
+            let rem = self.net_in.len() - self.net_in_pos;
+            self.net_in.copy_within(self.net_in_pos.., 0);
+            self.net_in.truncate(rem);
+            self.net_in_pos = 0;
+        }
+    }
+
     fn drive(&mut self, handshake_only: bool) -> Result<(), HttpError> {
-        let mut net_tmp = vec![0u8; 16384];
         loop {
-            let UnbufferedStatus { discard, state } = self.tls.process_tls_records(&mut self.net_in);
+            let UnbufferedStatus { discard, state } =
+                self.tls.process_tls_records(&mut self.net_in[self.net_in_pos..]);
             let mut need_read = false;
             let mut done_step = false;
 
@@ -208,18 +231,22 @@ impl<S: HttpStream> TlsHttpStream<S> {
                         if self.plain_out.is_empty() {
                             done_step = true;
                         }
-                    } else if !self.plain_in.is_empty() {
+                    } else if self.plain_pos < self.plain_in.len() {
                         done_step = true;
                     } else {
                         need_read = true;
                     }
                 }
                 ConnectionState::ReadTraffic(mut rt) => {
+                    if self.plain_pos >= self.plain_in.len() {
+                        self.plain_in.clear();
+                        self.plain_pos = 0;
+                    }
                     while let Some(rec) = rt.next_record() {
                         let r = rec.map_err(|e| HttpError::TlsError(format!("{e}")))?;
-                        self.plain_in.extend(r.payload);
+                        self.plain_in.extend_from_slice(r.payload);
                     }
-                    if !handshake_only && !self.plain_in.is_empty() {
+                    if !handshake_only && self.plain_pos < self.plain_in.len() {
                         done_step = true;
                     }
                 }
@@ -233,13 +260,15 @@ impl<S: HttpStream> TlsHttpStream<S> {
             }
 
             if discard > 0 {
-                self.net_in.drain(..discard);
+                self.net_in_pos += discard;
+                self.compact_net_in();
             }
             if done_step {
                 return Ok(());
             }
             if need_read {
-                let n = self.inner.read(&mut net_tmp)?;
+                self.compact_net_in();
+                let n = self.inner.read(&mut self.net_tmp)?;
                 if n == 0 {
                     self.closed = true;
                     if handshake_only {
@@ -249,7 +278,7 @@ impl<S: HttpStream> TlsHttpStream<S> {
                     }
                     return Ok(());
                 }
-                self.net_in.extend_from_slice(&net_tmp[..n]);
+                self.net_in.extend_from_slice(&self.net_tmp[..n]);
             }
         }
     }
@@ -257,12 +286,20 @@ impl<S: HttpStream> TlsHttpStream<S> {
 
 impl<S: HttpStream> HttpStream for TlsHttpStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-        while self.plain_in.is_empty() && !self.closed {
+        while self.plain_pos >= self.plain_in.len() && !self.closed {
+            self.plain_in.clear();
+            self.plain_pos = 0;
             self.drive(false)?;
         }
-        let n = buf.len().min(self.plain_in.len());
-        for slot in buf.iter_mut().take(n) {
-            *slot = self.plain_in.pop_front().unwrap();
+        let avail = self.plain_in.len().saturating_sub(self.plain_pos);
+        let n = buf.len().min(avail);
+        if n > 0 {
+            buf[..n].copy_from_slice(&self.plain_in[self.plain_pos..self.plain_pos + n]);
+            self.plain_pos += n;
+            if self.plain_pos >= self.plain_in.len() {
+                self.plain_in.clear();
+                self.plain_pos = 0;
+            }
         }
         Ok(n)
     }
@@ -302,8 +339,19 @@ impl<S: HttpStream> HttpStream for AnyStream<S> {
 struct ParsedHeaders {
     status: u16,
     content_length: Option<u64>,
+    content_range: Option<(u64, u64)>, // (start, total)
     chunked: bool,
     location: Option<String>,
+}
+
+/// Parse RFC 9110 `Content-Range: bytes <start>-<end>/<total>` into `(start, total)`.
+fn parse_content_range(val: &str) -> Option<(u64, u64)> {
+    let rest = val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, _end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    Some((start, total))
 }
 
 fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
@@ -318,6 +366,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
         .ok_or(HttpError::BadResponse)?;
 
     let mut content_length = None;
+    let mut content_range = None;
     let mut chunked = false;
     let mut location = None;
 
@@ -327,6 +376,8 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("content-range") {
+                content_range = parse_content_range(val);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -339,6 +390,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
     Ok(ParsedHeaders {
         status,
         content_length,
+        content_range,
         chunked,
         location,
     })
@@ -424,10 +476,32 @@ pub fn http_get_stream<C, F>(
     connector: &mut C,
     initial_url: &str,
     unix_secs: u64,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    http_get_stream_with_range(connector, initial_url, unix_secs, 0, |_, _, _| Ok(()), on_chunk)
+}
+
+/// Perform a streaming HTTP/HTTPS `GET` with optional `Range: bytes=<resume_offset>-` resume.
+///
+/// Invokes `on_headers(status, total_file_size, resumed_206)` once final headers arrive and
+/// before streaming body chunks to `on_chunk`. When `resume_offset > 0` and the server replies
+/// `206 Partial Content` matching `resume_offset`, `resumed_206` is `true`; if the server
+/// ignores `Range` and replies `200 OK`, `resumed_206` is `false` so callers can rewind to 0.
+pub fn http_get_stream_with_range<C, H, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    resume_offset: u64,
+    mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
 where
     C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
     F: FnMut(&[u8]) -> Result<(), HttpError>,
 {
     let mut current_url = String::from(initial_url);
@@ -451,10 +525,17 @@ where
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
-            parsed.path, host_hdr
-        );
+        let req = if resume_offset > 0 {
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nRange: bytes={}-\r\nConnection: close\r\n\r\n",
+                parsed.path, host_hdr, resume_offset
+            )
+        } else {
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                parsed.path, host_hdr
+            )
+        };
         stream.write_all(req.as_bytes())?;
 
         // Read until end of HTTP response headers (`\r\n\r\n`).
@@ -482,9 +563,26 @@ where
             current_url = resolve_redirect(&parsed, &loc)?;
             continue;
         }
-        if headers.status != 200 {
+        let resumed = if resume_offset > 0 && headers.status == 206 {
+            match headers.content_range {
+                Some((start, _total)) if start == resume_offset => true,
+                _ => return Err(HttpError::BadResponse),
+            }
+        } else if headers.status == 200 {
+            false
+        } else {
             return Err(HttpError::HttpStatus(headers.status));
-        }
+        };
+
+        let full_size = if resumed {
+            headers
+                .content_range
+                .map(|(_, total)| total)
+                .or_else(|| headers.content_length.map(|cl| cl.saturating_add(resume_offset)))
+        } else {
+            headers.content_length
+        };
+        on_headers(headers.status, full_size, resumed)?;
 
         let total_bytes = if headers.chunked {
             stream_chunked_body(&mut stream, leftover, &mut on_chunk)?
@@ -524,7 +622,7 @@ where
 
         return Ok(HttpResponseMeta {
             status: headers.status,
-            content_length: headers.content_length,
+            content_length: full_size,
             total_bytes,
             final_url: current_url,
         });

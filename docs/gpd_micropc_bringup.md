@@ -21,16 +21,16 @@ This document records the bare-metal bringup of CorgOS (`x86-64-v2`) on a GPD Mi
 
 ## 2. Safe Partition Layout (`CorgOS-Scratch`)
 
-Fedora's GPT partitions (`/dev/sda1` ESP, `/dev/sda2` ext4 `/boot`, `/dev/sda3` btrfs root) remain untouched. A backup of the original GPT was saved to `/root/sda-gpt-backup.sfdisk` on Fedora, btrfs on `/dev/sda3` was shrunk online, and a dedicated 2.0 GiB scratch partition was created at the end of `/dev/sda`:
+Fedora's GPT partitions (`/dev/sda1` ESP, `/dev/sda2` ext4 `/boot`, `/dev/sda3` btrfs root) remain untouched. A backup of the original GPT was saved to `/root/sda-gpt-backup.sfdisk` on Fedora, btrfs on `/dev/sda3` was shrunk online (to 100.66 GiB, leaving ~83 GiB free), and a dedicated 16.0 GiB scratch partition was provisioned at the end of `/dev/sda` (initially 2.0 GiB during initial bringup, later expanded to 16.0 GiB for multi-GiB ISO stress testing):
 
 - Device: `/dev/sda4`
-- LBA range: `245874688..=250068991` (`4,194,304` sectors = `2.0 GiB`)
+- LBA range: `216514560..=250068991` (`33,554,432` sectors = `16.0 GiB`)
 - GPT `PARTLABEL`: `CorgOS-Scratch`
 - GPT `PARTTYPE` GUID: `434F5247-4F53-5343-5241-544348000001`
 - Filesystem: ext2 (`mkfs.ext2 -b 4096 -I 128 -O filetype,sparse_super,large_file -L CORGOS_SCRATCH`)
 - Contents: `x86-64-v2` CorgOS rootfs (`/bin/*`, `/etc/kernel.syms`, `/etc/syms/*.syms`, `/linux/*`), decompressed Intel firmware (`/lib/firmware/iwlwifi-7265D-29.ucode`, 1,036,312 bytes), and local-only `/etc/wifi.conf` (never committed to git).
 
-The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `corgos/fs/src/gpt.rs` (zero `unsafe`), locates `CorgOS-Scratch` by partition type GUID and label, and clamps every read/write LBA strictly to `[245874688, 250068991]`, preventing CorgOS from touching any Fedora partition.
+The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `corgos/fs/src/gpt.rs` (zero `unsafe`), locates `CorgOS-Scratch` by partition type GUID and label, and clamps every read/write LBA strictly to `[216514560, 250068991]`, preventing CorgOS from touching any Fedora partition.
 
 ## 3. Dual-Boot & Emergency Watchdog Recovery
 
@@ -67,7 +67,7 @@ The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `c
 `init` scans ACPI `MCFG` PCIe ECAM buses `0..=4` and spawns device drivers strictly on demand:
 
 - **Storage (`ahcid`)**: Spawned only when a SATA AHCI controller is present and VirtIO-Blk is absent. Uses 32-bit PCI MSI (`irq=128`, routed to CPU 1 LAPIC `2`) and confines all I/O to `CorgOS-Scratch`.
-- **Ethernet (`rtl8168d`)**: Spawned only when Realtek `10ec:8168` is present and VirtIO-Net is absent. Maps BAR2 (`0xa1104000`), binds 64-bit PCI MSI (`irq=129`, CPU 2 LAPIC `4`), sets up 64-entry 64-bit RX/TX descriptor rings, and bridges raw 802.3 frames to `netd` over a lock-free 128 KiB shared-memory ring (`corgos/user/servers/src/nic_ring.rs`).
+- **Ethernet (`rtl8168d`)**: Spawned only when Realtek `10ec:8168` is present and VirtIO-Net is absent. Maps BAR2 (`0xa1104000`), binds 64-bit PCI MSI (`irq=129`, CPU 2 LAPIC `4`), sets up 64-entry 64-bit RX/TX descriptor rings, and bridges raw 802.3 frames to `netd` over a lock-free 1,028 KiB shared-memory ring (`256` RX + `256` TX 2 KiB slots, `corgos/user/servers/src/nic_ring.rs`).
 - **Wi-Fi (`iwlwifid` + `corgos/wifi`)**: Spawned only when Intel `8086:095a` is present and VirtIO-Net is absent. Maps BAR0 (`0xa1200000`), binds 64-bit PCI MSI (`irq=132`, CPU 3 LAPIC `6`), loads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `vfsd` IPC, boots INIT and RUNTIME MVM API 29 firmware, replays 15 `PHY_DB` RF calibrations, scans via LMAC offload, completes 802.11 Open Auth + Assoc + WPA2-PSK 4-way handshake with `#![forbid(unsafe_code)]` software AES-CCMP (`corgos/wifi`), and bridges 802.3 frames to `netd` over `NicShmRing`.
 - **Network stack (`netd`)**: Keeps the QEMU VirtIO-Net fast path intact when VirtIO-Net is present; on bare metal, monitors `NIC0` (`rtl8168d`) and `NIC1` (`iwlwifid`) and activates `smoltcp` (DHCPv4 + DNS + SNTP + TCP/UDP/ICMP) on whichever demand-loaded driver reports link-up and a valid hardware MAC.
 
@@ -84,23 +84,45 @@ The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `c
    - Kept `APMG_PCIDEV_STT_VAL_L1_ACT_DIS` set and `CSR_GIO_REG_VAL_L0S_ENABLED` cleared because the GPD MicroPC root port runs with `LnkCtl: ASPM Disabled`; toggling L1-Active caused PCIe `UnxCmplt`/`0xffffffff` reads.
    - Aligned every MVM struct size to 7265D-29 ABI (`PHY_CONTEXT_CMD` = 36 B, `BINDING_CONTEXT_CMD` = 24 B with `MAX_MACS_IN_BINDING = 3`, `TIME_EVENT_CMD` = 36 B, `MAC_CONTEXT_CMD` = 148 B, `ADD_STA` v7 = 44 B, `TX_CMD` v6 = 56 B), used native `LMAC` offload scanning (`0x51`/`0x52`), fixed `IWM_RATE_MCS_CCK_POS` (`1 << 9`), and split TX TFDs into `TB0 = 16 B`, `TB1 = header`, `TB2 = body`.
 7. **Dynamic gateway in `posixtest`**: Replaced the hardcoded QEMU `10.0.2.2` gateway in Test 6/8 with `posix::net_gateway()` so ICMP echo verification runs against the live DHCPv4 gateway (`192.168.1.1` on Wi-Fi, `10.0.2.2` in QEMU).
+8. **Missing `cld` in x86-64 IDT interrupt entry (`corgos/kernel/start/src/arch/x86_64/trap.S`)**: Caught live on bare-metal CPU 3 during the Fedora ISO download (`Kernel #PF on CPU 3: rip=0x000000ff80026dc8 cr2=0x000000ff80026dc8 err=0x10`). x86-64 IDT interrupt gates preserve `RFLAGS.DF`; when an Intel 7265 MSI preempted a userspace backward `memmove` (`DF=1`), `ipc::notification_signal`'s `memcpy` (`rep movsb`) copied 4 bytes backwards across bytes 5..7 of its own return address (`0xffffffff80026dc8` -> `0x000000ff80026dc8`). Fixed by adding `cld` at the top of `x64_isr_common` (and defensively in `x64_syscall_entry`; `iretq` restores the interrupted `RFLAGS.DF`).
+9. **Intel 7265D bare-metal Smart FIFO, edge-MSI drain, coalesced RX cleanup, and TX rate scaling (`iwlwifid` + `corgos/wifi`)**:
+   - Passing `SF_FULL_ON` (`1`) with zero watermarks/timeouts caused 5.19 s RX packet-burst stalls (`ping` RTT `5189 ms`). Fixed by populating full watermarks/timeouts in `build_sf_cfg_cmd` and configuring `SF_INIT_OFF` (`3`, Smart FIFO disabled) plus `MVM_MAC_PM_POWER_TABLE` (`0xA9`, CAM always-awake + 10 s keepalive), `MVM_LQ_CMD` (`0x4E`, 54..6 Mbps OFDM retry table with `TX_CMD_FLG_STA_RATE`), and `CSR_HOST_INT_TIMEOUT_LOW` (`0x08` = 256 us).
+   - Eliminated edge-MSI lost wakeups in `service_irq()` with a masked drain loop plus post-unmask re-check (`closed_rb_num` / `CSR_INT`) and cleared all consumed bytes in reused 4 KiB coalesced RX DMA slots.
+   - Replaced byte-wise AES-128 with `const fn` T-tables and cached `Aes128EncKey` in `corgos/wifi/src/crypto.rs` (`#![forbid(unsafe_code)]`), widened `NicShmRing` to 256 slots (`512 KiB` RX + `512 KiB` TX), and expanded `iwlwifid` data TX DMA pool to 128 x 2 KiB slots with `MVM_TX_CMD` in-flight tracking.
+   - Live bare-metal ping RTT dropped from `5,189 ms` to `1.81 / 2.40 / 2.92 ms` (`3-4 ms` SNTP RTT).
+10. **Ext2 large files (> 4 GiB) and 64 KiB batched DMA (`corgos/fs`, `ahcid`, `blkdevd`, `vfsd`, `posixd`, `netd`, `pkgget`)**:
+   - Fixed a duplicated `i_dtime` write inside `free_block()` in `corgos/fs/src/ext4.rs`, added triple-indirect (`i_block[14]`) read/write/truncate/free support up to 16 TiB with automatic `EXT2_FEATURE_RO_COMPAT_LARGE_FILE` (`0x0002`), added per-group allocation cursors and batched metadata flushes, and coalesced up to 16 contiguous 4 KiB blocks (`64 KiB`) per DMA command across `CachedBlockDevice`, `BlkIpcDevice`, `ahcid`, `blkdevd`, `vfsd`, and `posixd`.
+   - Eliminated per-record heap churn in `TlsHttpStream` (`corgos/net/src/http.rs`) and added HTTP `Range` resume, 64 KiB write buffering, and post-download on-disk readback SHA-256 verification to `/bin/pkgget`.
 
 ## 7. Live Bare-Metal Verification Results
 
 Golden verification boot on GPD MicroPC (`COM2` serial console, 2026-12-24):
 
-- **Boot & SMP**: `Booting CorgOS/x86_64-v2`, 4/4 CPUs online (`LAPIC 0, 2, 4, 6`), `7849 MiB` usable RAM, recursive page tables active, hardware ACPI `WDAT` watchdog active (`30s`).
+- **Boot & SMP**: `Booting CorgOS/x86_64-v2`, 4/4 CPUs online (`LAPIC 0, 2, 4, 6`), `7849 MiB` usable RAM, PM-Timer calibration (`0x408`: `TSC=1094400 kHz`, `LAPIC=1200 ticks/ms`), recursive page tables active, hardware ACPI `WDAT` watchdog active (`30s`).
 - **Demand-loaded drivers**:
-  - `ahcid`: CPU 1, `irq=128` (MSI), confined to GPT `CorgOS-Scratch` (`LBA 245874688..=250068991`, `2048 MiB`).
+  - `ahcid`: CPU 1, `irq=128` (MSI), confined to GPT `CorgOS-Scratch` (`LBA 216514560..=250068991`, `16384 MiB`).
   - `rtl8168d`: CPU 2, `irq=129` (MSI), `MAC=00:9e:9f:33:00:11`, `link=down`.
   - `iwlwifid`: CPU 3, `irq=132` (MSI), `HW_REV=0x210`, `rfkill_ok=true`, `Factory MAC=f8:e4:e3:51:2d:ea`.
 - **Wi-Fi, DHCPv4, DNS, and SNTP**:
   - `INIT boot: alive_ok=true scd_base=0x80d700`, `INIT calibrations: complete=true phy_db_blobs=15 mac_known=true`.
   - `RUNTIME boot: alive_ok=true scd_base=0x80b700`, `Replayed 15/15 PHY_DB sections (max_len=3452)`.
   - `RUNTIME init: phy=true bt=true dqa=true aux=true phyctx=true pwr=true mcc=true txq=true bf=true`.
-  - LMAC scan found AP on 2.4 GHz channel 7 (`wpa2=true`), completed 802.11 Open Auth, Association (`AID=20`), and WPA2-PSK 4-way handshake with AES-CCMP.
-  - `netd` acquired DHCPv4 lease `IP=192.168.1.22 gw=192.168.1.1 dns=192.168.1.1`.
-  - `ntpdate` synchronized live wall time over Internet SNTPv4 (`162.159.200.1`, `offset=34ms`, `rtt=577ms`, `stratum=3`; earlier run also verified Stratum-1 `216.239.35.0`).
+  - `Assoc ctx: sta=true mac=true sf_off=true pm=true lq=true mcast=true quota=true`.
+  - LMAC scan found AP on 2.4 GHz channel 7 (`wpa2=true`), completed 802.11 Open Auth, Association, and WPA2-PSK 4-way handshake with AES-CCMP.
+  - `netd` acquired DHCPv4 lease `IP=192.168.1.22 gw=192.168.1.1 dns=192.168.1.1`; host ICMP echo RTT `1.81 / 2.40 / 2.92 ms`.
+  - `ntpdate` synchronized live wall time over Internet SNTPv4 (`162.159.200.123`, `offset=44us`, `rtt=4.2ms`, `stratum=3`).
 - **End-to-end POSIX suite (`posixtest`)**: **`[POSIXTEST] ALL 8/8 SUITES PASSED`** on bare-metal hardware, including periodic hardware PMU telemetry + stack profiler (`samples=32`, `max_depth=6`), persistent ext2 storage over SATA AHCI, SMP `fork/pipe/poll/execve/waitpid`, W^X + stack guards, live Wi-Fi UDP/TCP/ICMP ping (`icmp_replies=1`), Foreign Linux ELF64 jail confinement/rlimits/firewall, and self-hosting git topological DAG.
-- **Hardware PMU telemetry (`perf`)**: `HW_PMU=yes` across all 4 cores (`119` samples/core, `0` page faults).
-- **Post-reboot filesystem check**: After `reboot` returned cleanly to Fedora, `e2fsck -fn /dev/sda4` passed with zero errors (`60/131072 files, 6211/524288 blocks`).
+
+## 8. Multi-GiB ISO Download Stress Test (KVM & Bare-Metal GPD MicroPC)
+
+Both official Fedora and Ubuntu ISOs were downloaded inside CorgOS over live TLS 1.3 (`rustls` + `smoltcp`), written to ext2 (`large_file` + triple-indirect blocks for `> 4 GiB`), verified by full on-disk readback SHA-256 inside CorgOS, and independently cross-checked on Linux with `e2fsck -fn` and `sha256sum`:
+
+| Target | ISO Image | Exact Size | Download Time & Rate | CorgOS Disk Readback SHA-256 | Linux `e2fsck -fn` & `sha256sum` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| KVM QEMU (`xps-8930.local`, VirtIO-Net/Blk) | Fedora 45 Workstation Live (`302` CDN redirect) | `2,925,092,864` B (`2.72 GiB`) | `186.7 s` (`14.93 MiB/s`, peak `40.65 MiB/s`, 0 retries) | `25.1 s` (`111 MiB/s`), `match=true` (`68338c6b...a3beb`) | 0 errors, exact SHA-256 match |
+| KVM QEMU (`xps-8930.local`, VirtIO-Net/Blk) | Ubuntu 24.04.5.1 Desktop (`> 4 GiB` TIND) | `6,250,332,160` B (`5.82 GiB`) | `526.3 s` (`11.32 MiB/s`, peak `40.08 MiB/s`, 0 retries) | `64.2 s` (`92.7 MiB/s`), `match=true` (`4da4a0c9...f85a7`) | 0 errors, `1,527,454` blocks, exact SHA-256 match |
+| Bare-Metal GPD MicroPC (Intel 7265 Wi-Fi + SATA AHCI `/dev/sda4`) | Fedora 45 Workstation Live (`302` CDN redirect) | `2,925,092,864` B (`2.72 GiB`) | `2008.8 s` (`1.38 MiB/s`, 0 retries) | `117.7 s` (`23.68 MiB/s`), `match=true` (`68338c6b...a3beb`) | 0 errors, exact SHA-256 match |
+| Bare-Metal GPD MicroPC (Intel 7265 Wi-Fi + SATA AHCI `/dev/sda4`) | Ubuntu 24.04.5.1 Desktop (`> 4 GiB` TIND) | `6,250,332,160` B (`5.82 GiB`) | `4498.2 s` (`1.32 MiB/s`, 0 retries) | `253.5 s` (`23.50 MiB/s`), `match=true` (`4da4a0c9...f85a7`) | 0 errors, `1,527,454` blocks, exact SHA-256 match |
+
+- **Bare-metal GPD MicroPC 1h55m sustained run telemetry (`perf`)**: `HW_PMU=yes` across all 4 cores, `110,244` samples total, `315,717,516` syscalls, `25,640,947` IPC calls, `9,483,546` hardware IRQs (`9,132,845` Intel 7265 Wi-Fi MSIs on CPU 3, `284,825` SATA AHCI MSIs on CPU 1, `65,876` COM2 IRQs on CPU 0), `150,008,585` context switches, and `0` page faults (`PF=0` on all 4 CPUs).
+- **Post-reboot Fedora verification**: After `sync && reboot` returned cleanly to Fedora, `e2fsck 1.47.4 -fn /dev/sda4` reported zero errors (`62/1048576 files, 2287900/4194304 blocks`), and mounting `/dev/sda4` read-only on Linux produced identical `sha256sum` digests for both `/fedora.iso` and `/ubuntu.iso`.

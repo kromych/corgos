@@ -25,11 +25,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::boot::is_x86_64_arch;
 use corgos_abi::posix::*;
-use corgos_net::http::{http_get_stream, HttpConnector, HttpError, HttpStream};
+use corgos_net::http::{
+    http_get_stream, http_get_stream_with_range, HttpConnector, HttpError, HttpStream,
+};
 use corgos_net::tls;
 use corgos_pkg::archive::{extract_deb_to_jail, extract_rpm_to_jail, extract_tar_stream};
 use corgos_pkg::debian::{DebIndex, DEBIAN_BOOKWORM_MIRROR, TOOLCHAIN_SEED_PACKAGES};
-use corgos_pkg::decompress::{verify_sha256_hex, AutoDecompressor};
+use corgos_pkg::decompress::{verify_sha256_hex, AutoDecompressor, Sha256Hasher};
 use corgos_pkg::{FsSink, PkgError};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -203,44 +205,238 @@ fn download_to_vec(url: &str) -> Result<Vec<u8>, HttpError> {
     Err(last_err)
 }
 
+fn sha256_file_from_disk(path: &str) -> Result<(u64, String, u64), i32> {
+    let fd = posix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let t0 = sys::clock_ns();
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = alloc::vec![0u8; 65536];
+    let mut total = 0u64;
+    let mut next_log = 256u64 * 1024 * 1024;
+    loop {
+        let n = posix::read(fd, &mut buf);
+        if n < 0 {
+            posix::close(fd);
+            return Err(n as i32);
+        }
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n as usize]);
+        total += n as u64;
+        if total >= next_log {
+            let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
+            let kib_s = (total / 1024).saturating_mul(1000) / elapsed_ms;
+            pprintln!(
+                "[pkgget] Hashing {path}: {} MiB read ({}.{:02} MiB/s)",
+                total >> 20,
+                kib_s / 1024,
+                ((kib_s % 1024) * 100) / 1024
+            );
+            next_log = total.saturating_add(256 * 1024 * 1024);
+        }
+    }
+    posix::close(fd);
+    let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
+    Ok((total, hasher.finish_hex(), elapsed_ms))
+}
+
+fn flush_write_buf(fd: i32, wbuf: &mut Vec<u8>) -> Result<(), HttpError> {
+    if wbuf.is_empty() {
+        return Ok(());
+    }
+    let w = posix::write(fd, wbuf);
+    if w < 0 || (w as usize) != wbuf.len() {
+        pprintln!("[pkgget] disk write failed: rc={w} len={}", wbuf.len());
+        return Err(HttpError::CallbackFailed);
+    }
+    wbuf.clear();
+    Ok(())
+}
+
 fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
+    const WRITE_CHUNK: usize = 65536;
     let mut last_err = HttpError::IoError;
-    for attempt in 1..=5u32 {
-        let _ = posix::unlink(dst_path);
-        let fd = posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let mut resume_from = 0u64;
+    let mut total_expected: Option<u64> = None;
+    let start_ns = sys::clock_ns();
+    let mut last_log_ns = start_ns;
+    let mut next_log_bytes = 32u64 * 1024 * 1024;
+    let mut wbuf: Vec<u8> = Vec::with_capacity(WRITE_CHUNK);
+
+    let _ = posix::unlink(dst_path);
+
+    for attempt in 1..=10u32 {
+        let fd = if resume_from == 0 {
+            let _ = posix::unlink(dst_path);
+            posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644)
+        } else {
+            let f = posix::open(dst_path, O_RDWR, 0o644);
+            if f >= 0 {
+                let pos = posix::lseek(f, resume_from as i64, SEEK_SET);
+                if pos != resume_from as i64 {
+                    posix::close(f);
+                    resume_from = 0;
+                    let _ = posix::unlink(dst_path);
+                    posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644)
+                } else {
+                    f
+                }
+            } else {
+                resume_from = 0;
+                posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644)
+            }
+        };
         if fd < 0 {
+            pprintln!("[pkgget] cannot open {dst_path}: {fd}");
             return Err(HttpError::CallbackFailed);
         }
-        let mut conn = PosixConnector;
-        let mut got = 0u64;
-        let res = http_get_stream(&mut conn, url, current_unix_secs(), |chunk| {
-            let w = posix::write(fd, chunk);
-            if w < 0 || (w as usize) != chunk.len() {
-                Err(HttpError::CallbackFailed)
-            } else {
-                got += chunk.len() as u64;
-                Ok(())
-            }
+
+        struct AttemptState {
+            active_fd: i32,
+            cur_bytes: u64,
+            total_expected: Option<u64>,
+            last_log_ns: u64,
+            next_log_bytes: u64,
+            wbuf: Vec<u8>,
+        }
+        let state = core::cell::RefCell::new(AttemptState {
+            active_fd: fd,
+            cur_bytes: resume_from,
+            total_expected,
+            last_log_ns,
+            next_log_bytes,
+            wbuf: core::mem::take(&mut wbuf),
         });
-        posix::close(fd);
-        match res {
-            Ok(m) if (200..300).contains(&m.status) => return Ok(m.total_bytes),
-            Ok(m) => {
-                let _ = posix::unlink(dst_path);
+        state.borrow_mut().wbuf.clear();
+
+        let mut conn = PosixConnector;
+        let res = http_get_stream_with_range(
+            &mut conn,
+            url,
+            current_unix_secs(),
+            resume_from,
+            |status, full_len, resumed| {
+                let mut st = state.borrow_mut();
+                st.total_expected = full_len;
+                if resume_from > 0 && !resumed {
+                    // Server ignored Range and replied 200 OK: rewind file to 0.
+                    pprintln!("[pkgget] Server replied HTTP {status} (no Range); restarting from 0");
+                    posix::close(st.active_fd);
+                    let _ = posix::unlink(dst_path);
+                    st.active_fd = posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+                    if st.active_fd < 0 {
+                        return Err(HttpError::CallbackFailed);
+                    }
+                    st.cur_bytes = 0;
+                    st.next_log_bytes = 32 * 1024 * 1024;
+                } else if resumed {
+                    pprintln!(
+                        "[pkgget] Resumed HTTP 206 at {} MiB / {} MiB",
+                        resume_from >> 20,
+                        full_len.unwrap_or(0) >> 20
+                    );
+                } else if let Some(fl) = full_len {
+                    pprintln!(
+                        "[pkgget] HTTP {status}: total={} bytes ({} MiB)",
+                        fl,
+                        fl >> 20
+                    );
+                }
+                Ok(())
+            },
+            |chunk| {
+                let mut st = state.borrow_mut();
+                let active_fd = st.active_fd;
+                let mut off = 0usize;
+                while off < chunk.len() {
+                    let space = WRITE_CHUNK - st.wbuf.len();
+                    let take = space.min(chunk.len() - off);
+                    st.wbuf.extend_from_slice(&chunk[off..off + take]);
+                    off += take;
+                    if st.wbuf.len() == WRITE_CHUNK {
+                        flush_write_buf(active_fd, &mut st.wbuf)?;
+                    }
+                }
+                st.cur_bytes += chunk.len() as u64;
+                let now = sys::clock_ns();
+                if st.cur_bytes >= st.next_log_bytes || now.saturating_sub(st.last_log_ns) >= 5_000_000_000 {
+                    let elapsed_ms = (now.saturating_sub(start_ns) / 1_000_000).max(1);
+                    let kib_s = (st.cur_bytes / 1024).saturating_mul(1000) / elapsed_ms;
+                    if let Some(tot) = st.total_expected.filter(|&t| t > 0) {
+                        let pct = (st.cur_bytes.saturating_mul(100)) / tot;
+                        pprintln!(
+                            "[pkgget] {} / {} MiB ({pct}%) @ {}.{:02} MiB/s",
+                            st.cur_bytes >> 20,
+                            tot >> 20,
+                            kib_s / 1024,
+                            ((kib_s % 1024) * 100) / 1024
+                        );
+                    } else {
+                        pprintln!(
+                            "[pkgget] {} MiB @ {}.{:02} MiB/s",
+                            st.cur_bytes >> 20,
+                            kib_s / 1024,
+                            ((kib_s % 1024) * 100) / 1024
+                        );
+                    }
+                    st.last_log_ns = now;
+                    st.next_log_bytes = st.cur_bytes.saturating_add(32 * 1024 * 1024);
+                }
+                Ok(())
+            },
+        );
+        let mut st = state.into_inner();
+        let flush_ok = if res.is_ok() {
+            flush_write_buf(st.active_fd, &mut st.wbuf)
+        } else {
+            // Flush any buffered bytes so `Range` resume starts cleanly at the exact persisted offset.
+            let _ = flush_write_buf(st.active_fd, &mut st.wbuf);
+            Ok(())
+        };
+        posix::close(st.active_fd);
+        let cur_bytes = st.cur_bytes;
+        total_expected = st.total_expected;
+        last_log_ns = st.last_log_ns;
+        next_log_bytes = st.next_log_bytes;
+        wbuf = st.wbuf;
+
+        match (res, flush_ok) {
+            (Ok(m), Ok(())) if (200..300).contains(&m.status) => {
+                let elapsed_ms = (sys::clock_ns().saturating_sub(start_ns) / 1_000_000).max(1);
+                let kib_s = (cur_bytes / 1024).saturating_mul(1000) / elapsed_ms;
                 pprintln!(
-                    "[pkgget] fetch attempt {attempt}/5 HTTP {} for {url}",
+                    "[pkgget] Download complete: {} bytes ({} MiB) in {}.{:01}s ({}.{:02} MiB/s)",
+                    cur_bytes,
+                    cur_bytes >> 20,
+                    elapsed_ms / 1000,
+                    (elapsed_ms % 1000) / 100,
+                    kib_s / 1024,
+                    ((kib_s % 1024) * 100) / 1024
+                );
+                return Ok(cur_bytes);
+            }
+            (Ok(m), _) => {
+                pprintln!(
+                    "[pkgget] fetch attempt {attempt}/10 HTTP {} for {url}",
                     m.status
                 );
                 last_err = HttpError::HttpStatus(m.status);
-                posix::nanosleep(200_000_000);
+                posix::nanosleep(500_000_000);
             }
-            Err(e) => {
-                let _ = posix::unlink(dst_path);
+            (Err(HttpError::CallbackFailed), _) => {
+                // Disk write error (e.g. ENOSPC): do not retry endlessly.
+                return Err(HttpError::CallbackFailed);
+            }
+            (Err(e), _) => {
+                resume_from = cur_bytes;
                 pprintln!(
-                    "[pkgget] fetch attempt {attempt}/5 failed ({e:?}, got={got} B) for {url}"
+                    "[pkgget] fetch attempt {attempt}/10 interrupted ({e:?}, persisted={resume_from} B) for {url}"
                 );
                 last_err = e;
-                posix::nanosleep(200_000_000);
+                posix::nanosleep(1_000_000_000);
             }
         }
     }
@@ -507,7 +703,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             "Usage:\n  pkgget --deb-profile toolchain [--mirror URL] [--jail /linux]\n  \
              pkgget --deb-pkgs <pkg1> [pkg2 ...]\n  \
              pkgget --rpm-url <url> [--jail /linux]\n  \
-             pkgget --fetch <url> -o <dest_path>\n  \
+             pkgget --fetch <url> -o <dest_path> [--sha256 <hex>]\n  \
+             pkgget --sha256-file <path> [--expect <hex>]\n  \
              pkgget --untar <archive> -C <dir> [--strip N]"
         );
         posix::exit(1);
@@ -566,15 +763,74 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
         "--fetch" if args.len() >= 5 && args[3] == "-o" => {
+            let expected_sha = args
+                .windows(2)
+                .find(|w| w[0] == "--sha256")
+                .map(|w| w[1].as_str());
             pprintln!("[pkgget] Fetching {} -> {}", args[2], args[4]);
             match download_to_file(&args[2], &args[4]) {
                 Ok(bytes) => {
+                    let _ = posix::sync();
                     pprintln!("[pkgget] Saved {bytes} bytes to {}", args[4]);
-                    0
+                    if let Some(exp) = expected_sha {
+                        pprintln!("[pkgget] Verifying on-disk SHA-256 of {}...", args[4]);
+                        match sha256_file_from_disk(&args[4]) {
+                            Ok((disk_bytes, hex, ms)) => {
+                                let ok = disk_bytes == bytes && hex.eq_ignore_ascii_case(exp.trim());
+                                pprintln!(
+                                    "[pkgget] Disk readback: {disk_bytes} bytes in {}.{:01}s sha256={hex} match={ok}",
+                                    ms / 1000,
+                                    (ms % 1000) / 100
+                                );
+                                if ok {
+                                    0
+                                } else {
+                                    pprintln!("[pkgget] ERROR SHA-256 mismatch (expected={exp})");
+                                    3
+                                }
+                            }
+                            Err(e) => {
+                                pprintln!("[pkgget] ERROR reading back {}: {e}", args[4]);
+                                3
+                            }
+                        }
+                    } else {
+                        0
+                    }
                 }
                 Err(e) => {
                     pprintln!("[pkgget] Fetch failed: {e:?}");
                     2
+                }
+            }
+        }
+        "--sha256-file" if args.len() >= 3 => {
+            let expected = args
+                .windows(2)
+                .find(|w| w[0] == "--expect")
+                .map(|w| w[1].as_str());
+            match sha256_file_from_disk(&args[2]) {
+                Ok((bytes, hex, ms)) => {
+                    pprintln!(
+                        "{hex}  {} ({bytes} bytes, {}.{:01}s)",
+                        args[2],
+                        ms / 1000,
+                        (ms % 1000) / 100
+                    );
+                    if let Some(exp) = expected {
+                        if hex.eq_ignore_ascii_case(exp.trim()) {
+                            0
+                        } else {
+                            pprintln!("[pkgget] ERROR SHA-256 mismatch (expected={exp})");
+                            3
+                        }
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => {
+                    pprintln!("[pkgget] ERROR reading {}: {e}", args[2]);
+                    1
                 }
             }
         }

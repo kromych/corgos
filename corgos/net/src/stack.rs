@@ -110,7 +110,7 @@ impl Device for VirtEthDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.mtu;
-        caps.max_burst_size = Some(16);
+        caps.max_burst_size = Some(64);
         caps
     }
 }
@@ -950,6 +950,24 @@ impl CorgosNetStack {
         max_len: usize,
         now_ns: u64,
     ) -> Result<Option<(Vec<u8>, u32, u16)>, i32> {
+        let mut buf = vec![0u8; max_len.min(TCP_BUF_SIZE)];
+        match self.try_recv_into(sid, &mut buf, now_ns)? {
+            Some((n, ip, port)) => {
+                buf.truncate(n);
+                Ok(Some((buf, ip, port)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Receive up to `dst.len()` bytes directly into `dst` without allocating a fresh payload `Vec`.
+    pub fn try_recv_into(
+        &mut self,
+        sid: u32,
+        dst: &mut [u8],
+        now_ns: u64,
+    ) -> Result<Option<(usize, u32, u16)>, i32> {
+        let max_len = dst.len();
         let (peer_ip, peer_port) = {
             let s = self.sock_ref(sid)?;
             (s.peer_ip, s.peer_port)
@@ -958,18 +976,18 @@ impl CorgosNetStack {
             SockBackend::LoopUdp { ref mut rx_dgrams } => {
                 if let Some(dg) = rx_dgrams.pop_front() {
                     let n = dg.data.len().min(max_len);
-                    return Ok(Some((dg.data[..n].to_vec(), dg.src_ip, dg.src_port)));
+                    dst[..n].copy_from_slice(&dg.data[..n]);
+                    return Ok(Some((n, dg.src_ip, dg.src_port)));
                 }
                 return Ok(None);
             }
             SockBackend::LoopTcp { ref mut rx_stream, .. } => {
                 if !rx_stream.is_empty() {
                     let n = rx_stream.len().min(max_len);
-                    let mut out = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        out.push(rx_stream.pop_front().unwrap());
+                    for slot in dst.iter_mut().take(n) {
+                        *slot = rx_stream.pop_front().unwrap();
                     }
-                    return Ok(Some((out, peer_ip, peer_port)));
+                    return Ok(Some((n, peer_ip, peer_port)));
                 }
                 return Ok(None);
             }
@@ -980,15 +998,13 @@ impl CorgosNetStack {
         if smol_h.0 {
             let sock = self.sockets.get_mut::<tcp::Socket>(smol_h.1);
             if sock.can_recv() {
-                let mut buf = vec![0u8; max_len.min(TCP_BUF_SIZE)];
-                if let Ok(n) = sock.recv_slice(&mut buf) {
-                    buf.truncate(n);
+                if let Ok(n) = sock.recv_slice(dst) {
                     self.poll(now_ns);
-                    return Ok(Some((buf, peer_ip, peer_port)));
+                    return Ok(Some((n, peer_ip, peer_port)));
                 }
             } else if !sock.may_recv() {
                 // Peer closed (FIN received or connection closed) and RX buffer drained: report 0-byte EOF.
-                return Ok(Some((Vec::new(), peer_ip, peer_port)));
+                return Ok(Some((0, peer_ip, peer_port)));
             }
             Ok(None)
         } else {
@@ -996,10 +1012,11 @@ impl CorgosNetStack {
             if sock.can_recv() {
                 if let Ok((data, meta)) = sock.recv() {
                     let n = data.len().min(max_len);
+                    dst[..n].copy_from_slice(&data[..n]);
                     let sip = match meta.endpoint.addr {
                         IpAddress::Ipv4(v4) => u32::from_be_bytes(v4.octets()),
                     };
-                    return Ok(Some((data[..n].to_vec(), sip, meta.endpoint.port)));
+                    return Ok(Some((n, sip, meta.endpoint.port)));
                 }
             }
             Ok(None)

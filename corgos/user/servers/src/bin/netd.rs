@@ -255,6 +255,7 @@ fn handle_net_ipc(
     sntp: &mut SntpClient,
     sink: &mut NetTxSink,
     scratch_va: u64,
+    io_buf: &mut [u8],
 ) -> IpcMsg {
     let hw_present = sink.has_hw_link();
     let now = sys::clock_ns();
@@ -461,23 +462,22 @@ fn handle_net_ipc(
         }
         x if x == PosixOp::SendTo as u64 => {
             let sid = msg.words[0] as u32;
-            let len = (msg.words[1] as usize).min(NET_SHM_MAX);
+            let len = (msg.words[1] as usize).min(NET_SHM_MAX).min(io_buf.len());
             let dst_ip = msg.words[2] as u32;
             let dst_port = msg.words[3] as u16;
             let pages = len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
-            let mut data = vec![0u8; len];
             if msg.cap_count > 0 && len > 0 {
                 let shm = msg.caps[0];
                 if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, pages).is_ok() {
                     // SAFETY: `scratch_va` maps `shm` readable for `pages * 4096 >= len` bytes.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(scratch_va as *const u8, data.as_mut_ptr(), len);
+                        core::ptr::copy_nonoverlapping(scratch_va as *const u8, io_buf.as_mut_ptr(), len);
                     }
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                 }
                 let _ = sys::cap_delete(shm);
             }
-            reply.words[0] = match stack.send_data(sid, dst_ip, dst_port, &data, now) {
+            reply.words[0] = match stack.send_data(sid, dst_ip, dst_port, &io_buf[..len], now) {
                 Ok((sent, woke)) => {
                     sink.flush_tx(stack);
                     if woke.is_some() {
@@ -490,14 +490,14 @@ fn handle_net_ipc(
         }
         x if x == PosixOp::RecvFrom as u64 => {
             let sid = msg.words[0] as u32;
-            let max_len = (msg.words[1] as usize).min(NET_SHM_MAX);
+            let max_len = (msg.words[1] as usize).min(NET_SHM_MAX).min(io_buf.len());
             let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-            match stack.try_recv_now(sid, max_len, now) {
-                Ok(Some((data, sip, sport))) => {
-                    // Flush any TCP ACK or window-update frames emitted by `try_recv_now`.
+            match stack.try_recv_into(sid, &mut io_buf[..max_len], now) {
+                Ok(Some((got_len, sip, sport))) => {
+                    // Flush any TCP ACK or window-update frames emitted by `try_recv_into`.
                     sink.flush_tx(stack);
                     if shm_cap != 0 {
-                        let copy_len = data.len().min(max_len);
+                        let copy_len = got_len.min(max_len);
                         if copy_len > 0 {
                             let pages = copy_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
                             if sys::vm_map(
@@ -512,7 +512,7 @@ fn handle_net_ipc(
                                 // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= copy_len` bytes.
                                 unsafe {
                                     core::ptr::copy_nonoverlapping(
-                                        data.as_ptr(),
+                                        io_buf.as_ptr(),
                                         scratch_va as *mut u8,
                                         copy_len,
                                     );
@@ -522,7 +522,7 @@ fn handle_net_ipc(
                         }
                         let _ = sys::cap_delete(shm_cap);
                     }
-                    reply.words[0] = data.len().min(max_len) as u64;
+                    reply.words[0] = got_len.min(max_len) as u64;
                     reply.words[1] = sip as u64;
                     reply.words[2] = sport as u64;
                 }
@@ -561,6 +561,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("netd notif");
     let scratch_va = heap::reserve_va_range(NET_SHM_MAX as u64);
+    let mut io_buf = vec![0u8; NET_SHM_MAX];
     let virtio_present = (cfg.hw_present & 1) != 0;
     let nic0_present = (cfg.hw_present & 2) != 0;
     let nic1_present = (cfg.hw_present & 4) != 0;
@@ -829,6 +830,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     &mut sntp,
                     &mut sink,
                     scratch_va,
+                    &mut io_buf,
                 );
                 let _ = sys::ipc_reply(reply_cap, &reply);
             }

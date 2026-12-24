@@ -1123,3 +1123,97 @@ fn test_smoltcp_udp_sntp_end_to_end() {
         expected_sec
     );
 }
+
+#[test]
+fn test_http_range_206_resume_and_200_fallback() {
+    use corgos_net::http::{http_get_stream_with_range, HttpConnector, HttpError, HttpStream};
+
+    struct MockRangeStream {
+        req_log: Vec<u8>,
+        resp: Vec<u8>,
+        pos: usize,
+        reply_206: bool,
+    }
+    impl HttpStream for MockRangeStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+            let rem = self.resp.len().saturating_sub(self.pos);
+            let n = buf.len().min(rem);
+            buf[..n].copy_from_slice(&self.resp[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+            self.req_log.extend_from_slice(buf);
+            let req = core::str::from_utf8(&self.req_log).unwrap_or("");
+            if req.contains("\r\n\r\n") && self.resp.is_empty() {
+                if self.reply_206 && req.contains("Range: bytes=10-\r\n") {
+                    self.resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-15/16\r\nContent-Length: 6\r\n\r\nABCDEF".to_vec();
+                } else {
+                    self.resp = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n0123456789ABCDEF".to_vec();
+                }
+            }
+            Ok(())
+        }
+    }
+    struct MockConn {
+        reply_206: bool,
+    }
+    impl HttpConnector for MockConn {
+        type Stream = MockRangeStream;
+        fn connect(&mut self, _host: &str, _port: u16) -> Result<Self::Stream, HttpError> {
+            Ok(MockRangeStream {
+                req_log: Vec::new(),
+                resp: Vec::new(),
+                pos: 0,
+                reply_206: self.reply_206,
+            })
+        }
+    }
+
+    // 1. Server honors `Range: bytes=10-` with 206 Partial Content.
+    let mut c206 = MockConn { reply_206: true };
+    let mut hdr_info = (0u16, None, false);
+    let mut body = Vec::new();
+    let meta = http_get_stream_with_range(
+        &mut c206,
+        "http://mirror.test/ubuntu.iso",
+        1_798_000_000,
+        10,
+        |st, total, resumed| {
+            hdr_info = (st, total, resumed);
+            Ok(())
+        },
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .expect("206 resume");
+    assert_eq!(hdr_info, (206, Some(16), true));
+    assert_eq!(meta.content_length, Some(16));
+    assert_eq!(meta.total_bytes, 6);
+    assert_eq!(body, b"ABCDEF");
+
+    // 2. Server ignores Range and replies 200 OK -> `resumed == false`.
+    let mut c200 = MockConn { reply_206: false };
+    let mut body2 = Vec::new();
+    let mut resumed2 = true;
+    let meta2 = http_get_stream_with_range(
+        &mut c200,
+        "http://mirror.test/ubuntu.iso",
+        1_798_000_000,
+        10,
+        |_st, _total, resumed| {
+            resumed2 = resumed;
+            Ok(())
+        },
+        |chunk| {
+            body2.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .expect("200 fallback");
+    assert!(!resumed2);
+    assert_eq!(meta2.total_bytes, 16);
+    assert_eq!(body2, b"0123456789ABCDEF");
+}

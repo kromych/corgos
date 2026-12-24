@@ -65,6 +65,39 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+/// Streaming SHA-256 hasher for multi-gigabyte downloads and on-disk file verification.
+pub struct Sha256Hasher {
+    inner: Sha256,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            inner: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finish_hex(self) -> String {
+        let digest = self.inner.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use core::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Skip an RFC 1952 gzip header and return the offset of the raw deflate stream.
 fn parse_gzip_header(data: &[u8]) -> Result<usize, PkgError> {
     if data.len() < 10 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 8 {
