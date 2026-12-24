@@ -1,0 +1,477 @@
+//! USB Mass Storage Bulk-Only Transport (BOT 1.0) and SCSI block command engine (`no_std`).
+//!
+//! Encodes 31-byte Command Block Wrappers (`USBC`), parses 13-byte Command Status Wrappers
+//! (`USBS`), and drives standard SPC-4 / SBC-3 commands (`INQUIRY`, `TEST UNIT READY`,
+//! `REQUEST SENSE`, `READ CAPACITY (10)`, `READ (10)`, `WRITE (10)`, `SYNCHRONIZE CACHE (10)`)
+//! over any [`UsbBulkTransport`] implementation.
+//!
+//! Limitations: uses 32-bit LBA `READ(10)`/`WRITE(10)` (up to 2 TiB with 512-byte sectors)
+//! and addresses LUN 0 only; UAS (USB Attached SCSI) streams are not implemented.
+
+#![forbid(unsafe_code)]
+
+use crate::descriptors::{
+    ParsedConfig, USB_CLASS_MASS_STORAGE, USB_EP_TYPE_BULK, USB_MSC_PROTO_BOT,
+    USB_MSC_SUBCLASS_SCSI,
+};
+use alloc::string::String;
+
+pub const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
+pub const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
+pub const CBW_LEN: usize = 31;
+pub const CSW_LEN: usize = 13;
+
+pub const CBW_FLAG_OUT: u8 = 0x00;
+pub const CBW_FLAG_IN: u8 = 0x80;
+
+pub const CSW_STATUS_PASSED: u8 = 0x00;
+pub const CSW_STATUS_FAILED: u8 = 0x01;
+pub const CSW_STATUS_PHASE_ERROR: u8 = 0x02;
+
+pub const SCSI_TEST_UNIT_READY: u8 = 0x00;
+pub const SCSI_REQUEST_SENS: u8 = 0x03;
+pub const SCSI_INQUIRY: u8 = 0x12;
+pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
+pub const SCSI_READ_10: u8 = 0x28;
+pub const SCSI_WRITE_10: u8 = 0x2A;
+pub const SCSI_SYNC_CACHE_10: u8 = 0x35;
+
+/// Discovered USB Mass Storage BOT interface and endpoint pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbMscMatch {
+    pub config_val: u8,
+    pub iface_num: u8,
+    pub alt_setting: u8,
+    pub ep_in_addr: u8,
+    pub ep_in_dci: u8,
+    pub ep_in_mps: u16,
+    pub ep_in_burst: u8,
+    pub ep_out_addr: u8,
+    pub ep_out_dci: u8,
+    pub ep_out_mps: u16,
+    pub ep_out_burst: u8,
+}
+
+/// Locate a USB Mass Storage SCSI Bulk-Only Transport interface inside `cfg`.
+pub fn classify_usb_msc(cfg: &ParsedConfig) -> Option<UsbMscMatch> {
+    for iface in &cfg.interfaces {
+        if iface.class != USB_CLASS_MASS_STORAGE
+            || iface.subclass != USB_MSC_SUBCLASS_SCSI
+            || iface.protocol != USB_MSC_PROTO_BOT
+        {
+            continue;
+        }
+        let ep_in = iface
+            .endpoints
+            .iter()
+            .find(|e| e.transfer_type == USB_EP_TYPE_BULK && e.is_in)?;
+        let ep_out = iface
+            .endpoints
+            .iter()
+            .find(|e| e.transfer_type == USB_EP_TYPE_BULK && !e.is_in)?;
+        return Some(UsbMscMatch {
+            config_val: cfg.config_value,
+            iface_num: iface.number,
+            alt_setting: iface.alt_setting,
+            ep_in_addr: ep_in.addr,
+            ep_in_dci: ep_in.xhci_dci(),
+            ep_in_mps: ep_in.max_packet_size,
+            ep_in_burst: ep_in.max_burst,
+            ep_out_addr: ep_out.addr,
+            ep_out_dci: ep_out.xhci_dci(),
+            ep_out_mps: ep_out.max_packet_size,
+            ep_out_burst: ep_out.max_burst,
+        });
+    }
+    None
+}
+
+/// 31-byte Bulk-Only Transport Command Block Wrapper (CBW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cbw {
+    pub tag: u32,
+    pub data_transfer_len: u32,
+    pub flags: u8,
+    pub lun: u8,
+    pub cb_len: u8,
+    pub cb: [u8; 16],
+}
+
+impl Cbw {
+    pub fn to_bytes(&self) -> [u8; CBW_LEN] {
+        let mut out = [0u8; CBW_LEN];
+        out[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
+        out[4..8].copy_from_slice(&self.tag.to_le_bytes());
+        out[8..12].copy_from_slice(&self.data_transfer_len.to_le_bytes());
+        out[12] = self.flags;
+        out[13] = self.lun & 0x0F;
+        out[14] = self.cb_len.clamp(1, 16);
+        out[15..31].copy_from_slice(&self.cb);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < CBW_LEN {
+            return None;
+        }
+        if u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != CBW_SIGNATURE {
+            return None;
+        }
+        let mut cb = [0u8; 16];
+        cb.copy_from_slice(&raw[15..31]);
+        Some(Self {
+            tag: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            data_transfer_len: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            flags: raw[12],
+            lun: raw[13] & 0x0F,
+            cb_len: raw[14],
+            cb,
+        })
+    }
+}
+
+/// 13-byte Bulk-Only Transport Command Status Wrapper (CSW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Csw {
+    pub tag: u32,
+    pub data_residue: u32,
+    pub status: u8,
+}
+
+impl Csw {
+    pub fn to_bytes(&self) -> [u8; CSW_LEN] {
+        let mut out = [0u8; CSW_LEN];
+        out[0..4].copy_from_slice(&CSW_SIGNATURE.to_le_bytes());
+        out[4..8].copy_from_slice(&self.tag.to_le_bytes());
+        out[8..12].copy_from_slice(&self.data_residue.to_le_bytes());
+        out[12] = self.status;
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < CSW_LEN {
+            return None;
+        }
+        if u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != CSW_SIGNATURE {
+            return None;
+        }
+        Some(Self {
+            tag: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            data_residue: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            status: raw[12],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InquiryData {
+    pub peripheral_type: u8,
+    pub removable: bool,
+    pub vendor: String,
+    pub product: String,
+    pub revision: String,
+}
+
+impl InquiryData {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 36 {
+            return None;
+        }
+        let trim_ascii = |slice: &[u8]| -> String {
+            let s = core::str::from_utf8(slice).unwrap_or("");
+            String::from(s.trim())
+        };
+        Some(Self {
+            peripheral_type: raw[0] & 0x1F,
+            removable: (raw[1] & 0x80) != 0,
+            vendor: trim_ascii(&raw[8..16]),
+            product: trim_ascii(&raw[16..32]),
+            revision: trim_ascii(&raw[32..36]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenseData {
+    pub sense_key: u8,
+    pub asc: u8,
+    pub ascq: u8,
+}
+
+impl SenseData {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 14 {
+            return None;
+        }
+        Some(Self {
+            sense_key: raw[2] & 0x0F,
+            asc: raw[12],
+            ascq: raw[13],
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCapacity10 {
+    pub block_count: u64,
+    pub block_size: u32,
+}
+
+impl ReadCapacity10 {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 8 {
+            return None;
+        }
+        let last_lba = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let block_size = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if block_size == 0 {
+            return None;
+        }
+        Some(Self {
+            block_count: (last_lba as u64) + 1,
+            block_size,
+        })
+    }
+}
+
+pub fn build_cdb_inquiry(alloc_len: u8) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_INQUIRY;
+    cb[4] = alloc_len;
+    (cb, 6)
+}
+
+pub fn build_cdb_test_unit_ready() -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_TEST_UNIT_READY;
+    (cb, 6)
+}
+
+pub fn build_cdb_request_sense(alloc_len: u8) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_REQUEST_SENS;
+    cb[4] = alloc_len;
+    (cb, 6)
+}
+
+pub fn build_cdb_read_capacity_10() -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_READ_CAPACITY_10;
+    (cb, 10)
+}
+
+pub fn build_cdb_read_10(lba: u32, block_count: u16) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_READ_10;
+    cb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cb[7..9].copy_from_slice(&block_count.to_be_bytes());
+    (cb, 10)
+}
+
+pub fn build_cdb_write_10(lba: u32, block_count: u16) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_WRITE_10;
+    cb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cb[7..9].copy_from_slice(&block_count.to_be_bytes());
+    (cb, 10)
+}
+
+pub fn build_cdb_sync_cache_10() -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_SYNC_CACHE_10;
+    (cb, 10)
+}
+
+/// Abstract bulk endpoint pair used by [`UsbScsiDisk`].
+pub trait UsbBulkTransport {
+    fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32>;
+    fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32>;
+    fn clear_halt(&mut self, _is_in: bool) -> Result<(), i32> {
+        Ok(())
+    }
+}
+
+/// Stateful USB Mass Storage SCSI disk operating over a [`UsbBulkTransport`].
+pub struct UsbScsiDisk<T: UsbBulkTransport> {
+    transport: T,
+    next_tag: u32,
+    lun: u8,
+    pub sector_count: u64,
+    pub sector_size: u32,
+    pub vendor: String,
+    pub product: String,
+}
+
+impl<T: UsbBulkTransport> UsbScsiDisk<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            next_tag: 1,
+            lun: 0,
+            sector_count: 0,
+            sector_size: 512,
+            vendor: String::new(),
+            product: String::new(),
+        }
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    fn alloc_tag(&mut self) -> u32 {
+        let t = self.next_tag;
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        t
+    }
+
+    /// Execute one Bulk-Only Transport command (CBW -> optional Data IN/OUT -> CSW).
+    pub fn execute_bot(
+        &mut self,
+        cb: [u8; 16],
+        cb_len: u8,
+        dir_in: bool,
+        mut data: Option<&mut [u8]>,
+        out_data: Option<&[u8]>,
+    ) -> Result<Csw, i32> {
+        let tag = self.alloc_tag();
+        let data_len = if dir_in {
+            data.as_ref().map_or(0, |d| d.len()) as u32
+        } else {
+            out_data.map_or(0, |d| d.len()) as u32
+        };
+        let cbw = Cbw {
+            tag,
+            data_transfer_len: data_len,
+            flags: if dir_in { CBW_FLAG_IN } else { CBW_FLAG_OUT },
+            lun: self.lun,
+            cb_len,
+            cb,
+        };
+        let cbw_bytes = cbw.to_bytes();
+        self.transport.bulk_out(&cbw_bytes)?;
+
+        if data_len > 0 {
+            let xfer_res = if dir_in {
+                let dst = data.take().ok_or(-22)?;
+                self.transport.bulk_in(dst)
+            } else {
+                let src = out_data.ok_or(-22)?;
+                self.transport.bulk_out(src)
+            };
+            if xfer_res.is_err() {
+                // BOT §6.7: recover stalled data pipe before reading CSW.
+                let _ = self.transport.clear_halt(dir_in);
+            }
+        }
+
+        let mut csw_buf = [0u8; CSW_LEN];
+        let got = match self.transport.bulk_in(&mut csw_buf) {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = self.transport.clear_halt(true);
+                self.transport.bulk_in(&mut csw_buf)?
+            }
+        };
+        if got < CSW_LEN {
+            return Err(-5);
+        }
+        let csw = Csw::from_bytes(&csw_buf).ok_or(-5)?;
+        if csw.tag != tag || csw.status == CSW_STATUS_PHASE_ERROR {
+            return Err(-5);
+        }
+        Ok(csw)
+    }
+
+    pub fn request_sense(&mut self) -> Result<SenseData, i32> {
+        let (cb, len) = build_cdb_request_sense(18);
+        let mut buf = [0u8; 18];
+        let csw = self.execute_bot(cb, len, true, Some(&mut buf), None)?;
+        if csw.status != CSW_STATUS_PASSED {
+            return Err(-5);
+        }
+        SenseData::parse(&buf).ok_or(-5)
+    }
+
+    /// Run standard SCSI bringup: `INQUIRY`, `TEST UNIT READY` (clearing Unit Attention),
+    /// and `READ CAPACITY (10)`.
+    pub fn init(&mut self) -> Result<(), i32> {
+        let (inq_cb, inq_len) = build_cdb_inquiry(36);
+        let mut inq_buf = [0u8; 36];
+        let csw = self.execute_bot(inq_cb, inq_len, true, Some(&mut inq_buf), None)?;
+        if csw.status == CSW_STATUS_PASSED {
+            if let Some(inq) = InquiryData::parse(&inq_buf) {
+                self.vendor = inq.vendor;
+                self.product = inq.product;
+            }
+        }
+
+        let (tur_cb, tur_len) = build_cdb_test_unit_ready();
+        for _ in 0..4 {
+            let csw = self.execute_bot(tur_cb, tur_len, true, None, None)?;
+            if csw.status == CSW_STATUS_PASSED {
+                break;
+            }
+            let _ = self.request_sense();
+        }
+
+        let (cap_cb, cap_len) = build_cdb_read_capacity_10();
+        let mut cap_buf = [0u8; 8];
+        let mut cap_ok = false;
+        for _ in 0..3 {
+            let csw = self.execute_bot(cap_cb, cap_len, true, Some(&mut cap_buf), None)?;
+            if csw.status == CSW_STATUS_PASSED {
+                if let Some(cap) = ReadCapacity10::parse(&cap_buf) {
+                    self.sector_count = cap.block_count;
+                    self.sector_size = cap.block_size;
+                    cap_ok = true;
+                    break;
+                }
+            }
+            let _ = self.request_sense();
+        }
+        if !cap_ok {
+            return Err(-5);
+        }
+        Ok(())
+    }
+
+    pub fn read_sectors(&mut self, lba: u64, count: u16, dst: &mut [u8]) -> Result<usize, i32> {
+        let expected = (count as usize) * (self.sector_size as usize);
+        if count == 0 || dst.len() < expected || lba + (count as u64) > self.sector_count {
+            return Err(-22);
+        }
+        let lba32 = u32::try_from(lba).map_err(|_| -22)?;
+        let (cb, cb_len) = build_cdb_read_10(lba32, count);
+        let csw = self.execute_bot(cb, cb_len, true, Some(&mut dst[..expected]), None)?;
+        if csw.status != CSW_STATUS_PASSED {
+            let _ = self.request_sense();
+            return Err(-5);
+        }
+        Ok(expected.saturating_sub(csw.data_residue as usize))
+    }
+
+    pub fn write_sectors(&mut self, lba: u64, count: u16, src: &[u8]) -> Result<usize, i32> {
+        let expected = (count as usize) * (self.sector_size as usize);
+        if count == 0 || src.len() < expected || lba + (count as u64) > self.sector_count {
+            return Err(-22);
+        }
+        let lba32 = u32::try_from(lba).map_err(|_| -22)?;
+        let (cb, cb_len) = build_cdb_write_10(lba32, count);
+        let csw = self.execute_bot(cb, cb_len, false, None, Some(&src[..expected]))?;
+        if csw.status != CSW_STATUS_PASSED {
+            let _ = self.request_sense();
+            return Err(-5);
+        }
+        Ok(expected.saturating_sub(csw.data_residue as usize))
+    }
+
+    pub fn sync_cache(&mut self) -> Result<(), i32> {
+        let (cb, cb_len) = build_cdb_sync_cache_10();
+        let csw = self.execute_bot(cb, cb_len, false, None, None)?;
+        if csw.status != CSW_STATUS_PASSED {
+            let _ = self.request_sense();
+        }
+        Ok(())
+    }
+}

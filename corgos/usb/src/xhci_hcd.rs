@@ -1,0 +1,918 @@
+//! xHCI 1.2 Host Controller Driver (HCD) core (`no_std + alloc`).
+//!
+//! Abstracts register MMIO via [`crate::xhci::MmioSpace`] and DMA pages via [`DmaArena`]
+//! so the full controller bringup, ring wraparound, context construction, port reset,
+//! control transfers, and bulk transfers run identically in `xhcid` and host unit tests.
+//!
+//! Supports both 32-byte (`CSZ=0`, e.g. QEMU `qemu-xhci`) and 64-byte (`CSZ=1`, Intel PCH)
+//! contexts, scratchpad buffer allocation, 64 KiB physical boundary TRB splitting, and
+//! interrupt-driven Event Ring draining without runtime polling.
+//!
+//! Limitations: manages Interrupter 0 and root-hub ports directly; USB hub tier chaining,
+//! USB streams, and isochronous scheduling are not implemented.
+
+use crate::dbc::{
+    ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
+    TRB_TYPE_NORMAL, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_TRANSFER_EVENT,
+};
+use crate::descriptors::UsbSetupPacket;
+use crate::xhci::{
+    find_extended_cap, MmioSpace, CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1,
+    CAP_RTSOFF, XHCI_EXT_CAP_LEGACY,
+};
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{fence, Ordering};
+
+pub const CAP_HCSPARAMS2: usize = 0x08;
+
+/// Operational Register offsets relative to `op_base`.
+pub const OP_USBCMD: usize = 0x00;
+pub const OP_USBSTS: usize = 0x04;
+pub const OP_DNCTRL: usize = 0x14;
+pub const OP_CRCR: usize = 0x18;
+pub const OP_DCBAAP: usize = 0x30;
+pub const OP_CONFIG: usize = 0x38;
+pub const OP_PORTSC_BASE: usize = 0x400;
+
+pub const USBCMD_RS: u32 = 1 << 0;
+pub const USBCMD_HCRST: u32 = 1 << 1;
+pub const USBCMD_INTE: u32 = 1 << 2;
+pub const USBCMD_HSEE: u32 = 1 << 3;
+
+pub const USBSTS_HCH: u32 = 1 << 0;
+pub const USBSTS_EINT: u32 = 1 << 3;
+pub const USBSTS_PCD: u32 = 1 << 4;
+pub const USBSTS_CNR: u32 = 1 << 11;
+
+pub const PORTSC_CCS: u32 = 1 << 0;
+pub const PORTSC_PED: u32 = 1 << 1;
+pub const PORTSC_PR: u32 = 1 << 4;
+pub const PORTSC_PP: u32 = 1 << 9;
+pub const PORTSC_CSC: u32 = 1 << 17;
+pub const PORTSC_PEC: u32 = 1 << 18;
+pub const PORTSC_WRC: u32 = 1 << 19;
+pub const PORTSC_OCC: u32 = 1 << 20;
+pub const PORTSC_PRC: u32 = 1 << 21;
+pub const PORTSC_PLC: u32 = 1 << 22;
+pub const PORTSC_CEC: u32 = 1 << 23;
+pub const PORTSC_CHANGE_BITS: u32 =
+    PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
+
+/// Interrupter 0 register offsets relative to `rt_base + 0x20`.
+pub const INTR0_OFF: usize = 0x20;
+pub const INTR_IMAN: usize = 0x00;
+pub const INTR_IMOD: usize = 0x04;
+pub const INTR_ERSTSZ: usize = 0x08;
+pub const INTR_ERSTBA: usize = 0x10;
+pub const INTR_ERDP: usize = 0x18;
+
+pub const IMAN_IP: u32 = 1 << 0;
+pub const IMAN_IE: u32 = 1 << 1;
+pub const ERDP_EHB: u64 = 1 << 3;
+
+/// xHCI TRB Types (xHCI 1.2 Table 6-91).
+pub const TRB_TYPE_SETUP_STAGE: u32 = 2;
+pub const TRB_TYPE_DATA_STAGE: u32 = 3;
+pub const TRB_TYPE_STATUS_STAGE: u32 = 4;
+pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
+pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
+pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
+pub const TRB_TYPE_CONFIGURE_EP: u32 = 12;
+pub const TRB_TYPE_EVALUATE_CTX: u32 = 13;
+pub const TRB_TYPE_RESET_EP: u32 = 14;
+pub const TRB_TYPE_SET_TR_DEQ: u32 = 16;
+pub const TRB_TYPE_NOOP_CMD: u32 = 23;
+pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
+
+pub const TRB_FLAG_ISP: u32 = 1 << 2;
+pub const TRB_FLAG_CHAIN: u32 = 1 << 4;
+pub const TRB_FLAG_IDT: u32 = 1 << 6;
+
+pub const CC_SUCCESS: u8 = 1;
+pub const CC_STALL: u8 = 6;
+pub const CC_SHORT_PACKET: u8 = 13;
+
+/// Endpoint types for Endpoint Context DW1[5:3] (xHCI 1.2 Table 6-9).
+pub const EP_TYPE_BULK_OUT: u32 = 2;
+pub const EP_TYPE_INTR_OUT: u32 = 3;
+pub const EP_TYPE_CONTROL: u32 = 4;
+pub const EP_TYPE_BULK_IN: u32 = 6;
+pub const EP_TYPE_INTR_IN: u32 = 7;
+
+/// 256 TRBs per 4 KiB ring page (255 usable + 1 Link TRB for producer rings; 256 for Event Ring).
+pub const PAGE_TRBS: usize = 256;
+pub const DMA_PAGE_SIZE: usize = 4096;
+pub const MAX_ACTIVE_SLOTS: usize = 16;
+pub const MAX_DCI: usize = 32;
+
+/// Contiguous DMA arena backing page-aligned xHCI rings, contexts, and I/O staging buffers.
+pub struct DmaArena {
+    base_va: usize,
+    base_pa: u64,
+    total_bytes: usize,
+    next_off: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmaSlice {
+    pub va: usize,
+    pub pa: u64,
+    pub len: usize,
+}
+
+impl DmaArena {
+    /// Wrap a contiguous, 4 KiB-aligned DMA memory region `[base_va, base_va + total_bytes)`.
+    ///
+    /// # Safety
+    /// Caller guarantees `[base_va, base_va + total_bytes)` is mapped RW DMA-coherent memory
+    /// backed by contiguous physical frames starting at `base_pa` for the lifetime of the arena.
+    pub unsafe fn new(base_va: usize, base_pa: u64, total_bytes: usize) -> Self {
+        Self {
+            base_va,
+            base_pa,
+            total_bytes,
+            next_off: 0,
+        }
+    }
+
+    /// Bump-allocate `pages` contiguous 4 KiB zeroed pages from the DMA arena.
+    pub fn alloc_pages(&mut self, pages: usize) -> Option<DmaSlice> {
+        let len = pages.checked_mul(DMA_PAGE_SIZE)?;
+        let aligned = (self.next_off + DMA_PAGE_SIZE - 1) & !(DMA_PAGE_SIZE - 1);
+        if aligned.checked_add(len)? > self.total_bytes {
+            return None;
+        }
+        let va = self.base_va + aligned;
+        let pa = self.base_pa + aligned as u64;
+        // SAFETY: `aligned + len <= self.total_bytes` lies exclusively within the arena's owned DMA pages.
+        unsafe {
+            core::ptr::write_bytes(va as *mut u8, 0, len);
+        }
+        self.next_off = aligned + len;
+        Some(DmaSlice { va, pa, len })
+    }
+}
+
+/// Producer ring (Command Ring or Endpoint Transfer Ring) backed by 1 DMA page (255 TRBs + 1 Link TRB).
+#[derive(Clone, Copy)]
+pub struct ProducerRing {
+    pub va: usize,
+    pub pa: u64,
+    pub enq: usize,
+    pub cycle: bool,
+}
+
+impl ProducerRing {
+    pub fn init(slice: DmaSlice) -> Self {
+        let ring = Self {
+            va: slice.va,
+            pa: slice.pa,
+            enq: 0,
+            cycle: true,
+        };
+        // Pre-populate final slot with Link TRB pointing back to ring start (`TOGGLE_CYCLE=1`).
+        ring.write_link_trb(false);
+        ring
+    }
+
+    fn write_link_trb(&self, cycle: bool) {
+        let link = Trb {
+            param: self.pa,
+            status: 0,
+            control: (TRB_TYPE_LINK << 10)
+                | TRB_FLAG_TOGGLE_CYCLE
+                | if cycle { TRB_FLAG_CYCLE } else { 0 },
+        };
+        let ptr = (self.va + (PAGE_TRBS - 1) * core::mem::size_of::<Trb>()) as *mut Trb;
+        // SAFETY: `self.va` points to a 4 KiB ring page holding `PAGE_TRBS` aligned `Trb` entries.
+        unsafe {
+            write_volatile(ptr, link);
+        }
+    }
+
+    /// Enqueue one TRB with the ring's current producer cycle state, returning its physical address.
+    pub fn push(&mut self, mut trb: Trb) -> u64 {
+        let idx = self.enq;
+        if self.cycle {
+            trb.control |= TRB_FLAG_CYCLE;
+        } else {
+            trb.control &= !TRB_FLAG_CYCLE;
+        }
+        let byte_off = idx * core::mem::size_of::<Trb>();
+        let trb_pa = self.pa + byte_off as u64;
+        // SAFETY: `idx < PAGE_TRBS - 1` lies strictly within the 4 KiB DMA ring page.
+        unsafe {
+            write_volatile((self.va + byte_off) as *mut Trb, trb);
+        }
+        self.enq += 1;
+        if self.enq >= PAGE_TRBS - 1 {
+            // Seal the Link TRB with the current cycle bit, then wrap and flip producer cycle.
+            self.write_link_trb(self.cycle);
+            self.enq = 0;
+            self.cycle = !self.cycle;
+        }
+        fence(Ordering::Release);
+        trb_pa
+    }
+}
+
+/// Consumer Event Ring backed by 1 DMA page (256 Event TRBs).
+#[derive(Clone, Copy)]
+pub struct EventRing {
+    pub va: usize,
+    pub pa: u64,
+    pub deq: usize,
+    pub cycle: bool,
+}
+
+impl EventRing {
+    pub fn new(slice: DmaSlice) -> Self {
+        Self {
+            va: slice.va,
+            pa: slice.pa,
+            deq: 0,
+            cycle: true,
+        }
+    }
+
+    pub fn current_erdp(&self) -> u64 {
+        self.pa + (self.deq * core::mem::size_of::<Trb>()) as u64
+    }
+
+    pub fn pop(&mut self) -> Option<Trb> {
+        fence(Ordering::Acquire);
+        let ptr = (self.va + self.deq * core::mem::size_of::<Trb>()) as *const Trb;
+        // SAFETY: `self.deq < PAGE_TRBS` lies within the 4 KiB Event Ring DMA page.
+        let trb = unsafe { read_volatile(ptr) };
+        if trb.cycle() != self.cycle {
+            return None;
+        }
+        self.deq += 1;
+        if self.deq >= PAGE_TRBS {
+            self.deq = 0;
+            self.cycle = !self.cycle;
+        }
+        Some(trb)
+    }
+}
+
+/// Decoded xHCI Event Ring entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XhciEvent {
+    CmdComplete {
+        cmd_trb_pa: u64,
+        slot_id: u8,
+        cc: u8,
+    },
+    Transfer {
+        trb_pa: u64,
+        slot_id: u8,
+        dci: u8,
+        cc: u8,
+        residual: u32,
+    },
+    PortChange {
+        port_id: u8,
+        cc: u8,
+    },
+    Other {
+        trb_type: u32,
+        cc: u8,
+    },
+}
+
+/// Endpoint descriptor input for [`XhciController::configure_endpoints`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhciEpConfig {
+    pub dci: u8,
+    pub ep_type: u32,
+    pub max_packet_size: u16,
+    pub max_burst: u8,
+    pub interval: u8,
+}
+
+/// Active xHCI slot state (Device Context + per-DCI transfer rings).
+pub struct SlotState {
+    pub active: bool,
+    pub port_id: u8,
+    pub speed: u8,
+    pub ep0_mps: u16,
+    pub dev_ctx: DmaSlice,
+    pub rings: [Option<ProducerRing>; MAX_DCI],
+}
+
+impl SlotState {
+    fn empty() -> Self {
+        Self {
+            active: false,
+            port_id: 0,
+            speed: 0,
+            ep0_mps: 8,
+            dev_ctx: DmaSlice::default(),
+            rings: [None; MAX_DCI],
+        }
+    }
+}
+
+/// xHCI 1.2 Host Controller driver over any [`MmioSpace`] and [`DmaArena`].
+pub struct XhciController<M: MmioSpace> {
+    pub mmio: M,
+    pub op_base: usize,
+    pub rt_base: usize,
+    pub db_base: usize,
+    pub max_slots: u8,
+    pub max_ports: u8,
+    pub ctx_stride: usize, // 32 (CSZ=0) or 64 (CSZ=1)
+    pub dcbaa: DmaSlice,
+    pub input_ctx: DmaSlice,
+    pub cmd_ring: ProducerRing,
+    pub event_ring: EventRing,
+    pub erst: DmaSlice,
+    pub slots: Vec<SlotState>,
+}
+
+impl<M: MmioSpace> XhciController<M> {
+    /// Initialize the xHCI controller: BIOS handoff, reset, DCBAA + scratchpads,
+    /// Command Ring, Event Ring / ERST, Interrupter 0, and `USBCMD.RS | INTE`.
+    ///
+    /// `sleep_ms` is invoked between bounded hardware reset checks (no busy-wait).
+    pub fn init<F: FnMut(u32)>(
+        mmio: M,
+        arena: &mut DmaArena,
+        mut sleep_ms: F,
+    ) -> Result<Self, i32> {
+        let cap0 = mmio.read32(CAP_CAPLENGTH);
+        let op_base = (cap0 & 0xFF) as usize;
+        let hci_ver = (cap0 >> 16) as u16;
+        if op_base < 0x20 || hci_ver == 0 || hci_ver == 0xFFFF {
+            return Err(-19);
+        }
+
+        let hcsparams1 = mmio.read32(CAP_HCSPARAMS1);
+        let max_slots = ((hcsparams1 & 0xFF) as u8).clamp(1, MAX_ACTIVE_SLOTS as u8);
+        let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
+
+        let hcsparams2 = mmio.read32(CAP_HCSPARAMS2);
+        let sp_hi = (hcsparams2 >> 21) & 0x1F;
+        let sp_lo = (hcsparams2 >> 27) & 0x1F;
+        let max_scratchpads = ((sp_hi << 5) | sp_lo) as usize;
+
+        let hccparams1 = mmio.read32(CAP_HCCPARAMS1);
+        let ctx_stride = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
+        let xecp_off = (((hccparams1 >> 16) & 0xFFFF) as usize) * 4;
+
+        let db_base = (mmio.read32(CAP_DBOFF) & !0x3) as usize;
+        let rt_base = (mmio.read32(CAP_RTSOFF) & !0x1F) as usize;
+
+        // 1. BIOS -> OS handoff via USB Legacy Support Extended Capability (xHCI §4.22.1).
+        if xecp_off != 0 {
+            if let Some(leg_off) = find_extended_cap(&mmio, xecp_off, XHCI_EXT_CAP_LEGACY) {
+                let legsup = mmio.read32(leg_off);
+                if (legsup & (1 << 16)) != 0 {
+                    mmio.write32(leg_off, legsup | (1 << 24));
+                    for _ in 0..50 {
+                        if (mmio.read32(leg_off) & (1 << 16)) == 0 {
+                            break;
+                        }
+                        sleep_ms(10);
+                    }
+                }
+                // Clear legacy SMI enables in `USBLEGCTLSTS` (+0x04).
+                mmio.write32(leg_off + 4, 0);
+            }
+        }
+
+        // 2. Halt controller (`USBCMD.RS = 0`) and wait for `USBSTS.HCH = 1`.
+        let cmd = mmio.read32(op_base + OP_USBCMD);
+        if (cmd & USBCMD_RS) != 0 {
+            mmio.write32(op_base + OP_USBCMD, cmd & !USBCMD_RS);
+            for _ in 0..50 {
+                if (mmio.read32(op_base + OP_USBSTS) & USBSTS_HCH) != 0 {
+                    break;
+                }
+                sleep_ms(5);
+            }
+        }
+
+        // 3. Reset controller (`USBCMD.HCRST = 1`) and wait for `HCRST == 0 && CNR == 0`.
+        mmio.write32(op_base + OP_USBCMD, USBCMD_HCRST);
+        for _ in 0..100 {
+            let c = mmio.read32(op_base + OP_USBCMD);
+            let s = mmio.read32(op_base + OP_USBSTS);
+            if (c & USBCMD_HCRST) == 0 && (s & USBSTS_CNR) == 0 {
+                break;
+            }
+            sleep_ms(5);
+        }
+        if (mmio.read32(op_base + OP_USBSTS) & USBSTS_CNR) != 0 {
+            return Err(-5);
+        }
+
+        // 4. Allocate DCBAA, scratchpad buffers (if requested), Command Ring, ERST, Event Ring, Input Context.
+        let dcbaa = arena.alloc_pages(1).ok_or(-12)?;
+        if max_scratchpads > 0 {
+            let sp_arr = arena.alloc_pages(1).ok_or(-12)?;
+            let sp_count = max_scratchpads.min(64);
+            for i in 0..sp_count {
+                let buf = arena.alloc_pages(1).ok_or(-12)?;
+                // SAFETY: `sp_arr.va` is a 4 KiB aligned page; `i < 64 < 512` fits in `u64` array.
+                unsafe {
+                    write_volatile((sp_arr.va + i * 8) as *mut u64, buf.pa);
+                }
+            }
+            // DCBAA[0] holds the Scratchpad Buffer Array pointer.
+            // SAFETY: `dcbaa.va` is a 4 KiB aligned DMA page.
+            unsafe {
+                write_volatile(dcbaa.va as *mut u64, sp_arr.pa);
+            }
+        }
+        let cmd_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+        let erst = arena.alloc_pages(1).ok_or(-12)?;
+        let event_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+        let input_ctx = arena.alloc_pages(1).ok_or(-12)?;
+
+        let cmd_ring = ProducerRing::init(cmd_ring_slice);
+        let event_ring = EventRing::new(event_ring_slice);
+
+        // Populate ERST entry 0.
+        // SAFETY: `erst.va` is a 4 KiB aligned DMA page large enough for `ErstEntry`.
+        unsafe {
+            write_volatile(
+                erst.va as *mut ErstEntry,
+                ErstEntry {
+                    seg_base: event_ring.pa,
+                    seg_size: PAGE_TRBS as u32,
+                    _res: 0,
+                },
+            );
+        }
+        fence(Ordering::Release);
+
+        // 5. Program Operational and Runtime Interrupter 0 registers in spec order.
+        mmio.write32(op_base + OP_CONFIG, max_slots as u32);
+        mmio.write32(op_base + OP_DNCTRL, 0);
+        mmio.write64(op_base + OP_DCBAAP, dcbaa.pa);
+        mmio.write64(op_base + OP_CRCR, cmd_ring.pa | 1); // RCS = 1
+
+        let ir0 = rt_base + INTR0_OFF;
+        mmio.write32(ir0 + INTR_ERSTSZ, 1);
+        mmio.write64(ir0 + INTR_ERDP, event_ring.current_erdp() | ERDP_EHB);
+        mmio.write64(ir0 + INTR_ERSTBA, erst.pa);
+        mmio.write32(ir0 + INTR_IMOD, 0);
+        mmio.write32(ir0 + INTR_IMAN, IMAN_IE | IMAN_IP);
+
+        // Clear any latched status bits, then start the controller with interrupts enabled.
+        mmio.write32(op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
+        mmio.write32(op_base + OP_USBCMD, USBCMD_RS | USBCMD_INTE | USBCMD_HSEE);
+        for _ in 0..50 {
+            if (mmio.read32(op_base + OP_USBSTS) & USBSTS_HCH) == 0 {
+                break;
+            }
+            sleep_ms(2);
+        }
+
+        let mut slots = Vec::with_capacity(MAX_ACTIVE_SLOTS + 1);
+        for _ in 0..=MAX_ACTIVE_SLOTS {
+            slots.push(SlotState::empty());
+        }
+
+        Ok(Self {
+            mmio,
+            op_base,
+            rt_base,
+            db_base,
+            max_slots,
+            max_ports,
+            ctx_stride,
+            dcbaa,
+            input_ctx,
+            cmd_ring,
+            event_ring,
+            erst,
+            slots,
+        })
+    }
+
+    #[inline]
+    pub fn ring_doorbell(&self, slot_id: u8, target: u32) {
+        fence(Ordering::Release);
+        self.mmio
+            .write32(self.db_base + (slot_id as usize) * 4, target);
+    }
+
+    #[inline]
+    pub fn read_portsc(&self, port_id: u8) -> u32 {
+        if port_id == 0 || port_id > self.max_ports {
+            return 0;
+        }
+        self.mmio
+            .read32(self.op_base + OP_PORTSC_BASE + ((port_id as usize) - 1) * 0x10)
+    }
+
+    #[inline]
+    pub fn write_portsc(&self, port_id: u8, val: u32) {
+        if port_id == 0 || port_id > self.max_ports {
+            return;
+        }
+        self.mmio
+            .write32(self.op_base + OP_PORTSC_BASE + ((port_id as usize) - 1) * 0x10, val);
+    }
+
+    /// Clear RW1C port change bits while preserving `PP` and avoiding unintended `PED` disable.
+    pub fn clear_port_changes(&self, port_id: u8) {
+        let cur = self.read_portsc(port_id);
+        let preserve = cur & PORTSC_PP;
+        self.write_portsc(port_id, preserve | PORTSC_CHANGE_BITS);
+    }
+
+    /// Trigger a USB 2.0/3.0 port reset (`PORTSC.PR = 1`) on connected `port_id`.
+    pub fn start_port_reset(&self, port_id: u8) {
+        let cur = self.read_portsc(port_id);
+        let preserve = cur & PORTSC_PP;
+        self.write_portsc(port_id, preserve | PORTSC_PR);
+    }
+
+    /// Extract port speed ID (`1`=FS, `2`=LS, `3`=HS, `4`=SS, `5`=SSP) from `PORTSC`.
+    pub fn port_speed(&self, port_id: u8) -> u8 {
+        ((self.read_portsc(port_id) >> 10) & 0xF) as u8
+    }
+
+    /// Default initial EP0 max packet size by xHCI port speed ID (xHCI §4.3).
+    pub const fn default_ep0_mps(speed: u8) -> u16 {
+        match speed {
+            1 | 2 => 8,  // Full-Speed / Low-Speed
+            3 => 64,     // High-Speed
+            4 | 5 => 512, // SuperSpeed / SuperSpeedPlus
+            _ => 8,
+        }
+    }
+
+    /// Acknowledge Interrupter 0 + `USBSTS.EINT`, drain all ready Event Ring TRBs, and advance `ERDP`.
+    pub fn drain_events(&mut self) -> Vec<XhciEvent> {
+        let sts = self.mmio.read32(self.op_base + OP_USBSTS);
+        if (sts & (USBSTS_EINT | USBSTS_PCD)) != 0 {
+            self.mmio
+                .write32(self.op_base + OP_USBSTS, sts & (USBSTS_EINT | USBSTS_PCD));
+        }
+        let ir0 = self.rt_base + INTR0_OFF;
+        let iman = self.mmio.read32(ir0 + INTR_IMAN);
+        if (iman & IMAN_IP) != 0 {
+            self.mmio.write32(ir0 + INTR_IMAN, iman | IMAN_IP | IMAN_IE);
+        }
+
+        let mut events = Vec::new();
+        while let Some(trb) = self.event_ring.pop() {
+            let cc = trb.completion_code();
+            let ev = match trb.trb_type() {
+                TRB_TYPE_CMD_COMPLETION => XhciEvent::CmdComplete {
+                    cmd_trb_pa: trb.param,
+                    slot_id: ((trb.control >> 24) & 0xFF) as u8,
+                    cc,
+                },
+                TRB_TYPE_TRANSFER_EVENT => XhciEvent::Transfer {
+                    trb_pa: trb.param,
+                    slot_id: ((trb.control >> 24) & 0xFF) as u8,
+                    dci: ((trb.control >> 16) & 0x1F) as u8,
+                    cc,
+                    residual: trb.residual_len(),
+                },
+                TRB_TYPE_PORT_STATUS_CHANGE => XhciEvent::PortChange {
+                    port_id: ((trb.param >> 24) & 0xFF) as u8,
+                    cc,
+                },
+                other => XhciEvent::Other {
+                    trb_type: other,
+                    cc,
+                },
+            };
+            events.push(ev);
+        }
+        self.mmio
+            .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
+        events
+    }
+
+    /// Submit a Command Ring TRB and ring Doorbell 0; returns the command TRB's physical address.
+    pub fn submit_command(&mut self, trb: Trb) -> u64 {
+        let pa = self.cmd_ring.push(trb);
+        self.ring_doorbell(0, 0);
+        pa
+    }
+
+    pub fn submit_enable_slot(&mut self) -> u64 {
+        self.submit_command(Trb {
+            param: 0,
+            status: 0,
+            control: TRB_TYPE_ENABLE_SLOT << 10,
+        })
+    }
+
+    pub fn submit_noop_cmd(&mut self) -> u64 {
+        self.submit_command(Trb {
+            param: 0,
+            status: 0,
+            control: TRB_TYPE_NOOP_CMD << 10,
+        })
+    }
+
+    /// Zero the shared Input Context page and return a pointer to sub-context `index`
+    /// (`0`=Input Control, `1`=Slot, `2`=EP0, `1 + dci`=EP `dci`).
+    fn clear_input_ctx(&self) {
+        // SAFETY: `self.input_ctx.va` is a 4 KiB DMA page exclusively owned by `self`.
+        unsafe {
+            core::ptr::write_bytes(self.input_ctx.va as *mut u8, 0, DMA_PAGE_SIZE);
+        }
+    }
+
+    fn write_ctx_dw(&self, ctx_index: usize, dw_index: usize, val: u32) {
+        let off = ctx_index * self.ctx_stride + dw_index * 4;
+        if off + 4 <= DMA_PAGE_SIZE {
+            // SAFETY: `off + 4 <= DMA_PAGE_SIZE` lies strictly inside `self.input_ctx`.
+            unsafe {
+                write_volatile((self.input_ctx.va + off) as *mut u32, val);
+            }
+        }
+    }
+
+    /// Prepare Device Context + EP0 Transfer Ring for `slot_id`, populate Input Context,
+    /// and submit `Address Device` (`BSR=0`) command.
+    pub fn submit_address_device(
+        &mut self,
+        slot_id: u8,
+        port_id: u8,
+        speed: u8,
+        arena: &mut DmaArena,
+    ) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() {
+            return Err(-22);
+        }
+        let dev_ctx = arena.alloc_pages(1).ok_or(-12)?;
+        let ep0_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+        let ep0_ring = ProducerRing::init(ep0_ring_slice);
+        let ep0_mps = Self::default_ep0_mps(speed);
+
+        // Register Device Context physical address in DCBAA[slot_id].
+        // SAFETY: `sid <= MAX_ACTIVE_SLOTS < 512` fits inside the 4 KiB `dcbaa` page.
+        unsafe {
+            write_volatile((self.dcbaa.va + sid * 8) as *mut u64, dev_ctx.pa);
+        }
+
+        self.slots[sid] = SlotState {
+            active: true,
+            port_id,
+            speed,
+            ep0_mps,
+            dev_ctx,
+            rings: [None; MAX_DCI],
+        };
+        self.slots[sid].rings[1] = Some(ep0_ring);
+
+        // Populate Input Control Context (Add Slot bit 0 + EP0 bit 1), Slot Context, and EP0 Context.
+        self.clear_input_ctx();
+        self.write_ctx_dw(0, 1, (1 << 0) | (1 << 1)); // Add Context Flags: A0 | A1
+        // Slot Context (index 1): ContextEntries=1, Speed, RootHubPortNumber
+        self.write_ctx_dw(1, 0, ((speed as u32) << 20) | (1u32 << 27));
+        self.write_ctx_dw(1, 1, (port_id as u32) << 16);
+        // EP0 Context (index 2, DCI=1): CErr=3, EPType=Control(4), MPS, TRDeq|DCS=1, AvgTRBLen=8
+        self.write_ctx_dw(
+            2,
+            1,
+            (3 << 1) | (EP_TYPE_CONTROL << 3) | ((ep0_mps as u32) << 16),
+        );
+        let deq = ep0_ring.pa | 1;
+        self.write_ctx_dw(2, 2, deq as u32);
+        self.write_ctx_dw(2, 3, (deq >> 32) as u32);
+        self.write_ctx_dw(2, 4, 8);
+
+        fence(Ordering::Release);
+        Ok(self.submit_command(Trb {
+            param: self.input_ctx.pa,
+            status: 0,
+            control: (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24),
+        }))
+    }
+
+    /// Update EP0 `MaxPacketSize` via `Evaluate Context` (needed for Full-Speed devices advertising MPS > 8).
+    pub fn submit_evaluate_ep0_mps(&mut self, slot_id: u8, new_mps: u16) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() || !self.slots[sid].active {
+            return Err(-22);
+        }
+        let ep0_ring = self.slots[sid].rings[1].ok_or(-22)?;
+        self.slots[sid].ep0_mps = new_mps;
+
+        self.clear_input_ctx();
+        self.write_ctx_dw(0, 1, 1 << 1); // Add Context Flag: A1 (EP0)
+        self.write_ctx_dw(
+            2,
+            1,
+            (3 << 1) | (EP_TYPE_CONTROL << 3) | ((new_mps as u32) << 16),
+        );
+        let deq = ep0_ring.pa | 1;
+        self.write_ctx_dw(2, 2, deq as u32);
+        self.write_ctx_dw(2, 3, (deq >> 32) as u32);
+        self.write_ctx_dw(2, 4, 8);
+
+        fence(Ordering::Release);
+        Ok(self.submit_command(Trb {
+            param: self.input_ctx.pa,
+            status: 0,
+            control: (TRB_TYPE_EVALUATE_CTX << 10) | ((slot_id as u32) << 24),
+        }))
+    }
+
+    /// Allocate Transfer Rings and submit `Configure Endpoint` for one or more Bulk/Interrupt endpoints.
+    pub fn submit_configure_endpoints(
+        &mut self,
+        slot_id: u8,
+        eps: &[XhciEpConfig],
+        arena: &mut DmaArena,
+    ) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() || !self.slots[sid].active || eps.is_empty() {
+            return Err(-22);
+        }
+        let port_id = self.slots[sid].port_id;
+        let speed = self.slots[sid].speed;
+        let mut add_flags: u32 = 1 << 0; // Slot Context
+        let mut max_dci: u8 = 1;
+
+        self.clear_input_ctx();
+        for ep in eps {
+            let dci = ep.dci as usize;
+            if !(2..MAX_DCI).contains(&dci) {
+                return Err(-22);
+            }
+            if ep.dci > max_dci {
+                max_dci = ep.dci;
+            }
+            let ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+            let ring = ProducerRing::init(ring_slice);
+            self.slots[sid].rings[dci] = Some(ring);
+            add_flags |= 1u32 << dci;
+
+            let ctx_idx = 1 + dci;
+            let interval_val: u32 = if ep.ep_type == EP_TYPE_INTR_IN || ep.ep_type == EP_TYPE_INTR_OUT
+            {
+                if speed >= 3 {
+                    (ep.interval.saturating_sub(1).min(15)) as u32
+                } else {
+                    6
+                }
+            } else {
+                0
+            };
+            self.write_ctx_dw(ctx_idx, 0, interval_val << 16);
+            self.write_ctx_dw(
+                ctx_idx,
+                1,
+                (3 << 1)
+                    | (ep.ep_type << 3)
+                    | ((ep.max_burst as u32) << 8)
+                    | ((ep.max_packet_size as u32) << 16),
+            );
+            let deq = ring.pa | 1;
+            self.write_ctx_dw(ctx_idx, 2, deq as u32);
+            self.write_ctx_dw(ctx_idx, 3, (deq >> 32) as u32);
+            let avg_len = (ep.max_packet_size as u32).clamp(8, 3072);
+            self.write_ctx_dw(ctx_idx, 4, avg_len);
+        }
+
+        // Input Control Context + updated Slot Context (`ContextEntries = max_dci`).
+        self.write_ctx_dw(0, 1, add_flags);
+        self.write_ctx_dw(1, 0, ((speed as u32) << 20) | ((max_dci as u32) << 27));
+        self.write_ctx_dw(1, 1, (port_id as u32) << 16);
+
+        fence(Ordering::Release);
+        Ok(self.submit_command(Trb {
+            param: self.input_ctx.pa,
+            status: 0,
+            control: (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
+        }))
+    }
+
+    /// Enqueue a Control Transfer (`SetupStage` + optional `DataStage` + `StatusStage`) on EP0
+    /// and ring Doorbell `slot_id` with target `1`. Returns the Status Stage TRB physical address.
+    pub fn submit_control(
+        &mut self,
+        slot_id: u8,
+        setup: UsbSetupPacket,
+        data_pa: u64,
+    ) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() {
+            return Err(-22);
+        }
+        let ring = self.slots[sid].rings[1].as_mut().ok_or(-22)?;
+        let len = setup.w_length;
+        let dir_in = setup.is_dir_in();
+        let trt: u32 = if len == 0 {
+            0
+        } else if dir_in {
+            3
+        } else {
+            2
+        };
+
+        ring.push(Trb {
+            param: setup.to_u64_le(),
+            status: 8,
+            control: (TRB_TYPE_SETUP_STAGE << 10) | TRB_FLAG_IDT | (trt << 16),
+        });
+
+        if len > 0 {
+            ring.push(Trb {
+                param: data_pa,
+                status: len as u32,
+                control: (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 },
+            });
+        }
+
+        // Status Stage DIR is IN (1) for No-Data or OUT-Data transfers, OUT (0) for IN-Data transfers.
+        let status_dir_in = len == 0 || !dir_in;
+        let status_pa = ring.push(Trb {
+            param: 0,
+            status: 0,
+            control: (TRB_TYPE_STATUS_STAGE << 10)
+                | TRB_FLAG_IOC
+                | if status_dir_in { 1 << 16 } else { 0 },
+        });
+        self.ring_doorbell(slot_id, 1);
+        Ok(status_pa)
+    }
+
+    /// Enqueue a Bulk IN or Bulk OUT transfer on `(slot_id, dci)`, automatically splitting
+    /// across 64 KiB physical address boundaries per xHCI §4.11.1. Returns the final TRB PA.
+    pub fn submit_bulk(
+        &mut self,
+        slot_id: u8,
+        dci: u8,
+        buf_pa: u64,
+        len: usize,
+        is_in: bool,
+    ) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        let d = dci as usize;
+        if sid == 0 || sid >= self.slots.len() || !(2..MAX_DCI).contains(&d) || len == 0 {
+            return Err(-22);
+        }
+        let ring = self.slots[sid].rings[d].as_mut().ok_or(-22)?;
+
+        let mut cur_pa = buf_pa;
+        let mut rem = len;
+        let mut last_pa = 0u64;
+        while rem > 0 {
+            let until_64k = 0x10000usize - ((cur_pa as usize) & 0xFFFF);
+            let chunk = rem.min(until_64k).min(0x10000);
+            let is_last = chunk == rem;
+            let mut ctrl = TRB_TYPE_NORMAL << 10;
+            if is_in {
+                ctrl |= TRB_FLAG_ISP;
+            }
+            if is_last {
+                ctrl |= TRB_FLAG_IOC;
+            } else {
+                ctrl |= TRB_FLAG_CHAIN;
+            }
+            last_pa = ring.push(Trb {
+                param: cur_pa,
+                status: chunk as u32,
+                control: ctrl,
+            });
+            cur_pa += chunk as u64;
+            rem -= chunk;
+        }
+        self.ring_doorbell(slot_id, dci as u32);
+        Ok(last_pa)
+    }
+
+    /// Submit `Reset Endpoint` command to recover from a Bulk STALL.
+    pub fn submit_reset_endpoint(&mut self, slot_id: u8, dci: u8) -> u64 {
+        self.submit_command(Trb {
+            param: 0,
+            status: 0,
+            control: (TRB_TYPE_RESET_EP << 10)
+                | ((dci as u32) << 16)
+                | ((slot_id as u32) << 24),
+        })
+    }
+
+    /// Submit `Set TR Dequeue Pointer` command to synchronize the xHC ring after endpoint reset.
+    pub fn submit_set_tr_deq(&mut self, slot_id: u8, dci: u8) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        let d = dci as usize;
+        let ring = self.slots.get(sid).and_then(|s| s.rings[d]).ok_or(-22)?;
+        let deq = ring.pa
+            + (ring.enq * core::mem::size_of::<Trb>()) as u64
+            + if ring.cycle { 1 } else { 0 };
+        Ok(self.submit_command(Trb {
+            param: deq,
+            status: 0,
+            control: (TRB_TYPE_SET_TR_DEQ << 10)
+                | ((dci as u32) << 16)
+                | ((slot_id as u32) << 24),
+        }))
+    }
+}

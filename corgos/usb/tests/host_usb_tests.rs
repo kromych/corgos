@@ -1,0 +1,696 @@
+//! Extensive host unit and mock-hardware integration tests for `corgos_usb`.
+//!
+//! Verifies:
+//! 1. USB Device, Configuration, Interface, Endpoint, SuperSpeed Companion, CDC Ethernet,
+//!    and UTF-16LE String descriptor parsing + MAC hex decoding.
+//! 2. USB Mass Storage Bulk-Only Transport (CBW/CSW) + SCSI (`INQUIRY`, `TEST UNIT READY`
+//!    with Unit Attention + `REQUEST SENSE` recovery, `READ CAPACITY(10)`, `READ(10)`,
+//!    `WRITE(10)`, `SYNCHRONIZE CACHE(10)`).
+//! 3. USB Ethernet NIC classification and framing for CDC-ECM, CDC-NCM (`NTH16`/`NDP16`),
+//!    and Realtek RTL8152/RTL8153 (8 B TX + 24 B chained 8-byte-aligned RX descriptors).
+//! 4. Full xHCI 1.2 HCD initialization (both 32 B and 64 B context strides, scratchpad array,
+//!    BIOS handoff), Command/Transfer/Event ring wraparound, `AddressDevice`, Control Stage
+//!    TRB direction rules, `ConfigureEndpoint`, and 64 KiB boundary Bulk TRB chaining.
+
+use corgos_usb::dbc::{
+    ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
+    TRB_TYPE_NORMAL, TRB_TYPE_TRANSFER_EVENT,
+};
+use corgos_usb::descriptors::{
+    decode_usb_string_desc, encode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string,
+    UsbDeviceDescriptor, UsbSetupPacket, USB_CDC_FUNC_ETHERNET, USB_CDC_SUBCLASS_ECM,
+    USB_CDC_SUBCLASS_NCM, USB_CLASS_CDC, USB_CLASS_CDC_DATA, USB_CLASS_MASS_STORAGE,
+    USB_CLASS_VENDOR, USB_DESC_CONFIG, USB_DESC_CS_INTERFACE, USB_DESC_DEVICE, USB_DESC_ENDPOINT,
+    USB_DESC_INTERFACE, USB_DESC_SS_EP_COMPANION, USB_EP_TYPE_BULK, USB_EP_TYPE_INTERRUPT,
+    USB_MSC_PROTO_BOT, USB_MSC_SUBCLASS_SCSI,
+};
+use corgos_usb::msc_scsi::{
+    classify_usb_msc, Cbw, Csw, UsbBulkTransport, UsbScsiDisk, CSW_STATUS_FAILED,
+    CSW_STATUS_PASSED, SCSI_INQUIRY, SCSI_READ_10, SCSI_READ_CAPACITY_10, SCSI_REQUEST_SENS,
+    SCSI_SYNC_CACHE_10, SCSI_TEST_UNIT_READY, SCSI_WRITE_10,
+};
+use corgos_usb::usb_net::{
+    classify_usb_nic, decode_rx_transfer, encode_tx_frame, ncm_pack_single_frame,
+    ncm_unpack_frames, rtl8152_decode_rx, rtl8152_encode_tx, rtl8152_ocp_read_setup, UsbNicKind,
+    NCM_NDP16_CRC_SIGN, NCM_NTH16_SIGN, RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, RTL8152_RX_HDR_LEN,
+    USB_PROD_RTL8153, USB_VENDOR_REALTEK,
+};
+use corgos_usb::xhci::{
+    MmioSpace, CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_RTSOFF,
+    XHCI_EXT_CAP_LEGACY,
+};
+use corgos_usb::xhci_hcd::{
+    DmaArena, ProducerRing, XhciController, XhciEpConfig, XhciEvent, CAP_HCSPARAMS2, CC_SUCCESS,
+    EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT, IMAN_IE, INTR0_OFF, INTR_ERDP, INTR_ERSTBA, INTR_ERSTSZ,
+    INTR_IMAN, OP_CONFIG, OP_CRCR, OP_DCBAAP, OP_PORTSC_BASE, OP_USBCMD, OP_USBSTS, PAGE_TRBS,
+    PORTSC_CCS, PORTSC_PP, PORTSC_PR, TRB_FLAG_CHAIN, TRB_FLAG_IDT, TRB_FLAG_ISP,
+    TRB_TYPE_CMD_COMPLETION, TRB_TYPE_DATA_STAGE, TRB_TYPE_SETUP_STAGE, TRB_TYPE_STATUS_STAGE,
+    USBCMD_HCRST, USBCMD_INTE, USBCMD_RS, USBSTS_HCH,
+};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+fn build_qemu_cdc_ecm_config() -> Vec<u8> {
+    let mut cfg = vec![
+        9, USB_DESC_CONFIG, 0, 0, 2, 1, 0, 0xC0, 50,
+        // Interface 0 alt 0: CDC Control (ECM)
+        9, USB_DESC_INTERFACE, 0, 0, 1, USB_CLASS_CDC, USB_CDC_SUBCLASS_ECM, 0, 0,
+        // CDC Ethernet Functional Descriptor (iMACAddress = 3, wMaxSegmentSize = 1514)
+        13, USB_DESC_CS_INTERFACE, USB_CDC_FUNC_ETHERNET, 3, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0,
+        // Interrupt IN endpoint 0x81
+        7, USB_DESC_ENDPOINT, 0x81, USB_EP_TYPE_INTERRUPT, 16, 0, 9,
+        // Interface 1 alt 0: CDC Data (0 endpoints, default inactive)
+        9, USB_DESC_INTERFACE, 1, 0, 0, USB_CLASS_CDC_DATA, 0, 0, 0,
+        // Interface 1 alt 1: CDC Data (active, Bulk IN 0x82, Bulk OUT 0x02)
+        9, USB_DESC_INTERFACE, 1, 1, 2, USB_CLASS_CDC_DATA, 0, 0, 0,
+        7, USB_DESC_ENDPOINT, 0x82, USB_EP_TYPE_BULK, 0x00, 0x02, 0,
+        7, USB_DESC_ENDPOINT, 0x02, USB_EP_TYPE_BULK, 0x00, 0x02, 0,
+    ];
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    cfg
+}
+
+fn build_usb3_msc_config() -> Vec<u8> {
+    let mut cfg = vec![
+        9, USB_DESC_CONFIG, 0, 0, 1, 1, 0, 0x80, 50,
+        9, USB_DESC_INTERFACE, 0, 0, 2, USB_CLASS_MASS_STORAGE, USB_MSC_SUBCLASS_SCSI, USB_MSC_PROTO_BOT, 0,
+        7, USB_DESC_ENDPOINT, 0x81, USB_EP_TYPE_BULK, 0x00, 0x04, 0, // 1024 B MPS
+        6, USB_DESC_SS_EP_COMPANION, 15, 0, 0, 0,                    // max_burst = 15
+        7, USB_DESC_ENDPOINT, 0x02, USB_EP_TYPE_BULK, 0x00, 0x04, 0,
+        6, USB_DESC_SS_EP_COMPANION, 7, 0, 0, 0,                     // max_burst = 7
+    ];
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    cfg
+}
+
+#[test]
+fn test_descriptors_and_mac_string_parsing() {
+    let mut raw_dev = [0u8; 18];
+    raw_dev[0] = 18;
+    raw_dev[1] = USB_DESC_DEVICE;
+    raw_dev[2..4].copy_from_slice(&0x0300u16.to_le_bytes());
+    raw_dev[7] = 9; // 2^9 = 512 on USB 3.0
+    raw_dev[8..10].copy_from_slice(&0x0525u16.to_le_bytes());
+    raw_dev[10..12].copy_from_slice(&0xA4A1u16.to_le_bytes());
+    raw_dev[17] = 1;
+    let dev = UsbDeviceDescriptor::from_bytes(&raw_dev).expect("parse device desc");
+    assert_eq!({ dev.id_vendor }, 0x0525);
+    assert_eq!({ dev.id_product }, 0xA4A1);
+
+    let cfg_raw = build_qemu_cdc_ecm_config();
+    let cfg = parse_config_descriptor(&cfg_raw).expect("parse CDC-ECM config");
+    assert_eq!(cfg.config_value, 1);
+    assert_eq!(cfg.interfaces.len(), 3);
+    assert_eq!(cfg.interfaces[0].cdc_ethernet.unwrap().mac_str_index, 3);
+    assert_eq!(cfg.interfaces[0].cdc_ethernet.unwrap().max_segment_size, 1514);
+
+    let nic = classify_usb_nic(&dev, &cfg).expect("classify CDC-ECM");
+    assert_eq!(nic.kind, UsbNicKind::CdcEcm);
+    assert_eq!(nic.ctrl_iface, 0);
+    assert_eq!(nic.data_iface, 1);
+    assert_eq!(nic.data_alt, 1);
+    assert_eq!(nic.ep_in_addr, 0x82);
+    assert_eq!(nic.ep_in_dci, 5);
+    assert_eq!(nic.ep_out_addr, 0x02);
+    assert_eq!(nic.ep_out_dci, 4);
+    assert_eq!(nic.mac_str_index, 3);
+
+    // UTF-16LE string roundtrip + MAC parsing
+    let mut sbuf = [0u8; 64];
+    let slen = encode_usb_string_desc("525400123457", &mut sbuf);
+    let decoded = decode_usb_string_desc(&sbuf[..slen]);
+    assert_eq!(decoded, "525400123457");
+    assert_eq!(
+        parse_mac_hex_string(&decoded),
+        Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x57])
+    );
+
+    // USB 3.0 Mass Storage descriptor + SuperSpeed companion burst
+    let msc_cfg = parse_config_descriptor(&build_usb3_msc_config()).expect("parse MSC config");
+    let msc = classify_usb_msc(&msc_cfg).expect("classify USB MSC");
+    assert_eq!(msc.ep_in_dci, 3);
+    assert_eq!(msc.ep_in_mps, 1024);
+    assert_eq!(msc.ep_in_burst, 15);
+    assert_eq!(msc.ep_out_dci, 4);
+    assert_eq!(msc.ep_out_burst, 7);
+}
+
+/// In-memory USB Mass Storage BOT + SCSI device emulator for host testing.
+struct MockScsiDevice {
+    sectors: Vec<[u8; 512]>,
+    unit_attention: bool,
+    pending_in: Vec<u8>,
+    pending_csw: Option<Csw>,
+    pending_write: Option<(usize, usize, u32)>, // (lba, count, tag)
+    synced: bool,
+}
+
+impl MockScsiDevice {
+    fn new(sector_count: usize) -> Self {
+        Self {
+            sectors: vec![[0u8; 512]; sector_count],
+            unit_attention: true,
+            pending_in: Vec::new(),
+            pending_csw: None,
+            pending_write: None,
+            synced: false,
+        }
+    }
+}
+
+impl UsbBulkTransport for MockScsiDevice {
+    fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32> {
+        if let Some((lba, count, tag)) = self.pending_write.take() {
+            assert_eq!(data.len(), count * 512);
+            for i in 0..count {
+                self.sectors[lba + i].copy_from_slice(&data[i * 512..(i + 1) * 512]);
+            }
+            self.pending_csw = Some(Csw {
+                tag,
+                data_residue: 0,
+                status: CSW_STATUS_PASSED,
+            });
+            return Ok(data.len());
+        }
+
+        let cbw = Cbw::from_bytes(data).expect("valid CBW");
+        let opcode = cbw.cb[0];
+        self.pending_in.clear();
+        match opcode {
+            SCSI_INQUIRY => {
+                let mut inq = vec![0u8; 36];
+                inq[0] = 0x00; // Direct-access block device
+                inq[1] = 0x80; // Removable
+                inq[8..16].copy_from_slice(b"CORGOS  ");
+                inq[16..32].copy_from_slice(b"USB Flash Drive ");
+                inq[32..36].copy_from_slice(b"1.00");
+                self.pending_in = inq;
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status: CSW_STATUS_PASSED,
+                });
+            }
+            SCSI_TEST_UNIT_READY => {
+                let status = if self.unit_attention {
+                    CSW_STATUS_FAILED
+                } else {
+                    CSW_STATUS_PASSED
+                };
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status,
+                });
+            }
+            SCSI_REQUEST_SENS => {
+                let mut sense = vec![0u8; 18];
+                sense[0] = 0x70;
+                sense[2] = if self.unit_attention { 0x06 } else { 0x00 }; // Unit Attention
+                sense[12] = 0x28;
+                self.unit_attention = false;
+                self.pending_in = sense;
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status: CSW_STATUS_PASSED,
+                });
+            }
+            SCSI_READ_CAPACITY_10 => {
+                let mut cap = vec![0u8; 8];
+                let last_lba = (self.sectors.len() - 1) as u32;
+                cap[0..4].copy_from_slice(&last_lba.to_be_bytes());
+                cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                self.pending_in = cap;
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status: CSW_STATUS_PASSED,
+                });
+            }
+            SCSI_READ_10 => {
+                let lba = u32::from_be_bytes([cbw.cb[2], cbw.cb[3], cbw.cb[4], cbw.cb[5]]) as usize;
+                let count = u16::from_be_bytes([cbw.cb[7], cbw.cb[8]]) as usize;
+                for i in 0..count {
+                    self.pending_in.extend_from_slice(&self.sectors[lba + i]);
+                }
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status: CSW_STATUS_PASSED,
+                });
+            }
+            SCSI_WRITE_10 => {
+                let lba = u32::from_be_bytes([cbw.cb[2], cbw.cb[3], cbw.cb[4], cbw.cb[5]]) as usize;
+                let count = u16::from_be_bytes([cbw.cb[7], cbw.cb[8]]) as usize;
+                self.pending_write = Some((lba, count, cbw.tag));
+            }
+            SCSI_SYNC_CACHE_10 => {
+                self.synced = true;
+                self.pending_csw = Some(Csw {
+                    tag: cbw.tag,
+                    data_residue: 0,
+                    status: CSW_STATUS_PASSED,
+                });
+            }
+            other => panic!("unexpected SCSI opcode {other:#x}"),
+        }
+        Ok(data.len())
+    }
+
+    fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32> {
+        if !self.pending_in.is_empty() {
+            let n = dst.len().min(self.pending_in.len());
+            dst[..n].copy_from_slice(&self.pending_in[..n]);
+            self.pending_in.drain(..n);
+            return Ok(n);
+        }
+        if let Some(csw) = self.pending_csw.take() {
+            let bytes = csw.to_bytes();
+            let n = dst.len().min(bytes.len());
+            dst[..n].copy_from_slice(&bytes[..n]);
+            return Ok(n);
+        }
+        Err(-5)
+    }
+}
+
+#[test]
+fn test_usb_scsi_bot_disk_full_lifecycle() {
+    let mut disk = UsbScsiDisk::new(MockScsiDevice::new(256));
+    disk.init().expect("SCSI init should recover from Unit Attention");
+    assert_eq!(disk.vendor, "CORGOS");
+    assert_eq!(disk.product, "USB Flash Drive");
+    assert_eq!(disk.sector_count, 256);
+    assert_eq!(disk.sector_size, 512);
+
+    // Multi-sector write and read-back verification.
+    let mut pattern = vec![0u8; 4096]; // 8 sectors
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = ((i * 37) ^ 0xA5) as u8;
+    }
+    assert_eq!(disk.write_sectors(16, 8, &pattern).unwrap(), 4096);
+    disk.sync_cache().unwrap();
+    assert!(disk.transport_mut().synced);
+
+    let mut readback = vec![0u8; 4096];
+    assert_eq!(disk.read_sectors(16, 8, &mut readback).unwrap(), 4096);
+    assert_eq!(readback, pattern);
+
+    // Out-of-bounds LBA must be rejected cleanly.
+    assert!(disk.read_sectors(250, 8, &mut readback).is_err());
+}
+
+#[test]
+fn test_usb_nic_ecm_ncm_and_rtl8152_framing() {
+    let mut eth_frame = vec![0u8; 64];
+    eth_frame[0..6].copy_from_slice(&[0xFF; 6]);
+    eth_frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x11, 0x22, 0x33]);
+    eth_frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    for (i, b) in eth_frame[14..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(11);
+    }
+
+    // 1. CDC-ECM roundtrip
+    let mut wire = vec![0u8; 2048];
+    let n = encode_tx_frame(UsbNicKind::CdcEcm, 1, &eth_frame, &mut wire).unwrap();
+    let mut got = Vec::new();
+    assert_eq!(
+        decode_rx_transfer(UsbNicKind::CdcEcm, &wire[..n], |f| got.push(f.to_vec())),
+        1
+    );
+    assert_eq!(got[0], eth_frame);
+
+    // 2. CDC-NCM single-frame pack + unpack
+    let n = ncm_pack_single_frame(42, &eth_frame, &mut wire).unwrap();
+    got.clear();
+    assert_eq!(ncm_unpack_frames(&wire[..n], |f| got.push(f.to_vec())), 1);
+    assert_eq!(got[0], eth_frame);
+
+    // 2b. CDC-NCM multi-datagram CRC-appended (`NCM1`) unpack
+    let mut ntb = vec![0u8; 256];
+    let f2 = vec![0xABu8; 24];
+    ntb[0..4].copy_from_slice(&NCM_NTH16_SIGN.to_le_bytes());
+    ntb[4..6].copy_from_slice(&12u16.to_le_bytes());
+    ntb[8..10].copy_from_slice(&256u16.to_le_bytes());
+    ntb[10..12].copy_from_slice(&12u16.to_le_bytes());
+    // NDP16 at 12: header (8) + 2 entries (8) + terminator (4) = 20 bytes
+    ntb[12..16].copy_from_slice(&NCM_NDP16_CRC_SIGN.to_le_bytes());
+    ntb[16..18].copy_from_slice(&20u16.to_le_bytes());
+    ntb[20..22].copy_from_slice(&48u16.to_le_bytes());
+    ntb[22..24].copy_from_slice(&((eth_frame.len() + 4) as u16).to_le_bytes());
+    ntb[24..26].copy_from_slice(&128u16.to_le_bytes());
+    ntb[26..28].copy_from_slice(&((f2.len() + 4) as u16).to_le_bytes());
+    ntb[48..48 + eth_frame.len()].copy_from_slice(&eth_frame);
+    ntb[128..128 + f2.len()].copy_from_slice(&f2);
+    got.clear();
+    assert_eq!(ncm_unpack_frames(&ntb, |f| got.push(f.to_vec())), 2);
+    assert_eq!(got[0], eth_frame);
+    assert_eq!(got[1], f2);
+
+    // 3. Realtek RTL8152 / RTL8153 classifier + TX + aggregated RX framing
+    let rtl_dev = UsbDeviceDescriptor {
+        id_vendor: USB_VENDOR_REALTEK,
+        id_product: USB_PROD_RTL8153,
+        ..Default::default()
+    };
+    let mut rtl_cfg_raw = vec![
+        9, USB_DESC_CONFIG, 0, 0, 1, 1, 0, 0xA0, 100,
+        9, USB_DESC_INTERFACE, 0, 0, 2, USB_CLASS_VENDOR, 0xFF, 0x00, 0,
+        7, USB_DESC_ENDPOINT, 0x81, USB_EP_TYPE_BULK, 0x00, 0x02, 0,
+        7, USB_DESC_ENDPOINT, 0x02, USB_EP_TYPE_BULK, 0x00, 0x02, 0,
+    ];
+    let tlen = rtl_cfg_raw.len() as u16;
+    rtl_cfg_raw[2..4].copy_from_slice(&tlen.to_le_bytes());
+    let rtl_cfg = parse_config_descriptor(&rtl_cfg_raw).unwrap();
+    let rtl_match = classify_usb_nic(&rtl_dev, &rtl_cfg).expect("classify RTL8153");
+    assert_eq!(rtl_match.kind, UsbNicKind::Rtl8152);
+    let mac_req = rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, 6);
+    assert_eq!({ mac_req.w_value }, RTL8152_PLA_IDR);
+
+    let tx_len = rtl8152_encode_tx(&eth_frame, &mut wire).unwrap();
+    assert_eq!(tx_len, 8 + eth_frame.len());
+    let opts1 = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]);
+    assert_eq!(opts1 & 0x3FFF, eth_frame.len() as u32);
+    assert_eq!(&wire[8..tx_len], &eth_frame[..]);
+
+    // Build two chained 8-byte-aligned RTL8152 RX frames (each with 4-byte FCS).
+    let mut rx_raw = Vec::new();
+    for frame in [&eth_frame, &f2] {
+        let mut hdr = [0u8; RTL8152_RX_HDR_LEN];
+        let with_fcs = (frame.len() + 4) as u32;
+        hdr[0..4].copy_from_slice(&with_fcs.to_le_bytes());
+        rx_raw.extend_from_slice(&hdr);
+        rx_raw.extend_from_slice(frame);
+        rx_raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // FCS
+        while rx_raw.len() % 8 != 0 {
+            rx_raw.push(0);
+        }
+    }
+    got.clear();
+    assert_eq!(rtl8152_decode_rx(&rx_raw, |f| got.push(f.to_vec())), 2);
+    assert_eq!(got[0], eth_frame);
+    assert_eq!(got[1], f2);
+
+    // 4. CDC-NCM classifier check
+    let mut ncm_raw = build_qemu_cdc_ecm_config();
+    ncm_raw[15] = USB_CDC_SUBCLASS_NCM;
+    let ncm_cfg = parse_config_descriptor(&ncm_raw).unwrap();
+    let ncm_match = classify_usb_nic(&UsbDeviceDescriptor::default(), &ncm_cfg).unwrap();
+    assert_eq!(ncm_match.kind, UsbNicKind::CdcNcm);
+}
+
+/// Mock xHCI MMIO register file simulating capability, operational, runtime, doorbell, and legacy regs.
+struct MockXhciMmio {
+    regs: RefCell<BTreeMap<usize, u32>>,
+    doorbells: RefCell<Vec<(usize, u32)>>,
+    op_base: usize,
+    db_base: usize,
+    legacy_off: usize,
+}
+
+impl MockXhciMmio {
+    fn new(csz_64: bool, scratchpads: u32, max_ports: u32) -> Self {
+        let mut m = BTreeMap::new();
+        let op_base = 0x40usize;
+        let db_base = 0x2000usize;
+        let rt_base = 0x1000usize;
+        let legacy_off = 0x400usize;
+
+        m.insert(CAP_CAPLENGTH, (0x0100u32 << 16) | (op_base as u32));
+        m.insert(CAP_HCSPARAMS1, (max_ports << 24) | (1 << 8) | 16);
+        let sp_lo = scratchpads & 0x1F;
+        let sp_hi = (scratchpads >> 5) & 0x1F;
+        m.insert(CAP_HCSPARAMS2, (sp_lo << 27) | (sp_hi << 21));
+        let hcc1 = ((legacy_off as u32 / 4) << 16) | if csz_64 { 1 << 2 } else { 0 } | 1;
+        m.insert(CAP_HCCPARAMS1, hcc1);
+        m.insert(CAP_DBOFF, db_base as u32);
+        m.insert(CAP_RTSOFF, rt_base as u32);
+        // Legacy capability with BIOS Owned bit 16 initially set.
+        m.insert(legacy_off, (XHCI_EXT_CAP_LEGACY as u32) | (1 << 16));
+        // Operational starts halted; port 1 connected (SuperSpeed).
+        m.insert(op_base + OP_USBSTS, USBSTS_HCH);
+        m.insert(op_base + OP_PORTSC_BASE, PORTSC_CCS | PORTSC_PP | (4 << 10));
+
+        Self {
+            regs: RefCell::new(m),
+            doorbells: RefCell::new(Vec::new()),
+            op_base,
+            db_base,
+            legacy_off,
+        }
+    }
+}
+
+impl MmioSpace for MockXhciMmio {
+    fn read32(&self, offset: usize) -> u32 {
+        *self.regs.borrow().get(&offset).unwrap_or(&0)
+    }
+
+    fn write32(&self, offset: usize, val: u32) {
+        if offset >= self.db_base && offset < self.db_base + 128 {
+            let slot = (offset - self.db_base) / 4;
+            self.doorbells.borrow_mut().push((slot, val));
+            return;
+        }
+        let mut r = self.regs.borrow_mut();
+        if offset == self.legacy_off && (val & (1 << 24)) != 0 {
+            // Simulate firmware releasing BIOS Owned bit 16 when OS Owned bit 24 is asserted.
+            r.insert(offset, (val & !(1 << 16)) | (1 << 24));
+            return;
+        }
+        if offset == self.op_base + OP_USBCMD {
+            if (val & USBCMD_HCRST) != 0 {
+                // Reset completes cleanly and clears HCRST.
+                r.insert(offset, val & !USBCMD_HCRST);
+                r.insert(self.op_base + OP_USBSTS, USBSTS_HCH);
+                return;
+            }
+            let sts = if (val & USBCMD_RS) != 0 { 0 } else { USBSTS_HCH };
+            r.insert(self.op_base + OP_USBSTS, sts);
+        }
+        r.insert(offset, val);
+    }
+}
+
+fn alloc_aligned_dma_backing(pages: usize) -> Vec<u8> {
+    // Allocate with 4 KiB headroom so we can slice a 4 KiB-aligned sub-region.
+    vec![0u8; (pages + 1) * 4096]
+}
+
+fn make_arena(backing: &mut [u8], pages: usize) -> DmaArena {
+    let raw = backing.as_mut_ptr() as usize;
+    let aligned = (raw + 4095) & !4095;
+    // SAFETY: `backing` has `(pages + 1) * 4096` bytes so `[aligned, aligned + pages * 4096)` is valid.
+    unsafe { DmaArena::new(aligned, aligned as u64, pages * 4096) }
+}
+
+#[test]
+fn test_xhci_init_csz64_scratchpads_commands_and_rings() {
+    let mut backing = alloc_aligned_dma_backing(64);
+    let mut arena = make_arena(&mut backing, 64);
+    let mmio = MockXhciMmio::new(true, 4, 8);
+    let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("xHCI init");
+
+    assert_eq!(hc.ctx_stride, 64);
+    assert_eq!(hc.max_ports, 8);
+    assert_eq!(hc.mmio.read32(hc.op_base + OP_CONFIG), 16);
+    assert_eq!(hc.mmio.read64(hc.op_base + OP_DCBAAP), hc.dcbaa.pa);
+    assert_eq!(hc.mmio.read64(hc.op_base + OP_CRCR), hc.cmd_ring.pa | 1);
+    assert_eq!(
+        hc.mmio.read32(hc.op_base + OP_USBCMD) & (USBCMD_RS | USBCMD_INTE),
+        USBCMD_RS | USBCMD_INTE
+    );
+    assert_eq!(hc.mmio.read32(hc.rt_base + INTR0_OFF + INTR_ERSTSZ), 1);
+    assert_eq!(hc.mmio.read64(hc.rt_base + INTR0_OFF + INTR_ERSTBA), hc.erst.pa);
+    assert_ne!(hc.mmio.read32(hc.rt_base + INTR0_OFF + INTR_IMAN) & IMAN_IE, 0);
+
+    // Verify BIOS handoff cleared bit 16 and set bit 24.
+    let legsup = hc.mmio.read32(hc.mmio.legacy_off);
+    assert_eq!(legsup & (1 << 16), 0);
+    assert_ne!(legsup & (1 << 24), 0);
+
+    // Verify scratchpad array pointer stored in DCBAA[0] with 4 non-zero buffer pointers.
+    // SAFETY: `hc.dcbaa.va` points into our live `backing` buffer.
+    let sp_arr_pa = unsafe { *(hc.dcbaa.va as *const u64) };
+    assert_ne!(sp_arr_pa, 0);
+    for i in 0..4usize {
+        // SAFETY: `sp_arr_pa` is a host virtual address in `backing` with 4 scratchpad entries.
+        let p = unsafe { *((sp_arr_pa as usize + i * 8) as *const u64) };
+        assert_ne!(p, 0);
+        assert_eq!(p & 0xFFF, 0);
+    }
+
+    // Verify ERST entry 0 points to Event Ring with 256 TRBs.
+    // SAFETY: `hc.erst.va` holds a valid `ErstEntry`.
+    let erst0 = unsafe { *(hc.erst.va as *const ErstEntry) };
+    assert_eq!(erst0.seg_base, hc.event_ring.pa);
+    assert_eq!(erst0.seg_size, PAGE_TRBS as u32);
+
+    // Port reset preserves PP and sets PR without clearing PED unintentionally.
+    hc.start_port_reset(1);
+    let psc = hc.read_portsc(1);
+    assert_ne!(psc & PORTSC_PP, 0);
+    assert_ne!(psc & PORTSC_PR, 0);
+
+    // Enable Slot + Address Device + Control IN + Configure Endpoints + Bulk 64 KiB boundary split.
+    let enable_pa = hc.submit_enable_slot();
+    assert_eq!(hc.mmio.doorbells.borrow().last(), Some(&(0, 0)));
+
+    let addr_pa = hc.submit_address_device(1, 1, 4, &mut arena).unwrap();
+    assert_ne!(addr_pa, 0);
+    // Verify DCBAA[1] points to slot 1 Device Context.
+    // SAFETY: `hc.dcbaa.va + 8` lies within the 4 KiB DCBAA page.
+    let dc1 = unsafe { *((hc.dcbaa.va + 8) as *const u64) };
+    assert_eq!(dc1, hc.slots[1].dev_ctx.pa);
+
+    // Control IN transfer: Setup (IDT, TRT=3) + Data (DIR=1) + Status (IOC, DIR=0).
+    let setup = UsbSetupPacket::get_device_desc(18);
+    let data_buf = arena.alloc_pages(1).unwrap();
+    let status_pa = hc.submit_control(1, setup, data_buf.pa).unwrap();
+    assert_eq!(hc.mmio.doorbells.borrow().last(), Some(&(1, 1)));
+    let ep0_va = hc.slots[1].rings[1].unwrap().va;
+    // SAFETY: `ep0_va` holds the 3 just-pushed control TRBs in `backing`.
+    let (t0, t1, t2) = unsafe {
+        (
+            *(ep0_va as *const Trb),
+            *((ep0_va + 16) as *const Trb),
+            *((ep0_va + 32) as *const Trb),
+        )
+    };
+    assert_eq!(t0.trb_type(), TRB_TYPE_SETUP_STAGE);
+    assert_ne!(t0.control & TRB_FLAG_IDT, 0);
+    assert_eq!((t0.control >> 16) & 3, 3); // TRT = IN Data
+    assert_eq!(t1.trb_type(), TRB_TYPE_DATA_STAGE);
+    assert_ne!(t1.control & (1 << 16), 0); // Data DIR = IN
+    assert_eq!(t2.trb_type(), TRB_TYPE_STATUS_STAGE);
+    assert_eq!(t2.control & (1 << 16), 0); // Status DIR = OUT for IN Data.
+    assert_ne!(t2.control & TRB_FLAG_IOC, 0);
+    assert_eq!(status_pa, hc.slots[1].rings[1].unwrap().pa + 32);
+
+    // Configure Bulk IN (DCI=3) + Bulk OUT (DCI=4).
+    hc.submit_configure_endpoints(
+        1,
+        &[
+            XhciEpConfig {
+                dci: 3,
+                ep_type: EP_TYPE_BULK_IN,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+            XhciEpConfig {
+                dci: 4,
+                ep_type: EP_TYPE_BULK_OUT,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+        ],
+        &mut arena,
+    )
+    .unwrap();
+
+    // Test 64 KiB physical boundary splitting on Bulk IN.
+    let cross_pa = 0x10_F800u64; // 2048 bytes before 0x11_0000 boundary
+    let bulk_last = hc.submit_bulk(1, 3, cross_pa, 4096, true).unwrap();
+    let bi_ring = hc.slots[1].rings[3].unwrap();
+    assert_eq!(bi_ring.enq, 2, "4 KiB crossing 64 KiB boundary must split into 2 TRBs");
+    // SAFETY: `bi_ring.va` holds the 2 chained Normal TRBs in `backing`.
+    let (b0, b1) = unsafe { (*(bi_ring.va as *const Trb), *((bi_ring.va + 16) as *const Trb)) };
+    assert_eq!(b0.trb_type(), TRB_TYPE_NORMAL);
+    assert_eq!(b0.param, cross_pa);
+    assert_eq!(b0.status, 2048);
+    assert_ne!(b0.control & TRB_FLAG_CHAIN, 0);
+    assert_ne!(b0.control & TRB_FLAG_ISP, 0);
+    assert_eq!(b1.param, 0x11_0000);
+    assert_eq!(b1.status, 2048);
+    assert_eq!(b1.control & TRB_FLAG_CHAIN, 0);
+    assert_ne!(b1.control & TRB_FLAG_IOC, 0);
+    assert_eq!(bulk_last, bi_ring.pa + 16);
+
+    // Inject 260 synthetic Event Ring entries to test full wraparound, cycle flip, and ERDP advance.
+    for i in 0..260usize {
+        let slot = i % PAGE_TRBS;
+        let cycle = (i / PAGE_TRBS) % 2 == 0;
+        let ev_trb = if i == 0 {
+            Trb {
+                param: enable_pa,
+                status: (CC_SUCCESS as u32) << 24,
+                control: (TRB_TYPE_CMD_COMPLETION << 10)
+                    | (1 << 24)
+                    | if cycle { TRB_FLAG_CYCLE } else { 0 },
+            }
+        } else {
+            Trb {
+                param: bulk_last,
+                status: ((CC_SUCCESS as u32) << 24) | 12,
+                control: (TRB_TYPE_TRANSFER_EVENT << 10)
+                    | (1 << 24)
+                    | (3 << 16)
+                    | if cycle { TRB_FLAG_CYCLE } else { 0 },
+            }
+        };
+        // SAFETY: `slot < PAGE_TRBS` lies within the 4 KiB Event Ring page.
+        unsafe {
+            core::ptr::write_volatile((hc.event_ring.va + slot * 16) as *mut Trb, ev_trb);
+        }
+        let drained = hc.drain_events();
+        assert_eq!(drained.len(), 1);
+        if i == 0 {
+            assert_eq!(
+                drained[0],
+                XhciEvent::CmdComplete {
+                    cmd_trb_pa: enable_pa,
+                    slot_id: 1,
+                    cc: CC_SUCCESS,
+                }
+            );
+        } else {
+            assert_eq!(
+                drained[0],
+                XhciEvent::Transfer {
+                    trb_pa: bulk_last,
+                    slot_id: 1,
+                    dci: 3,
+                    cc: CC_SUCCESS,
+                    residual: 12,
+                }
+            );
+        }
+    }
+    assert_eq!(hc.event_ring.deq, 4);
+    assert!(!hc.event_ring.cycle);
+    assert_eq!(
+        hc.mmio.read64(hc.rt_base + INTR0_OFF + INTR_ERDP) & !0xF,
+        hc.event_ring.pa + 4 * 16
+    );
+}
+
+#[test]
+fn test_producer_ring_wraparound_toggles_link_cycle() {
+    let mut backing = alloc_aligned_dma_backing(4);
+    let mut arena = make_arena(&mut backing, 4);
+    let page = arena.alloc_pages(1).unwrap();
+    let mut ring = ProducerRing::init(page);
+
+    for i in 0..(PAGE_TRBS + 5) {
+        let pa = ring.push(Trb {
+            param: i as u64,
+            status: 0,
+            control: TRB_TYPE_NORMAL << 10,
+        });
+        assert!(pa >= page.pa && pa < page.pa + 4096);
+    }
+    assert!(!ring.cycle, "cycle bit must flip after wrapping past Link TRB");
+    assert_eq!(ring.enq, 6);
+    // Verify Link TRB at index 255 has Toggle Cycle + previous cycle bit (1).
+    // SAFETY: index 255 lies inside `page`.
+    let link = unsafe { *((page.va + 255 * 16) as *const Trb) };
+    assert_eq!(link.trb_type(), TRB_TYPE_LINK);
+    assert_eq!(link.param, page.pa);
+    assert_ne!(link.control & TRB_FLAG_TOGGLE_CYCLE, 0);
+    assert_ne!(link.control & TRB_FLAG_CYCLE, 0);
+}

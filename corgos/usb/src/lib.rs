@@ -1,17 +1,22 @@
-//! `no_std` USB 3.x / xHCI capability probing and Debug Capability (DbC) driver for CorgOS.
+//! `no_std + alloc` USB 2.0/3.2 host stack, xHCI 1.2 HCD, USB3 Debug Capability (DbC),
+//! USB Mass Storage Bulk-Only Transport (SCSI), and USB Ethernet (CDC-ECM / CDC-NCM / RTL8152).
 //!
-//! Built for systems without legacy serial ports (such as the Dell XPS 8970 Intel/Synopsys xHCI):
-//! - Walks xHCI Extended Capabilities (`HCCPARAMS1.xECP`) to locate `ID = 0x0A` (USB3 DbC)
-//! - Initializes 64-byte-aligned DbC Context, ERST, Event Ring, and Bulk `OUT` / Bulk `IN` TRB rings
-//! - Abstracts register I/O behind [`xhci::MmioSpace`] so the state machine, TRB ring wraparound,
-//!   and descriptor encoding can be tested on the host via `cargo test -p corgos_usb`
+//! Hardware MMIO register accesses are abstracted behind [`xhci::MmioSpace`] and DMA memory
+//! behind [`xhci_hcd::DmaArena`] so the xHCI state machine, TRB rings, descriptor parsers,
+//! SCSI BOT transactions, and USB NIC framing can be tested on the host via
+//! `cargo test -p corgos_usb`.
 //!
-//! Limitation: currently implements capability probing, descriptor encoding, and DbC transport;
-//! full xHCI host-mode device enumeration and transfer scheduling are not implemented yet.
+//! Limitations: root-hub ports only (external USB hub cascading is not implemented yet),
+//! and isochronous endpoints are not scheduled.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 pub mod dbc;
 pub mod descriptors;
+pub mod msc_scsi;
+pub mod usb_net;
 pub mod xhci;
+pub mod xhci_hcd;
