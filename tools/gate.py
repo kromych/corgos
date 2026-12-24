@@ -51,7 +51,7 @@ HOST_CRATES = [
 
 
 def workspace_members() -> set[str]:
-    """Read active workspace member paths from Cargo.toml so intermediate commits gate cleanly."""
+    """Read active workspace member paths from Cargo.toml so intermediate commits can be gated."""
     cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     members: set[str] = set()
     in_members = False

@@ -1,7 +1,7 @@
 //! System reboot utility (`/bin/reboot`).
 //!
 //! Flushes all dirty ext2/3/4 blocks via `posix::sync()` and invokes
-//! `SYS_SHUTDOWN(2)` to reset the platform cleanly.
+//! `SYS_SHUTDOWN(2)` to reset the platform.
 
 #![no_std]
 #![no_main]

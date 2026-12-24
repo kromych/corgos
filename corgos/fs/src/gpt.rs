@@ -145,7 +145,7 @@ fn utf16le_label_matches(name_bytes: &[u8], expected_ascii: &str) -> bool {
             return false;
         }
     }
-    // Ensure the UTF-16LE name terminates cleanly (either at field end or NUL).
+    // Ensure the UTF-16LE name terminates at field end or NUL.
     let next_off = exp.len() * 2;
     if next_off + 2 <= name_bytes.len() {
         let term = u16::from_le_bytes([name_bytes[next_off], name_bytes[next_off + 1]]);

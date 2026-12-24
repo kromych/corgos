@@ -218,7 +218,7 @@ def parse_ar_entries(data: bytes) -> dict[str, bytes]:
 
 
 def extract_deb(deb_bytes: bytes, dest_root: Path) -> int:
-    """Extract `data.tar.{gz,xz,zst,}` from a `.deb` archive safely into `dest_root`."""
+    """Extract `data.tar.{gz,xz,zst,}` from a `.deb` archive into `dest_root` with path-traversal checks."""
     entries = parse_ar_entries(deb_bytes)
     data_name = next((k for k in entries if k.startswith("data.tar")), None)
     if data_name is None:

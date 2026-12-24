@@ -267,7 +267,7 @@ fn test_bzip2_decoder_against_real_system_bzip2() {
         }
     }
     let long_run = vec![b'Z'; 5000];
-    let text = b"CorgOS pure-Rust no_std BZip2 decoder! AAAA BBBBB CCCCCCCCCCCC 0123456789\n".repeat(200);
+    let text = b"CorgOS no_std BZip2 decoder test payload. AAAA BBBBB CCCCCCCCCCCC 0123456789\n".repeat(200);
 
     for (name, payload, lvl) in [
         ("empty", &[][..], "-1"),

@@ -1,7 +1,7 @@
 //! System power-off utility (`/bin/poweroff`).
 //!
 //! Flushes all dirty ext2/3/4 blocks via `posix::sync()` and invokes
-//! `SYS_SHUTDOWN(0)` to power off the platform cleanly.
+//! `SYS_SHUTDOWN(0)` to power off the platform.
 
 #![no_std]
 #![no_main]

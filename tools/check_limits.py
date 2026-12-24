@@ -4,6 +4,7 @@
 2. No function in Rust/Python/Assembly exceeds 500 lines.
 3. No hardware busy-polling loops in runtime kernel or driver crates.
 4. Every `unsafe` block/fn/impl/trait in CorgOS Rust sources carries a `// SAFETY:` or `# Safety` proof.
+5. No promotional or filler prose adverbs (`cleanly`, `gracefully`, `seamlessly`, etc.) in source or docs.
 """
 
 from __future__ import annotations
@@ -44,6 +45,14 @@ RUST_FN_RE = re.compile(
 )
 PY_DEF_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)")
+FILLER_PROSE_RE = re.compile(
+    r"\b(cleanly|gracefully|seamlessly|smoothly|nicely|neatly|effortlessly|"
+    r"elegantly|beautifully|flawless|flawlessly|perfectly|magically|automagically|"
+    r"blazing|blazingly|rock[- ]solid|bulletproof|battle[- ]tested|world[- ]class|"
+    r"industrial[- ]strength|best[- ]in[- ]class|awesome|amazing|brilliant|cleverly|"
+    r"handily|trivially|purely|pure-rust|transparently|effortless|seamless|graceful)\b",
+    re.IGNORECASE,
+)
 
 
 def strip_rust_strings_and_comments(line: str, in_block_comment: bool) -> tuple[str, bool]:
@@ -193,12 +202,27 @@ def check_unsafe_safety_docs(root: Path, path: Path) -> tuple[int, list[str]]:
     return total, violations
 
 
+def check_prose_tone(root: Path, path: Path) -> list[str]:
+    rel = path.relative_to(root).as_posix()
+    if rel == "tools/check_limits.py":
+        return []
+    if path.suffix not in {".rs", ".py", ".S", ".s", ".md"}:
+        return []
+    violations: list[str] = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        m = FILLER_PROSE_RE.search(line)
+        if m:
+            violations.append(f"{rel}:{lineno}: filler/promotional word `{m.group(0)}`")
+    return violations
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     file_violations: list[str] = []
     func_violations: list[str] = []
     poll_violations: list[str] = []
     safety_violations: list[str] = []
+    prose_violations: list[str] = []
     checked_files = 0
     total_unsafe = 0
 
@@ -224,6 +248,7 @@ def main() -> int:
             u_cnt, u_viols = check_unsafe_safety_docs(root, path)
             total_unsafe += u_cnt
             safety_violations.extend(u_viols)
+            prose_violations.extend(check_prose_tone(root, path))
 
     ok = True
     for label, items in [
@@ -231,6 +256,7 @@ def main() -> int:
         ("FUNCTION LENGTH (>500 lines)", func_violations),
         ("RUNTIME POLLING", poll_violations),
         ("UNDOCUMENTED UNSAFE", safety_violations),
+        ("PROSE TONE", prose_violations),
     ]:
         if items:
             ok = False
@@ -242,7 +268,8 @@ def main() -> int:
         print(
             f"[PASS] Checked {checked_files} files: all <= {MAX_FILE_BYTES} bytes, "
             f"all functions <= {MAX_FUNC_LINES} lines, zero runtime poll_uart uses, "
-            f"{total_unsafe}/{total_unsafe} unsafe items documented with SAFETY proofs."
+            f"{total_unsafe}/{total_unsafe} unsafe items documented with SAFETY proofs, "
+            f"zero filler prose terms."
         )
         return 0
     return 1

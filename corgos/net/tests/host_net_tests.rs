@@ -741,7 +741,7 @@ fn test_openssh_compatible_ssh2_server_live_client() {
     use std::net::TcpListener;
     use std::process::Command;
 
-    // Skip gracefully only if host has no OpenSSH client installed.
+    // Skip when the host has no OpenSSH client installed.
     if Command::new("ssh").arg("-V").output().is_err()
         || Command::new("ssh-keygen").arg("-?").output().is_err()
     {

@@ -150,7 +150,7 @@ perf top 10 --hz 200 --interval 1000
 
 - **Symptom**: Overall CPU utilization during the single-threaded compile loop was `38.5%` across 4 CPUs. Running parallel builds (`make -j4`) can saturate all 4 cores in userspace `cc1`, but `posixd` and `vfsd` currently run single-threaded event loops, which will serialize parallel header lookups and page faults under `-j4`.
 - **Target files**: `corgos/user/servers/src/bin/posixd.rs`, `corgos/user/servers/src/bin/vfsd.rs`.
-- **Optimization**: Once persistent SHM and `stat` caching cut IPC frequency, allow concurrent worker threads in `posixd` (partitioned by process/fd table) or non-blocking pipelined `vfsd` requests so `make -j4` scales cleanly across all 4 CPUs.
+- **Optimization**: Once persistent SHM and `stat` caching cut IPC frequency, allow concurrent worker threads in `posixd` (partitioned by process/fd table) or non-blocking pipelined `vfsd` requests so `make -j4` scales across all 4 CPUs.
 
 ### Priority 5: Profiler Symbol Resolution for Deep-Path Toolchain Binaries
 

@@ -299,7 +299,7 @@ fn test_usb_scsi_bot_disk_full_lifecycle() {
     assert_eq!(disk.read_sectors(16, 8, &mut readback).unwrap(), 4096);
     assert_eq!(readback, pattern);
 
-    // Out-of-bounds LBA must be rejected cleanly.
+    // Out-of-bounds LBA must be rejected.
     assert!(disk.read_sectors(250, 8, &mut readback).is_err());
 }
 
@@ -463,7 +463,7 @@ impl MmioSpace for MockXhciMmio {
         }
         if offset == self.op_base + OP_USBCMD {
             if (val & USBCMD_HCRST) != 0 {
-                // Reset completes cleanly and clears HCRST.
+                // Reset completes and clears HCRST.
                 r.insert(offset, val & !USBCMD_HCRST);
                 r.insert(self.op_base + OP_USBSTS, USBSTS_HCH);
                 return;

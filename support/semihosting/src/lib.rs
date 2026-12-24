@@ -209,7 +209,7 @@ mod x86_64 {
     macro_rules! host_trap {
         ($code:expr) => {
             // SAFETY: Port `IO_BASE` (0x501) is QEMU's `isa-debug-exit` I/O port; writing a byte
-            // cleanly terminates the VM in QEMU without touching guest RAM or stack state.
+            // terminates the VM in QEMU without touching guest RAM or stack state.
             unsafe {
                 core::arch::asm!(
                     "out dx, al",

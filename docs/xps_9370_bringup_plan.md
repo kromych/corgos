@@ -22,9 +22,9 @@ This document analyzes the hardware of the **Dell XPS 13 9370** (2018, Intel 8th
 ## 2. Critical Bare-Metal Prerequisites Before First Boot
 
 ### 2.1 BIOS / UEFI Configuration (F2 Setup)
-1. **System Configuration -> SATA Operation**: Change from `RAID On` (Intel RST) to `AHCI` so the internal NVMe SSD exposes standard PCI class `01:08:02` (switch existing Linux/Windows installation safely first if dual-booting).
+1. **System Configuration -> SATA Operation**: Change from `RAID On` (Intel RST) to `AHCI` so the internal NVMe SSD exposes standard PCI class `01:08:02` (switch existing Linux/Windows installation beforehand if dual-booting).
 2. **Secure Boot -> Secure Boot Enable**: Set to `Disabled`.
-3. **POST Behavior -> Fastboot**: Set to `Thorough` during bringup so UEFI initializes USB-C/xHCI ports and enumerates bootable USB flash drives reliably.
+3. **POST Behavior -> Fastboot**: Set to `Thorough` during bringup so UEFI initializes USB-C/xHCI ports and enumerates bootable USB flash drives consistently.
 4. **Virtualization Support -> VT for Direct I/O (VT-d)**: Keep `Disabled` during Phase 1–2 bringup until CorgOS either leaves DMAR translation disabled or installs an identity-mapped VT-d root/context table. (Verify `DMAR` table presence and `GSTS.TES` bit 31 in early boot logs.)
 5. **Thunderbolt Configuration**: Keep "Enable Thunderbolt Boot Support" disabled for Phase 1 and plug the bootable USB-C flash drive + Ethernet dongle into the **right-side USB-C port** (directly wired to Intel PCH xHCI `00:14.0`, requiring zero Thunderbolt connection manager initialization).
 
@@ -43,7 +43,7 @@ Because the XPS 13 9370 has no physical UART and using USB3 DbC occupies the PCH
 4. **Optional DbC userspace TTY**: Wire `SERIAL_XHCI_DBC` into `seriald` for headless remote debugging over a USB3 SuperSpeed crossover cable whenever `xhcid` is not claiming the PCH xHCI controller.
 
 ### Priority 2: Bare-Metal Power, Reset, and Realtek RTL8153 Bringup
-1. **ACPI Reset & S5 Poweroff**: Implement FADT `ResetReg` + PCI `0xCF9` reset in `SYS_REBOOT`, and ACPI PM1a control block `SLP_TYPa | SLP_EN` (parsed from DSDT `_S5_`) in `SYS_POWEROFF` so `reboot` and `poweroff` cleanly shut down real hardware.
+1. **ACPI Reset & S5 Poweroff**: Implement FADT `ResetReg` + PCI `0xCF9` reset in `SYS_REBOOT`, and ACPI PM1a control block `SLP_TYPa | SLP_EN` (parsed from DSDT `_S5_`) in `SYS_POWEROFF` so `reboot` and `poweroff` shut down real hardware.
 2. **RTL8152/RTL8153 PHY/MAC Activation**: Extend `xhcid`'s `Rtl8152` bind path with the minimal Realtek OCP register bringup sequence (exit power-cut/ALDPS, enable RX/TX in `PLA_CR`, configure `PLA_RCR` accept broadcast/unicast/multicast, and enable `PLA_FMC` + `USB_RX_BUF_TH` aggregation) so real Dell USB-C Gigabit Ethernet adapters pass traffic immediately over `usb0`.
 3. **xHCI Host vs DbC Coordination**: Check `USB3 DbC` `DCCTRL.DCE` before `xhcid` resets `00:14.0`; if the kernel console is actively using DbC on that controller, skip resetting it in `xhcid` and bind only secondary xHCI controllers (e.g. Alpine Ridge Thunderbolt xHCI).
 
@@ -74,7 +74,7 @@ Because the XPS 13 9370 has no physical UART and using USB3 DbC occupies the PCH
    - All 8 logical CPUs (4C/8T) come online with x2APIC MSR mode and hardware PMU (`perf` shows `HW_PMU=yes`).
    - `lspci` lists `00:14.0` Intel xHCI, `8086:5917` UHD 620, NVMe controller, and `168c:003e` QCA6174.
    - `lsusb` and `lsblk` show the USB-C flash drive mounted at `/` (`usb0`).
-   - `poweroff` / `reboot` cleanly reset the laptop.
+   - `poweroff` / `reboot` reset the laptop.
 
 ### Phase 2: Wired Networking + Remote SSH Stress Test
 1. Attach a USB-C hub with the boot flash drive and a CDC-ECM/NCM or Realtek RTL8153 Ethernet dongle.

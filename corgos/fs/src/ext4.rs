@@ -529,7 +529,7 @@ impl<D: BlockDevice> ExtFs<D> {
         self.dev.read_block(bm_blk, &mut bm)?;
         if (bm[bit / 8] & (1 << (bit % 8))) != 0 {
             // Record non-zero deletion timestamp (`i_dtime`) and zero link count so `e2fsck`
-            // accepts freed inodes cleanly.
+            // accepts freed inodes.
             let byte_off = bit * (self.sb.inode_size as usize);
             let itbl_blk = self.groups[g_idx].inode_table + (byte_off / BLOCK_SIZE) as u32;
             let in_blk = byte_off % BLOCK_SIZE;

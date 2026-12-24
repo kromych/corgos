@@ -392,7 +392,7 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
         let flush_ok = if res.is_ok() {
             flush_write_buf(st.active_fd, &mut st.wbuf)
         } else {
-            // Flush any buffered bytes so `Range` resume starts cleanly at the exact persisted offset.
+            // Flush buffered bytes so `Range` resume starts at the exact persisted offset.
             let _ = flush_write_buf(st.active_fd, &mut st.wbuf);
             Ok(())
         };

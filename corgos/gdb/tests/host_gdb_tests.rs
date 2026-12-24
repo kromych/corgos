@@ -152,7 +152,7 @@ fn test_x86_64_gdbstub_full_rsp_session() {
     assert_eq!(target.mem.read_byte(0xFFFF_FFFF_8000_1000), Some(0x90)); // Original `nop` restored.
     assert_eq!(target.active_breakpoint_count(), 0);
 
-    // Detach cleanly
+    // Detach
     let detach = rsp_packet("D");
     sess.borrow_transport_mut().unwrap().feed(&detach);
     let replies = parse_rsp_replies(&sess.borrow_transport_mut().unwrap().target_to_host);

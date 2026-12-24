@@ -296,7 +296,7 @@ fn test_mmap_and_wx_enforcement() {
     assert_eq!(un_guard_res, Err(corgos_abi::syscall::SysError::InvalidArg));
 
     // Adversarial kernel boundary checks:
-    // 1. Confused-deputy write check: `SYS_SYSINFO` writing to a read-only page should fault cleanly.
+    // 1. Confused-deputy write check: `SYS_SYSINFO` writing to a read-only page must return Fault.
     let ro_va = posix::mmap_anon(1, VmPerms::READ).expect("mmap RO");
     let ro_write_res = sys::raw_syscall(corgos_abi::syscall::SYS_SYSINFO, ro_va, 0, 0, 0, 0);
     assert_eq!(

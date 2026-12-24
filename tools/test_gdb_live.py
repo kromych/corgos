@@ -267,14 +267,14 @@ def verify_arch(arch: str, debug_pt_protect: bool = False) -> None:
                     break
         post_txt = post_detach_log.decode("utf-8", "replace")
         assert "[gdb] Boot debug demo complete" in post_txt, (
-            f"[{arch}] Kernel did not resume cleanly after GDB detach!\n{post_txt}"
+            f"[{arch}] Kernel did not resume after GDB detach\n{post_txt}"
         )
         assert "[init] Launched POSIX /bin/sh" in post_txt, (
             f"[{arch}] Kernel did not complete full SMP + userspace boot after GDB detach!\n{post_txt}"
         )
 
         print(f"  [{arch}] PASS: 4-frame initial `bt`, SW breakpoint hit on `gdb_demo_bp_target`,")
-        print(f"         5-frame breakpoint `bt`, hardware `stepi`, clean `detach` -> full SMP boot!")
+        print(f"         5-frame breakpoint `bt`, hardware `stepi`, `detach` -> full SMP boot")
     finally:
         stop_relay.set()
         if proxy_srv is not None:

@@ -15,7 +15,7 @@ pub const NS_PER_SEC: u64 = 1_000_000_000;
 /// Maximum frequency adjustment magnitude in parts-per-billion (±500 ppm, RFC 5905).
 pub const MAX_FREQ_PPB: i32 = 500_000;
 
-/// Offsets within ±128 ms are smoothly slewed via frequency adjustment rather than stepped
+/// Offsets within ±128 ms are slewed via frequency adjustment rather than stepped
 /// (RFC 5905 §10), preserving strict wall-clock monotonicity during normal tracking.
 pub const SLEW_THRESHOLD_NS: i64 = 128_000_000;
 
@@ -188,7 +188,7 @@ impl RealtimeClockAnchor {
         let cur = self.realtime_ns_at(mono_ns) as i128;
         self.anchor_mono_ns = mono_ns;
         if offset_ns.unsigned_abs() <= SLEW_THRESHOLD_NS as u64 {
-            // Re-anchor without stepping and slew smoothly over `SLEW_DURATION_SECS`.
+            // Re-anchor without stepping and slew over `SLEW_DURATION_SECS`.
             self.base_unix_ns = cur;
             let ppb = (offset_ns / SLEW_DURATION_SECS)
                 .clamp(-MAX_FREQ_PPB as i64, MAX_FREQ_PPB as i64) as i32;
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn test_realtime_anchor_slew_vs_step() {
         let mut a = RealtimeClockAnchor::new(1_798_000_000, 0, 1_000_000_000, ClockSource::UefiRtc);
-        // 50 ms offset -> smooth slew (never steps backward, freq_ppb bounded within ±500_000)
+        // 50 ms offset -> gradual slew (never steps backward, freq_ppb bounded within ±500_000)
         let before = a.realtime_ns_at(2_000_000_000);
         a.adjust_offset(-50_000_000, 2_000_000_000, ClockSource::NtpSntp, 1, 12_000_000);
         let at_slew = a.realtime_ns_at(2_000_000_000);
@@ -416,7 +416,7 @@ mod tests {
         let later = a.realtime_ns_at(3_000_000_000);
         assert!(later > at_slew, "slewed clock must stay strictly monotonic");
 
-        // 5 second offset -> clean step
+        // 5 second offset -> step adjustment
         a.adjust_offset(5_000_000_000, 4_000_000_000, ClockSource::NtpSntp, 2, 8_000_000);
         assert_eq!(a.freq_ppb, 0);
         assert_eq!(a.sync_count, 2);
