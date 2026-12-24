@@ -7,6 +7,8 @@
 pub mod acpi;
 pub mod boot;
 pub mod cap;
+pub mod crash;
+pub mod daemon;
 pub mod elf64;
 pub mod ipc;
 pub mod jail;

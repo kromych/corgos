@@ -137,6 +137,15 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
                 );
                 sched::exit_faulted_user_thread(11);
             }
+            crate::crash::record_crash(
+                corgos_abi::crash::CrashKind::KernelException,
+                b"kernel",
+                14,
+                tf.rip,
+                cr2,
+                tf.rsp,
+                b"kernel page fault (#PF)",
+            );
             panic!(
                 "Kernel #PF on CPU {}: rip={:#018x} cr2={:#018x} err={:#x} rsp={:#018x}",
                 current_cpu().cpu_id,
@@ -157,6 +166,15 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
             );
             sched::exit_faulted_user_thread(4);
         }
+        crate::crash::record_crash(
+            corgos_abi::crash::CrashKind::KernelException,
+            b"kernel",
+            vec as i32,
+            tf.rip,
+            tf.err_code,
+            tf.rsp,
+            b"kernel CPU exception",
+        );
         panic!(
             "Kernel CPU {} exception vec={vec} err={:#x} rip={:#018x} rsp={:#018x}",
             current_cpu().cpu_id,

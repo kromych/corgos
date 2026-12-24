@@ -43,6 +43,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     let entry_va = elf.header().e_entry;
 
     let aspace_id = sched::create_aspace(1).expect("Failed to create /init AddressSpace");
+    sched::set_root_init_aspace(aspace_id);
 
     // Map all PT_LOAD segments of /init with strict W^X permissions.
     for i in 0..elf.phdr_count() {

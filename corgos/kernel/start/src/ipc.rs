@@ -546,7 +546,7 @@ pub fn endpoint_send_or_call(
             }
             sched::commit_block(None);
         }
-        if sched::is_current_killed() {
+        if sched::is_current_killed() || sched::is_ipc_aborted(tid) {
             return Err(SysError::Revoked);
         }
     }
@@ -722,6 +722,37 @@ pub fn endpoint_reply(
     sched::deliver_ipc_reply(caller_tid, reply_msg, caps, cap_count);
     sched::wake_thread(caller_tid);
     Ok(())
+}
+
+/// Abort a pending one-shot generation-tagged `Reply` token (for example when the server holding
+/// the `CapKind::Reply` capability deletes it or exits unexpectedly), immediately waking the
+/// blocked `Call`er with `Err(SysError::Revoked)` so clients cannot deadlock on dead daemons.
+pub fn abort_reply_token(reply_token: u64) {
+    let idx = (reply_token & REPLY_IDX_MASK) as usize;
+    let gen = reply_token >> REPLY_GEN_SHIFT;
+    if idx == 0 || idx >= MAX_REPLIES || gen == 0 {
+        return;
+    }
+    let caller_tid = {
+        let irq = crate::arch::irq_save_disable();
+        let mut table = REPLIES.lock();
+        let slot = &mut table[idx];
+        let tid = if slot.active && slot.gen == gen {
+            slot.active = false;
+            let t = slot.caller_tid;
+            slot.caller_tid = 0;
+            t
+        } else {
+            0
+        };
+        drop(table);
+        crate::arch::irq_restore(irq);
+        tid
+    };
+    if caller_tid != 0 {
+        sched::deliver_ipc_abort(caller_tid);
+        sched::wake_thread(caller_tid);
+    }
 }
 
 /// Remove `tid` from all kernel Endpoint wait queues, Notification waiter lists, and Reply slots

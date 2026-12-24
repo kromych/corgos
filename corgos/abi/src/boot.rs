@@ -23,6 +23,8 @@ pub const SERIAL_VIRTIO_CONSOLE: u32 = 4;
 pub const BOOT_FLAG_GDB_WAIT: u32 = 1 << 0;
 pub const BOOT_FLAG_TEST_HANG: u32 = 1 << 1;
 pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
+pub const BOOT_FLAG_PANIC_REBOOT: u32 = 1 << 3;
+pub const BOOT_FLAG_TEST_RESILIENCE: u32 = 1 << 4;
 
 pub const MAX_BOOT_MEM_REGIONS: usize = 256;
 
@@ -109,6 +111,10 @@ pub struct BootInfo {
     /// Optional UDP netconsole destination port (host byte order; default `6666`).
     pub netconsole_port: u16,
     pub _netconsole_pad: u16,
+    /// Physical address of the 16 KiB UEFI-reserved `CrashStore` buffer for the current boot.
+    pub crash_store_phys: u64,
+    /// Physical address of a recovered 16 KiB `CrashRecord` from the previous crashed boot (0 if none).
+    pub prev_crash_phys: u64,
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 

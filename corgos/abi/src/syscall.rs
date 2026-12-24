@@ -58,6 +58,14 @@ pub const SYS_ASPACE_SET_JAIL: u64 = 69;
 pub const SYS_PERF_PROFILE: u64 = 70;
 pub const SYS_ASPACE_KILL: u64 = 71;
 pub const SYS_CONSOLE_LOG: u64 = 72;
+pub const SYS_ASPACE_WATCH: u64 = 73;
+pub const SYS_CRASH_LOG: u64 = 74;
+
+pub const CRASH_OP_READ_PREV: u64 = 0;
+pub const CRASH_OP_RECORD: u64 = 1;
+pub const CRASH_OP_PANIC_REBOOT: u64 = 2;
+pub const CRASH_OP_CONSUME_PREV: u64 = 3;
+pub const CRASH_OP_TEST_PANIC: u64 = 4;
 
 /// Kernel syscall error codes (returned as negative `isize` / `i64`).
 #[repr(i64)]
@@ -133,4 +141,6 @@ pub struct SysInfo {
     pub netconsole_ip: u32,
     pub netconsole_port: u16,
     pub _netconsole_pad: u16,
+    pub boot_flags: u32,
+    pub _flags_pad: u32,
 }

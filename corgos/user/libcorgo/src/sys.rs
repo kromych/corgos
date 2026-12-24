@@ -408,6 +408,109 @@ pub fn aspace_kill(aspace: CapId) -> Result<u32, SysError> {
     Ok(killed as u32)
 }
 
+pub fn aspace_watch(aspace: CapId, notif: CapId, badge: u64) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_ASPACE_WATCH,
+        aspace as u64,
+        notif as u64,
+        badge,
+        0,
+        0,
+    ))?;
+    Ok(())
+}
+
+/// Query `(exited, exit_code)` for a watched `AddressSpace` capability.
+pub fn aspace_exit_status(aspace: CapId) -> Result<(bool, i32), SysError> {
+    let packed = SysError::from_raw(raw_syscall(SYS_ASPACE_WATCH, aspace as u64, 0, 0, 0, 0))?;
+    Ok(((packed >> 32) != 0, (packed as u32) as i32))
+}
+
+pub fn crash_read_prev(auth_cap: CapId, dst: &mut [u8]) -> Result<usize, SysError> {
+    let n = SysError::from_raw(raw_syscall6(
+        SYS_CRASH_LOG,
+        auth_cap as u64,
+        CRASH_OP_READ_PREV,
+        dst.as_mut_ptr() as u64,
+        dst.len() as u64,
+        0,
+        0,
+    ))?;
+    Ok(n as usize)
+}
+
+pub fn crash_consume_prev(ctrl_cap: CapId) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall6(
+        SYS_CRASH_LOG,
+        ctrl_cap as u64,
+        CRASH_OP_CONSUME_PREV,
+        0,
+        0,
+        0,
+        0,
+    ))?;
+    Ok(())
+}
+
+pub fn crash_record(
+    ctrl_cap: CapId,
+    kind: corgos_abi::crash::CrashKind,
+    daemon_name: &[u8],
+    exit_code: i32,
+    msg: &[u8],
+) -> Result<(), SysError> {
+    let packed_meta = (kind as u32 as u64) | ((exit_code as u32 as u64) << 32);
+    let packed_lens = (daemon_name.len() as u64) | ((msg.len() as u64) << 32);
+    SysError::from_raw(raw_syscall6(
+        SYS_CRASH_LOG,
+        ctrl_cap as u64,
+        CRASH_OP_RECORD,
+        packed_meta,
+        daemon_name.as_ptr() as u64,
+        packed_lens,
+        msg.as_ptr() as u64,
+    ))?;
+    Ok(())
+}
+
+pub fn crash_panic_reboot(
+    ctrl_cap: CapId,
+    kind: corgos_abi::crash::CrashKind,
+    daemon_name: &[u8],
+    exit_code: i32,
+    msg: &[u8],
+) -> ! {
+    let packed_meta = (kind as u32 as u64) | ((exit_code as u32 as u64) << 32);
+    let packed_lens = (daemon_name.len() as u64) | ((msg.len() as u64) << 32);
+    raw_syscall6(
+        SYS_CRASH_LOG,
+        ctrl_cap as u64,
+        CRASH_OP_PANIC_REBOOT,
+        packed_meta,
+        daemon_name.as_ptr() as u64,
+        packed_lens,
+        msg.as_ptr() as u64,
+    );
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn crash_test_panic(ctrl_cap: CapId) -> ! {
+    raw_syscall6(
+        SYS_CRASH_LOG,
+        ctrl_cap as u64,
+        CRASH_OP_TEST_PANIC,
+        0,
+        0,
+        0,
+        0,
+    );
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn personality_bind(aspace: CapId, ep: CapId, badge: u64) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERSONALITY_BIND,

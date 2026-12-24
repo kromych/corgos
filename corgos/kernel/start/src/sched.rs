@@ -19,8 +19,9 @@ use crate::perf;
 use crate::percpu::{cpu_by_id, current_cpu, current_cpu_id, total_cpus, CrossCpuMsg, MAX_CPUS};
 use crate::sync::{CheckedIrqMutex, CheckedMutex};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE, CAP_SELF_THREAD};
+use corgos_abi::crash::CrashKind;
 use corgos_abi::ipc::{IpcMsg, IPC_MAX_CAPS};
 use corgos_abi::syscall::SysError;
 use spin::Mutex;
@@ -49,6 +50,15 @@ pub struct ProcessAspace {
     pub reflected_tf: Mutex<TrapFrame>,
     /// Number of live (unreaped) kernel threads executing in this `ProcessAspace`.
     pub active_threads: AtomicU32,
+    /// Number of threads not yet transitioned to `STATE_DEAD` (triggers exit watch at `1 -> 0`).
+    pub live_threads: AtomicU32,
+    /// Set to `true` once `live_threads` drops from `1 -> 0`.
+    pub exited: AtomicBool,
+    /// Exit code or `128 + signal` recorded by the exiting thread or `kill_aspace`.
+    pub last_exit_code: AtomicI32,
+    /// Optional Notification object + badge signaled immediately when this `ProcessAspace` exits.
+    pub exit_watch_notif: AtomicU64,
+    pub exit_watch_badge: AtomicU64,
     /// Number of external `CapKind::AddressSpace` capabilities held by *other* address spaces.
     pub external_refs: AtomicU32,
     /// Kernel jail cgroup slot (`0` = unconfined host, `1..MAX_JAILS` = resource-limited jail).
@@ -62,6 +72,38 @@ pub struct ProcessAspace {
 
 static ASPACES: CheckedMutex<[Option<Arc<ProcessAspace>>; MAX_ASPACES]> =
     CheckedMutex::new("ASPACES", [const { None }; MAX_ASPACES]);
+static ROOT_INIT_ASPACE_ID: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_root_init_aspace(aspace_id: u64) {
+    ROOT_INIT_ASPACE_ID.store(aspace_id, Ordering::Release);
+}
+
+/// Bind a `Notification` object + badge to receive an asynchronous wakeup when `aspace_id` exits.
+/// If `aspace_id` has already exited, signals immediately to eliminate watch-vs-exit races.
+pub fn set_aspace_watch(aspace_id: u64, notif_id: u64, badge: u64) -> Result<(), SysError> {
+    let already_exited = try_with_aspace(aspace_id, |pa| {
+        pa.exit_watch_badge.store(badge, Ordering::Release);
+        pa.exit_watch_notif.store(notif_id, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        pa.exited.load(Ordering::Acquire)
+    })
+    .ok_or(SysError::InvalidCap)?;
+    if already_exited && notif_id != 0 {
+        ipc::notification_signal(notif_id, badge);
+    }
+    Ok(())
+}
+
+/// Return `(exited, last_exit_code)` for `aspace_id`.
+pub fn get_aspace_exit_status(aspace_id: u64) -> Result<(bool, i32), SysError> {
+    try_with_aspace(aspace_id, |pa| {
+        (
+            pa.exited.load(Ordering::Acquire),
+            pa.last_exit_code.load(Ordering::Acquire),
+        )
+    })
+    .ok_or(SysError::InvalidCap)
+}
 
 pub fn inc_aspace_external_ref(aspace_id: u64) {
     let _ = try_with_aspace(aspace_id, |pa| {
@@ -96,6 +138,8 @@ pub fn on_cap_removed(owner_aspace_id: u64, entry: &CapEntry) {
     } else if entry.kind == CapKind::Frame {
         let pages = (entry.extra as usize) / corgos_abi::vm::PAGE_SIZE;
         crate::mm::phys::release_owned_range(entry.object_id, pages);
+    } else if entry.kind == CapKind::Reply {
+        ipc::abort_reply_token(entry.object_id);
     }
 }
 
@@ -113,6 +157,11 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
                 user_tls: AtomicU64::new(0),
                 reflected_tf: Mutex::new(TrapFrame::default()),
                 active_threads: AtomicU32::new(0),
+                live_threads: AtomicU32::new(0),
+                exited: AtomicBool::new(false),
+                last_exit_code: AtomicI32::new(0),
+                exit_watch_notif: AtomicU64::new(0),
+                exit_watch_badge: AtomicU64::new(0),
                 external_refs: AtomicU32::new(initial_external_refs),
                 jail_id: AtomicU32::new(0),
                 jail_charged_bytes: AtomicU64::new(0),
@@ -167,6 +216,11 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
                 user_tls: AtomicU64::new(tls),
                 reflected_tf: Mutex::new(TrapFrame::default()),
                 active_threads: AtomicU32::new(0),
+                live_threads: AtomicU32::new(0),
+                exited: AtomicBool::new(false),
+                last_exit_code: AtomicI32::new(0),
+                exit_watch_notif: AtomicU64::new(0),
+                exit_watch_badge: AtomicU64::new(0),
                 external_refs: AtomicU32::new(initial_external_refs),
                 jail_id: AtomicU32::new(parent_jail_id),
                 jail_charged_bytes: AtomicU64::new(0),
@@ -241,6 +295,7 @@ pub struct Thread {
     pub wake_pending: AtomicU8,
     pub killed: AtomicBool,
     pub ipc_done: AtomicBool,
+    pub ipc_aborted: AtomicBool,
     pub ipc_msg: Mutex<IpcMsg>,
     pub ipc_reply_cap: AtomicU64,
     /// Cached copy of `ProcessAspace::jail_id` for lock-free IRQ-time CPU accounting.
@@ -275,6 +330,7 @@ impl Thread {
             wake_pending: AtomicU8::new(0),
             killed: AtomicBool::new(false),
             ipc_done: AtomicBool::new(false),
+            ipc_aborted: AtomicBool::new(false),
             ipc_msg: Mutex::new(IpcMsg::default()),
             ipc_reply_cap: AtomicU64::new(0),
             jail_id: AtomicU32::new(0),
@@ -400,14 +456,20 @@ pub fn reap_dead_resources() {
         for (dead_id, dead_pa) in dead_aspaces {
             let mut ext_to_dec: Vec<u64> = Vec::new();
             let mut frames_to_release: Vec<(u64, usize)> = Vec::new();
+            let mut replies_to_abort: Vec<u64> = Vec::new();
             dead_pa.cspace.lock().drain_all(|e| {
                 if e.kind == CapKind::AddressSpace && e.object_id != dead_id {
                     ext_to_dec.push(e.object_id);
                 } else if e.kind == CapKind::Frame {
                     frames_to_release
                         .push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
+                } else if e.kind == CapKind::Reply {
+                    replies_to_abort.push(e.object_id);
                 }
             });
+            for rid in replies_to_abort {
+                ipc::abort_reply_token(rid);
+            }
             for target_id in ext_to_dec {
                 dec_aspace_external_ref(target_id);
             }
@@ -589,9 +651,10 @@ pub fn spawn_user_thread(
     t.jail_id.store(aspace_jail, Ordering::Release);
     *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
 
-    // Populate self capabilities and increment `active_threads` before making the thread runnable.
+    // Populate self capabilities and increment `active_threads`/`live_threads` before making runnable.
     with_aspace(aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
+        pa.live_threads.fetch_add(1, Ordering::AcqRel);
         let mut cs = pa.cspace.lock();
         if cs.get_any(CAP_SELF_ASPACE).is_err() {
             let _ = cs.insert_at(
@@ -693,6 +756,7 @@ pub fn spawn_cloned_thread(
     *THREADS[tid as usize].0.lock() = Some(Arc::new(t));
     with_aspace(aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
+        pa.live_threads.fetch_add(1, Ordering::AcqRel);
     });
     wake_thread(tid);
     Ok(tid)
@@ -771,6 +835,7 @@ pub fn spawn_forked_thread(
 
     with_aspace(child_aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
+        pa.live_threads.fetch_add(1, Ordering::AcqRel);
         let mut cs = pa.cspace.lock();
         let _ = cs.insert_at(
             CAP_SELF_ASPACE,
@@ -978,6 +1043,14 @@ pub fn kill_aspace(target_aspace_id: u64) -> u32 {
     if target_aspace_id == 0 {
         return 0;
     }
+    let _ = try_with_aspace(target_aspace_id, |pa| {
+        let _ = pa.last_exit_code.compare_exchange(
+            0,
+            128 + corgos_abi::posix::SIGKILL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    });
     let mut victims: Vec<(u32, u32)> = Vec::new();
     for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
         let slot = slot_lock.0.lock();
@@ -1060,12 +1133,64 @@ pub fn exit_faulted_user_thread(signal: i32) -> ! {
         let full_badge = (p_badge & 0xFFFF_FFFF) | ((tid as u64) << 32);
         crate::ipc::endpoint_notify_fault(p_ep, full_badge, 128 + signal);
     }
-    exit_current_thread()
+    exit_current_thread_with_code(Some(128 + signal))
 }
 
 pub fn exit_current_thread() -> ! {
-    let irq = crate::arch::irq_save_disable();
+    exit_current_thread_with_code(None)
+}
+
+/// Terminate the current thread, recording an optional exit status. When the final live thread
+/// of a `ProcessAspace` exits, immediately aborts all pending `CapKind::Reply` caps held by
+/// that address space, triggers a kernel panic if root `/init` exited, and signals any
+/// registered `exit_watch_notif` supervisor.
+pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
     let tid = current_tid();
+    let aspace_id = get_thread(tid).map_or(0, |t| t.aspace_id);
+    if aspace_id != 0 {
+        let final_exit = try_with_aspace(aspace_id, |pa| {
+            if let Some(code) = exit_code {
+                pa.last_exit_code.store(code, Ordering::Release);
+            }
+            let prev_live = pa.live_threads.fetch_sub(1, Ordering::AcqRel);
+            if prev_live == 1 {
+                pa.exited.store(true, Ordering::Release);
+                let mut replies = Vec::new();
+                pa.cspace.lock().drain_replies(|rid| replies.push(rid));
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let notif = pa.exit_watch_notif.load(Ordering::Acquire);
+                let badge = pa.exit_watch_badge.load(Ordering::Acquire);
+                let code = pa.last_exit_code.load(Ordering::Acquire);
+                Some((replies, notif, badge, code))
+            } else {
+                None
+            }
+        })
+        .flatten();
+
+        if let Some((replies, notif, badge, code)) = final_exit {
+            for rid in replies {
+                ipc::abort_reply_token(rid);
+            }
+            if aspace_id == ROOT_INIT_ASPACE_ID.load(Ordering::Acquire) {
+                crate::crash::record_crash(
+                    CrashKind::InitExited,
+                    b"init",
+                    code,
+                    0,
+                    0,
+                    0,
+                    b"root /init supervisor exited unexpectedly",
+                );
+                panic!("root /init supervisor exited unexpectedly (code={code})");
+            }
+            if notif != 0 {
+                ipc::notification_signal(notif, badge);
+            }
+        }
+    }
+
+    let irq = crate::arch::irq_save_disable();
     {
         let t = require_thread(tid);
         t.state.store(STATE_DEAD, Ordering::Release);
@@ -1585,7 +1710,9 @@ pub fn install_received_caps(
 }
 
 pub fn reset_ipc_done(tid: u32) {
-    require_thread(tid).ipc_done.store(false, Ordering::Release);
+    let t = require_thread(tid);
+    t.ipc_aborted.store(false, Ordering::Release);
+    t.ipc_done.store(false, Ordering::Release);
 }
 
 pub fn mark_ipc_done(tid: u32) {
@@ -1594,6 +1721,17 @@ pub fn mark_ipc_done(tid: u32) {
 
 pub fn is_ipc_done(tid: u32) -> bool {
     require_thread(tid).ipc_done.load(Ordering::Acquire)
+}
+
+pub fn deliver_ipc_abort(caller_tid: u32) {
+    if let Some(t) = get_thread(caller_tid) {
+        t.ipc_aborted.store(true, Ordering::Release);
+        t.ipc_done.store(true, Ordering::Release);
+    }
+}
+
+pub fn is_ipc_aborted(tid: u32) -> bool {
+    get_thread(tid).is_some_and(|t| t.ipc_aborted.load(Ordering::Acquire))
 }
 
 pub fn deliver_ipc_to_thread(

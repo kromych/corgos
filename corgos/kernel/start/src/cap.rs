@@ -203,6 +203,16 @@ impl CSpace {
         }
     }
 
+    pub fn drain_replies(&mut self, mut f: impl FnMut(u64)) {
+        for slot in self.slots.iter_mut() {
+            if slot.kind == CapKind::Reply {
+                let id = slot.object_id;
+                *slot = CapEntry::EMPTY;
+                f(id);
+            }
+        }
+    }
+
     pub fn clone_for_fork(&self, mut on_copy: impl FnMut(usize, &CapEntry)) -> Self {
         let mut dst = Self::new();
         for i in 1..MAX_CSPACE_SLOTS {

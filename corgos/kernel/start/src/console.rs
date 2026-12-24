@@ -89,8 +89,8 @@ pub fn read_log(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
 }
 
 /// Non-blocking `try_lock` read from `CONSOLE_RING` safe to call inside `write_bytes_unlocked`
-/// (used by xHCI USB3 DbC to replay early-boot lines upon host enumeration without deadlocking).
-#[cfg(target_arch = "x86_64")]
+/// or panic handlers without deadlocking.
+#[allow(dead_code)]
 pub fn read_log_nonblocking(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
     let Some(ring) = CONSOLE_RING.try_lock() else {
         return (0, cursor);
@@ -105,6 +105,21 @@ pub fn read_log_nonblocking(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
         cur = cur.wrapping_add(1);
     }
     (take, cur)
+}
+
+/// Non-blocking snapshot of the trailing bytes of `CONSOLE_RING` for crash dump capture.
+pub fn read_tail_nonblocking(dst: &mut [u8]) -> usize {
+    let Some(ring) = CONSOLE_RING.try_lock() else {
+        return 0;
+    };
+    let wpos = ring.write_pos;
+    let avail = (wpos.min(CONSOLE_RING_CAP as u64) as usize).min(dst.len());
+    let mut cur = wpos.saturating_sub(avail as u64);
+    for slot in dst.iter_mut().take(avail) {
+        *slot = ring.buf[(cur as usize) & (CONSOLE_RING_CAP - 1)];
+        cur = cur.wrapping_add(1);
+    }
+    avail
 }
 
 pub fn init(kind: u32, base: u64) {

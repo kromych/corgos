@@ -203,6 +203,10 @@ pub fn ping() {
         hardware_reset();
     }
     let oc_port = OC_WDT_PORT.load(Ordering::Relaxed);
+    let wdat_on = WDAT_ACTIVE.load(Ordering::Relaxed);
+    if oc_port != 0 || wdat_on {
+        crate::crash::heartbeat_watchdog(crate::arch::monotonic_ns());
+    }
     if oc_port != 0 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `oc_port` was validated and armed during `try_init_intel_oc_wdt`.
@@ -217,7 +221,7 @@ pub fn ping() {
             );
         }
     }
-    if !WDAT_ACTIVE.load(Ordering::Relaxed) {
+    if !wdat_on {
         return;
     }
     if let Some(w) = WDAT_STATE.try_lock() {

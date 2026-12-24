@@ -39,6 +39,10 @@ pub struct BootLoaderConfig {
     pub test_hang: bool,
     /// Deliberately trigger a kernel panic to verify immediate panic reboot recovery.
     pub test_panic: bool,
+    /// Reboot on kernel panic instead of halting or invoking QEMU semihosting exit.
+    pub panic_reboot: bool,
+    /// Enable live daemon resilience and crash-event self-test inside `/init`.
+    pub test_resilience: bool,
     /// Optional automatic reboot timeout in seconds for unattended bare-metal testing.
     pub auto_reboot_seconds: Option<usize>,
     /// Optional UDP netconsole destination IPv4 (big-endian; `0` = disabled).
@@ -59,6 +63,8 @@ impl Default for BootLoaderConfig {
             watchdog_seconds: None,
             test_hang: false,
             test_panic: false,
+            panic_reboot: false,
+            test_resilience: false,
             auto_reboot_seconds: None,
             netconsole_ip: 0,
             netconsole_port: 6666,

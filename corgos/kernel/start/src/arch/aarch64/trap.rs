@@ -88,6 +88,15 @@ extern "C" fn arm64_rust_sync_handler(tf: &mut TrapFrame, from_user: u64) {
         sched::exit_faulted_user_thread(if ec == EC_BRK64 { 6 } else { 11 });
     }
 
+    crate::crash::record_crash(
+        corgos_abi::crash::CrashKind::KernelException,
+        b"kernel",
+        ec as i32,
+        tf.elr_el1,
+        far,
+        tf.sp_el0,
+        b"ARM64 EL1 synchronous exception",
+    );
     panic!(
         "EL1 sync exception on CPU {}: EC={ec:#x} ESR={esr:#x} FAR={far:#018x} ELR={:#018x}",
         current_cpu().cpu_id,
@@ -138,6 +147,15 @@ extern "C" fn arm64_rust_serror_handler(tf: &mut TrapFrame, from_user: u64) {
     let esr: u64;
     // SAFETY: Reading `ESR_EL1` in the EL1 SError handler is side-effect free.
     unsafe { asm!("mrs {}, ESR_EL1", out(reg) esr, options(nomem, nostack)) }
+    crate::crash::record_crash(
+        corgos_abi::crash::CrashKind::KernelException,
+        b"kernel",
+        esr as i32,
+        tf.elr_el1,
+        esr,
+        tf.sp_el0,
+        b"ARM64 SError/FIQ",
+    );
     panic!(
         "ARM64 SError/FIQ (from_user={from_user}) on CPU {}: ESR={esr:#x} ELR={:#018x}",
         current_cpu().cpu_id,

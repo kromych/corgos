@@ -633,6 +633,105 @@ fn sys_console_log(
     }
 }
 
+fn sys_aspace_watch(
+    target_aspace_cap: CapId,
+    notif_cap: CapId,
+    badge: u64,
+) -> Result<u64, SysError> {
+    let target =
+        sched::get_current_cap(target_aspace_cap, CapKind::AddressSpace, CapRights::CONTROL)?;
+    if notif_cap == CAP_NULL {
+        let (exited, code) = sched::get_aspace_exit_status(target.object_id)?;
+        return Ok(((exited as u64) << 32) | (code as u32 as u64));
+    }
+    let notif = sched::get_current_cap(notif_cap, CapKind::Notification, CapRights::SIGNAL)?;
+    sched::set_aspace_watch(target.object_id, notif.object_id, badge)?;
+    Ok(0)
+}
+
+fn sys_crash_log(
+    aspace_id: u64,
+    auth_cap: CapId,
+    op: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Result<u64, SysError> {
+    match op {
+        CRASH_OP_READ_PREV => {
+            let _ = sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
+                .or_else(|_| {
+                    sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)
+                })?;
+            let max_len = (a3 as usize).min(12288);
+            if max_len == 0 {
+                return Ok(0);
+            }
+            let mut buf = alloc::vec![0u8; max_len];
+            let n = crate::crash::read_prev_report(&mut buf);
+            if n > 0 {
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a2, &buf[..n]))?;
+            }
+            Ok(n as u64)
+        }
+        CRASH_OP_RECORD | CRASH_OP_PANIC_REBOOT => {
+            let _ = sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)?;
+            let kind = corgos_abi::crash::CrashKind::from_u32((a2 & 0xFFFF_FFFF) as u32);
+            let exit_code = ((a2 >> 32) as u32) as i32;
+            let name_len = ((a4 & 0xFFFF_FFFF) as usize).min(corgos_abi::crash::CRASH_DAEMON_NAME_CAP - 1);
+            let msg_len = (((a4 >> 32) & 0xFFFF_FFFF) as usize).min(corgos_abi::crash::CRASH_MSG_CAP);
+            let mut name_buf = [0u8; corgos_abi::crash::CRASH_DAEMON_NAME_CAP];
+            let mut msg_buf = [0u8; corgos_abi::crash::CRASH_MSG_CAP];
+            if name_len > 0 && a3 != 0 {
+                sched::with_aspace(aspace_id, |pa| {
+                    copy_from_user(&pa.aspace, a3, &mut name_buf[..name_len])
+                })?;
+            }
+            if msg_len > 0 && a5 != 0 {
+                sched::with_aspace(aspace_id, |pa| {
+                    copy_from_user(&pa.aspace, a5, &mut msg_buf[..msg_len])
+                })?;
+            }
+            if op == CRASH_OP_RECORD {
+                crate::crash::record_user_event(
+                    kind,
+                    &name_buf[..name_len],
+                    exit_code,
+                    &msg_buf[..msg_len],
+                );
+                Ok(0)
+            } else {
+                crate::crash::record_crash(
+                    kind,
+                    &name_buf[..name_len],
+                    exit_code,
+                    0,
+                    0,
+                    0,
+                    &msg_buf[..msg_len],
+                );
+                let name_s = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("daemon");
+                let msg_s = core::str::from_utf8(&msg_buf[..msg_len]).unwrap_or("fatal exit");
+                panic!(
+                    "supervisor panic_reboot ({}) daemon={name_s} exit={exit_code}: {msg_s}",
+                    kind.as_str()
+                );
+            }
+        }
+        CRASH_OP_CONSUME_PREV => {
+            let _ = sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)?;
+            crate::crash::consume_prev();
+            Ok(0)
+        }
+        CRASH_OP_TEST_PANIC => {
+            let _ = sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)?;
+            panic!("deliberate resilience verification kernel panic");
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
 fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
     let bi = crate::boot_info_snapshot();
     let info = SysInfo {
@@ -654,6 +753,8 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
         netconsole_ip: bi.netconsole_ip,
         netconsole_port: bi.netconsole_port,
         _netconsole_pad: 0,
+        boot_flags: bi.boot_flags,
+        _flags_pad: 0,
     };
     copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
 }
@@ -1031,7 +1132,7 @@ pub fn dispatch(
                 Ok(tid as u64)
             })
         }
-        SYS_THREAD_EXIT => sched::exit_current_thread(),
+        SYS_THREAD_EXIT => sched::exit_current_thread_with_code(Some(a0 as i32)),
         SYS_THREAD_YIELD => {
             sched::yield_now();
             Ok(0)
@@ -1153,6 +1254,8 @@ pub fn dispatch(
             })
         }
         SYS_CONSOLE_LOG => sys_console_log(aspace_id, a0 as CapId, a1, a2, a3, a4),
+        SYS_ASPACE_WATCH => sys_aspace_watch(a0 as CapId, a1 as CapId, a2),
+        SYS_CRASH_LOG => sys_crash_log(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
@@ -1166,6 +1269,7 @@ pub fn dispatch(
         }
         SYS_BOOT_INFO_MAP => sys_boot_info_map(a0 as CapId, a1 as CapId, a2, a3, a4),
         SYS_SHUTDOWN => {
+            crate::crash::mark_clean_shutdown();
             if a0 == 2 {
                 crate::wdat::hardware_reset();
             }

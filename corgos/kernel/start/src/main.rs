@@ -8,6 +8,7 @@ mod arch;
 mod boot_user;
 mod cap;
 mod console;
+mod crash;
 mod gdb;
 mod ipc;
 mod irq;
@@ -45,9 +46,22 @@ pub fn platform_info() -> AcpiPlatformInfo {
 #[panic_handler]
 fn panic_handler(info: &core::panic::PanicInfo<'_>) -> ! {
     arch::irq_disable();
+    let my_cpu = percpu::current_cpu_id();
+    let n_cpus = percpu::total_cpus();
+    for cpu_id in 0..n_cpus {
+        if cpu_id != my_cpu && percpu::cpu_by_id(cpu_id).online.load(Ordering::Acquire) {
+            let _ = percpu::cpu_by_id(cpu_id)
+                .inbox
+                .push(percpu::CrossCpuMsg::Halt);
+            arch::send_resched_ipi(cpu_id);
+        }
+    }
     console::write_panic_str("\n[KERNEL PANIC] ");
     let _ = core::fmt::Write::write_fmt(&mut PanicWriter, format_args!("{info}\n"));
-    semihosting::Semihosting.exit_host_failure();
+    crash::record_panic(info);
+    if !crash::panic_reboot_enabled() {
+        semihosting::Semihosting.exit_host_failure();
+    }
     console::write_panic_str("[KERNEL PANIC] Triggering hardware reset...\n");
     wdat::hardware_reset();
 }
@@ -112,6 +126,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     );
 
     *BOOT_INFO_COPY.lock() = Some(boot_info);
+    crash::init(&boot_info);
 
     // 1. Initialize upper-half page tables & purge bootloader lower-half trampoline.
     mm::virt::init_kernel_root_pt(boot_info.root_pt_phys);

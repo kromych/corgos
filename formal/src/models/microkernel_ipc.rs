@@ -294,6 +294,163 @@ impl FormalModel for ReplyTokenAbaModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbortClientPc {
+    Ready,
+    BlockedOnCall,
+    GotReply,
+    GotRevokedRetry,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbortServerPc {
+    Idle,
+    Processing { client_id: u8, gen: u8 },
+    Dead,
+    Done,
+}
+
+/// Models server death mid-IPC while holding a `CapKind::Reply` capability, followed by
+/// kernel `abort_reply_token` wakeup (`Err(SysError::Revoked)`) and daemon restart on the
+/// same persistent endpoint. Verifies zero caller deadlock and zero stale-generation cross-talk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplyAbortState {
+    pub clients: [AbortClientPc; 2],
+    pub server: AbortServerPc,
+    pub sender_q: Vec<(u8, u8)>, // (client_id, gen)
+    pub slot_active: bool,
+    pub slot_owner: u8,
+    pub slot_gen: u8,
+    pub next_gen: u8,
+    pub server_crashes_left: u8,
+}
+
+pub struct ReplyAbortOnServerDeathModel;
+
+impl FormalModel for ReplyAbortOnServerDeathModel {
+    type State = ReplyAbortState;
+
+    fn name(&self) -> &'static str {
+        "MicrokernelIpc(ServerDeathReplyAbortAndRestart)"
+    }
+
+    fn initial_states(&self) -> Vec<Self::State> {
+        vec![ReplyAbortState {
+            clients: [AbortClientPc::Ready, AbortClientPc::Ready],
+            server: AbortServerPc::Idle,
+            sender_q: Vec::new(),
+            slot_active: false,
+            slot_owner: 0,
+            slot_gen: 0,
+            next_gen: 1,
+            server_crashes_left: 2,
+        }]
+    }
+
+    fn next_states(&self, s: &Self::State) -> Vec<(&'static str, Self::State)> {
+        let mut out = Vec::new();
+
+        // Client i executes Call (or retries after Revoked) when the reply slot is free.
+        for cid in 0..2usize {
+            if matches!(s.clients[cid], AbortClientPc::Ready | AbortClientPc::GotRevokedRetry)
+                && !s.slot_active
+            {
+                let mut n = s.clone();
+                let gen = n.next_gen;
+                n.next_gen = n.next_gen.saturating_add(1);
+                n.slot_active = true;
+                n.slot_owner = cid as u8;
+                n.slot_gen = gen;
+                n.clients[cid] = AbortClientPc::BlockedOnCall;
+                n.sender_q.push((cid as u8, gen));
+                out.push(("client:call_or_retry", n));
+            }
+            if s.clients[cid] == AbortClientPc::GotReply {
+                let mut n = s.clone();
+                n.clients[cid] = AbortClientPc::Done;
+                out.push(("client:finish", n));
+            }
+        }
+
+        match s.server {
+            AbortServerPc::Idle => {
+                if !s.sender_q.is_empty() {
+                    let mut n = s.clone();
+                    let (cid, gen) = n.sender_q.remove(0);
+                    n.server = AbortServerPc::Processing { client_id: cid, gen };
+                    out.push(("server:recv", n));
+                } else if s.clients.iter().all(|&c| c == AbortClientPc::Done) {
+                    let mut n = s.clone();
+                    n.server = AbortServerPc::Done;
+                    out.push(("server:done", n));
+                }
+                if s.server_crashes_left > 0 {
+                    let mut n = s.clone();
+                    n.server_crashes_left -= 1;
+                    n.server = AbortServerPc::Dead;
+                    out.push(("server:crash_idle", n));
+                }
+            }
+            AbortServerPc::Processing { client_id: _, gen } => {
+                // Normal reply completion.
+                {
+                    let mut n = s.clone();
+                    if n.slot_active && n.slot_gen == gen {
+                        n.slot_active = false;
+                        let owner = n.slot_owner as usize;
+                        n.clients[owner] = AbortClientPc::GotReply;
+                    }
+                    n.server = AbortServerPc::Idle;
+                    out.push(("server:reply", n));
+                }
+                // Crash while holding the one-shot Reply cap -> kernel aborts reply token!
+                if s.server_crashes_left > 0 {
+                    let mut n = s.clone();
+                    n.server_crashes_left -= 1;
+                    if n.slot_active && n.slot_gen == gen {
+                        n.slot_active = false;
+                        let owner = n.slot_owner as usize;
+                        n.clients[owner] = AbortClientPc::GotRevokedRetry;
+                    }
+                    n.server = AbortServerPc::Dead;
+                    out.push(("server:crash_abort_reply", n));
+                }
+            }
+            AbortServerPc::Dead => {
+                // Supervisor restarts daemon on the same persistent Endpoint.
+                let mut n = s.clone();
+                n.server = AbortServerPc::Idle;
+                out.push(("sup:restart_server", n));
+            }
+            AbortServerPc::Done => {}
+        }
+
+        out
+    }
+
+    fn check_invariants(&self, s: &Self::State) -> Result<(), String> {
+        // If server is dead, no client may hold an active Reply token owned by the dead server
+        // unless that client is still queued in `sender_q` (not yet received by the dead server).
+        if s.server == AbortServerPc::Dead && s.slot_active {
+            let owner = s.slot_owner;
+            let queued = s.sender_q.iter().any(|&(cid, _)| cid == owner);
+            if !queued {
+                return Err(format!(
+                    "Deadlock: client {owner} stuck waiting on Reply cap of dead server"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_valid_terminal(&self, s: &Self::State) -> bool {
+        s.server == AbortServerPc::Done
+            && !s.slot_active
+            && s.clients == [AbortClientPc::Done, AbortClientPc::Done]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +468,12 @@ mod tests {
         let stats = check_model(&ReplyTokenAbaModel, 50_000)
             .expect("ReplyTokenAbaModel formal model check failed");
         assert!(stats.states_explored >= 20);
+    }
+
+    #[test]
+    fn formal_model_reply_abort_on_server_death_no_deadlock() {
+        let stats = check_model(&ReplyAbortOnServerDeathModel, 50_000)
+            .expect("ReplyAbortOnServerDeathModel formal model check failed");
+        assert!(stats.states_explored >= 40);
     }
 }

@@ -3,6 +3,7 @@
 pub mod asid_allocator;
 pub mod capability_system;
 pub mod cow_refcount;
+pub mod daemon_supervision;
 pub mod elf_layout;
 pub mod event_driver_ring;
 pub mod jail_path;
