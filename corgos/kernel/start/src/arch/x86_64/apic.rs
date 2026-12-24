@@ -153,35 +153,43 @@ fn calibrate_timers_once(pm_timer_port: u32) {
             const PM_FREQ_HZ: u128 = 3_579_545;
             const TARGET_PM_TICKS: u32 = 35_795; // ~10 ms
             let port = pm_timer_port as u16;
-            let pm0 = inl(port) & 0x00FF_FFFF;
-            lapic_write(LAPIC_TIMER_DIV, 0x3);
-            lapic_write(LAPIC_TIMER_INIT, u32::MAX);
-            let t0 = rdtsc();
+            let raw0 = inl(port);
+            if raw0 != 0xFFFF_FFFF {
+                let pm0 = raw0 & 0x00FF_FFFF;
+                lapic_write(LAPIC_TIMER_DIV, 0x3);
+                lapic_write(LAPIC_TIMER_INIT, u32::MAX);
+                let t0 = rdtsc();
 
-            let mut pm_delta = 0u32;
-            for _ in 0..50_000_000u32 {
-                let pm_now = inl(port) & 0x00FF_FFFF;
-                pm_delta = pm_now.wrapping_sub(pm0) & 0x00FF_FFFF;
-                if pm_delta >= TARGET_PM_TICKS {
-                    break;
+                let mut pm_delta = 0u32;
+                for _ in 0..50_000_000u32 {
+                    let pm_now = inl(port) & 0x00FF_FFFF;
+                    pm_delta = pm_now.wrapping_sub(pm0) & 0x00FF_FFFF;
+                    if pm_delta >= TARGET_PM_TICKS {
+                        break;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-            let t1 = rdtsc();
-            let lapic_rem = lapic_read(LAPIC_TIMER_CURR);
-            lapic_write(LAPIC_TIMER_INIT, 0);
+                let t1 = rdtsc();
+                let lapic_rem = lapic_read(LAPIC_TIMER_CURR);
+                lapic_write(LAPIC_TIMER_INIT, 0);
 
-            if pm_delta >= 1_000 {
-                let tsc_delta = t1.saturating_sub(t0).max(10_000) as u128;
-                let lapic_delta = (u32::MAX - lapic_rem).max(100) as u128;
-                let pm_d = pm_delta as u128;
-                // ticks_per_ms = (delta * PM_FREQ_HZ) / (pm_delta * 1000)
-                let tsc_khz = ((tsc_delta * PM_FREQ_HZ) / (pm_d * 1_000)) as u64;
-                let lapic_tpm = ((lapic_delta * PM_FREQ_HZ) / (pm_d * 1_000)) as u64;
-                TSC_KHZ.store(tsc_khz.clamp(100_000, 10_000_000), Ordering::Release);
-                LAPIC_TICKS_PER_MS.store(lapic_tpm.clamp(1_000, 500_000), Ordering::Release);
-                BOOT_TSC.store(t1, Ordering::Release);
-                return;
+                if pm_delta >= 1_000 {
+                    let tsc_delta = t1.saturating_sub(t0).max(10_000) as u128;
+                    let lapic_delta = (u32::MAX - lapic_rem).max(100) as u128;
+                    let pm_d = pm_delta as u128;
+                    // ticks_per_ms = (delta * PM_FREQ_HZ) / (pm_delta * 1000)
+                    let tsc_khz = ((tsc_delta * PM_FREQ_HZ) / (pm_d * 1_000)) as u64;
+                    let lapic_tpm = ((lapic_delta * PM_FREQ_HZ) / (pm_d * 1_000)) as u64;
+                    TSC_KHZ.store(tsc_khz.clamp(100_000, 10_000_000), Ordering::Release);
+                    LAPIC_TICKS_PER_MS.store(lapic_tpm.clamp(1_000, 500_000), Ordering::Release);
+                    BOOT_TSC.store(t1, Ordering::Release);
+                    crate::kprintln!(
+                        "[apic] Calibrated via PM-Timer ({port:#x}): TSC={} kHz, LAPIC={} ticks/ms",
+                        TSC_KHZ.load(Ordering::Relaxed),
+                        LAPIC_TICKS_PER_MS.load(Ordering::Relaxed)
+                    );
+                    return;
+                }
             }
         }
 
@@ -221,6 +229,11 @@ fn calibrate_timers_once(pm_timer_port: u32) {
         TSC_KHZ.store(best_tsc_khz.clamp(100_000, 10_000_000), Ordering::Release);
         LAPIC_TICKS_PER_MS.store(best_lapic_tpm.clamp(1_000, 500_000), Ordering::Release);
         BOOT_TSC.store(last_t1, Ordering::Release);
+        crate::kprintln!(
+            "[apic] Calibrated via PIT ch2 fallback: TSC={} kHz, LAPIC={} ticks/ms",
+            TSC_KHZ.load(Ordering::Relaxed),
+            LAPIC_TICKS_PER_MS.load(Ordering::Relaxed)
+        );
     }
 }
 

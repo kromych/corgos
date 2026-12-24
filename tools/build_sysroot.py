@@ -39,7 +39,7 @@ TARGETS: dict[str, list[str]] = {
         "-C",
         "opt-level=2",
         "-C",
-        "target-feature=+v8.4a",
+        "target-feature=+v8.4a,-neon,-fp-armv8",
     ],
     "aarch64-unknown-none": [
         "-C",

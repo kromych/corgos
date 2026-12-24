@@ -40,6 +40,10 @@
 
 .global x64_isr_common
 x64_isr_common:
+    /* x86-64 IDT interrupt gates preserve RFLAGS.DF; clear DF per System V AMD64 ABI
+       so kernel rep-string ops (memcpy/memset) never run backwards when preempting a
+       userspace backward memmove. iretq restores the interrupted RFLAGS on return. */
+    cld
     PUSH_GPRS
     /* Check if interrupted from Ring 3: saved CS is at offset 18 * 8 = 144 */
     test qword ptr [rsp + 144], 3
@@ -62,6 +66,7 @@ x64_isr_common:
 .global x64_syscall_entry
 x64_syscall_entry:
     /* Entered from Ring 3: rcx = user RIP, r11 = user RFLAGS, rsp = user RSP */
+    cld
     swapgs
     mov gs:[16], rsp        /* save user RSP in CpuLocal.user_rsp_scratch */
     mov rsp, gs:[8]         /* load CpuLocal.kernel_rsp */
