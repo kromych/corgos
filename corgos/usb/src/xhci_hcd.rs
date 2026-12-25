@@ -112,11 +112,12 @@ pub const MAX_ACTIVE_SLOTS: usize = 32;
 pub const MAX_DCI: usize = 32;
 
 /// Contiguous DMA arena backing page-aligned xHCI rings, contexts, and I/O staging buffers.
+/// Tracks per-page ownership in a bitmap so hotplug/unplug slot teardown reclaims DMA pages.
 pub struct DmaArena {
     base_va: usize,
     base_pa: u64,
-    total_bytes: usize,
-    next_off: usize,
+    total_pages: usize,
+    used: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -133,29 +134,80 @@ impl DmaArena {
     /// Caller guarantees `[base_va, base_va + total_bytes)` is mapped RW DMA-coherent memory
     /// backed by contiguous physical frames starting at `base_pa` for the lifetime of the arena.
     pub unsafe fn new(base_va: usize, base_pa: u64, total_bytes: usize) -> Self {
+        let total_pages = total_bytes / DMA_PAGE_SIZE;
+        let mut used = Vec::with_capacity(total_pages);
+        used.resize(total_pages, false);
         Self {
             base_va,
             base_pa,
-            total_bytes,
-            next_off: 0,
+            total_pages,
+            used,
         }
     }
 
-    /// Bump-allocate `pages` contiguous 4 KiB zeroed pages from the DMA arena.
+    /// Allocate `pages` contiguous 4 KiB zeroed pages from the DMA arena using first-fit search.
     pub fn alloc_pages(&mut self, pages: usize) -> Option<DmaSlice> {
-        let len = pages.checked_mul(DMA_PAGE_SIZE)?;
-        let aligned = (self.next_off + DMA_PAGE_SIZE - 1) & !(DMA_PAGE_SIZE - 1);
-        if aligned.checked_add(len)? > self.total_bytes {
+        if pages == 0 || pages > self.total_pages {
             return None;
         }
-        let va = self.base_va + aligned;
-        let pa = self.base_pa + aligned as u64;
-        // SAFETY: `aligned + len <= self.total_bytes` lies exclusively within the arena's owned DMA pages.
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let mut found = None;
+        for (i, &u) in self.used.iter().enumerate() {
+            if !u {
+                if run_len == 0 {
+                    run_start = i;
+                }
+                run_len += 1;
+                if run_len == pages {
+                    found = Some(run_start);
+                    break;
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        let start = found?;
+        for slot in &mut self.used[start..start + pages] {
+            *slot = true;
+        }
+        let byte_off = start * DMA_PAGE_SIZE;
+        let len = pages * DMA_PAGE_SIZE;
+        let va = self.base_va + byte_off;
+        let pa = self.base_pa + byte_off as u64;
+        // SAFETY: `[start, start + pages)` lies exclusively inside the arena's owned DMA pages
+        // and was just marked allocated.
         unsafe {
             core::ptr::write_bytes(va as *mut u8, 0, len);
         }
-        self.next_off = aligned + len;
         Some(DmaSlice { va, pa, len })
+    }
+
+    /// Release a previously allocated [`DmaSlice`] back to the DMA arena.
+    pub fn free_pages(&mut self, slice: DmaSlice) {
+        if slice.len == 0 || slice.va < self.base_va {
+            return;
+        }
+        let off = slice.va - self.base_va;
+        if !off.is_multiple_of(DMA_PAGE_SIZE) {
+            return;
+        }
+        let start = off / DMA_PAGE_SIZE;
+        let pages = slice.len.div_ceil(DMA_PAGE_SIZE);
+        if start + pages > self.total_pages {
+            return;
+        }
+        for slot in &mut self.used[start..start + pages] {
+            *slot = false;
+        }
+    }
+
+    pub fn used_pages(&self) -> usize {
+        self.used.iter().filter(|&&u| u).count()
+    }
+
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
     }
 }
 
@@ -750,21 +802,39 @@ impl<M: MmioSpace> XhciController<M> {
         })
     }
 
-    /// Submit `Disable Slot` and clear local bookkeeping for `slot_id`.
+    /// Submit `Disable Slot` command for `slot_id`. Call [`reclaim_slot_dma`] after the
+    /// hardware Command Completion event arrives so Device Context and Transfer Ring DMA pages
+    /// are freed only once the xHC has stopped accessing them (xHCI §4.6.4).
     pub fn submit_disable_slot(&mut self, slot_id: u8) -> u64 {
-        let sid = slot_id as usize;
-        if sid > 0 && sid < self.slots.len() {
-            self.slots[sid] = SlotState::empty();
-            // SAFETY: `sid <= MAX_ACTIVE_SLOTS < 512` fits inside the 4 KiB `dcbaa` page.
-            unsafe {
-                write_volatile((self.dcbaa.va + sid * 8) as *mut u64, 0u64);
-            }
-        }
         self.submit_command(Trb {
             param: 0,
             status: 0,
             control: (TRB_TYPE_DISABLE_SLOT << 10) | ((slot_id as u32) << 24),
         })
+    }
+
+    /// Clear `DCBAA[slot_id]` and return all Device Context and Transfer Ring DMA pages of
+    /// `slot_id` back to `arena`. Must be called after `Disable Slot` completes.
+    pub fn reclaim_slot_dma(&mut self, slot_id: u8, arena: &mut DmaArena) {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() {
+            return;
+        }
+        // SAFETY: `sid <= MAX_ACTIVE_SLOTS < 512` fits inside the 4 KiB `dcbaa` page.
+        unsafe {
+            write_volatile((self.dcbaa.va + sid * 8) as *mut u64, 0u64);
+        }
+        let old = core::mem::replace(&mut self.slots[sid], SlotState::empty());
+        if old.dev_ctx.len > 0 {
+            arena.free_pages(old.dev_ctx);
+        }
+        for ring in old.rings.into_iter().flatten() {
+            arena.free_pages(DmaSlice {
+                va: ring.va,
+                pa: ring.pa,
+                len: DMA_PAGE_SIZE,
+            });
+        }
     }
 
     pub fn submit_noop_cmd(&mut self) -> u64 {
@@ -843,8 +913,15 @@ impl<M: MmioSpace> XhciController<M> {
         if sid == 0 || sid >= self.slots.len() || topo.root_port == 0 {
             return Err(-22);
         }
+        // Reclaim any prior DMA pages if the caller reused `slot_id` without explicit teardown.
+        if self.slots[sid].active {
+            self.reclaim_slot_dma(slot_id, arena);
+        }
         let dev_ctx = arena.alloc_pages(1).ok_or(-12)?;
-        let ep0_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+        let Some(ep0_ring_slice) = arena.alloc_pages(1) else {
+            arena.free_pages(dev_ctx);
+            return Err(-12);
+        };
         let ep0_ring = ProducerRing::init(ep0_ring_slice);
         let ep0_mps = Self::default_ep0_mps(topo.speed);
 
@@ -984,7 +1061,13 @@ impl<M: MmioSpace> XhciController<M> {
             }
             let ring_slice = arena.alloc_pages(1).ok_or(-12)?;
             let ring = ProducerRing::init(ring_slice);
-            self.slots[sid].rings[dci] = Some(ring);
+            if let Some(prev_ring) = self.slots[sid].rings[dci].replace(ring) {
+                arena.free_pages(DmaSlice {
+                    va: prev_ring.va,
+                    pa: prev_ring.pa,
+                    len: DMA_PAGE_SIZE,
+                });
+            }
             add_flags |= 1u32 << dci;
 
             let ctx_idx = 1 + dci;
@@ -1204,5 +1287,113 @@ impl<M: MmioSpace> XhciController<M> {
                 | ((dci as u32) << 16)
                 | ((slot_id as u32) << 24),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use core::cell::RefCell;
+
+    struct FakeXhciMmio {
+        regs: RefCell<Vec<u32>>,
+    }
+
+    impl FakeXhciMmio {
+        fn new() -> Self {
+            let mut regs = vec![0u32; 4096];
+            // CAPLENGTH=0x20, HCIVERSION=0x0120
+            regs[0] = (0x0120u32 << 16) | 0x20;
+            // HCSPARAMS1: MaxSlots=32, MaxPorts=8
+            regs[CAP_HCSPARAMS1 / 4] = (8u32 << 24) | 32;
+            // HCSPARAMS2: 0 scratchpads
+            regs[CAP_HCSPARAMS2 / 4] = 0;
+            // HCCPARAMS1: CSZ=1 (64-byte contexts)
+            regs[CAP_HCCPARAMS1 / 4] = 1 << 2;
+            // DBOFF=0x1000, RTSOFF=0x0800
+            regs[CAP_DBOFF / 4] = 0x1000;
+            regs[CAP_RTSOFF / 4] = 0x0800;
+            Self {
+                regs: RefCell::new(regs),
+            }
+        }
+    }
+
+    impl MmioSpace for FakeXhciMmio {
+        fn read32(&self, off: usize) -> u32 {
+            self.regs.borrow()[off / 4]
+        }
+
+        fn write32(&self, off: usize, val: u32) {
+            let mut r = self.regs.borrow_mut();
+            if off == 0x20 + OP_USBCMD {
+                // HCRST clears immediately; RS clears HCH.
+                let v = val & !USBCMD_HCRST;
+                r[off / 4] = v;
+                let st_idx = (0x20 + OP_USBSTS) / 4;
+                if (v & USBCMD_RS) != 0 {
+                    r[st_idx] &= !USBSTS_HCH;
+                } else {
+                    r[st_idx] |= USBSTS_HCH;
+                }
+            } else {
+                r[off / 4] = val;
+            }
+        }
+    }
+
+    #[test]
+    fn test_dma_arena_and_slot_hotplug_200_cycles() {
+        // Backing 64-page (256 KiB) aligned buffer in heap.
+        let total_pages = 64usize;
+        let mut backing = vec![0u8; (total_pages + 2) * DMA_PAGE_SIZE];
+        let raw_ptr = backing.as_mut_ptr() as usize;
+        let aligned_va = (raw_ptr + DMA_PAGE_SIZE - 1) & !(DMA_PAGE_SIZE - 1);
+        // SAFETY: `aligned_va` is 4 KiB aligned and has `total_pages * 4096` writable bytes inside `backing`.
+        let mut arena = unsafe { DmaArena::new(aligned_va, 0x1000_0000, total_pages * DMA_PAGE_SIZE) };
+        let mmio = FakeXhciMmio::new();
+        let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("init fake xhci");
+        let baseline_used = arena.used_pages();
+        assert_eq!(baseline_used, 5); // DCBAA + cmd + erst + event + input_ctx
+
+        // Simulate 200 plug/unplug cycles across MSC (2 bulk EPs), HID (2 intr EPs), and NIC (3 EPs + RX/TX/INTR DMA).
+        let msc_eps = [
+            XhciEpConfig {
+                dci: 3,
+                ep_type: EP_TYPE_BULK_IN,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+            XhciEpConfig {
+                dci: 4,
+                ep_type: EP_TYPE_BULK_OUT,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+        ];
+        for cycle in 0..200u32 {
+            let slot_id = ((cycle % 8) + 1) as u8;
+            let port = ((cycle % 4) + 1) as u8;
+            hc.submit_address_device(slot_id, port, 3, &mut arena)
+                .expect("address device");
+            hc.submit_configure_endpoints(slot_id, &msc_eps, &mut arena)
+                .expect("configure endpoints");
+            let rx_dma = arena.alloc_pages(8).expect("alloc rx_dma");
+            let tx_dma = arena.alloc_pages(8).expect("alloc tx_dma");
+            assert!(arena.used_pages() > baseline_used);
+
+            let _ = hc.submit_disable_slot(slot_id);
+            hc.reclaim_slot_dma(slot_id, &mut arena);
+            arena.free_pages(rx_dma);
+            arena.free_pages(tx_dma);
+            assert_eq!(
+                arena.used_pages(),
+                baseline_used,
+                "DMA page leak on cycle {cycle}"
+            );
+        }
     }
 }
