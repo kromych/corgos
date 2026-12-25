@@ -7,6 +7,156 @@ pub const FB_BG_RGB: (u8, u8, u8) = (0x10, 0x15, 0x1C);
 pub const FB_FG_RGB: (u8, u8, u8) = (0xE6, 0xED, 0xF3);
 pub const FB_PANIC_RGB: (u8, u8, u8) = (0xFF, 0x55, 0x55);
 
+pub const MAX_FB_COLS: usize = 240;
+pub const MAX_FB_ROWS: usize = 72;
+const CELL_PANIC_BIT: u8 = 0x80;
+
+/// Cached-RAM character cell grid supporting real vertical scrolling and differential VRAM
+/// repainting without ever reading back from uncached framebuffer memory.
+#[derive(Debug)]
+pub struct FbTextGrid {
+    cols: usize,
+    rows: usize,
+    col: usize,
+    row: usize,
+    row_len: [u16; MAX_FB_ROWS],
+    screen_row_len: [u16; MAX_FB_ROWS],
+    cells: [u8; MAX_FB_COLS * MAX_FB_ROWS],
+    screen: [u8; MAX_FB_COLS * MAX_FB_ROWS],
+}
+
+impl FbTextGrid {
+    pub const fn const_empty() -> Self {
+        Self {
+            cols: 80,
+            rows: 25,
+            col: 0,
+            row: 0,
+            row_len: [0; MAX_FB_ROWS],
+            screen_row_len: [0; MAX_FB_ROWS],
+            cells: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
+            screen: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
+        }
+    }
+
+    /// Re-initialize grid geometry in place without staging the backing buffer on the stack.
+    pub fn reset(&mut self, cols: usize, rows: usize) {
+        self.cols = cols.clamp(1, MAX_FB_COLS);
+        self.rows = rows.clamp(1, MAX_FB_ROWS);
+        self.col = 0;
+        self.row = 0;
+        self.row_len.fill(0);
+        self.screen_row_len.fill(0);
+        self.cells.fill(b' ');
+        self.screen.fill(b' ');
+    }
+
+    fn scroll_up(&mut self) {
+        if self.rows <= 1 {
+            self.cells[..self.cols].fill(b' ');
+            self.row_len[0] = 0;
+            self.row = 0;
+            return;
+        }
+        let stride = MAX_FB_COLS;
+        for r in 0..(self.rows - 1) {
+            let dst_off = r * stride;
+            let src_off = (r + 1) * stride;
+            let copy_len = (self.row_len[r] as usize).max(self.row_len[r + 1] as usize).min(self.cols);
+            if copy_len > 0 {
+                self.cells.copy_within(src_off..src_off + copy_len, dst_off);
+            }
+            self.row_len[r] = self.row_len[r + 1];
+        }
+        let last = self.rows - 1;
+        let last_off = last * stride;
+        let clear_len = (self.row_len[last] as usize).min(self.cols);
+        if clear_len > 0 {
+            self.cells[last_off..last_off + clear_len].fill(b' ');
+        }
+        self.row_len[last] = 0;
+        self.row = last;
+    }
+
+    fn newline(&mut self) {
+        self.col = 0;
+        if self.row + 1 < self.rows {
+            self.row += 1;
+        } else {
+            self.scroll_up();
+        }
+    }
+
+    fn put_cell(&mut self, col: usize, row: usize, ch: u8, panic_color: bool) {
+        if col >= self.cols || row >= self.rows {
+            return;
+        }
+        let encoded = (ch & 0x7F) | if panic_color { CELL_PANIC_BIT } else { 0 };
+        self.cells[row * MAX_FB_COLS + col] = encoded;
+        let next_len = (col + 1) as u16;
+        if next_len > self.row_len[row] {
+            self.row_len[row] = next_len;
+        }
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8], panic_color: bool) {
+        for &b in bytes {
+            match b {
+                b'\n' => self.newline(),
+                b'\r' => self.col = 0,
+                0x08 => {
+                    if self.col > 0 {
+                        self.col -= 1;
+                        self.put_cell(self.col, self.row, b' ', false);
+                    }
+                }
+                b'\t' => {
+                    let next = ((self.col + 4) & !3).min(self.cols);
+                    while self.col < next {
+                        self.put_cell(self.col, self.row, b' ', panic_color);
+                        self.col += 1;
+                    }
+                }
+                0x20..=0x7E => {
+                    if self.col >= self.cols {
+                        self.newline();
+                    }
+                    self.put_cell(self.col, self.row, b, panic_color);
+                    self.col += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Emit `(col, row, ascii_byte, is_panic)` strictly for cells that changed since the last flush.
+    pub fn flush_diff(&mut self, mut draw_cell: impl FnMut(usize, usize, u8, bool)) {
+        for r in 0..self.rows {
+            let span = (self.row_len[r] as usize)
+                .max(self.screen_row_len[r] as usize)
+                .min(self.cols);
+            let base = r * MAX_FB_COLS;
+            for c in 0..span {
+                let idx = base + c;
+                let v = self.cells[idx];
+                if v != self.screen[idx] {
+                    self.screen[idx] = v;
+                    draw_cell(c, r, v & 0x7F, (v & CELL_PANIC_BIT) != 0);
+                }
+            }
+            self.screen_row_len[r] = self.row_len[r];
+        }
+    }
+
+    pub fn cell_at(&self, col: usize, row: usize) -> u8 {
+        if col < self.cols && row < self.rows {
+            self.cells[row * MAX_FB_COLS + col] & 0x7F
+        } else {
+            b' '
+        }
+    }
+}
+
 /// Compute rectangular `(scale_x, scale_y)` pixel multipliers for the 8x8 bitmap font so
 /// glyphs maintain classic 1:2 monospace proportions (like 8x16 / 16x32 HiDPI terminal fonts)
 /// rather than wide square blocks.
@@ -309,5 +459,35 @@ mod tests {
         let cx = (wm.x0 + wm.x1) / 2;
         let cy = (wm.y0 + wm.y1) / 2;
         assert_ne!(wm.bg_pixel(cx, cy), wm.bg_packed);
+    }
+
+    #[test]
+    fn text_grid_scrolls_vertically_and_diffs_minimally() {
+        let mut g = FbTextGrid::const_empty();
+        g.reset(10, 3);
+        g.write_bytes(b"line0\nline1\nline2\n", false);
+        assert_eq!(g.cell_at(4, 0), b'1');
+        assert_eq!(g.cell_at(4, 1), b'2');
+        assert_eq!(g.cell_at(0, 2), b' ');
+        g.write_bytes(b"line3\nline4", true);
+        assert_eq!(g.cell_at(4, 0), b'2');
+        assert_eq!(g.cell_at(4, 1), b'3');
+        assert_eq!(g.cell_at(4, 2), b'4');
+
+        let mut drawn = 0usize;
+        let mut saw_panic = false;
+        g.flush_diff(|_, _, _, is_panic| {
+            drawn += 1;
+            if is_panic {
+                saw_panic = true;
+            }
+        });
+        assert_eq!(drawn, 15); // only 3 rows x 5 chars, trailing spaces skipped
+        assert!(saw_panic);
+
+        // Second flush with no writes draws zero cells.
+        let mut second = 0usize;
+        g.flush_diff(|_, _, _, _| second += 1);
+        assert_eq!(second, 0);
     }
 }

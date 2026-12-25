@@ -5,14 +5,14 @@
 //!
 //! When `LogDevice::Fb` is configured, clears the firmware splash screen via GOP Blt and
 //! direct pixel writes, renders an alpha-blended Blue Merle Cardigan Welsh Corgi watermark,
-//! and draws crisp 1:2 aspect-ratio monospace text across `ExitBootServices` until handoff.
+//! and draws scrolling 1:2 aspect-ratio monospace text across `ExitBootServices` until handoff.
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use corgos_abi::fbcon::{
-    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FB_BG_RGB, FB_FG_RGB,
-    FONT_8X8,
+    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbTextGrid, FB_BG_RGB,
+    FB_FG_RGB, FONT_8X8, MAX_FB_COLS, MAX_FB_ROWS,
 };
 use log::LevelFilter;
 use poll_uart::BaudDivisor;
@@ -26,6 +26,7 @@ use uefi::system;
 
 static BOOT_SERVICES_ACTIVE: AtomicBool = AtomicBool::new(true);
 static GOP_FB: Mutex<Option<GopFbWriter>> = Mutex::new(None);
+static GOP_GRID: Mutex<FbTextGrid> = Mutex::new(FbTextGrid::const_empty());
 
 pub const MAX_REVISION_SIZE: usize = 64;
 
@@ -107,40 +108,29 @@ pub struct GopFbWriter {
     sy: usize,
     cell_w: usize,
     cell_h: usize,
-    cols: usize,
-    rows: usize,
-    col: usize,
-    row: usize,
-    dirty_cols: [u16; 128],
     wm: CorgiWatermark,
 }
 
 impl GopFbWriter {
-    fn clear_pixel_rows(&self, y0: usize, y1: usize, max_px_x: usize) {
-        let px_w = max_px_x.min(self.width);
-        let y_end = y1.min(self.height);
-        if px_w == 0 || y0 >= y_end {
-            return;
-        }
+    fn clear_all(&self) {
         let bg = self.wm.bg_packed;
         let pair = (bg as u64) | ((bg as u64) << 32);
-        let hits_wm = self.wm.row_intersects(y0, y_end);
-        for y in y0..y_end {
+        let pairs = self.width / 2;
+        for y in 0..self.height {
             let row_ptr = (self.base as *mut u32).wrapping_add(y * self.stride);
-            if !hits_wm || y < self.wm.y0 || y >= self.wm.y1 {
-                let pairs = px_w / 2;
+            if y < self.wm.y0 || y >= self.wm.y1 {
                 let row64 = row_ptr as *mut u64;
                 for i in 0..pairs {
                     // SAFETY: `y < self.height` and `2*i + 1 < self.width <= self.stride` lie
                     // inside the UEFI GOP linear framebuffer.
                     unsafe { core::ptr::write_volatile(row64.add(i), pair) };
                 }
-                if (px_w & 1) != 0 {
-                    // SAFETY: `px_w - 1 < self.width <= self.stride` lies inside the GOP framebuffer.
-                    unsafe { core::ptr::write_volatile(row_ptr.add(px_w - 1), bg) };
+                if (self.width & 1) != 0 {
+                    // SAFETY: `self.width - 1 < self.stride` lies inside the GOP framebuffer.
+                    unsafe { core::ptr::write_volatile(row_ptr.add(self.width - 1), bg) };
                 }
             } else {
-                for x in 0..px_w {
+                for x in 0..self.width {
                     let c = self.wm.bg_pixel(x, y);
                     // SAFETY: `y < self.height` and `x < self.width <= self.stride` lie inside GOP.
                     unsafe { core::ptr::write_volatile(row_ptr.add(x), c) };
@@ -149,32 +139,67 @@ impl GopFbWriter {
         }
     }
 
-    fn clear_all(&mut self) {
-        self.clear_pixel_rows(0, self.height, self.width);
-        self.dirty_cols.fill(0);
-        self.col = 0;
-        self.row = 0;
-    }
-
     fn draw_glyph(&self, col: usize, row: usize, ch: u8) {
         let idx = if (0x20..=0x7E).contains(&ch) {
             (ch - 0x20) as usize
         } else {
             0
         };
-        let glyph = FONT_8X8[idx];
         let x0 = col * self.cell_w;
         let y0 = row * self.cell_h;
-        if x0 + 8 * self.sx > self.width || y0 + 8 * self.sy > self.height {
+        let gw = 8 * self.sx;
+        let gh = 8 * self.sy;
+        if x0 + gw > self.width || y0 + gh > self.height {
             return;
         }
-        let in_wm = self.wm.row_intersects(y0, y0 + 8 * self.sy)
-            && (x0 + 8 * self.sx) > self.wm.x0
-            && x0 < self.wm.x1;
+        let in_wm =
+            self.wm.row_intersects(y0, y0 + gh) && (x0 + gw) > self.wm.x0 && x0 < self.wm.x1;
+        if idx == 0 && !in_wm {
+            let bg = self.wm.bg_packed;
+            let pair = (bg as u64) | ((bg as u64) << 32);
+            let pairs = gw / 2;
+            for py in y0..(y0 + gh) {
+                let row_ptr = (self.base as *mut u32).wrapping_add(py * self.stride + x0);
+                if (row_ptr as usize & 7) == 0 {
+                    let row64 = row_ptr as *mut u64;
+                    for i in 0..pairs {
+                        // SAFETY: `row_ptr` is 8-byte aligned and `x0 + gw <= width <= stride`, `py < height`.
+                        unsafe { core::ptr::write_volatile(row64.add(i), pair) };
+                    }
+                    if (gw & 1) != 0 {
+                        // SAFETY: `x0 + gw - 1 < width <= stride` verified above.
+                        unsafe { core::ptr::write_volatile(row_ptr.add(gw - 1), bg) };
+                    }
+                } else {
+                    for ox in 0..gw {
+                        // SAFETY: `x0 + ox < width <= stride` and `py < height` verified above.
+                        unsafe { core::ptr::write_volatile(row_ptr.add(ox), bg) };
+                    }
+                }
+            }
+            return;
+        }
+        let glyph = FONT_8X8[idx];
         for (gy, &bits) in glyph.iter().enumerate() {
             for dy in 0..self.sy {
                 let py = y0 + gy * self.sy + dy;
                 let row_ptr = (self.base as *mut u32).wrapping_add(py * self.stride + x0);
+                if self.sx == 2 && !in_wm && (row_ptr as usize & 7) == 0 {
+                    let row64 = row_ptr as *mut u64;
+                    let fg_pair = (self.fg as u64) | ((self.fg as u64) << 32);
+                    let bg_pair = (self.wm.bg_packed as u64) | ((self.wm.bg_packed as u64) << 32);
+                    for gx in 0..8 {
+                        let p = if (bits & (0x80 >> gx)) != 0 {
+                            fg_pair
+                        } else {
+                            bg_pair
+                        };
+                        // SAFETY: `x0 + 16 <= width <= stride` and `py < height` verified above;
+                        // `x0 = col * 18` is even, so `row64.add(gx)` is 8-byte aligned on even strides.
+                        unsafe { core::ptr::write_volatile(row64.add(gx), p) };
+                    }
+                    continue;
+                }
                 for gx in 0..8 {
                     let lit = (bits & (0x80 >> gx)) != 0;
                     for dx in 0..self.sx {
@@ -195,38 +220,10 @@ impl GopFbWriter {
         }
     }
 
-    fn newline(&mut self) {
-        self.col = 0;
-        self.row += 1;
-        if self.row >= self.rows {
-            self.row = 0;
-        }
-        let d = self.dirty_cols[self.row.min(127)] as usize;
-        if d > 0 {
-            let y0 = self.row * self.cell_h;
-            self.clear_pixel_rows(y0, y0 + self.cell_h, d * self.cell_w);
-            self.dirty_cols[self.row.min(127)] = 0;
-        }
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            match b {
-                b'\n' => self.newline(),
-                b'\r' => self.col = 0,
-                0x20..=0x7E => {
-                    if self.col >= self.cols {
-                        self.newline();
-                    }
-                    self.draw_glyph(self.col, self.row, b);
-                    self.col += 1;
-                    let slot = &mut self.dirty_cols[self.row.min(127)];
-                    if (self.col as u16) > *slot {
-                        *slot = self.col as u16;
-                    }
-                }
-                _ => {}
-            }
+    fn write_bytes(&self, bytes: &[u8]) {
+        if let Some(mut grid) = GOP_GRID.try_lock() {
+            grid.write_bytes(bytes, false);
+            grid.flush_diff(|c, r, ch, _| self.draw_glyph(c, r, ch));
         }
     }
 }
@@ -261,7 +258,6 @@ fn try_open_gop_fb() -> Option<GopFbWriter> {
     };
     let (w, h) = info.resolution();
     let stride = info.stride();
-    // Clear any firmware BGRT splash logo via GOP hardware Blt before drawing our watermark.
     let (br, bg, bb) = FB_BG_RGB;
     let _ = gop.blt(BltOp::VideoFill {
         color: BltPixel::new(br, bg, bb),
@@ -275,10 +271,10 @@ fn try_open_gop_fb() -> Option<GopFbWriter> {
     }
     let (sx, sy) = fb_scale_for_resolution(w as u32, h as u32);
     let (cell_w, cell_h) = fb_cell_size(sx, sy);
-    let cols = (w / cell_w).max(1);
-    let rows = (h / cell_h).max(1);
+    let cols = (w / cell_w).clamp(1, MAX_FB_COLS);
+    let rows = (h / cell_h).clamp(1, MAX_FB_ROWS);
     let (fr, fg, fb_c) = FB_FG_RGB;
-    let mut writer = GopFbWriter {
+    let writer = GopFbWriter {
         base,
         width: w,
         height: h,
@@ -288,13 +284,9 @@ fn try_open_gop_fb() -> Option<GopFbWriter> {
         sy,
         cell_w,
         cell_h,
-        cols,
-        rows,
-        col: 0,
-        row: 0,
-        dirty_cols: [0; 128],
         wm: CorgiWatermark::new(w, h, is_bgr),
     };
+    GOP_GRID.lock().reset(cols, rows);
     writer.clear_all();
     Some(writer)
 }

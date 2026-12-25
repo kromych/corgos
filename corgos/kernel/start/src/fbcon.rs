@@ -1,14 +1,14 @@
-//! UEFI GOP linear framebuffer console with 1:2 HiDPI typography and Cardigan Corgi watermark.
+//! UEFI GOP linear framebuffer console with 1:2 HiDPI typography, real vertical scrolling,
+//! and a stationary centered Blue Merle Cardigan Welsh Corgi watermark.
 //!
-//! Renders early boot logs, userspace `SYS_DEBUG_WRITE` output, and fatal kernel panics
-//! directly into the UEFI-configured 32-bit RGBX/BGRX framebuffer mapped under `KERNEL_MMIO_BASE`.
-//! Preserves the centered alpha-blended Blue Merle Cardigan Welsh Corgi watermark behind text
-//! and uses per-row dirty tracking with 64-bit volatile clears on wraparound.
+//! Maintains a cached-RAM character cell grid (`FB_GRID`) so scrolling shifts lines in RAM
+//! and repaints only changed cells to the framebuffer with 64-bit volatile writes (zero VRAM
+//! readbacks, keeping the centered Cardigan Corgi watermark fixed behind scrolling text).
 
 use corgos_abi::boot::{BootInfo, FB_FMT_BGRX, FB_FMT_RGBX};
 use corgos_abi::fbcon::{
-    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FB_FG_RGB, FB_PANIC_RGB,
-    FONT_8X8,
+    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbTextGrid, FB_FG_RGB,
+    FB_PANIC_RGB, FONT_8X8, MAX_FB_COLS, MAX_FB_ROWS,
 };
 use corgos_abi::vm::KERNEL_MMIO_BASE;
 use spin::Mutex;
@@ -24,42 +24,32 @@ struct FbConsole {
     sy: usize,
     cell_w: usize,
     cell_h: usize,
-    cols: usize,
-    rows: usize,
-    col: usize,
-    row: usize,
-    dirty_cols: [u16; 128],
     wm: CorgiWatermark,
 }
 
 static FB: Mutex<Option<FbConsole>> = Mutex::new(None);
+static FB_GRID: Mutex<FbTextGrid> = Mutex::new(FbTextGrid::const_empty());
 
 impl FbConsole {
-    fn clear_pixel_rows(&self, y0: usize, y1: usize, max_px_x: usize) {
-        let px_w = max_px_x.min(self.width);
-        let y_end = y1.min(self.height);
-        if px_w == 0 || y0 >= y_end {
-            return;
-        }
+    fn clear_all(&self) {
         let bg = self.wm.bg_packed;
         let pair = (bg as u64) | ((bg as u64) << 32);
-        let hits_wm = self.wm.row_intersects(y0, y_end);
-        for y in y0..y_end {
+        let pairs = self.width / 2;
+        for y in 0..self.height {
             let row_ptr = (self.va as *mut u32).wrapping_add(y * self.stride);
-            if !hits_wm || y < self.wm.y0 || y >= self.wm.y1 {
-                let pairs = px_w / 2;
+            if y < self.wm.y0 || y >= self.wm.y1 {
                 let row64 = row_ptr as *mut u64;
                 for i in 0..pairs {
                     // SAFETY: `y < self.height` and `2*i + 1 < self.width <= self.stride` lie inside
                     // the validated UEFI GOP framebuffer mapped under `KERNEL_MMIO_BASE`.
                     unsafe { core::ptr::write_volatile(row64.add(i), pair) };
                 }
-                if (px_w & 1) != 0 {
-                    // SAFETY: `px_w - 1 < self.width <= self.stride` lies inside the GOP framebuffer.
-                    unsafe { core::ptr::write_volatile(row_ptr.add(px_w - 1), bg) };
+                if (self.width & 1) != 0 {
+                    // SAFETY: `self.width - 1 < self.stride` lies inside the GOP framebuffer.
+                    unsafe { core::ptr::write_volatile(row_ptr.add(self.width - 1), bg) };
                 }
             } else {
-                for x in 0..px_w {
+                for x in 0..self.width {
                     let c = self.wm.bg_pixel(x, y);
                     // SAFETY: `y < self.height` and `x < self.width <= self.stride` lie inside GOP.
                     unsafe { core::ptr::write_volatile(row_ptr.add(x), c) };
@@ -68,32 +58,72 @@ impl FbConsole {
         }
     }
 
-    fn clear_all(&mut self) {
-        self.clear_pixel_rows(0, self.height, self.width);
-        self.dirty_cols.fill(0);
-        self.col = 0;
-        self.row = 0;
-    }
-
-    fn draw_glyph(&self, col: usize, row: usize, ch: u8, fg: u32) {
+    fn draw_glyph(&self, col: usize, row: usize, ch: u8, panic_color: bool) {
+        let fg = if panic_color {
+            self.fg_panic
+        } else {
+            self.fg_normal
+        };
         let idx = if (0x20..=0x7E).contains(&ch) {
             (ch - 0x20) as usize
         } else {
             0
         };
-        let glyph = FONT_8X8[idx];
         let x0 = col * self.cell_w;
         let y0 = row * self.cell_h;
-        if x0 + 8 * self.sx > self.width || y0 + 8 * self.sy > self.height {
+        let gw = 8 * self.sx;
+        let gh = 8 * self.sy;
+        if x0 + gw > self.width || y0 + gh > self.height {
             return;
         }
-        let in_wm = self.wm.row_intersects(y0, y0 + 8 * self.sy)
-            && (x0 + 8 * self.sx) > self.wm.x0
-            && x0 < self.wm.x1;
+        let in_wm =
+            self.wm.row_intersects(y0, y0 + gh) && (x0 + gw) > self.wm.x0 && x0 < self.wm.x1;
+        if idx == 0 && !in_wm {
+            let bg = self.wm.bg_packed;
+            let pair = (bg as u64) | ((bg as u64) << 32);
+            let pairs = gw / 2;
+            for py in y0..(y0 + gh) {
+                let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                if (row_ptr as usize & 7) == 0 {
+                    let row64 = row_ptr as *mut u64;
+                    for i in 0..pairs {
+                        // SAFETY: `row_ptr` is 8-byte aligned and `x0 + gw <= width <= stride`, `py < height`.
+                        unsafe { core::ptr::write_volatile(row64.add(i), pair) };
+                    }
+                    if (gw & 1) != 0 {
+                        // SAFETY: `x0 + gw - 1 < width <= stride` verified above.
+                        unsafe { core::ptr::write_volatile(row_ptr.add(gw - 1), bg) };
+                    }
+                } else {
+                    for ox in 0..gw {
+                        // SAFETY: `x0 + ox < width <= stride` and `py < height` verified above.
+                        unsafe { core::ptr::write_volatile(row_ptr.add(ox), bg) };
+                    }
+                }
+            }
+            return;
+        }
+        let glyph = FONT_8X8[idx];
         for (gy, &bits) in glyph.iter().enumerate() {
             for dy in 0..self.sy {
                 let py = y0 + gy * self.sy + dy;
                 let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                if self.sx == 2 && !in_wm && (row_ptr as usize & 7) == 0 {
+                    let row64 = row_ptr as *mut u64;
+                    let fg_pair = (fg as u64) | ((fg as u64) << 32);
+                    let bg_pair = (self.wm.bg_packed as u64) | ((self.wm.bg_packed as u64) << 32);
+                    for gx in 0..8 {
+                        let p = if (bits & (0x80 >> gx)) != 0 {
+                            fg_pair
+                        } else {
+                            bg_pair
+                        };
+                        // SAFETY: `x0 + 16 <= width <= stride` and `py < height` verified above;
+                        // `x0 = col * 18` is even, so `row64.add(gx)` stays aligned on even strides.
+                        unsafe { core::ptr::write_volatile(row64.add(gx), p) };
+                    }
+                    continue;
+                }
                 for gx in 0..8 {
                     let lit = (bits & (0x80 >> gx)) != 0;
                     for dx in 0..self.sx {
@@ -110,64 +140,6 @@ impl FbConsole {
                         unsafe { core::ptr::write_volatile(row_ptr.add(ox), color) };
                     }
                 }
-            }
-        }
-    }
-
-    fn mark_dirty(&mut self) {
-        let slot = &mut self.dirty_cols[self.row.min(127)];
-        if (self.col as u16) > *slot {
-            *slot = self.col as u16;
-        }
-    }
-
-    fn newline(&mut self) {
-        self.col = 0;
-        self.row += 1;
-        if self.row >= self.rows {
-            self.row = 0;
-        }
-        let d = self.dirty_cols[self.row.min(127)] as usize;
-        if d > 0 {
-            let y0 = self.row * self.cell_h;
-            self.clear_pixel_rows(y0, y0 + self.cell_h, d * self.cell_w);
-            self.dirty_cols[self.row.min(127)] = 0;
-        }
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8], panic_color: bool) {
-        let fg = if panic_color {
-            self.fg_panic
-        } else {
-            self.fg_normal
-        };
-        for &b in bytes {
-            match b {
-                b'\n' => self.newline(),
-                b'\r' => self.col = 0,
-                0x08 => {
-                    if self.col > 0 {
-                        self.col -= 1;
-                        self.draw_glyph(self.col, self.row, b' ', fg);
-                    }
-                }
-                b'\t' => {
-                    let next = (self.col + 4) & !3;
-                    while self.col < next && self.col < self.cols {
-                        self.draw_glyph(self.col, self.row, b' ', fg);
-                        self.col += 1;
-                        self.mark_dirty();
-                    }
-                }
-                0x20..=0x7E => {
-                    if self.col >= self.cols {
-                        self.newline();
-                    }
-                    self.draw_glyph(self.col, self.row, b, fg);
-                    self.col += 1;
-                    self.mark_dirty();
-                }
-                _ => {}
             }
         }
     }
@@ -199,11 +171,11 @@ pub fn init(boot_info: &BootInfo) {
     let is_bgr = boot_info.fb_pixel_format == FB_FMT_BGRX;
     let (sx, sy) = fb_scale_for_resolution(boot_info.fb_width, boot_info.fb_height);
     let (cell_w, cell_h) = fb_cell_size(sx, sy);
-    let cols = (width / cell_w).max(1);
-    let rows = (height / cell_h).max(1);
+    let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
+    let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
     let (nr, ng, nb) = FB_FG_RGB;
     let (pr, pg, pb) = FB_PANIC_RGB;
-    let mut con = FbConsole {
+    let con = FbConsole {
         va: KERNEL_MMIO_BASE + boot_info.fb_phys,
         width,
         height,
@@ -214,29 +186,28 @@ pub fn init(boot_info: &BootInfo) {
         sy,
         cell_w,
         cell_h,
-        cols,
-        rows,
-        col: 0,
-        row: 0,
-        dirty_cols: [0; 128],
         wm: CorgiWatermark::new(width, height, is_bgr),
     };
+    FB_GRID.lock().reset(cols, rows);
     con.clear_all();
     *FB.lock() = Some(con);
 }
 
-pub fn write_bytes(bytes: &[u8]) {
-    if let Some(mut guard) = FB.try_lock() {
-        if let Some(ref mut fb) = *guard {
-            fb.write_bytes(bytes, false);
+fn write_impl(bytes: &[u8], panic_color: bool) {
+    if let Some(fb_guard) = FB.try_lock() {
+        if let Some(ref fb) = *fb_guard {
+            if let Some(mut grid) = FB_GRID.try_lock() {
+                grid.write_bytes(bytes, panic_color);
+                grid.flush_diff(|c, r, ch, is_panic| fb.draw_glyph(c, r, ch, is_panic));
+            }
         }
     }
 }
 
+pub fn write_bytes(bytes: &[u8]) {
+    write_impl(bytes, false);
+}
+
 pub fn write_panic_str(s: &str) {
-    if let Some(mut guard) = FB.try_lock() {
-        if let Some(ref mut fb) = *guard {
-            fb.write_bytes(s.as_bytes(), true);
-        }
-    }
+    write_impl(s.as_bytes(), true);
 }
