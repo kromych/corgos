@@ -31,6 +31,23 @@ pub struct DisplayMode {
 }
 
 impl DisplayMode {
+/// Standard CTA 3840x2160@30 Hz (297.0 MHz) timing.
+    pub const MODE_3840X2160_30: Self = Self {
+        width: 3840,
+        height: 2160,
+        pixel_clock_khz: 297_000,
+        hsync_start: 4016,
+        hsync_end: 4104,
+        htotal: 4400,
+        vsync_start: 2168,
+        vsync_end: 2178,
+        vtotal: 2250,
+        hsync_pos: true,
+        vsync_pos: true,
+        refresh_hz: 30,
+        preferred: false,
+    };
+
     /// Standard VESA/CTA 1920x1080@60 Hz (148.5 MHz) timing.
     pub const MODE_1920X1080_60: Self = Self {
         width: 1920,
@@ -292,9 +309,76 @@ pub fn parse_edid(block: &[u8]) -> Option<ParsedEdid> {
     })
 }
 
+/// Append progressive Detailed Timing Descriptors and common CTA VIC modes from a
+/// 128-byte CEA-861 extension block (`tag == 0x02`) into `modes`.
+pub fn parse_cea_extension(ext: &[u8], modes: &mut Vec<DisplayMode>) {
+    if ext.len() < EDID_BLOCK_LEN || ext[0] != 0x02 {
+        return;
+    }
+    let sum = ext[..EDID_BLOCK_LEN]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if sum != 0 {
+        return;
+    }
+    let dtd_start = ext[2] as usize;
+    // Parse CEA-861 Data Block Collection (Video Data Block VICs) in `ext[4..dtd_start]`.
+    if (4..=127).contains(&dtd_start) {
+        let mut pos = 4usize;
+        while pos < dtd_start {
+            let hdr = ext[pos];
+            let tag = (hdr >> 5) & 0x07;
+            let len = (hdr & 0x1F) as usize;
+            pos += 1;
+            if pos + len > dtd_start {
+                break;
+            }
+            if tag == 2 {
+                // Video Data Block: each byte encodes 7-bit VIC.
+                for &b in &ext[pos..pos + len] {
+                    let vic = b & 0x7F;
+                    let candidate = match vic {
+                        16 => Some(DisplayMode::MODE_1920X1080_60),
+                        4 => Some(DisplayMode::MODE_1280X720_60),
+                        95 => Some(DisplayMode::MODE_3840X2160_30),
+                        _ => None,
+                    };
+                    if let Some(m) = candidate {
+                        if !modes
+                            .iter()
+                            .any(|e| e.width == m.width && e.height == m.height && e.refresh_hz == m.refresh_hz)
+                        {
+                            modes.push(m);
+                        }
+                    }
+                }
+            }
+            pos += len;
+        }
+        // Parse CEA-861 Detailed Timing Descriptors starting at `dtd_start`.
+        let mut off = dtd_start;
+        while off + 18 <= 127 {
+            let desc = &ext[off..off + 18];
+            if desc[0] == 0 && desc[1] == 0 {
+                break;
+            }
+            if let Some(m) = parse_dtd(desc, false) {
+                if !modes
+                    .iter()
+                    .any(|e| e.width == m.width && e.height == m.height && e.refresh_hz == m.refresh_hz)
+                {
+                    modes.push(m);
+                }
+            }
+            off += 18;
+        }
+    }
+}
+
 /// Select the best progressive display mode within `max_pixel_clock_khz` and `max_fb_bytes`.
-/// Prefers the EDID preferred DTD when supported; otherwise picks the highest-resolution
-/// mode that fits, falling back to `1920x1080@60` or `1280x720@60` if needed.
+/// Prefers `>= 50 Hz` modes matching the monitor's native orientation (preventing Picture-by-Picture
+/// split-screen portrait DTDs like `1920x2160` from overriding `1920x1080` on landscape 4K monitors)
+/// over 30 Hz fallbacks so interactive desktop usage stays smooth.
 pub fn select_best_mode(
     modes: &[DisplayMode],
     max_pixel_clock_khz: u32,
@@ -306,15 +390,50 @@ pub fn select_best_mode(
             && m.fb_bytes() <= max_fb_bytes
             && (24..=120).contains(&m.refresh_hz)
     };
-    if let Some(pref) = modes.iter().find(|m| m.preferred && fits(m)) {
+    let prefer_landscape = modes
+        .iter()
+        .find(|m| m.preferred)
+        .is_none_or(|m| m.width >= m.height);
+    let orient_ok = |m: &DisplayMode| -> bool {
+        if prefer_landscape {
+            m.width >= m.height
+        } else {
+            true
+        }
+    };
+    if let Some(pref) = modes
+        .iter()
+        .find(|m| m.preferred && m.refresh_hz >= 50 && fits(m))
+    {
         return *pref;
     }
-    if let Some(best) = modes
+    if let Some(best_smooth_orient) = modes
+        .iter()
+        .filter(|m| m.refresh_hz >= 50 && orient_ok(m) && fits(m))
+        .max_by_key(|m| ((m.width as u64) * (m.height as u64), m.refresh_hz))
+    {
+        return *best_smooth_orient;
+    }
+    if let Some(best_orient) = modes
+        .iter()
+        .filter(|m| orient_ok(m) && fits(m))
+        .max_by_key(|m| ((m.width as u64) * (m.height as u64), m.refresh_hz))
+    {
+        return *best_orient;
+    }
+    if let Some(best_smooth) = modes
+        .iter()
+        .filter(|m| m.refresh_hz >= 50 && fits(m))
+        .max_by_key(|m| ((m.width as u64) * (m.height as u64), m.refresh_hz))
+    {
+        return *best_smooth;
+    }
+    if let Some(best_any) = modes
         .iter()
         .filter(|m| fits(m))
         .max_by_key(|m| ((m.width as u64) * (m.height as u64), m.refresh_hz))
     {
-        return *best;
+        return *best_any;
     }
     for fallback in [
         DisplayMode::MODE_1920X1080_60,
@@ -437,5 +556,48 @@ mod tests {
         let mut bad = raw_1080p;
         bad[127] ^= 0x01;
         assert!(parse_edid(&bad).is_none());
+    }
+
+    #[test]
+    fn test_landscape_4k_rejects_portrait_pbp_1920x2160() {
+        let mode_4k_60 = DisplayMode {
+            width: 3840,
+            height: 2160,
+            pixel_clock_khz: 533_250,
+            hsync_start: 3888,
+            hsync_end: 3920,
+            htotal: 4000,
+            vsync_start: 2163,
+            vsync_end: 2168,
+            vtotal: 2222,
+            hsync_pos: true,
+            vsync_pos: false,
+            refresh_hz: 60,
+            preferred: true,
+        };
+        let mode_pbp_portrait = DisplayMode {
+            width: 1920,
+            height: 2160,
+            pixel_clock_khz: 277_250,
+            hsync_start: 1968,
+            hsync_end: 2000,
+            htotal: 2080,
+            vsync_start: 2163,
+            vsync_end: 2168,
+            vtotal: 2222,
+            hsync_pos: true,
+            vsync_pos: false,
+            refresh_hz: 60,
+            preferred: false,
+        };
+        let modes = [
+            mode_4k_60,
+            mode_pbp_portrait,
+            DisplayMode::MODE_3840X2160_30,
+            DisplayMode::MODE_1920X1080_60,
+        ];
+        // Under 2-lane HBR2 (~352 MHz pixel clock cap), skip 1920x2160 portrait PBP and pick 1080p60.
+        let sel = select_best_mode(&modes, 352_941, 32 * 1024 * 1024);
+        assert_eq!((sel.width, sel.height, sel.refresh_hz), (1920, 1080, 60));
     }
 }

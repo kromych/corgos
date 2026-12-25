@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS};
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_DELETE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS};
 use corgos_abi::vm::VmPerms;
@@ -59,8 +59,8 @@ use corgos_gfx::wayland::{
 };
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, SLOT_FB_MMIO, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
+    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_FB_MMIO, SLOT_HW_IRQ,
+    SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -687,6 +687,7 @@ struct ServerState {
     internal_fb_phys: u64,
     internal_fb_va: u64,
     force_internal: bool,
+    has_vfs: bool,
     input_ring: Option<InputShmRing>,
     intel: Option<IntelBackend>,
     comp: Compositor,
@@ -821,13 +822,14 @@ impl ServerState {
         self.composite_and_present();
     }
 
-    fn switch_to_external(&mut self, sink: ProbedSink) -> Result<(), &'static str> {
+    fn switch_to_external(&mut self, sink: ProbedSink) -> Result<(), String> {
         let ext_bytes = sink.mode.fb_bytes();
         let ext_pages = ext_bytes.div_ceil(4096) as usize;
         if ext_pages == 0 || ext_pages > 8192 {
-            return Err("external mode exceeds 32 MiB framebuffer limit");
+            return Err(String::from("external mode exceeds 32 MiB framebuffer limit"));
         }
-        let (fb_cap, fb_phys) = sys::dma_alloc(ext_pages).map_err(|_| "external dma_alloc failed")?;
+        let (fb_cap, fb_phys) = sys::dma_alloc(ext_pages)
+            .map_err(|_| String::from("external dma_alloc failed"))?;
         let fb_va = heap::reserve_va_range((ext_pages * 4096) as u64);
         if sys::vm_map(
             CAP_SELF_ASPACE,
@@ -839,7 +841,7 @@ impl ServerState {
         .is_err()
         {
             let _ = sys::cap_delete(fb_cap);
-            return Err("external fb vm_map failed");
+            return Err(String::from("external fb vm_map failed"));
         }
 
         let enabled = if let Some(ref mut ig) = self.intel {
@@ -858,13 +860,16 @@ impl ServerState {
                 &mut delay,
             )
         } else {
-            None
+            Err(String::from("no Intel GPU backend"))
         };
 
-        let Some(active) = enabled else {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, fb_va, ext_pages as u64);
-            let _ = sys::cap_delete(fb_cap);
-            return Err("external link training or PLL lock failed");
+        let active = match enabled {
+            Ok(a) => a,
+            Err(reason) => {
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, fb_va, ext_pages as u64);
+                let _ = sys::cap_delete(fb_cap);
+                return Err(reason);
+            }
         };
 
         let new_geom = DisplayGeometry::new(
@@ -1007,7 +1012,13 @@ impl ServerState {
     fn rescan_outputs(&mut self, force_external: bool) -> String {
         let probed = if let Some(ref mut ig) = self.intel {
             let mut delay = delay_us_sleep;
-            probe_external_sink(&mut ig.mmio, ig.disp.gpu.gen, MAX_EXT_FB_BYTES, &mut delay)
+            probe_external_sink(
+                &mut ig.mmio,
+                ig.disp.gpu.gen,
+                MAX_EXT_FB_BYTES,
+                true,
+                &mut delay,
+            )
         } else {
             return String::from("No Intel Gen9/Gen9LP hardware GPU detected (GOP/virtual display).");
         };
@@ -1575,6 +1586,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         internal_fb_phys: info.fb_phys,
         internal_fb_va: fb_va,
         force_internal: false,
+        has_vfs: (cfg.hw_present & 16) != 0,
         input_ring,
         intel,
         comp,
@@ -1658,9 +1670,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
                 if hpd_mask != 0 {
                     // Debounce cable plug/unplug and USB-C PD Alt Mode negotiation before probing.
-                    sys::thread_sleep_ns(150_000_000);
+                    sys::thread_sleep_ns(300_000_000);
                     uprintln!("[gfxd] Hotplug interrupt mask={:#x}; rescanning outputs", hpd_mask);
-                    let _ = state.rescan_outputs(false);
+                    for attempt in 0..3u32 {
+                        let _ = state.rescan_outputs(false);
+                        let ext_on = state
+                            .intel
+                            .as_ref()
+                            .is_some_and(|ig| ig.ext_active.is_some());
+                        let hpd_still_high = state
+                            .intel
+                            .as_ref()
+                            .is_some_and(|ig| read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen) != 0);
+                        if ext_on || !hpd_still_high || attempt == 2 {
+                            break;
+                        }
+                        sys::thread_sleep_ns(200_000_000);
+                    }
                 }
             }
         }
@@ -1673,13 +1699,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let mut moved = false;
                     let mut emergency_release = false;
                     while let Some(ev) = ring.pop() {
-                        if ev.kind == INPUT_KEY
-                            && ev.is_pressed()
-                            && ev.code == KEY_BS
-                            && ev.ctrl()
-                            && ev.alt()
-                        {
-                            emergency_release = true;
+                        if ev.kind == INPUT_KEY && ev.is_pressed() && ev.ctrl() && ev.alt() {
+                            if ev.code == KEY_DELETE {
+                                if state.display_acquired {
+                                    state.release_display();
+                                }
+                                emergency_sync_and_reboot(state.has_vfs);
+                            }
+                            if ev.code == KEY_BS {
+                                emergency_release = true;
+                            }
                         }
                         if state.comp.push_input(ev) {
                             moved = true;

@@ -19,13 +19,16 @@
 #![forbid(unsafe_code)]
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use crate::edid::{parse_edid, select_best_mode, DisplayMode, ParsedEdid, EDID_BLOCK_LEN};
+use crate::edid::{
+    parse_cea_extension, parse_edid, select_best_mode, DisplayMode, ParsedEdid, EDID_BLOCK_LEN,
+};
 use crate::intel_gen9::{
-    encode_ddb, encode_ggtt_pte, pipe_offset, Gen9Mmio, IntelGen, CUR_CTL_BASE,
-    CUR_MODE_DISABLE, GEN9_BAR0_SIZE, GEN9_GGTT_OFFSET, PLANE_BUF_CFG_1_BASE, PLANE_CTL_1_BASE,
-    PLANE_CTL_ENABLE, PLANE_OFFSET_1_BASE, PLANE_POS_1_BASE, PLANE_SIZE_1_BASE,
+    encode_ddb, encode_ggtt_pte, pipe_offset, Gen9Mmio, IntelGen, CUR_BASE_BASE, CUR_BUF_CFG_BASE,
+    CUR_CTL_BASE, CUR_MODE_DISABLE, GEN9_BAR0_SIZE, GEN9_GGTT_OFFSET, PLANE_BUF_CFG_1_BASE,
+    PLANE_CTL_1_BASE, PLANE_CTL_ENABLE, PLANE_OFFSET_1_BASE, PLANE_POS_1_BASE, PLANE_SIZE_1_BASE,
     PLANE_STRIDE_1_BASE, PLANE_SURF_1_BASE, PLANE_WM_1_0_BASE, PIPE_CONF_BASE, PIPE_CONF_ENABLE,
     PIPE_CONF_STATE_ENABLE, PIPE_SRC_BASE,
 };
@@ -63,7 +66,12 @@ pub const PORTC_HPD_STATUS_MASK: u32 = 0x3 << 8;
 pub const HSW_PWR_WELL_CTL2: usize = 0x45404;
 pub const DC_STATE_EN: usize = 0x45504;
 pub const CDCLK_CTL: usize = 0x46000;
+pub const GEN9_CLKGATE_DIS_4: usize = 0x4653C;
+pub const BXT_GMBUS_GATING_DIS: u32 = 1 << 14;
+pub const SOUTH_DSPCLK_GATE_D: usize = 0xC2020;
+pub const PCH_GMBUSUNIT_CLOCK_GATE_DISABLE: u32 = 1 << 31;
 
+pub const PW_IDX_MISC_IO: u32 = 0;
 pub const PW_IDX_DDI_B: u32 = 2;
 pub const PW_IDX_DDI_C: u32 = 3;
 pub const PW_IDX_GLK_AUX_B: u32 = 9;
@@ -87,6 +95,7 @@ pub const GMBUS4: usize = 0xC5110;
 
 const GMBUS_SW_CLR_INT: u32 = 1 << 31;
 const GMBUS_SW_RDY: u32 = 1 << 30;
+const GMBUS_CYCLE_WAIT: u32 = 1 << 25;
 const GMBUS_CYCLE_INDEX: u32 = 2 << 25;
 const GMBUS_CYCLE_STOP: u32 = 4 << 25;
 const GMBUS_HW_WAIT_PHASE: u32 = 1 << 14;
@@ -115,6 +124,7 @@ pub const DP_TP_CTL_BASE: usize = 0x64040;
 pub const DP_TP_STATUS_BASE: usize = 0x64044;
 const DP_TP_CTL_ENABLE: u32 = 1 << 31;
 const DP_TP_CTL_ENHANCED_FRAME: u32 = 1 << 18;
+const DP_TP_CTL_TRAIN_MASK: u32 = 7 << 8;
 const DP_TP_CTL_TRAIN_PAT1: u32 = 0 << 8;
 const DP_TP_CTL_TRAIN_PAT2: u32 = 1 << 8;
 const DP_TP_CTL_TRAIN_IDLE: u32 = 2 << 8;
@@ -136,6 +146,7 @@ pub const BXT_P_CR_GT_DISP_PWRON: usize = 0x138090;
 pub const BXT_PORT_PLL_ENABLE_A: usize = 0x46074;
 const PORT_PLL_ENABLE: u32 = 1 << 31;
 const PORT_PLL_LOCK: u32 = 1 << 30;
+const PORT_PLL_REF_SEL: u32 = 1 << 27;
 const PORT_PLL_POWER_ENABLE: u32 = 1 << 26;
 const PORT_PLL_POWER_STATE: u32 = 1 << 25;
 
@@ -190,17 +201,17 @@ pub const EXT_FB_GGTT_BASE: u32 = 0x0400_0000;
 /// External displays always drive Pipe B (`pipe = 1`), leaving integrated Pipe A intact for restore.
 pub const EXT_PIPE: u8 = 1;
 
-/// Kabylake-U DisplayPort DDI translation table (`_kbl_u_trans_dp` from Intel PRM / i915).
-const KBL_U_TRANS_DP: [(u32, u32, u32); 9] = [
-    (0x0000_201B, 0x0000_00A1, 0), // vswing 0, pre 0
-    (0x0000_5012, 0x0000_0088, 0), // vswing 0, pre 1
-    (0x8000_7011, 0x0000_00CD, 3), // vswing 0, pre 2
-    (0x8000_9010, 0x0000_00C0, 3), // vswing 0, pre 3
-    (0x0000_201B, 0x0000_009D, 0), // vswing 1, pre 0
-    (0x8000_5012, 0x0000_00C0, 3), // vswing 1, pre 1
-    (0x8000_7011, 0x0000_00C0, 3), // vswing 1, pre 2
-    (0x0000_2016, 0x0000_004F, 0), // vswing 2, pre 0
-    (0x8000_5012, 0x0000_00C0, 3), // vswing 2, pre 1
+/// Kaby Lake / Kaby Lake-R (`8086:5917`) DisplayPort DDI translation table (`_kbl_trans_dp`).
+const KBL_TRANS_DP: [(u32, u32, u32); 9] = [
+    (0x0000_2016, 0x0000_00A0, 0), // 0: vswing 0, pre 0
+    (0x0000_5012, 0x0000_009B, 0), // 1: vswing 0, pre 1
+    (0x0000_7011, 0x0000_0088, 0), // 2: vswing 0, pre 2
+    (0x8000_9010, 0x0000_00C0, 1), // 3: vswing 0, pre 3
+    (0x0000_2016, 0x0000_009B, 0), // 4: vswing 1, pre 0
+    (0x0000_5012, 0x0000_0088, 0), // 5: vswing 1, pre 1
+    (0x8000_7011, 0x0000_00C0, 1), // 6: vswing 1, pre 2
+    (0x0000_2016, 0x0000_0097, 0), // 7: vswing 2, pre 0
+    (0x8000_5012, 0x0000_00C0, 1), // 8: vswing 2, pre 1
 ];
 
 /// Broxton / Gemini Lake DPIO TX vswing table for DisplayPort (`_bxt_trans_dp`).
@@ -567,11 +578,100 @@ fn gmbus_wait_flag<M: Gen9Mmio, D: FnMut(u64)>(mmio: &M, flag: u32, delay_us: &m
     false
 }
 
+fn gmbus_wait_idle<M: Gen9Mmio, D: FnMut(u64)>(mmio: &M, delay_us: &mut D) {
+    for _ in 0..200 {
+        if (mmio.read32(GMBUS2) & GMBUS_ACTIVE) == 0 {
+            return;
+        }
+        delay_us(50);
+    }
+}
+
 fn gmbus_reset<M: Gen9Mmio, D: FnMut(u64)>(mmio: &mut M, delay_us: &mut D) {
+    gmbus_wait_idle(mmio, delay_us);
     mmio.write32(GMBUS1, GMBUS_SW_CLR_INT);
     mmio.write32(GMBUS1, 0);
     mmio.write32(GMBUS0, 0);
     delay_us(50);
+}
+
+fn set_gmbus_clock_gating<M: Gen9Mmio>(mmio: &mut M, gen: IntelGen, disable: bool) {
+    if gen == IntelGen::Gen9Lp {
+        let cur = mmio.read32(GEN9_CLKGATE_DIS_4);
+        let next = if disable {
+            cur | BXT_GMBUS_GATING_DIS
+        } else {
+            cur & !BXT_GMBUS_GATING_DIS
+        };
+        mmio.write32(GEN9_CLKGATE_DIS_4, next);
+    } else {
+        let cur = mmio.read32(SOUTH_DSPCLK_GATE_D);
+        let next = if disable {
+            cur | PCH_GMBUSUNIT_CLOCK_GATE_DISABLE
+        } else {
+            cur & !PCH_GMBUSUNIT_CLOCK_GATE_DISABLE
+        };
+        mmio.write32(SOUTH_DSPCLK_GATE_D, next);
+    }
+}
+
+/// Read one 128-byte EDID block over Intel GMBUS I2C (`slave 0x50`, byte `offset`),
+/// following Intel Display WA #0868 and using `GMBUS_CYCLE_INDEX | GMBUS_CYCLE_WAIT`
+/// followed by an explicit `GMBUS_CYCLE_STOP | GMBUS_SW_RDY` cycle.
+pub fn gmbus_read_edid_block<M: Gen9Mmio, D: FnMut(u64)>(
+    mmio: &mut M,
+    gen: IntelGen,
+    pin: u32,
+    offset: u8,
+    delay_us: &mut D,
+) -> Option<[u8; EDID_BLOCK_LEN]> {
+    if !set_power_well(mmio, PW_IDX_PW_2, true, delay_us) {
+        return None;
+    }
+    set_gmbus_clock_gating(mmio, gen, true);
+    mmio.write32(GMBUS4, 0);
+
+    let mut result = None;
+    for _attempt in 0..2 {
+        mmio.write32(GMBUS0, pin & 0x7);
+        // Combined INDEX + WAIT read cycle (Intel GMBUS hardware requires a separate STOP cycle).
+        let cmd = GMBUS_SW_RDY
+            | GMBUS_CYCLE_INDEX
+            | GMBUS_CYCLE_WAIT
+            | ((EDID_BLOCK_LEN as u32) << 16)
+            | ((offset as u32) << 8)
+            | (0x50u32 << 1)
+            | 1; // READ
+        mmio.write32(GMBUS1, cmd);
+
+        let mut edid = [0u8; EDID_BLOCK_LEN];
+        let mut pos = 0usize;
+        let mut ok = true;
+        while pos < EDID_BLOCK_LEN {
+            if !gmbus_wait_flag(mmio, GMBUS_HW_RDY, delay_us) {
+                ok = false;
+                break;
+            }
+            let word = mmio.read32(GMBUS3);
+            let bytes = word.to_le_bytes();
+            let take = (EDID_BLOCK_LEN - pos).min(4);
+            edid[pos..pos + take].copy_from_slice(&bytes[..take]);
+            pos += take;
+        }
+
+        if ok && gmbus_wait_flag(mmio, GMBUS_HW_WAIT_PHASE, delay_us) {
+            mmio.write32(GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
+            gmbus_wait_idle(mmio, delay_us);
+            mmio.write32(GMBUS0, 0);
+            result = Some(edid);
+            break;
+        }
+        gmbus_reset(mmio, delay_us);
+        delay_us(500);
+    }
+
+    set_gmbus_clock_gating(mmio, gen, false);
+    result
 }
 
 /// Read the 128-byte EDID base block over Intel GMBUS I2C (`slave 0x50, offset 0x00`).
@@ -580,48 +680,7 @@ pub fn gmbus_read_edid<M: Gen9Mmio, D: FnMut(u64)>(
     pin: u32,
     delay_us: &mut D,
 ) -> Option<[u8; EDID_BLOCK_LEN]> {
-    // Ensure PW2 is active for GMBUS on Gen9/Gen9LP.
-    if !set_power_well(mmio, PW_IDX_PW_2, true, delay_us) {
-        return None;
-    }
-    mmio.write32(GMBUS4, 0);
-    gmbus_reset(mmio, delay_us);
-    // Select GMBUS pin at 100 kHz.
-    mmio.write32(GMBUS0, pin & 0x7);
-
-    // Issue combined INDEX (offset 0x00) + READ 128 bytes + STOP to I2C address 0x50.
-    let cmd = GMBUS_SW_RDY
-        | GMBUS_CYCLE_INDEX
-        | GMBUS_CYCLE_STOP
-        | ((EDID_BLOCK_LEN as u32) << 16)
-        | (0x50u32 << 1)
-        | 1; // READ
-    mmio.write32(GMBUS1, cmd);
-
-    let mut edid = [0u8; EDID_BLOCK_LEN];
-    let mut pos = 0usize;
-    while pos < EDID_BLOCK_LEN {
-        if !gmbus_wait_flag(mmio, GMBUS_HW_RDY, delay_us) {
-            gmbus_reset(mmio, delay_us);
-            return None;
-        }
-        let word = mmio.read32(GMBUS3);
-        let bytes = word.to_le_bytes();
-        let take = (EDID_BLOCK_LEN - pos).min(4);
-        edid[pos..pos + take].copy_from_slice(&bytes[..take]);
-        pos += take;
-    }
-
-    // Wait briefly for bus idle/stop completion.
-    for _ in 0..100 {
-        let st = mmio.read32(GMBUS2);
-        if (st & GMBUS_ACTIVE) == 0 || (st & GMBUS_HW_WAIT_PHASE) != 0 {
-            break;
-        }
-        delay_us(50);
-    }
-    mmio.write32(GMBUS0, 0);
-    Some(edid)
+    gmbus_read_edid_block(mmio, IntelGen::Gen9Lp, pin, 0, delay_us)
 }
 
 // --- DisplayPort AUX Channel (DPCD & I2C-over-AUX EDID) ---
@@ -778,15 +837,16 @@ pub fn dp_write_dpcd<M: Gen9Mmio, D: FnMut(u64)>(
     dp_aux_xfer(mmio, port, &tx[..4 + data.len()], &mut rx, delay_us).is_some()
 }
 
-/// Read the 128-byte EDID base block over DisplayPort I2C-over-AUX (`slave 0x50`).
-pub fn dp_read_edid_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
+/// Read one 128-byte EDID block over DisplayPort I2C-over-AUX (`slave 0x50`, byte `offset`).
+pub fn dp_read_edid_block_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
     port: DdiPort,
+    offset: u8,
     delay_us: &mut D,
 ) -> Option<[u8; EDID_BLOCK_LEN]> {
     let mut rx = [0u8; 20];
-    // Write offset 0x00 to I2C slave 0x50 with MOT=1 (cmd 0x4 = I2C_WRITE | MOT).
-    let wr_off = [0x40, 0x00, 0x50, 0x00, 0x00];
+    // Write starting byte offset to I2C slave 0x50 with MOT=1 (cmd 0x4 = I2C_WRITE | MOT).
+    let wr_off = [0x40, 0x00, 0x50, 0x00, offset];
     dp_aux_xfer(mmio, port, &wr_off, &mut rx, delay_us)?;
 
     let mut edid = [0u8; EDID_BLOCK_LEN];
@@ -806,6 +866,15 @@ pub fn dp_read_edid_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
     let stop = [0x00, 0x00, 0x50];
     let _ = dp_aux_xfer(mmio, port, &stop, &mut rx, delay_us);
     Some(edid)
+}
+
+/// Read the 128-byte EDID base block over DisplayPort I2C-over-AUX (`slave 0x50`).
+pub fn dp_read_edid_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
+    mmio: &mut M,
+    port: DdiPort,
+    delay_us: &mut D,
+) -> Option<[u8; EDID_BLOCK_LEN]> {
+    dp_read_edid_block_over_aux(mmio, port, 0, delay_us)
 }
 
 // --- GLK/BXT DPIO PHY & PORT_PLL Math and Programming ---
@@ -1048,8 +1117,8 @@ pub fn glk_enable_port_pll<M: Gen9Mmio, D: FnMut(u64)>(
     let base = bxt_phy_base(phy);
     let en_reg = BXT_PORT_PLL_ENABLE_A + port.idx() * 4;
 
-    // Power on GLK PORT_PLL and wait for PORT_PLL_POWER_STATE.
-    let v = mmio.read32(en_reg) | PORT_PLL_POWER_ENABLE;
+    // Select non-SSC 100 MHz reference clock, then power on GLK PORT_PLL.
+    let v = mmio.read32(en_reg) | PORT_PLL_REF_SEL | PORT_PLL_POWER_ENABLE;
     mmio.write32(en_reg, v);
     let mut pw_ok = false;
     for _ in 0..40 {
@@ -1174,10 +1243,11 @@ fn glk_set_tx_signal_levels<M: Gen9Mmio>(
 
 fn glk_set_lane_latency_optim<M: Gen9Mmio>(mmio: &mut M, port: DdiPort, lane_count: u8) {
     let base = bxt_phy_base(port.glk_phy());
+    // Matches i915 `bxt_ddi_phy_calc_lane_lat_optim_mask`: BIT(3)|BIT(2)|BIT(0) for 4 lanes.
     let mask: u8 = match lane_count {
-        1 => 0b0001,
-        2 => 0b0011,
-        _ => 0b1111,
+        1 => 0b0000,
+        2 => 0b0101,
+        _ => 0b1101,
     };
     for lane in 0..4usize {
         let lane_off = (lane >> 1) * 0x200 + (lane & 1) * 0x80;
@@ -1204,6 +1274,14 @@ pub fn skl_enable_dpll1_dp<M: Gen9Mmio, D: FnMut(u64)>(
         540_000 => 0, // DPLL_CTRL1_LINK_RATE_2700
         _ => return false,
     };
+    // Disable DPLL1 first if already running so link rate changes latch reliably.
+    let lcpll = mmio.read32(LCPLL2_CTL);
+    if (lcpll & LCPLL_PLL_ENABLE) != 0 {
+        mmio.write32(LCPLL2_CTL, lcpll & !LCPLL_PLL_ENABLE);
+        let _ = mmio.read32(LCPLL2_CTL);
+        delay_us(50);
+    }
+
     // Configure DPLL1 (slot id = 1, bits 6..11 of DPLL_CTRL1).
     let mut ctrl1 = mmio.read32(DPLL_CTRL1);
     ctrl1 &= !(0x3F << 6);
@@ -1245,33 +1323,39 @@ pub fn skl_disable_dpll1<M: Gen9Mmio>(mmio: &mut M, port: DdiPort) {
     let _ = mmio.read32(LCPLL2_CTL);
 }
 
-fn skl_program_dp_buf_trans<M: Gen9Mmio>(mmio: &mut M, port: DdiPort) {
-    let base = DDI_BUF_TRANS_BASE + port.idx() * 0x60;
-    let mut iboost_max = 0u32;
-    for (i, &(lo, hi, iboost)) in KBL_U_TRANS_DP.iter().enumerate() {
-        mmio.write32(base + i * 8, lo);
-        mmio.write32(base + i * 8 + 4, hi);
-        if iboost > iboost_max {
-            iboost_max = iboost;
-        }
-    }
+fn skl_set_iboost<M: Gen9Mmio>(mmio: &mut M, port: DdiPort, iboost: u32) {
     let p = port.idx() as u32;
     let mut bmu = mmio.read32(DISPIO_CR_TX_BMU_CR0);
-    bmu &= !(1 << (23 + p));
-    bmu &= !(7 << (8 + 3 * p));
-    bmu |= (iboost_max.max(1) & 7) << (8 + 3 * p);
+    bmu &= !((7 << (8 + 3 * p)) | (1 << (23 + p)));
+    if iboost != 0 {
+        bmu |= (iboost & 7) << (8 + 3 * p);
+    } else {
+        bmu |= 1 << (23 + p); // BALANCE_LEG_DISABLE(port)
+    }
     mmio.write32(DISPIO_CR_TX_BMU_CR0, bmu);
+}
+
+fn skl_program_dp_buf_trans<M: Gen9Mmio>(mmio: &mut M, port: DdiPort) {
+    let base = DDI_BUF_TRANS_BASE + port.idx() * 0x60;
+    for (i, &(lo, hi, _iboost)) in KBL_TRANS_DP.iter().enumerate() {
+        mmio.write32(base + i * 8, lo);
+        mmio.write32(base + i * 8 + 4, hi);
+    }
+    skl_set_iboost(mmio, port, KBL_TRANS_DP[0].2);
 }
 
 // --- DisplayPort Bandwidth Selection, M/N Ratio, and Link Training ---
 
-/// Choose the minimum `(link_rate_khz, lane_count)` that carries `mode` at 24 bpp (8b/10b).
-pub fn choose_dp_link_config(mode: &DisplayMode, dpcd: &DpcdCaps) -> Option<(u32, u8)> {
+/// Return all supported `(link_rate_khz, lane_count)` pairs that carry `mode` at 24 bpp,
+/// ordered from lowest link rate / lane count upward so link training can fall back to
+/// higher rates (e.g. HBR2 540 MHz) when a USB-C DP retimer prefers them.
+pub fn choose_dp_link_candidates(mode: &DisplayMode, dpcd: &DpcdCaps) -> Vec<(u32, u8)> {
     // 24 bpp requires `pixel_clock_khz * 3` bytes/s; each DP lane carries `link_rate_khz` bytes/s
     // (10 bits/symbol -> 1 byte/symbol after 8b/10b encoding). Add 2% margin for framing.
     let need_kbps = (mode.pixel_clock_khz as u64) * 3 * 102 / 100;
     let max_rate = dpcd.max_link_rate_khz();
     let max_lanes = dpcd.max_lane_count;
+    let mut out = Vec::new();
     for &rate in &[162_000u32, 270_000, 540_000] {
         if rate > max_rate {
             continue;
@@ -1281,11 +1365,17 @@ pub fn choose_dp_link_config(mode: &DisplayMode, dpcd: &DpcdCaps) -> Option<(u32
                 continue;
             }
             if (rate as u64) * (lanes as u64) >= need_kbps {
-                return Some((rate, lanes));
+                out.push((rate, lanes));
+                break;
             }
         }
     }
-    None
+    out
+}
+
+/// Choose the minimum `(link_rate_khz, lane_count)` that carries `mode` at 24 bpp (8b/10b).
+pub fn choose_dp_link_config(mode: &DisplayMode, dpcd: &DpcdCaps) -> Option<(u32, u8)> {
+    choose_dp_link_candidates(mode, dpcd).into_iter().next()
 }
 
 /// Compute Intel Gen9 DisplayPort `DATA_M1/N1` and `LINK_M1/N1` register values.
@@ -1330,20 +1420,31 @@ fn dp_apply_signal_level<M: Gen9Mmio>(
     lane_count: u8,
     vswing: u8,
     preemph: u8,
+    enable_buf: bool,
 ) {
     let idx = dp_vswing_entry_index(vswing, preemph);
     let buf_reg = DDI_BUF_CTL_BASE + port.idx() * 0x100;
     let width_bits = ((lane_count.saturating_sub(1) as u32) & 0x7) << 1;
+    let en = if enable_buf { DDI_BUF_CTL_ENABLE } else { 0 };
     if gen == IntelGen::Gen9Lp {
         glk_set_tx_signal_levels(mmio, port, BXT_TRANS_DP[idx.min(BXT_TRANS_DP.len() - 1)]);
-        mmio.write32(buf_reg, DDI_BUF_CTL_ENABLE | width_bits);
+        mmio.write32(buf_reg, en | width_bits);
     } else {
-        mmio.write32(
-            buf_reg,
-            DDI_BUF_CTL_ENABLE | ((idx as u32) << 24) | width_bits,
-        );
+        let entry_idx = idx.min(KBL_TRANS_DP.len() - 1);
+        skl_set_iboost(mmio, port, KBL_TRANS_DP[entry_idx].2);
+        mmio.write32(buf_reg, en | ((entry_idx as u32) << 24) | width_bits);
     }
     let _ = mmio.read32(buf_reg);
+}
+
+fn dp_lane_train_byte(vswing: u8, preemph: u8) -> u8 {
+    let max_vs = if vswing >= 2 { 0x04 } else { 0 };
+    let max_pe = if preemph >= 3u8.saturating_sub(vswing) {
+        0x20
+    } else {
+        0
+    };
+    (vswing & 0x3) | max_vs | ((preemph & 0x3) << 3) | max_pe
 }
 
 fn dp_max_requested_levels(status: &[u8; 6], lane_count: u8) -> (u8, u8) {
@@ -1386,7 +1487,7 @@ fn dp_eq_done(status: &[u8; 6], lane_count: u8) -> bool {
     true
 }
 
-/// Run full DisplayPort 1.2 Clock Recovery (TPS1) + Channel Equalization (TPS2/TPS3)
+/// Run full DisplayPort 1.2 Clock Recovery (TPS1) + Channel Equalization (TPS3/TPS2)
 /// link training on `port` and transition `DP_TP_CTL` to normal video mode.
 pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
@@ -1396,13 +1497,14 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
     lane_count: u8,
     dpcd: &DpcdCaps,
     delay_us: &mut D,
-) -> bool {
+) -> Result<(), String> {
     let bw_code: u8 = match link_rate_khz {
         162_000 => 0x06,
         270_000 => 0x0A,
         540_000 => 0x14,
-        _ => return false,
+        _ => return Err(format!("unsupported DP link rate {link_rate_khz}")),
     };
+    let buf_reg = DDI_BUF_CTL_BASE + port.idx() * 0x100;
     let tp_ctl_reg = DP_TP_CTL_BASE + port.idx() * 0x100;
     let tp_st_reg = DP_TP_STATUS_BASE + port.idx() * 0x100;
     let enh_flag = if dpcd.enhanced_frame {
@@ -1411,76 +1513,134 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
         0
     };
 
+    // 1. Program DDI buffer translation table and initial signal level (0, 0).
     if gen != IntelGen::Gen9Lp {
         skl_program_dp_buf_trans(mmio, port);
     } else {
         glk_set_lane_latency_optim(mmio, port, lane_count);
     }
+    dp_apply_signal_level(mmio, gen, port, lane_count, 0, 0, false);
 
-    // Wake sink to D0 and program link rate / lane count / 8b10b coding.
+    // 2. Wake sink to D0.
     let _ = dp_write_dpcd(mmio, port, 0x00600, &[0x01], delay_us);
     delay_us(1_000);
+
+    // 3. Prepare link retrain (`intel_ddi_prepare_link_retrain`): disable active TP/DDI first,
+    //    enable DP_TP_CTL (PAT1) and DDI_BUF_CTL, then wait > 518 us for DDI buffer active.
+    let old_tp = mmio.read32(tp_ctl_reg);
+    if (old_tp & DP_TP_CTL_ENABLE) != 0 {
+        let old_buf = mmio.read32(buf_reg);
+        let was_enabled = (old_buf & DDI_BUF_CTL_ENABLE) != 0;
+        if was_enabled {
+            mmio.write32(buf_reg, old_buf & !DDI_BUF_CTL_ENABLE);
+        }
+        mmio.write32(tp_ctl_reg, old_tp & !DP_TP_CTL_ENABLE);
+        let _ = mmio.read32(tp_ctl_reg);
+        if was_enabled {
+            for _ in 0..40 {
+                if (mmio.read32(buf_reg) & DDI_BUF_IS_IDLE) != 0 {
+                    break;
+                }
+                delay_us(50);
+            }
+        }
+    }
+
+    mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | DP_TP_CTL_TRAIN_PAT1);
+    let _ = mmio.read32(tp_ctl_reg);
+    dp_apply_signal_level(mmio, gen, port, lane_count, 0, 0, true);
+    // Gen9 hardware requires > 518 us for DDI_BUF_CTL to leave idle (`intel_wait_ddi_buf_active`).
+    delay_us(600);
+
+    // 4. Configure sink 8b/10b coding, link rate, and lane count.
+    let _ = dp_write_dpcd(mmio, port, 0x00107, &[0x00, 0x01], delay_us);
     let lane_reg = lane_count | if dpcd.enhanced_frame { 0x80 } else { 0 };
     if !dp_write_dpcd(mmio, port, 0x00100, &[bw_code, lane_reg], delay_us) {
-        return false;
+        return Err(format!("AUX write 0x100 failed @{link_rate_khz}x{lane_count}"));
     }
-    let _ = dp_write_dpcd(mmio, port, 0x00107, &[0x00, 0x01], delay_us);
 
-    // Phase 1: Clock Recovery (TPS1).
-    mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | DP_TP_CTL_TRAIN_PAT1);
+    // 5. Phase 1: Clock Recovery (TPS1). Write 0x102 once, then only 0x103 on updates.
     let mut vs = 0u8;
     let mut pe = 0u8;
+    let lane_b0 = dp_lane_train_byte(vs, pe);
+    let init_cfg = [0x21u8, lane_b0, lane_b0, lane_b0, lane_b0];
+    if !dp_write_dpcd(mmio, port, 0x00102, &init_cfg[..1 + lane_count as usize], delay_us) {
+        return Err(format!("AUX write TPS1 failed @{link_rate_khz}x{lane_count}"));
+    }
+
     let mut cr_ok = false;
-    for _attempt in 0..5 {
-        dp_apply_signal_level(mmio, gen, port, lane_count, vs, pe);
-        let lane_byte = vs | (pe << 3) | if vs >= 2 { 0x04 } else { 0 };
-        let train_cfg = [0x21u8, lane_byte, lane_byte, lane_byte, lane_byte];
-        if !dp_write_dpcd(mmio, port, 0x00102, &train_cfg[..1 + lane_count as usize], delay_us) {
-            return false;
-        }
-        delay_us(200);
+    let mut same_req_tries = 1u8;
+    let mut max_vswing_checked = false;
+    let mut last_st = [0u8; 6];
+    for _attempt in 0..20 {
+        delay_us(400);
         let mut st = [0u8; 6];
         if !dp_read_dpcd(mmio, port, 0x00202, &mut st, delay_us) {
-            return false;
+            return Err(format!("AUX read CR status failed @{link_rate_khz}x{lane_count}"));
         }
+        last_st = st;
         if dp_cr_done(&st, lane_count) {
             cr_ok = true;
             break;
         }
-        let (nvs, npe) = dp_max_requested_levels(&st, lane_count);
-        if nvs == vs && npe == pe && vs >= 2 {
+        if same_req_tries >= 5 || max_vswing_checked {
             break;
+        }
+        let (nvs, npe) = dp_max_requested_levels(&st, lane_count);
+        if nvs == vs && npe == pe {
+            same_req_tries += 1;
+        } else {
+            same_req_tries = 1;
         }
         vs = nvs;
         pe = npe;
+        if vs >= 2 && vs + pe >= 3 {
+            max_vswing_checked = true;
+        }
+        dp_apply_signal_level(mmio, gen, port, lane_count, vs, pe, true);
+        let lb = dp_lane_train_byte(vs, pe);
+        let lane_cfg = [lb, lb, lb, lb];
+        if !dp_write_dpcd(mmio, port, 0x00103, &lane_cfg[..lane_count as usize], delay_us) {
+            return Err(format!("AUX write CR lanes failed @{link_rate_khz}x{lane_count}"));
+        }
     }
     if !cr_ok {
-        return false;
+        return Err(format!(
+            "CR fail @{link_rate_khz}x{lane_count} vs={vs} pe={pe} st={:02x},{:02x},{:02x},{:02x},{:02x},{:02x}",
+            last_st[0], last_st[1], last_st[2], last_st[3], last_st[4], last_st[5]
+        ));
     }
 
-    // Phase 2: Channel Equalization (TPS3 if supported at HBR2, else TPS2).
-    let use_tps3 = dpcd.tps3_supported && link_rate_khz >= 540_000;
-    let (tp_pat, dpcd_pat) = if use_tps3 {
+    // 6. Phase 2: Channel Equalization (TPS3 when sink supports it, matching i915, else TPS2).
+    let (tp_pat, dpcd_pat) = if dpcd.tps3_supported {
         (DP_TP_CTL_TRAIN_PAT3, 0x23u8)
     } else {
         (DP_TP_CTL_TRAIN_PAT2, 0x22u8)
     };
-    mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | tp_pat);
+    let tp_eq = (mmio.read32(tp_ctl_reg) & !DP_TP_CTL_TRAIN_MASK) | tp_pat;
+    mmio.write32(tp_ctl_reg, tp_eq);
+    let _ = mmio.read32(tp_ctl_reg);
+
+    let lb_eq = dp_lane_train_byte(vs, pe);
+    let eq_init = [dpcd_pat, lb_eq, lb_eq, lb_eq, lb_eq];
+    if !dp_write_dpcd(mmio, port, 0x00102, &eq_init[..1 + lane_count as usize], delay_us) {
+        return Err(format!("AUX write TPS2/3 failed @{link_rate_khz}x{lane_count}"));
+    }
+
     let mut eq_ok = false;
+    let eq_delay = dpcd.training_aux_rd_interval_us.max(400) as u64;
     for _attempt in 0..5 {
-        dp_apply_signal_level(mmio, gen, port, lane_count, vs, pe);
-        let lane_byte = vs | (pe << 3) | if vs >= 2 { 0x04 } else { 0 };
-        let train_cfg = [dpcd_pat, lane_byte, lane_byte, lane_byte, lane_byte];
-        if !dp_write_dpcd(mmio, port, 0x00102, &train_cfg[..1 + lane_count as usize], delay_us) {
-            return false;
-        }
-        delay_us(dpcd.training_aux_rd_interval_us.max(400) as u64);
+        delay_us(eq_delay);
         let mut st = [0u8; 6];
         if !dp_read_dpcd(mmio, port, 0x00202, &mut st, delay_us) {
-            return false;
+            return Err(format!("AUX read EQ status failed @{link_rate_khz}x{lane_count}"));
         }
+        last_st = st;
         if !dp_cr_done(&st, lane_count) {
-            return false;
+            return Err(format!(
+                "EQ lost CR @{link_rate_khz}x{lane_count} vs={vs} pe={pe} st={:02x},{:02x},{:02x},{:02x},{:02x},{:02x}",
+                st[0], st[1], st[2], st[3], st[4], st[5]
+            ));
         }
         if dp_eq_done(&st, lane_count) {
             eq_ok = true;
@@ -1489,13 +1649,23 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
         let (nvs, npe) = dp_max_requested_levels(&st, lane_count);
         vs = nvs;
         pe = npe;
+        dp_apply_signal_level(mmio, gen, port, lane_count, vs, pe, true);
+        let lb = dp_lane_train_byte(vs, pe);
+        let lane_cfg = [lb, lb, lb, lb];
+        if !dp_write_dpcd(mmio, port, 0x00103, &lane_cfg[..lane_count as usize], delay_us) {
+            return Err(format!("AUX write EQ lanes failed @{link_rate_khz}x{lane_count}"));
+        }
     }
     if !eq_ok {
-        return false;
+        return Err(format!(
+            "EQ fail @{link_rate_khz}x{lane_count} vs={vs} pe={pe} st={:02x},{:02x},{:02x},{:02x},{:02x},{:02x}",
+            last_st[0], last_st[1], last_st[2], last_st[3], last_st[4], last_st[5]
+        ));
     }
 
-    // Phase 3: Send idle patterns, clear sink training pattern, enter normal video mode.
-    mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | DP_TP_CTL_TRAIN_IDLE);
+    // 7. Phase 3: Send idle patterns, clear sink training pattern, enter normal video mode.
+    let tp_idle = (mmio.read32(tp_ctl_reg) & !DP_TP_CTL_TRAIN_MASK) | DP_TP_CTL_TRAIN_IDLE;
+    mmio.write32(tp_ctl_reg, tp_idle);
     for _ in 0..40 {
         if (mmio.read32(tp_st_reg) & DP_TP_STATUS_IDLE_DONE) != 0 {
             break;
@@ -1503,18 +1673,23 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
         delay_us(50);
     }
     let _ = dp_write_dpcd(mmio, port, 0x00102, &[0x00], delay_us);
-    mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | DP_TP_CTL_TRAIN_NORMAL);
+    let tp_norm = (mmio.read32(tp_ctl_reg) & !DP_TP_CTL_TRAIN_MASK) | DP_TP_CTL_TRAIN_NORMAL;
+    mmio.write32(tp_ctl_reg, tp_norm);
     let _ = mmio.read32(tp_ctl_reg);
-    true
+    Ok(())
 }
 
 // --- Sink Probing (HDMI GMBUS on GLK DDI B; DP AUX on XPS DDI B/C & GLK DDI C) ---
 
-/// Probe all external ports on the current GPU, confirming live EDID/DPCD sinks.
+/// Probe external ports on the current GPU, confirming live EDID/DPCD sinks.
+/// Ports with HPD live asserted are probed first; when `probe_even_if_hpd_low` is true
+/// (startup, manual `display auto`/`external`, or after an HPD IRQ), DDC/AUX is still
+/// queried directly so monitors with delayed or inverted HPD pins are still detected.
 pub fn probe_external_sink<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
     gen: IntelGen,
     max_fb_bytes: u64,
+    probe_even_if_hpd_low: bool,
     delay_us: &mut D,
 ) -> Option<ProbedSink> {
     let live = read_hpd_live_mask(mmio, gen);
@@ -1522,14 +1697,28 @@ pub fn probe_external_sink<M: Gen9Mmio, D: FnMut(u64)>(
 
     if gen == IntelGen::Gen9Lp {
         // GPD MicroPC: DDI B is HDMI-A-1 (GMBUS pin 1), DDI C is DP-1 (DP AUX C).
-        if (live & DdiPort::B.bit()) != 0 {
-            if let Some(edid_raw) = gmbus_read_edid(mmio, DdiPort::B.glk_gmbus_pin(), delay_us) {
-                if let Some(parsed) = parse_edid(&edid_raw) {
-                    return Some(sink_from_edid(DdiPort::B, ExtProto::Hdmi, parsed, None, max_pclk, max_fb_bytes));
+        if (live & DdiPort::B.bit()) != 0 || probe_even_if_hpd_low {
+            if let Some(edid_raw) = gmbus_read_edid_block(mmio, gen, DdiPort::B.glk_gmbus_pin(), 0, delay_us) {
+                if let Some(mut parsed) = parse_edid(&edid_raw) {
+                    if edid_raw[126] > 0 {
+                        if let Some(ext) =
+                            gmbus_read_edid_block(mmio, gen, DdiPort::B.glk_gmbus_pin(), 128, delay_us)
+                        {
+                            parse_cea_extension(&ext, &mut parsed.modes);
+                        }
+                    }
+                    return Some(sink_from_edid(
+                        DdiPort::B,
+                        ExtProto::Hdmi,
+                        parsed,
+                        None,
+                        max_pclk,
+                        max_fb_bytes,
+                    ));
                 }
             }
         }
-        if (live & DdiPort::C.bit()) != 0 {
+        if (live & DdiPort::C.bit()) != 0 || probe_even_if_hpd_low {
             if let Some(sink) = probe_dp_port(mmio, gen, DdiPort::C, max_pclk, max_fb_bytes, delay_us) {
                 return Some(sink);
             }
@@ -1537,12 +1726,19 @@ pub fn probe_external_sink<M: Gen9Mmio, D: FnMut(u64)>(
         None
     } else {
         // Dell XPS 13 9370: USB-C DP Alt Mode routes to DDI B (DP-1) and DDI C (DP-2).
-        for port in [DdiPort::B, DdiPort::C] {
-            if (live & port.bit()) == 0 {
-                continue;
+        // Probe HPD-high ports first, then remaining ports when direct probing is requested.
+        for pass_live_only in [true, false] {
+            if !pass_live_only && !probe_even_if_hpd_low {
+                break;
             }
-            if let Some(sink) = probe_dp_port(mmio, gen, port, max_pclk, max_fb_bytes, delay_us) {
-                return Some(sink);
+            for port in [DdiPort::B, DdiPort::C] {
+                let is_high = (live & port.bit()) != 0;
+                if pass_live_only != is_high {
+                    continue;
+                }
+                if let Some(sink) = probe_dp_port(mmio, gen, port, max_pclk, max_fb_bytes, delay_us) {
+                    return Some(sink);
+                }
             }
         }
         None
@@ -1562,6 +1758,8 @@ fn probe_dp_port<M: Gen9Mmio, D: FnMut(u64)>(
     }
     if gen == IntelGen::Gen9Lp {
         let _ = set_power_well(mmio, port.glk_pw_aux_idx(), true, delay_us);
+    } else {
+        let _ = set_power_well(mmio, PW_IDX_MISC_IO, true, delay_us);
     }
     let mut dpcd_raw = [0u8; 16];
     if !dp_read_dpcd(mmio, port, 0x00000, &mut dpcd_raw, delay_us) {
@@ -1569,8 +1767,16 @@ fn probe_dp_port<M: Gen9Mmio, D: FnMut(u64)>(
     }
     let dpcd = DpcdCaps::parse(&dpcd_raw)?;
     let _ = dp_write_dpcd(mmio, port, 0x00600, &[0x01], delay_us);
-    let parsed = dp_read_edid_over_aux(mmio, port, delay_us)
-        .and_then(|raw| parse_edid(&raw))
+    let parsed = dp_read_edid_block_over_aux(mmio, port, 0, delay_us)
+        .and_then(|raw| {
+            let mut p = parse_edid(&raw)?;
+            if raw[126] > 0 {
+                if let Some(ext) = dp_read_edid_block_over_aux(mmio, port, 128, delay_us) {
+                    parse_cea_extension(&ext, &mut p.modes);
+                }
+            }
+            Some(p)
+        })
         .unwrap_or(ParsedEdid {
             manufacturer: *b"DP ",
             product_code: 0,
@@ -1596,7 +1802,14 @@ fn sink_from_edid(
     max_pclk: u32,
     max_fb_bytes: u64,
 ) -> ProbedSink {
-    let mode = select_best_mode(&parsed.modes, max_pclk, max_fb_bytes);
+    // Cap candidate pixel clock to what the negotiated DP link (rate * lanes at 24 bpp) can carry.
+    let eff_max_pclk = if let Some(d) = dpcd {
+        let dp_cap = ((d.max_link_rate_khz() as u64) * (d.max_lane_count as u64) * 100 / 306) as u32;
+        max_pclk.min(dp_cap)
+    } else {
+        max_pclk
+    };
+    let mode = select_best_mode(&parsed.modes, eff_max_pclk, max_fb_bytes);
     let monitor_name = if parsed.name.is_empty() {
         format!("{} {}", proto.label(), port.name())
     } else {
@@ -1643,9 +1856,13 @@ pub fn suspend_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
     if (saved.pp_control & EDP_BLC_ENABLE) != 0 {
         mmio.write32(PP_CONTROL, saved.pp_control & !EDP_BLC_ENABLE);
     }
-    // 2. Disable Pipe A hardware cursor and primary plane so integrated screen stops scanning out.
+    // 2. Disable Pipe A hardware cursor and primary plane and release their DDB blocks
+    //    so Pipe B can allocate DDB without hardware overlap or FIFO underruns.
     mmio.write32(CUR_CTL_BASE + off, CUR_MODE_DISABLE);
+    mmio.write32(CUR_BUF_CFG_BASE + off, 0);
+    mmio.write32(CUR_BASE_BASE + off, 0);
     mmio.write32(PLANE_CTL_1_BASE + off, 0);
+    mmio.write32(PLANE_BUF_CFG_1_BASE + off, 0);
     mmio.write32(PLANE_SURF_1_BASE + off, saved.plane_surf);
     delay_us(20_000);
     saved.suspended = true;
@@ -1792,9 +2009,9 @@ fn program_pipe_b_timings_and_plane<M: Gen9Mmio>(
 
     // 4. Allocate non-overlapping Pipe B DDB blocks (upper half of hardware DDB) and L0 watermark.
     let (ddb_start, ddb_end) = if gen == IntelGen::Gen9Lp {
-        (512u32, 1023u32)
+        (512u32, 1007u32)
     } else {
-        (448u32, 891u32)
+        (448u32, 880u32)
     };
     let plane_ddb = encode_ddb(ddb_start, ddb_end);
     let line_blocks = (stride_px * 4).div_ceil(512).max(4);
@@ -1837,66 +2054,96 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     ext_fb_pages: usize,
     saved_internal: &mut SavedInternalPanel,
     delay_us: &mut D,
-) -> Option<ActiveExternal> {
+) -> Result<ActiveExternal, String> {
     if !map_external_fb_ggtt(mmio, ext_fb_phys, ext_fb_pages) {
-        return None;
+        return Err("external GGTT mapping out of BAR0 range".to_string());
     }
     if !set_power_well(mmio, PW_IDX_PW_2, true, delay_us) {
-        return None;
+        return Err("PW2 power well timeout".to_string());
     }
 
     let (link_rate_khz, lane_count, dp_mn) = match sink.proto {
         ExtProto::Hdmi => {
             if gen != IntelGen::Gen9Lp {
-                return None;
+                return Err("HDMI path requires Gen9LP".to_string());
             }
-            let pll = glk_calc_hdmi_pll(sink.mode.pixel_clock_khz)?;
+            let pll = glk_calc_hdmi_pll(sink.mode.pixel_clock_khz)
+                .ok_or_else(|| "GLK HDMI PLL divider out of range".to_string())?;
             if !glk_phy_init(mmio, sink.port, delay_us) {
-                return None;
+                return Err("GLK DPIO PHY init timeout".to_string());
             }
             if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                return None;
+                return Err("GLK DDI power well timeout".to_string());
             }
             if !glk_enable_port_pll(mmio, sink.port, &pll, delay_us) {
-                return None;
+                return Err("GLK PORT_PLL lock timeout".to_string());
             }
             glk_set_tx_signal_levels(mmio, sink.port, BXT_HDMI_DEFAULT_TX);
             glk_set_lane_latency_optim(mmio, sink.port, 4);
             (sink.mode.pixel_clock_khz, 4u8, None)
         }
         ExtProto::DisplayPort => {
-            let dpcd = sink.dpcd.as_ref()?;
-            let (rate, lanes) = choose_dp_link_config(&sink.mode, dpcd)?;
+            let dpcd = sink.dpcd.as_ref().ok_or_else(|| "missing DPCD caps".to_string())?;
+            let candidates = choose_dp_link_candidates(&sink.mode, dpcd);
+            if candidates.is_empty() {
+                return Err("mode exceeds DP link bandwidth".to_string());
+            }
             if gen == IntelGen::Gen9Lp {
-                let pll = glk_dp_pll_params(rate)?;
                 if !glk_phy_init(mmio, sink.port, delay_us) {
-                    return None;
+                    return Err("GLK DPIO PHY init timeout".to_string());
                 }
                 if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                    return None;
-                }
-                if !glk_enable_port_pll(mmio, sink.port, &pll, delay_us) {
-                    return None;
+                    return Err("GLK DDI power well timeout".to_string());
                 }
             } else {
+                let _ = set_power_well(mmio, PW_IDX_MISC_IO, true, delay_us);
                 if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                    return None;
-                }
-                if !skl_enable_dpll1_dp(mmio, sink.port, rate, delay_us) {
-                    return None;
+                    return Err("SKL/KBL DDI power well timeout".to_string());
                 }
             }
-            if !dp_train_link(mmio, gen, sink.port, rate, lanes, dpcd, delay_us) {
-                if gen == IntelGen::Gen9Lp {
-                    glk_disable_port_pll(mmio, sink.port, delay_us);
+            let mut trained: Option<(u32, u8)> = None;
+            let mut errors: Vec<String> = Vec::new();
+            for (rate, lanes) in candidates {
+                let pll_ok = if gen == IntelGen::Gen9Lp {
+                    glk_dp_pll_params(rate)
+                        .is_some_and(|pll| glk_enable_port_pll(mmio, sink.port, &pll, delay_us))
                 } else {
-                    skl_disable_dpll1(mmio, sink.port);
+                    skl_enable_dpll1_dp(mmio, sink.port, rate, delay_us)
+                };
+                if !pll_ok {
+                    errors.push(format!("PLL lock timeout @{rate}"));
+                    continue;
                 }
-                return None;
+                match dp_train_link(mmio, gen, sink.port, rate, lanes, dpcd, delay_us) {
+                    Ok(()) => {
+                        trained = Some((rate, lanes));
+                        break;
+                    }
+                    Err(err) => {
+                        errors.push(err);
+                        let buf_reg = DDI_BUF_CTL_BASE + sink.port.idx() * 0x100;
+                        let tp_reg = DP_TP_CTL_BASE + sink.port.idx() * 0x100;
+                        mmio.write32(buf_reg, 0);
+                        mmio.write32(tp_reg, 0);
+                        if gen == IntelGen::Gen9Lp {
+                            glk_disable_port_pll(mmio, sink.port, delay_us);
+                        } else {
+                            skl_disable_dpll1(mmio, sink.port);
+                        }
+                    }
+                }
             }
+            let (rate, lanes) = match trained {
+                Some(pair) => pair,
+                None => return Err(format!("DP LT failed: {}", errors.join("; "))),
+            };
             (rate, lanes, Some(compute_dp_m_n(sink.mode.pixel_clock_khz, rate, lanes)))
         }
     };
+
+    // PLL / DP link is locked; stop Pipe A first so its DDB blocks are released before
+    // Pipe B claims its DDB window (avoids Pipe A/B DDB overlap when UEFI GOP owns 0..879).
+    suspend_internal_panel(mmio, internal_pipe, saved_internal, delay_us);
 
     let (stride_px, plane_ddb) = program_pipe_b_timings_and_plane(
         mmio,
@@ -1920,10 +2167,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         }
     }
 
-    // External output is locked and scanning out; stop the integrated screen.
-    suspend_internal_panel(mmio, internal_pipe, saved_internal, delay_us);
-
-    Some(ActiveExternal {
+    Ok(ActiveExternal {
         port: sink.port,
         proto: sink.proto,
         monitor_name: sink.monitor_name.clone(),
@@ -1945,9 +2189,12 @@ pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     delay_us: &mut D,
 ) {
     let off = pipe_offset(EXT_PIPE);
-    // 1. Disable Pipe B cursor and primary plane.
+    // 1. Disable Pipe B cursor and primary plane and release Pipe B DDB blocks.
     mmio.write32(CUR_CTL_BASE + off, CUR_MODE_DISABLE);
+    mmio.write32(CUR_BUF_CFG_BASE + off, 0);
+    mmio.write32(CUR_BASE_BASE + off, 0);
     mmio.write32(PLANE_CTL_1_BASE + off, 0);
+    mmio.write32(PLANE_BUF_CFG_1_BASE + off, 0);
     mmio.write32(PLANE_SURF_1_BASE + off, 0);
     delay_us(20_000);
 
@@ -2094,7 +2341,7 @@ mod tests {
     impl Gen9Mmio for MockExtHw {
         fn read32(&self, offset: usize) -> u32 {
             if offset == GMBUS2 {
-                return GMBUS_HW_RDY;
+                return GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE;
             }
             if offset == GMBUS3 {
                 let p = self.gmbus_pos;
@@ -2247,7 +2494,7 @@ mod tests {
         assert_eq!(read_hpd_live_mask(&hw, IntelGen::Gen9Lp), DdiPort::B.bit());
 
         let mut nop = |_: u64| {};
-        let sink = probe_external_sink(&mut hw, IntelGen::Gen9Lp, 16 * 1024 * 1024, &mut nop)
+        let sink = probe_external_sink(&mut hw, IntelGen::Gen9Lp, 16 * 1024 * 1024, true, &mut nop)
             .expect("probe GPD HDMI sink");
         assert_eq!(sink.port, DdiPort::B);
         assert_eq!(sink.proto, ExtProto::Hdmi);
@@ -2317,7 +2564,7 @@ mod tests {
         enable_hpd_irq(&mut hw, IntelGen::Gen95);
 
         let mut nop = |_: u64| {};
-        let sink = probe_external_sink(&mut hw, IntelGen::Gen95, 32 * 1024 * 1024, &mut nop)
+        let sink = probe_external_sink(&mut hw, IntelGen::Gen95, 32 * 1024 * 1024, true, &mut nop)
             .expect("probe XPS USB-C DP sink");
         assert_eq!(sink.port, DdiPort::B);
         assert_eq!(sink.proto, ExtProto::DisplayPort);
@@ -2349,5 +2596,63 @@ mod tests {
         assert!(!saved.suspended);
         assert_eq!(hw.read32(PP_CONTROL), EDP_BLC_ENABLE | 1);
         assert_eq!(hw.read32(LCPLL2_CTL) & LCPLL_PLL_ENABLE, 0);
+    }
+
+    #[test]
+    fn test_xps9370_two_lane_hbr2_4k60_edid_falls_back_to_1080p60() {
+        // Real BenQ PD2705U USB-C Pin Assignment D: preferred DTD is 3840x2160@60 (533 MHz),
+        // standard timing includes 1920x1080@60, and DPCD exposes 2 lanes HBR2 (`0xC2`).
+        let mut edid = build_test_edid(
+            &DisplayMode {
+                width: 3840,
+                height: 2160,
+                pixel_clock_khz: 533_250,
+                hsync_start: 3888,
+                hsync_end: 3920,
+                htotal: 4000,
+                vsync_start: 2163,
+                vsync_end: 2168,
+                vtotal: 2222,
+                hsync_pos: true,
+                vsync_pos: false,
+                refresh_hz: 60,
+                preferred: true,
+            },
+            "BenQ PD2705U",
+        );
+        // Set standard timing slot 0 to 1920x1080@60 (`0xD1, 0xC0`) and recompute checksum.
+        edid[38] = 0xD1;
+        edid[39] = 0xC0;
+        let sum: u8 = edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        edid[127] = 0u8.wrapping_sub(sum);
+
+        let mut inner = MockExtHw::new(&DisplayMode::MODE_1920X1080_60, "BenQ PD2705U", DdiPort::B);
+        inner.edid = edid;
+        inner.dpcd[2] = 0xC2; // 2 lanes HBR2 (max ~352 MHz pixel clock at 24 bpp)
+        let mut hw = AdvancingMock {
+            inner: core::cell::RefCell::new(inner),
+        };
+        hw.write32(CDCLK_CTL, 0x0400_0437); // 540 MHz
+        hw.write32(SDEISR, SDE_PORTB_HP);
+
+        let mut nop = |_: u64| {};
+        let sink = probe_external_sink(&mut hw, IntelGen::Gen95, 32 * 1024 * 1024, true, &mut nop)
+            .expect("probe 2-lane USB-C BenQ sink");
+        assert_eq!((sink.mode.width, sink.mode.height, sink.mode.refresh_hz), (1920, 1080, 60));
+
+        let mut saved = SavedInternalPanel::default();
+        let active = enable_external_output(
+            &mut hw,
+            IntelGen::Gen95,
+            0,
+            &sink,
+            0x4000_0000,
+            2025,
+            &mut saved,
+            &mut nop,
+        )
+        .expect("enable 2-lane USB-C 1080p60");
+        assert_eq!(active.lane_count, 2);
+        assert_eq!(active.link_rate_khz, 270_000);
     }
 }
