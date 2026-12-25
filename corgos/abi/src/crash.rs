@@ -25,7 +25,7 @@ pub const DISK_CRASH_BYTES: usize = 1024;
 pub const CRASH_BACKTRACE_MAX: usize = 16;
 pub const CRASH_DAEMON_NAME_CAP: usize = 32;
 pub const CRASH_MSG_CAP: usize = 512;
-pub const CRASH_LOG_TAIL_CAP: usize = 8192;
+pub const CRASH_LOG_TAIL_CAP: usize = 14336;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub enum CrashKind {
     FatalDaemonExit = 4,
     DaemonRestartStorm = 5,
     WatchdogReset = 6,
+    BootLog = 7,
 }
 
 impl CrashKind {
@@ -48,6 +49,7 @@ impl CrashKind {
             4 => Self::FatalDaemonExit,
             5 => Self::DaemonRestartStorm,
             6 => Self::WatchdogReset,
+            7 => Self::BootLog,
             _ => Self::None,
         }
     }
@@ -61,6 +63,7 @@ impl CrashKind {
             Self::FatalDaemonExit => "fatal_daemon_exit",
             Self::DaemonRestartStorm => "daemon_restart_storm",
             Self::WatchdogReset => "watchdog_reset",
+            Self::BootLog => "boot_log",
         }
     }
 }
@@ -143,6 +146,31 @@ impl CrashRecord {
             msg: [0; CRASH_MSG_CAP],
             log_tail: [0; CRASH_LOG_TAIL_CAP],
         }
+    }
+
+    /// Zero all fields in place without staging a temporary `CrashRecord` on the call stack.
+    pub fn clear_in_place(&mut self) {
+        self.magic = 0;
+        self.version = 0;
+        self.kind = 0;
+        self.seq = 0;
+        self.consumed = 0;
+        self.arch = 0;
+        self.cpu_id = 0;
+        self.exit_code = 0;
+        self.unix_secs = 0;
+        self.uptime_ns = 0;
+        self.fault_pc = 0;
+        self.fault_addr = 0;
+        self.fault_sp = 0;
+        self.backtrace_len = 0;
+        self.msg_len = 0;
+        self.log_tail_len = 0;
+        self.crc32 = 0;
+        self.backtrace.fill(0);
+        self.daemon_name.fill(0);
+        self.msg.fill(0);
+        self.log_tail.fill(0);
     }
 
     pub fn set_daemon_name(&mut self, name: &[u8]) {

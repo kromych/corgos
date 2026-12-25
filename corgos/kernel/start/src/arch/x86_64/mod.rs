@@ -196,12 +196,16 @@ pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     idt::load_idt();
     apic::init_bsp(platform);
 
-    // On systems without a physical 16550A COM1 port (or when DbC is requested),
-    // fall back to the xHCI USB3 Debug Capability console.
+    // On headless systems without a physical 16550A COM1 port (or when DbC is explicitly requested),
+    // activate the xHCI USB3 Debug Capability console. When UEFI GOP framebuffer console is active
+    // and DbC was not requested, keep the PCH xHCI controller free for userspace `xhcid`.
     let com_port = boot_info.serial_base as u16;
+    let gop_console = boot_info.serial_kind == corgos_abi::boot::SERIAL_GOP_FB
+        || (boot_info.fb_phys != 0 && boot_info.serial_kind != corgos_abi::boot::SERIAL_XHCI_DBC);
     let need_dbc = boot_info.serial_kind == corgos_abi::boot::SERIAL_XHCI_DBC
-        || boot_info.serial_kind == corgos_abi::boot::SERIAL_NONE
-        || !xhci_dbc::probe_com1_present(com_port);
+        || (!gop_console
+            && (boot_info.serial_kind == corgos_abi::boot::SERIAL_NONE
+                || !xhci_dbc::probe_com1_present(com_port)));
     if need_dbc {
         if let Some((bar_phys, dbc_off)) = xhci_dbc::try_init_from_acpi(platform) {
             crate::console::enable_xhci_dbc(bar_phys + dbc_off as u64);
@@ -211,6 +215,15 @@ pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
                 dbc_off
             );
         }
+    } else if boot_info.fb_phys != 0 {
+        crate::kprintln!(
+            "[console] UEFI GOP framebuffer active: {}x{} (stride={}, fmt={}, PA={:#012x})",
+            boot_info.fb_width,
+            boot_info.fb_height,
+            boot_info.fb_stride,
+            boot_info.fb_pixel_format,
+            boot_info.fb_phys
+        );
     }
 }
 

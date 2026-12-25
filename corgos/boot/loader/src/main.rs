@@ -24,7 +24,8 @@ use corgos_abi::boot::{
     parse_ipv4_port, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4, ARCH_X86_64_V2,
     ARCH_X86_64_V3, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_PANIC_REBOOT, BOOT_FLAG_TEST_HANG,
     BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
-    MAX_BOOT_MEM_REGIONS, SERIAL_NONE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
+    FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, MAX_BOOT_MEM_REGIONS, SERIAL_GOP_FB, SERIAL_NONE,
+    SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
 };
 use corgos_abi::crash::{
     CrashKind, CrashRecord, CRASH_STORE_BYTES, CRASH_STORE_PAGES,
@@ -38,11 +39,17 @@ use loader::{
 };
 use log::LevelFilter;
 use page_bitmap::{DefaultPageBitmap, PageFrameNumber, PageRange};
-use paging::{build_upper_half_tables, jump_to_kernel, PtPool, BOOT_STACK_PAGES, BOOT_STACK_TOP_VA};
-use uefi::boot::{self, AllocateType, MemoryType};
+use paging::{
+    build_efi_runtime_tables, build_upper_half_tables, jump_to_kernel, PtPool, BOOT_STACK_PAGES,
+    BOOT_STACK_TOP_VA,
+};
+use uefi::boot::{
+    self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams,
+};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapMut};
+use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::media::file::{File, FileAttribute, FileMode, RegularFile};
-use uefi::runtime::{self, VariableAttributes, VariableVendor};
+use uefi::runtime::{self, ResetType, VariableAttributes, VariableVendor};
 use uefi::{CStr16, Status};
 
 const CORGOS_MAX_MEMORY_BYTES: usize = MAX_PHYS_MEMORY as usize;
@@ -84,6 +91,7 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                 b"com1" => config.log_device = LogDevice::Com1,
                 b"com2" => config.log_device = LogDevice::Com2,
                 b"dbc" => config.log_device = LogDevice::Dbc,
+                b"fb" => config.log_device = LogDevice::Fb,
                 b"stdout" => config.log_device = LogDevice::StdOut,
                 _ => {
                     if let Some(rest) = value.strip_prefix(b"pl011@") {
@@ -131,6 +139,9 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
             }
             b"test_resilience" => {
                 config.test_resilience = matches!(value, b"yes" | b"on" | b"1" | b"true");
+            }
+            b"collect_boot_log" => {
+                config.collect_boot_log = matches!(value, b"yes" | b"on" | b"1" | b"true");
             }
             b"auto_reboot_sec" => {
                 if let Ok(s) = core::str::from_utf8(value) {
@@ -240,6 +251,43 @@ fn wdat_exec_action(wdat: &acpi::AcpiWdatInfo, action: u8, countdown: u32) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn try_arm_intel_oc_wdt(pm1a_evt_blk: u32, timeout_sec: usize) -> bool {
+    const INTEL_OC_WDT_TOV_MASK: u32 = 0x3FF;
+    const INTEL_OC_WDT_CTL_LCK: u32 = 1 << 12;
+    const INTEL_OC_WDT_EN: u32 = 1 << 14;
+    const INTEL_OC_WDT_RLD: u32 = 1 << 31;
+
+    if pm1a_evt_blk == 0 || pm1a_evt_blk + 0x54 > 0xFFFF || timeout_sec == 0 {
+        return false;
+    }
+    let port = (pm1a_evt_blk + 0x54) as u16;
+    let tov = (timeout_sec as u32).clamp(2, 1024) - 1;
+    // SAFETY: Probing Intel PCH `OC_WDT_CTL` I/O port derived from ACPI FADT `PM1a_EVT_BLK + 0x54`
+    // in Ring 0; floating I/O buses read `0xFFFF_FFFF` and are rejected without side effects.
+    unsafe {
+        let mut cur: u32;
+        asm!("in eax, dx", out("eax") cur, in("dx") port, options(nomem, nostack));
+        if cur == 0xFFFF_FFFF || (cur & INTEL_OC_WDT_CTL_LCK) != 0 {
+            return false;
+        }
+        let next = (cur & !INTEL_OC_WDT_TOV_MASK) | tov;
+        asm!("out dx, eax", in("dx") port, in("eax") next, options(nomem, nostack));
+        let mut verify: u32;
+        asm!("in eax, dx", out("eax") verify, in("dx") port, options(nomem, nostack));
+        if (verify & INTEL_OC_WDT_TOV_MASK) != tov {
+            return false;
+        }
+        let armed = (verify & !INTEL_OC_WDT_TOV_MASK) | tov | INTEL_OC_WDT_EN | INTEL_OC_WDT_RLD;
+        asm!("out dx, eax", in("dx") port, in("eax") armed, options(nomem, nostack));
+    }
+    log::info!(
+        "Armed Intel OC hardware watchdog @ port {port:#06x}: {}s",
+        tov + 1
+    );
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
 fn arm_boot_wdat(rsdp_phys: u64, timeout_sec: usize) {
     if rsdp_phys == 0 || timeout_sec == 0 {
         return;
@@ -250,7 +298,9 @@ fn arm_boot_wdat(rsdp_phys: u64, timeout_sec: usize) {
     };
     let w = &plat.wdat;
     if !w.present || w.timer_period_ms == 0 {
-        log::warn!("WDAT hardware watchdog table not present; skipping arm");
+        if !try_arm_intel_oc_wdt(plat.pm1a_evt_blk, timeout_sec) {
+            log::warn!("No ACPI WDAT or unlocked Intel OC watchdog found; skipping arm");
+        }
         return;
     }
     let want_ms = (timeout_sec as u64).saturating_mul(1000);
@@ -267,6 +317,41 @@ fn arm_boot_wdat(rsdp_phys: u64, timeout_sec: usize) {
         (ticks as u64 * w.timer_period_ms as u64) / 1000,
         w.timer_period_ms
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn flush_crash_store_poc(pa: u64, len: usize) {
+    let mut addr = pa & !63;
+    let end = pa.saturating_add(len as u64);
+    // SAFETY: `pa..pa+len` is an identity-mapped UEFI `RESERVED` RAM buffer; `clflush` + `mfence`
+    // writes dirty lines back to DRAM before a hardware watchdog reset.
+    unsafe {
+        while addr < end {
+            asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
+            addr = addr.saturating_add(64);
+        }
+        asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_boot_watchdog_record(crash_store_phys: u64, arch: u32, unix_secs: u64, msg: &[u8]) {
+    if crash_store_phys == 0 {
+        return;
+    }
+    // SAFETY: `crash_store_phys` points to the 16 KiB `RESERVED` `CrashStore` buffer allocated
+    // exclusively by `recover_and_alloc_crash_store`.
+    let dst = unsafe { &mut *(crash_store_phys as *mut CrashRecord) };
+    dst.clear_in_place();
+    dst.kind = CrashKind::WatchdogReset as u32;
+    dst.seq = 1;
+    dst.arch = arch;
+    dst.exit_code = -1;
+    dst.unix_secs = unix_secs;
+    dst.set_daemon_name(b"boot_watchdog");
+    dst.set_msg(msg);
+    dst.finalize();
+    flush_crash_store_poc(crash_store_phys, CRASH_STORE_BYTES);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -290,38 +375,336 @@ fn bare_metal_reset_x64() -> ! {
 const CORGOS_VENDOR: VariableVendor =
     VariableVendor(uefi::guid!("7d4a6c21-91f8-4e0c-b23e-5a8d1f4c9031"));
 const CRASH_BUF_VAR: &CStr16 = uefi::cstr16!("CorgosCrashBufPa");
+const COLLECT_ONCE_VAR: &CStr16 = uefi::cstr16!("CorgosCollectOnce");
+const BOOT_CURRENT_VAR: &CStr16 = uefi::cstr16!("BootCurrent");
+const BOOT_NEXT_VAR: &CStr16 = uefi::cstr16!("BootNext");
+const BOOT_ORDER_VAR: &CStr16 = uefi::cstr16!("BootOrder");
 const CRASH_LOG_ESP_PATHS: &[&CStr16] = &[
     uefi::cstr16!("EFI\\CORGOS\\crash.log"),
     uefi::cstr16!("crash.log"),
 ];
+const BOOT_LOG_ESP_PATHS: &[&CStr16] = &[
+    uefi::cstr16!("EFI\\CORGOS\\boot.log"),
+    uefi::cstr16!("boot.log"),
+];
 
-fn archive_crash_to_esp(rec: &CrashRecord) {
+fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) {
     let Some(mut root) = open_boot_esp_root() else {
         return;
     };
-    let Ok(scratch_ptr) = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 4)
+    const REPORT_SCRATCH_PAGES: usize = 5;
+    let Ok(scratch_ptr) =
+        boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, REPORT_SCRATCH_PAGES)
     else {
         return;
     };
-    // SAFETY: `scratch_ptr` points to 4 freshly allocated 4 KiB pages owned exclusively here.
-    let report_buf = unsafe { core::slice::from_raw_parts_mut(scratch_ptr.as_ptr(), 4 * PAGE_SIZE) };
+    // SAFETY: `scratch_ptr` points to 5 freshly allocated 4 KiB pages owned exclusively here.
+    let report_buf = unsafe {
+        core::slice::from_raw_parts_mut(scratch_ptr.as_ptr(), REPORT_SCRATCH_PAGES * PAGE_SIZE)
+    };
     let n = rec.format_report(report_buf);
     if n > 0 {
-        for &path in CRASH_LOG_ESP_PATHS {
+        for &path in paths {
+            if !append {
+                if let Ok(existing) = root.open(path, FileMode::ReadWrite, FileAttribute::empty()) {
+                    let _ = existing.delete();
+                }
+            }
             if let Ok(file) = root.open(path, FileMode::CreateReadWrite, FileAttribute::empty()) {
                 if let Some(mut regular) = file.into_regular_file() {
-                    let _ = regular.set_position(RegularFile::END_OF_FILE);
+                    if append {
+                        let _ = regular.set_position(RegularFile::END_OF_FILE);
+                    }
                     if regular.write(&report_buf[..n]).is_ok() {
                         let _ = regular.flush();
-                        log::info!("Archived crash report ({n} bytes) to ESP");
+                        if append {
+                            log::info!("Archived crash report ({n} bytes) to ESP");
+                        } else {
+                            log::info!("Archived boot log ({n} bytes) to ESP");
+                        }
                         break;
                     }
                 }
             }
         }
     }
-    // SAFETY: `scratch_ptr` was allocated above with `allocate_pages(..., 4)` and is no longer referenced.
-    let _ = unsafe { boot::free_pages(scratch_ptr, 4) };
+    drop(root);
+    // SAFETY: `scratch_ptr` was allocated above with `REPORT_SCRATCH_PAGES` and is no longer referenced.
+    let _ = unsafe { boot::free_pages(scratch_ptr, REPORT_SCRATCH_PAGES) };
+}
+
+fn archive_crash_to_esp(rec: &CrashRecord) {
+    if rec.kind == CrashKind::BootLog as u32 {
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+    } else {
+        write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+    }
+}
+
+fn has_other_default_boot_entry() -> bool {
+    let mut cur_buf = [0u8; 4];
+    let mut ord_buf = [0u8; 64];
+    let Ok((cbytes, _)) =
+        runtime::get_variable(BOOT_CURRENT_VAR, &VariableVendor::GLOBAL_VARIABLE, &mut cur_buf)
+    else {
+        return false;
+    };
+    let Ok((obytes, _)) =
+        runtime::get_variable(BOOT_ORDER_VAR, &VariableVendor::GLOBAL_VARIABLE, &mut ord_buf)
+    else {
+        return false;
+    };
+    if cbytes.len() == 2 && obytes.len() >= 2 {
+        let cur = u16::from_le_bytes([cbytes[0], cbytes[1]]);
+        let first = u16::from_le_bytes([obytes[0], obytes[1]]);
+        return first != cur;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn check_and_clear_intel_oc_wdt_status() -> Option<(u16, u32)> {
+    const INTEL_OC_WDT_STS_MASK: u32 = (1 << 22) | (1 << 23);
+    let mut rsdp_phys = 0u64;
+    uefi::system::with_config_table(|tables| {
+        for t in tables {
+            if t.guid == uefi_guids::EFI_ACPI20_TABLE_GUID {
+                rsdp_phys = t.address as u64;
+            }
+        }
+    });
+    if rsdp_phys == 0 {
+        return None;
+    }
+    // SAFETY: Under UEFI identity mapping, ACPI tables referenced by `rsdp_phys` are readable.
+    let plat = unsafe { acpi::parse_platform(rsdp_phys, |p| p as *const u8) }?;
+    if plat.pm1a_evt_blk == 0 || plat.pm1a_evt_blk + 0x54 > 0xFFFF {
+        return None;
+    }
+    let port = (plat.pm1a_evt_blk + 0x54) as u16;
+    // SAFETY: Reading and clearing sticky W1C watchdog timeout bits at `PM1a_EVT_BLK + 0x54`.
+    unsafe {
+        let mut v: u32;
+        asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack));
+        if v != 0xFFFF_FFFF && (v & INTEL_OC_WDT_STS_MASK) != 0 {
+            asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack));
+            Some((port, v))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn check_and_clear_intel_oc_wdt_status() -> Option<(u16, u32)> {
+    None
+}
+
+fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt_fired: Option<(u16, u32)>) {
+    let Ok(rec_ptr) =
+        boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, CRASH_STORE_PAGES)
+    else {
+        return;
+    };
+    // SAFETY: `rec_ptr` owns `CRASH_STORE_PAGES` 4 KiB pages exclusively here.
+    let rec = unsafe { &mut *(rec_ptr.as_ptr() as *mut CrashRecord) };
+    rec.clear_in_place();
+    if let Some((port, ctl)) = oc_wdt_fired {
+        rec.kind = CrashKind::WatchdogReset as u32;
+        rec.exit_code = -1;
+        rec.set_daemon_name(b"intel_oc_wdt");
+        let mut msg = [0u8; 160];
+        let n = format_oc_wdt_msg(&mut msg, port, ctl, prev_pa, raw_magic);
+        rec.set_msg(&msg[..n]);
+        rec.finalize();
+        write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+    } else {
+        rec.kind = CrashKind::BootLog as u32;
+        rec.exit_code = 0;
+        rec.set_daemon_name(b"boot_loader");
+        let mut msg = [0u8; 160];
+        let n = format_missing_rec_msg(&mut msg, prev_pa, raw_magic, raw_kind);
+        rec.set_msg(&msg[..n]);
+        rec.finalize();
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+    }
+    // SAFETY: `rec_ptr` was allocated above with `CRASH_STORE_PAGES` and is no longer referenced.
+    let _ = unsafe { boot::free_pages(rec_ptr, CRASH_STORE_PAGES) };
+}
+
+fn format_oc_wdt_msg(out: &mut [u8], port: u16, ctl: u32, prev_pa: u64, raw_magic: u64) -> usize {
+    use core::fmt::Write;
+    struct Buf<'a> {
+        b: &'a mut [u8],
+        n: usize,
+    }
+    impl Write for Buf<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let take = s.len().min(self.b.len().saturating_sub(self.n));
+            self.b[self.n..self.n + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.n += take;
+            Ok(())
+        }
+    }
+    let mut w = Buf { b: out, n: 0 };
+    let _ = write!(
+        w,
+        "Intel OC_WDT hardware reset detected (port={port:#06x} ctl={ctl:#010x}; cold global reset cleared RAM @ {prev_pa:#x}, magic={raw_magic:#x})"
+    );
+    w.n
+}
+
+fn format_missing_rec_msg(out: &mut [u8], prev_pa: u64, raw_magic: u64, raw_kind: u32) -> usize {
+    use core::fmt::Write;
+    struct Buf<'a> {
+        b: &'a mut [u8],
+        n: usize,
+    }
+    impl Write for Buf<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let take = s.len().min(self.b.len().saturating_sub(self.n));
+            self.b[self.n..self.n + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.n += take;
+            Ok(())
+        }
+    }
+    let mut w = Buf { b: out, n: 0 };
+    let _ = write!(
+        w,
+        "no valid unconsumed CrashRecord in RAM @ {prev_pa:#x} (magic={raw_magic:#x} kind={raw_kind})"
+    );
+    w.n
+}
+
+/// Handle one-shot bare-metal boot-log collection (`collect_boot_log = true`).
+///
+/// On Boot #2 (after CorgOS finishes and resets), deletes `CorgosCollectOnce` and `BootNext`
+/// before any I/O to prevent any boot loop, archives the RAM `CrashStore` buffer to
+/// `\EFI\CORGOS\boot.log` (and `crash.log` on panic/watchdog), and either resets to the default
+/// OS in `BootOrder` (when `BootOrder[0] != BootCurrent`) or returns `Status::LOAD_ERROR`.
+fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
+    let mut flag_buf = [0u8; 8];
+    if let Ok((bytes, _)) = runtime::get_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR, &mut flag_buf) {
+        if !bytes.is_empty() && bytes[0] == 1 {
+            // Delete one-shot variables before any I/O so firmware cannot enter a boot loop.
+            let _ = runtime::delete_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR);
+            let _ = runtime::delete_variable(BOOT_NEXT_VAR, &VariableVendor::GLOBAL_VARIABLE);
+            let mut archived = false;
+            let mut prev_pa = 0u64;
+            let mut raw_magic = 0u64;
+            let mut raw_kind = 0u32;
+            let mut var_buf = [0u8; 16];
+            if let Ok((pbytes, _)) =
+                runtime::get_variable(CRASH_BUF_VAR, &CORGOS_VENDOR, &mut var_buf)
+            {
+                if pbytes.len() == 8 {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(pbytes);
+                    prev_pa = u64::from_le_bytes(raw);
+                    if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
+                        // SAFETY: `prev_pa` was stored by Boot #1 and points to 16 KiB identity-mapped RAM.
+                        let rec = unsafe { &*(prev_pa as *const CrashRecord) };
+                        raw_magic = rec.magic;
+                        raw_kind = rec.kind;
+                        if rec.is_valid_unconsumed() {
+                            write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+                            if rec.kind != CrashKind::BootLog as u32 {
+                                write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+                            }
+                            // SAFETY: Mark RAM record consumed after archival.
+                            unsafe {
+                                let ptr = prev_pa as *mut CrashRecord;
+                                core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).consumed), 1);
+                            }
+                            archived = true;
+                        }
+                    }
+                }
+            }
+            if !archived {
+                let oc_fired = check_and_clear_intel_oc_wdt_status();
+                write_diagnostic_boot_log(prev_pa, raw_magic, raw_kind, oc_fired);
+            }
+            if has_other_default_boot_entry() {
+                log::info!("Boot log archived; issuing UEFI warm reset to default BootOrder");
+                runtime::reset(ResetType::WARM, Status::SUCCESS, None);
+            }
+            log::info!("ARCHIVED_BOOT_LOG_DONE");
+            return Some(Status::LOAD_ERROR);
+        }
+    }
+
+    if config.collect_boot_log {
+        let mut cur_buf = [0u8; 4];
+        if let Ok((cbytes, _)) =
+            runtime::get_variable(BOOT_CURRENT_VAR, &VariableVendor::GLOBAL_VARIABLE, &mut cur_buf)
+        {
+            if cbytes.len() == 2 {
+                let mut boot_num = [0u8; 2];
+                boot_num.copy_from_slice(cbytes);
+                let nv_attrs = VariableAttributes::NON_VOLATILE
+                    | VariableAttributes::BOOTSERVICE_ACCESS
+                    | VariableAttributes::RUNTIME_ACCESS;
+                if runtime::set_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR, nv_attrs, &[1u8]).is_ok() {
+                    if runtime::set_variable(
+                        BOOT_NEXT_VAR,
+                        &VariableVendor::GLOBAL_VARIABLE,
+                        nv_attrs,
+                        &boot_num,
+                    )
+                    .is_ok()
+                    {
+                        log::info!(
+                            "Armed one-shot BootNext={:04X} for post-reset ESP boot.log archival",
+                            u16::from_le_bytes(boot_num)
+                        );
+                    } else {
+                        let _ = runtime::delete_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn capture_gop_framebuffer() -> (u64, u32, u32, u32, u32) {
+    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else {
+        return (0, 0, 0, 0, FB_FMT_NONE);
+    };
+    let agent = boot::image_handle();
+    // SAFETY: Non-exclusive `GetProtocol` inspects the active UEFI GOP protocol before `ExitBootServices`.
+    let Ok(mut gop) = (unsafe {
+        boot::open_protocol::<GraphicsOutput>(
+            OpenProtocolParams {
+                handle,
+                agent,
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }) else {
+        return (0, 0, 0, 0, FB_FMT_NONE);
+    };
+    let info = gop.current_mode_info();
+    let fmt = match info.pixel_format() {
+        PixelFormat::Rgb => FB_FMT_RGBX,
+        PixelFormat::Bgr => FB_FMT_BGRX,
+        _ => FB_FMT_NONE,
+    };
+    if fmt == FB_FMT_NONE {
+        return (0, 0, 0, 0, FB_FMT_NONE);
+    }
+    let (w, h) = info.resolution();
+    let stride = info.stride();
+    let mut fb = gop.frame_buffer();
+    let pa = fb.as_mut_ptr() as u64;
+    if pa == 0 || w == 0 || h == 0 || stride < w {
+        return (0, 0, 0, 0, FB_FMT_NONE);
+    }
+    log::info!("UEFI GOP framebuffer: {w}x{h} stride={stride} fmt={fmt} PA={pa:#012x}");
+    (pa, w as u32, h as u32, stride as u32, fmt)
 }
 
 fn recover_and_alloc_crash_store() -> (u64, u64) {
@@ -335,7 +718,7 @@ fn recover_and_alloc_crash_store() -> (u64, u64) {
             if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
                 // SAFETY: `prev_pa` was stored by our previous boot into UEFI NVRAM and points to
                 // 16 KiB of identity-mapped RAM; inspect before large boot allocations.
-                let rec = unsafe { core::ptr::read_volatile(prev_pa as *const CrashRecord) };
+                let rec = unsafe { &*(prev_pa as *const CrashRecord) };
                 if rec.is_valid_unconsumed() {
                     log::warn!(
                         "Recovered durable crash from previous boot: seq={} kind={} daemon={} exit={}",
@@ -350,12 +733,16 @@ fn recover_and_alloc_crash_store() -> (u64, u64) {
                         CRASH_STORE_PAGES,
                     ) {
                         prev_crash_phys = copy_ptr.as_ptr() as u64;
-                        // SAFETY: `copy_ptr` owns `CRASH_STORE_PAGES` 4 KiB pages; copying `CrashRecord`.
+                        // SAFETY: `copy_ptr` owns `CRASH_STORE_PAGES` 4 KiB pages distinct from `prev_pa`.
                         unsafe {
-                            core::ptr::write(copy_ptr.as_ptr() as *mut CrashRecord, rec);
+                            core::ptr::copy_nonoverlapping(
+                                prev_pa as *const u8,
+                                copy_ptr.as_ptr(),
+                                CRASH_STORE_BYTES,
+                            );
                         }
                     }
-                    archive_crash_to_esp(&rec);
+                    archive_crash_to_esp(rec);
                     // Mark old RAM buffer consumed so a secondary reset does not duplicate it.
                     // SAFETY: `prev_pa` holds the validated `CrashRecord` in identity-mapped RAM.
                     unsafe {
@@ -367,31 +754,60 @@ fn recover_and_alloc_crash_store() -> (u64, u64) {
         }
     }
 
-    // Reserve 16 KiB in a low-mid physical window untouched by EDK2 PEI/DXE on warm reboot.
-    let target_max = if cfg!(target_arch = "x86_64") {
-        0x0800_0000u64
-    } else {
-        0x4800_0000u64
-    };
-    let crash_ptr = boot::allocate_pages(
-        AllocateType::MaxAddress(target_max),
-        MemoryType::RESERVED,
-        CRASH_STORE_PAGES,
-    )
-    .or_else(|_| {
-        boot::allocate_pages(
-            AllocateType::AnyPages,
+    // Reserve 16 KiB in a physical window untouched by UEFI PEI/DXE on warm reboot:
+    // on x86_64 hosts with >4 GiB RAM, prefer above-4 GiB (`0x1_0000_0000..0x1_8000_0000`)
+    // completely outside AMI/EDK2 32-bit DXE regions; otherwise use low-mid RAM (`<128 MiB`).
+    let crash_ptr = {
+        #[cfg(target_arch = "x86_64")]
+        let above_4g = match boot::allocate_pages(
+            AllocateType::MaxAddress(0x1_8000_0000),
             MemoryType::RESERVED,
             CRASH_STORE_PAGES,
-        )
-    })
-    .expect("Failed to allocate CrashStore buffer");
+        ) {
+            Ok(p) if (p.as_ptr() as u64) >= 0x1_0000_0000 => Some(p),
+            Ok(p) => {
+                // SAFETY: `p` was just allocated with `CRASH_STORE_PAGES` and is not referenced.
+                let _ = unsafe { boot::free_pages(p, CRASH_STORE_PAGES) };
+                None
+            }
+            Err(_) => None,
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let above_4g: Option<core::ptr::NonNull<u8>> = None;
+
+        if let Some(p) = above_4g {
+            p
+        } else {
+            let target_max = if cfg!(target_arch = "x86_64") {
+                0x0800_0000u64
+            } else {
+                0x4800_0000u64
+            };
+            boot::allocate_pages(
+                AllocateType::MaxAddress(target_max),
+                MemoryType::RESERVED,
+                CRASH_STORE_PAGES,
+            )
+            .or_else(|_| {
+                boot::allocate_pages(
+                    AllocateType::AnyPages,
+                    MemoryType::RESERVED,
+                    CRASH_STORE_PAGES,
+                )
+            })
+            .expect("Failed to allocate CrashStore buffer")
+        }
+    };
     let crash_store_phys = crash_ptr.as_ptr() as u64;
     // SAFETY: `crash_ptr` owns `CRASH_STORE_BYTES` (16 KiB) of freshly allocated `RESERVED` RAM.
     unsafe {
         core::ptr::write_bytes(crash_ptr.as_ptr(), 0, CRASH_STORE_BYTES);
     }
-    let attrs = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS;
+    let attrs = VariableAttributes::NON_VOLATILE
+        | VariableAttributes::BOOTSERVICE_ACCESS
+        | VariableAttributes::RUNTIME_ACCESS;
+    // Delete any pre-existing variable first so attribute upgrades never hit EFI_INVALID_PARAMETER.
+    let _ = runtime::delete_variable(CRASH_BUF_VAR, &CORGOS_VENDOR);
     if let Err(e) = runtime::set_variable(
         CRASH_BUF_VAR,
         &CORGOS_VENDOR,
@@ -463,6 +879,7 @@ fn serial_descriptor(cfg: &BootLoaderConfig) -> (u32, u64, u32) {
         LogDevice::Com1 => (SERIAL_UART16550_IO, 0x3F8, 4),
         LogDevice::Com2 => (SERIAL_UART16550_IO, 0x2F8, 3),
         LogDevice::Dbc => (SERIAL_XHCI_DBC, 0, 0),
+        LogDevice::Fb => (SERIAL_GOP_FB, 0x60, 1),
         LogDevice::Null => (SERIAL_NONE, 0, 0),
         LogDevice::Pl011(addr) => (SERIAL_PL011_MMIO, addr, 33),
         _ => {
@@ -509,6 +926,10 @@ fn main() -> Status {
     let config = get_config();
     boot_logger::setup_logger(&config);
 
+    if let Some(exit_status) = handle_collect_boot_log(&config) {
+        return exit_status;
+    }
+
     let arch_str = if cfg!(target_arch = "x86_64") {
         if cfg!(feature = "x86_64_v2") {
             "x86_64-v2"
@@ -525,10 +946,11 @@ fn main() -> Status {
 
     let cpu_features = cpu_check::verify_boot_cpu();
     let (crash_store_phys, prev_crash_phys) = recover_and_alloc_crash_store();
+    let (fb_phys, fb_width, fb_height, fb_stride, fb_pixel_format) = capture_gop_framebuffer();
     let (rsdp_phys, dtb_phys) = find_acpi_and_dtb();
 
-    // Arm the hardware ACPI WDAT watchdog and UEFI watchdog BEFORE file I/O or ExitBootServices
-    // so even a firmware hang inside `ExitBootServices` triggers a physical reset.
+    // Arm the hardware watchdog (ACPI WDAT or Intel OC WDT) and UEFI watchdog before file I/O
+    // or ExitBootServices so even a firmware hang inside `ExitBootServices` triggers a physical reset.
     if let Some(wd_sec) = config.watchdog_seconds {
         let _ = boot::set_watchdog_timer(wd_sec.max(15), 0x10000, None);
         #[cfg(target_arch = "x86_64")]
@@ -595,6 +1017,21 @@ fn main() -> Status {
     )
     .expect("Failed to allocate page table pool")
     .as_ptr() as u64;
+
+    let efi_scratch_phys = if cfg!(target_arch = "x86_64") {
+        boot::allocate_pages(
+            AllocateType::MaxAddress(0xFFFF_FFFF),
+            MemoryType::LOADER_DATA,
+            2,
+        )
+        .map_or(0, |p| p.as_ptr() as u64)
+    } else {
+        0
+    };
+    let efi_rt_services_phys = uefi::table::system_table_raw().map_or(0u64, |st| {
+        // SAFETY: `system_table_raw` returns the valid UEFI System Table pointer before `ExitBootServices`.
+        unsafe { (*st.as_ptr()).runtime_services as u64 }
+    });
 
     // Capture hardware RTC via UEFI Runtime Services before calling `ExitBootServices`.
     let (boot_unix_secs, boot_unix_nsec, boot_time_source) = match uefi::runtime::get_time() {
@@ -740,16 +1177,35 @@ fn main() -> Status {
         max_phys_gib,
         &cpu_features,
     );
+    let efi_rt_pt_phys =
+        build_efi_runtime_tables(&mut pt_pool, root_pt_phys, &regions[..region_count]);
 
     let (serial_kind, serial_base, serial_irq) = serial_descriptor(&config);
     let (initrd_phys, initrd_size) = initrd.map_or((0, 0), |b| (b.phys_addr, b.size));
 
+    let arch_id = if cfg!(target_arch = "x86_64") {
+        if cfg!(feature = "x86_64_v2") {
+            ARCH_X86_64_V2
+        } else {
+            ARCH_X86_64_V3
+        }
+    } else {
+        ARCH_AARCH64_V8_4
+    };
+
     #[cfg(target_arch = "x86_64")]
     if let Some(wd_sec) = config.watchdog_seconds {
-        // Re-arm/reload WDAT after ExitBootServices so the countdown starts fresh before kernel handoff.
+        // Re-arm/reload hardware watchdog after ExitBootServices so the countdown starts fresh
+        // before kernel handoff.
         arm_boot_wdat(rsdp_phys, wd_sec);
         if config.test_hang {
-            log::info!("test_hang=true: halting CPU with IRQs disabled to verify WDAT reboot");
+            log::info!("test_hang=true: halting CPU with IRQs disabled to verify watchdog reboot");
+            write_boot_watchdog_record(
+                crash_store_phys,
+                arch_id,
+                boot_unix_secs,
+                b"deliberate test_hang=true hardware watchdog recovery verification",
+            );
             // SAFETY: Deliberate bare-metal watchdog recovery verification halt in Ring 0.
             unsafe {
                 asm!("cli", options(nomem, nostack));
@@ -780,15 +1236,7 @@ fn main() -> Status {
     let boot_info = BootInfo {
         magic: BOOT_INFO_MAGIC,
         version: BOOT_INFO_VERSION,
-        arch: if cfg!(target_arch = "x86_64") {
-            if cfg!(feature = "x86_64_v2") {
-                ARCH_X86_64_V2
-            } else {
-                ARCH_X86_64_V3
-            }
-        } else {
-            ARCH_AARCH64_V8_4
-        },
+        arch: arch_id,
         hhdm_offset: KERNEL_HHDM_BASE,
         rsdp_phys,
         dtb_phys,
@@ -822,11 +1270,36 @@ fn main() -> Status {
         _netconsole_pad: 0,
         crash_store_phys,
         prev_crash_phys,
+        fb_phys,
+        fb_width,
+        fb_height,
+        fb_stride,
+        fb_pixel_format,
+        efi_rt_services_phys,
+        efi_rt_pt_phys,
+        efi_scratch_phys,
         mem_regions: regions,
     };
     // SAFETY: `boot_info_phys` is a freshly allocated, 4 KiB-aligned buffer sized for `BootInfo`.
     unsafe {
         core::ptr::write(boot_info_phys as *mut BootInfo, boot_info);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if config.collect_boot_log && !config.test_hang && crash_store_phys != 0 {
+        // Seed a valid BootLog breadcrumb before kernel handoff so Boot #2 can distinguish
+        // DRAM preservation across warm reset from early kernel faults or firmware DRAM scrub.
+        // SAFETY: `crash_store_phys` is our exclusive 16 KiB identity-mapped `RESERVED` buffer.
+        let dst = unsafe { &mut *(crash_store_phys as *mut CrashRecord) };
+        dst.clear_in_place();
+        dst.kind = CrashKind::BootLog as u32;
+        dst.seq = 1;
+        dst.arch = arch_id;
+        dst.unix_secs = boot_unix_secs;
+        dst.set_daemon_name(b"boot_loader");
+        dst.set_msg(b"boot_loader handoff reached jump_to_kernel");
+        dst.finalize();
+        flush_crash_store_poc(crash_store_phys, CRASH_STORE_BYTES);
     }
 
     let boot_info_hhdm_va = phys_to_hhdm(boot_info_phys);

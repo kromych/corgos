@@ -1269,6 +1269,10 @@ pub fn dispatch(
         }
         SYS_BOOT_INFO_MAP => sys_boot_info_map(a0 as CapId, a1 as CapId, a2, a3, a4),
         SYS_SHUTDOWN => {
+            if a0 == 3 {
+                crate::crash::record_boot_log(b"userspace reboot --save-log");
+                crate::wdat::hardware_reset();
+            }
             crate::crash::mark_clean_shutdown();
             if a0 == 2 {
                 crate::wdat::hardware_reset();

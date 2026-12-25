@@ -9,6 +9,7 @@ mod boot_user;
 mod cap;
 mod console;
 mod crash;
+mod fbcon;
 mod gdb;
 mod ipc;
 mod irq;
@@ -105,6 +106,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
 
     arch::init_bsp_early();
     console::init(boot_info.serial_kind, boot_info.serial_base);
+    fbcon::init(&boot_info);
     kprintln!(
         "\n=== CorgOS Upper-Half Microkernel ({}) ===",
         if cfg!(target_arch = "x86_64") {

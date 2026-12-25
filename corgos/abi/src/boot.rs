@@ -19,6 +19,11 @@ pub const SERIAL_UART16550_IO: u32 = 1;
 pub const SERIAL_PL011_MMIO: u32 = 2;
 pub const SERIAL_XHCI_DBC: u32 = 3;
 pub const SERIAL_VIRTIO_CONSOLE: u32 = 4;
+pub const SERIAL_GOP_FB: u32 = 5;
+
+pub const FB_FMT_NONE: u32 = 0;
+pub const FB_FMT_RGBX: u32 = 1;
+pub const FB_FMT_BGRX: u32 = 2;
 
 pub const BOOT_FLAG_GDB_WAIT: u32 = 1 << 0;
 pub const BOOT_FLAG_TEST_HANG: u32 = 1 << 1;
@@ -115,6 +120,18 @@ pub struct BootInfo {
     pub crash_store_phys: u64,
     /// Physical address of a recovered 16 KiB `CrashRecord` from the previous crashed boot (0 if none).
     pub prev_crash_phys: u64,
+    /// Optional UEFI GOP linear framebuffer physical address (`0` if headless/absent).
+    pub fb_phys: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_stride: u32,
+    pub fb_pixel_format: u32,
+    /// Physical address of the UEFI `EFI_RUNTIME_SERVICES` table (`0` if unavailable).
+    pub efi_rt_services_phys: u64,
+    /// Physical address of a 4-level page table mapping 0..4 GiB 1:1 for UEFI runtime calls (`0` if unavailable).
+    pub efi_rt_pt_phys: u64,
+    /// Physical address of an 8 KiB <4 GiB scratch buffer for 1:1 UEFI `SetVariable` arguments.
+    pub efi_scratch_phys: u64,
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 

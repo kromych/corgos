@@ -10,3 +10,4 @@ log.workspace = true
 spin.workspace = true
 
 poll_uart.workspace = true
+corgos_abi.workspace = true

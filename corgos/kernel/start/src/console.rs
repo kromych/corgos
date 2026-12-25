@@ -5,7 +5,9 @@
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use corgos_abi::boot::{SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC};
+use corgos_abi::boot::{
+    SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
+};
 #[cfg(target_arch = "aarch64")]
 use corgos_abi::vm::KERNEL_MMIO_BASE;
 use spin::Mutex;
@@ -195,6 +197,7 @@ pub fn active_transport_name() -> &'static str {
         SERIAL_XHCI_DBC => "xhci-usb3-dbc",
         SERIAL_UART16550_IO => "uart-16550a",
         SERIAL_PL011_MMIO => "uart-pl011",
+        SERIAL_GOP_FB => "gop-fb-i8042",
         _ => "none",
     }
 }
@@ -275,6 +278,7 @@ pub fn try_read_raw_byte() -> Option<u8> {
 
 fn write_bytes_unlocked(bytes: &[u8]) {
     append_ring(bytes);
+    crate::fbcon::write_bytes(bytes);
     let kind = SERIAL_KIND.load(Ordering::Acquire);
     #[cfg(target_arch = "x86_64")]
     if kind == SERIAL_XHCI_DBC {
@@ -304,6 +308,7 @@ pub fn write_bytes(bytes: &[u8]) {
 /// Lock-free emergency panic write (never deadlocks even if panic occurred inside console lock).
 pub fn write_panic_str(s: &str) {
     append_ring(s.as_bytes());
+    crate::fbcon::write_panic_str(s);
     let kind = SERIAL_KIND.load(Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     if kind == SERIAL_XHCI_DBC {

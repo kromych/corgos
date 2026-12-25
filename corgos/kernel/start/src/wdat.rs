@@ -199,7 +199,8 @@ pub fn ping() {
     let limit_ns = AUTO_REBOOT_NS.load(Ordering::Relaxed);
     if limit_ns != 0 && crate::arch::monotonic_ns() >= limit_ns {
         AUTO_REBOOT_NS.store(0, Ordering::Release);
-        crate::kprintln!("\n[wdat] auto_reboot_sec limit reached; triggering hardware reset...");
+        crate::kprintln!("\n[wdat] auto_reboot_sec limit reached; saving boot log and resetting...");
+        crate::crash::record_boot_log(b"auto_reboot_sec limit reached");
         hardware_reset();
     }
     let oc_port = OC_WDT_PORT.load(Ordering::Relaxed);

@@ -211,6 +211,45 @@ mod x64 {
         pml4
     }
 
+    /// Build a dedicated 4-level page table below 4 GiB that mirrors the upper half of
+    /// `root_pt_phys` and identity-maps `0..4 GiB` in 2 MiB pages (marking regions overlapping
+    /// UEFI MMIO descriptors uncached) so `kernel_start` can call physical-mode UEFI Runtime
+    /// Services (`SetVariable`) during crash/reboot archival without invoking `SetVirtualAddressMap`.
+    pub fn build_efi_runtime_tables(
+        pool: &mut PtPool,
+        root_pt_phys: u64,
+        regions: &[corgos_abi::boot::MemRegion],
+    ) -> u64 {
+        let efi_pml4 = pool.alloc_zeroed();
+        let src = table_mut(root_pt_phys);
+        let dst = table_mut(efi_pml4);
+        dst[256..512].copy_from_slice(&src[256..512]);
+
+        let total_2m = 4u64 * 512; // 4 GiB in 2 MiB pages (1 PDPT + 4 PDs = 5 pages)
+        for m in 0..total_2m {
+            let start = m << 21;
+            let end = start + (1u64 << 21);
+            let mut is_mmio = false;
+            for r in regions {
+                if r.kind == corgos_abi::boot::MemRegionKind::Mmio as u32 && r.page_count > 0 {
+                    let rs = r.phys_start;
+                    let re = rs.saturating_add(r.page_count.saturating_mul(PAGE_SIZE as u64));
+                    if rs < end && re > start {
+                        is_mmio = true;
+                        break;
+                    }
+                }
+            }
+            let flags = if is_mmio {
+                PTE_WRITABLE | PTE_PWT | PTE_PCD
+            } else {
+                PTE_WRITABLE
+            };
+            map_2m(pool, efi_pml4, start, start, flags);
+        }
+        efi_pml4
+    }
+
     /// Switch to the upper-half page tables and transfer control to `kernel_start`.
     ///
     /// # Safety
@@ -477,6 +516,22 @@ pub fn build_upper_half_tables(
     #[cfg(target_arch = "aarch64")]
     {
         arm64::build_upper_half_tables(pool, kernel, boot_stack_phys, max_phys_gib, features)
+    }
+}
+
+pub fn build_efi_runtime_tables(
+    pool: &mut PtPool,
+    root_pt_phys: u64,
+    regions: &[corgos_abi::boot::MemRegion],
+) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x64::build_efi_runtime_tables(pool, root_pt_phys, regions)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (pool, root_pt_phys, regions);
+        0
     }
 }
 

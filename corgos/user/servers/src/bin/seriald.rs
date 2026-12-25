@@ -22,7 +22,9 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use core::ptr::{read_volatile, write_volatile};
-use corgos_abi::boot::{SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE};
+use corgos_abi::boot::{
+    SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE,
+};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
@@ -184,10 +186,81 @@ impl VirtioConsoleHw {
     }
 }
 
+struct Ps2KbdState {
+    shift: bool,
+    ctrl: bool,
+    caps: bool,
+    extended: bool,
+}
+
+impl Ps2KbdState {
+    const fn new() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            caps: false,
+            extended: false,
+        }
+    }
+
+    fn decode(&mut self, sc: u8) -> Option<u8> {
+        if sc == 0xE0 {
+            self.extended = true;
+            return None;
+        }
+        let ext = self.extended;
+        self.extended = false;
+        let released = (sc & 0x80) != 0;
+        let code = sc & 0x7F;
+        match code {
+            0x2A | 0x36 => {
+                self.shift = !released;
+                return None;
+            }
+            0x1D => {
+                self.ctrl = !released;
+                return None;
+            }
+            0x3A if !released => {
+                self.caps = !self.caps;
+                return None;
+            }
+            _ => {}
+        }
+        if released || ext {
+            return None;
+        }
+        const LOWER: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+        const UPPER: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+        if (code as usize) >= LOWER.len() {
+            return None;
+        }
+        let base = LOWER[code as usize];
+        if base == 0 {
+            return None;
+        }
+        if self.ctrl && base.is_ascii_lowercase() {
+            return Some(base - b'a' + 1);
+        }
+        let is_alpha = base.is_ascii_lowercase();
+        let use_upper = if is_alpha {
+            self.shift ^ self.caps
+        } else {
+            self.shift
+        };
+        Some(if use_upper {
+            UPPER[code as usize]
+        } else {
+            base
+        })
+    }
+}
+
 struct SerialHw {
     kind: u32,
     mmio_va: u64,
     vcon: Option<VirtioConsoleHw>,
+    ps2: Ps2KbdState,
 }
 
 impl SerialHw {
@@ -221,11 +294,21 @@ impl SerialHw {
             sys::ioport_out(SLOT_HW_REG, 4, 1, 0x0B); // MCR: DTR | RTS | OUT2 (IRQ enable)
             sys::ioport_out(SLOT_HW_REG, 1, 1, 0x01); // IER: ERBFI (RX IRQ on, TX IRQ on-demand)
             sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("seriald irq_bind");
+        } else if cfg.serial_kind == SERIAL_GOP_FB && cfg.hw_present != 0 {
+            // Drain any stale i8042 output buffer bytes and bind PS/2 keyboard IRQ 1.
+            for _ in 0..32 {
+                if (sys::ioport_in(SLOT_HW_REG, 4, 1) & 0x01) == 0 {
+                    break;
+                }
+                let _ = sys::ioport_in(SLOT_HW_REG, 0, 1);
+            }
+            let _ = sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu);
         }
         Self {
             kind: cfg.serial_kind,
             mmio_va,
             vcon,
+            ps2: Ps2KbdState::new(),
         }
     }
 
@@ -301,6 +384,24 @@ impl SerialHw {
                 }
                 write_volatile((self.mmio_va + 0x44) as *mut u32, (1 << 4) | (1 << 6));
             }
+        } else if self.kind == SERIAL_GOP_FB {
+            for _ in 0..32 {
+                let status = sys::ioport_in(SLOT_HW_REG, 4, 1);
+                if (status & 0x01) == 0 {
+                    break;
+                }
+                let sc = sys::ioport_in(SLOT_HW_REG, 0, 1) as u8;
+                // Bit 5 indicates AUX/mouse byte; skip non-keyboard bytes.
+                if (status & 0x20) != 0 {
+                    continue;
+                }
+                if let Some(ch) = self.ps2.decode(sc) {
+                    if out.len() < UART_RX_BUF_CAP {
+                        out.push_back(ch);
+                    }
+                    got_any = true;
+                }
+            }
         }
         got_any
     }
@@ -308,6 +409,17 @@ impl SerialHw {
     fn pump_tx(&mut self, tx_q: &mut VecDeque<u8>) {
         if let Some(ref mut vcon) = self.vcon {
             vcon.pump_tx(tx_q);
+            return;
+        }
+        if self.kind == SERIAL_GOP_FB {
+            let mut chunk = [0u8; 256];
+            while !tx_q.is_empty() {
+                let n = tx_q.len().min(chunk.len());
+                for b in chunk.iter_mut().take(n) {
+                    *b = tx_q.pop_front().unwrap_or(0);
+                }
+                sys::debug_write(&chunk[..n]);
+            }
             return;
         }
         if self.kind == SERIAL_UART16550_IO {
@@ -539,7 +651,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let op = msg.tag;
                 if op == PosixOp::SerialWrite as u64 {
                     let len = (msg.words[0] as usize).min(4096);
-                    let mirror_debug = cfg.hw_present == 0;
+                    let mirror_debug = cfg.hw_present == 0 || cfg.serial_kind == SERIAL_GOP_FB;
                     if msg.cap_count > 0 && len > 0 {
                         let shm = msg.caps[0];
                         if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
