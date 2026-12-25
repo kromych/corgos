@@ -651,7 +651,7 @@ pub const CORGI_H: usize = 40;
 /// Alpha weight out of 256 (~26% opacity) so console text over the watermark stays high-contrast.
 pub const CORGI_ALPHA: u32 = 68;
 
-const CORGI_PALETTE: [(u8, u8, u8); 7] = [
+pub const CORGI_PALETTE: [(u8, u8, u8); 7] = [
     (0x00, 0x00, 0x00), // 0: transparent
     (0x82, 0x98, 0xB0), // 1: silvery blue-merle coat
     (0x28, 0x30, 0x3C), // 2: charcoal merle patches and nose
@@ -1040,5 +1040,30 @@ mod tests {
 
         assert!(set.write_vt(0, b"\x1b[?25h", false));
         assert!(set.cursor_visible());
+    }
+
+    #[test]
+    fn half_block_and_katakana_glyphs_decode_and_rasterize() {
+        use crate::fbcon_glyphs::{glyph_bitmap, unicode_to_glyph, GLYPH_EXTRA_BASE};
+
+        let upper = unicode_to_glyph('▀' as u32);
+        let lower = unicode_to_glyph('▄' as u32);
+        assert_eq!(upper, GLYPH_EXTRA_BASE + 46);
+        assert_eq!(lower, GLYPH_EXTRA_BASE + 25);
+        let (u_rows, u_er, u_eb) = glyph_bitmap(upper);
+        assert_eq!(&u_rows[..4], &[0xFF; 4]);
+        assert_eq!(&u_rows[4..], &[0x00; 4]);
+        assert!(u_er && !u_eb);
+        let (l_rows, l_er, l_eb) = glyph_bitmap(lower);
+        assert_eq!(&l_rows[..4], &[0x00; 4]);
+        assert_eq!(&l_rows[4..], &[0xFF; 4]);
+        assert!(l_er && l_eb);
+
+        for ch in ['ｱ', 'ｶ', 'ｻ', 'ﾀ', 'ﾅ', 'ﾊ', 'ﾏ', 'ﾗ', 'ﾝ'] {
+            let g = unicode_to_glyph(ch as u32);
+            assert!((GLYPH_EXTRA_BASE + 47..=GLYPH_EXTRA_BASE + 79).contains(&g));
+            let (rows, _, _) = glyph_bitmap(g);
+            assert!(rows.iter().any(|&r| r != 0));
+        }
     }
 }

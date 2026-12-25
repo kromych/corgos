@@ -19,13 +19,14 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGINT};
+use corgos_abi::posix::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PollFd, POLLIN, SIGINT};
 use corgos_elf_posix::line_edit::{CommandHistory, LineEditor, LineEvent};
 use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
 
 const HISTORY_PATH: &str = "/.sh_history";
 const HISTORY_MAX_ENTRIES: usize = 256;
+const DEFAULT_SAVER_IDLE_SEC: u64 = 180;
 
 fn resolve_cmd_path(cmd: &str) -> String {
     if cmd.contains('/') {
@@ -138,8 +139,40 @@ fn save_history(history: &CommandHistory) {
     posix::close(fd);
 }
 
-fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
+fn run_builtin(
+    cmd: &SimpleCmd,
+    history: &mut CommandHistory,
+    saver_idle_sec: &mut u64,
+) -> bool {
     match cmd.argv[0].as_str() {
+        "screensaver" => {
+            match cmd.argv.get(1).map(String::as_str) {
+                Some("off") => {
+                    *saver_idle_sec = 0;
+                    pprintln!("screensaver: idle auto-start disabled");
+                    true
+                }
+                Some("-t" | "--timeout") => {
+                    if let Some(val) = cmd.argv.get(2) {
+                        if val == "off" || val == "0" {
+                            *saver_idle_sec = 0;
+                            pprintln!("screensaver: idle auto-start disabled");
+                        } else if let Ok(sec) = val.parse::<u64>() {
+                            *saver_idle_sec = sec.clamp(5, 86400);
+                            pprintln!("screensaver: idle timeout set to {}s", *saver_idle_sec);
+                        } else {
+                            pprintln!("screensaver: invalid timeout '{val}'");
+                        }
+                    } else if *saver_idle_sec == 0 {
+                        pprintln!("screensaver: idle timeout is disabled");
+                    } else {
+                        pprintln!("screensaver: idle timeout is {}s", *saver_idle_sec);
+                    }
+                    true
+                }
+                _ => false, // Launch `/bin/screensaver` directly.
+            }
+        }
         "cd" => {
             let target = cmd.argv.get(1).map_or("/", |s| s.as_str());
             if posix::chdir(target) < 0 {
@@ -170,8 +203,8 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
             pprintln!("CorgOS shell");
             pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf, btop,");
-            pprintln!("           dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat,");
-            pprintln!("           lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
+            pprintln!("           screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat,");
+            pprintln!("           netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true
@@ -232,7 +265,12 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
     posix::exit(127);
 }
 
-fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistory) -> bool {
+fn run_pipeline(
+    tokens: &[String],
+    background: bool,
+    history: &mut CommandHistory,
+    saver_idle_sec: &mut u64,
+) -> bool {
     let stages: Vec<&[String]> = tokens.split(|t| t == "|").filter(|s| !s.is_empty()).collect();
     if stages.is_empty() {
         return false;
@@ -244,7 +282,7 @@ fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistor
         if !background
             && cmd.redir_in.is_none()
             && cmd.redir_out.is_none()
-            && run_builtin(&cmd, history)
+            && run_builtin(&cmd, history, saver_idle_sec)
         {
             return false;
         }
@@ -308,7 +346,7 @@ fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistor
     interrupted
 }
 
-fn execute_line(line: &str, history: &mut CommandHistory) -> bool {
+fn execute_line(line: &str, history: &mut CommandHistory, saver_idle_sec: &mut u64) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return false;
@@ -321,13 +359,23 @@ fn execute_line(line: &str, history: &mut CommandHistory) -> bool {
         if segment.last().map(|s| s.as_str()) == Some("&") {
             let body = &segment[..segment.len() - 1];
             if !body.is_empty() {
-                run_pipeline(body, true, history);
+                run_pipeline(body, true, history, saver_idle_sec);
             }
-        } else if run_pipeline(segment, false, history) {
+        } else if run_pipeline(segment, false, history, saver_idle_sec) {
             return true;
         }
     }
     false
+}
+
+fn run_idle_screensaver() {
+    let pid = posix::fork();
+    if pid == 0 {
+        posix::execve("/bin/screensaver", &["screensaver"]);
+        posix::exit(0);
+    } else if pid > 0 {
+        let _ = posix::waitpid(pid, 0);
+    }
 }
 
 fn read_line_interactive(
@@ -335,6 +383,7 @@ fn read_line_interactive(
     editor: &mut LineEditor,
     history: &CommandHistory,
     pending_in: &mut VecDeque<u8>,
+    saver_idle_sec: u64,
 ) -> Option<String> {
     let mut read_buf = [0u8; 64];
     let mut out_buf = Vec::with_capacity(128);
@@ -355,6 +404,27 @@ fn read_line_interactive(
                 LineEvent::Eof => break 'outer None,
             }
         }
+        if saver_idle_sec > 0 {
+            let mut pfds = [PollFd {
+                fd: 0,
+                events: POLLIN,
+                revents: 0,
+            }];
+            let wait_ms = saver_idle_sec.saturating_mul(1000).min(i32::MAX as u64) as i32;
+            let rc = posix::poll_timeout(&mut pfds, wait_ms);
+            if rc == 0 {
+                run_idle_screensaver();
+                let _ = posix::set_tty_mode(0, false, false);
+                let cur_text = editor.buffer_str();
+                pprint!("{prompt}{cur_text}");
+                let back = cur_text.len().saturating_sub(editor.cursor());
+                if back > 0 {
+                    let seq = format!("\x1b[{back}D");
+                    let _ = posix::write(1, seq.as_bytes());
+                }
+                continue;
+            }
+        }
         let n = posix::read(0, &mut read_buf);
         if n <= 0 {
             break 'outer None;
@@ -372,8 +442,9 @@ fn read_line_interactive(
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let mut history = CommandHistory::new(HISTORY_MAX_ENTRIES);
+    let mut saver_idle_sec = DEFAULT_SAVER_IDLE_SEC;
     if args.len() >= 3 && args[1] == "-c" {
-        execute_line(&args[2], &mut history);
+        execute_line(&args[2], &mut history, &mut saver_idle_sec);
         posix::exit(0);
     }
     let is_tty1 = args.iter().any(|a| a == "--tty1");
@@ -401,7 +472,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     pprintln!("+ {trimmed}");
-                    if execute_line(trimmed, &mut history) {
+                    if execute_line(trimmed, &mut history, &mut saver_idle_sec) {
                         break;
                     }
                 }
@@ -431,8 +502,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprint!("{prompt}");
 
         let submitted = if interactive_tty {
-            let Some(line) = read_line_interactive(&prompt, &mut editor, &history, &mut pending_in)
-            else {
+            let Some(line) = read_line_interactive(
+                &prompt,
+                &mut editor,
+                &history,
+                &mut pending_in,
+                saver_idle_sec,
+            ) else {
                 pprintln!("");
                 posix::exit(0);
             };
@@ -474,7 +550,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     save_history(&history);
                 }
             }
-            execute_line(&effective, &mut history);
+            execute_line(&effective, &mut history, &mut saver_idle_sec);
         }
     }
 }

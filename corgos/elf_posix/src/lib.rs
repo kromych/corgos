@@ -12,4 +12,5 @@ pub mod elf_loader;
 pub mod jail;
 pub mod line_edit;
 pub mod linux_abi;
+pub mod screensaver;
 pub mod symtab;

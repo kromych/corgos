@@ -168,6 +168,10 @@ path = "src/bin/mkfs.rs"
 name = "btop"
 path = "src/bin/btop.rs"
 
+[[bin]]
+name = "screensaver"
+path = "src/bin/screensaver.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

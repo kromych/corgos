@@ -103,6 +103,7 @@ APPS = [
     "dmesg",
     "mkfs",
     "btop",
+    "screensaver",
 ]
 
 ARCH_CONFIG = {
