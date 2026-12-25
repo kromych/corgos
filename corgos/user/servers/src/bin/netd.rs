@@ -319,6 +319,7 @@ fn service_shm_nics(
                     );
                 }
             }
+            stack.deactivate_external_link();
             sink.active_shm = None;
             *dhcp_logged = false;
         }
@@ -394,33 +395,47 @@ fn handle_net_ipc(
             let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
             let mut text = String::new();
             if mode == 1 {
-                let ip = stack.local_ip();
-                let gw = stack.gateway_ip();
-                let dns = stack.primary_dns();
-                let m = sink.active_mac;
-                let state = if hw_present { "UP" } else { "DOWN" };
-                let cfg_mode = if stack.dhcp_configured() { "dhcp" } else { "static" };
-                text.push_str(&format!(
-                    "IFACE {} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/24 {}.{}.{}.{} {}.{}.{}.{} {} {} {} {} {} {}\n",
-                    sink.active_iface_name(),
-                    state,
-                    m[0], m[1], m[2], m[3], m[4], m[5],
-                    ip[0], ip[1], ip[2], ip[3],
-                    gw[0], gw[1], gw[2], gw[3],
-                    dns[0], dns[1], dns[2], dns[3],
-                    cfg_mode,
-                    stack.dev.rx_packets,
-                    stack.dev.tx_packets,
-                    stack.icmp_replies,
-                    stack.dev.rx_bytes,
-                    stack.dev.tx_bytes,
-                ));
-                if let Some(usb_port) = sink.shm_nics[2].as_ref() {
-                    if sink.active_shm != Some(2) && usb_port.ring.is_link_up() {
-                        if let Some(um) = usb_port.ring.read_mac() {
+                if hw_present {
+                    let has_ip = stack.has_ipv4();
+                    let ip = if has_ip { stack.local_ip() } else { [0, 0, 0, 0] };
+                    let prefix = if has_ip { 24 } else { 0 };
+                    let gw = if has_ip { stack.gateway_ip() } else { [0, 0, 0, 0] };
+                    let dns = if has_ip { stack.primary_dns() } else { [0, 0, 0, 0] };
+                    let m = sink.active_mac;
+                    let cfg_mode = if stack.dhcp_configured() {
+                        "dhcp"
+                    } else if has_ip {
+                        "static"
+                    } else {
+                        "dhcp-wait"
+                    };
+                    text.push_str(&format!(
+                        "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/{} {}.{}.{}.{} {}.{}.{}.{} {} {} {} {} {} {}\n",
+                        sink.active_iface_name(),
+                        m[0], m[1], m[2], m[3], m[4], m[5],
+                        ip[0], ip[1], ip[2], ip[3], prefix,
+                        gw[0], gw[1], gw[2], gw[3],
+                        dns[0], dns[1], dns[2], dns[3],
+                        cfg_mode,
+                        stack.dev.rx_packets,
+                        stack.dev.tx_packets,
+                        stack.icmp_replies,
+                        stack.dev.rx_bytes,
+                        stack.dev.tx_bytes,
+                    ));
+                }
+                for (idx, port_opt) in sink.shm_nics.iter().enumerate() {
+                    if sink.active_shm == Some(idx) {
+                        continue;
+                    }
+                    if let Some(port) = port_opt.as_ref() {
+                        if let Some(um) = port.ring.read_mac() {
+                            let up = port.ring.is_link_up();
+                            let st = if up { "UP" } else { "DOWN" };
+                            let mode_s = if up { "standby" } else { "no-carrier" };
                             text.push_str(&format!(
-                                "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 standby 0 0 0 0 0\n",
-                                usb_port.name, um[0], um[1], um[2], um[3], um[4], um[5]
+                                "IFACE {} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 {} 0 0 0 0 0\n",
+                                port.name, st, um[0], um[1], um[2], um[3], um[4], um[5], mode_s
                             ));
                         }
                     }
@@ -1051,7 +1066,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         mac,
         DEFAULT_LOCAL_IP,
         DEFAULT_GATEWAY_IP,
-        virtio_present,
+        true,
     );
     if virtio_present {
         // Host/hypervisor validates checksums under `VIRTIO_NET_F_GUEST_CSUM`; skip software RX checksum loops.

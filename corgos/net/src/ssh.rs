@@ -28,39 +28,40 @@ use subtle::ConstantTimeEq;
 
 pub const SERVER_BANNER: &str = "SSH-2.0-CorgOS_1.0";
 
-const SSH_MSG_DISCONNECT: u8 = 1;
-const SSH_MSG_IGNORE: u8 = 2;
-const SSH_MSG_UNIMPLEMENTED: u8 = 3;
-const SSH_MSG_DEBUG: u8 = 4;
-const SSH_MSG_SERVICE_REQUEST: u8 = 5;
-const SSH_MSG_SERVICE_ACCEPT: u8 = 6;
-const SSH_MSG_EXT_INFO: u8 = 7;
-const SSH_MSG_KEXINIT: u8 = 20;
-const SSH_MSG_NEWKEYS: u8 = 21;
-const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
-const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
-const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
-const SSH_MSG_USERAUTH_FAILURE: u8 = 51;
-const SSH_MSG_USERAUTH_SUCCESS: u8 = 52;
-const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
-const SSH_MSG_GLOBAL_REQUEST: u8 = 80;
-const SSH_MSG_REQUEST_FAILURE: u8 = 82;
-const SSH_MSG_CHANNEL_OPEN: u8 = 90;
-const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
-const SSH_MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
-const SSH_MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
-const SSH_MSG_CHANNEL_DATA: u8 = 94;
-const SSH_MSG_CHANNEL_EOF: u8 = 96;
-const SSH_MSG_CHANNEL_CLOSE: u8 = 97;
-const SSH_MSG_CHANNEL_REQUEST: u8 = 98;
-const SSH_MSG_CHANNEL_SUCCESS: u8 = 99;
-const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
+pub(crate) const SSH_MSG_DISCONNECT: u8 = 1;
+pub(crate) const SSH_MSG_IGNORE: u8 = 2;
+pub(crate) const SSH_MSG_UNIMPLEMENTED: u8 = 3;
+pub(crate) const SSH_MSG_DEBUG: u8 = 4;
+pub(crate) const SSH_MSG_SERVICE_REQUEST: u8 = 5;
+pub(crate) const SSH_MSG_SERVICE_ACCEPT: u8 = 6;
+pub(crate) const SSH_MSG_EXT_INFO: u8 = 7;
+pub(crate) const SSH_MSG_KEXINIT: u8 = 20;
+pub(crate) const SSH_MSG_NEWKEYS: u8 = 21;
+pub(crate) const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
+pub(crate) const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
+pub(crate) const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
+pub(crate) const SSH_MSG_USERAUTH_FAILURE: u8 = 51;
+pub(crate) const SSH_MSG_USERAUTH_SUCCESS: u8 = 52;
+pub(crate) const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
+pub(crate) const SSH_MSG_GLOBAL_REQUEST: u8 = 80;
+pub(crate) const SSH_MSG_REQUEST_FAILURE: u8 = 82;
+pub(crate) const SSH_MSG_CHANNEL_OPEN: u8 = 90;
+pub(crate) const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+pub(crate) const SSH_MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
+pub(crate) const SSH_MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
+pub(crate) const SSH_MSG_CHANNEL_DATA: u8 = 94;
+pub(crate) const SSH_MSG_CHANNEL_EXTENDED_DATA: u8 = 95;
+pub(crate) const SSH_MSG_CHANNEL_EOF: u8 = 96;
+pub(crate) const SSH_MSG_CHANNEL_CLOSE: u8 = 97;
+pub(crate) const SSH_MSG_CHANNEL_REQUEST: u8 = 98;
+pub(crate) const SSH_MSG_CHANNEL_SUCCESS: u8 = 99;
+pub(crate) const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
 
-const MAX_PACKET_LEN: usize = 262_144;
-const DEFAULT_WINDOW: u32 = 4 * 1024 * 1024;
-const WINDOW_ADJUST_THRESHOLD: u32 = 512 * 1024;
-const MAX_CHANNEL_PACKET: u32 = 32768;
-const RX_COMPACT_THRESHOLD: usize = 65536;
+pub(crate) const MAX_PACKET_LEN: usize = 262_144;
+pub(crate) const DEFAULT_WINDOW: u32 = 4 * 1024 * 1024;
+pub(crate) const WINDOW_ADJUST_THRESHOLD: u32 = 512 * 1024;
+pub(crate) const MAX_CHANNEL_PACKET: u32 = 32768;
+pub(crate) const RX_COMPACT_THRESHOLD: usize = 65536;
 
 /// High-level events emitted by [`SshServerSession`] to the daemon (`/bin/sshd` or host tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,16 +138,16 @@ pub fn parse_openssh_authorized_p256_line(line: &str) -> Option<Vec<u8>> {
 
 // --- Wire encoding/decoding helpers (RFC 4251 §5) ---
 
-fn put_u32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-fn put_str(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_str(out: &mut Vec<u8>, b: &[u8]) {
     put_u32(out, b.len() as u32);
     out.extend_from_slice(b);
 }
 
-fn put_mpint(out: &mut Vec<u8>, be_bytes: &[u8]) {
+pub(crate) fn put_mpint(out: &mut Vec<u8>, be_bytes: &[u8]) {
     let mut start = 0usize;
     while start < be_bytes.len() && be_bytes[start] == 0 {
         start += 1;
@@ -166,23 +167,23 @@ fn put_mpint(out: &mut Vec<u8>, be_bytes: &[u8]) {
     }
 }
 
-struct WireReader<'a> {
+pub(crate) struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn read_u8(&mut self) -> Option<u8> {
+    pub(crate) fn read_u8(&mut self) -> Option<u8> {
         let b = *self.buf.get(self.pos)?;
         self.pos += 1;
         Some(b)
     }
 
-    fn read_u32(&mut self) -> Option<u32> {
+    pub(crate) fn read_u32(&mut self) -> Option<u32> {
         if self.pos + 4 > self.buf.len() {
             return None;
         }
@@ -191,7 +192,7 @@ impl<'a> WireReader<'a> {
         Some(v)
     }
 
-    fn read_bytes(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn read_bytes(&mut self) -> Option<&'a [u8]> {
         let len = self.read_u32()? as usize;
         if self.pos.checked_add(len)? > self.buf.len() {
             return None;
@@ -201,13 +202,13 @@ impl<'a> WireReader<'a> {
         Some(s)
     }
 
-    fn read_str(&mut self) -> Option<&'a str> {
+    pub(crate) fn read_str(&mut self) -> Option<&'a str> {
         core::str::from_utf8(self.read_bytes()?).ok()
     }
 }
 
 /// Convert a positive SSH mpint byte slice into a fixed 32-byte big-endian integer.
-fn mpint_to_fixed32(mp: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn mpint_to_fixed32(mp: &[u8]) -> Option<[u8; 32]> {
     let stripped = if !mp.is_empty() && mp[0] == 0 {
         &mp[1..]
     } else {
@@ -224,13 +225,13 @@ fn mpint_to_fixed32(mp: &[u8]) -> Option<[u8; 32]> {
 // --- OpenSSH `chacha20-poly1305@openssh.com` AEAD Cipher ---
 
 #[derive(Clone)]
-struct OpenSshChaChaPoly {
+pub(crate) struct OpenSshChaChaPoly {
     k_main: [u8; 32], // K_2: payload cipher + Poly1305 one-time key
     k_hdr: [u8; 32],  // K_1: 4-byte packet length header cipher
 }
 
 impl OpenSshChaChaPoly {
-    fn from_64(key64: &[u8; 64]) -> Self {
+    pub(crate) fn from_64(key64: &[u8; 64]) -> Self {
         let mut k_main = [0u8; 32];
         let mut k_hdr = [0u8; 32];
         // Per OpenSSH `PROTOCOL.chacha20poly1305` / `cipher-chachapoly-libcrypto.c`:
@@ -247,7 +248,7 @@ impl OpenSshChaChaPoly {
         [0, 0, 0, 0, 0, 0, 0, 0, s[0], s[1], s[2], s[3]]
     }
 
-    fn decrypt_len(&self, seqno: u32, enc_len: [u8; 4]) -> u32 {
+    pub(crate) fn decrypt_len(&self, seqno: u32, enc_len: [u8; 4]) -> u32 {
         let nonce = Self::ietf_nonce(seqno);
         let mut c = ChaCha20::new((&self.k_hdr).into(), (&nonce).into());
         let mut plain = enc_len;
@@ -256,7 +257,7 @@ impl OpenSshChaChaPoly {
     }
 
     /// Seal a multi-slice SSH packet directly into `out` in-place with zero intermediate heap allocations.
-    fn seal_packet_parts_into(&self, seqno: u32, parts: &[&[u8]], out: &mut Vec<u8>, pad_rng: &mut u64) {
+    pub(crate) fn seal_packet_parts_into(&self, seqno: u32, parts: &[&[u8]], out: &mut Vec<u8>, pad_rng: &mut u64) {
         let payload_len: usize = parts.iter().map(|s| s.len()).sum();
         let block_align = 8usize;
         let mut pad_len = block_align - ((1 + payload_len) % block_align);
@@ -302,7 +303,7 @@ impl OpenSshChaChaPoly {
 
     /// Authenticate and decrypt `wire` in-place inside `wire`, returning the unpadded payload range
     /// `(start, end)` relative to `wire` with zero extra allocations or copies.
-    fn open_packet_in_place(&self, seqno: u32, wire: &mut [u8]) -> Option<(usize, usize)> {
+    pub(crate) fn open_packet_in_place(&self, seqno: u32, wire: &mut [u8]) -> Option<(usize, usize)> {
         if wire.len() < 4 + 16 {
             return None;
         }
@@ -330,7 +331,7 @@ impl OpenSshChaChaPoly {
 }
 
 /// Derive `out_len` bytes of RFC 4253 §7.2 SSH-2 key material using SHA-256.
-fn derive_ssh_key(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out_len: usize) -> Vec<u8> {
+pub(crate) fn derive_ssh_key(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(out_len + 32);
     let mut d = Sha256::new();
     d.update(k_mpint);
@@ -349,7 +350,7 @@ fn derive_ssh_key(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32
     out
 }
 
-fn encode_host_key_blob(host_key: &P256TlsSigningKey) -> Vec<u8> {
+pub(crate) fn encode_host_key_blob(host_key: &P256TlsSigningKey) -> Vec<u8> {
     let pub_sec1 = host_key.verifying_key_sec1();
     let mut blob = Vec::with_capacity(128);
     put_str(&mut blob, b"ecdsa-sha2-nistp256");

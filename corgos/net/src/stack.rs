@@ -254,6 +254,8 @@ pub struct CorgosNetStack {
     dhcp_handle: Option<SocketHandle>,
     local_ip: [u8; 4],
     gateway_ip: [u8; 4],
+    fallback_ip: [u8; 4],
+    fallback_gw: [u8; 4],
     dns_servers: Vec<[u8; 4]>,
     dhcp_configured: bool,
     dns_cache: BTreeMap<String, (u32, u64)>,
@@ -339,9 +341,15 @@ impl CorgosNetStack {
             icmp_handle,
             dns_handle,
             dhcp_handle,
-            local_ip,
-            gateway_ip,
-            dns_servers: vec![DEFAULT_DNS_IP],
+            local_ip: if enable_dhcp { [0, 0, 0, 0] } else { local_ip },
+            gateway_ip: if enable_dhcp { [0, 0, 0, 0] } else { gateway_ip },
+            fallback_ip: local_ip,
+            fallback_gw: gateway_ip,
+            dns_servers: if enable_dhcp {
+                Vec::new()
+            } else {
+                vec![DEFAULT_DNS_IP]
+            },
             dhcp_configured: false,
             dns_cache: BTreeMap::new(),
             icmp_replies: 0,
@@ -357,12 +365,16 @@ impl CorgosNetStack {
         self.local_ip
     }
 
+    pub fn has_ipv4(&self) -> bool {
+        self.local_ip != [0, 0, 0, 0] && !self.iface.ip_addrs().is_empty()
+    }
+
     pub fn gateway_ip(&self) -> [u8; 4] {
         self.gateway_ip
     }
 
     pub fn primary_dns(&self) -> [u8; 4] {
-        self.dns_servers.first().copied().unwrap_or(DEFAULT_DNS_IP)
+        self.dns_servers.first().copied().unwrap_or([0, 0, 0, 0])
     }
 
     pub fn dns_servers(&self) -> &[[u8; 4]] {
@@ -380,6 +392,9 @@ impl CorgosNetStack {
         self.iface.set_hardware_addr(EthernetAddress(mac).into());
         self.iface.update_ip_addrs(|addrs| addrs.clear());
         self.iface.routes_mut().remove_default_ipv4_route();
+        self.local_ip = [0, 0, 0, 0];
+        self.gateway_ip = [0, 0, 0, 0];
+        self.dns_servers.clear();
         self.dhcp_configured = false;
         self.dev.rx_queue.clear();
         self.dev.tx_queue.clear();
@@ -387,6 +402,21 @@ impl CorgosNetStack {
             self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
         } else {
             self.dhcp_handle = Some(self.sockets.add(dhcpv4::Socket::new()));
+        }
+    }
+
+    /// Clear interface IP configuration and pending frames when the active external NIC drops carrier.
+    pub fn deactivate_external_link(&mut self) {
+        self.iface.update_ip_addrs(|addrs| addrs.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.local_ip = [0, 0, 0, 0];
+        self.gateway_ip = [0, 0, 0, 0];
+        self.dns_servers.clear();
+        self.dhcp_configured = false;
+        self.dev.rx_queue.clear();
+        self.dev.tx_queue.clear();
+        if let Some(h) = self.dhcp_handle {
+            self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
         }
     }
 
@@ -424,11 +454,16 @@ impl CorgosNetStack {
         );
     }
 
-    /// Ensure static fallback IP/route are applied if DHCP has not yet responded.
+    /// Ensure static fallback IP/route are applied if DHCP has not yet responded (QEMU VirtIO-Net).
     pub fn ensure_fallback_config(&mut self) {
         if !self.dhcp_configured && self.iface.ip_addrs().is_empty() {
-            let ip = self.local_ip;
-            let gw = self.gateway_ip;
+            let ip = self.fallback_ip;
+            let gw = self.fallback_gw;
+            self.local_ip = ip;
+            self.gateway_ip = gw;
+            if self.dns_servers.is_empty() {
+                self.set_dns_servers(&[DEFAULT_DNS_IP]);
+            }
             self.iface.update_ip_addrs(|addrs| {
                 let _ = addrs.push(IpCidr::new(
                     IpAddress::Ipv4(Ipv4Address::from_octets(ip)),
@@ -564,6 +599,9 @@ impl CorgosNetStack {
                     }
                     dhcpv4::Event::Deconfigured => {
                         self.dhcp_configured = false;
+                        self.local_ip = [0, 0, 0, 0];
+                        self.gateway_ip = [0, 0, 0, 0];
+                        self.dns_servers.clear();
                         self.iface.update_ip_addrs(|addrs| addrs.clear());
                         self.iface.routes_mut().remove_default_ipv4_route();
                         activity = true;

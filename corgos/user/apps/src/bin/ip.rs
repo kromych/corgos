@@ -68,7 +68,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             for (i, r) in rows.iter().enumerate() {
                 pprintln!("{}: {}: <{}> mode {}", i + 1, r.name, r.state, r.mode);
                 pprintln!("    link/ether {}", r.mac);
-                pprintln!("    inet {} dns {}", r.cidr, r.dns);
+                if r.cidr != "0.0.0.0/0" {
+                    pprintln!("    inet {} dns {}", r.cidr, r.dns);
+                }
                 pprintln!("    rx_pkts {} tx_pkts {} icmp_replies {}", r.rx_pkts, r.tx_pkts, r.icmp);
             }
         }
@@ -90,7 +92,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if r.gw != "0.0.0.0" && r.state == "UP" {
                     pprintln!("default via {} dev {} proto {}", r.gw, r.name, r.mode);
                 }
-                pprintln!("{} dev {} scope link", r.cidr, r.name);
+                if r.cidr != "0.0.0.0/0" && r.state == "UP" {
+                    pprintln!("{} dev {} scope link", r.cidr, r.name);
+                }
             }
         }
         _ => {

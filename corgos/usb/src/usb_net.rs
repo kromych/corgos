@@ -16,15 +16,20 @@
 
 use crate::descriptors::{
     ParsedConfig, UsbDeviceDescriptor, UsbSetupPacket, USB_CDC_SUBCLASS_ECM, USB_CDC_SUBCLASS_NCM,
-    USB_CLASS_CDC, USB_CLASS_CDC_DATA, USB_CLASS_VENDOR, USB_EP_TYPE_BULK,
+    USB_CLASS_CDC, USB_CLASS_CDC_DATA, USB_CLASS_VENDOR, USB_EP_TYPE_BULK, USB_EP_TYPE_INTERRUPT,
 };
 
 pub const USB_VENDOR_REALTEK: u16 = 0x0BDA;
 pub const USB_PROD_RTL8152: u16 = 0x8152;
 pub const USB_PROD_RTL8153: u16 = 0x8153;
+/// Linux CDC-ECM gadget / QEMU `-device usb-net` virtual USB NIC (no physical PHY cable).
+pub const USB_VENDOR_QEMU_CDC: u16 = 0x0525;
+pub const USB_PROD_QEMU_CDC: u16 = 0xA4A2;
 
 /// CDC-ECM `SET_ETHERNET_PACKET_FILTER` bitmap: Directed | Broadcast | All-Multicast.
 pub const CDC_ECM_FILTER_DEFAULT: u16 = 0x000E;
+/// USB CDC 1.2 §6.3.1 `NETWORK_CONNECTION` notification code.
+pub const CDC_NOTIFY_NETWORK_CONNECTION: u8 = 0x00;
 
 /// CDC-NCM NTH16/NDP16 signatures (USB-IF NCM 1.0 §3.2).
 pub const NCM_NTH16_SIGN: u32 = 0x484D_434E; // "NCMH"
@@ -36,6 +41,8 @@ pub const RTL8152_REQ_GET_REGS: u8 = 0x05;
 pub const RTL8152_REQ_SET_REGS: u8 = 0x05;
 pub const RTL8152_MCU_TYPE_PLA: u16 = 0x0100;
 pub const RTL8152_MCU_TYPE_USB: u16 = 0x0000;
+pub const RTL8152_PLA_PHYSTATUS: u16 = 0x6C00; // PHY link status (bit 1 = LINK_STATUS)
+pub const RTL8152_LINK_STATUS: u8 = 0x02;
 pub const RTL8152_PLA_IDR: u16 = 0xC000; // 6-byte hardware MAC address
 pub const RTL8152_TX_FS: u32 = 1 << 31;
 pub const RTL8152_TX_LS: u32 = 1 << 30;
@@ -62,6 +69,8 @@ impl UsbNicKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsbNicMatch {
     pub kind: UsbNicKind,
+    pub vid: u16,
+    pub pid: u16,
     pub config_val: u8,
     pub ctrl_iface: u8,
     pub data_iface: u8,
@@ -74,7 +83,24 @@ pub struct UsbNicMatch {
     pub ep_out_dci: u8,
     pub ep_out_mps: u16,
     pub ep_out_burst: u8,
+    pub ep_int_addr: u8,
+    pub ep_int_dci: u8,
+    pub ep_int_mps: u16,
+    pub ep_int_interval: u8,
     pub mac_str_index: u8,
+}
+
+/// Parse an 8-byte USB CDC `NETWORK_CONNECTION` Interrupt IN notification (`bmRequestType=0xA1`,
+/// `bNotification=0x00`, `wValue=0` link down / `1` link up).
+pub fn parse_cdc_network_connection(buf: &[u8]) -> Option<bool> {
+    if buf.len() < 8 {
+        return None;
+    }
+    if buf[0] == 0xA1 && buf[1] == CDC_NOTIFY_NETWORK_CONNECTION {
+        let val = u16::from_le_bytes([buf[2], buf[3]]);
+        return Some(val != 0);
+    }
+    None
 }
 
 /// Inspect a USB device and configuration descriptor to identify CDC-ECM, CDC-NCM, or RTL8152 NICs.
@@ -93,6 +119,10 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
         } else {
             UsbNicKind::CdcEcm
         };
+        let ep_int = ctrl
+            .endpoints
+            .iter()
+            .find(|e| e.transfer_type == USB_EP_TYPE_INTERRUPT && e.is_in);
         // Locate the active CDC Data alternate setting carrying both Bulk IN and Bulk OUT endpoints.
         for data_if in cfg.interfaces.iter().filter(|i| i.class == USB_CLASS_CDC_DATA) {
             let ep_in = data_if
@@ -106,6 +136,8 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
             if let (Some(ei), Some(eo)) = (ep_in, ep_out) {
                 return Some(UsbNicMatch {
                     kind,
+                    vid,
+                    pid,
                     config_val: cfg.config_value,
                     ctrl_iface: ctrl.number,
                     data_iface: data_if.number,
@@ -118,6 +150,10 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
                     ep_out_dci: eo.xhci_dci(),
                     ep_out_mps: eo.max_packet_size,
                     ep_out_burst: eo.max_burst,
+                    ep_int_addr: ep_int.map_or(0, |e| e.addr),
+                    ep_int_dci: ep_int.map_or(0, |e| e.xhci_dci()),
+                    ep_int_mps: ep_int.map_or(0, |e| e.max_packet_size),
+                    ep_int_interval: ep_int.map_or(0, |e| e.interval),
                     mac_str_index: ctrl.cdc_ethernet.map_or(0, |c| c.mac_str_index),
                 });
             }
@@ -135,9 +171,15 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
                 .endpoints
                 .iter()
                 .find(|e| e.transfer_type == USB_EP_TYPE_BULK && !e.is_in);
+            let ep_int = iface
+                .endpoints
+                .iter()
+                .find(|e| e.transfer_type == USB_EP_TYPE_INTERRUPT && e.is_in);
             if let (Some(ei), Some(eo)) = (ep_in, ep_out) {
                 return Some(UsbNicMatch {
                     kind: UsbNicKind::Rtl8152,
+                    vid,
+                    pid,
                     config_val: cfg.config_value,
                     ctrl_iface: iface.number,
                     data_iface: iface.number,
@@ -150,6 +192,10 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
                     ep_out_dci: eo.xhci_dci(),
                     ep_out_mps: eo.max_packet_size,
                     ep_out_burst: eo.max_burst,
+                    ep_int_addr: ep_int.map_or(0, |e| e.addr),
+                    ep_int_dci: ep_int.map_or(0, |e| e.xhci_dci()),
+                    ep_int_mps: ep_int.map_or(0, |e| e.max_packet_size),
+                    ep_int_interval: ep_int.map_or(0, |e| e.interval),
                     mac_str_index: 0,
                 });
             }
