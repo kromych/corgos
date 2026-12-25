@@ -126,6 +126,22 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - `lsblk` listed `usb0` (`29.8G`, `/dev/usb0`); read-only `dd if=/dev/usb0 bs=512 count=4` matched Linux `/dev/sda` SHA-256 (`64d8c018...91b3df`) bit-for-bit.
   - `netd` switched from unconfigured `usb0` (`standby`) to `wlan0` (`192.168.1.23`, DHCPv4 + SNTP + 4/4 ICMP replies to `192.168.1.42`); post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
 
+## Parallel Multi-GiB ISO Downloads to USB 3.0 Flash Drive (`/dev/usb0`)
+
+- **In-OS Formatting & Secondary Mount**:
+  - `corgos/fs/src/mkfs.rs` (`#![forbid(unsafe_code)]`) + `/bin/mkfs` formats raw block devices as rev-1 4 KiB-block ext2 with multi-block Group Descriptor Tables, `SPARSE_SUPER`, `FILETYPE`, `LARGE_FILE` (> 4 GiB files), and GPT primary/backup signature clearing.
+  - `vfsd` supports secondary read/write ext2/3/4 block mounts (`/dev/usb0`, `/dev/nvme0n1`) with 2 MiB write-back batching, `Drop` SHM cleanup in `BlkIpcDevice`, `EXDEV` cross-mount checks, and `PosixOp::BlkFlush` (`SCSI SYNCHRONIZE CACHE (10)`) in `xhcid`.
+- **Bare-Metal `krom-9370` Verification (2026-12-25, QCA6174 80 MHz VHT80 Wi-Fi -> 2-tier USB 3.2 hubs -> 29.9 GiB Samsung Flash Drive)**:
+  - Formatted `/dev/usb0` (`30,594 MiB`, 240 block groups, 2 GDT blocks) in-OS (`mkfs /dev/usb0 CORGOS-USB`) in `~1.1s` and mounted read/write at `/mnt/usb`.
+  - Downloaded both ISOs in parallel over HTTPS TLS 1.3 (`pkgget --fetch ... & ; pkgget --fetch ... & ; wait`) with on-disk SHA-256 readback verification:
+    - `Fedora-Workstation-Live-45-1.4.x86_64.iso`: `2,925,092,864` bytes (`2.79 GiB`), SHA-256 `68338c6bfe4f0d64151f2e47efe9f44a8855ad05b460e56b844fb3fa2c9a3beb`.
+    - `ubuntu-26.04.1-desktop-amd64.iso`: `6,482,409,472` bytes (`6.04 GiB`, triple-indirect + 64-bit `i_size_high`), SHA-256 `601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f`.
+  - Total elapsed time (format + mount + 9.41 GB parallel HTTPS download + 9.41 GB on-disk SHA-256 readback + unmount): `1,416s` (`23m36s`), average CPU utilization `3.2%` (`96.7%` idle across 8 CPUs), `usb0` telemetry `148,212` reads / `172,120` writes (`9,196,424` KiB read, `9,339,268` KiB written, `13,090 KiB/s` combined), `615 MiB` used RAM (no leaks).
+  - Independent Fedora Linux verification on `/dev/sda`:
+    - `e2fsck -fn /dev/sda` exited `0` (`CORGOS-USB: 12/245760 files (0.0% non-contiguous), 2307196/7832080 blocks`).
+    - Read-only `mount -t ext2 -o ro /dev/sda` + `sha256sum` matched both upstream official SHA-256 digests bit-for-bit.
+    - Post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
+
 ## Prior Hardware Verification Retained
 
 - **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).
