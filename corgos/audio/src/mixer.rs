@@ -17,6 +17,7 @@ pub struct PcmPlaybackRing {
     head: usize,
     tail: usize,
     volume_pct: u32,
+    muted: bool,
     last_sample: [i16; 2],
     pub frames_played: u64,
     pub underruns: u64,
@@ -29,6 +30,7 @@ impl PcmPlaybackRing {
             head: 0,
             tail: 0,
             volume_pct: DEFAULT_VOLUME_PCT,
+            muted: false,
             last_sample: [0, 0],
             frames_played: 0,
             underruns: 0,
@@ -41,6 +43,43 @@ impl PcmPlaybackRing {
 
     pub fn set_volume_pct(&mut self, pct: u32) {
         self.volume_pct = pct.min(100);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    pub fn toggle_mute(&mut self) -> bool {
+        self.muted = !self.muted;
+        self.muted
+    }
+
+    /// Adjust master volume by signed `delta` (`-100..=100`). Unmutes automatically if raising volume.
+    pub fn adjust_volume(&mut self, delta: i32) -> (u32, bool) {
+        let next = (self.volume_pct as i32 + delta).clamp(0, 100) as u32;
+        self.volume_pct = next;
+        if delta > 0 && self.muted {
+            self.muted = false;
+        }
+        (self.volume_pct, self.muted)
+    }
+
+    /// Effective hardware volume percentage (`0` while muted).
+    pub fn effective_volume_pct(&self) -> u32 {
+        if self.muted {
+            0
+        } else {
+            self.volume_pct
+        }
+    }
+
+    /// Discard all queued frames immediately without clicks (decaying `last_sample` on next period).
+    pub fn clear_queue(&mut self) {
+        self.head = self.tail;
     }
 
     pub fn queued_frames(&self) -> usize {
@@ -123,10 +162,10 @@ impl PcmPlaybackRing {
     }
 
     /// Pop `dst_bytes.len() / 4` stereo 48 kHz frames into a DMA period buffer,
-    /// scaling by `self.volume_pct` (default 10%). Decays to silence on underrun.
+    /// scaling by `effective_volume_pct()` (0 while muted, default 10%). Decays to silence on underrun.
     pub fn drain_to_dma_period(&mut self, dst_bytes: &mut [u8]) {
         let frames = dst_bytes.len() / 4;
-        let vol = self.volume_pct.min(100) as i32;
+        let vol = self.effective_volume_pct().min(100) as i32;
         let mut had_underrun = false;
         let mut played_any = false;
 

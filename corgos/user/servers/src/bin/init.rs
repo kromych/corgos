@@ -720,9 +720,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         };
         (c, h, ic, aux_ic)
     };
-    serial_cfg.hw_present |= 4 | 16 | 32;
+    serial_cfg.hw_present |= 4 | 16 | 32 | 64;
     let vfs_serial =
         sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs serial send");
+    let audio_serial =
+        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio serial send");
     let mut serial0_caps = vec![
         (serial_ep, SLOT_SVC_EP),
         (serial_hw, SLOT_HW_REG),
@@ -733,6 +735,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         (input_sig, SLOT_INPUT_NOTIF),
         (con_input_wait, SLOT_CON_INPUT_NOTIF),
         (vfs_serial, SLOT_VFS_EP),
+        (audio_serial, SLOT_AUDIO_EP),
     ];
     if serial_aux_irq != 0 {
         serial0_caps.push((serial_aux_irq, SLOT_AUX_IRQ));
@@ -1302,15 +1305,18 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
     //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
     let gfx_cpu = 2 % n_cpus;
-    let mut gfx_hw_present = 8u32 | 16u32; // InputShmRing + VFS sync cap attached
+    let mut gfx_hw_present = 8u32 | 16u32 | 32u32; // InputShmRing + VFS sync + Audio hotkeys
     let vfs_gfx =
         sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs gfx send");
+    let audio_gfx =
+        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio gfx send");
     let mut gfx_caps = vec![
         (gfx_ep, SLOT_SVC_EP),
         (CAP_PERF_READER, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_wait, SLOT_INPUT_NOTIF),
         (vfs_gfx, SLOT_VFS_EP),
+        (audio_gfx, SLOT_AUDIO_EP),
     ];
     let mut gfx_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,

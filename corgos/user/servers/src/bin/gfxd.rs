@@ -29,10 +29,11 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_DELETE};
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_DELETE, KEY_KP_ADD, KEY_KP_SUBTRACT};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS};
 use corgos_abi::vm::VmPerms;
+use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_gfx::blit::{
     build_arrow_cursor_64x64, DisplayGeometry, PixelOrder, Rect, Rotation,
 };
@@ -59,8 +60,8 @@ use corgos_gfx::wayland::{
 };
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
-    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_FB_MMIO, SLOT_HW_IRQ,
-    SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
+    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_FB_MMIO,
+    SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -696,6 +697,7 @@ struct ServerState {
     internal_fb_va: u64,
     force_internal: bool,
     has_vfs: bool,
+    has_audio: bool,
     input_ring: Option<InputShmRing>,
     intel: Option<IntelBackend>,
     comp: Compositor,
@@ -1793,6 +1795,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         internal_fb_va: fb_va,
         force_internal: false,
         has_vfs: (cfg.hw_present & 16) != 0,
+        has_audio: (cfg.hw_present & 32) != 0,
         input_ring,
         intel,
         comp,
@@ -1915,6 +1918,47 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             }
                             if ev.code == KEY_BS {
                                 emergency_release = true;
+                            }
+                        }
+                        // Global audio hotkeys in graphics mode: `Alt+-` (-5%), `Alt++` (+5%), `Alt+=` (mute).
+                        if state.has_audio
+                            && ev.kind == INPUT_KEY
+                            && ev.is_pressed()
+                            && ev.alt()
+                            && !ev.ctrl()
+                        {
+                            let asc = ev.ascii();
+                            let audio_req = if ev.code == KEY_KP_SUBTRACT || asc == b'-' || asc == b'_'
+                            {
+                                let mut m = IpcMsg {
+                                    tag: AUDIO_OP_ADJUST_VOLUME,
+                                    ..IpcMsg::default()
+                                };
+                                m.words[0] = (-5i64) as u64;
+                                Some(m)
+                            } else if ev.code == KEY_KP_ADD || asc == b'+' {
+                                let mut m = IpcMsg {
+                                    tag: AUDIO_OP_ADJUST_VOLUME,
+                                    ..IpcMsg::default()
+                                };
+                                m.words[0] = 5u64;
+                                Some(m)
+                            } else if asc == b'=' {
+                                Some(IpcMsg {
+                                    tag: AUDIO_OP_TOGGLE_MUTE,
+                                    ..IpcMsg::default()
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(req) = audio_req {
+                                if let Ok(rep) = sys::ipc_call(SLOT_AUDIO_EP, &req) {
+                                    let vol = (rep.words[0] as u16).min(100);
+                                    let muted = rep.words[1] != 0;
+                                    let _ = state.comp.push_input(InputEvent::audio_changed(vol, muted));
+                                    got_any = true;
+                                }
+                                continue;
                             }
                         }
                         if state.comp.push_input(ev) {

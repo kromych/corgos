@@ -28,14 +28,34 @@ fn query_info() -> Option<AudioInfo> {
     Some(AudioInfo::unpack_words(rep.words))
 }
 
-fn set_volume(pct: u32) -> Option<u32> {
+fn set_volume(pct: u32) -> Option<(u32, bool)> {
     let mut req = IpcMsg {
         tag: AUDIO_OP_SET_VOLUME,
         ..IpcMsg::default()
     };
     req.words[0] = pct.min(100) as u64;
     let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
-    Some(rep.words[0] as u32)
+    Some((rep.words[0] as u32, rep.words[1] != 0))
+}
+
+fn adjust_volume(delta: i32) -> Option<(u32, bool)> {
+    let mut req = IpcMsg {
+        tag: AUDIO_OP_ADJUST_VOLUME,
+        ..IpcMsg::default()
+    };
+    req.words[0] = (delta as i64) as u64;
+    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    Some((rep.words[0] as u32, rep.words[1] != 0))
+}
+
+fn set_mute(op: u64) -> Option<(u32, bool)> {
+    let mut req = IpcMsg {
+        tag: AUDIO_OP_TOGGLE_MUTE,
+        ..IpcMsg::default()
+    };
+    req.words[0] = op;
+    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    Some((rep.words[0] as u32, rep.words[1] != 0))
 }
 
 fn play_test_beep() {
@@ -130,27 +150,62 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             posix::exit(0);
         }
-        if let Ok(pct) = arg.parse::<u32>() {
-            if let Some(applied) = set_volume(pct) {
-                pprintln!("volume: set to {applied}%");
+        if arg == "mute" || arg == "unmute" || arg == "toggle" {
+            let op = match arg.as_str() {
+                "mute" => 1,
+                "unmute" => 2,
+                _ => 0,
+            };
+            if let Some((vol, muted)) = set_mute(op) {
+                pprintln!(
+                    "volume: {vol}%{}",
+                    if muted { " (muted)" } else { "" }
+                );
                 posix::exit(0);
             } else {
                 pprintln!("volume: audiod unavailable");
                 posix::exit(1);
             }
         }
-        pprintln!("usage: volume [0..100 | beep]");
+        if arg.starts_with('+') || arg.starts_with('-') {
+            if let Ok(delta) = arg.parse::<i32>() {
+                if let Some((vol, muted)) = adjust_volume(delta) {
+                    pprintln!(
+                        "volume: {vol}%{}",
+                        if muted { " (muted)" } else { "" }
+                    );
+                    posix::exit(0);
+                } else {
+                    pprintln!("volume: audiod unavailable");
+                    posix::exit(1);
+                }
+            }
+        }
+        if let Ok(pct) = arg.parse::<u32>() {
+            if let Some((applied, muted)) = set_volume(pct) {
+                pprintln!(
+                    "volume: set to {applied}%{}",
+                    if muted { " (muted)" } else { "" }
+                );
+                posix::exit(0);
+            } else {
+                pprintln!("volume: audiod unavailable");
+                posix::exit(1);
+            }
+        }
+        pprintln!("usage: volume [0..100 | +N | -N | mute | unmute | toggle | beep]");
         posix::exit(2);
     }
 
     match query_info() {
         Some(info) => {
             pprintln!(
-                "Audio: driver={} rate={}Hz {}ch volume={}% running={} queued={} played={} irqs={} underruns={}",
+                "Audio: driver={} rate={}Hz {}ch volume={}%{} running={} queued={} played={} irqs={} underruns={}",
                 if info.hw_present { "intel_hda" } else { "virtual" },
                 info.sample_rate,
                 info.channels,
                 info.volume_pct,
+                if info.muted { " (muted)" } else { "" },
                 info.stream_running,
                 info.queued_frames,
                 info.frames_played,

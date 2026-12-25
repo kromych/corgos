@@ -645,7 +645,7 @@ fn format_proc_audio(hw: Option<&HdaHw>, ring: &PcmPlaybackRing) -> String {
                 routes_str.push_str(&format!("{kind}(dac={:#x}->pin={:#x})", p.dac_nid, p.pin_nid));
             }
             format!(
-                "driver: intel_hda\npci: {:04x}:{:04x}\ncodec: #{} vendor={:#010x}\nroutes: {}\nstreams: iss={} oss={} active_out_sd={}\nformat: {}Hz 16bit {}ch\nvolume: {}%\nrunning: {}\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\nirqs: {}\n",
+                "driver: intel_hda\npci: {:04x}:{:04x}\ncodec: #{} vendor={:#010x}\nroutes: {}\nstreams: iss={} oss={} active_out_sd={}\nformat: {}Hz 16bit {}ch\nvolume: {}%{}\nrunning: {}\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\nirqs: {}\n",
                 h.vendor_id,
                 h.device_id,
                 h.codec_addr,
@@ -657,6 +657,7 @@ fn format_proc_audio(hw: Option<&HdaHw>, ring: &PcmPlaybackRing) -> String {
                 AUDIO_OUTPUT_RATE,
                 AUDIO_OUTPUT_CHANNELS,
                 ring.volume_pct(),
+                if ring.is_muted() { " (muted)" } else { "" },
                 if h.stream_running { "yes" } else { "no" },
                 ring.queued_frames(),
                 ring.frames_played,
@@ -665,10 +666,11 @@ fn format_proc_audio(hw: Option<&HdaHw>, ring: &PcmPlaybackRing) -> String {
             )
         }
         None => format!(
-            "driver: virtual\nformat: {}Hz 16bit {}ch\nvolume: {}%\nrunning: yes\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\n",
+            "driver: virtual\nformat: {}Hz 16bit {}ch\nvolume: {}%{}\nrunning: yes\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\n",
             AUDIO_OUTPUT_RATE,
             AUDIO_OUTPUT_CHANNELS,
             ring.volume_pct(),
+            if ring.is_muted() { " (muted)" } else { "" },
             ring.queued_frames(),
             ring.frames_played,
             ring.underruns,
@@ -792,6 +794,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         let info = AudioInfo {
                             hw_present: hw.is_some(),
                             stream_running: hw.as_ref().is_none_or(|h| h.stream_running),
+                            muted: ring.is_muted(),
                             sample_rate: AUDIO_OUTPUT_RATE,
                             channels: AUDIO_OUTPUT_CHANNELS,
                             volume_pct: ring.volume_pct(),
@@ -806,9 +809,51 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         let vol = (msg.words[0] as u32).min(100);
                         ring.set_volume_pct(vol);
                         if let Some(ref mut h) = hw {
-                            h.apply_volume(vol);
+                            h.apply_volume(ring.effective_volume_pct());
                         }
                         rep.words[0] = vol as u64;
+                        rep.words[1] = u64::from(ring.is_muted());
+                    }
+                    AUDIO_OP_ADJUST_VOLUME => {
+                        let delta = (msg.words[0] as i64).clamp(-100, 100) as i32;
+                        let (vol, muted) = ring.adjust_volume(delta);
+                        if let Some(ref mut h) = hw {
+                            h.apply_volume(ring.effective_volume_pct());
+                        }
+                        uprintln!(
+                            "[audiod] volume: {}%{}",
+                            vol,
+                            if muted { " (muted)" } else { "" }
+                        );
+                        rep.words[0] = vol as u64;
+                        rep.words[1] = u64::from(muted);
+                    }
+                    AUDIO_OP_TOGGLE_MUTE => {
+                        let muted = match msg.words[0] {
+                            1 => {
+                                ring.set_muted(true);
+                                true
+                            }
+                            2 => {
+                                ring.set_muted(false);
+                                false
+                            }
+                            _ => ring.toggle_mute(),
+                        };
+                        if let Some(ref mut h) = hw {
+                            h.apply_volume(ring.effective_volume_pct());
+                        }
+                        uprintln!(
+                            "[audiod] volume: {}%{}",
+                            ring.volume_pct(),
+                            if muted { " (muted)" } else { "" }
+                        );
+                        rep.words[0] = ring.volume_pct() as u64;
+                        rep.words[1] = u64::from(muted);
+                    }
+                    AUDIO_OP_CLEAR_QUEUE => {
+                        ring.clear_queue();
+                        rep.words[0] = 0;
                     }
                     AUDIO_OP_GET_QUEUED => {
                         rep.words[0] = ring.queued_frames() as u64;

@@ -33,8 +33,12 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
 use corgos_abi::input::{
     InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS,
-    KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_LEFT, KEY_MOD_ALT,
-    KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_RIGHT, KEY_TAB, KEY_UP, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
+    KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2,
+    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_HOME, KEY_INSERT, KEY_KP_0,
+    KEY_KP_9, KEY_KP_ADD, KEY_KP_DECIMAL, KEY_KP_DIVIDE, KEY_KP_ENTER, KEY_KP_MULTIPLY,
+    KEY_KP_SUBTRACT, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_PAUSE, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RCTRL, KEY_RIGHT, KEY_RSHIFT,
+    KEY_TAB, KEY_UP, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
 };
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
@@ -852,24 +856,70 @@ fn commit_wl_surface(surf: &WlSurface) {
     let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
 }
 
+fn unshift_gameplay_ascii(ch: u8) -> u8 {
+    match ch {
+        b'!' => b'1',
+        b'@' => b'2',
+        b'#' => b'3',
+        b'$' => b'4',
+        b'%' => b'5',
+        b'^' => b'6',
+        b'&' => b'7',
+        b'*' => b'8',
+        b'(' => b'9',
+        b')' => b'0',
+        b'_' => b'-',
+        b'+' => b'=',
+        b'<' => b',',
+        b'>' => b'.',
+        _ => ch,
+    }
+}
+
 fn map_corgos_key_to_doom(ev: InputEvent, gameplay: bool) -> (u8, i32) {
     let asc = ev.ascii();
     let lower = asc.to_ascii_lowercase();
+    let base_asc = if gameplay {
+        unshift_gameplay_ascii(lower)
+    } else {
+        lower
+    };
     let raylib_equiv: Option<usize> = match ev.code {
         KEY_ESC => Some(256),
-        KEY_ENTER => Some(257),
+        KEY_ENTER | KEY_KP_ENTER => Some(257),
         KEY_TAB => Some(258),
         KEY_BS => Some(259),
+        KEY_INSERT => Some(260),
+        KEY_DELETE => Some(261),
         KEY_RIGHT => Some(262),
         KEY_LEFT => Some(263),
         KEY_DOWN => Some(264),
         KEY_UP => Some(265),
+        KEY_PGUP => Some(266),
+        KEY_PGDN => Some(267),
+        KEY_HOME => Some(268),
+        KEY_END => Some(269),
+        KEY_PAUSE => Some(284),
         KEY_F1 => Some(290),
         KEY_F2 => Some(291),
         KEY_F3 => Some(292),
         KEY_F4 => Some(293),
-        _ if lower.is_ascii_lowercase() => Some(usize::from(lower.to_ascii_uppercase())),
-        _ if lower == b' ' => Some(32),
+        KEY_F5 => Some(294),
+        KEY_F6 => Some(295),
+        KEY_F7 => Some(296),
+        KEY_F8 => Some(297),
+        KEY_F9 => Some(298),
+        KEY_F10 => Some(299),
+        KEY_F11 => Some(300),
+        KEY_F12 => Some(301),
+        KEY_LSHIFT => Some(340),
+        KEY_LCTRL => Some(341),
+        KEY_LALT => Some(342),
+        KEY_RSHIFT => Some(344),
+        KEY_RCTRL => Some(345),
+        KEY_RALT => Some(346),
+        _ if base_asc.is_ascii_lowercase() => Some(usize::from(base_asc.to_ascii_uppercase())),
+        _ if base_asc == b' ' => Some(32),
         _ => None,
     };
 
@@ -888,19 +938,43 @@ fn map_corgos_key_to_doom(ev: InputEvent, gameplay: bool) -> (u8, i32) {
 
     let code = match ev.code {
         KEY_ESC => 27,
-        KEY_ENTER => 13,
+        KEY_ENTER | KEY_KP_ENTER => 13,
         KEY_TAB => 9,
         KEY_BS => 127,
-        KEY_RIGHT => 174,
-        KEY_LEFT => 172,
-        KEY_DOWN => 175,
-        KEY_UP => 173,
-        KEY_F1 => 187,
-        KEY_F2 => 188,
-        KEY_F3 => 189,
-        KEY_F4 => 190,
-        _ if lower == b' ' && gameplay => 162,
-        _ if (0x20..=0x7E).contains(&lower) => lower,
+        KEY_RIGHT => 0xAE,
+        KEY_LEFT => 0xAC,
+        KEY_DOWN => 0xAF,
+        KEY_UP => 0xAD,
+        KEY_HOME => 0xC7,
+        KEY_PGUP => 0xC9,
+        KEY_END => 0xCF,
+        KEY_PGDN => 0xD1,
+        KEY_INSERT => 0xD2,
+        KEY_DELETE => 0xD3,
+        KEY_PAUSE => 0xFF,
+        KEY_LCTRL | KEY_RCTRL => 0xA3,   // KEY_FIRE
+        KEY_LSHIFT | KEY_RSHIFT => 0xB6, // KEY_RSHIFT (Run)
+        KEY_LALT | KEY_RALT => 0xB8,     // KEY_RALT (Strafe)
+        KEY_F1 => 0xBB,
+        KEY_F2 => 0xBC,
+        KEY_F3 => 0xBD,
+        KEY_F4 => 0xBE,
+        KEY_F5 => 0xBF,
+        KEY_F6 => 0xC0,
+        KEY_F7 => 0xC1,
+        KEY_F8 => 0xC2,
+        KEY_F9 => 0xC3,
+        KEY_F10 => 0xC4,
+        KEY_F11 => 0xD7,
+        KEY_F12 => 0xD8,
+        KEY_KP_ADD => b'=',
+        KEY_KP_SUBTRACT => b'-',
+        KEY_KP_DIVIDE => b'/',
+        KEY_KP_MULTIPLY => b'*',
+        KEY_KP_DECIMAL => b'.',
+        KEY_KP_0..=KEY_KP_9 => b'0' + (ev.code - KEY_KP_0) as u8,
+        _ if base_asc == b' ' && gameplay => 0xA2, // KEY_USE
+        _ if (0x20..=0x7E).contains(&base_asc) => base_asc,
         _ => 0,
     };
     let letter = if lower.is_ascii_alphabetic() {
@@ -939,25 +1013,41 @@ fn poll_host_input(h: &mut HostState) {
                 }
                 INPUT_KEY => {
                     let pressed = ev.is_pressed();
-                    if pressed && ev.ctrl() && matches!(ev.ascii().to_ascii_lowercase(), b'q' | b'c')
+                    // Quit on Alt+F4 or Ctrl+Shift+Q (avoid plain Ctrl+Q/Ctrl+C so holding
+                    // Ctrl to fire while moving with WASD cannot exit the game accidentally).
+                    if pressed
+                        && ((ev.alt() && ev.code == KEY_F4)
+                            || (ev.ctrl() && ev.shift() && ev.ascii().eq_ignore_ascii_case(&b'q')))
                     {
                         h.should_quit = true;
                         return;
                     }
-                    // Emit modifier transitions (Ctrl=fire 163, Shift=run 182, Alt=strafe 184).
+                    // Track modifier bitmap so non-standalone fallback events stay synchronized,
+                    // while standalone `KEY_LCTRL`/`KEY_LSHIFT`/`KEY_LALT` map directly below.
                     let mods = ev.flags & (KEY_MOD_CTRL | KEY_MOD_SHIFT | KEY_MOD_ALT);
-                    let diff = mods ^ h.last_mods;
-                    if (diff & KEY_MOD_CTRL) != 0 {
-                        h.key_queue
-                            .push_back((i32::from((mods & KEY_MOD_CTRL) != 0), 163, -1));
-                    }
-                    if (diff & KEY_MOD_SHIFT) != 0 {
-                        h.key_queue
-                            .push_back((i32::from((mods & KEY_MOD_SHIFT) != 0), 182, -1));
-                    }
-                    if (diff & KEY_MOD_ALT) != 0 {
-                        h.key_queue
-                            .push_back((i32::from((mods & KEY_MOD_ALT) != 0), 184, -1));
+                    let is_direct_mod = matches!(
+                        ev.code,
+                        KEY_LCTRL
+                            | KEY_RCTRL
+                            | KEY_LSHIFT
+                            | KEY_RSHIFT
+                            | KEY_LALT
+                            | KEY_RALT
+                    );
+                    if !is_direct_mod {
+                        let diff = mods ^ h.last_mods;
+                        if (diff & KEY_MOD_CTRL) != 0 {
+                            h.key_queue
+                                .push_back((i32::from((mods & KEY_MOD_CTRL) != 0), 0xA3, -1));
+                        }
+                        if (diff & KEY_MOD_SHIFT) != 0 {
+                            h.key_queue
+                                .push_back((i32::from((mods & KEY_MOD_SHIFT) != 0), 0xB6, -1));
+                        }
+                        if (diff & KEY_MOD_ALT) != 0 {
+                            h.key_queue
+                                .push_back((i32::from((mods & KEY_MOD_ALT) != 0), 0xB8, -1));
+                        }
                     }
                     h.last_mods = mods;
 

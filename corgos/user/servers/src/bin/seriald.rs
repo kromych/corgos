@@ -28,17 +28,23 @@ use corgos_abi::boot::{
 };
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::input::{
-    InputEvent, Ps2MouseDecoder, INPUT_KEY, KEY_BS, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
-    KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL,
-    KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
+    InputEvent, Ps2MouseDecoder, INPUT_KEY, KEY_BS, KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END,
+    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
+    KEY_F7, KEY_F8, KEY_F9, KEY_HOME, KEY_INSERT, KEY_KP_0, KEY_KP_1, KEY_KP_2, KEY_KP_3, KEY_KP_4,
+    KEY_KP_5, KEY_KP_6, KEY_KP_7, KEY_KP_8, KEY_KP_9, KEY_KP_ADD, KEY_KP_DECIMAL, KEY_KP_DIVIDE,
+    KEY_KP_ENTER, KEY_KP_MULTIPLY, KEY_KP_SUBTRACT, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT,
+    KEY_LSUPER, KEY_MENU, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_NUMLOCK,
+    KEY_PAUSE, KEY_PGDN, KEY_PGUP, KEY_PRINTSCREEN, KEY_RALT, KEY_RCTRL, KEY_RIGHT, KEY_RSHIFT,
+    KEY_RSUPER, KEY_SCROLLLOCK, KEY_TAB, KEY_UP,
 };
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
+use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS,
-    SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF,
+    SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF,
     SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
     WAKE_VT_BASE_BIT,
 };
@@ -201,6 +207,8 @@ enum Ps2Event {
     Bytes(usize),
     SwitchVt(usize),
     ScaleFb(u64),
+    AudioVol(i32),
+    AudioMute,
     CtrlAltDel,
 }
 
@@ -211,8 +219,11 @@ struct Ps2KbdState {
     rctrl: bool,
     lalt: bool,
     ralt: bool,
+    lsuper: bool,
+    rsuper: bool,
     caps: bool,
     extended: bool,
+    e1_rem: u8,
 }
 
 impl Ps2KbdState {
@@ -224,8 +235,11 @@ impl Ps2KbdState {
             rctrl: false,
             lalt: false,
             ralt: false,
+            lsuper: false,
+            rsuper: false,
             caps: false,
             extended: false,
+            e1_rem: 0,
         }
     }
 
@@ -244,9 +258,22 @@ impl Ps2KbdState {
         self.lalt || self.ralt
     }
 
+    #[inline]
+    fn super_key(&self) -> bool {
+        self.lsuper || self.rsuper
+    }
+
     /// Decode a Set-1 PS/2 scancode byte into bytes, a VT-switch request (`Alt+1`..`Alt+9`),
-    /// or `Ps2Event::None`.
+    /// an audio control action (`Alt+-`, `Alt++`, `Alt+=`), or `Ps2Event::None`.
     fn decode(&mut self, sc: u8, out: &mut [u8; 4]) -> Ps2Event {
+        if self.e1_rem > 0 {
+            self.e1_rem -= 1;
+            return Ps2Event::None;
+        }
+        if sc == 0xE1 {
+            self.e1_rem = 2;
+            return Ps2Event::None;
+        }
         if sc == 0xE0 {
             self.extended = true;
             return Ps2Event::None;
@@ -280,6 +307,14 @@ impl Ps2KbdState {
                 }
                 return Ps2Event::None;
             }
+            0x5B if ext => {
+                self.lsuper = !released;
+                return Ps2Event::None;
+            }
+            0x5C if ext => {
+                self.rsuper = !released;
+                return Ps2Event::None;
+            }
             0x3A if !ext && !released => {
                 self.caps = !self.caps;
                 return Ps2Event::None;
@@ -289,8 +324,23 @@ impl Ps2KbdState {
         if released {
             return Ps2Event::None;
         }
-        if self.alt() && !ext && (0x02..=0x0A).contains(&code) {
-            return Ps2Event::SwitchVt((code - 0x02) as usize);
+        if self.alt() && !self.ctrl() && !ext {
+            if (0x02..=0x0A).contains(&code) {
+                return Ps2Event::SwitchVt((code - 0x02) as usize);
+            }
+            // Global audio controls: `Alt+-` vol down, `Alt++` (Shift+= or KP+) vol up, `Alt+=` mute.
+            match code {
+                0x0C | 0x4A => return Ps2Event::AudioVol(-5),
+                0x4E => return Ps2Event::AudioVol(5),
+                0x0D => {
+                    return if self.shift() {
+                        Ps2Event::AudioVol(5)
+                    } else {
+                        Ps2Event::AudioMute
+                    };
+                }
+                _ => {}
+            }
         }
         // `Ctrl++` / `Ctrl+=` zoom console font in (up to 4x), `Ctrl+-` zoom out (down to 1x),
         // `Ctrl+0` reset to resolution default.
@@ -313,6 +363,9 @@ impl Ps2KbdState {
                 0x4B => b"\x1b[D",  // Left
                 0x47 => b"\x1b[H",  // Home
                 0x4F => b"\x1b[F",  // End
+                0x49 => b"\x1b[5~", // PgUp
+                0x51 => b"\x1b[6~", // PgDn
+                0x52 => b"\x1b[2~", // Insert
                 0x53 => b"\x1b[3~", // Delete
                 0x1C => b"\n",      // Keypad Enter
                 0x35 => b"/",       // Keypad Slash
@@ -320,6 +373,22 @@ impl Ps2KbdState {
             };
             out[..seq.len()].copy_from_slice(seq);
             return Ps2Event::Bytes(seq.len());
+        }
+        // Keypad numeric/operator keys in text console mode.
+        match code {
+            0x4A => {
+                out[0] = b'-';
+                return Ps2Event::Bytes(1);
+            }
+            0x4E => {
+                out[0] = b'+';
+                return Ps2Event::Bytes(1);
+            }
+            0x56 => {
+                out[0] = if self.shift() { b'|' } else { b'\\' };
+                return Ps2Event::Bytes(1);
+            }
+            _ => {}
         }
         const LOWER: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
         const UPPER: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
@@ -356,11 +425,29 @@ impl Ps2KbdState {
         if self.alt() {
             m |= KEY_MOD_ALT;
         }
+        if self.super_key() {
+            m |= KEY_MOD_SUPER;
+        }
         m
     }
 
-    /// Decode a Set-1 PS/2 scancode byte into a structured `InputEvent` for `gfxd`.
+    /// Decode a Set-1 PS/2 scancode byte into a structured `InputEvent` for `gfxd`,
+    /// emitting standalone modifier transitions, all F1..F12, Pause, Insert, and Numpad keys.
     fn decode_input(&mut self, sc: u8) -> Option<InputEvent> {
+        if self.e1_rem > 0 {
+            self.e1_rem -= 1;
+            if self.e1_rem == 0 {
+                let pressed = (sc & 0x80) == 0;
+                if (sc & 0x7F) == 0x45 {
+                    return Some(InputEvent::key(KEY_PAUSE, 0, self.mod_flags(), pressed));
+                }
+            }
+            return None;
+        }
+        if sc == 0xE1 {
+            self.e1_rem = 2;
+            return None;
+        }
         if sc == 0xE0 {
             self.extended = true;
             return None;
@@ -368,39 +455,75 @@ impl Ps2KbdState {
         let ext = self.extended;
         self.extended = false;
         let released = (sc & 0x80) != 0;
+        let pressed = !released;
         let code = sc & 0x7F;
         match code {
             0x2A if !ext => {
-                self.lshift = !released;
-                return None;
+                if self.lshift == pressed {
+                    return None;
+                }
+                self.lshift = pressed;
+                return Some(InputEvent::key(KEY_LSHIFT, 0, self.mod_flags(), pressed));
             }
             0x36 if !ext => {
-                self.rshift = !released;
-                return None;
+                if self.rshift == pressed {
+                    return None;
+                }
+                self.rshift = pressed;
+                return Some(InputEvent::key(KEY_RSHIFT, 0, self.mod_flags(), pressed));
             }
             0x1D => {
                 if ext {
-                    self.rctrl = !released;
+                    if self.rctrl == pressed {
+                        return None;
+                    }
+                    self.rctrl = pressed;
+                    return Some(InputEvent::key(KEY_RCTRL, 0, self.mod_flags(), pressed));
                 } else {
-                    self.lctrl = !released;
+                    if self.lctrl == pressed {
+                        return None;
+                    }
+                    self.lctrl = pressed;
+                    return Some(InputEvent::key(KEY_LCTRL, 0, self.mod_flags(), pressed));
                 }
-                return None;
             }
             0x38 => {
                 if ext {
-                    self.ralt = !released;
+                    if self.ralt == pressed {
+                        return None;
+                    }
+                    self.ralt = pressed;
+                    return Some(InputEvent::key(KEY_RALT, 0, self.mod_flags(), pressed));
                 } else {
-                    self.lalt = !released;
+                    if self.lalt == pressed {
+                        return None;
+                    }
+                    self.lalt = pressed;
+                    return Some(InputEvent::key(KEY_LALT, 0, self.mod_flags(), pressed));
                 }
-                return None;
             }
-            0x3A if !ext && !released => {
-                self.caps = !self.caps;
-                return None;
+            0x5B if ext => {
+                if self.lsuper == pressed {
+                    return None;
+                }
+                self.lsuper = pressed;
+                return Some(InputEvent::key(KEY_LSUPER, 0, self.mod_flags(), pressed));
+            }
+            0x5C if ext => {
+                if self.rsuper == pressed {
+                    return None;
+                }
+                self.rsuper = pressed;
+                return Some(InputEvent::key(KEY_RSUPER, 0, self.mod_flags(), pressed));
+            }
+            0x3A if !ext => {
+                if pressed {
+                    self.caps = !self.caps;
+                }
+                return Some(InputEvent::key(KEY_CAPSLOCK, 0, self.mod_flags(), pressed));
             }
             _ => {}
         }
-        let pressed = !released;
         let mods = self.mod_flags();
         if ext {
             let key = match code {
@@ -412,9 +535,12 @@ impl Ps2KbdState {
                 0x4F => KEY_END,
                 0x49 => KEY_PGUP,
                 0x51 => KEY_PGDN,
+                0x52 => KEY_INSERT,
                 0x53 => KEY_DELETE,
-                0x1C => return Some(InputEvent::key(KEY_ENTER, b'\n', mods, pressed)),
-                0x35 => return Some(InputEvent::key(b'/' as u16, b'/', mods, pressed)),
+                0x37 => KEY_PRINTSCREEN,
+                0x5D => KEY_MENU,
+                0x1C => return Some(InputEvent::key(KEY_KP_ENTER, b'\n', mods, pressed)),
+                0x35 => return Some(InputEvent::key(KEY_KP_DIVIDE, b'/', mods, pressed)),
                 _ => return None,
             };
             return Some(InputEvent::key(key, 0, mods, pressed));
@@ -424,6 +550,34 @@ impl Ps2KbdState {
             0x3C => return Some(InputEvent::key(KEY_F2, 0, mods, pressed)),
             0x3D => return Some(InputEvent::key(KEY_F3, 0, mods, pressed)),
             0x3E => return Some(InputEvent::key(KEY_F4, 0, mods, pressed)),
+            0x3F => return Some(InputEvent::key(KEY_F5, 0, mods, pressed)),
+            0x40 => return Some(InputEvent::key(KEY_F6, 0, mods, pressed)),
+            0x41 => return Some(InputEvent::key(KEY_F7, 0, mods, pressed)),
+            0x42 => return Some(InputEvent::key(KEY_F8, 0, mods, pressed)),
+            0x43 => return Some(InputEvent::key(KEY_F9, 0, mods, pressed)),
+            0x44 => return Some(InputEvent::key(KEY_F10, 0, mods, pressed)),
+            0x45 => return Some(InputEvent::key(KEY_NUMLOCK, 0, mods, pressed)),
+            0x46 => return Some(InputEvent::key(KEY_SCROLLLOCK, 0, mods, pressed)),
+            0x57 => return Some(InputEvent::key(KEY_F11, 0, mods, pressed)),
+            0x58 => return Some(InputEvent::key(KEY_F12, 0, mods, pressed)),
+            0x37 => return Some(InputEvent::key(KEY_KP_MULTIPLY, b'*', mods, pressed)),
+            0x47 => return Some(InputEvent::key(KEY_KP_7, b'7', mods, pressed)),
+            0x48 => return Some(InputEvent::key(KEY_KP_8, b'8', mods, pressed)),
+            0x49 => return Some(InputEvent::key(KEY_KP_9, b'9', mods, pressed)),
+            0x4A => return Some(InputEvent::key(KEY_KP_SUBTRACT, b'-', mods, pressed)),
+            0x4B => return Some(InputEvent::key(KEY_KP_4, b'4', mods, pressed)),
+            0x4C => return Some(InputEvent::key(KEY_KP_5, b'5', mods, pressed)),
+            0x4D => return Some(InputEvent::key(KEY_KP_6, b'6', mods, pressed)),
+            0x4E => return Some(InputEvent::key(KEY_KP_ADD, b'+', mods, pressed)),
+            0x4F => return Some(InputEvent::key(KEY_KP_1, b'1', mods, pressed)),
+            0x50 => return Some(InputEvent::key(KEY_KP_2, b'2', mods, pressed)),
+            0x51 => return Some(InputEvent::key(KEY_KP_3, b'3', mods, pressed)),
+            0x52 => return Some(InputEvent::key(KEY_KP_0, b'0', mods, pressed)),
+            0x53 => return Some(InputEvent::key(KEY_KP_DECIMAL, b'.', mods, pressed)),
+            0x56 => {
+                let ch = if self.shift() { b'|' } else { b'\\' };
+                return Some(InputEvent::key(ch as u16, ch, mods, pressed));
+            }
             _ => {}
         }
         const LOWER: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
@@ -526,6 +680,7 @@ struct SerialHw {
     ps2_mouse: Ps2MouseDecoder,
     aux_irq_enabled: bool,
     has_vfs: bool,
+    has_audio: bool,
     has_con_input: bool,
     input_ring: Option<InputShmRing>,
 }
@@ -608,9 +763,33 @@ impl SerialHw {
             ps2_mouse: Ps2MouseDecoder::new(),
             aux_irq_enabled,
             has_vfs: (cfg.hw_present & 32) != 0,
+            has_audio: (cfg.hw_present & 64) != 0,
             has_con_input: (cfg.hw_present & 16) != 0,
             input_ring,
         }
+    }
+
+    fn adjust_audio(&self, delta: i32) {
+        if !self.has_audio {
+            return;
+        }
+        let mut req = IpcMsg {
+            tag: AUDIO_OP_ADJUST_VOLUME,
+            ..IpcMsg::default()
+        };
+        req.words[0] = (delta as i64) as u64;
+        let _ = sys::ipc_call(SLOT_AUDIO_EP, &req);
+    }
+
+    fn toggle_audio_mute(&self) {
+        if !self.has_audio {
+            return;
+        }
+        let req = IpcMsg {
+            tag: AUDIO_OP_TOGGLE_MUTE,
+            ..IpcMsg::default()
+        };
+        let _ = sys::ipc_call(SLOT_AUDIO_EP, &req);
     }
 
     fn set_tx_irq(&self, enable: bool) {
@@ -738,6 +917,12 @@ impl SerialHw {
                     Ps2Event::ScaleFb(op) => {
                         let _ = sys::fb_console_set_scale(CAP_PERF_READER, op);
                     }
+                    Ps2Event::AudioVol(delta) => {
+                        self.adjust_audio(delta);
+                    }
+                    Ps2Event::AudioMute => {
+                        self.toggle_audio_mute();
+                    }
                     Ps2Event::Bytes(dlen) => {
                         for &ch in &decoded[..dlen] {
                             if out.len() < UART_RX_BUF_CAP {
@@ -762,17 +947,31 @@ impl SerialHw {
         };
         let mut got_any = false;
         while let Some(ev) = ring.pop_console() {
-            if ev.kind != INPUT_KEY || !ev.is_pressed() {
+            if ev.kind != INPUT_KEY || !ev.is_pressed() || ev.is_modifier() {
                 continue;
             }
             if ev.code == KEY_DELETE && ev.ctrl() && ev.alt() {
                 emergency_sync_and_reboot(self.has_vfs);
             }
             let ascii = ev.ascii();
-            if ev.alt() && (b'1'..=b'9').contains(&ascii) {
-                *vt_switch = Some((ascii - b'1') as usize);
-                got_any = true;
-                continue;
+            if ev.alt() && !ev.ctrl() {
+                if (b'1'..=b'9').contains(&ascii) {
+                    *vt_switch = Some((ascii - b'1') as usize);
+                    got_any = true;
+                    continue;
+                }
+                if ev.code == KEY_KP_SUBTRACT || ascii == b'-' || ascii == b'_' {
+                    self.adjust_audio(-5);
+                    continue;
+                }
+                if ev.code == KEY_KP_ADD || ascii == b'+' {
+                    self.adjust_audio(5);
+                    continue;
+                }
+                if ascii == b'=' {
+                    self.toggle_audio_mute();
+                    continue;
+                }
             }
             if ev.ctrl() && !ev.alt() {
                 match ascii {
@@ -798,8 +997,11 @@ impl SerialHw {
                 KEY_LEFT => b"\x1b[D",
                 KEY_HOME => b"\x1b[H",
                 KEY_END => b"\x1b[F",
+                KEY_INSERT => b"\x1b[2~",
                 KEY_DELETE => b"\x1b[3~",
-                KEY_ENTER => b"\n",
+                KEY_PGUP => b"\x1b[5~",
+                KEY_PGDN => b"\x1b[6~",
+                KEY_ENTER | KEY_KP_ENTER => b"\n",
                 KEY_BS => b"\x08",
                 KEY_TAB => b"\t",
                 KEY_ESC => b"\x1b",

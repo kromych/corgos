@@ -8,9 +8,14 @@
 
 use alloc::vec::Vec;
 use corgos_abi::input::{
-    InputEvent, KEY_BS, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3,
-    KEY_F4, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_PGDN,
-    KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
+    InputEvent, KEY_BS, KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1,
+    KEY_F10, KEY_F11, KEY_F12, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9,
+    KEY_HOME, KEY_INSERT, KEY_KP_0, KEY_KP_1, KEY_KP_2, KEY_KP_3, KEY_KP_4, KEY_KP_5, KEY_KP_6,
+    KEY_KP_7, KEY_KP_8, KEY_KP_9, KEY_KP_ADD, KEY_KP_DECIMAL, KEY_KP_DIVIDE, KEY_KP_ENTER,
+    KEY_KP_MULTIPLY, KEY_KP_SUBTRACT, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_LSUPER,
+    KEY_MENU, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_NUMLOCK, KEY_PAUSE,
+    KEY_PGDN, KEY_PGUP, KEY_PRINTSCREEN, KEY_RALT, KEY_RCTRL, KEY_RIGHT, KEY_RSHIFT, KEY_RSUPER,
+    KEY_SCROLLLOCK, KEY_TAB, KEY_UP,
 };
 
 use crate::descriptors::{ParsedConfig, UsbSetupPacket};
@@ -104,12 +109,12 @@ pub const fn hid_set_idle(iface_num: u8, duration: u8) -> UsbSetupPacket {
     }
 }
 
-/// Map USB HID Usage Page 0x07 keycode + shift state to `(key_code, ascii)`.
-fn hid_usage_to_key(usage: u8, shift: bool) -> Option<(u16, u8)> {
+/// Map USB HID Usage Page 0x07 keycode + shift/caps state to `(key_code, ascii)`.
+fn hid_usage_to_key(usage: u8, shift: bool, caps: bool) -> Option<(u16, u8)> {
     match usage {
         0x04..=0x1D => {
             let base = b'a' + (usage - 0x04);
-            let ch = if shift { base - 32 } else { base };
+            let ch = if shift ^ caps { base - 32 } else { base };
             Some((ch as u16, ch))
         }
         0x1E..=0x27 => {
@@ -119,7 +124,7 @@ fn hid_usage_to_key(usage: u8, shift: bool) -> Option<(u16, u8)> {
             let ch = if shift { NUM_HI[idx] } else { NUM_LO[idx] };
             Some((ch as u16, ch))
         }
-        0x28 | 0x58 => Some((KEY_ENTER, b'\n')),
+        0x28 => Some((KEY_ENTER, b'\n')),
         0x29 => Some((KEY_ESC, 0x1B)),
         0x2A => Some((KEY_BS, 0x08)),
         0x2B => Some((KEY_TAB, b'\t')),
@@ -128,17 +133,30 @@ fn hid_usage_to_key(usage: u8, shift: bool) -> Option<(u16, u8)> {
         0x2E => Some(if shift { (b'+' as u16, b'+') } else { (b'=' as u16, b'=') }),
         0x2F => Some(if shift { (b'{' as u16, b'{') } else { (b'[' as u16, b'[') }),
         0x30 => Some(if shift { (b'}' as u16, b'}') } else { (b']' as u16, b']') }),
-        0x31 | 0x32 => Some(if shift { (b'|' as u16, b'|') } else { (b'\\' as u16, b'\\') }),
+        0x31 | 0x32 | 0x64 => Some(if shift { (b'|' as u16, b'|') } else { (b'\\' as u16, b'\\') }),
         0x33 => Some(if shift { (b':' as u16, b':') } else { (b';' as u16, b';') }),
         0x34 => Some(if shift { (b'"' as u16, b'"') } else { (b'\'' as u16, b'\'') }),
         0x35 => Some(if shift { (b'~' as u16, b'~') } else { (b'`' as u16, b'`') }),
         0x36 => Some(if shift { (b'<' as u16, b'<') } else { (b',' as u16, b',') }),
         0x37 => Some(if shift { (b'>' as u16, b'>') } else { (b'.' as u16, b'.') }),
-        0x38 | 0x54 => Some(if shift { (b'?' as u16, b'?') } else { (b'/' as u16, b'/') }),
+        0x38 => Some(if shift { (b'?' as u16, b'?') } else { (b'/' as u16, b'/') }),
+        0x39 => Some((KEY_CAPSLOCK, 0)),
         0x3A => Some((KEY_F1, 0)),
         0x3B => Some((KEY_F2, 0)),
         0x3C => Some((KEY_F3, 0)),
         0x3D => Some((KEY_F4, 0)),
+        0x3E => Some((KEY_F5, 0)),
+        0x3F => Some((KEY_F6, 0)),
+        0x40 => Some((KEY_F7, 0)),
+        0x41 => Some((KEY_F8, 0)),
+        0x42 => Some((KEY_F9, 0)),
+        0x43 => Some((KEY_F10, 0)),
+        0x44 => Some((KEY_F11, 0)),
+        0x45 => Some((KEY_F12, 0)),
+        0x46 => Some((KEY_PRINTSCREEN, 0)),
+        0x47 => Some((KEY_SCROLLLOCK, 0)),
+        0x48 => Some((KEY_PAUSE, 0)),
+        0x49 => Some((KEY_INSERT, 0)),
         0x4A => Some((KEY_HOME, 0)),
         0x4B => Some((KEY_PGUP, 0)),
         0x4C => Some((KEY_DELETE, 0)),
@@ -148,9 +166,47 @@ fn hid_usage_to_key(usage: u8, shift: bool) -> Option<(u16, u8)> {
         0x50 => Some((KEY_LEFT, 0)),
         0x51 => Some((KEY_DOWN, 0)),
         0x52 => Some((KEY_UP, 0)),
+        0x53 => Some((KEY_NUMLOCK, 0)),
+        0x54 => Some((KEY_KP_DIVIDE, b'/')),
+        0x55 => Some((KEY_KP_MULTIPLY, b'*')),
+        0x56 => Some((KEY_KP_SUBTRACT, b'-')),
+        0x57 => Some((KEY_KP_ADD, b'+')),
+        0x58 => Some((KEY_KP_ENTER, b'\n')),
+        0x59 => Some((KEY_KP_1, b'1')),
+        0x5A => Some((KEY_KP_2, b'2')),
+        0x5B => Some((KEY_KP_3, b'3')),
+        0x5C => Some((KEY_KP_4, b'4')),
+        0x5D => Some((KEY_KP_5, b'5')),
+        0x5E => Some((KEY_KP_6, b'6')),
+        0x5F => Some((KEY_KP_7, b'7')),
+        0x60 => Some((KEY_KP_8, b'8')),
+        0x61 => Some((KEY_KP_9, b'9')),
+        0x62 => Some((KEY_KP_0, b'0')),
+        0x63 => Some((KEY_KP_DECIMAL, b'.')),
+        0x65 => Some((KEY_MENU, 0)),
+        0xE0 => Some((KEY_LCTRL, 0)),
+        0xE1 => Some((KEY_LSHIFT, 0)),
+        0xE2 => Some((KEY_LALT, 0)),
+        0xE3 => Some((KEY_LSUPER, 0)),
+        0xE4 => Some((KEY_RCTRL, 0)),
+        0xE5 => Some((KEY_RSHIFT, 0)),
+        0xE6 => Some((KEY_RALT, 0)),
+        0xE7 => Some((KEY_RSUPER, 0)),
         _ => None,
     }
 }
+
+/// Mapping from USB HID boot modifier byte bits `0..=7` to standalone `KEY_*` codes.
+const HID_MOD_BITS: [(u8, u16); 8] = [
+    (1 << 0, KEY_LCTRL),
+    (1 << 1, KEY_LSHIFT),
+    (1 << 2, KEY_LALT),
+    (1 << 3, KEY_LSUPER),
+    (1 << 4, KEY_RCTRL),
+    (1 << 5, KEY_RSHIFT),
+    (1 << 6, KEY_RALT),
+    (1 << 7, KEY_RSUPER),
+];
 
 fn hid_mods_to_abi(mod_byte: u8) -> u8 {
     let mut m = 0u8;
@@ -174,6 +230,7 @@ fn hid_mods_to_abi(mod_byte: u8) -> u8 {
 pub struct HidKbdState {
     prev_keys: [u8; 6],
     prev_mods: u8,
+    caps_lock: bool,
 }
 
 impl HidKbdState {
@@ -181,6 +238,7 @@ impl HidKbdState {
         Self {
             prev_keys: [0; 6],
             prev_mods: 0,
+            caps_lock: false,
         }
     }
 
@@ -195,20 +253,42 @@ impl HidKbdState {
         let mods_raw = report[0];
         let mods = hid_mods_to_abi(mods_raw);
         let shift = (mods & KEY_MOD_SHIFT) != 0;
+        let prev_shift = (self.prev_mods & 0x22) != 0;
         let cur = [
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
 
+        // 1. Emit standalone modifier key releases and presses so games (e.g. Doom Ctrl/Shift/Alt)
+        // receive modifier state transitions even when no non-modifier key is pressed.
+        let mod_diff = mods_raw ^ self.prev_mods;
+        if mod_diff != 0 {
+            for &(bit, code) in &HID_MOD_BITS {
+                if (mod_diff & bit) != 0 && (mods_raw & bit) == 0 {
+                    out.push(InputEvent::key(code, 0, mods, false));
+                }
+            }
+            for &(bit, code) in &HID_MOD_BITS {
+                if (mod_diff & bit) != 0 && (mods_raw & bit) != 0 {
+                    out.push(InputEvent::key(code, 0, mods, true));
+                }
+            }
+        }
+
+        // 2. Emit released non-modifier keys.
         for &old in &self.prev_keys {
             if old >= 4 && !cur.contains(&old) {
-                if let Some((code, ascii)) = hid_usage_to_key(old, (self.prev_mods & 0x22) != 0) {
+                if let Some((code, ascii)) = hid_usage_to_key(old, prev_shift, self.caps_lock) {
                     out.push(InputEvent::key(code, ascii, mods, false));
                 }
             }
         }
+        // 3. Emit newly pressed non-modifier keys (updating CapsLock toggle on press).
         for &k in &cur {
             if k >= 4 && !self.prev_keys.contains(&k) {
-                if let Some((code, ascii)) = hid_usage_to_key(k, shift) {
+                if k == 0x39 {
+                    self.caps_lock = !self.caps_lock;
+                }
+                if let Some((code, ascii)) = hid_usage_to_key(k, shift, self.caps_lock) {
                     out.push(InputEvent::key(code, ascii, mods, true));
                 }
             }
@@ -311,21 +391,32 @@ mod tests {
     fn test_hid_kbd_and_mouse_report_decoding() {
         let mut kbd = HidKbdState::new();
         let mut evs = Vec::new();
-        // Press Ctrl+C (mod 0x01, key 'c' = 0x06).
+        // Press Ctrl+C (mod 0x01, key 'c' = 0x06) -> emits KEY_LCTRL press + 'c' press.
         kbd.feed_report(&[0x01, 0, 0x06, 0, 0, 0, 0, 0], &mut evs);
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].kind, INPUT_KEY);
-        assert!(evs[0].is_pressed());
-        assert!(evs[0].ctrl());
-        assert_eq!(evs[0].ascii(), b'c');
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].code, KEY_LCTRL);
+        assert!(evs[0].is_pressed() && evs[0].ctrl() && evs[0].is_modifier());
+        assert_eq!(evs[1].kind, INPUT_KEY);
+        assert!(evs[1].is_pressed() && evs[1].ctrl() && evs[1].ascii() == b'c');
 
-        // Release 'c', press Up arrow (0x52).
+        // Release Ctrl and 'c', press Up arrow (0x52) -> LCTRL release, 'c' release, Up press.
         evs.clear();
         kbd.feed_report(&[0x00, 0, 0x52, 0, 0, 0, 0, 0], &mut evs);
-        assert_eq!(evs.len(), 2);
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].code, KEY_LCTRL);
         assert!(!evs[0].is_pressed());
-        assert_eq!(evs[1].code, KEY_UP);
-        assert!(evs[1].is_pressed());
+        assert!(!evs[1].is_pressed());
+        assert_eq!(evs[2].code, KEY_UP);
+        assert!(evs[2].is_pressed());
+
+        // Standalone Right Ctrl + F11 + F12 + Pause + Numpad '+' decode.
+        evs.clear();
+        kbd.feed_report(&[0x10, 0, 0x44, 0x45, 0x48, 0x57, 0, 0], &mut evs);
+        assert!(evs.iter().any(|e| e.code == KEY_RCTRL && e.is_pressed()));
+        assert!(evs.iter().any(|e| e.code == KEY_F11 && e.is_pressed()));
+        assert!(evs.iter().any(|e| e.code == KEY_F12 && e.is_pressed()));
+        assert!(evs.iter().any(|e| e.code == KEY_PAUSE && e.is_pressed()));
+        assert!(evs.iter().any(|e| e.code == KEY_KP_ADD && e.ascii() == b'+' && e.is_pressed()));
 
         // Mouse report with left button, dx=-5, dy=+7, wheel=-1.
         evs.clear();

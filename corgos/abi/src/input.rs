@@ -8,6 +8,7 @@ pub const INPUT_KEY: u8 = 1;
 pub const INPUT_MOUSE_MOVE: u8 = 2;
 pub const INPUT_MOUSE_SCROLL: u8 = 3;
 pub const INPUT_DISPLAY_CHANGED: u8 = 4;
+pub const INPUT_AUDIO_CHANGED: u8 = 5;
 
 pub const KEY_FLAG_PRESSED: u8 = 1 << 0;
 pub const KEY_MOD_SHIFT: u8 = 1 << 1;
@@ -32,10 +33,49 @@ pub const KEY_END: u16 = 0x105;
 pub const KEY_PGUP: u16 = 0x106;
 pub const KEY_PGDN: u16 = 0x107;
 pub const KEY_DELETE: u16 = 0x108;
+pub const KEY_INSERT: u16 = 0x109;
+pub const KEY_PRINTSCREEN: u16 = 0x10A;
+pub const KEY_PAUSE: u16 = 0x10B;
+pub const KEY_CAPSLOCK: u16 = 0x10C;
+pub const KEY_NUMLOCK: u16 = 0x10D;
+pub const KEY_SCROLLLOCK: u16 = 0x10E;
+pub const KEY_MENU: u16 = 0x10F;
 pub const KEY_F1: u16 = 0x110;
 pub const KEY_F2: u16 = 0x111;
 pub const KEY_F3: u16 = 0x112;
 pub const KEY_F4: u16 = 0x113;
+pub const KEY_F5: u16 = 0x114;
+pub const KEY_F6: u16 = 0x115;
+pub const KEY_F7: u16 = 0x116;
+pub const KEY_F8: u16 = 0x117;
+pub const KEY_F9: u16 = 0x118;
+pub const KEY_F10: u16 = 0x119;
+pub const KEY_F11: u16 = 0x11A;
+pub const KEY_F12: u16 = 0x11B;
+pub const KEY_LSHIFT: u16 = 0x120;
+pub const KEY_RSHIFT: u16 = 0x121;
+pub const KEY_LCTRL: u16 = 0x122;
+pub const KEY_RCTRL: u16 = 0x123;
+pub const KEY_LALT: u16 = 0x124;
+pub const KEY_RALT: u16 = 0x125;
+pub const KEY_LSUPER: u16 = 0x126;
+pub const KEY_RSUPER: u16 = 0x127;
+pub const KEY_KP_0: u16 = 0x130;
+pub const KEY_KP_1: u16 = 0x131;
+pub const KEY_KP_2: u16 = 0x132;
+pub const KEY_KP_3: u16 = 0x133;
+pub const KEY_KP_4: u16 = 0x134;
+pub const KEY_KP_5: u16 = 0x135;
+pub const KEY_KP_6: u16 = 0x136;
+pub const KEY_KP_7: u16 = 0x137;
+pub const KEY_KP_8: u16 = 0x138;
+pub const KEY_KP_9: u16 = 0x139;
+pub const KEY_KP_DECIMAL: u16 = 0x13A;
+pub const KEY_KP_DIVIDE: u16 = 0x13B;
+pub const KEY_KP_MULTIPLY: u16 = 0x13C;
+pub const KEY_KP_SUBTRACT: u16 = 0x13D;
+pub const KEY_KP_ADD: u16 = 0x13E;
+pub const KEY_KP_ENTER: u16 = 0x13F;
 
 /// Fixed 16-byte POD input event passed through `InputShmRing` and Wayland IPC.
 #[repr(C)]
@@ -108,6 +148,20 @@ impl InputEvent {
         }
     }
 
+    /// Notify Wayland clients that master audio volume or mute state changed.
+    #[inline]
+    pub const fn audio_changed(vol_pct: u16, muted: bool) -> Self {
+        Self {
+            kind: INPUT_AUDIO_CHANGED,
+            flags: if muted { 1 } else { 0 },
+            code: vol_pct,
+            dx: vol_pct as i16,
+            dy: 0,
+            timestamp_ms: 0,
+            _pad: 0,
+        }
+    }
+
     #[inline]
     pub const fn is_pressed(self) -> bool {
         (self.flags & KEY_FLAG_PRESSED) != 0
@@ -135,6 +189,17 @@ impl InputEvent {
     #[inline]
     pub const fn shift(self) -> bool {
         (self.flags & KEY_MOD_SHIFT) != 0
+    }
+
+    #[inline]
+    pub const fn super_key(self) -> bool {
+        (self.flags & KEY_MOD_SUPER) != 0
+    }
+
+    /// True if this `INPUT_KEY` event represents a standalone modifier key press/release.
+    #[inline]
+    pub const fn is_modifier(self) -> bool {
+        self.kind == INPUT_KEY && self.code >= KEY_LSHIFT && self.code <= KEY_RSUPER
     }
 
     /// Pack into two `u64` words for zero-SHM IPC transfer.
