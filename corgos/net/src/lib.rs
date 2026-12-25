@@ -10,7 +10,11 @@
 
 extern crate alloc;
 
+pub mod ddns;
+pub mod mdns;
 pub mod ntp;
+pub mod pcap;
+pub mod router;
 pub mod stack;
 #[cfg(feature = "tls")]
 pub mod http;

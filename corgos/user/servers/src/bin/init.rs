@@ -18,6 +18,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
     BOOT_FLAG_TEST_RESILIENCE, SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO,
@@ -31,12 +32,14 @@ use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
 use corgos_servers::{
-    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_BLK_EP, SLOT_CLOCK_CTRL,
-    SLOT_CON_INPUT_NOTIF, SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG,
-    SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF,
-    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
-    SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP,
-    SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
+    ServerBootConfig, VirtioExtraNicCfg, SERVER_CFG_MAGIC, SLOT_AUDIO_EP, SLOT_AUX_IRQ,
+    SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_CON_INPUT_NOTIF, SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ,
+    SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_IRQ3, SLOT_HW_REG, SLOT_HW_REG1, SLOT_HW_REG2,
+    SLOT_HW_REG3, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP,
+    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM,
+    SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NIC3_RX_NOTIF,
+    SLOT_NIC3_SHM, SLOT_NIC3_TX_NOTIF, SLOT_NVME_EP,
+    SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
     self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_DISPLAY, PCI_CLASS_MASS_STORAGE,
@@ -62,6 +65,9 @@ const MSI_IRQ_NVME: u32 = 134;
 const MSI_IRQ_XHCI1: u32 = 135;
 const MSI_IRQ_GFX: u32 = 136;
 const MSI_IRQ_AUDIO: u32 = 137;
+const MSI_IRQ_NET1: u32 = 138;
+const MSI_IRQ_NET2: u32 = 139;
+const MSI_IRQ_NET3: u32 = 140;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -73,7 +79,7 @@ struct DiscoveredHardware {
     ecam_bus_va: [u64; 256],
     lapic_ids: [u32; 64],
     blk_dev: Option<DiscoveredVirtioDev>,
-    net_dev: Option<DiscoveredVirtioDev>,
+    net_devs: [Option<DiscoveredVirtioDev>; 4],
     console_dev: Option<DiscoveredVirtioDev>,
     console_dev_1: Option<DiscoveredVirtioDev>,
     ahci_dev: Option<DiscoveredPciDev>,
@@ -218,13 +224,148 @@ fn map_ecam_bus(ecam_phys: u64, bus: u8) -> Option<u64> {
     Some(va)
 }
 
+struct BridgeAllocState {
+    next_bus: u8,
+    max_bus: u8,
+    mem_cursor: u64,
+    mem_limit: u64,
+}
+
+/// Recursively assign bus numbers, non-prefetchable 32-bit MMIO windows, and endpoint BARs
+/// beneath an unconfigured Type-1 PCI-to-PCI bridge (`sec_bus == 0`, such as an Intel Alpine
+/// Ridge Thunderbolt switch unmasked via `PCIE2TBT_OS_UP` without BIOS SMI resource allocation).
+#[allow(clippy::too_many_arguments)]
+fn enumerate_unconfigured_bridge(
+    ecam_phys: u64,
+    end_bus: u8,
+    hw: &mut DiscoveredHardware,
+    pri_bus: u8,
+    bridge_va: u64,
+    bridge_dev: u8,
+    bridge_func: u8,
+    alloc: &mut BridgeAllocState,
+    pci_devs: &mut [Option<DiscoveredPciDev>],
+    pci_cnt: &mut usize,
+    visited: &mut [bool; 256],
+    depth: u8,
+) {
+    if depth >= 6 || alloc.next_bus > alloc.max_bus || alloc.next_bus > end_bus {
+        return;
+    }
+    let sec = alloc.next_bus;
+    alloc.next_bus = alloc.next_bus.saturating_add(1);
+    visited[sec as usize] = true;
+
+    let win_start = (alloc.mem_cursor + 0x000F_FFFF) & !0x000F_FFFF;
+    alloc.mem_cursor = win_start;
+    let prov_win = if win_start <= alloc.mem_limit {
+        Some((win_start, alloc.mem_limit))
+    } else {
+        None
+    };
+
+    // SAFETY: `bridge_va` maps 1 MiB of ECAM for `pri_bus`.
+    unsafe {
+        pci::program_bridge_buses(bridge_va, bridge_dev, bridge_func, pri_bus, sec, alloc.max_bus);
+        pci::program_bridge_mem_window(bridge_va, bridge_dev, bridge_func, prov_win);
+    }
+    sys::thread_sleep_ns(15_000_000);
+
+    let child_va = if hw.ecam_bus_va[sec as usize] != 0 {
+        hw.ecam_bus_va[sec as usize]
+    } else if let Some(va) = map_ecam_bus(ecam_phys, sec) {
+        hw.ecam_bus_va[sec as usize] = va;
+        va
+    } else {
+        // SAFETY: `bridge_va` maps 1 MiB of ECAM for `pri_bus`.
+        unsafe {
+            pci::program_bridge_buses(bridge_va, bridge_dev, bridge_func, pri_bus, sec, sec);
+            pci::program_bridge_mem_window(bridge_va, bridge_dev, bridge_func, None);
+        }
+        return;
+    };
+
+    let prev_cnt = *pci_cnt;
+    let mut dummy_bridges = [0u8; 32];
+    let mut dummy_bcnt = 0usize;
+    // SAFETY: `child_va` maps 1 MiB of ECAM for `sec`.
+    unsafe {
+        pci::scan_single_ecam_bus(
+            child_va,
+            sec,
+            pci_devs,
+            pci_cnt,
+            &mut dummy_bridges,
+            &mut dummy_bcnt,
+        );
+    }
+
+    let child_end = *pci_cnt;
+    for idx in prev_cnt..child_end {
+        let Some(mut d) = pci_devs[idx] else {
+            continue;
+        };
+        // SAFETY: `child_va` maps 1 MiB of ECAM for `sec`.
+        let (woke, _, _, _, _) = unsafe { pci::wake_device_d0(child_va, d.dev, d.func) };
+        if woke {
+            sys::thread_sleep_ns(15_000_000);
+        }
+        if d.is_bridge {
+            enumerate_unconfigured_bridge(
+                ecam_phys,
+                end_bus,
+                hw,
+                sec,
+                child_va,
+                d.dev,
+                d.func,
+                alloc,
+                pci_devs,
+                pci_cnt,
+                visited,
+                depth + 1,
+            );
+        } else {
+            // SAFETY: `child_va` maps 1 MiB of ECAM for `sec`.
+            unsafe {
+                pci::assign_endpoint_mmio_bars(
+                    child_va,
+                    &mut d,
+                    &mut alloc.mem_cursor,
+                    alloc.mem_limit,
+                );
+            }
+            pci_devs[idx] = Some(d);
+        }
+    }
+
+    let sub = alloc.next_bus.saturating_sub(1).max(sec);
+    let final_win = if alloc.mem_cursor > win_start {
+        alloc.mem_cursor = (alloc.mem_cursor + 0x000F_FFFF) & !0x000F_FFFF;
+        Some((win_start, alloc.mem_cursor - 1))
+    } else {
+        None
+    };
+    // SAFETY: `bridge_va` maps 1 MiB of ECAM for `pri_bus`.
+    unsafe {
+        pci::program_bridge_buses(bridge_va, bridge_dev, bridge_func, pri_bus, sec, sub);
+        pci::program_bridge_mem_window(bridge_va, bridge_dev, bridge_func, final_win);
+    }
+    if let Some((b, l)) = final_win {
+        uprintln!(
+            "[init] Assigned PCIe bridge {:02x}:{:02x}.{} -> bus {:02x}..{:02x} mem {:#x}..{:#x}",
+            pri_bus, bridge_dev, bridge_func, sec, sub, b, l
+        );
+    }
+}
+
 fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware {
     let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
     let mut hw = DiscoveredHardware {
         ecam_bus_va: [0; 256],
         lapic_ids,
         blk_dev: None,
-        net_dev: None,
+        net_devs: [None; 4],
         console_dev: None,
         console_dev_1: None,
         ahci_dev: None,
@@ -264,10 +405,10 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             && hw.blk_dev.is_none()
         {
             hw.blk_dev = Some(*d);
-        } else if matches!(d.device_id, VIRTIO_DEV_NET_MODERN | VIRTIO_DEV_NET_TRANS)
-            && hw.net_dev.is_none()
-        {
-            hw.net_dev = Some(*d);
+        } else if matches!(d.device_id, VIRTIO_DEV_NET_MODERN | VIRTIO_DEV_NET_TRANS) {
+            if let Some(slot) = hw.net_devs.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(*d);
+            }
         } else if matches!(
             d.device_id,
             VIRTIO_DEV_CONSOLE_MODERN | VIRTIO_DEV_CONSOLE_TRANS
@@ -284,6 +425,8 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
     let mut pci_devs = [None; 64];
     let mut pci_cnt = 0usize;
     let mut queue = [0u8; 64];
+    type ParentBridgeInfo = (u8, u8, u8, u16, u8, u16, u16, u16, bool);
+    let mut q_parent: [Option<ParentBridgeInfo>; 64] = [None; 64];
     let mut q_head = 0usize;
     let mut q_tail = 1usize;
     let mut visited = [false; 256];
@@ -291,6 +434,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
 
     while q_head < q_tail {
         let bus = queue[q_head];
+        let parent_info = q_parent[q_head];
         q_head += 1;
         if bus > end_bus {
             continue;
@@ -303,16 +447,160 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         } else {
             continue;
         };
+        let prev_cnt = pci_cnt;
         let mut bridges = [0u8; 32];
         let mut b_cnt = 0usize;
+        let mut bus_is_tbt = parent_info.is_some_and(|p| p.8);
         // SAFETY: `bva` maps 1 MiB of PCIe ECAM Device MMIO exclusively for `bus`.
         unsafe {
             pci::scan_single_ecam_bus(bva, bus, &mut pci_devs, &mut pci_cnt, &mut bridges, &mut b_cnt);
         }
-        for &sec in &bridges[..b_cnt] {
-            if sec <= end_bus && !visited[sec as usize] && q_tail < queue.len() {
+        // When an active downstream PCIe link (`DLLLA = 1`) or Thunderbolt switch bus initially
+        // yields no devices, first check for an Intel Thunderbolt 3 switch waiting for the
+        // BIOS-assist `PCIE2TBT_OS_UP` handshake, then fall back to a bounded CRS poll.
+        if pci_cnt == prev_cnt {
+            if let Some((pb, pd, pf, cmd_before, sub_bus, pmcsr, lnk, slt, from_tbt)) = parent_info {
+                if (lnk & (1 << 13)) != 0 || from_tbt {
+                    // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+                    if let Some((id0, ack_polls)) = unsafe {
+                        pci::tbt_pcie_os_up(bva, |ms| sys::thread_sleep_ns(ms * 1_000_000))
+                    } {
+                        bus_is_tbt = true;
+                        uprintln!(
+                            "[init] PCIe {:02x}:{:02x}.{} -> bus {:02x} Thunderbolt OS_UP acknowledged (id0={:#010x}, polls={})",
+                            pb, pd, pf, bus, id0, ack_polls
+                        );
+                        // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+                        unsafe {
+                            pci::scan_single_ecam_bus(
+                                bva,
+                                bus,
+                                &mut pci_devs,
+                                &mut pci_cnt,
+                                &mut bridges,
+                                &mut b_cnt,
+                            );
+                        }
+                    }
+                    if pci_cnt == prev_cnt {
+                        let max_polls = if from_tbt { 12 } else { 10 };
+                        for _ in 0..max_polls {
+                            sys::thread_sleep_ns(50_000_000);
+                            // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+                            unsafe {
+                                pci::scan_single_ecam_bus(
+                                    bva,
+                                    bus,
+                                    &mut pci_devs,
+                                    &mut pci_cnt,
+                                    &mut bridges,
+                                    &mut b_cnt,
+                                );
+                            }
+                            if pci_cnt > prev_cnt {
+                                break;
+                            }
+                        }
+                    }
+                    if pci_cnt == prev_cnt {
+                        // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+                        let last_id0 = unsafe { pci::cfg_read32(bva, 0, 0, 0, 0x00) };
+                        uprintln!(
+                            "[init] Bridge {:02x}:{:02x}.{} -> bus {:02x}..{:02x} empty (cmd={:#x} pmcsr={:#x} lnk={:#x} slt={:#x} tbt={} id0={:#x})",
+                            pb, pd, pf, bus, sub_bus, cmd_before, pmcsr, lnk, slt, from_tbt, last_id0
+                        );
+                    }
+                }
+            }
+        }
+        // Wake every discovered Type-1 bridge from D3hot -> D0 and enable routing before scanning its secondary bus.
+        let mut bus_alloc = parent_info.and_then(|(pb, pd, pf, _, parent_sub, _, _, _, _)| {
+            if parent_sub <= bus {
+                return None;
+            }
+            let pva = hw.bus_va(pb);
+            if pva == 0 {
+                return None;
+            }
+            // SAFETY: `pva` maps 1 MiB of ECAM for parent bus `pb`.
+            let (mem_base, mem_limit) = unsafe { pci::read_bridge_mem_window(pva, pd, pf) }?;
+            Some(BridgeAllocState {
+                next_bus: bus.saturating_add(1),
+                max_bus: parent_sub,
+                mem_cursor: mem_base,
+                mem_limit,
+            })
+        });
+        let bus_dev_end = pci_cnt;
+        for idx in prev_cnt..bus_dev_end {
+            let Some(d) = pci_devs[idx] else {
+                continue;
+            };
+            if !d.is_bridge {
+                // Also ensure endpoints (such as Thunderbolt xHCI controllers) are in D0 before BAR access.
+                // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+                let (woke, _, _, _, _) = unsafe { pci::wake_device_d0(bva, d.dev, d.func) };
+                if woke {
+                    sys::thread_sleep_ns(15_000_000);
+                }
+                continue;
+            }
+            // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+            let (woke, pmcsr_before, mut lnksta, sltsta, pcie_cap) =
+                unsafe { pci::wake_device_d0(bva, d.dev, d.func) };
+            // SAFETY: `bva` maps 1 MiB of ECAM for `bus`.
+            let cmd_before = unsafe { pci::enable_bridge_routing(bva, d.dev, d.func) };
+            if woke {
+                sys::thread_sleep_ns(20_000_000);
+            }
+            // If a hotplug/Thunderbolt port reports Presence Detect with link still training, wait up to 150 ms.
+            if pcie_cap != 0 && (sltsta & 0x0040) != 0 && (lnksta & (1 << 13)) == 0 {
+                for _ in 0..15 {
+                    sys::thread_sleep_ns(10_000_000);
+                    // SAFETY: `pcie_cap + 0x12` is LnkSta inside `bva`.
+                    lnksta = unsafe { pci::cfg_read16(bva, 0, d.dev, d.func, pcie_cap + 0x12) };
+                    if (lnksta & (1 << 13)) != 0 {
+                        break;
+                    }
+                }
+            }
+            // Re-read secondary/subordinate bus after wake/OS_UP in case firmware programmed them.
+            // SAFETY: Offset `0x19`/`0x1A` are Secondary/Subordinate Bus inside `bva`.
+            let sec = unsafe { pci::cfg_read8(bva, 0, d.dev, d.func, 0x19) };
+            let sub = unsafe { pci::cfg_read8(bva, 0, d.dev, d.func, 0x1A) };
+            if sec == 0 {
+                if let Some(ref mut alloc) = bus_alloc {
+                    enumerate_unconfigured_bridge(
+                        ecam_phys,
+                        end_bus,
+                        &mut hw,
+                        bus,
+                        bva,
+                        d.dev,
+                        d.func,
+                        alloc,
+                        &mut pci_devs,
+                        &mut pci_cnt,
+                        &mut visited,
+                        0,
+                    );
+                }
+                continue;
+            }
+            if sec > bus && sec <= end_bus && !visited[sec as usize] && q_tail < queue.len() {
                 visited[sec as usize] = true;
                 queue[q_tail] = sec;
+                q_parent[q_tail] = Some((
+                    bus,
+                    d.dev,
+                    d.func,
+                    cmd_before,
+                    sub,
+                    pmcsr_before,
+                    lnksta,
+                    sltsta,
+                    bus_is_tbt,
+                ));
                 q_tail += 1;
             }
         }
@@ -971,10 +1259,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut nic1_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut nic2_caps = (0 as CapId, 0 as CapId, 0 as CapId);
+    let mut nic3_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut usb_blk_ep: CapId = 0;
     let mut net_deps = 0u32;
 
-    let (mut net_cfg, net_mmio, net_irq_cap) = if let Some(d) = hw.net_dev {
+    let (mut net_cfg, net_mmio, net_irq_cap, extra_net_caps) = if let Some(d) = hw.net_devs[0] {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix =
             if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_NET, hw.hw_lapic(net_cpu)) {
@@ -983,7 +1272,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             } else {
                 false
             };
-        let c = virtio_cfg(&d, irq, net_cpu, use_msix);
+        let mut c = virtio_cfg(&d, irq, net_cpu, use_msix);
         let mmio = sys::cap_create(
             CapKind::MmioRegion,
             CAP_ROOT_CPU_CONTROL as u64,
@@ -993,7 +1282,61 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         .expect("mint net mmio");
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint net irq");
-        (c, mmio, ic)
+        let extra_msix_irqs = [MSI_IRQ_NET1, MSI_IRQ_NET2, MSI_IRQ_NET3];
+        let extra_slots = [
+            (SLOT_HW_REG1, SLOT_HW_IRQ1),
+            (SLOT_HW_REG2, SLOT_HW_IRQ2),
+            (SLOT_HW_REG3, SLOT_HW_IRQ3),
+        ];
+        let mut extra_caps: Vec<(CapId, CapId)> = Vec::new();
+        for (i, dev_opt) in hw.net_devs[1..].iter().enumerate() {
+            let Some(ed) = *dev_opt else {
+                break;
+            };
+            // Keep VirtIO-Net MSI-X vectors on `net_cpu` so `netd`'s lock-free round-robin NAPI
+            // loop coalesces bursts across all NICs without cross-CPU TX locks or KVM halt-poll
+            // thrashing, leaving other CPUs dedicated to `posixd`, `tcpdump`, `blkdevd`, and `vfsd`.
+            let extra_cpu = net_cpu;
+            let mut eirq = pci::resolve_pci_irq(ed.dev, ed.irq_pin, ed.irq_line);
+            let emsix = if setup_x64_msix(
+                hw.bus_va(0),
+                &ed,
+                extra_msix_irqs[i],
+                hw.hw_lapic(extra_cpu),
+            ) {
+                eirq = extra_msix_irqs[i];
+                true
+            } else {
+                false
+            };
+            let ec = virtio_cfg(&ed, eirq, extra_cpu, emsix);
+            let emmio = sys::cap_create(
+                CapKind::MmioRegion,
+                CAP_ROOT_CPU_CONTROL as u64,
+                ec.bar_phys,
+                ec.bar_size,
+            )
+            .expect("mint extra net mmio");
+            let eic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, eirq as u64, 0)
+                .expect("mint extra net irq");
+            let idx = c.extra_virtio_nics as usize;
+            c.extra_nics[idx] = VirtioExtraNicCfg {
+                bar_phys: ec.bar_phys,
+                bar_size: ec.bar_size,
+                common_off: ec.common_off,
+                notify_off: ec.notify_off,
+                notify_mult: ec.notify_mult,
+                isr_off: ec.isr_off,
+                device_cfg_off: ec.device_cfg_off,
+                irq_num: eirq,
+                use_msix: if emsix { 1 } else { 0 },
+                target_cpu: extra_cpu,
+            };
+            c.extra_virtio_nics += 1;
+            extra_caps.push((emmio, extra_slots[idx].0));
+            extra_caps.push((eic, extra_slots[idx].1));
+        }
+        (c, mmio, ic, extra_caps)
     } else {
         (
             ServerBootConfig {
@@ -1003,17 +1346,33 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             },
             0,
             0,
+            Vec::new(),
         )
     };
 
-    if hw.net_dev.is_none() {
+    if hw.net_devs[0].is_none() {
         if let Some(rd) = hw.rtl8168_dev {
             if rd.bar_phys[2] != 0 {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
-                let eth_cpu = 2 % n_cpus;
+                // Place wired GbE DMA/IRQ processing on CPU 1 so it runs concurrently with `netd` (CPU 2) and Wi-Fi (CPU 3).
+                let eth_cpu = 1 % n_cpus;
+                let rbva = hw.bus_va(rd.bus);
+                if rbva != 0 {
+                    let mut rel = rd;
+                    rel.bus = 0;
+                    // SAFETY: `rbva` maps the 1 MiB PCIe ECAM window for `rd.bus`.
+                    let _ = unsafe { pci::disable_pci_nosnoop(rbva, &rel) };
+                    // SAFETY: `rbva` maps the 1 MiB PCIe ECAM window for `rd.bus`.
+                    unsafe { pci::disable_pci_aspm(rbva, &rel) };
+                }
+                let msix_ok = setup_x64_msix_pci(rbva, &rd, MSI_IRQ_NET, hw.hw_lapic(eth_cpu));
                 let msi_ok =
-                    setup_x64_msi(hw.bus_va(rd.bus), &rd, MSI_IRQ_NET, hw.hw_lapic(eth_cpu));
-                let irq = if msi_ok { MSI_IRQ_NET } else { rd.irq_line as u32 };
+                    !msix_ok && setup_x64_msi(rbva, &rd, MSI_IRQ_NET, hw.hw_lapic(eth_cpu));
+                let irq = if msix_ok || msi_ok {
+                    MSI_IRQ_NET
+                } else {
+                    rd.irq_line as u32
+                };
                 let bar2 = align_down(rd.bar_phys[2], PAGE_SIZE as u64);
                 let mmio = sys::cap_create(
                     CapKind::MmioRegion,
@@ -1031,7 +1390,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                     hw_present: 1,
                     bar_phys: bar2,
                     bar_size: 4096,
-                    use_msix: if msi_ok { 1 } else { 0 },
+                    use_msix: if msix_ok || msi_ok { 1 } else { 0 },
                     ..Default::default()
                 };
                 sup.register(
@@ -1203,6 +1562,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     if let Some(xd) = hw.xhci_devs[0] {
         let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
+        let (shm1, rx_sig1, rx_wait1, tx_sig1, tx_wait1) = alloc_nic_shm_channel();
         let xhci_cpu = 1 % n_cpus;
         let setup_xhci_irq = |dev: &DiscoveredPciDev, msi_irq: u32| -> (u32, bool) {
             let bva = hw.bus_va(dev.bus);
@@ -1239,7 +1599,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
             target_cpu: xhci_cpu,
-            hw_present: 1 | 2 | 8 | 16,
+            hw_present: 1 | 2 | 8 | 16 | 32,
             bar_phys: bar0,
             bar_size,
             use_msix: if msi_used { 1 } else { 0 },
@@ -1253,6 +1613,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (shm, SLOT_NIC0_SHM),
             (rx_sig, SLOT_NIC0_RX_NOTIF),
             (tx_wait, SLOT_NIC0_TX_NOTIF),
+            (shm1, SLOT_NIC1_SHM),
+            (rx_sig1, SLOT_NIC1_RX_NOTIF),
+            (tx_wait1, SLOT_NIC1_TX_NOTIF),
             (input_shm, SLOT_INPUT_SHM),
             (input_sig, SLOT_INPUT_NOTIF),
             (con_input_sig, SLOT_CON_INPUT_NOTIF),
@@ -1297,7 +1660,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             },
         );
         nic2_caps = (shm, rx_wait, tx_sig);
-        net_cfg.hw_present |= 8;
+        nic3_caps = (shm1, rx_wait1, tx_sig1);
+        net_cfg.hw_present |= 8 | 16;
         usb_blk_ep = uep;
         net_deps |= DaemonId::Xhci.bit();
     }
@@ -1526,6 +1890,27 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     net_cfg.netconsole_port = info.netconsole_port;
     let clock_ctrl = sys::cap_create(CapKind::ClockControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint clock ctrl");
+    let mut net_caps = vec![
+        (net_ep, SLOT_SVC_EP),
+        (net_mmio, SLOT_HW_REG),
+        (net_irq_cap, SLOT_HW_IRQ),
+        (wake_sig, SLOT_WAKE_NOTIF),
+        (clock_ctrl, SLOT_CLOCK_CTRL),
+        (CAP_PERF_READER, CAP_PERF_READER),
+        (nic0_caps.0, SLOT_NIC0_SHM),
+        (nic0_caps.1, SLOT_NIC0_RX_NOTIF),
+        (nic0_caps.2, SLOT_NIC0_TX_NOTIF),
+        (nic1_caps.0, SLOT_NIC1_SHM),
+        (nic1_caps.1, SLOT_NIC1_RX_NOTIF),
+        (nic1_caps.2, SLOT_NIC1_TX_NOTIF),
+        (nic2_caps.0, SLOT_NIC2_SHM),
+        (nic2_caps.1, SLOT_NIC2_RX_NOTIF),
+        (nic2_caps.2, SLOT_NIC2_TX_NOTIF),
+        (nic3_caps.0, SLOT_NIC3_SHM),
+        (nic3_caps.1, SLOT_NIC3_RX_NOTIF),
+        (nic3_caps.2, SLOT_NIC3_TX_NOTIF),
+    ];
+    net_caps.extend(extra_net_caps);
     sup.register(
         DaemonSpec {
             id: DaemonId::Net,
@@ -1538,23 +1923,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             id: DaemonId::Net,
             binary: "netd",
             cfg: net_cfg,
-            caps: vec![
-                (net_ep, SLOT_SVC_EP),
-                (net_mmio, SLOT_HW_REG),
-                (net_irq_cap, SLOT_HW_IRQ),
-                (wake_sig, SLOT_WAKE_NOTIF),
-                (clock_ctrl, SLOT_CLOCK_CTRL),
-                (CAP_PERF_READER, CAP_PERF_READER),
-                (nic0_caps.0, SLOT_NIC0_SHM),
-                (nic0_caps.1, SLOT_NIC0_RX_NOTIF),
-                (nic0_caps.2, SLOT_NIC0_TX_NOTIF),
-                (nic1_caps.0, SLOT_NIC1_SHM),
-                (nic1_caps.1, SLOT_NIC1_RX_NOTIF),
-                (nic1_caps.2, SLOT_NIC1_TX_NOTIF),
-                (nic2_caps.0, SLOT_NIC2_SHM),
-                (nic2_caps.1, SLOT_NIC2_RX_NOTIF),
-                (nic2_caps.2, SLOT_NIC2_TX_NOTIF),
-            ],
+            caps: net_caps,
             has_ramdisk: false,
             aspace_cap: 0,
             tid: 0,

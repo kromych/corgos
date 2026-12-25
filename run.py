@@ -115,6 +115,10 @@ APPS = [
     "volume",
     "aynid",
     "bark",
+    "hostname",
+    "ddns",
+    "tcpdump",
+    "sleep",
 ]
 
 ARCH_CONFIG = {

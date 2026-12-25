@@ -27,10 +27,12 @@ spin.workspace = true
 smoltcp = { version = "0.14", default-features = false, features = [
     "alloc",
     "medium-ethernet",
+    "multicast",
     "proto-ipv4",
     "proto-dns",
     "proto-dhcpv4",
     "socket-tcp",
+    "socket-tcp-reno",
     "socket-udp",
     "socket-icmp",
     "socket-dns",

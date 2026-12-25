@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod cap_ring;
 pub mod heap;
 pub mod pci;
 pub mod rt;

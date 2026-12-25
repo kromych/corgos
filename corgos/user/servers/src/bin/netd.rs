@@ -1,16 +1,17 @@
-//! Userspace VirtIO-Net PCI Modern driver and `smoltcp` TCP/IP/UDP/ICMP/DNS/SNTP server (`netd`).
+//! Multi-interface userspace networking server (`netd`) over `smoltcp 0.14`.
 //!
-//! - Pre-posts 128 RX DMA buffers (2 KiB stride) on VirtQueue 0 after `DRIVER_OK`
-//!   (VirtIO 1.0 §3.1.1) and transmits Ethernet frames on VirtQueue 1 using a 64-slot TX ring.
-//! - Runs DHCPv4, DNS, ICMP echo, TCP/UDP sockets, and an integrated SNTP client over
-//!   `CorgosNetStack`, falling back to static QEMU user-net defaults if DHCP does not
-//!   complete within 1.5 s (or loopback-only mode when no VirtIO-Net device is present).
-//! - Waits in `SYS_EVENT_WAIT([irq_notif, svc_ep], timeout_ns)`, waking on PCI interrupts,
-//!   IPC requests, or the next `smoltcp` / ping / DNS / SNTP timer deadline.
+//! Drives VirtIO-Net PCI Modern (QEMU) or up to three concurrent shared-memory
+//! hardware NICs (`rtl8168-eth0`, `usb0`, `wlan0`), giving each active interface
+//! its own independent `CorgosNetStack` with RFC 2131 DHCPv4 (including Option 12
+//! hostname), RFC 6762 mDNS responder/resolver (`224.0.0.251:5353`), RFC 1035 DNS,
+//! ICMPv4, RFC 793 TCP, UDP, SNTP time discipline, and optional UDP netconsole.
 //!
-//! Limitations: single-threaded event loop; IPC socket payloads are capped at 64 KiB
-//! (`NET_SHM_MAX`); and VirtIO-Net offload features (checksum offload, segmentation offload,
-//! and mergeable RX buffers) are not negotiated.
+//! Wildcard `0.0.0.0:<port>` TCP listeners (e.g., `sshd` on port 22) bind across
+//! all interfaces simultaneously so parallel connections arrive on wired Ethernet,
+//! USB NIC, and Wi-Fi concurrently without standby failover delays.
+//!
+//! Limitations: single-threaded event loop; IPC socket payloads are capped at
+//! 256 KiB (`NET_SHM_MAX`); and VirtIO-Net TX offload/TSO is not negotiated.
 
 #![no_std]
 #![no_main]
@@ -18,431 +19,481 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{PosixOp, EAGAIN, ENOENT, ENOSYS, SOCK_DGRAM};
+use corgos_abi::posix::{
+    validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, ENOENT, ENOSYS, POLLNVAL, SOCK_DGRAM,
+    SOCK_STREAM,
+};
 use corgos_abi::vm::VmPerms;
+use corgos_net::mdns::{canonical_mdns_fqdn, is_local_domain};
+use corgos_net::pcap::{CaptureFilter, CAP_DIR_RX, CAP_DIR_TX};
+use corgos_net::router::{
+    build_arp_request, build_icmp_time_exceeded, try_forward_ipv4_in_place, ForwardDecision,
+    NeighborTable, RouteTable,
+};
 use corgos_net::stack::{
     parse_ipv4_literal, CorgosNetStack, DnsQueryHandle, DEFAULT_GATEWAY_IP, DEFAULT_LOCAL_IP,
+    LOOPBACK_IP,
 };
-use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
+use corgos_servers::net_capture::{parse_ipv4_cidr, parse_mac_addr, CaptureTap};
+use corgos_servers::net_fwd::{VirtioRxQueue, VirtioTxQueue, PKT_STRIDE, VIRTIO_NET_HDR_LEN};
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::sntp_client::SntpClient;
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
-    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
-    SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_IRQ3,
+    SLOT_HW_REG, SLOT_HW_REG1, SLOT_HW_REG2, SLOT_HW_REG3, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF,
+    SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NIC3_RX_NOTIF, SLOT_NIC3_SHM, SLOT_NIC3_TX_NOTIF,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
 
-const VIRTIO_NET_HDR_LEN: usize = 12; // VirtIO 1.0 modern virtio_net_hdr_v1
-const RX_BUF_COUNT: usize = 256;
-const TX_BUF_COUNT: usize = 256;
-const PKT_STRIDE: usize = 2048;
 const NET_SHM_MAX: usize = 262_144;
 const NET_SHM_PAGES: usize = NET_SHM_MAX / 4096;
 
-struct NetDma {
-    rx_va: u64,
-    rx_pa: u64,
-    tx_va: u64,
-    tx_pa: u64,
-    tx_next: usize,
-}
-
-impl NetDma {
-    fn new() -> Self {
-        let rx_pages = (RX_BUF_COUNT * PKT_STRIDE).div_ceil(4096);
-        let tx_pages = (TX_BUF_COUNT * PKT_STRIDE).div_ceil(4096);
-        let (rx_cap, rx_pa) = sys::dma_alloc(rx_pages).expect("netd rx dma");
-        let rx_va = heap::reserve_va_range((rx_pages * 4096) as u64);
-        sys::vm_map(CAP_SELF_ASPACE, rx_cap, rx_va, VmPerms::READ | VmPerms::WRITE, rx_pages as u64)
-            .expect("netd map rx");
-
-        let (tx_cap, tx_pa) = sys::dma_alloc(tx_pages).expect("netd tx dma");
-        let tx_va = heap::reserve_va_range((tx_pages * 4096) as u64);
-        sys::vm_map(CAP_SELF_ASPACE, tx_cap, tx_va, VmPerms::READ | VmPerms::WRITE, tx_pages as u64)
-            .expect("netd map tx");
-
-        Self {
-            rx_va,
-            rx_pa,
-            tx_va,
-            tx_pa,
-            tx_next: 0,
-        }
-    }
+struct SingleVirtio {
+    rx: VirtioRxQueue,
+    tx: VirtioTxQueue,
 }
 
 struct ShmNicPort {
-    name: &'static str,
     ring: NicShmRing,
     rx_notif: CapId,
     tx_notif: CapId,
+    tx_pending: bool,
 }
 
-struct NetTxSink {
-    tx_vq: Option<VirtQueue>,
-    dma: NetDma,
-    tx_in_flight: [bool; TX_BUF_COUNT],
-    tx_slot_by_head: [usize; 256],
-    shm_nics: [Option<ShmNicPort>; 3],
-    active_shm: Option<usize>,
-    active_mac: [u8; 6],
-    active_since_ns: u64,
-    dhcp_failed_mask: u8,
+enum NicTransport {
+    VirtIo(alloc::boxed::Box<SingleVirtio>),
+    Shm(ShmNicPort),
+    LoopOnly,
 }
 
-impl NetTxSink {
+struct NicSlot {
+    name: &'static str,
+    transport: NicTransport,
+    stack: CorgosNetStack,
+    mac: [u8; 6],
+    link_up: bool,
+    dhcp_logged: bool,
+    is_static_cfg: bool,
+    fwd_rx_pkts: u64,
+    fwd_tx_pkts: u64,
+    fwd_rx_bytes: u64,
+    fwd_bytes: u64,
+    fwd_drops: u64,
+}
+
+impl NicSlot {
+    fn is_virtio(&self) -> bool {
+        matches!(self.transport, NicTransport::VirtIo(_))
+    }
+
     fn has_hw_link(&self) -> bool {
-        self.tx_vq.is_some() || self.active_shm.is_some()
+        self.link_up && !matches!(self.transport, NicTransport::LoopOnly)
     }
 
-    fn active_iface_name(&self) -> &'static str {
-        if self.tx_vq.is_some() {
-            "eth0"
-        } else if let Some(idx) = self.active_shm {
-            self.shm_nics[idx].as_ref().map_or("nic0", |p| p.name)
-        } else {
-            "lo"
+    #[inline]
+    fn tx_raw_slice_no_kick(&mut self, frame: &[u8]) -> bool {
+        if !self.link_up {
+            return false;
         }
-    }
-
-    fn reclaim_tx_used(
-        vq: &mut VirtQueue,
-        tx_in_flight: &mut [bool; TX_BUF_COUNT],
-        tx_slot_by_head: &[usize; 256],
-    ) {
-        while let Some((head, _)) = vq.pop_used() {
-            let slot = tx_slot_by_head[(head as usize) % 256];
-            if slot < TX_BUF_COUNT {
-                tx_in_flight[slot] = false;
-            }
-            vq.free_chain(head);
-        }
-    }
-
-    fn flush_tx(&mut self, stack: &mut CorgosNetStack) {
-        if let Some(vq) = self.tx_vq.as_mut() {
-            Self::reclaim_tx_used(vq, &mut self.tx_in_flight, &self.tx_slot_by_head);
-            let mut submitted = 0usize;
-            while let Some(frame) = stack.pop_tx_frame() {
-                let mut slot_opt = None;
-                for offset in 0..TX_BUF_COUNT {
-                    let cand = (self.dma.tx_next + offset) % TX_BUF_COUNT;
-                    if !self.tx_in_flight[cand] {
-                        slot_opt = Some(cand);
-                        self.dma.tx_next = (cand + 1) % TX_BUF_COUNT;
-                        break;
-                    }
-                }
-                let Some(slot) = slot_opt else {
-                    if submitted > 0 {
-                        vq.kick();
-                        submitted = 0;
-                    }
-                    Self::reclaim_tx_used(vq, &mut self.tx_in_flight, &self.tx_slot_by_head);
-                    let Some(retry_slot) = self.tx_in_flight.iter().position(|&busy| !busy) else {
-                        stack.dev.tx_queue.push_front(frame);
-                        break;
-                    };
-                    let len = frame.len().min(PKT_STRIDE - VIRTIO_NET_HDR_LEN);
-                    let va = (self.dma.tx_va + (retry_slot * PKT_STRIDE) as u64) as *mut u8;
-                    let pa = self.dma.tx_pa + (retry_slot * PKT_STRIDE) as u64;
-                    // SAFETY: `retry_slot < TX_BUF_COUNT` is free and lies within `self.dma.tx_va`.
-                    unsafe {
-                        core::ptr::write_bytes(va, 0, VIRTIO_NET_HDR_LEN);
-                        core::ptr::copy_nonoverlapping(frame.as_ptr(), va.add(VIRTIO_NET_HDR_LEN), len);
-                    }
-                    let total = (VIRTIO_NET_HDR_LEN + len) as u32;
-                    if let Some(head) = vq.submit_chain_no_kick(&[(pa, total, false)]) {
-                        self.tx_in_flight[retry_slot] = true;
-                        self.tx_slot_by_head[(head as usize) % 256] = retry_slot;
-                        submitted += 1;
-                        stack.recycle_frame(frame);
-                    } else {
-                        stack.dev.tx_queue.push_front(frame);
-                        break;
-                    }
-                    continue;
-                };
-                let len = frame.len().min(PKT_STRIDE - VIRTIO_NET_HDR_LEN);
-                let va = (self.dma.tx_va + (slot * PKT_STRIDE) as u64) as *mut u8;
-                let pa = self.dma.tx_pa + (slot * PKT_STRIDE) as u64;
-                // SAFETY: `slot < TX_BUF_COUNT` is not in flight and lies within `self.dma.tx_va`, and `VIRTIO_NET_HDR_LEN + len <= PKT_STRIDE`.
-                unsafe {
-                    core::ptr::write_bytes(va, 0, VIRTIO_NET_HDR_LEN);
-                    core::ptr::copy_nonoverlapping(frame.as_ptr(), va.add(VIRTIO_NET_HDR_LEN), len);
-                }
-                let total = (VIRTIO_NET_HDR_LEN + len) as u32;
-                if let Some(head) = vq.submit_chain_no_kick(&[(pa, total, false)]) {
-                    self.tx_in_flight[slot] = true;
-                    self.tx_slot_by_head[(head as usize) % 256] = slot;
-                    submitted += 1;
-                    stack.recycle_frame(frame);
-                    if submitted >= 48 {
-                        vq.kick();
-                        submitted = 0;
-                    }
+        match &mut self.transport {
+            NicTransport::VirtIo(v) => v.tx.tx_raw_slice_no_kick(frame),
+            NicTransport::Shm(port) => {
+                if port.ring.push_tx(frame) {
+                    port.tx_pending = true;
+                    true
                 } else {
-                    if submitted > 0 {
-                        vq.kick();
-                        submitted = 0;
-                    }
-                    stack.dev.tx_queue.push_front(frame);
-                    break;
+                    port.ring.set_tx_blocked(true);
+                    false
                 }
             }
-            if submitted > 0 {
-                vq.kick();
-            }
-            return;
+            NicTransport::LoopOnly => false,
         }
-        if let Some(idx) = self.active_shm {
-            if let Some(port) = self.shm_nics[idx].as_ref() {
+    }
+
+    #[inline]
+    fn kick_tx(&mut self) {
+        match &mut self.transport {
+            NicTransport::VirtIo(v) => v.tx.kick_tx(),
+            NicTransport::Shm(port) => {
+                if port.tx_pending {
+                    port.tx_pending = false;
+                    let _ = sys::notify_signal(port.tx_notif, 1);
+                }
+            }
+            NicTransport::LoopOnly => {}
+        }
+    }
+
+    fn flush_tx_with_tap(&mut self, nic_idx: u8, tap: &mut CaptureTap, now: u64) {
+        match &mut self.transport {
+            NicTransport::VirtIo(v) => {
+                v.tx.reclaim_tx_used();
+                while let Some(frame) = self.stack.pop_tx_frame() {
+                    if v.tx.tx_raw_slice_no_kick(&frame) {
+                        if tap.is_active() {
+                            tap.tap(now, nic_idx, CAP_DIR_TX, &frame);
+                        }
+                        self.stack.recycle_frame(frame);
+                    } else {
+                        self.stack.dev.tx_queue.push_front(frame);
+                        break;
+                    }
+                }
+                v.tx.kick_tx();
+            }
+            NicTransport::Shm(port) => {
+                if !self.link_up {
+                    while let Some(frame) = self.stack.pop_tx_frame() {
+                        self.stack.recycle_frame(frame);
+                    }
+                    return;
+                }
                 let mut pushed = false;
                 let mut hit_full = false;
-                while let Some(frame) = stack.pop_tx_frame() {
+                while let Some(frame) = self.stack.pop_tx_frame() {
                     if port.ring.push_tx(&frame) {
+                        if tap.is_active() {
+                            tap.tap(now, nic_idx, CAP_DIR_TX, &frame);
+                        }
                         pushed = true;
-                        stack.recycle_frame(frame);
+                        self.stack.recycle_frame(frame);
                     } else {
-                        // Preserve frame for backpressure instead of silently dropping TCP segments.
-                        stack.dev.tx_queue.push_front(frame);
+                        self.stack.dev.tx_queue.push_front(frame);
                         hit_full = true;
                         break;
                     }
                 }
                 port.ring.set_tx_blocked(hit_full);
-                if pushed {
+                if pushed || port.tx_pending {
+                    port.tx_pending = false;
                     let _ = sys::notify_signal(port.tx_notif, 1);
                 }
-                return;
             }
-        }
-        while let Some(frame) = stack.pop_tx_frame() {
-            stack.recycle_frame(frame);
-        }
-    }
-}
-
-fn drain_rx_into_queue(
-    rx_vq: &mut VirtQueue,
-    sink: &mut NetTxSink,
-    rx_slot_by_head: &mut [usize; 256],
-    stack: &mut CorgosNetStack,
-) -> (bool, usize) {
-    let mut got_any = false;
-    let mut reposted = 0usize;
-    while let Some((head, used_len)) = rx_vq.pop_used() {
-        let slot = rx_slot_by_head[(head as usize) % 256];
-        rx_vq.free_chain(head);
-
-        let total = (used_len as usize).min(PKT_STRIDE);
-        if total > VIRTIO_NET_HDR_LEN {
-            let va = (sink.dma.rx_va + (slot * PKT_STRIDE) as u64) as *const u8;
-            // SAFETY: `slot < RX_BUF_COUNT` lies within `sink.dma.rx_va` and `total <= PKT_STRIDE`.
-            let frame = unsafe {
-                core::slice::from_raw_parts(va.add(VIRTIO_NET_HDR_LEN), total - VIRTIO_NET_HDR_LEN)
-            };
-            stack.ingest_rx_slice(frame);
-            got_any = true;
-        }
-
-        let pa = sink.dma.rx_pa + (slot * PKT_STRIDE) as u64;
-        if let Some(new_head) = rx_vq.submit_chain_no_kick(&[(pa, PKT_STRIDE as u32, true)]) {
-            rx_slot_by_head[(new_head as usize) % 256] = slot;
-            reposted += 1;
-        }
-    }
-    (got_any, reposted)
-}
-
-fn drain_rx_ring(
-    rx_vq: &mut VirtQueue,
-    sink: &mut NetTxSink,
-    rx_slot_by_head: &mut [usize; 256],
-    stack: &mut CorgosNetStack,
-    now: u64,
-    signal_wake: bool,
-) -> bool {
-    let (got_any, reposted) = drain_rx_into_queue(rx_vq, sink, rx_slot_by_head, stack);
-    if reposted > 0 {
-        rx_vq.kick();
-    }
-
-    if got_any {
-        stack.poll(now);
-        sink.flush_tx(stack);
-        if signal_wake {
-            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-        }
-    }
-    got_any
-}
-
-/// Inspect external SHM NICs (`rtl8168d` / `iwlwifid` / `ath10kd` / `xhcid`), promote the
-/// first link-up NIC as the active `smoltcp` interface with its MAC, and ingest frames.
-fn service_shm_nics(
-    sink: &mut NetTxSink,
-    stack: &mut CorgosNetStack,
-    dhcp_logged: &mut bool,
-    now: u64,
-) {
-    if sink.tx_vq.is_some() {
-        return;
-    }
-    // Clear `dhcp_failed_mask` for any NIC whose link went down so replugging re-enables it.
-    for (idx, port_opt) in sink.shm_nics.iter().enumerate() {
-        if !port_opt.as_ref().is_some_and(|p| p.ring.is_link_up()) {
-            sink.dhcp_failed_mask &= !(1u8 << idx);
-        }
-    }
-    // Check if currently active SHM NIC went link-down, timed out DHCP while another link-up NIC
-    // is available, or if a higher-priority unfailed NIC (`eth0` < `wlan0` < `usb0`) came online.
-    if let Some(cur) = sink.active_shm {
-        let still_up = sink.shm_nics[cur]
-            .as_ref()
-            .is_some_and(|p| p.ring.is_link_up());
-        let has_other_ready = (0..sink.shm_nics.len()).any(|idx| {
-            idx != cur
-                && (sink.dhcp_failed_mask & (1u8 << idx)) == 0
-                && sink.shm_nics[idx]
-                    .as_ref()
-                    .is_some_and(|p| p.ring.is_link_up() && p.ring.read_mac().is_some())
-        });
-        let dhcp_timed_out = !stack.dhcp_configured()
-            && has_other_ready
-            && now.saturating_sub(sink.active_since_ns) >= 8_000_000_000;
-        let higher_ready = !stack.dhcp_configured()
-            && (0..cur).any(|idx| {
-                (sink.dhcp_failed_mask & (1u8 << idx)) == 0
-                    && sink.shm_nics[idx]
-                        .as_ref()
-                        .is_some_and(|p| p.ring.is_link_up() && p.ring.read_mac().is_some())
-            });
-        if !still_up || dhcp_timed_out || higher_ready {
-            if let Some(p) = sink.shm_nics[cur].as_ref() {
-                if !still_up {
-                    uprintln!("[netd] NIC {} link down", p.name);
-                } else if dhcp_timed_out {
-                    sink.dhcp_failed_mask |= 1u8 << cur;
-                    uprintln!(
-                        "[netd] DHCP timeout on {} after 8s; failing over to next link-up NIC",
-                        p.name
-                    );
-                } else {
-                    uprintln!(
-                        "[netd] Switching from unconfigured {} to higher-priority link-up NIC",
-                        p.name
-                    );
+            NicTransport::LoopOnly => {
+                while let Some(frame) = self.stack.pop_tx_frame() {
+                    self.stack.recycle_frame(frame);
                 }
             }
-            stack.deactivate_external_link();
-            sink.active_shm = None;
-            *dhcp_logged = false;
         }
     }
-    // Promote the highest-priority link-up NIC (preferring NICs not in `dhcp_failed_mask`).
-    if sink.active_shm.is_none() {
-        let mut chosen: Option<(usize, &str, [u8; 6])> = None;
-        for pass in 0..2 {
-            for idx in 0..sink.shm_nics.len() {
-                if pass == 0 && (sink.dhcp_failed_mask & (1u8 << idx)) != 0 {
-                    continue;
+}
+
+enum GlobalSock {
+    Unbound {
+        sock_type: i32,
+    },
+    Single {
+        nic_idx: usize,
+        inner_sid: u32,
+    },
+    Wildcard {
+        inner_sids: Vec<(usize, u32)>,
+        rr_cursor: usize,
+    },
+}
+
+struct RoutingMeta {
+    ips: [([u8; 4], u8); 8],
+    macs: [[u8; 6]; 8],
+    count: usize,
+}
+
+struct NetServer {
+    nics: Vec<NicSlot>,
+    socks: Vec<Option<GlobalSock>>,
+    hostname: String,
+    sent_pings: Vec<(u16, u64, usize)>,
+    pending_dns: BTreeMap<String, (usize, DnsQueryHandle)>,
+    pending_mdns: BTreeMap<String, (u64, u64)>,
+    sntp: SntpClient,
+    sntp_nic: Option<usize>,
+    netconsole: Option<NetConsoleStreamer>,
+    routes: RouteTable,
+    neighbors: NeighborTable,
+    forwarding: bool,
+    pending_arp: VecDeque<(usize, [u8; 4], Vec<u8>)>,
+    last_icmp_te_ns: u64,
+    captures: CaptureTap,
+    boot_ns: u64,
+    scratch_va: u64,
+}
+
+impl NetServer {
+    fn primary_nic_idx(&self) -> usize {
+        if let Some(i) = self
+            .nics
+            .iter()
+            .position(|n| n.has_hw_link() && n.stack.dhcp_configured())
+        {
+            return i;
+        }
+        if let Some(i) = self
+            .nics
+            .iter()
+            .position(|n| n.has_hw_link() && n.stack.has_ipv4())
+        {
+            return i;
+        }
+        if let Some(i) = self.nics.iter().position(|n| n.has_hw_link()) {
+            return i;
+        }
+        0
+    }
+
+    fn any_hw_link(&self) -> bool {
+        self.nics.iter().any(|n| n.has_hw_link())
+    }
+
+    fn nic_for_local_ip(&self, ip_be: u32) -> Option<usize> {
+        if ip_be == 0 || ip_be == u32::from_be_bytes(LOOPBACK_IP) {
+            return None;
+        }
+        self.nics
+            .iter()
+            .position(|n| n.has_hw_link() && u32::from_be_bytes(n.stack.local_ip()) == ip_be)
+    }
+
+    fn nic_for_dst_ip(&self, dst_ip_be: u32) -> usize {
+        if dst_ip_be == 0 || dst_ip_be == u32::from_be_bytes(LOOPBACK_IP) {
+            return 0;
+        }
+        if let Some(i) = self.nic_for_local_ip(dst_ip_be) {
+            return i;
+        }
+        if let Some(rm) = self.routes.lookup(dst_ip_be.to_be_bytes()) {
+            if rm.nic_idx < self.nics.len() && self.nics[rm.nic_idx].has_hw_link() {
+                return rm.nic_idx;
+            }
+        }
+        // Prefer an interface sharing the destination's /24 prefix (if uniquely matched),
+        // otherwise fall back to the highest-priority configured NIC (`eth0` > `usb0` > `wlan0`).
+        let dst_net = dst_ip_be & 0xFFFF_FF00;
+        if let Some(i) = self.nics.iter().position(|n| {
+            n.has_hw_link()
+                && n.stack.has_ipv4()
+                && (u32::from_be_bytes(n.stack.local_ip()) & 0xFFFF_FF00) == dst_net
+        }) {
+            return i;
+        }
+        self.primary_nic_idx()
+    }
+
+    fn alloc_global_sock(&mut self, gs: GlobalSock) -> u32 {
+        for (idx, slot) in self.socks.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(gs);
+                return (idx + 1) as u32;
+            }
+        }
+        self.socks.push(Some(gs));
+        self.socks.len() as u32
+    }
+
+    fn get_sock(&self, gsid: u32) -> Option<&GlobalSock> {
+        if gsid == 0 {
+            return None;
+        }
+        self.socks.get((gsid - 1) as usize)?.as_ref()
+    }
+
+    fn get_sock_mut(&mut self, gsid: u32) -> Option<&mut GlobalSock> {
+        if gsid == 0 {
+            return None;
+        }
+        self.socks.get_mut((gsid - 1) as usize)?.as_mut()
+    }
+
+    /// Materialize an `Unbound` socket onto `target_nic` on first `connect`/`sendto`/`bind`.
+    fn materialize_single(&mut self, gsid: u32, target_nic: usize) -> Result<(usize, u32), i32> {
+        let stype = match self.get_sock(gsid) {
+            Some(GlobalSock::Single { nic_idx, inner_sid }) => return Ok((*nic_idx, *inner_sid)),
+            Some(GlobalSock::Unbound { sock_type }) => *sock_type,
+            Some(GlobalSock::Wildcard { .. }) => return Err(-EINVAL),
+            None => return Err(-EBADF),
+        };
+        let nic_idx = target_nic.min(self.nics.len().saturating_sub(1));
+        let inner_sid = self.nics[nic_idx].stack.create_socket(stype)?;
+        if let Some(slot) = self.socks.get_mut((gsid - 1) as usize) {
+            *slot = Some(GlobalSock::Single { nic_idx, inner_sid });
+        }
+        Ok((nic_idx, inner_sid))
+    }
+
+    fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16) -> Result<(), i32> {
+        let stype = match self.get_sock(gsid) {
+            Some(GlobalSock::Unbound { sock_type }) => *sock_type,
+            Some(GlobalSock::Single { nic_idx, inner_sid }) => {
+                let (ni, is) = (*nic_idx, *inner_sid);
+                return self.nics[ni].stack.bind(is, ip, port);
+            }
+            Some(GlobalSock::Wildcard { .. }) => return Err(-EINVAL),
+            None => return Err(-EBADF),
+        };
+
+        // Wildcard `0.0.0.0` TCP bind attaches to every NIC stack so inbound connections
+        // are accepted across wired Ethernet, USB NIC, Wi-Fi, and loopback concurrently.
+        if ip == 0 && stype == SOCK_STREAM {
+            let mut inner_sids: Vec<(usize, u32)> = Vec::with_capacity(self.nics.len());
+            for nic_idx in 0..self.nics.len() {
+                let inner = self.nics[nic_idx].stack.create_socket(SOCK_STREAM)?;
+                if let Err(e) = self.nics[nic_idx].stack.bind(inner, 0, port) {
+                    self.nics[nic_idx].stack.close_socket(inner, 0);
+                    for (prev_ni, prev_sid) in inner_sids {
+                        self.nics[prev_ni].stack.close_socket(prev_sid, 0);
+                    }
+                    return Err(e);
                 }
-                if let Some(port) = sink.shm_nics[idx].as_ref() {
-                    if port.ring.is_link_up() {
-                        if let Some(mac) = port.ring.read_mac() {
-                            chosen = Some((idx, port.name, mac));
-                            break;
+                inner_sids.push((nic_idx, inner));
+            }
+            if let Some(slot) = self.socks.get_mut((gsid - 1) as usize) {
+                *slot = Some(GlobalSock::Wildcard {
+                    inner_sids,
+                    rr_cursor: 0,
+                });
+            }
+            return Ok(());
+        }
+
+        let target_nic = if let Some(ni) = self.nic_for_local_ip(ip) {
+            ni
+        } else if ip == u32::from_be_bytes(LOOPBACK_IP) {
+            0
+        } else {
+            self.primary_nic_idx()
+        };
+        let (ni, inner) = self.materialize_single(gsid, target_nic)?;
+        self.nics[ni].stack.bind(inner, ip, port)
+    }
+
+    fn listen_socket(&mut self, gsid: u32) -> Result<(), i32> {
+        let info = match self.get_sock(gsid) {
+            Some(GlobalSock::Single { nic_idx, inner_sid }) => {
+                let (ni, is) = (*nic_idx, *inner_sid);
+                return self.nics[ni].stack.listen(is);
+            }
+            Some(GlobalSock::Wildcard { inner_sids, .. }) => inner_sids.clone(),
+            _ => return Err(-EINVAL),
+        };
+        for (ni, inner) in info {
+            self.nics[ni].stack.listen(inner)?;
+        }
+        Ok(())
+    }
+
+    fn accept_socket(&mut self, gsid: u32) -> Result<Option<(u32, u32, u16)>, i32> {
+        match self.get_sock(gsid) {
+            Some(GlobalSock::Single { nic_idx, inner_sid }) => {
+                let (ni, is) = (*nic_idx, *inner_sid);
+                match self.nics[ni].stack.accept_try(is)? {
+                    Some(peer_inner) => {
+                        let (pip, pport) = self.nics[ni].stack.socket_peer(peer_inner);
+                        let new_gsid = self.alloc_global_sock(GlobalSock::Single {
+                            nic_idx: ni,
+                            inner_sid: peer_inner,
+                        });
+                        Ok(Some((new_gsid, pip, pport)))
+                    }
+                    None => Ok(None),
+                }
+            }
+            Some(GlobalSock::Wildcard {
+                inner_sids,
+                rr_cursor,
+                ..
+            }) => {
+                let list = inner_sids.clone();
+                let n = list.len();
+                if n == 0 {
+                    return Ok(None);
+                }
+                let start = *rr_cursor % n;
+                for step in 0..n {
+                    let idx = (start + step) % n;
+                    let (ni, is) = list[idx];
+                    if let Some(peer_inner) = self.nics[ni].stack.accept_try(is)? {
+                        let (pip, pport) = self.nics[ni].stack.socket_peer(peer_inner);
+                        if let Some(GlobalSock::Wildcard { rr_cursor: ref mut c, .. }) =
+                            self.get_sock_mut(gsid)
+                        {
+                            *c = (idx + 1) % n;
                         }
+                        let new_gsid = self.alloc_global_sock(GlobalSock::Single {
+                            nic_idx: ni,
+                            inner_sid: peer_inner,
+                        });
+                        return Ok(Some((new_gsid, pip, pport)));
                     }
                 }
+                Ok(None)
             }
-            if chosen.is_some() {
-                if pass == 1 {
-                    sink.dhcp_failed_mask = 0;
-                }
-                break;
-            }
-        }
-        if let Some((idx, name, mac)) = chosen {
-            uprintln!(
-                "[netd] Activating {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
-                name,
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            );
-            stack.activate_external_link(mac);
-            sink.active_shm = Some(idx);
-            sink.active_mac = mac;
-            sink.active_since_ns = now;
-            *dhcp_logged = false;
-            stack.poll(now);
-            sink.flush_tx(stack);
+            _ => Err(-EINVAL),
         }
     }
-    // Drain RX frames from the active SHM NIC into `smoltcp`, and flush any backpressured TX
-    // frames whenever the driver has freed space in `NicShmRing`.
-    if let Some(idx) = sink.active_shm {
-        let mut buf = [0u8; NIC_SLOT_STRIDE];
-        let mut got_any = false;
-        let tx_had_backlog = !stack.dev.tx_queue.is_empty();
-        if tx_had_backlog {
-            sink.flush_tx(stack);
-        }
-        if let Some(port) = sink.shm_nics[idx].as_ref() {
-            while let Some(n) = port.ring.pop_rx(&mut buf) {
-                if n >= 14 {
-                    stack.ingest_rx_slice(&buf[..n]);
-                    got_any = true;
-                }
-            }
-        }
-        let tx_backlog_cleared = tx_had_backlog && stack.dev.tx_queue.len() < 64;
-        if got_any || tx_backlog_cleared {
-            let changed = stack.poll(now);
-            sink.flush_tx(stack);
-            if got_any || changed {
-                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-            }
-        }
-    }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn handle_net_ipc(
-    msg: IpcMsg,
-    stack: &mut CorgosNetStack,
-    sent_pings: &mut Vec<(u16, u64)>,
-    pending_dns: &mut BTreeMap<String, DnsQueryHandle>,
-    sntp: &mut SntpClient,
-    sink: &mut NetTxSink,
-    scratch_va: u64,
-    now: u64,
-    defer_tx_flush: bool,
-) -> IpcMsg {
-    let hw_present = sink.has_hw_link();
-    let mut reply = IpcMsg::default();
-    match msg.tag {
-        x if x == PosixOp::NetStat as u64 => {
-            let mode = msg.words[0];
-            let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-            let mut text = String::new();
-            if mode == 1 {
-                if hw_present {
-                    let has_ip = stack.has_ipv4();
-                    let ip = if has_ip { stack.local_ip() } else { [0, 0, 0, 0] };
-                    let prefix = if has_ip { 24 } else { 0 };
-                    let gw = if has_ip { stack.gateway_ip() } else { [0, 0, 0, 0] };
-                    let dns = if has_ip { stack.primary_dns() } else { [0, 0, 0, 0] };
-                    let m = sink.active_mac;
-                    let cfg_mode = if stack.dhcp_configured() {
+    fn poll_socket(&self, gsid: u32) -> i16 {
+        match self.get_sock(gsid) {
+            Some(GlobalSock::Single { nic_idx, inner_sid }) => {
+                self.nics[*nic_idx].stack.poll_revents(*inner_sid)
+            }
+            Some(GlobalSock::Wildcard { inner_sids, .. }) => {
+                let mut rev = 0i16;
+                for &(ni, is) in inner_sids {
+                    rev |= self.nics[ni].stack.poll_revents(is);
+                }
+                rev
+            }
+            Some(GlobalSock::Unbound { .. }) => 0,
+            None => POLLNVAL,
+        }
+    }
+
+    fn close_socket(&mut self, gsid: u32, now: u64) {
+        if gsid == 0 {
+            return;
+        }
+        let Some(old) = self.socks.get_mut((gsid - 1) as usize).and_then(|s| s.take()) else {
+            return;
+        };
+        match old {
+            GlobalSock::Single { nic_idx, inner_sid } => {
+                self.nics[nic_idx].stack.close_socket(inner_sid, now);
+                self.flush_nic_tx(nic_idx, now);
+            }
+            GlobalSock::Wildcard { inner_sids, .. } => {
+                for (ni, is) in inner_sids {
+                    self.nics[ni].stack.close_socket(is, now);
+                    self.flush_nic_tx(ni, now);
+                }
+            }
+            GlobalSock::Unbound { .. } => {}
+        }
+    }
+
+    fn format_net_stat(&self, mode: u64) -> String {
+        let mut text = String::new();
+        if mode == 1 {
+            for nic in &self.nics {
+                if matches!(nic.transport, NicTransport::LoopOnly) {
+                    continue;
+                }
+                if nic.link_up {
+                    let has_ip = nic.stack.has_ipv4();
+                    let ip = if has_ip { nic.stack.local_ip() } else { [0, 0, 0, 0] };
+                    let prefix = if has_ip { nic.stack.prefix_len() } else { 0 };
+                    let gw = if has_ip { nic.stack.gateway_ip() } else { [0, 0, 0, 0] };
+                    let dns = if has_ip { nic.stack.primary_dns() } else { [0, 0, 0, 0] };
+                    let m = nic.mac;
+                    let cfg_mode = if nic.stack.dhcp_configured() {
                         "dhcp"
                     } else if has_ip {
                         "static"
@@ -451,38 +502,31 @@ fn handle_net_ipc(
                     };
                     text.push_str(&format!(
                         "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/{} {}.{}.{}.{} {}.{}.{}.{} {} {} {} {} {} {}\n",
-                        sink.active_iface_name(),
+                        nic.name,
                         m[0], m[1], m[2], m[3], m[4], m[5],
                         ip[0], ip[1], ip[2], ip[3], prefix,
                         gw[0], gw[1], gw[2], gw[3],
                         dns[0], dns[1], dns[2], dns[3],
                         cfg_mode,
-                        stack.dev.rx_packets,
-                        stack.dev.tx_packets,
-                        stack.icmp_replies,
-                        stack.dev.rx_bytes,
-                        stack.dev.tx_bytes,
+                        nic.stack.dev.rx_packets + nic.fwd_rx_pkts,
+                        nic.stack.dev.tx_packets + nic.fwd_tx_pkts,
+                        nic.stack.icmp_replies,
+                        nic.stack.dev.rx_bytes + nic.fwd_rx_bytes,
+                        nic.stack.dev.tx_bytes + nic.fwd_bytes,
                     ));
-                }
-                for (idx, port_opt) in sink.shm_nics.iter().enumerate() {
-                    if sink.active_shm == Some(idx) {
-                        continue;
-                    }
-                    if let Some(port) = port_opt.as_ref() {
-                        if let Some(um) = port.ring.read_mac() {
-                            let up = port.ring.is_link_up();
-                            let st = if up { "UP" } else { "DOWN" };
-                            let mode_s = if up { "standby" } else { "no-carrier" };
-                            text.push_str(&format!(
-                                "IFACE {} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 {} 0 0 0 0 0\n",
-                                port.name, st, um[0], um[1], um[2], um[3], um[4], um[5], mode_s
-                            ));
-                        }
+                } else if let NicTransport::Shm(port) = &nic.transport {
+                    if let Some(um) = port.ring.read_mac() {
+                        text.push_str(&format!(
+                            "IFACE {} DOWN {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 no-carrier 0 0 0 0 0\n",
+                            nic.name, um[0], um[1], um[2], um[3], um[4], um[5]
+                        ));
                     }
                 }
-                text.push_str("IFACE lo UP 00:00:00:00:00:00 127.0.0.1/8 0.0.0.0 0.0.0.0 static 0 0 0 0 0\n");
-            } else {
-                for s in stack.list_sockets() {
+            }
+            text.push_str("IFACE lo UP 00:00:00:00:00:00 127.0.0.1/8 0.0.0.0 0.0.0.0 static 0 0 0 0 0\n");
+        } else {
+            for nic in &self.nics {
+                for s in nic.stack.list_sockets() {
                     let proto = if s.proto == 17 { "udp" } else { "tcp" };
                     let st = match s.state {
                         2 => "LISTEN",
@@ -510,348 +554,1230 @@ fn handle_net_ipc(
                     ));
                 }
             }
-            let bytes = text.as_bytes();
-            let copy_len = bytes.len().min(NET_SHM_MAX);
-            if shm_cap != 0 {
-                if copy_len > 0 {
-                    let pages = copy_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
-                    if sys::vm_map(
-                        CAP_SELF_ASPACE,
-                        shm_cap,
-                        scratch_va,
-                        VmPerms::READ | VmPerms::WRITE,
-                        pages,
-                    )
-                    .is_ok()
-                    {
-                        // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= copy_len`.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                bytes.as_ptr(),
-                                scratch_va as *mut u8,
-                                copy_len,
-                            );
+        }
+        text
+    }
+
+    fn read_ipc_str(&self, shm_cap: CapId, len: usize) -> String {
+        let n = len.min(255);
+        let mut bytes = vec![0u8; n];
+        if shm_cap != 0 {
+            if n > 0 && sys::vm_map(CAP_SELF_ASPACE, shm_cap, self.scratch_va, VmPerms::READ, 1).is_ok() {
+                // SAFETY: `self.scratch_va` maps `shm_cap` readable for 4096 bytes (`n <= 255`).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.scratch_va as *const u8, bytes.as_mut_ptr(), n);
+                }
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
+            }
+            let _ = sys::cap_delete(shm_cap);
+        }
+        String::from(core::str::from_utf8(&bytes).unwrap_or("").trim())
+    }
+
+    fn handle_dns_resolve(&mut self, host: &str, now: u64) -> i64 {
+        if host == "localhost" {
+            return u32::from_be_bytes(LOOPBACK_IP) as i64;
+        }
+        if let Some(ip) = parse_ipv4_literal(host) {
+            return ip as i64;
+        }
+        for nic in &self.nics {
+            if let Some(cached) = nic.stack.dns_lookup_cached(host, now) {
+                self.pending_mdns.remove(&host.to_ascii_lowercase());
+                return cached as i64;
+            }
+        }
+        if !self.any_hw_link() || host.is_empty() {
+            return -ENOENT as i64;
+        }
+        if is_local_domain(host) {
+            let fqdn = canonical_mdns_fqdn(host);
+            if fqdn == canonical_mdns_fqdn(&self.hostname) {
+                let p = self.primary_nic_idx();
+                if self.nics[p].stack.has_ipv4() {
+                    return u32::from_be_bytes(self.nics[p].stack.local_ip()) as i64;
+                }
+            }
+            let (should_send, timed_out) = match self.pending_mdns.get_mut(&fqdn) {
+                None => {
+                    self.pending_mdns.insert(fqdn.clone(), (now, now));
+                    (true, false)
+                }
+                Some((started, last_tx)) => {
+                    if now.saturating_sub(*started) >= 2_000_000_000 {
+                        (false, true)
+                    } else if now.saturating_sub(*last_tx) >= 400_000_000 {
+                        *last_tx = now;
+                        (true, false)
+                    } else {
+                        (false, false)
+                    }
+                }
+            };
+            if timed_out {
+                self.pending_mdns.remove(&fqdn);
+                return -ENOENT as i64;
+            }
+            if should_send {
+                for ni in 0..self.nics.len() {
+                    if self.nics[ni].has_hw_link() && self.nics[ni].stack.has_ipv4() {
+                        let _ = self.nics[ni].stack.mdns_start_query(&fqdn, now);
+                        self.flush_nic_tx(ni, now);
+                    }
+                }
+            }
+            return -EAGAIN as i64;
+        }
+
+        let p = self.primary_nic_idx();
+        let qh_res = if let Some(&(ni, existing)) = self.pending_dns.get(host) {
+            Ok((ni, existing))
+        } else {
+            match self.nics[p].stack.dns_start(host, now) {
+                Ok(qh) => {
+                    self.pending_dns.insert(String::from(host), (p, qh));
+                    self.flush_nic_tx(p, now);
+                    Ok((p, qh))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match qh_res {
+            Ok((ni, qh)) => match self.nics[ni].stack.dns_poll(qh, now) {
+                Ok(Some(ip)) => {
+                    self.pending_dns.remove(host);
+                    self.nics[ni].stack.dns_cache_insert(host, ip, now);
+                    ip as i64
+                }
+                Ok(None) => {
+                    self.flush_nic_tx(ni, now);
+                    -EAGAIN as i64
+                }
+                Err(e) => {
+                    self.pending_dns.remove(host);
+                    e as i64
+                }
+            },
+            Err(e) => e as i64,
+        }
+    }
+
+    fn handle_ipc(&mut self, msg: IpcMsg, now: u64, defer_tx_flush: bool, dirty_mask: &mut u8) -> IpcMsg {
+        let mut reply = IpcMsg::default();
+        match msg.tag {
+            x if x == PosixOp::NetStat as u64 => {
+                let text = self.format_net_stat(msg.words[0]);
+                let bytes = text.as_bytes();
+                let copy_len = bytes.len().min(NET_SHM_MAX);
+                let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                if shm_cap != 0 {
+                    if copy_len > 0 {
+                        let pages = copy_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
+                        if sys::vm_map(
+                            CAP_SELF_ASPACE,
+                            shm_cap,
+                            self.scratch_va,
+                            VmPerms::READ | VmPerms::WRITE,
+                            pages,
+                        )
+                        .is_ok()
+                        {
+                            // SAFETY: `self.scratch_va` maps `shm_cap` RW for `pages * 4096 >= copy_len`.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    self.scratch_va as *mut u8,
+                                    copy_len,
+                                );
+                            }
+                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
                         }
-                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                    }
+                    let _ = sys::cap_delete(shm_cap);
+                }
+                reply.words[0] = copy_len as u64;
+            }
+            x if x == PosixOp::NetInfo as u64 => {
+                let p = self.primary_nic_idx();
+                let nic = &self.nics[p];
+                let total_rx: u64 = self.nics.iter().map(|n| n.stack.dev.rx_packets).sum();
+                let total_tx: u64 = self.nics.iter().map(|n| n.stack.dev.tx_packets).sum();
+                let total_icmp: u64 = self.nics.iter().map(|n| n.stack.icmp_replies).sum();
+                reply.words[0] = u32::from_be_bytes(nic.stack.local_ip()) as u64;
+                reply.words[1] = total_rx;
+                reply.words[2] = total_tx;
+                reply.words[3] = total_icmp;
+                reply.words[4] = (if self.any_hw_link() { 1 } else { 0 })
+                    | if self.nics.iter().any(|n| n.stack.dhcp_configured()) { 2 } else { 0 };
+                let gw = u32::from_be_bytes(nic.stack.gateway_ip()) as u64;
+                let dns = u32::from_be_bytes(nic.stack.primary_dns()) as u64;
+                reply.words[5] = gw | (dns << 32);
+            }
+            x if x == PosixOp::NetSetHostname as u64 => {
+                let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let host = self.read_ipc_str(shm, msg.words[0] as usize);
+                if validate_hostname(&host) {
+                    self.hostname = host.clone();
+                    for ni in 0..self.nics.len() {
+                        self.nics[ni].stack.set_hostname(&host, now);
+                        self.flush_nic_tx(ni, now);
+                    }
+                    reply.words[0] = 0;
+                } else {
+                    reply.words[0] = (-EINVAL as i64) as u64;
+                }
+            }
+            x if x == PosixOp::NetDdnsAnnounce as u64 => {
+                let ips: Vec<[u8; 4]> = self
+                    .nics
+                    .iter()
+                    .filter(|n| n.has_hw_link() && n.stack.has_ipv4())
+                    .map(|n| n.stack.local_ip())
+                    .collect();
+                for ni in 0..self.nics.len() {
+                    if self.nics[ni].has_hw_link() && self.nics[ni].stack.has_ipv4() {
+                        if !ips.is_empty() {
+                            self.nics[ni].stack.mdns_announce_ips(&ips, now);
+                        } else {
+                            self.nics[ni].stack.mdns_announce(now);
+                        }
+                        self.flush_nic_tx(ni, now);
                     }
                 }
-                let _ = sys::cap_delete(shm_cap);
-            }
-            reply.words[0] = copy_len as u64;
-        }
-        x if x == PosixOp::NetInfo as u64 => {
-            reply.words[0] = u32::from_be_bytes(stack.local_ip()) as u64;
-            reply.words[1] = stack.dev.rx_packets;
-            reply.words[2] = stack.dev.tx_packets;
-            reply.words[3] = stack.icmp_replies;
-            reply.words[4] = (if hw_present { 1 } else { 0 })
-                | if stack.dhcp_configured() { 2 } else { 0 };
-            let gw = u32::from_be_bytes(stack.gateway_ip()) as u64;
-            let dns = u32::from_be_bytes(stack.primary_dns()) as u64;
-            reply.words[5] = gw | (dns << 32);
-        }
-        x if x == PosixOp::NetPing as u64 => {
-            let dst = (msg.words[0] as u32).to_be_bytes();
-            let seq = msg.words[1] as u16;
-            if !hw_present {
                 reply.words[0] = 0;
-            } else if stack.take_ping_reply(seq) {
-                sent_pings.retain(|(s, _)| *s != seq);
-                reply.words[0] = 1;
-            } else {
-                let should_send = match sent_pings.iter_mut().find(|(s, _)| *s == seq) {
-                    None => {
-                        sent_pings.push((seq, now));
-                        true
-                    }
-                    Some((_, last_ns)) if now.saturating_sub(*last_ns) >= 200_000_000 => {
-                        *last_ns = now;
-                        true
-                    }
-                    Some(_) => false,
-                };
-                if should_send {
-                    stack.send_icmp_ping(dst, seq, now);
-                    sink.flush_tx(stack);
-                }
-                reply.words[0] = (-EAGAIN as i64) as u64;
             }
-        }
-        x if x == PosixOp::Socket as u64 => {
-            reply.words[0] = match stack.create_socket(msg.words[0] as i32) {
-                Ok(id) => id as u64,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        x if x == PosixOp::Bind as u64 => {
-            reply.words[0] = match stack.bind(msg.words[0] as u32, msg.words[1] as u32, msg.words[2] as u16) {
-                Ok(()) => 0,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        x if x == PosixOp::Listen as u64 => {
-            reply.words[0] = match stack.listen(msg.words[0] as u32) {
-                Ok(()) => 0,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        x if x == PosixOp::Accept as u64 => {
-            match stack.accept_try(msg.words[0] as u32) {
-                Ok(Some(peer)) => {
-                    let (pip, pport) = stack.socket_peer(peer);
-                    reply.words[0] = peer as u64;
+            x if x == PosixOp::NetPing as u64 => {
+                let dst_be = msg.words[0] as u32;
+                let dst = dst_be.to_be_bytes();
+                let seq = msg.words[1] as u16;
+                if !self.any_hw_link() {
+                    reply.words[0] = 0;
+                } else if self.nics.iter_mut().any(|n| n.stack.take_ping_reply(seq)) {
+                    self.sent_pings.retain(|(s, _, _)| *s != seq);
+                    reply.words[0] = 1;
+                } else {
+                    let ni = self.nic_for_dst_ip(dst_be);
+                    let should_send = match self.sent_pings.iter_mut().find(|(s, _, _)| *s == seq) {
+                        None => {
+                            self.sent_pings.push((seq, now, ni));
+                            true
+                        }
+                        Some((_, last_ns, _)) if now.saturating_sub(*last_ns) >= 200_000_000 => {
+                            *last_ns = now;
+                            true
+                        }
+                        Some(_) => false,
+                    };
+                    if should_send {
+                        self.nics[ni].stack.send_icmp_ping(dst, seq, now);
+                        self.flush_nic_tx(ni, now);
+                    }
+                    reply.words[0] = (-EAGAIN as i64) as u64;
+                }
+            }
+            x if x == PosixOp::Socket as u64 => {
+                let stype = msg.words[0] as i32;
+                if stype != SOCK_STREAM && stype != SOCK_DGRAM {
+                    reply.words[0] = (-EINVAL as i64) as u64;
+                } else {
+                    reply.words[0] = self.alloc_global_sock(GlobalSock::Unbound { sock_type: stype }) as u64;
+                }
+            }
+            x if x == PosixOp::Bind as u64 => {
+                reply.words[0] = match self.bind_socket(
+                    msg.words[0] as u32,
+                    msg.words[1] as u32,
+                    msg.words[2] as u16,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => (e as i64) as u64,
+                };
+            }
+            x if x == PosixOp::Listen as u64 => {
+                reply.words[0] = match self.listen_socket(msg.words[0] as u32) {
+                    Ok(()) => 0,
+                    Err(e) => (e as i64) as u64,
+                };
+            }
+            x if x == PosixOp::Accept as u64 => match self.accept_socket(msg.words[0] as u32) {
+                Ok(Some((peer_gsid, pip, pport))) => {
+                    reply.words[0] = peer_gsid as u64;
                     reply.words[1] = pip as u64;
                     reply.words[2] = pport as u64;
                 }
                 Ok(None) => reply.words[0] = (-EAGAIN as i64) as u64,
                 Err(e) => reply.words[0] = (e as i64) as u64,
+            },
+            x if x == PosixOp::DnsResolve as u64 => {
+                let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let host = self.read_ipc_str(shm, msg.words[0] as usize);
+                reply.words[0] = self.handle_dns_resolve(&host, now) as u64;
             }
-        }
-        x if x == PosixOp::DnsResolve as u64 => {
-            let len = (msg.words[0] as usize).min(255);
-            let mut host_bytes = vec![0u8; len];
-            if msg.cap_count > 0 && len > 0 {
-                let shm = msg.caps[0];
-                if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
-                    // SAFETY: `scratch_va` maps `shm` readable for 4096 bytes (`len <= 255`).
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            scratch_va as *const u8,
-                            host_bytes.as_mut_ptr(),
-                            len,
-                        );
+            x if x == PosixOp::NtpSync as u64 => {
+                let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let host = self.read_ipc_str(shm, msg.words[0] as usize);
+                let req_gen = msg.words[1];
+                if !self.any_hw_link() {
+                    reply.words[0] = (-ENOENT as i64) as u64;
+                } else if req_gen == 0 {
+                    let p = self.primary_nic_idx();
+                    self.sntp_nic = Some(p);
+                    let gen = self.sntp.start_sync(&mut self.nics[p].stack, &host, now);
+                    self.flush_nic_tx(p, now);
+                    if let Some(rc) = self.sntp.poll_result(gen) {
+                        reply.words[0] = (rc as i64) as u64;
+                    } else {
+                        reply.words[0] = (-EAGAIN as i64) as u64;
+                        reply.words[1] = gen;
                     }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
-                }
-                let _ = sys::cap_delete(shm);
-            }
-            let host = core::str::from_utf8(&host_bytes).unwrap_or("").trim();
-            if host == "localhost" {
-                reply.words[0] = u32::from_be_bytes([127, 0, 0, 1]) as u64;
-            } else if let Some(ip) = parse_ipv4_literal(host) {
-                reply.words[0] = ip as u64;
-            } else if let Some(cached_ip) = stack.dns_lookup_cached(host, now) {
-                reply.words[0] = cached_ip as u64;
-            } else if !hw_present || host.is_empty() {
-                reply.words[0] = (-ENOENT as i64) as u64;
-            } else {
-                let qh_res = if let Some(&existing) = pending_dns.get(host) {
-                    Ok(existing)
-                } else {
-                    match stack.dns_start(host, now) {
-                        Ok(qh) => {
-                            pending_dns.insert(String::from(host), qh);
-                            sink.flush_tx(stack);
-                            Ok(qh)
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-                match qh_res {
-                    Ok(qh) => match stack.dns_poll(qh, now) {
-                        Ok(Some(ip)) => {
-                            pending_dns.remove(host);
-                            stack.dns_cache_insert(host, ip, now);
-                            reply.words[0] = ip as u64;
-                        }
-                        Ok(None) => {
-                            sink.flush_tx(stack);
-                            reply.words[0] = (-EAGAIN as i64) as u64;
-                        }
-                        Err(e) => {
-                            pending_dns.remove(host);
-                            reply.words[0] = (e as i64) as u64;
-                        }
-                    },
-                    Err(e) => reply.words[0] = (e as i64) as u64,
-                }
-            }
-        }
-        x if x == PosixOp::NtpSync as u64 => {
-            let len = (msg.words[0] as usize).min(255);
-            let req_gen = msg.words[1];
-            let mut host_bytes = vec![0u8; len];
-            if msg.cap_count > 0 && len > 0 {
-                let shm = msg.caps[0];
-                if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
-                    // SAFETY: `scratch_va` maps `shm` readable for 4096 bytes (`len <= 255`).
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            scratch_va as *const u8,
-                            host_bytes.as_mut_ptr(),
-                            len,
-                        );
-                    }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
-                }
-                let _ = sys::cap_delete(shm);
-            } else if msg.cap_count > 0 {
-                let _ = sys::cap_delete(msg.caps[0]);
-            }
-            if !hw_present {
-                reply.words[0] = (-ENOENT as i64) as u64;
-            } else if req_gen == 0 {
-                let host = core::str::from_utf8(&host_bytes).unwrap_or("").trim();
-                let gen = sntp.start_sync(stack, host, now);
-                sink.flush_tx(stack);
-                if let Some(rc) = sntp.poll_result(gen) {
+                } else if let Some(rc) = self.sntp.poll_result(req_gen) {
                     reply.words[0] = (rc as i64) as u64;
                 } else {
                     reply.words[0] = (-EAGAIN as i64) as u64;
-                    reply.words[1] = gen;
+                    reply.words[1] = req_gen;
                 }
-            } else if let Some(rc) = sntp.poll_result(req_gen) {
-                reply.words[0] = (rc as i64) as u64;
-            } else {
-                reply.words[0] = (-EAGAIN as i64) as u64;
-                reply.words[1] = req_gen;
             }
-        }
-        x if x == PosixOp::Connect as u64 => {
-            let sid = msg.words[0] as u32;
-            let is_retry = msg.words[3] != 0;
-            if is_retry {
-                stack.poll(now);
-                sink.flush_tx(stack);
-                reply.words[0] = match stack.connect_state(sid) {
-                    Ok(true) => 0,
-                    Ok(false) => (-EAGAIN as i64) as u64,
-                    Err(e) => (e as i64) as u64,
-                };
-            } else {
-                reply.words[0] = match stack.connect(
-                    sid,
-                    msg.words[1] as u32,
-                    msg.words[2] as u16,
-                    now,
-                ) {
-                    Ok(()) => {
-                        sink.flush_tx(stack);
-                        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-                        match stack.connect_state(sid) {
-                            Ok(true) => 0,
-                            Ok(false) => (-EAGAIN as i64) as u64,
+            x if x == PosixOp::Connect as u64 => {
+                let gsid = msg.words[0] as u32;
+                let dst_ip = msg.words[1] as u32;
+                let dst_port = msg.words[2] as u16;
+                let is_retry = msg.words[3] != 0;
+                if is_retry {
+                    reply.words[0] = match self.get_sock(gsid) {
+                        Some(GlobalSock::Single { nic_idx, inner_sid }) => {
+                            let (ni, is) = (*nic_idx, *inner_sid);
+                            self.nics[ni].stack.poll(now);
+                            self.flush_nic_tx(ni, now);
+                            match self.nics[ni].stack.connect_state(is) {
+                                Ok(true) => 0,
+                                Ok(false) => (-EAGAIN as i64) as u64,
+                                Err(e) => (e as i64) as u64,
+                            }
+                        }
+                        _ => (-EBADF as i64) as u64,
+                    };
+                } else {
+                    let target_nic = self.nic_for_dst_ip(dst_ip);
+                    reply.words[0] = match self.materialize_single(gsid, target_nic) {
+                        Ok((ni, is)) => match self.nics[ni].stack.connect(is, dst_ip, dst_port, now) {
+                            Ok(()) => {
+                                self.flush_nic_tx(ni, now);
+                                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+                                match self.nics[ni].stack.connect_state(is) {
+                                    Ok(true) => 0,
+                                    Ok(false) => (-EAGAIN as i64) as u64,
+                                    Err(e) => (e as i64) as u64,
+                                }
+                            }
                             Err(e) => (e as i64) as u64,
+                        },
+                        Err(e) => (e as i64) as u64,
+                    };
+                }
+            }
+            x if x == PosixOp::SendTo as u64 => {
+                let gsid = msg.words[0] as u32;
+                let len = (msg.words[1] as usize).min(NET_SHM_MAX);
+                let dst_ip = msg.words[2] as u32;
+                let dst_port = msg.words[3] as u16;
+                let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let target_nic = self.nic_for_dst_ip(dst_ip);
+                let send_res = match self.materialize_single(gsid, target_nic) {
+                    Ok((ni, is)) => {
+                        *dirty_mask |= 1u8 << (ni.min(7));
+                        if shm_cap != 0 && len > 0 {
+                            let pages = len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
+                            if sys::vm_map(
+                                CAP_SELF_ASPACE,
+                                shm_cap,
+                                self.scratch_va,
+                                VmPerms::READ,
+                                pages,
+                            )
+                            .is_ok()
+                            {
+                                // SAFETY: `self.scratch_va` maps `shm_cap` readable for `pages * 4096 >= len`.
+                                let slice = unsafe {
+                                    core::slice::from_raw_parts(self.scratch_va as *const u8, len)
+                                };
+                                let r = self.nics[ni].stack.send_data_opt(
+                                    is,
+                                    dst_ip,
+                                    dst_port,
+                                    slice,
+                                    now,
+                                    !defer_tx_flush,
+                                );
+                                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                                r.map(|v| (ni, v))
+                            } else {
+                                Err(-corgos_abi::posix::EIO)
+                            }
+                        } else {
+                            self.nics[ni]
+                                .stack
+                                .send_data_opt(is, dst_ip, dst_port, &[], now, !defer_tx_flush)
+                                .map(|v| (ni, v))
                         }
                     }
+                    Err(e) => Err(e),
+                };
+                if shm_cap != 0 {
+                    let _ = sys::cap_delete(shm_cap);
+                }
+                reply.words[0] = match send_res {
+                    Ok((ni, (sent, woke))) => {
+                        if !defer_tx_flush && !self.nics[ni].stack.dev.tx_queue.is_empty() {
+                            self.flush_nic_tx(ni, now);
+                        }
+                        if woke.is_some() {
+                            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+                        }
+                        sent as u64
+                    }
                     Err(e) => (e as i64) as u64,
                 };
             }
-        }
-        x if x == PosixOp::SendTo as u64 => {
-            let sid = msg.words[0] as u32;
-            let len = (msg.words[1] as usize).min(NET_SHM_MAX);
-            let dst_ip = msg.words[2] as u32;
-            let dst_port = msg.words[3] as u16;
-            let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-            let send_res = if shm_cap != 0 && len > 0 {
-                let pages = len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
-                if sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, VmPerms::READ, pages).is_ok() {
-                    // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= len` bytes.
-                    let slice = unsafe { core::slice::from_raw_parts(scratch_va as *const u8, len) };
-                    let r = stack.send_data_opt(sid, dst_ip, dst_port, slice, now, !defer_tx_flush);
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-                    r
+            x if x == PosixOp::RecvFrom as u64 => {
+                let gsid = msg.words[0] as u32;
+                let max_len = (msg.words[1] as usize).min(NET_SHM_MAX);
+                let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let sock_info = match self.get_sock(gsid) {
+                    Some(GlobalSock::Single { nic_idx, inner_sid }) => Ok((*nic_idx, *inner_sid)),
+                    _ => Err(-EBADF),
+                };
+                let pages = if shm_cap != 0 && max_len > 0 {
+                    max_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64
                 } else {
-                    Err(-corgos_abi::posix::EIO)
-                }
-            } else {
-                stack.send_data_opt(sid, dst_ip, dst_port, &[], now, !defer_tx_flush)
-            };
-            if shm_cap != 0 {
-                let _ = sys::cap_delete(shm_cap);
-            }
-            reply.words[0] = match send_res {
-                Ok((sent, woke)) => {
-                    if !defer_tx_flush && !stack.dev.tx_queue.is_empty() {
-                        sink.flush_tx(stack);
+                    0
+                };
+                let mapped = sock_info.is_ok()
+                    && pages > 0
+                    && sys::vm_map(
+                        CAP_SELF_ASPACE,
+                        shm_cap,
+                        self.scratch_va,
+                        VmPerms::READ | VmPerms::WRITE,
+                        pages,
+                    )
+                    .is_ok();
+                let recv_res = match sock_info {
+                    Ok((ni, is)) => {
+                        *dirty_mask |= 1u8 << (ni.min(7));
+                        let r = if mapped {
+                            // SAFETY: `self.scratch_va` maps `shm_cap` RW for `pages * 4096 >= max_len`.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, max_len)
+                            };
+                            self.nics[ni].stack.try_recv_into_opt(is, dst, now, false)
+                        } else {
+                            self.nics[ni].stack.try_recv_into_opt(is, &mut [], now, false)
+                        };
+                        r.map(|v| (ni, v))
                     }
-                    if woke.is_some() {
-                        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+                    Err(e) => Err(e),
+                };
+                if mapped {
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                }
+                if shm_cap != 0 {
+                    let _ = sys::cap_delete(shm_cap);
+                }
+                match recv_res {
+                    Ok((ni, Some((got_len, sip, sport)))) => {
+                        if !defer_tx_flush && !self.nics[ni].stack.dev.tx_queue.is_empty() {
+                            self.flush_nic_tx(ni, now);
+                        }
+                        reply.words[0] = got_len.min(max_len) as u64;
+                        reply.words[1] = sip as u64;
+                        reply.words[2] = sport as u64;
                     }
-                    sent as u64
+                    Ok((_, None)) => reply.words[0] = (-EAGAIN as i64) as u64,
+                    Err(e) => reply.words[0] = (e as i64) as u64,
                 }
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        x if x == PosixOp::RecvFrom as u64 => {
-            let sid = msg.words[0] as u32;
-            let max_len = (msg.words[1] as usize).min(NET_SHM_MAX);
-            let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-            let pages = if shm_cap != 0 && max_len > 0 {
-                max_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64
-            } else {
-                0
-            };
-            let mapped = pages > 0
-                && sys::vm_map(
-                    CAP_SELF_ASPACE,
-                    shm_cap,
-                    scratch_va,
-                    VmPerms::READ | VmPerms::WRITE,
-                    pages,
-                )
-                .is_ok();
-            let recv_res = if mapped {
-                // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= max_len` bytes.
-                let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, max_len) };
-                stack.try_recv_into_opt(sid, dst, now, false)
-            } else {
-                stack.try_recv_into_opt(sid, &mut [], now, false)
-            };
-            if mapped {
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
             }
-            if shm_cap != 0 {
-                let _ = sys::cap_delete(shm_cap);
+            x if x == PosixOp::Close as u64 => {
+                self.close_socket(msg.words[0] as u32, now);
+                reply.words[0] = 0;
             }
-            match recv_res {
-                Ok(Some((got_len, sip, sport))) => {
-                    if !defer_tx_flush && !stack.dev.tx_queue.is_empty() {
-                        sink.flush_tx(stack);
+            x if x == PosixOp::Poll as u64 => {
+                reply.words[0] = self.poll_socket(msg.words[0] as u32) as u64;
+            }
+            x if x == PosixOp::NetPollBatch as u64 => {
+                for w in 0..6 {
+                    let packed = msg.words[w];
+                    if packed == 0 {
+                        continue;
                     }
-                    reply.words[0] = got_len.min(max_len) as u64;
-                    reply.words[1] = sip as u64;
-                    reply.words[2] = sport as u64;
-                }
-                Ok(None) => {
-                    reply.words[0] = (-EAGAIN as i64) as u64;
-                }
-                Err(e) => {
-                    reply.words[0] = (e as i64) as u64;
+                    let mut out_word = 0u64;
+                    for lane in 0..4 {
+                        let gsid = ((packed >> (lane * 16)) & 0xFFFF) as u32;
+                        if gsid != 0 {
+                            let rev = (self.poll_socket(gsid) as u16) as u64;
+                            out_word |= rev << (lane * 16);
+                        }
+                    }
+                    reply.words[w] = out_word;
                 }
             }
+            x if x == PosixOp::NetCtl as u64 => {
+                let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let cmd_len = (msg.words[0] as usize).min(4096);
+                let mut cmd_str = String::new();
+                if shm != 0
+                    && cmd_len > 0
+                    && sys::vm_map(CAP_SELF_ASPACE, shm, self.scratch_va, VmPerms::READ, 1).is_ok()
+                {
+                    // SAFETY: `self.scratch_va` maps 4 KiB readable from `shm` (`cmd_len <= 4096`).
+                    let s = unsafe {
+                        core::slice::from_raw_parts(self.scratch_va as *const u8, cmd_len)
+                    };
+                    if let Ok(utf) = core::str::from_utf8(s) {
+                        cmd_str.push_str(utf);
+                    }
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
+                }
+                match self.handle_net_ctl(&cmd_str, now) {
+                    Ok(out) => {
+                        let bytes = out.as_bytes();
+                        let copy_len = bytes.len().min(NET_SHM_MAX);
+                        if shm != 0 && copy_len > 0 {
+                            let pages = copy_len.div_ceil(4096).clamp(1, NET_SHM_PAGES) as u64;
+                            if sys::vm_map(
+                                CAP_SELF_ASPACE,
+                                shm,
+                                self.scratch_va,
+                                VmPerms::READ | VmPerms::WRITE,
+                                pages,
+                            )
+                            .is_ok()
+                            {
+                                // SAFETY: `self.scratch_va` maps `pages * 4096 >= copy_len` RW.
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        self.scratch_va as *mut u8,
+                                        copy_len,
+                                    );
+                                }
+                                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                            }
+                        }
+                        reply.words[0] = copy_len as u64;
+                    }
+                    Err(e) => reply.words[0] = (e as i64) as u64,
+                }
+                if shm != 0 {
+                    let _ = sys::cap_delete(shm);
+                }
+            }
+            x if x == PosixOp::NetCapOpen as u64 => {
+                let ring_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let notif_cap = if msg.cap_count > 1 { msg.caps[1] } else { 0 };
+                if ring_cap == 0 || notif_cap == 0 {
+                    if ring_cap != 0 {
+                        let _ = sys::cap_delete(ring_cap);
+                    }
+                    if notif_cap != 0 {
+                        let _ = sys::cap_delete(notif_cap);
+                    }
+                    reply.words[0] = (-EINVAL as i64) as u64;
+                } else {
+                    let filter = CaptureFilter::from_ipc_words(msg.words[0], msg.words[1]);
+                    match self.captures.open(ring_cap, notif_cap, filter) {
+                        Ok(id) => reply.words[0] = id as u64,
+                        Err(e) => reply.words[0] = (e as i64) as u64,
+                    }
+                }
+            }
+            x if x == PosixOp::NetCapClose as u64 => {
+                match self.captures.close(msg.words[0] as u32) {
+                    Ok((cap, mat, drp)) => {
+                        reply.words[0] = 0;
+                        reply.words[1] = cap;
+                        reply.words[2] = mat;
+                        reply.words[3] = drp;
+                    }
+                    Err(e) => reply.words[0] = (e as i64) as u64,
+                }
+            }
+            _ => reply.words[0] = (-ENOSYS as i64) as u64,
         }
-        x if x == PosixOp::Close as u64 => {
-            stack.close_socket(msg.words[0] as u32, now);
-            sink.flush_tx(stack);
-            reply.words[0] = 0;
+        reply
+    }
+
+    fn flush_nic_tx(&mut self, ni: usize, now: u64) {
+        if ni < self.nics.len() {
+            self.nics[ni].flush_tx_with_tap(ni as u8, &mut self.captures, now);
+            self.captures.flush_notifications();
         }
-        x if x == PosixOp::Poll as u64 => {
-            reply.words[0] = stack.poll_revents(msg.words[0] as u32) as u64;
+    }
+
+    fn sync_nic_route(&mut self, ni: usize) {
+        if ni >= self.nics.len() {
+            return;
         }
-        x if x == PosixOp::NetPollBatch as u64 => {
-            // Up to 24 `u16` socket IDs packed 4 per `u64` in `words[0..6]`; reply packs
-            // corresponding `i16`/`u16` revents in identical 16-bit slots.
-            for w in 0..6 {
-                let packed = msg.words[w];
-                if packed == 0 {
+        let ip = self.nics[ni].stack.local_ip();
+        let plen = self.nics[ni].stack.prefix_len();
+        let gw = self.nics[ni].stack.gateway_ip();
+        let gw_opt = if gw == [0, 0, 0, 0] { None } else { Some(gw) };
+        self.routes.sync_interface(ni, ip, plen, gw_opt, ni as u16);
+    }
+
+    fn snapshot_routing_meta(&self) -> RoutingMeta {
+        let mut meta = RoutingMeta {
+            ips: [([0u8; 4], 0u8); 8],
+            macs: [[0u8; 6]; 8],
+            count: self.nics.len().min(8),
+        };
+        for i in 0..meta.count {
+            meta.ips[i] = (self.nics[i].stack.local_ip(), self.nics[i].stack.prefix_len());
+            meta.macs[i] = self.nics[i].mac;
+        }
+        meta
+    }
+
+    fn flush_pending_arp_for(&mut self, nic_idx: usize, now: u64, egress_kick_mask: &mut u8) {
+        if self.pending_arp.is_empty() {
+            return;
+        }
+        let mut remaining = VecDeque::new();
+        while let Some((egress, next_hop, mut frame)) = self.pending_arp.pop_front() {
+            if egress == nic_idx {
+                if let Some(dst_mac) = self.neighbors.lookup(egress, next_hop, now) {
+                    if frame.len() >= 34 {
+                        let ihl = ((frame[14] & 0x0F) as usize) * 4;
+                        if ihl >= 20 && 14 + ihl <= frame.len() && frame[22] > 1 {
+                            corgos_net::router::decrement_ttl_incremental(
+                                &mut frame[14..14 + ihl],
+                            );
+                            frame[0..6].copy_from_slice(&dst_mac);
+                            frame[6..12].copy_from_slice(&self.nics[egress].mac);
+                            if self.nics[egress].tx_raw_slice_no_kick(&frame) {
+                                if self.captures.is_active() {
+                                    self.captures.tap(now, egress as u8, CAP_DIR_TX, &frame);
+                                }
+                                self.nics[egress].fwd_tx_pkts += 1;
+                                self.nics[egress].fwd_bytes += frame.len() as u64;
+                                *egress_kick_mask |= 1u8 << egress.min(7);
+                            }
+                        }
+                    }
                     continue;
                 }
-                let mut out_word = 0u64;
-                for lane in 0..4 {
-                    let sid = ((packed >> (lane * 16)) & 0xFFFF) as u32;
-                    if sid != 0 {
-                        let rev = (stack.poll_revents(sid) as u16) as u64;
-                        out_word |= rev << (lane * 16);
+            }
+            remaining.push_back((egress, next_hop, frame));
+        }
+        self.pending_arp = remaining;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_rx_frame(
+        &mut self,
+        ingress_nic: usize,
+        frame: &mut [u8],
+        now: u64,
+        local_ips: &[([u8; 4], u8)],
+        egress_macs: &[[u8; 6]],
+        egress_kick_mask: &mut u8,
+    ) -> bool {
+        if self.captures.is_active() {
+            self.captures.tap(now, ingress_nic as u8, CAP_DIR_RX, frame);
+        }
+        if self.forwarding {
+            match try_forward_ipv4_in_place(
+                ingress_nic,
+                egress_macs[ingress_nic],
+                frame,
+                true,
+                local_ips,
+                egress_macs,
+                &self.routes,
+                &self.neighbors,
+                now,
+            ) {
+                ForwardDecision::Forward { egress_nic } => {
+                    if self.nics[egress_nic].tx_raw_slice_no_kick(frame) {
+                        if self.captures.is_active() {
+                            self.captures.tap(now, egress_nic as u8, CAP_DIR_TX, frame);
+                        }
+                        self.nics[ingress_nic].fwd_rx_pkts += 1;
+                        self.nics[ingress_nic].fwd_rx_bytes += frame.len() as u64;
+                        self.nics[egress_nic].fwd_tx_pkts += 1;
+                        self.nics[egress_nic].fwd_bytes += frame.len() as u64;
+                        *egress_kick_mask |= 1u8 << egress_nic.min(7);
+                    } else {
+                        self.nics[egress_nic].fwd_drops += 1;
                     }
+                    return false;
                 }
-                reply.words[w] = out_word;
+                ForwardDecision::NeedArp {
+                    egress_nic,
+                    next_hop,
+                } => {
+                    if self.pending_arp.len() < 64 {
+                        self.pending_arp
+                            .push_back((egress_nic, next_hop, frame.to_vec()));
+                    } else {
+                        self.nics[egress_nic].fwd_drops += 1;
+                    }
+                    let src_ip = self.nics[egress_nic].stack.local_ip();
+                    let arp = build_arp_request(self.nics[egress_nic].mac, src_ip, next_hop);
+                    if self.nics[egress_nic].tx_raw_slice_no_kick(&arp) {
+                        if self.captures.is_active() {
+                            self.captures.tap(now, egress_nic as u8, CAP_DIR_TX, &arp);
+                        }
+                        *egress_kick_mask |= 1u8 << egress_nic.min(7);
+                    }
+                    return false;
+                }
+                ForwardDecision::DropTtlExpired => {
+                    self.nics[ingress_nic].fwd_drops += 1;
+                    if now.saturating_sub(self.last_icmp_te_ns) >= 10_000_000 && frame.len() >= 34 {
+                        self.last_icmp_te_ns = now;
+                        let mut src_mac = [0u8; 6];
+                        src_mac.copy_from_slice(&frame[6..12]);
+                        let lip = self.nics[ingress_nic].stack.local_ip();
+                        if let Some(icmp) =
+                            build_icmp_time_exceeded(self.nics[ingress_nic].mac, src_mac, lip, frame)
+                        {
+                            if self.nics[ingress_nic].tx_raw_slice_no_kick(&icmp) {
+                                if self.captures.is_active() {
+                                    self.captures.tap(now, ingress_nic as u8, CAP_DIR_TX, &icmp);
+                                }
+                                *egress_kick_mask |= 1u8 << ingress_nic.min(7);
+                            }
+                        }
+                    }
+                    return false;
+                }
+                ForwardDecision::DropNoRoute | ForwardDecision::DropMalformed => {
+                    self.nics[ingress_nic].fwd_drops += 1;
+                    return false;
+                }
+                ForwardDecision::Local => {}
             }
         }
-        _ => reply.words[0] = (-ENOSYS as i64) as u64,
+        if frame.len() >= 42 && frame[12] == 0x08 && frame[13] == 0x06 {
+            self.neighbors.learn_from_arp(ingress_nic, frame, now);
+            self.flush_pending_arp_for(ingress_nic, now, egress_kick_mask);
+        }
+        self.nics[ingress_nic].stack.ingest_rx_slice(frame);
+        true
     }
-    reply
+
+    /// Drain up to one 64-frame RX batch from VirtIO NIC `nic_idx`, returning `(any_rx, any_local)`.
+    fn drain_virtio_nic_batch(
+        &mut self,
+        nic_idx: usize,
+        meta: &RoutingMeta,
+        now: u64,
+        egress_kick_mask: &mut u8,
+    ) -> (bool, bool) {
+        let mut batch = [(0usize, 0usize); 64];
+        let (cnt, rx_va) = match &mut self.nics[nic_idx].transport {
+            NicTransport::VirtIo(v) => v.rx.pop_rx_batch(&mut batch),
+            _ => return (false, false),
+        };
+        if cnt == 0 {
+            return (false, false);
+        }
+        let mut any_local = false;
+        for &(slot, total) in &batch[..cnt] {
+            if total > VIRTIO_NET_HDR_LEN {
+                let frame_len = total - VIRTIO_NET_HDR_LEN;
+                let va = (rx_va + (slot * PKT_STRIDE) as u64) as *mut u8;
+                // SAFETY: `slot` was popped from `nics[nic_idx].rx` and is exclusively owned until
+                // `repost_rx_slots`; `VIRTIO_NET_HDR_LEN + frame_len <= PKT_STRIDE`.
+                let frame = unsafe {
+                    core::slice::from_raw_parts_mut(va.add(VIRTIO_NET_HDR_LEN), frame_len)
+                };
+                if self.process_rx_frame(
+                    nic_idx,
+                    frame,
+                    now,
+                    &meta.ips[..meta.count],
+                    &meta.macs[..meta.count],
+                    egress_kick_mask,
+                ) {
+                    any_local = true;
+                }
+            }
+        }
+        if let NicTransport::VirtIo(v) = &mut self.nics[nic_idx].transport {
+            v.rx.repost_rx_slots(&batch[..cnt]);
+        }
+        (true, any_local)
+    }
+
+    /// Round-robin NAPI burst drain across all active VirtIO-Net NICs.
+    fn drain_virtio_napi(&mut self, virtio_count: usize, start_now: u64, signal_wake: bool) -> bool {
+        let meta = self.snapshot_routing_meta();
+        let mut local_mask = 0u8;
+        let mut now = start_now;
+        let mut any_activity = false;
+
+        for round in 0..32usize {
+            let mut round_rx = false;
+            let mut egress_kick_mask = 0u8;
+            for ni in 0..virtio_count {
+                let (got_rx, got_local) =
+                    self.drain_virtio_nic_batch(ni, &meta, now, &mut egress_kick_mask);
+                if got_rx {
+                    round_rx = true;
+                    any_activity = true;
+                }
+                if got_local {
+                    local_mask |= 1u8 << ni.min(7);
+                }
+            }
+            if egress_kick_mask != 0 {
+                for (ei, nic) in self.nics.iter_mut().enumerate() {
+                    if (egress_kick_mask & (1u8 << ei.min(7))) != 0 {
+                        nic.kick_tx();
+                    }
+                }
+            }
+            if !round_rx {
+                break;
+            }
+            if self.captures.is_active() && (round & 3) == 3 {
+                self.captures.flush_notifications();
+                now = sys::clock_ns();
+            }
+        }
+
+        if local_mask != 0 {
+            let poll_now = sys::clock_ns();
+            for ni in 0..virtio_count {
+                if (local_mask & (1u8 << ni.min(7))) != 0 {
+                    self.nics[ni].stack.poll(poll_now);
+                    self.flush_nic_tx(ni, poll_now);
+                }
+            }
+            if signal_wake {
+                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+            }
+        } else if any_activity && self.captures.is_active() {
+            self.captures.flush_notifications();
+        }
+        local_mask != 0
+    }
+
+    fn service_shm_nic(&mut self, nic_idx: usize, now: u64) -> bool {
+        let (is_up, mac_opt) = match &self.nics[nic_idx].transport {
+            NicTransport::Shm(p) => (p.ring.is_link_up(), p.ring.read_mac()),
+            _ => return false,
+        };
+        let mut activity = false;
+        if self.nics[nic_idx].link_up && !is_up {
+            uprintln!("[netd] NIC {} link down", self.nics[nic_idx].name);
+            self.nics[nic_idx].stack.deactivate_external_link();
+            self.nics[nic_idx].link_up = false;
+            self.nics[nic_idx].dhcp_logged = false;
+            self.sync_nic_route(nic_idx);
+            activity = true;
+        } else if !self.nics[nic_idx].link_up && is_up {
+            if let Some(mac) = mac_opt {
+                uprintln!(
+                    "[netd] Activating {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+mDNS+DNS active)",
+                    self.nics[nic_idx].name,
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                );
+                let host = self.hostname.clone();
+                self.nics[nic_idx].mac = mac;
+                self.nics[nic_idx].link_up = true;
+                self.nics[nic_idx].dhcp_logged = false;
+                self.nics[nic_idx].stack.activate_external_link(mac);
+                self.nics[nic_idx].stack.set_hostname(&host, now);
+                self.nics[nic_idx].stack.poll(now);
+                self.flush_nic_tx(nic_idx, now);
+                activity = true;
+            }
+        }
+        if !self.nics[nic_idx].link_up {
+            return activity;
+        }
+        let tx_had_backlog = !self.nics[nic_idx].stack.dev.tx_queue.is_empty();
+        if tx_had_backlog {
+            self.flush_nic_tx(nic_idx, now);
+        }
+        let meta = self.snapshot_routing_meta();
+        let mut any_local = false;
+        let mut any_fwd = false;
+        let mut egress_kick_mask = 0u8;
+        let mut tmp = [0u8; 2048];
+        loop {
+            let popped_len = match &self.nics[nic_idx].transport {
+                NicTransport::Shm(port) => port.ring.pop_rx(&mut tmp),
+                _ => None,
+            };
+            let Some(flen) = popped_len else {
+                break;
+            };
+            if flen >= 14 {
+                if self.process_rx_frame(
+                    nic_idx,
+                    &mut tmp[..flen],
+                    now,
+                    &meta.ips[..meta.count],
+                    &meta.macs[..meta.count],
+                    &mut egress_kick_mask,
+                ) {
+                    any_local = true;
+                } else {
+                    any_fwd = true;
+                }
+            }
+        }
+        if egress_kick_mask != 0 {
+            for (ei, nic) in self.nics.iter_mut().enumerate() {
+                if (egress_kick_mask & (1u8 << ei.min(7))) != 0 {
+                    nic.kick_tx();
+                }
+            }
+        }
+        let tx_backlog_cleared = tx_had_backlog && self.nics[nic_idx].stack.dev.tx_queue.len() < 64;
+        if any_local || tx_backlog_cleared {
+            let changed = self.nics[nic_idx].stack.poll(now);
+            self.flush_nic_tx(nic_idx, now);
+            if any_local || changed {
+                activity = true;
+            }
+        } else if any_fwd {
+            self.captures.flush_notifications();
+        }
+        activity
+    }
+
+    fn handle_net_ctl(&mut self, cmd: &str, now: u64) -> Result<String, i32> {
+        let toks: Vec<&str> = cmd.split_whitespace().collect();
+        let Some(&sub) = toks.first() else {
+            return Err(-EINVAL);
+        };
+        match sub {
+            "a" | "addr" | "address" => {
+                // `addr add <dev> <ip>/<prefix> [gw <gw>]`
+                if toks.get(1).copied() != Some("add") || toks.len() < 4 {
+                    return Err(-EINVAL);
+                }
+                let dev = toks[2];
+                let Some(ni) = self.nics.iter().position(|n| n.name == dev) else {
+                    return Err(-ENOENT);
+                };
+                let (ip, plen) = parse_ipv4_cidr(toks[3]).ok_or(-EINVAL)?;
+                let gw = if toks.get(4).copied() == Some("gw") {
+                    let g = toks.get(5).and_then(|s| parse_ipv4_literal(s)).ok_or(-EINVAL)?;
+                    Some(g.to_be_bytes())
+                } else {
+                    None
+                };
+                self.nics[ni].stack.set_static_ipv4(ip, plen, gw);
+                self.nics[ni].is_static_cfg = true;
+                self.nics[ni].link_up = true;
+                self.sync_nic_route(ni);
+                self.nics[ni].stack.poll(now);
+                self.flush_nic_tx(ni, now);
+                Ok(format!(
+                    "{}: inet {}.{}.{}.{}/{}\n",
+                    dev, ip[0], ip[1], ip[2], ip[3], plen
+                ))
+            }
+            "r" | "route" => {
+                let act = toks.get(1).copied().unwrap_or("show");
+                match act {
+                    "show" => {
+                        let mut out = String::new();
+                        for r in self.routes.entries() {
+                            let dev = self.nics.get(r.nic_idx as usize).map_or("eth?", |n| n.name);
+                            let net = r.network.to_be_bytes();
+                            let dst = if r.prefix_len == 0 {
+                                String::from("default")
+                            } else {
+                                format!("{}.{}.{}.{}/{}", net[0], net[1], net[2], net[3], r.prefix_len)
+                            };
+                            if let Some(gw) = r.gateway {
+                                out.push_str(&format!(
+                                    "{dst} via {}.{}.{}.{} dev {dev} metric {}\n",
+                                    gw[0], gw[1], gw[2], gw[3], r.metric
+                                ));
+                            } else {
+                                out.push_str(&format!("{dst} dev {dev} scope link metric {}\n", r.metric));
+                            }
+                        }
+                        Ok(out)
+                    }
+                    "add" => {
+                        if toks.len() < 5 {
+                            return Err(-EINVAL);
+                        }
+                        let (dst, plen) = if toks[2] == "default" {
+                            ([0, 0, 0, 0], 0)
+                        } else {
+                            parse_ipv4_cidr(toks[2]).ok_or(-EINVAL)?
+                        };
+                        let mut gw: Option<[u8; 4]> = None;
+                        let mut dev_idx: Option<usize> = None;
+                        let mut i = 3usize;
+                        while i + 1 < toks.len() {
+                            match toks[i] {
+                                "via" => {
+                                    gw = Some(
+                                        parse_ipv4_literal(toks[i + 1])
+                                            .ok_or(-EINVAL)?
+                                            .to_be_bytes(),
+                                    );
+                                    i += 2;
+                                }
+                                "dev" => {
+                                    dev_idx = Some(
+                                        self.nics
+                                            .iter()
+                                            .position(|n| n.name == toks[i + 1])
+                                            .ok_or(-ENOENT)?,
+                                    );
+                                    i += 2;
+                                }
+                                _ => return Err(-EINVAL),
+                            }
+                        }
+                        let ni = match dev_idx {
+                            Some(n) => n,
+                            None => {
+                                if let Some(g) = gw {
+                                    self.routes
+                                        .lookup(g)
+                                        .map_or_else(|| self.primary_nic_idx(), |m| m.nic_idx)
+                                } else {
+                                    return Err(-EINVAL);
+                                }
+                            }
+                        };
+                        if !self.routes.add_static(dst, plen, gw, ni, 10) {
+                            return Err(-corgos_abi::posix::ENOSPC);
+                        }
+                        Ok(String::from("route added\n"))
+                    }
+                    "del" | "delete" => {
+                        let target = toks.get(2).copied().ok_or(-EINVAL)?;
+                        let (dst, plen) = if target == "default" {
+                            ([0, 0, 0, 0], 0)
+                        } else {
+                            parse_ipv4_cidr(target).ok_or(-EINVAL)?
+                        };
+                        if self.routes.del_static(dst, plen) {
+                            Ok(String::from("route deleted\n"))
+                        } else {
+                            Err(-ENOENT)
+                        }
+                    }
+                    _ => Err(-EINVAL),
+                }
+            }
+            "n" | "neigh" | "neighbor" | "arp" => {
+                let act = toks.get(1).copied().unwrap_or("show");
+                match act {
+                    "show" => {
+                        let names: Vec<&str> = self.nics.iter().map(|n| n.name).collect();
+                        Ok(self.neighbors.format_table(&names))
+                    }
+                    "add" => {
+                        if toks.len() < 5 {
+                            return Err(-EINVAL);
+                        }
+                        let ni = self
+                            .nics
+                            .iter()
+                            .position(|n| n.name == toks[2])
+                            .ok_or(-ENOENT)?;
+                        let ip = parse_ipv4_literal(toks[3]).ok_or(-EINVAL)?.to_be_bytes();
+                        let mac = parse_mac_addr(toks[4]).ok_or(-EINVAL)?;
+                        self.neighbors.insert(ni, ip, mac, now, true);
+                        Ok(String::from("neighbor added\n"))
+                    }
+                    _ => Err(-EINVAL),
+                }
+            }
+            "f" | "fwd" | "forward" => {
+                let act = toks.get(1).copied().unwrap_or("status");
+                match act {
+                    "on" | "1" | "enable" => {
+                        self.forwarding = true;
+                        for ni in 0..self.nics.len() {
+                            self.sync_nic_route(ni);
+                        }
+                        uprintln!("[netd] IPv4 forwarding enabled across {} interface(s)", self.nics.len());
+                        Ok(String::from("ipv4_forwarding=1\n"))
+                    }
+                    "off" | "0" | "disable" => {
+                        self.forwarding = false;
+                        Ok(String::from("ipv4_forwarding=0\n"))
+                    }
+                    "reset" => {
+                        for n in &mut self.nics {
+                            n.fwd_rx_pkts = 0;
+                            n.fwd_tx_pkts = 0;
+                            n.fwd_rx_bytes = 0;
+                            n.fwd_bytes = 0;
+                            n.fwd_drops = 0;
+                        }
+                        Ok(String::from("forwarding counters reset\n"))
+                    }
+                    "status" => {
+                        let mut out = format!(
+                            "ipv4_forwarding={}\n",
+                            if self.forwarding { 1 } else { 0 }
+                        );
+                        let mut tot_rx = 0u64;
+                        let mut tot_tx = 0u64;
+                        let mut tot_bytes = 0u64;
+                        let mut tot_drops = 0u64;
+                        for n in &self.nics {
+                            tot_rx += n.fwd_rx_pkts;
+                            tot_tx += n.fwd_tx_pkts;
+                            tot_bytes += n.fwd_bytes;
+                            tot_drops += n.fwd_drops;
+                            out.push_str(&format!(
+                                "  {}: fwd_rx={} fwd_tx={} fwd_bytes={} fwd_drops={}\n",
+                                n.name, n.fwd_rx_pkts, n.fwd_tx_pkts, n.fwd_bytes, n.fwd_drops
+                            ));
+                        }
+                        out.push_str(&format!(
+                            "  total: fwd_rx={} fwd_tx={} fwd_bytes={} fwd_drops={}\n",
+                            tot_rx, tot_tx, tot_bytes, tot_drops
+                        ));
+                        Ok(out)
+                    }
+                    _ => Err(-EINVAL),
+                }
+            }
+            _ => Err(-EINVAL),
+        }
+    }
+
+    fn service_all_shm(&mut self, now: u64) -> bool {
+        let mut any = false;
+        for ni in 0..self.nics.len() {
+            if self.service_shm_nic(ni, now) {
+                any = true;
+            }
+        }
+        if any {
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+        }
+        any
+    }
+
+    fn post_poll_housekeeping(&mut self, now: u64) {
+        self.captures.reap_inactive();
+        let mut new_dhcp = false;
+        let mut sync_mask = 0u8;
+        for (ni, nic) in self.nics.iter_mut().enumerate() {
+            if !nic.has_hw_link() {
+                continue;
+            }
+            if nic.stack.dhcp_configured() && !nic.dhcp_logged {
+                nic.dhcp_logged = true;
+                new_dhcp = true;
+                sync_mask |= 1u8 << ni.min(7);
+                let ip = nic.stack.local_ip();
+                let gw = nic.stack.gateway_ip();
+                let dns = nic.stack.primary_dns();
+                uprintln!(
+                    "[netd] DHCPv4 lease acquired on {}: IP={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} (mDNS={})",
+                    nic.name,
+                    ip[0], ip[1], ip[2], ip[3],
+                    gw[0], gw[1], gw[2], gw[3],
+                    dns[0], dns[1], dns[2], dns[3],
+                    canonical_mdns_fqdn(&self.hostname),
+                );
+            } else if nic.is_virtio()
+                && ni == 0
+                && !nic.is_static_cfg
+                && !nic.stack.dhcp_configured()
+                && now.saturating_sub(self.boot_ns) >= 1_500_000_000
+            {
+                let had = nic.stack.has_ipv4();
+                nic.stack.ensure_fallback_config();
+                if !had && nic.stack.has_ipv4() {
+                    sync_mask |= 1u8 << ni.min(7);
+                }
+            }
+        }
+        for ni in 0..self.nics.len().min(8) {
+            if (sync_mask & (1u8 << ni)) != 0 {
+                self.sync_nic_route(ni);
+            }
+        }
+        if new_dhcp || self.sntp.is_active() {
+            let p = self.sntp_nic.unwrap_or_else(|| self.primary_nic_idx());
+            if p < self.nics.len() && self.nics[p].stack.dhcp_configured() {
+                self.sntp_nic = Some(p);
+                self.sntp.maybe_start_auto(&mut self.nics[p].stack, now);
+                if self.sntp.step(&mut self.nics[p].stack, now) {
+                    self.flush_nic_tx(p, now);
+                    let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+                } else {
+                    self.flush_nic_tx(p, now);
+                }
+            }
+        }
+        if self.netconsole.is_some() {
+            let p = self.primary_nic_idx();
+            if self.nics[p].has_hw_link() && self.nics[p].stack.dhcp_configured() {
+                if let Some(mut nc) = self.netconsole.take() {
+                    if new_dhcp || (nc.arp_ready_ns != 0 && now >= nc.arp_ready_ns) {
+                        nc.flush(&mut self.nics[p], p as u8, &mut self.captures, now);
+                    }
+                    self.netconsole = Some(nc);
+                }
+            }
+        }
+    }
+
+    fn compute_timeout_ns(&mut self, now: u64) -> u64 {
+        let mut timeout_ns = 0u64;
+        for (ni, nic) in self.nics.iter_mut().enumerate() {
+            if !nic.has_hw_link() {
+                continue;
+            }
+            let mut delay_opt = nic.stack.poll_delay_ns(now);
+            if let Some(0) = delay_opt {
+                let changed = nic.stack.poll(now);
+                nic.flush_tx_with_tap(ni as u8, &mut self.captures, now);
+                if changed {
+                    let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+                }
+                delay_opt = nic.stack.poll_delay_ns(now);
+            }
+            if let Some(d) = delay_opt {
+                let d_clamped = d.max(1_000_000);
+                if timeout_ns == 0 || d_clamped < timeout_ns {
+                    timeout_ns = d_clamped;
+                }
+            }
+            if !nic.stack.dev.tx_queue.is_empty() && (timeout_ns == 0 || timeout_ns > 2_000_000) {
+                timeout_ns = 2_000_000;
+            }
+        }
+        self.captures.flush_notifications();
+        if let Some(nc) = self.netconsole.as_ref() {
+            if let Some(nc_to) = nc.pending_timeout_ns(now) {
+                if timeout_ns == 0 || nc_to < timeout_ns {
+                    timeout_ns = nc_to;
+                }
+            }
+        }
+        if (!self.sent_pings.is_empty()
+            || !self.pending_dns.is_empty()
+            || !self.pending_mdns.is_empty()
+            || self.sntp.is_active())
+            && (timeout_ns == 0 || timeout_ns > 100_000_000)
+        {
+            timeout_ns = 100_000_000;
+        }
+        timeout_ns
+    }
 }
 
 /// UDP netconsole streamer backed by the kernel console ring buffer.
@@ -860,13 +1786,14 @@ struct NetConsoleStreamer {
     dst_port: u16,
     notif_cap: CapId,
     udp_sid: u32,
+    nic_idx: usize,
     cursor: u64,
     arp_primed: bool,
     arp_ready_ns: u64,
 }
 
 impl NetConsoleStreamer {
-    fn maybe_new(dst_ip: u32, dst_port: u16, stack: &mut CorgosNetStack) -> Option<Self> {
+    fn maybe_new(dst_ip: u32, dst_port: u16, nic_idx: usize, stack: &mut CorgosNetStack) -> Option<Self> {
         if dst_ip == 0 || dst_port == 0 {
             return None;
         }
@@ -887,6 +1814,7 @@ impl NetConsoleStreamer {
             dst_port,
             notif_cap,
             udp_sid,
+            nic_idx,
             cursor: 0,
             arp_primed: false,
             arp_ready_ns: 0,
@@ -901,29 +1829,23 @@ impl NetConsoleStreamer {
         }
     }
 
-    fn flush(
-        &mut self,
-        stack: &mut CorgosNetStack,
-        sink: &mut NetTxSink,
-        now_ns: u64,
-    ) {
-        if !sink.has_hw_link() || !stack.dhcp_configured() {
+    fn flush(&mut self, nic: &mut NicSlot, nic_idx: u8, tap: &mut CaptureTap, now_ns: u64) {
+        if !nic.has_hw_link() || !nic.stack.dhcp_configured() {
             return;
         }
         if !self.arp_primed {
-            // Prime ARP/neighbor cache with a short banner and defer full boot-log replay by 60 ms
-            // so the initial ARP exchange completes before bulk log datagrams are sent.
             self.arp_primed = true;
             self.arp_ready_ns = now_ns.saturating_add(60_000_000);
-            let _ = stack.send_data(
+            let _ = nic.stack.send_data(
                 self.udp_sid,
                 self.dst_ip,
                 self.dst_port,
                 b"[netconsole] CorgOS UDP netconsole online\n",
                 now_ns,
             );
-            stack.poll(now_ns);
-            sink.flush_tx(stack);
+            nic.stack.poll(now_ns);
+            nic.flush_tx_with_tap(nic_idx, tap, now_ns);
+            tap.flush_notifications();
             return;
         }
         if self.arp_ready_ns != 0 {
@@ -941,7 +1863,8 @@ impl NetConsoleStreamer {
             if n == 0 {
                 break;
             }
-            if stack
+            if nic
+                .stack
                 .send_data(self.udp_sid, self.dst_ip, self.dst_port, &buf[..n], now_ns)
                 .is_err()
             {
@@ -950,10 +1873,127 @@ impl NetConsoleStreamer {
             sent_any = true;
         }
         if sent_any {
-            stack.poll(now_ns);
-            sink.flush_tx(stack);
+            nic.stack.poll(now_ns);
+            nic.flush_tx_with_tap(nic_idx, tap, now_ns);
+            tap.flush_notifications();
         }
     }
+}
+
+fn map_shm_nic(shm_cap: CapId, rx_notif: CapId, tx_notif: CapId) -> ShmNicPort {
+    let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
+    sys::vm_map(
+        CAP_SELF_ASPACE,
+        shm_cap,
+        va,
+        VmPerms::READ | VmPerms::WRITE,
+        NIC_RING_PAGES as u64,
+    )
+    .expect("netd: map shm nic ring");
+    // SAFETY: `va` was just mapped RW to `NIC_RING_PAGES` shared memory pages for this NIC.
+    let ring = unsafe { NicShmRing::from_mapped(va) };
+    ShmNicPort {
+        ring,
+        rx_notif,
+        tx_notif,
+        tx_pending: false,
+    }
+}
+
+fn new_shm_nic_slot(
+    name: &'static str,
+    shm_cap: CapId,
+    rx_notif: CapId,
+    tx_notif: CapId,
+    default_mac: [u8; 6],
+) -> NicSlot {
+    let port = map_shm_nic(shm_cap, rx_notif, tx_notif);
+    NicSlot {
+        name,
+        transport: NicTransport::Shm(port),
+        stack: CorgosNetStack::new_with_dhcp(
+            default_mac,
+            DEFAULT_LOCAL_IP,
+            DEFAULT_GATEWAY_IP,
+            true,
+        ),
+        mac: default_mac,
+        link_up: false,
+        dhcp_logged: false,
+        is_static_cfg: false,
+        fwd_rx_pkts: 0,
+        fwd_tx_pkts: 0,
+        fwd_rx_bytes: 0,
+        fwd_bytes: 0,
+        fwd_drops: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_virtio_queues(
+    name: &'static str,
+    reg_cap: CapId,
+    irq_cap: CapId,
+    bar_size: u64,
+    common_off: u32,
+    notify_off: u32,
+    notify_mult: u32,
+    isr_off: u32,
+    device_cfg_off: u32,
+    use_msix: bool,
+    irq_num: u32,
+    target_cpu: u32,
+    enable_dhcp: bool,
+) -> (VirtioRxQueue, VirtioTxQueue, [u8; 6], CorgosNetStack) {
+    let bar_pages = bar_size.max(65536).div_ceil(4096);
+    let bar_va = heap::reserve_va_range(bar_pages * 4096);
+    sys::mmio_map(CAP_SELF_ASPACE, reg_cap, bar_va, bar_pages).expect("netd: map VirtIO BAR");
+
+    let common_va = bar_va + common_off as u64;
+    let notify_va = bar_va + notify_off as u64;
+    let isr_va = bar_va + isr_off as u64;
+    let dev_cfg_va = bar_va + device_cfg_off as u64;
+    let mut mac = [0x52u8, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+    // Negotiate MAC + RX checksum offload only; leave `VIRTIO_RING_F_EVENT_IDX` disabled so
+    // `VRING_AVAIL_F_NO_INTERRUPT` + `VRING_USED_F_NO_NOTIFY` control interrupt/kick suppression.
+    // SAFETY: `bar_va..bar_va + bar_pages * 4096` was just mapped from `reg_cap` (VirtIO-Net BAR).
+    let (rx_vq, tx_vq) = unsafe {
+        let wanted = (1 << 5) | (1 << 1);
+        assert!(
+            virtio::init_modern_device(common_va, wanted),
+            "netd: VirtIO-Net FEATURES_OK failed"
+        );
+        for (i, b) in mac.iter_mut().enumerate() {
+            *b = virtio::mmio_r8(dev_cfg_va, i);
+        }
+        let msix_vec = if use_msix { 0 } else { 0xFFFF };
+        let rx_vq = VirtQueue::setup(common_va, notify_va, notify_mult, 0, msix_vec)
+            .expect("netd: RX VirtQueue 0 setup failed");
+        let tx_vq = VirtQueue::setup(common_va, notify_va, notify_mult, 1, msix_vec)
+            .expect("netd: TX VirtQueue 1 setup failed");
+        tx_vq.set_no_interrupt(true);
+        virtio::set_driver_ok(common_va);
+        (rx_vq, tx_vq)
+    };
+    let rx = VirtioRxQueue::new(rx_vq, isr_va, irq_cap, use_msix);
+    let tx = VirtioTxQueue::new(tx_vq);
+    let mut stack = if enable_dhcp {
+        CorgosNetStack::new_with_dhcp(mac, DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP, true)
+    } else {
+        CorgosNetStack::new_with_dhcp(mac, [0, 0, 0, 0], [0, 0, 0, 0], false)
+    };
+    stack.set_rx_checksum_offload(true);
+    uprintln!(
+        "[netd] VirtIO-Net {} online on CPU {} (irq={}, q={}, MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, dhcp={})",
+        name,
+        target_cpu,
+        irq_num,
+        rx.rx_vq.size,
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+        enable_dhcp
+    );
+    (rx, tx, mac, stack)
 }
 
 #[no_mangle]
@@ -968,167 +2008,195 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let nic0_present = (cfg.hw_present & 2) != 0;
     let nic1_present = (cfg.hw_present & 4) != 0;
     let nic2_present = (cfg.hw_present & 8) != 0;
+    let nic3_present = (cfg.hw_present & 16) != 0;
 
-    let dma = NetDma::new();
-    let mut rx_slot_by_head = [0usize; 256];
-
-    let mut rx_vq_opt: Option<VirtQueue> = None;
-    let mut tx_vq_opt: Option<VirtQueue> = None;
-    let mut isr_va = 0u64;
-    let mut mac = [0x52u8, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let mut nics: Vec<NicSlot> = Vec::new();
+    let default_mac = [0x52u8, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let mut virtio_count = 0usize;
 
     if virtio_present {
-        let bar_pages = cfg.bar_size.max(65536).div_ceil(4096);
-        let bar_va = heap::reserve_va_range(bar_pages * 4096);
-        sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages)
-            .expect("netd: map VirtIO BAR");
-
-        let common_va = bar_va + cfg.common_off as u64;
-        let notify_va = bar_va + cfg.notify_off as u64;
-        isr_va = bar_va + cfg.isr_off as u64;
-        let dev_cfg_va = bar_va + cfg.device_cfg_off as u64;
-
-        // SAFETY: `bar_va..bar_va + bar_pages * 4096` was just mapped from `SLOT_HW_REG` (VirtIO-Net BAR).
-        unsafe {
-            // Negotiate `VIRTIO_NET_F_MAC` (bit 5) and `VIRTIO_NET_F_GUEST_CSUM` (bit 1).
-            assert!(
-                virtio::init_modern_device(common_va, (1 << 5) | (1 << 1)),
-                "netd: VirtIO-Net FEATURES_OK failed"
-            );
-            for (i, b) in mac.iter_mut().enumerate() {
-                *b = virtio::mmio_r8(dev_cfg_va, i);
-            }
-            let msix_vec = if cfg.use_msix != 0 { 0 } else { 0xFFFF };
-            let mut rx_vq = VirtQueue::setup(common_va, notify_va, cfg.notify_mult, 0, msix_vec)
-                .expect("netd: RX VirtQueue 0 setup failed");
-            let tx_vq = VirtQueue::setup(common_va, notify_va, cfg.notify_mult, 1, msix_vec)
-                .expect("netd: TX VirtQueue 1 setup failed");
-            // TX descriptors are reclaimed in `flush_tx()`; suppress TX completion IRQs to halve
-            // hardware interrupts under heavy TCP load.
-            tx_vq.set_no_interrupt(true);
-
-            sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("netd: irq_bind");
-            virtio::set_driver_ok(common_va);
-            let rx_post = RX_BUF_COUNT.min(rx_vq.size as usize);
-            for slot in 0..rx_post {
-                let pa = dma.rx_pa + (slot * PKT_STRIDE) as u64;
-                if let Some(head) = rx_vq.submit_chain(&[(pa, PKT_STRIDE as u32, true)]) {
-                    rx_slot_by_head[(head as usize) % 256] = slot;
-                }
-            }
-            rx_vq_opt = Some(rx_vq);
-            tx_vq_opt = Some(tx_vq);
-        }
-        uprintln!(
-            "[netd] VirtIO-Net + smoltcp 0.14 online on CPU {} (irq={}, MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
-            cfg.target_cpu,
+        let (rx0, tx0, mac0, stack0) = setup_virtio_queues(
+            "eth0",
+            SLOT_HW_REG,
+            SLOT_HW_IRQ,
+            cfg.bar_size,
+            cfg.common_off,
+            cfg.notify_off,
+            cfg.notify_mult,
+            cfg.isr_off,
+            cfg.device_cfg_off,
+            cfg.use_msix != 0,
             cfg.irq_num,
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            cfg.target_cpu,
+            true,
         );
-    }
+        sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1u64 << 0, cfg.target_cpu).expect("netd: irq_bind");
+        rx0.rx_vq.kick();
+        nics.push(NicSlot {
+            name: "eth0",
+            transport: NicTransport::VirtIo(alloc::boxed::Box::new(SingleVirtio {
+                rx: rx0,
+                tx: tx0,
+            })),
+            stack: stack0,
+            mac: mac0,
+            link_up: true,
+            dhcp_logged: false,
+            is_static_cfg: false,
+            fwd_rx_pkts: 0,
+            fwd_tx_pkts: 0,
+            fwd_rx_bytes: 0,
+            fwd_bytes: 0,
+            fwd_drops: 0,
+        });
+        virtio_count = 1;
 
-    let map_shm_nic = |name: &'static str, shm_cap: CapId, rx_n: CapId, tx_n: CapId| -> ShmNicPort {
-        let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
-        sys::vm_map(
-            CAP_SELF_ASPACE,
-            shm_cap,
-            va,
-            VmPerms::READ | VmPerms::WRITE,
-            NIC_RING_PAGES as u64,
-        )
-        .expect("netd: map shm nic ring");
-        // SAFETY: `va` was just mapped RW to `NIC_RING_PAGES` shared memory pages for this NIC.
-        let ring = unsafe { NicShmRing::from_mapped(va) };
-        ShmNicPort {
-            name,
-            ring,
-            rx_notif: rx_n,
-            tx_notif: tx_n,
-        }
-    };
-
-    let shm_nic0 = if nic0_present {
-        Some(map_shm_nic(
-            "rtl8168-eth0",
-            SLOT_NIC0_SHM,
-            SLOT_NIC0_RX_NOTIF,
-            SLOT_NIC0_TX_NOTIF,
-        ))
-    } else {
-        None
-    };
-    let shm_nic1 = if nic1_present {
-        Some(map_shm_nic(
-            "wlan0",
-            SLOT_NIC1_SHM,
-            SLOT_NIC1_RX_NOTIF,
-            SLOT_NIC1_TX_NOTIF,
-        ))
-    } else {
-        None
-    };
-    let shm_nic2 = if nic2_present {
-        Some(map_shm_nic(
-            "usb0",
-            SLOT_NIC2_SHM,
-            SLOT_NIC2_RX_NOTIF,
-            SLOT_NIC2_TX_NOTIF,
-        ))
-    } else {
-        None
-    };
-
-    if !virtio_present {
-        if shm_nic0.is_some() || shm_nic1.is_some() || shm_nic2.is_some() {
-            uprintln!(
-                "[netd] smoltcp 0.14 online on CPU {} awaiting NIC link-up (eth={}, wifi={}, usb={})",
-                cfg.target_cpu,
-                shm_nic0.is_some(),
-                shm_nic1.is_some(),
-                shm_nic2.is_some()
+        const EXTRA_NAMES: [&str; 3] = ["eth1", "eth2", "eth3"];
+        const EXTRA_REGS: [CapId; 3] = [SLOT_HW_REG1, SLOT_HW_REG2, SLOT_HW_REG3];
+        const EXTRA_IRQS: [CapId; 3] = [SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_IRQ3];
+        let extra = (cfg.extra_virtio_nics as usize).min(3);
+        for ex in 0..extra {
+            let ec = cfg.extra_nics[ex];
+            if ec.bar_phys == 0 {
+                continue;
+            }
+            let ni = virtio_count;
+            let (rx, tx, mac, stack) = setup_virtio_queues(
+                EXTRA_NAMES[ex],
+                EXTRA_REGS[ex],
+                EXTRA_IRQS[ex],
+                ec.bar_size,
+                ec.common_off,
+                ec.notify_off,
+                ec.notify_mult,
+                ec.isr_off,
+                ec.device_cfg_off,
+                ec.use_msix != 0,
+                ec.irq_num,
+                ec.target_cpu,
+                false,
             );
-        } else {
+            sys::irq_bind(EXTRA_IRQS[ex], irq_notif, 1u64 << ni, ec.target_cpu)
+                .expect("netd: extra irq_bind");
+            rx.rx_vq.kick();
+            nics.push(NicSlot {
+                name: EXTRA_NAMES[ex],
+                transport: NicTransport::VirtIo(alloc::boxed::Box::new(SingleVirtio { rx, tx })),
+                stack,
+                mac,
+                link_up: true,
+                dhcp_logged: false,
+                is_static_cfg: false,
+                fwd_rx_pkts: 0,
+                fwd_tx_pkts: 0,
+                fwd_rx_bytes: 0,
+                fwd_bytes: 0,
+                fwd_drops: 0,
+            });
+            virtio_count += 1;
+        }
+    } else {
+        // Order wired interfaces ahead of Wi-Fi so default routes prefer GbE/USB when all are active.
+        if nic0_present {
+            nics.push(new_shm_nic_slot(
+                "rtl8168-eth0",
+                SLOT_NIC0_SHM,
+                SLOT_NIC0_RX_NOTIF,
+                SLOT_NIC0_TX_NOTIF,
+                default_mac,
+            ));
+        }
+        if nic2_present {
+            nics.push(new_shm_nic_slot(
+                "usb0",
+                SLOT_NIC2_SHM,
+                SLOT_NIC2_RX_NOTIF,
+                SLOT_NIC2_TX_NOTIF,
+                default_mac,
+            ));
+        }
+        if nic3_present {
+            nics.push(new_shm_nic_slot(
+                "usb1",
+                SLOT_NIC3_SHM,
+                SLOT_NIC3_RX_NOTIF,
+                SLOT_NIC3_TX_NOTIF,
+                default_mac,
+            ));
+        }
+        if nic1_present {
+            nics.push(new_shm_nic_slot(
+                "wlan0",
+                SLOT_NIC1_SHM,
+                SLOT_NIC1_RX_NOTIF,
+                SLOT_NIC1_TX_NOTIF,
+                default_mac,
+            ));
+        }
+        if nics.is_empty() {
             uprintln!("[netd] smoltcp 0.14 loopback networking active (no NIC device)");
+            nics.push(NicSlot {
+                name: "lo",
+                transport: NicTransport::LoopOnly,
+                stack: CorgosNetStack::new(default_mac, LOOPBACK_IP, LOOPBACK_IP),
+                mac: [0; 6],
+                link_up: false,
+                dhcp_logged: false,
+                is_static_cfg: false,
+                fwd_rx_pkts: 0,
+                fwd_tx_pkts: 0,
+                fwd_rx_bytes: 0,
+                fwd_bytes: 0,
+                fwd_drops: 0,
+            });
+        } else {
+            uprintln!(
+                "[netd] Multi-NIC smoltcp 0.14 online on CPU {} (eth={}, usb0={}, usb1={}, wifi={})",
+                cfg.target_cpu,
+                nic0_present,
+                nic2_present,
+                nic3_present,
+                nic1_present
+            );
         }
     }
 
-    let mut sink = NetTxSink {
-        tx_vq: tx_vq_opt,
-        dma,
-        tx_in_flight: [false; TX_BUF_COUNT],
-        tx_slot_by_head: [0; 256],
-        shm_nics: [shm_nic0, shm_nic1, shm_nic2],
-        active_shm: None,
-        active_mac: mac,
-        active_since_ns: 0,
-        dhcp_failed_mask: 0,
+    let boot_ns = sys::clock_ns();
+    let netconsole = NetConsoleStreamer::maybe_new(
+        cfg.netconsole_ip,
+        cfg.netconsole_port,
+        0,
+        &mut nics[0].stack,
+    );
+
+    let mut srv = NetServer {
+        nics,
+        socks: Vec::new(),
+        hostname: String::from("corgos"),
+        sent_pings: Vec::new(),
+        pending_dns: BTreeMap::new(),
+        pending_mdns: BTreeMap::new(),
+        sntp: SntpClient::new(),
+        sntp_nic: None,
+        netconsole,
+        routes: RouteTable::new(),
+        neighbors: NeighborTable::new(),
+        forwarding: false,
+        pending_arp: VecDeque::new(),
+        last_icmp_te_ns: 0,
+        captures: CaptureTap::new(),
+        boot_ns,
+        scratch_va,
     };
 
-    let mut stack = CorgosNetStack::new_with_dhcp(
-        mac,
-        DEFAULT_LOCAL_IP,
-        DEFAULT_GATEWAY_IP,
-        true,
-    );
-    if virtio_present {
-        // Host/hypervisor validates checksums under `VIRTIO_NET_F_GUEST_CSUM`; skip software RX checksum loops.
-        stack.set_rx_checksum_offload(true);
-    }
-    let boot_ns = sys::clock_ns();
-    let mut dhcp_logged = false;
-    let mut sent_pings: Vec<(u16, u64)> = Vec::new();
-    let mut pending_dns: BTreeMap<String, DnsQueryHandle> = BTreeMap::new();
-    let mut sntp = SntpClient::new();
-    let mut netconsole = NetConsoleStreamer::maybe_new(cfg.netconsole_ip, cfg.netconsole_port, &mut stack);
-    if virtio_present {
-        // Trigger the initial RFC 2131 `DHCPDISCOVER` frame over VirtIO-Net.
-        stack.poll(boot_ns);
-        sink.flush_tx(&mut stack);
+    if virtio_count > 0 {
+        srv.nics[0].stack.poll(boot_ns);
+        srv.flush_nic_tx(0, boot_ns);
     } else {
-        service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, boot_ns);
+        srv.service_all_shm(boot_ns);
     }
 
-    let mut wait_items = [EventWaitItem::default(); 6];
+    let mut wait_items = [EventWaitItem::default(); 8];
     let mut wait_count = 2usize;
     wait_items[0] = EventWaitItem {
         cap: irq_notif,
@@ -1142,124 +2210,86 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         user_data: 2,
         triggered_badge: 0,
     };
-    if let Some(p0) = sink.shm_nics[0].as_ref() {
-        wait_items[wait_count] = EventWaitItem {
-            cap: p0.rx_notif,
-            kind: 0,
-            user_data: 3,
-            triggered_badge: 0,
-        };
-        wait_count += 1;
+    for (idx, nic) in srv.nics.iter().enumerate() {
+        if let NicTransport::Shm(port) = &nic.transport {
+            if wait_count < wait_items.len() {
+                wait_items[wait_count] = EventWaitItem {
+                    cap: port.rx_notif,
+                    kind: 0,
+                    user_data: (10 + idx) as u64,
+                    triggered_badge: 0,
+                };
+                wait_count += 1;
+            }
+        }
     }
-    if let Some(p1) = sink.shm_nics[1].as_ref() {
-        wait_items[wait_count] = EventWaitItem {
-            cap: p1.rx_notif,
-            kind: 0,
-            user_data: 4,
-            triggered_badge: 0,
-        };
-        wait_count += 1;
-    }
-    if let Some(p2) = sink.shm_nics[2].as_ref() {
-        wait_items[wait_count] = EventWaitItem {
-            cap: p2.rx_notif,
-            kind: 0,
-            user_data: 5,
-            triggered_badge: 0,
-        };
-        wait_count += 1;
-    }
-    let nc_wait_idx = if let Some(nc) = netconsole.as_ref() {
+    let nc_wait_idx = if let Some(nc) = srv.netconsole.as_ref() {
         let idx = wait_count;
-        wait_items[idx] = EventWaitItem {
-            cap: nc.notif_cap,
-            kind: 0,
-            user_data: 6,
-            triggered_badge: 0,
-        };
-        wait_count += 1;
-        Some(idx)
+        if idx < wait_items.len() {
+            wait_items[idx] = EventWaitItem {
+                cap: nc.notif_cap,
+                kind: 0,
+                user_data: 99,
+                triggered_badge: 0,
+            };
+            wait_count += 1;
+            Some(idx)
+        } else {
+            None
+        }
     } else {
         None
     };
 
     signal_daemon_ready();
 
-    loop {
-        let now = sys::clock_ns();
-        service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, now);
+    let mut next_housekeeping_ns = 0u64;
+    let mut cached_timeout_ns = 0u64;
+    let mut cached_now = sys::clock_ns();
+    let mut napi_iters = 0u64;
 
-        if sink.has_hw_link() {
-            if stack.dhcp_configured() && !dhcp_logged {
-                dhcp_logged = true;
-                let ip = stack.local_ip();
-                let gw = stack.gateway_ip();
-                let dns = stack.primary_dns();
-                uprintln!(
-                    "[netd] DHCPv4 lease acquired: IP={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{}",
-                    ip[0], ip[1], ip[2], ip[3],
-                    gw[0], gw[1], gw[2], gw[3],
-                    dns[0], dns[1], dns[2], dns[3],
-                );
-                sntp.maybe_start_auto(&mut stack, now);
-                sink.flush_tx(&mut stack);
-                if let Some(nc) = netconsole.as_mut() {
-                    nc.flush(&mut stack, &mut sink, now);
-                }
-            } else if virtio_present
-                && !stack.dhcp_configured()
-                && now.saturating_sub(boot_ns) >= 1_500_000_000
-            {
-                stack.ensure_fallback_config();
-            } else if stack.dhcp_configured() {
-                sntp.maybe_start_auto(&mut stack, now);
-                if sntp.step(&mut stack, now) {
-                    sink.flush_tx(&mut stack);
-                    let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-                }
-                if let Some(nc) = netconsole.as_mut() {
-                    if nc.arp_ready_ns != 0 && now >= nc.arp_ready_ns {
-                        nc.flush(&mut stack, &mut sink, now);
+    loop {
+        napi_iters = napi_iters.wrapping_add(1);
+        let now = if virtio_count == 0
+            || srv.captures.is_active()
+            || (napi_iters & 0x3F) == 0
+            || cached_now >= next_housekeeping_ns
+        {
+            cached_now = sys::clock_ns();
+            cached_now
+        } else {
+            cached_now
+        };
+        if virtio_count == 0 {
+            srv.service_all_shm(now);
+        }
+        if now >= next_housekeeping_ns {
+            srv.post_poll_housekeeping(now);
+            cached_timeout_ns = srv.compute_timeout_ns(now);
+            next_housekeeping_ns = now.saturating_add(5_000_000);
+        }
+        let timeout_ns = cached_timeout_ns;
+
+        // Lock-free NAPI re-arm barrier across all VirtIO-Net RX queues before sleeping.
+        if virtio_count > 0 {
+            let mut any_used = false;
+            for nic in srv.nics.iter_mut().take(virtio_count) {
+                if let NicTransport::VirtIo(v) = &mut nic.transport {
+                    v.rx.rx_vq.set_no_interrupt(false);
+                    if v.rx.rx_vq.has_used() {
+                        any_used = true;
                     }
                 }
             }
-        }
-        let mut delay_opt = stack.poll_delay_ns(now);
-        if let Some(0) = delay_opt {
-            let changed = stack.poll(now);
-            sink.flush_tx(&mut stack);
-            if changed {
-                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-            }
-            delay_opt = stack.poll_delay_ns(now);
-        }
-        let mut timeout_ns = match delay_opt {
-            None => 0,
-            Some(d) => d.max(1_000_000),
-        };
-        if let Some(nc) = netconsole.as_ref() {
-            if let Some(nc_to) = nc.pending_timeout_ns(now) {
-                if timeout_ns == 0 || nc_to < timeout_ns {
-                    timeout_ns = nc_to;
+            if any_used {
+                for nic in srv.nics.iter().take(virtio_count) {
+                    if let NicTransport::VirtIo(v) = &nic.transport {
+                        v.rx.rx_vq.set_no_interrupt(true);
+                    }
                 }
-            }
-        }
-        if (!sent_pings.is_empty() || !pending_dns.is_empty() || sntp.is_active())
-            && (timeout_ns == 0 || timeout_ns > 100_000_000)
-        {
-            timeout_ns = 100_000_000;
-        }
-        if !stack.dev.tx_queue.is_empty() && (timeout_ns == 0 || timeout_ns > 2_000_000) {
-            timeout_ns = 2_000_000;
-        }
-
-        // NAPI re-arm barrier: re-enable RX interrupts right before sleeping in `event_wait`,
-        // and immediately drain any frame that raced in before interrupts were unmasked.
-        if let Some(rx_vq) = rx_vq_opt.as_mut() {
-            rx_vq.set_no_interrupt(false);
-            if rx_vq.has_used() {
-                rx_vq.set_no_interrupt(true);
-                drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack, now, true);
+                if srv.drain_virtio_napi(virtio_count, now, true) {
+                    next_housekeeping_ns = 0;
+                }
                 continue;
             }
         }
@@ -1268,103 +2298,132 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             wi.triggered_badge = 0;
         }
         let wait_res = sys::event_wait(&mut wait_items[..wait_count], timeout_ns);
-        let after_now = sys::clock_ns();
+        cached_now = sys::clock_ns();
+        let after_now = cached_now;
 
         if wait_res.is_err() {
-            // Event wait timed out: advance `smoltcp` protocol timers and pending ARP/DNS/SNTP state.
-            service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, after_now);
-            let changed = stack.poll(after_now);
-            let sntp_changed = sntp.step(&mut stack, after_now);
-            sink.flush_tx(&mut stack);
-            if changed || sntp_changed || !sent_pings.is_empty() || !pending_dns.is_empty() {
+            next_housekeeping_ns = 0;
+            srv.service_all_shm(after_now);
+            let mut changed = false;
+            for ni in 0..srv.nics.len() {
+                if srv.nics[ni].has_hw_link() {
+                    if srv.nics[ni].stack.poll(after_now) {
+                        changed = true;
+                    }
+                    srv.flush_nic_tx(ni, after_now);
+                }
+            }
+            if let Some(p) = srv.sntp_nic {
+                if p < srv.nics.len() && srv.sntp.step(&mut srv.nics[p].stack, after_now) {
+                    srv.flush_nic_tx(p, after_now);
+                    changed = true;
+                }
+            }
+            if changed
+                || !srv.sent_pings.is_empty()
+                || !srv.pending_dns.is_empty()
+                || !srv.pending_mdns.is_empty()
+            {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
             continue;
         }
 
-        if wait_items[0].triggered_badge != 0 {
-            if let Some(rx_vq) = rx_vq_opt.as_mut() {
-                // NAPI-style suppression while awake and draining RX + handling queued IPCs.
-                rx_vq.set_no_interrupt(true);
-                if cfg.use_msix == 0 {
-                    // SAFETY: `isr_va` lies inside the mapped VirtIO-Net MMIO BAR (`virtio_present`).
-                    let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
-                }
-                let (got1, rep1) =
-                    drain_rx_into_queue(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
-                let _ = sys::irq_ack(SLOT_HW_IRQ);
-                let (got2, rep2) =
-                    drain_rx_into_queue(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
-                if rep1 + rep2 > 0 {
-                    rx_vq.kick();
-                }
-                if got1 || got2 {
-                    stack.poll(after_now);
-                    sink.flush_tx(&mut stack);
-                    let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+        let irq_badge = wait_items[0].triggered_badge;
+        if irq_badge != 0 && virtio_count > 0 {
+            for (ni, nic) in srv.nics.iter().enumerate().take(virtio_count) {
+                if let NicTransport::VirtIo(v) = &nic.transport {
+                    v.rx.rx_vq.set_no_interrupt(true);
+                    if !v.rx.use_msix {
+                        // SAFETY: `v.rx.isr_va` lies inside the mapped VirtIO-Net MMIO BAR.
+                        let _isr = unsafe { virtio::mmio_r8(v.rx.isr_va, 0) };
+                        let _ = sys::irq_ack(v.rx.irq_cap);
+                    } else {
+                        #[cfg(not(target_arch = "x86_64"))]
+                        if (irq_badge & (1u64 << ni)) != 0 {
+                            let _ = sys::irq_ack(v.rx.irq_cap);
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        let _ = ni;
+                    }
                 }
             }
-            if sntp.step(&mut stack, after_now) {
-                sink.flush_tx(&mut stack);
+            if srv.drain_virtio_napi(virtio_count, after_now, true) {
+                next_housekeeping_ns = 0;
+            }
+            if srv.sntp.is_active() && srv.sntp.step(&mut srv.nics[0].stack, after_now) {
+                srv.flush_nic_tx(0, after_now);
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
         }
 
-        if wait_items[2..wait_count].iter().any(|w| w.triggered_badge != 0) {
-            let shm_end = nc_wait_idx.unwrap_or(wait_count);
-            if wait_items[2..shm_end].iter().any(|w| w.triggered_badge != 0) {
-                service_shm_nics(&mut sink, &mut stack, &mut dhcp_logged, after_now);
-                if sntp.step(&mut stack, after_now) {
-                    sink.flush_tx(&mut stack);
+        let shm_end = nc_wait_idx.unwrap_or(wait_count);
+        let mut shm_activity = false;
+        for wi in &wait_items[2..shm_end] {
+            if wi.triggered_badge != 0 && wi.user_data >= 10 {
+                let nic_idx = (wi.user_data - 10) as usize;
+                if nic_idx < srv.nics.len() && srv.service_shm_nic(nic_idx, after_now) {
+                    shm_activity = true;
+                }
+            }
+        }
+        if shm_activity {
+            next_housekeeping_ns = 0;
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
+            if let Some(p) = srv.sntp_nic {
+                if p < srv.nics.len() && srv.sntp.step(&mut srv.nics[p].stack, after_now) {
+                    srv.flush_nic_tx(p, after_now);
                     let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                 }
             }
-            if nc_wait_idx.is_some_and(|i| wait_items[i].triggered_badge != 0) {
-                if let Some(nc) = netconsole.as_mut() {
-                    nc.flush(&mut stack, &mut sink, after_now);
-                }
+        }
+        if nc_wait_idx.is_some_and(|i| wait_items[i].triggered_badge != 0) {
+            if let Some(mut nc) = srv.netconsole.take() {
+                let ni = nc.nic_idx.min(srv.nics.len().saturating_sub(1));
+                nc.flush(&mut srv.nics[ni], ni as u8, &mut srv.captures, after_now);
+                srv.netconsole = Some(nc);
             }
         }
 
         if wait_items[1].triggered_badge != 0 {
-            if let Some(rx_vq) = rx_vq_opt.as_ref() {
-                rx_vq.set_no_interrupt(true);
+            next_housekeeping_ns = 0;
+            for nic in srv.nics.iter().take(virtio_count) {
+                if let NicTransport::VirtIo(v) = &nic.transport {
+                    v.rx.rx_vq.set_no_interrupt(true);
+                }
             }
-            let batch = (wait_items[1].triggered_badge as usize).clamp(1, 32);
-            let defer_tx = batch > 1;
+            // Drain up to 32 queued IPC requests before running a single `smoltcp::Interface::poll`
+            // and `flush_nic_tx` per touched NIC, eliminating per-syscall redundant socket scans under load.
+            let mut dirty_mask = 0u8;
             let mut need_batch_poll = false;
-            for _ in 0..batch {
+            for _ in 0..32 {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
-                if defer_tx
-                    && (msg.tag == PosixOp::SendTo as u64 || msg.tag == PosixOp::RecvFrom as u64)
-                {
+                if msg.tag == PosixOp::SendTo as u64 || msg.tag == PosixOp::RecvFrom as u64 {
                     need_batch_poll = true;
                 }
-                let reply = handle_net_ipc(
-                    msg,
-                    &mut stack,
-                    &mut sent_pings,
-                    &mut pending_dns,
-                    &mut sntp,
-                    &mut sink,
-                    scratch_va,
-                    after_now,
-                    defer_tx,
-                );
+                let reply = srv.handle_ipc(msg, after_now, true, &mut dirty_mask);
                 let _ = sys::ipc_reply(reply_cap, &reply);
             }
-            if need_batch_poll {
-                stack.poll(after_now);
+            if dirty_mask != 0 {
+                for ni in 0..srv.nics.len() {
+                    if (dirty_mask & (1u8 << ni.min(7))) != 0 {
+                        if need_batch_poll {
+                            srv.nics[ni].stack.poll(after_now);
+                        }
+                        if !srv.nics[ni].stack.dev.tx_queue.is_empty() {
+                            srv.flush_nic_tx(ni, after_now);
+                        }
+                    }
+                }
             }
-            if (defer_tx || need_batch_poll) && !stack.dev.tx_queue.is_empty() {
-                sink.flush_tx(&mut stack);
-            }
-            // Opportunistically drain any RX frames that arrived during the IPC batch.
-            if let Some(rx_vq) = rx_vq_opt.as_mut() {
-                if rx_vq.has_used() {
-                    drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack, after_now, true);
+            if virtio_count > 0 {
+                let any_used = srv.nics.iter().take(virtio_count).any(|nic| {
+                    matches!(&nic.transport, NicTransport::VirtIo(v) if v.rx.rx_vq.has_used())
+                });
+                if any_used {
+                    srv.drain_virtio_napi(virtio_count, after_now, true);
                 }
             }
         }

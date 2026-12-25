@@ -408,6 +408,16 @@ pub fn aspace_kill(aspace: CapId) -> Result<u32, SysError> {
     Ok(killed as u32)
 }
 
+pub fn aspace_stop(aspace: CapId) -> Result<u32, SysError> {
+    let stopped = SysError::from_raw(raw_syscall(SYS_ASPACE_KILL, aspace as u64, 1, 0, 0, 0))?;
+    Ok(stopped as u32)
+}
+
+pub fn aspace_continue(aspace: CapId) -> Result<u32, SysError> {
+    let resumed = SysError::from_raw(raw_syscall(SYS_ASPACE_KILL, aspace as u64, 2, 0, 0, 0))?;
+    Ok(resumed as u32)
+}
+
 pub fn aspace_watch(aspace: CapId, notif: CapId, badge: u64) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_ASPACE_WATCH,

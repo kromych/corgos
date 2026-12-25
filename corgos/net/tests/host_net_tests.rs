@@ -67,6 +67,29 @@ fn test_rfc8439_chacha20_poly1305_and_ecdsa_p256() {
     bad_tag[0] ^= 1;
     assert!(!poly1305::open_in_place(&key, &nonce, &aad, &mut buf, &bad_tag));
 
+    // Official RFC 8439 §2.5.2 standalone Poly1305 vector + carry-stress edge cases.
+    let poly_key: [u8; 32] = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06,
+        0xa8, 0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49,
+        0xf5, 0x1b,
+    ];
+    let poly_msg = b"Cryptographic Forum Research Group";
+    let poly_expected: [u8; 16] = [
+        0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6, 0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27,
+        0xa9,
+    ];
+    assert_eq!(poly1305::mac_raw(&poly_key, poly_msg), poly_expected);
+
+    // Worst-case clamped r (all 1s) + all-0xFF multi-block message: verify incremental vs one-shot.
+    let max_key = [0xFFu8; 32];
+    let ff_msg = [0xFFu8; 519];
+    let oneshot = poly1305::mac_raw(&max_key, &ff_msg);
+    let mut inc = poly1305::Poly1305::new(&max_key);
+    for chunk in ff_msg.chunks(16) {
+        inc.update_block(chunk, chunk.len() == 16);
+    }
+    assert_eq!(oneshot, inc.finish());
+
     // FIPS 186-4 ECDSA P-256 SHA-256 sign/verify and tamper check.
     let sk = P256TlsSigningKey::from_raw_bytes(&[0x37; 32]).unwrap();
     let pk = sk.verifying_key_sec1();

@@ -11,28 +11,34 @@
 //! Limitations: IPv4 only; fixed 256 KiB per-socket TCP buffers (`TCP_BUF_SIZE`); DNS cache holds
 //! up to 256 entries with a fixed 5-minute TTL and clears all entries when full.
 
+use crate::mdns::{
+    build_mdns_a_query, build_mdns_a_response, canonical_mdns_fqdn, parse_mdns_a_answers,
+    parse_mdns_queries, DNS_TYPE_A, DNS_TYPE_ANY, MDNS_DEFAULT_TTL, MDNS_MULTICAST_IPV4, MDNS_PORT,
+};
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
-    EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EINVAL, ENOENT, ENOTCONN, POLLHUP, POLLIN, POLLNVAL,
-    POLLOUT, SOCK_DGRAM, SOCK_STREAM,
+    validate_hostname, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EINVAL, ENOENT, ENOTCONN, POLLHUP,
+    POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
 };
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken};
+use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
 pub use smoltcp::socket::dns::QueryHandle as DnsQueryHandle;
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, IpEndpoint,
-    IpListenEndpoint, Ipv4Address,
+    DhcpOption, DnsQueryType, EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
+    IpEndpoint, IpListenEndpoint, Ipv4Address,
 };
 
 pub const TCP_BUF_SIZE: usize = 524_288;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
-/// bursts of concurrent inbound connections (e.g. 16x16 = 32 parallel `scp` streams) never hit RST.
-pub const TCP_LISTEN_BACKLOG: usize = 40;
+/// bursts of concurrent inbound connections never hit RST while keeping `Interface::poll` fast.
+pub const TCP_LISTEN_BACKLOG: usize = 24;
 const DNS_CACHE_TTL_NS: u64 = 300_000_000_000; // 5-minute RFC 1035 resolver cache
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -41,11 +47,46 @@ pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 pub const DEFAULT_DNS_IP: [u8; 4] = [10, 0, 2, 3];
 pub const LOOPBACK_IP: [u8; 4] = [127, 0, 0, 1];
 
+/// Fixed-capacity 2 KiB pooled Ethernet frame buffer (`Box<[u8; 2048]>` + active length).
+/// Eliminates per-packet heap allocation, deallocation, and `memset` zeroing in `VirtEthDevice`.
+pub struct FrameBuf {
+    data: Box<[u8; 2048]>,
+    len: usize,
+}
+
+impl FrameBuf {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
+impl core::ops::Deref for FrameBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
+impl AsRef<[u8]> for FrameBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
+/// Pool of pre-allocated 2 KiB boxed frame buffers moved by pointer without 2 KiB copies.
+#[allow(clippy::vec_box)]
+type FramePool = Vec<Box<[u8; 2048]>>;
+
 /// In-memory Ethernet device implementing `smoltcp::phy::Device` over RX/TX frame queues.
 pub struct VirtEthDevice {
-    pub rx_queue: VecDeque<Vec<u8>>,
-    pub tx_queue: VecDeque<Vec<u8>>,
-    pub free_frames: Vec<Vec<u8>>,
+    pub rx_queue: VecDeque<FrameBuf>,
+    pub tx_queue: VecDeque<FrameBuf>,
+    free_rx_frames: FramePool,
+    free_tx_frames: FramePool,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub rx_bytes: u64,
@@ -59,7 +100,8 @@ impl VirtEthDevice {
         Self {
             rx_queue: VecDeque::with_capacity(512),
             tx_queue: VecDeque::with_capacity(512),
-            free_frames: Vec::with_capacity(512),
+            free_rx_frames: Vec::with_capacity(512),
+            free_tx_frames: Vec::with_capacity(512),
             rx_packets: 0,
             tx_packets: 0,
             rx_bytes: 0,
@@ -69,63 +111,51 @@ impl VirtEthDevice {
         }
     }
 
-    pub fn alloc_frame_buf(&mut self, len: usize) -> Vec<u8> {
-        if let Some(mut v) = self.free_frames.pop() {
-            v.clear();
-            v.resize(len, 0);
-            v
-        } else {
-            let mut v = Vec::with_capacity(len.max(1536));
-            v.resize(len, 0);
-            v
-        }
-    }
-
-    pub fn recycle_frame(&mut self, mut buf: Vec<u8>) {
-        if self.free_frames.len() < 512 && buf.capacity() >= 1536 && buf.capacity() <= 4096 {
-            buf.clear();
-            self.free_frames.push(buf);
+    pub fn recycle_frame(&mut self, buf: FrameBuf) {
+        if self.free_tx_frames.len() < 512 {
+            self.free_tx_frames.push(buf.data);
         }
     }
 
     pub fn push_rx_slice(&mut self, frame: &[u8]) {
-        let mut buf = if let Some(mut v) = self.free_frames.pop() {
-            v.clear();
-            v
-        } else {
-            Vec::with_capacity(frame.len().max(1536))
-        };
-        buf.extend_from_slice(frame);
+        let len = frame.len().min(2048);
+        let mut data = self
+            .free_rx_frames
+            .pop()
+            .unwrap_or_else(|| Box::new([0u8; 2048]));
+        data[..len].copy_from_slice(&frame[..len]);
         self.rx_packets += 1;
-        self.rx_bytes = self.rx_bytes.saturating_add(frame.len() as u64);
-        self.rx_queue.push_back(buf);
+        self.rx_bytes = self.rx_bytes.saturating_add(len as u64);
+        self.rx_queue.push_back(FrameBuf { data, len });
     }
 
-    pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
-        self.rx_packets += 1;
-        self.rx_bytes = self.rx_bytes.saturating_add(frame.len() as u64);
-        self.rx_queue.push_back(frame);
+    pub fn push_rx_frame(&mut self, frame: impl AsRef<[u8]>) {
+        self.push_rx_slice(frame.as_ref());
     }
 
-    pub fn pop_tx_frame(&mut self) -> Option<Vec<u8>> {
+    pub fn pop_tx_frame(&mut self) -> Option<FrameBuf> {
         self.tx_queue.pop_front()
     }
 }
 
-pub struct VirtRxToken(Vec<u8>);
+pub struct VirtRxToken<'a>(FrameBuf, &'a mut FramePool);
 pub struct VirtTxToken<'a>(
-    &'a mut VecDeque<Vec<u8>>,
-    &'a mut Vec<Vec<u8>>,
+    &'a mut VecDeque<FrameBuf>,
+    &'a mut FramePool,
     &'a mut u64,
     &'a mut u64,
 );
 
-impl RxToken for VirtRxToken {
+impl<'a> RxToken for VirtRxToken<'a> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let res = f(&self.0.data[..self.0.len]);
+        if self.1.len() < 512 {
+            self.1.push(self.0.data);
+        }
+        res
     }
 }
 
@@ -134,34 +164,27 @@ impl<'a> TxToken for VirtTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = if let Some(mut v) = self.1.pop() {
-            v.clear();
-            v.resize(len, 0);
-            v
-        } else {
-            let mut v = Vec::with_capacity(len.max(1536));
-            v.resize(len, 0);
-            v
-        };
-        let res = f(&mut buf);
+        let clamped = len.min(2048);
+        let mut data = self.1.pop().unwrap_or_else(|| Box::new([0u8; 2048]));
+        let res = f(&mut data[..clamped]);
         *self.2 += 1;
-        *self.3 = (*self.3).saturating_add(len as u64);
-        self.0.push_back(buf);
+        *self.3 = (*self.3).saturating_add(clamped as u64);
+        self.0.push_back(FrameBuf { data, len: clamped });
         res
     }
 }
 
 impl Device for VirtEthDevice {
-    type RxToken<'a> = VirtRxToken where Self: 'a;
+    type RxToken<'a> = VirtRxToken<'a> where Self: 'a;
     type TxToken<'a> = VirtTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx_queue.pop_front()?;
         Some((
-            VirtRxToken(frame),
+            VirtRxToken(frame, &mut self.free_rx_frames),
             VirtTxToken(
                 &mut self.tx_queue,
-                &mut self.free_frames,
+                &mut self.free_tx_frames,
                 &mut self.tx_packets,
                 &mut self.tx_bytes,
             ),
@@ -175,7 +198,7 @@ impl Device for VirtEthDevice {
         // backpressure is enforced in `netd` between `poll()` calls instead.
         Some(VirtTxToken(
             &mut self.tx_queue,
-            &mut self.free_frames,
+            &mut self.free_tx_frames,
             &mut self.tx_packets,
             &mut self.tx_bytes,
         ))
@@ -251,7 +274,10 @@ pub struct CorgosNetStack {
     pub sockets: SocketSet<'static>,
     icmp_handle: SocketHandle,
     dns_handle: SocketHandle,
+    mdns_handle: SocketHandle,
     dhcp_handle: Option<SocketHandle>,
+    hostname: String,
+    dhcp_opt_hostname: String,
     local_ip: [u8; 4],
     gateway_ip: [u8; 4],
     fallback_ip: [u8; 4],
@@ -305,16 +331,18 @@ impl CorgosNetStack {
         let config = Config::new(EthernetAddress(mac).into());
         let now = Instant::from_micros(0);
         let mut iface = Interface::new(config, &mut dev, now);
-        if !enable_dhcp {
+        if !enable_dhcp && local_ip != [0, 0, 0, 0] {
             iface.update_ip_addrs(|addrs| {
                 let _ = addrs.push(IpCidr::new(
                     IpAddress::Ipv4(Ipv4Address::from_octets(local_ip)),
                     24,
                 ));
             });
-            let _ = iface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address::from_octets(gateway_ip));
+            if gateway_ip != [0, 0, 0, 0] {
+                let _ = iface
+                    .routes_mut()
+                    .add_default_ipv4_route(Ipv4Address::from_octets(gateway_ip));
+            }
         }
 
         let mut sockets = SocketSet::new(vec![]);
@@ -328,8 +356,26 @@ impl CorgosNetStack {
         let dns_sock = dns::Socket::new(&dns_servers, vec![]);
         let dns_handle = sockets.add(dns_sock);
 
+        let mdns_rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
+        let mdns_tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
+        let mut mdns_sock = udp::Socket::new(mdns_rx, mdns_tx);
+        let _ = mdns_sock.bind(IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(Ipv4Address::from_octets(MDNS_MULTICAST_IPV4))),
+            port: MDNS_PORT,
+        });
+        let mdns_handle = sockets.add(mdns_sock);
+        let _ = iface.join_multicast_group(IpAddress::Ipv4(Ipv4Address::from_octets(
+            MDNS_MULTICAST_IPV4,
+        )));
+
         let dhcp_handle = if enable_dhcp {
-            Some(sockets.add(dhcpv4::Socket::new()))
+            let mut ds = dhcpv4::Socket::new();
+            const DEFAULT_OPT12: [DhcpOption<'static>; 1] = [DhcpOption {
+                kind: 12,
+                data: b"corgos",
+            }];
+            ds.set_outgoing_options(&DEFAULT_OPT12);
+            Some(sockets.add(ds))
         } else {
             None
         };
@@ -340,7 +386,10 @@ impl CorgosNetStack {
             sockets,
             icmp_handle,
             dns_handle,
+            mdns_handle,
             dhcp_handle,
+            hostname: String::from("corgos"),
+            dhcp_opt_hostname: String::from("corgos"),
             local_ip: if enable_dhcp { [0, 0, 0, 0] } else { local_ip },
             gateway_ip: if enable_dhcp { [0, 0, 0, 0] } else { gateway_ip },
             fallback_ip: local_ip,
@@ -369,6 +418,41 @@ impl CorgosNetStack {
         self.local_ip != [0, 0, 0, 0] && !self.iface.ip_addrs().is_empty()
     }
 
+    pub fn prefix_len(&self) -> u8 {
+        self.iface
+            .ip_addrs()
+            .first()
+            .map_or(0, |cidr| cidr.prefix_len())
+    }
+
+    /// Assign a static IPv4 CIDR address and optional default gateway, disabling DHCPv4 on
+    /// this interface so static router configurations persist across polls.
+    pub fn set_static_ipv4(&mut self, ip: [u8; 4], prefix_len: u8, gateway: Option<[u8; 4]>) {
+        if let Some(dh) = self.dhcp_handle.take() {
+            self.sockets.remove(dh);
+        }
+        let plen = prefix_len.clamp(1, 32);
+        self.local_ip = ip;
+        self.dhcp_configured = false;
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::from_octets(ip)),
+                plen,
+            ));
+        });
+        if let Some(gw) = gateway {
+            self.gateway_ip = gw;
+            let _ = self
+                .iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Address::from_octets(gw));
+        } else {
+            self.gateway_ip = [0, 0, 0, 0];
+            self.iface.routes_mut().remove_default_ipv4_route();
+        }
+    }
+
     pub fn gateway_ip(&self) -> [u8; 4] {
         self.gateway_ip
     }
@@ -385,6 +469,102 @@ impl CorgosNetStack {
         self.dhcp_configured
     }
 
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Apply RFC 2132 DHCPv4 Option 12 (Host Name) on the interface's DHCPv4 socket.
+    fn apply_dhcp_hostname_option(&mut self) {
+        let Some(dh) = self.dhcp_handle else {
+            return;
+        };
+        if self.hostname == self.dhcp_opt_hostname {
+            return;
+        }
+        let leaked_bytes: &'static [u8] =
+            Box::leak(self.hostname.as_bytes().to_vec().into_boxed_slice());
+        let opts: &'static [DhcpOption<'static>] = Box::leak(Box::new([DhcpOption {
+            kind: 12,
+            data: leaked_bytes,
+        }]));
+        self.sockets
+            .get_mut::<dhcpv4::Socket>(dh)
+            .set_outgoing_options(opts);
+        self.dhcp_opt_hostname = self.hostname.clone();
+    }
+
+    /// Update this stack's hostname, DHCPv4 Option 12, and immediately emit an unsolicited
+    /// mDNS announcement when an IPv4 address is configured.
+    pub fn set_hostname(&mut self, name: &str, now_ns: u64) -> bool {
+        if !validate_hostname(name) {
+            return false;
+        }
+        if self.hostname == name {
+            return true;
+        }
+        self.hostname = String::from(name);
+        self.apply_dhcp_hostname_option();
+        if self.has_ipv4() {
+            self.mdns_announce(now_ns);
+        }
+        true
+    }
+
+    /// Broadcast an unsolicited RFC 6762 mDNS `A` announcement for `<hostname>.local`.
+    pub fn mdns_announce(&mut self, now_ns: u64) {
+        if !self.has_ipv4() {
+            return;
+        }
+        let ip = self.local_ip;
+        self.mdns_announce_ips(&[ip], now_ns);
+    }
+
+    fn mdns_tx_meta(&self, endpoint: IpEndpoint) -> UdpMetadata {
+        UdpMetadata {
+            endpoint,
+            local_address: Some(IpAddress::Ipv4(Ipv4Address::from_octets(self.local_ip))),
+            meta: PacketMeta::default(),
+        }
+    }
+
+    /// Broadcast an unsolicited RFC 6762 mDNS `A` announcement listing `ips` for `<hostname>.local`.
+    pub fn mdns_announce_ips(&mut self, ips: &[[u8; 4]], now_ns: u64) {
+        if !self.has_ipv4() || ips.is_empty() {
+            return;
+        }
+        let fqdn = canonical_mdns_fqdn(&self.hostname);
+        let Ok(pkt) = build_mdns_a_response(&fqdn, ips, MDNS_DEFAULT_TTL, true) else {
+            return;
+        };
+        let ep = IpEndpoint::new(
+            IpAddress::Ipv4(Ipv4Address::from_octets(MDNS_MULTICAST_IPV4)),
+            MDNS_PORT,
+        );
+        let meta = self.mdns_tx_meta(ep);
+        let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
+        if sock.can_send() {
+            let _ = sock.send_slice(&pkt, meta);
+        }
+        self.poll(now_ns);
+    }
+
+    /// Send an RFC 6762 mDNS `A` query for `fqdn` (`*.local`) to `224.0.0.251:5353`.
+    pub fn mdns_start_query(&mut self, fqdn: &str, now_ns: u64) -> Result<(), i32> {
+        if !self.has_ipv4() {
+            return Err(-ENOENT);
+        }
+        let pkt = build_mdns_a_query(fqdn, false).map_err(|_| -EINVAL)?;
+        let ep = IpEndpoint::new(
+            IpAddress::Ipv4(Ipv4Address::from_octets(MDNS_MULTICAST_IPV4)),
+            MDNS_PORT,
+        );
+        let meta = self.mdns_tx_meta(ep);
+        let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
+        sock.send_slice(&pkt, meta).map_err(|_| -EAGAIN)?;
+        self.poll(now_ns);
+        Ok(())
+    }
+
     /// Bring up an external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
     /// MAC address and start RFC 2131 DHCPv4 without discarding existing listening sockets
     /// (such as `sshd` bound to `0.0.0.0:22` before Wi-Fi association completes).
@@ -392,6 +572,9 @@ impl CorgosNetStack {
         self.iface.set_hardware_addr(EthernetAddress(mac).into());
         self.iface.update_ip_addrs(|addrs| addrs.clear());
         self.iface.routes_mut().remove_default_ipv4_route();
+        let _ = self.iface.join_multicast_group(IpAddress::Ipv4(
+            Ipv4Address::from_octets(MDNS_MULTICAST_IPV4),
+        ));
         self.local_ip = [0, 0, 0, 0];
         self.gateway_ip = [0, 0, 0, 0];
         self.dns_servers.clear();
@@ -402,7 +585,9 @@ impl CorgosNetStack {
             self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
         } else {
             self.dhcp_handle = Some(self.sockets.add(dhcpv4::Socket::new()));
+            self.dhcp_opt_hostname.clear();
         }
+        self.apply_dhcp_hostname_option();
     }
 
     /// Clear interface IP configuration and pending frames when the active external NIC drops carrier.
@@ -436,22 +621,27 @@ impl CorgosNetStack {
         self.dns_cache.clear();
     }
 
-    /// Check the in-memory RFC 1035 DNS cache for an unexpired A-record entry.
+    /// Check the in-memory RFC 1035 / mDNS cache for an unexpired A-record entry (case-insensitive).
     pub fn dns_lookup_cached(&self, hostname: &str, now_ns: u64) -> Option<u32> {
+        let key = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         self.dns_cache
-            .get(hostname)
+            .get(&key)
             .and_then(|&(ip, exp)| if now_ns < exp { Some(ip) } else { None })
     }
 
-    /// Insert a resolved IPv4 address into the DNS TTL cache.
+    /// Insert a resolved IPv4 address into the DNS TTL cache with default TTL.
     pub fn dns_cache_insert(&mut self, hostname: &str, ipv4_be: u32, now_ns: u64) {
+        self.dns_cache_insert_ttl(hostname, ipv4_be, now_ns, DNS_CACHE_TTL_NS);
+    }
+
+    /// Insert a resolved IPv4 address into the DNS cache with an explicit TTL in nanoseconds.
+    pub fn dns_cache_insert_ttl(&mut self, hostname: &str, ipv4_be: u32, now_ns: u64, ttl_ns: u64) {
         if self.dns_cache.len() >= DNS_CACHE_MAX_ENTRIES {
             self.dns_cache.clear();
         }
-        self.dns_cache.insert(
-            String::from(hostname),
-            (ipv4_be, now_ns.saturating_add(DNS_CACHE_TTL_NS)),
-        );
+        let key = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.dns_cache
+            .insert(key, (ipv4_be, now_ns.saturating_add(ttl_ns)));
     }
 
     /// Ensure static fallback IP/route are applied if DHCP has not yet responded (QEMU VirtIO-Net).
@@ -524,7 +714,7 @@ impl CorgosNetStack {
         self.dev.rx_csum_offload = enabled;
     }
 
-    pub fn ingest_rx_frame(&mut self, frame: Vec<u8>) {
+    pub fn ingest_rx_frame(&mut self, frame: impl AsRef<[u8]>) {
         self.dev.push_rx_frame(frame);
     }
 
@@ -532,11 +722,11 @@ impl CorgosNetStack {
         self.dev.push_rx_slice(frame);
     }
 
-    pub fn pop_tx_frame(&mut self) -> Option<Vec<u8>> {
+    pub fn pop_tx_frame(&mut self) -> Option<FrameBuf> {
         self.dev.pop_tx_frame()
     }
 
-    pub fn recycle_frame(&mut self, frame: Vec<u8>) {
+    pub fn recycle_frame(&mut self, frame: FrameBuf) {
         self.dev.recycle_frame(frame);
     }
 
@@ -576,6 +766,7 @@ impl CorgosNetStack {
         }
 
         // Process RFC 2131 DHCPv4 lease state transitions (IP, default gateway, DNS servers).
+        let mut just_configured_dhcp = false;
         if let Some(dh) = self.dhcp_handle {
             if let Some(ev) = self.sockets.get_mut::<dhcpv4::Socket>(dh).poll() {
                 match ev {
@@ -595,6 +786,10 @@ impl CorgosNetStack {
                                 cfg.dns_servers.iter().map(|ip| ip.octets()).collect();
                             self.set_dns_servers(&dns_octets);
                         }
+                        let _ = self.iface.join_multicast_group(IpAddress::Ipv4(
+                            Ipv4Address::from_octets(MDNS_MULTICAST_IPV4),
+                        ));
+                        just_configured_dhcp = true;
                         activity = true;
                     }
                     dhcpv4::Event::Deconfigured => {
@@ -608,6 +803,33 @@ impl CorgosNetStack {
                     }
                 }
             }
+        }
+        if just_configured_dhcp {
+            let fqdn = canonical_mdns_fqdn(&self.hostname);
+            if let Ok(pkt) = build_mdns_a_response(&fqdn, &[self.local_ip], MDNS_DEFAULT_TTL, true)
+            {
+                let ep = IpEndpoint::new(
+                    IpAddress::Ipv4(Ipv4Address::from_octets(MDNS_MULTICAST_IPV4)),
+                    MDNS_PORT,
+                );
+                let meta = self.mdns_tx_meta(ep);
+                let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
+                if sock.can_send() {
+                    let _ = sock.send_slice(&pkt, meta);
+                }
+            }
+        }
+
+        // Service RFC 6762 mDNS responder and `.local` answer cache on UDP port 5353.
+        if self.service_mdns(now_ns) {
+            activity = true;
+        }
+        // Flush any mDNS response or announcement queued above into `self.dev.tx_queue`.
+        if activity
+            && self.iface.poll(ts, &mut self.dev, &mut self.sockets)
+                != smoltcp::iface::PollResult::None
+        {
+            activity = true;
         }
         // Reclaim closed or time-wait TCP sockets so their 256 KiB buffers are released.
         if !self.closing_tcp.is_empty() {
@@ -642,6 +864,77 @@ impl CorgosNetStack {
         }
 
         activity
+    }
+
+    /// Drain incoming mDNS datagrams on UDP 5353, replying to `<hostname>.local` queries
+    /// and caching `*.local` IPv4 `A` answers from LAN peers.
+    fn service_mdns(&mut self, now_ns: u64) -> bool {
+        let mut received: Vec<(Vec<u8>, IpEndpoint)> = Vec::new();
+        {
+            let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
+            while sock.can_recv() {
+                if let Ok((data, meta)) = sock.recv() {
+                    received.push((data.to_vec(), meta.endpoint));
+                } else {
+                    break;
+                }
+            }
+        }
+        if received.is_empty() {
+            return false;
+        }
+        let my_fqdn = canonical_mdns_fqdn(&self.hostname);
+        let my_ip = self.local_ip;
+        let have_ip = self.has_ipv4();
+        let mut changed = false;
+
+        for (pkt, peer_ep) in received {
+            if have_ip {
+                let mut reply_multicast = false;
+                let mut reply_unicast = false;
+                for q in parse_mdns_queries(&pkt) {
+                    if (q.qtype == DNS_TYPE_A || q.qtype == DNS_TYPE_ANY)
+                        && canonical_mdns_fqdn(&q.name) == my_fqdn
+                    {
+                        if q.unicast_response {
+                            reply_unicast = true;
+                        } else {
+                            reply_multicast = true;
+                        }
+                    }
+                }
+                if reply_multicast || reply_unicast {
+                    if let Ok(resp) =
+                        build_mdns_a_response(&my_fqdn, &[my_ip], MDNS_DEFAULT_TTL, true)
+                    {
+                        let mcast = IpEndpoint::new(
+                            IpAddress::Ipv4(Ipv4Address::from_octets(MDNS_MULTICAST_IPV4)),
+                            MDNS_PORT,
+                        );
+                        let mcast_meta = self.mdns_tx_meta(mcast);
+                        let ucast_meta = self.mdns_tx_meta(peer_ep);
+                        let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
+                        if reply_multicast && sock.can_send() {
+                            let _ = sock.send_slice(&resp, mcast_meta);
+                            changed = true;
+                        }
+                        if reply_unicast && sock.can_send() {
+                            let _ = sock.send_slice(&resp, ucast_meta);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for ans in parse_mdns_a_answers(&pkt) {
+                if ans.ttl > 0 && !ans.name.is_empty() {
+                    let ttl_ns = (ans.ttl.clamp(10, 300) as u64) * 1_000_000_000;
+                    let ip_be = u32::from_be_bytes(ans.ip);
+                    self.dns_cache_insert_ttl(&ans.name, ip_be, now_ns, ttl_ns);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Exact timeout in nanoseconds until `smoltcp` next needs a timer event (for `SYS_EVENT_WAIT`).
@@ -1425,5 +1718,68 @@ impl CorgosNetStack {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dhcp_emits_option_12_hostname() {
+        let mut stack = CorgosNetStack::new_with_dhcp(
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            DEFAULT_LOCAL_IP,
+            DEFAULT_GATEWAY_IP,
+            true,
+        );
+        assert!(stack.set_hostname("corgos-gpd", 0));
+        stack.poll(1_000_000);
+        let mut saw_opt12 = false;
+        while let Some(frame) = stack.pop_tx_frame() {
+            // Option 12 TLV: [12, 10, b"corgos-gpd"...]
+            let needle = b"\x0c\x0acorgos-gpd";
+            if frame.windows(needle.len()).any(|w| w == needle) {
+                saw_opt12 = true;
+                break;
+            }
+        }
+        assert!(saw_opt12, "DHCPDISCOVER did not contain Option 12 hostname");
+    }
+
+    #[test]
+    fn mdns_peer_query_and_resolution_over_virtual_lan() {
+        let mut host_a = CorgosNetStack::new(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x01],
+            [192, 168, 1, 22],
+            [192, 168, 1, 1],
+        );
+        let mut host_b = CorgosNetStack::new(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x02],
+            [192, 168, 1, 23],
+            [192, 168, 1, 1],
+        );
+        assert!(host_a.set_hostname("gpd-micro", 1_000_000));
+        assert!(host_b.set_hostname("xps-9370", 1_000_000));
+        // Clear unsolicited announcements so we explicitly exercise query -> reply.
+        while host_a.pop_tx_frame().is_some() {}
+        while host_b.pop_tx_frame().is_some() {}
+
+        host_a.mdns_start_query("xps-9370.local", 2_000_000).unwrap();
+
+        for step in 0..8u64 {
+            let now = 3_000_000 + step * 10_000_000;
+            while let Some(f) = host_a.pop_tx_frame() {
+                host_b.ingest_rx_frame(f);
+            }
+            host_b.poll(now);
+            while let Some(f) = host_b.pop_tx_frame() {
+                host_a.ingest_rx_frame(f);
+            }
+            host_a.poll(now);
+        }
+
+        let resolved = host_a.dns_lookup_cached("xps-9370.local", 50_000_000);
+        assert_eq!(resolved, Some(u32::from_be_bytes([192, 168, 1, 23])));
     }
 }

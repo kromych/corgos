@@ -395,6 +395,7 @@ pub struct SshServerSession {
     rx_buf: Vec<u8>,
     rx_off: usize,
     tx_buf: Vec<u8>,
+    tx_off: usize,
     events: Vec<SshEvent>,
     client_banner: String,
     client_kexinit: Vec<u8>,
@@ -428,6 +429,7 @@ impl SshServerSession {
             rx_buf: Vec::with_capacity(65536),
             rx_off: 0,
             tx_buf: Vec::with_capacity(65536),
+            tx_off: 0,
             events: Vec::new(),
             client_banner: String::new(),
             client_kexinit: Vec::new(),
@@ -468,22 +470,32 @@ impl SshServerSession {
 
     /// Take all pending encrypted/raw bytes queued to transmit to the TCP socket.
     pub fn take_tx(&mut self) -> Vec<u8> {
-        let out = core::mem::take(&mut self.tx_buf);
+        let out = if self.tx_off == 0 {
+            core::mem::take(&mut self.tx_buf)
+        } else {
+            let v = self.tx_buf[self.tx_off..].to_vec();
+            self.tx_buf.clear();
+            self.tx_off = 0;
+            v
+        };
         self.tx_buf.reserve(65536);
         out
     }
 
     /// Borrow pending outbound encrypted bytes directly without allocating a replacement buffer.
     pub fn tx_pending(&self) -> &[u8] {
-        &self.tx_buf
+        &self.tx_buf[self.tx_off..]
     }
 
-    /// Consume `n` transmitted bytes from the front of `tx_buf`.
+    /// Consume `n` transmitted bytes from the front of `tx_buf` in O(1) amortized time.
     pub fn consume_tx(&mut self, n: usize) {
-        if n >= self.tx_buf.len() {
+        self.tx_off = self.tx_off.saturating_add(n);
+        if self.tx_off >= self.tx_buf.len() {
             self.tx_buf.clear();
-        } else if n > 0 {
-            self.tx_buf.drain(..n);
+            self.tx_off = 0;
+        } else if self.tx_off >= RX_COMPACT_THRESHOLD && self.tx_off * 2 >= self.tx_buf.len() {
+            self.tx_buf.drain(..self.tx_off);
+            self.tx_off = 0;
         }
     }
 
