@@ -48,6 +48,8 @@ pub struct VirtEthDevice {
     pub free_frames: Vec<Vec<u8>>,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
     pub rx_csum_offload: bool,
     mtu: usize,
 }
@@ -60,6 +62,8 @@ impl VirtEthDevice {
             free_frames: Vec::with_capacity(512),
             rx_packets: 0,
             tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
             rx_csum_offload: false,
             mtu,
         }
@@ -93,11 +97,13 @@ impl VirtEthDevice {
         };
         buf.extend_from_slice(frame);
         self.rx_packets += 1;
+        self.rx_bytes = self.rx_bytes.saturating_add(frame.len() as u64);
         self.rx_queue.push_back(buf);
     }
 
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
         self.rx_packets += 1;
+        self.rx_bytes = self.rx_bytes.saturating_add(frame.len() as u64);
         self.rx_queue.push_back(frame);
     }
 
@@ -107,7 +113,12 @@ impl VirtEthDevice {
 }
 
 pub struct VirtRxToken(Vec<u8>);
-pub struct VirtTxToken<'a>(&'a mut VecDeque<Vec<u8>>, &'a mut Vec<Vec<u8>>, &'a mut u64);
+pub struct VirtTxToken<'a>(
+    &'a mut VecDeque<Vec<u8>>,
+    &'a mut Vec<Vec<u8>>,
+    &'a mut u64,
+    &'a mut u64,
+);
 
 impl RxToken for VirtRxToken {
     fn consume<R, F>(self, f: F) -> R
@@ -134,6 +145,7 @@ impl<'a> TxToken for VirtTxToken<'a> {
         };
         let res = f(&mut buf);
         *self.2 += 1;
+        *self.3 = (*self.3).saturating_add(len as u64);
         self.0.push_back(buf);
         res
     }
@@ -147,7 +159,12 @@ impl Device for VirtEthDevice {
         let frame = self.rx_queue.pop_front()?;
         Some((
             VirtRxToken(frame),
-            VirtTxToken(&mut self.tx_queue, &mut self.free_frames, &mut self.tx_packets),
+            VirtTxToken(
+                &mut self.tx_queue,
+                &mut self.free_frames,
+                &mut self.tx_packets,
+                &mut self.tx_bytes,
+            ),
         ))
     }
 
@@ -160,6 +177,7 @@ impl Device for VirtEthDevice {
             &mut self.tx_queue,
             &mut self.free_frames,
             &mut self.tx_packets,
+            &mut self.tx_bytes,
         ))
     }
 

@@ -169,7 +169,7 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
         "help" => {
             pprintln!("CorgOS shell");
             pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
-            pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf,");
+            pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf, btop,");
             pprintln!("           dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat,");
             pprintln!("           lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");

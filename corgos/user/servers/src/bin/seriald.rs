@@ -10,7 +10,7 @@
 //! requests (`SerialRead`, `SerialWrite`, `SerialSetMode`, `Poll`), implementing basic
 //! canonical line editing, CR-to-LF translation, and echo in `TtyState`.
 //!
-//! Limitations: RX and TX ring buffers are fixed at 8 KiB and 16 KiB (excess bytes are
+//! Limitations: RX and TX ring buffers are fixed at 8 KiB and 64 KiB (excess bytes are
 //! dropped when full), and line discipline supports canonical line editing plus `Ctrl-C`
 //! (`SIGINT`) foreground termination rather than full `SIGTSTP`/`termios` job control.
 
@@ -38,7 +38,7 @@ use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
 
 const UART_RX_BUF_CAP: usize = 8192;
-const UART_TX_BUF_CAP: usize = 16384;
+const UART_TX_BUF_CAP: usize = 65536;
 const VT_REPLAY_CAP: usize = 4096;
 const VCON_SLOTS: usize = 16;
 const VCON_STRIDE: usize = 1024;

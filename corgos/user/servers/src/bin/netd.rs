@@ -401,7 +401,7 @@ fn handle_net_ipc(
                 let state = if hw_present { "UP" } else { "DOWN" };
                 let cfg_mode = if stack.dhcp_configured() { "dhcp" } else { "static" };
                 text.push_str(&format!(
-                    "IFACE {} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/24 {}.{}.{}.{} {}.{}.{}.{} {} {} {} {}\n",
+                    "IFACE {} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/24 {}.{}.{}.{} {}.{}.{}.{} {} {} {} {} {} {}\n",
                     sink.active_iface_name(),
                     state,
                     m[0], m[1], m[2], m[3], m[4], m[5],
@@ -412,18 +412,20 @@ fn handle_net_ipc(
                     stack.dev.rx_packets,
                     stack.dev.tx_packets,
                     stack.icmp_replies,
+                    stack.dev.rx_bytes,
+                    stack.dev.tx_bytes,
                 ));
                 if let Some(usb_port) = sink.shm_nics[2].as_ref() {
                     if sink.active_shm != Some(2) && usb_port.ring.is_link_up() {
                         if let Some(um) = usb_port.ring.read_mac() {
                             text.push_str(&format!(
-                                "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 standby 0 0 0\n",
+                                "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} 0.0.0.0/0 0.0.0.0 0.0.0.0 standby 0 0 0 0 0\n",
                                 usb_port.name, um[0], um[1], um[2], um[3], um[4], um[5]
                             ));
                         }
                     }
                 }
-                text.push_str("IFACE lo UP 00:00:00:00:00:00 127.0.0.1/8 0.0.0.0 0.0.0.0 static 0 0 0\n");
+                text.push_str("IFACE lo UP 00:00:00:00:00:00 127.0.0.1/8 0.0.0.0 0.0.0.0 static 0 0 0 0 0\n");
             } else {
                 for s in stack.list_sockets() {
                     let proto = if s.proto == 17 { "udp" } else { "tcp" };

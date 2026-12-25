@@ -164,6 +164,10 @@ path = "src/bin/dmesg.rs"
 name = "mkfs"
 path = "src/bin/mkfs.rs"
 
+[[bin]]
+name = "btop"
+path = "src/bin/btop.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

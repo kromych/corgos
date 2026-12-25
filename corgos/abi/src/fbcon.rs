@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::fbcon_glyphs::{rgb_to_xterm256, unicode_to_glyph, FbCell};
+
 pub const FB_BG_RGB: (u8, u8, u8) = (0x10, 0x15, 0x1C);
 pub const FB_FG_RGB: (u8, u8, u8) = (0xE6, 0xED, 0xF3);
 pub const FB_PANIC_RGB: (u8, u8, u8) = (0xFF, 0x55, 0x55);
@@ -10,7 +12,6 @@ pub const FB_PANIC_RGB: (u8, u8, u8) = (0xFF, 0x55, 0x55);
 pub const MAX_FB_COLS: usize = 240;
 pub const MAX_FB_ROWS: usize = 72;
 pub const MAX_FB_VTS: usize = 9;
-const CELL_PANIC_BIT: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscMode {
@@ -19,18 +20,28 @@ enum EscMode {
     Csi,
 }
 
-/// Per-virtual-console character cell buffer with vertical scrolling and ANSI CSI state.
+/// Per-virtual-console character cell buffer with vertical scrolling, UTF-8 box/Braille
+/// decoding, ANSI CSI/SGR 256-color/truecolor attributes, and cursor visibility.
 #[derive(Debug)]
 struct FbVtBuf {
     col: usize,
     row: usize,
     esc_mode: EscMode,
-    csi_params: [u16; 4],
+    csi_private: bool,
+    csi_params: [u16; 16],
     csi_count: usize,
     csi_cur: u16,
     csi_has_digit: bool,
+    fg: Option<u8>,
+    bg: Option<u8>,
+    bold: bool,
+    dim: bool,
+    reverse: bool,
+    cursor_visible: bool,
+    utf8_code: u32,
+    utf8_rem: u8,
     row_len: [u16; MAX_FB_ROWS],
-    cells: [u8; MAX_FB_COLS * MAX_FB_ROWS],
+    cells: [FbCell; MAX_FB_COLS * MAX_FB_ROWS],
 }
 
 impl FbVtBuf {
@@ -39,12 +50,21 @@ impl FbVtBuf {
             col: 0,
             row: 0,
             esc_mode: EscMode::Normal,
-            csi_params: [0; 4],
+            csi_private: false,
+            csi_params: [0; 16],
             csi_count: 0,
             csi_cur: 0,
             csi_has_digit: false,
+            fg: None,
+            bg: None,
+            bold: false,
+            dim: false,
+            reverse: false,
+            cursor_visible: true,
+            utf8_code: 0,
+            utf8_rem: 0,
             row_len: [0; MAX_FB_ROWS],
-            cells: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
+            cells: [FbCell::BLANK; MAX_FB_COLS * MAX_FB_ROWS],
         }
     }
 
@@ -52,12 +72,21 @@ impl FbVtBuf {
         self.col = 0;
         self.row = 0;
         self.esc_mode = EscMode::Normal;
-        self.csi_params = [0; 4];
+        self.csi_private = false;
+        self.csi_params = [0; 16];
         self.csi_count = 0;
         self.csi_cur = 0;
         self.csi_has_digit = false;
+        self.fg = None;
+        self.bg = None;
+        self.bold = false;
+        self.dim = false;
+        self.reverse = false;
+        self.cursor_visible = true;
+        self.utf8_code = 0;
+        self.utf8_rem = 0;
         self.row_len.fill(0);
-        self.cells.fill(b' ');
+        self.cells.fill(FbCell::BLANK);
     }
 
     #[inline]
@@ -69,12 +98,11 @@ impl FbVtBuf {
     }
 
     #[inline]
-    fn cell_info(&self, cols: usize, rows: usize, col: usize, row: usize) -> (u8, bool) {
+    fn cell_at(&self, cols: usize, rows: usize, col: usize, row: usize) -> FbCell {
         if col < cols && row < rows {
-            let v = self.cells[row * MAX_FB_COLS + col];
-            (v & 0x7F, (v & CELL_PANIC_BIT) != 0)
+            self.cells[row * MAX_FB_COLS + col]
         } else {
-            (b' ', false)
+            FbCell::BLANK
         }
     }
 
@@ -88,7 +116,7 @@ impl FbVtBuf {
             return;
         }
         let base = row * MAX_FB_COLS;
-        self.cells[base + s..base + e].fill(b' ');
+        self.cells[base + s..base + e].fill(FbCell::BLANK);
         if e >= self.row_len[row] as usize {
             self.row_len[row] = (self.row_len[row] as usize).min(s) as u16;
         }
@@ -99,7 +127,7 @@ impl FbVtBuf {
             let clear_len = (self.row_len[r] as usize).min(cols);
             if clear_len > 0 {
                 let base = r * MAX_FB_COLS;
-                self.cells[base..base + clear_len].fill(b' ');
+                self.cells[base..base + clear_len].fill(FbCell::BLANK);
                 self.row_len[r] = 0;
             }
         }
@@ -107,7 +135,7 @@ impl FbVtBuf {
 
     fn scroll_up(&mut self, cols: usize, rows: usize) {
         if rows <= 1 {
-            self.cells[..cols].fill(b' ');
+            self.cells[..cols].fill(FbCell::BLANK);
             self.row_len[0] = 0;
             self.row = 0;
             return;
@@ -128,7 +156,7 @@ impl FbVtBuf {
         let last_off = last * stride;
         let clear_len = (self.row_len[last] as usize).min(cols);
         if clear_len > 0 {
-            self.cells[last_off..last_off + clear_len].fill(b' ');
+            self.cells[last_off..last_off + clear_len].fill(FbCell::BLANK);
         }
         self.row_len[last] = 0;
         self.row = last;
@@ -143,16 +171,25 @@ impl FbVtBuf {
         }
     }
 
-    fn put_cell(&mut self, cols: usize, rows: usize, col: usize, row: usize, ch: u8, panic_color: bool) {
+    fn put_glyph(&mut self, cols: usize, rows: usize, col: usize, row: usize, glyph: u16, panic_color: bool) {
         if col >= cols || row >= rows {
             return;
         }
-        let encoded = (ch & 0x7F) | if panic_color { CELL_PANIC_BIT } else { 0 };
-        self.cells[row * MAX_FB_COLS + col] = encoded;
+        let cell = FbCell::new(glyph, self.fg, self.bg, self.bold, self.dim, self.reverse, panic_color);
+        self.cells[row * MAX_FB_COLS + col] = cell;
         let next_len = (col + 1) as u16;
         if next_len > self.row_len[row] {
             self.row_len[row] = next_len;
         }
+    }
+
+    fn put_codepoint(&mut self, cols: usize, rows: usize, cp: u32, panic_color: bool) {
+        if self.col >= cols {
+            self.newline(cols, rows);
+        }
+        let glyph = unicode_to_glyph(cp);
+        self.put_glyph(cols, rows, self.col, self.row, glyph, panic_color);
+        self.col += 1;
     }
 
     fn csi_param(&self, idx: usize, default: usize) -> usize {
@@ -164,12 +201,77 @@ impl FbVtBuf {
         }
     }
 
+    fn exec_sgr(&mut self) {
+        if self.csi_count == 0 {
+            self.fg = None;
+            self.bg = None;
+            self.bold = false;
+            self.dim = false;
+            self.reverse = false;
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.csi_count {
+            match self.csi_params[i] {
+                0 => {
+                    self.fg = None;
+                    self.bg = None;
+                    self.bold = false;
+                    self.dim = false;
+                    self.reverse = false;
+                }
+                1 => self.bold = true,
+                2 => self.dim = true,
+                7 => self.reverse = true,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                27 => self.reverse = false,
+                30..=37 => self.fg = Some((self.csi_params[i] - 30) as u8),
+                39 => self.fg = None,
+                40..=47 => self.bg = Some((self.csi_params[i] - 40) as u8),
+                49 => self.bg = None,
+                90..=97 => self.fg = Some((self.csi_params[i] - 90 + 8) as u8),
+                100..=107 => self.bg = Some((self.csi_params[i] - 100 + 8) as u8),
+                38 | 48 => {
+                    let is_fg = self.csi_params[i] == 38;
+                    if i + 2 < self.csi_count && self.csi_params[i + 1] == 5 {
+                        let c = (self.csi_params[i + 2] & 0xFF) as u8;
+                        if is_fg { self.fg = Some(c); } else { self.bg = Some(c); }
+                        i += 2;
+                    } else if i + 4 < self.csi_count && self.csi_params[i + 1] == 2 {
+                        let r = (self.csi_params[i + 2].min(255)) as u8;
+                        let g = (self.csi_params[i + 3].min(255)) as u8;
+                        let b = (self.csi_params[i + 4].min(255)) as u8;
+                        let c = rgb_to_xterm256(r, g, b);
+                        if is_fg { self.fg = Some(c); } else { self.bg = Some(c); }
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
     fn exec_csi(&mut self, cols: usize, rows: usize, final_byte: u8) {
         if (self.csi_has_digit || self.csi_count > 0) && self.csi_count < self.csi_params.len() {
             self.csi_params[self.csi_count] = self.csi_cur;
             self.csi_count += 1;
         }
+        if self.csi_private {
+            if self.csi_count > 0 && self.csi_params[0] == 25 {
+                match final_byte {
+                    b'l' => self.cursor_visible = false,
+                    b'h' => self.cursor_visible = true,
+                    _ => {}
+                }
+            }
+            return;
+        }
         match final_byte {
+            b'm' => self.exec_sgr(),
             b'J' => {
                 let mode = if self.csi_count > 0 { self.csi_params[0] } else { 0 };
                 match mode {
@@ -234,7 +336,8 @@ impl FbVtBuf {
                 EscMode::Esc => {
                     if b == b'[' {
                         self.esc_mode = EscMode::Csi;
-                        self.csi_params = [0; 4];
+                        self.csi_private = false;
+                        self.csi_params = [0; 16];
                         self.csi_count = 0;
                         self.csi_cur = 0;
                         self.csi_has_digit = false;
@@ -244,7 +347,9 @@ impl FbVtBuf {
                     continue;
                 }
                 EscMode::Csi => {
-                    if b.is_ascii_digit() {
+                    if b == b'?' && self.csi_count == 0 && !self.csi_has_digit {
+                        self.csi_private = true;
+                    } else if b.is_ascii_digit() {
                         self.csi_cur = self
                             .csi_cur
                             .saturating_mul(10)
@@ -267,6 +372,19 @@ impl FbVtBuf {
                 }
                 EscMode::Normal => {}
             }
+            if self.utf8_rem > 0 {
+                if (b & 0xC0) == 0x80 {
+                    self.utf8_code = (self.utf8_code << 6) | ((b & 0x3F) as u32);
+                    self.utf8_rem -= 1;
+                    if self.utf8_rem == 0 {
+                        let cp = self.utf8_code;
+                        self.put_codepoint(cols, rows, cp, panic_color);
+                    }
+                    continue;
+                } else {
+                    self.utf8_rem = 0;
+                }
+            }
             match b {
                 0x1B => self.esc_mode = EscMode::Esc,
                 b'\n' => self.newline(cols, rows),
@@ -277,16 +395,24 @@ impl FbVtBuf {
                 b'\t' => {
                     let next = ((self.col + 4) & !3).min(cols);
                     while self.col < next {
-                        self.put_cell(cols, rows, self.col, self.row, b' ', panic_color);
+                        self.put_glyph(cols, rows, self.col, self.row, 0, panic_color);
                         self.col += 1;
                     }
                 }
                 0x20..=0x7E => {
-                    if self.col >= cols {
-                        self.newline(cols, rows);
-                    }
-                    self.put_cell(cols, rows, self.col, self.row, b, panic_color);
-                    self.col += 1;
+                    self.put_codepoint(cols, rows, b as u32, panic_color);
+                }
+                0xC2..=0xDF => {
+                    self.utf8_code = (b & 0x1F) as u32;
+                    self.utf8_rem = 1;
+                }
+                0xE0..=0xEF => {
+                    self.utf8_code = (b & 0x0F) as u32;
+                    self.utf8_rem = 2;
+                }
+                0xF0..=0xF4 => {
+                    self.utf8_code = (b & 0x07) as u32;
+                    self.utf8_rem = 3;
                 }
                 _ => {}
             }
@@ -298,9 +424,9 @@ fn flush_vt_diff(
     vt: &FbVtBuf,
     cols: usize,
     rows: usize,
-    screen: &mut [u8; MAX_FB_COLS * MAX_FB_ROWS],
+    screen: &mut [FbCell; MAX_FB_COLS * MAX_FB_ROWS],
     screen_row_len: &mut [u16; MAX_FB_ROWS],
-    mut draw_cell: impl FnMut(usize, usize, u8, bool),
+    mut draw_cell: impl FnMut(usize, usize, FbCell),
 ) {
     for r in 0..rows {
         let span = (vt.row_len[r] as usize)
@@ -312,7 +438,7 @@ fn flush_vt_diff(
             let v = vt.cells[idx];
             if v != screen[idx] {
                 screen[idx] = v;
-                draw_cell(c, r, v & 0x7F, (v & CELL_PANIC_BIT) != 0);
+                draw_cell(c, r, v);
             }
         }
         screen_row_len[r] = vt.row_len[r];
@@ -326,7 +452,7 @@ pub struct FbTextGrid {
     rows: usize,
     vt: FbVtBuf,
     screen_row_len: [u16; MAX_FB_ROWS],
-    screen: [u8; MAX_FB_COLS * MAX_FB_ROWS],
+    screen: [FbCell; MAX_FB_COLS * MAX_FB_ROWS],
 }
 
 impl FbTextGrid {
@@ -336,7 +462,7 @@ impl FbTextGrid {
             rows: 25,
             vt: FbVtBuf::const_empty(),
             screen_row_len: [0; MAX_FB_ROWS],
-            screen: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
+            screen: [FbCell::BLANK; MAX_FB_COLS * MAX_FB_ROWS],
         }
     }
 
@@ -346,7 +472,7 @@ impl FbTextGrid {
         self.rows = rows.clamp(1, MAX_FB_ROWS);
         self.vt.reset();
         self.screen_row_len.fill(0);
-        self.screen.fill(b' ');
+        self.screen.fill(FbCell::BLANK);
     }
 
     #[inline]
@@ -356,7 +482,8 @@ impl FbTextGrid {
 
     #[inline]
     pub fn cell_info(&self, col: usize, row: usize) -> (u8, bool) {
-        self.vt.cell_info(self.cols, self.rows, col, row)
+        let c = self.vt.cell_at(self.cols, self.rows, col, row);
+        (c.ascii_fallback(), c.is_panic())
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8], panic_color: bool) {
@@ -364,14 +491,14 @@ impl FbTextGrid {
     }
 
     /// Emit `(col, row, ascii_byte, is_panic)` strictly for cells that changed since the last flush.
-    pub fn flush_diff(&mut self, draw_cell: impl FnMut(usize, usize, u8, bool)) {
+    pub fn flush_diff(&mut self, mut draw_cell: impl FnMut(usize, usize, u8, bool)) {
         flush_vt_diff(
             &self.vt,
             self.cols,
             self.rows,
             &mut self.screen,
             &mut self.screen_row_len,
-            draw_cell,
+            |c, r, cell| draw_cell(c, r, cell.ascii_fallback(), cell.is_panic()),
         );
     }
 
@@ -389,7 +516,7 @@ pub struct FbVtSet {
     active_vt: usize,
     vts: [FbVtBuf; MAX_FB_VTS],
     screen_row_len: [u16; MAX_FB_ROWS],
-    screen: [u8; MAX_FB_COLS * MAX_FB_ROWS],
+    screen: [FbCell; MAX_FB_COLS * MAX_FB_ROWS],
 }
 
 impl FbVtSet {
@@ -400,7 +527,7 @@ impl FbVtSet {
             active_vt: 0,
             vts: [const { FbVtBuf::const_empty() }; MAX_FB_VTS],
             screen_row_len: [0; MAX_FB_ROWS],
-            screen: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
+            screen: [FbCell::BLANK; MAX_FB_COLS * MAX_FB_ROWS],
         }
     }
 
@@ -412,7 +539,17 @@ impl FbVtSet {
             vt.reset();
         }
         self.screen_row_len.fill(0);
-        self.screen.fill(b' ');
+        self.screen.fill(FbCell::BLANK);
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.rows
     }
 
     #[inline]
@@ -426,8 +563,19 @@ impl FbVtSet {
     }
 
     #[inline]
+    pub fn cursor_visible(&self) -> bool {
+        self.vts[self.active_vt].cursor_visible
+    }
+
+    #[inline]
+    pub fn cell_at(&self, col: usize, row: usize) -> FbCell {
+        self.vts[self.active_vt].cell_at(self.cols, self.rows, col, row)
+    }
+
+    #[inline]
     pub fn cell_info(&self, col: usize, row: usize) -> (u8, bool) {
-        self.vts[self.active_vt].cell_info(self.cols, self.rows, col, row)
+        let c = self.cell_at(col, row);
+        (c.ascii_fallback(), c.is_panic())
     }
 
     /// Write bytes into virtual console `vt` (`0..MAX_FB_VTS`), returning `true` if `vt`
@@ -451,7 +599,7 @@ impl FbVtSet {
     }
 
     /// Flush only cells that differ between the active VT and the physical VRAM shadow.
-    pub fn flush_diff(&mut self, draw_cell: impl FnMut(usize, usize, u8, bool)) {
+    pub fn flush_diff(&mut self, draw_cell: impl FnMut(usize, usize, FbCell)) {
         flush_vt_diff(
             &self.vts[self.active_vt],
             self.cols,
@@ -830,7 +978,7 @@ mod tests {
         set.reset(20, 4);
         assert!(set.write_vt(0, b"vt1 hello", false));
         let mut drawn = 0usize;
-        set.flush_diff(|_, _, _, _| drawn += 1);
+        set.flush_diff(|_, _, _| drawn += 1);
         assert_eq!(drawn, 8); // "vt1" (3) + "hello" (5), space unchanged
 
         // Background write to VT 1 does not request VRAM flush while VT 0 is active.
@@ -842,7 +990,7 @@ mod tests {
         assert_eq!(set.active_vt(), 1);
         assert_eq!(set.cell_info(2, 0).0, b'2');
         let mut sw_drawn = 0usize;
-        set.flush_diff(|_, _, _, _| sw_drawn += 1);
+        set.flush_diff(|_, _, _| sw_drawn += 1);
         assert!(sw_drawn > 0);
 
         // Switch to VT 8 (Alt+9), write, then switch back to VT 0 (Alt+1) and verify content intact.
@@ -852,5 +1000,45 @@ mod tests {
         assert_eq!(set.cell_info(0, 0).0, b'v');
         assert_eq!(set.cell_info(2, 0).0, b'1');
         assert_eq!(set.cell_info(4, 0).0, b'h');
+    }
+
+    #[test]
+    fn vt_set_sgr_utf8_box_braille_and_cursor_visibility() {
+        use crate::fbcon_glyphs::{glyph_bitmap, GLYPH_BRAILLE_BASE, GLYPH_EXTRA_BASE};
+
+        let mut set = FbVtSet::const_empty();
+        set.reset(40, 6);
+        assert!(set.cursor_visible());
+        assert!(set.write_vt(
+            0,
+            "\x1b[?25l\x1b[38;2;0;255;128m╭─\u{28FF}\x1b[0m\x1b[7mX\x1b[0m".as_bytes(),
+            false
+        ));
+        assert!(!set.cursor_visible());
+
+        let c0 = set.cell_at(0, 0);
+        let c1 = set.cell_at(1, 0);
+        let c2 = set.cell_at(2, 0);
+        let c3 = set.cell_at(3, 0);
+        assert_eq!(c0.glyph(), GLYPH_EXTRA_BASE + 11); // ╭
+        assert_eq!(c1.glyph(), GLYPH_EXTRA_BASE); // ─
+        assert_eq!(c2.glyph(), GLYPH_BRAILLE_BASE + 0xFF); // ⣿
+        assert_eq!(c3.ascii_fallback(), b'X');
+
+        let (fg0, bg0) = c0.resolve_colors();
+        assert!(fg0.1 >= 0xD0 && bg0.is_none());
+        let (_, bg3) = c3.resolve_colors();
+        assert!(bg3.is_some()); // reverse video sets solid bg
+
+        let (braille_rows, ext_r, ext_b) = glyph_bitmap(c2.glyph());
+        assert_eq!(braille_rows[0], 0x77);
+        assert_eq!(braille_rows[6], 0x77);
+        assert!(!ext_r && !ext_b);
+
+        let (_, ext_r_box, ext_b_box) = glyph_bitmap(c0.glyph());
+        assert!(ext_r_box && ext_b_box);
+
+        assert!(set.write_vt(0, b"\x1b[?25h", false));
+        assert!(set.cursor_visible());
     }
 }

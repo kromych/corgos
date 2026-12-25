@@ -102,6 +102,7 @@ APPS = [
     "clear",
     "dmesg",
     "mkfs",
+    "btop",
 ]
 
 ARCH_CONFIG = {

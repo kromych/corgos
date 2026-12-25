@@ -657,6 +657,12 @@ fn sys_console_log(
             console::switch_tty_fb(a2 as usize);
             Ok(0)
         }
+        5 => {
+            // Query UEFI GOP framebuffer text geometry: `(cols << 16) | rows`, or `0` if absent.
+            let packed = console::fb_tty_size()
+                .map_or(0u64, |(c, r)| ((c as u64) << 16) | ((r as u64) & 0xFFFF));
+            Ok(packed)
+        }
         _ => Err(SysError::InvalidArg),
     }
 }

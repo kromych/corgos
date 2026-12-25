@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod btop;
 pub mod elf_loader;
 pub mod jail;
 pub mod line_edit;

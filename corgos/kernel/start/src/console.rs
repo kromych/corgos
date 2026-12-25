@@ -223,6 +223,16 @@ pub fn switch_tty_fb(vt: usize) {
     crate::arch::irq_restore(irq);
 }
 
+/// Return active UEFI GOP framebuffer `(cols, rows)`, if present.
+pub fn fb_tty_size() -> Option<(usize, usize)> {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    let sz = crate::fbcon::size();
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+    sz
+}
+
 #[allow(dead_code)]
 pub fn mark_handed_off() {
     SERIAL_HANDED_OFF.store(true, Ordering::Release);

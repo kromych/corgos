@@ -693,6 +693,26 @@ pub fn fb_console_switch_vt(auth_cap: CapId, vt: u8) -> Result<(), SysError> {
     Ok(())
 }
 
+/// Return active UEFI GOP framebuffer dimensions `(cols, rows)`, or `None` on serial consoles.
+pub fn fb_console_size(auth_cap: CapId) -> Option<(usize, usize)> {
+    let packed = SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        5,
+        0,
+        0,
+        0,
+    ))
+    .ok()?;
+    let cols = (packed >> 16) as usize;
+    let rows = (packed & 0xFFFF) as usize;
+    if cols > 0 && rows > 0 {
+        Some((cols, rows))
+    } else {
+        None
+    }
+}
+
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERF_PROFILE,
