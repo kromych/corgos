@@ -48,8 +48,65 @@ pub const SIGPIPE: i32 = 13;
 pub const SIGALRM: i32 = 14;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+pub const SIGTSTP: i32 = 20;
 pub const SIGXCPU: i32 = 24;
 pub const SIGSYS: i32 = 31;
+
+/// `waitpid` option flags matching POSIX / Linux ABI.
+pub const WNOHANG: i32 = 1;
+pub const WUNTRACED: i32 = 2;
+pub const WCONTINUED: i32 = 8;
+
+/// `waitpid` status encoding for a process resumed by `SIGCONT`.
+pub const WCONTINUED_STATUS: i32 = 0xFFFF;
+
+/// Encode a `waitpid` status word for a process stopped by `sig`.
+#[inline]
+pub const fn make_stopped_status(sig: i32) -> i32 {
+    ((sig & 0xFF) << 8) | 0x7F
+}
+
+/// Return `true` if `status` indicates a stopped child (`WIFSTOPPED`).
+#[inline]
+pub const fn wifstopped(status: i32) -> bool {
+    (status & 0xFF) == 0x7F
+}
+
+/// Extract the stop signal from a `WIFSTOPPED` status (`WSTOPSIG`).
+#[inline]
+pub const fn wstopsig(status: i32) -> i32 {
+    (status >> 8) & 0xFF
+}
+
+/// Return `true` if `status` indicates a child continued by `SIGCONT` (`WIFCONTINUED`).
+#[inline]
+pub const fn wifcontinued(status: i32) -> bool {
+    status == WCONTINUED_STATUS
+}
+
+/// Validate an RFC 1123 hostname (1..=63 ASCII bytes, dot-separated alphanumeric/hyphen labels,
+/// no empty labels and no leading or trailing hyphen in any label).
+pub fn validate_hostname(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    for label in name.split('.') {
+        let lb = label.as_bytes();
+        if lb.is_empty() || lb.len() > 63 {
+            return false;
+        }
+        if lb[0] == b'-' || lb[lb.len() - 1] == b'-' {
+            return false;
+        }
+        if !lb.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-') {
+            return false;
+        }
+    }
+    true
+}
 
 /// Named POSIX signals supported by `kill` and `jail kill`.
 pub const NAMED_SIGNALS: &[(i32, &str)] = &[
@@ -69,6 +126,9 @@ pub const NAMED_SIGNALS: &[(i32, &str)] = &[
     (SIGALRM, "ALRM"),
     (SIGTERM, "TERM"),
     (SIGCHLD, "CHLD"),
+    (SIGCONT, "CONT"),
+    (SIGSTOP, "STOP"),
+    (SIGTSTP, "TSTP"),
     (SIGXCPU, "XCPU"),
     (SIGSYS, "SYS"),
 ];
@@ -262,6 +322,9 @@ pub enum PosixOp {
     ProcList = 12,
     ForkBind = 13,
     ForkAbort = 14,
+    GetHostname = 15,
+    SetHostname = 16,
+    SetFgPid = 17,
 
     // File descriptors & VFS
     Open = 20,
@@ -318,9 +381,14 @@ pub enum PosixOp {
     NtpSync = 93,
     NetStat = 94,
     NetPollBatch = 95,
+    NetSetHostname = 96,
+    NetDdnsAnnounce = 97,
+    NetCtl = 98,
     SerialRead = 100,
     SerialWrite = 101,
     SerialSetMode = 102,
+    NetCapOpen = 105,
+    NetCapClose = 106,
     JailCreate = 110,
     JailSetLimits = 111,
     JailStat = 112,

@@ -1,18 +1,24 @@
 //! System identification utility (`/bin/uname`).
 //!
-//! Prints the CorgOS version, target architecture (`x86_64-v3` or `aarch64-v8.4`),
-//! and online CPU count. Known limitation: ignores command-line flags.
+//! Supports `-s` (kernel name), `-n` (hostname/nodename), `-r` (release),
+//! `-m` (machine architecture), and `-a` (all fields). Default output with no
+//! flags preserves the concise CorgOS summary line.
 
 #![no_std]
 #![no_main]
+
 extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
 #[no_mangle]
 #[link_section = ".text.entry"]
-pub extern "C" fn _start(_arg0: u64) -> ! {
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let args = posix::read_args(arg0);
     let info = sys::sysinfo().unwrap_or_default();
     let arch = if info.arch == ARCH_X86_64_V3 {
         "x86_64-v3"
@@ -21,6 +27,56 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
     } else {
         "aarch64-v8.4"
     };
-    pprintln!("CorgOS 0.1.0 {arch} ({} CPUs)", info.online_cpus);
+    if args.len() <= 1 {
+        pprintln!("CorgOS 0.1.0 {arch} ({} CPUs)", info.online_cpus);
+        posix::exit(0);
+    }
+
+    let mut show_s = false;
+    let mut show_n = false;
+    let mut show_r = false;
+    let mut show_m = false;
+    for arg in &args[1..] {
+        if let Some(flags) = arg.strip_prefix('-') {
+            for ch in flags.chars() {
+                match ch {
+                    'a' => {
+                        show_s = true;
+                        show_n = true;
+                        show_r = true;
+                        show_m = true;
+                    }
+                    's' => show_s = true,
+                    'n' => show_n = true,
+                    'r' => show_r = true,
+                    'm' => show_m = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !show_s && !show_n && !show_r && !show_m {
+        show_s = true;
+    }
+
+    let host = if show_n {
+        posix::gethostname()
+    } else {
+        String::new()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    if show_s {
+        parts.push("CorgOS");
+    }
+    if show_n {
+        parts.push(&host);
+    }
+    if show_r {
+        parts.push("0.1.0");
+    }
+    if show_m {
+        parts.push(arch);
+    }
+    pprintln!("{}", parts.join(" "));
     posix::exit(0);
 }

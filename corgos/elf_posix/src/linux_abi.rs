@@ -202,6 +202,8 @@ pub enum LinuxSyscall {
     SchedYield,
     // System Info, Limits & Time
     Uname,
+    SetHostName,
+    SetDomainName,
     Sysinfo,
     GetRlimit,
     SetRlimit,
@@ -349,6 +351,8 @@ pub const fn decode_linux_syscall(arch: LinuxArch, nr: u64) -> LinuxSyscall {
             158 => LinuxSyscall::ArchPrctl,
             160 => LinuxSyscall::SetRlimit,
             162 => LinuxSyscall::Sync,
+            170 => LinuxSyscall::SetHostName,
+            171 => LinuxSyscall::SetDomainName,
             186 => LinuxSyscall::GetTid,
             188 => LinuxSyscall::SetXattr,
             189 => LinuxSyscall::LSetXattr,
@@ -508,6 +512,8 @@ pub const fn decode_linux_syscall(arch: LinuxArch, nr: u64) -> LinuxSyscall {
             157 => LinuxSyscall::SetSid,
             158 => LinuxSyscall::GetGroups,
             160 => LinuxSyscall::Uname,
+            161 => LinuxSyscall::SetHostName,
+            162 => LinuxSyscall::SetDomainName,
             165 => LinuxSyscall::GetRusage,
             166 => LinuxSyscall::Umask,
             167 => LinuxSyscall::Prctl,
@@ -583,13 +589,18 @@ fn copy_cstr65(src: &str) -> [u8; 65] {
 }
 
 pub fn build_linux_utsname(arch: LinuxArch) -> LinuxUtsname {
+    build_linux_utsname_with_host(arch, "corgos")
+}
+
+pub fn build_linux_utsname_with_host(arch: LinuxArch, hostname: &str) -> LinuxUtsname {
     let machine = match arch {
         LinuxArch::X86_64 => "x86_64",
         LinuxArch::Aarch64 => "aarch64",
     };
+    let node = if hostname.is_empty() { "corgos" } else { hostname };
     LinuxUtsname {
         sysname: copy_cstr65("Linux"),
-        nodename: copy_cstr65("corgos"),
+        nodename: copy_cstr65(node),
         release: copy_cstr65("6.8.0-corgos"),
         version: copy_cstr65("#1 SMP CorgOS Microkernel"),
         machine: copy_cstr65(machine),

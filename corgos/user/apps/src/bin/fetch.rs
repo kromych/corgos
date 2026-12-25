@@ -177,8 +177,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let c_art = if plain { "" } else { "\x1b[36m" };
     let c_rst = if plain { "" } else { "\x1b[0m" };
 
+    let hostname = posix::gethostname();
     let mut rows: Vec<String> = Vec::new();
-    rows.push(format!("{c_head}root@corgos{c_rst}"));
+    rows.push(format!("{c_head}root@{hostname}{c_rst}"));
     rows.push(String::from("-----------"));
     rows.push(format!("{c_key}OS{c_rst}:      CorgOS 0.1.0 ({arch_str})"));
     rows.push(format!("{c_key}Kernel{c_rst}:  upper-half microkernel (W^X, SMP)"));

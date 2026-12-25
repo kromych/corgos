@@ -208,6 +208,22 @@ path = "src/bin/aynid.rs"
 name = "bark"
 path = "src/bin/bark.rs"
 
+[[bin]]
+name = "hostname"
+path = "src/bin/hostname.rs"
+
+[[bin]]
+name = "ddns"
+path = "src/bin/ddns.rs"
+
+[[bin]]
+name = "tcpdump"
+path = "src/bin/tcpdump.rs"
+
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

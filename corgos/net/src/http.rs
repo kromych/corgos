@@ -553,6 +553,36 @@ pub fn http_get_stream_with_store<C, H, F>(
     unix_secs: u64,
     trust_store: Option<&TrustStore>,
     resume_offset: u64,
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    http_get_stream_with_headers(
+        connector,
+        initial_url,
+        unix_secs,
+        trust_store,
+        resume_offset,
+        &[],
+        on_headers,
+        on_chunk,
+    )
+}
+
+/// Streaming HTTP/HTTPS `GET` with optional custom [`TrustStore`], extra request headers
+/// (e.g., `Authorization`), and byte-range resume.
+#[allow(clippy::too_many_arguments)]
+pub fn http_get_stream_with_headers<C, H, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    trust_store: Option<&TrustStore>,
+    resume_offset: u64,
+    extra_headers: &[(&str, &str)],
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -583,17 +613,17 @@ where
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
-        let req = if resume_offset > 0 {
-            format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nRange: bytes={}-\r\nConnection: close\r\n\r\n",
-                parsed.path, host_hdr, resume_offset
-            )
-        } else {
-            format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-pkgget/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-                parsed.path, host_hdr
-            )
-        };
+        let mut req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/0.1\r\nAccept: */*\r\n",
+            parsed.path, host_hdr
+        );
+        if resume_offset > 0 {
+            req.push_str(&format!("Range: bytes={resume_offset}-\r\n"));
+        }
+        for &(k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
         stream.write_all(req.as_bytes())?;
 
         // Read until end of HTTP response headers (`\r\n\r\n`).

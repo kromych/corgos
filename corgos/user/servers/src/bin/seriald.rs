@@ -46,7 +46,7 @@ use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS,
     SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF,
     SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
-    WAKE_VT_BASE_BIT,
+    WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
@@ -1083,6 +1083,7 @@ struct VtChannel {
     canonical: bool,
     echo: bool,
     sigint_pending: bool,
+    sigtstp_pending: bool,
     line_edit: VecDeque<u8>,
     ready_rx: VecDeque<u8>,
     pending_reads: VecDeque<PendingRead>,
@@ -1095,6 +1096,7 @@ impl VtChannel {
             canonical: true,
             echo: true,
             sigint_pending: false,
+            sigtstp_pending: false,
             line_edit: VecDeque::new(),
             ready_rx: VecDeque::new(),
             pending_reads: VecDeque::new(),
@@ -1129,6 +1131,18 @@ impl VtChannel {
                 enqueue_tx_buf(tx_q, b"^C\n");
                 if let Some(vt) = mirror_vt {
                     let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"^C\n");
+                }
+            }
+            return;
+        }
+        if b == 0x1A {
+            // Ctrl-Z in canonical mode: discard partial line and signal foreground SIGTSTP.
+            self.line_edit.clear();
+            self.sigtstp_pending = true;
+            if self.echo {
+                enqueue_tx_buf(tx_q, b"^Z\n");
+                if let Some(vt) = mirror_vt {
+                    let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"^Z\n");
                 }
             }
             return;
@@ -1324,6 +1338,14 @@ impl TtyMux {
                     sigint_mask |= 1u64 << WAKE_SIGINT_SEC_BIT;
                 } else {
                     sigint_mask |= 1u64 << (WAKE_SIGINT_VT_BASE_BIT + vt as u32);
+                }
+            }
+            if ch.sigtstp_pending {
+                ch.sigtstp_pending = false;
+                if self.is_secondary {
+                    sigint_mask |= 1u64 << WAKE_SIGTSTP_SEC_BIT;
+                } else {
+                    sigint_mask |= 1u64 << (WAKE_SIGTSTP_VT_BASE_BIT + vt as u32);
                 }
             }
         }

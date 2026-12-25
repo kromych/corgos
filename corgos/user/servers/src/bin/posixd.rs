@@ -35,7 +35,8 @@ use corgos_servers::posix_state::{
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_NET_EP,
-    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_VT_BASE_BIT,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
+    WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::{sys, uprintln};
 
@@ -212,7 +213,10 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         }
         x if x == PosixOp::WaitPid as u64 => {
             let target = msg.words[0] as i64 as i32;
-            let nohang = (msg.words[1] & 1) != 0;
+            let options = msg.words[1] as i32;
+            let nohang = (options & WNOHANG) != 0;
+            let want_stopped = (options & WUNTRACED) != 0;
+            let want_cont = (options & WCONTINUED) != 0;
             let zombie = st
                 .procs
                 .values()
@@ -226,6 +230,44 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 }
                 reply.words[0] = zpid as u64;
                 reply.words[1] = zst as u64;
+            } else if let Some((spid, ssig)) = if want_stopped {
+                st.procs
+                    .values()
+                    .find(|p| {
+                        p.ppid == pid
+                            && !p.exited
+                            && p.stopped
+                            && !p.stop_reported
+                            && (target == -1 || p.pid as i32 == target)
+                    })
+                    .map(|p| (p.pid, p.stop_sig))
+            } else {
+                None
+            } {
+                if let Some(p) = st.procs.get_mut(&spid) {
+                    p.stop_reported = true;
+                }
+                reply.words[0] = spid as u64;
+                reply.words[1] = make_stopped_status(ssig) as u64;
+            } else if let Some(cpid) = if want_cont {
+                st.procs
+                    .values()
+                    .find(|p| {
+                        p.ppid == pid
+                            && !p.exited
+                            && !p.stopped
+                            && !p.cont_reported
+                            && (target == -1 || p.pid as i32 == target)
+                    })
+                    .map(|p| p.pid)
+            } else {
+                None
+            } {
+                if let Some(p) = st.procs.get_mut(&cpid) {
+                    p.cont_reported = true;
+                }
+                reply.words[0] = cpid as u64;
+                reply.words[1] = WCONTINUED_STATUS as u64;
             } else {
                 let has_children = st
                     .procs
@@ -238,11 +280,21 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 } else if let Some(parent) = st.procs.get_mut(&pid) {
                     parent.waiters.push(PendingWaitPid {
                         target_pid: target,
+                        options,
                         reply_cap,
                         linux_status_out: None,
                     });
                     deferred = true;
                 }
+            }
+        }
+        x if x == PosixOp::SetFgPid as u64 => {
+            let fg_pid = msg.words[0] as u32;
+            if let Some(p) = st.procs.get_mut(&pid) {
+                p.fg_pid = fg_pid;
+                reply.words[0] = 0;
+            } else {
+                reply.words[0] = (-ESRCH as i64) as u64;
             }
         }
         x if x == PosixOp::Kill as u64 => {
@@ -255,6 +307,8 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             for p in st.procs.values() {
                 let state = if p.exited {
                     "Z"
+                } else if p.stopped {
+                    "T"
                 } else if !p.waiters.is_empty() {
                     "S"
                 } else {
@@ -271,6 +325,15 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::GetCwd as u64 => {
             let cwd = st.procs.get(&pid).map_or("/", |p| p.cwd.as_str()).as_bytes().to_vec();
             reply.words[0] = st.write_client_bytes(shm0, &cwd) as u64;
+        }
+        x if x == PosixOp::GetHostname as u64 => {
+            let host = st.hostname.as_bytes().to_vec();
+            reply.words[0] = st.write_client_bytes(shm0, &host) as u64;
+        }
+        x if x == PosixOp::SetHostname as u64 => {
+            let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
+            let name = core::str::from_utf8(&raw).unwrap_or("");
+            reply.words[0] = (st.set_hostname(pid, name) as i64) as u64;
         }
         x if x == PosixOp::Chdir as u64 => {
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -319,6 +382,10 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 "/dev/tty9" => Ok(FdKind::SerialTty(9)),
                 "/dev/null" => Ok(FdKind::NullDev),
                 "/dev/zero" => Ok(FdKind::ZeroDev),
+                "/proc/sys/kernel/hostname" => Ok(FdKind::VirtualFile {
+                    content: format!("{}\n", st.hostname).into_bytes(),
+                    offset: 0,
+                }),
                 _ => match st.vfs_call(PosixOp::Open, &norm, flags as u64, mode as u64) {
                     Ok(r) if (r.words[0] as i64) >= 0 => Ok(st.alloc_vfs_file(norm, flags)),
                     Ok(r) => Err(r.words[0] as i64 as i32),
@@ -936,6 +1003,33 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         x if x == PosixOp::NetInfo as u64 => {
             reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
         }
+        x if x == PosixOp::NetDdnsAnnounce as u64 => {
+            reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+        }
+        x if x == PosixOp::NetCtl as u64 => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+            }
+        }
+        x if x == PosixOp::NetCapOpen as u64 => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+            }
+            if msg.cap_count > 1 && msg.caps[1] != 0 {
+                let _ = sys::cap_delete(msg.caps[1]);
+            }
+        }
+        x if x == PosixOp::NetCapClose as u64 => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+            }
+        }
         x if x == PosixOp::NetPing as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
             if jid != 0 && !st.jails.check_net_egress(jid, FILTER_PROTO_ICMP, msg.words[0] as u32, 0) {
@@ -1165,10 +1259,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let info = sys::sysinfo().unwrap_or_default();
     let linux_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posixd linux_ep");
     let mut state = PosixState::new(info.cpu_count, linux_ep);
+    state.init_hostname();
     uprintln!(
-        "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs)",
+        "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs, host={})",
         cfg.target_cpu,
-        info.cpu_count
+        info.cpu_count,
+        state.hostname
     );
 
     let mut wait_items = [
@@ -1215,6 +1311,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let active_tty = tty_for_vt(state.active_vt);
             let shell_pid = state.vt_shell_pids[state.active_vt as usize];
             state.kill_tty_foreground(active_tty, shell_pid, SIGINT);
+        }
+        for vt in 0..NUM_VTS {
+            if (wait_items[0].triggered_badge & (1u64 << (WAKE_SIGTSTP_VT_BASE_BIT + vt as u32))) != 0
+            {
+                let tty = tty_for_vt(vt as u8);
+                let shell_pid = state.vt_shell_pids[vt];
+                state.kill_tty_foreground(tty, shell_pid, SIGTSTP);
+            }
+        }
+        if (wait_items[0].triggered_badge & (1u64 << WAKE_SIGTSTP_SEC_BIT)) != 0 {
+            let shell_pid = state.secondary_shell_pid;
+            state.kill_tty_foreground(1, shell_pid, SIGTSTP);
         }
         let mut wake_mask = 0u32;
         if (wait_items[0].triggered_badge & 1) != 0 {

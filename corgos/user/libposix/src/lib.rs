@@ -178,6 +178,46 @@ pub fn getcwd() -> String {
     })
 }
 
+pub fn gethostname() -> String {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::GetHostname);
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
+            return String::from("corgos");
+        };
+        let n = (rep.words[0] as usize).min(64);
+        let s = core::str::from_utf8(&shm.bytes[..n]).unwrap_or("corgos");
+        if s.is_empty() {
+            String::from("corgos")
+        } else {
+            String::from(s)
+        }
+    })
+}
+
+pub fn sethostname(name: &str) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(name);
+        let mut req = posix_msg(PosixOp::SetHostname);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+pub fn set_fg_pid(fg_pid: u32) -> i32 {
+    let mut req = posix_msg(PosixOp::SetFgPid);
+    req.words[0] = fg_pid as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn net_ddns_announce() -> i32 {
+    let req = posix_msg(PosixOp::NetDdnsAnnounce);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
 pub fn chdir(path: &str) -> i32 {
     with_shm(|shm| {
         let n = shm.write_path(path);
@@ -968,6 +1008,57 @@ pub fn jail_kill(name_or_id: &str, sig: i32) -> i32 {
         req.cap_count = 1;
         sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
     })
+}
+
+pub fn net_ctl(cmd: &str) -> Result<String, i32> {
+    with_shm(|shm| {
+        let n = shm.write_bytes(cmd.as_bytes());
+        let mut req = posix_msg(PosixOp::NetCtl);
+        req.words[0] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rv = rep.words[0] as i64;
+        if rv < 0 {
+            Err(rv as i32)
+        } else {
+            let len = (rv as usize).min(SHM_BYTES);
+            Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
+        }
+    })
+}
+
+pub fn net_cap_open(
+    ring_cap: CapId,
+    notif_cap: CapId,
+    filter_w0: u64,
+    filter_w1: u64,
+) -> Result<u32, i32> {
+    let mut req = posix_msg(PosixOp::NetCapOpen);
+    req.words[0] = filter_w0;
+    req.words[1] = filter_w1;
+    req.caps[0] = ring_cap;
+    req.caps[1] = notif_cap;
+    req.cap_count = 2;
+    let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    let rv = rep.words[0] as i64;
+    if rv < 0 {
+        Err(rv as i32)
+    } else {
+        Ok(rv as u32)
+    }
+}
+
+pub fn net_cap_close(cap_id: u32) -> Result<(u64, u64, u64), i32> {
+    let mut req = posix_msg(PosixOp::NetCapClose);
+    req.words[0] = cap_id as u64;
+    let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    let rv = rep.words[0] as i64;
+    if rv < 0 {
+        Err(rv as i32)
+    } else {
+        Ok((rep.words[1], rep.words[2], rep.words[3]))
+    }
 }
 
 pub fn nanosleep(ns: u64) {

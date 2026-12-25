@@ -369,7 +369,10 @@ pub fn handle_linux_wait4(
     options: u64,
     reply_cap: CapId,
 ) -> Option<i64> {
-    let nohang = (options & 1) != 0;
+    let opts = options as i32;
+    let nohang = (opts & WNOHANG) != 0;
+    let want_stopped = (opts & WUNTRACED) != 0;
+    let want_cont = (opts & WCONTINUED) != 0;
     let zombie = st
         .procs
         .values()
@@ -385,6 +388,49 @@ pub fn handle_linux_wait4(
             let _ = sys::vm_write(aspace, status_va, &zst.to_le_bytes());
         }
         Some(zpid as i64)
+    } else if let Some((spid, ssig)) = if want_stopped {
+        st.procs
+            .values()
+            .find(|p| {
+                p.ppid == pid
+                    && !p.exited
+                    && p.stopped
+                    && !p.stop_reported
+                    && (target <= 0 || p.pid as i32 == target)
+            })
+            .map(|p| (p.pid, p.stop_sig))
+    } else {
+        None
+    } {
+        if let Some(p) = st.procs.get_mut(&spid) {
+            p.stop_reported = true;
+        }
+        let wst = make_stopped_status(ssig);
+        if status_va != 0 && aspace != 0 {
+            let _ = sys::vm_write(aspace, status_va, &wst.to_le_bytes());
+        }
+        Some(spid as i64)
+    } else if let Some(cpid) = if want_cont {
+        st.procs
+            .values()
+            .find(|p| {
+                p.ppid == pid
+                    && !p.exited
+                    && !p.stopped
+                    && !p.cont_reported
+                    && (target <= 0 || p.pid as i32 == target)
+            })
+            .map(|p| p.pid)
+    } else {
+        None
+    } {
+        if let Some(p) = st.procs.get_mut(&cpid) {
+            p.cont_reported = true;
+        }
+        if status_va != 0 && aspace != 0 {
+            let _ = sys::vm_write(aspace, status_va, &WCONTINUED_STATUS.to_le_bytes());
+        }
+        Some(cpid as i64)
     } else {
         let has_children = st
             .procs
@@ -398,6 +444,7 @@ pub fn handle_linux_wait4(
             if let Some(parent) = st.procs.get_mut(&pid) {
                 parent.waiters.push(PendingWaitPid {
                     target_pid: if target <= 0 { -1 } else { target },
+                    options: opts,
                     reply_cap,
                     linux_status_out: if status_va != 0 {
                         Some((aspace, status_va))
@@ -603,7 +650,7 @@ pub fn handle_linux_proc_misc(
             Some((sys::clock_ns() / 10_000_000) as i64)
         }
         LinuxSyscall::Uname => {
-            let uts = build_linux_utsname(arch);
+            let uts = build_linux_utsname_with_host(arch, &st.hostname);
             // SAFETY: `LinuxUtsname` is `#[repr(C)]` plain byte arrays with no padding.
             let bytes = unsafe {
                 core::slice::from_raw_parts(
@@ -615,6 +662,22 @@ pub fn handle_linux_proc_misc(
                 Some(0)
             } else {
                 Some(-EFAULT as i64)
+            }
+        }
+        LinuxSyscall::SetHostName => {
+            let len = (a1 as usize).min(64);
+            let mut buf = vec![0u8; len];
+            if a0 == 0 || (len > 0 && sys::vm_read(aspace, a0, &mut buf).is_err()) {
+                return Some(-EFAULT as i64);
+            }
+            let name = core::str::from_utf8(&buf).unwrap_or("").trim_end_matches('\0');
+            Some(st.set_hostname(pid, name) as i64)
+        }
+        LinuxSyscall::SetDomainName => {
+            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+                Some(-EPERM as i64)
+            } else {
+                Some(0)
             }
         }
         LinuxSyscall::ArchPrctl => {

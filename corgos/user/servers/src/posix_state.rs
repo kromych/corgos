@@ -130,6 +130,11 @@ impl Pipe {
         let avail = PIPE_BUF_CAP.saturating_sub(self.buf.len());
         let n = src.len().min(avail);
         if n > 0 {
+            // Jump directly to `PIPE_BUF_CAP` on bulk writes (>= 16 KiB) to avoid repeated
+            // geometric `VecDeque` reallocations while keeping small command pipes tiny.
+            if n >= 16384 && self.buf.capacity() < PIPE_BUF_CAP {
+                self.buf.reserve_exact(PIPE_BUF_CAP - self.buf.len());
+            }
             self.buf.extend(&src[..n]);
         }
         n
@@ -163,8 +168,9 @@ pub struct SocketMeta {
 
 pub struct PendingWaitPid {
     pub target_pid: i32,
+    pub options: i32,
     pub reply_cap: CapId,
-    /// When set, write Linux `wstatus` (i32) into `(aspace_cap, status_va)` upon child exit.
+    /// When set, write Linux `wstatus` (i32) into `(aspace_cap, status_va)` upon child state change.
     pub linux_status_out: Option<(CapId, u64)>,
 }
 
@@ -238,6 +244,12 @@ pub struct PosixProc {
     pub jail_root: Option<String>,
     pub exited: bool,
     pub exit_status: i32,
+    pub stopped: bool,
+    pub stop_sig: i32,
+    pub stop_reported: bool,
+    pub cont_reported: bool,
+    /// Current foreground job leader PID owned by this interactive shell (`0` = none).
+    pub fg_pid: u32,
     pub pending_signals: u64,
     pub sigchld_handled: bool,
     pub fds: Vec<Option<FdKind>>,
@@ -288,6 +300,11 @@ impl PosixProc {
             jail_root: None,
             exited: false,
             exit_status: 0,
+            stopped: false,
+            stop_sig: 0,
+            stop_reported: true,
+            cont_reported: true,
+            fg_pid: 0,
             pending_signals: 0,
             sigchld_handled: false,
             fds,
@@ -446,6 +463,8 @@ pub struct PosixState {
     pub vt_shell_pids: [u32; NUM_VTS],
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
     pub secondary_shell_pid: u32,
+    /// System hostname (`gethostname` / `sethostname` / `/etc/hostname` / mDNS / DHCP Option 12).
+    pub hostname: String,
 }
 
 impl PosixState {
@@ -502,7 +521,65 @@ impl PosixState {
             active_vt: 0,
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
+            hostname: String::from("corgos"),
         }
+    }
+
+    /// Load persisted `/etc/hostname` from `vfsd` (if present and valid RFC 1123) and push
+    /// the active hostname to `netd` for DHCPv4 Option 12 and mDNS `<hostname>.local`.
+    pub fn init_hostname(&mut self) {
+        if let Ok(rep) = self.vfs_call(PosixOp::Read, "/etc/hostname", 0, 128) {
+            let n = rep.words[0] as i64;
+            if n > 0 {
+                let raw = self.read_shm_data((n as usize).min(128));
+                if let Ok(s) = core::str::from_utf8(raw) {
+                    let first = s.lines().next().unwrap_or("").trim();
+                    if validate_hostname(first) {
+                        self.hostname = String::from(first);
+                    }
+                }
+            }
+        }
+        self.sync_hostname_to_netd();
+    }
+
+    /// Forward `self.hostname` to `netd` so DHCP Option 12 and mDNS stay synchronized.
+    pub fn sync_hostname_to_netd(&self) {
+        let len = self.write_shm_path(self.hostname.as_bytes());
+        let mut req = IpcMsg {
+            tag: PosixOp::NetSetHostname as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = len as u64;
+        req.caps[0] = self.shm_path;
+        req.cap_count = 1;
+        let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
+    }
+
+    /// Validate, apply, persist (`/etc/hostname`), and broadcast a new system hostname.
+    pub fn set_hostname(&mut self, caller_pid: u32, raw_name: &str) -> i32 {
+        if caller_pid != 0 && self.procs.get(&caller_pid).is_some_and(|p| p.jail_id != 0) {
+            return -EPERM;
+        }
+        let name = raw_name.trim();
+        if !validate_hostname(name) {
+            return -EINVAL;
+        }
+        self.hostname = String::from(name);
+        // Persist to `/etc/hostname` (best effort if rootfs is read-only).
+        let _ = self.vfs_call(PosixOp::Mkdir, "/etc", 0o755, 0);
+        let open_flags = (O_WRONLY | O_CREAT | O_TRUNC) as u64;
+        if let Ok(r) = self.vfs_call(PosixOp::Open, "/etc/hostname", open_flags, 0o644) {
+            if (r.words[0] as i64) >= 0 {
+                let mut line = String::with_capacity(name.len() + 1);
+                line.push_str(name);
+                line.push('\n');
+                let n = self.write_shm_data(line.as_bytes());
+                let _ = self.vfs_call(PosixOp::Write, "/etc/hostname", 0, n as u64);
+            }
+        }
+        self.sync_hostname_to_netd();
+        0
     }
 
     /// Ensure an interactive `/bin/sh` is running on primary virtual console `vt` (`0..NUM_VTS`).
@@ -2003,6 +2080,50 @@ impl PosixState {
         if sig == 0 {
             return 0;
         }
+        if sig == SIGSTOP || sig == SIGTSTP {
+            if target_pid <= 1 {
+                return -EPERM;
+            }
+            let (as_cap_opt, was_stopped) = match self.procs.get_mut(&target_pid) {
+                Some(p) if !p.exited => {
+                    let prev = p.stopped;
+                    p.stopped = true;
+                    p.stop_sig = sig;
+                    p.stop_reported = false;
+                    p.pending_signals |= 1u64 << ((sig as u32) & 63);
+                    (p.aspace_cap, prev)
+                }
+                _ => return -ESRCH,
+            };
+            if let Some(as_cap) = as_cap_opt {
+                let _ = sys::aspace_stop(as_cap);
+            }
+            if !was_stopped {
+                self.notify_parent_state_change(target_pid, make_stopped_status(sig), false);
+            }
+            return 0;
+        }
+        if sig == SIGCONT {
+            let (as_cap_opt, was_stopped) = match self.procs.get_mut(&target_pid) {
+                Some(p) if !p.exited => {
+                    let prev = p.stopped;
+                    p.stopped = false;
+                    p.stop_sig = 0;
+                    p.stop_reported = true;
+                    p.cont_reported = !prev;
+                    p.pending_signals |= 1u64 << ((sig as u32) & 63);
+                    (p.aspace_cap, prev)
+                }
+                _ => return -ESRCH,
+            };
+            if let Some(as_cap) = as_cap_opt {
+                let _ = sys::aspace_continue(as_cap);
+            }
+            if was_stopped {
+                self.notify_parent_state_change(target_pid, WCONTINUED_STATUS, true);
+            }
+            return 0;
+        }
         let is_fatal = sig != SIGCHLD;
         if is_fatal && target_pid <= 1 {
             return -EPERM;
@@ -2064,7 +2185,13 @@ impl PosixState {
         let mut victims = BTreeSet::new();
         if eff_shell != 0 {
             if let Some(sh) = self.procs.get(&eff_shell) {
-                if !sh.waiters.is_empty() {
+                if sh.fg_pid > 1
+                    && sh.fg_pid != eff_shell
+                    && self.procs.get(&sh.fg_pid).is_some_and(|p| !p.exited)
+                {
+                    victims.insert(sh.fg_pid);
+                }
+                if victims.is_empty() && !sh.waiters.is_empty() {
                     let mut wait_any = false;
                     for w in &sh.waiters {
                         if w.target_pid > 0 {
@@ -2085,10 +2212,10 @@ impl PosixState {
                     }
                 }
             }
-        }
-        if victims.is_empty() {
+        } else {
+            // No shell registered on this TTY: fall back to direct TTY-attached processes.
             for p in self.procs.values() {
-                if p.pid > 1 && p.pid != eff_shell && !p.exited && proc_on_tty(p) {
+                if p.pid > 1 && !p.exited && proc_on_tty(p) {
                     victims.insert(p.pid);
                 }
             }
@@ -2136,13 +2263,56 @@ impl PosixState {
 
         let mut ordered: Vec<u32> = victims.into_iter().collect();
         ordered.sort_unstable_by(|a, b| b.cmp(a));
+        let reason = if sig == SIGTSTP { "Ctrl+Z" } else { "Ctrl+C" };
         let mut killed = 0usize;
         for vpid in ordered {
-            if self.kill_process_with_reason(0, vpid, sig, "Ctrl+C") == 0 {
+            if self.kill_process_with_reason(0, vpid, sig, reason) == 0 {
                 killed += 1;
             }
         }
         killed
+    }
+
+    /// Wake a parent `waitpid`/`wait4` waiter registered with `WUNTRACED` or `WCONTINUED`
+    /// when `child_pid` stops (`SIGSTOP`/`SIGTSTP`) or resumes (`SIGCONT`).
+    pub fn notify_parent_state_change(&mut self, child_pid: u32, status: i32, is_cont: bool) {
+        let ppid = match self.procs.get(&child_pid) {
+            Some(p) => p.ppid,
+            None => return,
+        };
+        let req_flag = if is_cont { WCONTINUED } else { WUNTRACED };
+        let delivered = if let Some(parent) = self.procs.get_mut(&ppid) {
+            parent.pending_signals |= 1u64 << (SIGCHLD as u32);
+            if let Some(pos) = parent.waiters.iter().position(|w| {
+                (w.target_pid == -1 || w.target_pid == child_pid as i32)
+                    && (w.options & req_flag) != 0
+            }) {
+                let waiter = parent.waiters.remove(pos);
+                if let Some((aspace, st_va)) = waiter.linux_status_out {
+                    if aspace != 0 && st_va != 0 {
+                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
+                    }
+                }
+                let mut rep = IpcMsg::default();
+                rep.words[0] = child_pid as u64;
+                rep.words[1] = status as u64;
+                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if delivered {
+            if let Some(child) = self.procs.get_mut(&child_pid) {
+                if is_cont {
+                    child.cont_reported = true;
+                } else {
+                    child.stop_reported = true;
+                }
+            }
+        }
     }
 
     /// Deliver POSIX signal `sig` to all live processes confined to the jail identified by
