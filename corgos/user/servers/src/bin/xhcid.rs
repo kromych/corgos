@@ -25,16 +25,16 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
-use corgos_abi::input::InputEvent;
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_DELETE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1,
-    SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
-    SLOT_SVC_EP,
+    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_CON_INPUT_NOTIF,
+    SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM,
+    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP,
 };
 use corgos_usb::descriptors::{
     decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
@@ -157,6 +157,8 @@ struct XhciHost {
     hid_intr_dma: DmaSlice,
     next_hid_buf_slot: usize,
     input_ring: Option<InputShmRing>,
+    has_con_input: bool,
+    has_vfs: bool,
     pending: VecDeque<XhciEvent>,
     nic: Option<UsbNicRuntime>,
     root_port_done: [bool; 32],
@@ -710,7 +712,8 @@ impl XhciHost {
         let mut keep = VecDeque::with_capacity(self.pending.len());
         let mut rearm = Vec::new();
         let mut events: Vec<InputEvent> = Vec::new();
-        let mut pushed_any = false;
+        let mut pushed_gfx = false;
+        let mut pushed_con = false;
         let gfx_active = self.input_ring.is_some_and(|r| r.is_gfx_active());
 
         while let Some(ev) = self.pending.pop_front() {
@@ -746,11 +749,30 @@ impl XhciHost {
                                     decode_hid_report_id_mouse(report, &mut events)
                                 }
                             }
-                            if gfx_active {
-                                if let Some(ring) = self.input_ring {
+                            for &ie in &events {
+                                if ie.kind == INPUT_KEY
+                                    && ie.is_pressed()
+                                    && ie.code == KEY_DELETE
+                                    && ie.ctrl()
+                                    && ie.alt()
+                                {
+                                    emergency_sync_and_reboot(self.has_vfs);
+                                }
+                            }
+                            if let Some(ring) = self.input_ring {
+                                if gfx_active {
                                     for &ie in &events {
                                         if ring.push(ie) {
-                                            pushed_any = true;
+                                            pushed_gfx = true;
+                                        }
+                                    }
+                                } else if self.has_con_input {
+                                    for &ie in &events {
+                                        if ie.kind == INPUT_KEY
+                                            && ie.is_pressed()
+                                            && ring.push_console(ie)
+                                        {
+                                            pushed_con = true;
                                         }
                                     }
                                 }
@@ -769,8 +791,11 @@ impl XhciHost {
         for idx in rearm {
             self.arm_hid_intr(idx);
         }
-        if pushed_any {
+        if pushed_gfx {
             let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
+        }
+        if pushed_con {
+            let _ = sys::notify_signal(SLOT_CON_INPUT_NOTIF, 1);
         }
     }
 
@@ -1771,6 +1796,8 @@ fn init_single_controller(
     irq_cap: CapId,
     target_cpu: u32,
     input_ring: Option<InputShmRing>,
+    has_con_input: bool,
+    has_vfs: bool,
 ) -> Option<XhciHost> {
     if bar_phys == 0 {
         return None;
@@ -1846,6 +1873,8 @@ fn init_single_controller(
         hid_intr_dma,
         next_hid_buf_slot: 0,
         input_ring,
+        has_con_input,
+        has_vfs,
         pending: VecDeque::new(),
         nic: None,
         root_port_done: [false; 32],
@@ -2087,6 +2116,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         None
     };
 
+    let has_con_input = (cfg.hw_present & 16) != 0;
+    let has_vfs = (cfg.hw_present & 2) != 0;
     let mut hosts: Vec<XhciHost> = Vec::new();
     if let Some(h0) = init_single_controller(
         1,
@@ -2097,6 +2128,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         SLOT_HW_IRQ,
         cfg.target_cpu,
         input_ring_opt,
+        has_con_input,
+        has_vfs,
     ) {
         hosts.push(h0);
     }
@@ -2111,6 +2144,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             SLOT_HW_IRQ1,
             cfg.target_cpu,
             input_ring_opt,
+            has_con_input,
+            has_vfs,
         ) {
             hosts.push(h1);
         }

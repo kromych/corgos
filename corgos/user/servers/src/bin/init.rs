@@ -33,7 +33,7 @@ use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_
 use corgos_servers::{
     ServerBootConfig, SERVER_CFG_MAGIC, SLOT_AUX_IRQ, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_FB_MMIO,
     SLOT_GFX_EP, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1, SLOT_INPUT_NOTIF,
-    SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    SLOT_INPUT_SHM, SLOT_CON_INPUT_NOTIF, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
     SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF,
     SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
     SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
@@ -605,6 +605,13 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let posix_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posix ep");
     let gfx_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("gfx ep");
     let (input_shm, input_sig, input_wait) = alloc_input_shm_channel();
+    let con_input_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("con input notif");
+    let con_input_sig =
+        sys::cap_derive(con_input_notif, CapRights::SIGNAL | CapRights::GRANT, 0)
+            .expect("con input sig");
+    let con_input_wait =
+        sys::cap_derive(con_input_notif, CapRights::WAIT | CapRights::GRANT, 0)
+            .expect("con input wait");
     let wake_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("wake notif");
     let wake_sig =
         sys::cap_derive(wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0).expect("wake sig");
@@ -692,7 +699,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         };
         (c, h, ic, aux_ic)
     };
-    serial_cfg.hw_present |= 4;
+    serial_cfg.hw_present |= 4 | 16 | 32;
+    let vfs_serial =
+        sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs serial send");
     let mut serial0_caps = vec![
         (serial_ep, SLOT_SVC_EP),
         (serial_hw, SLOT_HW_REG),
@@ -701,6 +710,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         (CAP_PERF_READER, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_sig, SLOT_INPUT_NOTIF),
+        (con_input_wait, SLOT_CON_INPUT_NOTIF),
+        (vfs_serial, SLOT_VFS_EP),
     ];
     if serial_aux_irq != 0 {
         serial0_caps.push((serial_aux_irq, SLOT_AUX_IRQ));
@@ -1204,7 +1215,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
             target_cpu: xhci_cpu,
-            hw_present: 1 | 2 | 8,
+            hw_present: 1 | 2 | 8 | 16,
             bar_phys: bar0,
             bar_size,
             use_msix: if msi_used { 1 } else { 0 },
@@ -1220,6 +1231,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (tx_wait, SLOT_NIC0_TX_NOTIF),
             (input_shm, SLOT_INPUT_SHM),
             (input_sig, SLOT_INPUT_NOTIF),
+            (con_input_sig, SLOT_CON_INPUT_NOTIF),
         ];
         if let Some(xd1) = hw.xhci_devs[1] {
             let (irq1, msi1_used) = setup_xhci_irq(&xd1, MSI_IRQ_XHCI1);
@@ -1269,12 +1281,15 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
     //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
     let gfx_cpu = 2 % n_cpus;
-    let mut gfx_hw_present = 8u32; // InputShmRing attached
+    let mut gfx_hw_present = 8u32 | 16u32; // InputShmRing + VFS sync cap attached
+    let vfs_gfx =
+        sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs gfx send");
     let mut gfx_caps = vec![
         (gfx_ep, SLOT_SVC_EP),
         (CAP_PERF_READER, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_wait, SLOT_INPUT_NOTIF),
+        (vfs_gfx, SLOT_VFS_EP),
     ];
     let mut gfx_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,

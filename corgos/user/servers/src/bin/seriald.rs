@@ -28,18 +28,19 @@ use corgos_abi::boot::{
 };
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::input::{
-    InputEvent, Ps2MouseDecoder, KEY_BS, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC,
-    KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT,
-    KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
+    InputEvent, Ps2MouseDecoder, INPUT_KEY, KEY_BS, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
+    KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
 };
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS, SLOT_AUX_IRQ, SLOT_HW_IRQ,
-    SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
-    WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_VT_BASE_BIT,
+    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS,
+    SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF,
+    SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
+    WAKE_VT_BASE_BIT,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
@@ -199,6 +200,7 @@ enum Ps2Event {
     None,
     Bytes(usize),
     SwitchVt(usize),
+    CtrlAltDel,
 }
 
 struct Ps2KbdState {
@@ -290,6 +292,9 @@ impl Ps2KbdState {
             return Ps2Event::SwitchVt((code - 0x02) as usize);
         }
         if ext {
+            if code == 0x53 && self.ctrl() && self.alt() {
+                return Ps2Event::CtrlAltDel;
+            }
             let seq: &[u8] = match code {
                 0x48 => b"\x1b[A",  // Up
                 0x50 => b"\x1b[B",  // Down
@@ -509,6 +514,8 @@ struct SerialHw {
     ps2: Ps2KbdState,
     ps2_mouse: Ps2MouseDecoder,
     aux_irq_enabled: bool,
+    has_vfs: bool,
+    has_con_input: bool,
     input_ring: Option<InputShmRing>,
 }
 
@@ -589,6 +596,8 @@ impl SerialHw {
             ps2: Ps2KbdState::new(),
             ps2_mouse: Ps2MouseDecoder::new(),
             aux_irq_enabled,
+            has_vfs: (cfg.hw_present & 32) != 0,
+            has_con_input: (cfg.hw_present & 16) != 0,
             input_ring,
         }
     }
@@ -689,6 +698,14 @@ impl SerialHw {
                 }
                 if gfx_mode {
                     if let Some(ev) = self.ps2.decode_input(sc) {
+                        if ev.kind == INPUT_KEY
+                            && ev.is_pressed()
+                            && ev.code == KEY_DELETE
+                            && ev.ctrl()
+                            && ev.alt()
+                        {
+                            emergency_sync_and_reboot(self.has_vfs);
+                        }
                         if let Some(ring) = self.input_ring {
                             if ring.push(ev) {
                                 pushed_gfx = true;
@@ -700,6 +717,9 @@ impl SerialHw {
                 let mut decoded = [0u8; 4];
                 match self.ps2.decode(sc, &mut decoded) {
                     Ps2Event::None => {}
+                    Ps2Event::CtrlAltDel => {
+                        emergency_sync_and_reboot(self.has_vfs);
+                    }
                     Ps2Event::SwitchVt(vt) => {
                         *vt_switch = Some(vt);
                         got_any = true;
@@ -716,6 +736,61 @@ impl SerialHw {
             }
             if pushed_gfx {
                 let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
+            }
+        }
+        got_any
+    }
+
+    /// Drain console USB HID keyboard events pushed by `xhcid` when `!gfx_active`.
+    fn drain_usb_console_keys(&self, out: &mut VecDeque<u8>, vt_switch: &mut Option<usize>) -> bool {
+        let Some(ring) = self.input_ring else {
+            return false;
+        };
+        let mut got_any = false;
+        while let Some(ev) = ring.pop_console() {
+            if ev.kind != INPUT_KEY || !ev.is_pressed() {
+                continue;
+            }
+            if ev.code == KEY_DELETE && ev.ctrl() && ev.alt() {
+                emergency_sync_and_reboot(self.has_vfs);
+            }
+            let ascii = ev.ascii();
+            if ev.alt() && (b'1'..=b'9').contains(&ascii) {
+                *vt_switch = Some((ascii - b'1') as usize);
+                got_any = true;
+                continue;
+            }
+            let seq: &[u8] = match ev.code {
+                KEY_UP => b"\x1b[A",
+                KEY_DOWN => b"\x1b[B",
+                KEY_RIGHT => b"\x1b[C",
+                KEY_LEFT => b"\x1b[D",
+                KEY_HOME => b"\x1b[H",
+                KEY_END => b"\x1b[F",
+                KEY_DELETE => b"\x1b[3~",
+                KEY_ENTER => b"\n",
+                KEY_BS => b"\x08",
+                KEY_TAB => b"\t",
+                KEY_ESC => b"\x1b",
+                _ => &[],
+            };
+            if !seq.is_empty() {
+                for &b in seq {
+                    if out.len() < UART_RX_BUF_CAP {
+                        out.push_back(b);
+                    }
+                }
+                got_any = true;
+            } else if ascii != 0 {
+                let b = if ev.ctrl() && ascii.is_ascii_alphabetic() {
+                    ascii.to_ascii_lowercase() - b'a' + 1
+                } else {
+                    ascii
+                };
+                if out.len() < UART_RX_BUF_CAP {
+                    out.push_back(b);
+                }
+                got_any = true;
             }
         }
         got_any
@@ -806,7 +881,7 @@ impl VtChannel {
         }
     }
 
-    fn feed_rx_byte(&mut self, mut b: u8, tx_q: &mut VecDeque<u8>) {
+    fn feed_rx_byte(&mut self, mut b: u8, tx_q: &mut VecDeque<u8>, mirror_vt: Option<usize>) {
         if !self.canonical {
             if self.ready_rx.len() < UART_RX_BUF_CAP {
                 self.ready_rx.push_back(b);
@@ -819,6 +894,9 @@ impl VtChannel {
             self.sigint_pending = true;
             if self.echo {
                 enqueue_tx_buf(tx_q, b"^C\n");
+                if let Some(vt) = mirror_vt {
+                    let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"^C\n");
+                }
             }
             return;
         }
@@ -828,14 +906,23 @@ impl VtChannel {
         if b == 0x7F || b == 0x08 {
             if self.line_edit.pop_back().is_some() && self.echo {
                 enqueue_tx_buf(tx_q, b"\x08 \x08");
+                if let Some(vt) = mirror_vt {
+                    let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"\x08 \x08");
+                }
             }
             return;
         }
         if self.echo {
             if b == b'\n' {
                 enqueue_tx_buf(tx_q, b"\n");
+                if let Some(vt) = mirror_vt {
+                    let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"\n");
+                }
             } else if b >= 0x20 {
                 enqueue_tx_buf(tx_q, &[b]);
+                if let Some(vt) = mirror_vt {
+                    let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, &[b]);
+                }
             }
         }
         self.line_edit.push_back(b);
@@ -895,11 +982,12 @@ struct TtyMux {
     tx_q: VecDeque<u8>,
     esc_meta_pending: bool,
     is_fb: bool,
+    mirror_fb: bool,
     is_secondary: bool,
 }
 
 impl TtyMux {
-    fn new(is_fb: bool, is_secondary: bool) -> Self {
+    fn new(is_fb: bool, mirror_fb: bool, is_secondary: bool) -> Self {
         let mut vts = Vec::with_capacity(NUM_VTS);
         for _ in 0..NUM_VTS {
             vts.push(VtChannel::new());
@@ -910,6 +998,7 @@ impl TtyMux {
             tx_q: VecDeque::new(),
             esc_meta_pending: false,
             is_fb,
+            mirror_fb,
             is_secondary,
         }
     }
@@ -924,6 +1013,9 @@ impl TtyMux {
             if self.is_fb {
                 let _ = sys::fb_console_switch_vt(CAP_PERF_READER, new_vt as u8);
             } else {
+                if self.mirror_fb {
+                    let _ = sys::fb_console_switch_vt(CAP_PERF_READER, new_vt as u8);
+                }
                 enqueue_tx_buf(&mut self.tx_q, b"\x1b[2J\x1b[H");
                 let replay: Vec<u8> = self.vts[new_vt].replay_buf.iter().copied().collect();
                 enqueue_tx_buf(&mut self.tx_q, &replay);
@@ -932,9 +1024,14 @@ impl TtyMux {
         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1u64 << (WAKE_VT_BASE_BIT + new_vt as u32));
     }
 
-    /// Process raw bytes from UART/VirtIO-Console/PS2, intercepting serial `ESC 1..9` (`Alt+1..9`)
-    /// VT switches on non-PS2 backends and routing all remaining input to `vts[active_vt]`.
+    /// Process raw bytes from UART/VirtIO-Console/PS2/USB-HID, intercepting serial `ESC 1..9`
+    /// (`Alt+1..9`) VT switches on non-PS2 backends and routing all remaining input to `vts[active_vt]`.
     fn process_raw_rx(&mut self, raw: &mut VecDeque<u8>) {
+        let mirror = if self.mirror_fb {
+            Some(self.active_vt)
+        } else {
+            None
+        };
         while let Some(b) = raw.pop_front() {
             if !self.is_fb {
                 if self.esc_meta_pending {
@@ -943,8 +1040,8 @@ impl TtyMux {
                         self.switch_vt((b - b'1') as usize);
                         continue;
                     }
-                    self.vts[self.active_vt].feed_rx_byte(0x1B, &mut self.tx_q);
-                    self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q);
+                    self.vts[self.active_vt].feed_rx_byte(0x1B, &mut self.tx_q, mirror);
+                    self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q, mirror);
                     continue;
                 }
                 if b == 0x1B {
@@ -952,7 +1049,7 @@ impl TtyMux {
                     continue;
                 }
             }
-            self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q);
+            self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q, mirror);
         }
     }
 
@@ -960,17 +1057,22 @@ impl TtyMux {
         let idx = vt.min(NUM_VTS - 1);
         if self.is_fb {
             let _ = sys::fb_console_write_vt(CAP_PERF_READER, idx as u8, src);
-        } else if mirror_debug {
-            let mut off = 0usize;
-            while off < src.len() {
-                let chunk = (src.len() - off).min(512);
-                sys::debug_write(&src[off..off + chunk]);
-                off += chunk;
-            }
         } else {
-            self.vts[idx].record_replay(src);
-            if idx == self.active_vt {
-                enqueue_tx_buf(&mut self.tx_q, src);
+            if self.mirror_fb {
+                let _ = sys::fb_console_write_vt(CAP_PERF_READER, idx as u8, src);
+            }
+            if mirror_debug {
+                let mut off = 0usize;
+                while off < src.len() {
+                    let chunk = (src.len() - off).min(512);
+                    sys::debug_write(&src[off..off + chunk]);
+                    off += chunk;
+                }
+            } else {
+                self.vts[idx].record_replay(src);
+                if idx == self.active_vt {
+                    enqueue_tx_buf(&mut self.tx_q, src);
+                }
             }
         }
     }
@@ -1011,7 +1113,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let is_secondary = (cfg.hw_present & 2) != 0;
     let mut hw = SerialHw::init(&cfg, irq_notif);
     let is_fb = cfg.serial_kind == SERIAL_GOP_FB;
-    let mut mux = TtyMux::new(is_fb, is_secondary);
+    let sys_info = sys::sysinfo().unwrap_or_default();
+    let mirror_fb = !is_fb
+        && !is_secondary
+        && sys_info.fb_phys != 0
+        && sys_info.fb_width > 0
+        && sys_info.fb_height > 0;
+    let mut mux = TtyMux::new(is_fb, mirror_fb, is_secondary);
     let mut raw_rx = VecDeque::new();
     let scratch_va = heap::reserve_va_range(4096);
 
@@ -1023,12 +1131,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         _ => "none",
     };
     uprintln!(
-        "[seriald] {} TTY online on CPU {} (kind={}, irq={}, vts={})",
+        "[seriald] {} TTY online on CPU {} (kind={}, irq={}, vts={}, fb_mirror={}, usb_kbd={})",
         backend_name,
         cfg.target_cpu,
         cfg.serial_kind,
         cfg.irq_num,
-        NUM_VTS
+        NUM_VTS,
+        mirror_fb,
+        hw.has_con_input && hw.input_ring.is_some()
     );
 
     let mut wait_items = [
@@ -1044,13 +1154,41 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 2,
             triggered_badge: 0,
         },
+        EventWaitItem {
+            cap: SLOT_CON_INPUT_NOTIF,
+            kind: 0,
+            user_data: 3,
+            triggered_badge: 0,
+        },
     ];
+    let wait_len = if hw.has_con_input && hw.input_ring.is_some() {
+        3
+    } else {
+        2
+    };
 
     signal_daemon_ready();
 
     loop {
-        if sys::event_wait(&mut wait_items, 0).is_err() {
+        for item in wait_items.iter_mut().take(wait_len) {
+            item.triggered_badge = 0;
+        }
+        if sys::event_wait(&mut wait_items[..wait_len], 0).is_err() {
             continue;
+        }
+
+        // 0. USB HID keyboard events forwarded by `xhcid` while text console is active:
+        if wait_len == 3 && wait_items[2].triggered_badge != 0 {
+            let mut vt_sw = None;
+            if hw.drain_usb_console_keys(&mut raw_rx, &mut vt_sw) {
+                mux.process_raw_rx(&mut raw_rx);
+                if let Some(target_vt) = vt_sw {
+                    hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                    mux.switch_vt(target_vt);
+                }
+                hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                mux.satisfy_and_signal(scratch_va);
+            }
         }
 
         // 1. Hardware UART / PS2 IRQ event (RX bytes, AUX mouse, VT switch, or TX FIFO empty):

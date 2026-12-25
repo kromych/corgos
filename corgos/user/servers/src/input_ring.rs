@@ -1,11 +1,13 @@
 //! Lock-free single-page shared-memory ring (`InputShmRing`) carrying hardware
 //! keyboard and pointer `InputEvent`s from `seriald` (i8042 PS/2) and `xhcid`
-//! (USB HID) to the `gfxd` Wayland compositor.
+//! (USB HID) to the `gfxd` Wayland compositor, plus a dedicated console keyboard
+//! queue routing USB HID keys from `xhcid` to `seriald` when text console is active.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use corgos_abi::input::InputEvent;
 
-pub const INPUT_RING_CAP: usize = 240;
+pub const INPUT_RING_CAP: usize = 192;
+pub const CONSOLE_RING_CAP: usize = 48;
 pub const INPUT_RING_MAGIC: u32 = 0x494E_5052; // "INPR"
 
 #[repr(C)]
@@ -17,13 +19,16 @@ struct InputRingHeader {
     gfx_active: AtomicU32,
     /// Spinlock serializing multiple producers (`seriald` + `xhcid`).
     prod_lock: AtomicU32,
-    _pad: [u32; 3],
+    con_head: AtomicU32,
+    con_tail: AtomicU32,
+    con_lock: AtomicU32,
 }
 
 #[repr(C)]
 struct InputRingLayout {
     hdr: InputRingHeader,
     slots: [InputEvent; INPUT_RING_CAP],
+    con_slots: [InputEvent; CONSOLE_RING_CAP],
 }
 
 const _: () = assert!(core::mem::size_of::<InputRingLayout>() <= 4096);
@@ -57,6 +62,9 @@ impl InputShmRing {
         layout.hdr.tail.store(0, Ordering::Relaxed);
         layout.hdr.gfx_active.store(0, Ordering::Relaxed);
         layout.hdr.prod_lock.store(0, Ordering::Relaxed);
+        layout.hdr.con_head.store(0, Ordering::Relaxed);
+        layout.hdr.con_tail.store(0, Ordering::Relaxed);
+        layout.hdr.con_lock.store(0, Ordering::Relaxed);
         layout.hdr.magic.store(INPUT_RING_MAGIC, Ordering::Release);
     }
 
@@ -133,6 +141,66 @@ impl InputShmRing {
         let ev = unsafe { core::ptr::read_volatile(&layout.slots[tail as usize]) };
         let next = (tail + 1) % (INPUT_RING_CAP as u32);
         layout.hdr.tail.store(next, Ordering::Release);
+        Some(ev)
+    }
+
+    /// Push one USB HID keyboard `InputEvent` into the text-console queue (`xhcid` -> `seriald`).
+    pub fn push_console(&self, ev: InputEvent) -> bool {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &mut *self.base };
+        if layout.hdr.magic.load(Ordering::Acquire) != INPUT_RING_MAGIC {
+            return false;
+        }
+        let mut acquired = false;
+        for _ in 0..4096 {
+            if layout
+                .hdr
+                .con_lock
+                .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !acquired {
+            return false;
+        }
+        let head = layout.hdr.con_head.load(Ordering::Relaxed);
+        let tail = layout.hdr.con_tail.load(Ordering::Acquire);
+        let next = (head + 1) % (CONSOLE_RING_CAP as u32);
+        let ok = if next != tail {
+            // SAFETY: Holding `con_lock` guarantees exclusive write access to `con_slots[head]`,
+            // which `seriald` will not read until `con_head` advances with `Release` ordering.
+            unsafe {
+                core::ptr::write_volatile(&mut layout.con_slots[head as usize], ev);
+            }
+            layout.hdr.con_head.store(next, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        layout.hdr.con_lock.store(0, Ordering::Release);
+        ok
+    }
+
+    /// Pop the oldest queued console USB HID `InputEvent` (single consumer: `seriald`).
+    pub fn pop_console(&self) -> Option<InputEvent> {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &*self.base };
+        if layout.hdr.magic.load(Ordering::Acquire) != INPUT_RING_MAGIC {
+            return None;
+        }
+        let tail = layout.hdr.con_tail.load(Ordering::Relaxed);
+        let head = layout.hdr.con_head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        // SAFETY: `tail != head` with `Acquire` ordering guarantees `con_slots[tail]` was fully written.
+        let ev = unsafe { core::ptr::read_volatile(&layout.con_slots[tail as usize]) };
+        let next = (tail + 1) % (CONSOLE_RING_CAP as u32);
+        layout.hdr.con_tail.store(next, Ordering::Release);
         Some(ev)
     }
 }

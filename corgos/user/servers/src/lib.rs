@@ -67,6 +67,24 @@ pub const SLOT_INPUT_NOTIF: CapId = 38;
 pub const SLOT_AUX_IRQ: CapId = 39;
 /// UEFI GOP linear framebuffer MMIO capability for `gfxd` scanout.
 pub const SLOT_FB_MMIO: CapId = 40;
+/// Notification capability signaling console USB HID keyboard input (`xhcid` -> `seriald`).
+pub const SLOT_CON_INPUT_NOTIF: CapId = 41;
+
+/// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
+/// platform reset via `SYS_SHUTDOWN(2)`. Invoked by `seriald`, `xhcid`, and `gfxd` on
+/// `Ctrl+Alt+Delete` so the machine can sync and reboot even if `desktop` or `posixd` is hung.
+pub fn emergency_sync_and_reboot(has_vfs: bool) -> ! {
+    let _ = libcorgo::sys::fb_console_set_suspended(corgos_abi::cap::CAP_PERF_READER, false);
+    libcorgo::uprintln!("[ctrl+alt+del] Syncing filesystems and rebooting...");
+    if has_vfs {
+        let req = IpcMsg {
+            tag: corgos_abi::posix::PosixOp::Sync as u64,
+            ..IpcMsg::default()
+        };
+        let _ = libcorgo::sys::ipc_call(SLOT_VFS_EP, &req);
+    }
+    libcorgo::sys::shutdown(2);
+}
 
 /// Notify root `/init` that this daemon finished startup and is ready to serve dependents.
 pub fn signal_daemon_ready() {
