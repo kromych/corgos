@@ -21,6 +21,6 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
     } else {
         "aarch64-v8.4"
     };
-    pprintln!("CorgOS 0.1.0 microkernel {arch} SMP ({} CPUs)", info.online_cpus);
+    pprintln!("CorgOS 0.1.0 {arch} ({} CPUs)", info.online_cpus);
     posix::exit(0);
 }

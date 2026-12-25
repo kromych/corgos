@@ -1,6 +1,6 @@
 # GPD MicroPC Bare-Metal Bringup Notes
 
-This document records the bare-metal bringup of CorgOS (`x86-64-v2`) on a GPD MicroPC, including hardware discovery, dual-boot recovery via ACPI `WDAT`, partition isolation, demand-loaded storage and network drivers (SATA AHCI, Realtek RTL8168 GbE, Intel Wireless-AC 7265 Wi-Fi), firmware quirks encountered during bringup, and live verification results.
+This document records the bare-metal bringup of CorgOS (`x86-64-v2`) on a GPD MicroPC, including hardware discovery, dual-boot recovery via ACPI `WDAT`, partition isolation, optional storage and network drivers (SATA AHCI, Realtek RTL8168 GbE, Intel Wireless-AC 7265 Wi-Fi), firmware quirks encountered during bringup, and live verification results.
 
 ## 1. Hardware Profile
 
@@ -62,14 +62,14 @@ The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `c
 - Preserved `x86-64-v3` as the default build target and ensured `llvm-objdump -d` detects zero `x86-64-v3` opcodes (`v*`, `andn`, `bextr`, `blsi`, `blsmsk`, `blsr`, `bzhi`, `mulx`, `pdep`, `pext`, `rorx`, `sarx`, `shlx`, `shrx`, `tzcnt`, `lzcnt`, `movbe`) across `boot_loader.efi`, `kernel_start`, `init`, `seriald`, `ahcid`, `rtl8168d`, `iwlwifid`, `netd`, and `sh`.
 - Verified `x86-64-v2` under QEMU with an emulated Celeron N4100 feature mask (`Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid`), passing 8/8 `posixtest` and 4/4 `stresstest`.
 
-## 5. Demand-Loaded Driver Model
+## 5. Hardware Driver Loading Model
 
 `init` scans ACPI `MCFG` PCIe ECAM buses `0..=4` and spawns device drivers strictly on demand:
 
 - **Storage (`ahcid`)**: Spawned only when a SATA AHCI controller is present and VirtIO-Blk is absent. Uses 32-bit PCI MSI (`irq=128`, routed to CPU 1 LAPIC `2`) and confines all I/O to `CorgOS-Scratch`.
 - **Ethernet (`rtl8168d`)**: Spawned only when Realtek `10ec:8168` is present and VirtIO-Net is absent. Maps BAR2 (`0xa1104000`), binds 64-bit PCI MSI (`irq=129`, CPU 2 LAPIC `4`), sets up 64-entry 64-bit RX/TX descriptor rings, and bridges raw 802.3 frames to `netd` over a lock-free 1,028 KiB shared-memory ring (`256` RX + `256` TX 2 KiB slots, `corgos/user/servers/src/nic_ring.rs`).
 - **Wi-Fi (`iwlwifid` + `corgos/wifi`)**: Spawned only when Intel `8086:095a` is present and VirtIO-Net is absent. Maps BAR0 (`0xa1200000`), binds 64-bit PCI MSI (`irq=132`, CPU 3 LAPIC `6`), loads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `vfsd` IPC, boots INIT and RUNTIME MVM API 29 firmware, replays 15 `PHY_DB` RF calibrations, scans via LMAC offload, completes 802.11 Open Auth + Assoc + WPA2-PSK 4-way handshake with `#![forbid(unsafe_code)]` software AES-CCMP (`corgos/wifi`), and bridges 802.3 frames to `netd` over `NicShmRing`.
-- **Network stack (`netd`)**: Keeps the QEMU VirtIO-Net fast path intact when VirtIO-Net is present; on bare metal, monitors `NIC0` (`rtl8168d`) and `NIC1` (`iwlwifid`) and activates `smoltcp` (DHCPv4 + DNS + SNTP + TCP/UDP/ICMP) on whichever demand-loaded driver reports link-up and a valid hardware MAC.
+- **Network stack (`netd`)**: Keeps the QEMU VirtIO-Net fast path intact when VirtIO-Net is present; on bare metal, monitors `NIC0` (`rtl8168d`) and `NIC1` (`iwlwifid`) and activates `smoltcp` (DHCPv4 + DNS + SNTP + TCP/UDP/ICMP) on whichever NIC driver reports link-up and a valid hardware MAC.
 
 ## 6. Key Quirks & Bugs Resolved During Bringup
 
@@ -99,7 +99,7 @@ The userspace SATA AHCI driver (`ahcid`) reads and CRC32-verifies the GPT via `c
 Golden verification boot on GPD MicroPC (`COM2` serial console, 2026-12-24):
 
 - **Boot & SMP**: `Booting CorgOS/x86_64-v2`, 4/4 CPUs online (`LAPIC 0, 2, 4, 6`), `7849 MiB` usable RAM, PM-Timer calibration (`0x408`: `TSC=1094400 kHz`, `LAPIC=1200 ticks/ms`), recursive page tables active, hardware ACPI `WDAT` watchdog active (`30s`).
-- **Demand-loaded drivers**:
+- **Hardware drivers**:
   - `ahcid`: CPU 1, `irq=128` (MSI), confined to GPT `CorgOS-Scratch` (`LBA 216514560..=250068991`, `16384 MiB`).
   - `rtl8168d`: CPU 2, `irq=129` (MSI), `MAC=00:9e:9f:33:00:11`, `link=down`.
   - `iwlwifid`: CPU 3, `irq=132` (MSI), `HW_REV=0x210`, `rfkill_ok=true`, `Factory MAC=f8:e4:e3:51:2d:ea`.

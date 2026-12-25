@@ -526,7 +526,7 @@ def build_media(
 
         isa = "x86-64-v2" if (arch == "x86_64" and x86_v2) else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
         (rootfs_dir / "etc" / "motd").write_text(
-            f"CorgOS Live ({arch} / {isa}) — Upper-Half Microkernel + POSIX\n", encoding="utf-8"
+            f"CorgOS Live ({arch} / {isa})\n", encoding="utf-8"
         )
         corgos_run.stage_hwdata(rootfs_dir)
         if rc_cmd is not None:

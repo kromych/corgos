@@ -1,4 +1,4 @@
-//! Concurrent model: event-driven device driver ring (VirtIO / `SQ`-`CQ`) and
+//! Concurrent model: interrupt-driven device driver ring (VirtIO / `SQ`-`CQ`) and
 //! microkernel IRQ mask / notify / `SYS_IRQ_ACK` protocol.
 //!
 //! Models concurrent interactions between:
@@ -78,7 +78,7 @@ impl FormalModel for EventDriverRingModel {
             out.push(("kernel_isr:mask_and_notify", n));
         }
 
-        // Userspace driver transitions (event-driven, no polling):
+        // Userspace driver transitions (wait on notification, no busy-polling):
         match s.pc {
             DriverPc::Submit => {
                 let mut n = s.clone();

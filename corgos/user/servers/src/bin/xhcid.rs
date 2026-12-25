@@ -1,4 +1,4 @@
-//! Demand-loaded userspace xHCI 1.2 USB Host Controller server (`xhcid`).
+//! Userspace xHCI 1.2 USB Host Controller server (`xhcid`).
 //!
 //! Drives up to two PCIe xHCI controllers (`0x0C:0x03:0x30`, e.g., Intel PCH xHCI plus
 //! Thunderbolt xHCI), enumerates root-hub ports and nested USB 2.0 / SuperSpeed external
@@ -140,7 +140,7 @@ impl XhciHost {
         self.hc.drain_events_with(false, |ev| pending.push_back(ev));
     }
 
-    /// Event-driven bounded delay that continues draining xHCI IRQs and NIC completions.
+    /// Bounded delay via `SYS_EVENT_WAIT` that continues draining xHCI IRQs and NIC completions.
     fn sleep_and_drain(&mut self, ms: u64) {
         let deadline = sys::clock_ns().saturating_add(ms * 1_000_000);
         loop {
@@ -1455,7 +1455,7 @@ fn init_single_controller(
     hc.power_on_root_ports();
 
     uprintln!(
-        "[xhcid] Event-driven xHCI 1.2 bus {} online on CPU {} (irq={}, ports={}, slots={}, ctx={}B)",
+        "[xhcid] xHCI 1.2 bus {} online on CPU {} (irq={}, ports={}, slots={}, ctx={}B)",
         bus_num,
         target_cpu,
         irq_num,

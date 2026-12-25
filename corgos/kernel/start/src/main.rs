@@ -118,7 +118,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     console::init(boot_info.serial_kind, boot_info.serial_base, console_echo);
     fbcon::init(&boot_info);
     kprintln!(
-        "\n=== CorgOS Upper-Half Microkernel ({}) ===",
+        "\nCorgOS ({})",
         if cfg!(target_arch = "x86_64") {
             if boot_info.arch == ARCH_X86_64_V2 {
                 "x86-64-v2"
@@ -216,7 +216,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         gdb::run_boot_debug_demo();
     }
 
-    // 5. Spawn root userspace server `/init` from initrd and enter event-driven scheduler.
+    // 5. Spawn root userspace server `/init` from initrd and enter the scheduler.
     boot_user::spawn_root_init(&boot_info);
     let _ = (MemRegion::ZERO, MAX_BOOT_MEM_REGIONS);
     sched::enter_idle_loop()

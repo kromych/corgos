@@ -810,7 +810,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
-    // 2b. Demand-load `nvmed` when a PCIe NVMe controller is present (read-only probe unless
+    // 2b. Spawn `nvmed` when a PCIe NVMe controller is present (read-only probe unless
     //     a GPT `CorgOS-Scratch` partition exists). Registered ahead of `Vfs` so `vfsd` can
     //     mount `CorgOS-Scratch` and serve `/dev/nvme0n1` + live `/proc/nvme` telemetry.
     let mut nvme_blk_ep: CapId = 0;
@@ -871,7 +871,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         nvme_blk_ep = nvme_ep;
     }
 
-    // 3. Register optional demand-loaded hardware drivers (`rtl8168d`, `iwlwifid`, `xhcid`).
+    // 3. Register optional PCIe/USB hardware drivers (`rtl8168d`, `iwlwifid`, `xhcid`).
     let net_cpu = 2 % n_cpus;
     let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut nic1_caps = (0 as CapId, 0 as CapId, 0 as CapId);
@@ -1346,7 +1346,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
-    // Validate DAG, start root daemons, and enter the event-driven supervision loop.
+    // Validate DAG, start root daemons, and enter the supervision loop.
     sup.validate_and_boot();
     if test_resilience {
         sup.run_resilience_self_test();

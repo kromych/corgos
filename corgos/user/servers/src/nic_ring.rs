@@ -1,5 +1,5 @@
-//! Lock-free shared-memory Ethernet frame ring between demand-loaded NIC drivers
-//! (`rtl8168d`, `iwlwifid`) and `netd` (`smoltcp`).
+//! Lock-free shared-memory Ethernet frame ring between NIC driver servers
+//! (`rtl8168d`, `iwlwifid`, `ath10kd`, `xhcid`) and `netd` (`smoltcp`).
 //!
 //! Layout over 257 contiguous 4 KiB pages (1,028 KiB):
 //! - Page 0 (`+0x0000`, 4 KiB): `NicRingHeader` (atomic MAC, link status, RX/TX indices, slot lengths)

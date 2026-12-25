@@ -1,4 +1,4 @@
-//! Event-driven RFC 4330 / RFC 5905 SNTP (NTPv4) client state machine for `netd`.
+//! RFC 4330 / RFC 5905 SNTP (NTPv4) client state machine for `netd`.
 //!
 //! Driven by `netd`'s `SYS_EVENT_WAIT` loop (on RX interrupts and timer wakeups):
 //! - Automatically synchronizes kernel `CLOCK_REALTIME` via `SLOT_CLOCK_CTRL` once
@@ -47,7 +47,7 @@ enum Phase {
     },
 }
 
-/// Asynchronous, event-driven SNTP state machine driven by `netd`.
+/// Asynchronous SNTP state machine driven by `netd`.
 pub struct SntpClient {
     phase: Phase,
     candidates: Vec<String>,

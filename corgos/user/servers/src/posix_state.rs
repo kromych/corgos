@@ -178,7 +178,7 @@ pub enum DeferredIo {
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
-    /// Event-driven blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
+    /// Blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
     PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
 }
 
@@ -580,7 +580,7 @@ impl PosixState {
         false
     }
 
-    /// Next event-driven wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
+    /// Next wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
     pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
         let mut best: Option<u64> = None;
         if self.has_timed_futexes() {
@@ -1483,7 +1483,7 @@ impl PosixState {
                 (f.path.clone(), f.offset)
             }
         };
-        // Zero-copy SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
+        // Direct SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
         let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
         match self.vfs_call_with_shm(PosixOp::Read, &path, off as u64, max_len as u64, target_shm) {
             Ok(r) if (r.words[0] as i64) >= 0 => {
@@ -1544,7 +1544,7 @@ impl PosixState {
         } else {
             None
         };
-        // Zero-copy SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
+        // Direct SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
         let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
         match self.vfs_call_with_shm(PosixOp::Write, &path, off as u64, n as u64, target_shm) {
             Ok(r) if (r.words[0] as i64) >= 0 => {

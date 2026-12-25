@@ -1,4 +1,4 @@
-//! Demand-loaded, event-driven Qualcomm Atheros QCA6174 hw3.2 (`168c:003e`) Wi-Fi driver (`ath10kd`).
+//! Qualcomm Atheros QCA6174 hw3.2 (`168c:003e`) Wi-Fi driver (`ath10kd`).
 //!
 //! Spawned by `init` only when PCIe discovery finds a QCA6174 wireless controller.
 //! Reads `/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin`, `board-2.bin` (falling back to
@@ -2168,7 +2168,7 @@ impl Ath10kHw {
     }
 }
 
-/// STA connection state machine executed over the event-driven loop.
+/// STA connection state machine driven by the main `SYS_EVENT_WAIT` loop.
 enum StaPhase {
     Scanning {
         next_scan_ns: u64,

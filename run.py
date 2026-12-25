@@ -398,7 +398,7 @@ def assemble_images(
         if app in ("sshd", "scp"):
             extract_nm_syms(user_dir / app, rootfs / "etc" / "syms" / f"{app}.syms")
     (rootfs / "etc" / "motd").write_text(
-        f"CorgOS 0.1.0 ({arch}) — Upper-Half Microkernel + POSIX\n", encoding="utf-8"
+        f"CorgOS 0.1.0 ({arch})\n", encoding="utf-8"
     )
     (rootfs / "etc" / "host_secret").write_text(
         "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"

@@ -1254,7 +1254,7 @@ fn test_concurrent_16_external_tcp_accepts_and_list_sockets() {
 #[test]
 fn test_activate_external_link_preserves_prebound_listeners() {
     // Simulate boot before Wi-Fi/NIC association: `sshd` binds and listens on 0.0.0.0:22
-    // while no hardware NIC is active yet, then a demand-loaded NIC comes up with its real MAC
+    // while no hardware NIC is active yet, then an external NIC comes up with its real MAC
     // and receives an IP address. Pre-bound listening sockets must remain intact and accept traffic.
     let mut net_srv = CorgosNetStack::new_with_dhcp(
         [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
@@ -1266,7 +1266,7 @@ fn test_activate_external_link_preserves_prebound_listeners() {
     net_srv.bind(lsid, 0, 22).unwrap();
     net_srv.listen(lsid).unwrap();
 
-    // Activate demand-loaded NIC with a different hardware MAC, drain initial DHCP Deconfigured
+    // Activate external NIC with a different hardware MAC, drain initial DHCP Deconfigured
     // event, and apply static fallback IP (simulating post-link-up IP assignment).
     let mut now = 1_000_000u64;
     net_srv.activate_external_link([0x9c, 0xb6, 0xd0, 0x90, 0x8d, 0x9b]);

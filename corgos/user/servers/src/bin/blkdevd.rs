@@ -244,7 +244,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             vq_opt = Some(vq);
         }
         uprintln!(
-            "[blkdevd] Event-driven VirtIO-Blk online on CPU {} (irq={}, capacity={} sectors / {} KiB)",
+            "[blkdevd] VirtIO-Blk online on CPU {} (irq={}, capacity={} sectors / {} KiB)",
             cfg.target_cpu,
             cfg.irq_num,
             capacity_sectors,

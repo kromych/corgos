@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end verification suite for CorgOS:
-1. Code size, function length, zero-polling, and unsafe `SAFETY:` proof checks (`tools/check_limits.py`).
+1. Code size, function length, no-polling, and unsafe `SAFETY:` proof checks (`tools/check_limits.py`).
 2. Zero Clippy warnings (`-D warnings`) across all 7 target configurations.
 3. Offline `.deb`/`.rpm` bootstrap extractor self-test (`tools/bootstrap_pkgs.py --self-test`).
 4. Host unit/integration tests and 37 machine-checked formal verification proofs.
@@ -147,7 +147,7 @@ def main() -> int:
 
     if not args.skip_static:
         run_step(
-            "1. Code Size, Function Length, Zero-Polling & 100% SAFETY Proof Gate",
+            "1. Code Size, Function Length, No-Polling & 100% SAFETY Proof Gate",
             [sys.executable, str(ROOT / "tools" / "check_limits.py")],
             required_substrings=["[PASS]", "unsafe items documented with SAFETY proofs"],
         )
@@ -226,7 +226,7 @@ def main() -> int:
             "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED",
             "[time] Realtime clock seeded from uefi-rtc:",
             "[gdb] gdbstub 0.7 ready over uart-16550a",
-            "[seriald] Event-driven VirtIO-Console DMA TTY online",
+            "[seriald] VirtIO-Console DMA TTY online",
             "[netd] DHCPv4 lease acquired:",
             "+ stack profiler (samples=",
             "[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified",
@@ -252,7 +252,7 @@ def main() -> int:
             "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED",
             "[time] Realtime clock seeded from uefi-rtc:",
             "[gdb] gdbstub 0.7 ready over uart-pl011",
-            "[seriald] Event-driven VirtIO-Console DMA TTY online",
+            "[seriald] VirtIO-Console DMA TTY online",
             "[netd] DHCPv4 lease acquired:",
             "+ stack profiler (samples=",
             "[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified",

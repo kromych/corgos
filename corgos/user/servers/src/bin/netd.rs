@@ -284,8 +284,8 @@ fn drain_rx_ring(
     got_any
 }
 
-/// Inspect demand-loaded SHM NICs (`rtl8168d` / `iwlwifid`), promote the first link-up NIC
-/// as the active `smoltcp` interface with its real hardware MAC, and ingest received frames.
+/// Inspect external SHM NICs (`rtl8168d` / `iwlwifid` / `ath10kd` / `xhcid`), promote the
+/// first link-up NIC as the active `smoltcp` interface with its MAC, and ingest frames.
 fn service_shm_nics(
     sink: &mut NetTxSink,
     stack: &mut CorgosNetStack,
@@ -311,7 +311,7 @@ fn service_shm_nics(
         if !still_up || higher_ready {
             if let Some(p) = sink.shm_nics[cur].as_ref() {
                 if !still_up {
-                    uprintln!("[netd] Demand-loaded NIC {} link down", p.name);
+                    uprintln!("[netd] NIC {} link down", p.name);
                 } else {
                     uprintln!(
                         "[netd] Switching from unconfigured {} to higher-priority link-up NIC",
@@ -330,7 +330,7 @@ fn service_shm_nics(
                 if port.ring.is_link_up() {
                     if let Some(mac) = port.ring.read_mac() {
                         uprintln!(
-                            "[netd] Activating demand-loaded {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
+                            "[netd] Activating {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
                             port.name,
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                         );
@@ -797,7 +797,7 @@ fn handle_net_ipc(
     reply
 }
 
-/// Event-driven UDP netconsole streamer backed by the kernel 64 KiB console ring buffer.
+/// UDP netconsole streamer backed by the kernel console ring buffer.
 struct NetConsoleStreamer {
     dst_ip: u32,
     dst_port: u16,
@@ -822,7 +822,7 @@ impl NetConsoleStreamer {
         let _ = stack.bind(udp_sid, 0, 6666);
         let ip = dst_ip.to_be_bytes();
         uprintln!(
-            "[netd] Event-driven UDP netconsole armed -> {}.{}.{}.{}:{}",
+            "[netd] UDP netconsole armed -> {}.{}.{}.{}:{}",
             ip[0], ip[1], ip[2], ip[3], dst_port
         );
         Some(Self {
@@ -963,7 +963,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             tx_vq_opt = Some(tx_vq);
         }
         uprintln!(
-            "[netd] Event-driven VirtIO-Net + smoltcp 0.14 online on CPU {} (irq={}, MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
+            "[netd] VirtIO-Net + smoltcp 0.14 online on CPU {} (irq={}, MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
             cfg.target_cpu,
             cfg.irq_num,
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
@@ -1024,7 +1024,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if !virtio_present {
         if shm_nic0.is_some() || shm_nic1.is_some() || shm_nic2.is_some() {
             uprintln!(
-                "[netd] smoltcp 0.14 online on CPU {} awaiting link-up from demand-loaded NIC drivers (eth={}, wifi={}, usb={})",
+                "[netd] smoltcp 0.14 online on CPU {} awaiting NIC link-up (eth={}, wifi={}, usb={})",
                 cfg.target_cpu,
                 shm_nic0.is_some(),
                 shm_nic1.is_some(),

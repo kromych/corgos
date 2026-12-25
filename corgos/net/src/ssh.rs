@@ -501,8 +501,8 @@ impl SshServerSession {
         }
     }
 
-    /// Feed incoming TCP bytes from the SSH client into the protocol engine, delivering
-    /// `SSH_MSG_CHANNEL_DATA` payloads zero-copy via `on_channel_data`.
+    /// Feed incoming TCP bytes from the SSH client into the protocol engine, passing
+    /// `SSH_MSG_CHANNEL_DATA` payload slices directly to `on_channel_data`.
     pub fn feed_rx_with<F: FnMut(u32, &[u8])>(&mut self, data: &[u8], on_channel_data: F) {
         self.feed_rx_inner(data, Some(on_channel_data));
     }

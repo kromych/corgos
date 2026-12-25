@@ -1,4 +1,4 @@
-# Dell XPS 8930 Headless Bringup Preparation (USB3 DbC + Event-Driven UDP Netconsole)
+# Dell XPS 8930 Headless Bringup Preparation (USB3 DbC + UDP Netconsole)
 
 This note documents the kernel, bootloader, and userspace infrastructure implemented and verified for bringing up CorgOS on headless x86-64-v3 desktops without legacy serial ports (such as the Dell XPS 8930).
 
@@ -14,7 +14,7 @@ This note documents the kernel, bootloader, and userspace infrastructure impleme
    - Upon host enumeration (`DCCTRL.DCR`), `xhci_dbc::write_bytes` replays retained early-boot bytes from the kernel 64 KiB `CONSOLE_RING` so the remote debug host receives logs from line 1.
    - `corgos/user/servers/src/bin/init.rs` inspects live `SysInfo::serial_kind` / `serial_base` and skips binding `xhcid` to the xHCI BAR0 owned by kernel DbC so `USBCMD.HCRST` cannot reset an active DbC session. Secondary xHCI controllers (e.g. ASMedia ASM1142 on bus 3) remain available to `xhcid`.
 
-3. **Event-Driven UDP Netconsole (Zero Polling)**
+3. **UDP Netconsole (Notification-Driven)**
    - `corgos/kernel/start/src/console.rs` mirrors all kernel, driver, and headless `seriald` output (`hw_present == 0`) into a 64 KiB `CONSOLE_RING` and signals a bound kernel `Notification` whenever bytes arrive.
    - `SYS_CONSOLE_LOG` (syscall 72, gated on `PerfReader` or `CpuControl`) exposes `console_log_read` and `console_log_bind`.
    - Configured via `netconsole = "<host-ip>:<port>"` (quoted in `corgos-boot-x86_64.ini`, default port `6666`).

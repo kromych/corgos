@@ -13,9 +13,9 @@ This document analyzes the hardware of the **Dell XPS 13 9370** (2018, Intel 8th
 | **Keyboard / Input** | Built-in PS/2-emulated i8042 keyboard (`0x60/0x64`, IRQ 1); external USB-C HID keyboards; I2C Precision Touchpad (`8086:9D60/9D61`) | **Missing** | Implement `ps2kbdd` (IRQ 1 i8042 Set 1 scancodes) and/or USB HID boot-protocol keyboard endpoint in `xhcid` |
 | **USB Host** | Intel Sunrise Point-LP xHCI (`8086:9D2F`, `00:14.0`, 64-byte contexts `CSZ=1`, scratchpad buffers) + Alpine Ridge Thunderbolt 3 xHCI | **Ready** — `xhcid` supports `CSZ=1` 64-byte contexts, scratchpads, BIOS handoff, MSI/MSI-X, USB Mass Storage SCSI/BOT, and USB NICs | Verify right-side PCH xHCI port (`00:14.0`) works without Thunderbolt firmware init; note DbC and host-mode `xhcid` cannot share the exact same xHCI controller simultaneously |
 | **Live Boot Storage** | USB-C flash drive (USB 3.1 Gen 1/2) | **Ready** — `corgos-live-x86_64.img` boots UEFI GPT ESP + mounts GPT `CorgOS-Root` ext2 directly via `xhcid` + `vfsd` | Zero-risk Phase 1 bringup without touching internal SSD |
-| **Internal Storage** | M.2 PCIe 3.0 x4 **NVMe SSD** (PCI class `01:08:02`, behind PCIe Root Port) | **Missing** (`blkdevd` VirtIO-Blk and `ahcid` SATA only) | Switch BIOS SATA Operation from **RAID On** to **AHCI/NVMe**; implement demand-loaded `nvmed` driver confined to GPT `CorgOS-Scratch` partition |
+| **Internal Storage** | M.2 PCIe 3.0 x4 **NVMe SSD** (PCI class `01:08:02`, behind PCIe Root Port) | **Missing** (`blkdevd` VirtIO-Blk and `ahcid` SATA only) | Switch BIOS SATA Operation from **RAID On** to **AHCI/NVMe**; implement `nvmed` driver confined to GPT `CorgOS-Scratch` partition |
 | **Wired Networking** | USB-C Ethernet dongle (CDC-ECM, CDC-NCM, or Dell/Realtek **RTL8152/RTL8153** `0bda:8153`) | **Ready** — `xhcid` + `netd` (`usb0`) supports CDC-ECM, CDC-NCM, and RTL8152/8153 with DHCPv4/DNS/SNTP/SSH | Test RTL8153 OCP PHY init sequence (`PLA_RCR` / `PLA_CR` / link-up enable) against a real Dell USB-C dongle |
-| **Built-in Wi-Fi** | Killer 1435 (**Qualcomm Atheros QCA6174**, PCIe `168c:003e`, soldered) | **Missing** (`iwlwifid` supports Intel 7265 only) | Implement demand-loaded `ath10kd` server (Copy Engine DMA rings, BMI firmware load of `firmware-6.bin` + `board-2.bin`, HTC/WMI/HTT) reusing `corgos/wifi` 802.11 + WPA2-PSK/CCMP |
+| **Built-in Wi-Fi** | Killer 1435 (**Qualcomm Atheros QCA6174**, PCIe `168c:003e`, soldered) | **Missing** (`iwlwifid` supports Intel 7265 only) | Implement `ath10kd` server (Copy Engine DMA rings, BMI firmware load of `firmware-6.bin` + `board-2.bin`, HTC/WMI/HTT) reusing `corgos/wifi` 802.11 + WPA2-PSK/CCMP |
 | **Power / Reset / Watchdog** | ACPI FADT Reset Reg + S5 `_S5_` shutdown + Intel Sunrise Point-LP **iTCO** watchdog + ACPI WDAT | **Partial** (`WDAT` parsed; `SYS_POWEROFF` uses QEMU/ACPI ports) | Add real ACPI FADT Reset Reg / `0xCF9` warm reset and ACPI PM1a_CNT S5 shutdown (`_S5_` AML parse or UEFI `ResetSystem` fallback) + iTCO watchdog arming |
 | **PCIe Topology** | NVMe, QCA6174, and Thunderbolt bridges sit on secondary buses behind PCIe Root Ports | **Partial** (`init.rs` scans fixed buses `0..=4`) | Walk Type-1 PCIe bridge `Secondary..=Subordinate` bus numbers (or scan up to `MCFG.end_bus`) and cap ECAM mapping dynamically |
 
@@ -55,7 +55,7 @@ Because the XPS 13 9370 has no physical UART and using USB3 DbC occupies the PCH
    - MSI-X interrupt binding (`SYS_EVENT_WAIT`), PRP1/PRP2 DMA for 64 KiB `NVM Read` / `NVM Write`, and strict GPT `CorgOS-Scratch` partition enforcement.
 
 ### Priority 4: Built-in Qualcomm QCA6174 Wi-Fi (`ath10kd`)
-- Demand-loaded when PCIe `168c:003e` is detected.
+- Spawned when PCIe `168c:003e` is detected.
 - Implements Copy Engine (CE0–CE7) DMA rings, BMI firmware upload from `/lib/firmware/ath10k/QCA6174/hw3.0/` (`firmware-6.bin`, `board-2.bin`), HTC endpoint setup, WMI scan/vdev/peer commands, and HTT TX/RX frames bridged into CorgOS's existing `corgos/wifi` 802.11 + WPA2-PSK/CCMP stack and `netd`'s `SLOT_NIC1_*` SHM ring.
 
 ## 4. Phased Bringup Procedure

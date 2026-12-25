@@ -1,4 +1,4 @@
-//! Demand-loaded, event-driven Realtek RTL8168/RTL8111 Gigabit Ethernet driver (`rtl8168d`).
+//! Realtek RTL8168/RTL8111 Gigabit Ethernet driver (`rtl8168d`).
 //!
 //! Spawned by `init` only when PCIe discovery finds a Realtek `10ec:8168` controller.
 //! Maps BAR2 MMIO (4 KiB), binds PCI MSI (`SLOT_HW_IRQ`), configures 64-bit RX and TX
@@ -256,7 +256,7 @@ impl Rtl8168Hw {
             "up"
         };
         uprintln!(
-            "[rtl8168d] Event-driven Realtek RTL8168 GbE online on CPU {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link={})",
+            "[rtl8168d] Realtek RTL8168 GbE online on CPU {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link={})",
             target_cpu,
             hw.mac[0], hw.mac[1], hw.mac[2], hw.mac[3], hw.mac[4], hw.mac[5],
             speed

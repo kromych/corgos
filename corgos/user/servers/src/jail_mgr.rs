@@ -247,7 +247,7 @@ impl JailManager {
     }
 
     /// Account network bytes against the jail's token bucket; returns `Ok(())` immediately or
-    /// `Err(wait_ns)` if the caller should be event-driven delayed until tokens accrue.
+    /// `Err(wait_ns)` if the reply should be delayed until tokens accrue.
     pub fn consume_net_bw(
         &mut self,
         jail_id: u32,

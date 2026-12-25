@@ -743,7 +743,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         _ => "none",
     };
     uprintln!(
-        "[seriald] Event-driven {} TTY online on CPU {} (kind={}, irq={}, vts={})",
+        "[seriald] {} TTY online on CPU {} (kind={}, irq={}, vts={})",
         backend_name,
         cfg.target_cpu,
         cfg.serial_kind,

@@ -1,4 +1,4 @@
-//! Event-driven userspace NVMe 1.4 PCIe storage driver (`nvmed`).
+//! Userspace NVMe 1.4 PCIe storage driver (`nvmed`).
 //!
 //! Brings up an NVMe controller over mapped BAR0 MMIO + MSI-X/MSI interrupts, executes
 //! `Identify Controller` (CNS=1), `Identify Namespace 1` (CNS=0), `Get Log Page` (SMART /
@@ -363,7 +363,7 @@ impl NvmeController {
     }
 
     /// Submit up to `MAX_BATCH_RUNS` NVMe write commands (`(abs_lba, sector_count, buf_byte_off)`)
-    /// into the I/O SQ with a single doorbell write and wait event-driven until all CQEs arrive.
+    /// into the I/O SQ with a single doorbell write and wait on IRQ notification for all CQEs.
     fn write_lbas_batch(&mut self, runs: &[(u64, u16, usize)]) -> bool {
         self.io_lbas_batch(true, runs)
     }

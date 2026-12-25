@@ -1,4 +1,4 @@
-//! Demand-loaded, event-driven Intel Wireless-AC 7265 (`8086:095a`) Wi-Fi driver (`iwlwifid`).
+//! Intel Wireless-AC 7265 (`8086:095a`) Wi-Fi driver (`iwlwifid`).
 //!
 //! Spawned by `init` only when PCIe discovery finds an Intel 7265 network controller.
 //! Reads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `SLOT_VFS_EP`,
@@ -1578,7 +1578,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let gp = hw.r32(fw::CSR_GP_CNTRL);
     let rfkill_ok = (gp & fw::CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) != 0;
     uprintln!(
-        "[iwlwifid] Demand-loaded Intel Wireless-AC 7265 on CPU {} (HW_REV={:#x}, rfkill_ok={}, irq={})",
+        "[iwlwifid] Intel Wireless-AC 7265 on CPU {} (HW_REV={:#x}, rfkill_ok={}, irq={})",
         cfg.target_cpu,
         hw.hw_rev,
         rfkill_ok,

@@ -35,7 +35,7 @@ pub const SLOT_WAKE_NOTIF: CapId = 18;
 pub const SLOT_CLOCK_CTRL: CapId = 19;
 pub const SLOT_JAIL_CTRL: CapId = 20;
 pub const SLOT_SERIAL1_EP: CapId = 21;
-/// Shared-memory NIC bridge slots for demand-loaded bare-metal drivers (`rtl8168d`, `iwlwifid`).
+/// Shared-memory NIC bridge slots for PCIe NIC drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
 /// Driver processes receive their own ring/rx-sig/tx-wait in slots 22..=24; `netd` receives
 /// NIC 0 (Ethernet) in slots 22..=24 and NIC 1 (Wi-Fi) in slots 25..=27.
 pub const SLOT_NIC0_SHM: CapId = 22;
@@ -44,7 +44,7 @@ pub const SLOT_NIC0_TX_NOTIF: CapId = 24;
 pub const SLOT_NIC1_SHM: CapId = 25;
 pub const SLOT_NIC1_RX_NOTIF: CapId = 26;
 pub const SLOT_NIC1_TX_NOTIF: CapId = 27;
-/// Shared-memory NIC bridge slot for demand-loaded USB Ethernet NICs (`xhcid` -> `netd`).
+/// Shared-memory NIC bridge slot for USB Ethernet NICs (`xhcid` -> `netd`).
 pub const SLOT_NIC2_SHM: CapId = 28;
 pub const SLOT_NIC2_RX_NOTIF: CapId = 29;
 pub const SLOT_NIC2_TX_NOTIF: CapId = 30;

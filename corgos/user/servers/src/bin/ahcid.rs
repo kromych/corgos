@@ -1,4 +1,4 @@
-//! Demand-loaded, event-driven userspace SATA AHCI 1.3 storage driver (`ahcid`).
+//! Userspace SATA AHCI 1.3 storage driver (`ahcid`).
 //!
 //! Spawned by `init` only when a PCIe SATA AHCI controller is discovered and no
 //! VirtIO-Blk device is present. Speaks the identical `BlkInfo`/`BlkRead`/`BlkWrite`
@@ -545,7 +545,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if let Some(p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) {
                 if let Some(b) = discover_scratch_bounds(&p, irq_notif) {
                     uprintln!(
-                        "[ahcid] Event-driven SATA AHCI port {} confined to GPT CorgOS-Scratch on CPU {} (irq={}, LBA {}..={}, {} MiB)",
+                        "[ahcid] SATA AHCI port {} confined to GPT CorgOS-Scratch on CPU {} (irq={}, LBA {}..={}, {} MiB)",
                         port_idx,
                         cfg.target_cpu,
                         cfg.irq_num,

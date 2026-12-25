@@ -625,7 +625,7 @@ fn sys_console_log(
             Ok(got as u64)
         }
         1 => {
-            // Bind a Notification cap (`a2`, or `CAP_NULL` to unbind) for event-driven log wakeups.
+            // Bind a Notification cap (`a2`, or `CAP_NULL` to unbind) for console log wakeups.
             if a2 == 0 {
                 console::bind_log_notif(0);
                 Ok(0)

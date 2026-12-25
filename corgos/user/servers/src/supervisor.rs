@@ -1,4 +1,4 @@
-//! Event-driven daemon supervision runtime, durable crash archival, and live resilience test.
+//! Daemon supervision runtime, durable crash archival, and resilience test.
 //!
 //! Drives [`corgos_abi::daemon::DaemonSupervisor`] inside root `/init`:
 //! - Spawns daemons strictly in topological dependency order as each dependency signals

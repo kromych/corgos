@@ -50,7 +50,9 @@ FILLER_PROSE_RE = re.compile(
     r"elegantly|beautifully|flawless|flawlessly|perfectly|magically|automagically|"
     r"blazing|blazingly|rock[- ]solid|bulletproof|battle[- ]tested|world[- ]class|"
     r"industrial[- ]strength|best[- ]in[- ]class|awesome|amazing|brilliant|cleverly|"
-    r"handily|trivially|purely|pure-rust|transparently|effortless|seamless|graceful)\b",
+    r"handily|trivially|purely|pure-rust|transparently|effortless|seamless|graceful|"
+    r"demand[- ]load(?:ed|ing)?|event[- ]driven|lightweight|high[- ]perf(?:ormance)?|"
+    r"zero[- ]poll(?:ing)?)\b",
     re.IGNORECASE,
 )
 

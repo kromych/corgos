@@ -1,4 +1,4 @@
-//! Lightweight `no_std + alloc` RPM repository metadata (`repomd.xml` and `primary.xml`) parser
+//! `no_std + alloc` RPM repository metadata (`repomd.xml` and `primary.xml`) parser
 //! for discovering `.rpm` package locations and SHA-256 checksums.
 //!
 //! Limitations: uses substring scanning rather than a full markup parser; assumes standard

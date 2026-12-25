@@ -254,7 +254,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
             break;
         }
 
-        // 2. Drain encrypted client packets from TCP socket (zero-copy channel data callback).
+        // 2. Drain encrypted client packets from TCP socket directly into the channel callback.
         if (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
             let n = posix::read(sock, &mut rx_buf);
             if n <= 0 {

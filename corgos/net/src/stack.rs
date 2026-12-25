@@ -355,7 +355,7 @@ impl CorgosNetStack {
         self.dhcp_configured
     }
 
-    /// Bring up a demand-loaded external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
+    /// Bring up an external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
     /// MAC address and start RFC 2131 DHCPv4 without discarding existing listening sockets
     /// (such as `sshd` bound to `0.0.0.0:22` before Wi-Fi association completes).
     pub fn activate_external_link(&mut self, mac: [u8; 6]) {

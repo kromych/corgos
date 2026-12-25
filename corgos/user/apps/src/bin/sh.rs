@@ -167,7 +167,7 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
             true
         }
         "help" => {
-            pprintln!("CorgOS POSIX Shell (event-driven TTY, command history)");
+            pprintln!("CorgOS shell");
             pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf,");
             pprintln!("           dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat,");
@@ -374,13 +374,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let no_rc = is_tty1 || vt_num.is_some() || args.iter().any(|a| a == "--no-rc");
 
     if is_tty1 {
-        pprintln!("\nWelcome to CorgOS Secondary Console (tty1 — live profiler & admin shell)");
-        pprintln!("Type 'perf top' or 'perf stacks 3' to inspect live stack backtraces while console 0 runs builds.");
+        pprintln!("\nCorgOS tty1");
+        pprintln!("Type 'perf top' or 'perf stacks 3' to inspect stack backtraces.");
     } else if let Some(n) = vt_num {
-        pprintln!("\nWelcome to CorgOS Virtual Console tty{n} (Alt+1..Alt+9 to switch consoles)");
+        pprintln!("\nCorgOS tty{n}");
     } else {
-        pprintln!("\nWelcome to CorgOS POSIX Shell (microkernel, event-driven, SMP)");
-        pprintln!("Type 'help' for commands, 'dmesg' for kernel/daemon log, Alt+1..Alt+9 for virtual consoles.");
+        pprintln!("\nCorgOS");
+        pprintln!("Type 'help' for commands, 'dmesg' for logs, Alt+1..9 for consoles.");
     }
 
     // Run `/etc/rc.sh` on startup when present and not suppressed.

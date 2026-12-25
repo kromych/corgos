@@ -108,7 +108,7 @@ def run_commit_gate() -> None:
     members = workspace_members()
     offline = cargo_offline_flag()
 
-    # 1. File size, function length, zero polling, and 100% unsafe SAFETY documentation.
+    # 1. File size, function length, no-polling, and 100% unsafe SAFETY documentation.
     run_step("Structural and unsafe safety check", [sys.executable, str(ROOT / "tools" / "check_limits.py")])
 
     # 2. Clippy (-D warnings) across every workspace target present in this revision.

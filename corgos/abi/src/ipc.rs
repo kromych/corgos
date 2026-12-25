@@ -30,8 +30,8 @@ pub struct EventWaitItem {
     pub triggered_badge: u64,
 }
 
-/// Lock-free SPSC shared-memory ring header used by event-driven storage,
-/// network, and TTY drivers (always paired with kernel Notification doorbells).
+/// Lock-free SPSC shared-memory ring header used by storage, network, and TTY
+/// drivers (paired with kernel Notification doorbells).
 #[repr(C, align(64))]
 pub struct ShmRingHeader {
     pub capacity: u32, // Power of 2

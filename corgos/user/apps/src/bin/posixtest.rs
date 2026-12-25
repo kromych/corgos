@@ -183,7 +183,7 @@ fn test_ext2_storage_driver() {
 
     let fd = posix::open("/testdir/file.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     assert!(fd >= 0, "open create failed: {fd}");
-    let payload = b"CorgOS event-driven VirtIO-Blk + ext2 persistence OK!";
+    let payload = b"CorgOS VirtIO-Blk + ext2 persistence OK";
     assert_eq!(posix::write(fd, payload) as usize, payload.len());
     assert_eq!(posix::lseek(fd, 0, SEEK_SET), 0);
 
@@ -201,7 +201,7 @@ fn test_ext2_storage_driver() {
     assert_eq!(posix::unlink("/testdir/file.txt"), 0);
     assert!(posix::stat("/testdir/file.txt").is_err());
     assert_eq!(posix::unlink("/testdir"), 0);
-    pprintln!("[TEST 3/8 PASS] Persistent ext2/3/4 storage over event-driven VirtIO-Blk (mkdir/open/write/lseek/read/stat/getdents/unlink)");
+    pprintln!("[TEST 3/8 PASS] Persistent ext2/3/4 storage over VirtIO-Blk (mkdir/open/write/lseek/read/stat/getdents/unlink)");
 }
 
 fn test_fork_pipe_poll_exec_waitpid() {
@@ -475,7 +475,7 @@ fn test_foreign_linux_elf64_personality() {
     assert_eq!(dc, 0, "disk quota probe failed: code={dc}, out={do_out}");
     assert_eq!(do_out.trim(), "DISK_QUOTA_ENFORCED");
 
-    // 7c. Event-driven network bandwidth token-bucket shaping (16 KiB TX + 16 KiB RX @ 32 KiB/s)
+    // 7c. Network bandwidth token-bucket shaping (16 KiB TX + 16 KiB RX @ 32 KiB/s)
     let t0 = sys::clock_ns();
     let (nc, no) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-net"]);
     let net_elapsed_ms = sys::clock_ns().saturating_sub(t0) / 1_000_000;
