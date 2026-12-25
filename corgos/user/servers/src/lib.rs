@@ -78,12 +78,41 @@ pub fn ipc_call_resilient(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
     Err(SysError::Revoked)
 }
 
+/// Number of virtual consoles (`Alt+1`..`Alt+9` -> VT indices `0..9`).
+pub const NUM_VTS: usize = 9;
+/// Base notification bit in `SLOT_WAKE_NOTIF` for VT activation (`bit 8 + vt`, `vt in 0..9`).
+pub const WAKE_VT_BASE_BIT: u32 = 8;
+
 #[inline]
 pub const fn serial_ep_for_tty(tty: u8) -> CapId {
     if tty == 1 {
         SLOT_SERIAL1_EP
     } else {
         SLOT_SERIAL_EP
+    }
+}
+
+/// Map a `FdKind::SerialTty(tty)` identifier to its `seriald` virtual console index (`0..NUM_VTS`).
+///
+/// - `tty == 0` -> VT 0 (`Alt+1` / `/dev/tty1` / `/dev/console`)
+/// - `tty == 1` -> VT 0 on secondary VirtIO-Console `seriald1` (`/dev/ttyS1`)
+/// - `tty == 2..=9` -> VT `1..=8` (`Alt+2`..`Alt+9` / `/dev/tty2`..`/dev/tty9`)
+#[inline]
+pub const fn serial_vt_for_tty(tty: u8) -> u8 {
+    match tty {
+        0 | 1 => 0,
+        2..=9 => tty - 1,
+        _ => 0,
+    }
+}
+
+/// Inverse of [`serial_vt_for_tty`] for primary-console virtual consoles (`0..NUM_VTS`).
+#[inline]
+pub const fn tty_for_vt(vt: u8) -> u8 {
+    match vt {
+        0 => 0,
+        1..=8 => vt + 1,
+        _ => 0,
     }
 }
 

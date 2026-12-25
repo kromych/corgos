@@ -21,6 +21,7 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::{
     SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE,
@@ -30,14 +31,15 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, ServerBootConfig, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+    read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS, SLOT_HW_IRQ, SLOT_HW_REG,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_VT_BASE_BIT,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
 
 const UART_RX_BUF_CAP: usize = 8192;
 const UART_TX_BUF_CAP: usize = 16384;
+const VT_REPLAY_CAP: usize = 4096;
 const VCON_SLOTS: usize = 16;
 const VCON_STRIDE: usize = 1024;
 
@@ -186,9 +188,16 @@ impl VirtioConsoleHw {
     }
 }
 
+enum Ps2Event {
+    None,
+    Bytes(usize),
+    SwitchVt(usize),
+}
+
 struct Ps2KbdState {
     shift: bool,
     ctrl: bool,
+    alt: bool,
     caps: bool,
     extended: bool,
 }
@@ -198,16 +207,18 @@ impl Ps2KbdState {
         Self {
             shift: false,
             ctrl: false,
+            alt: false,
             caps: false,
             extended: false,
         }
     }
 
-    /// Decode a Set-1 PS/2 scancode byte into 0..=4 UTF-8 / ANSI VT100 bytes.
-    fn decode(&mut self, sc: u8, out: &mut [u8; 4]) -> usize {
+    /// Decode a Set-1 PS/2 scancode byte into bytes, a VT-switch request (`Alt+1`..`Alt+9`),
+    /// or `Ps2Event::None`.
+    fn decode(&mut self, sc: u8, out: &mut [u8; 4]) -> Ps2Event {
         if sc == 0xE0 {
             self.extended = true;
-            return 0;
+            return Ps2Event::None;
         }
         let ext = self.extended;
         self.extended = false;
@@ -216,20 +227,27 @@ impl Ps2KbdState {
         match code {
             0x2A | 0x36 if !ext => {
                 self.shift = !released;
-                return 0;
+                return Ps2Event::None;
             }
             0x1D => {
                 self.ctrl = !released;
-                return 0;
+                return Ps2Event::None;
+            }
+            0x38 => {
+                self.alt = !released;
+                return Ps2Event::None;
             }
             0x3A if !ext && !released => {
                 self.caps = !self.caps;
-                return 0;
+                return Ps2Event::None;
             }
             _ => {}
         }
         if released {
-            return 0;
+            return Ps2Event::None;
+        }
+        if self.alt && !ext && (0x02..=0x0A).contains(&code) {
+            return Ps2Event::SwitchVt((code - 0x02) as usize);
         }
         if ext {
             let seq: &[u8] = match code {
@@ -242,23 +260,23 @@ impl Ps2KbdState {
                 0x53 => b"\x1b[3~", // Delete
                 0x1C => b"\n",      // Keypad Enter
                 0x35 => b"/",       // Keypad Slash
-                _ => return 0,
+                _ => return Ps2Event::None,
             };
             out[..seq.len()].copy_from_slice(seq);
-            return seq.len();
+            return Ps2Event::Bytes(seq.len());
         }
         const LOWER: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
         const UPPER: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
         if (code as usize) >= LOWER.len() {
-            return 0;
+            return Ps2Event::None;
         }
         let base = LOWER[code as usize];
         if base == 0 {
-            return 0;
+            return Ps2Event::None;
         }
         if self.ctrl && base.is_ascii_lowercase() {
             out[0] = base - b'a' + 1;
-            return 1;
+            return Ps2Event::Bytes(1);
         }
         let is_alpha = base.is_ascii_lowercase();
         let use_upper = if is_alpha {
@@ -267,7 +285,7 @@ impl Ps2KbdState {
             self.shift
         };
         out[0] = if use_upper { UPPER[code as usize] } else { base };
-        1
+        Ps2Event::Bytes(1)
     }
 }
 
@@ -365,7 +383,7 @@ impl SerialHw {
         }
     }
 
-    fn drain_rx(&mut self, out: &mut VecDeque<u8>) -> bool {
+    fn drain_rx(&mut self, out: &mut VecDeque<u8>, vt_switch: &mut Option<usize>) -> bool {
         if let Some(ref mut vcon) = self.vcon {
             return vcon.drain_rx(out);
         }
@@ -411,21 +429,27 @@ impl SerialHw {
                     continue;
                 }
                 let mut decoded = [0u8; 4];
-                let dlen = self.ps2.decode(sc, &mut decoded);
-                if dlen > 0 {
-                    for &ch in &decoded[..dlen] {
-                        if out.len() < UART_RX_BUF_CAP {
-                            out.push_back(ch);
-                        }
+                match self.ps2.decode(sc, &mut decoded) {
+                    Ps2Event::None => {}
+                    Ps2Event::SwitchVt(vt) => {
+                        *vt_switch = Some(vt);
+                        got_any = true;
                     }
-                    got_any = true;
+                    Ps2Event::Bytes(dlen) => {
+                        for &ch in &decoded[..dlen] {
+                            if out.len() < UART_RX_BUF_CAP {
+                                out.push_back(ch);
+                            }
+                        }
+                        got_any = true;
+                    }
                 }
             }
         }
         got_any
     }
 
-    fn pump_tx(&mut self, tx_q: &mut VecDeque<u8>) {
+    fn pump_tx(&mut self, active_vt: usize, tx_q: &mut VecDeque<u8>) {
         if let Some(ref mut vcon) = self.vcon {
             vcon.pump_tx(tx_q);
             return;
@@ -437,7 +461,7 @@ impl SerialHw {
                 for b in chunk.iter_mut().take(n) {
                     *b = tx_q.pop_front().unwrap_or(0);
                 }
-                let _ = sys::fb_console_write(CAP_PERF_READER, &chunk[..n]);
+                let _ = sys::fb_console_write_vt(CAP_PERF_READER, active_vt as u8, &chunk[..n]);
             }
             return;
         }
@@ -475,17 +499,17 @@ impl SerialHw {
     }
 }
 
-struct TtyState {
+struct VtChannel {
     canonical: bool,
     echo: bool,
     sigint_pending: bool,
     line_edit: VecDeque<u8>,
     ready_rx: VecDeque<u8>,
-    tx_q: VecDeque<u8>,
     pending_reads: VecDeque<PendingRead>,
+    replay_buf: VecDeque<u8>,
 }
 
-impl TtyState {
+impl VtChannel {
     fn new() -> Self {
         Self {
             canonical: true,
@@ -493,61 +517,60 @@ impl TtyState {
             sigint_pending: false,
             line_edit: VecDeque::new(),
             ready_rx: VecDeque::new(),
-            tx_q: VecDeque::new(),
             pending_reads: VecDeque::new(),
+            replay_buf: VecDeque::new(),
         }
     }
 
-    fn enqueue_tx(&mut self, bytes: &[u8]) {
+    fn record_replay(&mut self, bytes: &[u8]) {
+        if bytes.windows(4).any(|w| w == b"\x1b[2J") {
+            self.replay_buf.clear();
+        }
         for &b in bytes {
-            if b == b'\n' && self.tx_q.len() + 2 <= UART_TX_BUF_CAP {
-                self.tx_q.push_back(b'\r');
+            if self.replay_buf.len() >= VT_REPLAY_CAP {
+                self.replay_buf.pop_front();
             }
-            if self.tx_q.len() < UART_TX_BUF_CAP {
-                self.tx_q.push_back(b);
-            }
+            self.replay_buf.push_back(b);
         }
     }
 
-    fn process_raw_rx(&mut self, raw: &mut VecDeque<u8>) {
-        while let Some(mut b) = raw.pop_front() {
-            if !self.canonical {
-                if self.ready_rx.len() < UART_RX_BUF_CAP {
-                    self.ready_rx.push_back(b);
-                }
-                continue;
+    fn feed_rx_byte(&mut self, mut b: u8, tx_q: &mut VecDeque<u8>) {
+        if !self.canonical {
+            if self.ready_rx.len() < UART_RX_BUF_CAP {
+                self.ready_rx.push_back(b);
             }
-            if b == 0x03 {
-                // Ctrl-C in canonical mode: discard partial line and signal foreground SIGINT.
-                self.line_edit.clear();
-                self.sigint_pending = true;
-                if self.echo {
-                    self.enqueue_tx(b"^C\n");
-                }
-                continue;
-            }
-            if b == b'\r' {
-                b = b'\n';
-            }
-            if b == 0x7F || b == 0x08 {
-                if self.line_edit.pop_back().is_some() && self.echo {
-                    self.enqueue_tx(b"\x08 \x08");
-                }
-                continue;
-            }
+            return;
+        }
+        if b == 0x03 {
+            // Ctrl-C in canonical mode: discard partial line and signal foreground SIGINT.
+            self.line_edit.clear();
+            self.sigint_pending = true;
             if self.echo {
-                if b == b'\n' {
-                    self.enqueue_tx(b"\n");
-                } else if b >= 0x20 {
-                    self.enqueue_tx(&[b]);
-                }
+                enqueue_tx_buf(tx_q, b"^C\n");
             }
-            self.line_edit.push_back(b);
-            if b == b'\n' || b == 0x04 {
-                while let Some(c) = self.line_edit.pop_front() {
-                    if self.ready_rx.len() < UART_RX_BUF_CAP {
-                        self.ready_rx.push_back(c);
-                    }
+            return;
+        }
+        if b == b'\r' {
+            b = b'\n';
+        }
+        if b == 0x7F || b == 0x08 {
+            if self.line_edit.pop_back().is_some() && self.echo {
+                enqueue_tx_buf(tx_q, b"\x08 \x08");
+            }
+            return;
+        }
+        if self.echo {
+            if b == b'\n' {
+                enqueue_tx_buf(tx_q, b"\n");
+            } else if b >= 0x20 {
+                enqueue_tx_buf(tx_q, &[b]);
+            }
+        }
+        self.line_edit.push_back(b);
+        if b == b'\n' || b == 0x04 {
+            while let Some(c) = self.line_edit.pop_front() {
+                if self.ready_rx.len() < UART_RX_BUF_CAP {
+                    self.ready_rx.push_back(c);
                 }
             }
         }
@@ -583,6 +606,123 @@ impl TtyState {
     }
 }
 
+fn enqueue_tx_buf(tx_q: &mut VecDeque<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        if b == b'\n' && tx_q.len() + 2 <= UART_TX_BUF_CAP {
+            tx_q.push_back(b'\r');
+        }
+        if tx_q.len() < UART_TX_BUF_CAP {
+            tx_q.push_back(b);
+        }
+    }
+}
+
+struct TtyMux {
+    vts: Vec<VtChannel>,
+    active_vt: usize,
+    tx_q: VecDeque<u8>,
+    esc_meta_pending: bool,
+    is_fb: bool,
+}
+
+impl TtyMux {
+    fn new(is_fb: bool) -> Self {
+        let mut vts = Vec::with_capacity(NUM_VTS);
+        for _ in 0..NUM_VTS {
+            vts.push(VtChannel::new());
+        }
+        Self {
+            vts,
+            active_vt: 0,
+            tx_q: VecDeque::new(),
+            esc_meta_pending: false,
+            is_fb,
+        }
+    }
+
+    fn switch_vt(&mut self, new_vt: usize) {
+        if new_vt >= NUM_VTS {
+            return;
+        }
+        let changed = new_vt != self.active_vt;
+        self.active_vt = new_vt;
+        if changed {
+            if self.is_fb {
+                let _ = sys::fb_console_switch_vt(CAP_PERF_READER, new_vt as u8);
+            } else {
+                enqueue_tx_buf(&mut self.tx_q, b"\x1b[2J\x1b[H");
+                let replay: Vec<u8> = self.vts[new_vt].replay_buf.iter().copied().collect();
+                enqueue_tx_buf(&mut self.tx_q, &replay);
+            }
+        }
+        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1u64 << (WAKE_VT_BASE_BIT + new_vt as u32));
+    }
+
+    /// Process raw bytes from UART/VirtIO-Console/PS2, intercepting serial `ESC 1..9` (`Alt+1..9`)
+    /// VT switches on non-PS2 backends and routing all remaining input to `vts[active_vt]`.
+    fn process_raw_rx(&mut self, raw: &mut VecDeque<u8>) {
+        while let Some(b) = raw.pop_front() {
+            if !self.is_fb {
+                if self.esc_meta_pending {
+                    self.esc_meta_pending = false;
+                    if (b'1'..=b'9').contains(&b) {
+                        self.switch_vt((b - b'1') as usize);
+                        continue;
+                    }
+                    self.vts[self.active_vt].feed_rx_byte(0x1B, &mut self.tx_q);
+                    self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q);
+                    continue;
+                }
+                if b == 0x1B {
+                    self.esc_meta_pending = true;
+                    continue;
+                }
+            }
+            self.vts[self.active_vt].feed_rx_byte(b, &mut self.tx_q);
+        }
+    }
+
+    fn write_vt(&mut self, vt: usize, src: &[u8], mirror_debug: bool) {
+        let idx = vt.min(NUM_VTS - 1);
+        if self.is_fb {
+            let _ = sys::fb_console_write_vt(CAP_PERF_READER, idx as u8, src);
+        } else if mirror_debug {
+            let mut off = 0usize;
+            while off < src.len() {
+                let chunk = (src.len() - off).min(512);
+                sys::debug_write(&src[off..off + chunk]);
+                off += chunk;
+            }
+        } else {
+            self.vts[idx].record_replay(src);
+            if idx == self.active_vt {
+                enqueue_tx_buf(&mut self.tx_q, src);
+            }
+        }
+    }
+
+    fn satisfy_and_signal(&mut self, scratch_va: u64) {
+        let mut any_rx = false;
+        let mut any_sigint = false;
+        for ch in &mut self.vts {
+            ch.satisfy_readers(scratch_va);
+            if !ch.ready_rx.is_empty() {
+                any_rx = true;
+            }
+            if ch.sigint_pending {
+                ch.sigint_pending = false;
+                any_sigint = true;
+            }
+        }
+        if any_rx {
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
+        }
+        if any_sigint {
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
+        }
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -590,7 +730,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::thread_set_affinity(cfg.target_cpu);
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("seriald notif");
     let mut hw = SerialHw::init(&cfg, irq_notif);
-    let mut tty = TtyState::new();
+    let is_fb = cfg.serial_kind == SERIAL_GOP_FB;
+    let mut mux = TtyMux::new(is_fb);
     let mut raw_rx = VecDeque::new();
     let scratch_va = heap::reserve_va_range(4096);
 
@@ -602,11 +743,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         _ => "none",
     };
     uprintln!(
-        "[seriald] Event-driven {} TTY online on CPU {} (kind={}, irq={})",
+        "[seriald] Event-driven {} TTY online on CPU {} (kind={}, irq={}, vts={})",
         backend_name,
         cfg.target_cpu,
         cfg.serial_kind,
-        cfg.irq_num
+        cfg.irq_num,
+        NUM_VTS
     );
 
     let mut wait_items = [
@@ -631,48 +773,44 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             continue;
         }
 
-        // 1. Hardware UART IRQ event (RX bytes or TX FIFO empty):
+        // 1. Hardware UART / PS2 IRQ event (RX bytes, VT switch, or TX FIFO empty):
         if wait_items[0].triggered_badge != 0 {
-            if hw.drain_rx(&mut raw_rx) {
-                tty.process_raw_rx(&mut raw_rx);
+            let mut vt_sw = None;
+            if hw.drain_rx(&mut raw_rx, &mut vt_sw) {
+                mux.process_raw_rx(&mut raw_rx);
+                if let Some(target_vt) = vt_sw {
+                    hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                    mux.switch_vt(target_vt);
+                }
             }
-            hw.pump_tx(&mut tty.tx_q);
-            tty.satisfy_readers(scratch_va);
-            if !tty.ready_rx.is_empty() {
-                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
-            }
-            if tty.sigint_pending {
-                tty.sigint_pending = false;
-                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
-            }
+            hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+            mux.satisfy_and_signal(scratch_va);
             if cfg.hw_present != 0 {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
                 // Re-drain after IRQ unmask and pulse 16550A `IER` so edge-triggered ISA IRQs
                 // cannot stall if RX/TX activity occurred while the IOAPIC pin was masked.
-                if hw.drain_rx(&mut raw_rx) {
-                    tty.process_raw_rx(&mut raw_rx);
-                    tty.satisfy_readers(scratch_va);
-                    if !tty.ready_rx.is_empty() {
-                        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
+                let mut vt_sw2 = None;
+                if hw.drain_rx(&mut raw_rx, &mut vt_sw2) {
+                    mux.process_raw_rx(&mut raw_rx);
+                    if let Some(target_vt) = vt_sw2 {
+                        hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                        mux.switch_vt(target_vt);
                     }
-                    if tty.sigint_pending {
-                        tty.sigint_pending = false;
-                        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
-                    }
+                    mux.satisfy_and_signal(scratch_va);
                 }
-                hw.pump_tx(&mut tty.tx_q);
-                hw.rearm_edge_irq(&tty.tx_q);
+                hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                hw.rearm_edge_irq(&mux.tx_q);
             }
         }
 
-        // 2. Service IPC requests (`SerialWrite`, `SerialRead`, `SerialSetMode`):
+        // 2. Service IPC requests (`SerialWrite`, `SerialRead`, `SerialSetMode`, `Poll`):
         if wait_items[1].triggered_badge != 0 {
             if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
                 let op = msg.tag;
                 if op == PosixOp::SerialWrite as u64 {
-                    let len = (msg.words[0] as usize).min(4096);
-                    let use_fb = cfg.serial_kind == SERIAL_GOP_FB;
-                    let mirror_debug = !use_fb && cfg.hw_present == 0;
+                    let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
+                    let vt = ((msg.words[0] >> 16) as usize).min(NUM_VTS - 1);
+                    let mirror_debug = !is_fb && cfg.hw_present == 0;
                     if msg.cap_count > 0 && len > 0 {
                         let shm = msg.caps[0];
                         if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
@@ -680,18 +818,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             let src = unsafe {
                                 core::slice::from_raw_parts(scratch_va as *const u8, len)
                             };
-                            if use_fb {
-                                let _ = sys::fb_console_write(CAP_PERF_READER, src);
-                            } else if mirror_debug {
-                                let mut off = 0usize;
-                                while off < src.len() {
-                                    let chunk = (src.len() - off).min(512);
-                                    sys::debug_write(&src[off..off + chunk]);
-                                    off += chunk;
-                                }
-                            } else {
-                                tty.enqueue_tx(src);
-                            }
+                            mux.write_vt(vt, src, mirror_debug);
                             let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
                         }
                         let _ = sys::cap_delete(shm);
@@ -702,23 +829,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             inline[w * 8..(w + 1) * 8]
                                 .copy_from_slice(&msg.words[w + 1].to_le_bytes());
                         }
-                        if use_fb {
-                            let _ = sys::fb_console_write(CAP_PERF_READER, &inline[..len]);
-                        } else if mirror_debug {
-                            sys::debug_write(&inline[..len]);
-                        } else {
-                            tty.enqueue_tx(&inline[..len]);
-                        }
+                        mux.write_vt(vt, &inline[..len], mirror_debug);
                     }
-                    hw.pump_tx(&mut tty.tx_q);
+                    hw.pump_tx(mux.active_vt, &mut mux.tx_q);
                     let mut reply = IpcMsg::default();
                     reply.words[0] = len as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::SerialRead as u64 {
                     let max_len = (msg.words[0] as usize).min(4096);
                     let nonblock = msg.words[1] != 0;
+                    let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
                     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                    if nonblock && tty.ready_rx.is_empty() {
+                    if nonblock && mux.vts[vt].ready_rx.is_empty() {
                         if shm_cap != 0 {
                             let _ = sys::cap_delete(shm_cap);
                         }
@@ -726,22 +848,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         reply.words[0] = (-corgos_abi::posix::EAGAIN as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
                     } else {
-                        tty.pending_reads.push_back(PendingRead {
+                        mux.vts[vt].pending_reads.push_back(PendingRead {
                             reply_cap,
                             max_len,
                             shm_cap,
                         });
-                        tty.satisfy_readers(scratch_va);
+                        mux.vts[vt].satisfy_readers(scratch_va);
                     }
                 } else if op == PosixOp::SerialSetMode as u64 {
-                    tty.canonical = msg.words[0] != 0;
-                    tty.echo = msg.words[1] != 0;
+                    let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
+                    mux.vts[vt].canonical = msg.words[0] != 0;
+                    mux.vts[vt].echo = msg.words[1] != 0;
                     let mut reply = IpcMsg::default();
                     reply.words[0] = 0;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::Poll as u64 {
+                    let vt = (msg.words[0] as usize).min(NUM_VTS - 1);
                     let mut revents = corgos_abi::posix::POLLOUT as u64;
-                    if !tty.ready_rx.is_empty() {
+                    if !mux.vts[vt].ready_rx.is_empty() {
                         revents |= corgos_abi::posix::POLLIN as u64;
                     }
                     let mut reply = IpcMsg::default();

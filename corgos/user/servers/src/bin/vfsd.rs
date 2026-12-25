@@ -1041,6 +1041,15 @@ impl VfsState {
                         (2, 3, "console"),
                         (3, 3, "null"),
                         (4, 3, "zero"),
+                        (7, 3, "tty1"),
+                        (8, 3, "tty2"),
+                        (9, 3, "tty3"),
+                        (10, 3, "tty4"),
+                        (11, 3, "tty5"),
+                        (12, 3, "tty6"),
+                        (13, 3, "tty7"),
+                        (14, 3, "tty8"),
+                        (15, 3, "tty9"),
                     ];
                     if self.query_usb_blk().is_some() {
                         list.push((5, 3, "usb0"));

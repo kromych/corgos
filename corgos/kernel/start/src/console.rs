@@ -201,15 +201,24 @@ pub fn init(kind: u32, base: u64, echo_to_console: bool) {
     CONSOLE_ECHO.store(echo_to_console, Ordering::Release);
 }
 
-/// Write interactive TTY bytes directly to the UEFI GOP framebuffer console without
-/// appending them into the kernel `dmesg` log ring or being muted by ring-only logging.
-pub fn write_tty_fb(bytes: &[u8]) {
+/// Write interactive TTY bytes directly to virtual console `vt` (`0..9`) on the UEFI GOP
+/// framebuffer without appending them into the kernel `dmesg` log ring.
+pub fn write_tty_fb(vt: usize, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
     let irq = crate::arch::irq_save_disable();
     let _guard = CONSOLE_LOCK.lock();
-    crate::fbcon::write_bytes(bytes);
+    crate::fbcon::write_bytes_vt(vt, bytes);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+}
+
+/// Switch the active UEFI GOP framebuffer virtual console (`0..9`, `Alt+1`..`Alt+9`).
+pub fn switch_tty_fb(vt: usize) {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    crate::fbcon::switch_vt(vt);
     drop(_guard);
     crate::arch::irq_restore(irq);
 }

@@ -32,7 +32,10 @@ use corgos_elf_posix::jail::{
 };
 use corgos_elf_posix::linux_abi::*;
 use crate::jail_mgr::JailManager;
-use crate::{serial_ep_for_tty, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP};
+use crate::{
+    serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_JAIL_CTRL, SLOT_NET_EP,
+    SLOT_SVC_EP, SLOT_VFS_EP,
+};
 use libcorgo::{heap, sys};
 
 pub const MAX_FDS: usize = 256;
@@ -424,6 +427,10 @@ pub struct PosixState {
     pub jails: JailManager,
     /// Temporary per-syscall bandwidth shaping delay set by socket handlers in `linux_jail`.
     pub pending_bw_delay_ns: u64,
+    /// Currently displayed primary virtual console (`0..NUM_VTS`, `Alt+1`..`Alt+9`).
+    pub active_vt: u8,
+    /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
+    pub vt_shell_pids: [u32; NUM_VTS],
 }
 
 impl PosixState {
@@ -477,6 +484,45 @@ impl PosixState {
             interp_cache: BTreeMap::new(),
             jails: JailManager::new(),
             pending_bw_delay_ns: 0,
+            active_vt: 0,
+            vt_shell_pids: [0; NUM_VTS],
+        }
+    }
+
+    /// Ensure an interactive `/bin/sh` is running on primary virtual console `vt` (`0..NUM_VTS`).
+    /// Spawns lazily on first `Alt+2`..`Alt+9` switch and respawns if the prior shell exited.
+    pub fn ensure_vt_shell(&mut self, vt: u8) {
+        let idx = vt as usize;
+        if idx >= NUM_VTS {
+            return;
+        }
+        let existing = self.vt_shell_pids[idx];
+        let alive = if existing != 0 {
+            self.procs.get(&existing).is_some_and(|p| !p.exited)
+        } else if idx == 0 {
+            self.procs.get(&1).is_some_and(|p| !p.exited)
+        } else {
+            false
+        };
+        if alive {
+            return;
+        }
+        let np = self.next_pid;
+        self.next_pid += 1;
+        let tty = tty_for_vt(vt);
+        self.procs
+            .insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
+        let vt_num = format!("{}", idx + 1);
+        let args = [
+            String::from("sh"),
+            String::from("--vt"),
+            vt_num,
+            String::from("--no-rc"),
+        ];
+        if self.spawn_elf_process(np, "/bin/sh", &args).is_ok() {
+            self.vt_shell_pids[idx] = np;
+        } else {
+            self.procs.remove(&np);
         }
     }
 
@@ -2124,6 +2170,7 @@ impl PosixState {
                     };
                     req.words[0] = max_len as u64;
                     req.words[1] = 1;
+                    req.words[2] = serial_vt_for_tty(tty) as u64;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match crate::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
@@ -2525,10 +2572,11 @@ impl PosixState {
                     if (wake_mask & WAKE_SERIAL) == 0 {
                         0
                     } else {
-                        let req = IpcMsg {
+                        let mut req = IpcMsg {
                             tag: PosixOp::Poll as u64,
                             ..IpcMsg::default()
                         };
+                        req.words[0] = serial_vt_for_tty(tty) as u64;
                         crate::ipc_call_resilient(serial_ep_for_tty(tty), &req)
                             .map_or(POLLOUT, |r| r.words[0] as i16)
                     }
@@ -2567,7 +2615,7 @@ impl PosixState {
                     tag: PosixOp::SerialWrite as u64,
                     ..IpcMsg::default()
                 };
-                req.words[0] = n as u64;
+                req.words[0] = (n as u64) | ((serial_vt_for_tty(tty) as u64) << 16);
                 req.caps[0] = self.shm_data;
                 req.cap_count = 1;
                 crate::ipc_call_resilient(serial_ep_for_tty(tty), &req).map_or(-EIO as i64, |r| r.words[0] as i64)

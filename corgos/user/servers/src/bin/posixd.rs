@@ -34,7 +34,8 @@ use corgos_servers::posix_state::{
     PosixState, SocketMeta, IPC_SHM_MAX, MAX_FDS, WAKE_NET, WAKE_PIPE, WAKE_SERIAL, WAKE_TIMER,
 };
 use corgos_servers::{
-    read_boot_config, serial_ep_for_tty, SLOT_NET_EP, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+    read_boot_config, serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_NET_EP,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_VT_BASE_BIT,
 };
 use libcorgo::{sys, uprintln};
 
@@ -285,8 +286,16 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let mode = msg.words[2] as u32;
             let norm = st.normalize_path(pid, s);
             let kind_res: Result<FdKind, i32> = match norm.as_str() {
-                "/dev/ttyS0" | "/dev/console" => Ok(FdKind::SerialTty(0)),
+                "/dev/ttyS0" | "/dev/console" | "/dev/tty1" => Ok(FdKind::SerialTty(0)),
                 "/dev/ttyS1" => Ok(FdKind::SerialTty(1)),
+                "/dev/tty2" => Ok(FdKind::SerialTty(2)),
+                "/dev/tty3" => Ok(FdKind::SerialTty(3)),
+                "/dev/tty4" => Ok(FdKind::SerialTty(4)),
+                "/dev/tty5" => Ok(FdKind::SerialTty(5)),
+                "/dev/tty6" => Ok(FdKind::SerialTty(6)),
+                "/dev/tty7" => Ok(FdKind::SerialTty(7)),
+                "/dev/tty8" => Ok(FdKind::SerialTty(8)),
+                "/dev/tty9" => Ok(FdKind::SerialTty(9)),
                 "/dev/null" => Ok(FdKind::NullDev),
                 "/dev/zero" => Ok(FdKind::ZeroDev),
                 _ => match st.vfs_call(PosixOp::Open, &norm, flags as u64, mode as u64) {
@@ -385,6 +394,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     };
                     req.words[0] = tty_len as u64;
                     req.words[1] = 1;
+                    req.words[2] = serial_vt_for_tty(tty) as u64;
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
                     match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
@@ -653,6 +663,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 };
                 req.words[0] = msg.words[1];
                 req.words[1] = msg.words[2];
+                req.words[2] = serial_vt_for_tty(tty) as u64;
                 reply.words[0] = match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
                     Ok(r) => r.words[0],
                     Err(_) => (-EIO as i64) as u64,
@@ -1158,15 +1169,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             state.expire_timed_futexes(after);
         }
         state.flush_bw_delays(after);
+        for vt in 0..NUM_VTS {
+            if (wait_items[0].triggered_badge & (1u64 << (WAKE_VT_BASE_BIT + vt as u32))) != 0 {
+                state.active_vt = vt as u8;
+                state.ensure_vt_shell(vt as u8);
+            }
+        }
         if (wait_items[0].triggered_badge & (1 << 3)) != 0 {
-            // Ctrl-C (`SIGINT`) from serial TTY: terminate newest foreground non-shell child on TTY 0.
+            // Ctrl-C (`SIGINT`) from active virtual console: terminate newest foreground non-shell child.
+            let active_tty = tty_for_vt(state.active_vt);
+            let shell_pid = state.vt_shell_pids[state.active_vt as usize];
             let victim = state
                 .procs
                 .values()
                 .filter(|p| {
                     p.pid > 1
+                        && p.pid != shell_pid
                         && !p.exited
-                        && matches!(p.fds.first().and_then(|f| f.as_ref()), Some(FdKind::SerialTty(0)))
+                        && matches!(p.fds.first().and_then(|f| f.as_ref()), Some(FdKind::SerialTty(t)) if *t == active_tty)
                 })
                 .map(|p| p.pid)
                 .max();

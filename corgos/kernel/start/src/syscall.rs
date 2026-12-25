@@ -642,14 +642,20 @@ fn sys_console_log(
             Ok(0)
         }
         3 => {
-            // Interactive GOP framebuffer TTY output (`a2` = `src_va`, `a3` = `src_len`).
+            // Interactive GOP framebuffer TTY output (`a2` = `src_va`, `a3` = `src_len`, `a4` = `vt`).
             let len = (a3 as usize).min(512);
+            let vt = a4 as usize;
             let mut tmp = [0u8; 512];
             if len > 0 {
                 sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, a2, &mut tmp[..len]))?;
-                console::write_tty_fb(&tmp[..len]);
+                console::write_tty_fb(vt, &tmp[..len]);
             }
             Ok(len as u64)
+        }
+        4 => {
+            // Switch active UEFI GOP framebuffer virtual console (`a2` = `vt`, `0..9`).
+            console::switch_tty_fb(a2 as usize);
+            Ok(0)
         }
         _ => Err(SysError::InvalidArg),
     }

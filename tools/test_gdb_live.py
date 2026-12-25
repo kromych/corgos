@@ -172,15 +172,25 @@ def verify_arch(arch: str, debug_pt_protect: bool = False) -> None:
                 while not stop_relay.is_set():
                     r, _, _ = select.select([client, qemu_sock], [], [], 0.05)
                     if client in r:
-                        data = client.recv(4096)
+                        try:
+                            data = client.recv(4096)
+                        except OSError:
+                            break
                         if not data:
                             break
                         qemu_sock.sendall(data)
                     if qemu_sock in r:
-                        data = qemu_sock.recv(4096)
+                        try:
+                            data = qemu_sock.recv(4096)
+                        except OSError:
+                            break
                         if not data:
                             break
-                        client.sendall(data)
+                        post_detach_log.extend(data)
+                        try:
+                            client.sendall(data)
+                        except OSError:
+                            break
             finally:
                 client.close()
 

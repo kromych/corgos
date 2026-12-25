@@ -7,7 +7,7 @@
 
 use corgos_abi::boot::{BootInfo, FB_FMT_BGRX, FB_FMT_RGBX};
 use corgos_abi::fbcon::{
-    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbTextGrid, FB_FG_RGB,
+    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbVtSet, FB_FG_RGB,
     FB_PANIC_RGB, FONT_8X8, MAX_FB_COLS, MAX_FB_ROWS,
 };
 use corgos_abi::vm::KERNEL_MMIO_BASE;
@@ -29,7 +29,7 @@ struct FbConsole {
 }
 
 static FB: Mutex<Option<FbConsole>> = Mutex::new(None);
-static FB_GRID: Mutex<FbTextGrid> = Mutex::new(FbTextGrid::const_empty());
+static FB_VTS: Mutex<FbVtSet> = Mutex::new(FbVtSet::const_empty());
 
 impl FbConsole {
     fn clear_all(&self) {
@@ -191,34 +191,56 @@ pub fn init(boot_info: &BootInfo) {
         wm: CorgiWatermark::new(width, height, is_bgr),
         drawn_cursor: None,
     };
-    FB_GRID.lock().reset(cols, rows);
+    FB_VTS.lock().reset(cols, rows);
     con.clear_all();
     *FB.lock() = Some(con);
 }
 
-fn write_impl(bytes: &[u8], panic_color: bool) {
+fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
+    if let Some((oc, or)) = fb.drawn_cursor.take() {
+        let (ch, is_p) = vts.cell_info(oc, or);
+        fb.draw_glyph(oc, or, ch, is_p, false);
+    }
+    vts.flush_diff(|c, r, ch, is_panic| fb.draw_glyph(c, r, ch, is_panic, false));
+    let (nc, nr) = vts.cursor();
+    let (ch, is_p) = vts.cell_info(nc, nr);
+    fb.draw_glyph(nc, nr, ch, is_p, true);
+    fb.drawn_cursor = Some((nc, nr));
+}
+
+fn write_impl(vt_opt: Option<usize>, bytes: &[u8], panic_color: bool) {
     if let Some(mut fb_guard) = FB.try_lock() {
         if let Some(ref mut fb) = *fb_guard {
-            if let Some(mut grid) = FB_GRID.try_lock() {
-                if let Some((oc, or)) = fb.drawn_cursor.take() {
-                    let (ch, is_p) = grid.cell_info(oc, or);
-                    fb.draw_glyph(oc, or, ch, is_p, false);
+            if let Some(mut vts) = FB_VTS.try_lock() {
+                let vt = vt_opt.unwrap_or_else(|| vts.active_vt());
+                if vts.write_vt(vt, bytes, panic_color) {
+                    repaint_active(fb, &mut vts);
                 }
-                grid.write_bytes(bytes, panic_color);
-                grid.flush_diff(|c, r, ch, is_panic| fb.draw_glyph(c, r, ch, is_panic, false));
-                let (nc, nr) = grid.cursor();
-                let (ch, is_p) = grid.cell_info(nc, nr);
-                fb.draw_glyph(nc, nr, ch, is_p, true);
-                fb.drawn_cursor = Some((nc, nr));
             }
         }
     }
 }
 
 pub fn write_bytes(bytes: &[u8]) {
-    write_impl(bytes, false);
+    write_impl(None, bytes, false);
+}
+
+pub fn write_bytes_vt(vt: usize, bytes: &[u8]) {
+    write_impl(Some(vt), bytes, false);
+}
+
+pub fn switch_vt(vt: usize) {
+    if let Some(mut fb_guard) = FB.try_lock() {
+        if let Some(ref mut fb) = *fb_guard {
+            if let Some(mut vts) = FB_VTS.try_lock() {
+                if vts.switch_vt(vt) {
+                    repaint_active(fb, &mut vts);
+                }
+            }
+        }
+    }
 }
 
 pub fn write_panic_str(s: &str) {
-    write_impl(s.as_bytes(), true);
+    write_impl(None, s.as_bytes(), true);
 }

@@ -12,7 +12,7 @@
 use crate::posix_state::{
     FdKind, PendingPipeRead, Pipe, PosixState, IPC_SHM_MAX, MAX_FDS, PIPE_BUF_CAP,
 };
-use crate::{serial_ep_for_tty, SLOT_NET_EP};
+use crate::{serial_ep_for_tty, serial_vt_for_tty, SLOT_NET_EP};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -340,6 +340,7 @@ pub fn handle_linux_read(
             };
             req.words[0] = tty_len as u64;
             req.words[1] = 1;
+            req.words[2] = serial_vt_for_tty(tty) as u64;
             req.caps[0] = st.shm_data;
             req.cap_count = 1;
             match crate::ipc_call_resilient(serial_ep_for_tty(tty), &req) {

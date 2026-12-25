@@ -172,7 +172,7 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf,");
             pprintln!("           dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat,");
             pprintln!("           lspci, lsusb, lsblk, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
-            pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, !! / !<n> repeat");
+            pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true
         }
@@ -362,14 +362,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
     let is_tty1 = args.iter().any(|a| a == "--tty1");
-    let no_rc = is_tty1 || args.iter().any(|a| a == "--no-rc");
+    let vt_num: Option<u8> = args
+        .windows(2)
+        .find(|w| w[0] == "--vt")
+        .and_then(|w| w[1].parse::<u8>().ok())
+        .filter(|&n| (1..=9).contains(&n));
+    let no_rc = is_tty1 || vt_num.is_some() || args.iter().any(|a| a == "--no-rc");
 
     if is_tty1 {
         pprintln!("\nWelcome to CorgOS Secondary Console (tty1 — live profiler & admin shell)");
         pprintln!("Type 'perf top' or 'perf stacks 3' to inspect live stack backtraces while console 0 runs builds.");
+    } else if let Some(n) = vt_num {
+        pprintln!("\nWelcome to CorgOS Virtual Console tty{n} (Alt+1..Alt+9 to switch consoles)");
     } else {
         pprintln!("\nWelcome to CorgOS POSIX Shell (microkernel, event-driven, SMP)");
-        pprintln!("Type 'help' for commands, 'dmesg' for kernel/daemon log, 'perf' for PMU telemetry.");
+        pprintln!("Type 'help' for commands, 'dmesg' for kernel/daemon log, Alt+1..Alt+9 for virtual consoles.");
     }
 
     // Run `/etc/rc.sh` on startup when present and not suppressed.
@@ -399,6 +406,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let cwd = posix::getcwd();
         let prompt = if is_tty1 {
             format!("corgos[tty1]:{cwd}$ ")
+        } else if let Some(n) = vt_num {
+            format!("corgos[tty{n}]:{cwd}$ ")
         } else {
             format!("corgos:{cwd}$ ")
         };

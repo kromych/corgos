@@ -661,7 +661,7 @@ pub fn console_log_clear(auth_cap: CapId) -> Result<(), SysError> {
     Ok(())
 }
 
-pub fn fb_console_write(auth_cap: CapId, data: &[u8]) -> Result<usize, SysError> {
+pub fn fb_console_write_vt(auth_cap: CapId, vt: u8, data: &[u8]) -> Result<usize, SysError> {
     let mut off = 0usize;
     while off < data.len() {
         let chunk = (data.len() - off).min(512);
@@ -671,7 +671,7 @@ pub fn fb_console_write(auth_cap: CapId, data: &[u8]) -> Result<usize, SysError>
             3,
             data[off..].as_ptr() as u64,
             chunk as u64,
-            0,
+            vt as u64,
         ))?;
         off += n as usize;
         if n == 0 {
@@ -679,6 +679,18 @@ pub fn fb_console_write(auth_cap: CapId, data: &[u8]) -> Result<usize, SysError>
         }
     }
     Ok(off)
+}
+
+pub fn fb_console_switch_vt(auth_cap: CapId, vt: u8) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        4,
+        vt as u64,
+        0,
+        0,
+    ))?;
+    Ok(())
 }
 
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {
