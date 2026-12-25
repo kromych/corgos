@@ -1158,16 +1158,28 @@ pub fn parse_proc_list(raw: &str) -> Vec<ProcEntry> {
 pub fn parse_nvme_smart(raw: &str) -> (Option<u32>, Option<u32>) {
     let mut temp_c = None;
     let mut wear_pct = None;
-    for tok in raw.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix("temp=") {
-            let digits = rest.trim_end_matches('C');
-            if let Ok(v) = digits.parse::<u32>() {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("smart_temp_c:") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
                 temp_c = Some(v);
             }
-        } else if let Some(rest) = tok.strip_prefix("wear=") {
-            let digits = rest.trim_end_matches('%');
-            if let Ok(v) = digits.parse::<u32>() {
+        } else if let Some(rest) = trimmed.strip_prefix("smart_percent_used:") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
                 wear_pct = Some(v);
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("temp=") {
+                let digits = rest.trim_end_matches('C');
+                if let Ok(v) = digits.parse::<u32>() {
+                    temp_c = Some(v);
+                }
+            } else if let Some(rest) = tok.strip_prefix("wear=") {
+                let digits = rest.trim_end_matches('%');
+                if let Ok(v) = digits.parse::<u32>() {
+                    wear_pct = Some(v);
+                }
             }
         }
     }

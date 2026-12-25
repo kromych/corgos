@@ -958,7 +958,7 @@ mod tests {
         let disks = parse_disks(
             &format!("nvme0n1 nvme 4194304 512 100 50 {} 4096\nusb0 usb-scsi 62656641 512 10 5 2048 1024\n", disk_r),
             "nvme0n1 disk nvme 2147483648 ext2 /\nusb0 disk usb 32079176192 ext2 /mnt/usb\n",
-            Some("SMART/Health: temp=33C spare=100% wear=2% media_errors=0"),
+            Some("model: PC SN730 NVMe WDC 512GB\nsmart_temp_c: 33\nsmart_percent_used: 2\n"),
         );
         let ifaces = parse_net_ifaces(&format!(
             "IFACE wlan0 UP 9c:b6:d0:90:8d:9b 192.168.1.23/24 192.168.1.1 1.1.1.1 dhcp 500 300 4 {rx_b} {tx_b}\n\
