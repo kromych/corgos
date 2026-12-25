@@ -219,6 +219,25 @@ fn test_links_symlinks_rmdir_truncate_chmod_and_reclamation() {
     let free_initial = fs.free_blocks();
 
     fs.mkdir("/d", 0o755).unwrap();
+    assert_eq!(fs.stat_path("/").unwrap().st_nlink, 3);
+    fs.mkdir("/d/sub", 0o755).unwrap();
+    assert_eq!(fs.stat_path("/d").unwrap().st_nlink, 3);
+    fs.mkdir("/d2", 0o755).unwrap();
+    assert_eq!(fs.stat_path("/").unwrap().st_nlink, 4);
+    fs.rename("/d/sub", "/d2/sub").unwrap();
+    assert_eq!(fs.stat_path("/d").unwrap().st_nlink, 2);
+    assert_eq!(fs.stat_path("/d2").unwrap().st_nlink, 3);
+    let d2_ino = fs.resolve_path("/d2").unwrap();
+    let sub_ino = fs.resolve_path("/d2/sub").unwrap();
+    let sub_ents = fs.read_dir_entries(sub_ino).unwrap();
+    assert_eq!(
+        sub_ents.iter().find(|(_, _, n)| n == "..").map(|(i, _, _)| *i),
+        Some(d2_ino)
+    );
+    fs.rmdir("/d2/sub").unwrap();
+    assert_eq!(fs.stat_path("/d2").unwrap().st_nlink, 2);
+    fs.rmdir("/d2").unwrap();
+    assert_eq!(fs.stat_path("/").unwrap().st_nlink, 3);
     fs.create_file("/d/a.txt", 0o644).unwrap();
     fs.write_file("/d/a.txt", 0, &vec![0xABu8; 8192]).unwrap();
     assert!(fs.free_blocks() < free_initial);
@@ -604,6 +623,23 @@ fn test_enospc_preserves_filesystem_integrity() {
         }
     }
     assert!(hit_nospace, "expected FsError::NoSpace on full volume");
+    // On a 0-free-block volume, `mkdir` and slow (>60 B) `create_symlink` must fail with -ENOSPC
+    // and roll back their newly allocated inode so no orphan inode leaks in the inode bitmap.
+    let free_blks_before = fs.free_blocks();
+    let ino_before = fs.create_file("/probe_ino", 0o644).unwrap();
+    fs.unlink("/probe_ino").unwrap();
+    assert_eq!(fs.mkdir("/dir_enospc", 0o755), Err(-corgos_abi::posix::ENOSPC));
+    assert_eq!(
+        fs.create_symlink("/sym_enospc", &"/long_target_segment".repeat(5)),
+        Err(-corgos_abi::posix::ENOSPC)
+    );
+    assert_eq!(fs.free_blocks(), free_blks_before);
+    let ino_after = fs.create_file("/probe_ino2", 0o644).unwrap();
+    assert_eq!(
+        ino_after, ino_before,
+        "ENOSPC rollback must release the allocated inode back to the inode bitmap"
+    );
+    fs.unlink("/probe_ino2").unwrap();
     assert_eq!(fs.read_file("/keep.txt", 0, 19).unwrap(), b"MUST-SURVIVE-ENOSPC");
     fs.unlink("/fill.bin").unwrap();
     assert!(fs.free_blocks() > 20);

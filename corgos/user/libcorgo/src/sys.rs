@@ -541,27 +541,41 @@ pub fn aspace_set_thread_tls(aspace: CapId, tls: u64, tid: u32) -> Result<(), Sy
 }
 
 pub fn vm_read(aspace: CapId, remote_va: u64, dst: &mut [u8]) -> Result<usize, SysError> {
-    let n = SysError::from_raw(raw_syscall(
-        SYS_VM_READ,
-        aspace as u64,
-        remote_va,
-        dst.as_mut_ptr() as u64,
-        dst.len() as u64,
-        0,
-    ))?;
-    Ok(n as usize)
+    let mut done = 0usize;
+    while done < dst.len() {
+        let n = SysError::from_raw(raw_syscall(
+            SYS_VM_READ,
+            aspace as u64,
+            remote_va.wrapping_add(done as u64),
+            dst[done..].as_mut_ptr() as u64,
+            (dst.len() - done) as u64,
+            0,
+        ))? as usize;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
 }
 
 pub fn vm_write(aspace: CapId, remote_va: u64, src: &[u8]) -> Result<usize, SysError> {
-    let n = SysError::from_raw(raw_syscall(
-        SYS_VM_WRITE,
-        aspace as u64,
-        remote_va,
-        src.as_ptr() as u64,
-        src.len() as u64,
-        0,
-    ))?;
-    Ok(n as usize)
+    let mut done = 0usize;
+    while done < src.len() {
+        let n = SysError::from_raw(raw_syscall(
+            SYS_VM_WRITE,
+            aspace as u64,
+            remote_va.wrapping_add(done as u64),
+            src[done..].as_ptr() as u64,
+            (src.len() - done) as u64,
+            0,
+        ))? as usize;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
 }
 
 pub fn irq_bind(irq: CapId, notif: CapId, badge: u64, target_cpu: u32) -> Result<(), SysError> {

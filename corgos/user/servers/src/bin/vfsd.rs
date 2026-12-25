@@ -34,12 +34,12 @@ use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_servers::ext2::{mount_ipc_ext, Ext2Fs};
 use corgos_servers::{
-    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_BLK_EP, SLOT_SVC_EP,
-    SLOT_USB_BLK_EP,
+    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_BLK_EP, SLOT_NVME_EP,
+    SLOT_SVC_EP, SLOT_USB_BLK_EP,
 };
 use libcorgo::{heap, sys, uprintln};
 
-const VFS_SHM_MAX: usize = 65536;
+const VFS_SHM_MAX: usize = 262_144;
 const VFS_SHM_PAGES: usize = VFS_SHM_MAX / 4096;
 
 struct IsoMount {
@@ -73,12 +73,25 @@ struct VfsState {
     io_buf: Vec<u8>,
     scratch_va: u64,
     has_usb_blk: bool,
+    has_nvme_blk: bool,
     root_on_usb: bool,
+    root_on_nvme: bool,
     usb_shm_cap: CapId,
     usb_shm_va: u64,
 }
 
-fn query_blk_ep(ep: CapId) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+struct BlkDevInfo {
+    sectors: u64,
+    sec_sz: u32,
+    backend: u32,
+    writable: bool,
+    r_ops: u64,
+    w_ops: u64,
+    r_sec: u64,
+    w_sec: u64,
+}
+
+fn query_blk_ep(ep: CapId) -> Option<BlkDevInfo> {
     let req = IpcMsg {
         tag: PosixOp::BlkInfo as u64,
         ..IpcMsg::default()
@@ -89,19 +102,25 @@ fn query_blk_ep(ep: CapId) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
         return None;
     }
     let sec_sz = (rep.words[1] & 0xFFFF_FFFF) as u32;
-    let backend = (rep.words[1] >> 32) as u32;
-    Some((
+    let backend = ((rep.words[1] >> 32) & 0xFF) as u32;
+    let writable = if backend == 3 {
+        ((rep.words[1] >> 40) & 1) != 0
+    } else {
+        true
+    };
+    Some(BlkDevInfo {
         sectors,
-        if sec_sz == 0 { 512 } else { sec_sz },
+        sec_sz: if sec_sz == 0 { 512 } else { sec_sz },
         backend,
-        rep.words[2],
-        rep.words[3],
-        rep.words[4],
-        rep.words[5],
-    ))
+        writable,
+        r_ops: rep.words[2],
+        w_ops: rep.words[3],
+        r_sec: rep.words[4],
+        w_sec: rep.words[5],
+    })
 }
 
-fn query_primary_blk() -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+fn query_primary_blk() -> Option<BlkDevInfo> {
     query_blk_ep(SLOT_BLK_EP)
 }
 
@@ -213,14 +232,42 @@ fn write_dirents_to_shm(
 }
 
 impl VfsState {
-    fn query_usb_blk(&self) -> Option<(u64, u32, u32, u64, u64, u64, u64)> {
+    fn query_usb_blk(&self) -> Option<BlkDevInfo> {
         if !self.has_usb_blk {
             return None;
         }
         query_blk_ep(SLOT_USB_BLK_EP)
     }
 
-    fn usb_blk_xfer(&self, op: PosixOp, sector: u64, count: u64) -> Result<usize, i32> {
+    fn query_nvme_blk(&self) -> Option<BlkDevInfo> {
+        if !self.has_nvme_blk {
+            return None;
+        }
+        query_blk_ep(SLOT_NVME_EP)
+    }
+
+    fn query_nvme_proc(&self) -> Option<String> {
+        if !self.has_nvme_blk || self.usb_shm_cap == 0 {
+            return None;
+        }
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkProcInfo as u64,
+            ..IpcMsg::default()
+        };
+        req.caps[0] = self.usb_shm_cap;
+        req.cap_count = 1;
+        let rep = ipc_call_resilient(SLOT_NVME_EP, &req).ok()?;
+        let rv = rep.words[0] as i64;
+        if rv <= 0 {
+            return None;
+        }
+        let n = (rv as usize).min(VFS_SHM_MAX);
+        // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX >= n` bytes RW exclusively in `vfsd`.
+        let slice = unsafe { core::slice::from_raw_parts(self.usb_shm_va as *const u8, n) };
+        core::str::from_utf8(slice).ok().map(String::from)
+    }
+
+    fn raw_blk_xfer(&self, ep: CapId, op: PosixOp, sector: u64, count: u64) -> Result<usize, i32> {
         let mut req = IpcMsg {
             tag: op as u64,
             ..IpcMsg::default()
@@ -229,7 +276,7 @@ impl VfsState {
         req.words[1] = count;
         req.caps[0] = self.usb_shm_cap;
         req.cap_count = 1;
-        let rep = ipc_call_resilient(SLOT_USB_BLK_EP, &req).map_err(|_| -EIO)?;
+        let rep = ipc_call_resilient(ep, &req).map_err(|_| -EIO)?;
         let rv = rep.words[0] as i64;
         if rv < 0 {
             Err(rv as i32)
@@ -238,10 +285,10 @@ impl VfsState {
         }
     }
 
-    fn read_usb_blk_into_io_buf(&mut self, offset: usize, max_len: usize) -> Result<usize, i32> {
-        let (sectors, sec_sz, _, _, _, _, _) = self.query_usb_blk().ok_or(-ENODEV)?;
-        let sec_sz = sec_sz as usize;
-        let total_bytes = (sectors as usize).saturating_mul(sec_sz);
+    fn read_raw_blk_into_io_buf(&mut self, ep: CapId, offset: usize, max_len: usize) -> Result<usize, i32> {
+        let info = query_blk_ep(ep).ok_or(-ENODEV)?;
+        let sec_sz = info.sec_sz as usize;
+        let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
         let req_len = max_len.min(self.io_buf.len());
         if offset >= total_bytes || req_len == 0 {
             return Ok(0);
@@ -255,8 +302,8 @@ impl VfsState {
             let max_secs = (VFS_SHM_MAX / sec_sz).max(1) as u64;
             let need_secs = ((sec_off + (to_read - done)).div_ceil(sec_sz) as u64)
                 .min(max_secs)
-                .min(sectors - start_sec);
-            let got = self.usb_blk_xfer(PosixOp::BlkRead, start_sec, need_secs)?;
+                .min(info.sectors - start_sec);
+            let got = self.raw_blk_xfer(ep, PosixOp::BlkRead, start_sec, need_secs)?;
             let take = (to_read - done).min(got.saturating_sub(sec_off));
             if take == 0 {
                 break;
@@ -271,10 +318,13 @@ impl VfsState {
         Ok(done)
     }
 
-    fn write_usb_blk(&self, offset: usize, src: &[u8]) -> Result<usize, i32> {
-        let (sectors, sec_sz, _, _, _, _, _) = self.query_usb_blk().ok_or(-ENODEV)?;
-        let sec_sz = sec_sz as usize;
-        let total_bytes = (sectors as usize).saturating_mul(sec_sz);
+    fn write_raw_blk(&self, ep: CapId, offset: usize, src: &[u8]) -> Result<usize, i32> {
+        let info = query_blk_ep(ep).ok_or(-ENODEV)?;
+        if !info.writable {
+            return Err(-EROFS);
+        }
+        let sec_sz = info.sec_sz as usize;
+        let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
         if offset >= total_bytes || src.is_empty() {
             return Ok(0);
         }
@@ -288,19 +338,19 @@ impl VfsState {
             let chunk_bytes = (to_write - done).min(VFS_SHM_MAX - sec_off);
             let need_secs = ((sec_off + chunk_bytes).div_ceil(sec_sz) as u64)
                 .min(max_secs)
-                .min(sectors - start_sec);
+                .min(info.sectors - start_sec);
             let span_bytes = (need_secs as usize) * sec_sz;
             let actual = chunk_bytes.min(span_bytes - sec_off);
             if sec_off != 0 || actual < span_bytes {
                 // Read-modify-write for sub-sector boundaries.
-                let _ = self.usb_blk_xfer(PosixOp::BlkRead, start_sec, need_secs)?;
+                let _ = self.raw_blk_xfer(ep, PosixOp::BlkRead, start_sec, need_secs)?;
             }
             // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX` RW exclusively in `vfsd`; `sec_off + actual <= span_bytes <= VFS_SHM_MAX`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut((self.usb_shm_va as *mut u8).add(sec_off), actual)
             };
             dst.copy_from_slice(&src[done..done + actual]);
-            self.usb_blk_xfer(PosixOp::BlkWrite, start_sec, need_secs)?;
+            self.raw_blk_xfer(ep, PosixOp::BlkWrite, start_sec, need_secs)?;
             done += actual;
         }
         Ok(done)
@@ -405,6 +455,7 @@ impl VfsState {
                     snap.sync_count,
                 ))
             }
+            "nvme" => self.query_nvme_proc(),
             "mounts" => {
                 let mut out = String::new();
                 if let Some(ref fs) = self.ext2 {
@@ -415,10 +466,12 @@ impl VfsState {
                     } else {
                         "ext2"
                     };
-                    let dev = if self.root_on_usb {
+                    let dev = if self.root_on_nvme {
+                        "/dev/nvme0n1"
+                    } else if self.root_on_usb {
                         "/dev/usb0"
                     } else {
-                        match query_primary_blk().map(|b| b.2) {
+                        match query_primary_blk().map(|b| b.backend) {
                             Some(2) => "/dev/sda",
                             Some(4) => "/dev/ram0",
                             _ => "/dev/vda",
@@ -439,21 +492,27 @@ impl VfsState {
             }
             "iostat" => {
                 let mut out = String::new();
-                if let Some((sectors, sec_sz, backend, r_ops, w_ops, r_sec, w_sec)) =
-                    query_primary_blk()
-                {
-                    let (dev, kind) = match backend {
+                if let Some(b) = query_primary_blk() {
+                    let (dev, kind) = match b.backend {
                         2 => ("sda", "ahci-sata"),
                         4 => ("ram0", "ramdisk"),
                         _ => ("vda", "virtio-blk"),
                     };
                     out.push_str(&format!(
-                        "{dev} {kind} {sectors} {sec_sz} {r_ops} {w_ops} {r_sec} {w_sec}\n"
+                        "{dev} {kind} {} {} {} {} {} {}\n",
+                        b.sectors, b.sec_sz, b.r_ops, b.w_ops, b.r_sec, b.w_sec
                     ));
                 }
-                if let Some((sectors, sec_sz, _, r_ops, w_ops, r_sec, w_sec)) = self.query_usb_blk() {
+                if let Some(b) = self.query_nvme_blk() {
                     out.push_str(&format!(
-                        "usb0 usb-scsi {sectors} {sec_sz} {r_ops} {w_ops} {r_sec} {w_sec}\n"
+                        "nvme0n1 nvme-pci {} {} {} {} {} {}\n",
+                        b.sectors, b.sec_sz, b.r_ops, b.w_ops, b.r_sec, b.w_sec
+                    ));
+                }
+                if let Some(b) = self.query_usb_blk() {
+                    out.push_str(&format!(
+                        "usb0 usb-scsi {} {} {} {} {} {}\n",
+                        b.sectors, b.sec_sz, b.r_ops, b.w_ops, b.r_sec, b.w_sec
                     ));
                 }
                 if let Some(extra) = self.proc_tables.get("iostat_extra") {
@@ -465,24 +524,41 @@ impl VfsState {
             }
             "blk" => {
                 let mut out = String::new();
-                if let Some((sectors, sec_sz, backend, _, _, _, _)) = query_primary_blk() {
-                    let (dev, transport) = match backend {
+                let root_on_primary = self.ext2.is_some() && !self.root_on_usb && !self.root_on_nvme;
+                if let Some(b) = query_primary_blk() {
+                    let (dev, transport) = match b.backend {
                         2 => ("sda", "sata"),
                         4 => ("ram0", "ramdisk"),
                         _ => ("vda", "virtio"),
                     };
                     let fstype = match self.ext2.as_ref() {
-                        Some(fs) if !self.root_on_usb && fs.features().has_extents() => "ext4",
-                        Some(fs) if !self.root_on_usb && fs.features().has_journal() => "ext3",
-                        Some(_) if !self.root_on_usb => "ext2",
+                        Some(fs) if root_on_primary && fs.features().has_extents() => "ext4",
+                        Some(fs) if root_on_primary && fs.features().has_journal() => "ext3",
+                        Some(_) if root_on_primary => "ext2",
                         _ => "raw",
                     };
-                    let mount = if self.ext2.is_some() && !self.root_on_usb { "/" } else { "-" };
-                    let bytes = sectors.saturating_mul(sec_sz as u64);
+                    let mount = if root_on_primary { "/" } else { "-" };
+                    let bytes = b.sectors.saturating_mul(b.sec_sz as u64);
                     out.push_str(&format!("{dev} disk {transport} {bytes} {fstype} {mount}\n"));
                 }
-                if let Some((sectors, sec_sz, _, _, _, _, _)) = self.query_usb_blk() {
-                    let bytes = sectors.saturating_mul(sec_sz as u64);
+                if let Some(b) = self.query_nvme_blk() {
+                    let bytes = b.sectors.saturating_mul(b.sec_sz as u64);
+                    let (fstype, mount) = if self.root_on_nvme {
+                        let ft = match self.ext2.as_ref() {
+                            Some(fs) if fs.features().has_extents() => "ext4",
+                            Some(fs) if fs.features().has_journal() => "ext3",
+                            _ => "ext2",
+                        };
+                        (ft, "/")
+                    } else if b.writable {
+                        ("scratch", "/dev/nvme0n1")
+                    } else {
+                        ("ro-raw", "/dev/nvme0n1")
+                    };
+                    out.push_str(&format!("nvme0n1 disk nvme {bytes} {fstype} {mount}\n"));
+                }
+                if let Some(b) = self.query_usb_blk() {
+                    let bytes = b.sectors.saturating_mul(b.sec_sz as u64);
                     let (fstype, mount) = if self.root_on_usb {
                         ("ext2", "/")
                     } else {
@@ -540,13 +616,26 @@ impl VfsState {
                         })
                         .ok_or(-ENOENT)
                 } else if path == "/dev/usb0" {
-                    if let Some((sectors, sec_sz, _, _, _, _, _)) = self.query_usb_blk() {
+                    if let Some(b) = self.query_usb_blk() {
                         Ok(PosixStat {
                             st_mode: S_IFBLK | 0o660,
                             st_nlink: 1,
-                            st_size: sectors.saturating_mul(sec_sz as u64) as i64,
-                            st_blksize: sec_sz as i64,
-                            st_blocks: sectors as i64,
+                            st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                            st_blksize: b.sec_sz as i64,
+                            st_blocks: b.sectors as i64,
+                            ..Default::default()
+                        })
+                    } else {
+                        Err(-ENOENT)
+                    }
+                } else if path == "/dev/nvme0n1" {
+                    if let Some(b) = self.query_nvme_blk() {
+                        Ok(PosixStat {
+                            st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                            st_nlink: 1,
+                            st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                            st_blksize: b.sec_sz as i64,
+                            st_blocks: b.sectors as i64,
                             ..Default::default()
                         })
                     } else {
@@ -645,6 +734,16 @@ impl VfsState {
                     } else {
                         Err(-ENOENT)
                     }
+                } else if path == "/dev/nvme0n1" {
+                    if let Some(b) = self.query_nvme_blk() {
+                        if !b.writable && (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0 {
+                            Err(-EROFS)
+                        } else {
+                            Ok(0)
+                        }
+                    } else {
+                        Err(-ENOENT)
+                    }
                 } else if path == "/" || path == "/proc" || path == "/dev" || path == "/tmp" {
                     Ok(0)
                 } else if let Some((m, sub)) = self.find_iso_mount(path) {
@@ -675,7 +774,7 @@ impl VfsState {
                         Err(e) => Err(e),
                     };
                     if op_res.is_ok() && fs.device().has_dirty() {
-                        fs.device().flush_all().and(op_res)
+                        fs.device().flush_dirty_blocks().and(op_res)
                     } else {
                         op_res
                     }
@@ -692,7 +791,9 @@ impl VfsState {
                 let offset = msg.words[1] as usize;
                 let max_len = (msg.words[2] as usize).min(VFS_SHM_MAX);
                 let res: Result<usize, i32> = if path == "/dev/usb0" {
-                    self.read_usb_blk_into_io_buf(offset, max_len)
+                    self.read_raw_blk_into_io_buf(SLOT_USB_BLK_EP, offset, max_len)
+                } else if path == "/dev/nvme0n1" {
+                    self.read_raw_blk_into_io_buf(SLOT_NVME_EP, offset, max_len)
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
                     match self.render_proc_file(sub) {
                         Some(s) => {
@@ -886,6 +987,9 @@ impl VfsState {
                         "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
                         "iostat", "blk",
                     ];
+                    if self.has_nvme_blk {
+                        names.push("nvme");
+                    }
                     for k in self.proc_tables.keys() {
                         if !names.contains(&k.as_str()) {
                             names.push(k.as_str());
@@ -906,6 +1010,9 @@ impl VfsState {
                     ];
                     if self.query_usb_blk().is_some() {
                         list.push((5, 3, "usb0"));
+                    }
+                    if self.query_nvme_blk().is_some() {
+                        list.push((6, 3, "nvme0n1"));
                     }
                     Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
                 } else if path == "/tmp" {
@@ -1010,7 +1117,9 @@ impl VfsState {
                             core::slice::from_raw_parts(self.scratch_va as *const u8, len)
                         };
                         let res: Result<usize, i32> = if path == "/dev/usb0" {
-                            self.write_usb_blk(offset, payload)
+                            self.write_raw_blk(SLOT_USB_BLK_EP, offset, payload)
+                        } else if path == "/dev/nvme0n1" {
+                            self.write_raw_blk(SLOT_NVME_EP, offset, payload)
                         } else if let Some(sub) = path.strip_prefix("/tmp/") {
                             let v = self.tmpfs.entry(String::from(sub)).or_default();
                             if offset + payload.len() > v.len() {
@@ -1020,7 +1129,7 @@ impl VfsState {
                             Ok(payload.len())
                         } else if let Some(fs) = self.ext2.as_mut() {
                             match fs.write_file(path, offset, payload) {
-                                Ok(n) => fs.device().flush_all().map(|()| n),
+                                Ok(n) => fs.device().flush_dirty_blocks().map(|()| n),
                                 Err(e) => Err(e),
                             }
                         } else {
@@ -1037,7 +1146,9 @@ impl VfsState {
                 let got = read_shm_bytes(data_shm, len, &mut self.io_buf, self.scratch_va);
                 let payload = &self.io_buf[..got];
                 let res: Result<usize, i32> = if path == "/dev/usb0" {
-                    self.write_usb_blk(offset, payload)
+                    self.write_raw_blk(SLOT_USB_BLK_EP, offset, payload)
+                } else if path == "/dev/nvme0n1" {
+                    self.write_raw_blk(SLOT_NVME_EP, offset, payload)
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     let v = self.tmpfs.entry(String::from(sub)).or_default();
                     if offset + payload.len() > v.len() {
@@ -1228,12 +1339,13 @@ impl VfsState {
 
             _ => reply.words[0] = (-ENOSYS as i64) as u64,
         }
-        // Flush any dirty ext2/3/4 metadata or data blocks synchronously before acknowledging
-        // mutating filesystem operations so acknowledged writes are not lost if `vfsd` crashes.
+        // Write any dirty ext2/3/4 metadata or data blocks through to the block driver before
+        // acknowledging mutating ops so `vfsd` crashes lose no acknowledged writes; full device
+        // sync barriers run on explicit `PosixOp::Sync` and the idle flush timer.
         if (reply.words[0] as i64) >= 0 {
             if let Some(ref fs) = self.ext2 {
                 if fs.device().has_dirty() {
-                    if let Err(e) = fs.device().flush_all() {
+                    if let Err(e) = fs.device().flush_dirty_blocks() {
                         reply.words[0] = (e as i64) as u64;
                     }
                 }
@@ -1251,8 +1363,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let scratch_va = heap::reserve_va_range(VFS_SHM_MAX as u64);
 
     let has_usb_blk = (cfg.hw_present & 1) != 0;
+    let has_nvme_blk = (cfg.hw_present & 2) != 0;
     let mut root_on_usb = false;
-    let mut ext2 = mount_ipc_ext(SLOT_BLK_EP);
+    let mut root_on_nvme = false;
+    let primary_is_ramdisk = query_primary_blk().is_some_and(|b| b.backend == 4);
+    let mut ext2 = None;
+
+    if has_nvme_blk {
+        if let Some(nv) = query_blk_ep(SLOT_NVME_EP) {
+            if nv.writable && (primary_is_ramdisk || query_primary_blk().is_none()) {
+                if let Some(nvme_fs) = mount_ipc_ext(SLOT_NVME_EP) {
+                    if nvme_fs.stat_path("/bin/sh").is_ok() {
+                        ext2 = Some(nvme_fs);
+                        root_on_nvme = true;
+                    }
+                }
+            }
+        }
+    }
+    if ext2.is_none() {
+        ext2 = mount_ipc_ext(SLOT_BLK_EP);
+    }
     if ext2.is_none() && has_usb_blk {
         // `init` starts `vfsd` only after both `PrimaryBlk` and `Xhci` signaled readiness.
         if let Some(usb_fs) = mount_ipc_ext(SLOT_USB_BLK_EP) {
@@ -1262,7 +1393,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
     if let Some(ref fs) = ext2 {
         let feat = fs.features();
-        let src_label = if root_on_usb { "USB SCSI" } else { "primary" };
+        let src_label = if root_on_nvme {
+            "NVMe CorgOS-Scratch"
+        } else if root_on_usb {
+            "USB SCSI"
+        } else {
+            "primary"
+        };
         uprintln!(
             "[vfsd] Mounted persistent read/write ext2/3/4 root filesystem ({src_label}) on CPU {} (journal={}, extents={})",
             cfg.target_cpu,
@@ -1276,8 +1413,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         );
     }
 
-    let (usb_shm_cap, usb_shm_va) = if has_usb_blk {
-        let (cap, _) = sys::frame_alloc(VFS_SHM_PAGES).expect("vfsd usb shm");
+    let (usb_shm_cap, usb_shm_va) = if has_usb_blk || has_nvme_blk {
+        let (cap, _) = sys::frame_alloc(VFS_SHM_PAGES).expect("vfsd raw blk shm");
         let va = heap::reserve_va_range(VFS_SHM_MAX as u64);
         sys::vm_map(
             CAP_SELF_ASPACE,
@@ -1286,7 +1423,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             VmPerms::READ | VmPerms::WRITE,
             VFS_SHM_PAGES as u64,
         )
-        .expect("vfsd map usb shm");
+        .expect("vfsd map raw blk shm");
         (cap, va)
     } else {
         (0, 0)
@@ -1300,7 +1437,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         io_buf: alloc::vec![0u8; VFS_SHM_MAX],
         scratch_va,
         has_usb_blk,
+        has_nvme_blk,
         root_on_usb,
+        root_on_nvme,
         usb_shm_cap,
         usb_shm_va,
     };
@@ -1314,9 +1453,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     signal_daemon_ready();
 
     loop {
-        let is_dirty = st.ext2.as_ref().is_some_and(|fs| fs.device().has_dirty());
+        let needs_flush = st
+            .ext2
+            .as_ref()
+            .is_some_and(|fs| fs.device().needs_device_flush());
         wait_items[0].triggered_badge = 0;
-        let timeout_ns = if is_dirty { 500_000_000 } else { 0 };
+        let timeout_ns = if needs_flush { 500_000_000 } else { 0 };
         let wait_res = sys::event_wait(&mut wait_items, timeout_ns);
         if wait_res.is_err() || wait_items[0].triggered_badge == 0 {
             if let Some(ref fs) = st.ext2 {

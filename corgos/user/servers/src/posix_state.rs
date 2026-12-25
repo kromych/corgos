@@ -37,7 +37,7 @@ use libcorgo::{heap, sys};
 
 pub const MAX_FDS: usize = 256;
 pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
-pub const IPC_SHM_MAX: usize = 65536;
+pub const IPC_SHM_MAX: usize = 262_144;
 pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
 pub const WAKE_SERIAL: u32 = 1 << 0;
 pub const WAKE_NET: u32 = 1 << 1;
@@ -45,13 +45,24 @@ pub const WAKE_PIPE: u32 = 1 << 2;
 pub const WAKE_TIMER: u32 = 1 << 3;
 const ENOEXEC_OR_INVAL: i32 = 8; // `ENOEXEC`
 
-/// Spread user processes across CPUs favoring less-loaded CPUs (1 and 3) over CPU 0 (`posixd`)
-/// and CPU 2 (`netd`) on 4+ CPU systems.
+/// Spread user processes across all available CPUs, favoring non-daemon CPUs (`4..cpu_count`)
+/// on 5+ CPU systems and CPUs `1`/`3` over CPU `0` (`posixd`) and CPU `2` (`netd`) on 4-CPU systems.
 #[inline]
 pub fn pick_user_cpu(pid: u32, cpu_count: u32) -> u32 {
-    if cpu_count >= 4 {
+    if cpu_count > 4 {
+        let extra = cpu_count - 4;
+        // Weight dedicated user CPUs `4..cpu_count` 2x over daemon-hosting CPUs `0..4`.
+        let cycle = extra * 2 + 4;
+        let slot = pid % cycle;
+        if slot < extra * 2 {
+            4 + (slot % extra)
+        } else {
+            const DAEMON_ORDER: [u32; 4] = [1, 3, 2, 0];
+            DAEMON_ORDER[(slot - extra * 2) as usize]
+        }
+    } else if cpu_count == 4 {
         const ORDER: [u32; 6] = [1, 3, 1, 3, 2, 0];
-        ORDER[(pid as usize) % ORDER.len()] % cpu_count
+        ORDER[(pid as usize) % ORDER.len()]
     } else {
         pid % cpu_count.max(1)
     }

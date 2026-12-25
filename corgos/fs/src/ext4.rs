@@ -31,8 +31,10 @@ const DOUBLE_IND_LIMIT: usize = SINGLE_IND_LIMIT + DOUBLE_IND_SPAN;
 const TRIPLE_IND_SPAN: usize = DOUBLE_IND_SPAN * PTRS_PER_BLOCK;
 
 pub const EXT3_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+pub const EXT2_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 pub const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+pub const EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 pub const EXT2_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
 pub const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_EXT_MAGIC: u16 = 0xF30A;
@@ -274,6 +276,11 @@ impl<D: BlockDevice> ExtFs<D> {
         w32(&mut blk0[1024..2048], 12, self.sb.free_blocks_count);
         w32(&mut blk0[1024..2048], 16, self.sb.free_inodes_count);
         w32(&mut blk0[1024..2048], 48, self.now_unix); // s_wtime: monotonic clock across reboots
+        w32(
+            &mut blk0[1024..2048],
+            96,
+            self.sb.features.incompat | EXT2_FEATURE_INCOMPAT_FILETYPE,
+        );
         w32(&mut blk0[1024..2048], 100, self.sb.features.ro_compat);
         self.dev.write_block(0, &blk0)?;
 
@@ -413,11 +420,19 @@ impl<D: BlockDevice> ExtFs<D> {
         None
     }
 
-    fn alloc_block_inner(&mut self, zero: bool, defer_meta: bool) -> Result<u32, i32> {
+    /// Allocate up to `max_count` contiguous free blocks in a single block bitmap read/write.
+    fn alloc_contiguous_blocks(
+        &mut self,
+        max_count: usize,
+        zero: bool,
+        defer_meta: bool,
+    ) -> Result<(u32, usize), i32> {
+        let want = max_count.max(1);
         let num_groups = self.groups.len();
         for step in 0..num_groups {
             let g_idx = (self.last_alloc_group + step) % num_groups;
-            if self.groups[g_idx].free_blocks_count == 0 {
+            let grp_free = self.groups[g_idx].free_blocks_count as usize;
+            if grp_free == 0 {
                 continue;
             }
             let bm_blk = self.groups[g_idx].block_bitmap;
@@ -431,28 +446,48 @@ impl<D: BlockDevice> ExtFs<D> {
             let hint = self.group_next_bit[g_idx].min(limit);
             let found = Self::find_free_bit(&bm, hint, limit)
                 .or_else(|| Self::find_free_bit(&bm, 0, hint));
-            if let Some(bit) = found {
-                bm[bit / 8] |= 1 << (bit % 8);
+            if let Some(start_bit) = found {
+                let max_run = want.min(grp_free).min(limit - start_bit);
+                let mut count = 0usize;
+                while count < max_run {
+                    let b = start_bit + count;
+                    if (bm[b / 8] & (1 << (b % 8))) != 0 {
+                        break;
+                    }
+                    bm[b / 8] |= 1 << (b % 8);
+                    count += 1;
+                }
+                if count == 0 {
+                    continue;
+                }
                 self.dev.write_block(bm_blk, &bm)?;
-                self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_sub(1);
+                self.sb.free_blocks_count =
+                    self.sb.free_blocks_count.saturating_sub(count as u32);
                 self.groups[g_idx].free_blocks_count =
-                    self.groups[g_idx].free_blocks_count.saturating_sub(1);
-                self.group_next_bit[g_idx] = (bit + 1).min(limit);
+                    self.groups[g_idx].free_blocks_count.saturating_sub(count as u16);
+                self.group_next_bit[g_idx] = (start_bit + count).min(limit);
                 self.last_alloc_group = g_idx;
                 self.meta_dirty = true;
                 self.dirty_groups[g_idx] = true;
                 if !defer_meta {
                     self.flush_dirty_meta()?;
                 }
-                let bno = group_base + bit as u32;
+                let first_bno = group_base + start_bit as u32;
                 if zero {
                     let zero_blk = [0u8; BLOCK_SIZE];
-                    self.dev.write_block(bno, &zero_blk)?;
+                    for k in 0..count {
+                        self.dev.write_block(first_bno + k as u32, &zero_blk)?;
+                    }
                 }
-                return Ok(bno);
+                return Ok((first_bno, count));
             }
         }
         Err(-ENOSPC)
+    }
+
+    fn alloc_block_inner(&mut self, zero: bool, defer_meta: bool) -> Result<u32, i32> {
+        let (bno, _) = self.alloc_contiguous_blocks(1, zero, defer_meta)?;
+        Ok(bno)
     }
 
     fn alloc_block(&mut self) -> Result<u32, i32> {
@@ -965,6 +1000,213 @@ impl<D: BlockDevice> ExtFs<D> {
 
     /// Read up to `dst.len()` bytes of `path` starting at `offset` directly into `dst`,
     /// coalescing contiguous block-aligned runs via `BlockDevice::read_blocks` with zero extra copies.
+    /// Map up to `max_blks` contiguous physical blocks starting at `start_lb` with a single
+    /// indirect-table read instead of re-reading indirect blocks per logical block.
+    /// Returns `(first_phys_blk, run_len)` where `first_phys_blk == 0` denotes a sparse run.
+    fn map_contiguous_read_run(
+        &self,
+        inode: &ExtInode,
+        start_lb: usize,
+        max_blks: usize,
+    ) -> Result<(u32, usize), i32> {
+        let want = max_blks.max(1);
+        if inode.uses_extents() {
+            let first = self.lookup_extent_block(&inode.raw_block, start_lb as u32)?;
+            if first == 0 {
+                return Ok((0, 1));
+            }
+            let mut run = 1usize;
+            while run < want {
+                let next = self.lookup_extent_block(&inode.raw_block, (start_lb + run) as u32)?;
+                if next != first.wrapping_add(run as u32) {
+                    break;
+                }
+                run += 1;
+            }
+            return Ok((first, run));
+        }
+        if start_lb < DIRECT_LIMIT {
+            let lim = want.min(DIRECT_LIMIT - start_lb);
+            let first = inode.direct(start_lb);
+            if first == 0 {
+                let mut run = 1usize;
+                while run < lim && inode.direct(start_lb + run) == 0 {
+                    run += 1;
+                }
+                return Ok((0, run));
+            }
+            let mut run = 1usize;
+            while run < lim && inode.direct(start_lb + run) == first.wrapping_add(run as u32) {
+                run += 1;
+            }
+            return Ok((first, run));
+        }
+
+        // Resolve the leaf indirect block (`tbl_blk`) and starting slot (`slot`) once.
+        let ind_idx = start_lb - DIRECT_LIMIT;
+        let (tbl_blk, slot) = if ind_idx < PTRS_PER_BLOCK {
+            (inode.indirect(), ind_idx)
+        } else {
+            let dind_idx = ind_idx - PTRS_PER_BLOCK;
+            if dind_idx < DOUBLE_IND_SPAN {
+                let dib = inode.double_indirect();
+                if dib == 0 {
+                    return Ok((0, want.min(DOUBLE_IND_SPAN - dind_idx)));
+                }
+                let mut l1 = [0u8; BLOCK_SIZE];
+                self.dev.read_block(dib, &mut l1)?;
+                let l2_blk = r32(&l1, (dind_idx / PTRS_PER_BLOCK) * 4);
+                (l2_blk, dind_idx % PTRS_PER_BLOCK)
+            } else {
+                let tind_idx = dind_idx - DOUBLE_IND_SPAN;
+                if tind_idx >= TRIPLE_IND_SPAN {
+                    return Ok((0, 1));
+                }
+                let tib = inode.triple_indirect();
+                if tib == 0 {
+                    return Ok((0, want.min(TRIPLE_IND_SPAN - tind_idx)));
+                }
+                let l1_idx = tind_idx / DOUBLE_IND_SPAN;
+                let rem = tind_idx % DOUBLE_IND_SPAN;
+                let mut l1 = [0u8; BLOCK_SIZE];
+                self.dev.read_block(tib, &mut l1)?;
+                let l2_blk = r32(&l1, l1_idx * 4);
+                if l2_blk == 0 {
+                    return Ok((0, want.min(DOUBLE_IND_SPAN - rem)));
+                }
+                let mut l2 = [0u8; BLOCK_SIZE];
+                self.dev.read_block(l2_blk, &mut l2)?;
+                let l3_blk = r32(&l2, (rem / PTRS_PER_BLOCK) * 4);
+                (l3_blk, rem % PTRS_PER_BLOCK)
+            }
+        };
+
+        let lim = want.min(PTRS_PER_BLOCK - slot);
+        if tbl_blk == 0 {
+            return Ok((0, lim));
+        }
+        let mut tbl = [0u8; BLOCK_SIZE];
+        self.dev.read_block(tbl_blk, &mut tbl)?;
+        let first = r32(&tbl, slot * 4);
+        if first == 0 {
+            let mut run = 1usize;
+            while run < lim && r32(&tbl, (slot + run) * 4) == 0 {
+                run += 1;
+            }
+            return Ok((0, run));
+        }
+        let mut run = 1usize;
+        while run < lim && r32(&tbl, (slot + run) * 4) == first.wrapping_add(run as u32) {
+            run += 1;
+        }
+        Ok((first, run))
+    }
+
+    /// Map or contiguously allocate up to `max_blks` full-overwrite data blocks starting at
+    /// `start_lb`, updating the leaf indirect block and block bitmap once per run.
+    fn map_or_alloc_write_run(
+        &mut self,
+        inode: &mut ExtInode,
+        start_lb: usize,
+        max_blks: usize,
+    ) -> Result<(u32, usize), i32> {
+        if inode.uses_extents() {
+            return Err(-EACCES);
+        }
+        let want = max_blks.max(1);
+        if start_lb < DIRECT_LIMIT {
+            let lim = want.min(DIRECT_LIMIT - start_lb);
+            let existing = inode.direct(start_lb);
+            if existing != 0 {
+                let mut run = 1usize;
+                while run < lim && inode.direct(start_lb + run) == existing.wrapping_add(run as u32)
+                {
+                    run += 1;
+                }
+                return Ok((existing, run));
+            }
+            let mut need = 1usize;
+            while need < lim && inode.direct(start_lb + need) == 0 {
+                need += 1;
+            }
+            let (first_bno, got) = self.alloc_contiguous_blocks(need, false, true)?;
+            for k in 0..got {
+                inode.set_direct(start_lb + k, first_bno + k as u32);
+            }
+            inode.blocks_512 = inode
+                .blocks_512
+                .saturating_add((got as u32).saturating_mul(SECTORS_PER_BLOCK));
+            return Ok((first_bno, got));
+        }
+
+        // Resolve (allocating intermediate tables if needed) the leaf indirect block once.
+        let ind_idx = start_lb - DIRECT_LIMIT;
+        let (tbl_blk, slot) = if ind_idx < PTRS_PER_BLOCK {
+            if inode.indirect() == 0 {
+                let ib = self.alloc_block_inner(true, true)?;
+                inode.set_indirect(ib);
+                inode.blocks_512 = inode.blocks_512.saturating_add(SECTORS_PER_BLOCK);
+            }
+            (inode.indirect(), ind_idx)
+        } else {
+            let dind_idx = ind_idx - PTRS_PER_BLOCK;
+            if dind_idx < DOUBLE_IND_SPAN {
+                if inode.double_indirect() == 0 {
+                    let dib = self.alloc_block_inner(true, true)?;
+                    inode.set_double_indirect(dib);
+                    inode.blocks_512 = inode.blocks_512.saturating_add(SECTORS_PER_BLOCK);
+                }
+                let dib = inode.double_indirect();
+                let l2_blk =
+                    self.ensure_table_child(inode, dib, dind_idx / PTRS_PER_BLOCK, true)?;
+                (l2_blk, dind_idx % PTRS_PER_BLOCK)
+            } else {
+                let tind_idx = dind_idx - DOUBLE_IND_SPAN;
+                if tind_idx >= TRIPLE_IND_SPAN {
+                    return Err(-ENOSPC);
+                }
+                if inode.triple_indirect() == 0 {
+                    let tib = self.alloc_block_inner(true, true)?;
+                    inode.set_triple_indirect(tib);
+                    inode.blocks_512 = inode.blocks_512.saturating_add(SECTORS_PER_BLOCK);
+                }
+                let tib = inode.triple_indirect();
+                let l1_idx = tind_idx / DOUBLE_IND_SPAN;
+                let rem = tind_idx % DOUBLE_IND_SPAN;
+                let l2_blk = self.ensure_table_child(inode, tib, l1_idx, true)?;
+                let l3_blk =
+                    self.ensure_table_child(inode, l2_blk, rem / PTRS_PER_BLOCK, true)?;
+                (l3_blk, rem % PTRS_PER_BLOCK)
+            }
+        };
+
+        let lim = want.min(PTRS_PER_BLOCK - slot);
+        let mut tbl = [0u8; BLOCK_SIZE];
+        self.dev.read_block(tbl_blk, &mut tbl)?;
+        let existing = r32(&tbl, slot * 4);
+        if existing != 0 {
+            let mut run = 1usize;
+            while run < lim && r32(&tbl, (slot + run) * 4) == existing.wrapping_add(run as u32) {
+                run += 1;
+            }
+            return Ok((existing, run));
+        }
+
+        let mut need = 1usize;
+        while need < lim && r32(&tbl, (slot + need) * 4) == 0 {
+            need += 1;
+        }
+        let (first_bno, got) = self.alloc_contiguous_blocks(need, false, true)?;
+        for k in 0..got {
+            w32(&mut tbl, (slot + k) * 4, first_bno + k as u32);
+        }
+        self.dev.write_block(tbl_blk, &tbl)?;
+        inode.blocks_512 = inode
+            .blocks_512
+            .saturating_add((got as u32).saturating_mul(SECTORS_PER_BLOCK));
+        Ok((first_bno, got))
+    }
+
     pub fn read_file_into(&self, path: &str, offset: usize, dst: &mut [u8]) -> Result<usize, i32> {
         let ino = self.resolve_path(path)?;
         let inode = self.read_inode(ino)?;
@@ -982,27 +1224,19 @@ impl<D: BlockDevice> ExtFs<D> {
             let pos = offset + done;
             let lb = pos / BLOCK_SIZE;
             let in_b = pos % BLOCK_SIZE;
-            // Fast path: batch up to `MAX_BATCH_BLOCKS` full, block-aligned contiguous physical blocks.
-            if in_b == 0 && (to_read - done) >= 2 * BLOCK_SIZE {
+            // Fast path: map and read up to `MAX_BATCH_BLOCKS` full, block-aligned contiguous blocks.
+            if in_b == 0 && (to_read - done) >= BLOCK_SIZE {
                 let max_blks = ((to_read - done) / BLOCK_SIZE).min(crate::MAX_BATCH_BLOCKS);
-                let first_pb = self.get_inode_block(&inode, lb)?;
-                if first_pb != 0 {
-                    let mut run = 1usize;
-                    while run < max_blks {
-                        let next_pb = self.get_inode_block(&inode, lb + run)?;
-                        if next_pb != first_pb.wrapping_add(run as u32) {
-                            break;
-                        }
-                        run += 1;
-                    }
-                    if run >= 2 {
-                        let (chunks, _) =
-                            dst[done..done + run * BLOCK_SIZE].as_chunks_mut::<BLOCK_SIZE>();
-                        self.dev.read_blocks(first_pb, chunks)?;
-                        done += run * BLOCK_SIZE;
-                        continue;
-                    }
+                let (first_pb, run) = self.map_contiguous_read_run(&inode, lb, max_blks)?;
+                let run_bytes = run * BLOCK_SIZE;
+                if first_pb == 0 {
+                    dst[done..done + run_bytes].fill(0);
+                } else {
+                    let (chunks, _) = dst[done..done + run_bytes].as_chunks_mut::<BLOCK_SIZE>();
+                    self.dev.read_blocks(first_pb, chunks)?;
                 }
+                done += run_bytes;
+                continue;
             }
             let chunk = (BLOCK_SIZE - in_b).min(to_read - done);
             let pb = self.get_inode_block(&inode, lb)?;
@@ -1029,9 +1263,36 @@ impl<D: BlockDevice> ExtFs<D> {
             let pos = offset + done;
             let lb = pos / BLOCK_SIZE;
             let in_b = pos % BLOCK_SIZE;
-            let chunk = (BLOCK_SIZE - in_b).min(data.len() - done);
-            let full_overwrite = in_b == 0 && chunk == BLOCK_SIZE;
-            let pb = match self.ensure_inode_block_opts(&mut inode, lb, !full_overwrite) {
+            let rem = data.len() - done;
+            // Fast path: batch-allocate and batch-write full block-aligned chunks with one
+            // bitmap update, one leaf indirect table update, and one `write_blocks` lock.
+            if in_b == 0 && rem >= BLOCK_SIZE {
+                let max_blks = (rem / BLOCK_SIZE).min(crate::MAX_BATCH_BLOCKS);
+                let (first_pb, run) = match self.map_or_alloc_write_run(&mut inode, lb, max_blks) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.flush_dirty_meta();
+                        if done > 0 {
+                            let new_end = (offset as u64).saturating_add(done as u64);
+                            if new_end > inode.size {
+                                inode.size = new_end;
+                            }
+                            inode.mtime = self.now_unix;
+                            inode.ctime = self.now_unix;
+                            let _ = self.write_inode(&inode);
+                            let _ = self.flush_dirty_meta();
+                        }
+                        return Err(e);
+                    }
+                };
+                let run_bytes = run * BLOCK_SIZE;
+                let (chunks, _) = data[done..done + run_bytes].as_chunks::<BLOCK_SIZE>();
+                self.dev.write_blocks(first_pb, chunks)?;
+                done += run_bytes;
+                continue;
+            }
+            let chunk = (BLOCK_SIZE - in_b).min(rem);
+            let pb = match self.ensure_inode_block_opts(&mut inode, lb, true) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = self.flush_dirty_meta();
@@ -1048,12 +1309,8 @@ impl<D: BlockDevice> ExtFs<D> {
                     return Err(e);
                 }
             };
-            if full_overwrite {
-                blk.copy_from_slice(&data[done..done + BLOCK_SIZE]);
-            } else {
-                self.dev.read_block(pb, &mut blk)?;
-                blk[in_b..in_b + chunk].copy_from_slice(&data[done..done + chunk]);
-            }
+            self.dev.read_block(pb, &mut blk)?;
+            blk[in_b..in_b + chunk].copy_from_slice(&data[done..done + chunk]);
             self.dev.write_block(pb, &blk)?;
             done += chunk;
         }
@@ -1378,7 +1635,10 @@ impl<D: BlockDevice> ExtFs<D> {
             raw_block: [0; 60],
         };
         self.write_inode(&inode)?;
-        self.add_dir_entry(parent_ino, ino, 1, name)?;
+        if let Err(e) = self.add_dir_entry(parent_ino, ino, 1, name) {
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
         Ok(ino)
     }
 
@@ -1406,14 +1666,32 @@ impl<D: BlockDevice> ExtFs<D> {
         if tb.len() <= 60 {
             inode.raw_block[..tb.len()].copy_from_slice(tb);
         } else {
-            let pb = self.ensure_inode_block(&mut inode, 0)?;
+            let pb = match self.ensure_inode_block(&mut inode, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = self.free_inode(ino);
+                    return Err(e);
+                }
+            };
             let mut blk = [0u8; BLOCK_SIZE];
             let n = tb.len().min(BLOCK_SIZE);
             blk[..n].copy_from_slice(&tb[..n]);
-            self.dev.write_block(pb, &blk)?;
+            if let Err(e) = self.dev.write_block(pb, &blk) {
+                let _ = self.free_all_inode_blocks(&mut inode);
+                let _ = self.free_inode(ino);
+                return Err(e);
+            }
         }
-        self.write_inode(&inode)?;
-        self.add_dir_entry(parent_ino, ino, 7, name)?;
+        if let Err(e) = self.write_inode(&inode) {
+            let _ = self.free_all_inode_blocks(&mut inode);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
+        if let Err(e) = self.add_dir_entry(parent_ino, ino, 7, name) {
+            let _ = self.free_all_inode_blocks(&mut inode);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
         Ok(ino)
     }
 
@@ -1424,7 +1702,13 @@ impl<D: BlockDevice> ExtFs<D> {
         let (parent_path, name) = Self::split_parent(path)?;
         let parent_ino = self.resolve_path(parent_path)?;
         let ino = self.alloc_inode()?;
-        let dir_blk = self.alloc_block()?;
+        let dir_blk = match self.alloc_block() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.free_inode(ino);
+                return Err(e);
+            }
+        };
 
         let mut blk = [0u8; BLOCK_SIZE];
         w32(&mut blk, 0, ino);
@@ -1438,7 +1722,11 @@ impl<D: BlockDevice> ExtFs<D> {
         blk[19] = 2;
         blk[20] = b'.';
         blk[21] = b'.';
-        self.dev.write_block(dir_blk, &blk)?;
+        if let Err(e) = self.dev.write_block(dir_blk, &blk) {
+            let _ = self.free_block_inner(dir_blk, false);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
 
         let now = self.now_unix;
         let mut inode = ExtInode {
@@ -1454,8 +1742,22 @@ impl<D: BlockDevice> ExtFs<D> {
             raw_block: [0; 60],
         };
         inode.set_direct(0, dir_blk);
-        self.write_inode(&inode)?;
-        self.add_dir_entry(parent_ino, ino, 2, name)?;
+        if let Err(e) = self.write_inode(&inode) {
+            let _ = self.free_block_inner(dir_blk, false);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
+        if let Err(e) = self.add_dir_entry(parent_ino, ino, 2, name) {
+            let _ = self.free_block_inner(dir_blk, false);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
+        // Child directory's `".."` entry adds a hard link to `parent_ino`.
+        let mut parent = self.read_inode(parent_ino)?;
+        parent.links_count = parent.links_count.saturating_add(1);
+        parent.mtime = now;
+        parent.ctime = now;
+        self.write_inode(&parent)?;
         let g = ((ino - 1) / self.sb.inodes_per_group) as usize;
         if g < self.groups.len() {
             self.groups[g].used_dirs_count += 1;
@@ -1475,6 +1777,7 @@ impl<D: BlockDevice> ExtFs<D> {
             }
             self.dev.read_block(pb, &mut blk)?;
             let mut off = 0usize;
+            let mut prev_off: Option<usize> = None;
             while off + 8 <= BLOCK_SIZE {
                 let ino = r32(&blk, off);
                 let rec_len = r16(&blk, off + 4) as usize;
@@ -1486,14 +1789,47 @@ impl<D: BlockDevice> ExtFs<D> {
                 if ino != 0 && off + 8 + nlen <= BLOCK_SIZE {
                     if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + nlen]) {
                         if name == target_name {
-                            w32(&mut blk, off, 0);
+                            if let Some(poff) = prev_off {
+                                let prev_len = r16(&blk, poff + 4) as usize;
+                                w16(&mut blk, poff + 4, (prev_len + rec_len) as u16);
+                            } else {
+                                w32(&mut blk, off, 0);
+                                blk[off + 6] = 0;
+                                blk[off + 7] = 0;
+                            }
                             self.dev.write_block(pb, &blk)?;
                             return Ok((ino, ftype));
                         }
                     }
                 }
+                prev_off = Some(off);
                 off += rec_len;
             }
+        }
+        Err(-ENOENT)
+    }
+
+    fn update_dotdot(&mut self, dir_ino: u32, new_parent_ino: u32) -> Result<(), i32> {
+        let dir = self.read_inode(dir_ino)?;
+        let pb = self.get_inode_block(&dir, 0)?;
+        if pb == 0 {
+            return Err(-EIO);
+        }
+        let mut blk = [0u8; BLOCK_SIZE];
+        self.dev.read_block(pb, &mut blk)?;
+        let mut off = 0usize;
+        while off + 8 <= BLOCK_SIZE {
+            let rec_len = r16(&blk, off + 4) as usize;
+            let nlen = blk[off + 6] as usize;
+            if rec_len < 8 || off + rec_len > BLOCK_SIZE {
+                break;
+            }
+            if nlen == 2 && off + 10 <= BLOCK_SIZE && &blk[off + 8..off + 10] == b".." {
+                w32(&mut blk, off, new_parent_ino);
+                self.dev.write_block(pb, &blk)?;
+                return Ok(());
+            }
+            off += rec_len;
         }
         Err(-ENOENT)
     }
@@ -1510,9 +1846,16 @@ impl<D: BlockDevice> ExtFs<D> {
                 inode.size = 0;
                 let _ = self.write_inode(&inode);
                 let _ = self.free_inode(ino);
+                if let Ok(mut parent) = self.read_inode(parent_ino) {
+                    parent.links_count = parent.links_count.saturating_sub(1);
+                    parent.mtime = self.now_unix;
+                    parent.ctime = self.now_unix;
+                    let _ = self.write_inode(&parent);
+                }
                 let g = ((ino - 1) / self.sb.inodes_per_group) as usize;
                 if g < self.groups.len() {
-                    self.groups[g].used_dirs_count = self.groups[g].used_dirs_count.saturating_sub(1);
+                    self.groups[g].used_dirs_count =
+                        self.groups[g].used_dirs_count.saturating_sub(1);
                     let _ = self.flush_meta(g);
                 }
             } else {
@@ -1548,6 +1891,8 @@ impl<D: BlockDevice> ExtFs<D> {
             return Ok(());
         }
         let src_ino = self.resolve_path_nofollow(old_path)?;
+        let src_inode = self.read_inode(src_ino)?;
+        let is_dir = (src_inode.mode as u32 & S_IFMT) == S_IFDIR;
         let (old_parent_path, old_name) = Self::split_parent(old_path)?;
         let (new_parent_path, new_name) = Self::split_parent(new_path)?;
         let old_parent = self.resolve_path(old_parent_path)?;
@@ -1559,7 +1904,23 @@ impl<D: BlockDevice> ExtFs<D> {
             let _ = self.unlink(new_path);
         }
         let (ino, ftype) = self.remove_dir_entry(old_parent, old_name)?;
-        self.add_dir_entry(new_parent, ino, ftype, new_name)?;
+        if let Err(e) = self.add_dir_entry(new_parent, ino, ftype, new_name) {
+            let _ = self.add_dir_entry(old_parent, ino, ftype, old_name);
+            return Err(e);
+        }
+        if is_dir && old_parent != new_parent {
+            self.update_dotdot(ino, new_parent)?;
+            let mut old_p = self.read_inode(old_parent)?;
+            old_p.links_count = old_p.links_count.saturating_sub(1);
+            old_p.mtime = self.now_unix;
+            old_p.ctime = self.now_unix;
+            self.write_inode(&old_p)?;
+            let mut new_p = self.read_inode(new_parent)?;
+            new_p.links_count = new_p.links_count.saturating_add(1);
+            new_p.mtime = self.now_unix;
+            new_p.ctime = self.now_unix;
+            self.write_inode(&new_p)?;
+        }
         Ok(())
     }
 }

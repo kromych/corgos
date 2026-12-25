@@ -201,6 +201,14 @@ impl Default for PosixDirent {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct BlkBatchRun {
+    pub rel_lba: u64,
+    pub sector_count: u32,
+    pub byte_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PollFd {
     pub fd: i32,
     pub events: i16,
@@ -282,6 +290,9 @@ pub enum PosixOp {
     BlkInfo = 80,
     BlkRead = 81,
     BlkWrite = 82,
+    BlkFlush = 83,
+    BlkProcInfo = 84,
+    BlkWriteBatch = 85,
     NetInfo = 90,
     NetPing = 91,
     DnsResolve = 92,

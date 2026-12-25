@@ -31,11 +31,11 @@ const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const MAX_INFLIGHT: usize = 64;
 const SECTOR_SIZE: usize = 512;
-const MAX_SECTORS_PER_REQ: usize = 128; // 64 KiB (16 x 4 KiB blocks)
+const MAX_SECTORS_PER_REQ: usize = 512; // 256 KiB (64 x 4 KiB blocks)
 const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
-const DMA_SLOTS: usize = 16;
-const SLOT_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page hdr/status + 16 pages (64 KiB) data
+const DMA_SLOTS: usize = 8;
+const SLOT_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page hdr/status + 64 pages (256 KiB) data
 
 #[repr(C)]
 #[derive(Clone, Copy)]

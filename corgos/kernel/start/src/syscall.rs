@@ -380,7 +380,14 @@ fn sys_vm_map(
     match frame.kind {
         CapKind::Frame => {}
         CapKind::DmaFrame => {
-            perms |= VmPerms::UNCACHED;
+            // x86-64 PCIe/NVMe/xHCI/NIC DMA is hardware cache-coherent via CPU snooping, so
+            // mapping DMA buffers Write-Back (WB) matches Linux `dma_alloc_coherent` and avoids
+            // uncacheable memcpy bottlenecks on physical Intel/AMD silicon. Keep Normal
+            // Non-Cacheable on ARMv8.4-A for peripherals without hardware I/O coherency.
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                perms |= VmPerms::UNCACHED;
+            }
         }
         CapKind::MmioRegion => {
             perms |= VmPerms::DEVICE;
@@ -1017,7 +1024,7 @@ pub fn dispatch(
         SYS_VM_READ => {
             let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::READ);
             target.and_then(|t| {
-                let len = (a3 as usize).min(65536);
+                let len = (a3 as usize).min(262_144);
                 let mut tmp = alloc::vec![0u8; len];
                 sched::with_aspace(t.object_id, |pa| copy_from_user(&pa.aspace, a1, &mut tmp))?;
                 sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a2, &tmp))?;
@@ -1027,7 +1034,7 @@ pub fn dispatch(
         SYS_VM_WRITE => {
             let target = sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::WRITE);
             target.and_then(|t| {
-                let len = (a3 as usize).min(65536);
+                let len = (a3 as usize).min(262_144);
                 let mut tmp = alloc::vec![0u8; len];
                 sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, a2, &mut tmp))?;
                 sched::with_aspace(t.object_id, |pa| copy_to_user(&pa.aspace, a1, &tmp))?;

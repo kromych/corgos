@@ -1,16 +1,108 @@
 //! `no_std + alloc` write-back Clock 4 KiB block cache for `corgos_fs`.
 //!
-//! Buffers block reads and coalesces writes in memory to reduce IPC round-trips to `blkdevd`.
-//! Dirty blocks are written back on eviction or when callers explicitly invoke `flush_all()`,
-//! so durability across crashes or unmounts requires an explicit flush.
+//! Buffers block reads and coalesces writes in memory to reduce IPC round-trips to block drivers.
+//! Uses an open-addressed power-of-2 index table with backward-shift deletion for O(1) lookups
+//! and tracks dirty block numbers explicitly so write-through flushes touch only dirty entries
+//! rather than scanning the full cache.
 
 #![forbid(unsafe_code)]
 
 use crate::{BlockDevice, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Open-addressed power-of-2 map from block number (`u32`) to cache slot index (`usize`).
+///
+/// Capacity is sized to at least `2 * max_entries`, keeping load factor at or below 0.50.
+/// Deletion uses Knuth backward-shift so probe chains never accumulate tombstones.
+struct BlockIndex {
+    entries: Vec<(u32, u32)>,
+    mask: usize,
+}
+
+impl BlockIndex {
+    fn new(max_entries: usize) -> Self {
+        let len = (max_entries.saturating_mul(2)).next_power_of_two().max(64);
+        Self {
+            entries: vec![(0, EMPTY_SLOT); len],
+            mask: len - 1,
+        }
+    }
+
+    #[inline]
+    fn hash(key: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B1)) as usize
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<usize> {
+        let mut idx = Self::hash(key) & self.mask;
+        loop {
+            let (k, v) = self.entries[idx];
+            if v == EMPTY_SLOT {
+                return None;
+            }
+            if k == key {
+                return Some(v as usize);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, slot: usize) {
+        let val = slot as u32;
+        let mut idx = Self::hash(key) & self.mask;
+        loop {
+            let (k, v) = self.entries[idx];
+            if v == EMPTY_SLOT || k == key {
+                self.entries[idx] = (key, val);
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn remove(&mut self, key: u32) {
+        let mut hole = Self::hash(key) & self.mask;
+        loop {
+            let (k, v) = self.entries[hole];
+            if v == EMPTY_SLOT {
+                return;
+            }
+            if k == key {
+                break;
+            }
+            hole = (hole + 1) & self.mask;
+        }
+
+        let mut j = (hole + 1) & self.mask;
+        loop {
+            let entry = self.entries[j];
+            if entry.1 == EMPTY_SLOT {
+                break;
+            }
+            let home = Self::hash(entry.0) & self.mask;
+            let dist_j = j.wrapping_sub(home) & self.mask;
+            let dist_hole = hole.wrapping_sub(home) & self.mask;
+            if dist_hole < dist_j {
+                self.entries[hole] = entry;
+                hole = j;
+            }
+            j = (j + 1) & self.mask;
+        }
+        self.entries[hole] = (0, EMPTY_SLOT);
+    }
+}
 
 struct CacheSlot {
     blk_num: u32,
@@ -24,9 +116,11 @@ struct CacheInner<D: BlockDevice> {
     dev: D,
     capacity: usize,
     slots: Vec<CacheSlot>,
-    index: BTreeMap<u32, usize>,
+    index: BlockIndex,
     clock_hand: usize,
     dirty_count: usize,
+    dirty_blks: Vec<u32>,
+    flush_pending: bool,
     batch_buf: Vec<[u8; BLOCK_SIZE]>,
 }
 
@@ -39,7 +133,7 @@ impl<D: BlockDevice> CacheInner<D> {
         let mut cur = start_blk;
 
         while count < MAX_BATCH_BLOCKS {
-            let Some(&slot_idx) = self.index.get(&cur) else {
+            let Some(slot_idx) = self.index.get(cur) else {
                 break;
             };
             let slot = &self.slots[slot_idx];
@@ -62,6 +156,7 @@ impl<D: BlockDevice> CacheInner<D> {
         } else {
             self.dev.write_blocks(start_blk, &self.batch_buf[..count])?;
         }
+        self.flush_pending = true;
         for &slot_idx in &run_slots[..count] {
             self.slots[slot_idx].dirty = false;
             self.dirty_count = self.dirty_count.saturating_sub(1);
@@ -95,40 +190,117 @@ impl<D: BlockDevice> CacheInner<D> {
         if self.slots[victim].valid {
             let old_blk = self.slots[victim].blk_num;
             if self.slots[victim].dirty {
-                // Opportunistically batch contiguous dirty blocks starting at `old_blk`
-                // so sequential large-file writes flush 64 KiB per DMA transfer.
+                // Coalesce contiguous dirty blocks starting at `old_blk` to keep sequential I/O batched.
                 self.flush_dirty_run(old_blk)?;
             }
-            self.index.remove(&old_blk);
+            self.index.remove(old_blk);
             self.slots[victim].valid = false;
         }
         Ok(victim)
     }
 
-    fn flush_all(&mut self) -> Result<(), i32> {
+    fn flush_dirty_blocks(&mut self) -> Result<(), i32> {
         if self.dirty_count == 0 {
+            self.dirty_blks.clear();
             return Ok(());
         }
-        let mut cursor = 0u32;
-        while self.dirty_count > 0 {
-            let next_dirty = self
-                .index
-                .range(cursor..)
-                .find(|&(_, &idx)| self.slots[idx].valid && self.slots[idx].dirty)
-                .map(|(&blk, _)| blk);
-            let Some(start_blk) = next_dirty else {
-                break;
-            };
-            let flushed = self.flush_dirty_run(start_blk)?;
-            if flushed == 0 {
+        const MAX_RUNS: usize = 16;
+        let mut pending = core::mem::take(&mut self.dirty_blks);
+        pending.sort_unstable();
+        pending.dedup();
+
+        let mut runs = [(0u32, 0usize); MAX_RUNS];
+        let mut slot_list = [0usize; MAX_BATCH_BLOCKS];
+        let mut pos = 0usize;
+
+        while pos < pending.len() {
+            self.batch_buf.clear();
+            let mut run_count = 0usize;
+            let mut total_blks = 0usize;
+
+            while pos < pending.len() && run_count < MAX_RUNS && total_blks < MAX_BATCH_BLOCKS {
+                let start_blk = pending[pos];
+                let Some(first_idx) = self.index.get(start_blk) else {
+                    pos += 1;
+                    continue;
+                };
+                if !self.slots[first_idx].valid || !self.slots[first_idx].dirty {
+                    pos += 1;
+                    continue;
+                }
+
+                let mut cur = start_blk;
+                let mut rlen = 0usize;
+                while pos < pending.len() && total_blks + rlen < MAX_BATCH_BLOCKS {
+                    if pending[pos] != cur {
+                        break;
+                    }
+                    let Some(slot_idx) = self.index.get(cur) else {
+                        pos += 1;
+                        break;
+                    };
+                    let slot = &self.slots[slot_idx];
+                    if !slot.valid || !slot.dirty {
+                        pos += 1;
+                        break;
+                    }
+                    self.batch_buf.push(*slot.data);
+                    slot_list[total_blks + rlen] = slot_idx;
+                    rlen += 1;
+                    pos += 1;
+                    match cur.checked_add(1) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                if rlen > 0 {
+                    runs[run_count] = (start_blk, rlen);
+                    run_count += 1;
+                    total_blks += rlen;
+                }
+            }
+
+            if total_blks == 0 {
                 break;
             }
-            match start_blk.checked_add(flushed as u32) {
-                Some(next) => cursor = next,
-                None => break,
+            let write_res = if run_count == 1 {
+                let (sb, cnt) = runs[0];
+                if cnt == 1 {
+                    self.dev.write_block(sb, &self.batch_buf[0])
+                } else {
+                    self.dev.write_blocks(sb, &self.batch_buf[..cnt])
+                }
+            } else {
+                self.dev
+                    .write_block_runs(&runs[..run_count], &self.batch_buf[..total_blks])
+            };
+            if let Err(e) = write_res {
+                // Preserve any unflushed dirty blocks so a subsequent retry sees them.
+                for &idx in &slot_list[..total_blks] {
+                    self.dirty_blks.push(self.slots[idx].blk_num);
+                }
+                self.dirty_blks.extend_from_slice(&pending[pos..]);
+                return Err(e);
+            }
+            self.flush_pending = true;
+            for &slot_idx in &slot_list[..total_blks] {
+                self.slots[slot_idx].dirty = false;
+                self.dirty_count = self.dirty_count.saturating_sub(1);
             }
         }
+        // Keep backing buffer capacity for reuse without repeated allocations.
+        pending.clear();
+        self.dirty_blks = pending;
         self.dirty_count = 0;
+        Ok(())
+    }
+
+    fn flush_all(&mut self) -> Result<(), i32> {
+        self.flush_dirty_blocks()?;
+        if self.flush_pending {
+            self.dev.flush()?;
+            self.flush_pending = false;
+        }
         Ok(())
     }
 }
@@ -149,16 +321,24 @@ impl<D: BlockDevice> CachedBlockDev<D> {
             inner: Mutex::new(CacheInner {
                 dev,
                 capacity: cap,
-                slots: Vec::new(),
-                index: BTreeMap::new(),
+                slots: Vec::with_capacity(cap.min(2048)),
+                index: BlockIndex::new(cap),
                 clock_hand: 0,
                 dirty_count: 0,
+                dirty_blks: Vec::with_capacity(MAX_BATCH_BLOCKS * 2),
+                flush_pending: false,
                 batch_buf: Vec::with_capacity(MAX_BATCH_BLOCKS),
             }),
         }
     }
 
-    /// Flush all dirty cached blocks back to the underlying `BlockDevice`.
+    /// Write all dirty cached blocks through to the underlying `BlockDevice` without issuing a
+    /// media-cache sync barrier (preserves durability across VFS daemon crashes).
+    pub fn flush_dirty_blocks(&self) -> Result<(), i32> {
+        self.inner.lock().flush_dirty_blocks()
+    }
+
+    /// Flush all dirty cached blocks back to the underlying `BlockDevice` and issue a device sync barrier.
     pub fn flush_all(&self) -> Result<(), i32> {
         self.inner.lock().flush_all()
     }
@@ -166,6 +346,12 @@ impl<D: BlockDevice> CachedBlockDev<D> {
     /// Return `true` if any cached block currently holds unflushed writes (O(1)).
     pub fn has_dirty(&self) -> bool {
         self.inner.lock().dirty_count > 0
+    }
+
+    /// Return `true` if dirty blocks remain or a write occurred since the last device flush barrier.
+    pub fn needs_device_flush(&self) -> bool {
+        let g = self.inner.lock();
+        g.dirty_count > 0 || g.flush_pending
     }
 }
 
@@ -176,7 +362,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
         let mut g = self.inner.lock();
-        if let Some(&idx) = g.index.get(&blk_num) {
+        if let Some(idx) = g.index.get(blk_num) {
             let slot = &mut g.slots[idx];
             slot.referenced = true;
             dst.copy_from_slice(&slot.data[..]);
@@ -205,7 +391,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         let mut i = 0usize;
         while i < dst.len() {
             let bno = start_blk.wrapping_add(i as u32);
-            if let Some(&idx) = g.index.get(&bno) {
+            if let Some(idx) = g.index.get(bno) {
                 let slot = &mut g.slots[idx];
                 slot.referenced = true;
                 dst[i].copy_from_slice(&slot.data[..]);
@@ -217,7 +403,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
             let mut run_len = 0usize;
             while i + run_len < dst.len() && run_len < MAX_BATCH_BLOCKS {
                 let b = start_blk.wrapping_add((i + run_len) as u32);
-                if g.index.contains_key(&b) {
+                if g.index.contains_key(b) {
                     break;
                 }
                 run_len += 1;
@@ -246,7 +432,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
         let mut g = self.inner.lock();
-        if let Some(&idx) = g.index.get(&blk_num) {
+        if let Some(idx) = g.index.get(blk_num) {
             let was_dirty = g.slots[idx].dirty;
             let slot = &mut g.slots[idx];
             slot.data.copy_from_slice(src);
@@ -254,6 +440,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
             slot.referenced = true;
             if !was_dirty {
                 g.dirty_count += 1;
+                g.dirty_blks.push(blk_num);
             }
             return Ok(());
         }
@@ -265,7 +452,84 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         slot.referenced = true;
         slot.data.copy_from_slice(src);
         g.dirty_count += 1;
+        g.dirty_blks.push(blk_num);
         g.index.insert(blk_num, idx);
         Ok(())
+    }
+
+    fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        if blocks.len() == 1 {
+            return self.write_block(start_blk, &blocks[0]);
+        }
+        let mut g = self.inner.lock();
+        for (i, src) in blocks.iter().enumerate() {
+            let blk_num = start_blk.wrapping_add(i as u32);
+            if let Some(idx) = g.index.get(blk_num) {
+                let was_dirty = g.slots[idx].dirty;
+                let slot = &mut g.slots[idx];
+                slot.data.copy_from_slice(src);
+                slot.dirty = true;
+                slot.referenced = true;
+                if !was_dirty {
+                    g.dirty_count += 1;
+                    g.dirty_blks.push(blk_num);
+                }
+            } else {
+                let idx = g.evict_or_alloc()?;
+                let slot = &mut g.slots[idx];
+                slot.blk_num = blk_num;
+                slot.valid = true;
+                slot.dirty = true;
+                slot.referenced = true;
+                slot.data.copy_from_slice(src);
+                g.dirty_count += 1;
+                g.dirty_blks.push(blk_num);
+                g.index.insert(blk_num, idx);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+
+    #[test]
+    fn test_block_index_backward_shift_equivalence() {
+        let cap = 128usize;
+        let mut idx = BlockIndex::new(cap);
+        let mut ref_map: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+
+        for step in 0..20_000usize {
+            let key = next_u32() % 512;
+            if ref_map.len() < cap && (next_u32() & 1) == 0 {
+                let slot = step % cap;
+                idx.insert(key, slot);
+                ref_map.insert(key, slot);
+            } else if let Some(&victim) = ref_map.keys().next() {
+                idx.remove(victim);
+                ref_map.remove(&victim);
+            }
+            if step % 250 == 0 {
+                for k in 0..512u32 {
+                    assert_eq!(idx.get(k), ref_map.get(&k).copied());
+                }
+            }
+        }
+        for k in 0..512u32 {
+            assert_eq!(idx.get(k), ref_map.get(&k).copied());
+        }
     }
 }

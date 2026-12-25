@@ -6,17 +6,19 @@
 
 use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::{PosixOp, EIO};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use libcorgo::{heap, sys};
 
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / 512) as u64;
-const IPC_BUF_BYTES: usize = MAX_BATCH_BLOCKS * BLOCK_SIZE;
-/// Default 8 MiB block cache for small CI VMs; scales up to 128 MiB on >= 1 GiB hosts.
+const IPC_SHM_PAGES: usize = MAX_BATCH_BLOCKS + 1; // 1 header page + MAX_BATCH_BLOCKS payload pages
+const IPC_BUF_BYTES: usize = IPC_SHM_PAGES * BLOCK_SIZE;
+/// Default 8 MiB block cache for small CI VMs; scales up to 256 MiB on >= 4 GiB hosts.
 const VFSD_CACHE_BLOCKS_SMALL: usize = 2048;
 const VFSD_CACHE_BLOCKS_MEDIUM: usize = 8192;
 const VFSD_CACHE_BLOCKS_LARGE: usize = 32768;
+const VFSD_CACHE_BLOCKS_XLARGE: usize = 65536;
 
 pub struct BlkIpcDevice {
     blk_ep: CapId,
@@ -24,6 +26,7 @@ pub struct BlkIpcDevice {
     shm_va: u64,
     part_start_sector: u64,
     total_blocks: u64,
+    supports_write_batch: bool,
 }
 
 /// Probe LBA 1 (`EFI PART`) for a GPT Linux/CorgOS ext2 root partition (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`),
@@ -101,14 +104,14 @@ fn probe_gpt_ext2_partition(
 
 impl BlkIpcDevice {
     pub fn connect(blk_ep: CapId) -> Option<Self> {
-        let (shm_cap, _) = sys::frame_alloc(MAX_BATCH_BLOCKS).ok()?;
+        let (shm_cap, _) = sys::frame_alloc(IPC_SHM_PAGES).ok()?;
         let shm_va = heap::reserve_va_range(IPC_BUF_BYTES as u64);
         sys::vm_map(
             CAP_SELF_ASPACE,
             shm_cap,
             shm_va,
             VmPerms::READ | VmPerms::WRITE,
-            MAX_BATCH_BLOCKS as u64,
+            IPC_SHM_PAGES as u64,
         )
         .ok()?;
 
@@ -129,6 +132,7 @@ impl BlkIpcDevice {
             shm_va,
             part_start_sector,
             total_blocks: eff_sectors / SECTORS_PER_BLOCK,
+            supports_write_batch: true,
         })
     }
 }
@@ -150,7 +154,6 @@ impl BlockDevice for BlkIpcDevice {
         let mut done = 0usize;
         while done < dst.len() {
             let batch = (dst.len() - done).min(MAX_BATCH_BLOCKS);
-            let bytes = batch * BLOCK_SIZE;
             let mut req = IpcMsg {
                 tag: PosixOp::BlkRead as u64,
                 ..IpcMsg::default()
@@ -161,15 +164,19 @@ impl BlockDevice for BlkIpcDevice {
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
             let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
-            if (rep.words[0] as i64) < 0 {
-                return Err(rep.words[0] as i64 as i32);
+            let got = rep.words[0] as i64;
+            if got < 0 {
+                return Err(got as i32);
             }
-            // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `IPC_BUF_BYTES >= bytes` owned exclusively by `self`.
-            let shm_slice = unsafe { core::slice::from_raw_parts(self.shm_va as *const u8, bytes) };
-            for (i, blk) in dst[done..done + batch].iter_mut().enumerate() {
+            let xfer_blks = ((got as usize) / BLOCK_SIZE).clamp(1, batch);
+            let xfer_bytes = xfer_blks * BLOCK_SIZE;
+            // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `IPC_BUF_BYTES >= xfer_bytes` owned exclusively by `self`.
+            let shm_slice =
+                unsafe { core::slice::from_raw_parts(self.shm_va as *const u8, xfer_bytes) };
+            for (i, blk) in dst[done..done + xfer_blks].iter_mut().enumerate() {
                 blk.copy_from_slice(&shm_slice[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
             }
-            done += batch;
+            done += xfer_blks;
         }
         Ok(())
     }
@@ -195,12 +202,97 @@ impl BlockDevice for BlkIpcDevice {
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
             let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
-            if (rep.words[0] as i64) < 0 {
-                return Err(rep.words[0] as i64 as i32);
+            let got = rep.words[0] as i64;
+            if got < 0 {
+                return Err(got as i32);
             }
-            done += batch;
+            let xfer_blks = ((got as usize) / BLOCK_SIZE).clamp(1, batch);
+            done += xfer_blks;
         }
         Ok(())
+    }
+
+    fn write_block_runs(
+        &mut self,
+        runs: &[(u32, usize)],
+        blocks: &[[u8; BLOCK_SIZE]],
+    ) -> Result<(), i32> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        if runs.len() == 1 || !self.supports_write_batch || blocks.len() > MAX_BATCH_BLOCKS {
+            let mut off = 0usize;
+            for &(start_blk, cnt) in runs {
+                self.write_blocks(start_blk, &blocks[off..off + cnt])?;
+                off += cnt;
+            }
+            return Ok(());
+        }
+        let run_cnt = runs.len().min(16);
+        let total_blks = blocks.len();
+        let data_bytes = total_blks * BLOCK_SIZE;
+        // Pack `BlkBatchRun` descriptors in page 0 and contiguous block payloads starting at page 1.
+        // SAFETY: `self.shm_va` maps `IPC_SHM_PAGES` (1 header + `MAX_BATCH_BLOCKS` payload) RW exclusively owned by `self`.
+        unsafe {
+            let hdr_ptr = self.shm_va as *mut BlkBatchRun;
+            let mut off_blks = 0usize;
+            for (i, &(start_blk, cnt)) in runs.iter().take(run_cnt).enumerate() {
+                core::ptr::write_unaligned(
+                    hdr_ptr.add(i),
+                    BlkBatchRun {
+                        rel_lba: self.part_start_sector + (start_blk as u64) * SECTORS_PER_BLOCK,
+                        sector_count: (cnt as u32) * (SECTORS_PER_BLOCK as u32),
+                        byte_offset: (off_blks * BLOCK_SIZE) as u32,
+                    },
+                );
+                off_blks += cnt;
+            }
+            let payload_base = (self.shm_va + BLOCK_SIZE as u64) as *mut u8;
+            for (i, blk) in blocks.iter().enumerate() {
+                core::ptr::copy_nonoverlapping(blk.as_ptr(), payload_base.add(i * BLOCK_SIZE), BLOCK_SIZE);
+            }
+        }
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkWriteBatch as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = run_cnt as u64;
+        req.words[1] = data_bytes as u64;
+        req.caps[0] = self.shm_cap;
+        req.cap_count = 1;
+        let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
+        let got = rep.words[0] as i64;
+        if got == -(ENOSYS as i64) {
+            self.supports_write_batch = false;
+            let mut off = 0usize;
+            for &(start_blk, cnt) in runs {
+                self.write_blocks(start_blk, &blocks[off..off + cnt])?;
+                off += cnt;
+            }
+            return Ok(());
+        }
+        if got < 0 {
+            return Err(got as i32);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), i32> {
+        let req = IpcMsg {
+            tag: PosixOp::BlkFlush as u64,
+            ..IpcMsg::default()
+        };
+        match crate::ipc_call_resilient(self.blk_ep, &req) {
+            Ok(rep) => {
+                let rv = rep.words[0] as i64;
+                if rv < 0 && rv as i32 != -corgos_abi::posix::ENOSYS {
+                    Err(rv as i32)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(_) => Err(-EIO),
+        }
     }
 }
 
@@ -209,7 +301,9 @@ pub type Ext2Fs = ExtFs<CachedBlockDev<BlkIpcDevice>>;
 pub fn mount_ipc_ext(blk_ep: CapId) -> Option<Ext2Fs> {
     let dev = BlkIpcDevice::connect(blk_ep)?;
     let ram_mib = sys::sysinfo().map_or(256, |i| i.total_ram_bytes / (1024 * 1024));
-    let cache_blocks = if ram_mib >= 1024 {
+    let cache_blocks = if ram_mib >= 4096 {
+        VFSD_CACHE_BLOCKS_XLARGE
+    } else if ram_mib >= 1024 {
         VFSD_CACHE_BLOCKS_LARGE
     } else if ram_mib >= 512 {
         VFSD_CACHE_BLOCKS_MEDIUM

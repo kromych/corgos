@@ -19,8 +19,8 @@ pub mod iso9660;
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};
 
-/// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (64 KiB).
-pub const MAX_BATCH_BLOCKS: usize = 16;
+/// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (512 KiB).
+pub const MAX_BATCH_BLOCKS: usize = 128;
 
 /// 4 KiB-block storage backend trait.
 pub trait BlockDevice {
@@ -36,11 +36,35 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Write multiple non-contiguous runs `(start_blk, block_count)` packed sequentially in `blocks`.
+    /// Block drivers with multi-command queues (e.g. NVMe) can submit all runs in one doorbell batch.
+    fn write_block_runs(
+        &mut self,
+        runs: &[(u32, usize)],
+        blocks: &[[u8; BLOCK_SIZE]],
+    ) -> Result<(), i32> {
+        let mut off = 0usize;
+        for &(start_blk, count) in runs {
+            if count == 1 {
+                self.write_block(start_blk, &blocks[off])?;
+            } else if count > 1 {
+                self.write_blocks(start_blk, &blocks[off..off + count])?;
+            }
+            off += count;
+        }
+        Ok(())
+    }
+
     /// Read `dst.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
         for (i, blk) in dst.iter_mut().enumerate() {
             self.read_block(start_blk.wrapping_add(i as u32), blk)?;
         }
+        Ok(())
+    }
+
+    /// Commit any volatile device write caches to non-volatile media.
+    fn flush(&mut self) -> Result<(), i32> {
         Ok(())
     }
 }

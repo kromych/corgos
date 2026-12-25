@@ -40,10 +40,10 @@ fn posix_msg(op: PosixOp) -> IpcMsg {
     }
 }
 
-const SHM_PAGES: usize = 16;
-const SHM_BYTES: usize = SHM_PAGES * 4096; // 64 KiB bulk IPC window
+const SHM_PAGES: usize = 64;
+const SHM_BYTES: usize = SHM_PAGES * 4096; // 256 KiB bulk IPC window
 
-/// Safe exclusive handle to the per-process 64 KiB IPC shared-memory scratch buffer.
+/// Safe exclusive handle to the per-process 256 KiB IPC shared-memory scratch buffer.
 struct ShmBuf<'a> {
     cap: CapId,
     bytes: &'a mut [u8; SHM_BYTES],

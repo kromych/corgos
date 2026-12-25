@@ -35,15 +35,19 @@ pub const CSTS_CFS: u32 = 1 << 1;
 
 /// Admin command opcodes.
 pub const ADMIN_OP_CREATE_IO_SQ: u8 = 0x01;
+pub const ADMIN_OP_GET_LOG_PAGE: u8 = 0x02;
 pub const ADMIN_OP_CREATE_IO_CQ: u8 = 0x05;
 pub const ADMIN_OP_IDENTIFY: u8 = 0x06;
+
+/// Standard NVMe Log Page identifiers (`Get Log Page`).
+pub const LOG_ID_SMART_HEALTH: u8 = 0x02;
 
 /// NVM I/O command opcodes.
 pub const NVM_OP_FLUSH: u8 = 0x00;
 pub const NVM_OP_WRITE: u8 = 0x01;
 pub const NVM_OP_READ: u8 = 0x02;
 
-/// Decode `CAP` register fields (`mqes`, `dstrd`, `to_ms`).
+/// Decode `CAP` register fields (`mqes`, `dstrd`, `to_ms`, `mpsmin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeCaps {
     /// Maximum Queue Entries Supported (0-based raw + 1).
@@ -52,6 +56,8 @@ pub struct NvmeCaps {
     pub dstrd: u8,
     /// Timeout in milliseconds (`500ms * to`).
     pub timeout_ms: u32,
+    /// Minimum host memory page size exponent (`page_bytes = 4096 << mpsmin`).
+    pub mpsmin: u8,
 }
 
 impl NvmeCaps {
@@ -59,10 +65,12 @@ impl NvmeCaps {
         let mqes = ((cap & 0xFFFF) as u16).saturating_add(1);
         let to = ((cap >> 24) & 0xFF) as u32;
         let dstrd = ((cap >> 32) & 0xF) as u8;
+        let mpsmin = ((cap >> 48) & 0xF) as u8;
         Self {
             max_queue_entries: mqes,
             dstrd,
             timeout_ms: if to == 0 { 5000 } else { to * 500 },
+            mpsmin,
         }
     }
 
@@ -126,6 +134,15 @@ impl NvmeSqe {
         let mut s = Self::new(ADMIN_OP_IDENTIFY, cid, nsid);
         s.prp1 = prp1;
         s.cdw10 = 0; // CNS = 0x00 (Identify Namespace)
+        s
+    }
+
+    /// Build `Get Log Page` for SMART / Health Information (`LID = 0x02`, 512 bytes = 128 dwords).
+    pub const fn get_smart_log(cid: u16, prp1: u64) -> Self {
+        let mut s = Self::new(ADMIN_OP_GET_LOG_PAGE, cid, 0xFFFF_FFFF);
+        s.prp1 = prp1;
+        // CDW10[7:0] = LID (0x02), CDW10[27:16] = NUMDL (127 => 128 dwords = 512 bytes).
+        s.cdw10 = (LOG_ID_SMART_HEALTH as u32) | (127u32 << 16);
         s
     }
 
@@ -350,21 +367,113 @@ impl GptPartitionBounds {
     }
 }
 
-/// Scan GPT header (512 bytes from LBA 1) and partition entries (`entry_bytes`) for a
-/// partition whose UTF-16LE name is `"CorgOS-Scratch"`. Returns `(bounds, total_valid_parts)`.
-pub fn find_gpt_scratch_partition(
+/// Parsed NVMe 1.4 SMART / Health Information Log Page (`LID = 0x02`, 512 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SmartHealthLog {
+    pub critical_warning: u8,
+    pub temperature_kelvin: u16,
+    pub avail_spare_pct: u8,
+    pub avail_spare_thresh: u8,
+    pub percent_used: u8,
+    pub data_units_read: u128,
+    pub data_units_written: u128,
+    pub host_reads: u128,
+    pub host_writes: u128,
+    pub ctrl_busy_mins: u128,
+    pub power_cycles: u128,
+    pub power_on_hours: u128,
+    pub unsafe_shutdowns: u128,
+    pub media_errors: u128,
+    pub error_log_entries: u128,
+}
+
+fn read_u128_le(buf: &[u8], off: usize) -> u128 {
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&buf[off..off + 16]);
+    u128::from_le_bytes(raw)
+}
+
+impl SmartHealthLog {
+    pub fn parse(buf: &[u8; 512]) -> Self {
+        Self {
+            critical_warning: buf[0],
+            temperature_kelvin: u16::from_le_bytes([buf[1], buf[2]]),
+            avail_spare_pct: buf[3],
+            avail_spare_thresh: buf[4],
+            percent_used: buf[5],
+            data_units_read: read_u128_le(buf, 32),
+            data_units_written: read_u128_le(buf, 48),
+            host_reads: read_u128_le(buf, 64),
+            host_writes: read_u128_le(buf, 80),
+            ctrl_busy_mins: read_u128_le(buf, 96),
+            power_cycles: read_u128_le(buf, 112),
+            power_on_hours: read_u128_le(buf, 128),
+            unsafe_shutdowns: read_u128_le(buf, 144),
+            media_errors: read_u128_le(buf, 160),
+            error_log_entries: read_u128_le(buf, 176),
+        }
+    }
+
+    pub const fn temp_celsius(&self) -> i32 {
+        (self.temperature_kelvin as i32) - 273
+    }
+
+    /// Convert NVMe 1000-sector (512,000 byte) data units into whole GiB.
+    pub const fn data_units_gib(units: u128) -> u64 {
+        ((units.saturating_mul(512_000)) >> 30) as u64
+    }
+}
+
+/// Summary of one valid GPT partition entry parsed read-only from LBA 2..10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GptPartitionEntry {
+    pub part_num: u8,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub sector_count: u64,
+    pub is_scratch: bool,
+    pub name: [u8; 36],
+    pub name_len: usize,
+}
+
+impl Default for GptPartitionEntry {
+    fn default() -> Self {
+        Self {
+            part_num: 0,
+            first_lba: 0,
+            last_lba: 0,
+            sector_count: 0,
+            is_scratch: false,
+            name: [0; 36],
+            name_len: 0,
+        }
+    }
+}
+
+impl GptPartitionEntry {
+    pub fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+    }
+}
+
+/// Parse all valid GPT partition entries into `out` and identify the confined `"CorgOS-Scratch"`
+/// partition if present. Returns `(valid_count, scratch_bounds)`.
+pub fn parse_gpt_partitions(
     lba1_hdr: &[u8],
     part_entries: &[u8],
     disk_sectors: u64,
-) -> (Option<GptPartitionBounds>, usize) {
+    out: &mut [GptPartitionEntry],
+) -> (usize, Option<GptPartitionBounds>) {
     const TARGET: &[u8] = b"CorgOS-Scratch";
     if lba1_hdr.len() < 92 || &lba1_hdr[0..8] != b"EFI PART" {
-        return (None, 0);
+        return (0, None);
     }
-    let num_parts = u32::from_le_bytes([lba1_hdr[80], lba1_hdr[81], lba1_hdr[82], lba1_hdr[83]]) as usize;
-    let entry_sz = u32::from_le_bytes([lba1_hdr[84], lba1_hdr[85], lba1_hdr[86], lba1_hdr[87]]) as usize;
+    let num_parts =
+        u32::from_le_bytes([lba1_hdr[80], lba1_hdr[81], lba1_hdr[82], lba1_hdr[83]]) as usize;
+    let entry_sz =
+        u32::from_le_bytes([lba1_hdr[84], lba1_hdr[85], lba1_hdr[86], lba1_hdr[87]]) as usize;
     if !(128..=512).contains(&entry_sz) {
-        return (None, 0);
+        return (0, None);
     }
     let max_entries = (part_entries.len() / entry_sz).min(num_parts);
     let mut valid_count = 0usize;
@@ -374,7 +483,6 @@ pub fn find_gpt_scratch_partition(
         if ent[0..16].iter().all(|&b| b == 0) {
             continue;
         }
-        valid_count += 1;
         let first_lba = u64::from_le_bytes([
             ent[32], ent[33], ent[34], ent[35], ent[36], ent[37], ent[38], ent[39],
         ]);
@@ -384,29 +492,55 @@ pub fn find_gpt_scratch_partition(
         if first_lba < 34 || last_lba <= first_lba || last_lba >= disk_sectors {
             continue;
         }
-        let mut matches = true;
-        for (k, &want) in TARGET.iter().enumerate() {
-            let u16_ch = u16::from_le_bytes([ent[56 + k * 2], ent[56 + k * 2 + 1]]);
-            if u16_ch != want as u16 {
-                matches = false;
+        let mut name = [0u8; 36];
+        let mut name_len = 0usize;
+        for k in 0..36 {
+            let ch = u16::from_le_bytes([ent[56 + k * 2], ent[56 + k * 2 + 1]]);
+            if ch == 0 {
                 break;
             }
+            name[name_len] = if (0x20..=0x7E).contains(&ch) {
+                ch as u8
+            } else {
+                b'?'
+            };
+            name_len += 1;
         }
-        if matches {
-            let term = u16::from_le_bytes([
-                ent[56 + TARGET.len() * 2],
-                ent[56 + TARGET.len() * 2 + 1],
-            ]);
-            if term == 0 && scratch.is_none() {
-                scratch = Some(GptPartitionBounds {
-                    first_lba,
-                    last_lba,
-                    sector_count: last_lba - first_lba + 1,
-                });
-            }
+        let is_scratch = &name[..name_len] == TARGET;
+        let sector_count = last_lba - first_lba + 1;
+        if is_scratch && scratch.is_none() {
+            scratch = Some(GptPartitionBounds {
+                first_lba,
+                last_lba,
+                sector_count,
+            });
         }
+        if valid_count < out.len() {
+            out[valid_count] = GptPartitionEntry {
+                part_num: (i + 1).min(255) as u8,
+                first_lba,
+                last_lba,
+                sector_count,
+                is_scratch,
+                name,
+                name_len,
+            };
+        }
+        valid_count += 1;
     }
-    (scratch, valid_count)
+    (valid_count, scratch)
+}
+
+/// Scan GPT header (512 bytes from LBA 1) and partition entries (`entry_bytes`) for a
+/// partition whose UTF-16LE name is `"CorgOS-Scratch"`. Returns `(bounds, total_valid_parts)`.
+pub fn find_gpt_scratch_partition(
+    lba1_hdr: &[u8],
+    part_entries: &[u8],
+    disk_sectors: u64,
+) -> (Option<GptPartitionBounds>, usize) {
+    let mut tmp = [GptPartitionEntry::default(); 16];
+    let (count, scratch) = parse_gpt_partitions(lba1_hdr, part_entries, disk_sectors, &mut tmp);
+    (scratch, count)
 }
 
 #[cfg(test)]
@@ -499,5 +633,50 @@ mod tests {
         assert_eq!(b.confine(99_992, 8), Some(299_992));
         assert_eq!(b.confine(99_993, 8), None);
         assert_eq!(b.confine(u64::MAX, 1), None);
+
+        let mut parts = [GptPartitionEntry::default(); 8];
+        let (pcnt, sb) = parse_gpt_partitions(&hdr, &entries, 1_000_000, &mut parts);
+        assert_eq!(pcnt, 2);
+        assert_eq!(parts[0].part_num, 1);
+        assert_eq!(parts[0].name_str(), "EFI System");
+        assert!(!parts[0].is_scratch);
+        assert_eq!(parts[1].part_num, 2);
+        assert_eq!(parts[1].name_str(), "CorgOS-Scratch");
+        assert!(parts[1].is_scratch);
+        assert_eq!(sb, Some(b));
+    }
+
+    #[test]
+    fn test_smart_health_log_and_flush_sqe() {
+        let sqe = NvmeSqe::get_smart_log(9, 0x30_0000);
+        assert_eq!(sqe.cdw0, (ADMIN_OP_GET_LOG_PAGE as u32) | (9u32 << 16));
+        assert_eq!(sqe.nsid, 0xFFFF_FFFF);
+        assert_eq!(sqe.cdw10, (LOG_ID_SMART_HEALTH as u32) | (127u32 << 16));
+
+        let fl = NvmeSqe::nvm_flush(12, 1);
+        assert_eq!(fl.cdw0, (NVM_OP_FLUSH as u32) | (12u32 << 16));
+        assert_eq!(fl.nsid, 1);
+
+        let mut raw = [0u8; 512];
+        raw[0] = 0;
+        raw[1..3].copy_from_slice(&311u16.to_le_bytes()); // 38 C
+        raw[3] = 100;
+        raw[4] = 10;
+        raw[5] = 4;
+        raw[32..48].copy_from_slice(&2_097_152u128.to_le_bytes()); // 1000 GiB read
+        raw[48..64].copy_from_slice(&1_048_576u128.to_le_bytes()); // 500 GiB written
+        raw[112..128].copy_from_slice(&42u128.to_le_bytes());
+        raw[128..144].copy_from_slice(&1234u128.to_le_bytes());
+        raw[144..160].copy_from_slice(&3u128.to_le_bytes());
+        let smart = SmartHealthLog::parse(&raw);
+        assert_eq!(smart.temp_celsius(), 38);
+        assert_eq!(smart.avail_spare_pct, 100);
+        assert_eq!(smart.percent_used, 4);
+        assert_eq!(SmartHealthLog::data_units_gib(smart.data_units_read), 1000);
+        assert_eq!(SmartHealthLog::data_units_gib(smart.data_units_written), 500);
+        assert_eq!(smart.power_cycles, 42);
+        assert_eq!(smart.power_on_hours, 1234);
+        assert_eq!(smart.unsafe_shutdowns, 3);
+        assert_eq!(smart.media_errors, 0);
     }
 }

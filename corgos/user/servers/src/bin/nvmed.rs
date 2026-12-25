@@ -1,10 +1,11 @@
 //! Event-driven userspace NVMe 1.4 PCIe storage driver (`nvmed`).
 //!
 //! Brings up an NVMe controller over mapped BAR0 MMIO + MSI-X/MSI interrupts, executes
-//! `Identify Controller` (CNS=1), `Identify Namespace 1` (CNS=0), creates I/O queues,
-//! reads GPT headers read-only, and strictly confines any write/block service to a GPT
-//! partition labeled `"CorgOS-Scratch"`. If no `"CorgOS-Scratch"` partition exists, runs
-//! in safe read-only diagnostic mode and publishes controller metadata to `/proc/nvme`.
+//! `Identify Controller` (CNS=1), `Identify Namespace 1` (CNS=0), `Get Log Page` (SMART /
+//! Health LID=0x02), creates I/O queues, parses GPT partition entries read-only, and strictly
+//! confines any write/flush service to a GPT partition labeled `"CorgOS-Scratch"`. If no
+//! `"CorgOS-Scratch"` partition exists, serves bounded read-only `/dev/nvme0n1` reads and
+//! refuses all writes with `-EROFS`.
 
 #![no_std]
 #![no_main]
@@ -18,22 +19,23 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{PosixOp, EIO, ENODEV, ENOSYS, EROFS};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENODEV, ENOSYS, EROFS};
 use corgos_abi::vm::VmPerms;
 use corgos_nvme::{
-    build_prp_contig, find_gpt_scratch_partition, GptPartitionBounds, IdentifyControllerInfo,
-    IdentifyNamespaceInfo, NvmeCaps, NvmeCqe, NvmeSqe, CC_ENABLE_DEFAULT, CSTS_CFS, CSTS_RDY,
-    REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS, REG_INTMC, REG_INTMS, REG_VS,
+    build_prp_contig, parse_gpt_partitions, GptPartitionBounds, GptPartitionEntry,
+    IdentifyControllerInfo, IdentifyNamespaceInfo, NvmeCaps, NvmeCqe, NvmeSqe, SmartHealthLog,
+    CC_ENABLE_DEFAULT, CSTS_CFS, CSTS_RDY, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
+    REG_INTMC, REG_INTMS, REG_VS,
 };
-use corgos_servers::{
-    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_SVC_EP, SLOT_VFS_EP,
-};
+use corgos_servers::{read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP};
 use libcorgo::{heap, sys, uprintln};
 
 const QUEUE_ENTRIES: usize = 32;
-const MAX_TRANSFER_BYTES: usize = 65536;
+const MAX_TRANSFER_BYTES: usize = 524_288;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
+const MAX_BATCH_RUNS: usize = 16;
+const SCRATCH_SHM_PAGES: usize = MAX_TRANSFER_PAGES + 1; // 1 header page + payload pages
+const MAX_GPT_PARTS: usize = 16;
 
 struct DmaBuf {
     va: u64,
@@ -90,6 +92,7 @@ impl NvmeQueuePair {
 
 struct NvmeController {
     bar_va: u64,
+    vs_raw: u32,
     caps: NvmeCaps,
     admin: NvmeQueuePair,
     io: NvmeQueuePair,
@@ -97,6 +100,7 @@ struct NvmeController {
     data_buf: DmaBuf,
     irq_notif: CapId,
     lba_size: u32,
+    max_cmd_bytes: usize,
 }
 
 impl NvmeController {
@@ -202,13 +206,15 @@ impl NvmeController {
     ) -> Option<(Self, IdentifyControllerInfo, IdentifyNamespaceInfo)> {
         let mut ctrl = Self {
             bar_va,
+            vs_raw: 0,
             caps: NvmeCaps::decode(0),
             admin: NvmeQueuePair::new(0),
             io: NvmeQueuePair::new(1),
-            prp_list: DmaBuf::alloc(1),
+            prp_list: DmaBuf::alloc(MAX_BATCH_RUNS),
             data_buf: DmaBuf::alloc(MAX_TRANSFER_PAGES),
             irq_notif,
             lba_size: 512,
+            max_cmd_bytes: MAX_TRANSFER_BYTES,
         };
         let cap_raw = ctrl.r64(REG_CAP);
         let vs_raw = ctrl.r32(REG_VS);
@@ -216,6 +222,7 @@ impl NvmeController {
             uprintln!("[nvmed] Invalid BAR0 CAP={cap_raw:#x}");
             return None;
         }
+        ctrl.vs_raw = vs_raw;
         ctrl.caps = NvmeCaps::decode(cap_raw);
         uprintln!(
             "[nvmed] NVMe v{}.{} CAP: mqes={} dstrd={} to={}ms",
@@ -226,13 +233,11 @@ impl NvmeController {
             ctrl.caps.timeout_ms
         );
 
-        // Disable controller and wait for CSTS.RDY == 0 before configuring Admin Queues.
         ctrl.w32(REG_CC, 0);
         if !ctrl.wait_ready(false, ctrl.caps.timeout_ms.min(5000)) {
             uprintln!("[nvmed] Controller failed to clear CSTS.RDY");
             return None;
         }
-        // Only touch legacy INTx/MSI mask registers when MSI-X is not active (NVMe 1.4 section 3.1.3).
         if !use_msix {
             ctrl.w32(REG_INTMS, 0xFFFF_FFFF);
             ctrl.w32(REG_INTMC, 1);
@@ -247,11 +252,13 @@ impl NvmeController {
         let _ = sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, target_cpu);
         ctrl.w32(REG_CC, CC_ENABLE_DEFAULT);
         if !ctrl.wait_ready(true, ctrl.caps.timeout_ms.min(5000)) {
-            uprintln!("[nvmed] Controller failed to set CSTS.RDY (CSTS={:#x})", ctrl.r32(REG_CSTS));
+            uprintln!(
+                "[nvmed] Controller failed to set CSTS.RDY (CSTS={:#x})",
+                ctrl.r32(REG_CSTS)
+            );
             return None;
         }
 
-        // Identify Controller (CNS=1).
         let id_cqe = ctrl.submit_and_wait(false, NvmeSqe::identify_controller(1, ctrl.data_buf.pa))?;
         if !id_cqe.is_ok() {
             uprintln!("[nvmed] Identify Controller failed (status={:#x})", id_cqe.status_code());
@@ -263,8 +270,15 @@ impl NvmeController {
             core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, id_raw.as_mut_ptr(), 4096);
         }
         let ctrl_info = IdentifyControllerInfo::parse(&id_raw);
+        ctrl.max_cmd_bytes = if ctrl_info.mdts == 0 {
+            MAX_TRANSFER_BYTES
+        } else {
+            let min_page = 4096usize << (ctrl.caps.mpsmin.min(8) as usize);
+            min_page
+                .saturating_mul(1usize << ctrl_info.mdts.min(12))
+                .clamp(4096, MAX_TRANSFER_BYTES)
+        };
 
-        // Identify Namespace 1 (CNS=0).
         let ns_cqe = ctrl.submit_and_wait(false, NvmeSqe::identify_namespace(2, 1, ctrl.data_buf.pa))?;
         if !ns_cqe.is_ok() {
             uprintln!("[nvmed] Identify Namespace 1 failed (status={:#x})", ns_cqe.status_code());
@@ -277,7 +291,6 @@ impl NvmeController {
         let ns_info = IdentifyNamespaceInfo::parse(&id_raw);
         ctrl.lba_size = ns_info.lba_size;
 
-        // Create I/O CQ 1 and I/O SQ 1 (using interrupt vector 0).
         let cq_cqe = ctrl.submit_and_wait(
             false,
             NvmeSqe::create_io_cq(3, 1, QUEUE_ENTRIES as u16, ctrl.io.cq.pa, 0),
@@ -298,68 +311,260 @@ impl NvmeController {
         Some((ctrl, ctrl_info, ns_info))
     }
 
+    fn read_smart_log(&mut self) -> Option<SmartHealthLog> {
+        let cqe = self.submit_and_wait(false, NvmeSqe::get_smart_log(0, self.data_buf.pa))?;
+        if !cqe.is_ok() {
+            return None;
+        }
+        let mut raw = [0u8; 512];
+        // SAFETY: `self.data_buf.va` maps 64 KiB DMA RAM populated with the 512-byte SMART log.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.data_buf.va as *const u8, raw.as_mut_ptr(), 512);
+        }
+        Some(SmartHealthLog::parse(&raw))
+    }
+
     fn read_lbas(&mut self, slba: u64, count: u16) -> bool {
-        let bytes = (count as usize).saturating_mul(self.lba_size as usize);
-        if bytes == 0 || bytes > MAX_TRANSFER_BYTES {
+        let lba_sz = self.lba_size as usize;
+        let total_bytes = (count as usize).saturating_mul(lba_sz);
+        if total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
             return false;
         }
-        // SAFETY: `self.prp_list.va` maps 1 DMA page (512 u64 entries) exclusively owned by `self`.
-        let prp_slice = unsafe { core::slice::from_raw_parts_mut(self.prp_list.va as *mut u64, 512) };
-        let (prp1, prp2) = build_prp_contig(self.data_buf.pa, bytes, self.prp_list.pa, prp_slice);
-        let sqe = NvmeSqe::nvm_read(0, 1, prp1, prp2, slba, count);
-        self.submit_and_wait(true, sqe).is_some_and(|c| c.is_ok())
+        let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
+        if (count as usize) <= max_lbas {
+            // Fast single-command path.
+            // SAFETY: `self.prp_list.va` maps 16 DMA pages (512 u64 entries in page 0) exclusively owned by `self`.
+            let prp_slice =
+                unsafe { core::slice::from_raw_parts_mut(self.prp_list.va as *mut u64, 512) };
+            let (prp1, prp2) = build_prp_contig(self.data_buf.pa, total_bytes, self.prp_list.pa, prp_slice);
+            let sqe = NvmeSqe::nvm_read(0, 1, prp1, prp2, slba, count);
+            return self.submit_and_wait(true, sqe).is_some_and(|c| c.is_ok());
+        }
+        // Multi-chunk read exceeding controller `MDTS`: submit all chunks in one doorbell wave.
+        self.io_lbas_batch(false, &[(slba, count, 0)])
     }
 
     fn write_lbas(&mut self, slba: u64, count: u16) -> bool {
-        let bytes = (count as usize).saturating_mul(self.lba_size as usize);
-        if bytes == 0 || bytes > MAX_TRANSFER_BYTES {
+        let lba_sz = self.lba_size as usize;
+        let total_bytes = (count as usize).saturating_mul(lba_sz);
+        if total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
             return false;
         }
-        // SAFETY: `self.prp_list.va` maps 1 DMA page (512 u64 entries) exclusively owned by `self`.
-        let prp_slice = unsafe { core::slice::from_raw_parts_mut(self.prp_list.va as *mut u64, 512) };
-        let (prp1, prp2) = build_prp_contig(self.data_buf.pa, bytes, self.prp_list.pa, prp_slice);
-        let sqe = NvmeSqe::nvm_write(0, 1, prp1, prp2, slba, count);
-        self.submit_and_wait(true, sqe).is_some_and(|c| c.is_ok())
+        let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
+        if (count as usize) <= max_lbas {
+            // SAFETY: `self.prp_list.va` maps 16 DMA pages (512 u64 entries in page 0) exclusively owned by `self`.
+            let prp_slice =
+                unsafe { core::slice::from_raw_parts_mut(self.prp_list.va as *mut u64, 512) };
+            let (prp1, prp2) = build_prp_contig(self.data_buf.pa, total_bytes, self.prp_list.pa, prp_slice);
+            let sqe = NvmeSqe::nvm_write(0, 1, prp1, prp2, slba, count);
+            return self.submit_and_wait(true, sqe).is_some_and(|c| c.is_ok());
+        }
+        self.io_lbas_batch(true, &[(slba, count, 0)])
+    }
+
+    /// Submit up to `MAX_BATCH_RUNS` NVMe write commands (`(abs_lba, sector_count, buf_byte_off)`)
+    /// into the I/O SQ with a single doorbell write and wait event-driven until all CQEs arrive.
+    fn write_lbas_batch(&mut self, runs: &[(u64, u16, usize)]) -> bool {
+        self.io_lbas_batch(true, runs)
+    }
+
+    fn io_lbas_batch(&mut self, is_write: bool, runs: &[(u64, u16, usize)]) -> bool {
+        if runs.is_empty() {
+            return true;
+        }
+        let lba_sz = self.lba_size as usize;
+        let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
+        // Flatten into NVMe commands respecting `max_cmd_bytes`, submitting waves of up to `MAX_BATCH_RUNS`.
+        let mut wave_cids = [0u16; MAX_BATCH_RUNS];
+        let mut wave_seen = [false; MAX_BATCH_RUNS];
+        let mut wave_len = 0usize;
+
+        let flush_wave = |ctrl: &mut Self,
+                          cids: &[u16; MAX_BATCH_RUNS],
+                          seen: &mut [bool; MAX_BATCH_RUNS],
+                          count: usize|
+         -> bool {
+            if count == 0 {
+                return true;
+            }
+            fence(Ordering::SeqCst);
+            let sq_db = ctrl.caps.sq_tail_doorbell(ctrl.io.qid);
+            let cq_db = ctrl.caps.cq_head_doorbell(ctrl.io.qid);
+            ctrl.w32(sq_db, ctrl.io.sq_tail as u32);
+
+            let deadline = sys::clock_ns().saturating_add(4_000_000_000);
+            let mut wi = [EventWaitItem {
+                cap: ctrl.irq_notif,
+                kind: 0,
+                user_data: 1,
+                triggered_badge: 0,
+            }];
+            let mut remaining = count;
+            let mut all_ok = true;
+            while remaining > 0 {
+                fence(Ordering::SeqCst);
+                let mut drained = 0usize;
+                loop {
+                    let cqe_ptr = (ctrl.io.cq.va as *const NvmeCqe).wrapping_add(ctrl.io.cq_head);
+                    // SAFETY: `ctrl.io.cq_head < QUEUE_ENTRIES (32)` fits inside the 1-page DMA CQ.
+                    let cqe = unsafe { read_volatile(cqe_ptr) };
+                    if cqe.phase() != ctrl.io.cq_phase {
+                        break;
+                    }
+                    ctrl.io.cq_head = (ctrl.io.cq_head + 1) % QUEUE_ENTRIES;
+                    if ctrl.io.cq_head == 0 {
+                        ctrl.io.cq_phase = !ctrl.io.cq_phase;
+                    }
+                    drained += 1;
+                    for i in 0..count {
+                        if !seen[i] && cids[i] == cqe.cid {
+                            seen[i] = true;
+                            remaining -= 1;
+                            if !cqe.is_ok() {
+                                all_ok = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if drained > 0 {
+                    ctrl.w32(cq_db, ctrl.io.cq_head as u32);
+                    let _ = sys::irq_ack(SLOT_HW_IRQ);
+                    continue;
+                }
+                let now = sys::clock_ns();
+                if now >= deadline {
+                    return false;
+                }
+                wi[0].triggered_badge = 0;
+                let _ = sys::event_wait(&mut wi, (deadline - now).min(10_000_000));
+                let _ = sys::irq_ack(SLOT_HW_IRQ);
+            }
+            all_ok
+        };
+
+        for &(slba, total_lbas, base_off) in runs {
+            let total_bytes = (total_lbas as usize).saturating_mul(lba_sz);
+            if total_bytes == 0 || base_off.saturating_add(total_bytes) > MAX_TRANSFER_BYTES {
+                return false;
+            }
+            let mut done = 0usize;
+            while done < total_lbas as usize {
+                if wave_len == MAX_BATCH_RUNS {
+                    if !flush_wave(self, &wave_cids, &mut wave_seen, wave_len) {
+                        return false;
+                    }
+                    wave_len = 0;
+                    wave_seen = [false; MAX_BATCH_RUNS];
+                }
+                let step_lbas = (total_lbas as usize - done).min(max_lbas);
+                let step_bytes = step_lbas * lba_sz;
+                let buf_pa = self.data_buf.pa + (base_off + done * lba_sz) as u64;
+                let prp_va = self.prp_list.va + (wave_len * 4096) as u64;
+                let prp_pa = self.prp_list.pa + (wave_len * 4096) as u64;
+                // SAFETY: `wave_len < MAX_BATCH_RUNS` indexes a dedicated 4 KiB page in `self.prp_list`.
+                let prp_slice = unsafe { core::slice::from_raw_parts_mut(prp_va as *mut u64, 512) };
+                let (prp1, prp2) = build_prp_contig(buf_pa, step_bytes, prp_pa, prp_slice);
+                let cid = self.io.alloc_cid();
+                let sqe = if is_write {
+                    NvmeSqe::nvm_write(cid, 1, prp1, prp2, slba + done as u64, step_lbas as u16)
+                } else {
+                    NvmeSqe::nvm_read(cid, 1, prp1, prp2, slba + done as u64, step_lbas as u16)
+                };
+                let sq_idx = self.io.sq_tail;
+                let sq_ptr = (self.io.sq.va as *mut NvmeSqe).wrapping_add(sq_idx);
+                // SAFETY: `sq_idx < QUEUE_ENTRIES (32)` fits inside the 1-page DMA SQ.
+                unsafe { write_volatile(sq_ptr, sqe) };
+                self.io.sq_tail = (sq_idx + 1) % QUEUE_ENTRIES;
+                wave_cids[wave_len] = cid;
+                wave_len += 1;
+                done += step_lbas;
+            }
+        }
+        flush_wave(self, &wave_cids, &mut wave_seen, wave_len)
+    }
+
+    fn flush_media(&mut self) -> bool {
+        self.submit_and_wait(true, NvmeSqe::nvm_flush(0, 1))
+            .is_some_and(|c| c.is_ok())
     }
 }
 
-fn publish_proc_nvme(text: &[u8]) {
-    let Ok((kcap, _)) = sys::frame_alloc(1) else {
-        return;
-    };
-    let kva = heap::reserve_va_range(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, kcap, kva, VmPerms::READ | VmPerms::WRITE, 1).is_err() {
-        let _ = sys::cap_delete(kcap);
-        return;
-    }
-    let key = b"nvme";
-    // SAFETY: `kva` maps 4 KiB RW exclusively here.
-    unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), kva as *mut u8, key.len()) };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, kva, 1);
+struct NvmeCounters {
+    r_ops: u64,
+    w_ops: u64,
+    f_ops: u64,
+    r_sec: u64,
+    w_sec: u64,
+}
 
-    let Ok((dcap, _)) = sys::frame_alloc(1) else {
-        let _ = sys::cap_delete(kcap);
-        return;
-    };
-    let dva = heap::reserve_va_range(4096);
-    let n = text.len().min(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, dcap, dva, VmPerms::READ | VmPerms::WRITE, 1).is_ok() {
-        // SAFETY: `dva` maps 4 KiB RW exclusively here (`n <= 4096`).
-        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), dva as *mut u8, n) };
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, dva, 1);
-        let mut msg = IpcMsg {
-            tag: PosixOp::ProcPublish as u64,
-            ..IpcMsg::default()
-        };
-        msg.words[0] = key.len() as u64;
-        msg.words[1] = n as u64;
-        msg.caps[0] = kcap;
-        msg.caps[1] = dcap;
-        msg.cap_count = 2;
-        let _ = ipc_call_resilient(SLOT_VFS_EP, &msg);
+fn format_proc_nvme(
+    ctrl: &mut NvmeController,
+    ci: &IdentifyControllerInfo,
+    ni: &IdentifyNamespaceInfo,
+    parts: &[GptPartitionEntry],
+    bounds_opt: Option<GptPartitionBounds>,
+    cnt: &NvmeCounters,
+) -> String {
+    let size_gib = ni.nsze.saturating_mul(ni.lba_size as u64) >> 30;
+    let mut s = format!(
+        "model: {}\nserial: {}\nfirmware: {}\nnvme_version: {}.{}\nns1_lbas: {}\nlba_bytes: {}\nsize_gib: {}\n",
+        ci.model_str(),
+        ci.serial_str(),
+        ci.firmware_str(),
+        (ctrl.vs_raw >> 16) & 0xFFFF,
+        (ctrl.vs_raw >> 8) & 0xFF,
+        ni.nsze,
+        ni.lba_size,
+        size_gib,
+    );
+    if let Some(smart) = ctrl.read_smart_log() {
+        s.push_str(&format!(
+            "smart_temp_c: {}\nsmart_avail_spare_pct: {}\nsmart_percent_used: {}\nsmart_data_read_gib: {}\nsmart_data_written_gib: {}\nsmart_power_cycles: {}\nsmart_power_on_hours: {}\nsmart_unsafe_shutdowns: {}\nsmart_media_errors: {}\n",
+            smart.temp_celsius(),
+            smart.avail_spare_pct,
+            smart.percent_used,
+            SmartHealthLog::data_units_gib(smart.data_units_read),
+            SmartHealthLog::data_units_gib(smart.data_units_written),
+            smart.power_cycles,
+            smart.power_on_hours,
+            smart.unsafe_shutdowns,
+            smart.media_errors,
+        ));
     }
-    let _ = sys::cap_delete(kcap);
-    let _ = sys::cap_delete(dcap);
+    s.push_str(&format!(
+        "io_read_ops: {}\nio_write_ops: {}\nio_flush_ops: {}\nio_read_sectors: {}\nio_write_sectors: {}\ngpt_partitions: {}\n",
+        cnt.r_ops,
+        cnt.w_ops,
+        cnt.f_ops,
+        cnt.r_sec,
+        cnt.w_sec,
+        parts.len(),
+    ));
+    for p in parts {
+        let mib = p.sector_count.saturating_mul(ni.lba_size as u64) >> 20;
+        let mode = if p.is_scratch { "rw-confined" } else { "ro" };
+        s.push_str(&format!(
+            "nvme0n1p{}: lba={}..={} size_mib={} mode={} label=\"{}\"\n",
+            p.part_num,
+            p.first_lba,
+            p.last_lba,
+            mib,
+            mode,
+            p.name_str()
+        ));
+    }
+    if let Some(b) = bounds_opt {
+        s.push_str(&format!(
+            "scratch_partition: present (lba={}..={}, {} MiB, writes confined)\n",
+            b.first_lba,
+            b.last_lba,
+            b.sector_count.saturating_mul(ni.lba_size as u64) >> 20
+        ));
+    } else {
+        s.push_str("scratch_partition: absent (writes refused)\n");
+    }
+    s
 }
 
 #[no_mangle]
@@ -369,17 +574,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::thread_set_affinity(cfg.target_cpu);
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("nvmed notif");
-    let scratch_va = heap::reserve_va_range(MAX_TRANSFER_BYTES as u64);
+    let scratch_va = heap::reserve_va_range((SCRATCH_SHM_PAGES * 4096) as u64);
 
     let mut ctrl_opt: Option<NvmeController> = None;
+    let mut ctrl_info_opt: Option<IdentifyControllerInfo> = None;
+    let mut ns_info_opt: Option<IdentifyNamespaceInfo> = None;
     let mut bounds_opt: Option<GptPartitionBounds> = None;
-    let mut proc_info = String::new();
+    let mut gpt_parts = [GptPartitionEntry::default(); MAX_GPT_PARTS];
+    let mut gpt_count = 0usize;
 
     if cfg.hw_present != 0 && cfg.bar_phys != 0 {
         let bar_pages = cfg.bar_size.max(16384).div_ceil(4096);
         let bar_va = heap::reserve_va_range(bar_pages * 4096);
-        sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages)
-            .expect("nvmed: map BAR0");
+        sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages).expect("nvmed: map BAR0");
 
         if let Some((mut ctrl, ci, ni)) =
             NvmeController::init(bar_va, irq_notif, cfg.target_cpu, cfg.use_msix != 0)
@@ -396,23 +603,39 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 ni.lba_size,
                 size_gib
             );
+            if let Some(smart) = ctrl.read_smart_log() {
+                uprintln!(
+                    "[nvmed] SMART/Health: temp={}C spare={}% wear={}% hours={} media_errors={}",
+                    smart.temp_celsius(),
+                    smart.avail_spare_pct,
+                    smart.percent_used,
+                    smart.power_on_hours,
+                    smart.media_errors
+                );
+            }
 
-            // Read GPT header (LBA 1) and partition entries (LBA 2..10) read-only.
-            let mut gpt_parts = 0usize;
             if ni.lba_size == 512 && ctrl.read_lbas(1, 1) {
                 let mut hdr = [0u8; 512];
                 // SAFETY: `ctrl.data_buf.va` holds the 512-byte LBA 1 GPT header.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, hdr.as_mut_ptr(), 512);
+                    core::ptr::copy_nonoverlapping(
+                        ctrl.data_buf.va as *const u8,
+                        hdr.as_mut_ptr(),
+                        512,
+                    );
                 }
                 if &hdr[0..8] == b"EFI PART" && ctrl.read_lbas(2, 16) {
                     let mut ents = [0u8; 8192];
                     // SAFETY: `ctrl.data_buf.va` holds 16 sectors (8192 bytes) of GPT entries.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, ents.as_mut_ptr(), 8192);
+                        core::ptr::copy_nonoverlapping(
+                            ctrl.data_buf.va as *const u8,
+                            ents.as_mut_ptr(),
+                            8192,
+                        );
                     }
-                    let (b, cnt) = find_gpt_scratch_partition(&hdr, &ents, ni.nsze);
-                    gpt_parts = cnt;
+                    let (cnt, b) = parse_gpt_partitions(&hdr, &ents, ni.nsze, &mut gpt_parts);
+                    gpt_count = cnt.min(MAX_GPT_PARTS);
                     bounds_opt = b;
                 }
             }
@@ -425,33 +648,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
             } else {
                 uprintln!(
-                    "[nvmed] Found {gpt_parts} GPT partitions (no CorgOS-Scratch); operating in read-only probe mode (writes refused)"
+                    "[nvmed] Found {gpt_count} GPT partitions (no CorgOS-Scratch); operating in read-only probe mode (writes refused)"
                 );
             }
-            proc_info = format!(
-                "model: {}\nserial: {}\nfirmware: {}\nns1_lbas: {}\nlba_bytes: {}\nsize_gib: {}\ngpt_partitions: {}\nscratch_partition: {}\n",
-                ci.model_str(),
-                ci.serial_str(),
-                ci.firmware_str(),
-                ni.nsze,
-                ni.lba_size,
-                size_gib,
-                gpt_parts,
-                if bounds_opt.is_some() { "present" } else { "absent (writes refused)" }
-            );
             ctrl_opt = Some(ctrl);
+            ctrl_info_opt = Some(ci);
+            ns_info_opt = Some(ni);
         }
     }
 
-    if !proc_info.is_empty() {
-        publish_proc_nvme(proc_info.as_bytes());
-    }
-
-    let capacity_sectors = bounds_opt.map_or(0, |b| b.sector_count);
-    let mut r_ops = 0u64;
-    let mut w_ops = 0u64;
-    let mut r_sec = 0u64;
-    let mut w_sec = 0u64;
+    let ns_sectors = ns_info_opt.map_or(0, |n| n.nsze);
+    let capacity_sectors = bounds_opt.map_or(ns_sectors, |b| b.sector_count);
+    let lba_bytes = ns_info_opt.map_or(512, |n| n.lba_size) as u64;
+    let writable_flag = if bounds_opt.is_some() { 1u64 << 40 } else { 0 };
+    let mut cnt = NvmeCounters {
+        r_ops: 0,
+        w_ops: 0,
+        f_ops: 0,
+        r_sec: 0,
+        w_sec: 0,
+    };
 
     signal_daemon_ready();
 
@@ -473,84 +689,211 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         let mut reply = IpcMsg::default();
         let op = msg.tag;
+        let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
         if op == PosixOp::BlkInfo as u64 {
             reply.words[0] = capacity_sectors;
-            reply.words[1] = 512 | (3u64 << 32); // backend 3 = NVMe
-            reply.words[2] = r_ops;
-            reply.words[3] = w_ops;
-            reply.words[4] = r_sec;
-            reply.words[5] = w_sec;
+            reply.words[1] = lba_bytes | (3u64 << 32) | writable_flag;
+            reply.words[2] = cnt.r_ops;
+            reply.words[3] = cnt.w_ops;
+            reply.words[4] = cnt.r_sec;
+            reply.words[5] = cnt.w_sec;
+        } else if op == PosixOp::BlkFlush as u64 {
+            if let (Some(ctrl), Some(_)) = (ctrl_opt.as_mut(), bounds_opt) {
+                if ctrl.flush_media() {
+                    cnt.f_ops += 1;
+                    reply.words[0] = 0;
+                } else {
+                    reply.words[0] = (-EIO as i64) as u64;
+                }
+            } else {
+                reply.words[0] = 0;
+            }
+        } else if op == PosixOp::BlkProcInfo as u64 {
+            if let (Some(ctrl), Some(ci), Some(ni)) =
+                (ctrl_opt.as_mut(), ctrl_info_opt.as_ref(), ns_info_opt.as_ref())
+            {
+                let text = format_proc_nvme(
+                    ctrl,
+                    ci,
+                    ni,
+                    &gpt_parts[..gpt_count],
+                    bounds_opt,
+                    &cnt,
+                );
+                let n = text.len().min(MAX_TRANSFER_BYTES);
+                if client_shm != 0 && n > 0 {
+                    let pages = n.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+                    if sys::vm_map(
+                        CAP_SELF_ASPACE,
+                        client_shm,
+                        scratch_va,
+                        VmPerms::READ | VmPerms::WRITE,
+                        pages,
+                    )
+                    .is_ok()
+                    {
+                        // SAFETY: `scratch_va` maps `client_shm` RW for `pages * 4096 >= n` bytes.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(text.as_ptr(), scratch_va as *mut u8, n);
+                        }
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                        reply.words[0] = n as u64;
+                    } else {
+                        reply.words[0] = (-EIO as i64) as u64;
+                    }
+                } else {
+                    reply.words[0] = 0;
+                }
+            } else {
+                reply.words[0] = (-ENODEV as i64) as u64;
+            }
         } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
             let is_write = op == PosixOp::BlkWrite as u64;
             let rel_lba = msg.words[0];
             let sec_cnt = (msg.words[1] as usize).clamp(1, MAX_TRANSFER_BYTES / 512);
             let bytes = sec_cnt * 512;
-            let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-            if let (Some(ctrl), Some(bounds)) = (ctrl_opt.as_mut(), bounds_opt) {
-                if let Some(abs_lba) = bounds.confine(rel_lba, sec_cnt as u64) {
-                    if client_shm != 0 {
-                        let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
-                        let perms = if is_write {
-                            VmPerms::READ
+            let abs_lba_opt = if let Some(bounds) = bounds_opt {
+                bounds.confine(rel_lba, sec_cnt as u64)
+            } else if !is_write {
+                rel_lba
+                    .checked_add(sec_cnt as u64)
+                    .filter(|&end| end <= ns_sectors)
+                    .map(|_| rel_lba)
+            } else {
+                None
+            };
+            if let (Some(ctrl), Some(abs_lba)) = (ctrl_opt.as_mut(), abs_lba_opt) {
+                if client_shm != 0 {
+                    let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
+                    let perms = if is_write {
+                        VmPerms::READ
+                    } else {
+                        VmPerms::READ | VmPerms::WRITE
+                    };
+                    if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, perms, pages).is_ok() {
+                        let ok = if is_write {
+                            // SAFETY: `scratch_va` maps `client_shm` readable and `ctrl.data_buf.va` is distinct DMA RAM.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    scratch_va as *const u8,
+                                    ctrl.data_buf.va as *mut u8,
+                                    bytes,
+                                );
+                            }
+                            let w = ctrl.write_lbas(abs_lba, sec_cnt as u16);
+                            if w {
+                                cnt.w_ops += 1;
+                                cnt.w_sec += sec_cnt as u64;
+                            }
+                            w
                         } else {
-                            VmPerms::READ | VmPerms::WRITE
-                        };
-                        if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, perms, pages).is_ok()
-                        {
-                            let ok = if is_write {
-                                // SAFETY: `scratch_va` maps `client_shm` readable and `ctrl.data_buf.va` is distinct 64 KiB DMA RAM.
+                            let r = ctrl.read_lbas(abs_lba, sec_cnt as u16);
+                            if r {
+                                // SAFETY: `ctrl.data_buf.va` holds `bytes` read by NVMe DMA into distinct `scratch_va`.
                                 unsafe {
                                     core::ptr::copy_nonoverlapping(
-                                        scratch_va as *const u8,
-                                        ctrl.data_buf.va as *mut u8,
+                                        ctrl.data_buf.va as *const u8,
+                                        scratch_va as *mut u8,
                                         bytes,
                                     );
                                 }
-                                let w = ctrl.write_lbas(abs_lba, sec_cnt as u16);
-                                if w {
-                                    w_ops += 1;
-                                    w_sec += sec_cnt as u64;
-                                }
-                                w
-                            } else {
-                                let r = ctrl.read_lbas(abs_lba, sec_cnt as u16);
-                                if r {
-                                    // SAFETY: `ctrl.data_buf.va` holds `bytes` read by NVMe DMA into distinct `scratch_va`.
-                                    unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            ctrl.data_buf.va as *const u8,
-                                            scratch_va as *mut u8,
-                                            bytes,
-                                        );
-                                    }
-                                    r_ops += 1;
-                                    r_sec += sec_cnt as u64;
-                                }
-                                r
-                            };
-                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-                            reply.words[0] = if ok { bytes as u64 } else { (-EIO as i64) as u64 };
-                        } else {
-                            reply.words[0] = (-EIO as i64) as u64;
-                        }
+                                cnt.r_ops += 1;
+                                cnt.r_sec += sec_cnt as u64;
+                            }
+                            r
+                        };
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                        reply.words[0] = if ok { bytes as u64 } else { (-EIO as i64) as u64 };
                     } else {
                         reply.words[0] = (-EIO as i64) as u64;
                     }
                 } else {
-                    reply.words[0] = (-EROFS as i64) as u64;
+                    reply.words[0] = (-EIO as i64) as u64;
                 }
             } else {
-                reply.words[0] = if is_write {
+                reply.words[0] = if is_write || bounds_opt.is_some() {
                     (-EROFS as i64) as u64
                 } else {
                     (-ENODEV as i64) as u64
                 };
             }
-            if client_shm != 0 {
-                let _ = sys::cap_delete(client_shm);
+        } else if op == PosixOp::BlkWriteBatch as u64 {
+            let run_cnt = (msg.words[0] as usize).min(MAX_BATCH_RUNS);
+            let data_bytes = (msg.words[1] as usize).min(MAX_TRANSFER_BYTES);
+            if let (Some(ctrl), Some(bounds)) = (ctrl_opt.as_mut(), bounds_opt) {
+                if client_shm != 0 && run_cnt > 0 && data_bytes > 0 {
+                    let pages = (1 + data_bytes.div_ceil(4096)).min(SCRATCH_SHM_PAGES) as u64;
+                    if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, pages)
+                        .is_ok()
+                    {
+                        let mut confined = [(0u64, 0u16, 0usize); MAX_BATCH_RUNS];
+                        let mut valid_all = true;
+                        let mut tot_secs = 0u64;
+                        for (i, dst) in confined.iter_mut().take(run_cnt).enumerate() {
+                            // SAFETY: `scratch_va` maps page 0 readable containing `run_cnt <= 16` `BlkBatchRun` entries.
+                            let r = unsafe {
+                                core::ptr::read_unaligned(
+                                    (scratch_va as *const BlkBatchRun).add(i),
+                                )
+                            };
+                            let sc = r.sector_count as usize;
+                            let bo = r.byte_offset as usize;
+                            let rbytes = sc.saturating_mul(512);
+                            if sc == 0
+                                || sc > (u16::MAX as usize)
+                                || bo.saturating_add(rbytes) > data_bytes
+                            {
+                                valid_all = false;
+                                break;
+                            }
+                            if let Some(abs_lba) = bounds.confine(r.rel_lba, sc as u64) {
+                                *dst = (abs_lba, sc as u16, bo);
+                                tot_secs += sc as u64;
+                            } else {
+                                valid_all = false;
+                                break;
+                            }
+                        }
+                        let ok = if valid_all {
+                            // SAFETY: `scratch_va + 4096` maps `data_bytes <= MAX_TRANSFER_BYTES` readable, distinct from `ctrl.data_buf.va`.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    (scratch_va + 4096) as *const u8,
+                                    ctrl.data_buf.va as *mut u8,
+                                    data_bytes,
+                                );
+                            }
+                            let w = ctrl.write_lbas_batch(&confined[..run_cnt]);
+                            if w {
+                                cnt.w_ops += run_cnt as u64;
+                                cnt.w_sec += tot_secs;
+                            }
+                            w
+                        } else {
+                            false
+                        };
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                        reply.words[0] = if !valid_all {
+                            (-EROFS as i64) as u64
+                        } else if ok {
+                            data_bytes as u64
+                        } else {
+                            (-EIO as i64) as u64
+                        };
+                    } else {
+                        reply.words[0] = (-EIO as i64) as u64;
+                    }
+                } else {
+                    reply.words[0] = (-EIO as i64) as u64;
+                }
+            } else {
+                reply.words[0] = (-EROFS as i64) as u64;
             }
         } else {
             reply.words[0] = (-ENOSYS as i64) as u64;
+        }
+        if client_shm != 0 {
+            let _ = sys::cap_delete(client_shm);
         }
         let _ = sys::ipc_reply(reply_cap, &reply);
     }

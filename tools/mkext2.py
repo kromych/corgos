@@ -22,7 +22,22 @@ from pathlib import Path
 BLOCK_SIZE = 4096
 INODE_SIZE = 128
 EXT2_MAGIC = 0xEF53
+EXT2_FEATURE_INCOMPAT_FILETYPE = 0x0002
+EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER = 0x0001
 MAX_BLOCKS_PER_GROUP = 32768  # 4096 * 8 = 128 MiB per block group
+
+
+def _group_has_super(g: int) -> bool:
+    """Return True if block group `g` carries a superblock + GDT under SPARSE_SUPER."""
+    if g <= 1:
+        return True
+    for base in (3, 5, 7):
+        p = base
+        while p < g:
+            p *= base
+        if p == g:
+            return True
+    return False
 
 
 class Ext2Builder:
@@ -45,8 +60,9 @@ class Ext2Builder:
         for g in range(self.num_groups):
             g_base = g * self.blocks_per_group
             g_len = min(self.blocks_per_group, total_blocks - g_base)
-            # Group 0 holds boot+superblock (blk 0) and GDT (blk 1).
-            meta_start = g_base + (2 if g == 0 else 0)
+            # Groups carrying a superblock under SPARSE_SUPER (0, 1, 3^k, 5^k, 7^k)
+            # reserve 2 blocks for superblock (g_base) and GDT (g_base + 1).
+            meta_start = g_base + (2 if _group_has_super(g) else 0)
             bm_blk = meta_start
             im_blk = meta_start + 1
             it_blk = meta_start + 2
@@ -73,9 +89,11 @@ class Ext2Builder:
 
             for b in range(g_base, first_data):
                 self._mark_block(g, b - g_base)
-            # Mark any trailing bits past g_len as used so ext4.rs never allocates out-of-bounds.
+            # Mark trailing padding bits past g_len / inodes_per_group as 1 per ext2/ext4 spec.
             for bit in range(g_len, MAX_BLOCKS_PER_GROUP):
                 self.block_bms[g][bit // 8] |= 1 << (bit % 8)
+            for bit in range(self.inodes_per_group, BLOCK_SIZE * 8):
+                self.inode_bms[g][bit // 8] |= 1 << (bit % 8)
             if g == 0:
                 for ino in range(1, 11):
                     self._mark_inode(0, ino - 1)
@@ -304,12 +322,18 @@ class Ext2Builder:
         struct.pack_into("<I", sb, 32, self.blocks_per_group)
         struct.pack_into("<I", sb, 36, self.blocks_per_group)
         struct.pack_into("<I", sb, 40, self.inodes_per_group)
+        struct.pack_into("<H", sb, 54, 0xFFFF)  # s_max_mnt_count = -1
         struct.pack_into("<H", sb, 56, EXT2_MAGIC)
-        struct.pack_into("<H", sb, 58, 1)
-        struct.pack_into("<H", sb, 60, 1)
-        struct.pack_into("<I", sb, 76, 1)
-        struct.pack_into("<I", sb, 84, 11)
+        struct.pack_into("<H", sb, 58, 1)  # EXT2_VALID_FS
+        struct.pack_into("<H", sb, 60, 1)  # EXT2_ERRORS_CONTINUE
+        struct.pack_into("<I", sb, 76, 1)  # EXT2_DYNAMIC_REV
+        struct.pack_into("<I", sb, 84, 11)  # s_first_ino
         struct.pack_into("<H", sb, 88, INODE_SIZE)
+        struct.pack_into("<H", sb, 90, 0)  # s_block_group_nr
+        struct.pack_into("<I", sb, 92, 0)  # s_feature_compat
+        struct.pack_into("<I", sb, 96, EXT2_FEATURE_INCOMPAT_FILETYPE)
+        struct.pack_into("<I", sb, 100, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+        sb[104:120] = b"CORGOS-EXT2-ROOT"
         sb[120:126] = b"CORGOS"
         blk0 = self._get_block(0)
         blk0[1024:2048] = sb
@@ -330,6 +354,15 @@ class Ext2Builder:
                 info["used_dirs"] & 0xFFFF,
             )
         self.write_block(1, bg)
+
+        # Write backup Superblock + GDT in every secondary SPARSE_SUPER group (1, 3, 5, 7, 9, ...).
+        for g in range(1, self.num_groups):
+            if _group_has_super(g):
+                g_base = self.g_meta[g]["base"]
+                sb_copy = bytearray(sb)
+                struct.pack_into("<H", sb_copy, 90, g & 0xFFFF)
+                self.write_block(g_base, sb_copy)
+                self.write_block(g_base + 1, bg)
 
         # Write sparse ext2 disk image.
         total_size = self.total_blocks * BLOCK_SIZE
