@@ -1618,6 +1618,23 @@ fn handle_blk_ipc(
                 reply.words[0] = xfer_bytes as u64;
                 Ok(())
             }
+            x if x == PosixOp::BlkFlush as u64 => {
+                if let Some(m) = msc.as_mut() {
+                    if let Some(host) = hosts.get_mut(m.host_idx) {
+                        let mut disk = UsbScsiDisk::new(XhciMscTransport {
+                            host,
+                            slot_id: m.slot_id,
+                            ep_in_addr: m.ep_in_addr,
+                            ep_out_addr: m.ep_out_addr,
+                            ep_in_dci: m.ep_in_dci,
+                            ep_out_dci: m.ep_out_dci,
+                        });
+                        let _ = disk.sync_cache();
+                    }
+                }
+                reply.words[0] = 0;
+                Ok(())
+            }
             _ => Err(-ENOSYS),
         }
     })();

@@ -1,9 +1,9 @@
 //! Filesystem mount utility (`/bin/mount`).
 //!
-//! With no arguments, displays active mounts from `/proc/mounts`. With a source
-//! ISO 9660 image and target mountpoint (`mount [-t iso9660] <source> <target>`),
-//! asks `vfsd` to attach a read-only streaming ISO 9660 loop mount. Also accepts
-//! `mount -u <target>` to unmount.
+//! With no arguments, displays active mounts from `/proc/mounts`. Accepts either a
+//! block device (`/dev/usb0` or `/dev/nvme0n1`, read/write ext2/3/4) or an ISO 9660
+//! image file (read-only streaming loop mount): `mount [-t fstype] <source> <target>`.
+//! Also accepts `mount -u <target>` to unmount.
 
 #![no_std]
 #![no_main]
@@ -52,7 +52,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
     if pos.len() < 2 {
-        pprintln!("Usage: mount [-t iso9660] <source.iso> <mountpoint> | mount -u <mountpoint>");
+        pprintln!("Usage: mount [-t ext2|iso9660] <source> <mountpoint> | mount -u <mountpoint>");
         posix::exit(1);
     }
     let rc = posix::mount(pos[0], pos[1]);
@@ -60,6 +60,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("mount: failed to mount '{}' on '{}' (err={rc})", pos[0], pos[1]);
         posix::exit(1);
     }
-    pprintln!("mounted {} on {} (iso9660, ro)", pos[0], pos[1]);
+    if pos[0].starts_with("/dev/") {
+        pprintln!("mounted {} on {} (ext2/3/4, rw)", pos[0], pos[1]);
+    } else {
+        pprintln!("mounted {} on {} (iso9660, ro)", pos[0], pos[1]);
+    }
     posix::exit(0);
 }

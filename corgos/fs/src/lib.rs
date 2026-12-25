@@ -15,6 +15,7 @@ pub mod cache;
 pub mod ext4;
 pub mod gpt;
 pub mod iso9660;
+pub mod mkfs;
 
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};

@@ -29,6 +29,17 @@ pub struct BlkIpcDevice {
     supports_write_batch: bool,
 }
 
+impl Drop for BlkIpcDevice {
+    fn drop(&mut self) {
+        if self.shm_va != 0 {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, IPC_SHM_PAGES as u64);
+        }
+        if self.shm_cap != 0 {
+            let _ = sys::cap_delete(self.shm_cap);
+        }
+    }
+}
+
 /// Probe LBA 1 (`EFI PART`) for a GPT Linux/CorgOS ext2 root partition (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`),
 /// verifying the ext2 magic (`0xEF53`) at `first_lba + 2`. Returns `(first_lba, sector_count)`.
 fn probe_gpt_ext2_partition(

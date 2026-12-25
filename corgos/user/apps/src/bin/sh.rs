@@ -168,10 +168,10 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
         }
         "help" => {
             pprintln!("CorgOS POSIX Shell (event-driven TTY, command history)");
-            pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, shutdown");
+            pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf,");
             pprintln!("           dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat, netstat,");
-            pprintln!("           lspci, lsusb, lsblk, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
+            pprintln!("           lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true
@@ -186,6 +186,10 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
         }
         "sync" => {
             let _ = posix::sync();
+            true
+        }
+        "wait" => {
+            while posix::waitpid(-1, 0).is_ok() {}
             true
         }
         "shutdown" => {

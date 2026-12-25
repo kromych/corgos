@@ -101,6 +101,7 @@ APPS = [
     "poweroff",
     "clear",
     "dmesg",
+    "mkfs",
 ]
 
 ARCH_CONFIG = {

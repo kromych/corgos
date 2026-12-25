@@ -160,6 +160,10 @@ path = "src/bin/clear.rs"
 name = "dmesg"
 path = "src/bin/dmesg.rs"
 
+[[bin]]
+name = "mkfs"
+path = "src/bin/mkfs.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

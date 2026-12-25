@@ -206,13 +206,14 @@ fn download_to_vec(url: &str) -> Result<Vec<u8>, HttpError> {
 }
 
 fn sha256_file_from_disk(path: &str) -> Result<(u64, String, u64), i32> {
+    let tag = path.rsplit('/').next().unwrap_or(path);
     let fd = posix::open(path, O_RDONLY, 0);
     if fd < 0 {
         return Err(fd);
     }
     let t0 = sys::clock_ns();
     let mut hasher = Sha256Hasher::new();
-    let mut buf = alloc::vec![0u8; 65536];
+    let mut buf = alloc::vec![0u8; 262_144];
     let mut total = 0u64;
     let mut next_log = 256u64 * 1024 * 1024;
     loop {
@@ -230,7 +231,7 @@ fn sha256_file_from_disk(path: &str) -> Result<(u64, String, u64), i32> {
             let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
             let kib_s = (total / 1024).saturating_mul(1000) / elapsed_ms;
             pprintln!(
-                "[pkgget] Hashing {path}: {} MiB read ({}.{:02} MiB/s)",
+                "[pkgget:{tag}] Hashing: {} MiB read ({}.{:02} MiB/s)",
                 total >> 20,
                 kib_s / 1024,
                 ((kib_s % 1024) * 100) / 1024
@@ -257,7 +258,8 @@ fn flush_write_buf(fd: i32, wbuf: &mut Vec<u8>) -> Result<(), HttpError> {
 }
 
 fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
-    const WRITE_CHUNK: usize = 65536;
+    const WRITE_CHUNK: usize = 262_144;
+    let tag = dst_path.rsplit('/').next().unwrap_or(dst_path);
     let mut last_err = HttpError::IoError;
     let mut resume_from = 0u64;
     let mut total_expected: Option<u64> = None;
@@ -323,7 +325,7 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
                 st.total_expected = full_len;
                 if resume_from > 0 && !resumed {
                     // Server ignored Range and replied 200 OK: rewind file to 0.
-                    pprintln!("[pkgget] Server replied HTTP {status} (no Range); restarting from 0");
+                    pprintln!("[pkgget:{tag}] Server replied HTTP {status} (no Range); restarting from 0");
                     posix::close(st.active_fd);
                     let _ = posix::unlink(dst_path);
                     st.active_fd = posix::open(dst_path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
@@ -334,13 +336,13 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
                     st.next_log_bytes = 32 * 1024 * 1024;
                 } else if resumed {
                     pprintln!(
-                        "[pkgget] Resumed HTTP 206 at {} MiB / {} MiB",
+                        "[pkgget:{tag}] Resumed HTTP 206 at {} MiB / {} MiB",
                         resume_from >> 20,
                         full_len.unwrap_or(0) >> 20
                     );
                 } else if let Some(fl) = full_len {
                     pprintln!(
-                        "[pkgget] HTTP {status}: total={} bytes ({} MiB)",
+                        "[pkgget:{tag}] HTTP {status}: total={} bytes ({} MiB)",
                         fl,
                         fl >> 20
                     );
@@ -368,7 +370,7 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
                     if let Some(tot) = st.total_expected.filter(|&t| t > 0) {
                         let pct = (st.cur_bytes.saturating_mul(100)) / tot;
                         pprintln!(
-                            "[pkgget] {} / {} MiB ({pct}%) @ {}.{:02} MiB/s",
+                            "[pkgget:{tag}] {} / {} MiB ({pct}%) @ {}.{:02} MiB/s",
                             st.cur_bytes >> 20,
                             tot >> 20,
                             kib_s / 1024,
@@ -376,7 +378,7 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
                         );
                     } else {
                         pprintln!(
-                            "[pkgget] {} MiB @ {}.{:02} MiB/s",
+                            "[pkgget:{tag}] {} MiB @ {}.{:02} MiB/s",
                             st.cur_bytes >> 20,
                             kib_s / 1024,
                             ((kib_s % 1024) * 100) / 1024
@@ -408,7 +410,7 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
                 let elapsed_ms = (sys::clock_ns().saturating_sub(start_ns) / 1_000_000).max(1);
                 let kib_s = (cur_bytes / 1024).saturating_mul(1000) / elapsed_ms;
                 pprintln!(
-                    "[pkgget] Download complete: {} bytes ({} MiB) in {}.{:01}s ({}.{:02} MiB/s)",
+                    "[pkgget:{tag}] Download complete: {} bytes ({} MiB) in {}.{:01}s ({}.{:02} MiB/s)",
                     cur_bytes,
                     cur_bytes >> 20,
                     elapsed_ms / 1000,
