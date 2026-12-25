@@ -143,12 +143,12 @@ Following the multi-GiB single-stream ISO downloads, `iwlwifid` and `corgos/wifi
   - Built-in composite USB HID `6080:8061` (`AMR-4630`): interface 0 Boot Keyboard (`EP 0x81`, Interrupt IN) and interface 1 Report-ID-1 relative mouse/touchpad (`[0x01, buttons, dx, dy, wheel]`, `EP 0x82`, Interrupt IN).
 - **Driver & Compositor (`gfxd`, `xhcid`, `corgos/gfx`, `/bin/desktop`)**:
   - `boot_loader` resolves `display_rotate = auto` (`720 < 1280`) to `FB_ROTATE_CW90` for both kernel `fbcon` and `gfxd`.
-  - `gfxd` probes active Pipe A via `PLANE_CTL_1A` (`0x70180` = `0x84000000`, `720x1280` linear), enables VBlank MSI on `MSI_IRQ_GFX = 136`, pre-rotates the 64x64 ARGB hardware cursor bitmap 90° CW with signed `CUR_POS` transform `(phys_w - 64 - ly, lx)`, and presents damaged regions via an 8x8 cache-tiled 64-bit volatile CW90 blitter.
+  - `gfxd` probes active Pipe A via `PLANE_CTL_1A` (`0x70180` = `0x84000000`, `720x1280` linear), enables VBlank + FIFO-underrun MSI on `MSI_IRQ_GFX = 136`, carves 32 non-overlapping DDB blocks from `PLANE_BUF_CFG_1A` (`0x01fd0000`) into `CUR_BUF_CFG_A` + `CUR_WM_A_0` (`0x80008008`) across a VBlank boundary, pre-rotates the 64x64 ARGB hardware cursor bitmap 90° CW with signed `CUR_POS` transform `(phys_w - 64 - ly, lx)`, and presents only changed 8x8 tiles via a cached-RAM diff CW90 blitter.
   - `xhcid` binds both interfaces of `6080:8061` (`iface=0, ep=0x81, dci=3` Keyboard and `iface=1, ep=0x82, dci=5` Report-ID Mouse) via xHCI Interrupt IN into the shared lock-free `InputShmRing`.
-  - Verified `x86-64-v2` release build contains `0` `x86-64-v3` opcodes (`corgos`, `gfxd`, `desktop`).
-- **Bare-Metal Verification (`gpd-wayland-cw90`, one-shot `grub2-reboot CorgOS-BareMetal`)**:
-  - `[gfxd] Intel UHD 600 (GLK) (8086:3185) pipe=A phys=720x1280 logical=1280x720 scale=1 rot=CW90 hw_cursor=yes vblank_irq=yes`
+  - Verified `x86-64-v2` release build contains `0` `x86-64-v3` opcodes (`corgos`, `gfxd`, `desktop`, `screenshot`).
+- **Bare-Metal Verification (`gpd-gen9-ddb-shot`, one-shot `grub2-reboot CorgOS-BareMetal`)**:
+  - `[gfxd] Intel UHD 600 (GLK) (8086:3185) pipe=A phys=720x1280 logical=1280x720 scale=1 rot=CW90 hw_cursor=yes vblank_irq=yes fb_mapped=yes plane_ddb=0x01fd0000`
   - `[xhcid] Bus 1 port 3 slot 2: USB HID Keyboard bound (iface=0, ep=0x81, dci=3)` and `USB HID Mouse bound (iface=1, ep=0x82, dci=5)`.
-  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 139 -> 292`) and hardware frame counter (`pipe_frmcount: 655 -> 827`).
-  - `/bin/desktop --smoke --frames 15`: `PASS logical=1280x720 phys=720x1280 scale=1 rot=CW90 gpu=UHD600 CW90 frames=15 clipboard=ok file_copy_paste=ok net=wlan0:10.0.2.15`.
+  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 146 -> 401`), `fifo_underruns: 0`, hardware frame counter (`pipe_frmcount: 659 -> 921`), and 8x8 tile diff blitter (`vram_px: 1027136` across 6 frames = 1 full frame + ~2.2%/frame incremental).
+  - `/bin/desktop --smoke --frames 6 --hold-ms 2500 --screenshot /var/log/gpd_comp.png --vram-shot /var/log/gpd_vram.png`: `PASS`, compositor PNG and direct BAR2 CW90 VRAM readback PNG matched byte-for-byte (`1280x720`, `28,572 B`), plus `/bin/screenshot --vram` captured the restored rotated `fbcon` console (`58,310 B`).
   - Post-reboot `e2fsck -fn /dev/sda4` exited `0`, default Fedora GRUB boot preserved.

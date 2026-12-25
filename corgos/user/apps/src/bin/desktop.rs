@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, KEY_MOD_CTRL};
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_F4, KEY_MOD_CTRL};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, S_IFDIR, S_IFMT};
 use corgos_abi::time::CivilTime;
@@ -27,9 +27,11 @@ use corgos_gfx::blit::{Canvas, Rect, Rotation};
 use corgos_gfx::desktop::render::render_desktop;
 use corgos_gfx::desktop::{join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry};
 use corgos_gfx::intel_gen9::lookup_intel_gpu;
+use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
     WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES,
-    WL_HW_FLAG_INTEL_GEN9, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE,
+    WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_HW_FLAG_INTEL_GEN9,
+    WL_OP_CAPTURE_SCREENSHOT, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE,
     WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_OP_REGISTER_WAKE,
     WL_OP_SET_CLIPBOARD, WL_SURFACE_FLAG_OPAQUE,
 };
@@ -218,6 +220,92 @@ impl WlClient {
             }
         }
         (mime, seq, data)
+    }
+
+    fn capture_png(&self, source: u64, out_path: &str) -> Result<(u32, u32, usize), &'static str> {
+        const CHUNK_PIXELS: usize = 16384;
+        const CHUNK_PAGES: usize = 16;
+        let (shm_cap, _) = sys::frame_alloc(CHUNK_PAGES).map_err(|_| "frame_alloc")?;
+        let shm_va = heap::reserve_va_range((CHUNK_PAGES * 4096) as u64);
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm_cap,
+            shm_va,
+            VmPerms::READ | VmPerms::WRITE,
+            CHUNK_PAGES as u64,
+        )
+        .is_err()
+        {
+            let _ = sys::cap_delete(shm_cap);
+            return Err("vm_map");
+        }
+        let mut pixels = Vec::new();
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut total = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let mut req = IpcMsg {
+                tag: WL_OP_CAPTURE_SCREENSHOT,
+                ..IpcMsg::default()
+            };
+            req.words[0] = source;
+            req.words[1] = offset as u64;
+            req.words[2] = CHUNK_PIXELS as u64;
+            req.caps[0] = shm_cap;
+            req.cap_count = 1;
+            let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
+                let _ = sys::cap_delete(shm_cap);
+                return Err("ipc_call");
+            };
+            let written = rep.words[0] as i64;
+            if written <= 0 {
+                if offset == 0 {
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
+                    let _ = sys::cap_delete(shm_cap);
+                    return Err("empty capture");
+                }
+                break;
+            }
+            let n = (written as usize).min(CHUNK_PIXELS);
+            if offset == 0 {
+                width = (rep.words[1] & 0xFFFF_FFFF) as u32;
+                height = (rep.words[1] >> 32) as u32;
+                total = rep.words[2] as usize;
+                pixels = vec![0u32; total];
+            }
+            // SAFETY: `shm_va` maps `CHUNK_PAGES * 4096 = CHUNK_PIXELS * 4` bytes RW exclusively.
+            let src = unsafe { core::slice::from_raw_parts(shm_va as *const u32, n) };
+            let end = (offset + n).min(pixels.len());
+            pixels[offset..end].copy_from_slice(&src[..(end - offset)]);
+            offset += n;
+            if offset >= total {
+                break;
+            }
+        }
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
+        let _ = sys::cap_delete(shm_cap);
+        let png = encode_argb_png(&pixels, width, height);
+        if png.is_empty() {
+            return Err("png encode");
+        }
+        let fd = posix::open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+        if fd < 0 {
+            return Err("open out_path");
+        }
+        let mut off = 0usize;
+        while off < png.len() {
+            let chunk = (png.len() - off).min(32768);
+            let w = posix::write(fd, &png[off..off + chunk]);
+            if w <= 0 {
+                let _ = posix::close(fd);
+                return Err("write");
+            }
+            off += w as usize;
+        }
+        let _ = posix::close(fd);
+        Ok((width, height, png.len()))
     }
 }
 
@@ -661,13 +749,20 @@ fn execute_action(
     false
 }
 
+struct SmokeOpts {
+    frames: u32,
+    hold_ms: u64,
+    shot_path: Option<String>,
+    vram_shot_path: Option<String>,
+}
+
 fn run_smoke_test(
     wl: &WlClient,
     surf: &mut Option<WlSurface>,
     di: &WlDisplayInfo,
     shell: &mut DesktopShell,
     telemetry: &mut TelemetryTracker,
-    frames: u32,
+    opts: &SmokeOpts,
 ) -> i32 {
     // 1. Verify Wayland wl_data_device text clipboard roundtrip.
     let sample_text = b"CorgOS Wayland Clipboard OK";
@@ -731,12 +826,11 @@ fn run_smoke_test(
     let root_entries = read_dir_entries("/");
     shell.explorer.set_entries(String::from("/"), root_entries);
     let mut last_seq = 0u64;
-    for f in 0..frames.max(1) {
+    let total_frames = opts.frames.max(1);
+    for f in 0..total_frames {
         telemetry.update(&mut shell.metrics);
-        if f == 1 {
+        if f + 1 == total_frames {
             shell.start_menu_open = true;
-        } else if f >= 2 {
-            shell.start_menu_open = false;
         }
         if let Some(ref s) = surf {
             match draw_and_commit(wl, s, shell) {
@@ -747,8 +841,23 @@ fn run_smoke_test(
                 }
             }
         }
-        if f + 1 < frames {
-            sys::thread_sleep_ns(120_000_000);
+        if f + 1 < total_frames {
+            sys::thread_sleep_ns(150_000_000);
+        }
+    }
+    if opts.hold_ms > 0 {
+        sys::thread_sleep_ns(opts.hold_ms.saturating_mul(1_000_000));
+    }
+    if let Some(ref path) = opts.shot_path {
+        match wl.capture_png(WL_CAPTURE_COMPOSITOR, path) {
+            Ok((w, h, n)) => pprintln!("[desktop-smoke] Captured compositor PNG {path} ({w}x{h}, {n} B)"),
+            Err(e) => pprintln!("[desktop-smoke] WARN: compositor screenshot failed: {e}"),
+        }
+    }
+    if let Some(ref path) = opts.vram_shot_path {
+        match wl.capture_png(WL_CAPTURE_VRAM_LOGICAL, path) {
+            Ok((w, h, n)) => pprintln!("[desktop-smoke] Captured VRAM readback PNG {path} ({w}x{h}, {n} B)"),
+            Err(e) => pprintln!("[desktop-smoke] WARN: VRAM screenshot failed: {e}"),
         }
     }
 
@@ -774,14 +883,19 @@ fn run_smoke_test(
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let mut smoke = false;
-    let mut frames = 3u32;
+    let mut smoke_opts = SmokeOpts {
+        frames: 3,
+        hold_ms: 0,
+        shot_path: None,
+        vram_shot_path: None,
+    };
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--smoke] [--frames N]");
+                pprintln!("Usage: desktop [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
-                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, Ctrl+C/X/V=Copy/Cut/Paste, Ctrl+Q=Exit");
+                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F4=Screenshot, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
             }
             "--smoke" => {
@@ -789,7 +903,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
             }
             "--frames" if i + 1 < args.len() => {
-                frames = args[i + 1].parse::<u32>().unwrap_or(3).clamp(1, 30);
+                smoke_opts.frames = args[i + 1].parse::<u32>().unwrap_or(3).clamp(1, 30);
+                i += 2;
+            }
+            "--hold-ms" if i + 1 < args.len() => {
+                smoke_opts.hold_ms = args[i + 1].parse::<u64>().unwrap_or(0).min(15_000);
+                i += 2;
+            }
+            "--screenshot" if i + 1 < args.len() => {
+                smoke_opts.shot_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--vram-shot" if i + 1 < args.len() => {
+                smoke_opts.vram_shot_path = Some(args[i + 1].clone());
                 i += 2;
             }
             _ => i += 1,
@@ -818,7 +944,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     shell.explorer.set_entries(String::from("/"), root_entries);
 
     if smoke {
-        let rc = run_smoke_test(&wl, &mut surf, &di, &mut shell, &mut telemetry, frames);
+        let rc = run_smoke_test(&wl, &mut surf, &di, &mut shell, &mut telemetry, &smoke_opts);
         if let Some(s) = surf.take() {
             wl.destroy_surface(s);
         }
@@ -854,6 +980,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         // Drain all queued `wl_seat` hardware events.
         let mut exit_requested = false;
         while let Some(ev) = wl.poll_event() {
+            if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
+                let _ = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/tmp/screenshot.png");
+                shell.explorer.status_msg = String::from("Saved /tmp/screenshot.png");
+                shell.needs_redraw = true;
+                continue;
+            }
             let acts = shell.handle_input(ev, now_ms);
             for act in acts {
                 if execute_action(act, &wl, &mut surf, &di, &mut shell) {

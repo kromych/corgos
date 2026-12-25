@@ -176,6 +176,10 @@ path = "src/bin/screensaver.rs"
 name = "desktop"
 path = "src/bin/desktop.rs"
 
+[[bin]]
+name = "screenshot"
+path = "src/bin/screenshot.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

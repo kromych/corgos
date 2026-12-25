@@ -106,6 +106,7 @@ APPS = [
     "btop",
     "screensaver",
     "desktop",
+    "screenshot",
 ]
 
 ARCH_CONFIG = {

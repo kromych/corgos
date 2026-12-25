@@ -216,6 +216,7 @@ name = "corgos_gfx"
 version = "0.1.0"
 dependencies = [
  "corgos_abi",
+ "miniz_oxide",
 ]
 
 [[package]]

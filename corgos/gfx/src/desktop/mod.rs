@@ -290,7 +290,7 @@ impl TerminalState {
         Self {
             cmd_input: String::new(),
             output_lines: vec![
-                String::from("CorgOS Program Runner — type a command or click a preset."),
+                String::from("CorgOS Program Runner - type a command or click a preset."),
                 String::from("Example: uname -a, lsusb, lspci, cat /proc/gfx, ip addr"),
             ],
             status_msg: String::from("Enter to run, Ctrl+C to copy output"),

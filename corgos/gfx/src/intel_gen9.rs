@@ -64,18 +64,32 @@ pub const PLANE_POS_1_BASE: usize = 0x7018C;
 pub const PLANE_SIZE_1_BASE: usize = 0x70190;
 pub const PLANE_SURF_1_BASE: usize = 0x7019C;
 pub const PLANE_OFFSET_1_BASE: usize = 0x701A4;
+pub const PLANE_WM_1_0_BASE: usize = 0x70240;
+pub const PLANE_BUF_CFG_1_BASE: usize = 0x7027C;
 pub const PLANE_CTL_ENABLE: u32 = 1 << 31;
 pub const PLANE_CTL_TILED_MASK: u32 = 0x7 << 10;
 
-/// Hardware cursor plane registers (`pipe` stride `0x1000`).
+/// Hardware cursor plane, DDB allocation, and watermark registers (`pipe` stride `0x1000`).
 pub const CUR_CTL_BASE: usize = 0x70080;
 pub const CUR_BASE_BASE: usize = 0x70084;
 pub const CUR_POS_BASE: usize = 0x70088;
+pub const CUR_WM_0_BASE: usize = 0x70140;
+pub const CUR_WM_TRANS_BASE: usize = 0x70168;
+pub const CUR_BUF_CFG_BASE: usize = 0x7017C;
 pub const CUR_MODE_DISABLE: u32 = 0x00;
 /// 64x64 ARGB 8:8:8:8 cursor plane format (`MCURSOR_MODE_64_ARGB_AX`).
 pub const CUR_MODE_64_ARGB_AX: u32 = 0x27;
 pub const CUR_POS_SIGN_X: u32 = 1 << 15;
 pub const CUR_POS_SIGN_Y: u32 = 1 << 31;
+/// Level-0 cursor watermark: `PLANE_WM_EN | (2 lines << 14) | 8 blocks`.
+pub const CUR_WM_L0_64X64: u32 = (1 << 31) | (2 << 14) | 8;
+/// Number of DDB blocks reserved for a 64x64 ARGB cursor plane (matches i915 `skl_ddb`).
+pub const CUR_DDB_BLOCKS: u32 = 32;
+
+/// Pipe FIFO underrun status bit in `GEN8_DE_PIPE_IIR` / `IER` / `IMR`.
+pub const GEN8_PIPE_FIFO_UNDERRUN: u32 = 1 << 31;
+/// eDP Panel Self Refresh control register (diagnostic readout).
+pub const EDP_PSR_CTL: usize = 0x6F800;
 
 /// Gen9 Blitter Command Streamer (`BCS0`) MMIO register offsets.
 pub const BCS_RING_TAIL: usize = 0x22030;
@@ -232,11 +246,14 @@ pub trait Gen9Mmio {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivePipeInfo {
     pub pipe: u8,
+    pub plane_ctl: u32,
     pub plane_width: u32,
     pub plane_height: u32,
     pub plane_stride_bytes: u32,
     pub plane_surf_ggtt: u32,
     pub plane_linear: bool,
+    pub plane_buf_cfg: u32,
+    pub cur_buf_cfg: u32,
     pub pipe_src_width: u32,
     pub pipe_src_height: u32,
     pub frame_count: u32,
@@ -365,17 +382,22 @@ pub fn probe_active_pipe<M: Gen9Mmio>(mmio: &M) -> Option<ActivePipeInfo> {
             stride_units * 512
         };
         let plane_surf_ggtt = mmio.read32(PLANE_SURF_1_BASE + off) & 0xFFFF_F000;
+        let plane_buf_cfg = mmio.read32(PLANE_BUF_CFG_1_BASE + off);
+        let cur_buf_cfg = mmio.read32(CUR_BUF_CFG_BASE + off);
         let src_reg = mmio.read32(PIPE_SRC_BASE + off);
         let pipe_src_width = ((src_reg >> 16) & 0x1FFF) + 1;
         let pipe_src_height = (src_reg & 0x1FFF) + 1;
         let frame_count = mmio.read32(PIPE_FRMCOUNT_BASE + off);
         return Some(ActivePipeInfo {
             pipe,
+            plane_ctl,
             plane_width,
             plane_height,
             plane_stride_bytes,
             plane_surf_ggtt,
             plane_linear,
+            plane_buf_cfg,
+            cur_buf_cfg,
             pipe_src_width,
             pipe_src_height,
             frame_count,
@@ -411,8 +433,23 @@ pub struct IntelGen9Display {
     pub pipe_info: ActivePipeInfo,
     pub vblank_enabled: bool,
     pub vblank_count: u64,
+    pub fifo_underruns: u64,
     pub hw_cursor_ggtt: Option<u32>,
     pub hw_cursor_visible: bool,
+    orig_plane_buf_cfg: u32,
+    orig_cur_buf_cfg: u32,
+    ddb_carved: bool,
+}
+
+/// Decode a Gen9 `*_BUF_CFG` register into `(start_block, end_block)` inclusive.
+#[inline]
+pub const fn decode_ddb(reg: u32) -> (u32, u32) {
+    (reg & 0x3FF, (reg >> 16) & 0x3FF)
+}
+
+#[inline]
+pub const fn encode_ddb(start: u32, end: u32) -> u32 {
+    ((end & 0x3FF) << 16) | (start & 0x3FF)
 }
 
 impl IntelGen9Display {
@@ -423,24 +460,28 @@ impl IntelGen9Display {
             pipe_info,
             vblank_enabled: false,
             vblank_count: 0,
+            fifo_underruns: 0,
             hw_cursor_ggtt: None,
             hw_cursor_visible: false,
+            orig_plane_buf_cfg: pipe_info.plane_buf_cfg,
+            orig_cur_buf_cfg: pipe_info.cur_buf_cfg,
+            ddb_carved: false,
         })
     }
 
-    /// Enable Display Engine VBlank interrupts on the active pipe via `DE_PIPE_*` and `MASTER_IRQ`.
+    /// Enable Display Engine VBlank and FIFO-underrun reporting on the active pipe.
     pub fn enable_vblank_irq<M: Gen9Mmio>(&mut self, mmio: &mut M) {
         let p = self.pipe_info.pipe as usize;
         let imr_reg = GEN8_DE_PIPE_IMR_BASE + p * GEN8_DE_PIPE_STRIDE;
         let iir_reg = GEN8_DE_PIPE_IIR_BASE + p * GEN8_DE_PIPE_STRIDE;
         let ier_reg = GEN8_DE_PIPE_IER_BASE + p * GEN8_DE_PIPE_STRIDE;
 
-        // Clear any stale latched VBlank bit before unmasking.
-        mmio.write32(iir_reg, GEN8_PIPE_VBLANK);
+        let bits = GEN8_PIPE_VBLANK | GEN8_PIPE_FIFO_UNDERRUN;
+        mmio.write32(iir_reg, bits);
         let imr = mmio.read32(imr_reg);
-        mmio.write32(imr_reg, imr & !GEN8_PIPE_VBLANK);
+        mmio.write32(imr_reg, imr & !bits);
         let ier = mmio.read32(ier_reg);
-        mmio.write32(ier_reg, ier | GEN8_PIPE_VBLANK);
+        mmio.write32(ier_reg, ier | bits);
 
         let master = mmio.read32(GEN8_MASTER_IRQ);
         mmio.write32(GEN8_MASTER_IRQ, master | GEN8_MASTER_IRQ_CONTROL);
@@ -453,21 +494,23 @@ impl IntelGen9Display {
         let p = self.pipe_info.pipe as usize;
         let imr_reg = GEN8_DE_PIPE_IMR_BASE + p * GEN8_DE_PIPE_STRIDE;
         let ier_reg = GEN8_DE_PIPE_IER_BASE + p * GEN8_DE_PIPE_STRIDE;
+        let bits = GEN8_PIPE_VBLANK | GEN8_PIPE_FIFO_UNDERRUN;
         let imr = mmio.read32(imr_reg);
-        mmio.write32(imr_reg, imr | GEN8_PIPE_VBLANK);
+        mmio.write32(imr_reg, imr | bits);
         let ier = mmio.read32(ier_reg);
-        mmio.write32(ier_reg, ier & !GEN8_PIPE_VBLANK);
+        mmio.write32(ier_reg, ier & !bits);
         self.vblank_enabled = false;
     }
 
     /// Handle a Display Engine MSI interrupt following Intel's Gen8/Gen9 master-gate sequence.
-    /// Returns `true` if a VBlank event for our active pipe was acknowledged.
-    pub fn handle_irq<M: Gen9Mmio>(&mut self, mmio: &mut M) -> bool {
+    /// Returns `(saw_vblank, saw_fifo_underrun)`.
+    pub fn handle_irq<M: Gen9Mmio>(&mut self, mmio: &mut M) -> (bool, bool) {
         // Gate master interrupt control while draining IIR so MSI re-triggers on new edges.
         let master = mmio.read32(GEN8_MASTER_IRQ);
         mmio.write32(GEN8_MASTER_IRQ, master & !GEN8_MASTER_IRQ_CONTROL);
 
         let mut saw_vblank = false;
+        let mut saw_underrun = false;
         let pipe_bit = de_pipe_irq_bit(self.pipe_info.pipe);
         if (master & pipe_bit) != 0 {
             let p = self.pipe_info.pipe as usize;
@@ -479,6 +522,10 @@ impl IntelGen9Display {
                     self.vblank_count = self.vblank_count.wrapping_add(1);
                     saw_vblank = true;
                 }
+                if (iir & GEN8_PIPE_FIFO_UNDERRUN) != 0 {
+                    self.fifo_underruns = self.fifo_underruns.wrapping_add(1);
+                    saw_underrun = true;
+                }
             }
         }
 
@@ -486,26 +533,68 @@ impl IntelGen9Display {
             mmio.write32(GEN8_MASTER_IRQ, GEN8_MASTER_IRQ_CONTROL);
             let _ = mmio.read32(GEN8_MASTER_IRQ);
         }
-        saw_vblank
+        (saw_vblank, saw_underrun)
     }
 
     pub fn read_frame_count<M: Gen9Mmio>(&self, mmio: &M) -> u32 {
         mmio.read32(PIPE_FRMCOUNT_BASE + pipe_offset(self.pipe_info.pipe))
     }
 
-    /// Program 4 GGTT PTEs for the 16 KiB physically contiguous cursor buffer and enable
-    /// the 64x64 ARGB8888 hardware cursor plane on the active pipe.
-    pub fn enable_hw_cursor<M: Gen9Mmio>(
+    /// Program 4 GGTT PTEs for the 16 KiB physically contiguous cursor buffer, carve out a
+    /// non-overlapping 32-block Display Data Buffer (`CUR_BUF_CFG`) + Level-0 watermark
+    /// (`CUR_WM_0`), and enable the 64x64 ARGB8888 hardware cursor plane on the active pipe.
+    ///
+    /// `wait_vblank` is invoked between shrinking `PLANE_BUF_CFG_1` and enabling `CUR_BUF_CFG`
+    /// so primary and cursor planes never overlap in the Display Data Buffer (avoiding Gen9
+    /// Pipe FIFO underruns). Returns `false` if safe non-overlapping DDB allocation is not
+    /// possible, allowing callers to stay on the software cursor with zero flicker.
+    pub fn enable_hw_cursor<M: Gen9Mmio, F: FnMut(&M)>(
         &mut self,
         mmio: &mut M,
         cursor_phys_base: u64,
         cursor_ggtt_addr: u32,
         init_phys_x: i32,
         init_phys_y: i32,
+        mut wait_vblank: F,
     ) -> bool {
         if (cursor_phys_base & 0xFFF) != 0 || (cursor_ggtt_addr & 0xFFF) != 0 {
             return false;
         }
+        let off = pipe_offset(self.pipe_info.pipe);
+        let p_ddb = mmio.read32(PLANE_BUF_CFG_1_BASE + off);
+        let c_ddb = mmio.read32(CUR_BUF_CFG_BASE + off);
+        let (p_start, p_end) = decode_ddb(p_ddb);
+        let (c_start, c_end) = decode_ddb(c_ddb);
+
+        // Determine non-overlapping cursor DDB range.
+        let cur_ddb_reg = if c_end > c_start
+            && (c_end - c_start + 1) >= 8
+            && (p_end == 0 || c_start > p_end || c_end < p_start)
+        {
+            c_ddb
+        } else if p_end >= p_start + CUR_DDB_BLOCKS + 32 {
+            // Check primary plane L0 watermark blocks so shrinking primary DDB cannot starve it.
+            let p_wm0 = mmio.read32(PLANE_WM_1_0_BASE + off);
+            let p_wm_blocks = p_wm0 & 0x3FF;
+            let new_p_end = p_end - CUR_DDB_BLOCKS;
+            if (new_p_end - p_start + 1) <= p_wm_blocks + 16 {
+                return false;
+            }
+            if !self.ddb_carved {
+                self.orig_plane_buf_cfg = p_ddb;
+                self.orig_cur_buf_cfg = c_ddb;
+            }
+            // Phase 1: shrink Primary Plane DDB and latch on VBlank before cursor uses the freed blocks.
+            let surf = mmio.read32(PLANE_SURF_1_BASE + off);
+            mmio.write32(PLANE_BUF_CFG_1_BASE + off, encode_ddb(p_start, new_p_end));
+            mmio.write32(PLANE_SURF_1_BASE + off, surf);
+            wait_vblank(mmio);
+            self.ddb_carved = true;
+            encode_ddb(new_p_end + 1, p_end)
+        } else {
+            return false;
+        };
+
         let first_page = (cursor_ggtt_addr as usize) / 4096;
         for i in 0..CURSOR_PAGES {
             let pte_off = GEN9_GGTT_OFFSET + (first_page + i) * 8;
@@ -515,14 +604,20 @@ impl IntelGen9Display {
             let pte = encode_ggtt_pte(cursor_phys_base + (i as u64) * 4096);
             mmio.write64(pte_off, pte);
         }
-        // Posting read ensures GGTT PTE writes flush before the display engine fetches cursor data.
         let last_off = GEN9_GGTT_OFFSET + (first_page + CURSOR_PAGES - 1) * 8;
         let _ = mmio.read64(last_off);
 
-        let off = pipe_offset(self.pipe_info.pipe);
+        // Phase 2: program non-overlapping cursor DDB + L0 watermark (disable L1..L7 + trans WM).
+        mmio.write32(CUR_BUF_CFG_BASE + off, cur_ddb_reg);
+        mmio.write32(CUR_WM_0_BASE + off, CUR_WM_L0_64X64);
+        for lvl in 1..8usize {
+            mmio.write32(CUR_WM_0_BASE + off + lvl * 4, 0);
+        }
+        mmio.write32(CUR_WM_TRANS_BASE + off, 0);
+
+        // Phase 3: arm cursor plane registers; writing CUR_BASE latches all cursor state on Gen9.
         mmio.write32(CUR_POS_BASE + off, encode_cur_pos(init_phys_x, init_phys_y));
         mmio.write32(CUR_CTL_BASE + off, CUR_MODE_64_ARGB_AX);
-        // Writing CUR_BASE latches both CUR_CTL and CUR_POS on Gen9.
         mmio.write32(CUR_BASE_BASE + off, cursor_ggtt_addr);
         self.hw_cursor_ggtt = Some(cursor_ggtt_addr);
         self.hw_cursor_visible = true;
@@ -540,11 +635,19 @@ impl IntelGen9Display {
         }
     }
 
-    /// Hide/disable the hardware cursor plane (e.g. when returning to text console).
+    /// Hide/disable the hardware cursor plane and restore original primary-plane DDB allocation.
     pub fn disable_hw_cursor<M: Gen9Mmio>(&mut self, mmio: &mut M) {
         let off = pipe_offset(self.pipe_info.pipe);
         mmio.write32(CUR_CTL_BASE + off, CUR_MODE_DISABLE);
+        mmio.write32(CUR_WM_0_BASE + off, 0);
+        mmio.write32(CUR_BUF_CFG_BASE + off, self.orig_cur_buf_cfg);
         mmio.write32(CUR_BASE_BASE + off, 0);
+        if self.ddb_carved && self.orig_plane_buf_cfg != 0 {
+            let surf = mmio.read32(PLANE_SURF_1_BASE + off);
+            mmio.write32(PLANE_BUF_CFG_1_BASE + off, self.orig_plane_buf_cfg);
+            mmio.write32(PLANE_SURF_1_BASE + off, surf);
+            self.ddb_carved = false;
+        }
         self.hw_cursor_visible = false;
     }
 }
@@ -735,6 +838,8 @@ mod tests {
         mmio.regs32.insert(PLANE_SIZE_1_BASE, (1279 << 16) | 719);
         mmio.regs32.insert(PLANE_STRIDE_1_BASE, (720 * 4) / 64);
         mmio.regs32.insert(PLANE_SURF_1_BASE, 0x0000_0000);
+        mmio.regs32.insert(PLANE_BUF_CFG_1_BASE, encode_ddb(0, 1019));
+        mmio.regs32.insert(PLANE_WM_1_0_BASE, (1 << 31) | (1 << 14) | 7);
         mmio.regs32.insert(PIPE_SRC_BASE, (719 << 16) | 1279);
         mmio.regs32.insert(PIPE_FRMCOUNT_BASE, 42);
         mmio.regs32.insert(GEN8_DE_PIPE_IMR_BASE, 0xFFFF_FFFF);
@@ -757,23 +862,33 @@ mod tests {
         mmio.regs32
             .insert(GEN8_MASTER_IRQ, GEN8_MASTER_IRQ_CONTROL | GEN8_DE_PIPE_A_IRQ);
         mmio.regs32.insert(GEN8_DE_PIPE_IIR_BASE, GEN8_PIPE_VBLANK);
-        assert!(disp.handle_irq(&mut mmio));
+        assert_eq!(disp.handle_irq(&mut mmio), (true, false));
         assert_eq!(disp.vblank_count, 1);
         assert_eq!(mmio.read32(GEN8_DE_PIPE_IIR_BASE), 0);
 
-        // Cursor GGTT + CW90 transform for logical (100, 700) on 720x1280 panel.
+        // Cursor GGTT + CW90 transform + non-overlapping DDB carving for logical (100, 700).
         let ggtt = choose_cursor_ggtt_addr(0, 720 * 1280 * 4, 256 * 1024 * 1024).unwrap();
         assert_eq!(ggtt, 0x0050_0000);
         let (px, py) = transform_cursor_pos(100, 700, 720, 1280, Rotation::Cw90, 1);
-        // Logical bottom-edge cursor (ly=700) yields negative phys X = 720 - 64 - 700 = -44.
         assert_eq!((px, py), (-44, 100));
-        assert!(disp.enable_hw_cursor(&mut mmio, 0x1234_0000, ggtt, px, py));
+        let mut waited_vbl = false;
+        assert!(disp.enable_hw_cursor(&mut mmio, 0x1234_0000, ggtt, px, py, |_| {
+            waited_vbl = true;
+        }));
+        assert!(waited_vbl);
+        assert_eq!(mmio.read32(PLANE_BUF_CFG_1_BASE), encode_ddb(0, 987));
+        assert_eq!(mmio.read32(CUR_BUF_CFG_BASE), encode_ddb(988, 1019));
+        assert_eq!(mmio.read32(CUR_WM_0_BASE), CUR_WM_L0_64X64);
         assert_eq!(mmio.read32(CUR_CTL_BASE), CUR_MODE_64_ARGB_AX);
         assert_eq!(mmio.read32(CUR_BASE_BASE), ggtt);
         assert_eq!(
             mmio.read32(CUR_POS_BASE),
             CUR_POS_SIGN_X | 44 | (100 << 16)
         );
+        // Disable restores original primary plane DDB allocation.
+        disp.disable_hw_cursor(&mut mmio);
+        assert_eq!(mmio.read32(PLANE_BUF_CFG_1_BASE), encode_ddb(0, 1019));
+        assert_eq!(mmio.read32(CUR_CTL_BASE), CUR_MODE_DISABLE);
         let pte0 = mmio.read64(GEN9_GGTT_OFFSET + ((ggtt as usize) / 4096) * 8);
         assert_eq!(pte0, 0x1234_0001);
         let pte3 = mmio.read64(GEN9_GGTT_OFFSET + ((ggtt as usize) / 4096 + 3) * 8);

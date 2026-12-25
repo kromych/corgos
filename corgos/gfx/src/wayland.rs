@@ -32,6 +32,12 @@ pub const WL_OP_REGISTER_WAKE: u64 = 7;
 pub const WL_OP_SET_CLIPBOARD: u64 = 8;
 pub const WL_OP_GET_CLIPBOARD: u64 = 9;
 pub const WL_OP_QUERY_STATUS: u64 = 10;
+pub const WL_OP_CAPTURE_SCREENSHOT: u64 = 11;
+
+/// Screenshot capture source modes for `WL_OP_CAPTURE_SCREENSHOT`.
+pub const WL_CAPTURE_COMPOSITOR: u64 = 0;
+pub const WL_CAPTURE_VRAM_LOGICAL: u64 = 1;
+pub const WL_CAPTURE_VRAM_RAW: u64 = 2;
 
 pub const WL_SURFACE_FLAG_OPAQUE: u32 = 1 << 0;
 pub const WL_SURFACE_FLAG_RAISE: u32 = 1 << 1;

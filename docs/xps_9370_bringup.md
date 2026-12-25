@@ -164,12 +164,12 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - Preserves UEFI-trained eDP link, DPLL, CDCLK, and backlight (no GPU reset).
   - Probes active display Pipe A via `PLANE_CTL_1A` (`0x70180` bit 31) and `PLANE_SIZE_1A` (`0x70190`), accommodating eDP where `TRANS_EDP_CONF` (`0x7F008`) is active while `PIPE_A_CONF` (`0x70008`) reads `0`.
   - Enables Display Engine VBlank MSI on `MSI_IRQ_GFX = 136` (`MASTER_IRQ` `0x44200`, `DE_PIPE_A_IMR/IIR/IER` `0x44404..0x4440C`).
-  - Maps 4 physically contiguous uncached DMA pages (16 KiB) into BAR0 GGTT (`0x800000`) for a 2x HiDPI 64x64 ARGB8888 hardware cursor plane (`CUR_CTL`/`CUR_BASE`/`CUR_POS`), and presents dirty rectangles via 64-bit aligned volatile 2x2 scaling writes to BAR2 VRAM.
-  - Exposes Wayland-style capability IPC on `CAP_GFX_ENDPOINT = 7` (`wl_shm` Frame buffers, `wl_surface` atomic damage+commit, `wl_seat` notification-driven PS/2 keyboard/AUX mouse + USB HID input, `wl_data_device` global clipboard) and `/proc/gfx`.
-- **Bare-Metal Verification (`9370-intel-gen9`)**:
-  - `[gfxd] Intel UHD 620 (KBL-R) (8086:5917) pipe=A phys=3840x2160 logical=1920x1080 scale=2 rot=0 hw_cursor=yes vblank_irq=yes`
-  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 151 -> 290`) and hardware frame counter (`pipe_frmcount: 699 -> 1084`).
-  - `/bin/desktop --smoke --frames 15`: `PASS logical=1920x1080 phys=3840x2160 scale=2 rot=0 gpu=UHD620 2x frames=15 clipboard=ok file_copy_paste=ok net=wlan0:10.0.2.15`.
+  - Maps 4 physically contiguous uncached DMA pages (16 KiB) into BAR0 GGTT (`0x800000`) for a 2x HiDPI 64x64 ARGB8888 hardware cursor plane (`CUR_CTL`/`CUR_BASE`/`CUR_POS`), carving 32 non-overlapping Display Data Buffer blocks from `PLANE_BUF_CFG_1A` (`0x01bd0000`) -> `CUR_BUF_CFG_A` + `CUR_WM_A_0` (`0x80008008`) across a VBlank boundary (eliminating Gen9 Pipe A FIFO underruns, with automatic software-cursor fallback if an underrun ever occurs), and presents only changed pixels via a cached-RAM diff blitter.
+  - Exposes Wayland-style capability IPC on `CAP_GFX_ENDPOINT = 7` (`wl_shm` Frame buffers, `wl_surface` atomic damage+commit, `wl_seat` notification-driven PS/2 keyboard/AUX mouse + USB HID input, `wl_data_device` global clipboard, `WL_OP_CAPTURE_SCREENSHOT` for compositor & direct BAR2 VRAM PNG capture via `/bin/screenshot`) and `/proc/gfx`.
+- **Bare-Metal Verification (`9370-gen9-ddb-shot`)**:
+  - `[gfxd] Intel UHD 620 (KBL-R) (8086:5917) pipe=A phys=3840x2160 logical=1920x1080 scale=2 rot=0 hw_cursor=yes vblank_irq=yes fb_mapped=yes plane_ddb=0x01bd0000`
+  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 150 -> 377`), `fifo_underruns: 0`, hardware frame counter (`pipe_frmcount: 698 -> 964`), and RAM diff blitter (`vram_px: 8643956` across 6 frames = 1 full 4K frame + ~0.8%/frame incremental).
+  - `/bin/desktop --smoke --frames 6 --hold-ms 2500 --screenshot /var/log/xps_comp.png --vram-shot /var/log/xps_vram.png`: `PASS`, compositor PNG and physical BAR2 VRAM readback PNG matched byte-for-byte (`1920x1080`, `43,536 B`), plus `/bin/screenshot --vram` captured the restored `fbcon` screen (`23,859 B`).
   - Post-reboot `e2fsck -fn /dev/nvme0n1p4` exited `0`, `BootOrder: 0003,0001,0004` preserved.
 
 ## Prior Hardware Verification Retained
