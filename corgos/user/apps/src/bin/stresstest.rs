@@ -17,11 +17,17 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::jail::JailRlimits;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
+use corgos_net::http::{
+    http_get_stream_with_store, http_post_stream_with_store, HttpConnector, HttpError, HttpStream,
+};
+use corgos_net::pki::TrustStore;
+use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
@@ -492,7 +498,7 @@ fn exhaust_2_process_storm() {
     );
 }
 
-fn exhaust_3_thread_storm() {
+fn exhaust_3_thread_storm(concurrent_io: bool) {
     let info_before = sys::sysinfo().expect("sysinfo before thread storm");
     // 3a. Exhaust kernel MAX_THREADS via Linux `clone(CLONE_VM|CLONE_THREAD)` + `FUTEX_WAIT`, wake all, recover 16.
     let (code, out) = run_cmd_capture(
@@ -531,7 +537,8 @@ fn exhaust_3_thread_storm() {
         .free_ram_bytes
         .saturating_sub(info_after.free_ram_bytes)
         >> 20;
-    assert!(drop_mib < 16, "RAM leaked after multithreaded kill: {drop_mib} MiB");
+    let slack = if concurrent_io { 48 } else { 16 };
+    assert!(drop_mib < slack, "RAM leaked after multithreaded kill: {drop_mib} MiB");
     pprintln!(
         "[EXHAUST 3/5 PASS] Linux clone() thread storm & 17-thread SIGKILL teardown passed ({}, free_ram={} MiB)",
         out.trim(),
@@ -539,7 +546,7 @@ fn exhaust_3_thread_storm() {
     );
 }
 
-fn exhaust_4_fd_pipe_socket_mem() {
+fn exhaust_4_fd_pipe_socket_mem(concurrent_io: bool) {
     let lo_ip = u32::from_be_bytes([127, 0, 0, 1]);
     let (rfd, wfd) = posix::pipe().expect("fd exhaust sync pipe");
 
@@ -646,8 +653,9 @@ fn exhaust_4_fd_pipe_socket_mem() {
         .free_ram_bytes
         .saturating_sub(info_during.free_ram_bytes)
         >> 20;
+    let slack = if concurrent_io { 32 } else { 4 };
     assert!(
-        consumed_mib >= 16 && recovered_mib + 4 >= consumed_mib,
+        consumed_mib >= 16 && recovered_mib + slack >= consumed_mib,
         "Expected full RAM reclaim after SIGKILL: consumed={consumed_mib} MiB, recovered={recovered_mib} MiB"
     );
     pprintln!(
@@ -727,22 +735,632 @@ fn exhaust_5_jail_bomb_and_kill_jail() {
     );
 }
 
+struct StressTcpStream {
+    fd: i32,
+}
+
+impl Drop for StressTcpStream {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            posix::close(self.fd);
+        }
+    }
+}
+
+impl HttpStream for StressTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        let n = posix::read(self.fd, buf);
+        if n < 0 {
+            Err(HttpError::IoError)
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = posix::write(self.fd, &buf[off..]);
+            if n <= 0 {
+                return Err(HttpError::IoError);
+            }
+            off += n as usize;
+        }
+        Ok(())
+    }
+}
+
+struct StressConnector;
+
+impl HttpConnector for StressConnector {
+    type Stream = StressTcpStream;
+
+    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
+        let ip = posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?;
+        let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if fd < 0 {
+            return Err(HttpError::ConnectFailed);
+        }
+        if posix::connect(fd, ip, port) != 0 {
+            posix::close(fd);
+            return Err(HttpError::ConnectFailed);
+        }
+        Ok(StressTcpStream { fd })
+    }
+}
+
+fn fill_pattern(buf: &mut [u8], seed: u8, block_idx: u32) {
+    let base = ((seed as u64) << 56) | ((block_idx as u64) << 24) | 0x00A5_5A3C_u64;
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    let mut w = base;
+    for chunk in chunks {
+        w = w.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        *chunk = w.to_le_bytes();
+    }
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b = seed.wrapping_add((block_idx as u8).wrapping_add(i as u8));
+    }
+}
+
+fn update_fnv(h: u32, bytes: &[u8]) -> u32 {
+    let mut a = (h as u64) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut b = (h as u64).rotate_left(17) ^ 0xBF58_476D_1CE4_E5B9;
+    let mut c = (h as u64).rotate_left(31) ^ 0x94D0_49BB_1331_11EB;
+    let mut d = (h as u64).rotate_left(47) ^ 0x517C_C1B7_2722_0A95;
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for ch in chunks {
+        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
+        let w3 = u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
+        a = (a ^ w0).wrapping_mul(0x1000_0000_01B3);
+        b = (b ^ w1).wrapping_mul(0x1000_0000_01B3);
+        c = (c ^ w2).wrapping_mul(0x1000_0000_01B3);
+        d = (d ^ w3).wrapping_mul(0x1000_0000_01B3);
+    }
+    let mut acc = a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(43);
+    for &byte in rem {
+        acc = (acc ^ (byte as u64)).wrapping_mul(0x1000_0000_01B3);
+    }
+    (acc ^ (acc >> 32)) as u32
+}
+
+fn load_stress_trust_store() -> TrustStore {
+    let mut store = TrustStore::with_mozilla_roots();
+    if let Ok(pem) = posix::read_file_to_string("/etc/ssl/local-roots.pem") {
+        let _ = store.add_pem_bundle(&pem);
+    }
+    store
+}
+
+fn print_perf_snapshot(tag: &str, seq_before: &[u64]) {
+    let info = sys::sysinfo().expect("sysinfo");
+    let mut total_ctx = 0u64;
+    let mut total_irq = 0u64;
+    let mut total_sys = 0u64;
+    let mut total_pf = 0u64;
+    let mut busy_str = String::new();
+    for c in 0..info.cpu_count {
+        if let Ok(ro) = sys::perf_read(CAP_PERF_READER, c) {
+            total_ctx += ro.latest.ctx_switches;
+            total_irq += ro.latest.irqs;
+            total_sys += ro.latest.syscalls;
+            total_pf += ro.latest.page_faults;
+            let s = format!(
+                "c{}:{}ms ",
+                c,
+                ro.latest.busy_ns / 1_000_000
+            );
+            busy_str.push_str(&s);
+        }
+    }
+    let _ = seq_before;
+    pprintln!(
+        "[{tag}] perf: syscalls={total_sys} irqs={total_irq} ctx_sw={total_ctx} pf={total_pf} free_ram={}MiB {}",
+        info.free_ram_bytes >> 20,
+        busy_str.trim()
+    );
+}
+
+fn fork_retry_eagain() -> i32 {
+    for _ in 0..400 {
+        let pid = posix::fork();
+        if pid != -EAGAIN {
+            return pid;
+        }
+        posix::nanosleep(5_000_000);
+    }
+    posix::fork()
+}
+
+fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, u64, u64) {
+    let _ = posix::mkdir(dir, 0o755);
+    let total_bytes = size_kib * 1024;
+    let chunk_sz = 262_144usize;
+    let mut buf = vec![0u8; chunk_sz];
+
+    // Seed read-set files once and record expected FNV-1a checksums.
+    let mut expected_r_hash = vec![0u32; workers_per_dir];
+    for (i, slot) in expected_r_hash.iter_mut().enumerate().take(workers_per_dir) {
+        let path = format!("{dir}/r{i:02}.bin");
+        let fd = posix::open(&path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        assert!(fd >= 0, "disk duplex seed open {path} failed: {fd}");
+        let mut h = 2166136261u32;
+        let mut off = 0usize;
+        let mut blk = 0u32;
+        while off < total_bytes {
+            let take = (total_bytes - off).min(chunk_sz);
+            fill_pattern(&mut buf[..take], (i as u8).wrapping_mul(13).wrapping_add(5), blk);
+            h = update_fnv(h, &buf[..take]);
+            let mut woff = 0usize;
+            while woff < take {
+                let n = posix::write(fd, &buf[woff..take]);
+                assert!(n > 0, "disk seed write failed: {n}");
+                woff += n as usize;
+            }
+            off += take;
+            blk += 1;
+        }
+        posix::close(fd);
+        *slot = h;
+    }
+    posix::sync();
+
+    let t0 = sys::clock_ns();
+    let mut pids = Vec::with_capacity(workers_per_dir * 2);
+
+    // Spawn `workers_per_dir` parallel writers.
+    for i in 0..workers_per_dir {
+        let pid = fork_retry_eagain();
+        assert!(pid >= 0, "disk16 writer fork {i} failed: {pid}");
+        if pid == 0 {
+            let path = format!("{dir}/w{i:02}.bin");
+            let fd = posix::open(&path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 {
+                posix::exit(10);
+            }
+            let mut wbuf = vec![0u8; chunk_sz];
+            let mut h_exp = 2166136261u32;
+            let mut off = 0usize;
+            let mut blk = 0u32;
+            while off < total_bytes {
+                let take = (total_bytes - off).min(chunk_sz);
+                fill_pattern(&mut wbuf[..take], (i as u8).wrapping_mul(17).wrapping_add(3), blk);
+                h_exp = update_fnv(h_exp, &wbuf[..take]);
+                let mut woff = 0usize;
+                while woff < take {
+                    let n = posix::write(fd, &wbuf[woff..take]);
+                    if n <= 0 {
+                        posix::exit(11);
+                    }
+                    woff += n as usize;
+                }
+                off += take;
+                blk += 1;
+            }
+            if posix::lseek(fd, 0, SEEK_SET) != 0 {
+                posix::exit(12);
+            }
+            let mut h_got = 2166136261u32;
+            let mut roff = 0usize;
+            while roff < total_bytes {
+                let take = (total_bytes - roff).min(chunk_sz);
+                let n = posix::read(fd, &mut wbuf[..take]);
+                if n <= 0 {
+                    posix::exit(13);
+                }
+                h_got = update_fnv(h_got, &wbuf[..n as usize]);
+                roff += n as usize;
+            }
+            posix::close(fd);
+            if h_got != h_exp {
+                posix::exit(14);
+            }
+            posix::exit(0);
+        }
+        pids.push(pid);
+    }
+
+    // Spawn `workers_per_dir` parallel readers simultaneously.
+    for (i, &want_hash) in expected_r_hash.iter().enumerate() {
+        let pid = fork_retry_eagain();
+        assert!(pid >= 0, "disk16 reader fork {i} failed: {pid}");
+        if pid == 0 {
+            let path = format!("{dir}/r{i:02}.bin");
+            let fd = posix::open(&path, O_RDONLY, 0);
+            if fd < 0 {
+                posix::exit(20);
+            }
+            let mut rbuf = vec![0u8; chunk_sz];
+            for _pass in 0..2 {
+                if posix::lseek(fd, 0, SEEK_SET) != 0 {
+                    posix::exit(21);
+                }
+                let mut h = 2166136261u32;
+                let mut roff = 0usize;
+                while roff < total_bytes {
+                    let take = (total_bytes - roff).min(chunk_sz);
+                    let n = posix::read(fd, &mut rbuf[..take]);
+                    if n <= 0 {
+                        posix::exit(22);
+                    }
+                    h = update_fnv(h, &rbuf[..n as usize]);
+                    roff += n as usize;
+                }
+                if h != want_hash {
+                    posix::exit(23);
+                }
+            }
+            posix::close(fd);
+            posix::exit(0);
+        }
+        pids.push(pid);
+    }
+
+    for pid in pids {
+        let (_, st) = posix::waitpid(pid, 0).expect("disk16 waitpid");
+        assert_eq!((st >> 8) & 0xFF, 0, "disk16 worker pid={pid} failed status={st:#x}");
+    }
+    posix::sync();
+    let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
+
+    // Clean up files and directory.
+    for i in 0..workers_per_dir {
+        let _ = posix::unlink(&format!("{dir}/w{i:02}.bin"));
+        let _ = posix::unlink(&format!("{dir}/r{i:02}.bin"));
+    }
+    let _ = posix::rmdir(dir);
+    posix::sync();
+
+    let wr_bytes = (workers_per_dir * total_bytes) as u64;
+    // Writers also read back 1 pass, and readers read 2 passes -> 3 * workers * total_bytes read.
+    let rd_bytes = (workers_per_dir * total_bytes * 3) as u64;
+    (wr_bytes, rd_bytes, elapsed_ms)
+}
+
+fn run_https_duplex(
+    base_url: &str,
+    workers_per_dir: usize,
+    size_kib: usize,
+) -> (u64, u64, u64) {
+    let base = base_url.trim_end_matches('/');
+    let total_bytes = (size_kib * 1024) as u64;
+    let store = load_stress_trust_store();
+    let unix_secs = posix::clock_snapshot().unix_sec.max(1_798_000_000) as u64;
+    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+
+    let t0 = sys::clock_ns();
+    let mut pids = Vec::with_capacity(workers_per_dir * 2);
+
+    // 16 parallel HTTPS downloaders.
+    for i in 0..workers_per_dir {
+        let pid = fork_retry_eagain();
+        assert!(pid >= 0, "https16 dl fork {i} failed: {pid}");
+        if pid == 0 {
+            tls::mix_entropy(&(i as u64).wrapping_mul(0x9E37_79B9).to_le_bytes());
+            tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+            let url = format!("{base}/dl/{i}?bytes={total_bytes}");
+            let mut conn = StressConnector;
+            let mut got = 0u64;
+            let res = http_get_stream_with_store(
+                &mut conn,
+                &url,
+                unix_secs,
+                Some(&store),
+                0,
+                |_, _, _| Ok(()),
+                |chunk| {
+                    got += chunk.len() as u64;
+                    Ok(())
+                },
+            );
+            match res {
+                Ok(_) if got == total_bytes => posix::exit(0),
+                Ok(_) => {
+                    pprintln!("[https16] dl/{i} short read got={got} want={total_bytes}");
+                    posix::exit(31);
+                }
+                Err(e) => {
+                    pprintln!("[https16] dl/{i} err={e:?}");
+                    posix::exit(32);
+                }
+            }
+        }
+        pids.push(pid);
+    }
+
+    // 16 parallel HTTPS uploaders.
+    for i in 0..workers_per_dir {
+        let pid = fork_retry_eagain();
+        assert!(pid >= 0, "https16 ul fork {i} failed: {pid}");
+        if pid == 0 {
+            tls::mix_entropy(&(i as u64).wrapping_mul(0x517C_C1B7).to_le_bytes());
+            tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+            let url = format!("{base}/ul/{i}");
+            let mut conn = StressConnector;
+            let mut sent = 0u64;
+            let mut blk = 0u32;
+            let res = http_post_stream_with_store(
+                &mut conn,
+                &url,
+                unix_secs,
+                Some(&store),
+                total_bytes,
+                |dst| {
+                    let take = ((total_bytes - sent) as usize).min(dst.len());
+                    fill_pattern(&mut dst[..take], (i as u8).wrapping_add(7), blk);
+                    sent += take as u64;
+                    blk += 1;
+                    Ok(take)
+                },
+            );
+            match res {
+                Ok((200, body)) => {
+                    let txt = core::str::from_utf8(&body).unwrap_or("").trim();
+                    let expect = format!("OK {total_bytes}");
+                    if txt.contains(&expect) {
+                        posix::exit(0);
+                    } else {
+                        pprintln!("[https16] ul/{i} unexpected body='{txt}'");
+                        posix::exit(41);
+                    }
+                }
+                Ok((st, _)) => {
+                    pprintln!("[https16] ul/{i} status={st}");
+                    posix::exit(42);
+                }
+                Err(e) => {
+                    pprintln!("[https16] ul/{i} err={e:?}");
+                    posix::exit(43);
+                }
+            }
+        }
+        pids.push(pid);
+    }
+
+    for pid in pids {
+        let (_, st) = posix::waitpid(pid, 0).expect("https16 waitpid");
+        assert_eq!((st >> 8) & 0xFF, 0, "https16 worker pid={pid} failed status={st:#x}");
+    }
+    let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
+    let rx_bytes = (workers_per_dir as u64) * total_bytes;
+    let tx_bytes = (workers_per_dir as u64) * total_bytes;
+    (rx_bytes, tx_bytes, elapsed_ms)
+}
+
+fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u64]) {
+    pprintln!("=== CorgOS Simultaneous Resource Exhaustion + Duplex Throughput Test ===");
+    let info0 = sys::sysinfo().expect("sysinfo combo");
+    pprintln!(
+        "[COMBO] Platform: CPUs={}/{}, RAM={} MiB (free={} MiB)",
+        info0.online_cpus,
+        info0.cpu_count,
+        info0.total_ram_bytes >> 20,
+        info0.free_ram_bytes >> 20
+    );
+
+    // Pipe used to stop continuous background throughput loops once all exhaustion phases finish.
+    let (stop_r, stop_w) = posix::pipe().expect("combo stop pipe");
+
+    // Launch background duplex disk stress coordinator (8x8 = 16 parallel disk workers)
+    // looping continuously so disk I/O actively overlaps every exhaustion and SIGKILL phase.
+    let disk_coord = posix::fork();
+    assert!(disk_coord >= 0, "combo disk_coord fork failed");
+    if disk_coord == 0 {
+        posix::close(stop_w);
+        let mut tot_wr = 0u64;
+        let mut tot_rd = 0u64;
+        let mut tot_ms = 0u64;
+        let mut rounds = 0u32;
+        loop {
+            let (wr, rd, ms) = run_disk_duplex(8, 2048, "/stress_combo_d");
+            tot_wr += wr;
+            tot_rd += rd;
+            tot_ms += ms;
+            rounds += 1;
+            let mut pfd = [PollFd {
+                fd: stop_r,
+                events: POLLIN,
+                revents: 0,
+            }];
+            if posix::poll_timeout(&mut pfd, 0) > 0 || rounds >= 64 {
+                break;
+            }
+        }
+        posix::close(stop_r);
+        let w_mbs = (tot_wr * 1000) / (tot_ms.max(1) * 1024 * 1024);
+        let r_mbs = (tot_rd * 1000) / (tot_ms.max(1) * 1024 * 1024);
+        pprintln!(
+            "[COMBO-DISK] 8x8 duplex x{rounds} rounds in {tot_ms}ms: write={} MiB ({w_mbs} MiB/s), read={} MiB ({r_mbs} MiB/s)",
+            tot_wr >> 20,
+            tot_rd >> 20
+        );
+        posix::exit(0);
+    }
+
+    // Launch background duplex network stress coordinator (8x8 HTTPS if URL given, else loopback TCP)
+    // looping continuously alongside exhaustion phases.
+    let net_coord = posix::fork();
+    assert!(net_coord >= 0, "combo net_coord fork failed");
+    if net_coord == 0 {
+        posix::close(stop_w);
+        let mut tot_rx = 0u64;
+        let mut tot_tx = 0u64;
+        let mut tot_ms = 0u64;
+        let mut rounds = 0u32;
+        loop {
+            if let Some(url) = https_url {
+                let (rx, tx, ms) = run_https_duplex(url, 8, 2048);
+                tot_rx += rx;
+                tot_tx += tx;
+                tot_ms += ms;
+            } else {
+                phase3_concurrent_network_stress();
+            }
+            rounds += 1;
+            let mut pfd = [PollFd {
+                fd: stop_r,
+                events: POLLIN,
+                revents: 0,
+            }];
+            if posix::poll_timeout(&mut pfd, 0) > 0 || rounds >= 64 {
+                break;
+            }
+        }
+        posix::close(stop_r);
+        if https_url.is_some() {
+            let rx_mbs = (tot_rx * 1000) / (tot_ms.max(1) * 1024 * 1024);
+            let tx_mbs = (tot_tx * 1000) / (tot_ms.max(1) * 1024 * 1024);
+            pprintln!(
+                "[COMBO-HTTPS] 8x8 duplex x{rounds} rounds in {tot_ms}ms: rx={} MiB ({rx_mbs} MiB/s), tx={} MiB ({tx_mbs} MiB/s)",
+                tot_rx >> 20,
+                tot_tx >> 20
+            );
+        }
+        posix::exit(0);
+    }
+    posix::close(stop_r);
+
+    // Concurrently execute resource exhaustion and kill tests while disk and network streams run.
+    exhaust_1_kill_semantics();
+    exhaust_4_fd_pipe_socket_mem(true);
+    exhaust_5_jail_bomb_and_kill_jail();
+    exhaust_3_thread_storm(true);
+
+    // Scale memory-pressure burst for large-RAM hosts (up to 256 MiB while leaving >= 128 MiB free).
+    let info_m = sys::sysinfo().expect("sysinfo bigmem");
+    let big_mib = ((info_m.free_ram_bytes >> 20).saturating_sub(128)).min(256);
+    if big_mib >= 96 {
+        let (mr, mw) = posix::pipe().expect("bigmem pipe");
+        let bpid = posix::fork();
+        assert!(bpid >= 0);
+        if bpid == 0 {
+            posix::close(mr);
+            let mut got_mib = 0u64;
+            for _ in 0..(big_mib / 8) {
+                let Ok(va) = posix::mmap_anon(2048, VmPerms::READ | VmPerms::WRITE) else {
+                    break;
+                };
+                for pg in 0..2048usize {
+                    // SAFETY: `va` maps 8 MiB (2048 pages) RW exclusively owned by this child.
+                    unsafe {
+                        core::ptr::write_volatile((va + (pg * 4096) as u64) as *mut u64, pg as u64);
+                    }
+                }
+                got_mib += 8;
+            }
+            let msg = format!("BIGMEM_READY={got_mib}\n");
+            let _ = posix::write(mw, msg.as_bytes());
+            posix::nanosleep(60_000_000_000);
+            posix::exit(0);
+        }
+        posix::close(mw);
+        let ready = read_line_marker(mr, "BIGMEM_READY=");
+        assert!(ready.contains("BIGMEM_READY="), "bigmem child failed: {ready}");
+        assert_eq!(posix::kill(bpid as u32, SIGKILL), 0);
+        posix::close(mr);
+        let (_, st) = posix::waitpid(bpid, 0).expect("waitpid bigmem");
+        assert_eq!(st & 0x7F, SIGKILL);
+        pprintln!("[COMBO-MEM] Reclaimed {big_mib} MiB burst allocation on SIGKILL during active I/O");
+    }
+
+    // Signal background throughput coordinators to finish their current round and reap them.
+    posix::close(stop_w);
+    let (_, dst) = posix::waitpid(disk_coord, 0).expect("combo wait disk_coord");
+    assert_eq!((dst >> 8) & 0xFF, 0, "combo disk_coord failed status={dst:#x}");
+    let (_, nst) = posix::waitpid(net_coord, 0).expect("combo wait net_coord");
+    assert_eq!((nst >> 8) & 0xFF, 0, "combo net_coord failed status={nst:#x}");
+
+    // Follow with a process-table cap storm once throughput workers finish, verifying full recovery.
+    exhaust_2_process_storm();
+    posix::nanosleep(150_000_000);
+    let info_end = sys::sysinfo().expect("sysinfo combo end");
+    let net_leak_mib = info0
+        .free_ram_bytes
+        .saturating_sub(info_end.free_ram_bytes)
+        >> 20;
+    assert!(
+        net_leak_mib <= 24,
+        "End-of-combo RAM leak detected: before={} MiB after={} MiB (delta={net_leak_mib} MiB)",
+        info0.free_ram_bytes >> 20,
+        info_end.free_ram_bytes >> 20
+    );
+    print_perf_snapshot("COMBO", seq_before);
+    phase4_stability_and_perf_audit(seq_before);
+    pprintln!("[STRESSTEST-COMBO] SIMULTANEOUS EXHAUSTION + THROUGHPUT PASSED");
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
-    let exhaust = args.iter().any(|a| a == "--exhaust" || a == "-e");
     let info = sys::sysinfo().expect("sysinfo");
     let mut seq_before = Vec::new();
     for c in 0..info.cpu_count {
         seq_before.push(sys::perf_read(CAP_PERF_READER, c).unwrap().latest.sample_seq);
     }
-    if exhaust {
+
+    if let Some(pos) = args.iter().position(|a| a == "--disk16") {
+        let size_kib = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2048);
+        pprintln!("=== CorgOS 16x16 Duplex Disk I/O Stress Test ({size_kib} KiB/worker) ===");
+        let (wr, rd, ms) = run_disk_duplex(16, size_kib, "/stress_d16");
+        let w_kbs = (wr * 1000) / (ms * 1024);
+        let r_kbs = (rd * 1000) / (ms * 1024);
+        let tot_kbs = ((wr + rd) * 1000) / (ms * 1024);
+        pprintln!(
+            "[DISK16 PASS] 16W+16R in {ms}ms: write={} MiB ({}.{} MiB/s), read={} MiB ({}.{} MiB/s), total={}.{} MiB/s",
+            wr >> 20,
+            w_kbs / 1024,
+            (w_kbs % 1024) * 10 / 1024,
+            rd >> 20,
+            r_kbs / 1024,
+            (r_kbs % 1024) * 10 / 1024,
+            tot_kbs / 1024,
+            (tot_kbs % 1024) * 10 / 1024,
+        );
+        print_perf_snapshot("DISK16", &seq_before);
+        phase4_stability_and_perf_audit(&seq_before);
+    } else if let Some(pos) = args.iter().position(|a| a == "--https16") {
+        let url = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("https://10.0.2.2:8443");
+        let size_kib = args
+            .get(pos + 2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2048);
+        pprintln!(
+            "=== CorgOS 16x16 Duplex HTTPS (TLS 1.3) Stress Test ({url}, {size_kib} KiB/worker) ==="
+        );
+        let (rx, tx, ms) = run_https_duplex(url, 16, size_kib);
+        let rx_kbs = (rx * 1000) / (ms * 1024);
+        let tx_kbs = (tx * 1000) / (ms * 1024);
+        let tot_kbs = ((rx + tx) * 1000) / (ms * 1024);
+        pprintln!(
+            "[HTTPS16 PASS] 16DL+16UL in {ms}ms: rx={} MiB ({}.{} MiB/s), tx={} MiB ({}.{} MiB/s), total={}.{} MiB/s",
+            rx >> 20,
+            rx_kbs / 1024,
+            (rx_kbs % 1024) * 10 / 1024,
+            tx >> 20,
+            tx_kbs / 1024,
+            (tx_kbs % 1024) * 10 / 1024,
+            tot_kbs / 1024,
+            (tot_kbs % 1024) * 10 / 1024,
+        );
+        print_perf_snapshot("HTTPS16", &seq_before);
+        phase4_stability_and_perf_audit(&seq_before);
+    } else if let Some(pos) = args.iter().position(|a| a == "--combo") {
+        let url = args.get(pos + 1).map(String::as_str);
+        run_combo_exhaustion_and_throughput(url, &seq_before);
+    } else if args.iter().any(|a| a == "--exhaust" || a == "-e") {
         pprintln!("=== CorgOS Process, Thread & Resource Exhaustion Stress Test ===");
         exhaust_1_kill_semantics();
         exhaust_2_process_storm();
-        exhaust_3_thread_storm();
-        exhaust_4_fd_pipe_socket_mem();
+        exhaust_3_thread_storm(false);
+        exhaust_4_fd_pipe_socket_mem(false);
         exhaust_5_jail_bomb_and_kill_jail();
         phase4_stability_and_perf_audit(&seq_before);
         pprintln!("[STRESSTEST-EXHAUST] ALL 5/5 EXHAUSTION & KILL PHASES PASSED");

@@ -41,10 +41,10 @@ use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
 
 const VIRTIO_NET_HDR_LEN: usize = 12; // VirtIO 1.0 modern virtio_net_hdr_v1
-const RX_BUF_COUNT: usize = 128;
-const TX_BUF_COUNT: usize = 128;
+const RX_BUF_COUNT: usize = 256;
+const TX_BUF_COUNT: usize = 256;
 const PKT_STRIDE: usize = 2048;
-const NET_SHM_MAX: usize = 65536;
+const NET_SHM_MAX: usize = 262_144;
 const NET_SHM_PAGES: usize = NET_SHM_MAX / 4096;
 
 struct NetDma {
@@ -130,7 +130,6 @@ impl NetTxSink {
             Self::reclaim_tx_used(vq, &mut self.tx_in_flight, &self.tx_slot_by_head);
             let mut submitted = 0usize;
             while let Some(frame) = stack.pop_tx_frame() {
-                Self::reclaim_tx_used(vq, &mut self.tx_in_flight, &self.tx_slot_by_head);
                 let mut slot_opt = None;
                 for offset in 0..TX_BUF_COUNT {
                     let cand = (self.dma.tx_next + offset) % TX_BUF_COUNT;
@@ -205,6 +204,7 @@ impl NetTxSink {
         if let Some(idx) = self.active_shm {
             if let Some(port) = self.shm_nics[idx].as_ref() {
                 let mut pushed = false;
+                let mut hit_full = false;
                 while let Some(frame) = stack.pop_tx_frame() {
                     if port.ring.push_tx(&frame) {
                         pushed = true;
@@ -212,9 +212,11 @@ impl NetTxSink {
                     } else {
                         // Preserve frame for backpressure instead of silently dropping TCP segments.
                         stack.dev.tx_queue.push_front(frame);
+                        hit_full = true;
                         break;
                     }
                 }
+                port.ring.set_tx_blocked(hit_full);
                 if pushed {
                     let _ = sys::notify_signal(port.tx_notif, 1);
                 }
@@ -227,14 +229,12 @@ impl NetTxSink {
     }
 }
 
-fn drain_rx_ring(
+fn drain_rx_into_queue(
     rx_vq: &mut VirtQueue,
     sink: &mut NetTxSink,
     rx_slot_by_head: &mut [usize; 256],
     stack: &mut CorgosNetStack,
-    now: u64,
-    signal_wake: bool,
-) -> bool {
+) -> (bool, usize) {
     let mut got_any = false;
     let mut reposted = 0usize;
     while let Some((head, used_len)) = rx_vq.pop_used() {
@@ -258,6 +258,18 @@ fn drain_rx_ring(
             reposted += 1;
         }
     }
+    (got_any, reposted)
+}
+
+fn drain_rx_ring(
+    rx_vq: &mut VirtQueue,
+    sink: &mut NetTxSink,
+    rx_slot_by_head: &mut [usize; 256],
+    stack: &mut CorgosNetStack,
+    now: u64,
+    signal_wake: bool,
+) -> bool {
+    let (got_any, reposted) = drain_rx_into_queue(rx_vq, sink, rx_slot_by_head, stack);
     if reposted > 0 {
         rx_vq.kick();
     }
@@ -307,12 +319,7 @@ fn service_shm_nics(
                             port.name,
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                         );
-                        *stack = CorgosNetStack::new_with_dhcp(
-                            mac,
-                            DEFAULT_LOCAL_IP,
-                            DEFAULT_GATEWAY_IP,
-                            true,
-                        );
+                        stack.activate_external_link(mac);
                         sink.active_shm = Some(idx);
                         sink.active_mac = mac;
                         *dhcp_logged = false;
@@ -670,14 +677,14 @@ fn handle_net_ipc(
                 if sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, VmPerms::READ, pages).is_ok() {
                     // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= len` bytes.
                     let slice = unsafe { core::slice::from_raw_parts(scratch_va as *const u8, len) };
-                    let r = stack.send_data(sid, dst_ip, dst_port, slice, now);
+                    let r = stack.send_data_opt(sid, dst_ip, dst_port, slice, now, !defer_tx_flush);
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                     r
                 } else {
                     Err(-corgos_abi::posix::EIO)
                 }
             } else {
-                stack.send_data(sid, dst_ip, dst_port, &[], now)
+                stack.send_data_opt(sid, dst_ip, dst_port, &[], now, !defer_tx_flush)
             };
             if shm_cap != 0 {
                 let _ = sys::cap_delete(shm_cap);
@@ -716,9 +723,9 @@ fn handle_net_ipc(
             let recv_res = if mapped {
                 // SAFETY: `scratch_va` maps `shm_cap` RW for `pages * 4096 >= max_len` bytes.
                 let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, max_len) };
-                stack.try_recv_into(sid, dst, now)
+                stack.try_recv_into_opt(sid, dst, now, false)
             } else {
-                stack.try_recv_into(sid, &mut [], now)
+                stack.try_recv_into_opt(sid, &mut [], now, false)
             };
             if mapped {
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
@@ -930,7 +937,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
             sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("netd: irq_bind");
             virtio::set_driver_ok(common_va);
-            for slot in 0..RX_BUF_COUNT {
+            let rx_post = RX_BUF_COUNT.min(rx_vq.size as usize);
+            for slot in 0..rx_post {
                 let pa = dma.rx_pa + (slot * PKT_STRIDE) as u64;
                 if let Some(head) = rx_vq.submit_chain(&[(pa, PKT_STRIDE as u32, true)]) {
                     rx_slot_by_head[(head as usize) % 256] = slot;
@@ -979,7 +987,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
     let shm_nic1 = if nic1_present {
         Some(map_shm_nic(
-            "iwlwifi-wlan0",
+            "wlan0",
             SLOT_NIC1_SHM,
             SLOT_NIC1_RX_NOTIF,
             SLOT_NIC1_TX_NOTIF,
@@ -1142,14 +1150,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
             }
         }
-        if let Some(0) = stack.poll_delay_ns(now) {
+        let mut delay_opt = stack.poll_delay_ns(now);
+        if let Some(0) = delay_opt {
             let changed = stack.poll(now);
             sink.flush_tx(&mut stack);
             if changed {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
+            delay_opt = stack.poll_delay_ns(now);
         }
-        let mut timeout_ns = match stack.poll_delay_ns(now) {
+        let mut timeout_ns = match delay_opt {
             None => 0,
             Some(d) => d.max(1_000_000),
         };
@@ -1206,10 +1216,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     // SAFETY: `isr_va` lies inside the mapped VirtIO-Net MMIO BAR (`virtio_present`).
                     let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
                 }
-                let got1 = drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack, after_now, false);
+                let (got1, rep1) =
+                    drain_rx_into_queue(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                let got2 = drain_rx_ring(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack, after_now, false);
+                let (got2, rep2) =
+                    drain_rx_into_queue(rx_vq, &mut sink, &mut rx_slot_by_head, &mut stack);
+                if rep1 + rep2 > 0 {
+                    rx_vq.kick();
+                }
                 if got1 || got2 {
+                    stack.poll(after_now);
+                    sink.flush_tx(&mut stack);
                     let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                 }
             }
@@ -1239,12 +1256,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if let Some(rx_vq) = rx_vq_opt.as_ref() {
                 rx_vq.set_no_interrupt(true);
             }
-            let batch = (wait_items[1].triggered_badge as usize).clamp(1, 16);
+            let batch = (wait_items[1].triggered_badge as usize).clamp(1, 32);
             let defer_tx = batch > 1;
+            let mut need_batch_poll = false;
             for _ in 0..batch {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
+                if defer_tx
+                    && (msg.tag == PosixOp::SendTo as u64 || msg.tag == PosixOp::RecvFrom as u64)
+                {
+                    need_batch_poll = true;
+                }
                 let reply = handle_net_ipc(
                     msg,
                     &mut stack,
@@ -1258,7 +1281,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
                 let _ = sys::ipc_reply(reply_cap, &reply);
             }
-            if defer_tx && !stack.dev.tx_queue.is_empty() {
+            if need_batch_poll {
+                stack.poll(after_now);
+            }
+            if (defer_tx || need_batch_poll) && !stack.dev.tx_queue.is_empty() {
                 sink.flush_tx(&mut stack);
             }
             // Opportunistically drain any RX frames that arrived during the IPC batch.

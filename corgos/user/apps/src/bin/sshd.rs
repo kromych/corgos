@@ -55,7 +55,7 @@ fn send_all_sock(fd: i32, data: &[u8]) -> bool {
 fn flush_sess_tx(sock: i32, sess: &mut SshServerSession) -> bool {
     while !sess.tx_pending().is_empty() {
         let pending = sess.tx_pending();
-        let chunk = pending.len().min(65536);
+        let chunk = pending.len().min(262_144);
         let n = posix::write(sock, &pending[..chunk]);
         if n > 0 {
             sess.consume_tx(n as usize);
@@ -160,7 +160,7 @@ fn flush_child_stdin(
 ) {
     while in_w >= 0 && !in_queue.is_empty() {
         let (s1, _) = in_queue.as_slices();
-        let chunk = s1.len().min(65536);
+        let chunk = s1.len().min(262_144);
         let n = posix::write(in_w, &s1[..chunk]);
         if n > 0 {
             in_queue.drain(..n as usize);
@@ -183,7 +183,7 @@ fn flush_child_stdin(
     }
 }
 
-fn handle_client(sock: i32, cfg: SshServerConfig) {
+fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     let mut sess = SshServerSession::new(cfg);
     let init_tx = sess.take_tx();
     if !send_all_sock(sock, &init_tx) {
@@ -191,10 +191,10 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
     }
 
     let mut child: Option<(u32, i32, i32)> = None; // (pid, stdin_w, stdout_r)
-    let mut in_queue: VecDeque<u8> = VecDeque::with_capacity(65536);
+    let mut in_queue: VecDeque<u8> = VecDeque::with_capacity(262_144);
     let mut in_eof_pending = false;
-    let mut rx_buf = vec![0u8; 65536];
-    let mut pipe_buf = vec![0u8; 65536];
+    let mut rx_buf = vec![0u8; 262_144];
+    let mut pipe_buf = vec![0u8; 262_144];
 
     while !sess.is_closed() {
         // Flush any already-queued child stdin or SSH TX bytes before waiting in poll.
@@ -207,7 +207,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
 
         let mut pfds = Vec::with_capacity(3);
         let mut sock_ev: i16 = 0;
-        if in_queue.len() < 256 * 1024 {
+        if in_queue.len() < 1024 * 1024 {
             sock_ev |= POLLIN;
         }
         if !sess.tx_pending().is_empty() {
@@ -220,7 +220,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
         });
 
         let mut out_idx: Option<usize> = None;
-        if child.is_some() && sess.can_send_channel_data() && sess.tx_pending().len() < 256 * 1024 {
+        if child.is_some() && sess.can_send_channel_data() && sess.tx_pending().len() < 1024 * 1024 {
             if let Some((_, _, out_r)) = child {
                 out_idx = Some(pfds.len());
                 pfds.push(PollFd {
@@ -293,10 +293,14 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
             for ev in sess.take_events() {
                 match ev {
                     SshEvent::Authenticated { username } => {
-                        pprintln!("[sshd] Authenticated user '{username}' via SSH-2");
+                        if verbose {
+                            pprintln!("[sshd] Authenticated user '{username}' via SSH-2");
+                        }
                     }
                     SshEvent::Exec { command, .. } => {
-                        pprintln!("[sshd] exec: {command}");
+                        if verbose {
+                            pprintln!("[sshd] exec: {command}");
+                        }
                         if let Some(c) = spawn_remote_cmd(Some(&command), sock) {
                             child = Some(c);
                         } else {
@@ -305,7 +309,9 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
                         }
                     }
                     SshEvent::Shell { .. } => {
-                        pprintln!("[sshd] interactive shell started");
+                        if verbose {
+                            pprintln!("[sshd] interactive shell started");
+                        }
                         if let Some(c) = spawn_remote_cmd(None, sock) {
                             child = Some(c);
                         } else {
@@ -314,7 +320,9 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
                         }
                     }
                     SshEvent::Subsystem { name, .. } => {
-                        pprintln!("[sshd] subsystem: {name}");
+                        if verbose {
+                            pprintln!("[sshd] subsystem: {name}");
+                        }
                         if let Some(c) = spawn_subsystem(&name, sock) {
                             child = Some(c);
                         } else {
@@ -353,6 +361,11 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
                     SshEvent::ChannelClose { .. } | SshEvent::Disconnected => {}
                 }
             }
+            if !in_queue.is_empty() {
+                if let Some((_, in_w, _)) = child {
+                    flush_child_stdin(in_w, &mut in_queue, in_eof_pending, &mut child);
+                }
+            }
         }
 
         // 3. Flush queued child stdin if pipe became writable.
@@ -374,7 +387,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig) {
                         if n > 0 {
                             sess.send_channel_data(&pipe_buf[..n as usize]);
                             burst_bytes += n as usize;
-                            if burst_bytes >= 192 * 1024 || !sess.can_send_channel_data() {
+                            if burst_bytes >= 262_144 || !sess.can_send_channel_data() {
                                 break;
                             }
                             let mut probe = [PollFd {
@@ -429,6 +442,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let mut port: u16 = 22;
     let mut once = false;
+    let mut verbose = false;
     let mut i = 1usize;
     while i < args.len() {
         if (args[i] == "-p" || args[i] == "--port") && i + 1 < args.len() {
@@ -436,6 +450,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             i += 2;
         } else if args[i] == "--once" {
             once = true;
+            i += 1;
+        } else if args[i] == "-v" || args[i] == "--verbose" {
+            verbose = true;
             i += 1;
         } else {
             i += 1;
@@ -500,21 +517,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             active_children = active_children.saturating_sub(1);
         }
         if once {
-            handle_client(client_fd, cfg.clone());
+            handle_client(client_fd, cfg.clone(), verbose);
             posix::close(client_fd);
             break;
         }
         let pid = posix::fork();
         if pid == 0 {
             posix::close(lfd);
-            handle_client(client_fd, cfg.clone());
+            handle_client(client_fd, cfg.clone(), verbose);
             posix::close(client_fd);
             posix::exit(0);
         } else if pid > 0 {
             active_children = active_children.saturating_add(1);
             posix::close(client_fd);
         } else {
-            handle_client(client_fd, cfg.clone());
+            handle_client(client_fd, cfg.clone(), verbose);
             posix::close(client_fd);
         }
     }

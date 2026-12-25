@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use corgos_abi::posix::{EAGAIN, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLOUT, PollFd, S_IFDIR, S_IFMT};
 use libposix as posix;
 
-const BUF_CAP: usize = 65536;
+const BUF_CAP: usize = 262_144;
 
 fn write_all(fd: i32, data: &[u8]) -> bool {
     let mut off = 0usize;
@@ -109,19 +109,36 @@ impl StdinReader {
     }
 
     fn read_exact_to_fd(&mut self, dst_fd: i32, mut rem: u64) -> bool {
+        let mut stage = vec![0u8; BUF_CAP];
+        let mut staged = 0usize;
         while rem > 0 {
             if !self.fill() {
                 return false;
             }
             let avail = self.len - self.pos;
             let take = (rem as usize).min(avail);
-            if !write_all(dst_fd, &self.buf[self.pos..self.pos + take]) {
-                return false;
+            if staged == 0 && (take >= BUF_CAP || take as u64 == rem) {
+                if !write_all(dst_fd, &self.buf[self.pos..self.pos + take]) {
+                    return false;
+                }
+                self.pos += take;
+                rem -= take as u64;
+                continue;
             }
-            self.pos += take;
-            rem -= take as u64;
+            let space = BUF_CAP - staged;
+            let copy = take.min(space);
+            stage[staged..staged + copy].copy_from_slice(&self.buf[self.pos..self.pos + copy]);
+            staged += copy;
+            self.pos += copy;
+            rem -= copy as u64;
+            if staged == BUF_CAP || rem == 0 {
+                if !write_all(dst_fd, &stage[..staged]) {
+                    return false;
+                }
+                staged = 0;
+            }
         }
-        true
+        staged == 0 || write_all(dst_fd, &stage[..staged])
     }
 }
 

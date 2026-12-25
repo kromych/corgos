@@ -8,8 +8,8 @@
 //! `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies; does not pool
 //! keep-alive connections across requests or support other HTTP methods or request bodies.
 
-use crate::tls::build_default_tls_client_config;
-use alloc::collections::VecDeque;
+use crate::pki::TrustStore;
+use crate::tls::{build_default_tls_client_config, build_tls_client_config_with_store};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -131,16 +131,25 @@ struct TlsHttpStream<S: HttpStream> {
     net_out: Vec<u8>,
     plain_in: Vec<u8>,
     plain_pos: usize,
-    plain_out: VecDeque<u8>,
+    plain_out: Vec<u8>,
+    plain_out_pos: usize,
     out_scratch: Vec<u8>,
     net_tmp: Vec<u8>,
     closed: bool,
 }
 
 impl<S: HttpStream> TlsHttpStream<S> {
-    fn connect(inner: S, host: &str, unix_secs: u64) -> Result<Self, HttpError> {
-        let cfg = build_default_tls_client_config(unix_secs)
-            .map_err(|e| HttpError::TlsError(format!("{e}")))?;
+    fn connect_with_store(
+        inner: S,
+        host: &str,
+        unix_secs: u64,
+        store: Option<&TrustStore>,
+    ) -> Result<Self, HttpError> {
+        let cfg = match store {
+            Some(st) => build_tls_client_config_with_store(st, unix_secs),
+            None => build_default_tls_client_config(unix_secs),
+        }
+        .map_err(|e| HttpError::TlsError(format!("{e}")))?;
         let server_name =
             ServerName::try_from(String::from(host)).map_err(|_| HttpError::InvalidUrl)?;
         let tls = UnbufferedClientConnection::new(cfg, server_name)
@@ -151,10 +160,11 @@ impl<S: HttpStream> TlsHttpStream<S> {
             tls,
             net_in: Vec::with_capacity(65536),
             net_in_pos: 0,
-            net_out: Vec::with_capacity(16384),
+            net_out: Vec::with_capacity(65536),
             plain_in: Vec::with_capacity(65536),
             plain_pos: 0,
-            plain_out: VecDeque::new(),
+            plain_out: Vec::with_capacity(65536),
+            plain_out_pos: 0,
             out_scratch: vec![0u8; 20480],
             net_tmp: vec![0u8; 65536],
             closed: false,
@@ -199,13 +209,19 @@ impl<S: HttpStream> TlsHttpStream<S> {
                     Err(e) => return Err(HttpError::TlsError(format!("{e:?}"))),
                 },
                 ConnectionState::TransmitTlsData(mut st) => {
-                    if !self.plain_out.is_empty() {
+                    if self.plain_out_pos < self.plain_out.len() {
                         if let Some(mut enc) = st.may_encrypt_app_data() {
-                            let take = self.plain_out.len().min(16384);
-                            let chunk: Vec<u8> = self.plain_out.drain(..take).collect();
+                            let avail = self.plain_out.len() - self.plain_out_pos;
+                            let take = avail.min(16384);
+                            let slice = &self.plain_out[self.plain_out_pos..self.plain_out_pos + take];
                             let n = enc
-                                .encrypt(&chunk, &mut self.out_scratch)
+                                .encrypt(slice, &mut self.out_scratch)
                                 .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
+                            self.plain_out_pos += take;
+                            if self.plain_out_pos >= self.plain_out.len() {
+                                self.plain_out.clear();
+                                self.plain_out_pos = 0;
+                            }
                             self.net_out.extend_from_slice(&self.out_scratch[..n]);
                         }
                     }
@@ -221,14 +237,29 @@ impl<S: HttpStream> TlsHttpStream<S> {
                 ConnectionState::WriteTraffic(mut wt) => {
                     if handshake_only {
                         done_step = true;
-                    } else if !self.plain_out.is_empty() {
-                        let take = self.plain_out.len().min(16384);
-                        let chunk: Vec<u8> = self.plain_out.drain(..take).collect();
-                        let n = wt
-                            .encrypt(&chunk, &mut self.out_scratch)
-                            .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
-                        self.inner.write_all(&self.out_scratch[..n])?;
-                        if self.plain_out.is_empty() {
+                    } else if self.plain_out_pos < self.plain_out.len() {
+                        // Batch up to 4 TLS records (~64 KiB) per underlying TCP write call.
+                        self.net_out.clear();
+                        while self.plain_out_pos < self.plain_out.len()
+                            && self.net_out.len() < 65536
+                        {
+                            let avail = self.plain_out.len() - self.plain_out_pos;
+                            let take = avail.min(16384);
+                            let slice =
+                                &self.plain_out[self.plain_out_pos..self.plain_out_pos + take];
+                            let n = wt
+                                .encrypt(slice, &mut self.out_scratch)
+                                .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
+                            self.net_out.extend_from_slice(&self.out_scratch[..n]);
+                            self.plain_out_pos += take;
+                        }
+                        if !self.net_out.is_empty() {
+                            self.inner.write_all(&self.net_out)?;
+                            self.net_out.clear();
+                        }
+                        if self.plain_out_pos >= self.plain_out.len() {
+                            self.plain_out.clear();
+                            self.plain_out_pos = 0;
                             done_step = true;
                         }
                     } else if self.plain_pos < self.plain_in.len() {
@@ -305,8 +336,8 @@ impl<S: HttpStream> HttpStream for TlsHttpStream<S> {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        self.plain_out.extend(buf);
-        while !self.plain_out.is_empty() {
+        self.plain_out.extend_from_slice(buf);
+        while self.plain_out_pos < self.plain_out.len() {
             if self.closed {
                 return Err(HttpError::IoError);
             }
@@ -496,6 +527,32 @@ pub fn http_get_stream_with_range<C, H, F>(
     initial_url: &str,
     unix_secs: u64,
     resume_offset: u64,
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    http_get_stream_with_store(
+        connector,
+        initial_url,
+        unix_secs,
+        None,
+        resume_offset,
+        on_headers,
+        on_chunk,
+    )
+}
+
+/// Streaming HTTP/HTTPS `GET` with optional custom [`TrustStore`] and byte-range resume.
+pub fn http_get_stream_with_store<C, H, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    trust_store: Option<&TrustStore>,
+    resume_offset: u64,
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -510,10 +567,11 @@ where
         let parsed = parse_url(&current_url)?;
         let tcp = connector.connect(&parsed.host, parsed.port)?;
         let mut stream = if parsed.https {
-            AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect(
+            AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_store(
                 tcp,
                 &parsed.host,
                 unix_secs,
+                trust_store,
             )?))
         } else {
             AnyStream::Plain(tcp)
@@ -629,4 +687,93 @@ where
     }
 
     Err(HttpError::TooManyRedirects)
+}
+
+/// Perform an HTTP/1.1 or verified HTTPS (TLS 1.3) streaming `POST` upload, sourcing
+/// body chunks from `read_body` (total `content_length` bytes) and returning the status
+/// and response body bytes.
+pub fn http_post_stream_with_store<C, R>(
+    connector: &mut C,
+    url: &str,
+    unix_secs: u64,
+    trust_store: Option<&TrustStore>,
+    content_length: u64,
+    mut read_body: R,
+) -> Result<(u16, Vec<u8>), HttpError>
+where
+    C: HttpConnector,
+    R: FnMut(&mut [u8]) -> Result<usize, HttpError>,
+{
+    let parsed = parse_url(url)?;
+    let tcp = connector.connect(&parsed.host, parsed.port)?;
+    let mut stream = if parsed.https {
+        AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_store(
+            tcp,
+            &parsed.host,
+            unix_secs,
+            trust_store,
+        )?))
+    } else {
+        AnyStream::Plain(tcp)
+    };
+
+    let host_hdr = if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-stress/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        parsed.path, host_hdr, content_length
+    );
+    stream.write_all(req.as_bytes())?;
+
+    let mut buf = vec![0u8; 65536];
+    let mut sent = 0u64;
+    while sent < content_length {
+        let want = ((content_length - sent) as usize).min(buf.len());
+        let n = read_body(&mut buf[..want])?;
+        if n == 0 {
+            return Err(HttpError::IoError);
+        }
+        stream.write_all(&buf[..n])?;
+        sent += n as u64;
+    }
+
+    let mut hdr_buf = Vec::with_capacity(4096);
+    let hdr_end = loop {
+        if let Some(pos) = find_header_end(&hdr_buf) {
+            break pos;
+        }
+        if hdr_buf.len() > 65536 {
+            return Err(HttpError::BadResponse);
+        }
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Err(HttpError::BadResponse);
+        }
+        hdr_buf.extend_from_slice(&buf[..n]);
+    };
+    let headers = parse_response_headers(&hdr_buf[..hdr_end - 4])?;
+    let mut resp_body = hdr_buf[hdr_end..].to_vec();
+    if let Some(cl) = headers.content_length {
+        let target = cl as usize;
+        while resp_body.len() < target {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            resp_body.extend_from_slice(&buf[..n]);
+        }
+        resp_body.truncate(target);
+    } else {
+        loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            resp_body.extend_from_slice(&buf[..n]);
+        }
+    }
+    Ok((headers.status, resp_body))
 }

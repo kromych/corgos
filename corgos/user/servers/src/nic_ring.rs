@@ -27,6 +27,7 @@ pub struct NicRingHeader {
     pub rx_tail: AtomicU32,
     pub tx_head: AtomicU32,
     pub tx_tail: AtomicU32,
+    pub tx_blocked: AtomicU32,
     pub rx_len: [AtomicU32; NIC_RING_SLOTS],
     pub tx_len: [AtomicU32; NIC_RING_SLOTS],
 }
@@ -63,6 +64,7 @@ impl NicShmRing {
         h.rx_tail.store(0, Ordering::Release);
         h.tx_head.store(0, Ordering::Release);
         h.tx_tail.store(0, Ordering::Release);
+        h.tx_blocked.store(0, Ordering::Release);
         for s in &h.rx_len {
             s.store(0, Ordering::Relaxed);
         }
@@ -170,6 +172,18 @@ impl NicShmRing {
         h.tx_len[slot].store(frame.len() as u32, Ordering::Release);
         h.tx_head.store(head.wrapping_add(1), Ordering::Release);
         true
+    }
+
+    /// Mark whether `netd` has queued TX frames waiting for free slots in this ring.
+    pub fn set_tx_blocked(&self, blocked: bool) {
+        self.hdr()
+            .tx_blocked
+            .store(if blocked { 1 } else { 0 }, Ordering::Release);
+    }
+
+    /// Atomically clear and return `true` if `netd` requested a wakeup once TX slots free up.
+    pub fn take_tx_blocked(&self) -> bool {
+        self.hdr().tx_blocked.swap(0, Ordering::AcqRel) != 0
     }
 
     /// Return number of TX frames currently queued in the shared ring (`0..=NIC_RING_SLOTS`).

@@ -31,8 +31,8 @@ use smoltcp::wire::{
 
 pub const TCP_BUF_SIZE: usize = 524_288;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
-/// bursts of concurrent inbound connections (e.g. 16 parallel `scp` streams) never hit RST.
-pub const TCP_LISTEN_BACKLOG: usize = 24;
+/// bursts of concurrent inbound connections (e.g. 16x16 = 32 parallel `scp` streams) never hit RST.
+pub const TCP_LISTEN_BACKLOG: usize = 40;
 const DNS_CACHE_TTL_NS: u64 = 300_000_000_000; // 5-minute RFC 1035 resolver cache
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -55,9 +55,9 @@ pub struct VirtEthDevice {
 impl VirtEthDevice {
     pub fn new(mtu: usize) -> Self {
         Self {
-            rx_queue: VecDeque::with_capacity(256),
-            tx_queue: VecDeque::with_capacity(256),
-            free_frames: Vec::with_capacity(128),
+            rx_queue: VecDeque::with_capacity(512),
+            tx_queue: VecDeque::with_capacity(512),
+            free_frames: Vec::with_capacity(512),
             rx_packets: 0,
             tx_packets: 0,
             rx_csum_offload: false,
@@ -78,7 +78,7 @@ impl VirtEthDevice {
     }
 
     pub fn recycle_frame(&mut self, mut buf: Vec<u8>) {
-        if self.free_frames.len() < 128 && buf.capacity() >= 1536 && buf.capacity() <= 4096 {
+        if self.free_frames.len() < 512 && buf.capacity() >= 1536 && buf.capacity() <= 4096 {
             buf.clear();
             self.free_frames.push(buf);
         }
@@ -167,7 +167,7 @@ impl Device for VirtEthDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.mtu;
-        caps.max_burst_size = Some(64);
+        caps.max_burst_size = Some(128);
         if self.rx_csum_offload {
             let mut cs = ChecksumCapabilities::default();
             cs.ipv4 = Checksum::Tx;
@@ -353,6 +353,23 @@ impl CorgosNetStack {
 
     pub fn dhcp_configured(&self) -> bool {
         self.dhcp_configured
+    }
+
+    /// Bring up a demand-loaded external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
+    /// MAC address and start RFC 2131 DHCPv4 without discarding existing listening sockets
+    /// (such as `sshd` bound to `0.0.0.0:22` before Wi-Fi association completes).
+    pub fn activate_external_link(&mut self, mac: [u8; 6]) {
+        self.iface.set_hardware_addr(EthernetAddress(mac).into());
+        self.iface.update_ip_addrs(|addrs| addrs.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.dhcp_configured = false;
+        self.dev.rx_queue.clear();
+        self.dev.tx_queue.clear();
+        if let Some(h) = self.dhcp_handle {
+            self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        } else {
+            self.dhcp_handle = Some(self.sockets.add(dhcpv4::Socket::new()));
+        }
     }
 
     /// Configure upstream DNS servers explicitly (also called automatically upon DHCPv4 lease).
@@ -955,6 +972,18 @@ impl CorgosNetStack {
         data: &[u8],
         now_ns: u64,
     ) -> Result<(usize, Option<u32>), i32> {
+        self.send_data_opt(sid, dst_ip, dst_port, data, now_ns, true)
+    }
+
+    pub fn send_data_opt(
+        &mut self,
+        sid: u32,
+        dst_ip: u32,
+        dst_port: u16,
+        data: &[u8],
+        now_ns: u64,
+        poll_now: bool,
+    ) -> Result<(usize, Option<u32>), i32> {
         let (stype, mut src_port, eff_ip, eff_port) = {
             let s = self.sock_ref(sid)?;
             (
@@ -991,7 +1020,9 @@ impl CorgosNetStack {
                     return Err(-EAGAIN);
                 }
                 let sent = sock.send_slice(data).map_err(|_| -ENOTCONN)?;
-                self.poll(now_ns);
+                if poll_now {
+                    self.poll(now_ns);
+                }
                 if sent == 0 && !data.is_empty() {
                     return Err(-EAGAIN);
                 }
@@ -1073,6 +1104,18 @@ impl CorgosNetStack {
         dst: &mut [u8],
         now_ns: u64,
     ) -> Result<Option<(usize, u32, u16)>, i32> {
+        self.try_recv_into_opt(sid, dst, now_ns, true)
+    }
+
+    /// Receive up to `dst.len()` bytes into `dst`, optionally deferring `smoltcp::Interface::poll`
+    /// to the end of an IPC batch.
+    pub fn try_recv_into_opt(
+        &mut self,
+        sid: u32,
+        dst: &mut [u8],
+        now_ns: u64,
+        poll_now: bool,
+    ) -> Result<Option<(usize, u32, u16)>, i32> {
         let max_len = dst.len();
         let (peer_ip, peer_port) = {
             let s = self.sock_ref(sid)?;
@@ -1104,8 +1147,12 @@ impl CorgosNetStack {
         if smol_h.0 {
             let sock = self.sockets.get_mut::<tcp::Socket>(smol_h.1);
             if sock.can_recv() {
+                let prev_rx = sock.recv_queue();
                 if let Ok(n) = sock.recv_slice(dst) {
-                    self.poll(now_ns);
+                    let window_edge = prev_rx >= TCP_BUF_SIZE / 2 || !sock.may_recv();
+                    if poll_now || window_edge {
+                        self.poll(now_ns);
+                    }
                     return Ok(Some((n, peer_ip, peer_port)));
                 }
             } else if !sock.may_recv() {
