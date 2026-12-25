@@ -59,6 +59,8 @@ pub struct DiscoveredPciDev {
     pub prog_if: u8,
     pub irq_line: u8,
     pub irq_pin: u8,
+    pub sec_bus: u8,
+    pub sub_bus: u8,
     pub bar_phys: [u64; 6],
     pub msi_cap_off: u16,
     pub msi_is_64: bool,
@@ -84,6 +86,8 @@ pub struct DiscoveredVirtioDev {
     pub device_id: u16,
     pub irq_line: u8,
     pub irq_pin: u8,
+    pub sec_bus: u8,
+    pub sub_bus: u8,
     pub bar_phys: [u64; 6],
     pub bar_size: [u64; 6],
     pub common: VirtioPciCap,
@@ -350,9 +354,294 @@ pub unsafe fn enable_msix_entry0(
     }
 }
 
+/// Intel Thunderbolt 3 (Alpine Ridge / Titan Ridge) PCIe-to-TBT mailbox registers
+/// in the upstream switch port's extended PCIe configuration space.
+const TBT_REG_TBT2PCIE: u16 = 0x0548;
+const TBT_REG_PCIE2TBT: u16 = 0x054C;
+/// `PCIE2TBT` command `OS_UP` (`0x06 << 1`) with Valid bit (`0x01`).
+const PCIE2TBT_OS_UP: u32 = 0x0000_000D;
+
+/// Transition a PCI/PCIe device or bridge out of D1/D2/D3hot into D0 via its PCI Power
+/// Management capability (`cap_id = 0x01`) and return `(woke, pmcsr_before, lnksta, sltsta, pcie_cap)`.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the device's PCI bus.
+pub unsafe fn wake_device_d0(bus_va: u64, dev: u8, func: u8) -> (bool, u16, u16, u16, u16) {
+    // SAFETY: Caller guarantees `bus_va` maps the device's ECAM bus.
+    let status = unsafe { cfg_read16(bus_va, 0, dev, func, 0x06) };
+    if (status & 0x0010) == 0 {
+        return (false, 0, 0, 0, 0);
+    }
+    // SAFETY: Capability pointer is at offset `0x34` for both Type-0 and Type-1 headers.
+    let mut cap = (unsafe { cfg_read8(bus_va, 0, dev, func, 0x34) } & !3) as u16;
+    let mut woke = false;
+    let mut pmcsr_before = 0u16;
+    let mut lnksta = 0u16;
+    let mut sltsta = 0u16;
+    let mut pcie_cap = 0u16;
+    let mut steps = 0usize;
+    while (0x40..0xFC).contains(&cap) && steps < 48 {
+        // SAFETY: Valid PCI capability pointer within standard 256-byte config space.
+        let id = unsafe { cfg_read8(bus_va, 0, dev, func, cap) };
+        // SAFETY: Next-capability pointer sits at `cap + 1`.
+        let next = (unsafe { cfg_read8(bus_va, 0, dev, func, cap + 1) } & !3) as u16;
+        if id == 0x01 {
+            // SAFETY: PCI PMCSR sits at `cap + 4`.
+            pmcsr_before = unsafe { cfg_read16(bus_va, 0, dev, func, cap + 4) };
+            if (pmcsr_before & 0x0003) != 0 {
+                // Clear PowerState[1:0] to D0 (0) and W1C PME_Status (bit 15).
+                // SAFETY: Valid PMCSR write in ECAM space.
+                unsafe { cfg_write16(bus_va, 0, dev, func, cap + 4, (pmcsr_before & !0x0003) | 0x8000) };
+                woke = true;
+            }
+        } else if id == 0x10 {
+            pcie_cap = cap;
+            // SAFETY: PCIe Link Status (`cap + 0x12`) and Slot Status (`cap + 0x1A`).
+            lnksta = unsafe { cfg_read16(bus_va, 0, dev, func, cap + 0x12) };
+            sltsta = unsafe { cfg_read16(bus_va, 0, dev, func, cap + 0x1A) };
+        }
+        if next == cap {
+            break;
+        }
+        cap = next;
+        steps += 1;
+    }
+    (woke, pmcsr_before, lnksta, sltsta, pcie_cap)
+}
+
+/// Enable Bus Master, Memory Space, and I/O Space on a Type-1 PCI-to-PCI bridge.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the bridge's PCI bus.
+pub unsafe fn enable_bridge_routing(bus_va: u64, dev: u8, func: u8) -> u16 {
+    // SAFETY: PCI Command register sits at offset `0x04`.
+    let cmd = unsafe { cfg_read16(bus_va, 0, dev, func, 0x04) };
+    let want = cmd | 0x0007; // I/O | Memory | BusMaster
+    if want != cmd {
+        // SAFETY: Valid PCI Command register write.
+        unsafe { cfg_write16(bus_va, 0, dev, func, 0x04, want) };
+    }
+    cmd
+}
+
+/// Detect an Intel Thunderbolt 3 upstream switch port waiting for the BIOS-assist
+/// `OS_UP` handshake (masks `0x00` Vendor/Device ID to `0xFFFF_FFFF` while keeping
+/// Command/Status, Type-1 HeaderType, and `0x0548` `TBT2PCIE` responsive) and issue
+/// `PCIE2TBT_OS_UP` so the switch unmasks its PCIe topology.
+///
+/// Returns `Some((id0, ack_polls))` with the unmasked Vendor/Device ID dword and the number
+/// of 50 ms polls taken for `TBT2PCIE` acknowledgement if the handshake succeeded.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB PCIe ECAM Device MMIO window for the bridge's secondary bus.
+pub unsafe fn tbt_pcie_os_up(bus_va: u64, sleep_ms: impl Fn(u64)) -> Option<(u32, u32)> {
+    // SAFETY: `bus_va` maps at least 4 KiB of ECAM config space for device `00.0`.
+    let id0 = unsafe { cfg_read32(bus_va, 0, 0, 0, 0x00) };
+    // SAFETY: Offset `0x04` (Command/Status) lies within `bus_va`.
+    let cmd_sts = unsafe { cfg_read32(bus_va, 0, 0, 0, 0x04) };
+    // SAFETY: Offset `0x0C` (CacheLine/HeaderType) lies within `bus_va`.
+    let hdr_dw = unsafe { cfg_read32(bus_va, 0, 0, 0, 0x0C) };
+    // SAFETY: Offset `0x0548` (`TBT2PCIE`) lies within the 4 KiB ECAM space for `00.0`.
+    let tb2p = unsafe { cfg_read32(bus_va, 0, 0, 0, TBT_REG_TBT2PCIE) };
+    let hdr_type = ((hdr_dw >> 16) & 0x7F) as u8;
+    if id0 != 0xFFFF_FFFF || cmd_sts == 0xFFFF_FFFF || hdr_type != 1 || tb2p == 0xFFFF_FFFF {
+        return None;
+    }
+    // SAFETY: Offset `0x054C` (`PCIE2TBT`) lies within the 4 KiB ECAM space for `00.0`.
+    unsafe { cfg_write32(bus_va, 0, 0, 0, TBT_REG_PCIE2TBT, PCIE2TBT_OS_UP) };
+    let mut acked = false;
+    let mut ack_polls = 0u32;
+    for i in 0..140u32 {
+        // SAFETY: Reading `TBT2PCIE` status register in `bus_va`.
+        let st = unsafe { cfg_read32(bus_va, 0, 0, 0, TBT_REG_TBT2PCIE) };
+        if st == 0xFFFF_FFFF {
+            break;
+        }
+        if (st & 1) != 0 {
+            acked = true;
+            ack_polls = i;
+            break;
+        }
+        sleep_ms(50);
+    }
+    // SAFETY: Clearing `PCIE2TBT` completes the mailbox handshake per Intel Thunderbolt ACPI `OSUP`.
+    unsafe { cfg_write32(bus_va, 0, 0, 0, TBT_REG_PCIE2TBT, 0) };
+    if !acked {
+        return None;
+    }
+    // Allow the Thunderbolt switch firmware to finish unmasking downstream ports (`bus 04..`).
+    sleep_ms(100);
+    for _ in 0..40 {
+        // SAFETY: Reading Vendor/Device ID at offset `0x00` in `bus_va`.
+        let now = unsafe { cfg_read32(bus_va, 0, 0, 0, 0x00) };
+        let vid = (now & 0xFFFF) as u16;
+        if vid != 0xFFFF && vid != 0x0001 && vid != 0x0000 {
+            return Some((now, ack_polls));
+        }
+        sleep_ms(25);
+    }
+    None
+}
+
+/// Read the non-prefetchable 32-bit MMIO window `[base, limit_inclusive]` programmed in a
+/// Type-1 PCI-to-PCI bridge's Memory Base / Memory Limit register (`offset 0x20`).
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the bridge's PCI bus.
+pub unsafe fn read_bridge_mem_window(bus_va: u64, dev: u8, func: u8) -> Option<(u64, u64)> {
+    // SAFETY: Offset `0x20` holds Memory Base (low 16) and Memory Limit (high 16).
+    let reg = unsafe { cfg_read32(bus_va, 0, dev, func, 0x20) };
+    let base = ((reg & 0xFFF0) as u64) << 16;
+    let limit = (((reg >> 16) & 0xFFF0) as u64) << 16 | 0x000F_FFFF;
+    if base != 0 && base <= limit {
+        Some((base, limit))
+    } else {
+        None
+    }
+}
+
+/// Program Primary, Secondary, and Subordinate bus numbers (`offset 0x18`) on a Type-1 bridge.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the bridge's PCI bus.
+pub unsafe fn program_bridge_buses(bus_va: u64, dev: u8, func: u8, pri: u8, sec: u8, sub: u8) {
+    let val = (pri as u32) | ((sec as u32) << 8) | ((sub as u32) << 16);
+    // SAFETY: Offset `0x18` is the Type-1 bridge Primary/Secondary/Subordinate Bus register.
+    unsafe { cfg_write32(bus_va, 0, dev, func, 0x18, val) };
+}
+
+/// Program a Type-1 bridge's 32-bit non-prefetchable MMIO window (`offset 0x20`), close unused
+/// I/O and prefetchable apertures, and enable Memory Space + Bus Master routing.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the bridge's PCI bus.
+pub unsafe fn program_bridge_mem_window(
+    bus_va: u64,
+    dev: u8,
+    func: u8,
+    win: Option<(u64, u64)>,
+) {
+    let mem_reg = match win {
+        Some((base, limit)) if base <= limit => {
+            let b = ((base >> 16) as u32) & 0xFFF0;
+            let l = ((limit >> 16) as u32) & 0xFFF0;
+            (l << 16) | b
+        }
+        _ => 0x0000_FFF0, // Closed window (`base > limit`)
+    };
+    // SAFETY: Standard Type-1 bridge aperture registers (`0x1C`, `0x20..0x2C`) within `bus_va`.
+    unsafe {
+        cfg_write16(bus_va, 0, dev, func, 0x1C, 0x00F0); // Close I/O window
+        cfg_write32(bus_va, 0, dev, func, 0x20, mem_reg);
+        cfg_write32(bus_va, 0, dev, func, 0x24, 0x0000_FFF0); // Close Prefetchable window
+        cfg_write32(bus_va, 0, dev, func, 0x28, 0);
+        cfg_write32(bus_va, 0, dev, func, 0x2C, 0);
+        let cmd = cfg_read16(bus_va, 0, dev, func, 0x04);
+        cfg_write16(bus_va, 0, dev, func, 0x04, (cmd | 0x0006) & !(1 << 10));
+    }
+}
+
+/// Probe and assign any unprogrammed (`0`) MMIO BARs on a Type-0 endpoint from the parent
+/// bridge's remaining 32-bit MMIO aperture `[mem_cursor..=mem_limit]`, then enable Memory Space
+/// and Bus Master decoding.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB ECAM region for the endpoint's PCI bus.
+pub unsafe fn assign_endpoint_mmio_bars(
+    bus_va: u64,
+    dev: &mut DiscoveredPciDev,
+    mem_cursor: &mut u64,
+    mem_limit: u64,
+) {
+    // SAFETY: Offset `0x04` is the PCI Command register inside `bus_va`.
+    let orig_cmd = unsafe { cfg_read16(bus_va, 0, dev.dev, dev.func, 0x04) };
+    // Disable I/O and Memory Space decoding while probing BAR size masks per PCI spec.
+    // SAFETY: Valid PCI Command register write.
+    unsafe { cfg_write16(bus_va, 0, dev.dev, dev.func, 0x04, orig_cmd & !0x0003) };
+
+    let mut bar_i = 0usize;
+    while bar_i < 6 {
+        let off = (0x10 + bar_i * 4) as u16;
+        // SAFETY: Type-0 BAR registers reside at offsets `0x10..0x28` inside `bus_va`.
+        let orig_lo = unsafe { cfg_read32(bus_va, 0, dev.dev, dev.func, off) };
+        let is_io = (orig_lo & 1) != 0;
+        let is_64 = !is_io && ((orig_lo >> 1) & 0x3) == 0x2 && bar_i + 1 < 6;
+        let orig_hi = if is_64 {
+            // SAFETY: High 32 bits of 64-bit BAR at `off + 4`.
+            unsafe { cfg_read32(bus_va, 0, dev.dev, dev.func, off + 4) }
+        } else {
+            0
+        };
+        if !is_io && dev.bar_phys[bar_i] == 0 {
+            // SAFETY: Standard PCI BAR size probe while decode is disabled.
+            let (mask_lo, mask_hi) = unsafe {
+                cfg_write32(bus_va, 0, dev.dev, dev.func, off, 0xFFFF_FFFF);
+                if is_64 {
+                    cfg_write32(bus_va, 0, dev.dev, dev.func, off + 4, 0xFFFF_FFFF);
+                }
+                let ml = cfg_read32(bus_va, 0, dev.dev, dev.func, off);
+                let mh = if is_64 {
+                    cfg_read32(bus_va, 0, dev.dev, dev.func, off + 4)
+                } else {
+                    0xFFFF_FFFF
+                };
+                (ml, mh)
+            };
+            let mask_addr = if is_64 {
+                ((mask_hi as u64) << 32) | ((mask_lo & !0xF) as u64)
+            } else {
+                0xFFFF_FFFF_0000_0000u64 | ((mask_lo & !0xF) as u64)
+            };
+            let size = (!mask_addr).wrapping_add(1);
+            if (16..=0x1000_0000).contains(&size) && size.is_power_of_two() {
+                let align = size.max(4096);
+                let addr = (*mem_cursor + align - 1) & !(align - 1);
+                if addr.checked_add(size - 1).is_some_and(|end| end <= mem_limit) {
+                    // SAFETY: Programming assigned MMIO base into BAR while decode is disabled.
+                    unsafe {
+                        cfg_write32(
+                            bus_va,
+                            0,
+                            dev.dev,
+                            dev.func,
+                            off,
+                            (addr as u32 & !0xF) | (orig_lo & 0xF),
+                        );
+                        if is_64 {
+                            cfg_write32(bus_va, 0, dev.dev, dev.func, off + 4, (addr >> 32) as u32);
+                        }
+                    }
+                    dev.bar_phys[bar_i] = addr;
+                    *mem_cursor = addr + size;
+                } else {
+                    // SAFETY: Restore original BAR value when aperture is exhausted.
+                    unsafe {
+                        cfg_write32(bus_va, 0, dev.dev, dev.func, off, orig_lo);
+                        if is_64 {
+                            cfg_write32(bus_va, 0, dev.dev, dev.func, off + 4, orig_hi);
+                        }
+                    }
+                }
+            } else {
+                // SAFETY: Restore original BAR value for unimplemented BARs.
+                unsafe {
+                    cfg_write32(bus_va, 0, dev.dev, dev.func, off, orig_lo);
+                    if is_64 {
+                        cfg_write32(bus_va, 0, dev.dev, dev.func, off + 4, orig_hi);
+                    }
+                }
+            }
+        }
+        bar_i += if is_64 { 2 } else { 1 };
+    }
+
+    // SAFETY: Re-enable Memory Space + Bus Master on the configured endpoint.
+    unsafe { cfg_write16(bus_va, 0, dev.dev, dev.func, 0x04, (orig_cmd | 0x0006) & !(1 << 10)) };
+}
+
 /// Scan a single 1 MiB mapped ECAM bus window (`bus_va` = `ecam_phys + (bus << 20)`).
-/// Appends discovered Type-0 endpoints into `out_devs` (returning new total `dev_count`)
-/// and appends any downstream Type-1 PCI-to-PCI bridge `secondary_bus` numbers into `out_bridges`.
+/// Appends discovered Type-0 endpoints and Type-1 PCI-to-PCI bridges into `out_devs`
+/// and records downstream bridge `secondary_bus` numbers into `out_bridges`.
 ///
 /// # Safety
 /// `bus_va` must map the 1 MiB PCIe ECAM Device MMIO window for `bus`.
@@ -385,13 +674,14 @@ pub unsafe fn scan_single_ecam_bus(
             if hdr_type == 1 {
                 // Type-1 PCI-to-PCI bridge: record bridge for `/proc/pci` and queue Secondary Bus (`0x19`).
                 // SAFETY: Valid Type-1 bridge header within `bus_va`.
-                let (device_id, prog_if, subclass, class_code, sec_bus, irq_line, irq_pin) = unsafe {
+                let (device_id, prog_if, subclass, class_code, sec_bus, sub_bus, irq_line, irq_pin) = unsafe {
                     (
                         cfg_read16(bus_va, 0, dev, func, 0x02),
                         cfg_read8(bus_va, 0, dev, func, 0x09),
                         cfg_read8(bus_va, 0, dev, func, 0x0A),
                         cfg_read8(bus_va, 0, dev, func, 0x0B),
                         cfg_read8(bus_va, 0, dev, func, 0x19),
+                        cfg_read8(bus_va, 0, dev, func, 0x1A),
                         cfg_read8(bus_va, 0, dev, func, 0x3C),
                         cfg_read8(bus_va, 0, dev, func, 0x3D),
                     )
@@ -409,6 +699,8 @@ pub unsafe fn scan_single_ecam_bus(
                         prog_if,
                         irq_line,
                         irq_pin,
+                        sec_bus,
+                        sub_bus,
                         ..Default::default()
                     });
                     *dev_count += 1;
@@ -675,6 +967,19 @@ pub unsafe fn enable_msi_x64(
     let cap = dev.msi_cap_off;
     // SAFETY: Caller guarantees `ecam_va` covers `dev`'s validated MSI capability registers.
     unsafe {
+        // Ensure MSI-X is disabled before enabling single-vector MSI so hardware cannot stay
+        // routed to stale firmware/OS MSI-X vectors on warm reboot.
+        if dev.msix_cap_off != 0 {
+            let xctrl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, dev.msix_cap_off + 2);
+            cfg_write16(
+                ecam_va,
+                dev.bus,
+                dev.dev,
+                dev.func,
+                dev.msix_cap_off + 2,
+                xctrl & !0x8000,
+            );
+        }
         let ctrl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2);
         // Disable MSI while reprogramming message address/data.
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2, ctrl & !0x0001);
@@ -698,6 +1003,8 @@ pub unsafe fn enable_msi_x64(
         let new_ctrl = (ctrl & !0x0070) | 0x0001;
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2, new_ctrl);
 
+        // Clear PCIe NoSnoop so Write-Back DMA buffers remain cache-coherent.
+        let _ = disable_pci_nosnoop(ecam_va, dev);
         // Enable Memory Space (bit 1), Bus Master (bit 2), and disable legacy INTx (bit 10).
         let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
@@ -705,34 +1012,76 @@ pub unsafe fn enable_msi_x64(
     true
 }
 
-/// Enable PCIe Memory Space (bit 1) and Bus Master (bit 2) for legacy INTx fallback.
+/// Clear `PCI_EXP_DEVCTL_NOSNOOP_EN` (bit 11 of PCIe `DevCtl` at Cap `0x10` + `0x08`)
+/// so hardware PCIe DMA writes always snoop CPU caches when DMA pages are mapped Write-Back.
+/// Returns `(before, after)` of `DevCtl` when the PCIe capability is present.
+///
+/// # Safety
+/// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
+pub unsafe fn disable_pci_nosnoop(ecam_va: u64, dev: &DiscoveredPciDev) -> Option<(u16, u16)> {
+    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s 256-byte legacy PCI config space.
+    unsafe {
+        let status = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x06);
+        if (status & (1 << 4)) == 0 {
+            return None;
+        }
+        let mut ptr = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, 0x34) & !0x3;
+        let mut hops = 0u8;
+        while ptr != 0 && hops < 48 {
+            hops += 1;
+            let cap_id = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16);
+            let next = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16 + 1) & !0x3;
+            if cap_id == 0x10 {
+                let devctl_off = ptr as u16 + 0x08;
+                let before = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, devctl_off);
+                // Clear NoSnoop (bit 11) and raise MaxReadReq (bits 14:12) to 4096 bytes (5)
+                // for Realtek NICs matching Linux `r8169` (`pcie_set_readrq(pdev, 4096)`).
+                let mut after = before & !(1 << 11);
+                if dev.vendor_id == PCI_VENDOR_REALTEK {
+                    after = (after & !0x7000) | 0x5000;
+                }
+                if after != before {
+                    cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, devctl_off, after);
+                }
+                let readback = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, devctl_off);
+                return Some((before, readback));
+            }
+            ptr = next;
+        }
+        None
+    }
+}
+
+/// Enable PCIe Memory Space (bit 1) and Bus Master (bit 2) for legacy INTx fallback,
+/// and clear PCIe `NoSnoop` so Write-Back DMA buffers remain cache-coherent.
 ///
 /// # Safety
 /// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
 pub unsafe fn enable_pci_bus_master(ecam_va: u64, dev: &DiscoveredPciDev) {
-    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s PCI Command register (`0x04`).
+    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s PCI config space.
     unsafe {
+        let _ = disable_pci_nosnoop(ecam_va, dev);
         let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, (cmd | 0x0006) & !0x0400);
     }
 }
 
-/// Disable PCIe ASPM (`LnkCtl` bits `[1:0]`) and clear PCI `RETRY_TIMEOUT` (`0x41`) for `dev`.
-///
-/// Required before resetting QCA6174 controllers so PCIe L1 power-saving transitions do not
-/// stall BAR0 register accesses or Copy Engine DMA during firmware bootstrap.
+/// Disable PCIe ASPM (`LnkCtl` bits `[1:0]`), clear PCIe `NoSnoop` (`DevCtl` bit 11),
+/// and clear QCA6174 `RETRY_TIMEOUT` (`0x41`) when applicable.
 ///
 /// # Safety
 /// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
 pub unsafe fn disable_pci_aspm(ecam_va: u64, dev: &DiscoveredPciDev) {
     // SAFETY: Caller guarantees `ecam_va` covers `dev`'s 256-byte legacy PCI config space.
     unsafe {
-        // Clear vendor `RETRY_TIMEOUT` byte (`0x41`) inside dword `0x40` if non-zero.
-        let r40 = cfg_read32(ecam_va, dev.bus, dev.dev, dev.func, 0x40);
-        if (r40 & 0x0000_FF00) != 0 {
-            cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, 0x40, r40 & 0xFFFF_00FF);
+        if dev.vendor_id == PCI_VENDOR_QCA {
+            // Clear vendor `RETRY_TIMEOUT` byte (`0x41`) inside dword `0x40` if non-zero.
+            let r40 = cfg_read32(ecam_va, dev.bus, dev.dev, dev.func, 0x40);
+            if (r40 & 0x0000_FF00) != 0 {
+                cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, 0x40, r40 & 0xFFFF_00FF);
+            }
         }
-        // Walk PCI capability list to locate PCI Express Capability (`0x10`) and clear ASPM bits `[1:0]`.
+        // Walk PCI capability list to locate PCI Express Capability (`0x10`) and clear NoSnoop + ASPM.
         let status = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x06);
         if (status & (1 << 4)) != 0 {
             let mut ptr = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, 0x34) & !0x3;
@@ -742,6 +1091,18 @@ pub unsafe fn disable_pci_aspm(ecam_va: u64, dev: &DiscoveredPciDev) {
                 let cap_id = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16);
                 let next = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16 + 1) & !0x3;
                 if cap_id == 0x10 {
+                    let devctl_off = ptr as u16 + 0x08;
+                    let devctl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, devctl_off);
+                    if (devctl & (1 << 11)) != 0 {
+                        cfg_write16(
+                            ecam_va,
+                            dev.bus,
+                            dev.dev,
+                            dev.func,
+                            devctl_off,
+                            devctl & !(1 << 11),
+                        );
+                    }
                     let lnkctl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16 + 0x10);
                     if (lnkctl & 0x0003) != 0 {
                         cfg_write16(
@@ -802,6 +1163,8 @@ pub unsafe fn enable_msix_entry0_pci(
             dev.msix_cap_off + 2,
             (ctrl | 0x8000) & !0x4000,
         );
+        // Clear PCIe NoSnoop so Write-Back DMA buffers remain cache-coherent.
+        let _ = disable_pci_nosnoop(ecam_va, dev);
         let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
     }

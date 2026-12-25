@@ -36,8 +36,8 @@ use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_fs::{BlockDevice, CachedBlockDev, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use corgos_servers::ext2::{
-    mount_ipc_ext, mount_ipc_ext_dev, mount_ipc_fat_dev, open_ipc_cached_raw_dev, BlkIpcDevice,
-    Ext2Fs, FatFs,
+    mount_ipc_ext, mount_ipc_ext_dev, mount_ipc_fat_dev, mount_ipc_ntfs_dev,
+    open_ipc_cached_raw_dev, BlkIpcDevice, Ext2Fs, FatFs, NtfsVolume,
 };
 use corgos_servers::{
     ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_BLK_EP,
@@ -87,6 +87,12 @@ struct FatMount {
     mountpoint: String,
     source: String,
     fs: FatFs,
+}
+
+struct NtfsMount {
+    mountpoint: String,
+    source: String,
+    fs: NtfsVolume,
 }
 
 fn ext_fstype(fs: &Ext2Fs) -> &'static str {
@@ -257,11 +263,95 @@ fn read_on_fat(
         .map(|n| (n, false))
 }
 
+/// Fixed-size page-chunked in-memory file for `/tmp` so sequential appends never trigger
+/// multi-megabyte `Vec` reallocations and copies.
+const TMPFS_CHUNK_SIZE: usize = 65536;
+
+#[derive(Default)]
+struct TmpFile {
+    len: usize,
+    chunks: Vec<alloc::boxed::Box<[u8]>>,
+}
+
+impl TmpFile {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.chunks.clear();
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        if new_len < self.len {
+            let keep_chunks = new_len.div_ceil(TMPFS_CHUNK_SIZE);
+            self.chunks.truncate(keep_chunks);
+            let rem = new_len % TMPFS_CHUNK_SIZE;
+            if rem != 0 {
+                if let Some(last) = self.chunks.last_mut() {
+                    last[rem..].fill(0);
+                }
+            }
+            self.len = new_len;
+        } else if new_len > self.len {
+            let need_chunks = new_len.div_ceil(TMPFS_CHUNK_SIZE);
+            while self.chunks.len() < need_chunks {
+                self.chunks.push(alloc::vec![0u8; TMPFS_CHUNK_SIZE].into_boxed_slice());
+            }
+            self.len = new_len;
+        }
+    }
+
+    fn write_at(&mut self, offset: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let end = offset.saturating_add(data.len());
+        let need_chunks = end.div_ceil(TMPFS_CHUNK_SIZE);
+        while self.chunks.len() < need_chunks {
+            self.chunks.push(alloc::vec![0u8; TMPFS_CHUNK_SIZE].into_boxed_slice());
+        }
+        let mut cur = offset;
+        let mut src_off = 0usize;
+        while src_off < data.len() {
+            let ci = cur / TMPFS_CHUNK_SIZE;
+            let co = cur % TMPFS_CHUNK_SIZE;
+            let take = (TMPFS_CHUNK_SIZE - co).min(data.len() - src_off);
+            self.chunks[ci][co..co + take].copy_from_slice(&data[src_off..src_off + take]);
+            cur += take;
+            src_off += take;
+        }
+        if end > self.len {
+            self.len = end;
+        }
+    }
+
+    fn read_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        if offset >= self.len || dst.is_empty() {
+            return 0;
+        }
+        let total = dst.len().min(self.len - offset);
+        let mut cur = offset;
+        let mut dst_off = 0usize;
+        while dst_off < total {
+            let ci = cur / TMPFS_CHUNK_SIZE;
+            let co = cur % TMPFS_CHUNK_SIZE;
+            let take = (TMPFS_CHUNK_SIZE - co).min(total - dst_off);
+            dst[dst_off..dst_off + take].copy_from_slice(&self.chunks[ci][co..co + take]);
+            cur += take;
+            dst_off += take;
+        }
+        total
+    }
+}
+
 struct VfsState {
     ext2: Option<Ext2Fs>,
     ext_mounts: Vec<ExtMount>,
     fat_mounts: Vec<FatMount>,
-    tmpfs: BTreeMap<String, Vec<u8>>,
+    ntfs_mounts: Vec<NtfsMount>,
+    tmpfs: BTreeMap<String, TmpFile>,
     proc_tables: BTreeMap<String, Vec<u8>>,
     iso_mounts: Vec<IsoMount>,
     io_buf: Vec<u8>,
@@ -274,8 +364,11 @@ struct VfsState {
     root_on_nvme: bool,
     usb_shm_cap: CapId,
     usb_shm_va: u64,
+    usb_blk_info_cache: [Option<BlkDevInfo>; MAX_USB_BLK],
+    nvme_blk_info_cache: Option<BlkDevInfo>,
 }
 
+#[derive(Clone, Copy)]
 struct BlkDevInfo {
     sectors: u64,
     sec_sz: u32,
@@ -545,6 +638,81 @@ impl VfsState {
         }
     }
 
+    fn cached_blk_info(&mut self, ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
+        if ep == SLOT_USB_BLK_EP && dev_idx < MAX_USB_BLK {
+            if let Some(info) = self.usb_blk_info_cache[dev_idx] {
+                return Some(info);
+            }
+            let fresh = query_blk_ep_idx(ep, dev_idx);
+            self.usb_blk_info_cache[dev_idx] = fresh;
+            return fresh;
+        }
+        if ep == SLOT_NVME_EP && dev_idx == 0 {
+            if let Some(info) = self.nvme_blk_info_cache {
+                return Some(info);
+            }
+            let fresh = query_blk_ep_idx(ep, dev_idx);
+            self.nvme_blk_info_cache = fresh;
+            return fresh;
+        }
+        query_blk_ep_idx(ep, dev_idx)
+    }
+
+    fn invalidate_blk_info(&mut self, ep: CapId, dev_idx: usize) {
+        if ep == SLOT_USB_BLK_EP && dev_idx < MAX_USB_BLK {
+            self.usb_blk_info_cache[dev_idx] = None;
+        } else if ep == SLOT_NVME_EP && dev_idx == 0 {
+            self.nvme_blk_info_cache = None;
+        }
+    }
+
+    /// Zero-copy fast path for sector-aligned raw block reads straight into the client's `data_shm`.
+    fn read_raw_blk_direct(
+        &mut self,
+        ep: CapId,
+        dev_idx: usize,
+        offset: usize,
+        max_len: usize,
+        data_shm: u32,
+    ) -> Result<(usize, bool), i32> {
+        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
+        let sec_sz = info.sec_sz as usize;
+        let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
+        let req_len = max_len.min(VFS_SHM_MAX);
+        if offset >= total_bytes || req_len == 0 {
+            return Ok((0, false));
+        }
+        let to_read = req_len.min(total_bytes - offset);
+        if data_shm != 0 && offset.is_multiple_of(sec_sz) && to_read.is_multiple_of(sec_sz) {
+            let start_sec = (offset / sec_sz) as u64;
+            let need_secs = ((to_read / sec_sz) as u64).min(info.sectors - start_sec);
+            let mut req = IpcMsg {
+                tag: PosixOp::BlkRead as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = start_sec;
+            req.words[1] = need_secs;
+            req.words[2] = dev_idx as u64;
+            req.caps[0] = data_shm;
+            req.cap_count = 1;
+            let rep = match ipc_call_resilient(ep, &req) {
+                Ok(r) => r,
+                Err(_) => {
+                    self.invalidate_blk_info(ep, dev_idx);
+                    return Err(-EIO);
+                }
+            };
+            let rv = rep.words[0] as i64;
+            if rv < 0 {
+                self.invalidate_blk_info(ep, dev_idx);
+                return Err(rv as i32);
+            }
+            return Ok(((rv as usize).min(to_read), true));
+        }
+        self.read_raw_blk_into_io_buf(ep, dev_idx, offset, to_read)
+            .map(|n| (n, false))
+    }
+
     fn read_raw_blk_into_io_buf(
         &mut self,
         ep: CapId,
@@ -552,7 +720,7 @@ impl VfsState {
         offset: usize,
         max_len: usize,
     ) -> Result<usize, i32> {
-        let info = query_blk_ep_idx(ep, dev_idx).ok_or(-ENODEV)?;
+        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
         let sec_sz = info.sec_sz as usize;
         let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
         let req_len = max_len.min(self.io_buf.len());
@@ -584,8 +752,8 @@ impl VfsState {
         Ok(done)
     }
 
-    fn write_raw_blk(&self, ep: CapId, dev_idx: usize, offset: usize, src: &[u8]) -> Result<usize, i32> {
-        let info = query_blk_ep_idx(ep, dev_idx).ok_or(-ENODEV)?;
+    fn write_raw_blk(&mut self, ep: CapId, dev_idx: usize, offset: usize, src: &[u8]) -> Result<usize, i32> {
+        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
         if !info.writable {
             return Err(-EROFS);
         }
@@ -663,11 +831,26 @@ impl VfsState {
         None
     }
 
+    fn find_ntfs_mount_sub<'p>(&self, path: &'p str) -> Option<(usize, &'p str)> {
+        for (i, m) in self.ntfs_mounts.iter().enumerate() {
+            if path == m.mountpoint {
+                return Some((i, "/"));
+            }
+            if let Some(rest) = path.strip_prefix(m.mountpoint.as_str()) {
+                if rest.starts_with('/') {
+                    return Some((i, rest));
+                }
+            }
+        }
+        None
+    }
+
     fn is_blk_dev_mounted(&self, dev: &str) -> bool {
         (dev == "/dev/usb0" && self.root_on_usb)
             || (dev == "/dev/nvme0n1" && self.root_on_nvme)
             || self.ext_mounts.iter().any(|m| m.source == dev)
             || self.fat_mounts.iter().any(|m| m.source == dev)
+            || self.ntfs_mounts.iter().any(|m| m.source == dev)
             || self.iso_mounts.iter().any(|m| m.source == dev)
     }
 
@@ -830,6 +1013,9 @@ impl VfsState {
                 for m in &self.fat_mounts {
                     out.push_str(&format!("{} {} vfat rw 0 0\n", m.source, m.mountpoint));
                 }
+                for m in &self.ntfs_mounts {
+                    out.push_str(&format!("{} {} ntfs ro 0 0\n", m.source, m.mountpoint));
+                }
                 for m in &self.iso_mounts {
                     out.push_str(&format!(
                         "{} {} iso9660 ro 0 0\n",
@@ -919,6 +1105,8 @@ impl VfsState {
                         (ext_fstype(&m.fs), m.mountpoint.as_str())
                     } else if let Some(m) = self.fat_mounts.iter().find(|m| m.source == dev_path) {
                         ("vfat", m.mountpoint.as_str())
+                    } else if let Some(m) = self.ntfs_mounts.iter().find(|m| m.source == dev_path) {
+                        ("ntfs", m.mountpoint.as_str())
                     } else if let Some(m) = self.iso_mounts.iter().find(|m| m.source == dev_path) {
                         ("iso9660", m.mountpoint.as_str())
                     } else {
@@ -1057,6 +1245,11 @@ impl VfsState {
                         st.st_dev = (idx as u64) + 100;
                         st
                     })
+                } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
+                    self.ntfs_mounts[idx].fs.stat_path(sub).map(|mut st| {
+                        st.st_dev = (idx as u64) + 200;
+                        st
+                    })
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     let fs = &self.ext_mounts[idx].fs;
                     let res = if nofollow {
@@ -1100,7 +1293,7 @@ impl VfsState {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     if !self.tmpfs.contains_key(sub) {
                         if (flags & O_CREAT) != 0 {
-                            self.tmpfs.insert(String::from(sub), Vec::new());
+                            self.tmpfs.insert(String::from(sub), TmpFile::default());
                             Ok(0)
                         } else {
                             Err(-ENOENT)
@@ -1179,6 +1372,12 @@ impl VfsState {
                     }
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     open_on_fat(&mut self.fat_mounts[idx].fs, sub, flags)
+                } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
+                    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0 {
+                        Err(-EROFS)
+                    } else {
+                        self.ntfs_mounts[idx].fs.stat_path(sub).map(|_| 0)
+                    }
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     open_on_ext(&mut self.ext_mounts[idx].fs, sub, flags, mode)
                 } else if let Some(fs) = self.ext2.as_mut() {
@@ -1196,9 +1395,23 @@ impl VfsState {
                 let offset = msg.words[1] as usize;
                 let max_len = (msg.words[2] as usize).min(VFS_SHM_MAX);
                 let res: Result<usize, i32> = if let Some(usb_idx) = parse_usb_dev_idx(path) {
-                    self.read_raw_blk_into_io_buf(SLOT_USB_BLK_EP, usb_idx, offset, max_len)
+                    match self.read_raw_blk_direct(SLOT_USB_BLK_EP, usb_idx, offset, max_len, data_shm) {
+                        Ok((n, true)) => {
+                            reply.words[0] = n as u64;
+                            return Some(reply);
+                        }
+                        Ok((n, false)) => Ok(n),
+                        Err(e) => Err(e),
+                    }
                 } else if path == "/dev/nvme0n1" {
-                    self.read_raw_blk_into_io_buf(SLOT_NVME_EP, 0, offset, max_len)
+                    match self.read_raw_blk_direct(SLOT_NVME_EP, 0, offset, max_len, data_shm) {
+                        Ok((n, true)) => {
+                            reply.words[0] = n as u64;
+                            return Some(reply);
+                        }
+                        Ok((n, false)) => Ok(n),
+                        Err(e) => Err(e),
+                    }
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
                     match self.render_proc_file(sub) {
                         Some(s) => {
@@ -1217,13 +1430,34 @@ impl VfsState {
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get(sub) {
                         Some(v) => {
-                            if offset >= v.len() {
+                            if offset >= v.len() || max_len == 0 {
                                 Ok(0)
+                            } else if data_shm != 0 {
+                                let pages = max_len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
+                                if sys::vm_map(
+                                    CAP_SELF_ASPACE,
+                                    data_shm,
+                                    self.scratch_va,
+                                    VmPerms::READ | VmPerms::WRITE,
+                                    pages,
+                                )
+                                .is_ok()
+                                {
+                                    // SAFETY: `self.scratch_va` maps `data_shm` RW for `pages * 4096 >= max_len`.
+                                    let dst = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            self.scratch_va as *mut u8,
+                                            max_len,
+                                        )
+                                    };
+                                    let n = v.read_at(offset, dst);
+                                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                                    reply.words[0] = n as u64;
+                                    return Some(reply);
+                                }
+                                Ok(v.read_at(offset, &mut self.io_buf[..max_len]))
                             } else {
-                                let end = (offset + max_len).min(v.len());
-                                let n = end - offset;
-                                self.io_buf[..n].copy_from_slice(&v[offset..end]);
-                                Ok(n)
+                                Ok(v.read_at(offset, &mut self.io_buf[..max_len]))
                             }
                         }
                         None => Err(-ENOENT),
@@ -1294,6 +1528,41 @@ impl VfsState {
                         }
                         Ok((n, false)) => Ok(n),
                         Err(e) => Err(e),
+                    }
+                } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
+                    let direct_res = if data_shm != 0 && max_len > 0 {
+                        let pages = max_len.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
+                        if sys::vm_map(
+                            CAP_SELF_ASPACE,
+                            data_shm,
+                            self.scratch_va,
+                            VmPerms::READ | VmPerms::WRITE,
+                            pages,
+                        )
+                        .is_ok()
+                        {
+                            // SAFETY: `self.scratch_va` maps `data_shm` RW for `pages * 4096 >= max_len`.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, max_len)
+                            };
+                            let r = self.ntfs_mounts[idx].fs.read_file(sub, offset, dst);
+                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+                            Some(r)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match direct_res {
+                        Some(Ok(n)) => {
+                            reply.words[0] = n as u64;
+                            return Some(reply);
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => self.ntfs_mounts[idx]
+                            .fs
+                            .read_file(sub, offset, &mut self.io_buf[..max_len]),
                     }
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     match read_on_ext(
@@ -1382,6 +1651,7 @@ impl VfsState {
                 if self.iso_mounts.iter().any(|m| m.mountpoint == target_clean)
                     || self.ext_mounts.iter().any(|m| m.mountpoint == target_clean)
                     || self.fat_mounts.iter().any(|m| m.mountpoint == target_clean)
+                    || self.ntfs_mounts.iter().any(|m| m.mountpoint == target_clean)
                 {
                     reply.words[0] = (-EBUSY as i64) as u64;
                     return Some(reply);
@@ -1422,6 +1692,14 @@ impl VfsState {
                         } else if let Some(fs) = mount_ipc_fat_dev(ep, dev_idx) {
                             uprintln!("[vfsd] Mounted {} on {} (vfat, rw)", path, target_clean);
                             self.fat_mounts.push(FatMount {
+                                mountpoint: String::from(target_clean),
+                                source: String::from(path),
+                                fs,
+                            });
+                            Ok(())
+                        } else if let Some(fs) = mount_ipc_ntfs_dev(ep, dev_idx) {
+                            uprintln!("[vfsd] Mounted {} on {} (ntfs, ro)", path, target_clean);
+                            self.ntfs_mounts.push(NtfsMount {
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs,
@@ -1519,6 +1797,15 @@ impl VfsState {
                         Ok(()) => 0,
                         Err(e) => (e as i64) as u64,
                     };
+                } else if let Some(pos) = self.ntfs_mounts.iter().position(|m| m.mountpoint == clean)
+                {
+                    let removed = self.ntfs_mounts.remove(pos);
+                    uprintln!(
+                        "[vfsd] Unmounted {} from {}",
+                        removed.source,
+                        removed.mountpoint
+                    );
+                    reply.words[0] = 0;
                 } else if let Some(pos) = self.iso_mounts.iter().position(|m| m.mountpoint == clean)
                 {
                     self.iso_mounts.remove(pos);
@@ -1651,6 +1938,17 @@ impl VfsState {
                         }
                         Err(e) => Err(e),
                     }
+                } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
+                    match self.ntfs_mounts[idx].fs.list_dir(sub) {
+                        Ok(ents) => {
+                            let refs: Vec<(u64, u8, &str)> = ents
+                                .iter()
+                                .map(|(ino, dt, s)| (*ino, *dt, s.as_str()))
+                                .collect();
+                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     let fs = &self.ext_mounts[idx].fs;
                     match fs.resolve_path(sub).and_then(|ino| fs.read_dir_entries(ino)) {
@@ -1708,10 +2006,7 @@ impl VfsState {
             self.write_raw_blk(SLOT_NVME_EP, 0, offset, payload)
         } else if let Some(sub) = path.strip_prefix("/tmp/") {
             let v = self.tmpfs.entry(String::from(sub)).or_default();
-            if offset + payload.len() > v.len() {
-                v.resize(offset + payload.len(), 0);
-            }
-            v[offset..offset + payload.len()].copy_from_slice(payload);
+            v.write_at(offset, payload);
             Ok(payload.len())
         } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
             let m = &mut self.fat_mounts[idx];
@@ -1744,7 +2039,7 @@ impl VfsState {
 
     fn handle_mutate_ops(&mut self, op: u64, path: &str, msg: &IpcMsg, data_shm: u32) -> IpcMsg {
         let mut reply = IpcMsg::default();
-        if self.find_iso_mount(path).is_some()
+        if (self.find_iso_mount(path).is_some() || self.find_ntfs_mount_sub(path).is_some())
             && matches!(
                 op,
                 v if v == PosixOp::Write as u64
@@ -1970,7 +2265,7 @@ impl VfsState {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get_mut(sub) {
                         Some(v) => {
-                            v.resize(new_size as usize, 0);
+                            v.resize(new_size as usize);
                             Ok(0)
                         }
                         None => Err(-ENOENT),
@@ -2205,6 +2500,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         ext2,
         ext_mounts: Vec::new(),
         fat_mounts: Vec::new(),
+        ntfs_mounts: Vec::new(),
         tmpfs: BTreeMap::new(),
         proc_tables: BTreeMap::new(),
         iso_mounts: Vec::new(),
@@ -2218,6 +2514,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         root_on_nvme,
         usb_shm_cap,
         usb_shm_va,
+        usb_blk_info_cache: [None; MAX_USB_BLK],
+        nvme_blk_info_cache: None,
     };
     let mut wait_items = [EventWaitItem {
         cap: SLOT_SVC_EP,

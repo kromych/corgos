@@ -9,7 +9,8 @@ use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::fat32::Fat32Bpb;
-use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
+use corgos_fs::ntfs::NtfsBpb;
+use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, NtfsFs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use libcorgo::{heap, sys};
 
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / 512) as u64;
@@ -256,6 +257,111 @@ fn probe_fat32_partition(
     None
 }
 
+/// Probe GPT Microsoft Basic Data (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`), MBR NTFS
+/// (`0x07`), or raw LBA 0 for a valid NTFS volume (`"NTFS    "` OEM signature).
+fn probe_ntfs_partition(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    const MS_BASIC_DATA_GUID: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
+        0xC7,
+    ];
+    let read_secs = |lba: u64, cnt: u64| -> bool {
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkRead as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = lba;
+        req.words[1] = cnt;
+        req.words[2] = dev_idx;
+        req.caps[0] = shm_cap;
+        req.cap_count = 1;
+        crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
+    };
+    if disk_sectors < 128 {
+        return None;
+    }
+    let mut candidates = alloc::vec::Vec::new();
+    if read_secs(1, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if &hdr[0..8] == b"EFI PART" {
+            let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+            let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(32) as usize;
+            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+            if (128..=512).contains(&entry_sz) && part_lba > 0 && part_lba + 8 < disk_sectors {
+                let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
+                if read_secs(part_lba, table_secs) {
+                    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
+                    let table = unsafe {
+                        core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512)
+                    };
+                    for i in 0..num_parts {
+                        let off = i * entry_sz;
+                        if off + 128 > table.len() {
+                            break;
+                        }
+                        let ent = &table[off..off + 128];
+                        if ent[0..16] != MS_BASIC_DATA_GUID {
+                            continue;
+                        }
+                        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
+                        let last_lba = u64::from_le_bytes(ent[40..48].try_into().ok()?);
+                        if first_lba >= 34 && last_lba > first_lba + 64 && last_lba < disk_sectors {
+                            candidates.push((first_lba, last_lba - first_lba + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() && read_secs(0, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let mbr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if mbr[510] == 0x55 && mbr[511] == 0xAA {
+            for p in 0..4usize {
+                let off = 446 + p * 16;
+                if mbr[off + 4] == 0x07 {
+                    let start = u32::from_le_bytes([
+                        mbr[off + 8],
+                        mbr[off + 9],
+                        mbr[off + 10],
+                        mbr[off + 11],
+                    ]) as u64;
+                    let cnt = u32::from_le_bytes([
+                        mbr[off + 12],
+                        mbr[off + 13],
+                        mbr[off + 14],
+                        mbr[off + 15],
+                    ]) as u64;
+                    if start > 0 && cnt > 64 && start + cnt <= disk_sectors {
+                        candidates.push((start, cnt));
+                    }
+                }
+            }
+        }
+    }
+    candidates.push((0, disk_sectors));
+
+    for (first_lba, part_secs) in candidates {
+        if read_secs(first_lba, 1) {
+            let mut sec0 = [0u8; 512];
+            // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+            unsafe {
+                core::ptr::copy_nonoverlapping(shm_va as *const u8, sec0.as_mut_ptr(), 512);
+            }
+            if NtfsBpb::parse(&sec0).is_ok() {
+                return Some((first_lba, part_secs));
+            }
+        }
+    }
+    None
+}
+
 type PartProbeFn = fn(CapId, u64, CapId, u64, u64) -> Option<(u64, u64)>;
 
 impl BlkIpcDevice {
@@ -323,6 +429,10 @@ impl BlkIpcDevice {
 
     pub fn connect_fat_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
         Self::connect_with_range(blk_ep, dev_idx, probe_fat32_partition, false)
+    }
+
+    pub fn connect_ntfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_ntfs_partition, false)
     }
 
     pub fn connect_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
@@ -495,6 +605,7 @@ impl BlockDevice for BlkIpcDevice {
 
 pub type Ext2Fs = ExtFs<CachedBlockDev<BlkIpcDevice>>;
 pub type FatFs = Fat32Fs<CachedBlockDev<BlkIpcDevice>>;
+pub type NtfsVolume = NtfsFs<CachedBlockDev<BlkIpcDevice>>;
 
 fn choose_cache_blocks() -> usize {
     let ram_mib = sys::sysinfo().map_or(256, |i| i.total_ram_bytes / (1024 * 1024));
@@ -523,6 +634,12 @@ pub fn mount_ipc_fat_dev(blk_ep: CapId, dev_idx: u64) -> Option<FatFs> {
     let dev = BlkIpcDevice::connect_fat_dev(blk_ep, dev_idx)?;
     let cached = CachedBlockDev::new(dev, choose_cache_blocks());
     Fat32Fs::mount(cached).ok()
+}
+
+pub fn mount_ipc_ntfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<NtfsVolume> {
+    let dev = BlkIpcDevice::connect_ntfs_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
+    NtfsFs::mount(cached).ok()
 }
 
 pub fn open_ipc_cached_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<CachedBlockDev<BlkIpcDevice>> {

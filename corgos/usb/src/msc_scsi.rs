@@ -5,8 +5,9 @@
 //! `REQUEST SENSE`, `READ CAPACITY (10)`, `READ (10)`, `WRITE (10)`, `SYNCHRONIZE CACHE (10)`)
 //! over any [`UsbBulkTransport`] implementation.
 //!
-//! Limitations: uses 32-bit LBA `READ(10)`/`WRITE(10)` (up to 2 TiB with 512-byte sectors)
-//! and addresses LUN 0 only; UAS (USB Attached SCSI) streams are not implemented.
+//! Limitations: addresses LUN 0 only; uses `READ(10)`/`WRITE(10)` below 2 TiB and
+//! automatically upgrades to `READ CAPACITY(16)` / `READ(16)` / `WRITE(16)` for drives
+//! exceeding 2 TiB (32-bit LBA). UAS (USB Attached SCSI) streams are not implemented.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +36,10 @@ pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
 pub const SCSI_WRITE_10: u8 = 0x2A;
 pub const SCSI_SYNC_CACHE_10: u8 = 0x35;
+pub const SCSI_READ_16: u8 = 0x88;
+pub const SCSI_WRITE_16: u8 = 0x8A;
+pub const SCSI_SERVICE_ACTION_IN_16: u8 = 0x9E;
+pub const SAI_READ_CAPACITY_16: u8 = 0x10;
 
 /// Discovered USB Mass Storage BOT interface and endpoint pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +237,36 @@ impl ReadCapacity10 {
             block_size,
         })
     }
+
+    /// Return `true` when `READ CAPACITY (10)` saturated at `0xFFFF_FFFF` (> 2 TiB disk).
+    pub fn needs_capacity_16(raw: &[u8]) -> bool {
+        raw.len() >= 4 && u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) == u32::MAX
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCapacity16 {
+    pub block_count: u64,
+    pub block_size: u32,
+}
+
+impl ReadCapacity16 {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 12 {
+            return None;
+        }
+        let last_lba = u64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let block_size = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if block_size == 0 {
+            return None;
+        }
+        Some(Self {
+            block_count: last_lba.saturating_add(1),
+            block_size,
+        })
+    }
 }
 
 pub fn build_cdb_inquiry(alloc_len: u8) -> ([u8; 16], u8) {
@@ -260,6 +295,14 @@ pub fn build_cdb_read_capacity_10() -> ([u8; 16], u8) {
     (cb, 10)
 }
 
+pub fn build_cdb_read_capacity_16(alloc_len: u32) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_SERVICE_ACTION_IN_16;
+    cb[1] = SAI_READ_CAPACITY_16;
+    cb[10..14].copy_from_slice(&alloc_len.to_be_bytes());
+    (cb, 16)
+}
+
 pub fn build_cdb_read_10(lba: u32, block_count: u16) -> ([u8; 16], u8) {
     let mut cb = [0u8; 16];
     cb[0] = SCSI_READ_10;
@@ -268,12 +311,28 @@ pub fn build_cdb_read_10(lba: u32, block_count: u16) -> ([u8; 16], u8) {
     (cb, 10)
 }
 
+pub fn build_cdb_read_16(lba: u64, block_count: u32) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_READ_16;
+    cb[2..10].copy_from_slice(&lba.to_be_bytes());
+    cb[10..14].copy_from_slice(&block_count.to_be_bytes());
+    (cb, 16)
+}
+
 pub fn build_cdb_write_10(lba: u32, block_count: u16) -> ([u8; 16], u8) {
     let mut cb = [0u8; 16];
     cb[0] = SCSI_WRITE_10;
     cb[2..6].copy_from_slice(&lba.to_be_bytes());
     cb[7..9].copy_from_slice(&block_count.to_be_bytes());
     (cb, 10)
+}
+
+pub fn build_cdb_write_16(lba: u64, block_count: u32) -> ([u8; 16], u8) {
+    let mut cb = [0u8; 16];
+    cb[0] = SCSI_WRITE_16;
+    cb[2..10].copy_from_slice(&lba.to_be_bytes());
+    cb[10..14].copy_from_slice(&block_count.to_be_bytes());
+    (cb, 16)
 }
 
 pub fn build_cdb_sync_cache_10() -> ([u8; 16], u8) {
@@ -436,9 +495,14 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         let (cap_cb, cap_len) = build_cdb_read_capacity_10();
         let mut cap_buf = [0u8; 8];
         let mut cap_ok = false;
+        let mut need_cap16 = false;
         for _ in 0..3 {
             let csw = self.execute_bot(cap_cb, cap_len, true, Some(&mut cap_buf), None)?;
             if csw.status == CSW_STATUS_PASSED {
+                if ReadCapacity10::needs_capacity_16(&cap_buf) {
+                    need_cap16 = true;
+                    break;
+                }
                 if let Some(cap) = ReadCapacity10::parse(&cap_buf) {
                     self.sector_count = cap.block_count;
                     self.sector_size = cap.block_size;
@@ -448,6 +512,22 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             }
             let _ = self.request_sense();
         }
+        if need_cap16 || !cap_ok {
+            let (cap16_cb, cap16_len) = build_cdb_read_capacity_16(32);
+            let mut cap16_buf = [0u8; 32];
+            for _ in 0..3 {
+                let csw = self.execute_bot(cap16_cb, cap16_len, true, Some(&mut cap16_buf), None)?;
+                if csw.status == CSW_STATUS_PASSED {
+                    if let Some(cap16) = ReadCapacity16::parse(&cap16_buf) {
+                        self.sector_count = cap16.block_count;
+                        self.sector_size = cap16.block_size;
+                        cap_ok = true;
+                        break;
+                    }
+                }
+                let _ = self.request_sense();
+            }
+        }
         if !cap_ok {
             return Err(-5);
         }
@@ -456,11 +536,17 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
 
     pub fn read_sectors(&mut self, lba: u64, count: u16, dst: &mut [u8]) -> Result<usize, i32> {
         let expected = (count as usize) * (self.sector_size as usize);
-        if count == 0 || dst.len() < expected || lba + (count as u64) > self.sector_count {
+        if count == 0
+            || dst.len() < expected
+            || lba.saturating_add(count as u64) > self.sector_count
+        {
             return Err(-22);
         }
-        let lba32 = u32::try_from(lba).map_err(|_| -22)?;
-        let (cb, cb_len) = build_cdb_read_10(lba32, count);
+        let (cb, cb_len) = if lba <= u32::MAX as u64 && lba + (count as u64) <= u32::MAX as u64 {
+            build_cdb_read_10(lba as u32, count)
+        } else {
+            build_cdb_read_16(lba, count as u32)
+        };
         let csw = self.execute_bot(cb, cb_len, true, Some(&mut dst[..expected]), None)?;
         if csw.status != CSW_STATUS_PASSED {
             let _ = self.request_sense();
@@ -471,11 +557,17 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
 
     pub fn write_sectors(&mut self, lba: u64, count: u16, src: &[u8]) -> Result<usize, i32> {
         let expected = (count as usize) * (self.sector_size as usize);
-        if count == 0 || src.len() < expected || lba + (count as u64) > self.sector_count {
+        if count == 0
+            || src.len() < expected
+            || lba.saturating_add(count as u64) > self.sector_count
+        {
             return Err(-22);
         }
-        let lba32 = u32::try_from(lba).map_err(|_| -22)?;
-        let (cb, cb_len) = build_cdb_write_10(lba32, count);
+        let (cb, cb_len) = if lba <= u32::MAX as u64 && lba + (count as u64) <= u32::MAX as u64 {
+            build_cdb_write_10(lba as u32, count)
+        } else {
+            build_cdb_write_16(lba, count as u32)
+        };
         let csw = self.execute_bot(cb, cb_len, false, None, Some(&src[..expected]))?;
         if csw.status != CSW_STATUS_PASSED {
             let _ = self.request_sense();
@@ -491,5 +583,37 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             let _ = self.request_sense();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scsi_16_capacity_and_cdb_encoding() {
+        // 4 TiB drive (last LBA = 0x1_FFFF_FFFF, 512-byte sectors)
+        let mut raw10 = [0u8; 8];
+        raw10[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        raw10[4..8].copy_from_slice(&512u32.to_be_bytes());
+        assert!(ReadCapacity10::needs_capacity_16(&raw10));
+
+        let mut raw16 = [0u8; 32];
+        let last_lba: u64 = 0x1_FFFF_FFFF;
+        raw16[0..8].copy_from_slice(&last_lba.to_be_bytes());
+        raw16[8..12].copy_from_slice(&512u32.to_be_bytes());
+        let cap16 = ReadCapacity16::parse(&raw16).unwrap();
+        assert_eq!(cap16.block_count, 0x2_0000_0000);
+        assert_eq!(cap16.block_size, 512);
+
+        let (rcb, rlen) = build_cdb_read_16(0x1_2345_6789, 256);
+        assert_eq!(rlen, 16);
+        assert_eq!(rcb[0], SCSI_READ_16);
+        assert_eq!(u64::from_be_bytes(rcb[2..10].try_into().unwrap()), 0x1_2345_6789);
+        assert_eq!(u32::from_be_bytes(rcb[10..14].try_into().unwrap()), 256);
+
+        let (wcb, wlen) = build_cdb_write_16(0x1_2345_6789, 128);
+        assert_eq!(wlen, 16);
+        assert_eq!(wcb[0], SCSI_WRITE_16);
     }
 }

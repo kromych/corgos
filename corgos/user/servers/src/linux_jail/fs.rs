@@ -101,6 +101,7 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
             Some(s.into_bytes())
         }
         "/proc/sys/kernel/osrelease" => Some(b"6.8.0-corgos\n".to_vec()),
+        "/proc/sys/kernel/hostname" => Some(format!("{}\n", st.hostname).into_bytes()),
         "/proc/net/corgos" => {
             let req = IpcMsg {
                 tag: PosixOp::NetInfo as u64,

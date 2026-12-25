@@ -125,7 +125,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         let mut got = 0usize;
         while got < bs {
-            let chunk = (bs - got).min(65536);
+            let chunk = (bs - got).min(262_144);
             let n = posix::read(ifd, &mut buf[got..got + chunk]);
             if n < 0 {
                 pprintln!("dd: read error ({n})");
