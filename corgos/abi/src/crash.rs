@@ -68,20 +68,34 @@ impl CrashKind {
     }
 }
 
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB8_8320;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
 /// IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) updated incrementally.
 pub const fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut i = 0usize;
     while i < bytes.len() {
-        crc ^= bytes[i] as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
+        let idx = ((crc ^ bytes[i] as u32) & 0xFF) as usize;
+        crc = CRC32_TABLE[idx] ^ (crc >> 8);
         i += 1;
     }
     crc
@@ -545,5 +559,11 @@ mod tests {
         let mut bad = raw;
         bad[104] ^= 0xFF;
         assert!(DiskCrashRecord::decode(&bad).is_none());
+    }
+
+    #[test]
+    fn test_crc32_ieee_standard_vector() {
+        let crc = crc32_finalize(crc32_update(0xFFFF_FFFF, b"123456789"));
+        assert_eq!(crc, 0xCBF4_3926);
     }
 }

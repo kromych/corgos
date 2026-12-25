@@ -17,6 +17,7 @@ corgos_gdb.workspace = true
 corgos_usb.workspace = true
 gdbstub = { version = "0.7", default-features = false, features = ["alloc"] }
 gdbstub_arch = { version = "0.3", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 page_bitmap.workspace = true
 semihosting.workspace = true
 spin.workspace = true

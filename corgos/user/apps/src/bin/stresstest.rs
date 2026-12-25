@@ -183,7 +183,12 @@ fn phase2_concurrent_file_io() -> usize {
 
 fn phase3_concurrent_network_stress() {
     let lo_ip = u32::from_be_bytes([127, 0, 0, 1]);
-    let gw_ip = u32::from_be_bytes([10, 0, 2, 2]);
+    let gw_raw = posix::net_gateway();
+    let gw_ip = if gw_raw != 0 {
+        gw_raw
+    } else {
+        u32::from_be_bytes([10, 0, 2, 2])
+    };
     let (_, _, _, _, hw_present) = posix::net_info();
 
     // Launch 4 concurrent network stress workers:
@@ -498,9 +503,9 @@ fn exhaust_2_process_storm() {
     );
 }
 
-fn exhaust_3_thread_storm(concurrent_io: bool) {
-    let info_before = sys::sysinfo().expect("sysinfo before thread storm");
-    // 3a. Exhaust kernel MAX_THREADS via Linux `clone(CLONE_VM|CLONE_THREAD)` + `FUTEX_WAIT`, wake all, recover 16.
+fn exhaust_3_thread_cap(concurrent_io: bool) {
+    let info_before = sys::sysinfo().expect("sysinfo before thread cap");
+    // Exhaust kernel MAX_THREADS via Linux `clone(CLONE_VM|CLONE_THREAD)` + `FUTEX_WAIT`, wake all, recover 16.
     let (code, out) = run_cmd_capture(
         "/linux/bin/linux_elf_probe",
         &["linux_elf_probe", "--test-thread-exhaust"],
@@ -508,7 +513,24 @@ fn exhaust_3_thread_storm(concurrent_io: bool) {
     assert_eq!(code, 0, "thread exhaustion probe failed: code={code}, out={out}");
     assert!(out.contains("THREAD_EXHAUST_OK"), "unexpected thread probe output: {out}");
 
-    // 3b. Spawn a 17-thread Linux process (8 CPU spinners + 8 futex waiters + main), then kill -9 it.
+    posix::nanosleep(80_000_000);
+    let info_after = sys::sysinfo().expect("sysinfo after thread cap");
+    let drop_mib = info_before
+        .free_ram_bytes
+        .saturating_sub(info_after.free_ram_bytes)
+        >> 20;
+    let slack = if concurrent_io { 48 } else { 16 };
+    assert!(drop_mib < slack, "RAM leaked after thread cap storm: {drop_mib} MiB");
+    pprintln!(
+        "[EXHAUST 3a/5 PASS] Linux clone() global thread cap storm passed ({}, free_ram={} MiB)",
+        out.trim(),
+        info_after.free_ram_bytes >> 20
+    );
+}
+
+fn exhaust_3_thread_kill(concurrent_io: bool) {
+    let info_before = sys::sysinfo().expect("sysinfo before thread kill");
+    // Spawn a 17-thread Linux process (8 CPU spinners + 8 futex waiters + main), then kill -9 it.
     let (rfd, wfd) = posix::pipe().expect("thread kill pipe");
     let vpid = posix::fork();
     assert!(vpid >= 0);
@@ -532,7 +554,7 @@ fn exhaust_3_thread_storm(concurrent_io: bool) {
     assert_eq!(st & 0x7F, SIGKILL);
 
     posix::nanosleep(100_000_000);
-    let info_after = sys::sysinfo().expect("sysinfo after thread storm");
+    let info_after = sys::sysinfo().expect("sysinfo after thread kill");
     let drop_mib = info_before
         .free_ram_bytes
         .saturating_sub(info_after.free_ram_bytes)
@@ -540,10 +562,14 @@ fn exhaust_3_thread_storm(concurrent_io: bool) {
     let slack = if concurrent_io { 48 } else { 16 };
     assert!(drop_mib < slack, "RAM leaked after multithreaded kill: {drop_mib} MiB");
     pprintln!(
-        "[EXHAUST 3/5 PASS] Linux clone() thread storm & 17-thread SIGKILL teardown passed ({}, free_ram={} MiB)",
-        out.trim(),
+        "[EXHAUST 3b/5 PASS] 17-thread Linux SIGKILL teardown passed (free_ram={} MiB)",
         info_after.free_ram_bytes >> 20
     );
+}
+
+fn exhaust_3_thread_storm(concurrent_io: bool) {
+    exhaust_3_thread_cap(concurrent_io);
+    exhaust_3_thread_kill(concurrent_io);
 }
 
 fn exhaust_4_fd_pipe_socket_mem(concurrent_io: bool) {
@@ -1225,7 +1251,7 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
     exhaust_1_kill_semantics();
     exhaust_4_fd_pipe_socket_mem(true);
     exhaust_5_jail_bomb_and_kill_jail();
-    exhaust_3_thread_storm(true);
+    exhaust_3_thread_kill(true);
 
     // Scale memory-pressure burst for large-RAM hosts (up to 256 MiB while leaving >= 128 MiB free).
     let info_m = sys::sysinfo().expect("sysinfo bigmem");
@@ -1271,8 +1297,10 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
     let (_, nst) = posix::waitpid(net_coord, 0).expect("combo wait net_coord");
     assert_eq!((nst >> 8) & 0xFF, 0, "combo net_coord failed status={nst:#x}");
 
-    // Follow with a process-table cap storm once throughput workers finish, verifying full recovery.
+    // Follow with global process-table and thread-table cap storms once throughput workers finish,
+    // so concurrent `fork()` calls in background I/O loops cannot collide with intentional `-EAGAIN`.
     exhaust_2_process_storm();
+    exhaust_3_thread_cap(false);
     posix::nanosleep(150_000_000);
     let info_end = sys::sysinfo().expect("sysinfo combo end");
     let net_leak_mib = info0

@@ -4,10 +4,12 @@
 Outputs into `target/media/` (or `--out-dir`):
 1. `corgos-live-<arch>.iso` (+ `.sha256`): ISO 9660 + Rock Ridge + El Torito UEFI (`0xEF`)
    image carrying a FAT32 ESP with `BOOTX64.EFI`/`BOOTAA64.EFI`, the upper-half kernel,
-   and `initrd.tar` (with an embedded read/write ext2 `live_rootfs.img` RAM disk so the
-   Live ISO boots on diskless UEFI machines without touching host disks).
+   and a gzip-compressed external `initrd.tar.gz` (with an embedded read/write ext2
+   `live_rootfs.img` RAM disk so the Live ISO boots on diskless UEFI machines without
+   touching host disks).
 2. `corgos-live-<arch>.img` (+ `.sha256`): Bootable GPT USB flash disk image containing:
-   - Partition 1 (`CorgOS-ESP`, FAT32 EFI System Partition)
+   - Partition 1 (`CorgOS-ESP`, FAT32 EFI System Partition; boots from the kernel's
+     linked compressed `.initrd` section)
    - Partition 2 (`CorgOS-Root`, persistent read/write ext2 root filesystem mounted
      directly over USB SCSI by `xhcid` + `vfsd`).
 
@@ -21,6 +23,7 @@ filenames up to 39 UTF-16 characters.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import os
 import struct
@@ -532,18 +535,16 @@ def build_media(
         mkext2.build_ext2_image(rootfs_dir, rootfs_img, size_mib=rootfs_mib)
         rootfs_bytes = rootfs_img.read_bytes()
 
-        # 1. USB flash initrd (servers only; rootfs sits in GPT Partition 2)
-        usb_initrd = tmp / "usb-initrd.tar"
-        with tarfile.open(usb_initrd, "w", format=tarfile.USTAR_FORMAT) as tf:
-            for srv in corgos_run.SERVERS:
-                tf.add(user_dir / srv, arcname=srv)
-
-        # 2. Live ISO initrd (servers + bundled `live_rootfs.img` for diskless RAM-disk boot)
+        # 1. USB flash ESP boots directly from the kernel's linked compressed `.initrd`
+        #    (persistent ext2 rootfs sits in GPT Partition 2).
+        # 2. Live ISO ESP carries a gzip-compressed external `initrd.tar.gz` override
+        #    bundling `live_rootfs.img` for diskless RAM-disk boot.
         iso_initrd = tmp / "iso-initrd.tar"
         with tarfile.open(iso_initrd, "w", format=tarfile.USTAR_FORMAT) as tf:
             for srv in corgos_run.SERVERS:
                 tf.add(user_dir / srv, arcname=srv)
             tf.add(rootfs_img, arcname="live_rootfs.img")
+        iso_initrd_gz = gzip.compress(iso_initrd.read_bytes(), compresslevel=9, mtime=0)
 
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
@@ -554,16 +555,15 @@ def build_media(
         boot_efi_bytes = boot_efi_path.read_bytes()
         efi_dst = f"EFI/BOOT/{cfg['boot_efi'].upper()}"
 
-        # Ensure FAT32 ESP has headroom for kernel + initrd + metadata.
-        usb_esp_mib = max(esp_mib, (len(kernel_bytes) + usb_initrd.stat().st_size) // (1024 * 1024) + 12)
-        iso_esp_mib = max(esp_mib, (len(kernel_bytes) + iso_initrd.stat().st_size) // (1024 * 1024) + 12)
+        # Ensure FAT32 ESP has headroom for kernel + optional external initrd + metadata.
+        usb_esp_mib = max(esp_mib, len(kernel_bytes) // (1024 * 1024) + 12)
+        iso_esp_mib = max(esp_mib, (len(kernel_bytes) + len(iso_initrd_gz)) // (1024 * 1024) + 12)
 
         usb_esp = build_fat32_esp(
             {
                 efi_dst: boot_efi_bytes,
                 "corgos": kernel_bytes,
                 cfg["boot_ini"]: boot_ini_bytes,
-                "initrd.tar": usb_initrd.read_bytes(),
             },
             size_mib=usb_esp_mib,
         )
@@ -572,7 +572,7 @@ def build_media(
                 efi_dst: boot_efi_bytes,
                 "corgos": kernel_bytes,
                 cfg["boot_ini"]: boot_ini_bytes,
-                "initrd.tar": iso_initrd.read_bytes(),
+                "initrd.tar.gz": iso_initrd_gz,
             },
             size_mib=iso_esp_mib,
         )

@@ -10,7 +10,7 @@ use crate::boot_info_snapshot;
 use crate::kprintln;
 use crate::mm::phys;
 use crate::mm::virt;
-use crate::percpu::{cpu_by_id, init_cpu_slot, MAX_CPUS};
+use crate::percpu::{cpu_by_id, init_cpu_slot, total_cpus, MAX_CPUS};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 use corgos_abi::acpi::AcpiPlatformInfo;
@@ -63,6 +63,10 @@ fn psci_cpu_on(use_hvc: bool, target_mpidr: u64, entry_phys: u64, ctx_phys: u64)
 }
 
 pub fn boot_aps(platform: &AcpiPlatformInfo) {
+    let target_cpus = total_cpus().min(MAX_CPUS as u32);
+    if target_cpus <= 1 {
+        return;
+    }
     let bi = boot_info_snapshot();
     let bsp_mpidr = cpu::read_mpidr_affinity();
     let tramp_va = arm64_ap_trampoline as *const () as usize as u64;
@@ -89,7 +93,7 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
         if !acpi_cpu.enabled || mpidr == bsp_mpidr {
             continue;
         }
-        if (next_cpu_id as usize) >= MAX_CPUS {
+        if next_cpu_id >= target_cpus {
             break;
         }
         let cpu_id = next_cpu_id;

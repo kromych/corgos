@@ -41,7 +41,12 @@ fn test_isa_and_smp() {
         assert_eq!(a.load(core::sync::atomic::Ordering::Acquire), 42);
         "ARMv8.4-A"
     };
-    assert!(info.online_cpus >= 2, "Expected SMP CPUs online");
+    assert!(
+        info.online_cpus >= 1 && info.online_cpus == info.cpu_count,
+        "Expected all configured CPUs online ({}/{})",
+        info.online_cpus,
+        info.cpu_count
+    );
     pprintln!(
         "[TEST 1/8 PASS] ISA={isa}, SMP CPUs={}/{}, RAM={} MiB",
         info.online_cpus,

@@ -7,7 +7,7 @@ use crate::ap_kernel_main;
 use crate::arch::x86_64::apic;
 use crate::kprintln;
 use crate::mm::virt;
-use crate::percpu::{cpu_by_id, init_cpu_slot, MAX_CPUS};
+use crate::percpu::{cpu_by_id, init_cpu_slot, total_cpus, MAX_CPUS};
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
 use corgos_abi::acpi::AcpiPlatformInfo;
@@ -32,6 +32,10 @@ fn delay_us(us: u64) {
 }
 
 pub fn boot_aps(platform: &AcpiPlatformInfo) {
+    let target_cpus = total_cpus().min(MAX_CPUS as u32);
+    if target_cpus <= 1 {
+        return;
+    }
     let bsp_lapic = apic::lapic_id() as u64;
     let cr3_phys = virt::kernel_root_pt_phys();
     if cr3_phys >= (1u64 << 32) {
@@ -69,7 +73,7 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
         if !acpi_cpu.enabled || acpi_cpu.hw_id == bsp_lapic {
             continue;
         }
-        if (next_cpu_id as usize) >= MAX_CPUS {
+        if next_cpu_id >= target_cpus {
             break;
         }
         let cpu_id = next_cpu_id;

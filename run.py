@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build, disk/initrd image assembly, and QEMU launcher for CorgOS.
 
-Builds the UEFI bootloader, upper-half microkernel, userspace servers, and
-POSIX apps for `x86_64` or `aarch64`, packs `initrd.tar` and a sparse ext2
-root image, and boots QEMU locally or on a remote Linux KVM host over SSH.
+Builds the UEFI bootloader, userspace servers, POSIX apps, and upper-half
+microkernel (linking a gzip-compressed `initrd.tar.gz` into `.initrd`) for
+`x86_64` or `aarch64`, packs a sparse ext2 root image, and boots QEMU locally
+or on a remote Linux KVM host over SSH.
 
 Known limitations:
 - Defaults `CORGOS_TOOLCHAIN` to `stable-aarch64-apple-darwin` and invokes
@@ -14,6 +15,8 @@ Known limitations:
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
 import logging
 import os
 import platform
@@ -135,13 +138,50 @@ def ensure_sysroot() -> None:
         subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 
 
-def run_cargo(args: list[str], rustflags: str) -> None:
+def run_cargo(args: list[str], rustflags: str, extra_env: dict[str, str] | None = None) -> None:
     env = os.environ.copy()
     if TOOLCHAIN:
         env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
     env["RUSTFLAGS"] = rustflags
+    if extra_env:
+        env.update(extra_env)
     offline = [] if os.environ.get("CORGOS_ONLINE") == "1" else ["--offline"]
     subprocess.run(["cargo", "build", *offline] + args, cwd=ROOT, env=env, check=True)
+
+
+def pack_compressed_initrd(arch: str, release: bool) -> Path:
+    """Pack userspace microkernel servers into a deterministic USTAR tar and gzip-compress it."""
+    cfg = ARCH_CONFIG[arch]
+    mode = "release" if release else "debug"
+    user_dir = ROOT / "target" / cfg["user_target"] / mode
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for srv in SERVERS:
+            src = user_dir / srv
+            data = src.read_bytes()
+            ti = tarfile.TarInfo(name=srv)
+            ti.size = len(data)
+            ti.mode = 0o755
+            ti.mtime = 0
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            tf.addfile(ti, io.BytesIO(data))
+    raw_tar = tar_buf.getvalue()
+    gz_bytes = gzip.compress(raw_tar, compresslevel=9, mtime=0)
+
+    out_gz = ROOT / "target" / f"initrd-{arch}-{mode}.tar.gz"
+    out_gz.parent.mkdir(parents=True, exist_ok=True)
+    if not out_gz.exists() or out_gz.read_bytes() != gz_bytes:
+        out_gz.write_bytes(gz_bytes)
+    ratio = (100.0 * len(gz_bytes) / len(raw_tar)) if raw_tar else 0.0
+    logger.info(
+        f"Packed compressed initrd ({arch}): {len(raw_tar) // 1024} KiB -> "
+        f"{len(gz_bytes) // 1024} KiB ({ratio:.1f}%) at {out_gz.name}"
+    )
+    return out_gz
 
 
 def build_arch(
@@ -164,7 +204,39 @@ def build_arch(
         boot_args += ["--features", "x86_64_v2"]
     run_cargo(boot_args, f"--sysroot {SYSROOT}")
 
-    # 2. Upper-half microkernel (preserve frame pointers + DWARF debuginfo for GDB/LLDB backtraces)
+    # 2. Userspace servers and POSIX apps (built before kernel_start so compressed initrd can be linked in)
+    u_lds = ROOT / "build" / "user.lds"
+    if arch == "x86_64":
+        u_sysroot = USER_X64_V2_SYSROOT if use_v2 else USER_X64_SYSROOT
+        u_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
+        chacha_cfg = "sse2" if use_v2 else "avx2"
+        uflags = (
+            f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
+            f'--cfg chacha20_backend="{chacha_cfg}" '
+            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+        )
+    else:
+        uflags = (
+            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
+            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+        )
+    run_cargo(
+        profile
+        + [
+            "--target",
+            ARCH_CONFIG[arch]["user_target"],
+            "-p",
+            "corgos_servers",
+            "-p",
+            "corgos_apps",
+        ],
+        uflags,
+    )
+
+    # 3. Pack and gzip-compress initrd.tar so kernel_start links it into `.initrd`
+    initrd_gz = pack_compressed_initrd(arch, release)
+
+    # 4. Upper-half microkernel (preserve frame pointers + DWARF debuginfo + linked compressed `.initrd`)
     k_lds = ROOT / "build" / "kernel.lds"
     if arch == "x86_64":
         k_sysroot = KERNEL_X64_V2_SYSROOT if use_v2 else SYSROOT
@@ -198,35 +270,7 @@ def build_arch(
             kfeatures,
         ],
         kflags,
-    )
-
-    # 3. Userspace servers and POSIX apps (x86-64-v3 AVX2 / ARMv8.4-A NEON with frame pointers for `perf`)
-    u_lds = ROOT / "build" / "user.lds"
-    if arch == "x86_64":
-        u_sysroot = USER_X64_V2_SYSROOT if use_v2 else USER_X64_SYSROOT
-        u_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
-        chacha_cfg = "sse2" if use_v2 else "avx2"
-        uflags = (
-            f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
-            f'--cfg chacha20_backend="{chacha_cfg}" '
-            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
-        )
-    else:
-        uflags = (
-            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
-            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
-        )
-    run_cargo(
-        profile
-        + [
-            "--target",
-            ARCH_CONFIG[arch]["user_target"],
-            "-p",
-            "corgos_servers",
-            "-p",
-            "corgos_apps",
-        ],
-        uflags,
+        extra_env={"CORGOS_EMBEDDED_INITRD": str(initrd_gz)},
     )
 
 
@@ -273,6 +317,8 @@ def assemble_images(
     netconsole: str | None = None,
     panic_reboot: bool = False,
     test_resilience: bool = False,
+    max_cpus: int | None = None,
+    max_mem_mib: int | None = None,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -308,13 +354,10 @@ def assemble_images(
         rootfs / "etc" / "kernel.syms",
     )
 
-    # Pack userspace microkernel servers into POSIX USTAR `initrd.tar` and export their `.syms` maps
+    # Export `.syms` maps for userspace servers (the compressed initrd is linked into `esp/corgos`).
     user_dir = ROOT / "target" / cfg["user_target"] / mode
-    initrd_path = esp / "initrd.tar"
-    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
-        for srv in SERVERS:
-            tf.add(user_dir / srv, arcname=srv)
-            extract_nm_syms(user_dir / srv, rootfs / "etc" / "syms" / f"{srv}.syms")
+    for srv in SERVERS:
+        extract_nm_syms(user_dir / srv, rootfs / "etc" / "syms" / f"{srv}.syms")
 
     # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
     # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
@@ -364,8 +407,11 @@ def assemble_images(
     nc_line = f'netconsole = "{netconsole}"\n' if netconsole else ""
     pr_line = "panic_reboot = true\n" if (panic_reboot or test_resilience) else ""
     tr_line = "test_resilience = true\n" if test_resilience else ""
+    mc_line = f"max_cpus = {max_cpus}\n" if (max_cpus is not None and max_cpus > 0) else ""
+    mm_line = f"max_mem_mib = {max_mem_mib}\n" if (max_mem_mib is not None and max_mem_mib > 0) else ""
     (esp / cfg["boot_ini"]).write_text(
-        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n{wait_line}{nc_line}{pr_line}{tr_line}',
+        f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n'
+        f"{wait_line}{nc_line}{pr_line}{tr_line}{mc_line}{mm_line}",
         encoding="utf-8",
     )
     return esp, ovmf, disk_img
@@ -398,6 +444,9 @@ def run_qemu(
     netconsole: str | None = None,
     panic_reboot: bool = False,
     test_resilience: bool = False,
+    smp: int = NUM_PROC,
+    max_cpus: int | None = None,
+    max_mem_mib: int | None = None,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -413,6 +462,8 @@ def run_qemu(
         netconsole=netconsole,
         panic_reboot=panic_reboot,
         test_resilience=test_resilience,
+        max_cpus=max_cpus,
+        max_mem_mib=max_mem_mib,
     )
 
     remote_kvm = kvm_host is not None
@@ -546,7 +597,7 @@ def run_qemu(
         "-m",
         memory,
         "-smp",
-        str(NUM_PROC),
+        str(smp),
         *semihost_args,
         *qemu_gdb_args,
         *console_args,
@@ -655,6 +706,9 @@ def main() -> int:
     parser.add_argument("--gdb-port", type=int, default=None, help="Expose CorgOS in-kernel gdbstub over TCP serial port")
     parser.add_argument("--qemu-gdb", type=int, default=None, help="Expose QEMU's built-in GDB stub on TCP port")
     parser.add_argument("--mem", type=str, default=MEMORY, help="QEMU RAM size (e.g. 512M, 2048M, 4096M)")
+    parser.add_argument("--smp", type=int, default=NUM_PROC, help="QEMU virtual CPU count (default: 4)")
+    parser.add_argument("--max-cpus", type=int, default=None, help="Write max_cpus=<N> into boot INI to cap active CPUs")
+    parser.add_argument("--max-mem-mib", type=int, default=None, help="Write max_mem_mib=<M> into boot INI to cap usable RAM in MiB")
     parser.add_argument("--disk-mib", type=int, default=None, help="ext2 root disk image size in MiB (sparse)")
     parser.add_argument("--disk-img", type=Path, default=None, help="Override output ext2 disk image path")
     parser.add_argument("--rc-cmd", type=str, default=None, help="Override /etc/rc.sh commands to autorun on boot")
@@ -713,6 +767,9 @@ def main() -> int:
         netconsole=args.netconsole,
         panic_reboot=args.panic_reboot,
         test_resilience=args.test_resilience,
+        smp=args.smp,
+        max_cpus=args.max_cpus,
+        max_mem_mib=args.max_mem_mib,
     )
 
 

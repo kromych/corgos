@@ -40,6 +40,13 @@ pub fn boot_info_snapshot() -> BootInfo {
     *BOOT_INFO_COPY.lock().as_ref().expect("BootInfo not initialized")
 }
 
+pub fn set_runtime_initrd(phys: u64, size: u64) {
+    if let Some(bi) = BOOT_INFO_COPY.lock().as_mut() {
+        bi.initrd_phys = phys;
+        bi.initrd_size = size;
+    }
+}
+
 pub fn platform_info() -> AcpiPlatformInfo {
     *PLATFORM_INFO.lock().as_ref().unwrap_or(&AcpiPlatformInfo::default())
 }
@@ -161,7 +168,19 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     }
 
     // 3. Initialize BSP CPU, interrupt controller, local timer, and hardware PMU.
-    let cpu_total = (platform.cpu_count as u32).clamp(1, percpu::MAX_CPUS as u32);
+    let detected_cpus = (platform.cpu_count as u32).clamp(1, percpu::MAX_CPUS as u32);
+    let cpu_total = if boot_info.max_cpus > 0 {
+        detected_cpus.min(boot_info.max_cpus)
+    } else {
+        detected_cpus
+    };
+    if boot_info.max_cpus > 0 || boot_info.max_mem_mib > 0 {
+        kprintln!(
+            "[boot] Boot limits: max_cpus={} (detected={detected_cpus} -> active={cpu_total}), max_mem_mib={}",
+            boot_info.max_cpus,
+            boot_info.max_mem_mib
+        );
+    }
     percpu::set_total_cpus(cpu_total);
     arch::init_bsp(&boot_info, &platform);
     time::init(&boot_info);
@@ -173,9 +192,11 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     sched::init_cpu_idle();
     percpu::mark_cpu_online(0);
 
-    // 4. Bring up Application Processors (SMP).
+    // 4. Bring up Application Processors (SMP) when more than 1 CPU is configured.
     KERNEL_READY_FOR_APS.store(true, Ordering::Release);
-    arch::start_secondary_cpus(&platform);
+    if cpu_total > 1 {
+        arch::start_secondary_cpus(&platform);
+    }
 
     kprintln!(
         "[smp] Online CPUs: {}/{} (usable RAM: {} MiB, free: {} MiB)",

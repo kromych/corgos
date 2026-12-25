@@ -62,6 +62,10 @@ pub struct BootLoaderConfig {
     pub netconsole_ip: u32,
     /// Optional UDP netconsole destination port (default `6666`).
     pub netconsole_port: u16,
+    /// Optional hard cap on online CPUs (`None` = use all firmware-reported CPUs).
+    pub max_cpus: Option<usize>,
+    /// Optional cap on usable physical RAM handed to the kernel in MiB (`None` = unlimited).
+    pub max_mem_mib: Option<usize>,
 }
 
 impl Default for BootLoaderConfig {
@@ -82,6 +86,8 @@ impl Default for BootLoaderConfig {
             auto_reboot_seconds: None,
             netconsole_ip: 0,
             netconsole_port: 6666,
+            max_cpus: None,
+            max_mem_mib: None,
         }
     }
 }

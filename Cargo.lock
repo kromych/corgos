@@ -584,6 +584,7 @@ dependencies = [
  "corgos_usb",
  "gdbstub",
  "gdbstub_arch",
+ "miniz_oxide",
  "page_bitmap",
  "semihosting",
  "spin",

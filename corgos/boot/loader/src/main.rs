@@ -74,6 +74,9 @@ const CORGOS_KERNEL_PATHS: &[&CStr16] = &[
     uefi::cstr16!("corgos"),
 ];
 const CORGOS_INITRD_PATHS: &[&CStr16] = &[
+    uefi::cstr16!("EFI\\CORGOS\\initrd.tar.gz"),
+    uefi::cstr16!("\\EFI\\CORGOS\\initrd.tar.gz"),
+    uefi::cstr16!("initrd.tar.gz"),
     uefi::cstr16!("EFI\\CORGOS\\initrd.tar"),
     uefi::cstr16!("\\EFI\\CORGOS\\initrd.tar"),
     uefi::cstr16!("initrd.tar"),
@@ -157,6 +160,24 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                     if let Some((ip_be, port)) = parse_ipv4_port(s, 6666) {
                         config.netconsole_ip = ip_be;
                         config.netconsole_port = port;
+                    }
+                }
+            }
+            b"max_cpus" => {
+                if let Ok(s) = core::str::from_utf8(value) {
+                    if let Ok(n) = s.trim().parse::<usize>() {
+                        if n > 0 {
+                            config.max_cpus = Some(n);
+                        }
+                    }
+                }
+            }
+            b"max_mem_mib" => {
+                if let Ok(s) = core::str::from_utf8(value) {
+                    if let Ok(mib) = s.trim().parse::<usize>() {
+                        if mib > 0 {
+                            config.max_mem_mib = Some(mib);
+                        }
                     }
                 }
             }
@@ -1119,17 +1140,27 @@ fn main() -> Status {
     }
 
     // Build `DefaultPageBitmap` over `CONVENTIONAL` usable RAM only (above 1 MiB on x86_64
-    // so legacy low memory is preserved for SMP AP trampoline).
+    // so legacy low memory is preserved for SMP AP trampoline). When `max_mem_mib` is set,
+    // cap the pages handed to the kernel while keeping `max_phys_addr` intact so HHDM still
+    // covers all UEFI-allocated kernel, ACPI, and bootloader structures.
     let min_free_phys = if cfg!(target_arch = "x86_64") {
         0x0010_0000u64
     } else {
         0x0000_1000u64
     };
+    let max_usable_pages = config
+        .max_mem_mib
+        .map(|mib| (mib as u64).saturating_mul((1024 * 1024) / PAGE_SIZE as u64))
+        .unwrap_or(u64::MAX);
+    let mut added_pages = 0u64;
     let mut idx = 0usize;
     let page_bitmap = DefaultPageBitmap::new(
         CORGOS_MAX_MEMORY_BYTES,
         [alloc_bitmap_phys as *mut u64, reserved_bitmap_phys as *mut u64],
         || {
+            if added_pages >= max_usable_pages {
+                return None;
+            }
             while idx < region_count {
                 let r = regions[idx];
                 idx += 1;
@@ -1145,8 +1176,13 @@ fn main() -> Status {
                 if end <= start {
                     continue;
                 }
-                let pages = ((end - start) / PAGE_SIZE as u64) as usize;
+                let mut pages = ((end - start) / PAGE_SIZE as u64) as usize;
+                let rem = max_usable_pages.saturating_sub(added_pages);
+                if (pages as u64) > rem {
+                    pages = rem as usize;
+                }
                 if let Some(nz) = NonZero::new(pages) {
+                    added_pages = added_pages.saturating_add(pages as u64);
                     return Some(PageRange::new(
                         PageFrameNumber::new((start / PAGE_SIZE as u64) as usize),
                         nz,
@@ -1156,12 +1192,24 @@ fn main() -> Status {
             None
         },
     );
-    log::info!(
-        "PageBitmap initialized: {} free pages ({} MiB usable, {} MiB total)",
-        page_bitmap.available_pages(),
-        usable_ram >> 20,
-        total_ram >> 20
-    );
+    usable_ram = (page_bitmap.available_pages() as u64).saturating_mul(PAGE_SIZE as u64);
+    if let Some(cap_mib) = config.max_mem_mib {
+        let cap_bytes = (cap_mib as u64).saturating_mul(1 << 20);
+        total_ram = total_ram.min(cap_bytes).max(usable_ram);
+        log::info!(
+            "PageBitmap initialized with max_mem_mib={cap_mib}: {} free pages ({} MiB usable, {} MiB total)",
+            page_bitmap.available_pages(),
+            usable_ram >> 20,
+            total_ram >> 20
+        );
+    } else {
+        log::info!(
+            "PageBitmap initialized: {} free pages ({} MiB usable, {} MiB total)",
+            page_bitmap.available_pages(),
+            usable_ram >> 20,
+            total_ram >> 20
+        );
+    }
 
     // SAFETY: `bitmap_struct_phys` is a freshly allocated, 4 KiB-aligned page dedicated to `DefaultPageBitmap`.
     unsafe {
@@ -1278,6 +1326,8 @@ fn main() -> Status {
         efi_rt_services_phys,
         efi_rt_pt_phys,
         efi_scratch_phys,
+        max_cpus: config.max_cpus.unwrap_or(0) as u32,
+        max_mem_mib: config.max_mem_mib.unwrap_or(0) as u32,
         mem_regions: regions,
     };
     // SAFETY: `boot_info_phys` is a freshly allocated, 4 KiB-aligned buffer sized for `BootInfo`.

@@ -31,6 +31,13 @@ SECTIONS
         _rodata_end = .;
     } :rodata
 
+    .initrd : ALIGN(4K) {
+        _initrd_start = .;
+        KEEP(*(.initrd .initrd.*))
+        _initrd_end = .;
+        . = ALIGN(4K);
+    } :rodata
+
     .data : ALIGN(4K) {
         _data_start = .;
         *(.data .data.*)

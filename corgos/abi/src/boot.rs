@@ -132,6 +132,10 @@ pub struct BootInfo {
     pub efi_rt_pt_phys: u64,
     /// Physical address of an 8 KiB <4 GiB scratch buffer for 1:1 UEFI `SetVariable` arguments.
     pub efi_scratch_phys: u64,
+    /// Optional hard cap on online CPUs from boot `.ini` (`0` = unlimited).
+    pub max_cpus: u32,
+    /// Optional cap on usable RAM in MiB from boot `.ini` (`0` = unlimited).
+    pub max_mem_mib: u32,
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 
