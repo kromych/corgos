@@ -21,7 +21,7 @@
 
 ## Boot Layout and Safety Controls
 
-- CorgOS boot artifacts are installed under `/boot/efi/EFI/CORGOS/` (`bootx64.efi`, `corgos`, `initrd.tar`, `corgos-boot-x86_64.ini`).
+- CorgOS boot artifacts are installed under `/boot/efi/EFI/CORGOS/` (`bootx64.efi`, `corgos`, `corgos-boot-x86_64.ini`); the gzip-compressed userspace `initrd.tar.gz` is linked directly into the read-only `.initrd` ELF64 section of `corgos`.
 - Persistent ext2 root filesystem resides on `/dev/nvme0n1p4` (`CorgOS-Scratch`, 2048 MiB), carrying `/bin`, `/etc`, `/lib/firmware/ath10k/QCA6174/hw3.0/{firmware-6.bin,board-2.bin}`, `/etc/wifi.conf` (mode `0600`, provisioned locally on-device), and `/linux`.
 - UEFI boot entry `Boot0002* CorgOS` points to `\EFI\CORGOS\bootx64.efi`. `BootOrder` stays fixed at `0003,0001` (`Boot0003* Fedora` default). Unattended runs always use one-shot `efibootmgr -n 0002`.
 - Both `boot_loader` and `kernel_start` arm `intel_oc_wdt` at `0x1854` (`watchdog_sec = 30`) so a firmware or kernel stall triggers a hardware reboot back into Fedora.
@@ -98,6 +98,20 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - `[COMBO-DISK]`: 10 overlapping 8x8 rounds (640 MiB total) at **952 MiB/s** (`238 MiB/s` W + `714 MiB/s` R).
   - `[COMBO-HTTPS]`: Overlapping 8x8 TLS 1.3 rounds over QCA6174 80 MHz Wi-Fi (up to **54 MiB/s / 453 Mbps**).
   - Final telemetry: `page_faults=0`, `free_ram=15516 MiB` (0 MiB net leak vs start `15516 MiB`), `smart_media_errors=0`, `e2fsck -fn /dev/nvme0n1p4` = 0 errors.
+
+## Embedded Compressed Initrd and Boot CPU/Memory Limits (`max_cpus`, `max_mem_mib`)
+
+- **Kernel-Linked Compressed Initrd**: `run.py::build_arch` compiles userspace servers before `kernel_start`, packs a deterministic USTAR archive, compresses it with gzip level 9 (`mtime=0`; `1720 KiB -> 665 KiB` on `x86_64`, `2550 KiB -> 729 KiB` on `aarch64`), and passes `CORGOS_EMBEDDED_INITRD` to `corgos/kernel/start/build.rs`. `build/kernel.lds` places `.initrd` inside the read-only `:rodata` `PT_LOAD` segment (strict W^X). At boot, `kernel_start::boot_user` decompresses the gzip stream via `miniz_oxide` directly into contiguous physical pages, validates RFC 1952 IEEE CRC32 and `ISIZE`, and updates `BootInfo` before mapping the archive read-only into `/init`. Optional external `initrd.tar.gz` / `initrd.tar` ESP files remain supported as an override (used by diskless Live ISO media).
+- **Boot `.ini` Resource Limits**: `corgos-boot-<arch>.ini` accepts optional `max_cpus = <N>` and `max_mem_mib = <M>` keys. `boot_loader` caps the physical pages handed to `DefaultPageBitmap` (while keeping upper-half HHDM mapped over full physical RAM for UEFI/ACPI structures), and `kernel_start` clamps online CPUs on both `x86_64` (`INIT`/`SIPI`) and `aarch64` (PSCI `CPU_ON`).
+- **1-CPU and Memory-Cap Verification**:
+  - **KVM (`xps-8930.local`, `x86-64-v3`)**:
+    - `-smp 4 -m 4096M` with `max_cpus = 1`, `max_mem_mib = 512`, `--debug-pt-protect`: booted `1/1` CPU, `512 MiB` RAM, embedded `.initrd` (`665 KiB -> 1720 KiB`, CRC32 ok); `posixtest` 8/8, `stresstest` 4/4, `stresstest --exhaust` 5/5, and `stresstest --disk16 1024` (`752.9 MiB/s`) passed (`pf=0`).
+    - Native `-smp 1 -m 1024M` with `max_mem_mib = 256`: `stresstest --combo` passed (`62,385` context switches, `pf=0`, full RAM reclaim to `233 MiB`).
+  - **ARMv8.4-A (`aarch64` HVF)**: `-smp 4 -m 512M` with `max_cpus = 1`, `max_mem_mib = 256`, `--debug-pt-protect`: booted `1/1` CPU, `256 MiB` RAM, embedded `.initrd` (`729 KiB -> 2550 KiB`, CRC32 ok); `posixtest` 8/8 and `stresstest` 4/4 passed (`pf=0`).
+  - **Bare-Metal `krom-9370` (8T / 16 GiB capped via `max_cpus = 1`, `max_mem_mib = 512`, no standalone `initrd.tar` on ESP)**:
+    - Kernel logged `max_cpus=1 (detected=8 -> active=1), max_mem_mib=512`, `Online CPUs: 1/1 (usable RAM: 512 MiB)`, and `Decompressed embedded .initrd: 665 KiB -> 1720 KiB (CRC32 ok)`.
+    - All 8 hardware daemons (`seriald`, `blkdevd`, `xhcid`, `nvmed`, `vfsd`, `ath10kd`, `netd`, `posixd`) operated on CPU 0 over WD PC SN730 NVMe and QCA6174 5 GHz VHT80 Wi-Fi (`192.168.1.23`).
+    - Results on 1 physical CPU + 512 MiB RAM: `posixtest` 8/8 PASS, `stresstest` 4/4 PASS, 16x16 SN730 NVMe `630.5 MiB/s` (`157.6 W / 472.9 R`), 16x16 HTTPS TLS 1.3 `50.4 MiB/s` (`422.8 Mbps`), 16x16 SCP `-O` `41.83 MiB/s` (`350.9 Mbps`, 16/16 SHA-256), `stresstest --combo` PASS (`190,671` context switches, `219 MiB` burst reclaim, `pf=0`), and post-reboot `e2fsck -fn /dev/nvme0n1p4` = 0 errors.
 
 ## Prior Hardware Verification Retained
 
