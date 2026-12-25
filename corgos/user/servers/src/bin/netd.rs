@@ -295,14 +295,29 @@ fn service_shm_nics(
     if sink.tx_vq.is_some() {
         return;
     }
-    // Check if currently active SHM NIC went link-down.
+    // Check if currently active SHM NIC went link-down, or if a higher-priority NIC
+    // (`eth0` < `wlan0` < `usb0`) came online while the active NIC still has no DHCP lease
+    // (e.g., an unplugged USB Ethernet dongle inside a hub).
     if let Some(cur) = sink.active_shm {
         let still_up = sink.shm_nics[cur]
             .as_ref()
             .is_some_and(|p| p.ring.is_link_up());
-        if !still_up {
+        let higher_ready = !stack.dhcp_configured()
+            && (0..cur).any(|idx| {
+                sink.shm_nics[idx]
+                    .as_ref()
+                    .is_some_and(|p| p.ring.is_link_up() && p.ring.read_mac().is_some())
+            });
+        if !still_up || higher_ready {
             if let Some(p) = sink.shm_nics[cur].as_ref() {
-                uprintln!("[netd] Demand-loaded NIC {} link down", p.name);
+                if !still_up {
+                    uprintln!("[netd] Demand-loaded NIC {} link down", p.name);
+                } else {
+                    uprintln!(
+                        "[netd] Switching from unconfigured {} to higher-priority link-up NIC",
+                        p.name
+                    );
+                }
             }
             sink.active_shm = None;
             *dhcp_logged = false;

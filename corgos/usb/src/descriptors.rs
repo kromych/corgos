@@ -448,6 +448,7 @@ pub fn usb_speed_name(speed_id: u8) -> &'static str {
 
 pub fn usb_class_name(class: u8, subclass: u8, proto: u8) -> &'static str {
     match (class, subclass, proto) {
+        (0x01, _, _) => "Audio",
         (USB_CLASS_MASS_STORAGE, USB_MSC_SUBCLASS_SCSI, USB_MSC_PROTO_BOT) => "MassStorage-SCSI",
         (USB_CLASS_MASS_STORAGE, _, _) => "MassStorage",
         (USB_CLASS_CDC, USB_CDC_SUBCLASS_ECM, _) => "CDC-ECM-NIC",
@@ -455,6 +456,9 @@ pub fn usb_class_name(class: u8, subclass: u8, proto: u8) -> &'static str {
         (USB_CLASS_CDC, _, _) => "CDC",
         (USB_CLASS_HID, _, _) => "HID",
         (USB_CLASS_HUB, _, _) => "Hub",
+        (0x0E, _, _) => "Video",
+        (0xE0, 0x01, 0x01) => "Bluetooth",
+        (0xE0, _, _) => "Wireless",
         (USB_CLASS_VENDOR, _, _) => "Vendor",
         _ => "Device",
     }

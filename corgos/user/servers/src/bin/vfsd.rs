@@ -250,15 +250,26 @@ impl VfsState {
         if !self.has_nvme_blk || self.usb_shm_cap == 0 {
             return None;
         }
+        self.query_blk_proc(SLOT_NVME_EP)
+    }
+
+    fn query_usb_proc(&self) -> Option<String> {
+        if !self.has_usb_blk || self.usb_shm_cap == 0 {
+            return None;
+        }
+        self.query_blk_proc(SLOT_USB_BLK_EP)
+    }
+
+    fn query_blk_proc(&self, ep: CapId) -> Option<String> {
         let mut req = IpcMsg {
             tag: PosixOp::BlkProcInfo as u64,
             ..IpcMsg::default()
         };
         req.caps[0] = self.usb_shm_cap;
         req.cap_count = 1;
-        let rep = ipc_call_resilient(SLOT_NVME_EP, &req).ok()?;
+        let rep = ipc_call_resilient(ep, &req).ok()?;
         let rv = rep.words[0] as i64;
-        if rv <= 0 {
+        if rv < 0 {
             return None;
         }
         let n = (rv as usize).min(VFS_SHM_MAX);
@@ -456,6 +467,12 @@ impl VfsState {
                 ))
             }
             "nvme" => self.query_nvme_proc(),
+            "usb" => self.query_usb_proc().or_else(|| {
+                self.proc_tables
+                    .get("usb")
+                    .and_then(|v| core::str::from_utf8(v).ok())
+                    .map(String::from)
+            }),
             "mounts" => {
                 let mut out = String::new();
                 if let Some(ref fs) = self.ext2 {
@@ -989,6 +1006,9 @@ impl VfsState {
                     ];
                     if self.has_nvme_blk {
                         names.push("nvme");
+                    }
+                    if self.has_usb_blk {
+                        names.push("usb");
                     }
                     for k in self.proc_tables.keys() {
                         if !names.contains(&k.as_str()) {

@@ -30,10 +30,10 @@ use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
 use corgos_servers::{
-    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
-    SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM,
-    SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
+    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ, SLOT_HW_IRQ1,
+    SLOT_HW_REG, SLOT_HW_REG1, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF,
+    SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
     SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
@@ -56,6 +56,7 @@ const MSI_IRQ_CON1: u32 = 131;
 const MSI_IRQ_WIFI: u32 = 132;
 const MSI_IRQ_XHCI: u32 = 133;
 const MSI_IRQ_NVME: u32 = 134;
+const MSI_IRQ_XHCI1: u32 = 135;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -75,7 +76,7 @@ struct DiscoveredHardware {
     rtl8168_dev: Option<DiscoveredPciDev>,
     iwl7265_dev: Option<DiscoveredPciDev>,
     qca6174_dev: Option<DiscoveredPciDev>,
-    xhci_dev: Option<DiscoveredPciDev>,
+    xhci_devs: [Option<DiscoveredPciDev>; 2],
     pci_table: String,
 }
 
@@ -201,7 +202,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         rtl8168_dev: None,
         iwl7265_dev: None,
         qca6174_dev: None,
-        xhci_dev: None,
+        xhci_devs: [None; 2],
         pci_table: String::new(),
     };
 
@@ -353,7 +354,6 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             && d.subclass == PCI_SUBCLASS_USB
             && d.prog_if == PCI_PROGIF_XHCI
             && d.bar_phys[0] != 0
-            && hw.xhci_dev.is_none()
         {
             let dbc_active_bar = if info.serial_kind == corgos_abi::boot::SERIAL_XHCI_DBC {
                 align_down(info.serial_base, 65536)
@@ -368,8 +368,19 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
                     d.func,
                     d.bar_phys[0]
                 );
-            } else {
-                hw.xhci_dev = Some(*d);
+            } else if let Some(slot) = hw.xhci_devs.iter_mut().find(|s| s.is_none()) {
+                uprintln!(
+                    "[init] PCIe {:02x}:{:02x}.{} USB xHCI ({:#06x}:{:#06x}) BAR0={:#x} MSI-X={:#x} MSI={:#x}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.vendor_id,
+                    d.device_id,
+                    d.bar_phys[0],
+                    d.msix_cap_off,
+                    d.msi_cap_off
+                );
+                *slot = Some(*d);
             }
         }
     }
@@ -563,7 +574,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         posix_ep,
         serial1_ep.is_some(),
         hw.pci_table.clone(),
-        hw.xhci_dev.is_some(),
+        hw.xhci_devs[0].is_some(),
         info.arch,
         test_resilience,
     );
@@ -1088,23 +1099,26 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         }
     }
 
-    if let Some(xd) = hw.xhci_dev {
+    if let Some(xd) = hw.xhci_devs[0] {
         let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
         let xhci_cpu = 1 % n_cpus;
-        let xbva = hw.bus_va(xd.bus);
-        let msix_ok = setup_x64_msix_pci(xbva, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
-        let msi_ok = !msix_ok && setup_x64_msi(xbva, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
-        let irq = if msix_ok || msi_ok {
-            MSI_IRQ_XHCI
-        } else {
-            if xbva != 0 {
-                let mut rel = xd;
-                rel.bus = 0;
-                // SAFETY: `xbva` maps the 1 MiB PCIe ECAM window for `xd.bus`.
-                unsafe { pci::enable_pci_bus_master(xbva, &rel) };
+        let setup_xhci_irq = |dev: &DiscoveredPciDev, msi_irq: u32| -> (u32, bool) {
+            let bva = hw.bus_va(dev.bus);
+            let msix_ok = setup_x64_msix_pci(bva, dev, msi_irq, hw.hw_lapic(xhci_cpu));
+            let msi_ok = !msix_ok && setup_x64_msi(bva, dev, msi_irq, hw.hw_lapic(xhci_cpu));
+            if msix_ok || msi_ok {
+                (msi_irq, true)
+            } else {
+                if bva != 0 {
+                    let mut rel = *dev;
+                    rel.bus = 0;
+                    // SAFETY: `bva` maps the 1 MiB PCIe ECAM window for `dev.bus`.
+                    unsafe { pci::enable_pci_bus_master(bva, &rel) };
+                }
+                (pci::resolve_pci_irq(dev.dev, dev.irq_pin, dev.irq_line), false)
             }
-            pci::resolve_pci_irq(xd.dev, xd.irq_pin, xd.irq_line)
         };
+        let (irq, msi_used) = setup_xhci_irq(&xd, MSI_IRQ_XHCI);
         let bar0 = align_down(xd.bar_phys[0], PAGE_SIZE as u64);
         let bar_size = 65536u64;
         let mmio = sys::cap_create(
@@ -1119,16 +1133,46 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let uep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("usb blk ep");
         let vfs_usb =
             sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs usb send");
-        let xhci_cfg = ServerBootConfig {
+        let mut xhci_cfg = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
             target_cpu: xhci_cpu,
             hw_present: 1 | 2,
             bar_phys: bar0,
             bar_size,
-            use_msix: if msix_ok || msi_ok { 1 } else { 0 },
+            use_msix: if msi_used { 1 } else { 0 },
             ..Default::default()
         };
+        let mut xhci_caps = vec![
+            (uep, SLOT_SVC_EP),
+            (mmio, SLOT_HW_REG),
+            (ic, SLOT_HW_IRQ),
+            (vfs_usb, SLOT_VFS_EP),
+            (shm, SLOT_NIC0_SHM),
+            (rx_sig, SLOT_NIC0_RX_NOTIF),
+            (tx_wait, SLOT_NIC0_TX_NOTIF),
+        ];
+        if let Some(xd1) = hw.xhci_devs[1] {
+            let (irq1, msi1_used) = setup_xhci_irq(&xd1, MSI_IRQ_XHCI1);
+            let bar1 = align_down(xd1.bar_phys[0], PAGE_SIZE as u64);
+            let mmio1 = sys::cap_create(
+                CapKind::MmioRegion,
+                CAP_ROOT_CPU_CONTROL as u64,
+                bar1,
+                bar_size,
+            )
+            .expect("mint xhci bar1");
+            let ic1 =
+                sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq1 as u64, 0)
+                    .expect("mint xhci irq1");
+            xhci_cfg.bar1_phys = bar1;
+            xhci_cfg.bar1_size = bar_size;
+            xhci_cfg.irq1_num = irq1;
+            xhci_cfg.use_msix1 = if msi1_used { 1 } else { 0 };
+            xhci_cfg.hw_present |= 4;
+            xhci_caps.push((mmio1, SLOT_HW_REG1));
+            xhci_caps.push((ic1, SLOT_HW_IRQ1));
+        }
         sup.register(
             DaemonSpec {
                 id: DaemonId::Xhci,
@@ -1141,15 +1185,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 id: DaemonId::Xhci,
                 binary: "xhcid",
                 cfg: xhci_cfg,
-                caps: vec![
-                    (uep, SLOT_SVC_EP),
-                    (mmio, SLOT_HW_REG),
-                    (ic, SLOT_HW_IRQ),
-                    (vfs_usb, SLOT_VFS_EP),
-                    (shm, SLOT_NIC0_SHM),
-                    (rx_sig, SLOT_NIC0_RX_NOTIF),
-                    (tx_wait, SLOT_NIC0_TX_NOTIF),
-                ],
+                caps: xhci_caps,
                 has_ramdisk: false,
                 aspace_cap: 0,
                 tid: 0,

@@ -694,3 +694,199 @@ fn test_producer_ring_wraparound_toggles_link_cycle() {
     assert_ne!(link.control & TRB_FLAG_TOGGLE_CYCLE, 0);
     assert_ne!(link.control & TRB_FLAG_CYCLE, 0);
 }
+
+#[test]
+fn test_usb_hub_descriptors_port_status_and_nested_xhci_topology() {
+    use corgos_usb::descriptors::USB_CLASS_HUB;
+    use corgos_usb::hub::{
+        classify_usb_hub, hub_get_descriptor, hub_get_port_status, hub_set_depth,
+        hub_set_port_feature, HubPortStatus, UsbHubDescriptor, HUB_PORT_FEAT_POWER,
+        PORT_CHANGE_RESET, PORT_STAT_CONNECTION, PORT_STAT_ENABLE, PORT_STAT_HIGH_SPEED,
+        PORT_STAT_LOW_SPEED, USB_DESC_HUB, USB_DESC_SS_HUB,
+    };
+    use corgos_usb::xhci_hcd::{SlotTopology, EP_TYPE_INTR_IN};
+
+    // 1. Parse USB 2.0 Hub Descriptor (0x29): 4 ports, TTT = 2 (bits 6:5), 100 ms power-on.
+    let raw_usb2_hub = [9, USB_DESC_HUB, 4, 0x49, 0x00, 50, 100, 0x00, 0xFF];
+    let d2 = UsbHubDescriptor::parse(&raw_usb2_hub, false).expect("parse USB 2.0 hub desc");
+    assert_eq!(d2.num_ports, 4);
+    assert_eq!(d2.power_on_ms, 100);
+    assert_eq!(d2.ttt, 2);
+    assert!(!d2.is_superspeed);
+    assert!(UsbHubDescriptor::parse(&raw_usb2_hub, true).is_none());
+
+    // 2. Parse USB 3.0 SuperSpeed Hub Descriptor (0x2A): 4 ports, 100 ms power-on, TTT = 0.
+    let raw_ss_hub = [12, USB_DESC_SS_HUB, 4, 0x00, 0x00, 50, 0, 0, 0, 0, 0x04, 0x00];
+    let d3 = UsbHubDescriptor::parse(&raw_ss_hub, true).expect("parse SS hub desc");
+    assert_eq!(d3.num_ports, 4);
+    assert_eq!(d3.power_on_ms, 100);
+    assert_eq!(d3.ttt, 0);
+    assert!(d3.is_superspeed);
+
+    // 3. Hub class setup packet encoding checks.
+    assert_eq!({ hub_get_descriptor(false, 16).w_value }, 0x2900);
+    assert_eq!({ hub_get_descriptor(true, 16).w_value }, 0x2A00);
+    assert_eq!(hub_set_depth(1).b_request, 0x0C);
+    assert_eq!({ hub_set_depth(1).w_value }, 1);
+    assert_eq!({ hub_get_port_status(3).w_index }, 3);
+    assert_eq!({ hub_set_port_feature(2, HUB_PORT_FEAT_POWER).w_value }, 8);
+
+    // 4. Port status decoding: bit 9 is LOW_SPEED on USB 2.0 hubs, but PORT_POWER on SS hubs.
+    let st_ss = HubPortStatus::from_bytes(&[
+        (PORT_STAT_CONNECTION | PORT_STAT_ENABLE) as u8,
+        (PORT_STAT_LOW_SPEED >> 8) as u8, // bit 9 = PORT_POWER on USB 3.0 hub
+        PORT_CHANGE_RESET as u8,
+        0,
+    ])
+    .unwrap();
+    assert!(st_ss.connected() && st_ss.enabled() && st_ss.reset_changed());
+    assert_eq!(st_ss.child_speed_id(4), 4, "SS hub bit 9 must not report Low-Speed");
+    assert_eq!(st_ss.child_speed_id(3), 2, "USB 2.0 hub bit 9 reports Low-Speed");
+
+    let st_hs = HubPortStatus {
+        status: PORT_STAT_CONNECTION | PORT_STAT_ENABLE | PORT_STAT_HIGH_SPEED,
+        change: 0,
+    };
+    assert_eq!(st_hs.child_speed_id(3), 3);
+    let st_fs = HubPortStatus {
+        status: PORT_STAT_CONNECTION | PORT_STAT_ENABLE,
+        change: 0,
+    };
+    assert_eq!(st_fs.child_speed_id(3), 1);
+
+    // 5. Multi-TT hub interface classification prefers alt 1 (protocol=2).
+    let mut hub_cfg = vec![
+        9, USB_DESC_CONFIG, 0, 0, 1, 1, 0, 0xE0, 50,
+        // Alt 0: Single-TT (proto 1)
+        9, USB_DESC_INTERFACE, 0, 0, 1, USB_CLASS_HUB, 0, 1, 0,
+        7, USB_DESC_ENDPOINT, 0x81, USB_EP_TYPE_INTERRUPT, 1, 0, 12,
+        // Alt 1: Multi-TT (proto 2)
+        9, USB_DESC_INTERFACE, 0, 1, 1, USB_CLASS_HUB, 0, 2, 0,
+        7, USB_DESC_ENDPOINT, 0x81, USB_EP_TYPE_INTERRUPT, 1, 0, 12,
+    ];
+    let tot = hub_cfg.len() as u16;
+    hub_cfg[2..4].copy_from_slice(&tot.to_le_bytes());
+    let parsed_hub = parse_config_descriptor(&hub_cfg).unwrap();
+    let hub_dev = UsbDeviceDescriptor {
+        b_device_class: USB_CLASS_HUB,
+        b_device_protocol: 2,
+        ..Default::default()
+    };
+    let hm = classify_usb_hub(&hub_dev, &parsed_hub).expect("classify Multi-TT hub");
+    assert_eq!(hm.alt_setting, 1);
+    assert!(hm.is_mtt);
+    assert_eq!(hm.intr_ep_dci, Some(3));
+
+    // 6. Nested 3-tier topology: Root Port 13 -> Hub #1 (slot 2, HS MTT) -> Hub #2 (slot 3, HS) -> Flash (slot 4, HS)
+    //    plus a FS device behind Hub #2 -> TT must point to nearest HS parent (slot 3, port 4).
+    let t_hub1 = SlotTopology::root(13, 3);
+    assert_eq!(t_hub1.port_path_string(), "13");
+    let t_hub2 = t_hub1.child(2, true, 2, 3).expect("tier 1 child");
+    assert_eq!(t_hub2.root_port, 13);
+    assert_eq!(t_hub2.route_string, 0x00002);
+    assert_eq!(t_hub2.hub_depth, 1);
+    assert_eq!(t_hub2.tt_hub_slot_id, 0);
+    assert_eq!(t_hub2.port_path_string(), "13.2");
+
+    let t_flash = t_hub2.child(3, false, 3, 3).expect("tier 2 HS flash");
+    assert_eq!(t_flash.root_port, 13);
+    assert_eq!(t_flash.route_string, 0x00032);
+    assert_eq!(t_flash.hub_depth, 2);
+    assert_eq!(t_flash.tt_hub_slot_id, 0);
+    assert_eq!(t_flash.port_path_string(), "13.2.3");
+
+    let t_fs_child = t_hub2.child(3, false, 4, 1).expect("tier 2 FS child behind HS hub2");
+    assert_eq!(t_fs_child.route_string, 0x00042);
+    assert_eq!(t_fs_child.tt_hub_slot_id, 3);
+    assert_eq!(t_fs_child.tt_port_num, 4);
+    assert!(!t_fs_child.mtt);
+
+    // Tier 5 max depth enforcement: depth 5 cannot spawn depth 6.
+    let mut deep = SlotTopology::root(1, 4);
+    for tier in 1..=5u8 {
+        deep = deep.child(tier + 1, false, tier, 4).expect("depth <= 5");
+    }
+    assert_eq!(deep.hub_depth, 5);
+    assert_eq!(deep.route_string, 0x54321);
+    assert!(deep.child(10, false, 1, 4).is_none());
+
+    // 7. Verify xHCI Input Context Slot DW0/DW1/DW2 for `submit_configure_hub` AND nested `submit_configure_endpoints`.
+    let mmio = MockXhciMmio::new(false, 0, 16);
+    let mut backing = alloc_aligned_dma_backing(48);
+    let mut arena = make_arena(&mut backing, 48);
+    let mut hc = XhciController::init(mmio, &mut arena, |_| {}).unwrap();
+
+    // Address Hub #1 (slot 2) and configure as 4-port Multi-TT HS hub with Interrupt IN DCI=3.
+    hc.submit_address_device_topo(2, t_hub1, &mut arena).unwrap();
+    hc.submit_configure_hub(
+        2,
+        4,
+        true,
+        2,
+        Some(XhciEpConfig {
+            dci: 3,
+            ep_type: EP_TYPE_INTR_IN,
+            max_packet_size: 1,
+            max_burst: 0,
+            interval: 12,
+        }),
+        &mut arena,
+    )
+    .unwrap();
+    // SAFETY: `hc.input_ctx.va` maps a 4 KiB DMA page in `backing`.
+    let (h_dw0, h_dw1, h_dw2, ep3_dw4) = unsafe {
+        let base = hc.input_ctx.va;
+        let stride = hc.ctx_stride;
+        (
+            *((base + stride) as *const u32),
+            *((base + stride + 4) as *const u32),
+            *((base + stride + 8) as *const u32),
+            *((base + 4 * stride + 16) as *const u32),
+        )
+    };
+    assert_ne!(h_dw0 & (1 << 26), 0, "Hub flag must be set");
+    assert_ne!(h_dw0 & (1 << 25), 0, "MTT flag must be set");
+    assert_eq!((h_dw1 >> 24) & 0xFF, 4, "Number of Ports must be 4");
+    assert_eq!((h_dw1 >> 16) & 0xFF, 13, "RootHubPortNumber must be 13");
+    assert_eq!((h_dw2 >> 16) & 0x3, 2, "TTT must be 2");
+    assert_eq!((ep3_dw4 >> 16) & 0xFFFF, 1, "Interrupt Max ESIT Payload Lo must be 1");
+    assert_eq!(ep3_dw4 & 0xFFFF, 1, "Interrupt Average TRB Length must not exceed Max ESIT Payload");
+
+    // Address Tier-3 Flash Drive (slot 4) and configure Bulk IN/OUT; verify Route String 0x00032 is preserved.
+    hc.submit_address_device_topo(4, t_flash, &mut arena).unwrap();
+    hc.submit_configure_endpoints(
+        4,
+        &[
+            XhciEpConfig {
+                dci: 3,
+                ep_type: EP_TYPE_BULK_IN,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+            XhciEpConfig {
+                dci: 4,
+                ep_type: EP_TYPE_BULK_OUT,
+                max_packet_size: 512,
+                max_burst: 0,
+                interval: 0,
+            },
+        ],
+        &mut arena,
+    )
+    .unwrap();
+    // SAFETY: `hc.input_ctx.va` maps a 4 KiB DMA page in `backing`.
+    let (f_dw0, f_dw1, f_dw2) = unsafe {
+        let base = hc.input_ctx.va;
+        let stride = hc.ctx_stride;
+        (
+            *((base + stride) as *const u32),
+            *((base + stride + 4) as *const u32),
+            *((base + stride + 8) as *const u32),
+        )
+    };
+    assert_eq!(f_dw0 & 0x000F_FFFF, 0x00032, "Nested Route String must be preserved in Configure Endpoint");
+    assert_eq!((f_dw0 >> 27) & 0x1F, 4, "ContextEntries must be 4");
+    assert_eq!((f_dw1 >> 16) & 0xFF, 13, "RootHubPortNumber must remain 13");
+    assert_eq!(f_dw2, 0, "HS device must have TT fields = 0");
+}

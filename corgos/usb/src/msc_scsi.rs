@@ -407,7 +407,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         }
 
         let (tur_cb, tur_len) = build_cdb_test_unit_ready();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let csw = self.execute_bot(tur_cb, tur_len, true, None, None)?;
             if csw.status == CSW_STATUS_PASSED {
                 break;

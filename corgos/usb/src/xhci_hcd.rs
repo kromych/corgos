@@ -8,18 +8,21 @@
 //! contexts, scratchpad buffer allocation, 64 KiB physical boundary TRB splitting, and
 //! interrupt-driven Event Ring draining without runtime polling.
 //!
-//! Limitations: manages Interrupter 0 and root-hub ports directly; USB hub tier chaining,
-//! USB streams, and isochronous scheduling are not implemented.
+//! Limitations: manages Interrupter 0 directly; USB bulk streams and isochronous
+//! scheduling are not implemented.
 
 use crate::dbc::{
     ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
     TRB_TYPE_NORMAL, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_TRANSFER_EVENT,
 };
 use crate::descriptors::UsbSetupPacket;
+use crate::hub::MAX_USB_HUB_DEPTH;
 use crate::xhci::{
     find_extended_cap, MmioSpace, CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1,
     CAP_RTSOFF, XHCI_EXT_CAP_LEGACY,
 };
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -103,7 +106,7 @@ pub const EP_TYPE_INTR_IN: u32 = 7;
 /// 256 TRBs per 4 KiB ring page (255 usable + 1 Link TRB for producer rings; 256 for Event Ring).
 pub const PAGE_TRBS: usize = 256;
 pub const DMA_PAGE_SIZE: usize = 4096;
-pub const MAX_ACTIVE_SLOTS: usize = 16;
+pub const MAX_ACTIVE_SLOTS: usize = 32;
 pub const MAX_DCI: usize = 32;
 
 /// Contiguous DMA arena backing page-aligned xHCI rings, contexts, and I/O staging buffers.
@@ -301,11 +304,95 @@ pub struct XhciEpConfig {
     pub interval: u8,
 }
 
-/// Active xHCI slot state (Device Context + per-DCI transfer rings).
+/// USB topology coordinates encoded into an xHCI Slot Context (xHCI 1.2 §6.2.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotTopology {
+    /// 1-based root hub port number at the top of the device tree.
+    pub root_port: u8,
+    /// 20-bit xHCI Route String (4 bits per external hub tier, LSB = tier 1 port).
+    pub route_string: u32,
+    /// Number of external hubs between the root hub and this device (`0..=5`).
+    pub hub_depth: u8,
+    /// xHCI Port Speed ID (`1`=FS, `2`=LS, `3`=HS, `4`=SS, `5`=SSP).
+    pub speed: u8,
+    /// Slot ID of the nearest High-Speed parent hub when this is a FS/LS device behind a HS hub.
+    pub tt_hub_slot_id: u8,
+    /// 1-based downstream port on that High-Speed TT hub (`0` when not behind a HS TT).
+    pub tt_port_num: u8,
+    /// Multi-TT flag (true when behind a High-Speed Multi-TT hub).
+    pub mtt: bool,
+}
+
+impl SlotTopology {
+    pub const fn root(root_port: u8, speed: u8) -> Self {
+        Self {
+            root_port,
+            route_string: 0,
+            hub_depth: 0,
+            speed,
+            tt_hub_slot_id: 0,
+            tt_port_num: 0,
+            mtt: false,
+        }
+    }
+
+    /// Derive the xHCI Slot Context topology for a child attached to `child_port` (`1..=15`)
+    /// of the hub at `self` (`parent_slot_id`, `parent_is_mtt`).
+    pub const fn child(
+        &self,
+        parent_slot_id: u8,
+        parent_is_mtt: bool,
+        child_port: u8,
+        child_speed: u8,
+    ) -> Option<Self> {
+        if self.hub_depth >= MAX_USB_HUB_DEPTH || child_port == 0 || child_port > 15 {
+            return None;
+        }
+        let route_string =
+            self.route_string | (((child_port & 0xF) as u32) << ((self.hub_depth as u32) * 4));
+        let (tt_hub_slot_id, tt_port_num, mtt) = if child_speed == 1 || child_speed == 2 {
+            if self.speed == 3 {
+                (parent_slot_id, child_port, parent_is_mtt)
+            } else if self.tt_hub_slot_id != 0 {
+                (self.tt_hub_slot_id, self.tt_port_num, self.mtt)
+            } else {
+                (0, 0, false)
+            }
+        } else {
+            (0, 0, false)
+        };
+        Some(Self {
+            root_port: self.root_port,
+            route_string,
+            hub_depth: self.hub_depth + 1,
+            speed: child_speed,
+            tt_hub_slot_id,
+            tt_port_num,
+            mtt,
+        })
+    }
+
+    /// Format dotted USB port path (`"5"`, `"13.2"`, `"13.2.1"`).
+    pub fn port_path_string(&self) -> String {
+        let mut s = format!("{}", self.root_port);
+        for tier in 0..self.hub_depth {
+            let p = ((self.route_string >> ((tier as u32) * 4)) & 0xF) as u8;
+            s.push_str(&format!(".{p}"));
+        }
+        s
+    }
+}
+
+/// Active xHCI slot state (Device Context, topology, hub attributes, and per-DCI transfer rings).
 pub struct SlotState {
     pub active: bool,
     pub port_id: u8,
     pub speed: u8,
+    pub topo: SlotTopology,
+    pub is_hub: bool,
+    pub hub_num_ports: u8,
+    pub hub_mtt: bool,
+    pub hub_ttt: u8,
     pub ep0_mps: u16,
     pub dev_ctx: DmaSlice,
     pub rings: [Option<ProducerRing>; MAX_DCI],
@@ -317,6 +404,11 @@ impl SlotState {
             active: false,
             port_id: 0,
             speed: 0,
+            topo: SlotTopology::default(),
+            is_hub: false,
+            hub_num_ports: 0,
+            hub_mtt: false,
+            hub_ttt: 0,
             ep0_mps: 8,
             dev_ctx: DmaSlice::default(),
             rings: [None; MAX_DCI],
@@ -529,6 +621,17 @@ impl<M: MmioSpace> XhciController<M> {
             .write32(self.op_base + OP_PORTSC_BASE + ((port_id as usize) - 1) * 0x10, val);
     }
 
+    /// Ensure `PORTSC.PP = 1` (Port Power) is asserted on every root port without clearing
+    /// `PED` or asserting a port reset.
+    pub fn power_on_root_ports(&self) {
+        for port in 1..=self.max_ports {
+            let psc = self.read_portsc(port);
+            if (psc & PORTSC_PP) == 0 {
+                self.write_portsc(port, PORTSC_PP);
+            }
+        }
+    }
+
     /// Clear RW1C port change bits while preserving `PP` and avoiding unintended `PED` disable.
     pub fn clear_port_changes(&self, port_id: u8) {
         let cur = self.read_portsc(port_id);
@@ -629,6 +732,23 @@ impl<M: MmioSpace> XhciController<M> {
         })
     }
 
+    /// Submit `Disable Slot` and clear local bookkeeping for `slot_id`.
+    pub fn submit_disable_slot(&mut self, slot_id: u8) -> u64 {
+        let sid = slot_id as usize;
+        if sid > 0 && sid < self.slots.len() {
+            self.slots[sid] = SlotState::empty();
+            // SAFETY: `sid <= MAX_ACTIVE_SLOTS < 512` fits inside the 4 KiB `dcbaa` page.
+            unsafe {
+                write_volatile((self.dcbaa.va + sid * 8) as *mut u64, 0u64);
+            }
+        }
+        self.submit_command(Trb {
+            param: 0,
+            status: 0,
+            control: (TRB_TYPE_DISABLE_SLOT << 10) | ((slot_id as u32) << 24),
+        })
+    }
+
     pub fn submit_noop_cmd(&mut self) -> u64 {
         self.submit_command(Trb {
             param: 0,
@@ -656,8 +776,33 @@ impl<M: MmioSpace> XhciController<M> {
         }
     }
 
-    /// Prepare Device Context + EP0 Transfer Ring for `slot_id`, populate Input Context,
-    /// and submit `Address Device` (`BSR=0`) command.
+    fn write_slot_ctx(&self, sid: usize, context_entries: u8) {
+        let s = &self.slots[sid];
+        let t = s.topo;
+        let mut dw0 = (t.route_string & 0x000F_FFFF)
+            | (((t.speed as u32) & 0xF) << 20)
+            | (((context_entries as u32) & 0x1F) << 27);
+        if t.mtt || (s.is_hub && s.hub_mtt) {
+            dw0 |= 1 << 25; // MTT
+        }
+        if s.is_hub {
+            dw0 |= 1 << 26; // Hub
+        }
+        let mut dw1 = (t.root_port as u32) << 16;
+        if s.is_hub {
+            dw1 |= (s.hub_num_ports as u32) << 24;
+        }
+        let mut dw2 = (t.tt_hub_slot_id as u32) | ((t.tt_port_num as u32) << 8);
+        if s.is_hub && t.speed == 3 {
+            dw2 |= ((s.hub_ttt as u32) & 0x3) << 16;
+        }
+        self.write_ctx_dw(1, 0, dw0);
+        self.write_ctx_dw(1, 1, dw1);
+        self.write_ctx_dw(1, 2, dw2);
+    }
+
+    /// Prepare Device Context + EP0 Transfer Ring for a root-hub device on `port_id` and
+    /// submit `Address Device` (`BSR=0`).
     pub fn submit_address_device(
         &mut self,
         slot_id: u8,
@@ -665,14 +810,25 @@ impl<M: MmioSpace> XhciController<M> {
         speed: u8,
         arena: &mut DmaArena,
     ) -> Result<u64, i32> {
+        self.submit_address_device_topo(slot_id, SlotTopology::root(port_id, speed), arena)
+    }
+
+    /// Prepare Device Context + EP0 Transfer Ring for a device at arbitrary hub topology `topo`
+    /// (root port or nested behind up to 5 external hubs) and submit `Address Device` (`BSR=0`).
+    pub fn submit_address_device_topo(
+        &mut self,
+        slot_id: u8,
+        topo: SlotTopology,
+        arena: &mut DmaArena,
+    ) -> Result<u64, i32> {
         let sid = slot_id as usize;
-        if sid == 0 || sid >= self.slots.len() {
+        if sid == 0 || sid >= self.slots.len() || topo.root_port == 0 {
             return Err(-22);
         }
         let dev_ctx = arena.alloc_pages(1).ok_or(-12)?;
         let ep0_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
         let ep0_ring = ProducerRing::init(ep0_ring_slice);
-        let ep0_mps = Self::default_ep0_mps(speed);
+        let ep0_mps = Self::default_ep0_mps(topo.speed);
 
         // Register Device Context physical address in DCBAA[slot_id].
         // SAFETY: `sid <= MAX_ACTIVE_SLOTS < 512` fits inside the 4 KiB `dcbaa` page.
@@ -682,8 +838,13 @@ impl<M: MmioSpace> XhciController<M> {
 
         self.slots[sid] = SlotState {
             active: true,
-            port_id,
-            speed,
+            port_id: topo.root_port,
+            speed: topo.speed,
+            topo,
+            is_hub: false,
+            hub_num_ports: 0,
+            hub_mtt: false,
+            hub_ttt: 0,
             ep0_mps,
             dev_ctx,
             rings: [None; MAX_DCI],
@@ -693,9 +854,7 @@ impl<M: MmioSpace> XhciController<M> {
         // Populate Input Control Context (Add Slot bit 0 + EP0 bit 1), Slot Context, and EP0 Context.
         self.clear_input_ctx();
         self.write_ctx_dw(0, 1, (1 << 0) | (1 << 1)); // Add Context Flags: A0 | A1
-        // Slot Context (index 1): ContextEntries=1, Speed, RootHubPortNumber
-        self.write_ctx_dw(1, 0, ((speed as u32) << 20) | (1u32 << 27));
-        self.write_ctx_dw(1, 1, (port_id as u32) << 16);
+        self.write_slot_ctx(sid, 1);
         // EP0 Context (index 2, DCI=1): CErr=3, EPType=Control(4), MPS, TRDeq|DCS=1, AvgTRBLen=8
         self.write_ctx_dw(
             2,
@@ -731,7 +890,9 @@ impl<M: MmioSpace> XhciController<M> {
             1,
             (3 << 1) | (EP_TYPE_CONTROL << 3) | ((new_mps as u32) << 16),
         );
-        let deq = ep0_ring.pa | 1;
+        let deq = ep0_ring.pa
+            + (ep0_ring.enq * core::mem::size_of::<Trb>()) as u64
+            + if ep0_ring.cycle { 1 } else { 0 };
         self.write_ctx_dw(2, 2, deq as u32);
         self.write_ctx_dw(2, 3, (deq >> 32) as u32);
         self.write_ctx_dw(2, 4, 8);
@@ -742,6 +903,41 @@ impl<M: MmioSpace> XhciController<M> {
             status: 0,
             control: (TRB_TYPE_EVALUATE_CTX << 10) | ((slot_id as u32) << 24),
         }))
+    }
+
+    /// Mark `slot_id` as an xHCI Hub (`Hub=1`, `Number of Ports`, `MTT`, `TTT`) and configure
+    /// its status Interrupt IN endpoint (if provided) before addressing downstream children.
+    pub fn submit_configure_hub(
+        &mut self,
+        slot_id: u8,
+        num_ports: u8,
+        mtt: bool,
+        ttt: u8,
+        intr_ep: Option<XhciEpConfig>,
+        arena: &mut DmaArena,
+    ) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() || !self.slots[sid].active || num_ports == 0 {
+            return Err(-22);
+        }
+        self.slots[sid].is_hub = true;
+        self.slots[sid].hub_num_ports = num_ports.min(15);
+        self.slots[sid].hub_mtt = mtt;
+        self.slots[sid].hub_ttt = ttt & 0x3;
+
+        if let Some(ep) = intr_ep {
+            self.submit_configure_endpoints(slot_id, &[ep], arena)
+        } else {
+            self.clear_input_ctx();
+            self.write_ctx_dw(0, 1, 1 << 0); // Add Slot Context only
+            self.write_slot_ctx(sid, 1);
+            fence(Ordering::Release);
+            Ok(self.submit_command(Trb {
+                param: self.input_ctx.pa,
+                status: 0,
+                control: (TRB_TYPE_EVALUATE_CTX << 10) | ((slot_id as u32) << 24),
+            }))
+        }
     }
 
     /// Allocate Transfer Rings and submit `Configure Endpoint` for one or more Bulk/Interrupt endpoints.
@@ -755,7 +951,6 @@ impl<M: MmioSpace> XhciController<M> {
         if sid == 0 || sid >= self.slots.len() || !self.slots[sid].active || eps.is_empty() {
             return Err(-22);
         }
-        let port_id = self.slots[sid].port_id;
         let speed = self.slots[sid].speed;
         let mut add_flags: u32 = 1 << 0; // Slot Context
         let mut max_dci: u8 = 1;
@@ -775,12 +970,14 @@ impl<M: MmioSpace> XhciController<M> {
             add_flags |= 1u32 << dci;
 
             let ctx_idx = 1 + dci;
-            let interval_val: u32 = if ep.ep_type == EP_TYPE_INTR_IN || ep.ep_type == EP_TYPE_INTR_OUT
-            {
+            let is_intr = ep.ep_type == EP_TYPE_INTR_IN || ep.ep_type == EP_TYPE_INTR_OUT;
+            let interval_val: u32 = if is_intr {
                 if speed >= 3 {
-                    (ep.interval.saturating_sub(1).min(15)) as u32
+                    ep.interval.clamp(1, 16).saturating_sub(1) as u32
                 } else {
-                    6
+                    // FS/LS bInterval is in ms; xHCI encodes floor(log2(bInterval * 8)) in [3..=10].
+                    let uframes = (ep.interval.max(1) as u32).saturating_mul(8);
+                    (31 - uframes.leading_zeros()).clamp(3, 10)
                 }
             } else {
                 0
@@ -797,14 +994,26 @@ impl<M: MmioSpace> XhciController<M> {
             let deq = ring.pa | 1;
             self.write_ctx_dw(ctx_idx, 2, deq as u32);
             self.write_ctx_dw(ctx_idx, 3, (deq >> 32) as u32);
-            let avg_len = (ep.max_packet_size as u32).clamp(8, 3072);
-            self.write_ctx_dw(ctx_idx, 4, avg_len);
+            let max_esit_lo = if is_intr {
+                let payload = (ep.max_packet_size as u32)
+                    .saturating_mul((ep.max_burst as u32) + 1)
+                    .min(0xFFFF);
+                payload << 16
+            } else {
+                0
+            };
+            let avg_len = if is_intr {
+                // xHCI §6.2.3.6: Interrupt Average TRB Length must not exceed Max ESIT Payload.
+                (ep.max_packet_size as u32).clamp(1, 3072)
+            } else {
+                (ep.max_packet_size as u32).clamp(8, 3072)
+            };
+            self.write_ctx_dw(ctx_idx, 4, avg_len | max_esit_lo);
         }
 
-        // Input Control Context + updated Slot Context (`ContextEntries = max_dci`).
+        // Input Control Context + updated Slot Context preserving full hub/route/TT topology.
         self.write_ctx_dw(0, 1, add_flags);
-        self.write_ctx_dw(1, 0, ((speed as u32) << 20) | ((max_dci as u32) << 27));
-        self.write_ctx_dw(1, 1, (port_id as u32) << 16);
+        self.write_slot_ctx(sid, max_dci);
 
         fence(Ordering::Release);
         Ok(self.submit_command(Trb {

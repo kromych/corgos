@@ -54,6 +54,9 @@ pub const SLOT_USB_BLK_EP: CapId = 31;
 pub const SLOT_READY_NOTIF: CapId = 32;
 /// Block IPC endpoint for PCIe NVMe storage (`vfsd` -> `nvmed`).
 pub const SLOT_NVME_EP: CapId = 33;
+/// Secondary hardware MMIO and IRQ slots (e.g., second PCIe xHCI controller in `xhcid`).
+pub const SLOT_HW_REG1: CapId = 34;
+pub const SLOT_HW_IRQ1: CapId = 35;
 
 /// Notify root `/init` that this daemon finished startup and is ready to serve dependents.
 pub fn signal_daemon_ready() {
@@ -106,6 +109,10 @@ pub struct ServerBootConfig {
     pub netconsole_ip: u32,
     pub netconsole_port: u16,
     pub _netconsole_pad: u16,
+    pub bar1_phys: u64,
+    pub bar1_size: u64,
+    pub irq1_num: u32,
+    pub use_msix1: u32,
 }
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;

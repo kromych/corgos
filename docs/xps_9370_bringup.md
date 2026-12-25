@@ -113,6 +113,19 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
     - All 8 hardware daemons (`seriald`, `blkdevd`, `xhcid`, `nvmed`, `vfsd`, `ath10kd`, `netd`, `posixd`) operated on CPU 0 over WD PC SN730 NVMe and QCA6174 5 GHz VHT80 Wi-Fi (`192.168.1.23`).
     - Results on 1 physical CPU + 512 MiB RAM: `posixtest` 8/8 PASS, `stresstest` 4/4 PASS, 16x16 SN730 NVMe `630.5 MiB/s` (`157.6 W / 472.9 R`), 16x16 HTTPS TLS 1.3 `50.4 MiB/s` (`422.8 Mbps`), 16x16 SCP `-O` `41.83 MiB/s` (`350.9 Mbps`, 16/16 SHA-256), `stresstest --combo` PASS (`190,671` context switches, `219 MiB` burst reclaim, `pf=0`), and post-reboot `e2fsck -fn /dev/nvme0n1p4` = 0 errors.
 
+## Nested USB 2.0/3.2 External Hubs and Live `/proc/usb` (`lsusb`)
+
+- **Root Causes Fixed**:
+  - Real Intel Sunrise Point-LP xHCI (`00:14.0`, `8086:9d2f`) root ports require ~250 ms after `HCRST` + `PORTSC.PP` before asserting `PORTSC.CCS`; `xhcid` previously scanned root ports ~1 ms after reset, ignored runtime `PortChange` events, and published `/proc/usb` once via a 150 ms startup race.
+  - `xhci_hcd` and `xhcid` lacked USB Hub Class (`0x09`) cascading (`USB_DESC_HUB` `0x29` / `USB_DESC_SS_HUB` `0x2A`, `SET_HUB_DEPTH`, xHCI Hub Slot Context `Hub`/`MTT`/`TTT`/`Number of Ports`, 20-bit `Route String`, High-Speed Transaction Translator slot/port inheritance, and spec-compliant Interrupt endpoint `Interval` + `Average TRB Length <= Max ESIT Payload`).
+  - `init` now passes up to two PCIe xHCI controllers (`SLOT_HW_REG1`/`SLOT_HW_IRQ1`), `vfsd` serves `/proc/usb` live via `PosixOp::BlkProcInfo` on demand (and lists `usb` in `/proc`), and `netd` promotes higher-priority link-up NICs (`eth0`/`wlan0`) over an unconfigured `usb0` dongle without carrier.
+- **Bare-Metal `krom-9370` Verification (`00:14.0`, 2-tier nested USB 3.2 + USB 2.1 hubs)**:
+  - `lsusb` enumerated all 8 attached devices across both root-hub speeds:
+    - `05e3:0626` `[5000M]` GenesysLogic USB3.1 Hub (`[port 13]`) -> `0bda:0411` `[5000M]` Generic USB3.2 Hub (`[port 13.1]`) -> `0bda:8153` `[5000M]` Realtek USB LAN (`[port 13.1.2]`, `CDC-ECM-NIC`) and `090c:1000` `[5000M]` Samsung Flash Drive (`[port 13.1.4]`, `MassStorage-SCSI`).
+    - `05e3:0610` `[480M]` GenesysLogic USB2.1 Hub (`[port 1]`) -> `0bda:5411` `[480M]` Generic USB2.1 Hub (`[port 1.1]`), plus `0bda:58f4` (`[port 5]`, `Video`) and `0489:e0a2` (`[port 7]`, `Bluetooth`).
+  - `lsblk` listed `usb0` (`29.8G`, `/dev/usb0`); read-only `dd if=/dev/usb0 bs=512 count=4` matched Linux `/dev/sda` SHA-256 (`64d8c018...91b3df`) bit-for-bit.
+  - `netd` switched from unconfigured `usb0` (`standby`) to `wlan0` (`192.168.1.23`, DHCPv4 + SNTP + 4/4 ICMP replies to `192.168.1.42`); post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
+
 ## Prior Hardware Verification Retained
 
 - **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).
