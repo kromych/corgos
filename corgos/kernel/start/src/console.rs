@@ -233,6 +233,15 @@ pub fn fb_tty_size() -> Option<(usize, usize)> {
     sz
 }
 
+/// Suspend or resume kernel GOP framebuffer console painting when `gfxd` owns scanout.
+pub fn set_fb_tty_suspended(suspended: bool) {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    crate::fbcon::set_suspended(suspended);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+}
+
 #[allow(dead_code)]
 pub fn mark_handed_off() {
     SERIAL_HANDED_OFF.store(true, Ordering::Release);

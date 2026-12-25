@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod ext2;
+pub mod input_ring;
 pub mod jail_mgr;
 pub mod linux_jail;
 pub mod nic_ring;
@@ -57,6 +58,15 @@ pub const SLOT_NVME_EP: CapId = 33;
 /// Secondary hardware MMIO and IRQ slots (e.g., second PCIe xHCI controller in `xhcid`).
 pub const SLOT_HW_REG1: CapId = 34;
 pub const SLOT_HW_IRQ1: CapId = 35;
+/// Wayland-style display/compositor IPC endpoint (`gfxd`).
+pub const SLOT_GFX_EP: CapId = 36;
+/// Lock-free shared-memory hardware input ring (`seriald`/`xhcid` -> `gfxd`).
+pub const SLOT_INPUT_SHM: CapId = 37;
+pub const SLOT_INPUT_NOTIF: CapId = 38;
+/// PS/2 AUX mouse IRQ (`IRQ 12`) routed to `seriald`.
+pub const SLOT_AUX_IRQ: CapId = 39;
+/// UEFI GOP linear framebuffer MMIO capability for `gfxd` scanout.
+pub const SLOT_FB_MMIO: CapId = 40;
 
 /// Notify root `/init` that this daemon finished startup and is ready to serve dependents.
 pub fn signal_daemon_ready() {

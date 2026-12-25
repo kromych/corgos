@@ -157,6 +157,21 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - **KVM (`xps-8930.local`, two nested USB hubs + `usb-storage`)**: 25 consecutive `lsusb` calls completed in `0.12s` (`4.8 ms/call`); live QEMU `device_add` and `device_del` behind hub tier 2 were detected via Hub Interrupt IN; `Ctrl+C` terminated `cat ; echo SHOULD_NOT_RUN` (without running the chained `echo`), `dd if=/dev/zero bs=4096 < /dev/null | cat > /dev/null`, and `sh -c "cat"` with zero leaked processes while leaving background `cat /dev/zero > /dev/null &` alive.
   - **Bare-Metal `krom-9370` (Intel PCH xHCI `00:14.0`, 11 real devices across 4 nested USB 3.2/2.1 hubs)**: 25 consecutive `lsusb` calls plus `lsblk`, `dmesg`, `sync`, and `reboot --save-log` completed in `187 ms` (`2.572s -> 2.759s` boot uptime) with identical 11-device output across all 25 runs, zero EP0 errors, and post-boot `e2fsck -fn /dev/nvme0n1p4` exit code `0`.
 
+## Intel UHD 620 (Gen9.5) 2D Graphics Driver & Wayland Desktop
+
+- **Hardware**: PCI `00:02.0` Intel Kaby Lake-R GT2 UHD Graphics 620 (`8086:5917`, rev 07), BAR0 `0xdb000000` (16 MiB `GTTMMADR`), BAR2 `0x50000000` (256 MiB `GMADR`), MSI cap `0xac`, 4K eDP `3840x2160` landscape panel (`scale = 2` HiDPI -> `1920x1080` logical desktop).
+- **Driver & Compositor (`gfxd` + `corgos/gfx`)**:
+  - Preserves UEFI-trained eDP link, DPLL, CDCLK, and backlight (no GPU reset).
+  - Probes active display Pipe A via `PLANE_CTL_1A` (`0x70180` bit 31) and `PLANE_SIZE_1A` (`0x70190`), accommodating eDP where `TRANS_EDP_CONF` (`0x7F008`) is active while `PIPE_A_CONF` (`0x70008`) reads `0`.
+  - Enables Display Engine VBlank MSI on `MSI_IRQ_GFX = 136` (`MASTER_IRQ` `0x44200`, `DE_PIPE_A_IMR/IIR/IER` `0x44404..0x4440C`).
+  - Maps 4 physically contiguous uncached DMA pages (16 KiB) into BAR0 GGTT (`0x800000`) for a 2x HiDPI 64x64 ARGB8888 hardware cursor plane (`CUR_CTL`/`CUR_BASE`/`CUR_POS`), and presents dirty rectangles via 64-bit aligned volatile 2x2 scaling writes to BAR2 VRAM.
+  - Exposes Wayland-style capability IPC on `CAP_GFX_ENDPOINT = 7` (`wl_shm` Frame buffers, `wl_surface` atomic damage+commit, `wl_seat` notification-driven PS/2 keyboard/AUX mouse + USB HID input, `wl_data_device` global clipboard) and `/proc/gfx`.
+- **Bare-Metal Verification (`9370-intel-gen9`)**:
+  - `[gfxd] Intel UHD 620 (KBL-R) (8086:5917) pipe=A phys=3840x2160 logical=1920x1080 scale=2 rot=0 hw_cursor=yes vblank_irq=yes`
+  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 151 -> 290`) and hardware frame counter (`pipe_frmcount: 699 -> 1084`).
+  - `/bin/desktop --smoke --frames 15`: `PASS logical=1920x1080 phys=3840x2160 scale=2 rot=0 gpu=UHD620 2x frames=15 clipboard=ok file_copy_paste=ok net=wlan0:10.0.2.15`.
+  - Post-reboot `e2fsck -fn /dev/nvme0n1p4` exited `0`, `BootOrder: 0003,0001,0004` preserved.
+
 ## Prior Hardware Verification Retained
 
 - **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).

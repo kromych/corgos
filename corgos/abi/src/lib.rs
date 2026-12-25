@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod elf64;
 pub mod fbcon;
 pub mod fbcon_glyphs;
+pub mod input;
 pub mod ipc;
 pub mod jail;
 pub mod perf;

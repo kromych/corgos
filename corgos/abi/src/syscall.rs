@@ -142,5 +142,10 @@ pub struct SysInfo {
     pub netconsole_port: u16,
     pub _netconsole_pad: u16,
     pub boot_flags: u32,
-    pub _flags_pad: u32,
+    pub fb_rotation: u32,
+    pub fb_phys: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_stride: u32,
+    pub fb_pixel_format: u32,
 }

@@ -68,6 +68,8 @@ pub struct BootLoaderConfig {
     pub max_mem_mib: Option<usize>,
     /// Mirror kernel and daemon logs to hardware serial/framebuffer in addition to the in-memory ring.
     pub console_log: bool,
+    /// Display rotation (`FB_ROTATE_AUTO`, `0`, `90`, `180`, `270`).
+    pub display_rotate: u32,
 }
 
 impl Default for BootLoaderConfig {
@@ -91,6 +93,7 @@ impl Default for BootLoaderConfig {
             max_cpus: None,
             max_mem_mib: None,
             console_log: false,
+            display_rotate: corgos_abi::boot::FB_ROTATE_AUTO,
         }
     }
 }

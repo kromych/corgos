@@ -1,0 +1,1195 @@
+//! Wayland desktop shell state machine: top bar telemetry, Program Start menu,
+//! File Explorer with Wayland clipboard Copy/Cut/Paste, Text Pad, Terminal Runner,
+//! and System Monitor (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+pub mod render;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use corgos_abi::input::{
+    InputEvent, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS, KEY_DELETE, KEY_DOWN,
+    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_PGDN, KEY_PGUP, KEY_UP, MOUSE_BTN_LEFT,
+};
+
+use crate::blit::Rect;
+use crate::wayland::{CLIP_MIME_FILE_COPY, CLIP_MIME_FILE_CUT, CLIP_MIME_NONE, CLIP_MIME_TEXT};
+
+pub const TOP_BAR_H: i32 = 34;
+pub const TITLE_BAR_H: i32 = 28;
+pub const START_BTN_W: i32 = 96;
+pub const START_MENU_W: i32 = 236;
+pub const START_ITEM_H: i32 = 32;
+pub const EXPLORER_SIDEBAR_W: i32 = 128;
+pub const EXPLORER_TOOLBAR_H: i32 = 30;
+pub const EXPLORER_ROW_H: i32 = 22;
+pub const EXPLORER_STATUS_H: i32 = 24;
+
+pub const PLACES: &[(&str, &str)] = &[
+    ("Root /", "/"),
+    ("Apps /bin", "/bin"),
+    ("Config /etc", "/etc"),
+    ("Proc /proc", "/proc"),
+    ("Temp /tmp", "/tmp"),
+    ("Home /root", "/root"),
+];
+
+pub const TERM_PRESETS: &[(&str, &str)] = &[
+    ("uname", "uname -a"),
+    ("gfx", "cat /proc/gfx"),
+    ("lsusb", "lsusb"),
+    ("lspci", "lspci"),
+    ("ip", "ip addr"),
+    ("free", "free"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartItemKind {
+    OpenFiles,
+    OpenTextPad,
+    OpenTerminal,
+    OpenSysMon,
+    LaunchScreensaver,
+    LaunchBtop,
+    ExitToConsole,
+    Reboot,
+    Poweroff,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StartMenuItem {
+    pub kind: StartItemKind,
+    pub label: &'static str,
+    pub badge: &'static str,
+}
+
+pub const START_MENU_ITEMS: &[StartMenuItem] = &[
+    StartMenuItem {
+        kind: StartItemKind::OpenFiles,
+        label: "File Explorer",
+        badge: "DIR",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenTextPad,
+        label: "Text Pad",
+        badge: "TXT",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenTerminal,
+        label: "Terminal / Run",
+        badge: "SH ",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenSysMon,
+        label: "System Monitor",
+        badge: "MON",
+    },
+    StartMenuItem {
+        kind: StartItemKind::LaunchScreensaver,
+        label: "Matrix Corgi Saver",
+        badge: "GFX",
+    },
+    StartMenuItem {
+        kind: StartItemKind::LaunchBtop,
+        label: "btop Console",
+        badge: "TOP",
+    },
+    StartMenuItem {
+        kind: StartItemKind::ExitToConsole,
+        label: "Exit to Console",
+        badge: "TTY",
+    },
+    StartMenuItem {
+        kind: StartItemKind::Reboot,
+        label: "Reboot System",
+        badge: "RST",
+    },
+    StartMenuItem {
+        kind: StartItemKind::Poweroff,
+        label: "Power Off",
+        badge: "PWR",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    FileExplorer,
+    TextPad,
+    Terminal,
+    SystemMonitor,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowFrame {
+    pub kind: WindowKind,
+    pub title: String,
+    pub rect: Rect,
+    pub open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_exec: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DesktopMetrics {
+    pub utc_time: String,
+    pub utc_date: String,
+    pub cpu_pct: u8,
+    pub cpu_history: Vec<u8>,
+    pub per_cpu: Vec<u8>,
+    pub cpus_online: u32,
+    pub mem_used_mib: u64,
+    pub mem_total_mib: u64,
+    pub io_read_kib_s: u64,
+    pub io_write_kib_s: u64,
+    pub io_history: Vec<u8>,
+    pub io_read_ops: u64,
+    pub io_write_ops: u64,
+    pub blk_label: String,
+    pub net_up: bool,
+    pub net_iface: String,
+    pub net_ip: String,
+    pub net_rx_kib_s: u64,
+    pub net_tx_kib_s: u64,
+    pub net_history: Vec<u8>,
+    pub gpu_badge: String,
+    pub gfx_proc: String,
+}
+
+impl DesktopMetrics {
+    pub fn push_history(&mut self, cpu: u8, io_pct: u8, net_pct: u8) {
+        push_ring_u8(&mut self.cpu_history, cpu.min(100), 32);
+        push_ring_u8(&mut self.io_history, io_pct.min(100), 32);
+        push_ring_u8(&mut self.net_history, net_pct.min(100), 32);
+    }
+}
+
+fn push_ring_u8(buf: &mut Vec<u8>, val: u8, cap: usize) {
+    if buf.len() >= cap {
+        buf.remove(0);
+    }
+    buf.push(val);
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardView {
+    pub mime: u32,
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+impl ClipboardView {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.data).unwrap_or("")
+    }
+
+    pub fn badge_label(&self) -> Option<&'static str> {
+        match self.mime {
+            CLIP_MIME_TEXT if !self.data.is_empty() => Some("CLIP:TXT"),
+            CLIP_MIME_FILE_COPY if !self.data.is_empty() => Some("CLIP:CPY"),
+            CLIP_MIME_FILE_CUT if !self.data.is_empty() => Some("CLIP:CUT"),
+            _ => None,
+        }
+    }
+}
+
+/// Side-effect requests returned to `/bin/desktop` for POSIX VFS / Wayland IPC execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopAction {
+    ListDir(String),
+    OpenFile(String),
+    SaveFile { path: String, data: Vec<u8> },
+    CopyFile { src: String, dst_dir: String, is_cut: bool },
+    MakeDir(String),
+    DeletePath(String),
+    RunCommand(String),
+    LaunchConsoleApp(String),
+    ClipboardSet { mime: u32, data: Vec<u8> },
+    ExitToConsole,
+    Reboot,
+    Poweroff,
+}
+
+pub struct ExplorerState {
+    pub cwd: String,
+    pub entries: Vec<FileEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub status_msg: String,
+    pub new_dir_seq: u32,
+    last_click_idx: Option<usize>,
+    last_click_ms: u64,
+}
+
+impl ExplorerState {
+    fn new() -> Self {
+        Self {
+            cwd: String::from("/"),
+            entries: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            status_msg: String::from("Ready"),
+            new_dir_seq: 1,
+            last_click_idx: None,
+            last_click_ms: 0,
+        }
+    }
+
+    pub fn selected_path(&self) -> Option<String> {
+        let e = self.entries.get(self.selected)?;
+        Some(join_path(&self.cwd, &e.name))
+    }
+
+    pub fn set_entries(&mut self, cwd: String, mut entries: Vec<FileEntry>) {
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        self.cwd = cwd;
+        self.entries = entries;
+        if self.selected >= self.entries.len() {
+            self.selected = self.entries.len().saturating_sub(1);
+        }
+        self.scroll = 0;
+    }
+}
+
+pub struct TextPadState {
+    pub path: String,
+    pub text: String,
+    pub dirty: bool,
+    pub status_msg: String,
+}
+
+impl TextPadState {
+    fn new() -> Self {
+        Self {
+            path: String::from("/tmp/notes.txt"),
+            text: String::from(
+                "CorgOS Wayland Text Pad\n\nUse Ctrl+C to copy to the Wayland clipboard\nand Ctrl+V to paste across windows.\n",
+            ),
+            dirty: false,
+            status_msg: String::from("Ready (Ctrl+C Copy, Ctrl+V Paste, Ctrl+S Save)"),
+        }
+    }
+}
+
+pub struct TerminalState {
+    pub cmd_input: String,
+    pub output_lines: Vec<String>,
+    pub status_msg: String,
+}
+
+impl TerminalState {
+    fn new() -> Self {
+        Self {
+            cmd_input: String::new(),
+            output_lines: vec![
+                String::from("CorgOS Program Runner — type a command or click a preset."),
+                String::from("Example: uname -a, lsusb, lspci, cat /proc/gfx, ip addr"),
+            ],
+            status_msg: String::from("Enter to run, Ctrl+C to copy output"),
+        }
+    }
+
+    pub fn set_output(&mut self, cmd: &str, out: &str) {
+        self.output_lines.clear();
+        self.output_lines.push(format!("$ {cmd}"));
+        for line in out.lines().take(60) {
+            self.output_lines.push(String::from(line));
+        }
+        if self.output_lines.len() == 1 {
+            self.output_lines.push(String::from("(no output)"));
+        }
+        self.status_msg = format!("Ran: {cmd}");
+    }
+}
+
+pub struct DesktopShell {
+    pub width: i32,
+    pub height: i32,
+    pub windows: Vec<WindowFrame>,
+    pub start_menu_open: bool,
+    pub start_hover: usize,
+    pub explorer: ExplorerState,
+    pub textpad: TextPadState,
+    pub terminal: TerminalState,
+    pub metrics: DesktopMetrics,
+    pub clipboard: ClipboardView,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub prev_buttons: u8,
+    drag_win: Option<(WindowKind, i32, i32)>,
+    pub needs_redraw: bool,
+}
+
+impl DesktopShell {
+    pub fn new(width: i32, height: i32) -> Self {
+        let w = width.max(640);
+        let h = height.max(480);
+        let pad = 16;
+        let avail_h = h - TOP_BAR_H - pad * 2;
+        let exp_w = ((w * 56) / 100).clamp(520, 1020);
+        let exp_h = avail_h.clamp(380, 740);
+        let mon_x = pad + exp_w + pad;
+        let mon_w = (w - mon_x - pad).clamp(360, 760);
+        let mon_h = ((avail_h * 52) / 100).clamp(260, 420);
+        let term_y = TOP_BAR_H + pad + mon_h + pad;
+        let term_h = (h - term_y - pad).clamp(220, 340);
+
+        let windows = vec![
+            WindowFrame {
+                kind: WindowKind::TextPad,
+                title: String::from("Text Pad"),
+                rect: Rect::new(pad + 64, TOP_BAR_H + pad + 44, 620.min(w - 100), 420.min(avail_h - 40)),
+                open: false,
+            },
+            WindowFrame {
+                kind: WindowKind::Terminal,
+                title: String::from("Terminal / Runner"),
+                rect: Rect::new(mon_x.min(w - 400), term_y.min(h - 240), mon_w, term_h),
+                open: h >= 680,
+            },
+            WindowFrame {
+                kind: WindowKind::SystemMonitor,
+                title: String::from("System Monitor"),
+                rect: Rect::new(mon_x.min(w - 380), TOP_BAR_H + pad, mon_w, mon_h),
+                open: true,
+            },
+            WindowFrame {
+                kind: WindowKind::FileExplorer,
+                title: String::from("File Explorer"),
+                rect: Rect::new(pad, TOP_BAR_H + pad, exp_w, exp_h),
+                open: true,
+            },
+        ];
+
+        let mut metrics = DesktopMetrics {
+            utc_time: String::from("--:--:--"),
+            utc_date: String::from("----/--/--"),
+            blk_label: String::from("blk0"),
+            net_iface: String::from("net0"),
+            net_ip: String::from("offline"),
+            gpu_badge: String::from("GOP"),
+            ..DesktopMetrics::default()
+        };
+        for _ in 0..16 {
+            metrics.push_history(0, 0, 0);
+        }
+
+        Self {
+            width: w,
+            height: h,
+            windows,
+            start_menu_open: false,
+            start_hover: 0,
+            explorer: ExplorerState::new(),
+            textpad: TextPadState::new(),
+            terminal: TerminalState::new(),
+            metrics,
+            clipboard: ClipboardView::default(),
+            pointer_x: w / 2,
+            pointer_y: h / 2,
+            prev_buttons: 0,
+            drag_win: None,
+            needs_redraw: true,
+        }
+    }
+
+    pub fn focused_window(&self) -> Option<WindowKind> {
+        self.windows.iter().rev().find(|w| w.open).map(|w| w.kind)
+    }
+
+    pub fn focus_or_open(&mut self, kind: WindowKind) {
+        if let Some(pos) = self.windows.iter().position(|w| w.kind == kind) {
+            let mut win = self.windows.remove(pos);
+            win.open = true;
+            self.windows.push(win);
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn close_window(&mut self, kind: WindowKind) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
+            w.open = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn start_menu_rect(&self) -> Rect {
+        Rect::new(
+            6,
+            TOP_BAR_H + 4,
+            START_MENU_W,
+            (START_MENU_ITEMS.len() as i32) * START_ITEM_H + 12,
+        )
+    }
+
+    /// Process one `wl_seat` hardware input event at monotonic time `now_ms`,
+    /// returning any filesystem, process, or Wayland clipboard actions to perform.
+    pub fn handle_input(&mut self, ev: InputEvent, now_ms: u64) -> Vec<DesktopAction> {
+        let mut actions = Vec::new();
+        match ev.kind {
+            INPUT_MOUSE_MOVE => {
+                self.pointer_x = (ev.dx as i32).clamp(0, self.width - 1);
+                self.pointer_y = (ev.dy as i32).clamp(0, self.height - 1);
+                let buttons = ev.flags;
+                let left_down = (buttons & MOUSE_BTN_LEFT) != 0;
+                let left_pressed = left_down && (self.prev_buttons & MOUSE_BTN_LEFT) == 0;
+                let left_released = !left_down && (self.prev_buttons & MOUSE_BTN_LEFT) != 0;
+                self.prev_buttons = buttons;
+
+                if left_released {
+                    self.drag_win = None;
+                }
+                if let Some((kind, ox, oy)) = self.drag_win {
+                    if left_down {
+                        if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
+                            let nx = (self.pointer_x - ox).clamp(-w.rect.w + 80, self.width - 80);
+                            let ny = (self.pointer_y - oy).clamp(TOP_BAR_H, self.height - 40);
+                            if w.rect.x != nx || w.rect.y != ny {
+                                w.rect.x = nx;
+                                w.rect.y = ny;
+                                self.needs_redraw = true;
+                            }
+                        }
+                        return actions;
+                    }
+                }
+                if self.start_menu_open {
+                    let mr = self.start_menu_rect();
+                    if mr.contains(self.pointer_x, self.pointer_y) {
+                        let idx = ((self.pointer_y - mr.y - 6) / START_ITEM_H)
+                            .clamp(0, START_MENU_ITEMS.len() as i32 - 1)
+                            as usize;
+                        if self.start_hover != idx {
+                            self.start_hover = idx;
+                            self.needs_redraw = true;
+                        }
+                    }
+                }
+                if left_pressed {
+                    self.handle_left_click(self.pointer_x, self.pointer_y, now_ms, &mut actions);
+                }
+            }
+            INPUT_MOUSE_SCROLL => {
+                if self.focused_window() == Some(WindowKind::FileExplorer) {
+                    if ev.dy > 0 {
+                        self.explorer.scroll = self.explorer.scroll.saturating_sub(2);
+                    } else if ev.dy < 0 && self.explorer.scroll + 2 < self.explorer.entries.len() {
+                        self.explorer.scroll += 2;
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+            INPUT_KEY if ev.is_pressed() => {
+                self.handle_key(ev, &mut actions);
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    fn handle_left_click(&mut self, x: i32, y: i32, now_ms: u64, actions: &mut Vec<DesktopAction>) {
+        // 1. Top bar: Start button and taskbar window pills.
+        if y < TOP_BAR_H {
+            if x < START_BTN_W + 8 {
+                self.start_menu_open = !self.start_menu_open;
+                self.needs_redraw = true;
+                return;
+            }
+            self.start_menu_open = false;
+            let pills = [
+                (WindowKind::FileExplorer, 112, 74),
+                (WindowKind::TextPad, 190, 74),
+                (WindowKind::Terminal, 268, 66),
+                (WindowKind::SystemMonitor, 338, 74),
+            ];
+            for (kind, px, pw) in pills {
+                if x >= px && x < px + pw {
+                    self.focus_or_open(kind);
+                    return;
+                }
+            }
+            self.needs_redraw = true;
+            return;
+        }
+
+        // 2. Open Start Menu dropdown.
+        if self.start_menu_open {
+            let mr = self.start_menu_rect();
+            if mr.contains(x, y) {
+                let idx = ((y - mr.y - 6) / START_ITEM_H)
+                    .clamp(0, START_MENU_ITEMS.len() as i32 - 1) as usize;
+                self.start_menu_open = false;
+                self.activate_start_item(START_MENU_ITEMS[idx].kind, actions);
+                self.needs_redraw = true;
+                return;
+            }
+            self.start_menu_open = false;
+            self.needs_redraw = true;
+        }
+
+        // 3. Topmost open window under pointer.
+        let hit_pos = self
+            .windows
+            .iter()
+            .rposition(|w| w.open && w.rect.contains(x, y));
+        let Some(pos) = hit_pos else {
+            return;
+        };
+        let kind = self.windows[pos].kind;
+        let rect = self.windows[pos].rect;
+        if pos + 1 < self.windows.len() {
+            let win = self.windows.remove(pos);
+            self.windows.push(win);
+        }
+        self.needs_redraw = true;
+
+        // Titlebar close button `[X]` or drag start.
+        if y < rect.y + TITLE_BAR_H {
+            let close_rect = Rect::new(rect.x2() - 28, rect.y + 4, 22, 20);
+            if close_rect.contains(x, y) {
+                self.close_window(kind);
+            } else {
+                self.drag_win = Some((kind, x - rect.x, y - rect.y));
+            }
+            return;
+        }
+
+        match kind {
+            WindowKind::FileExplorer => self.click_explorer(rect, x, y, now_ms, actions),
+            WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
+            WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
+            WindowKind::SystemMonitor => {}
+        }
+    }
+
+    fn click_explorer(
+        &mut self,
+        rect: Rect,
+        x: i32,
+        y: i32,
+        now_ms: u64,
+        actions: &mut Vec<DesktopAction>,
+    ) {
+        let body_y = rect.y + TITLE_BAR_H;
+        // Toolbar strip: Up, Home, Copy, Cut, Paste, NewDir, Del, Open.
+        if y >= body_y && y < body_y + EXPLORER_TOOLBAR_H {
+            let btns = [
+                ("Up", 46),
+                ("Home", 54),
+                ("Copy", 54),
+                ("Cut", 46),
+                ("Paste", 60),
+                ("Mkdir", 60),
+                ("Del", 46),
+                ("Open", 54),
+            ];
+            let mut bx = rect.x + 8;
+            for (name, bw) in btns {
+                if x >= bx && x < bx + bw {
+                    match name {
+                        "Up" => {
+                            let p = parent_path(&self.explorer.cwd);
+                            actions.push(DesktopAction::ListDir(p));
+                        }
+                        "Home" => actions.push(DesktopAction::ListDir(String::from("/"))),
+                        "Copy" => self.explorer_copy(false, actions),
+                        "Cut" => self.explorer_copy(true, actions),
+                        "Paste" => self.explorer_paste(actions),
+                        "Mkdir" => self.explorer_mkdir(actions),
+                        "Del" => self.explorer_delete(actions),
+                        "Open" => self.explorer_open_selected(actions),
+                        _ => {}
+                    }
+                    return;
+                }
+                bx += bw + 6;
+            }
+            return;
+        }
+
+        let content_y = body_y + EXPLORER_TOOLBAR_H + 22; // below breadcrumb bar
+        let content_y2 = rect.y2() - EXPLORER_STATUS_H;
+        if y < content_y || y >= content_y2 {
+            return;
+        }
+
+        // Left Places sidebar.
+        if x < rect.x + EXPLORER_SIDEBAR_W {
+            let idx = ((y - content_y) / 26) as usize;
+            if let Some((_, path)) = PLACES.get(idx) {
+                actions.push(DesktopAction::ListDir(String::from(*path)));
+            }
+            return;
+        }
+
+        // Main file list rows.
+        let row = ((y - content_y) / EXPLORER_ROW_H) as usize;
+        let idx = self.explorer.scroll + row;
+        if idx < self.explorer.entries.len() {
+            let is_double = self.explorer.last_click_idx == Some(idx)
+                && now_ms.saturating_sub(self.explorer.last_click_ms) <= 450;
+            self.explorer.selected = idx;
+            self.explorer.last_click_idx = Some(idx);
+            self.explorer.last_click_ms = now_ms;
+            if is_double {
+                self.explorer_open_selected(actions);
+            }
+        }
+    }
+
+    fn click_textpad(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
+        let tb_y = rect.y + TITLE_BAR_H;
+        if y < tb_y || y >= tb_y + 28 {
+            return;
+        }
+        let btns = [("Copy", 56), ("Paste", 60), ("Save", 56), ("Clear", 60)];
+        let mut bx = rect.x + 8;
+        for (name, bw) in btns {
+            if x >= bx && x < bx + bw {
+                match name {
+                    "Copy" => {
+                        let bytes = self.textpad.text.as_bytes().to_vec();
+                        self.textpad.status_msg = format!("Copied {} B to clipboard", bytes.len());
+                        actions.push(DesktopAction::ClipboardSet {
+                            mime: CLIP_MIME_TEXT,
+                            data: bytes,
+                        });
+                    }
+                    "Paste" => self.textpad_paste(),
+                    "Save" => {
+                        self.textpad.dirty = false;
+                        self.textpad.status_msg = format!("Saved {}", self.textpad.path);
+                        actions.push(DesktopAction::SaveFile {
+                            path: self.textpad.path.clone(),
+                            data: self.textpad.text.as_bytes().to_vec(),
+                        });
+                    }
+                    "Clear" => {
+                        self.textpad.text.clear();
+                        self.textpad.dirty = true;
+                        self.textpad.status_msg = String::from("Cleared");
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            bx += bw + 6;
+        }
+    }
+
+    fn click_terminal(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
+        let tb_y = rect.y + TITLE_BAR_H;
+        if y >= tb_y && y < tb_y + 28 {
+            let mut bx = rect.x + 8;
+            for &(label, cmd) in TERM_PRESETS {
+                let bw = (label.len() as i32) * 8 + 14;
+                if x >= bx && x < bx + bw {
+                    self.terminal.cmd_input = String::from(cmd);
+                    actions.push(DesktopAction::RunCommand(String::from(cmd)));
+                    return;
+                }
+                bx += bw + 5;
+            }
+            // Copy output button at right side of preset bar.
+            if x >= rect.x2() - 64 && x < rect.x2() - 8 {
+                let joined = self.terminal.output_lines.join("\n");
+                self.terminal.status_msg = format!("Copied {} B output", joined.len());
+                actions.push(DesktopAction::ClipboardSet {
+                    mime: CLIP_MIME_TEXT,
+                    data: joined.into_bytes(),
+                });
+            }
+            return;
+        }
+        // Run button on bottom command line.
+        let bar_y = rect.y2() - 30;
+        if y >= bar_y && x >= rect.x2() - 60 {
+            let cmd = self.terminal.cmd_input.trim();
+            if !cmd.is_empty() {
+                actions.push(DesktopAction::RunCommand(String::from(cmd)));
+            }
+        }
+    }
+
+    fn handle_key(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        self.needs_redraw = true;
+        if ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'q') {
+            actions.push(DesktopAction::ExitToConsole);
+            return;
+        }
+        if ev.code == KEY_F1 || (ev.alt() && ev.ascii() == b' ') {
+            self.start_menu_open = !self.start_menu_open;
+            return;
+        }
+        if ev.code == KEY_F2 || (ev.alt() && ev.ascii() == b'\t') {
+            self.cycle_window();
+            return;
+        }
+        if self.start_menu_open {
+            match ev.code {
+                KEY_ESC => self.start_menu_open = false,
+                KEY_UP => {
+                    self.start_hover = if self.start_hover == 0 {
+                        START_MENU_ITEMS.len() - 1
+                    } else {
+                        self.start_hover - 1
+                    };
+                }
+                KEY_DOWN => {
+                    self.start_hover = (self.start_hover + 1) % START_MENU_ITEMS.len();
+                }
+                KEY_ENTER => {
+                    self.start_menu_open = false;
+                    self.activate_start_item(START_MENU_ITEMS[self.start_hover].kind, actions);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match self.focused_window() {
+            Some(WindowKind::FileExplorer) => self.key_explorer(ev, actions),
+            Some(WindowKind::TextPad) => self.key_textpad(ev, actions),
+            Some(WindowKind::Terminal) => self.key_terminal(ev, actions),
+            _ => {}
+        }
+    }
+
+    fn key_explorer(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        if ev.ctrl() {
+            match ev.ascii().to_ascii_lowercase() {
+                b'c' => self.explorer_copy(false, actions),
+                b'x' => self.explorer_copy(true, actions),
+                b'v' => self.explorer_paste(actions),
+                b'n' => self.explorer_mkdir(actions),
+                _ => {}
+            }
+            return;
+        }
+        match ev.code {
+            KEY_UP => {
+                if self.explorer.selected > 0 {
+                    self.explorer.selected -= 1;
+                    if self.explorer.selected < self.explorer.scroll {
+                        self.explorer.scroll = self.explorer.selected;
+                    }
+                }
+            }
+            KEY_DOWN => {
+                if self.explorer.selected + 1 < self.explorer.entries.len() {
+                    self.explorer.selected += 1;
+                    let vis = self.explorer_visible_rows();
+                    if self.explorer.selected >= self.explorer.scroll + vis {
+                        self.explorer.scroll = self.explorer.selected + 1 - vis;
+                    }
+                }
+            }
+            KEY_PGUP => {
+                self.explorer.selected = self.explorer.selected.saturating_sub(10);
+                self.explorer.scroll = self.explorer.scroll.min(self.explorer.selected);
+            }
+            KEY_PGDN => {
+                let max_i = self.explorer.entries.len().saturating_sub(1);
+                self.explorer.selected = (self.explorer.selected + 10).min(max_i);
+                let vis = self.explorer_visible_rows();
+                if self.explorer.selected >= self.explorer.scroll + vis {
+                    self.explorer.scroll = self.explorer.selected + 1 - vis;
+                }
+            }
+            KEY_ENTER => self.explorer_open_selected(actions),
+            KEY_BS => {
+                let p = parent_path(&self.explorer.cwd);
+                actions.push(DesktopAction::ListDir(p));
+            }
+            KEY_DELETE => self.explorer_delete(actions),
+            _ => {}
+        }
+    }
+
+    fn key_textpad(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        if ev.ctrl() {
+            match ev.ascii().to_ascii_lowercase() {
+                b'c' => {
+                    let bytes = self.textpad.text.as_bytes().to_vec();
+                    self.textpad.status_msg = format!("Copied {} B to clipboard", bytes.len());
+                    actions.push(DesktopAction::ClipboardSet {
+                        mime: CLIP_MIME_TEXT,
+                        data: bytes,
+                    });
+                }
+                b'v' => self.textpad_paste(),
+                b's' => {
+                    self.textpad.dirty = false;
+                    self.textpad.status_msg = format!("Saved {}", self.textpad.path);
+                    actions.push(DesktopAction::SaveFile {
+                        path: self.textpad.path.clone(),
+                        data: self.textpad.text.as_bytes().to_vec(),
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+        match ev.code {
+            KEY_BS => {
+                self.textpad.text.pop();
+                self.textpad.dirty = true;
+            }
+            KEY_ENTER => {
+                self.textpad.text.push('\n');
+                self.textpad.dirty = true;
+            }
+            _ => {
+                let ch = ev.ascii();
+                if (0x20..=0x7E).contains(&ch) && self.textpad.text.len() < 16384 {
+                    self.textpad.text.push(ch as char);
+                    self.textpad.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn key_terminal(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        if ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'c') {
+            let joined = self.terminal.output_lines.join("\n");
+            actions.push(DesktopAction::ClipboardSet {
+                mime: CLIP_MIME_TEXT,
+                data: joined.into_bytes(),
+            });
+            return;
+        }
+        match ev.code {
+            KEY_BS => {
+                self.terminal.cmd_input.pop();
+            }
+            KEY_ENTER => {
+                let cmd = self.terminal.cmd_input.trim();
+                if !cmd.is_empty() {
+                    actions.push(DesktopAction::RunCommand(String::from(cmd)));
+                }
+            }
+            _ => {
+                let ch = ev.ascii();
+                if (0x20..=0x7E).contains(&ch) && self.terminal.cmd_input.len() < 120 {
+                    self.terminal.cmd_input.push(ch as char);
+                }
+            }
+        }
+    }
+
+    fn cycle_window(&mut self) {
+        if let Some(pos) = self.windows.iter().position(|w| w.open) {
+            let w = self.windows.remove(pos);
+            self.windows.push(w);
+        }
+    }
+
+    fn explorer_visible_rows(&self) -> usize {
+        let h = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::FileExplorer)
+            .map_or(300, |w| w.rect.h);
+        let usable = (h - TITLE_BAR_H - EXPLORER_TOOLBAR_H - 22 - EXPLORER_STATUS_H).max(44);
+        (usable / EXPLORER_ROW_H).max(1) as usize
+    }
+
+    fn explorer_copy(&mut self, is_cut: bool, actions: &mut Vec<DesktopAction>) {
+        let Some(path) = self.explorer.selected_path() else {
+            return;
+        };
+        let mime = if is_cut {
+            CLIP_MIME_FILE_CUT
+        } else {
+            CLIP_MIME_FILE_COPY
+        };
+        self.explorer.status_msg = format!(
+            "{}: {path}",
+            if is_cut { "Cut" } else { "Copied" }
+        );
+        actions.push(DesktopAction::ClipboardSet {
+            mime,
+            data: path.into_bytes(),
+        });
+    }
+
+    fn explorer_paste(&mut self, actions: &mut Vec<DesktopAction>) {
+        let mime = self.clipboard.mime;
+        if mime == CLIP_MIME_FILE_COPY || mime == CLIP_MIME_FILE_CUT {
+            let src = String::from(self.clipboard.as_str());
+            if !src.is_empty() {
+                self.explorer.status_msg = format!("Pasting {src} -> {}", self.explorer.cwd);
+                actions.push(DesktopAction::CopyFile {
+                    src,
+                    dst_dir: self.explorer.cwd.clone(),
+                    is_cut: mime == CLIP_MIME_FILE_CUT,
+                });
+            }
+        } else if mime == CLIP_MIME_TEXT && !self.clipboard.data.is_empty() {
+            let dst = join_path(&self.explorer.cwd, "pasted.txt");
+            self.explorer.status_msg = format!("Pasted text to {dst}");
+            actions.push(DesktopAction::SaveFile {
+                path: dst,
+                data: self.clipboard.data.clone(),
+            });
+        } else {
+            self.explorer.status_msg = String::from("Clipboard empty");
+        }
+    }
+
+    fn explorer_mkdir(&mut self, actions: &mut Vec<DesktopAction>) {
+        let name = format!("folder_{}", self.explorer.new_dir_seq);
+        self.explorer.new_dir_seq += 1;
+        let path = join_path(&self.explorer.cwd, &name);
+        self.explorer.status_msg = format!("Create {path}");
+        actions.push(DesktopAction::MakeDir(path));
+    }
+
+    fn explorer_delete(&mut self, actions: &mut Vec<DesktopAction>) {
+        let Some(path) = self.explorer.selected_path() else {
+            return;
+        };
+        self.explorer.status_msg = format!("Delete {path}");
+        actions.push(DesktopAction::DeletePath(path));
+    }
+
+    fn explorer_open_selected(&mut self, actions: &mut Vec<DesktopAction>) {
+        let Some(entry) = self.explorer.entries.get(self.explorer.selected).cloned() else {
+            return;
+        };
+        let path = join_path(&self.explorer.cwd, &entry.name);
+        if entry.is_dir {
+            actions.push(DesktopAction::ListDir(path));
+        } else if entry.is_exec || self.explorer.cwd == "/bin" {
+            self.focus_or_open(WindowKind::Terminal);
+            self.terminal.cmd_input = path.clone();
+            actions.push(DesktopAction::RunCommand(path));
+        } else {
+            self.focus_or_open(WindowKind::TextPad);
+            self.textpad.path = path.clone();
+            actions.push(DesktopAction::OpenFile(path));
+        }
+    }
+
+    fn textpad_paste(&mut self) {
+        if self.clipboard.mime != CLIP_MIME_NONE && !self.clipboard.data.is_empty() {
+            let s = self.clipboard.as_str();
+            if self.textpad.text.len() + s.len() <= 16384 {
+                self.textpad.text.push_str(s);
+                self.textpad.dirty = true;
+                self.textpad.status_msg = format!("Pasted {} B from clipboard", s.len());
+            }
+        } else {
+            self.textpad.status_msg = String::from("Clipboard empty");
+        }
+    }
+
+    fn activate_start_item(&mut self, kind: StartItemKind, actions: &mut Vec<DesktopAction>) {
+        match kind {
+            StartItemKind::OpenFiles => self.focus_or_open(WindowKind::FileExplorer),
+            StartItemKind::OpenTextPad => self.focus_or_open(WindowKind::TextPad),
+            StartItemKind::OpenTerminal => self.focus_or_open(WindowKind::Terminal),
+            StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
+            StartItemKind::LaunchScreensaver => {
+                actions.push(DesktopAction::LaunchConsoleApp(String::from("/bin/screensaver")));
+            }
+            StartItemKind::LaunchBtop => {
+                actions.push(DesktopAction::LaunchConsoleApp(String::from("/bin/btop")));
+            }
+            StartItemKind::ExitToConsole => actions.push(DesktopAction::ExitToConsole),
+            StartItemKind::Reboot => actions.push(DesktopAction::Reboot),
+            StartItemKind::Poweroff => actions.push(DesktopAction::Poweroff),
+        }
+    }
+}
+
+pub fn join_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
+pub fn parent_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::from("/");
+    }
+    match trimmed.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(idx) => String::from(&trimmed[..idx]),
+    }
+}
+
+pub fn format_size_short(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{}.{} K", bytes / 1024, (bytes % 1024) * 10 / 1024)
+    } else {
+        format!(
+            "{}.{} M",
+            bytes / (1024 * 1024),
+            (bytes % (1024 * 1024)) * 10 / (1024 * 1024)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blit::Canvas;
+    use corgos_abi::input::KEY_MOD_CTRL;
+
+    #[test]
+    fn test_desktop_explorer_copy_paste_and_start_menu() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.explorer.set_entries(
+            String::from("/etc"),
+            vec![
+                FileEntry {
+                    name: String::from("hosts"),
+                    is_dir: false,
+                    is_exec: false,
+                    size: 128,
+                },
+                FileEntry {
+                    name: String::from("bin"),
+                    is_dir: true,
+                    is_exec: false,
+                    size: 0,
+                },
+            ],
+        );
+        // Sorted dirs first: index 0 = "bin", index 1 = "hosts".
+        assert_eq!(sh.explorer.entries[0].name, "bin");
+        assert_eq!(sh.explorer.entries[1].name, "hosts");
+
+        // Down arrow selects "hosts", Ctrl+C copies path to Wayland clipboard.
+        let _ = sh.handle_input(InputEvent::key(KEY_DOWN, 0, 0, true), 100);
+        let acts = sh.handle_input(InputEvent::key(b'c' as u16, b'c', KEY_MOD_CTRL, true), 120);
+        assert_eq!(
+            acts,
+            vec![DesktopAction::ClipboardSet {
+                mime: CLIP_MIME_FILE_COPY,
+                data: b"/etc/hosts".to_vec(),
+            }]
+        );
+
+        // Simulate Wayland clipboard sync and paste into /tmp.
+        sh.clipboard.mime = CLIP_MIME_FILE_COPY;
+        sh.clipboard.data = b"/etc/hosts".to_vec();
+        sh.explorer.cwd = String::from("/tmp");
+        let paste_acts =
+            sh.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 150);
+        assert_eq!(
+            paste_acts,
+            vec![DesktopAction::CopyFile {
+                src: String::from("/etc/hosts"),
+                dst_dir: String::from("/tmp"),
+                is_cut: false,
+            }]
+        );
+
+        // Click Start button opens launcher menu; pressing F1 toggles back.
+        let _ = sh.handle_input(InputEvent::mouse_move(20, 14, MOUSE_BTN_LEFT), 200);
+        assert!(sh.start_menu_open);
+        let _ = sh.handle_input(InputEvent::key(KEY_F1, 0, 0, true), 250);
+        assert!(!sh.start_menu_open);
+    }
+
+    #[test]
+    fn test_desktop_render_1920x1080_and_1280x720() {
+        use crate::blit::{blit_logical_to_phys, draw_cursor_sw, DisplayGeometry, PixelOrder, Rotation};
+
+        let sample_entries = vec![
+            FileEntry { name: String::from("bin"), is_dir: true, is_exec: false, size: 0 },
+            FileEntry { name: String::from("etc"), is_dir: true, is_exec: false, size: 0 },
+            FileEntry { name: String::from("proc"), is_dir: true, is_exec: false, size: 0 },
+            FileEntry { name: String::from("tmp"), is_dir: true, is_exec: false, size: 0 },
+            FileEntry { name: String::from("desktop"), is_dir: false, is_exec: true, size: 421_888 },
+            FileEntry { name: String::from("btop"), is_dir: false, is_exec: true, size: 289_408 },
+            FileEntry { name: String::from("screensaver"), is_dir: false, is_exec: true, size: 196_608 },
+            FileEntry { name: String::from("wifi.conf"), is_dir: false, is_exec: false, size: 94 },
+            FileEntry { name: String::from("hosts"), is_dir: false, is_exec: false, size: 256 },
+        ];
+
+        for (tag, w, h, gpu, iface, ip, rot) in [
+            ("xps9370_1080p", 1920usize, 1080usize, "UHD620 2x", "wlan0", "192.168.1.32", Rotation::Deg0),
+            ("gpd_720p_cw90", 1280usize, 720usize, "UHD600 CW90", "wlan0", "192.168.1.44", Rotation::Cw90),
+        ] {
+            let mut sh = DesktopShell::new(w as i32, h as i32);
+            sh.explorer.set_entries(String::from("/"), sample_entries.clone());
+            sh.explorer.selected = 4;
+            sh.explorer.status_msg = String::from("Copied: /etc/hosts");
+            sh.clipboard.mime = CLIP_MIME_FILE_COPY;
+            sh.clipboard.data = b"/etc/hosts".to_vec();
+            sh.start_menu_open = tag == "xps9370_1080p";
+            sh.metrics.utc_time = String::from("22:45:10");
+            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.cpu_pct = 27;
+            sh.metrics.cpus_online = if w == 1920 { 8 } else { 4 };
+            sh.metrics.mem_used_mib = 412;
+            sh.metrics.mem_total_mib = if w == 1920 { 16384 } else { 8192 };
+            sh.metrics.io_read_kib_s = 640;
+            sh.metrics.io_write_kib_s = 128;
+            sh.metrics.blk_label = String::from(if w == 1920 { "nvme0n1" } else { "sda4" });
+            sh.metrics.net_up = true;
+            sh.metrics.net_iface = String::from(iface);
+            sh.metrics.net_ip = String::from(ip);
+            sh.metrics.net_rx_kib_s = 820;
+            sh.metrics.net_tx_kib_s = 140;
+            sh.metrics.gpu_badge = String::from(gpu);
+            for sample in [12u8, 18, 25, 42, 35, 29, 22, 31, 48, 37, 27] {
+                sh.metrics.push_history(sample, sample / 2 + 10, sample);
+            }
+            sh.terminal.set_output(
+                "cat /proc/gfx",
+                if w == 1920 {
+                    "driver: intel_gen9\ndevice: Intel UHD 620 (KBL-R) (8086:5917)\npipe: A  phys: 3840x2160  logical: 1920x1080 scale=2"
+                } else {
+                    "driver: intel_gen9\ndevice: Intel UHD 600 (GLK) (8086:3185)\npipe: A  phys: 720x1280  logical: 1280x720 rot=CW90"
+                },
+            );
+
+            let mut buf = vec![0u32; w * h];
+            {
+                let mut canvas = Canvas::new(&mut buf, w, h);
+                render::render_desktop(&sh, &mut canvas);
+                draw_cursor_sw(&mut canvas, w as i32 / 2 - 40, h as i32 / 2 - 20);
+            }
+            assert_ne!(buf[10], 0);
+            assert_ne!(buf[(h / 2) * w + (w / 2)], 0);
+
+            // Also verify GPD MicroPC CW90 physical 720x1280 blit roundtrip.
+            if rot == Rotation::Cw90 {
+                let geom = DisplayGeometry::new(720, 1280, 720, Rotation::Cw90, PixelOrder::Bgrx);
+                let mut phys = vec![0u32; 720 * 1280];
+                blit_logical_to_phys(&buf, &mut phys, &geom, geom.logical_bounds());
+                assert_eq!(phys[719], buf[0] & 0x00FF_FFFF);
+                assert_eq!(phys[1279 * 720], buf[719 * 1280 + 1279] & 0x00FF_FFFF);
+            }
+
+            if let Ok(dir) = std::env::var("CORGOS_PREVIEW_DIR") {
+                let ppm_path = format!("{dir}/{tag}.ppm");
+                let mut ppm = Vec::with_capacity(32 + w * h * 3);
+                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                for &px in &buf {
+                    ppm.push(((px >> 16) & 0xFF) as u8);
+                    ppm.push(((px >> 8) & 0xFF) as u8);
+                    ppm.push((px & 0xFF) as u8);
+                }
+                std::fs::write(&ppm_path, &ppm).expect("write preview ppm");
+            }
+        }
+    }
+}

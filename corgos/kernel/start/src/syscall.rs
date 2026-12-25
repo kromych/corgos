@@ -304,7 +304,7 @@ impl Drop for ContigFrameGuard {
 }
 
 fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64) -> Result<u64, SysError> {
-    if pages == 0 || pages > 1024 {
+    if pages == 0 || pages > 4096 {
         return Err(SysError::InvalidArg);
     }
     let frame_guard = ContigFrameGuard {
@@ -663,6 +663,12 @@ fn sys_console_log(
                 .map_or(0u64, |(c, r)| ((c as u64) << 16) | ((r as u64) & 0xFFFF));
             Ok(packed)
         }
+        6 => {
+            // Suspend (`a2 != 0`) or resume (`a2 == 0`) kernel GOP framebuffer console painting
+            // when userspace `gfxd` claims or releases the display scanout.
+            console::set_fb_tty_suspended(a2 != 0);
+            Ok(0)
+        }
         _ => Err(SysError::InvalidArg),
     }
 }
@@ -788,7 +794,12 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
         netconsole_port: bi.netconsole_port,
         _netconsole_pad: 0,
         boot_flags: bi.boot_flags,
-        _flags_pad: 0,
+        fb_rotation: bi.fb_rotation,
+        fb_phys: bi.fb_phys,
+        fb_width: bi.fb_width,
+        fb_height: bi.fb_height,
+        fb_stride: bi.fb_stride,
+        fb_pixel_format: bi.fb_pixel_format,
     };
     copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
 }

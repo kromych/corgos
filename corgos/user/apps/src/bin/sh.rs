@@ -203,8 +203,8 @@ fn run_builtin(
             pprintln!("CorgOS shell");
             pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf, btop,");
-            pprintln!("           screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime, iostat,");
-            pprintln!("           netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
+            pprintln!("           desktop, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
+            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true

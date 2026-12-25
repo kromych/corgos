@@ -36,8 +36,8 @@ use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_servers::ext2::{mount_ipc_ext, Ext2Fs};
 use corgos_servers::{
-    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_BLK_EP, SLOT_NVME_EP,
-    SLOT_SVC_EP, SLOT_USB_BLK_EP,
+    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_BLK_EP, SLOT_GFX_EP,
+    SLOT_NVME_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -146,6 +146,7 @@ struct VfsState {
     scratch_va: u64,
     has_usb_blk: bool,
     has_nvme_blk: bool,
+    has_gfx: bool,
     root_on_usb: bool,
     root_on_nvme: bool,
     usb_shm_cap: CapId,
@@ -330,6 +331,26 @@ impl VfsState {
             return None;
         }
         self.query_blk_proc(SLOT_USB_BLK_EP)
+    }
+
+    fn query_gfx_proc(&self) -> Option<String> {
+        if !self.has_gfx || self.usb_shm_cap == 0 {
+            return None;
+        }
+        let mut req = IpcMsg {
+            tag: corgos_gfx::wayland::WL_OP_QUERY_STATUS,
+            ..IpcMsg::default()
+        };
+        req.caps[0] = self.usb_shm_cap;
+        req.cap_count = 1;
+        let rep = ipc_call_resilient(SLOT_GFX_EP, &req).ok()?;
+        let n = (rep.words[0] as usize).min(4096);
+        if n == 0 {
+            return None;
+        }
+        // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX >= n` bytes RW exclusively in `vfsd`.
+        let slice = unsafe { core::slice::from_raw_parts(self.usb_shm_va as *const u8, n) };
+        core::str::from_utf8(slice).ok().map(String::from)
     }
 
     fn query_blk_proc(&self, ep: CapId) -> Option<String> {
@@ -586,6 +607,7 @@ impl VfsState {
                 Some(out)
             }
             "nvme" => self.query_nvme_proc(),
+            "gfx" => self.query_gfx_proc(),
             "usb" => self.query_usb_proc().or_else(|| {
                 self.proc_tables
                     .get("usb")
@@ -880,6 +902,7 @@ impl VfsState {
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
                     if (sub == "usb" && self.has_usb_blk)
                         || (sub == "nvme" && self.has_nvme_blk)
+                        || (sub == "gfx" && self.has_gfx)
                         || self.render_proc_file(sub).is_some()
                     {
                         Ok(0)
@@ -1200,6 +1223,9 @@ impl VfsState {
                     }
                     if self.has_usb_blk {
                         names.push("usb");
+                    }
+                    if self.has_gfx {
+                        names.push("gfx");
                     }
                     for k in self.proc_tables.keys() {
                         if !names.contains(&k.as_str()) {
@@ -1691,6 +1717,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let has_usb_blk = (cfg.hw_present & 1) != 0;
     let has_nvme_blk = (cfg.hw_present & 2) != 0;
+    let has_gfx = (cfg.hw_present & 4) != 0;
     let mut root_on_usb = false;
     let mut root_on_nvme = false;
     let primary_is_ramdisk = query_primary_blk().is_some_and(|b| b.backend == 4);
@@ -1740,7 +1767,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         );
     }
 
-    let (usb_shm_cap, usb_shm_va) = if has_usb_blk || has_nvme_blk {
+    let (usb_shm_cap, usb_shm_va) = if has_usb_blk || has_nvme_blk || has_gfx {
         let (cap, _) = sys::frame_alloc(VFS_SHM_PAGES).expect("vfsd raw blk shm");
         let va = heap::reserve_va_range(VFS_SHM_MAX as u64);
         sys::vm_map(
@@ -1766,6 +1793,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         scratch_va,
         has_usb_blk,
         has_nvme_blk,
+        has_gfx,
         root_on_usb,
         root_on_nvme,
         usb_shm_cap,

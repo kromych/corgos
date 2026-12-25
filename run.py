@@ -58,6 +58,7 @@ SERVERS = [
     "netd",
     "vfsd",
     "posixd",
+    "gfxd",
 ]
 APPS = [
     "sh",
@@ -104,6 +105,7 @@ APPS = [
     "mkfs",
     "btop",
     "screensaver",
+    "desktop",
 ]
 
 ARCH_CONFIG = {

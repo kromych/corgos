@@ -5,7 +5,7 @@
 //! and repaints only changed cells to the framebuffer with 64-bit volatile writes (zero VRAM
 //! readbacks, keeping the centered Cardigan Corgi watermark fixed behind scrolling text).
 
-use corgos_abi::boot::{BootInfo, FB_FMT_BGRX, FB_FMT_RGBX};
+use corgos_abi::boot::{BootInfo, FB_FMT_BGRX, FB_FMT_RGBX, FB_ROTATE_CW90};
 use corgos_abi::fbcon::{
     fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbVtSet, MAX_FB_COLS,
     MAX_FB_ROWS,
@@ -16,10 +16,13 @@ use spin::Mutex;
 
 struct FbConsole {
     va: u64,
+    phys_width: usize,
     width: usize,
     height: usize,
     stride: usize,
     is_bgr: bool,
+    rotate_cw90: bool,
+    suspended: bool,
     sx: usize,
     sy: usize,
     cell_w: usize,
@@ -32,7 +35,29 @@ static FB: Mutex<Option<FbConsole>> = Mutex::new(None);
 static FB_VTS: Mutex<FbVtSet> = Mutex::new(FbVtSet::const_empty());
 
 impl FbConsole {
+    #[inline]
+    fn write_pixel(&self, lx: usize, ly: usize, color: u32) {
+        let (px, py) = if self.rotate_cw90 {
+            (self.phys_width - 1 - ly, lx)
+        } else {
+            (lx, ly)
+        };
+        let ptr = (self.va as *mut u32).wrapping_add(py * self.stride + px);
+        // SAFETY: Callers bound `lx < self.width` and `ly < self.height`, which map inside
+        // `px < self.phys_width <= self.stride` and `py < self.phys_height` of the GOP framebuffer.
+        unsafe { core::ptr::write_volatile(ptr, color) };
+    }
+
     fn clear_all(&self) {
+        if self.rotate_cw90 {
+            for ly in 0..self.height {
+                for lx in 0..self.width {
+                    let c = self.wm.bg_pixel(lx, ly);
+                    self.write_pixel(lx, ly, c);
+                }
+            }
+            return;
+        }
         let bg = self.wm.bg_packed;
         let pair = (bg as u64) | ((bg as u64) << 32);
         let pairs = self.width / 2;
@@ -73,7 +98,7 @@ impl FbConsole {
             && (x0 + self.cell_w) > self.wm.x0
             && x0 < self.wm.x1;
 
-        if cell.is_blank_transparent() && !in_wm && !underline_cursor {
+        if !self.rotate_cw90 && cell.is_blank_transparent() && !in_wm && !underline_cursor {
             let bg = self.wm.bg_packed;
             let pair = (bg as u64) | ((bg as u64) << 32);
             let pairs = self.cell_w / 2;
@@ -115,21 +140,23 @@ impl FbConsole {
 
             for dy in 0..self.sy {
                 let py = y0 + gy * self.sy + dy;
-                let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
-                if self.sx == 2 && !in_wm && (row_ptr as usize & 7) == 0 {
-                    let row64 = row_ptr as *mut u64;
-                    let fg_pair = (fg as u64) | ((fg as u64) << 32);
-                    let bg_pair = (flat_bg as u64) | ((flat_bg as u64) << 32);
-                    for gx in 0..8 {
-                        let p = if (bits & (0x80 >> gx)) != 0 { fg_pair } else { bg_pair };
-                        // SAFETY: `x0 + 18 <= width <= stride` and `py < height` verified above;
-                        // `x0 = col * 18` is even, so `row64.add(gx)` stays 8-byte aligned on even strides.
-                        unsafe { core::ptr::write_volatile(row64.add(gx), p) };
+                if !self.rotate_cw90 {
+                    let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                    if self.sx == 2 && !in_wm && (row_ptr as usize & 7) == 0 {
+                        let row64 = row_ptr as *mut u64;
+                        let fg_pair = (fg as u64) | ((fg as u64) << 32);
+                        let bg_pair = (flat_bg as u64) | ((flat_bg as u64) << 32);
+                        for gx in 0..8 {
+                            let p = if (bits & (0x80 >> gx)) != 0 { fg_pair } else { bg_pair };
+                            // SAFETY: `x0 + 18 <= width <= stride` and `py < height` verified above;
+                            // `x0 = col * 18` is even, so `row64.add(gx)` stays 8-byte aligned on even strides.
+                            unsafe { core::ptr::write_volatile(row64.add(gx), p) };
+                        }
+                        let p8 = if right_lit { fg_pair } else { bg_pair };
+                        // SAFETY: `x0 + 18 <= width <= stride` verified above; `row64.add(8)` is pixels 16..18.
+                        unsafe { core::ptr::write_volatile(row64.add(8), p8) };
+                        continue;
                     }
-                    let p8 = if right_lit { fg_pair } else { bg_pair };
-                    // SAFETY: `x0 + 18 <= width <= stride` verified above; `row64.add(8)` is pixels 16..18.
-                    unsafe { core::ptr::write_volatile(row64.add(8), p8) };
-                    continue;
                 }
                 for gx in 0..9 {
                     let lit = if gx < 8 {
@@ -146,9 +173,7 @@ impl FbConsole {
                         } else {
                             flat_bg
                         };
-                        // SAFETY: Bounds `x0 + 9*sx <= width <= stride` and `y0 + 9*sy <= height`
-                        // were verified above inside the mapped UEFI GOP framebuffer.
-                        unsafe { core::ptr::write_volatile(row_ptr.add(ox), color) };
+                        self.write_pixel(x0 + ox, py, color);
                     }
                 }
             }
@@ -177,19 +202,29 @@ pub fn init(boot_info: &BootInfo) {
     if boot_info.fb_phys.saturating_add(fb_bytes) > max_mmio {
         return;
     }
-    let width = boot_info.fb_width as usize;
-    let height = boot_info.fb_height as usize;
+    let phys_width = boot_info.fb_width as usize;
+    let phys_height = boot_info.fb_height as usize;
+    let rotate_cw90 = boot_info.fb_rotation == FB_ROTATE_CW90
+        || (boot_info.fb_rotation == 0 && phys_width < phys_height);
+    let (width, height) = if rotate_cw90 {
+        (phys_height, phys_width)
+    } else {
+        (phys_width, phys_height)
+    };
     let is_bgr = boot_info.fb_pixel_format == FB_FMT_BGRX;
-    let (sx, sy) = fb_scale_for_resolution(boot_info.fb_width, boot_info.fb_height);
+    let (sx, sy) = fb_scale_for_resolution(width as u32, height as u32);
     let (cell_w, cell_h) = fb_cell_size(sx, sy);
     let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
     let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
     let con = FbConsole {
         va: KERNEL_MMIO_BASE + boot_info.fb_phys,
+        phys_width,
         width,
         height,
         stride: boot_info.fb_stride as usize,
         is_bgr,
+        rotate_cw90,
+        suspended: false,
         sx,
         sy,
         cell_w,
@@ -203,6 +238,9 @@ pub fn init(boot_info: &BootInfo) {
 }
 
 fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
+    if fb.suspended {
+        return;
+    }
     if let Some((oc, or)) = fb.drawn_cursor.take() {
         let cell = vts.cell_at(oc, or);
         fb.draw_cell(oc, or, cell, false);
@@ -213,6 +251,35 @@ fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
         let cell = vts.cell_at(nc, nr);
         fb.draw_cell(nc, nr, cell, true);
         fb.drawn_cursor = Some((nc, nr));
+    }
+}
+
+/// Suspend or resume GOP console painting (used when userspace `gfxd` owns the display).
+pub fn set_suspended(suspended: bool) {
+    if let Some(mut fb_guard) = FB.try_lock() {
+        if let Some(ref mut fb) = *fb_guard {
+            let was = fb.suspended;
+            fb.suspended = suspended;
+            if was && !suspended {
+                fb.clear_all();
+                if let Some(vts) = FB_VTS.try_lock() {
+                    for r in 0..vts.rows() {
+                        for c in 0..vts.cols() {
+                            let cell = vts.cell_at(c, r);
+                            if !cell.is_blank_transparent() {
+                                fb.draw_cell(c, r, cell, false);
+                            }
+                        }
+                    }
+                    if vts.cursor_visible() {
+                        let (nc, nr) = vts.cursor();
+                        let cell = vts.cell_at(nc, nr);
+                        fb.draw_cell(nc, nr, cell, true);
+                        fb.drawn_cursor = Some((nc, nr));
+                    }
+                }
+            }
+        }
     }
 }
 

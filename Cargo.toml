@@ -7,6 +7,7 @@ members = [
   "corgos/elf_posix",
   "corgos/fs",
   "corgos/gdb",
+  "corgos/gfx",
   "corgos/kernel/start",
   "corgos/net",
   "corgos/nvme",
@@ -36,6 +37,7 @@ corgos_abi = { path = "corgos/abi" }
 corgos_elf_posix = { path = "corgos/elf_posix" }
 corgos_fs = { path = "corgos/fs" }
 corgos_gdb = { path = "corgos/gdb" }
+corgos_gfx = { path = "corgos/gfx" }
 corgos_nvme = { path = "corgos/nvme" }
 corgos_pkg = { path = "corgos/pkg" }
 corgos_usb = { path = "corgos/usb" }

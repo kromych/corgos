@@ -135,3 +135,20 @@ Following the multi-GiB single-stream ISO downloads, `iwlwifid` and `corgos/wifi
 - **RX & TX A-MPDU Block Ack**: Added IEEE 802.11n §10.24.4 per-TID 64-slot `RxBaReorderBuf` (eliminating TCP reordering and congestion-window collapse from single-queue 7265 RX A-MPDUs: `reord_seen` dropped `63 -> 0`, 1-stream UL jumped `1.57 -> 4.23 MiB/s`) and DQA queue 10 TX A-MPDU (`ADDBA Request/Response`, `MVM_SCD_QUEUE_CFG`, `MVM_BA_NOTIF`, and Compressed BAR recovery; hardware transmits up to 31-frame MCS 15/14 SGI aggregates).
 - **Hardware AES-CCMP Offload & Zero-Copy**: Installed pairwise PTK via `MVM_ADD_STA_KEY` (64-byte v1 layout) for silicon RX decryption and set `TX_CMD_SEC_CCM` + `TX_CMD.key` for silicon TX encryption, paired with zero-copy `NicShmRing::pop_tx_with`, stack-framed 802.11 builders, and fixing a `smoltcp 0.14` deadlock where returning `None` from `Device::transmit()` cleared `Timer::FastRetransmit` before `emit()?`.
 - **Result**: Sustained **4.56–4.94 MiB/s** aggregate across all 16 concurrent encrypted `scp` streams (8/8 DL, 8/8 UL, 8/8 SHA-256 verified, 0 zombies, 0 page faults), matching/exceeding Fedora Linux's `4.76 MiB/s` on the exact same machine and AP while reducing total CPU busy time from `32.8%` to **`0.6–1.3%`** (`iwlwifid` CPU 3 instructions reduced **10.3x**, from `7.77 B` to `755 M`).
+
+## 10. Intel UHD 600 (Gen9LP) 2D Graphics Driver (CW90), USB HID Input & Wayland Desktop
+
+- **Hardware**:
+  - PCI `00:02.0` Intel Gemini Lake GT1 UHD Graphics 600 (`8086:3185`, rev 03), BAR0 `0xa0000000` (16 MiB `GTTMMADR`), BAR2 `0x90000000` (256 MiB `GMADR`), 32-bit MSI cap `0xac`, native `720x1280` portrait MIPI-DSI panel rotated **90° clockwise (`FB_ROTATE_CW90`)** into `1280x720` landscape.
+  - Built-in composite USB HID `6080:8061` (`AMR-4630`): interface 0 Boot Keyboard (`EP 0x81`, Interrupt IN) and interface 1 Report-ID-1 relative mouse/touchpad (`[0x01, buttons, dx, dy, wheel]`, `EP 0x82`, Interrupt IN).
+- **Driver & Compositor (`gfxd`, `xhcid`, `corgos/gfx`, `/bin/desktop`)**:
+  - `boot_loader` resolves `display_rotate = auto` (`720 < 1280`) to `FB_ROTATE_CW90` for both kernel `fbcon` and `gfxd`.
+  - `gfxd` probes active Pipe A via `PLANE_CTL_1A` (`0x70180` = `0x84000000`, `720x1280` linear), enables VBlank MSI on `MSI_IRQ_GFX = 136`, pre-rotates the 64x64 ARGB hardware cursor bitmap 90° CW with signed `CUR_POS` transform `(phys_w - 64 - ly, lx)`, and presents damaged regions via an 8x8 cache-tiled 64-bit volatile CW90 blitter.
+  - `xhcid` binds both interfaces of `6080:8061` (`iface=0, ep=0x81, dci=3` Keyboard and `iface=1, ep=0x82, dci=5` Report-ID Mouse) via xHCI Interrupt IN into the shared lock-free `InputShmRing`.
+  - Verified `x86-64-v2` release build contains `0` `x86-64-v3` opcodes (`corgos`, `gfxd`, `desktop`).
+- **Bare-Metal Verification (`gpd-wayland-cw90`, one-shot `grub2-reboot CorgOS-BareMetal`)**:
+  - `[gfxd] Intel UHD 600 (GLK) (8086:3185) pipe=A phys=720x1280 logical=1280x720 scale=1 rot=CW90 hw_cursor=yes vblank_irq=yes`
+  - `[xhcid] Bus 1 port 3 slot 2: USB HID Keyboard bound (iface=0, ep=0x81, dci=3)` and `USB HID Mouse bound (iface=1, ep=0x82, dci=5)`.
+  - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 139 -> 292`) and hardware frame counter (`pipe_frmcount: 655 -> 827`).
+  - `/bin/desktop --smoke --frames 15`: `PASS logical=1280x720 phys=720x1280 scale=1 rot=CW90 gpu=UHD600 CW90 frames=15 clipboard=ok file_copy_paste=ok net=wlan0:10.0.2.15`.
+  - Post-reboot `e2fsck -fn /dev/sda4` exited `0`, default Fedora GRUB boot preserved.

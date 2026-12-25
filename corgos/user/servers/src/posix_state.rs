@@ -16,7 +16,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{
-    CapId, CapKind, CapRights, CAP_NULL, CAP_PERF_READER, CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE,
+    CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_NULL, CAP_PERF_READER, CAP_POSIX_ENDPOINT,
+    CAP_SELF_ASPACE,
 };
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::ipc::IpcMsg;
@@ -33,8 +34,8 @@ use corgos_elf_posix::jail::{
 use corgos_elf_posix::linux_abi::*;
 use crate::jail_mgr::JailManager;
 use crate::{
-    serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_JAIL_CTRL, SLOT_NET_EP,
-    SLOT_SVC_EP, SLOT_VFS_EP,
+    serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_GFX_EP, SLOT_JAIL_CTRL,
+    SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP,
 };
 use libcorgo::{heap, sys};
 
@@ -1157,6 +1158,7 @@ impl PosixState {
                 let _ = sys::cap_delete(badged_ep);
                 cp_res.map_err(|_| -ENOMEM)?;
                 let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
+                let _ = sys::cap_copy(SLOT_GFX_EP, aspace, CAP_GFX_ENDPOINT);
             }
 
             let target_cpu = pick_user_cpu(pid, self.cpu_count);

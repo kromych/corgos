@@ -5,3 +5,4 @@ authors = ["kromych"]
 edition = "2021"
 
 [dependencies]
+corgos_abi = { workspace = true }

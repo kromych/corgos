@@ -172,10 +172,15 @@ path = "src/bin/btop.rs"
 name = "screensaver"
 path = "src/bin/screensaver.rs"
 
+[[bin]]
+name = "desktop"
+path = "src/bin/desktop.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }
 corgos_fs.workspace = true
+corgos_gfx.workspace = true
 corgos_net = { path = "../../net" }
 corgos_pkg.workspace = true
 libcorgo = { path = "../libcorgo" }

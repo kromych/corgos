@@ -713,6 +713,19 @@ pub fn fb_console_size(auth_cap: CapId) -> Option<(usize, usize)> {
     }
 }
 
+/// Suspend (`true`) or resume (`false`) kernel GOP framebuffer text painting when `gfxd` owns scanout.
+pub fn fb_console_set_suspended(auth_cap: CapId, suspended: bool) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        6,
+        u64::from(suspended),
+        0,
+        0,
+    ))?;
+    Ok(())
+}
+
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERF_PROFILE,

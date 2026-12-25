@@ -25,6 +25,30 @@ pub const FB_FMT_NONE: u32 = 0;
 pub const FB_FMT_RGBX: u32 = 1;
 pub const FB_FMT_BGRX: u32 = 2;
 
+/// Display panel clockwise rotation modes (`FB_ROTATE_CW90` turns portrait panels like GPD MicroPC
+/// `720x1280` 90 degrees clockwise into `1280x720` landscape).
+pub const FB_ROTATE_0: u32 = 0;
+pub const FB_ROTATE_CW90: u32 = 1;
+pub const FB_ROTATE_180: u32 = 2;
+pub const FB_ROTATE_CW270: u32 = 3;
+pub const FB_ROTATE_AUTO: u32 = 0xFF;
+
+/// Resolve effective display rotation: `FB_ROTATE_AUTO` selects `FB_ROTATE_CW90` for portrait
+/// panels (`phys_w < phys_h`, such as the GPD MicroPC `720x1280` DSI panel) and `0` otherwise.
+#[inline]
+pub const fn resolve_fb_rotation(cfg_rot: u32, phys_w: u32, phys_h: u32) -> u32 {
+    match cfg_rot {
+        FB_ROTATE_0 | FB_ROTATE_CW90 | FB_ROTATE_180 | FB_ROTATE_CW270 => cfg_rot,
+        _ => {
+            if phys_w > 0 && phys_h > 0 && phys_w < phys_h {
+                FB_ROTATE_CW90
+            } else {
+                FB_ROTATE_0
+            }
+        }
+    }
+}
+
 pub const BOOT_FLAG_GDB_WAIT: u32 = 1 << 0;
 pub const BOOT_FLAG_TEST_HANG: u32 = 1 << 1;
 pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
@@ -127,6 +151,9 @@ pub struct BootInfo {
     pub fb_height: u32,
     pub fb_stride: u32,
     pub fb_pixel_format: u32,
+    /// Display rotation (`FB_ROTATE_0`, `FB_ROTATE_CW90`, `FB_ROTATE_180`, `FB_ROTATE_CW270`).
+    pub fb_rotation: u32,
+    pub _fb_rot_pad: u32,
     /// Physical address of the UEFI `EFI_RUNTIME_SERVICES` table (`0` if unavailable).
     pub efi_rt_services_phys: u64,
     /// Physical address of a 4-level page table mapping 0..4 GiB 1:1 for UEFI runtime calls (`0` if unavailable).

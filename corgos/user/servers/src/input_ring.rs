@@ -1,0 +1,138 @@
+//! Lock-free single-page shared-memory ring (`InputShmRing`) carrying hardware
+//! keyboard and pointer `InputEvent`s from `seriald` (i8042 PS/2) and `xhcid`
+//! (USB HID) to the `gfxd` Wayland compositor.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use corgos_abi::input::InputEvent;
+
+pub const INPUT_RING_CAP: usize = 240;
+pub const INPUT_RING_MAGIC: u32 = 0x494E_5052; // "INPR"
+
+#[repr(C)]
+struct InputRingHeader {
+    magic: AtomicU32,
+    head: AtomicU32,
+    tail: AtomicU32,
+    /// Non-zero while `gfxd` owns the display and wants PS/2 + USB HID events routed here.
+    gfx_active: AtomicU32,
+    /// Spinlock serializing multiple producers (`seriald` + `xhcid`).
+    prod_lock: AtomicU32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+struct InputRingLayout {
+    hdr: InputRingHeader,
+    slots: [InputEvent; INPUT_RING_CAP],
+}
+
+const _: () = assert!(core::mem::size_of::<InputRingLayout>() <= 4096);
+
+#[derive(Clone, Copy)]
+pub struct InputShmRing {
+    base: *mut InputRingLayout,
+}
+
+// SAFETY: `InputShmRing` points to a shared memory page synchronized exclusively via
+// atomics (`prod_lock` + acquire/release `head`/`tail` indices).
+unsafe impl Send for InputShmRing {}
+// SAFETY: Concurrent access is synchronized by atomic indices and `prod_lock`.
+unsafe impl Sync for InputShmRing {}
+
+impl InputShmRing {
+    /// Wrap a mapped 4 KiB RW shared-memory page.
+    ///
+    /// # Safety
+    /// `va` must be a valid, 4 KiB-aligned, mapped read/write page for the lifetime of this handle.
+    pub unsafe fn from_mapped(va: u64) -> Self {
+        Self {
+            base: va as *mut InputRingLayout,
+        }
+    }
+
+    pub fn init_header(&self) {
+        // SAFETY: `self.base` points to an exclusively mapped 4 KiB `InputRingLayout` page.
+        let layout = unsafe { &*self.base };
+        layout.hdr.head.store(0, Ordering::Relaxed);
+        layout.hdr.tail.store(0, Ordering::Relaxed);
+        layout.hdr.gfx_active.store(0, Ordering::Relaxed);
+        layout.hdr.prod_lock.store(0, Ordering::Relaxed);
+        layout.hdr.magic.store(INPUT_RING_MAGIC, Ordering::Release);
+    }
+
+    pub fn set_gfx_active(&self, active: bool) {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &*self.base };
+        layout
+            .hdr
+            .gfx_active
+            .store(u32::from(active), Ordering::Release);
+    }
+
+    pub fn is_gfx_active(&self) -> bool {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &*self.base };
+        layout.hdr.magic.load(Ordering::Acquire) == INPUT_RING_MAGIC
+            && layout.hdr.gfx_active.load(Ordering::Acquire) != 0
+    }
+
+    /// Push one hardware `InputEvent` into the shared ring (bounded lock acquisition).
+    pub fn push(&self, ev: InputEvent) -> bool {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &mut *self.base };
+        if layout.hdr.magic.load(Ordering::Acquire) != INPUT_RING_MAGIC {
+            return false;
+        }
+        let mut acquired = false;
+        for _ in 0..4096 {
+            if layout
+                .hdr
+                .prod_lock
+                .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !acquired {
+            return false;
+        }
+        let head = layout.hdr.head.load(Ordering::Relaxed);
+        let tail = layout.hdr.tail.load(Ordering::Acquire);
+        let next = (head + 1) % (INPUT_RING_CAP as u32);
+        let ok = if next != tail {
+            // SAFETY: Holding `prod_lock` guarantees exclusive write access to `slots[head]`,
+            // which the consumer will not read until `head` advances with `Release` ordering.
+            unsafe {
+                core::ptr::write_volatile(&mut layout.slots[head as usize], ev);
+            }
+            layout.hdr.head.store(next, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        layout.hdr.prod_lock.store(0, Ordering::Release);
+        ok
+    }
+
+    /// Pop the oldest queued `InputEvent` (single consumer: `gfxd`).
+    pub fn pop(&self) -> Option<InputEvent> {
+        // SAFETY: `self.base` is a valid mapped `InputRingLayout`.
+        let layout = unsafe { &*self.base };
+        if layout.hdr.magic.load(Ordering::Acquire) != INPUT_RING_MAGIC {
+            return None;
+        }
+        let tail = layout.hdr.tail.load(Ordering::Relaxed);
+        let head = layout.hdr.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        // SAFETY: `tail != head` with `Acquire` ordering guarantees `slots[tail]` was fully written.
+        let ev = unsafe { core::ptr::read_volatile(&layout.slots[tail as usize]) };
+        let next = (tail + 1) % (INPUT_RING_CAP as u32);
+        layout.hdr.tail.store(next, Ordering::Release);
+        Some(ev)
+    }
+}

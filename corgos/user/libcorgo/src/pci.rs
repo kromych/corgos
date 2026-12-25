@@ -20,6 +20,7 @@ pub const PCI_DEV_IWL7265_B: u16 = 0x095B;
 pub const PCI_DEV_QCA6174: u16 = 0x003E;
 
 pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
+pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 pub const PCI_SUBCLASS_SATA: u8 = 0x06;
 pub const PCI_PROGIF_AHCI: u8 = 0x01;
 pub const PCI_SUBCLASS_NVME: u8 = 0x08;

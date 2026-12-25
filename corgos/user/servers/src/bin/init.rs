@@ -27,20 +27,22 @@ use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPAC
 use corgos_abi::daemon::{DaemonId, DaemonPolicy, DaemonSpec};
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
+use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
 use corgos_servers::{
-    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ, SLOT_HW_IRQ1,
-    SLOT_HW_REG, SLOT_HW_REG1, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
+    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_AUX_IRQ, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_FB_MMIO,
+    SLOT_GFX_EP, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1, SLOT_INPUT_NOTIF,
+    SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
     SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF,
     SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
     SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
-    self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
-    PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_QCA6174, PCI_DEV_RTL8168, PCI_PROGIF_AHCI,
-    PCI_PROGIF_NVME, PCI_PROGIF_XHCI, PCI_SUBCLASS_NVME, PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB,
-    PCI_VENDOR_INTEL, PCI_VENDOR_QCA, PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN,
+    self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_DISPLAY, PCI_CLASS_MASS_STORAGE,
+    PCI_CLASS_SERIAL_BUS, PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_QCA6174, PCI_DEV_RTL8168,
+    PCI_PROGIF_AHCI, PCI_PROGIF_NVME, PCI_PROGIF_XHCI, PCI_SUBCLASS_NVME, PCI_SUBCLASS_SATA,
+    PCI_SUBCLASS_USB, PCI_VENDOR_INTEL, PCI_VENDOR_QCA, PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN,
     VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN, VIRTIO_DEV_CONSOLE_TRANS,
     VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
 };
@@ -57,6 +59,7 @@ const MSI_IRQ_WIFI: u32 = 132;
 const MSI_IRQ_XHCI: u32 = 133;
 const MSI_IRQ_NVME: u32 = 134;
 const MSI_IRQ_XHCI1: u32 = 135;
+const MSI_IRQ_GFX: u32 = 136;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -76,6 +79,7 @@ struct DiscoveredHardware {
     rtl8168_dev: Option<DiscoveredPciDev>,
     iwl7265_dev: Option<DiscoveredPciDev>,
     qca6174_dev: Option<DiscoveredPciDev>,
+    intel_gfx_dev: Option<DiscoveredPciDev>,
     xhci_devs: [Option<DiscoveredPciDev>; 2],
     pci_table: String,
 }
@@ -113,6 +117,29 @@ fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
     let tx_sig = sys::cap_derive(tx_n, CapRights::SIGNAL | CapRights::GRANT, 0).expect("tx sig");
     let tx_wait = sys::cap_derive(tx_n, CapRights::WAIT | CapRights::GRANT, 0).expect("tx wait");
     (shm, rx_sig, rx_wait, tx_sig, tx_wait)
+}
+
+fn alloc_input_shm_channel() -> (CapId, CapId, CapId) {
+    let (shm, _) = sys::frame_alloc(1).expect("alloc input shm ring");
+    let va = heap::reserve_va_range(PAGE_SIZE as u64);
+    sys::vm_map(
+        CAP_SELF_ASPACE,
+        shm,
+        va,
+        VmPerms::READ | VmPerms::WRITE,
+        1,
+    )
+    .expect("map input shm init");
+    // SAFETY: `va` maps a freshly allocated 4 KiB RW page exclusively in `init`.
+    let ring = unsafe { InputShmRing::from_mapped(va) };
+    ring.init_header();
+    let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, 1);
+
+    let notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("input notif");
+    let sig =
+        sys::cap_derive(notif, CapRights::SIGNAL | CapRights::GRANT, 0).expect("input sig");
+    let wait = sys::cap_derive(notif, CapRights::WAIT | CapRights::GRANT, 0).expect("input wait");
+    (shm, sig, wait)
 }
 
 fn discover_acpi_platform(rsdp_phys: u64) -> (Option<(u64, u8)>, [u32; 64]) {
@@ -202,6 +229,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         rtl8168_dev: None,
         iwl7265_dev: None,
         qca6174_dev: None,
+        intel_gfx_dev: None,
         xhci_devs: [None; 2],
         pci_table: String::new(),
     };
@@ -355,6 +383,23 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
                 d.msi_cap_off
             );
             hw.qca6174_dev = Some(*d);
+        } else if d.class_code == PCI_CLASS_DISPLAY
+            && d.bar_phys[0] != 0
+            && hw.intel_gfx_dev.is_none()
+            && corgos_gfx::intel_gen9::lookup_intel_gpu(d.vendor_id, d.device_id).is_some()
+        {
+            uprintln!(
+                "[init] PCIe {:02x}:{:02x}.{} Intel Gen9 GPU ({:#06x}:{:#06x}) BAR0={:#x} BAR2={:#x} MSI={:#x}",
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor_id,
+                d.device_id,
+                d.bar_phys[0],
+                d.bar_phys[2],
+                d.msi_cap_off
+            );
+            hw.intel_gfx_dev = Some(*d);
         } else if d.class_code == PCI_CLASS_SERIAL_BUS
             && d.subclass == PCI_SUBCLASS_USB
             && d.prog_if == PCI_PROGIF_XHCI
@@ -558,6 +603,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let net_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("net ep");
     let vfs_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("vfs ep");
     let posix_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posix ep");
+    let gfx_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("gfx ep");
+    let (input_shm, input_sig, input_wait) = alloc_input_shm_channel();
     let wake_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("wake notif");
     let wake_sig =
         sys::cap_derive(wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0).expect("wake sig");
@@ -585,7 +632,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 1. Register `Serial0` (and optional `Serial1`) — root daemons (`deps_mask = 0`).
-    let (serial_cfg, serial_hw, serial_irq) = if let Some(d) = hw.console_dev {
+    let (mut serial_cfg, serial_hw, serial_irq, serial_aux_irq) = if let Some(d) = hw.console_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix = if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_CON0, hw.hw_lapic(0)) {
             irq = MSI_IRQ_CON0;
@@ -604,7 +651,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         .expect("mint virtio-console mmio");
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint virtio-console irq");
-        (c, mmio, ic)
+        (c, mmio, ic, 0 as CapId)
     } else {
         let h = if info.serial_kind == SERIAL_UART16550_IO {
             sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, info.serial_base, 8)
@@ -630,16 +677,34 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         };
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq_num as u64, 0)
             .expect("mint serial irq");
+        let aux_ic = if info.serial_kind == SERIAL_GOP_FB && h != 0 {
+            sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, 12, 0).unwrap_or(0)
+        } else {
+            0
+        };
         let c = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             serial_kind: info.serial_kind,
             irq_num,
             target_cpu: 0,
-            hw_present: if h != 0 { 1 } else { 0 },
+            hw_present: (if h != 0 { 1 } else { 0 }) | (if aux_ic != 0 { 8 } else { 0 }),
             ..Default::default()
         };
-        (c, h, ic)
+        (c, h, ic, aux_ic)
     };
+    serial_cfg.hw_present |= 4;
+    let mut serial0_caps = vec![
+        (serial_ep, SLOT_SVC_EP),
+        (serial_hw, SLOT_HW_REG),
+        (serial_irq, SLOT_HW_IRQ),
+        (wake_sig, SLOT_WAKE_NOTIF),
+        (CAP_PERF_READER, CAP_PERF_READER),
+        (input_shm, SLOT_INPUT_SHM),
+        (input_sig, SLOT_INPUT_NOTIF),
+    ];
+    if serial_aux_irq != 0 {
+        serial0_caps.push((serial_aux_irq, SLOT_AUX_IRQ));
+    }
     sup.register(
         DaemonSpec {
             id: DaemonId::Serial0,
@@ -652,13 +717,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             id: DaemonId::Serial0,
             binary: "seriald",
             cfg: serial_cfg,
-            caps: vec![
-                (serial_ep, SLOT_SVC_EP),
-                (serial_hw, SLOT_HW_REG),
-                (serial_irq, SLOT_HW_IRQ),
-                (wake_sig, SLOT_WAKE_NOTIF),
-                (CAP_PERF_READER, CAP_PERF_READER),
-            ],
+            caps: serial0_caps,
             has_ramdisk: false,
             aspace_cap: 0,
             tid: 0,
@@ -1145,7 +1204,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
             target_cpu: xhci_cpu,
-            hw_present: 1 | 2,
+            hw_present: 1 | 2 | 8,
             bar_phys: bar0,
             bar_size,
             use_msix: if msi_used { 1 } else { 0 },
@@ -1159,6 +1218,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (shm, SLOT_NIC0_SHM),
             (rx_sig, SLOT_NIC0_RX_NOTIF),
             (tx_wait, SLOT_NIC0_TX_NOTIF),
+            (input_shm, SLOT_INPUT_SHM),
+            (input_sig, SLOT_INPUT_NOTIF),
         ];
         if let Some(xd1) = hw.xhci_devs[1] {
             let (irq1, msi1_used) = setup_xhci_irq(&xd1, MSI_IRQ_XHCI1);
@@ -1205,14 +1266,99 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         net_deps |= DaemonId::Xhci.bit();
     }
 
+    // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
+    //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
+    let gfx_cpu = 2 % n_cpus;
+    let mut gfx_hw_present = 8u32; // InputShmRing attached
+    let mut gfx_caps = vec![
+        (gfx_ep, SLOT_SVC_EP),
+        (CAP_PERF_READER, CAP_PERF_READER),
+        (input_shm, SLOT_INPUT_SHM),
+        (input_wait, SLOT_INPUT_NOTIF),
+    ];
+    let mut gfx_cfg = ServerBootConfig {
+        magic: SERVER_CFG_MAGIC,
+        target_cpu: gfx_cpu,
+        bar1_size: 256 * 1024 * 1024,
+        ..Default::default()
+    };
+    if info.fb_phys != 0 && info.fb_width > 0 && info.fb_height > 0 {
+        let stride = info.fb_stride.max(info.fb_width) as u64;
+        let fb_bytes = (info.fb_height as u64)
+            .saturating_mul(stride)
+            .saturating_mul(4);
+        if fb_bytes > 0 {
+            if let Ok(fb_mmio) = sys::cap_create(
+                CapKind::MmioRegion,
+                CAP_ROOT_CPU_CONTROL as u64,
+                align_down(info.fb_phys, PAGE_SIZE as u64),
+                fb_bytes,
+            ) {
+                gfx_caps.push((fb_mmio, SLOT_FB_MMIO));
+                gfx_hw_present |= 4;
+            }
+        }
+    }
+    if let Some(gd) = hw.intel_gfx_dev {
+        let bar0 = align_down(gd.bar_phys[0], PAGE_SIZE as u64);
+        let bar0_size = corgos_gfx::intel_gen9::GEN9_BAR0_SIZE as u64;
+        if let Ok(gtt_mmio) = sys::cap_create(
+            CapKind::MmioRegion,
+            CAP_ROOT_CPU_CONTROL as u64,
+            bar0,
+            bar0_size,
+        ) {
+            gfx_caps.push((gtt_mmio, SLOT_HW_REG));
+            gfx_cfg.bar_phys = bar0;
+            gfx_cfg.bar_size = bar0_size;
+            gfx_cfg.common_off = gd.device_id as u32;
+            gfx_hw_present |= 1;
+            if setup_x64_msi(hw.bus_va(gd.bus), &gd, MSI_IRQ_GFX, hw.hw_lapic(gfx_cpu)) {
+                if let Ok(ic) = sys::cap_create(
+                    CapKind::Irq,
+                    CAP_ROOT_CPU_CONTROL as u64,
+                    MSI_IRQ_GFX as u64,
+                    0,
+                ) {
+                    gfx_caps.push((ic, SLOT_HW_IRQ));
+                    gfx_cfg.irq_num = MSI_IRQ_GFX;
+                    gfx_hw_present |= 2;
+                }
+            }
+        }
+    }
+    gfx_cfg.hw_present = gfx_hw_present;
+    sup.register(
+        DaemonSpec {
+            id: DaemonId::Gfx,
+            name: "gfxd",
+            deps_mask: 0,
+            policy: RESTART_POLICY,
+            cascade_on_restart: false,
+        },
+        DaemonRuntime {
+            id: DaemonId::Gfx,
+            binary: "gfxd",
+            cfg: gfx_cfg,
+            caps: gfx_caps,
+            has_ramdisk: false,
+            aspace_cap: 0,
+            tid: 0,
+        },
+    );
+
     // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
     let vfs_cpu = 3 % n_cpus;
     let vfs_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: vfs_cpu,
-        hw_present: (if usb_blk_ep != 0 { 1 } else { 0 }) | (if nvme_blk_ep != 0 { 2 } else { 0 }),
+        hw_present: (if usb_blk_ep != 0 { 1 } else { 0 })
+            | (if nvme_blk_ep != 0 { 2 } else { 0 })
+            | 4,
         ..Default::default()
     };
+    let gfx_send_vfs =
+        sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT, 0).expect("gfx vfs send");
     let blk_send =
         sys::cap_derive(blk_ep, CapRights::SEND | CapRights::GRANT, 0).expect("blk send");
     let usb_blk_send = if usb_blk_ep != 0 {
@@ -1249,6 +1395,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (blk_send, SLOT_BLK_EP),
                 (usb_blk_send, SLOT_USB_BLK_EP),
                 (nvme_blk_send, SLOT_NVME_EP),
+                (gfx_send_vfs, SLOT_GFX_EP),
                 (CAP_PERF_READER, CAP_PERF_READER),
             ],
             has_ramdisk: false,
@@ -1313,9 +1460,12 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         .unwrap_or(0);
     let net_send =
         sys::cap_derive(net_ep, CapRights::SEND | CapRights::GRANT, 0).expect("net send");
+    let gfx_send =
+        sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT, 0).expect("gfx send");
     let jail_ctrl = sys::cap_create(CapKind::JailControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint jail ctrl");
-    let mut posix_deps = DaemonId::Serial0.bit() | DaemonId::Vfs.bit() | DaemonId::Net.bit();
+    let mut posix_deps =
+        DaemonId::Serial0.bit() | DaemonId::Vfs.bit() | DaemonId::Net.bit() | DaemonId::Gfx.bit();
     if serial1_ep.is_some() {
         posix_deps |= DaemonId::Serial1.bit();
     }
@@ -1337,6 +1487,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (ser_send, SLOT_SERIAL_EP),
                 (ser1_send, SLOT_SERIAL1_EP),
                 (net_send, SLOT_NET_EP),
+                (gfx_send, SLOT_GFX_EP),
                 (CAP_PERF_READER, CAP_PERF_READER),
                 (wake_wait, SLOT_WAKE_NOTIF),
                 (jail_ctrl, SLOT_JAIL_CTRL),

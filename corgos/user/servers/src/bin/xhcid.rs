@@ -25,17 +25,24 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
+use corgos_abi::input::InputEvent;
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
+use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1,
-    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP,
+    SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
+    SLOT_SVC_EP,
 };
 use corgos_usb::descriptors::{
     decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
     usb_speed_name, ParsedConfig, UsbDeviceDescriptor, UsbSetupPacket,
+};
+use corgos_usb::hid::{
+    classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse, hid_set_idle,
+    hid_set_protocol, HidKbdState, HidKind, UsbHidMatch,
 };
 use corgos_usb::hub::{
     classify_usb_hub, hub_clear_port_feature, hub_get_descriptor, hub_get_port_status,
@@ -63,6 +70,8 @@ const MAX_BLK_BYTES: usize = 65536;
 const MAX_BLK_PAGES: usize = MAX_BLK_BYTES / 4096;
 const MAX_ACTIVE_HUBS: usize = 16;
 const HUB_INTR_STRIDE: usize = 64;
+const MAX_ACTIVE_HIDS: usize = 16;
+const HID_INTR_STRIDE: usize = 64;
 const NIC_RX_SLOTS: usize = 32;
 const NIC_TX_SLOTS: usize = 32;
 const NIC_BUF_STRIDE: usize = 2048;
@@ -111,6 +120,18 @@ struct ActiveHub {
     intr_errors: u8,
 }
 
+struct ActiveHid {
+    slot_id: u8,
+    port_path: String,
+    kind: HidKind,
+    dci: u8,
+    mps: u16,
+    buf_slot: usize,
+    armed: bool,
+    errors: u8,
+    kbd: HidKbdState,
+}
+
 #[derive(Clone)]
 struct UsbDeviceRecord {
     bus: u8,
@@ -133,10 +154,14 @@ struct XhciHost {
     msc_buf: DmaSlice,
     hub_intr_dma: DmaSlice,
     next_hub_buf_slot: usize,
+    hid_intr_dma: DmaSlice,
+    next_hid_buf_slot: usize,
+    input_ring: Option<InputShmRing>,
     pending: VecDeque<XhciEvent>,
     nic: Option<UsbNicRuntime>,
     root_port_done: [bool; 32],
     active_hubs: Vec<ActiveHub>,
+    active_hids: Vec<ActiveHid>,
     devices: Vec<UsbDeviceRecord>,
 }
 
@@ -155,6 +180,7 @@ impl XhciHost {
         loop {
             self.drain_irq();
             self.service_nic_events();
+            self.service_hid_events();
             let now = sys::clock_ns();
             if now >= deadline {
                 break;
@@ -653,6 +679,101 @@ impl XhciHost {
         out
     }
 
+    fn arm_hid_intr(&mut self, hid_idx: usize) {
+        let Some((slot_id, dci, mps, buf_slot)) = self.active_hids.get(hid_idx).and_then(|h| {
+            if h.armed || h.errors >= 8 || h.buf_slot >= MAX_ACTIVE_HIDS {
+                return None;
+            }
+            Some((h.slot_id, h.dci, h.mps, h.buf_slot))
+        }) else {
+            return;
+        };
+        let len = (mps as usize).clamp(4, HID_INTR_STRIDE);
+        let va = self.hid_intr_dma.va + buf_slot * HID_INTR_STRIDE;
+        let pa = self.hid_intr_dma.pa + (buf_slot * HID_INTR_STRIDE) as u64;
+        // SAFETY: `buf_slot < MAX_ACTIVE_HIDS` lies inside the 4 KiB `self.hid_intr_dma` page.
+        unsafe {
+            core::ptr::write_bytes(va as *mut u8, 0, HID_INTR_STRIDE);
+        }
+        if self.hc.enqueue_bulk(slot_id, dci, pa, len, true).is_ok() {
+            self.hc.ring_doorbell(slot_id, dci as u32);
+            if let Some(h) = self.active_hids.get_mut(hid_idx) {
+                h.armed = true;
+            }
+        }
+    }
+
+    fn service_hid_events(&mut self) {
+        if self.active_hids.is_empty() {
+            return;
+        }
+        let mut keep = VecDeque::with_capacity(self.pending.len());
+        let mut rearm = Vec::new();
+        let mut events: Vec<InputEvent> = Vec::new();
+        let mut pushed_any = false;
+        let gfx_active = self.input_ring.is_some_and(|r| r.is_gfx_active());
+
+        while let Some(ev) = self.pending.pop_front() {
+            if let XhciEvent::Transfer {
+                slot_id,
+                dci,
+                cc,
+                residual,
+                ..
+            } = ev
+            {
+                if let Some(idx) = self
+                    .active_hids
+                    .iter()
+                    .position(|h| h.slot_id == slot_id && h.dci == dci)
+                {
+                    let h = &mut self.active_hids[idx];
+                    h.armed = false;
+                    if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+                        h.errors = 0;
+                        let req_len = (h.mps as usize).clamp(4, HID_INTR_STRIDE);
+                        let got = req_len.saturating_sub(residual as usize).min(HID_INTR_STRIDE);
+                        if got > 0 {
+                            let va = self.hid_intr_dma.va + h.buf_slot * HID_INTR_STRIDE;
+                            // SAFETY: `h.buf_slot < MAX_ACTIVE_HIDS` lies inside `self.hid_intr_dma`.
+                            let report =
+                                unsafe { core::slice::from_raw_parts(va as *const u8, got) };
+                            events.clear();
+                            match h.kind {
+                                HidKind::Keyboard => h.kbd.feed_report(report, &mut events),
+                                HidKind::Mouse => decode_hid_mouse_report(report, &mut events),
+                                HidKind::ReportIdMouse => {
+                                    decode_hid_report_id_mouse(report, &mut events)
+                                }
+                            }
+                            if gfx_active {
+                                if let Some(ring) = self.input_ring {
+                                    for &ie in &events {
+                                        if ring.push(ie) {
+                                            pushed_any = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        h.errors = h.errors.saturating_add(1);
+                    }
+                    rearm.push(idx);
+                    continue;
+                }
+            }
+            keep.push_back(ev);
+        }
+        self.pending = keep;
+        for idx in rearm {
+            self.arm_hid_intr(idx);
+        }
+        if pushed_any {
+            let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
+        }
+    }
+
     fn purge_port_prefix(&mut self, prefix: &str, msc_dev: &mut Option<UsbMscRuntime>) {
         let matches_prefix = |p: &str| {
             p == prefix
@@ -671,6 +792,8 @@ impl XhciHost {
         });
         self.active_hubs
             .retain(|h| !matches_prefix(&h.topo.port_path_string()));
+        self.active_hids
+            .retain(|h| !matches_prefix(&h.port_path));
         if let Some(ref m) = msc_dev {
             if matches_prefix(&m.port_path) {
                 *msc_dev = None;
@@ -1192,7 +1315,7 @@ fn enumerate_device_tree(
 
     if msc_dev.is_none() {
         if let Some(msc_match) = classify_usb_msc(&cfg) {
-            *msc_dev = bind_usb_msc(host, host_idx, slot_id, port_path, msc_match);
+            *msc_dev = bind_usb_msc(host, host_idx, slot_id, port_path.clone(), msc_match);
         }
     }
     if host.nic.is_none() {
@@ -1201,6 +1324,75 @@ fn enumerate_device_tree(
                 let _ = bind_usb_nic(host, slot_id, topo.root_port, nic_match, ring);
             }
         }
+    }
+    let hid_matches = classify_usb_hid(&cfg);
+    if !hid_matches.is_empty() {
+        bind_usb_hids(host, slot_id, &port_path, &hid_matches);
+    }
+}
+
+fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[UsbHidMatch]) {
+    let mut eps = Vec::new();
+    for m in matches {
+        if host.next_hid_buf_slot + eps.len() >= MAX_ACTIVE_HIDS {
+            break;
+        }
+        let mut empty = [];
+        // Only send Boot Protocol `SET_PROTOCOL(0)` to Boot-subclass HID interfaces.
+        if m.is_boot_subclass {
+            let _ = host.control_xfer(slot_id, hid_set_protocol(m.iface_num, true), &mut empty);
+        }
+        let _ = host.control_xfer(slot_id, hid_set_idle(m.iface_num, 0), &mut empty);
+        eps.push(XhciEpConfig {
+            dci: m.ep_in_dci,
+            ep_type: EP_TYPE_INTR_IN,
+            max_packet_size: m.ep_in_mps,
+            max_burst: 0,
+            interval: m.ep_in_interval,
+        });
+    }
+    if eps.is_empty() {
+        return;
+    }
+    let Ok(cfg_pa) = host
+        .hc
+        .submit_configure_endpoints(slot_id, &eps, &mut host.arena)
+    else {
+        return;
+    };
+    if !matches!(host.wait_cmd(cfg_pa, 1000), Ok((_, CC_SUCCESS))) {
+        return;
+    }
+    for m in matches.iter().take(eps.len()) {
+        let buf_slot = host.next_hid_buf_slot;
+        host.next_hid_buf_slot += 1;
+        let idx = host.active_hids.len();
+        host.active_hids.push(ActiveHid {
+            slot_id,
+            port_path: String::from(port_path),
+            kind: m.kind,
+            dci: m.ep_in_dci,
+            mps: m.ep_in_mps,
+            buf_slot,
+            armed: false,
+            errors: 0,
+            kbd: HidKbdState::new(),
+        });
+        let kind_str = match m.kind {
+            HidKind::Keyboard => "Keyboard",
+            HidKind::Mouse | HidKind::ReportIdMouse => "Mouse",
+        };
+        uprintln!(
+            "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={})",
+            host.bus_num,
+            port_path,
+            slot_id,
+            kind_str,
+            m.iface_num,
+            m.ep_in_addr,
+            m.ep_in_dci
+        );
+        host.arm_hid_intr(idx);
     }
 }
 
@@ -1530,6 +1722,7 @@ fn service_usb_hotplug(
     for (hi, h) in hosts.iter_mut().enumerate() {
         h.drain_irq();
         h.service_nic_events();
+        h.service_hid_events();
         if h.take_port_changes() {
             scan_host_ports(h, hi, msc, nic_ring_opt);
         }
@@ -1568,6 +1761,7 @@ fn format_proc_usb(hosts: &[XhciHost]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn init_single_controller(
     bus_num: u8,
     bar_phys: u64,
@@ -1576,6 +1770,7 @@ fn init_single_controller(
     reg_cap: CapId,
     irq_cap: CapId,
     target_cpu: u32,
+    input_ring: Option<InputShmRing>,
 ) -> Option<XhciHost> {
     if bar_phys == 0 {
         return None;
@@ -1625,6 +1820,7 @@ fn init_single_controller(
     let ctrl_buf = arena.alloc_pages(1)?;
     let msc_buf = arena.alloc_pages(MAX_BLK_PAGES)?;
     let hub_intr_dma = arena.alloc_pages(1)?;
+    let hid_intr_dma = arena.alloc_pages(1)?;
     hc.power_on_root_ports();
 
     uprintln!(
@@ -1647,10 +1843,14 @@ fn init_single_controller(
         msc_buf,
         hub_intr_dma,
         next_hub_buf_slot: 0,
+        hid_intr_dma,
+        next_hid_buf_slot: 0,
+        input_ring,
         pending: VecDeque::new(),
         nic: None,
         root_port_done: [false; 32],
         active_hubs: Vec::new(),
+        active_hids: Vec::new(),
         devices: Vec::new(),
     };
 
@@ -1867,6 +2067,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         None
     };
 
+    let input_ring_opt = if (cfg.hw_present & 8) != 0 {
+        let va = heap::reserve_va_range(4096);
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            SLOT_INPUT_SHM,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            1,
+        )
+        .is_ok()
+        {
+            // SAFETY: `va` maps the 4 KiB RW `InputShmRing` page initialized by `init`.
+            Some(unsafe { InputShmRing::from_mapped(va) })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut hosts: Vec<XhciHost> = Vec::new();
     if let Some(h0) = init_single_controller(
         1,
@@ -1876,6 +2096,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         SLOT_HW_REG,
         SLOT_HW_IRQ,
         cfg.target_cpu,
+        input_ring_opt,
     ) {
         hosts.push(h0);
     }
@@ -1889,6 +2110,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             SLOT_HW_REG1,
             SLOT_HW_IRQ1,
             cfg.target_cpu,
+            input_ring_opt,
         ) {
             hosts.push(h1);
         }
@@ -1961,6 +2183,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let h = &mut hosts[hi];
                 h.drain_irq();
                 h.service_nic_events();
+                h.service_hid_events();
                 if h.take_port_changes() {
                     scan_host_ports(h, hi, &mut msc_dev, nic_ring_opt);
                 }

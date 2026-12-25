@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub mod dbc;
 pub mod descriptors;
+pub mod hid;
 pub mod hub;
 pub mod msc_scsi;
 pub mod usb_net;

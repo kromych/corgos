@@ -21,11 +21,12 @@ use core::arch::asm;
 use core::num::NonZero;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
-    parse_ipv4_port, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4, ARCH_X86_64_V2,
-    ARCH_X86_64_V3, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_PANIC_REBOOT,
-    BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, BOOT_INFO_MAGIC,
-    BOOT_INFO_VERSION, FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, MAX_BOOT_MEM_REGIONS, SERIAL_GOP_FB,
-    SERIAL_NONE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
+    parse_ipv4_port, resolve_fb_rotation, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4,
+    ARCH_X86_64_V2, ARCH_X86_64_V3, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT,
+    BOOT_FLAG_PANIC_REBOOT, BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE,
+    BOOT_INFO_MAGIC, BOOT_INFO_VERSION, FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, FB_ROTATE_0,
+    FB_ROTATE_180, FB_ROTATE_AUTO, FB_ROTATE_CW270, FB_ROTATE_CW90, MAX_BOOT_MEM_REGIONS,
+    SERIAL_GOP_FB, SERIAL_NONE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
 };
 use corgos_abi::crash::{
     CrashKind, CrashRecord, CRASH_STORE_BYTES, CRASH_STORE_PAGES,
@@ -184,6 +185,14 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                     }
                 }
             }
+            b"display_rotate" => match value {
+                b"auto" => config.display_rotate = FB_ROTATE_AUTO,
+                b"0" => config.display_rotate = FB_ROTATE_0,
+                b"90" | b"cw90" => config.display_rotate = FB_ROTATE_CW90,
+                b"180" => config.display_rotate = FB_ROTATE_180,
+                b"270" | b"cw270" => config.display_rotate = FB_ROTATE_CW270,
+                _ => {}
+            },
             b"revision" => {
                 let len = value.len().min(config.revision.len());
                 config.revision[..len].copy_from_slice(&value[..len]);
@@ -1329,6 +1338,8 @@ fn main() -> Status {
         fb_height,
         fb_stride,
         fb_pixel_format,
+        fb_rotation: resolve_fb_rotation(config.display_rotate, fb_width, fb_height),
+        _fb_rot_pad: 0,
         efi_rt_services_phys,
         efi_rt_pt_phys,
         efi_scratch_phys,

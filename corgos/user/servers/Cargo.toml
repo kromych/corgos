@@ -56,10 +56,15 @@ path = "src/bin/vfsd.rs"
 name = "posixd"
 path = "src/bin/posixd.rs"
 
+[[bin]]
+name = "gfxd"
+path = "src/bin/gfxd.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix.workspace = true
 corgos_fs.workspace = true
+corgos_gfx.workspace = true
 corgos_nvme.workspace = true
 corgos_usb.workspace = true
 corgos_wifi.workspace = true

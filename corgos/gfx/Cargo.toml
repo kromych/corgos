@@ -1,0 +1,7 @@
+[package]
+name = "corgos_gfx"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+corgos_abi = { workspace = true }

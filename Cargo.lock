@@ -170,6 +170,7 @@ dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
  "corgos_fs",
+ "corgos_gfx",
  "corgos_net",
  "corgos_pkg",
  "libcorgo",
@@ -208,6 +209,13 @@ dependencies = [
  "corgos_usb",
  "gdbstub",
  "gdbstub_arch",
+]
+
+[[package]]
+name = "corgos_gfx"
+version = "0.1.0"
+dependencies = [
+ "corgos_abi",
 ]
 
 [[package]]
@@ -252,6 +260,7 @@ dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
  "corgos_fs",
+ "corgos_gfx",
  "corgos_net",
  "corgos_nvme",
  "corgos_usb",
@@ -263,6 +272,9 @@ dependencies = [
 [[package]]
 name = "corgos_usb"
 version = "0.1.0"
+dependencies = [
+ "corgos_abi",
+]
 
 [[package]]
 name = "corgos_wifi"

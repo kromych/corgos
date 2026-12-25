@@ -1,0 +1,890 @@
+//! CorgOS Wayland Desktop Environment (`/bin/desktop`).
+//!
+//! Connects to `gfxd` over `CAP_GFX_ENDPOINT` using zero-copy `wl_shm` pixel buffers,
+//! `wl_surface` atomic damage+commit, `wl_seat` notification-driven input delivery,
+//! and `wl_data_device` global clipboard. Provides a top telemetry bar (Program Start
+//! launcher, CPU load, Disk I/O, Network indicator, Wayland clipboard badge, GPU/rotation
+//! readout, live UTC clock), File Explorer with real Copy/Cut/Paste, Text Pad,
+//! Terminal / Program Runner, and System Monitor.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER, CAP_SELF_ASPACE};
+use corgos_abi::input::{InputEvent, KEY_MOD_CTRL};
+use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, S_IFDIR, S_IFMT};
+use corgos_abi::time::CivilTime;
+use corgos_abi::vm::VmPerms;
+use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
+use corgos_gfx::blit::{Canvas, Rect, Rotation};
+use corgos_gfx::desktop::render::render_desktop;
+use corgos_gfx::desktop::{join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry};
+use corgos_gfx::intel_gen9::lookup_intel_gpu;
+use corgos_gfx::wayland::{
+    WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES,
+    WL_HW_FLAG_INTEL_GEN9, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE,
+    WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_OP_REGISTER_WAKE,
+    WL_OP_SET_CLIPBOARD, WL_SURFACE_FLAG_OPAQUE,
+};
+use libcorgo::{heap, sys};
+use libposix::{self as posix, pprintln};
+
+struct WlSurface {
+    id: u32,
+    shm_cap: CapId,
+    va: u64,
+    pages: u64,
+    w: u32,
+    h: u32,
+}
+
+struct WlClient {
+    clip_shm_cap: CapId,
+    clip_shm_va: u64,
+    wake_notif: CapId,
+}
+
+impl WlClient {
+    fn connect() -> Result<(Self, WlDisplayInfo), &'static str> {
+        let req = IpcMsg {
+            tag: WL_OP_GET_DISPLAY_INFO,
+            ..IpcMsg::default()
+        };
+        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "gfxd IPC unavailable")?;
+        let info = WlDisplayInfo::unpack_words([
+            rep.words[0],
+            rep.words[1],
+            rep.words[2],
+            rep.words[3],
+        ]);
+        if info.logical_w == 0 || info.logical_h == 0 {
+            return Err("invalid display geometry");
+        }
+
+        let (clip_shm_cap, _) = sys::frame_alloc(1).map_err(|_| "clipboard shm alloc")?;
+        let clip_shm_va = heap::reserve_va_range(4096);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            clip_shm_cap,
+            clip_shm_va,
+            VmPerms::READ | VmPerms::WRITE,
+            1,
+        )
+        .map_err(|_| "clipboard shm map")?;
+
+        let wake_notif =
+            sys::cap_create(CapKind::Notification, 0, 0, 0).map_err(|_| "wake notif")?;
+        let wake_sig = sys::cap_derive(wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0)
+            .map_err(|_| "wake sig")?;
+        let mut wreq = IpcMsg {
+            tag: WL_OP_REGISTER_WAKE,
+            ..IpcMsg::default()
+        };
+        wreq.caps[0] = wake_sig;
+        wreq.cap_count = 1;
+        let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &wreq);
+        let _ = sys::cap_delete(wake_sig);
+
+        Ok((
+            Self {
+                clip_shm_cap,
+                clip_shm_va,
+                wake_notif,
+            },
+            info,
+        ))
+    }
+
+    fn create_surface(&self, w: u32, h: u32) -> Result<WlSurface, &'static str> {
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let pages = bytes.div_ceil(4096);
+        let (shm_cap, _) = sys::frame_alloc(pages).map_err(|_| "wl_shm frame_alloc failed")?;
+        let va = heap::reserve_va_range((pages * 4096) as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            shm_cap,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            pages as u64,
+        )
+        .map_err(|_| "wl_shm vm_map failed")?;
+
+        let mut req = IpcMsg {
+            tag: WL_OP_CREATE_SURFACE,
+            ..IpcMsg::default()
+        };
+        req.words[0] = (w as u64) | ((h as u64) << 32);
+        req.words[1] = 0; // (x=0, y=0)
+        req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
+        req.caps[0] = shm_cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "create_surface IPC failed")?;
+        let rv = rep.words[0] as i64;
+        if rv <= 0 {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
+            let _ = sys::cap_delete(shm_cap);
+            return Err("gfxd rejected create_surface");
+        }
+        Ok(WlSurface {
+            id: rv as u32,
+            shm_cap,
+            va,
+            pages: pages as u64,
+            w,
+            h,
+        })
+    }
+
+    fn commit_surface(&self, surf: &WlSurface, damage: Rect) -> Result<u64, ()> {
+        let mut req = IpcMsg {
+            tag: WL_OP_COMMIT_SURFACE,
+            ..IpcMsg::default()
+        };
+        req.words[0] = surf.id as u64;
+        req.words[1] = ((damage.x as u32) as u64) | (((damage.y as u32) as u64) << 32);
+        req.words[2] = ((damage.w as u32) as u64) | (((damage.h as u32) as u64) << 32);
+        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| ())?;
+        Ok(rep.words[0])
+    }
+
+    fn destroy_surface(&self, surf: WlSurface) {
+        let mut req = IpcMsg {
+            tag: WL_OP_DESTROY_SURFACE,
+            ..IpcMsg::default()
+        };
+        req.words[0] = surf.id as u64;
+        let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, surf.va, surf.pages);
+        let _ = sys::cap_delete(surf.shm_cap);
+    }
+
+    fn poll_event(&self) -> Option<InputEvent> {
+        let req = IpcMsg {
+            tag: WL_OP_POLL_EVENT,
+            ..IpcMsg::default()
+        };
+        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
+        if rep.words[0] == 0 {
+            None
+        } else {
+            Some(InputEvent::from_u64s(rep.words[1], rep.words[2]))
+        }
+    }
+
+    fn set_clipboard(&self, mime: u32, data: &[u8]) -> u32 {
+        let n = data.len().min(MAX_CLIPBOARD_BYTES);
+        if n > 0 {
+            // SAFETY: `self.clip_shm_va` maps 4096 bytes RW exclusively owned by `self`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), self.clip_shm_va as *mut u8, n);
+            }
+        }
+        let mut req = IpcMsg {
+            tag: WL_OP_SET_CLIPBOARD,
+            ..IpcMsg::default()
+        };
+        req.words[0] = mime as u64;
+        req.words[1] = n as u64;
+        req.caps[0] = self.clip_shm_cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_or(0, |r| r.words[0] as u32)
+    }
+
+    fn get_clipboard(&self) -> (u32, u32, Vec<u8>) {
+        let mut req = IpcMsg {
+            tag: WL_OP_GET_CLIPBOARD,
+            ..IpcMsg::default()
+        };
+        req.caps[0] = self.clip_shm_cap;
+        req.cap_count = 1;
+        let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
+            return (0, 0, Vec::new());
+        };
+        let mime = rep.words[0] as u32;
+        let seq = (rep.words[1] & 0xFFFF_FFFF) as u32;
+        let len = ((rep.words[1] >> 32) as usize).min(MAX_CLIPBOARD_BYTES);
+        let mut data = vec![0u8; len];
+        if len > 0 {
+            // SAFETY: `self.clip_shm_va` maps 4096 bytes RW; `gfxd` wrote `len <= 4096` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.clip_shm_va as *const u8, data.as_mut_ptr(), len);
+            }
+        }
+        (mime, seq, data)
+    }
+}
+
+struct TelemetryTracker {
+    prev_ts_ns: u64,
+    prev_busy: Vec<u64>,
+    prev_idle: Vec<u64>,
+    prev_io_r: u64,
+    prev_io_w: u64,
+    prev_net_rx: u64,
+    prev_net_tx: u64,
+    gpu_badge: String,
+}
+
+impl TelemetryTracker {
+    fn new(di: &WlDisplayInfo) -> Self {
+        let rot = Rotation::from_abi(di.rotation);
+        let gpu_badge = if (di.hw_flags & WL_HW_FLAG_INTEL_GEN9) != 0 {
+            let short = match lookup_intel_gpu(0x8086, di.pci_device_id) {
+                Some(g) if g.device_id == 0x5917 => "UHD620",
+                Some(g) if g.device_id == 0x3185 => "UHD600",
+                _ => "Intel9",
+            };
+            if rot != Rotation::Deg0 {
+                format!("{short} {}", rot.label())
+            } else if di.scale > 1 {
+                format!("{short} {}x", di.scale)
+            } else {
+                String::from(short)
+            }
+        } else if di.phys_w > 0 {
+            if rot != Rotation::Deg0 {
+                format!("GOP {}", rot.label())
+            } else {
+                format!("GOP {}x{}", di.logical_w, di.logical_h)
+            }
+        } else {
+            String::from("VIRT")
+        };
+        Self {
+            prev_ts_ns: 0,
+            prev_busy: Vec::new(),
+            prev_idle: Vec::new(),
+            prev_io_r: 0,
+            prev_io_w: 0,
+            prev_net_rx: 0,
+            prev_net_tx: 0,
+            gpu_badge,
+        }
+    }
+
+    fn update(&mut self, m: &mut DesktopMetrics) {
+        let now_ns = sys::clock_ns();
+        let dt_ms = if self.prev_ts_ns > 0 {
+            (now_ns.saturating_sub(self.prev_ts_ns) / 1_000_000).max(1)
+        } else {
+            1000
+        };
+
+        // 1. Live UTC time.
+        let snap = sys::clock_realtime_snapshot();
+        if snap.unix_sec > 0 {
+            let c = CivilTime::from_unix(snap.unix_sec, snap.unix_nsec);
+            m.utc_date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
+            m.utc_time = format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
+        } else {
+            let up = now_ns / 1_000_000_000;
+            m.utc_date = String::from("UPTIME");
+            m.utc_time = format!("{:02}:{:02}:{:02}", (up / 3600) % 100, (up / 60) % 60, up % 60);
+        }
+
+        // 2. CPU utilization + Memory from microkernel PMU and sysinfo.
+        let info = sys::sysinfo().unwrap_or_default();
+        let n_cpus = info.cpu_count.max(1) as usize;
+        m.cpus_online = info.online_cpus.max(1);
+        m.mem_total_mib = info.total_ram_bytes >> 20;
+        m.mem_used_mib = info.total_ram_bytes.saturating_sub(info.free_ram_bytes) >> 20;
+
+        if self.prev_busy.len() != n_cpus {
+            self.prev_busy = vec![0; n_cpus];
+            self.prev_idle = vec![0; n_cpus];
+        }
+        m.per_cpu.clear();
+        let mut tot_busy = 0u64;
+        let mut tot_all = 0u64;
+        for cpu in 0..n_cpus {
+            if let Ok(ro) = sys::perf_read(CAP_PERF_READER, cpu as u32) {
+                let db = ro.latest.busy_ns.saturating_sub(self.prev_busy[cpu]);
+                let di = ro.latest.idle_ns.saturating_sub(self.prev_idle[cpu]);
+                self.prev_busy[cpu] = ro.latest.busy_ns;
+                self.prev_idle[cpu] = ro.latest.idle_ns;
+                let da = db + di;
+                let pct = (db * 100).checked_div(da).unwrap_or(0).min(100) as u8;
+                m.per_cpu.push(pct);
+                tot_busy += db;
+                tot_all += da;
+            }
+        }
+        m.cpu_pct = (tot_busy * 100).checked_div(tot_all).unwrap_or(0).min(100) as u8;
+
+        // 3. Disk I/O rates from `/proc/iostat` + `/proc/blk`.
+        let iostat_raw = posix::read_file_to_string("/proc/iostat").unwrap_or_default();
+        let blk_raw = posix::read_file_to_string("/proc/blk").unwrap_or_default();
+        let disks = parse_disks(&iostat_raw, &blk_raw, None);
+        let mut cur_r = 0u64;
+        let mut cur_w = 0u64;
+        let mut r_ops = 0u64;
+        let mut w_ops = 0u64;
+        for d in &disks {
+            cur_r = cur_r.saturating_add(d.read_bytes);
+            cur_w = cur_w.saturating_add(d.write_bytes);
+            r_ops = r_ops.saturating_add(d.read_ops);
+            w_ops = w_ops.saturating_add(d.write_ops);
+        }
+        if let Some(primary) = disks.first() {
+            m.blk_label = primary.name.clone();
+        }
+        if self.prev_ts_ns > 0 {
+            let dr = cur_r.saturating_sub(self.prev_io_r);
+            let dw = cur_w.saturating_sub(self.prev_io_w);
+            m.io_read_kib_s = (dr * 1000 / dt_ms) / 1024;
+            m.io_write_kib_s = (dw * 1000 / dt_ms) / 1024;
+        }
+        self.prev_io_r = cur_r;
+        self.prev_io_w = cur_w;
+        m.io_read_ops = r_ops;
+        m.io_write_ops = w_ops;
+
+        // 4. Network status and throughput from `net_stat(1)`.
+        let net_if_raw = posix::net_stat(1).unwrap_or_default();
+        let ifaces = parse_net_ifaces(&net_if_raw);
+        let active = ifaces
+            .iter()
+            .find(|i| i.up && !i.cidr.is_empty() && !i.cidr.starts_with("0.0.0.0"))
+            .or_else(|| ifaces.iter().find(|i| i.up))
+            .or_else(|| ifaces.first());
+        let mut cur_rx = 0u64;
+        let mut cur_tx = 0u64;
+        if let Some(ifc) = active {
+            m.net_up = ifc.up;
+            m.net_iface = ifc.name.clone();
+            let ip_only = ifc.cidr.split('/').next().unwrap_or("");
+            m.net_ip = if ip_only.is_empty() {
+                String::from("no-ip")
+            } else {
+                String::from(ip_only)
+            };
+            cur_rx = ifc.rx_bytes;
+            cur_tx = ifc.tx_bytes;
+        } else {
+            m.net_up = false;
+            m.net_iface = String::from("none");
+            m.net_ip = String::from("offline");
+        }
+        if self.prev_ts_ns > 0 {
+            m.net_rx_kib_s = (cur_rx.saturating_sub(self.prev_net_rx) * 1000 / dt_ms) / 1024;
+            m.net_tx_kib_s = (cur_tx.saturating_sub(self.prev_net_tx) * 1000 / dt_ms) / 1024;
+        }
+        self.prev_net_rx = cur_rx;
+        self.prev_net_tx = cur_tx;
+
+        m.gpu_badge = self.gpu_badge.clone();
+        let io_pct = ((m.io_read_kib_s + m.io_write_kib_s).min(4096) * 100 / 4096) as u8;
+        let net_pct = ((m.net_rx_kib_s + m.net_tx_kib_s).min(4096) * 100 / 4096) as u8;
+        m.push_history(m.cpu_pct, io_pct, net_pct);
+        self.prev_ts_ns = now_ns;
+    }
+}
+
+fn read_dir_entries(path: &str) -> Vec<FileEntry> {
+    let mut out = Vec::new();
+    let Ok(dents) = posix::getdents(path) else {
+        return out;
+    };
+    for d in dents {
+        let len = (d.d_namlen as usize).min(d.d_name.len());
+        let name = core::str::from_utf8(&d.d_name[..len]).unwrap_or("");
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let full = join_path(path, name);
+        let (is_dir, is_exec, size) = match posix::stat(&full) {
+            Ok(st) => {
+                let dir = (st.st_mode & S_IFMT) == S_IFDIR;
+                let exec = !dir && (st.st_mode & 0o111) != 0;
+                (dir, exec, st.st_size.max(0) as u64)
+            }
+            Err(_) => (d.d_type == 2, false, 0),
+        };
+        out.push(FileEntry {
+            name: String::from(name),
+            is_dir,
+            is_exec,
+            size,
+        });
+    }
+    out
+}
+
+fn copy_file_vfs(src: &str, dst_dir: &str, is_cut: bool) -> Result<String, &'static str> {
+    let base = src.rsplit('/').next().unwrap_or("");
+    if base.is_empty() {
+        return Err("empty source name");
+    }
+    let mut dst = join_path(dst_dir, base);
+    if dst == src {
+        if is_cut {
+            return Ok(dst);
+        }
+        dst = join_path(dst_dir, &format!("{base}.copy"));
+    }
+    let rfd = posix::open(src, O_RDONLY, 0);
+    if rfd < 0 {
+        return Err("open source failed");
+    }
+    let wfd = posix::open(&dst, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if wfd < 0 {
+        let _ = posix::close(rfd);
+        return Err("create destination failed");
+    }
+    let mut buf = vec![0u8; 16384];
+    let mut ok = true;
+    loop {
+        let n = posix::read(rfd, &mut buf);
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut written = 0usize;
+        while written < n as usize {
+            let w = posix::write(wfd, &buf[written..n as usize]);
+            if w <= 0 {
+                ok = false;
+                break;
+            }
+            written += w as usize;
+        }
+        if !ok {
+            break;
+        }
+    }
+    let _ = posix::close(rfd);
+    let _ = posix::close(wfd);
+    if !ok {
+        return Err("I/O error during copy");
+    }
+    if is_cut {
+        let _ = posix::unlink(src);
+    }
+    Ok(dst)
+}
+
+fn run_command_capture(cmd: &str) -> String {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let prog = if parts[0].contains('/') {
+        String::from(parts[0])
+    } else {
+        format!("/bin/{}", parts[0])
+    };
+    let Ok((rfd, wfd)) = posix::pipe() else {
+        return String::from("pipe() failed");
+    };
+    let pid = posix::fork();
+    if pid < 0 {
+        let _ = posix::close(rfd);
+        let _ = posix::close(wfd);
+        return String::from("fork() failed");
+    }
+    if pid == 0 {
+        let _ = posix::close(rfd);
+        let _ = posix::dup2(wfd, 1);
+        let _ = posix::dup2(wfd, 2);
+        let _ = posix::close(wfd);
+        let _ = posix::execve(&prog, &parts);
+        posix::exit(127);
+    }
+    let _ = posix::close(wfd);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = posix::read(rfd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        let take = (n as usize).min(8192usize.saturating_sub(out.len()));
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= 8192 {
+            break;
+        }
+    }
+    let _ = posix::close(rfd);
+    let _ = posix::waitpid(pid, 0);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn run_simple_bin(path: &str) {
+    let pid = posix::fork();
+    if pid == 0 {
+        let _ = posix::execve(path, &[path]);
+        posix::exit(127);
+    } else if pid > 0 {
+        let _ = posix::waitpid(pid, 0);
+    }
+}
+
+fn draw_and_commit(wl: &WlClient, surf: &WlSurface, shell: &mut DesktopShell) -> Result<u64, ()> {
+    let len = (surf.w as usize) * (surf.h as usize);
+    // SAFETY: `surf.va` maps `surf.pages * 4096 >= len * 4` bytes RW exclusively for `desktop`.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(surf.va as *mut u32, len) };
+    let mut canvas = Canvas::new(pixels, surf.w as usize, surf.h as usize);
+    render_desktop(shell, &mut canvas);
+    shell.needs_redraw = false;
+    wl.commit_surface(surf, Rect::new(0, 0, surf.w as i32, surf.h as i32))
+}
+
+fn execute_action(
+    act: DesktopAction,
+    wl: &WlClient,
+    surf: &mut Option<WlSurface>,
+    di: &WlDisplayInfo,
+    shell: &mut DesktopShell,
+) -> bool {
+    match act {
+        DesktopAction::ListDir(path) => {
+            let entries = read_dir_entries(&path);
+            shell.explorer.status_msg = format!("Opened {path}");
+            shell.explorer.set_entries(path, entries);
+            shell.needs_redraw = true;
+        }
+        DesktopAction::OpenFile(path) => {
+            match posix::read_file_to_string(&path) {
+                Ok(mut txt) => {
+                    if txt.len() > 16384 {
+                        txt.truncate(16384);
+                    }
+                    shell.textpad.path = path.clone();
+                    shell.textpad.text = txt;
+                    shell.textpad.dirty = false;
+                    shell.textpad.status_msg = format!("Loaded {path}");
+                }
+                Err(_) => {
+                    shell.textpad.status_msg = format!("Failed to read {path}");
+                }
+            }
+            shell.needs_redraw = true;
+        }
+        DesktopAction::SaveFile { path, data } => {
+            let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+            if fd >= 0 {
+                let _ = posix::write(fd, &data);
+                let _ = posix::close(fd);
+                let cur = shell.explorer.cwd.clone();
+                let entries = read_dir_entries(&cur);
+                shell.explorer.set_entries(cur, entries);
+            }
+            shell.needs_redraw = true;
+        }
+        DesktopAction::CopyFile { src, dst_dir, is_cut } => {
+            match copy_file_vfs(&src, &dst_dir, is_cut) {
+                Ok(dst) => {
+                    shell.explorer.status_msg = format!(
+                        "{} -> {dst}",
+                        if is_cut { "Moved" } else { "Pasted" }
+                    );
+                    let entries = read_dir_entries(&dst_dir);
+                    shell.explorer.set_entries(dst_dir, entries);
+                }
+                Err(e) => {
+                    shell.explorer.status_msg = format!("Paste error: {e}");
+                }
+            }
+            shell.needs_redraw = true;
+        }
+        DesktopAction::MakeDir(path) => {
+            if posix::mkdir(&path, 0o755) == 0 {
+                shell.explorer.status_msg = format!("Created {path}");
+            } else {
+                shell.explorer.status_msg = format!("mkdir failed: {path}");
+            }
+            let cur = shell.explorer.cwd.clone();
+            let entries = read_dir_entries(&cur);
+            shell.explorer.set_entries(cur, entries);
+            shell.needs_redraw = true;
+        }
+        DesktopAction::DeletePath(path) => {
+            let ok = posix::unlink(&path) == 0 || posix::rmdir(&path) == 0;
+            shell.explorer.status_msg = if ok {
+                format!("Deleted {path}")
+            } else {
+                format!("Delete failed: {path}")
+            };
+            let cur = shell.explorer.cwd.clone();
+            let entries = read_dir_entries(&cur);
+            shell.explorer.set_entries(cur, entries);
+            shell.needs_redraw = true;
+        }
+        DesktopAction::RunCommand(cmd) => {
+            let out = run_command_capture(&cmd);
+            shell.terminal.set_output(&cmd, &out);
+            shell.needs_redraw = true;
+        }
+        DesktopAction::LaunchConsoleApp(path) => {
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            run_simple_bin(&path);
+            if let Ok(new_s) = wl.create_surface(di.logical_w, di.logical_h) {
+                *surf = Some(new_s);
+            }
+            shell.needs_redraw = true;
+        }
+        DesktopAction::ClipboardSet { mime, data } => {
+            let seq = wl.set_clipboard(mime, &data);
+            shell.clipboard.mime = mime;
+            shell.clipboard.seq = seq;
+            shell.clipboard.data = data;
+            shell.needs_redraw = true;
+        }
+        DesktopAction::ExitToConsole => return true,
+        DesktopAction::Reboot => {
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            run_simple_bin("/bin/reboot");
+            return true;
+        }
+        DesktopAction::Poweroff => {
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            run_simple_bin("/bin/poweroff");
+            return true;
+        }
+    }
+    false
+}
+
+fn run_smoke_test(
+    wl: &WlClient,
+    surf: &mut Option<WlSurface>,
+    di: &WlDisplayInfo,
+    shell: &mut DesktopShell,
+    telemetry: &mut TelemetryTracker,
+    frames: u32,
+) -> i32 {
+    // 1. Verify Wayland wl_data_device text clipboard roundtrip.
+    let sample_text = b"CorgOS Wayland Clipboard OK";
+    let seq1 = wl.set_clipboard(CLIP_MIME_TEXT, sample_text);
+    let (m1, s1, d1) = wl.get_clipboard();
+    if m1 != CLIP_MIME_TEXT || s1 != seq1 || d1 != sample_text {
+        pprintln!("[desktop-smoke] FAIL: text clipboard mismatch");
+        return 1;
+    }
+
+    // 2. Verify real File Explorer Copy + Paste via Wayland clipboard on VFS.
+    let _ = posix::mkdir("/tmp", 0o755);
+    let _ = posix::mkdir("/tmp/_desk_dst", 0o755);
+    let src_path = "/tmp/_desk_src.txt";
+    let payload = b"corgos-desktop-copy-paste-payload-2026\n";
+    let fd = posix::open(src_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 {
+        pprintln!("[desktop-smoke] FAIL: cannot create {src_path}");
+        return 1;
+    }
+    let _ = posix::write(fd, payload);
+    let _ = posix::close(fd);
+
+    let entries = read_dir_entries("/tmp");
+    shell.explorer.set_entries(String::from("/tmp"), entries);
+    if let Some(idx) = shell
+        .explorer
+        .entries
+        .iter()
+        .position(|e| e.name == "_desk_src.txt")
+    {
+        shell.explorer.selected = idx;
+    }
+    let acts = shell.handle_input(InputEvent::key(b'c' as u16, b'c', KEY_MOD_CTRL, true), 100);
+    for a in acts {
+        let _ = execute_action(a, wl, surf, di, shell);
+    }
+    let (cm, _, cd) = wl.get_clipboard();
+    if cm != CLIP_MIME_FILE_COPY || cd != src_path.as_bytes() {
+        pprintln!("[desktop-smoke] FAIL: file clipboard mismatch");
+        return 1;
+    }
+    let dst_entries = read_dir_entries("/tmp/_desk_dst");
+    shell
+        .explorer
+        .set_entries(String::from("/tmp/_desk_dst"), dst_entries);
+    let p_acts = shell.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 200);
+    for a in p_acts {
+        let _ = execute_action(a, wl, surf, di, shell);
+    }
+    let pasted = posix::read_file_to_string("/tmp/_desk_dst/_desk_src.txt").unwrap_or_default();
+    let _ = posix::unlink("/tmp/_desk_dst/_desk_src.txt");
+    let _ = posix::rmdir("/tmp/_desk_dst");
+    let _ = posix::unlink(src_path);
+    if pasted.as_bytes() != payload {
+        pprintln!("[desktop-smoke] FAIL: pasted file content mismatch");
+        return 1;
+    }
+
+    // 3. Populate root `/` listing + live telemetry and render `frames` Wayland frames.
+    let root_entries = read_dir_entries("/");
+    shell.explorer.set_entries(String::from("/"), root_entries);
+    let mut last_seq = 0u64;
+    for f in 0..frames.max(1) {
+        telemetry.update(&mut shell.metrics);
+        if f == 1 {
+            shell.start_menu_open = true;
+        } else if f >= 2 {
+            shell.start_menu_open = false;
+        }
+        if let Some(ref s) = surf {
+            match draw_and_commit(wl, s, shell) {
+                Ok(seq) => last_seq = seq,
+                Err(_) => {
+                    pprintln!("[desktop-smoke] FAIL: commit_surface failed");
+                    return 1;
+                }
+            }
+        }
+        if f + 1 < frames {
+            sys::thread_sleep_ns(120_000_000);
+        }
+    }
+
+    let rot = Rotation::from_abi(di.rotation).label();
+    pprintln!(
+        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} frames={} clipboard=ok file_copy_paste=ok net={}:{}",
+        di.logical_w,
+        di.logical_h,
+        di.phys_w,
+        di.phys_h,
+        di.scale,
+        rot,
+        shell.metrics.gpu_badge,
+        last_seq,
+        shell.metrics.net_iface,
+        shell.metrics.net_ip
+    );
+    0
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let args = posix::read_args(arg0);
+    let mut smoke = false;
+    let mut frames = 3u32;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                pprintln!("Usage: desktop [--smoke] [--frames N]");
+                pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
+                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, Ctrl+C/X/V=Copy/Cut/Paste, Ctrl+Q=Exit");
+                posix::exit(0);
+            }
+            "--smoke" => {
+                smoke = true;
+                i += 1;
+            }
+            "--frames" if i + 1 < args.len() => {
+                frames = args[i + 1].parse::<u32>().unwrap_or(3).clamp(1, 30);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (wl, di) = match WlClient::connect() {
+        Ok(v) => v,
+        Err(e) => {
+            pprintln!("desktop: cannot connect to gfxd: {e}");
+            posix::exit(1);
+        }
+    };
+    let mut surf = match wl.create_surface(di.logical_w, di.logical_h) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            pprintln!("desktop: cannot create Wayland surface: {e}");
+            posix::exit(1);
+        }
+    };
+
+    let mut shell = DesktopShell::new(di.logical_w as i32, di.logical_h as i32);
+    let mut telemetry = TelemetryTracker::new(&di);
+    telemetry.update(&mut shell.metrics);
+    let root_entries = read_dir_entries("/");
+    shell.explorer.set_entries(String::from("/"), root_entries);
+
+    if smoke {
+        let rc = run_smoke_test(&wl, &mut surf, &di, &mut shell, &mut telemetry, frames);
+        if let Some(s) = surf.take() {
+            wl.destroy_surface(s);
+        }
+        posix::exit(rc);
+    }
+
+    if let Some(ref s) = surf {
+        let _ = draw_and_commit(&wl, s, &mut shell);
+    }
+
+    let mut last_tick_ns = sys::clock_ns();
+    loop {
+        let mut wi = [EventWaitItem {
+            cap: wl.wake_notif,
+            kind: 0,
+            user_data: 1,
+            triggered_badge: 0,
+        }];
+        let _ = sys::event_wait(&mut wi, 1_000_000_000);
+
+        let now_ns = sys::clock_ns();
+        let now_ms = now_ns / 1_000_000;
+
+        // Sync Wayland clipboard if changed externally.
+        let (cm, cs, cd) = wl.get_clipboard();
+        if cs != shell.clipboard.seq {
+            shell.clipboard.mime = cm;
+            shell.clipboard.seq = cs;
+            shell.clipboard.data = cd;
+            shell.needs_redraw = true;
+        }
+
+        // Drain all queued `wl_seat` hardware events.
+        let mut exit_requested = false;
+        while let Some(ev) = wl.poll_event() {
+            let acts = shell.handle_input(ev, now_ms);
+            for act in acts {
+                if execute_action(act, &wl, &mut surf, &di, &mut shell) {
+                    exit_requested = true;
+                    break;
+                }
+            }
+            if exit_requested {
+                break;
+            }
+        }
+        if exit_requested {
+            break;
+        }
+
+        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network).
+        if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
+            telemetry.update(&mut shell.metrics);
+            last_tick_ns = now_ns;
+            shell.needs_redraw = true;
+        }
+
+        if shell.needs_redraw {
+            if let Some(ref s) = surf {
+                let _ = draw_and_commit(&wl, s, &mut shell);
+            }
+        }
+    }
+
+    if let Some(s) = surf.take() {
+        wl.destroy_surface(s);
+    }
+    posix::exit(0);
+}
