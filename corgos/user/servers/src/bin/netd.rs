@@ -94,6 +94,8 @@ struct NetTxSink {
     shm_nics: [Option<ShmNicPort>; 3],
     active_shm: Option<usize>,
     active_mac: [u8; 6],
+    active_since_ns: u64,
+    dhcp_failed_mask: u8,
 }
 
 impl NetTxSink {
@@ -295,23 +297,45 @@ fn service_shm_nics(
     if sink.tx_vq.is_some() {
         return;
     }
-    // Check if currently active SHM NIC went link-down, or if a higher-priority NIC
-    // (`eth0` < `wlan0` < `usb0`) came online while the active NIC still has no DHCP lease
-    // (e.g., an unplugged USB Ethernet dongle inside a hub).
+    // Clear `dhcp_failed_mask` for any NIC whose link went down so replugging re-enables it.
+    for (idx, port_opt) in sink.shm_nics.iter().enumerate() {
+        if !port_opt.as_ref().is_some_and(|p| p.ring.is_link_up()) {
+            sink.dhcp_failed_mask &= !(1u8 << idx);
+        }
+    }
+    // Check if currently active SHM NIC went link-down, timed out DHCP while another link-up NIC
+    // is available, or if a higher-priority unfailed NIC (`eth0` < `wlan0` < `usb0`) came online.
     if let Some(cur) = sink.active_shm {
         let still_up = sink.shm_nics[cur]
             .as_ref()
             .is_some_and(|p| p.ring.is_link_up());
-        let higher_ready = !stack.dhcp_configured()
-            && (0..cur).any(|idx| {
-                sink.shm_nics[idx]
+        let has_other_ready = (0..sink.shm_nics.len()).any(|idx| {
+            idx != cur
+                && (sink.dhcp_failed_mask & (1u8 << idx)) == 0
+                && sink.shm_nics[idx]
                     .as_ref()
                     .is_some_and(|p| p.ring.is_link_up() && p.ring.read_mac().is_some())
+        });
+        let dhcp_timed_out = !stack.dhcp_configured()
+            && has_other_ready
+            && now.saturating_sub(sink.active_since_ns) >= 8_000_000_000;
+        let higher_ready = !stack.dhcp_configured()
+            && (0..cur).any(|idx| {
+                (sink.dhcp_failed_mask & (1u8 << idx)) == 0
+                    && sink.shm_nics[idx]
+                        .as_ref()
+                        .is_some_and(|p| p.ring.is_link_up() && p.ring.read_mac().is_some())
             });
-        if !still_up || higher_ready {
+        if !still_up || dhcp_timed_out || higher_ready {
             if let Some(p) = sink.shm_nics[cur].as_ref() {
                 if !still_up {
                     uprintln!("[netd] NIC {} link down", p.name);
+                } else if dhcp_timed_out {
+                    sink.dhcp_failed_mask |= 1u8 << cur;
+                    uprintln!(
+                        "[netd] DHCP timeout on {} after 8s; failing over to next link-up NIC",
+                        p.name
+                    );
                 } else {
                     uprintln!(
                         "[netd] Switching from unconfigured {} to higher-priority link-up NIC",
@@ -324,27 +348,43 @@ fn service_shm_nics(
             *dhcp_logged = false;
         }
     }
-    // Promote any link-up NIC with a valid MAC when no SHM NIC is active.
+    // Promote the highest-priority link-up NIC (preferring NICs not in `dhcp_failed_mask`).
     if sink.active_shm.is_none() {
-        for idx in 0..sink.shm_nics.len() {
-            if let Some(port) = sink.shm_nics[idx].as_ref() {
-                if port.ring.is_link_up() {
-                    if let Some(mac) = port.ring.read_mac() {
-                        uprintln!(
-                            "[netd] Activating {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
-                            port.name,
-                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                        );
-                        stack.activate_external_link(mac);
-                        sink.active_shm = Some(idx);
-                        sink.active_mac = mac;
-                        *dhcp_logged = false;
-                        stack.poll(now);
-                        sink.flush_tx(stack);
-                        break;
+        let mut chosen: Option<(usize, &str, [u8; 6])> = None;
+        for pass in 0..2 {
+            for idx in 0..sink.shm_nics.len() {
+                if pass == 0 && (sink.dhcp_failed_mask & (1u8 << idx)) != 0 {
+                    continue;
+                }
+                if let Some(port) = sink.shm_nics[idx].as_ref() {
+                    if port.ring.is_link_up() {
+                        if let Some(mac) = port.ring.read_mac() {
+                            chosen = Some((idx, port.name, mac));
+                            break;
+                        }
                     }
                 }
             }
+            if chosen.is_some() {
+                if pass == 1 {
+                    sink.dhcp_failed_mask = 0;
+                }
+                break;
+            }
+        }
+        if let Some((idx, name, mac)) = chosen {
+            uprintln!(
+                "[netd] Activating {} (MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, DHCPv4+DNS active)",
+                name,
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+            stack.activate_external_link(mac);
+            sink.active_shm = Some(idx);
+            sink.active_mac = mac;
+            sink.active_since_ns = now;
+            *dhcp_logged = false;
+            stack.poll(now);
+            sink.flush_tx(stack);
         }
     }
     // Drain RX frames from the active SHM NIC into `smoltcp`, and flush any backpressured TX
@@ -1060,6 +1100,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         shm_nics: [shm_nic0, shm_nic1, shm_nic2],
         active_shm: None,
         active_mac: mac,
+        active_since_ns: 0,
+        dhcp_failed_mask: 0,
     };
 
     let mut stack = CorgosNetStack::new_with_dhcp(

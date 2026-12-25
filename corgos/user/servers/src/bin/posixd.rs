@@ -172,12 +172,19 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 let target_pid = if pid == 0 {
                     let np = st.next_pid;
                     st.next_pid += 1;
-                    let tty = if msg.words[1] == 1 { 1 } else { 0 };
-                    st.procs.insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
-                    if tty == 1 {
-                        st.secondary_shell_pid = np;
-                    } else if st.vt_shell_pids[0] == 0 {
-                        st.vt_shell_pids[0] = np;
+                    if msg.words[1] == 2 {
+                        // Detached background service (stdio bound to `/dev/null`, immune to VT `Ctrl+C`).
+                        st.procs
+                            .insert(np, PosixProc::new_detached(np, 0, String::from("/")));
+                    } else {
+                        let tty = if msg.words[1] == 1 { 1 } else { 0 };
+                        st.procs
+                            .insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
+                        if tty == 1 {
+                            st.secondary_shell_pid = np;
+                        } else if st.vt_shell_pids[0] == 0 {
+                            st.vt_shell_pids[0] = np;
+                        }
                     }
                     np
                 } else {

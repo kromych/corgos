@@ -436,31 +436,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     }
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn _start(arg0: u64) -> ! {
-    let args = posix::read_args(arg0);
-    let mut port: u16 = 22;
-    let mut once = false;
-    let mut verbose = false;
-    let mut i = 1usize;
-    while i < args.len() {
-        if (args[i] == "-p" || args[i] == "--port") && i + 1 < args.len() {
-            port = args[i + 1].parse::<u16>().unwrap_or(22);
-            i += 2;
-        } else if args[i] == "--once" {
-            once = true;
-            i += 1;
-        } else if args[i] == "-v" || args[i] == "--verbose" {
-            verbose = true;
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-
-    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-
+fn load_server_config() -> (SshServerConfig, usize) {
     let mut cfg = SshServerConfig::default_dev([0xC0u8; 32]);
     if let Ok(pw) = posix::read_file_to_string("/etc/ssh/password") {
         let trimmed = pw.trim();
@@ -472,25 +448,76 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if let Ok(ak) = posix::read_file_to_string("/etc/ssh/authorized_keys") {
         auth_keys += cfg.load_authorized_keys(&ak);
     }
+    (cfg, auth_keys)
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let args = posix::read_args(arg0);
+    let mut port: u16 = 22;
+    let mut once = false;
+    let mut verbose = false;
+    let mut daemon = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        if (args[i] == "-p" || args[i] == "--port") && i + 1 < args.len() {
+            port = args[i + 1].parse::<u16>().unwrap_or(22);
+            i += 2;
+        } else if args[i] == "--once" {
+            once = true;
+            i += 1;
+        } else if args[i] == "--daemon" {
+            daemon = true;
+            i += 1;
+        } else if args[i] == "-v" || args[i] == "--verbose" {
+            verbose = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+
+    let (_cfg, auth_keys) = load_server_config();
 
     let lfd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if lfd < 0 {
-        pprintln!("[sshd] socket() failed: {lfd}");
+        if daemon {
+            libcorgo::uprintln!("[sshd] socket() failed: {lfd}");
+        } else {
+            pprintln!("[sshd] socket() failed: {lfd}");
+        }
         posix::exit(1);
     }
     if posix::bind(lfd, 0, port) != 0 {
-        pprintln!("[sshd] bind(0.0.0.0:{port}) failed");
+        if daemon {
+            libcorgo::uprintln!("[sshd] bind(0.0.0.0:{port}) failed (already listening?)");
+        } else {
+            pprintln!("[sshd] bind(0.0.0.0:{port}) failed (already listening?)");
+        }
         posix::close(lfd);
         posix::exit(2);
     }
     if posix::listen(lfd, 32) != 0 {
-        pprintln!("[sshd] listen() failed");
+        if daemon {
+            libcorgo::uprintln!("[sshd] listen() failed");
+        } else {
+            pprintln!("[sshd] listen() failed");
+        }
         posix::close(lfd);
         posix::exit(3);
     }
-    pprintln!(
-        "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
-    );
+    if daemon {
+        libcorgo::uprintln!(
+            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
+        );
+    } else {
+        pprintln!(
+            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
+        );
+    }
 
     let mut active_children: usize = 0;
     loop {
@@ -516,22 +543,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {
             active_children = active_children.saturating_sub(1);
         }
+        // Reload `/etc/ssh/authorized_keys` and `/etc/ssh/password` on each connection so key updates apply immediately.
+        let (conn_cfg, _) = load_server_config();
         if once {
-            handle_client(client_fd, cfg.clone(), verbose);
+            handle_client(client_fd, conn_cfg, verbose);
             posix::close(client_fd);
             break;
         }
         let pid = posix::fork();
         if pid == 0 {
             posix::close(lfd);
-            handle_client(client_fd, cfg.clone(), verbose);
+            handle_client(client_fd, conn_cfg, verbose);
             posix::close(client_fd);
             posix::exit(0);
         } else if pid > 0 {
             active_children = active_children.saturating_add(1);
             posix::close(client_fd);
         } else {
-            handle_client(client_fd, cfg.clone(), verbose);
+            handle_client(client_fd, conn_cfg, verbose);
             posix::close(client_fd);
         }
     }

@@ -258,10 +258,18 @@ impl PosixProc {
     }
 
     pub fn new_on_tty(pid: u32, ppid: u32, cwd: String, tty: u8) -> Self {
+        Self::new_with_stdio(pid, ppid, cwd, FdKind::SerialTty(tty))
+    }
+
+    pub fn new_detached(pid: u32, ppid: u32, cwd: String) -> Self {
+        Self::new_with_stdio(pid, ppid, cwd, FdKind::NullDev)
+    }
+
+    fn new_with_stdio(pid: u32, ppid: u32, cwd: String, stdio: FdKind) -> Self {
         let mut fds = vec![None; MAX_FDS];
-        fds[0] = Some(FdKind::SerialTty(tty));
-        fds[1] = Some(FdKind::SerialTty(tty));
-        fds[2] = Some(FdKind::SerialTty(tty));
+        fds[0] = Some(stdio.clone());
+        fds[1] = Some(stdio.clone());
+        fds[2] = Some(stdio);
         Self {
             pid,
             ppid,

@@ -294,6 +294,34 @@ impl<'a> SupervisorRuntime<'a> {
                 rep2.words[0] as i64
             );
         }
+
+        // Auto-start detached SSH-2 daemon (`/bin/sshd --daemon`) on port 22 for remote administration.
+        if let Ok((shm3, _)) = sys::frame_alloc(1) {
+            let va3 = heap::reserve_va_range(4096);
+            if sys::vm_map(CAP_SELF_ASPACE, shm3, va3, VmPerms::READ | VmPerms::WRITE, 1).is_ok() {
+                let cmd3 = b"/bin/sshd\0sshd\0--daemon\0";
+                // SAFETY: `va3` maps freshly allocated `shm3` RW for 4096 bytes (`cmd3.len() <= 4096`).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(cmd3.as_ptr(), va3 as *mut u8, cmd3.len());
+                }
+                let mut req3 = IpcMsg {
+                    tag: PosixOp::ExecVe as u64,
+                    ..IpcMsg::default()
+                };
+                req3.words[0] = cmd3.len() as u64;
+                req3.words[1] = 2; // detached stdio (`/dev/null`)
+                req3.caps[0] = shm3;
+                req3.cap_count = 1;
+                if let Ok(rep3) = ipc_call_resilient(self.posix_ep, &req3) {
+                    let pid3 = rep3.words[0] as i64;
+                    if pid3 > 0 {
+                        uprintln!("[init] Launched background /bin/sshd as PID {pid3}");
+                    }
+                }
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, va3, 1);
+            }
+            let _ = sys::cap_delete(shm3);
+        }
     }
 
     fn handle_ready_bits(&mut self, bits: u64) {
