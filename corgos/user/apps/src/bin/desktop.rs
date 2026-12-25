@@ -17,9 +17,14 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_F4, KEY_MOD_CTRL};
+use corgos_abi::input::{InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_ESC, KEY_F4, KEY_MOD_CTRL};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, S_IFDIR, S_IFMT};
+use corgos_abi::posix::{
+    PollFd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, SIGKILL, S_IFDIR,
+    S_IFMT,
+};
+
+const WNOHANG: i32 = 1;
 use corgos_abi::time::CivilTime;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
@@ -77,7 +82,7 @@ impl WlClient {
             CAP_SELF_ASPACE,
             clip_shm_cap,
             clip_shm_va,
-            VmPerms::READ | VmPerms::WRITE,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
             1,
         )
         .map_err(|_| "clipboard shm map")?;
@@ -142,7 +147,7 @@ impl WlClient {
             CAP_SELF_ASPACE,
             shm_cap,
             va,
-            VmPerms::READ | VmPerms::WRITE,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
             pages as u64,
         )
         .map_err(|_| "wl_shm vm_map failed")?;
@@ -260,7 +265,7 @@ impl WlClient {
             CAP_SELF_ASPACE,
             shm_cap,
             shm_va,
-            VmPerms::READ | VmPerms::WRITE,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
             CHUNK_PAGES as u64,
         )
         .is_err()
@@ -315,6 +320,7 @@ impl WlClient {
         }
         let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
         let _ = sys::cap_delete(shm_cap);
+        let non_black = pixels.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
         let png = encode_argb_png(&pixels, width, height);
         if png.is_empty() {
             return Err("png encode");
@@ -334,6 +340,9 @@ impl WlClient {
             off += w as usize;
         }
         let _ = posix::close(fd);
+        if non_black == 0 {
+            return Err("captured frame is all black");
+        }
         Ok((width, height, png.len()))
     }
 }
@@ -610,7 +619,7 @@ fn copy_file_vfs(src: &str, dst_dir: &str, is_cut: bool) -> Result<String, &'sta
     Ok(dst)
 }
 
-fn run_command_capture(cmd: &str) -> String {
+fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     if parts.is_empty() {
         return String::new();
@@ -620,6 +629,26 @@ fn run_command_capture(cmd: &str) -> String {
     } else {
         format!("/bin/{}", parts[0])
     };
+    match parts[0] {
+        "desktop" | "/bin/desktop" => {
+            return String::from("desktop is already running");
+        }
+        "btop" | "/bin/btop" | "screensaver" | "/bin/screensaver" => {
+            return format!("Use the Start Menu to launch fullscreen app '{}'", parts[0]);
+        }
+        _ => {}
+    }
+    // Check binary existence before forking so typos like `demsg` never clone the 8 MiB surface.
+    match posix::stat(&prog) {
+        Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => {
+            return format!("{prog}: is a directory");
+        }
+        Err(_) => {
+            return format!("command not found: {}", parts[0]);
+        }
+        Ok(_) => {}
+    }
+
     let Ok((rfd, wfd)) = posix::pipe() else {
         return String::from("pipe() failed");
     };
@@ -631,29 +660,116 @@ fn run_command_capture(cmd: &str) -> String {
     }
     if pid == 0 {
         let _ = posix::close(rfd);
+        // Bind stdin to /dev/null so commands reading stdin cannot block on `/dev/tty1`.
+        let null_fd = posix::open("/dev/null", O_RDONLY, 0);
+        if null_fd >= 0 {
+            let _ = posix::dup2(null_fd, 0);
+            if null_fd > 2 {
+                let _ = posix::close(null_fd);
+            }
+        }
         let _ = posix::dup2(wfd, 1);
         let _ = posix::dup2(wfd, 2);
         let _ = posix::close(wfd);
         let _ = posix::execve(&prog, &parts);
+        let msg = format!("exec failed: {prog}\n");
+        let _ = posix::write(2, msg.as_bytes());
         posix::exit(127);
     }
     let _ = posix::close(wfd);
+
+    // Non-blocking bounded pipe drain (max 5s, Esc or Ctrl+C aborts) so no child can hang desktop.
+    const MAX_CAPTURE_BYTES: usize = 16384;
+    const RUNNER_TIMEOUT_NS: u64 = 5_000_000_000;
+    let deadline_ns = sys::clock_ns().saturating_add(RUNNER_TIMEOUT_NS);
     let mut out = Vec::new();
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 2048];
+    let mut truncated = false;
+    let mut timed_out = false;
+    let mut cancelled = false;
+
     loop {
-        let n = posix::read(rfd, &mut chunk);
-        if n <= 0 {
+        while let Some(ev) = wl.poll_event() {
+            if ev.kind == INPUT_KEY
+                && ev.is_pressed()
+                && (ev.code == KEY_ESC || (ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'c')))
+            {
+                cancelled = true;
+                break;
+            }
+        }
+        if cancelled {
             break;
         }
-        let take = (n as usize).min(8192usize.saturating_sub(out.len()));
-        out.extend_from_slice(&chunk[..take]);
-        if out.len() >= 8192 {
+        if sys::clock_ns() >= deadline_ns {
+            timed_out = true;
+            break;
+        }
+        let mut pfd = [PollFd {
+            fd: rfd,
+            events: POLLIN,
+            revents: 0,
+        }];
+        let ready = posix::poll_timeout(&mut pfd, 50);
+        if ready > 0 {
+            if (pfd[0].revents & POLLIN) != 0 {
+                let n = posix::read(rfd, &mut chunk);
+                if n <= 0 {
+                    break;
+                }
+                let got = n as usize;
+                if out.len() < MAX_CAPTURE_BYTES {
+                    let take = got.min(MAX_CAPTURE_BYTES - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                    if take < got {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            } else if (pfd[0].revents & (POLLHUP | POLLERR)) != 0 {
+                break;
+            }
+        } else if matches!(posix::waitpid(pid, WNOHANG), Ok((wp, _)) if wp > 0) {
             break;
         }
     }
     let _ = posix::close(rfd);
-    let _ = posix::waitpid(pid, 0);
-    String::from_utf8_lossy(&out).into_owned()
+
+    if timed_out || cancelled {
+        let _ = posix::kill(pid as u32, SIGKILL);
+    }
+    // Bounded reap so an unresponsive child can never stall the desktop event loop.
+    let mut reaped = false;
+    for _ in 0..10 {
+        match posix::waitpid(pid, WNOHANG) {
+            Ok((wp, _)) if wp > 0 => {
+                reaped = true;
+                break;
+            }
+            Err(_) => {
+                reaped = true;
+                break;
+            }
+            _ => sys::thread_sleep_ns(25_000_000),
+        }
+    }
+    if !reaped {
+        let _ = posix::kill(pid as u32, SIGKILL);
+        sys::thread_sleep_ns(25_000_000);
+        let _ = posix::waitpid(pid, WNOHANG);
+    }
+
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if truncated {
+        text.push_str("\n[output truncated at 16 KiB]");
+    }
+    if cancelled {
+        text.push_str("\n[cancelled]");
+    } else if timed_out {
+        text.push_str("\n[timed out after 5s]");
+    }
+    text
 }
 
 fn run_simple_bin(path: &str) {
@@ -758,7 +874,7 @@ fn execute_action(
             shell.needs_redraw = true;
         }
         DesktopAction::RunCommand(cmd) => {
-            let out = run_command_capture(&cmd);
+            let out = run_command_capture(&cmd, wl);
             shell.terminal.set_output(&cmd, &out);
             shell.needs_redraw = true;
         }
@@ -914,13 +1030,19 @@ fn run_smoke_test(
     if let Some(ref path) = opts.shot_path {
         match wl.capture_png(WL_CAPTURE_COMPOSITOR, path) {
             Ok((w, h, n)) => pprintln!("[desktop-smoke] Captured compositor PNG {path} ({w}x{h}, {n} B)"),
-            Err(e) => pprintln!("[desktop-smoke] WARN: compositor screenshot failed: {e}"),
+            Err(e) => {
+                pprintln!("[desktop-smoke] FAIL: compositor screenshot failed: {e}");
+                return 1;
+            }
         }
     }
     if let Some(ref path) = opts.vram_shot_path {
         match wl.capture_png(WL_CAPTURE_VRAM_LOGICAL, path) {
             Ok((w, h, n)) => pprintln!("[desktop-smoke] Captured VRAM readback PNG {path} ({w}x{h}, {n} B)"),
-            Err(e) => pprintln!("[desktop-smoke] WARN: VRAM screenshot failed: {e}"),
+            Err(e) => {
+                pprintln!("[desktop-smoke] FAIL: VRAM screenshot failed: {e}");
+                return 1;
+            }
         }
     }
 
@@ -1024,6 +1146,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     shell.explorer.set_entries(String::from("/"), root_entries);
 
     if smoke {
+        let o_uname = run_command_capture("uname -a", &wl);
+        let o_bad = run_command_capture("demsg", &wl);
+        let o_dmesg = run_command_capture("dmesg", &wl);
+        let o_cat = run_command_capture("cat", &wl);
+        if !o_uname.contains("CorgOS")
+            || !o_bad.contains("command not found")
+            || o_dmesg.is_empty()
+            || o_cat.contains("timed out")
+        {
+            pprintln!(
+                "[desktop-smoke] FAIL runner: uname='{}' bad='{}' dmesg={}B cat='{}'",
+                o_uname.trim(),
+                o_bad.trim(),
+                o_dmesg.len(),
+                o_cat.trim()
+            );
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            posix::exit(1);
+        }
         let rc = run_smoke_test(&wl, &mut surf, &di, &mut shell, &mut telemetry, &smoke_opts);
         if let Some(s) = surf.take() {
             wl.destroy_surface(s);

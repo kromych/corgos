@@ -104,6 +104,9 @@ mod pte {
     pub const OWNED_EXCLUSIVE: u64 = 1 << 9;
     /// Software-available bit 10 marking Copy-on-Write / demand-zero user pages.
     pub const COW: u64 = 1 << 10;
+    /// Software-available bit 11 marking shared IPC/SHM pages (`VmPerms::SHARED`)
+    /// that stay directly shared across `fork()` rather than CoW-splitting.
+    pub const SHARED: u64 = 1 << 11;
     pub const NX: u64 = 1 << 63;
     pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -132,6 +135,9 @@ mod pte {
         if cow {
             f |= COW;
         }
+        if perms.contains(VmPerms::SHARED) {
+            f |= SHARED;
+        }
         (pa & ADDR_MASK) | f
     }
 
@@ -152,6 +158,9 @@ mod pte {
         }
         if (entry & PCD) != 0 {
             p |= VmPerms::DEVICE;
+        }
+        if (entry & SHARED) != 0 {
+            p |= VmPerms::SHARED;
         }
         p
     }
@@ -174,6 +183,11 @@ mod pte {
     #[inline]
     pub fn is_cow(entry: u64) -> bool {
         (entry & COW) != 0
+    }
+
+    #[inline]
+    pub fn is_shared(entry: u64) -> bool {
+        (entry & SHARED) != 0
     }
 }
 
@@ -198,6 +212,8 @@ mod pte {
     pub const OWNED_EXCLUSIVE: u64 = 1 << 55;
     /// Software-available bit 56 marking Copy-on-Write / demand-zero user pages.
     pub const COW: u64 = 1 << 56;
+    /// Software-available bit 57 marking shared IPC/SHM pages (`VmPerms::SHARED`).
+    pub const SHARED: u64 = 1 << 57;
     pub const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
     /// Table descriptor carrying valid L3 leaf attributes (ignored at L0/L1/L2 by ARMv8 MMU,
@@ -250,6 +266,9 @@ mod pte {
         if cow {
             d |= COW;
         }
+        if perms.contains(VmPerms::SHARED) {
+            d |= SHARED;
+        }
         d
     }
 
@@ -277,6 +296,9 @@ mod pte {
         if ((entry >> 2) & 0x7) == 0 {
             p |= VmPerms::DEVICE;
         }
+        if (entry & SHARED) != 0 {
+            p |= VmPerms::SHARED;
+        }
         p
     }
 
@@ -298,6 +320,11 @@ mod pte {
     #[inline]
     pub fn is_cow(entry: u64) -> bool {
         (entry & COW) != 0
+    }
+
+    #[inline]
+    pub fn is_shared(entry: u64) -> bool {
+        (entry & SHARED) != 0
     }
 }
 
@@ -1133,11 +1160,16 @@ impl AddressSpace {
                 let pa = old & pte::ADDR_MASK;
                 let owned = pte::is_owned_exclusive(old);
                 let old_cow = pte::is_cow(old);
-                let shared_cow = (owned && phys::cow_is_shared(pa))
-                    || (pa == zero_pa && zero_pa != 0)
-                    || old_cow;
+                let old_shared = pte::is_shared(old);
+                let shared_cow = !old_shared
+                    && ((owned && phys::cow_is_shared(pa))
+                        || (pa == zero_pa && zero_pa != 0)
+                        || old_cow);
                 let keep_cow = perms.contains(VmPerms::WRITE) && shared_cow;
                 let mut leaf_perms = perms | VmPerms::USER;
+                if old_shared {
+                    leaf_perms |= VmPerms::SHARED;
+                }
                 if keep_cow {
                     leaf_perms.remove(VmPerms::WRITE);
                 }
@@ -1393,6 +1425,12 @@ impl AddressSpace {
                         }
                         if !owned && src_pa == zero_pa && zero_pa != 0 {
                             child_batch.push((va, zero_pa, perms | VmPerms::USER, false, was_cow));
+                        } else if owned && pte::is_shared(e3) {
+                            // Shared IPC/SHM frames (`VmPerms::SHARED`, e.g. Wayland `wl_shm`)
+                            // remain directly mapped and writable in both parent and child across
+                            // `fork()`, with refcounted release on unmap/exit.
+                            phys::cow_share_inc(src_pa);
+                            child_batch.push((va, src_pa, perms | VmPerms::USER, true, false));
                         } else if owned {
                             let make_cow = was_cow || perms.contains(VmPerms::WRITE);
                             let mut shared_perms = perms | VmPerms::USER;

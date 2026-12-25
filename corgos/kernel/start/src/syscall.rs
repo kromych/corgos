@@ -351,6 +351,7 @@ fn sys_vm_map(
     // Demand-zero anonymous mapping (`frame_cap == CAP_NULL`): maps shared CoW zero pages
     // into `target_aspace`, reclaiming private copies on unmap or exit.
     if frame_cap == CAP_NULL {
+        perms.remove(VmPerms::SHARED);
         if !perms.is_valid() || perms.contains(VmPerms::DEVICE) {
             return Err(SysError::WxViolation);
         }

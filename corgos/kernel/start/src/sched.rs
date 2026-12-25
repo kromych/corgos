@@ -818,6 +818,12 @@ pub fn spawn_forked_thread(
     t.is_user = true;
     t.kstack_top = kstack_top;
     *t.trap_frame.get_mut() = parent_tf.clone_for_fork_child();
+    let fp_irq = crate::arch::irq_save_disable();
+    // SAFETY: IRQs are disabled and `t` is freshly constructed and exclusively owned on this CPU.
+    unsafe {
+        crate::arch::save_fp_state(t.fp_state.get());
+    }
+    crate::arch::irq_restore(fp_irq);
     let (inherited_tls, inherited_jail) = with_aspace(child_aspace_id, |pa| {
         (
             pa.user_tls.load(Ordering::Acquire),

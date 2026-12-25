@@ -171,6 +171,9 @@ bitflags! {
         const DEVICE   = 1 << 4;
         const UNCACHED = 1 << 5;
         const GLOBAL   = 1 << 6;
+        /// Shared IPC/SHM frame mapping: preserved directly writable across `fork()`
+        /// without Copy-on-Write detachment (still reference-counted on unmap/exit).
+        const SHARED   = 1 << 7;
     }
 }
 
