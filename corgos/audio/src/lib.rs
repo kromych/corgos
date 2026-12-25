@@ -11,4 +11,5 @@ extern crate alloc;
 
 pub mod hda;
 pub mod mixer;
+pub mod mp3;
 pub mod protocol;

@@ -186,6 +186,9 @@ dependencies = [
 [[package]]
 name = "corgos_audio"
 version = "0.1.0"
+dependencies = [
+ "sori-mp3-dec",
+]
 
 [[package]]
 name = "corgos_elf_posix"
@@ -1109,6 +1112,21 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
+]
+
+[[package]]
+name = "sori-mp3-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a4c81f60a070f85752de3799f3581fab4dfa35fa6b04ce579ff901430eba281"
+
+[[package]]
+name = "sori-mp3-dec"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b160a961de506259bdebff3f22379f350fef8648d7e47f0811e8145c353114d"
+dependencies = [
+ "sori-mp3-core",
 ]
 
 [[package]]

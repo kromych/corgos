@@ -114,6 +114,7 @@ APPS = [
     "ssh",
     "volume",
     "aynid",
+    "bark",
 ]
 
 ARCH_CONFIG = {
@@ -420,6 +421,13 @@ def assemble_images(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
     stage_hwdata(rootfs)
+    music_src = ROOT / "assets" / "music"
+    has_music = music_src.exists() and any(music_src.glob("*.mp3"))
+    if has_music:
+        music_dst = rootfs / "usr" / "share" / "music"
+        music_dst.mkdir(parents=True, exist_ok=True)
+        for track in sorted(music_src.glob("*.mp3")):
+            shutil.copy2(track, music_dst / track.name)
     if doom_wad is not None and doom_wad.exists():
         doom_dir = rootfs / "usr" / "share" / "doom"
         doom_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +439,7 @@ def assemble_images(
             "uname\nls /\nls /bin\nposixtest\nstresstest\nperf\nshutdown\n", encoding="utf-8"
         )
 
-    default_mib = 16
+    default_mib = 24 if has_music else 16
     if bootstrap_dir is not None and bootstrap_dir.exists():
         default_mib = max(default_mib, 128)
     if doom_wad is not None and doom_wad.exists():

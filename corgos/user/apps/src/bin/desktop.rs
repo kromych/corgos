@@ -16,12 +16,23 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_ESC, KEY_F4, KEY_MOD_CTRL};
+use corgos_abi::cap::{
+    CapId, CapKind, CapRights, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_PERF_READER,
+    CAP_SELF_ASPACE,
+};
+use corgos_abi::input::{
+    InputEvent, INPUT_AUDIO_CHANGED, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_ESC, KEY_F4,
+    KEY_MOD_CTRL,
+};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
     PollFd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, SIGKILL, S_IFDIR,
     S_IFMT,
+};
+use corgos_audio::mp3::{parse_mp3_metadata, Mp3StreamDecoder};
+use corgos_audio::protocol::{
+    AudioInfo, AUDIO_MAX_IPC_BYTES, AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_CLEAR_QUEUE,
+    AUDIO_OP_GET_INFO, AUDIO_OP_GET_QUEUED, AUDIO_OP_TOGGLE_MUTE, AUDIO_OP_WRITE_PCM,
 };
 
 const WNOHANG: i32 = 1;
@@ -31,7 +42,8 @@ use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
 use corgos_gfx::blit::{Canvas, Rect, Rotation};
 use corgos_gfx::desktop::render::{render_desktop_dirty, DesktopWallpaperCache};
 use corgos_gfx::desktop::{
-    join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry, ThemeId, WindowKind,
+    join_path, BarkTrackInfo, DesktopAction, DesktopMetrics, DesktopShell, FileEntry, ThemeId,
+    WindowKind,
 };
 use corgos_gfx::intel_gen9::lookup_intel_gpu;
 use corgos_gfx::png::encode_argb_png;
@@ -812,12 +824,345 @@ fn draw_and_commit(
     wl.commit_surface(surf, dirty)
 }
 
+struct BarkAudioPlayer {
+    shm_cap: CapId,
+    shm_va: u64,
+    shm_pages: u64,
+    decoder: Option<Mp3StreamDecoder>,
+    pcm_buf: Vec<u8>,
+    last_ui_ns: u64,
+}
+
+impl BarkAudioPlayer {
+    fn new() -> Self {
+        let pages = AUDIO_MAX_IPC_BYTES.div_ceil(4096);
+        let (shm_cap, shm_va) = if let Ok((c, _)) = sys::frame_alloc(pages) {
+            let va = heap::reserve_va_range((pages * 4096) as u64);
+            if sys::vm_map(
+                CAP_SELF_ASPACE,
+                c,
+                va,
+                VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
+                pages as u64,
+            )
+            .is_ok()
+            {
+                (c, va)
+            } else {
+                let _ = sys::cap_delete(c);
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        Self {
+            shm_cap,
+            shm_va,
+            shm_pages: pages as u64,
+            decoder: None,
+            pcm_buf: Vec::with_capacity(16_384),
+            last_ui_ns: 0,
+        }
+    }
+
+    fn query_audio_info(&self) -> AudioInfo {
+        let req = IpcMsg {
+            tag: AUDIO_OP_GET_INFO,
+            ..IpcMsg::default()
+        };
+        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+            .map(|r| AudioInfo::unpack_words(r.words))
+            .unwrap_or_default()
+    }
+
+    fn adjust_volume(&self, delta: i32) -> Option<(u32, bool)> {
+        let mut req = IpcMsg {
+            tag: AUDIO_OP_ADJUST_VOLUME,
+            ..IpcMsg::default()
+        };
+        req.words[0] = (delta as i64) as u64;
+        let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+        Some((rep.words[0] as u32, rep.words[1] != 0))
+    }
+
+    fn toggle_mute(&self) -> Option<(u32, bool)> {
+        let req = IpcMsg {
+            tag: AUDIO_OP_TOGGLE_MUTE,
+            ..IpcMsg::default()
+        };
+        let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+        Some((rep.words[0] as u32, rep.words[1] != 0))
+    }
+
+    fn clear_queue(&self) {
+        let req = IpcMsg {
+            tag: AUDIO_OP_CLEAR_QUEUE,
+            ..IpcMsg::default()
+        };
+        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
+    }
+
+    fn queued_frames(&self) -> usize {
+        let req = IpcMsg {
+            tag: AUDIO_OP_GET_QUEUED,
+            ..IpcMsg::default()
+        };
+        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+            .map(|r| r.words[0] as usize)
+            .unwrap_or(0)
+    }
+
+    fn write_pcm(&self, pcm: &[u8], rate: u32, ch: u32) {
+        if self.shm_cap == 0 || pcm.is_empty() {
+            return;
+        }
+        let mut off = 0usize;
+        while off < pcm.len() {
+            let chunk = (pcm.len() - off).min(AUDIO_MAX_IPC_BYTES);
+            // SAFETY: `self.shm_va` maps `self.shm_pages * 4096 >= chunk` RW bytes in `desktop`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pcm.as_ptr().add(off),
+                    self.shm_va as *mut u8,
+                    chunk,
+                );
+            }
+            let mut req = IpcMsg {
+                tag: AUDIO_OP_WRITE_PCM,
+                ..IpcMsg::default()
+            };
+            req.words[0] = chunk as u64;
+            req.words[1] = rate as u64;
+            req.words[2] = ch as u64;
+            req.caps[0] = self.shm_cap;
+            req.cap_count = 1;
+            let Ok(rep) = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req) else {
+                break;
+            };
+            let accepted = rep.words[0] as usize;
+            if accepted == 0 {
+                break;
+            }
+            off += accepted;
+        }
+    }
+
+    fn read_mp3_file(path: &str) -> Option<Vec<u8>> {
+        let fd = posix::open(path, O_RDONLY, 0);
+        if fd < 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16_384];
+        loop {
+            let n = posix::read(fd, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if out.len() >= 16 * 1024 * 1024 {
+                break;
+            }
+        }
+        posix::close(fd);
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn scan_music_dir(&self, shell: &mut DesktopShell) {
+        let dir = "/usr/share/music";
+        let Ok(entries) = posix::getdents(dir) else {
+            return;
+        };
+        let mut names: Vec<String> = entries
+            .into_iter()
+            .filter_map(|e| {
+                let len = (e.d_namlen as usize).min(e.d_name.len());
+                let s = core::str::from_utf8(&e.d_name[..len]).ok()?;
+                if s.to_ascii_lowercase().ends_with(".mp3") {
+                    Some(String::from(s))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        let mut tracks = Vec::new();
+        for name in names {
+            let path = format!("{dir}/{name}");
+            if let Some(bytes) = Self::read_mp3_file(&path) {
+                let meta = parse_mp3_metadata(&bytes);
+                if meta.total_frames == 0 {
+                    continue;
+                }
+                let title = if meta.title.is_empty() {
+                    String::from(name.strip_suffix(".mp3").unwrap_or(&name))
+                } else {
+                    meta.title
+                };
+                let artist = if meta.artist.is_empty() {
+                    String::from("Unknown Artist")
+                } else {
+                    meta.artist
+                };
+                tracks.push(BarkTrackInfo {
+                    path,
+                    title,
+                    artist,
+                    duration_ms: meta.duration_ms,
+                    sample_rate: meta.sample_rate,
+                    bitrate_kbps: meta.bitrate_kbps,
+                });
+            }
+        }
+        shell.bark.tracks = tracks;
+        if !shell.bark.tracks.is_empty() {
+            shell.bark.status_msg = format!(
+                "{} tracks in /usr/share/music (Alt+-/+/= volume & mute)",
+                shell.bark.tracks.len()
+            );
+        }
+    }
+
+    fn load_track(&mut self, idx: usize, shell: &mut DesktopShell) {
+        let Some(track) = shell.bark.tracks.get(idx).cloned() else {
+            return;
+        };
+        self.clear_queue();
+        if let Some(bytes) = Self::read_mp3_file(&track.path) {
+            if let Some(dec) = Mp3StreamDecoder::from_bytes(bytes) {
+                shell.bark.current_idx = Some(idx);
+                shell.bark.selected = idx;
+                shell.bark.playing = true;
+                shell.bark.pos_ms = 0;
+                shell.bark.dur_ms = dec.duration_ms();
+                shell.bark.bars = [0; 8];
+                shell.bark.status_msg = format!("Playing: {}", track.title);
+                self.decoder = Some(dec);
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+                shell.mark_top_bar_dirty();
+                return;
+            }
+        }
+        shell.bark.status_msg = format!("Failed to decode {}", track.path);
+        shell.mark_window_dirty(WindowKind::BarkPlayer);
+    }
+
+    fn load_path(&mut self, path: String, shell: &mut DesktopShell) {
+        if let Some(idx) = shell.bark.tracks.iter().position(|t| t.path == path) {
+            self.load_track(idx, shell);
+            return;
+        }
+        if let Some(bytes) = Self::read_mp3_file(&path) {
+            let meta = parse_mp3_metadata(&bytes);
+            if let Some(dec) = Mp3StreamDecoder::from_bytes(bytes) {
+                let title = if meta.title.is_empty() {
+                    String::from(path.rsplit('/').next().unwrap_or(&path))
+                } else {
+                    meta.title
+                };
+                let artist = if meta.artist.is_empty() {
+                    String::from("Unknown Artist")
+                } else {
+                    meta.artist
+                };
+                let idx = shell.bark.tracks.len();
+                shell.bark.tracks.push(BarkTrackInfo {
+                    path,
+                    title: title.clone(),
+                    artist,
+                    duration_ms: dec.duration_ms(),
+                    sample_rate: dec.sample_rate(),
+                    bitrate_kbps: meta.bitrate_kbps,
+                });
+                shell.bark.current_idx = Some(idx);
+                shell.bark.selected = idx;
+                shell.bark.playing = true;
+                shell.bark.pos_ms = 0;
+                shell.bark.dur_ms = dec.duration_ms();
+                shell.bark.status_msg = format!("Playing: {title}");
+                self.clear_queue();
+                self.decoder = Some(dec);
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+                shell.mark_top_bar_dirty();
+            }
+        }
+    }
+
+    fn pump(&mut self, now_ns: u64, shell: &mut DesktopShell) {
+        if !shell.bark.playing {
+            return;
+        }
+        let mut advance = false;
+        let queued = self.queued_frames();
+        if queued < 14_400 {
+            let decoded = if let Some(ref mut dec) = self.decoder {
+                if let Some((sr, ch)) = dec.decode_chunk(&mut self.pcm_buf, 16_384) {
+                    shell.bark.pos_ms = dec.position_ms();
+                    shell.bark.dur_ms = dec.duration_ms();
+                    shell.bark.peak_l = dec.peak_l;
+                    shell.bark.peak_r = dec.peak_r;
+                    shell.bark.bars = dec.bars;
+                    Some((sr, ch))
+                } else {
+                    if dec.is_finished() {
+                        advance = true;
+                    }
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((sr, ch)) = decoded {
+                let pcm = core::mem::take(&mut self.pcm_buf);
+                self.write_pcm(&pcm, sr, ch);
+                self.pcm_buf = pcm;
+            }
+        }
+        if advance {
+            if shell.bark.repeat {
+                if let Some(ref mut dec) = self.decoder {
+                    dec.seek_ms(0);
+                    shell.bark.pos_ms = 0;
+                }
+            } else if !shell.bark.tracks.is_empty() {
+                let next = shell
+                    .bark
+                    .current_idx
+                    .map_or(0, |i| (i + 1) % shell.bark.tracks.len());
+                self.load_track(next, shell);
+            } else {
+                shell.bark.playing = false;
+            }
+        }
+        if now_ns.saturating_sub(self.last_ui_ns) >= 120_000_000 {
+            self.last_ui_ns = now_ns;
+            if shell
+                .windows
+                .iter()
+                .any(|w| w.kind == WindowKind::BarkPlayer && w.open)
+            {
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            }
+        }
+    }
+}
+
+impl Drop for BarkAudioPlayer {
+    fn drop(&mut self) {
+        if self.shm_cap != 0 {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, self.shm_pages);
+            let _ = sys::cap_delete(self.shm_cap);
+        }
+    }
+}
+
 fn execute_action(
     act: DesktopAction,
     wl: &WlClient,
     surf: &mut Option<WlSurface>,
     di: &WlDisplayInfo,
     shell: &mut DesktopShell,
+    bark: &mut BarkAudioPlayer,
 ) -> bool {
     match act {
         DesktopAction::ListDir(path) => {
@@ -931,7 +1276,87 @@ fn execute_action(
             shell.explorer.status_msg = String::from("Toggled display output");
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
-        DesktopAction::ExitToConsole => return true,
+        DesktopAction::AudioVolumeDelta(delta) => {
+            if let Some((vol, muted)) = bark.adjust_volume(delta) {
+                shell.metrics.audio_vol_pct = vol;
+                shell.metrics.audio_muted = muted;
+                shell.mark_top_bar_dirty();
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            }
+        }
+        DesktopAction::AudioToggleMute => {
+            if let Some((vol, muted)) = bark.toggle_mute() {
+                shell.metrics.audio_vol_pct = vol;
+                shell.metrics.audio_muted = muted;
+                shell.mark_top_bar_dirty();
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            }
+        }
+        DesktopAction::BarkPlayTrack(idx) => {
+            bark.load_track(idx, shell);
+        }
+        DesktopAction::BarkPlayPath(path) => {
+            bark.load_path(path, shell);
+        }
+        DesktopAction::BarkTogglePlay => {
+            if bark.decoder.is_none() {
+                if !shell.bark.tracks.is_empty() {
+                    let idx = shell.bark.selected.min(shell.bark.tracks.len() - 1);
+                    bark.load_track(idx, shell);
+                }
+            } else {
+                shell.bark.playing = !shell.bark.playing;
+                if !shell.bark.playing {
+                    bark.clear_queue();
+                    shell.bark.bars = [0; 8];
+                }
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+                shell.mark_top_bar_dirty();
+            }
+        }
+        DesktopAction::BarkStop => {
+            bark.clear_queue();
+            bark.decoder = None;
+            shell.bark.playing = false;
+            shell.bark.pos_ms = 0;
+            shell.bark.bars = [0; 8];
+            shell.bark.status_msg = String::from("Stopped");
+            shell.mark_window_dirty(WindowKind::BarkPlayer);
+            shell.mark_top_bar_dirty();
+        }
+        DesktopAction::BarkNext => {
+            if !shell.bark.tracks.is_empty() {
+                let next = shell
+                    .bark
+                    .current_idx
+                    .map_or(0, |i| (i + 1) % shell.bark.tracks.len());
+                bark.load_track(next, shell);
+            }
+        }
+        DesktopAction::BarkPrev => {
+            if !shell.bark.tracks.is_empty() {
+                let len = shell.bark.tracks.len();
+                let prev = shell
+                    .bark
+                    .current_idx
+                    .map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
+                bark.load_track(prev, shell);
+            }
+        }
+        DesktopAction::BarkSeekMs(ms) => {
+            if bark.decoder.is_some() {
+                bark.clear_queue();
+                if let Some(ref mut dec) = bark.decoder {
+                    dec.seek_ms(ms);
+                    shell.bark.pos_ms = dec.position_ms();
+                }
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            }
+        }
+        DesktopAction::ExitToConsole => {
+            bark.clear_queue();
+            return true;
+        }
         DesktopAction::Reboot => {
             if let Some(s) = surf.take() {
                 wl.destroy_surface(s);
@@ -957,6 +1382,7 @@ struct SmokeOpts {
     vram_shot_path: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_smoke_test(
     wl: &WlClient,
     surf: &mut Option<WlSurface>,
@@ -964,6 +1390,7 @@ fn run_smoke_test(
     shell: &mut DesktopShell,
     telemetry: &mut TelemetryTracker,
     wp_cache: &mut DesktopWallpaperCache,
+    bark: &mut BarkAudioPlayer,
     opts: &SmokeOpts,
 ) -> i32 {
     // 1. Verify Wayland wl_data_device text clipboard roundtrip.
@@ -1000,7 +1427,7 @@ fn run_smoke_test(
     }
     let acts = shell.handle_input(InputEvent::key(b'c' as u16, b'c', KEY_MOD_CTRL, true), 100);
     for a in acts {
-        let _ = execute_action(a, wl, surf, di, shell);
+        let _ = execute_action(a, wl, surf, di, shell, bark);
     }
     let (cm, _, cd) = wl.get_clipboard();
     if cm != CLIP_MIME_FILE_COPY || cd != src_path.as_bytes() {
@@ -1013,7 +1440,7 @@ fn run_smoke_test(
         .set_entries(String::from("/tmp/_desk_dst"), dst_entries);
     let p_acts = shell.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 200);
     for a in p_acts {
-        let _ = execute_action(a, wl, surf, di, shell);
+        let _ = execute_action(a, wl, surf, di, shell, bark);
     }
     let pasted = posix::read_file_to_string("/tmp/_desk_dst/_desk_src.txt").unwrap_or_default();
     let _ = posix::unlink("/tmp/_desk_dst/_desk_src.txt");
@@ -1171,6 +1598,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
     let mut telemetry = TelemetryTracker::new(&di);
     telemetry.update(&mut shell.metrics);
+    let mut bark = BarkAudioPlayer::new();
+    let init_audio = bark.query_audio_info();
+    shell.metrics.audio_vol_pct = init_audio.volume_pct;
+    shell.metrics.audio_muted = init_audio.muted;
+    bark.scan_music_dir(&mut shell);
     let root_entries = read_dir_entries("/");
     shell.explorer.set_entries(String::from("/"), root_entries);
     // Sync initial Wayland clipboard before Frame 1 so iteration 1 does not trigger a second draw.
@@ -1208,6 +1640,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             &mut shell,
             &mut telemetry,
             &mut wp_cache,
+            &mut bark,
             &smoke_opts,
         );
         if let Some(s) = surf.take() {
@@ -1232,10 +1665,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 1,
             triggered_badge: 0,
         }];
-        let _ = sys::event_wait(&mut wi, 1_000_000_000);
+        let wait_ns = if shell.bark.playing {
+            35_000_000
+        } else {
+            1_000_000_000
+        };
+        let _ = sys::event_wait(&mut wi, wait_ns);
 
         let now_ns = sys::clock_ns();
         let now_ms = now_ns / 1_000_000;
+
+        bark.pump(now_ns, &mut shell);
 
         // Sync Wayland clipboard if changed externally.
         let (cm, cs, cd) = wl.get_clipboard();
@@ -1249,6 +1689,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         // Drain all queued `wl_seat` hardware events.
         let mut exit_requested = false;
         while let Some(ev) = wl.poll_event() {
+            if ev.kind == INPUT_AUDIO_CHANGED {
+                shell.metrics.audio_vol_pct = (ev.code as u32).min(100);
+                shell.metrics.audio_muted = ev.flags != 0;
+                shell.mark_top_bar_dirty();
+                shell.mark_window_dirty(WindowKind::BarkPlayer);
+                continue;
+            }
             if ev.kind == INPUT_DISPLAY_CHANGED {
                 if let Some(new_di) = wl.get_display_info() {
                     di = new_di;
@@ -1278,7 +1725,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             let acts = shell.handle_input(ev, now_ms);
             for act in acts {
-                if execute_action(act, &wl, &mut surf, &di, &mut shell) {
+                if execute_action(act, &wl, &mut surf, &di, &mut shell, &mut bark) {
                     exit_requested = true;
                     break;
                 }
@@ -1291,9 +1738,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             break;
         }
 
-        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network) — dirty only top bar + SysMon.
+        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio) — dirty only top bar + SysMon.
         if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
             telemetry.update(&mut shell.metrics);
+            let ainfo = bark.query_audio_info();
+            shell.metrics.audio_vol_pct = ainfo.volume_pct;
+            shell.metrics.audio_muted = ainfo.muted;
             last_tick_ns = now_ns;
             shell.mark_telemetry_dirty();
         }

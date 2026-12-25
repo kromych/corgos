@@ -204,6 +204,10 @@ path = "src/bin/volume.rs"
 name = "aynid"
 path = "src/bin/aynid.rs"
 
+[[bin]]
+name = "bark"
+path = "src/bin/bark.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

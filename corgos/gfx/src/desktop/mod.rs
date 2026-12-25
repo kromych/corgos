@@ -13,7 +13,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::input::{
     InputEvent, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS, KEY_DELETE, KEY_DOWN,
-    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_PGDN, KEY_PGUP, KEY_UP, MOUSE_BTN_LEFT,
+    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_LEFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_UP,
+    MOUSE_BTN_LEFT,
 };
 
 use crate::blit::Rect;
@@ -32,6 +33,7 @@ pub const EXPLORER_STATUS_H: i32 = 24;
 
 pub const PLACES: &[(&str, &str)] = &[
     ("Root /", "/"),
+    ("Music", "/usr/share/music"),
     ("Apps /bin", "/bin"),
     ("Config /etc", "/etc"),
     ("Proc /proc", "/proc"),
@@ -39,8 +41,18 @@ pub const PLACES: &[(&str, &str)] = &[
     ("Home /root", "/root"),
 ];
 
-pub const THEME_PILL_X: i32 = 418;
-pub const THEME_PILL_W: i32 = 66;
+pub const THEME_PILL_X: i32 = 452;
+pub const THEME_PILL_W: i32 = 64;
+pub const AUDIO_PILL_X: i32 = 520;
+pub const AUDIO_PILL_W: i32 = 114;
+
+pub const TASKBAR_PILLS: &[(WindowKind, &str, i32, i32)] = &[
+    (WindowKind::FileExplorer, "Files", 112, 66),
+    (WindowKind::TextPad, "Notes", 182, 64),
+    (WindowKind::Terminal, "Run", 250, 54),
+    (WindowKind::SystemMonitor, "SysMon", 308, 70),
+    (WindowKind::BarkPlayer, "Bark", 382, 66),
+];
 
 pub const TERM_PRESETS: &[(&str, &str)] = &[
     ("uname", "uname -a"),
@@ -57,6 +69,7 @@ pub enum StartItemKind {
     OpenTextPad,
     OpenTerminal,
     OpenSysMon,
+    OpenBark,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -93,6 +106,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         kind: StartItemKind::OpenSysMon,
         label: "System Monitor",
         badge: "MON",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenBark,
+        label: "Bark Music Player",
+        badge: "MP3",
     },
     StartMenuItem {
         kind: StartItemKind::CycleTheme,
@@ -137,6 +155,7 @@ pub enum WindowKind {
     TextPad,
     Terminal,
     SystemMonitor,
+    BarkPlayer,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +198,8 @@ pub struct DesktopMetrics {
     pub net_history: Vec<u8>,
     pub gpu_badge: String,
     pub gfx_proc: String,
+    pub audio_vol_pct: u32,
+    pub audio_muted: bool,
 }
 
 impl DesktopMetrics {
@@ -232,6 +253,15 @@ pub enum DesktopAction {
     ClipboardSet { mime: u32, data: Vec<u8> },
     ThemeChanged(ThemeId),
     SwitchDisplay,
+    AudioVolumeDelta(i32),
+    AudioToggleMute,
+    BarkPlayTrack(usize),
+    BarkPlayPath(String),
+    BarkTogglePlay,
+    BarkStop,
+    BarkNext,
+    BarkPrev,
+    BarkSeekMs(u32),
     ExitToConsole,
     Reboot,
     Poweroff,
@@ -329,6 +359,49 @@ impl TerminalState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BarkTrackInfo {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: u32,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BarkUiState {
+    pub tracks: Vec<BarkTrackInfo>,
+    pub selected: usize,
+    pub current_idx: Option<usize>,
+    pub playing: bool,
+    pub repeat: bool,
+    pub pos_ms: u32,
+    pub dur_ms: u32,
+    pub peak_l: u8,
+    pub peak_r: u8,
+    pub bars: [u8; 8],
+    pub status_msg: String,
+}
+
+impl BarkUiState {
+    fn new() -> Self {
+        Self {
+            tracks: Vec::new(),
+            selected: 0,
+            current_idx: None,
+            playing: false,
+            repeat: false,
+            pos_ms: 0,
+            dur_ms: 0,
+            peak_l: 0,
+            peak_r: 0,
+            bars: [0; 8],
+            status_msg: String::from("Select a tune or press Space to play"),
+        }
+    }
+}
+
 pub struct DesktopShell {
     pub width: i32,
     pub height: i32,
@@ -340,6 +413,7 @@ pub struct DesktopShell {
     pub explorer: ExplorerState,
     pub textpad: TextPadState,
     pub terminal: TerminalState,
+    pub bark: BarkUiState,
     pub metrics: DesktopMetrics,
     pub clipboard: ClipboardView,
     pub pointer_x: i32,
@@ -370,6 +444,17 @@ impl DesktopShell {
         let term_h = (h - term_y - pad).clamp(220, 340);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::BarkPlayer,
+                title: String::from("Bark Music Player"),
+                rect: Rect::new(
+                    pad + 96,
+                    TOP_BAR_H + pad + 64,
+                    500.min(w - 60),
+                    390.min(avail_h - 32),
+                ),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::TextPad,
                 title: String::from("Text Pad"),
@@ -403,6 +488,8 @@ impl DesktopShell {
             net_iface: String::from("net0"),
             net_ip: String::from("offline"),
             gpu_badge: String::from("GOP"),
+            audio_vol_pct: 10,
+            audio_muted: false,
             ..DesktopMetrics::default()
         };
         for _ in 0..16 {
@@ -420,6 +507,7 @@ impl DesktopShell {
             explorer: ExplorerState::new(),
             textpad: TextPadState::new(),
             terminal: TerminalState::new(),
+            bark: BarkUiState::new(),
             metrics,
             clipboard: ClipboardView::default(),
             pointer_x: w / 2,
@@ -532,6 +620,12 @@ impl DesktopShell {
 
         for win in &mut self.windows {
             win.rect = match win.kind {
+                WindowKind::BarkPlayer => Rect::new(
+                    pad + 96,
+                    TOP_BAR_H + pad + 64,
+                    500.min(w - 60),
+                    390.min(avail_h - 32),
+                ),
                 WindowKind::TextPad => Rect::new(
                     pad + 64,
                     TOP_BAR_H + pad + 44,
@@ -656,7 +750,7 @@ impl DesktopShell {
                     self.mark_window_dirty(WindowKind::FileExplorer);
                 }
             }
-            INPUT_KEY if ev.is_pressed() => {
+            INPUT_KEY if ev.is_pressed() && !ev.is_modifier() => {
                 self.handle_key(ev, &mut actions);
             }
             _ => {}
@@ -682,13 +776,7 @@ impl DesktopShell {
                 self.start_menu_open = false;
                 self.mark_start_menu_dirty();
             }
-            let pills = [
-                (WindowKind::FileExplorer, 112, 74),
-                (WindowKind::TextPad, 190, 74),
-                (WindowKind::Terminal, 268, 66),
-                (WindowKind::SystemMonitor, 338, 74),
-            ];
-            for (kind, px, pw) in pills {
+            for &(kind, _, px, pw) in TASKBAR_PILLS {
                 if x >= px && x < px + pw {
                     self.focus_or_open(kind);
                     return;
@@ -698,6 +786,17 @@ impl DesktopShell {
                 let next = self.next_theme();
                 self.explorer.status_msg = format!("Theme: {}", next.label());
                 actions.push(DesktopAction::ThemeChanged(next));
+                return;
+            }
+            if (AUDIO_PILL_X..AUDIO_PILL_X + AUDIO_PILL_W).contains(&x) {
+                let rel = x - AUDIO_PILL_X;
+                if rel < 24 {
+                    actions.push(DesktopAction::AudioVolumeDelta(-5));
+                } else if rel >= AUDIO_PILL_W - 24 {
+                    actions.push(DesktopAction::AudioVolumeDelta(5));
+                } else {
+                    actions.push(DesktopAction::AudioToggleMute);
+                }
                 return;
             }
             return;
@@ -756,6 +855,7 @@ impl DesktopShell {
             WindowKind::FileExplorer => self.click_explorer(rect, x, y, now_ms, actions),
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
+            WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
             WindowKind::SystemMonitor => {}
         }
     }
@@ -910,6 +1010,69 @@ impl DesktopShell {
         }
     }
 
+    fn click_bark(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
+        let body_y = rect.y + TITLE_BAR_H;
+        // Seek progress bar (`body_y + 100..118`, `rect.x + 12..rect.x2() - 12`).
+        let bar_x = rect.x + 12;
+        let bar_w = (rect.w - 24).max(80);
+        let bar_y = body_y + 100;
+        if y >= bar_y - 2 && y <= bar_y + 18 && x >= bar_x && x < bar_x + bar_w {
+            if self.bark.dur_ms > 0 {
+                let target = (((x - bar_x) as u64) * (self.bark.dur_ms as u64)
+                    / (bar_w as u64)) as u32;
+                actions.push(DesktopAction::BarkSeekMs(target));
+            }
+            return;
+        }
+        // Transport + volume strip (`body_y + 124..152`).
+        let ctrl_y = body_y + 124;
+        if y >= ctrl_y && y < ctrl_y + 28 {
+            let btns = [
+                ("prev", 42),
+                ("play", 64),
+                ("stop", 46),
+                ("next", 42),
+                ("rpt", 44),
+                ("v-", 28),
+                ("mute", 54),
+                ("v+", 28),
+            ];
+            let mut bx = rect.x + 12;
+            for (id, bw) in btns {
+                if x >= bx && x < bx + bw {
+                    match id {
+                        "prev" => actions.push(DesktopAction::BarkPrev),
+                        "play" => actions.push(DesktopAction::BarkTogglePlay),
+                        "stop" => actions.push(DesktopAction::BarkStop),
+                        "next" => actions.push(DesktopAction::BarkNext),
+                        "rpt" => {
+                            self.bark.repeat = !self.bark.repeat;
+                            self.mark_window_dirty(WindowKind::BarkPlayer);
+                        }
+                        "v-" => actions.push(DesktopAction::AudioVolumeDelta(-5)),
+                        "mute" => actions.push(DesktopAction::AudioToggleMute),
+                        "v+" => actions.push(DesktopAction::AudioVolumeDelta(5)),
+                        _ => {}
+                    }
+                    return;
+                }
+                bx += bw + 6;
+            }
+            return;
+        }
+        // Track playlist rows (`body_y + 162..rect.y2() - 24`).
+        let list_y = body_y + 162;
+        let list_y2 = rect.y2() - 24;
+        if y >= list_y && y < list_y2 {
+            let row = ((y - list_y) / 24) as usize;
+            if row < self.bark.tracks.len() {
+                self.bark.selected = row;
+                actions.push(DesktopAction::BarkPlayTrack(row));
+                self.mark_window_dirty(WindowKind::BarkPlayer);
+            }
+        }
+    }
+
     fn handle_key(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
         if ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'q') {
             actions.push(DesktopAction::ExitToConsole);
@@ -979,7 +1142,52 @@ impl DesktopShell {
             Some(WindowKind::FileExplorer) => self.key_explorer(ev, actions),
             Some(WindowKind::TextPad) => self.key_textpad(ev, actions),
             Some(WindowKind::Terminal) => self.key_terminal(ev, actions),
+            Some(WindowKind::BarkPlayer) => self.key_bark(ev, actions),
             _ => {}
+        }
+    }
+
+    fn key_bark(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        match ev.code {
+            KEY_UP => {
+                if self.bark.selected > 0 {
+                    self.bark.selected -= 1;
+                    self.mark_window_dirty(WindowKind::BarkPlayer);
+                }
+            }
+            KEY_DOWN => {
+                if self.bark.selected + 1 < self.bark.tracks.len() {
+                    self.bark.selected += 1;
+                    self.mark_window_dirty(WindowKind::BarkPlayer);
+                }
+            }
+            KEY_ENTER => {
+                if self.bark.selected < self.bark.tracks.len() {
+                    actions.push(DesktopAction::BarkPlayTrack(self.bark.selected));
+                }
+            }
+            KEY_LEFT => {
+                let tgt = self.bark.pos_ms.saturating_sub(5_000);
+                actions.push(DesktopAction::BarkSeekMs(tgt));
+            }
+            KEY_RIGHT => {
+                let tgt = self.bark.pos_ms.saturating_add(5_000).min(self.bark.dur_ms);
+                actions.push(DesktopAction::BarkSeekMs(tgt));
+            }
+            _ => match ev.ascii().to_ascii_lowercase() {
+                b' ' => actions.push(DesktopAction::BarkTogglePlay),
+                b'n' => actions.push(DesktopAction::BarkNext),
+                b'p' => actions.push(DesktopAction::BarkPrev),
+                b's' => actions.push(DesktopAction::BarkStop),
+                b'r' => {
+                    self.bark.repeat = !self.bark.repeat;
+                    self.mark_window_dirty(WindowKind::BarkPlayer);
+                }
+                b'+' => actions.push(DesktopAction::AudioVolumeDelta(5)),
+                b'-' => actions.push(DesktopAction::AudioVolumeDelta(-5)),
+                b'm' => actions.push(DesktopAction::AudioToggleMute),
+                _ => {}
+            },
         }
     }
 
@@ -1259,6 +1467,9 @@ impl DesktopShell {
         let path = join_path(&self.explorer.cwd, &entry.name);
         if entry.is_dir {
             actions.push(DesktopAction::ListDir(path));
+        } else if entry.name.to_ascii_lowercase().ends_with(".mp3") {
+            self.focus_or_open(WindowKind::BarkPlayer);
+            actions.push(DesktopAction::BarkPlayPath(path));
         } else if entry.is_exec || self.explorer.cwd == "/bin" {
             self.focus_or_open(WindowKind::Terminal);
             self.terminal.cmd_input = path.clone();
@@ -1289,6 +1500,7 @@ impl DesktopShell {
             StartItemKind::OpenTextPad => self.focus_or_open(WindowKind::TextPad),
             StartItemKind::OpenTerminal => self.focus_or_open(WindowKind::Terminal),
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
+            StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();
                 self.explorer.status_msg = format!("Theme: {}", next.label());
@@ -1621,5 +1833,73 @@ mod tests {
                 std::fs::write(&ppm_path, &ppm).expect("write preview ppm");
             }
         }
+    }
+
+    #[test]
+    fn test_desktop_audio_pill_and_bark_player_dirty_render() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.bark.tracks.push(BarkTrackInfo {
+            path: String::from("/usr/share/music/01_corgi_meadow.mp3"),
+            title: String::from("Corgi Meadow"),
+            artist: String::from("CorgOS Audio"),
+            duration_ms: 24_000,
+            sample_rate: 44_100,
+            bitrate_kbps: 56,
+        });
+
+        // 1. Top-bar audio control pill clicks: `-`, mute, `+`.
+        let a_down = sh.handle_input(
+            InputEvent::mouse_move((AUDIO_PILL_X + 8) as i16, 12, MOUSE_BTN_LEFT),
+            10,
+        );
+        assert_eq!(a_down, vec![DesktopAction::AudioVolumeDelta(-5)]);
+        let _ = sh.handle_input(InputEvent::mouse_move((AUDIO_PILL_X + 8) as i16, 12, 0), 20);
+        let a_mute = sh.handle_input(
+            InputEvent::mouse_move((AUDIO_PILL_X + 50) as i16, 12, MOUSE_BTN_LEFT),
+            30,
+        );
+        assert_eq!(a_mute, vec![DesktopAction::AudioToggleMute]);
+        let _ = sh.handle_input(InputEvent::mouse_move((AUDIO_PILL_X + 50) as i16, 12, 0), 40);
+        let a_up = sh.handle_input(
+            InputEvent::mouse_move((AUDIO_PILL_X + AUDIO_PILL_W - 8) as i16, 12, MOUSE_BTN_LEFT),
+            50,
+        );
+        assert_eq!(a_up, vec![DesktopAction::AudioVolumeDelta(5)]);
+        let _ = sh.handle_input(InputEvent::mouse_move(0, 0, 0), 60);
+
+        // 2. Open Bark window via taskbar pill, toggle play via Space, and verify dirty-rect parity.
+        sh.focus_or_open(WindowKind::BarkPlayer);
+        assert_eq!(sh.focused_window(), Some(WindowKind::BarkPlayer));
+        let k_acts = sh.handle_input(InputEvent::key(b' ' as u16, b' ', 0, true), 70);
+        assert_eq!(k_acts, vec![DesktopAction::BarkTogglePlay]);
+
+        sh.bark.current_idx = Some(0);
+        sh.bark.playing = true;
+        sh.bark.pos_ms = 6_000;
+        sh.bark.dur_ms = 24_000;
+        sh.bark.bars = [20, 45, 70, 90, 65, 50, 35, 15];
+
+        let mut wp = render::DesktopWallpaperCache::new();
+        let mut full_buf = vec![0u32; 1280 * 720];
+        let mut dirty_buf = vec![0u32; 1280 * 720];
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, sh.bounds());
+        }
+        sh.bark.pos_ms = 12_000;
+        sh.bark.bars = [60, 80, 30, 50, 75, 40, 20, 85];
+        sh.metrics.audio_muted = true;
+        sh.mark_window_dirty(WindowKind::BarkPlayer);
+        sh.mark_top_bar_dirty();
+        let dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, dirty);
+        }
+        {
+            let mut c = Canvas::new(&mut full_buf, 1280, 720);
+            render::render_desktop(&sh, &mut c);
+        }
+        assert_eq!(dirty_buf, full_buf, "BarkPlayer + audio pill dirty render mismatch");
     }
 }

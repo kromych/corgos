@@ -31,6 +31,7 @@ members = [
 bitfield-struct = { version = "0.11", default-features = false }
 bitflags = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }
+sori-mp3-dec = { version = "0.1.2", default-features = false, features = ["alloc", "huffman-lut"] }
 spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "rwlock"] }
 uefi = { version = "0.41", default-features = false }
 

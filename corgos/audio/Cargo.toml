@@ -5,3 +5,4 @@ authors = ["kromych"]
 edition = "2021"
 
 [dependencies]
+sori-mp3-dec.workspace = true

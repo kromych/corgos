@@ -17,9 +17,9 @@ use crate::blit::{Canvas, Rect};
 use super::theme::{ThemeId, ThemePalette};
 use super::{
     format_size_short, window_shadow_rect, DesktopShell, StartItemKind, WindowFrame, WindowKind,
-    EXPLORER_ROW_H, EXPLORER_SIDEBAR_W, EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES,
-    START_BTN_W, START_ITEM_H, START_MENU_ITEMS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X,
-    TITLE_BAR_H, TOP_BAR_H,
+    AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W, EXPLORER_STATUS_H,
+    EXPLORER_TOOLBAR_H, PLACES, START_BTN_W, START_ITEM_H, START_MENU_ITEMS, TASKBAR_PILLS,
+    TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H, TOP_BAR_H,
 };
 
 /// Pre-rendered gradient + grid + Cardigan Welsh Corgi wallpaper buffer.
@@ -159,13 +159,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
 
     // Open-window taskbar pills.
     let focused = shell.focused_window();
-    let pills = [
-        (WindowKind::FileExplorer, "Files", 112, 74),
-        (WindowKind::TextPad, "Notes", 190, 74),
-        (WindowKind::Terminal, "Run", 268, 66),
-        (WindowKind::SystemMonitor, "SysMon", 338, 74),
-    ];
-    for (kind, label, px, pw) in pills {
+    for &(kind, label, px, pw) in TASKBAR_PILLS {
         let is_open = shell.windows.iter().any(|win| win.kind == kind && win.open);
         let is_focus = focused == Some(kind);
         let bg = if is_focus {
@@ -179,8 +173,8 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         canvas.fill_rounded_rect(r, 3, bg);
         canvas.stroke_rect(r, if is_focus { pal.accent } else { pal.bar_border });
         let fg = if is_open { pal.text } else { pal.muted };
-        canvas.draw_text(px + 10, 9, label, fg);
-        if is_open {
+        canvas.draw_text(px + 8, 9, label, fg);
+        if is_open || (kind == WindowKind::BarkPlayer && shell.bark.playing) {
             canvas.fill_rect(
                 Rect::new(px + 8, r.y2() - 2, pw - 16, 2),
                 if is_focus { pal.accent } else { pal.green },
@@ -193,10 +187,47 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     canvas.fill_rounded_rect(thm_r, 3, pal.badge_bg);
     canvas.stroke_rect(thm_r, pal.accent);
     canvas.fill_rect(Rect::new(thm_r.x + 5, thm_r.y + 7, 6, 9), pal.accent);
-    canvas.draw_text(thm_r.x + 14, 9, trim_str(shell.theme.label(), 6), pal.text);
+    canvas.draw_text(thm_r.x + 14, 9, trim_str(shell.theme.label(), 5), pal.text);
+
+    // Clickable master audio control pill: `[-]` `[V: 10% / MUTE]` `[+]` (synced with Alt+-/+/=).
+    let aud_r = Rect::new(AUDIO_PILL_X, 5, AUDIO_PILL_W, TOP_BAR_H - 11);
+    canvas.fill_rounded_rect(aud_r, 3, pal.btn_bg);
+    canvas.stroke_rect(
+        aud_r,
+        if shell.metrics.audio_muted {
+            pal.red
+        } else {
+            pal.bar_border
+        },
+    );
+    canvas.draw_text(aud_r.x + 7, 9, "-", pal.text);
+    canvas.fill_rect(
+        Rect::new(aud_r.x + 22, aud_r.y + 3, 1, aud_r.h - 6),
+        pal.bar_border,
+    );
+    let vol_lbl = if shell.metrics.audio_muted {
+        String::from(" MUTE ")
+    } else {
+        format!("V:{:>3}%", shell.metrics.audio_vol_pct.min(100))
+    };
+    canvas.draw_text(
+        aud_r.x + 30,
+        9,
+        &vol_lbl,
+        if shell.metrics.audio_muted {
+            pal.red
+        } else {
+            pal.amber
+        },
+    );
+    canvas.fill_rect(
+        Rect::new(aud_r.x2() - 23, aud_r.y + 3, 1, aud_r.h - 6),
+        pal.bar_border,
+    );
+    canvas.draw_text(aud_r.x2() - 16, 9, "+", pal.text);
 
     // Right-aligned live telemetry strip (lays out right-to-left to fit 1280px+ displays).
-    let left_limit = THEME_PILL_X + THEME_PILL_W + 8;
+    let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 8;
     let mut rx = w - 8;
 
     // 1. Live UTC Clock.
@@ -313,7 +344,8 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             StartItemKind::OpenFiles
             | StartItemKind::OpenTextPad
             | StartItemKind::OpenTerminal
-            | StartItemKind::OpenSysMon => pal.cyan,
+            | StartItemKind::OpenSysMon
+            | StartItemKind::OpenBark => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
             StartItemKind::LaunchScreensaver | StartItemKind::LaunchBtop => pal.green,
             StartItemKind::ExitToConsole => pal.amber,
@@ -377,6 +409,7 @@ fn render_window(
         WindowKind::TextPad => render_textpad(shell, pal, r, canvas),
         WindowKind::Terminal => render_terminal(shell, pal, r, canvas),
         WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
+        WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
     }
 }
 
@@ -708,6 +741,158 @@ fn render_sysmon(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut
         let gpu_line = format!("Display: {} | Theme: {}", m.gpu_badge, shell.theme.label());
         canvas.draw_text(x, y, trim_str(&gpu_line, (inner_w / 8) as usize), pal.muted);
     }
+}
+
+fn fmt_bark_mmss(ms: u32) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn render_bark(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    let body_y = r.y + TITLE_BAR_H;
+    let x = r.x + 12;
+    let inner_w = (r.w - 24).max(120);
+    let b = &shell.bark;
+
+    // 1. Now-playing header card + 8-band live spectrum visualizer.
+    let card = Rect::new(x, body_y + 8, inner_w, 84);
+    canvas.fill_rounded_rect(card, 4, pal.win_alt);
+    canvas.stroke_rect(card, pal.win_border);
+
+    let (title, artist, fmt_info) = match b.current_idx.and_then(|i| b.tracks.get(i)) {
+        Some(t) => (
+            t.title.as_str(),
+            t.artist.as_str(),
+            format!("{}Hz {}kbps", t.sample_rate, t.bitrate_kbps),
+        ),
+        None => ("Bark MP3 Player", "CorgOS Audio", String::from("Ready")),
+    };
+    let max_t = ((inner_w - 150) / 8).max(10) as usize;
+    let badge = if b.playing { "PLAYING" } else { "PAUSED " };
+    canvas.draw_text(
+        card.x + 10,
+        card.y + 8,
+        badge,
+        if b.playing { pal.green } else { pal.amber },
+    );
+    canvas.draw_text(card.x + 76, card.y + 8, trim_str(title, max_t), pal.text);
+    canvas.draw_text(
+        card.x + 10,
+        card.y + 28,
+        trim_str(artist, max_t),
+        pal.cyan,
+    );
+    canvas.draw_text(
+        card.x + 10,
+        card.y + 48,
+        &format!(
+            "{} / {}   {}",
+            fmt_bark_mmss(b.pos_ms),
+            fmt_bark_mmss(b.dur_ms),
+            fmt_info
+        ),
+        pal.muted,
+    );
+
+    // Mini 8-bar equalizer on right side of header card.
+    let eq_w = 112;
+    let eq_x = card.x2() - eq_w - 10;
+    let eq_y = card.y + 12;
+    let eq_h = 60;
+    canvas.fill_rect(Rect::new(eq_x, eq_y, eq_w, eq_h), pal.win_input);
+    canvas.stroke_rect(Rect::new(eq_x, eq_y, eq_w, eq_h), pal.win_border);
+    for (i, &lvl) in b.bars.iter().enumerate() {
+        let bx = eq_x + 4 + (i as i32) * 13;
+        let bh = ((lvl.min(100) as i32) * (eq_h - 6)) / 100;
+        let col = if lvl >= 75 {
+            pal.red
+        } else if lvl >= 45 {
+            pal.amber
+        } else {
+            pal.green
+        };
+        if bh > 0 {
+            canvas.fill_rect(Rect::new(bx, eq_y + eq_h - 3 - bh, 10, bh), col);
+        }
+    }
+
+    // 2. Clickable seek progress bar (`body_y + 100`).
+    let prog_pct = if b.dur_ms > 0 {
+        ((b.pos_ms as u64 * 100) / (b.dur_ms as u64)).min(100) as u8
+    } else {
+        0
+    };
+    draw_meter_bar(
+        canvas,
+        pal,
+        Rect::new(x, body_y + 100, inner_w, 16),
+        prog_pct,
+        pal.accent,
+    );
+
+    // 3. Transport & audio buttons (`body_y + 124`).
+    let ctrl_y = body_y + 124;
+    let play_lbl = if b.playing { "Pause" } else { "Play " };
+    let vol_lbl = if shell.metrics.audio_muted {
+        String::from("MUTE")
+    } else {
+        format!("{}%", shell.metrics.audio_vol_pct.min(100))
+    };
+    let btns: [(&str, i32, u32); 8] = [
+        (" |<", 42, pal.text),
+        (play_lbl, 64, if b.playing { pal.amber } else { pal.green }),
+        (" []", 46, pal.red),
+        (" >|", 42, pal.text),
+        ("Rpt", 44, if b.repeat { pal.accent } else { pal.muted }),
+        (" -", 28, pal.text),
+        (&vol_lbl, 54, if shell.metrics.audio_muted { pal.red } else { pal.amber }),
+        (" +", 28, pal.text),
+    ];
+    let mut bx = x;
+    for (lbl, bw, fg) in btns {
+        if bx + bw > r.x2() - 8 {
+            break;
+        }
+        let br = Rect::new(bx, ctrl_y, bw, 24);
+        canvas.fill_rounded_rect(br, 3, pal.btn_bg);
+        canvas.stroke_rect(br, pal.btn_border);
+        canvas.draw_text(br.x + 8, br.y + 4, lbl, fg);
+        bx += bw + 6;
+    }
+
+    // 4. Playlist rows (`body_y + 162..r.y2() - 24`).
+    let list_y = body_y + 162;
+    let list_y2 = r.y2() - 24;
+    let list_h = (list_y2 - list_y).max(0);
+    canvas.fill_rect(Rect::new(x, list_y, inner_w, list_h), pal.win_input);
+    canvas.stroke_rect(Rect::new(x, list_y, inner_w, list_h), pal.win_border);
+
+    let max_rows = (list_h / 24).max(0) as usize;
+    let max_name = ((inner_w - 92) / 8).max(10) as usize;
+    for (idx, t) in b.tracks.iter().enumerate().take(max_rows) {
+        let ry = list_y + (idx as i32) * 24;
+        let is_sel = idx == b.selected;
+        let is_cur = b.current_idx == Some(idx);
+        if is_sel {
+            canvas.fill_rect(Rect::new(x + 1, ry + 1, inner_w - 2, 22), pal.accent_dark);
+        }
+        let prefix = if is_cur && b.playing { ">" } else { " " };
+        let row_txt = format!("{} {}. {}", prefix, idx + 1, trim_str(&t.title, max_name));
+        let fg = if is_cur { pal.green } else { pal.text };
+        canvas.draw_text(x + 8, ry + 4, &row_txt, fg);
+        let dur_s = fmt_bark_mmss(t.duration_ms);
+        canvas.draw_text(x + inner_w - 50, ry + 4, &dur_s, pal.muted);
+    }
+
+    // 5. Status bar.
+    let st_y = r.y2() - 22;
+    canvas.fill_rect(Rect::new(r.x + 1, st_y, r.w - 2, 21), pal.win_alt);
+    canvas.draw_text(
+        r.x + 10,
+        st_y + 3,
+        trim_str(&b.status_msg, ((r.w - 20) / 8).max(10) as usize),
+        pal.muted,
+    );
 }
 
 fn draw_pill(canvas: &mut Canvas<'_>, rect: Rect, bg: u32, border: u32) {
