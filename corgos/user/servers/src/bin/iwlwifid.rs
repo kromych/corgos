@@ -40,13 +40,13 @@ use corgos_wifi::ieee80211::{
 use corgos_wifi::iwl7265_fw::{
     self as fw, build_add_sta_cmd, build_add_sta_ht_cmd, build_add_sta_key_ccmp_cmd,
     build_add_sta_rx_ba_cmd, build_beacon_filter_disable_cmd, build_binding_cmd, build_bt_coex_cmd,
-    build_dqa_enable_cmd, build_lmac_scan_cmd, build_lq_cmd_ex, build_mac_context_cmd,
+    build_dqa_enable_cmd, build_lmac_scan_cmd, build_lq_cmd_profile, build_mac_context_cmd,
     build_mac_power_cmd, build_mcast_filter_pass_all_cmd, build_mcc_update_cmd,
     build_mvm_tx_cmd_hdr_ex, build_nvm_read_cmd, build_phy_cfg_cmd, build_phy_context_cmd,
     build_phy_db_cmd, build_power_table_cmd, build_scd_txq_cfg_cmd, build_scd_txq_cfg_cmd_ex,
     build_sf_cfg_cmd, build_time_event_cmd, build_time_event_remove_cmd, build_time_quota_cmd,
     build_tx_ant_cfg_cmd, parse_alive_resp, parse_nvm_hw_mac, parse_tlv_firmware, FwSection,
-    MacContextCfg, ParsedIwlFirmware,
+    MacContextCfg, ParsedIwlFirmware, TxRateProfile,
 };
 use corgos_wifi::{parse_wifi_conf, WifiConfig};
 use libcorgo::{heap, sys, uprintln};
@@ -178,9 +178,8 @@ struct Iwl7265Hw {
     tx_buf_pa: [u64; NUM_TX_SLOTS],
     tx_wptr: [usize; NUM_TX_SLOTS],
     tx_tail: [usize; NUM_TX_SLOTS],
-    // Keep-warm page (4 KiB), TX scratch page (4 KiB), SCD byte-count table (20 KiB), FW staging (128 KiB)
+    // Keep-warm page (4 KiB), SCD byte-count table (20 KiB), FW staging (128 KiB)
     kw_pa: u64,
-    tx_scratch_pa: u64,
     scd_bc_va: u64,
     scd_bc_pa: u64,
     fw_stage_va: u64,
@@ -190,6 +189,14 @@ struct Iwl7265Hw {
     lq_ready: bool,
     tx_agg_active: bool,
     hw_rx_crypto: bool,
+    tx_use_prot: bool,
+    tx_use_ldpc: bool,
+    tx_profile: TxRateProfile,
+    pending_lq_update: bool,
+    ra_win_txed: u32,
+    ra_win_acked: u32,
+    ra_good_windows: u8,
+    ra_last_ack_pct: u32,
     tx_in_flight: usize,
     tx_fail_logs: u32,
     ba_log_count: u32,
@@ -330,7 +337,6 @@ impl Iwl7265Hw {
             tx_buf_pa[s] = bp;
         }
         let (_kw_va, kw_pa) = Self::alloc_dma_zeroed(1);
-        let (_scr_va, tx_scratch_pa) = Self::alloc_dma_zeroed(1);
         let (scd_bc_va, scd_bc_pa) = Self::alloc_dma_zeroed(SCD_BC_PAGES);
         let (fw_stage_va, fw_stage_pa) = Self::alloc_dma_zeroed(FW_STAGE_PAGES);
 
@@ -359,7 +365,6 @@ impl Iwl7265Hw {
             tx_wptr: [0; NUM_TX_SLOTS],
             tx_tail: [0; NUM_TX_SLOTS],
             kw_pa,
-            tx_scratch_pa,
             scd_bc_va,
             scd_bc_pa,
             fw_stage_va,
@@ -368,6 +373,14 @@ impl Iwl7265Hw {
             lq_ready: false,
             tx_agg_active: false,
             hw_rx_crypto: false,
+            tx_use_prot: false,
+            tx_use_ldpc: false,
+            tx_profile: TxRateProfile::Mimo15Sgi,
+            pending_lq_update: false,
+            ra_win_txed: 0,
+            ra_win_acked: 0,
+            ra_good_windows: 0,
+            ra_last_ack_pct: 100,
             tx_in_flight: 0,
             tx_fail_logs: 0,
             ba_log_count: 0,
@@ -916,6 +929,33 @@ impl Iwl7265Hw {
         }
     }
 
+    fn reset_sched(&self, qid: u32, idx: usize, sta_id: u8) {
+        let val = 1u16 | ((u16::from(sta_id)) << 12);
+        let q_off = (qid as usize) * SCD_BC_ENTRIES_PER_Q;
+        // SAFETY: `self.scd_bc_va` maps `SCD_BC_PAGES * 4096` bytes (`qid < 31`, `idx < 256`).
+        unsafe {
+            let tbl = self.scd_bc_va as *mut u16;
+            write_volatile(tbl.add(q_off + idx), val);
+            if idx < 64 {
+                write_volatile(tbl.add(q_off + TX_TFD_COUNT + idx), val);
+            }
+        }
+    }
+
+    fn advance_agg_tail(&mut self, new_tail: usize) {
+        let dist = new_tail.wrapping_sub(self.tx_tail[SLOT_AGG0]) & (TX_TFD_COUNT - 1);
+        if dist == 0 || dist > self.agg_in_flight() {
+            return;
+        }
+        let qid = self.qids[SLOT_AGG0];
+        let mut tail = self.tx_tail[SLOT_AGG0];
+        for _ in 0..dist {
+            self.reset_sched(qid, tail, fw::STATION_ID);
+            tail = (tail + 1) % TX_TFD_COUNT;
+        }
+        self.tx_tail[SLOT_AGG0] = new_tail;
+    }
+
     #[inline]
     fn agg_in_flight(&self) -> usize {
         self.tx_wptr[SLOT_AGG0].wrapping_sub(self.tx_tail[SLOT_AGG0]) & (TX_TFD_COUNT - 1)
@@ -953,6 +993,17 @@ impl Iwl7265Hw {
         if total > 2048 {
             return false;
         }
+        let qid = self.qids[slot];
+        let idx = self.tx_wptr[slot] % TX_TFD_COUNT;
+        let buf_slots = if slot == SLOT_AGG0 { 256 } else { 128 };
+        let slot_off = ((idx % buf_slots) * 2048) as u64;
+        let buf_va = self.tx_buf_va[slot] + slot_off;
+        let buf_pa = self.tx_buf_pa[slot] + slot_off;
+        // Point `dram_lsb/msb_ptr` at THIS frame's own `iwm_tx_cmd.scratch` (`try_cnt`/`btkill_cnt`,
+        // offset 8 inside the 56-byte `TX_CMD` payload right after the 4-byte command header),
+        // matching OpenBSD `iwm_alloc_tx_ring` so concurrent A-MPDU subframes never alias retry state.
+        let frame_scratch_pa = buf_pa + 4 + 8;
+
         let is_bcast = !is_bar && frame.len() >= 10 && (frame[4] & 1) != 0;
         let tx_hdr = build_mvm_tx_cmd_hdr_ex(
             frame.len(),
@@ -964,16 +1015,10 @@ impl Iwl7265Hw {
             is_bar,
             tid,
             self.lq_ready,
+            self.tx_use_prot,
             hw_ccmp_tk,
-            self.tx_scratch_pa,
+            frame_scratch_pa,
         );
-
-        let qid = self.qids[slot];
-        let idx = self.tx_wptr[slot] % TX_TFD_COUNT;
-        let buf_slots = if slot == SLOT_AGG0 { 256 } else { 128 };
-        let slot_off = ((idx % buf_slots) * 2048) as u64;
-        let buf_va = self.tx_buf_va[slot] + slot_off;
-        let buf_pa = self.tx_buf_pa[slot] + slot_off;
 
         // SAFETY: `buf_va` lies within our DMA payload buffer (`buf_slots x 2048 B`, `total <= 2048`)
         // and `tfd_ptr` lies within our 32 KiB TFD ring (`idx < 256`).
@@ -1208,15 +1253,15 @@ impl Iwl7265Hw {
                         fw::MVM_TX_CMD if u32::from(pkt_qid & 0x7F) == self.qids[SLOT_AGG0] => {
                             if payload.len() >= 44 {
                                 let frame_count = payload[0];
+                                let rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                                 if frame_count == 1 {
                                     let st = u16::from_le_bytes([payload[36], payload[37]]) & fw::TX_STATUS_MSK;
                                     let ssn = u32::from_le_bytes([payload[40], payload[41], payload[42], payload[43]]) & 0x0FFF;
-                                    self.tx_tail[SLOT_AGG0] = (ssn as usize) & (TX_TFD_COUNT - 1);
+                                    self.advance_agg_tail((ssn as usize) & (TX_TFD_COUNT - 1));
                                     if st != fw::TX_STATUS_SUCCESS && st != fw::TX_STATUS_DIRECT_DONE {
                                         self.pending_bar_ssn = Some(ssn as u16);
                                     }
-                                } else if self.ba_log_count < 3 {
-                                    let rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                                } else if self.ba_log_count < 2 {
                                     self.ba_log_count += 1;
                                     uprintln!(
                                         "[iwlwifid] TX A-MPDU burst: nframes={frame_count} rate={rate:#010x} (ht={} sgi={} mcs={})",
@@ -1232,16 +1277,37 @@ impl Iwl7265Hw {
                             let scd_flow = u16::from_le_bytes([payload[20], payload[21]]);
                             let scd_ssn = u16::from_le_bytes([payload[22], payload[23]]) & 0x0FFF;
                             if sta_id == fw::STATION_ID && u32::from(scd_flow) == self.qids[SLOT_AGG0] {
-                                self.tx_tail[SLOT_AGG0] = (scd_ssn as usize) & (TX_TFD_COUNT - 1);
-                                if self.ba_log_count < 6 {
-                                    self.ba_log_count += 1;
-                                    uprintln!(
-                                        "[iwlwifid] TX BA_NOTIF tid={} ssn={} txed={} acked={}",
-                                        payload[9],
-                                        scd_ssn,
-                                        payload[24],
-                                        payload[25]
-                                    );
+                                self.advance_agg_tail((scd_ssn as usize) & (TX_TFD_COUNT - 1));
+                                let txed = u32::from(payload[24]);
+                                let acked = u32::from(payload[25]);
+                                self.ra_win_txed = self.ra_win_txed.saturating_add(txed);
+                                self.ra_win_acked = self.ra_win_acked.saturating_add(acked);
+                                if self.ra_win_txed >= 256 {
+                                    let pct = (self.ra_win_acked * 100) / self.ra_win_txed;
+                                    self.ra_last_ack_pct = pct;
+                                    self.ra_win_txed = 0;
+                                    self.ra_win_acked = 0;
+                                    if pct < 50 {
+                                        self.ra_good_windows = 0;
+                                        if !self.tx_use_prot {
+                                            self.tx_use_prot = true;
+                                            self.pending_lq_update = true;
+                                        } else if let Some(lower) = self.tx_profile.step_down() {
+                                            self.tx_profile = lower;
+                                            self.pending_lq_update = true;
+                                        }
+                                    } else if pct >= 80 {
+                                        self.ra_good_windows = self.ra_good_windows.saturating_add(1);
+                                        if self.ra_good_windows >= 3 {
+                                            self.ra_good_windows = 0;
+                                            if let Some(higher) = self.tx_profile.step_up(true) {
+                                                self.tx_profile = higher;
+                                                self.pending_lq_update = true;
+                                            }
+                                        }
+                                    } else {
+                                        self.ra_good_windows = 0;
+                                    }
                                 }
                             }
                         }
@@ -1645,9 +1711,9 @@ fn run_sta_loop(
     let rx_chains = ((parsed_fw.phy_sku >> 20) & 0xF).max(1);
     let data_q_msk = 1u32 << hw.qids[SLOT_DATA];
 
-    // Scan all 2.4 GHz (ch 7 first) and common 5 GHz channels via native LMAC scan offload.
+    // Scan common 5 GHz channels before 2.4 GHz so dual-band APs associate on 5 GHz first.
     let scan_channels: [u8; 19] = [
-        7, 1, 6, 11, 2, 3, 4, 5, 8, 9, 10, 36, 40, 44, 48, 149, 153, 157, 161,
+        149, 153, 157, 161, 36, 40, 44, 48, 7, 1, 6, 11, 2, 3, 4, 5, 8, 9, 10,
     ];
     let mut phase = StaPhase::Scanning;
     let mut target_bss: Option<ScannedBss> = None;
@@ -1791,13 +1857,18 @@ fn run_sta_loop(
                             if let Some(bss) = parse_beacon_or_probe_resp(frame, rx_ch) {
                                 if bss.ssid == wcfg.ssid {
                                     uprintln!(
-                                        "[iwlwifid] Found SSID '{}' BSSID={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} wpa2={} ht={}",
+                                        "[iwlwifid] Found SSID '{}' BSSID={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} wpa2={} ht={} ldpc={} ampdu_exp={} mpdu_dens={} erp_prot={} ht_prot={}",
                                         bss.ssid,
                                         bss.bssid[0], bss.bssid[1], bss.bssid[2],
                                         bss.bssid[3], bss.bssid[4], bss.bssid[5],
                                         bss.channel,
                                         bss.has_rsn_wpa2,
-                                        bss.has_ht
+                                        bss.has_ht,
+                                        bss.ht_ldpc,
+                                        bss.ht_ampdu_max_exp,
+                                        bss.ht_mpdu_spacing,
+                                        bss.erp_use_prot,
+                                        bss.ht_prot_mode
                                     );
                                     target_bss = Some(bss);
                                     phase = StaPhase::Authenticating;
@@ -1948,7 +2019,7 @@ fn run_sta_loop(
                         {
                             let is_qos = (frame[0] & 0x8C) == 0x88 && hlen >= 26;
                             let tid = if is_qos { (frame[24] & 0x0F) as usize } else { 0 };
-                            if is_qos && tid < rx_ba.len() && rx_ba[tid].is_active() {
+                            if !is_group && is_qos && tid < rx_ba.len() && rx_ba[tid].is_active() {
                                 let sn = u16::from_le_bytes([frame[22], frame[23]]) >> 4;
                                 match rx_ba[tid].try_consume_in_order(sn) {
                                     Some(true) => {
@@ -1981,107 +2052,31 @@ fn run_sta_loop(
             });
 
             if let Some(ref bss) = target_bss {
-                if entered_auth {
-                    auth_te_uid = configure_auth_ctx(hw, bss, tx_chains, rx_chains, data_q_msk, irq_notif);
-                }
-                if entered_assoc_done {
-                    configure_assoc_ctx(
-                        hw,
-                        bss,
-                        tx_chains,
-                        data_q_msk,
-                        assoc_aid,
-                        auth_te_uid.take(),
-                    );
-                }
-                for req in pending_addba {
-                    let ba_ok = hw
-                        .send_cmd_sync(
-                            0,
-                            fw::MVM_ADD_STA,
-                            &build_add_sta_rx_ba_cmd(fw::STATION_ID, 0, req.tid, req.ssn, true),
-                        )
-                        .is_some();
-                    if ba_ok {
-                        if (req.tid as usize) < rx_ba.len() {
-                            reorder_out.clear();
-                            rx_ba[req.tid as usize].start(req.ssn, req.buf_size, &mut reorder_out);
-                            for eth in reorder_out.drain(..) {
-                                if ring.push_rx(&eth) {
-                                    rx_eth_pushed = true;
-                                }
-                            }
-                        }
-                        let resp = build_addba_resp(hw.mac, bss.bssid, mgmt_seq, req);
-                        mgmt_seq = mgmt_seq.wrapping_add(1);
-                        let _ = hw.send_80211_frame(&resp, fw::STATION_ID, bss.channel > 14, true);
-                    }
-                    uprintln!(
-                        "[iwlwifid] RX ADDBA tid={} ssn={} buf={} -> hw_ba={ba_ok}",
-                        req.tid,
-                        req.ssn,
-                        req.buf_size
-                    );
-                }
-                for resp in pending_addba_resp {
-                    if resp.tid == 0
-                        && resp.status == 0
-                        && resp.policy_immediate
-                        && !hw.tx_agg_active
-                        && parsed_fw.dqa_support
-                    {
-                        data_seq = configure_tx_agg_tid0(
-                            hw,
-                            bss,
-                            tx_chains,
-                            data_q_msk,
-                            assoc_aid,
-                            tx_addba_ssn,
-                            resp.buf_size,
-                        );
-                    }
-                }
-                for tid in pending_delba {
-                    if (tid as usize) < rx_ba.len() {
-                        reorder_out.clear();
-                        rx_ba[tid as usize].stop(&mut reorder_out);
-                        for eth in reorder_out.drain(..) {
-                            if ring.push_rx(&eth) {
-                                rx_eth_pushed = true;
-                            }
-                        }
-                    }
-                    let _ = hw.send_cmd_sync(
-                        0,
-                        fw::MVM_ADD_STA,
-                        &build_add_sta_rx_ba_cmd(fw::STATION_ID, 0, tid, 0, false),
-                    );
-                }
-                for wframe in pending_tx_80211 {
-                    let _ = hw.send_80211_frame(&wframe, fw::STATION_ID, bss.channel > 14, false);
-                }
-                if let Some(tk) = install_hw_ptk.take() {
-                    // Send EAPOL Msg 4 above first (unencrypted), then install PTK in 7265 hardware
-                    // crypto engine so all subsequent unicast RX/TX frames offload AES-CCMP to silicon.
-                    let key_ok = hw
-                        .send_cmd_sync(
-                            0,
-                            fw::MVM_ADD_STA_KEY,
-                            &build_add_sta_key_ccmp_cmd(
-                                fw::STATION_ID,
-                                0,
-                                &tk,
-                                parsed_fw.tkip_mic_keys,
-                            ),
-                        )
-                        .is_some();
-                    hw.hw_rx_crypto = key_ok;
-                    uprintln!("[iwlwifid] Installed hardware AES-CCMP PTK: ok={key_ok}");
-                }
-                if let Some(bar_ssn) = hw.pending_bar_ssn.take() {
-                    let bar = build_compressed_bar(hw.mac, bss.bssid, 0, bar_ssn);
-                    let _ = hw.send_bar_frame(&bar, fw::STATION_ID, bss.channel > 14, 0);
-                }
+                apply_sta_post_irq(
+                    hw,
+                    ring,
+                    bss,
+                    parsed_fw,
+                    tx_chains,
+                    rx_chains,
+                    data_q_msk,
+                    irq_notif,
+                    assoc_aid,
+                    tx_addba_ssn,
+                    entered_auth,
+                    entered_assoc_done,
+                    &mut auth_te_uid,
+                    &mut mgmt_seq,
+                    &mut data_seq,
+                    &mut rx_ba,
+                    &mut reorder_out,
+                    &mut rx_eth_pushed,
+                    pending_addba,
+                    pending_addba_resp,
+                    pending_delba,
+                    pending_tx_80211,
+                    &mut install_hw_ptk,
+                );
             }
             if rx_eth_pushed {
                 let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
@@ -2111,6 +2106,155 @@ fn run_sta_loop(
                 );
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sta_post_irq(
+    hw: &mut Iwl7265Hw,
+    ring: &NicShmRing,
+    bss: &ScannedBss,
+    parsed_fw: &ParsedIwlFirmware<'_>,
+    tx_chains: u32,
+    rx_chains: u32,
+    data_q_msk: u32,
+    irq_notif: CapId,
+    assoc_aid: u16,
+    tx_addba_ssn: u16,
+    entered_auth: bool,
+    entered_assoc_done: bool,
+    auth_te_uid: &mut Option<u32>,
+    mgmt_seq: &mut u16,
+    data_seq: &mut u16,
+    rx_ba: &mut [RxBaReorderBuf; 8],
+    reorder_out: &mut Vec<Vec<u8>>,
+    rx_eth_pushed: &mut bool,
+    pending_addba: Vec<AddbaReq>,
+    pending_addba_resp: Vec<AddbaResp>,
+    pending_delba: Vec<u8>,
+    pending_tx_80211: Vec<Vec<u8>>,
+    install_hw_ptk: &mut Option<[u8; 16]>,
+) {
+    if entered_auth {
+        *auth_te_uid = configure_auth_ctx(hw, bss, tx_chains, rx_chains, data_q_msk, irq_notif);
+    }
+    if entered_assoc_done {
+        configure_assoc_ctx(
+            hw,
+            bss,
+            tx_chains,
+            data_q_msk,
+            assoc_aid,
+            auth_te_uid.take(),
+        );
+    }
+    for req in pending_addba {
+        let ba_ok = hw
+            .send_cmd_sync(
+                0,
+                fw::MVM_ADD_STA,
+                &build_add_sta_rx_ba_cmd(fw::STATION_ID, 0, req.tid, req.ssn, true),
+            )
+            .is_some();
+        if ba_ok {
+            if (req.tid as usize) < rx_ba.len() {
+                reorder_out.clear();
+                rx_ba[req.tid as usize].start(req.ssn, req.buf_size, reorder_out);
+                for eth in reorder_out.drain(..) {
+                    if ring.push_rx(&eth) {
+                        *rx_eth_pushed = true;
+                    }
+                }
+            }
+            let resp = build_addba_resp(hw.mac, bss.bssid, *mgmt_seq, req);
+            *mgmt_seq = mgmt_seq.wrapping_add(1);
+            let _ = hw.send_80211_frame(&resp, fw::STATION_ID, bss.channel > 14, true);
+        }
+        uprintln!(
+            "[iwlwifid] RX ADDBA tid={} ssn={} buf={} -> hw_ba={ba_ok}",
+            req.tid,
+            req.ssn,
+            req.buf_size
+        );
+    }
+    for resp in pending_addba_resp {
+        if resp.tid == 0
+            && resp.status == 0
+            && resp.policy_immediate
+            && !hw.tx_agg_active
+            && parsed_fw.dqa_support
+        {
+            *data_seq = configure_tx_agg_tid0(
+                hw,
+                bss,
+                tx_chains,
+                data_q_msk,
+                assoc_aid,
+                tx_addba_ssn,
+                resp.buf_size,
+            );
+        }
+    }
+    for tid in pending_delba {
+        if (tid as usize) < rx_ba.len() {
+            reorder_out.clear();
+            rx_ba[tid as usize].stop(reorder_out);
+            for eth in reorder_out.drain(..) {
+                if ring.push_rx(&eth) {
+                    *rx_eth_pushed = true;
+                }
+            }
+        }
+        let _ = hw.send_cmd_sync(
+            0,
+            fw::MVM_ADD_STA,
+            &build_add_sta_rx_ba_cmd(fw::STATION_ID, 0, tid, 0, false),
+        );
+    }
+    for wframe in pending_tx_80211 {
+        let _ = hw.send_80211_frame(&wframe, fw::STATION_ID, bss.channel > 14, false);
+    }
+    if let Some(tk) = install_hw_ptk.take() {
+        // Send EAPOL Msg 4 above first (unencrypted), then install PTK in 7265 hardware
+        // crypto engine so all subsequent unicast RX/TX frames offload AES-CCMP to silicon.
+        let key_ok = hw
+            .send_cmd_sync(
+                0,
+                fw::MVM_ADD_STA_KEY,
+                &build_add_sta_key_ccmp_cmd(fw::STATION_ID, 0, &tk, parsed_fw.tkip_mic_keys),
+            )
+            .is_some();
+        hw.hw_rx_crypto = key_ok;
+        uprintln!("[iwlwifid] Installed hardware AES-CCMP PTK: ok={key_ok}");
+    }
+    if let Some(bar_ssn) = hw.pending_bar_ssn.take() {
+        let bar = build_compressed_bar(hw.mac, bss.bssid, 0, bar_ssn);
+        let _ = hw.send_bar_frame(&bar, fw::STATION_ID, bss.channel > 14, 0);
+    }
+    if hw.pending_lq_update && hw.lq_ready {
+        hw.pending_lq_update = false;
+        let ok = hw
+            .send_cmd_sync(
+                0,
+                fw::MVM_LQ_CMD,
+                &build_lq_cmd_profile(
+                    fw::STATION_ID,
+                    bss.channel > 14,
+                    tx_chains,
+                    bss.has_ht,
+                    hw.tx_profile,
+                    hw.tx_use_prot,
+                    hw.tx_use_ldpc,
+                ),
+            )
+            .is_some();
+        uprintln!(
+            "[iwlwifid] Rate adapt: prof={} rts={} ldpc={} ack={}% ok={ok}",
+            hw.tx_profile.label(),
+            hw.tx_use_prot,
+            hw.tx_use_ldpc,
+            hw.ra_last_ack_pct
+        );
     }
 }
 
@@ -2232,7 +2376,7 @@ fn drain_netd_tx(
         uprintln!("[iwlwifid] Sent TX ADDBA Request tid=0 ssn={} buf=64", *tx_addba_ssn);
     }
     // Wake `netd` promptly when draining freed TX ring slots from a backpressure watermark.
-    if ring_was_high && ring.tx_used() < 192 {
+    if ring.tx_used() < 192 && (ring_was_high || ring.take_tx_blocked()) {
         let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 2);
     }
 }
@@ -2292,6 +2436,8 @@ fn configure_tx_agg_tid0(
                 assoc_aid,
                 bss.has_ht,
                 (tx_chains & 3) == 3,
+                bss.ht_ampdu_max_exp,
+                bss.ht_mpdu_spacing,
                 true,
             ),
         )
@@ -2349,6 +2495,8 @@ fn configure_auth_ctx(
                 bssid: bss.bssid,
                 associated: false,
                 has_ht: bss.has_ht,
+                erp_use_prot: bss.erp_use_prot,
+                ht_prot_mode: bss.ht_prot_mode,
                 aid: 0,
                 beacon_interval: bss.beacon_interval,
                 scan_listen: false,
@@ -2413,6 +2561,18 @@ fn configure_assoc_ctx(
     if let Some(uid) = auth_te_uid {
         let _ = hw.send_cmd_sync(0, fw::MVM_TIME_EVENT_CMD, &build_time_event_remove_cmd(0, uid));
     }
+    let use_prot = bss.erp_use_prot || bss.ht_prot_mode == 1 || bss.ht_prot_mode == 3;
+    hw.tx_use_prot = use_prot;
+    hw.tx_use_ldpc = bss.ht_ldpc;
+    hw.tx_profile = if (tx_chains & 3) == 3 {
+        TxRateProfile::Mimo15Sgi
+    } else {
+        TxRateProfile::Siso7Sgi
+    };
+    hw.pending_lq_update = false;
+    hw.ra_win_txed = 0;
+    hw.ra_win_acked = 0;
+    hw.ra_good_windows = 0;
     let sta_ok = hw
         .send_cmd_sync(
             0,
@@ -2426,6 +2586,8 @@ fn configure_assoc_ctx(
                 assoc_aid,
                 bss.has_ht,
                 (tx_chains & 3) == 3,
+                bss.ht_ampdu_max_exp,
+                bss.ht_mpdu_spacing,
                 true,
             ),
         )
@@ -2441,6 +2603,8 @@ fn configure_assoc_ctx(
                 bssid: bss.bssid,
                 associated: true,
                 has_ht: bss.has_ht,
+                erp_use_prot: bss.erp_use_prot,
+                ht_prot_mode: bss.ht_prot_mode,
                 aid: assoc_aid,
                 beacon_interval: bss.beacon_interval,
                 scan_listen: false,
@@ -2465,7 +2629,15 @@ fn configure_assoc_ctx(
         .send_cmd_sync(
             0,
             fw::MVM_LQ_CMD,
-            &build_lq_cmd_ex(fw::STATION_ID, bss.channel > 14, tx_chains, bss.has_ht),
+            &build_lq_cmd_profile(
+                fw::STATION_ID,
+                bss.channel > 14,
+                tx_chains,
+                bss.has_ht,
+                hw.tx_profile,
+                hw.tx_use_prot,
+                hw.tx_use_ldpc,
+            ),
         )
         .is_some();
     hw.lq_ready = lq_ok;

@@ -367,8 +367,16 @@ fn test_usb_nic_ecm_ncm_and_rtl8152_framing() {
     let rtl_cfg = parse_config_descriptor(&rtl_cfg_raw).unwrap();
     let rtl_match = classify_usb_nic(&rtl_dev, &rtl_cfg).expect("classify RTL8153");
     assert_eq!(rtl_match.kind, UsbNicKind::Rtl8152);
-    let mac_req = rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, 6);
+    let mac_req = rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, 8);
     assert_eq!({ mac_req.w_value }, RTL8152_PLA_IDR);
+    assert_eq!({ mac_req.w_index }, RTL8152_MCU_TYPE_PLA | 0x00FF);
+    let phy_req = rtl8152_ocp_read_setup(
+        RTL8152_MCU_TYPE_PLA,
+        corgos_usb::usb_net::RTL8152_PLA_PHYSTATUS,
+        4,
+    );
+    assert_eq!({ phy_req.w_value }, 0xE908);
+    assert_eq!({ phy_req.w_length }, 4);
 
     let tx_len = rtl8152_encode_tx(&eth_frame, &mut wire).unwrap();
     assert_eq!(tx_len, 8 + eth_frame.len());
@@ -400,6 +408,151 @@ fn test_usb_nic_ecm_ncm_and_rtl8152_framing() {
     let ncm_cfg = parse_config_descriptor(&ncm_raw).unwrap();
     let ncm_match = classify_usb_nic(&UsbDeviceDescriptor::default(), &ncm_cfg).unwrap();
     assert_eq!(ncm_match.kind, UsbNicKind::CdcNcm);
+}
+
+#[test]
+fn test_rtl8153_vendor_init_and_aligned_dma() {
+    use corgos_usb::rtl8152::{
+        parse_rtl8152_intr_link, rtl8152_detect_and_init, rtl8152_enable_datapath,
+        Rtl8152ControlIo, RtlChip, RTL8152_AGG_BUF_SIZE, RTL8152_INTR_LINK,
+    };
+
+    struct MockRtl8153 {
+        pla: BTreeMap<u16, u32>,
+        usb: BTreeMap<u16, u32>,
+        phy: BTreeMap<u16, u16>,
+    }
+
+    impl MockRtl8153 {
+        fn new(ver: u16, mac: [u8; 6], link_up: bool) -> Self {
+            let mut pla = BTreeMap::new();
+            let mut usb = BTreeMap::new();
+            let mut phy = BTreeMap::new();
+            // PLA_TCR1 is at 0xE612 (upper 16 bits of 0xE610).
+            pla.insert(0xE610, (ver as u32) << 16);
+            // PLA_BOOT_CTRL at 0xE004: AUTOLOAD_DONE=0x0002.
+            pla.insert(0xE004, 0x0002);
+            // 0xE000: ALDPS ready bit 0x0100.
+            pla.insert(0xE000, 0x0100);
+            // PLA_OOB_CTRL at 0xE84F (byte 3 of 0xE84C): LINK_LIST_READY=0x02.
+            pla.insert(0xE84C, 0x02u32 << 24);
+            // PLA_BACKUP at 0xD000..0xD007 holds factory MAC.
+            pla.insert(0xD000, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+            pla.insert(0xD004, u32::from_le_bytes([mac[4], mac[5], 0, 0]));
+            // PLA_PHYSTATUS at 0xE908.
+            pla.insert(0xE908, if link_up { 0x0013 } else { 0x0090 });
+            // USB_BURST_SIZE at 0xCFC0 non-zero -> enables DYNAMIC_BURST on 0x5C30.
+            usb.insert(0xCFC0, 0x0001);
+            // OCP_PHY_STATUS at 0xA420 -> LAN_ON (3).
+            phy.insert(0xA420, 3);
+            Self { pla, usb, phy }
+        }
+    }
+
+    impl Rtl8152ControlIo for MockRtl8153 {
+        fn control_xfer(&mut self, setup: UsbSetupPacket, buf: &mut [u8]) -> Result<usize, i32> {
+            let is_pla = (setup.w_index & RTL8152_MCU_TYPE_PLA) != 0;
+            let addr = setup.w_value;
+            let byen = setup.w_index & 0x00FF;
+            if setup.is_dir_in() {
+                if is_pla && (0xB000..0xC000).contains(&addr) {
+                    let base = (*self.pla.get(&0xE86C).unwrap_or(&0) & 0xF000) as u16;
+                    let phy_addr = base | (addr & 0x0FFF);
+                    let v = *self.phy.get(&phy_addr).unwrap_or(&0) as u32;
+                    let aligned = addr & !3;
+                    let shift = ((addr & 2) as u32) * 8;
+                    let word = v << shift;
+                    let _ = aligned;
+                    buf[..4].copy_from_slice(&word.to_le_bytes());
+                    return Ok(4);
+                }
+                let map = if is_pla { &self.pla } else { &self.usb };
+                for chunk in 0..(buf.len() / 4) {
+                    let v = *map.get(&(addr + (chunk * 4) as u16)).unwrap_or(&0);
+                    buf[chunk * 4..(chunk + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                Ok(buf.len())
+            } else {
+                if is_pla && (0xB000..0xC000).contains(&addr) {
+                    let base = (*self.pla.get(&0xE86C).unwrap_or(&0) & 0xF000) as u16;
+                    let phy_addr = base | (addr & 0x0FFF);
+                    let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let shift = ((addr & 2) as u32) * 8;
+                    self.phy.insert(phy_addr, ((w >> shift) & 0xFFFF) as u16);
+                    return Ok(buf.len());
+                }
+                let map = if is_pla { &mut self.pla } else { &mut self.usb };
+                if buf.len() == 4 {
+                    let incoming = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let mut cur = *map.get(&addr).unwrap_or(&0);
+                    for byte_i in 0..4u32 {
+                        if (byen & (1 << byte_i)) != 0 {
+                            let mask = 0xFFu32 << (byte_i * 8);
+                            cur = (cur & !mask) | (incoming & mask);
+                        }
+                    }
+                    // MAC reset bit CR_RST (0x10 at byte 3 of 0xE810) self-clears.
+                    if is_pla && addr == 0xE810 {
+                        cur &= !(0x10u32 << 24);
+                    }
+                    map.insert(addr, cur);
+                } else {
+                    for chunk in 0..(buf.len() / 4) {
+                        let v = u32::from_le_bytes([
+                            buf[chunk * 4],
+                            buf[chunk * 4 + 1],
+                            buf[chunk * 4 + 2],
+                            buf[chunk * 4 + 3],
+                        ]);
+                        map.insert(addr + (chunk * 4) as u16, v);
+                    }
+                }
+                Ok(buf.len())
+            }
+        }
+
+        fn delay_ms(&mut self, _ms: u64) {}
+    }
+
+    let mac = [0x00, 0xE0, 0x4C, 0x61, 0x2F, 0x11];
+    let mut mock = MockRtl8153::new(0x5C30, mac, true);
+    let info = rtl8152_detect_and_init(&mut mock, 4, RTL8152_AGG_BUF_SIZE).unwrap();
+    assert_eq!(info.chip, RtlChip::Rtl8153(0x5C30));
+    assert_eq!(info.mac, mac);
+    assert!(info.link_up);
+    // Verify EP4_FULL_FC enabled at USB_CSR_DUMMY2 (0xB466 = byte 2 of 0xB464).
+    assert_ne!((*mock.usb.get(&0xB464).unwrap() >> 16) & 0x01, 0);
+    // Verify PLA_CR has RE|TE (0x0C at byte 3 of 0xE810).
+    assert_eq!((*mock.pla.get(&0xE810).unwrap() >> 24) & 0x0C, 0x0C);
+    // Verify PLA_RCR accepts unicast/multicast/broadcast (0x0E).
+    assert_eq!(*mock.pla.get(&0xC010).unwrap() & 0x0F, 0x0E);
+    // Verify relink path also succeeds.
+    rtl8152_enable_datapath(&mut mock, info.chip, 4, RTL8152_AGG_BUF_SIZE, mac).unwrap();
+
+    // Verify RTL8153B (0x6010) init path as well.
+    let mut mock_b = MockRtl8153::new(0x6010, mac, false);
+    let info_b = rtl8152_detect_and_init(&mut mock_b, 4, RTL8152_AGG_BUF_SIZE).unwrap();
+    assert_eq!(info_b.chip, RtlChip::Rtl8153B(0x6010));
+    assert!(!info_b.link_up);
+
+    // Verify 2-byte Interrupt IN link parser.
+    assert_eq!(parse_rtl8152_intr_link(&[0]), None);
+    assert_eq!(parse_rtl8152_intr_link(&RTL8152_INTR_LINK.to_le_bytes()), Some(true));
+    assert_eq!(parse_rtl8152_intr_link(&0u16.to_le_bytes()), Some(false));
+
+    // Verify 16 KiB-aligned DMA arena allocation even from a 4 KiB-only base PA.
+    let page_sz = corgos_usb::xhci_hcd::DMA_PAGE_SIZE;
+    let mut backing = vec![0u8; 32 * page_sz];
+    let va = backing.as_mut_ptr() as usize;
+    // SAFETY: `backing` owns `32 * 4096` writable bytes for the scope of `arena`.
+    let mut arena = unsafe { DmaArena::new(va, 0x1000_1000, 32 * page_sz) };
+    let aligned = arena.alloc_pages_aligned(16, 4).expect("16 KiB aligned alloc");
+    assert_eq!(aligned.pa % 16384, 0);
+    // Verify no 16 KiB slot inside `aligned` crosses a 64 KiB physical boundary.
+    for slot in 0..4usize {
+        let slot_pa = aligned.pa + (slot * 16384) as u64;
+        assert!(0x10000 - (slot_pa as usize & 0xFFFF) >= 16384);
+    }
 }
 
 /// Mock xHCI MMIO register file simulating capability, operational, runtime, doorbell, and legacy regs.
@@ -523,11 +676,11 @@ fn test_xhci_init_csz64_scratchpads_commands_and_rings() {
         assert_eq!(p & 0xFFF, 0);
     }
 
-    // Verify ERST entry 0 points to Event Ring with 256 TRBs.
+    // Verify ERST entry 0 points to Event Ring with 1024 TRBs (4 pages).
     // SAFETY: `hc.erst.va` holds a valid `ErstEntry`.
     let erst0 = unsafe { *(hc.erst.va as *const ErstEntry) };
     assert_eq!(erst0.seg_base, hc.event_ring.pa);
-    assert_eq!(erst0.seg_size, PAGE_TRBS as u32);
+    assert_eq!(erst0.seg_size, (PAGE_TRBS * 4) as u32);
 
     // Port reset preserves PP and sets PR without clearing PED unintentionally.
     hc.start_port_reset(1);
@@ -602,7 +755,8 @@ fn test_xhci_init_csz64_scratchpads_commands_and_rings() {
     let (b0, b1) = unsafe { (*(bi_ring.va as *const Trb), *((bi_ring.va + 16) as *const Trb)) };
     assert_eq!(b0.trb_type(), TRB_TYPE_NORMAL);
     assert_eq!(b0.param, cross_pa);
-    assert_eq!(b0.status, 2048);
+    // xHCI §4.11.2.4: 2048 B remain after TRB 0 (4 x 512 B MPS packets -> TD Size = 4 in bits 21:17).
+    assert_eq!(b0.status, (4 << 17) | 2048);
     assert_ne!(b0.control & TRB_FLAG_CHAIN, 0);
     assert_ne!(b0.control & TRB_FLAG_ISP, 0);
     assert_eq!(b1.param, 0x11_0000);
@@ -611,10 +765,11 @@ fn test_xhci_init_csz64_scratchpads_commands_and_rings() {
     assert_ne!(b1.control & TRB_FLAG_IOC, 0);
     assert_eq!(bulk_last, bi_ring.pa + 16);
 
-    // Inject 260 synthetic Event Ring entries to test full wraparound, cycle flip, and ERDP advance.
-    for i in 0..260usize {
-        let slot = i % PAGE_TRBS;
-        let cycle = (i / PAGE_TRBS) % 2 == 0;
+    // Inject `len_trbs + 4` synthetic Event Ring entries to test full wraparound, cycle flip, and ERDP advance.
+    let er_len = hc.event_ring.len_trbs;
+    for i in 0..(er_len + 4) {
+        let slot = i % er_len;
+        let cycle = (i / er_len) % 2 == 0;
         let ev_trb = if i == 0 {
             Trb {
                 param: enable_pa,

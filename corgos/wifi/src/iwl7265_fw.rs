@@ -571,34 +571,115 @@ pub fn build_mac_power_cmd(mac_id: u32, keep_alive_secs: u16) -> Vec<u8> {
     b
 }
 
+/// Ordered 802.11n HT20 TX rate-selection profiles for closed-loop MVM `LQ_CMD` adaptation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRateProfile {
+    Mimo15Sgi,
+    Mimo14Sgi,
+    Mimo13Sgi,
+    Mimo12,
+    Siso7Sgi,
+    Siso6Sgi,
+    Siso5,
+}
+
+impl TxRateProfile {
+    pub fn step_down(self) -> Option<Self> {
+        match self {
+            Self::Mimo15Sgi => Some(Self::Mimo14Sgi),
+            Self::Mimo14Sgi => Some(Self::Mimo13Sgi),
+            Self::Mimo13Sgi => Some(Self::Mimo12),
+            Self::Mimo12 => Some(Self::Siso7Sgi),
+            Self::Siso7Sgi => Some(Self::Siso6Sgi),
+            Self::Siso6Sgi => Some(Self::Siso5),
+            Self::Siso5 => None,
+        }
+    }
+
+    pub fn step_up(self, allow_mimo: bool) -> Option<Self> {
+        match self {
+            Self::Mimo15Sgi => None,
+            Self::Mimo14Sgi => Some(Self::Mimo15Sgi),
+            Self::Mimo13Sgi => Some(Self::Mimo14Sgi),
+            Self::Mimo12 => Some(Self::Mimo13Sgi),
+            Self::Siso7Sgi => if allow_mimo { Some(Self::Mimo12) } else { None },
+            Self::Siso6Sgi => Some(Self::Siso7Sgi),
+            Self::Siso5 => Some(Self::Siso6Sgi),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mimo15Sgi => "MCS15-SGI",
+            Self::Mimo14Sgi => "MCS14-SGI",
+            Self::Mimo13Sgi => "MCS13-SGI",
+            Self::Mimo12 => "MCS12",
+            Self::Siso7Sgi => "MCS7-SGI",
+            Self::Siso6Sgi => "MCS6-SGI",
+            Self::Siso5 => "MCS5",
+        }
+    }
+}
+
 /// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) populating the firmware TX rate-scaling retry table
-/// for `sta_id`. Matches OpenBSD `iwm_set_rate_table`: when `use_ht` is true, populates
-/// descending 802.11n HT20 2x2 MIMO (MCS 15..8, SGI on first two attempts) followed directly
-/// by legacy OFDM/CCK fallback without mixing MIMO and SISO HT entries; enables hardware TX
-/// A-MPDU aggregation (`agg_frame_cnt_limit = 63`) in HT mode.
-pub fn build_lq_cmd_ex(sta_id: u8, is_5ghz: bool, tx_chains: u32, use_ht: bool) -> Vec<u8> {
+/// for `sta_id` starting from `profile`, with optional RTS/CTS protection (`use_rts`) and
+/// HT LDPC coding (`use_ldpc`). Keeps MIMO and SISO HT entries strictly separated per Intel 7265
+/// firmware rules and configures hardware TX A-MPDU aggregation (`agg_frame_cnt_limit = 63`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_lq_cmd_profile(
+    sta_id: u8,
+    is_5ghz: bool,
+    tx_chains: u32,
+    use_ht: bool,
+    profile: TxRateProfile,
+    use_rts: bool,
+    use_ldpc: bool,
+) -> Vec<u8> {
     const HT_MSK: u32 = 1 << 8;
     const CCK_MSK: u32 = 1 << 9;
     const SGI_MSK: u32 = 1 << 13;
     const ANT_A_MSK: u32 = 1 << 14;
     const ANT_AB_MSK: u32 = 3 << 14;
+    const LDPC_MSK: u32 = 1 << 27;
+    const RTS_REQ_MSK: u32 = 1 << 30;
     // 802.11a/g OFDM PLCPs (54, 48, 36, 24, 18, 12, 9, 6 Mbps)
     const OFDM_PLCPS: [u32; 8] = [3, 1, 11, 9, 7, 5, 15, 13];
     // 802.11b CCK PLCPs (11, 5.5, 2, 1 Mbps)
     const CCK_PLCPS: [u32; 4] = [110, 55, 20, 10];
 
-    let mimo = (tx_chains & 0x3) == 0x3;
+    let hw_mimo = (tx_chains & 0x3) == 0x3;
+    let eff_profile = if !hw_mimo {
+        match profile {
+            TxRateProfile::Mimo15Sgi
+            | TxRateProfile::Mimo14Sgi
+            | TxRateProfile::Mimo13Sgi
+            | TxRateProfile::Mimo12 => TxRateProfile::Siso7Sgi,
+            other => other,
+        }
+    } else {
+        profile
+    };
+    let is_mimo_profile = matches!(
+        eff_profile,
+        TxRateProfile::Mimo15Sgi
+            | TxRateProfile::Mimo14Sgi
+            | TxRateProfile::Mimo13Sgi
+            | TxRateProfile::Mimo12
+    );
+
     let mut b = vec![0u8; 88];
     b[0] = sta_id;
-    // `mimo_delim` (offset 5): index of first non-MIMO entry separating leading MIMO entries.
-    b[5] = if use_ht && mimo { 9 } else { 0 };
+    if use_rts {
+        b[4] = 1; // IWM_LQ_FLAG_USE_RTS_MSK
+    }
     b[6] = 1; // single_stream_ant_msk = ANT_A
     b[7] = (tx_chains as u8 & 0x3).max(1); // dual_stream_ant_msk
     // `initial_rate_index[4]` at 8..12 = 0 (start at highest entry in `rs_table`)
     b[12..14].copy_from_slice(&4000u16.to_le_bytes()); // agg_time_limit (4 ms)
-    b[14] = 3; // agg_disable_start_th
+    b[14] = 6; // agg_disable_start_th (stay aggregated across top 6 retry entries)
     b[15] = if use_ht { 0x3F } else { 1 }; // agg_frame_cnt_limit (63 for HT A-MPDU)
 
+    let ht_extra = (if use_ldpc { LDPC_MSK } else { 0 }) | (if use_rts { RTS_REQ_MSK } else { 0 });
     let mut rs = [0u32; 16];
     let mut idx = 0usize;
     let lowest_basic = if is_5ghz {
@@ -606,49 +687,65 @@ pub fn build_lq_cmd_ex(sta_id: u8, is_5ghz: bool, tx_chains: u32, use_ht: bool) 
     } else {
         10 | CCK_MSK | ANT_A_MSK // 1 Mbps CCK
     };
+    let mut mimo_delim = 0u8;
+
     if use_ht {
-        if mimo {
-            // Descending 802.11n HT20 2x2 MIMO (SGI on first two attempts per OpenBSD `iwm_set_rate_table`),
-            // transitioning at `mimo_delim = 9` to legacy OFDM/CCK fallback.
-            rs = [
-                15 | HT_MSK | SGI_MSK | ANT_AB_MSK,
-                14 | HT_MSK | SGI_MSK | ANT_AB_MSK,
-                15 | HT_MSK | ANT_AB_MSK,
-                14 | HT_MSK | ANT_AB_MSK,
-                13 | HT_MSK | ANT_AB_MSK,
-                12 | HT_MSK | ANT_AB_MSK,
-                11 | HT_MSK | ANT_AB_MSK,
-                10 | HT_MSK | ANT_AB_MSK,
-                8 | HT_MSK | ANT_AB_MSK,
-                9 | ANT_A_MSK,  // 24 Mbps OFDM
-                7 | ANT_A_MSK,  // 18 Mbps OFDM
-                5 | ANT_A_MSK,  // 12 Mbps OFDM
-                15 | ANT_A_MSK, // 9 Mbps OFDM
-                13 | ANT_A_MSK, // 6 Mbps OFDM
-                lowest_basic,
-                lowest_basic,
-            ];
-            idx = 16;
-        } else {
-            rs = [
-                7 | HT_MSK | SGI_MSK | ANT_A_MSK,
-                6 | HT_MSK | SGI_MSK | ANT_A_MSK,
-                7 | HT_MSK | ANT_A_MSK,
-                6 | HT_MSK | ANT_A_MSK,
-                5 | HT_MSK | ANT_A_MSK,
-                4 | HT_MSK | ANT_A_MSK,
-                3 | HT_MSK | ANT_A_MSK,
-                2 | HT_MSK | ANT_A_MSK,
-                1 | HT_MSK | ANT_A_MSK,
-                HT_MSK | ANT_A_MSK, // MCS 0
-                9 | ANT_A_MSK,  // 24 Mbps OFDM
-                7 | ANT_A_MSK,  // 18 Mbps OFDM
-                5 | ANT_A_MSK,  // 12 Mbps OFDM
-                13 | ANT_A_MSK, // 6 Mbps OFDM
-                lowest_basic,
-                lowest_basic,
-            ];
-            idx = 16;
+        let ht_entries: &[(u32, bool)] = match eff_profile {
+            TxRateProfile::Mimo15Sgi => &[
+                (15, true), (14, true), (15, false), (14, false), (13, false),
+                (12, false), (11, false), (10, false), (8, false),
+            ],
+            TxRateProfile::Mimo14Sgi => &[
+                (14, true), (13, true), (14, false), (13, false), (12, false),
+                (11, false), (10, false), (9, false), (8, false),
+            ],
+            TxRateProfile::Mimo13Sgi => &[
+                (13, true), (12, true), (13, false), (12, false), (11, false),
+                (10, false), (9, false), (8, false),
+            ],
+            TxRateProfile::Mimo12 => &[
+                (12, true), (12, false), (11, false), (10, false), (9, false), (8, false),
+            ],
+            TxRateProfile::Siso7Sgi => &[
+                (7, true), (6, true), (7, false), (6, false), (5, false),
+                (4, false), (3, false), (2, false), (1, false), (0, false),
+            ],
+            TxRateProfile::Siso6Sgi => &[
+                (6, true), (5, true), (6, false), (5, false), (4, false),
+                (3, false), (2, false), (1, false), (0, false),
+            ],
+            TxRateProfile::Siso5 => &[
+                (5, true), (5, false), (4, false), (3, false), (2, false), (1, false), (0, false),
+            ],
+        };
+        let ant_msk = if is_mimo_profile { ANT_AB_MSK } else { ANT_A_MSK };
+        for &(mcs, sgi) in ht_entries {
+            if idx >= 16 {
+                break;
+            }
+            rs[idx] = mcs | HT_MSK | ant_msk | ht_extra | if sgi { SGI_MSK } else { 0 };
+            idx += 1;
+        }
+        if is_mimo_profile {
+            mimo_delim = idx as u8;
+        }
+        let legacy_tail: [u32; 5] = [
+            9 | ANT_A_MSK,  // 24 Mbps OFDM
+            7 | ANT_A_MSK,  // 18 Mbps OFDM
+            5 | ANT_A_MSK,  // 12 Mbps OFDM
+            15 | ANT_A_MSK, // 9 Mbps OFDM
+            13 | ANT_A_MSK, // 6 Mbps OFDM
+        ];
+        for &leg in &legacy_tail {
+            if idx >= 16 {
+                break;
+            }
+            rs[idx] = leg;
+            idx += 1;
+        }
+        while idx < 16 {
+            rs[idx] = lowest_basic;
+            idx += 1;
         }
     } else {
         for &p in &OFDM_PLCPS {
@@ -667,7 +764,7 @@ pub fn build_lq_cmd_ex(sta_id: u8, is_5ghz: bool, tx_chains: u32, use_ht: bool) 
             idx += 1;
         }
     }
-    let _ = idx;
+    b[5] = mimo_delim;
     for (i, &entry) in rs.iter().enumerate() {
         let off = 20 + i * 4;
         b[off..off + 4].copy_from_slice(&entry.to_le_bytes());
@@ -675,9 +772,29 @@ pub fn build_lq_cmd_ex(sta_id: u8, is_5ghz: bool, tx_chains: u32, use_ht: bool) 
     b
 }
 
+/// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) populating the firmware TX rate-scaling retry table
+/// for `sta_id` starting at the highest supported HT/legacy rate.
+pub fn build_lq_cmd_ex(
+    sta_id: u8,
+    is_5ghz: bool,
+    tx_chains: u32,
+    use_ht: bool,
+    use_prot: bool,
+) -> Vec<u8> {
+    build_lq_cmd_profile(
+        sta_id,
+        is_5ghz,
+        tx_chains,
+        use_ht,
+        TxRateProfile::Mimo15Sgi,
+        use_prot,
+        false,
+    )
+}
+
 /// Build an MVM `LQ_CMD` (`0x4E`, 88 bytes) in legacy OFDM/CCK mode.
 pub fn build_lq_cmd(sta_id: u8, is_5ghz: bool, tx_chains: u32) -> Vec<u8> {
-    build_lq_cmd_ex(sta_id, is_5ghz, tx_chains, false)
+    build_lq_cmd_ex(sta_id, is_5ghz, tx_chains, false, false)
 }
 
 /// Build an MVM `TX_ANT_CONFIGURATION_CMD` (`0x98`, 4 bytes).
@@ -943,6 +1060,8 @@ pub struct MacContextCfg {
     pub bssid: [u8; 6],
     pub associated: bool,
     pub has_ht: bool,
+    pub erp_use_prot: bool,
+    pub ht_prot_mode: u8,
     pub aid: u16,
     pub beacon_interval: u16,
     pub scan_listen: bool,
@@ -959,9 +1078,16 @@ pub fn build_mac_context_cmd(cfg: MacContextCfg) -> Vec<u8> {
     b[24..30].copy_from_slice(&cfg.bssid);
     b[32..36].copy_from_slice(&0x0Fu32.to_le_bytes()); // cck_rates
     b[36..40].copy_from_slice(&0xFFu32.to_le_bytes()); // ofdm_rates
-    b[40..44].copy_from_slice(&0u32.to_le_bytes()); // protection_flags
+    let mut prot_flags: u32 = 0;
+    if cfg.erp_use_prot {
+        prot_flags |= 1 << 3; // IWM_MAC_PROT_FLG_TGG_PROTECT
+    }
+    if cfg.has_ht && (cfg.ht_prot_mode == 1 || cfg.ht_prot_mode == 3) {
+        prot_flags |= (1 << 23) | (1 << 30); // IWM_MAC_PROT_FLG_HT_PROT | IWM_MAC_PROT_FLG_SELF_CTS_EN
+    }
+    b[40..44].copy_from_slice(&prot_flags.to_le_bytes()); // protection_flags
     b[44..48].copy_from_slice(&0u32.to_le_bytes()); // cck_short_preamble
-    b[48..52].copy_from_slice(&1u32.to_le_bytes()); // short_slot
+    b[48..52].copy_from_slice(&0x10u32.to_le_bytes()); // IWM_MAC_FLG_SHORT_SLOT (1 << 4)
 
     // Match OpenBSD `iwm_mac_ctxt_cmd`: accept group frames and beacons prior to association.
     // Without hardware keys installed via `ADD_STA_KEY`, protected frames pass through intact
@@ -1025,6 +1151,8 @@ pub fn build_add_sta_ht_cmd(
     assoc_id: u16,
     use_ht: bool,
     mimo_2x2: bool,
+    max_ampdu_exp: u8,
+    mpdu_spacing: u8,
     update: bool,
 ) -> Vec<u8> {
     let mut b = vec![0u8; 44];
@@ -1043,9 +1171,9 @@ pub fn build_add_sta_ht_cmd(
         // TID_DISABLE_TX (`1 << 1`) | QUEUES (`1 << 7`).
         b[17] = (1 << 1) | (1 << 7);
         if use_ht {
-            // MAX_AGG_SIZE_64K (`3 << 19`) | AGG_MPDU_DENS_4US (`5 << 23`) | FAT_EN_20MHZ (`0 << 26`)
+            // MAX_AGG_SIZE (`(exp & 3) << 19`) | AGG_MPDU_DENS (`(dens & 7) << 23`) | FAT_EN_20MHZ
             mask |= (0x7 << 19) | (0x7 << 23);
-            flags |= (3 << 19) | (5 << 23);
+            flags |= (u32::from(max_ampdu_exp & 0x3) << 19) | (u32::from(mpdu_spacing & 0x7) << 23);
             if mimo_2x2 {
                 flags |= 1 << 28; // IWM_STA_FLG_MIMO_EN_MIMO2
             }
@@ -1066,7 +1194,7 @@ pub fn build_add_sta_cmd(
     tfd_queue_msk: u32,
     update: bool,
 ) -> Vec<u8> {
-    build_add_sta_ht_cmd(sta_id, mac_id, addr, tfd_queue_msk, 0xFFFF, 0, true, true, update)
+    build_add_sta_ht_cmd(sta_id, mac_id, addr, tfd_queue_msk, 0xFFFF, 0, true, true, 3, 5, update)
 }
 
 /// Build an MVM `ADD_STA` MODIFY command registering (`add = true`) or removing (`add = false`)
@@ -1159,6 +1287,7 @@ pub fn build_mvm_tx_cmd_hdr_ex(
     is_bar: bool,
     tid: u8,
     use_sta_rate: bool,
+    use_prot: bool,
     hw_ccmp_tk: Option<&[u8; 16]>,
     scratch_pa: u64,
 ) -> [u8; 56] {
@@ -1179,6 +1308,9 @@ pub fn build_mvm_tx_cmd_hdr_ex(
     }
     if use_sta_rate && !is_bcast && !is_mgmt && !is_bar {
         tx_flags |= 1 << 4; // TX_CMD_FLG_STA_RATE (use MVM_LQ_CMD retry table)
+    }
+    if use_prot && !is_bcast && !is_mgmt && !is_bar {
+        tx_flags |= 1 << 0; // IWM_TX_CMD_FLG_PROT_REQUIRE
     }
     if (hdr_len & 3) != 0 {
         tx_flags |= 1 << 20; // IWM_TX_CMD_FLG_MH_PAD
@@ -1235,6 +1367,7 @@ pub fn build_mvm_tx_cmd_hdr(
         false,
         TID_NON_QOS,
         use_sta_rate,
+        false,
         None,
         scratch_pa,
     )
@@ -1318,7 +1451,7 @@ mod tests {
         assert_eq!(build_time_event_cmd(0, 300).len(), 36);
         assert_eq!(build_lmac_scan_cmd([0; 6], "TestAP", &[7, 1, 6, 11], 40, 3).len(), 1772);
         assert_eq!(build_add_sta_cmd(0, 0, [0; 6], 1 << 5, false).len(), 44);
-        let sta_upd = build_add_sta_ht_cmd(0, 0, [0; 6], (1 << 5) | (1 << 10), !(1u16 << 0), 4, true, true, true);
+        let sta_upd = build_add_sta_ht_cmd(0, 0, [0; 6], (1 << 5) | (1 << 10), !(1u16 << 0), 4, true, true, 3, 5, true);
         assert_eq!(sta_upd[17], (1 << 1) | (1 << 7)); // MODIFY_TID_DISABLE_TX | MODIFY_QUEUES
         assert_eq!(u16::from_le_bytes([sta_upd[2], sta_upd[3]]), 0xFFFE);
         assert_eq!(u16::from_le_bytes([sta_upd[36], sta_upd[37]]), 4);
@@ -1329,6 +1462,8 @@ mod tests {
             bssid: [0; 6],
             associated: true,
             has_ht: true,
+            erp_use_prot: false,
+            ht_prot_mode: 0,
             aid: 4,
             beacon_interval: 100,
             scan_listen: false,
@@ -1351,18 +1486,23 @@ mod tests {
         assert_eq!(key_cmd.len(), 64);
         assert_eq!(u16::from_le_bytes([key_cmd[2], key_cmd[3]]), 0x000A);
         assert_eq!(&key_cmd[4..20], &[0x55; 16]);
-        let tx_hw = build_mvm_tx_cmd_hdr_ex(100, 26, false, 0, false, false, false, 0, true, Some(&[0x33; 16]), 0x1000);
+        let tx_hw = build_mvm_tx_cmd_hdr_ex(100, 26, false, 0, false, false, false, 0, true, false, Some(&[0x33; 16]), 0x1000);
         assert_eq!(tx_hw[17], TX_CMD_SEC_CCM);
         assert_eq!(&tx_hw[20..36], &[0x33; 16]);
         assert!(!parsed.tkip_mic_keys); // 7265D-29 uses v1 64-byte ADD_STA_KEY layout
         assert_eq!(build_mac_power_cmd(0, 10).len(), 38);
         assert_eq!(build_lq_cmd(0, false, 3).len(), 88);
-        let lq_ht = build_lq_cmd_ex(0, false, 3, true);
+        let lq_ht = build_lq_cmd_ex(0, false, 3, true, false);
         assert_eq!(lq_ht.len(), 88);
         assert_eq!(lq_ht[5], 9); // mimo_delim
         assert_eq!(lq_ht[15], 0x3F); // agg_frame_cnt_limit
         let first_rate = u32::from_le_bytes([lq_ht[20], lq_ht[21], lq_ht[22], lq_ht[23]]);
         assert_eq!(first_rate, 15 | (1 << 8) | (1 << 13) | (3 << 14)); // MCS 15 SGI 2x2 MIMO
+        let lq_rts_ldpc = build_lq_cmd_profile(0, false, 3, true, TxRateProfile::Siso7Sgi, true, true);
+        assert_eq!(lq_rts_ldpc[4], 1); // IWM_LQ_FLAG_USE_RTS_MSK
+        assert_eq!(lq_rts_ldpc[5], 0); // SISO profile -> mimo_delim = 0
+        let siso_r0 = u32::from_le_bytes([lq_rts_ldpc[20], lq_rts_ldpc[21], lq_rts_ldpc[22], lq_rts_ldpc[23]]);
+        assert_eq!(siso_r0, 7 | (1 << 8) | (1 << 13) | (1 << 14) | (1 << 27) | (1 << 30));
 
         // Verify NVM HW MAC parsing matches GPD MicroPC Intel 7265 MAC layout.
         let mut nvm = vec![0u8; 0x40];

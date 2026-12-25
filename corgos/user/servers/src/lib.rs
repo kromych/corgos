@@ -15,6 +15,8 @@ pub mod ext2;
 pub mod input_ring;
 pub mod jail_mgr;
 pub mod linux_jail;
+pub mod net_capture;
+pub mod net_fwd;
 pub mod nic_ring;
 pub mod posix_state;
 pub mod sntp_client;
@@ -72,6 +74,15 @@ pub const SLOT_FB_MMIO: CapId = 40;
 pub const SLOT_CON_INPUT_NOTIF: CapId = 41;
 /// Audio playback & mixer IPC endpoint (`audiod`).
 pub const SLOT_AUDIO_EP: CapId = 42;
+/// Additional hardware MMIO and IRQ slots for multi-NIC VirtIO-Net (`eth2`, `eth3` in `netd`).
+pub const SLOT_HW_REG2: CapId = 43;
+pub const SLOT_HW_IRQ2: CapId = 44;
+pub const SLOT_HW_REG3: CapId = 45;
+pub const SLOT_HW_IRQ3: CapId = 46;
+/// Shared-memory NIC bridge slot for secondary USB Ethernet NIC (`usb1`, `xhcid` -> `netd`).
+pub const SLOT_NIC3_SHM: CapId = 47;
+pub const SLOT_NIC3_RX_NOTIF: CapId = 48;
+pub const SLOT_NIC3_TX_NOTIF: CapId = 49;
 
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
 /// platform reset via `SYS_SHUTDOWN(2)`. Invoked by `seriald`, `xhcid`, and `gfxd` on
@@ -113,10 +124,14 @@ pub fn ipc_call_resilient(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
 pub const NUM_VTS: usize = 9;
 /// Notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-C` (`SIGINT`) on secondary console (`tty1`).
 pub const WAKE_SIGINT_SEC_BIT: u32 = 4;
+/// Notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-Z` (`SIGTSTP`) on secondary console (`tty1`).
+pub const WAKE_SIGTSTP_SEC_BIT: u32 = 5;
 /// Base notification bit in `SLOT_WAKE_NOTIF` for VT activation (`bit 8 + vt`, `vt in 0..9`).
 pub const WAKE_VT_BASE_BIT: u32 = 8;
 /// Base notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-C` (`SIGINT`) on VT `0..9` (`bit 24 + vt`).
 pub const WAKE_SIGINT_VT_BASE_BIT: u32 = 24;
+/// Base notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-Z` (`SIGTSTP`) on VT `0..9` (`bit 36 + vt`).
+pub const WAKE_SIGTSTP_VT_BASE_BIT: u32 = 36;
 
 #[inline]
 pub const fn serial_ep_for_tty(tty: u8) -> CapId {
@@ -153,6 +168,22 @@ pub const fn tty_for_vt(vt: u8) -> u8 {
 
 pub const SERVER_CFG_VA: u64 = 0x0000_0003_0000_0000;
 
+/// Additional VirtIO-Net PCI Modern device descriptor passed to `netd` (`eth1`..`eth3`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtioExtraNicCfg {
+    pub bar_phys: u64,
+    pub bar_size: u64,
+    pub common_off: u32,
+    pub notify_off: u32,
+    pub notify_mult: u32,
+    pub isr_off: u32,
+    pub device_cfg_off: u32,
+    pub irq_num: u32,
+    pub use_msix: u32,
+    pub target_cpu: u32,
+}
+
 /// Read-only configuration page mapped at `SERVER_CFG_VA` for each driver/server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -177,6 +208,9 @@ pub struct ServerBootConfig {
     pub bar1_size: u64,
     pub irq1_num: u32,
     pub use_msix1: u32,
+    pub extra_virtio_nics: u32,
+    pub _extra_pad: u32,
+    pub extra_nics: [VirtioExtraNicCfg; 3],
 }
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;

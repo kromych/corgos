@@ -136,6 +136,25 @@ impl HubPortStatus {
         (self.change & PORT_CHANGE_RESET) != 0
     }
 
+    /// USB 3.2 SuperSpeed Port Link State (`PLS`, `wPortStatus` bits `8:5`).
+    #[inline]
+    pub const fn ss_link_state(&self) -> u8 {
+        ((self.status >> 5) & 0x0F) as u8
+    }
+
+    /// True if a SuperSpeed hub port is in `U3` (3), `SS.Inactive` (6), or `Compliance` (10)
+    /// and needs a Warm Port Reset (`HUB_PORT_FEAT_BH_RESET`) to recover to `U0`.
+    #[inline]
+    pub const fn ss_needs_warm_reset(&self) -> bool {
+        matches!(self.ss_link_state(), 3 | 6 | 10)
+    }
+
+    /// True if a SuperSpeed hub port is actively training (`Polling=7`, `Recovery=8`, `HotReset=9`).
+    #[inline]
+    pub const fn ss_link_training(&self) -> bool {
+        matches!(self.ss_link_state(), 7..=9)
+    }
+
     /// Translate downstream port status bits into an xHCI Port Speed ID (`1..=5`).
     ///
     /// SuperSpeed hubs (`parent_speed >= 4`) do not reuse USB 2.0 `LOW_SPEED`/`HIGH_SPEED`

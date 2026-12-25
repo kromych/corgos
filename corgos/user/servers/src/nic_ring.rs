@@ -131,6 +131,25 @@ impl NicShmRing {
         true
     }
 
+    /// `netd` consumer: inspect one received Ethernet frame in-place without an intermediate copy.
+    pub fn pop_rx_with<F: FnOnce(&[u8])>(&self, f: F) -> Option<usize> {
+        let h = self.hdr();
+        let tail = h.rx_tail.load(Ordering::Relaxed);
+        let head = h.rx_head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot = (tail as usize) % NIC_RING_SLOTS;
+        let len = (h.rx_len[slot].load(Ordering::Acquire) as usize).min(NIC_SLOT_STRIDE);
+        let src = (self.base_va as usize + NIC_RX_DATA_OFF + slot * NIC_SLOT_STRIDE) as *const u8;
+        // SAFETY: `slot < NIC_RING_SLOTS` was published by producer prior to `rx_head` release and
+        // remains exclusively readable until `rx_tail` advances below.
+        let slice = unsafe { core::slice::from_raw_parts(src, len) };
+        f(slice);
+        h.rx_tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(len)
+    }
+
     /// `netd` consumer: pop one received Ethernet frame into `dst`, returning byte length.
     pub fn pop_rx(&self, dst: &mut [u8]) -> Option<usize> {
         let h = self.hdr();
@@ -192,6 +211,18 @@ impl NicShmRing {
         let head = h.tx_head.load(Ordering::Acquire);
         let tail = h.tx_tail.load(Ordering::Acquire);
         (head.wrapping_sub(tail) as usize).min(NIC_RING_SLOTS)
+    }
+
+    /// Return the byte length of the next queued TX frame without consuming it.
+    pub fn peek_tx_len(&self) -> Option<usize> {
+        let h = self.hdr();
+        let tail = h.tx_tail.load(Ordering::Relaxed);
+        let head = h.tx_head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot = (tail as usize) % NIC_RING_SLOTS;
+        Some((h.tx_len[slot].load(Ordering::Acquire) as usize).min(NIC_SLOT_STRIDE))
     }
 
     /// Driver consumer: inspect and consume one outgoing Ethernet frame in-place without

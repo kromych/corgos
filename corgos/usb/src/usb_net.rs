@@ -41,7 +41,8 @@ pub const RTL8152_REQ_GET_REGS: u8 = 0x05;
 pub const RTL8152_REQ_SET_REGS: u8 = 0x05;
 pub const RTL8152_MCU_TYPE_PLA: u16 = 0x0100;
 pub const RTL8152_MCU_TYPE_USB: u16 = 0x0000;
-pub const RTL8152_PLA_PHYSTATUS: u16 = 0x6C00; // PHY link status (bit 1 = LINK_STATUS)
+pub const RTL8152_BYTE_EN_DWORD: u16 = 0x00FF;
+pub const RTL8152_PLA_PHYSTATUS: u16 = 0xE908; // PHY link status (bit 1 = LINK_STATUS)
 pub const RTL8152_LINK_STATUS: u8 = 0x02;
 pub const RTL8152_PLA_IDR: u16 = 0xC000; // 6-byte hardware MAC address
 pub const RTL8152_TX_FS: u32 = 1 << 31;
@@ -207,7 +208,12 @@ pub fn classify_usb_nic(dev: &UsbDeviceDescriptor, cfg: &ParsedConfig) -> Option
 
 /// Build an RTL8152/RTL8153 vendor control setup packet to read `len` bytes from OCP `addr`.
 pub const fn rtl8152_ocp_read_setup(mcu_type: u16, ocp_addr: u16, len: u16) -> UsbSetupPacket {
-    UsbSetupPacket::vendor_read(RTL8152_REQ_GET_REGS, ocp_addr, mcu_type | 0x000F, len)
+    UsbSetupPacket::vendor_read(
+        RTL8152_REQ_GET_REGS,
+        ocp_addr,
+        mcu_type | RTL8152_BYTE_EN_DWORD,
+        len,
+    )
 }
 
 /// Build an RTL8152/RTL8153 vendor control setup packet to write `len` bytes to OCP `addr`.

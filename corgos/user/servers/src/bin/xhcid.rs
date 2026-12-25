@@ -7,11 +7,11 @@
 //! `PortChange` hotplug events, and provides:
 //! - USB Mass Storage Bulk-Only Transport + SCSI block storage (`BlkInfo`/`BlkRead`/`BlkWrite`
 //!   over `SLOT_SVC_EP` for `/dev/usb0`, `lsblk`, `iostat`, and `dd`)
-//! - USB Ethernet NICs (CDC-ECM, CDC-NCM, Realtek RTL8152/8153) bridged to `netd` over
-//!   `SLOT_NIC0_SHM` / `SLOT_NIC0_RX_NOTIF` / `SLOT_NIC0_TX_NOTIF`
+//! - Up to two concurrent USB Ethernet NICs (CDC-ECM, CDC-NCM, Realtek RTL8152/8153)
+//!   bridged to `netd` over `SLOT_NIC0_*` (`usb0`) and `SLOT_NIC1_*` (`usb1`)
 //!
-//! Limitations: manages up to two PCIe xHCI controllers, binds the first discovered USB
-//! Mass Storage device and first USB Ethernet NIC, and caps each block IPC at 64 KiB.
+//! Limitations: manages up to two PCIe xHCI controllers, binds up to eight USB Mass
+//! Storage devices and two USB Ethernet NICs, and caps each block IPC at 512 KiB.
 
 #![no_std]
 #![no_main]
@@ -34,7 +34,8 @@ use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_CON_INPUT_NOTIF,
     SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM,
-    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_SVC_EP,
+    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM,
+    SLOT_NIC1_TX_NOTIF, SLOT_SVC_EP,
 };
 use corgos_usb::descriptors::{
     decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
@@ -53,11 +54,15 @@ use corgos_usb::hub::{
     PORT_CHANGE_LINK_STATE, PORT_CHANGE_RESET,
 };
 use corgos_usb::msc_scsi::{classify_usb_msc, UsbBulkTransport, UsbMscMatch, UsbScsiDisk};
+use corgos_usb::rtl8152::{
+    parse_rtl8152_intr_link, rtl8152_detect_and_init, rtl8152_enable_datapath, Rtl8152ControlIo,
+    RtlChip, RTL8152_AGG_BUF_SIZE, RTL8152_TX_BUF_ALIGN,
+};
 use corgos_usb::usb_net::{
     classify_usb_nic, decode_rx_transfer, encode_tx_frame, parse_cdc_network_connection,
-    rtl8152_ocp_read_setup, UsbNicKind, UsbNicMatch, CDC_ECM_FILTER_DEFAULT, RTL8152_LINK_STATUS,
-    RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, RTL8152_PLA_PHYSTATUS, USB_PROD_QEMU_CDC,
-    USB_PROD_RTL8152, USB_PROD_RTL8153, USB_VENDOR_QEMU_CDC, USB_VENDOR_REALTEK,
+    rtl8152_encode_tx, rtl8152_ocp_read_setup, UsbNicKind, UsbNicMatch, CDC_ECM_FILTER_DEFAULT,
+    RTL8152_LINK_STATUS, RTL8152_MCU_TYPE_PLA, RTL8152_PLA_PHYSTATUS, RTL8152_TX_HDR_LEN,
+    USB_PROD_QEMU_CDC, USB_PROD_RTL8152, USB_PROD_RTL8153, USB_VENDOR_QEMU_CDC, USB_VENDOR_REALTEK,
 };
 use corgos_usb::xhci::RawMmio;
 use corgos_usb::xhci_hcd::{
@@ -71,32 +76,85 @@ const DMA_ARENA_PAGES: usize = 768; // 3 MiB contiguous DMA arena per controller
 const MAX_BLK_BYTES: usize = 524_288; // 512 KiB (= corgos_fs::MAX_BATCH_BLOCKS * 4096)
 const MAX_BLK_PAGES: usize = MAX_BLK_BYTES / 4096;
 const MAX_USB_MSC: usize = 8;
+const MAX_USB_NICS: usize = 2;
 const MAX_ACTIVE_HUBS: usize = 16;
 const HUB_INTR_STRIDE: usize = 64;
 const MAX_ACTIVE_HIDS: usize = 16;
 const HID_INTR_STRIDE: usize = 64;
-const NIC_RX_SLOTS: usize = 32;
-const NIC_TX_SLOTS: usize = 32;
-const NIC_BUF_STRIDE: usize = 2048;
+const NIC_ECM_RX_SLOTS: usize = 64;
+const NIC_ECM_TX_SLOTS: usize = 8;
+const NIC_ECM_BUF_STRIDE: usize = 2048;
+const NIC_RTL_RX_SLOTS: usize = 16; // 16 x 16 KiB = 256 KiB (64 DMA pages, 16 KiB-aligned)
+const NIC_RTL_TX_SLOTS: usize = 4; // 4 x 16 KiB = 64 KiB (16 DMA pages, matches Linux r8152)
+
+#[derive(Clone, Copy)]
+struct UsbNicChannel {
+    ring: NicShmRing,
+    rx_notif: CapId,
+    tx_notif: CapId,
+}
+
+struct UsbNicPool {
+    channels: [Option<UsbNicChannel>; MAX_USB_NICS],
+    in_use: [bool; MAX_USB_NICS],
+}
+
+impl UsbNicPool {
+    fn has_free(&self) -> bool {
+        (0..MAX_USB_NICS).any(|i| self.channels[i].is_some() && !self.in_use[i])
+    }
+
+    fn alloc(&mut self) -> Option<(usize, UsbNicChannel)> {
+        for i in 0..MAX_USB_NICS {
+            if !self.in_use[i] {
+                if let Some(ch) = self.channels[i] {
+                    self.in_use[i] = true;
+                    return Some((i, ch));
+                }
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, idx: usize) {
+        if idx < MAX_USB_NICS {
+            self.in_use[idx] = false;
+        }
+    }
+}
 
 struct UsbNicRuntime {
+    channel: usize,
+    rx_notif: CapId,
     slot_id: u8,
     port_path: String,
     kind: UsbNicKind,
+    rtl_chip: Option<RtlChip>,
+    usb_speed: u8,
+    mac: [u8; 6],
+    need_relink: bool,
     ep_in_dci: u8,
     ep_out_dci: u8,
+    ep_out_mps: u16,
     ep_int_dci: u8,
     ep_int_mps: u16,
     intr_dma: Option<DmaSlice>,
     intr_armed: bool,
     intr_errors: u8,
+    err_logged: u8,
     link_up: bool,
     ring: NicShmRing,
+    rx_slots: usize,
+    tx_slots: usize,
+    rx_buf_stride: usize,
+    tx_buf_stride: usize,
     rx_dma: DmaSlice,
     tx_dma: DmaSlice,
-    rx_trb_pa: [u64; NIC_RX_SLOTS],
-    tx_trb_pa: [u64; NIC_TX_SLOTS],
-    tx_busy: [bool; NIC_TX_SLOTS],
+    rx_trb_pa: Vec<u64>,
+    tx_trb_pa: Vec<u64>,
+    rx_next: usize,
+    tx_head: u32,
+    tx_tail: u32,
     ncm_seq: u16,
 }
 
@@ -161,6 +219,7 @@ struct XhciHost {
     arena: DmaArena,
     irq_cap: CapId,
     irq_notif: CapId,
+    use_msi: bool,
     ctrl_buf: DmaSlice,
     msc_buf: DmaSlice,
     cbw_csw_buf: DmaSlice,
@@ -172,7 +231,7 @@ struct XhciHost {
     has_con_input: bool,
     has_vfs: bool,
     pending: VecDeque<XhciEvent>,
-    nic: Option<UsbNicRuntime>,
+    nics: Vec<UsbNicRuntime>,
     root_port_done: [bool; 32],
     active_hubs: Vec<ActiveHub>,
     active_hids: Vec<ActiveHid>,
@@ -182,10 +241,29 @@ struct XhciHost {
 impl XhciHost {
     fn drain_irq(&mut self) {
         let pending = &mut self.pending;
-        self.hc.drain_events_with(true, |ev| pending.push_back(ev));
-        let _ = sys::irq_ack(self.irq_cap);
+        self.hc.drain_events_with(true, |ev| {
+            if let XhciEvent::Other { trb_type, cc } = ev {
+                uprintln!("[xhcid] xHCI event type={} cc={}", trb_type, cc);
+            }
+            pending.push_back(ev);
+        });
+        #[cfg(target_arch = "x86_64")]
+        let need_ack = !self.use_msi;
+        #[cfg(not(target_arch = "x86_64"))]
+        let need_ack = {
+            let _ = self.use_msi;
+            true
+        };
+        if need_ack {
+            let _ = sys::irq_ack(self.irq_cap);
+        }
         let pending = &mut self.pending;
-        self.hc.drain_events_with(false, |ev| pending.push_back(ev));
+        self.hc.drain_events_with(false, |ev| {
+            if let XhciEvent::Other { trb_type, cc } = ev {
+                uprintln!("[xhcid] xHCI event type={} cc={}", trb_type, cc);
+            }
+            pending.push_back(ev);
+        });
     }
 
     /// Bounded delay via `SYS_EVENT_WAIT` that continues draining xHCI IRQs and NIC completions.
@@ -213,13 +291,12 @@ impl XhciHost {
     /// Dispatch queued NIC RX/TX completion events while preserving unmatched events.
     /// Batches all RX TRB reposts behind a single xHCI doorbell write per interrupt.
     fn service_nic_events(&mut self) {
-        let Some((nic_slot, ep_in_dci)) = self.nic.as_ref().map(|n| (n.slot_id, n.ep_in_dci))
-        else {
+        if self.nics.is_empty() {
             return;
-        };
+        }
         let mut keep = VecDeque::new();
-        let mut pushed_rx = false;
-        let mut rx_reposted = false;
+        let mut pushed_rx = [false; MAX_USB_NICS];
+        let mut rx_reposted = [false; MAX_USB_NICS];
         while let Some(ev) = self.pending.pop_front() {
             match ev {
                 XhciEvent::Transfer {
@@ -228,30 +305,41 @@ impl XhciHost {
                     dci,
                     cc,
                     residual,
-                } if slot_id == nic_slot => {
-                    let (got_rx, reposted) = self.handle_nic_transfer(dci, trb_pa, cc, residual);
-                    if got_rx {
-                        pushed_rx = true;
-                    }
-                    if reposted {
-                        rx_reposted = true;
+                } => {
+                    if let Some(ni) = self.nics.iter().position(|n| n.slot_id == slot_id) {
+                        let (got_rx, reposted) =
+                            self.handle_nic_transfer(ni, dci, trb_pa, cc, residual);
+                        if ni < MAX_USB_NICS {
+                            if got_rx {
+                                pushed_rx[ni] = true;
+                            }
+                            if reposted {
+                                rx_reposted[ni] = true;
+                            }
+                        }
+                    } else {
+                        keep.push_back(ev);
                     }
                 }
                 other => keep.push_back(other),
             }
         }
         self.pending = keep;
-        if rx_reposted {
-            self.hc.ring_doorbell(nic_slot, ep_in_dci as u32);
-        }
-        if pushed_rx {
-            let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
+        for ni in 0..self.nics.len().min(MAX_USB_NICS) {
+            if rx_reposted[ni] {
+                let s_id = self.nics[ni].slot_id;
+                let ep_in = self.nics[ni].ep_in_dci;
+                self.hc.ring_doorbell(s_id, ep_in as u32);
+            }
+            if pushed_rx[ni] {
+                let _ = sys::notify_signal(self.nics[ni].rx_notif, 1);
+            }
         }
         self.flush_nic_tx();
     }
 
-    fn arm_nic_intr(&mut self) {
-        let Some((slot_id, dci, mps, pa, va)) = self.nic.as_ref().and_then(|n| {
+    fn arm_nic_intr(&mut self, nic_idx: usize) {
+        let Some((slot_id, dci, mps, pa, va)) = self.nics.get(nic_idx).and_then(|n| {
             if n.ep_int_dci == 0 || n.intr_armed || n.intr_errors >= 8 {
                 return None;
             }
@@ -260,21 +348,55 @@ impl XhciHost {
         }) else {
             return;
         };
-        let len = (mps as usize).clamp(8, 64);
-        // SAFETY: `va` is a 1-page DMA buffer exclusively owned by `self.nic`.
+        let len = (mps as usize).clamp(1, 64);
+        // SAFETY: `va` is a 1-page DMA buffer exclusively owned by `self.nics[nic_idx]`.
         unsafe {
             core::ptr::write_bytes(va as *mut u8, 0, len);
         }
         if self.hc.enqueue_bulk(slot_id, dci, pa, len, true).is_ok() {
             self.hc.ring_doorbell(slot_id, dci as u32);
-            if let Some(n) = self.nic.as_mut() {
+            if let Some(n) = self.nics.get_mut(nic_idx) {
                 n.intr_armed = true;
             }
         }
     }
 
-    fn handle_nic_transfer(&mut self, dci: u8, trb_pa: u64, cc: u8, residual: u32) -> (bool, bool) {
-        let Some(nic) = self.nic.as_mut() else {
+    /// Re-apply Realtek datapath registers after a link-down -> link-up Interrupt IN event.
+    /// Invoked from the top-level event loop (outside `drain_irq` / `wait_control_xfer`).
+    fn service_nic_relinks(&mut self) {
+        let count = self.nics.len();
+        for ni in 0..count {
+            let Some((slot_id, chip, usb_speed, rx_stride, mac)) =
+                self.nics.get_mut(ni).and_then(|n| {
+                    if !n.need_relink {
+                        return None;
+                    }
+                    n.need_relink = false;
+                    let c = n.rtl_chip?;
+                    Some((n.slot_id, c, n.usb_speed, n.rx_buf_stride, n.mac))
+                })
+            else {
+                continue;
+            };
+            let mut io = XhciRtlControlIo {
+                host: self,
+                slot_id,
+            };
+            if let Err(e) = rtl8152_enable_datapath(&mut io, chip, usb_speed, rx_stride, mac) {
+                uprintln!("[xhcid] RTL8152 slot {} relink enable err={}", slot_id, e);
+            }
+        }
+    }
+
+    fn handle_nic_transfer(
+        &mut self,
+        nic_idx: usize,
+        dci: u8,
+        trb_pa: u64,
+        cc: u8,
+        residual: u32,
+    ) -> (bool, bool) {
+        let Some(nic) = self.nics.get_mut(nic_idx) else {
             return (false, false);
         };
         if nic.ep_int_dci != 0 && dci == nic.ep_int_dci {
@@ -282,18 +404,27 @@ impl XhciHost {
             let mut link_changed = false;
             if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
                 nic.intr_errors = 0;
-                let req_len = (nic.ep_int_mps as usize).clamp(8, 64);
+                let req_len = (nic.ep_int_mps as usize).clamp(1, 64);
                 let got = req_len.saturating_sub(residual as usize);
                 if let Some(ref idma) = nic.intr_dma {
                     // SAFETY: `idma.va` maps 4 KiB DMA buffer; `got <= 64`.
                     let bytes = unsafe { core::slice::from_raw_parts(idma.va as *const u8, got) };
-                    if let Some(up) = parse_cdc_network_connection(bytes) {
+                    let link_ev = if nic.kind == UsbNicKind::Rtl8152 {
+                        parse_rtl8152_intr_link(bytes)
+                    } else {
+                        parse_cdc_network_connection(bytes)
+                    };
+                    if let Some(up) = link_ev {
                         if up != nic.link_up {
                             nic.link_up = up;
                             nic.ring.set_link_up(up);
+                            if up && nic.rtl_chip.is_some() {
+                                nic.need_relink = true;
+                            }
                             link_changed = true;
                             uprintln!(
-                                "[xhcid] USB NIC link {}",
+                                "[xhcid] USB NIC usb{} link {}",
+                                nic.channel,
                                 if up { "UP" } else { "DOWN (no carrier)" }
                             );
                         }
@@ -301,22 +432,40 @@ impl XhciHost {
                 }
             } else {
                 nic.intr_errors = nic.intr_errors.saturating_add(1);
+                if nic.intr_errors <= 3 {
+                    uprintln!(
+                        "[xhcid] USB NIC usb{} intr error cc={} (count={})",
+                        nic.channel,
+                        cc,
+                        nic.intr_errors
+                    );
+                }
             }
-            self.arm_nic_intr();
+            self.arm_nic_intr(nic_idx);
             return (link_changed, false);
         }
         if dci == nic.ep_in_dci {
-            let slot = nic
-                .rx_trb_pa
-                .iter()
-                .position(|&p| p == trb_pa)
-                .unwrap_or(0);
+            let rx_slots = nic.rx_slots;
+            let rx_stride = nic.rx_buf_stride;
+            let slot = if nic.rx_trb_pa[nic.rx_next] == trb_pa {
+                let s = nic.rx_next;
+                nic.rx_next = (s + 1) % rx_slots;
+                s
+            } else {
+                let s = nic
+                    .rx_trb_pa
+                    .iter()
+                    .position(|&p| p == trb_pa)
+                    .unwrap_or(0);
+                nic.rx_next = (s + 1) % rx_slots;
+                s
+            };
             let mut got_frame = false;
             if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
-                let len = NIC_BUF_STRIDE.saturating_sub(residual as usize);
+                let len = rx_stride.saturating_sub(residual as usize);
                 if len >= 14 {
-                    let va = nic.rx_dma.va + slot * NIC_BUF_STRIDE;
-                    // SAFETY: `slot < NIC_RX_SLOTS` lies within `nic.rx_dma` and `len <= NIC_BUF_STRIDE`.
+                    let va = nic.rx_dma.va + slot * rx_stride;
+                    // SAFETY: `slot < nic.rx_slots` lies within `nic.rx_dma` and `len <= rx_stride`.
                     let raw = unsafe { core::slice::from_raw_parts(va as *const u8, len) };
                     let kind = nic.kind;
                     let ring = nic.ring;
@@ -327,18 +476,26 @@ impl XhciHost {
                         if !nic.link_up {
                             nic.link_up = true;
                             ring.set_link_up(true);
-                            uprintln!("[xhcid] USB NIC link UP (RX activity)");
+                            uprintln!("[xhcid] USB NIC usb{} link UP (RX activity)", nic.channel);
                         }
                         got_frame = true;
                     }
                 }
+            } else if nic.err_logged < 5 {
+                nic.err_logged += 1;
+                uprintln!(
+                    "[xhcid] USB NIC usb{} RX error cc={} residual={}",
+                    nic.channel,
+                    cc,
+                    residual
+                );
             }
-            let buf_pa = nic.rx_dma.pa + (slot * NIC_BUF_STRIDE) as u64;
+            let buf_pa = nic.rx_dma.pa + (slot * rx_stride) as u64;
             let s_id = nic.slot_id;
             let ep_in = nic.ep_in_dci;
             let mut reposted = false;
-            if let Ok(new_pa) = self.hc.enqueue_bulk(s_id, ep_in, buf_pa, NIC_BUF_STRIDE, true) {
-                if let Some(n) = self.nic.as_mut() {
+            if let Ok(new_pa) = self.hc.enqueue_bulk(s_id, ep_in, buf_pa, rx_stride, true) {
+                if let Some(n) = self.nics.get_mut(nic_idx) {
                     n.rx_trb_pa[slot] = new_pa;
                 }
                 reposted = true;
@@ -346,56 +503,143 @@ impl XhciHost {
             return (got_frame, reposted);
         }
         if dci == nic.ep_out_dci {
-            if let Some(slot) = nic.tx_trb_pa.iter().position(|&p| p == trb_pa) {
-                nic.tx_busy[slot] = false;
-                nic.tx_trb_pa[slot] = 0;
+            if cc != CC_SUCCESS && cc != CC_SHORT_PACKET && nic.err_logged < 5 {
+                nic.err_logged += 1;
+                uprintln!(
+                    "[xhcid] USB NIC usb{} TX error cc={} residual={}",
+                    nic.channel,
+                    cc,
+                    residual
+                );
+            }
+            // Bulk OUT TRBs complete strictly in FIFO order; advance `tx_head` through `trb_pa`.
+            let tx_slots = nic.tx_slots;
+            let in_flight = nic.tx_tail.wrapping_sub(nic.tx_head).min(tx_slots as u32);
+            for off in 0..in_flight {
+                let seq_idx = nic.tx_head.wrapping_add(off);
+                let slot = (seq_idx as usize) & (tx_slots - 1);
+                if nic.tx_trb_pa[slot] == trb_pa {
+                    nic.tx_head = seq_idx.wrapping_add(1);
+                    break;
+                }
             }
         }
         (false, false)
     }
 
     fn flush_nic_tx(&mut self) {
+        let count = self.nics.len();
+        for ni in 0..count {
+            self.flush_nic_tx_idx(ni);
+        }
+    }
+
+    fn flush_nic_tx_idx(&mut self, nic_idx: usize) {
         let mut kicked_ep: Option<(u8, u8)> = None;
+        let mut drained = 0usize;
         loop {
-            let (slot, s_id, ep_out, kind, seq, ring, tx_va, tx_pa) = {
-                let Some(nic) = self.nic.as_mut() else {
+            let (slot, s_id, ep_out, ep_out_mps, kind, seq, ring, tx_va, tx_pa, tx_stride) = {
+                let Some(nic) = self.nics.get_mut(nic_idx) else {
                     break;
                 };
-                let Some(slot) = nic.tx_busy.iter().position(|&b| !b) else {
+                let in_flight = nic.tx_tail.wrapping_sub(nic.tx_head) as usize;
+                if in_flight >= nic.tx_slots {
                     break;
-                };
+                }
+                let slot = (nic.tx_tail as usize) & (nic.tx_slots - 1);
                 let seq = nic.ncm_seq;
                 nic.ncm_seq = nic.ncm_seq.wrapping_add(1);
                 (
                     slot,
                     nic.slot_id,
                     nic.ep_out_dci,
+                    nic.ep_out_mps as usize,
                     nic.kind,
                     seq,
                     nic.ring,
-                    nic.tx_dma.va + slot * NIC_BUF_STRIDE,
-                    nic.tx_dma.pa + (slot * NIC_BUF_STRIDE) as u64,
+                    nic.tx_dma.va + slot * nic.tx_buf_stride,
+                    nic.tx_dma.pa + (slot * nic.tx_buf_stride) as u64,
+                    nic.tx_buf_stride,
                 )
             };
-            // SAFETY: `slot < NIC_TX_SLOTS` is idle and lies inside `nic.tx_dma` (`NIC_BUF_STRIDE` bytes).
-            let dst = unsafe { core::slice::from_raw_parts_mut(tx_va as *mut u8, NIC_BUF_STRIDE) };
-            let Some(wire_len_opt) = ring.pop_tx_with(|frame| encode_tx_frame(kind, seq, frame, dst))
-            else {
-                break;
+            // SAFETY: `slot < nic.tx_slots` is idle and lies inside `nic.tx_dma` (`tx_stride` bytes).
+            let dst = unsafe { core::slice::from_raw_parts_mut(tx_va as *mut u8, tx_stride) };
+            let wire_len = if kind == UsbNicKind::Rtl8152 {
+                // Pack multiple 4-byte-aligned Realtek TX descriptors + frames into one 16 KiB transfer.
+                let mut pos = 0usize;
+                while let Some(next_len) = ring.peek_tx_len() {
+                    let aligned = if pos == 0 {
+                        0
+                    } else {
+                        (pos + RTL8152_TX_BUF_ALIGN - 1) & !(RTL8152_TX_BUF_ALIGN - 1)
+                    };
+                    if aligned + RTL8152_TX_HDR_LEN + next_len > tx_stride {
+                        if pos == 0 {
+                            let _ = ring.pop_tx_with(|_| {});
+                            drained += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if aligned > pos {
+                        dst[pos..aligned].fill(0);
+                    }
+                    let Some(enc) =
+                        ring.pop_tx_with(|frame| rtl8152_encode_tx(frame, &mut dst[aligned..]))
+                    else {
+                        break;
+                    };
+                    drained += 1;
+                    if let Some(n) = enc {
+                        pos = aligned + n;
+                    }
+                }
+                if pos == 0 {
+                    break;
+                }
+                pos
+            } else {
+                let Some(wire_len_opt) =
+                    ring.pop_tx_with(|frame| encode_tx_frame(kind, seq, frame, dst))
+                else {
+                    break;
+                };
+                drained += 1;
+                let Some(mut wlen) = wire_len_opt else {
+                    continue;
+                };
+                // USB CDC-ECM frames that are an exact multiple of `wMaxPacketSize` require a short
+                // packet terminator; append 1 zero pad byte (matching Linux usbnet).
+                if kind == UsbNicKind::CdcEcm
+                    && ep_out_mps > 0
+                    && wlen % ep_out_mps == 0
+                    && wlen < tx_stride
+                {
+                    dst[wlen] = 0;
+                    wlen += 1;
+                }
+                wlen
             };
-            let Some(wire_len) = wire_len_opt else {
-                continue;
-            };
-            if let Ok(trb_pa) = self.hc.enqueue_bulk(s_id, ep_out, tx_pa, wire_len, false) {
-                if let Some(nic) = self.nic.as_mut() {
-                    nic.tx_busy[slot] = true;
+            if let Ok(trb_pa) = self
+                .hc
+                .enqueue_bulk_opts(s_id, ep_out, tx_pa, wire_len, false, true)
+            {
+                if let Some(nic) = self.nics.get_mut(nic_idx) {
                     nic.tx_trb_pa[slot] = trb_pa;
+                    nic.tx_tail = nic.tx_tail.wrapping_add(1);
                 }
                 kicked_ep = Some((s_id, ep_out));
             }
         }
         if let Some((s_id, ep_out)) = kicked_ep {
             self.hc.ring_doorbell(s_id, ep_out as u32);
+        }
+        if drained > 0 {
+            if let Some(nic) = self.nics.get(nic_idx) {
+                if nic.ring.take_tx_blocked() {
+                    let _ = sys::notify_signal(nic.rx_notif, 1);
+                }
+            }
         }
     }
 
@@ -440,6 +684,18 @@ impl XhciHost {
         target_dci: u8,
         timeout_ms: u64,
     ) -> Result<(u8, u32), i32> {
+        let (_, cc, residual) = self.wait_xfer_ex(target_slot, target_dci, timeout_ms)?;
+        Ok((cc, residual))
+    }
+
+    /// Block in `SYS_EVENT_WAIT` until a Transfer Event for `(target_slot, target_dci)` arrives,
+    /// returning `(trb_pa, completion_code, residual_length)`.
+    fn wait_xfer_ex(
+        &mut self,
+        target_slot: u8,
+        target_dci: u8,
+        timeout_ms: u64,
+    ) -> Result<(u64, u8, u32), i32> {
         let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
         loop {
             self.drain_irq();
@@ -453,9 +709,15 @@ impl XhciHost {
                 }
             }
             if let Some(i) = idx_found {
-                if let Some(XhciEvent::Transfer { cc, residual, .. }) = self.pending.remove(i) {
+                if let Some(XhciEvent::Transfer {
+                    trb_pa,
+                    cc,
+                    residual,
+                    ..
+                }) = self.pending.remove(i)
+                {
                     self.service_nic_events();
-                    return Ok((cc, residual));
+                    return Ok((trb_pa, cc, residual));
                 }
             }
             self.service_nic_events();
@@ -936,7 +1198,12 @@ impl XhciHost {
         }
     }
 
-    fn purge_port_prefix(&mut self, prefix: &str, msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC]) {
+    fn purge_port_prefix(
+        &mut self,
+        prefix: &str,
+        msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
+        nic_pool: &mut UsbNicPool,
+    ) {
         let matches_prefix = |p: &str| {
             p == prefix
                 || (p.len() > prefix.len()
@@ -991,14 +1258,20 @@ impl XhciHost {
                 }
             }
         }
-        let dead_nic = if self.nic.as_ref().is_some_and(|n| matches_prefix(&n.port_path)) {
-            self.nic.take()
-        } else {
-            None
-        };
-        if let Some(ref n) = dead_nic {
+        let mut dead_nics = Vec::new();
+        let mut keep_nics = Vec::new();
+        for n in self.nics.drain(..) {
+            if matches_prefix(&n.port_path) {
+                dead_nics.push(n);
+            } else {
+                keep_nics.push(n);
+            }
+        }
+        self.nics = keep_nics;
+        for n in &dead_nics {
             n.ring.set_link_up(false);
-            let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
+            let _ = sys::notify_signal(n.rx_notif, 1);
+            nic_pool.release(n.channel);
             if !dead_slots.contains(&n.slot_id) {
                 dead_slots.push(n.slot_id);
             }
@@ -1008,12 +1281,17 @@ impl XhciHost {
             self.disable_slot(s);
         }
         // Release NIC RX/TX/INTR DMA pages only after `Disable Slot` completed on the controller.
-        if let Some(n) = dead_nic {
+        let removed_nic = !dead_nics.is_empty();
+        for n in dead_nics {
             self.arena.free_pages(n.rx_dma);
             self.arena.free_pages(n.tx_dma);
             if let Some(idma) = n.intr_dma {
                 self.arena.free_pages(idma);
             }
+        }
+        if removed_nic && self.nics.is_empty() {
+            // Restore low-latency 2 us moderation when no USB NIC remains on this controller.
+            self.hc.set_imod(8);
         }
         if slot_count > 0 {
             uprintln!(
@@ -1158,7 +1436,9 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
                         src.len(),
                     );
                 }
-                // Enqueue CBW (no IOC) + Data OUT (IOC) under one doorbell and pre-arm CSW IN.
+                // Pipeline CBW (no IOC) + Data OUT (IOC) on `ep_out` behind one doorbell;
+                // wait for `ep_out` before arming `CSW IN` on `ep_in` to preserve the USB BOT
+                // cross-endpoint phase barrier.
                 self.host
                     .hc
                     .enqueue_bulk_opts(self.slot_id, self.ep_out_dci, cbw_pa, 31, false, false)?;
@@ -1171,17 +1451,17 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
                     true,
                 )?;
                 self.host.hc.ring_doorbell(self.slot_id, self.ep_out_dci as u32);
+                match self.host.wait_xfer(self.slot_id, self.ep_out_dci, 3000) {
+                    Ok((cc, _)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {}
+                    _ => {
+                        let _ = self.clear_halt(false);
+                    }
+                }
                 self.host
                     .hc
                     .enqueue_bulk_opts(self.slot_id, self.ep_in_dci, csw_pa, 13, true, true)?;
                 self.host.hc.ring_doorbell(self.slot_id, self.ep_in_dci as u32);
-
-                let out_res = self.host.wait_xfer(self.slot_id, self.ep_out_dci, 3000);
-                if !matches!(out_res, Ok((cc, _)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET) {
-                    let _ = self.clear_halt(false);
-                }
-                let in_res = self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000);
-                match in_res {
+                match self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000) {
                     Ok((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {
                         let got = 13usize.saturating_sub(residual as usize);
                         if got > 0 {
@@ -1199,7 +1479,8 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
                 }
             } else {
                 let dst = data_in.take().ok_or(-EINVAL)?;
-                // Enqueue CBW OUT (no IOC) and immediately arm Data IN without waiting for CBW IRQ.
+                // Pipeline CBW OUT (no IOC) on `ep_out` and Data IN (no IOC, ISP=1) + CSW IN
+                // (IOC=1, ISP=1) back-to-back on `ep_in` behind a single doorbell and single IRQ.
                 self.host
                     .hc
                     .enqueue_bulk_opts(self.slot_id, self.ep_out_dci, cbw_pa, 31, false, false)?;
@@ -1210,34 +1491,28 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
                     self.host.msc_buf.pa,
                     dst.len(),
                     true,
-                    true,
+                    false,
                 )?;
-                self.host.hc.ring_doorbell(self.slot_id, self.ep_in_dci as u32);
-
-                match self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000) {
-                    Ok((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {
-                        let got = dst.len().saturating_sub(residual as usize);
-                        if got > 0 {
-                            // SAFETY: `msc_buf.va` holds `got <= dst.len() <= MAX_BLK_BYTES` DMA bytes.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    self.host.msc_buf.va as *const u8,
-                                    dst.as_mut_ptr(),
-                                    got,
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        let _ = self.clear_halt(true);
-                    }
-                }
-                self.host
+                let csw_trb_pa = self
+                    .host
                     .hc
                     .enqueue_bulk_opts(self.slot_id, self.ep_in_dci, csw_pa, 13, true, true)?;
                 self.host.hc.ring_doorbell(self.slot_id, self.ep_in_dci as u32);
-                match self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000) {
-                    Ok((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {
+
+                match self.host.wait_xfer_ex(self.slot_id, self.ep_in_dci, 3000) {
+                    Ok((trb_pa, cc, residual))
+                        if trb_pa == csw_trb_pa
+                            && (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) =>
+                    {
+                        // Full Data IN TD completed silently and CSW IN completed back-to-back.
+                        // SAFETY: `msc_buf.va` holds `dst.len() <= MAX_BLK_BYTES` DMA bytes.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                self.host.msc_buf.va as *const u8,
+                                dst.as_mut_ptr(),
+                                dst.len(),
+                            );
+                        }
                         let got = 13usize.saturating_sub(residual as usize);
                         if got > 0 {
                             // SAFETY: `csw_va` holds `got <= 13` DMA bytes written by the xHC.
@@ -1246,6 +1521,43 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
                             }
                         }
                         return Ok(got);
+                    }
+                    Ok((_data_trb, CC_SHORT_PACKET, residual)) => {
+                        let got_data = dst.len().saturating_sub(residual as usize);
+                        if got_data > 0 {
+                            // SAFETY: `msc_buf.va` holds `got_data <= dst.len()` DMA bytes.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    self.host.msc_buf.va as *const u8,
+                                    dst.as_mut_ptr(),
+                                    got_data,
+                                );
+                            }
+                        }
+                        // Per xHCI §4.10.1.1, Short Packet advances the ring to the queued CSW TD.
+                        match self.host.wait_xfer_ex(self.slot_id, self.ep_in_dci, 3000) {
+                            Ok((trb_pa, cc, csw_res))
+                                if trb_pa == csw_trb_pa
+                                    && (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) =>
+                            {
+                                let got = 13usize.saturating_sub(csw_res as usize);
+                                if got > 0 {
+                                    // SAFETY: `csw_va` holds `got <= 13` DMA bytes written by the xHC.
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            csw_va,
+                                            csw_out.as_mut_ptr(),
+                                            got,
+                                        );
+                                    }
+                                }
+                                return Ok(got);
+                            }
+                            _ => {
+                                let _ = self.clear_halt(true);
+                                return self.bulk_in(csw_out);
+                            }
+                        }
                     }
                     _ => {
                         let _ = self.clear_halt(true);
@@ -1354,21 +1666,54 @@ fn bind_usb_msc(
     })
 }
 
+/// Synchronous EP0 OCP adapter for [`corgos_usb::rtl8152`] backed by [`XhciHost`].
+struct XhciRtlControlIo<'a> {
+    host: &'a mut XhciHost,
+    slot_id: u8,
+}
+
+impl Rtl8152ControlIo for XhciRtlControlIo<'_> {
+    fn control_xfer(&mut self, setup: UsbSetupPacket, buf: &mut [u8]) -> Result<usize, i32> {
+        self.host.control_xfer(self.slot_id, setup, buf)
+    }
+
+    fn delay_ms(&mut self, ms: u64) {
+        self.host.sleep_and_drain(ms);
+    }
+}
+
 fn bind_usb_nic(
     host: &mut XhciHost,
     slot_id: u8,
     root_port: u8,
+    usb_speed: u8,
     port_path: String,
     m: UsbNicMatch,
-    nic_ring: NicShmRing,
+    nic_pool: &mut UsbNicPool,
 ) -> Option<()> {
+    if !nic_pool.has_free() {
+        return None;
+    }
     if m.data_alt != 0 {
         let mut empty = [];
         let _ = host.control_xfer(
             slot_id,
-            UsbSetupPacket::set_interface(m.data_iface, m.data_alt),
+            UsbSetupPacket::set_interface(m.data_iface, 0),
             &mut empty,
         );
+        if let Err(e) = host.control_xfer(
+            slot_id,
+            UsbSetupPacket::set_interface(m.data_iface, m.data_alt),
+            &mut empty,
+        ) {
+            uprintln!(
+                "[xhcid] USB NIC slot {} SET_INTERFACE({},{}) err={}",
+                slot_id,
+                m.data_iface,
+                m.data_alt,
+                e
+            );
+        }
     }
     let mut eps = Vec::with_capacity(3);
     eps.push(XhciEpConfig {
@@ -1389,7 +1734,7 @@ fn bind_usb_nic(
         eps.push(XhciEpConfig {
             dci: m.ep_int_dci,
             ep_type: EP_TYPE_INTR_IN,
-            max_packet_size: m.ep_int_mps.max(8),
+            max_packet_size: m.ep_int_mps.max(1),
             max_burst: 0,
             interval: m.ep_int_interval.max(1),
         });
@@ -1403,63 +1748,88 @@ fn bind_usb_nic(
         return None;
     }
 
-    let mac = match m.kind {
+    let (rx_slots, tx_slots, rx_stride, tx_stride, dma_align_pages) = match m.kind {
+        UsbNicKind::Rtl8152 => (
+            NIC_RTL_RX_SLOTS,
+            NIC_RTL_TX_SLOTS,
+            RTL8152_AGG_BUF_SIZE,
+            RTL8152_AGG_BUF_SIZE,
+            4usize, // 16 KiB physical alignment guarantees 1 TRB per 16 KiB buffer (no 64 KiB splits)
+        ),
+        UsbNicKind::CdcEcm | UsbNicKind::CdcNcm => (
+            NIC_ECM_RX_SLOTS,
+            NIC_ECM_TX_SLOTS,
+            NIC_ECM_BUF_STRIDE,
+            NIC_ECM_BUF_STRIDE,
+            1usize,
+        ),
+    };
+
+    let mut rtl_chip = None;
+    let (mac, mut initial_link) = match m.kind {
         UsbNicKind::CdcEcm | UsbNicKind::CdcNcm => {
             let mut empty = [];
-            let _ = host.control_xfer(
+            if let Err(e) = host.control_xfer(
                 slot_id,
                 UsbSetupPacket::cdc_set_packet_filter(m.ctrl_iface, CDC_ECM_FILTER_DEFAULT),
                 &mut empty,
-            );
+            ) {
+                uprintln!(
+                    "[xhcid] USB NIC slot {} SET_ETHERNET_PACKET_FILTER err={}",
+                    slot_id,
+                    e
+                );
+            }
             let mac_str = host.read_usb_string(slot_id, m.mac_str_index);
-            parse_mac_hex_string(&mac_str)
-                .unwrap_or([0x02, 0xC0, 0x55, host.bus_num, slot_id, root_port])
+            let mac = parse_mac_hex_string(&mac_str)
+                .unwrap_or([0x02, 0xC0, 0x55, host.bus_num, slot_id, root_port]);
+            let link = if m.vid == USB_VENDOR_REALTEK
+                && matches!(m.pid, USB_PROD_RTL8152 | USB_PROD_RTL8153)
+            {
+                let mut phy = [0u8; 4];
+                host.control_xfer(
+                    slot_id,
+                    rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_PHYSTATUS, 4),
+                    &mut phy,
+                )
+                .is_ok_and(|_| (phy[0] & RTL8152_LINK_STATUS) != 0)
+            } else {
+                // QEMU virtual CDC-ECM gadget (`0525:a4a2`) has no physical cable; real adapters start
+                // DOWN until CDC `NETWORK_CONNECTION(1)` or RX traffic confirms link carrier.
+                m.vid == USB_VENDOR_QEMU_CDC && m.pid == USB_PROD_QEMU_CDC
+            };
+            (mac, link)
         }
         UsbNicKind::Rtl8152 => {
-            let mut mac_buf = [0u8; 6];
-            if host
-                .control_xfer(
-                    slot_id,
-                    rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_IDR, 6),
-                    &mut mac_buf,
-                )
-                .is_ok()
-                && mac_buf.iter().any(|&b| b != 0)
-            {
-                mac_buf
-            } else {
-                [0x02, 0xC0, 0x81, 0x52, slot_id, root_port]
+            let mut io = XhciRtlControlIo { host, slot_id };
+            match rtl8152_detect_and_init(&mut io, usb_speed, rx_stride) {
+                Ok(info) => {
+                    rtl_chip = Some(info.chip);
+                    uprintln!(
+                        "[xhcid] USB NIC slot {} {} ({:#06x}) initialized (PHYSTATUS={:#06x})",
+                        slot_id,
+                        info.chip.name(),
+                        info.chip.ver(),
+                        info.phy_status
+                    );
+                    (info.mac, info.link_up)
+                }
+                Err(e) => {
+                    uprintln!(
+                        "[xhcid] USB NIC slot {} RTL8152 hardware init failed (err={})",
+                        slot_id,
+                        e
+                    );
+                    return None;
+                }
             }
         }
     };
 
-    // Query Realtek hardware PHY carrier when present (works in both vendor and CDC-ECM modes).
-    let mut initial_link = if m.vid == USB_VENDOR_REALTEK
-        && matches!(m.pid, USB_PROD_RTL8152 | USB_PROD_RTL8153)
-    {
-        let mut phy = [0u8; 2];
-        if host
-            .control_xfer(
-                slot_id,
-                rtl8152_ocp_read_setup(RTL8152_MCU_TYPE_PLA, RTL8152_PLA_PHYSTATUS, 2),
-                &mut phy,
-            )
-            .is_ok()
-        {
-            (phy[0] & RTL8152_LINK_STATUS) != 0
-        } else {
-            false
-        }
-    } else {
-        // QEMU virtual CDC-ECM gadget (`0525:a4a2`) has no physical cable; real adapters start DOWN
-        // until CDC `NETWORK_CONNECTION(1)` or RX traffic confirms link carrier.
-        m.vid == USB_VENDOR_QEMU_CDC && m.pid == USB_PROD_QEMU_CDC
-    };
-
-    let rx_pages = (NIC_RX_SLOTS * NIC_BUF_STRIDE).div_ceil(4096);
-    let tx_pages = (NIC_TX_SLOTS * NIC_BUF_STRIDE).div_ceil(4096);
-    let rx_dma = host.arena.alloc_pages(rx_pages)?;
-    let Some(tx_dma) = host.arena.alloc_pages(tx_pages) else {
+    let rx_pages = (rx_slots * rx_stride).div_ceil(4096);
+    let tx_pages = (tx_slots * tx_stride).div_ceil(4096);
+    let rx_dma = host.arena.alloc_pages_aligned(rx_pages, dma_align_pages)?;
+    let Some(tx_dma) = host.arena.alloc_pages_aligned(tx_pages, dma_align_pages) else {
         host.arena.free_pages(rx_dma);
         return None;
     };
@@ -1469,12 +1839,12 @@ fn bind_usb_nic(
         None
     };
 
-    let mut rx_trb_pa = [0u64; NIC_RX_SLOTS];
+    let mut rx_trb_pa = vec![0u64; rx_slots];
     for (slot, trb_slot) in rx_trb_pa.iter_mut().enumerate() {
-        let pa = rx_dma.pa + (slot * NIC_BUF_STRIDE) as u64;
+        let pa = rx_dma.pa + (slot * rx_stride) as u64;
         let Ok(tpa) = host
             .hc
-            .enqueue_bulk(slot_id, m.ep_in_dci, pa, NIC_BUF_STRIDE, true)
+            .enqueue_bulk(slot_id, m.ep_in_dci, pa, rx_stride, true)
         else {
             host.arena.free_pages(rx_dma);
             host.arena.free_pages(tx_dma);
@@ -1487,40 +1857,71 @@ fn bind_usb_nic(
     }
     host.hc.ring_doorbell(slot_id, m.ep_in_dci as u32);
 
+    let Some((channel, ch_cfg)) = nic_pool.alloc() else {
+        host.arena.free_pages(rx_dma);
+        host.arena.free_pages(tx_dma);
+        if let Some(idma) = intr_dma {
+            host.arena.free_pages(idma);
+        }
+        return None;
+    };
+    let nic_ring = ch_cfg.ring;
+    let rx_notif = ch_cfg.rx_notif;
     nic_ring.publish_mac(mac);
     nic_ring.set_link_up(initial_link);
-    host.nic = Some(UsbNicRuntime {
+    let nic_idx = host.nics.len();
+    host.nics.push(UsbNicRuntime {
+        channel,
+        rx_notif,
         slot_id,
         port_path,
         kind: m.kind,
+        rtl_chip,
+        usb_speed,
+        mac,
+        need_relink: false,
         ep_in_dci: m.ep_in_dci,
         ep_out_dci: m.ep_out_dci,
+        ep_out_mps: m.ep_out_mps,
         ep_int_dci: m.ep_int_dci,
         ep_int_mps: m.ep_int_mps,
         intr_dma,
         intr_armed: false,
         intr_errors: 0,
+        err_logged: 0,
         link_up: initial_link,
         ring: nic_ring,
+        rx_slots,
+        tx_slots,
+        rx_buf_stride: rx_stride,
+        tx_buf_stride: tx_stride,
         rx_dma,
         tx_dma,
         rx_trb_pa,
-        tx_trb_pa: [0; NIC_TX_SLOTS],
-        tx_busy: [false; NIC_TX_SLOTS],
+        tx_trb_pa: vec![0u64; tx_slots],
+        rx_next: 0,
+        tx_head: 0,
+        tx_tail: 0,
         ncm_seq: 0,
     });
+    // Native RTL8152/8153 performs 16 KiB hardware RX/TX aggregation so 2 us IMOD keeps latency low;
+    // unaggregated CDC-ECM benefits from 10 us IMOD (40 x 250 ns) to coalesce per-frame IRQs.
+    if m.kind != UsbNicKind::Rtl8152 {
+        host.hc.set_imod(40);
+    }
     if m.ep_int_dci != 0 {
-        host.arm_nic_intr();
-        // Give the CDC Interrupt IN pipe 25 ms to deliver its initial `NETWORK_CONNECTION` state.
+        host.arm_nic_intr(nic_idx);
         host.sleep_and_drain(25);
-        initial_link = host.nic.as_ref().is_some_and(|n| n.link_up);
+        host.service_nic_relinks();
+        initial_link = host.nics.get(nic_idx).is_some_and(|n| n.link_up);
     }
     if initial_link {
-        let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
+        let _ = sys::notify_signal(rx_notif, 1);
     }
 
     uprintln!(
-        "[xhcid] USB NIC ({}) ready: bus={} slot={} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        "[xhcid] USB NIC usb{} ({}) ready: bus={} slot={} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        channel,
         m.kind.name(),
         host.bus_num,
         slot_id,
@@ -1542,7 +1943,7 @@ fn enumerate_device_tree(
     host_idx: usize,
     topo: SlotTopology,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
 ) {
     let en_pa = host.hc.submit_enable_slot();
     let Ok((slot_id, CC_SUCCESS)) = host.wait_cmd(en_pa, 500) else {
@@ -1669,7 +2070,7 @@ fn enumerate_device_tree(
                 || classify_usb_msc(c).is_some()
                 || matches!(
                     classify_usb_nic(&dev_desc, c).map(|m| m.kind),
-                    Some(UsbNicKind::CdcEcm | UsbNicKind::CdcNcm)
+                    Some(UsbNicKind::Rtl8152)
                 )
         })
         .or_else(|| {
@@ -1750,7 +2151,7 @@ fn enumerate_device_tree(
                 topo,
                 hub_match,
                 msc_devs,
-                nic_ring_opt,
+                nic_pool,
             );
         }
         return;
@@ -1765,11 +2166,17 @@ fn enumerate_device_tree(
             }
         }
     }
-    if host.nic.is_none() {
-        if let Some(ring) = nic_ring_opt {
-            if let Some(nic_match) = classify_usb_nic(&dev_desc, &cfg) {
-                let _ = bind_usb_nic(host, slot_id, topo.root_port, port_path.clone(), nic_match, ring);
-            }
+    if nic_pool.has_free() {
+        if let Some(nic_match) = classify_usb_nic(&dev_desc, &cfg) {
+            let _ = bind_usb_nic(
+                host,
+                slot_id,
+                topo.root_port,
+                topo.speed,
+                port_path.clone(),
+                nic_match,
+                nic_pool,
+            );
         }
     }
     let hid_matches = classify_usb_hid(&cfg);
@@ -1860,7 +2267,7 @@ fn configure_and_scan_hub(
     topo: SlotTopology,
     hub_match: corgos_usb::hub::UsbHubMatch,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
 ) {
     if hub_match.alt_setting != 0 {
         let mut empty = [];
@@ -1981,7 +2388,7 @@ fn configure_and_scan_hub(
         intr_armed: false,
         intr_errors: 0,
     });
-    scan_hub_ports(host, host_idx, hub_idx, 0xFFFF, msc_devs, nic_ring_opt);
+    scan_hub_ports(host, host_idx, hub_idx, 0xFFFF, msc_devs, nic_pool);
     host.arm_hub_intr(hub_idx);
 }
 
@@ -1991,7 +2398,7 @@ fn scan_hub_ports(
     hub_idx: usize,
     port_mask: u16,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
 ) {
     let (hub_slot, hub_topo, num_ports, is_ss, is_mtt) = {
         let Some(h) = host.active_hubs.get(hub_idx) else {
@@ -2004,21 +2411,33 @@ fn scan_hub_ports(
         if port_mask != 0xFFFF && (port_mask & (1u16 << (p as u32).min(15))) == 0 {
             continue;
         }
-        let Some(st0) = host.get_hub_port_status(hub_slot, p) else {
+        let Some(mut st0) = host.get_hub_port_status(hub_slot, p) else {
             continue;
         };
+        if is_ss && st0.ss_link_training() {
+            let train_deadline = sys::clock_ns().saturating_add(250_000_000);
+            while sys::clock_ns() < train_deadline && st0.ss_link_training() {
+                host.sleep_and_drain(20);
+                if let Some(st_next) = host.get_hub_port_status(hub_slot, p) {
+                    st0 = st_next;
+                } else {
+                    break;
+                }
+            }
+        }
+        let ss_recover = is_ss && st0.ss_needs_warm_reset();
         let mut already = host
             .active_hubs
             .get(hub_idx)
             .is_some_and(|h| h.port_done[p as usize]);
 
-        if !st0.connected() {
+        if !st0.connected() && !ss_recover {
             if already {
                 if let Some(h) = host.active_hubs.get_mut(hub_idx) {
                     h.port_done[p as usize] = false;
                 }
                 let child_prefix = format!("{}.{p}", hub_topo.port_path_string());
-                host.purge_port_prefix(&child_prefix, msc_devs);
+                host.purge_port_prefix(&child_prefix, msc_devs, nic_pool);
             }
             if st0.change != 0 {
                 host.clear_hub_port_changes(hub_slot, p, is_ss, st0.change);
@@ -2031,7 +2450,7 @@ fn scan_hub_ports(
                 h.port_done[p as usize] = false;
             }
             let child_prefix = format!("{}.{p}", hub_topo.port_path_string());
-            host.purge_port_prefix(&child_prefix, msc_devs);
+            host.purge_port_prefix(&child_prefix, msc_devs, nic_pool);
             already = false;
         }
         if already {
@@ -2050,8 +2469,9 @@ fn scan_hub_ports(
             h.port_done[p as usize] = true;
         }
 
-        // USB 2.0 ports always require PORT_RESET before addressing; USB 3.0 ports reset only if not enabled.
-        if !is_ss || !st0.enabled() {
+        // USB 2.0 ports always require PORT_RESET before addressing; USB 3.0 ports warm-reset
+        // if not enabled or stuck in U3 / SS.Inactive / Compliance Mode.
+        if !is_ss || !st0.enabled() || ss_recover {
             let mut empty = [];
             let feat = if is_ss {
                 HUB_PORT_FEAT_BH_RESET
@@ -2064,14 +2484,19 @@ fn scan_hub_ports(
             {
                 continue;
             }
-            let deadline = sys::clock_ns().saturating_add(300_000_000);
+            // Match Linux HUB_RESET_TIMEOUT (800 ms) so SuperSpeed devices (e.g. RTL8153)
+            // complete warm-reset MCU re-init and U0 link training before enumeration.
+            let timeout_ns = if is_ss { 800_000_000 } else { 300_000_000 };
+            let deadline = sys::clock_ns().saturating_add(timeout_ns);
             while sys::clock_ns() < deadline {
                 host.sleep_and_drain(15);
                 if let Some(st) = host.get_hub_port_status(hub_slot, p) {
-                    if st.reset_changed()
-                        || (is_ss && (st.change & PORT_CHANGE_BH_RESET) != 0)
-                        || (!st.in_reset() && st.enabled())
-                    {
+                    let done = !st.in_reset()
+                        && (!is_ss || !st.ss_link_training())
+                        && (st.enabled()
+                            || st.reset_changed()
+                            || (is_ss && (st.change & PORT_CHANGE_BH_RESET) != 0));
+                    if done {
                         if st.change != 0 {
                             host.clear_hub_port_changes(hub_slot, p, is_ss, st.change);
                         }
@@ -2100,7 +2525,7 @@ fn scan_hub_ports(
         let Some(child_topo) = hub_topo.child(hub_slot, is_mtt, p, child_speed) else {
             continue;
         };
-        enumerate_device_tree(host, host_idx, child_topo, msc_devs, nic_ring_opt);
+        enumerate_device_tree(host, host_idx, child_topo, msc_devs, nic_pool);
     }
 }
 
@@ -2108,7 +2533,7 @@ fn scan_host_ports(
     host: &mut XhciHost,
     host_idx: usize,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
 ) {
     let max_ports = host.hc.max_ports.min(31);
     let mut connected_ports: Vec<(u8, u8)> = Vec::new();
@@ -2119,7 +2544,7 @@ fn scan_host_ports(
             if host.root_port_done[port as usize] {
                 host.root_port_done[port as usize] = false;
                 let prefix = format!("{port}");
-                host.purge_port_prefix(&prefix, msc_devs);
+                host.purge_port_prefix(&prefix, msc_devs, nic_pool);
             }
             host.hc.clear_port_changes(port);
             continue;
@@ -2128,7 +2553,7 @@ fn scan_host_ports(
         if host.root_port_done[port as usize] && (psc & PORTSC_CSC) != 0 {
             host.root_port_done[port as usize] = false;
             let prefix = format!("{port}");
-            host.purge_port_prefix(&prefix, msc_devs);
+            host.purge_port_prefix(&prefix, msc_devs, nic_pool);
         }
         if !host.root_port_done[port as usize] {
             let speed_hint = host.hc.port_speed(port);
@@ -2183,13 +2608,13 @@ fn scan_host_ports(
             host_idx,
             SlotTopology::root(port, speed),
             msc_devs,
-            nic_ring_opt,
+            nic_pool,
         );
         // If the device was unplugged mid-enumeration, purge its partial state immediately.
         if (host.hc.read_portsc(port) & PORTSC_CCS) == 0 {
             host.root_port_done[port as usize] = false;
             let prefix = format!("{port}");
-            host.purge_port_prefix(&prefix, msc_devs);
+            host.purge_port_prefix(&prefix, msc_devs, nic_pool);
             host.hc.clear_port_changes(port);
         }
     }
@@ -2200,20 +2625,21 @@ fn scan_host_ports(
 fn service_usb_hotplug(
     hosts: &mut [XhciHost],
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
 ) {
     for (hi, h) in hosts.iter_mut().enumerate() {
         h.drain_irq();
         h.service_nic_events();
+        h.service_nic_relinks();
         h.service_hid_events();
         if h.take_port_changes() {
-            scan_host_ports(h, hi, msc_devs, nic_ring_opt);
+            scan_host_ports(h, hi, msc_devs, nic_pool);
         }
         let hub_changes = h.take_hub_changes();
         for (hub_slot, bitmap) in hub_changes {
             if let Some(hub_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot) {
                 if (bitmap & !1) != 0 {
-                    scan_hub_ports(h, hi, hub_idx, bitmap, msc_devs, nic_ring_opt);
+                    scan_hub_ports(h, hi, hub_idx, bitmap, msc_devs, nic_pool);
                 }
                 if let Some(re_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
                 {
@@ -2250,6 +2676,7 @@ fn init_single_controller(
     bar_phys: u64,
     bar_size: u64,
     irq_num: u32,
+    use_msi: bool,
     reg_cap: CapId,
     irq_cap: CapId,
     target_cpu: u32,
@@ -2325,6 +2752,7 @@ fn init_single_controller(
         arena,
         irq_cap,
         irq_notif,
+        use_msi,
         ctrl_buf,
         msc_buf,
         cbw_csw_buf,
@@ -2336,7 +2764,7 @@ fn init_single_controller(
         has_con_input,
         has_vfs,
         pending: VecDeque::new(),
-        nic: None,
+        nics: Vec::new(),
         root_port_done: [false; 32],
         active_hubs: Vec::new(),
         active_hids: Vec::new(),
@@ -2356,7 +2784,7 @@ fn handle_blk_ipc(
     msg: IpcMsg,
     hosts: &mut [XhciHost],
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_ring_opt: Option<NicShmRing>,
+    nic_pool: &mut UsbNicPool,
     scratch_va: u64,
 ) -> IpcMsg {
     let mut reply = IpcMsg::default();
@@ -2367,7 +2795,7 @@ fn handle_blk_ipc(
                 if shm_cap == 0 {
                     return Err(-EINVAL);
                 }
-                service_usb_hotplug(hosts, msc_devs, nic_ring_opt);
+                service_usb_hotplug(hosts, msc_devs, nic_pool);
                 let text = format_proc_usb(hosts);
                 let bytes = text.as_bytes();
                 let n = bytes.len().min(MAX_BLK_BYTES);
@@ -2392,7 +2820,7 @@ fn handle_blk_ipc(
             }
             x if x == PosixOp::BlkInfo as u64 => {
                 let dev_idx = msg.words[0] as usize;
-                service_usb_hotplug(hosts, msc_devs, nic_ring_opt);
+                service_usb_hotplug(hosts, msc_devs, nic_pool);
                 if let Some(m) = msc_devs.get(dev_idx).and_then(|s| s.as_ref()) {
                     reply.words[0] = m.sector_count;
                     // backend=3 (usb-scsi), bit 40 = writable
@@ -2616,11 +3044,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    let nic_ring_opt = if (cfg.hw_present & 2) != 0 {
+    let map_nic_chan = |present: bool, shm: CapId, rx_n: CapId, tx_n: CapId| -> Option<UsbNicChannel> {
+        if !present {
+            return None;
+        }
         let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
         if sys::vm_map(
             CAP_SELF_ASPACE,
-            SLOT_NIC0_SHM,
+            shm,
             va,
             VmPerms::READ | VmPerms::WRITE,
             NIC_RING_PAGES as u64,
@@ -2628,12 +3059,32 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         .is_ok()
         {
             // SAFETY: `va` maps `NIC_RING_PAGES` RW shared pages initialized by `init`.
-            Some(unsafe { NicShmRing::from_mapped(va) })
+            let ring = unsafe { NicShmRing::from_mapped(va) };
+            Some(UsbNicChannel {
+                ring,
+                rx_notif: rx_n,
+                tx_notif: tx_n,
+            })
         } else {
             None
         }
-    } else {
-        None
+    };
+    let mut nic_pool = UsbNicPool {
+        channels: [
+            map_nic_chan(
+                (cfg.hw_present & 2) != 0,
+                SLOT_NIC0_SHM,
+                SLOT_NIC0_RX_NOTIF,
+                SLOT_NIC0_TX_NOTIF,
+            ),
+            map_nic_chan(
+                (cfg.hw_present & 32) != 0,
+                SLOT_NIC1_SHM,
+                SLOT_NIC1_RX_NOTIF,
+                SLOT_NIC1_TX_NOTIF,
+            ),
+        ],
+        in_use: [false; MAX_USB_NICS],
     };
 
     let input_ring_opt = if (cfg.hw_present & 8) != 0 {
@@ -2664,6 +3115,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         cfg.bar_phys,
         cfg.bar_size,
         cfg.irq_num,
+        cfg.use_msix != 0,
         SLOT_HW_REG,
         SLOT_HW_IRQ,
         cfg.target_cpu,
@@ -2680,6 +3132,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             cfg.bar1_phys,
             cfg.bar1_size,
             cfg.irq1_num,
+            cfg.use_msix1 != 0,
             SLOT_HW_REG1,
             SLOT_HW_IRQ1,
             cfg.target_cpu,
@@ -2707,11 +3160,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut msc_devs: [Option<UsbMscRuntime>; MAX_USB_MSC] = Default::default();
     for (hi, h) in hosts.iter_mut().enumerate() {
         h.take_port_changes();
-        scan_host_ports(h, hi, &mut msc_devs, nic_ring_opt);
+        scan_host_ports(h, hi, &mut msc_devs, &mut nic_pool);
         // Drain any HID/NIC transfer completions that arrived while later ports enumerated
         // so all armed interrupt endpoints stay active before blocking in `event_wait`.
         h.drain_irq();
         h.service_nic_events();
+        h.service_nic_relinks();
         h.service_hid_events();
     }
 
@@ -2719,7 +3173,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     signal_daemon_ready();
 
     loop {
-        let mut wait_items = [EventWaitItem::default(); 4];
+        let mut wait_items = [EventWaitItem::default(); 6];
         let mut wait_count = 0usize;
         wait_items[wait_count] = EventWaitItem {
             cap: SLOT_SVC_EP,
@@ -2740,19 +3194,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             };
             wait_count += 1;
         }
-        let nic_tx_slot = if hosts.iter().any(|h| h.nic.is_some()) {
-            let idx = wait_count;
-            wait_items[wait_count] = EventWaitItem {
-                cap: SLOT_NIC0_TX_NOTIF,
-                kind: 0,
-                user_data: 9,
-                triggered_badge: 0,
-            };
-            wait_count += 1;
-            Some(idx)
-        } else {
-            None
-        };
+        let mut nic_tx_slots = [usize::MAX; MAX_USB_NICS];
+        for ch in 0..MAX_USB_NICS {
+            if nic_pool.in_use[ch] {
+                if let Some(cfg_ch) = nic_pool.channels[ch] {
+                    nic_tx_slots[ch] = wait_count;
+                    wait_items[wait_count] = EventWaitItem {
+                        cap: cfg_ch.tx_notif,
+                        kind: 0,
+                        user_data: (9 + ch) as u64,
+                        triggered_badge: 0,
+                    };
+                    wait_count += 1;
+                }
+            }
+        }
 
         if sys::event_wait(&mut wait_items[..wait_count], 0).is_err() {
             continue;
@@ -2763,9 +3219,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let h = &mut hosts[hi];
                 h.drain_irq();
                 h.service_nic_events();
+                h.service_nic_relinks();
                 h.service_hid_events();
                 if h.take_port_changes() {
-                    scan_host_ports(h, hi, &mut msc_devs, nic_ring_opt);
+                    scan_host_ports(h, hi, &mut msc_devs, &mut nic_pool);
                 }
                 let hub_changes = h.take_hub_changes();
                 for (hub_slot, bitmap) in hub_changes {
@@ -2773,7 +3230,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
                     {
                         if (bitmap & !1) != 0 {
-                            scan_hub_ports(h, hi, hub_idx, bitmap, &mut msc_devs, nic_ring_opt);
+                            scan_hub_ports(h, hi, hub_idx, bitmap, &mut msc_devs, &mut nic_pool);
                         }
                         if let Some(re_idx) =
                             h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
@@ -2784,13 +3241,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
             }
         }
-        if let Some(tx_idx) = nic_tx_slot {
-            if wait_items[tx_idx].triggered_badge != 0 {
+        for &tx_idx in &nic_tx_slots {
+            if tx_idx < wait_count && wait_items[tx_idx].triggered_badge != 0 {
                 for h in hosts.iter_mut() {
-                    if h.nic.is_some() {
+                    if !h.nics.is_empty() {
                         h.flush_nic_tx();
                     }
                 }
+                break;
             }
         }
         if wait_items[0].triggered_badge != 0 {
@@ -2800,9 +3258,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     break;
                 };
                 let reply =
-                    handle_blk_ipc(msg, &mut hosts, &mut msc_devs, nic_ring_opt, scratch_va);
+                    handle_blk_ipc(msg, &mut hosts, &mut msc_devs, &mut nic_pool, scratch_va);
                 let _ = sys::ipc_reply(reply_cap, &reply);
-                service_usb_hotplug(&mut hosts, &mut msc_devs, nic_ring_opt);
+                service_usb_hotplug(&mut hosts, &mut msc_devs, &mut nic_pool);
             }
         }
     }

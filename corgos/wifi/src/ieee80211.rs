@@ -36,6 +36,11 @@ pub struct ScannedBss {
     pub has_rsn_wpa2: bool,
     pub has_ht: bool,
     pub ht_sec_chan_offset: u8,
+    pub ht_ampdu_max_exp: u8,
+    pub ht_mpdu_spacing: u8,
+    pub ht_ldpc: bool,
+    pub erp_use_prot: bool,
+    pub ht_prot_mode: u8,
     pub has_vht: bool,
     pub vht_caps: u32,
     pub vht_rx_mcs_map: u16,
@@ -97,6 +102,11 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
     let mut has_rsn_wpa2 = false;
     let mut has_ht = false;
     let mut ht_sec_chan_offset = 0u8;
+    let mut ht_ampdu_max_exp = 3u8;
+    let mut ht_mpdu_spacing = 5u8;
+    let mut ht_ldpc = false;
+    let mut erp_use_prot = false;
+    let mut ht_prot_mode = 0u8;
     let mut has_vht = false;
     let mut vht_caps = 0u32;
     let mut vht_rx_mcs_map = 0u16;
@@ -123,14 +133,23 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
             3 if len >= 1 => {
                 channel = body[0]; // DS Parameter Set (2.4 GHz primary channel)
             }
+            42 if len >= 1 => {
+                erp_use_prot = (body[0] & 0x02) != 0; // ERP Information Use_Protection
+            }
             45 if len >= 26 => {
                 has_ht = true; // HT Capabilities (IEEE 802.11n)
+                ht_ldpc = (body[0] & 0x01) != 0;
+                ht_ampdu_max_exp = body[2] & 0x03;
+                ht_mpdu_spacing = (body[2] >> 2) & 0x07;
             }
             61 if len >= 1 => {
                 has_ht = true;
                 channel = body[0]; // HT Operation (primary channel for 2.4/5 GHz)
                 if len >= 2 {
                     ht_sec_chan_offset = body[1] & 0x03; // 0=none, 1=above, 3=below
+                }
+                if len >= 3 {
+                    ht_prot_mode = body[2] & 0x03; // 0=none, 1=nonmember, 2=20MHz, 3=non-HT mixed
                 }
             }
             191 if len >= 12 => {
@@ -165,6 +184,11 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
         has_rsn_wpa2,
         has_ht,
         ht_sec_chan_offset,
+        ht_ampdu_max_exp,
+        ht_mpdu_spacing,
+        ht_ldpc,
+        erp_use_prot,
+        ht_prot_mode,
         has_vht,
         vht_caps,
         vht_rx_mcs_map,

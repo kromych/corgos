@@ -147,25 +147,31 @@ impl DmaArena {
 
     /// Allocate `pages` contiguous 4 KiB zeroed pages from the DMA arena using first-fit search.
     pub fn alloc_pages(&mut self, pages: usize) -> Option<DmaSlice> {
+        self.alloc_pages_aligned(pages, 1)
+    }
+
+    /// Allocate `pages` contiguous 4 KiB zeroed pages whose physical start address is aligned to
+    /// `align_pages * 4096` bytes (for example `align_pages = 4` guarantees 16 KiB buffers never
+    /// cross a 64 KiB xHCI TRB boundary).
+    pub fn alloc_pages_aligned(&mut self, pages: usize, align_pages: usize) -> Option<DmaSlice> {
+        let align = align_pages.max(1);
+        let align_bytes = (align * DMA_PAGE_SIZE) as u64;
         if pages == 0 || pages > self.total_pages {
             return None;
         }
-        let mut run_start = 0usize;
-        let mut run_len = 0usize;
         let mut found = None;
-        for (i, &u) in self.used.iter().enumerate() {
-            if !u {
-                if run_len == 0 {
-                    run_start = i;
-                }
-                run_len += 1;
-                if run_len == pages {
-                    found = Some(run_start);
-                    break;
-                }
-            } else {
-                run_len = 0;
+        let mut i = 0usize;
+        while i + pages <= self.total_pages {
+            let pa = self.base_pa + (i * DMA_PAGE_SIZE) as u64;
+            if !pa.is_multiple_of(align_bytes) {
+                i += 1;
+                continue;
             }
+            if self.used[i..i + pages].iter().all(|&u| !u) {
+                found = Some(i);
+                break;
+            }
+            i += align;
         }
         let start = found?;
         for slot in &mut self.used[start..start + pages] {
@@ -291,20 +297,23 @@ impl ProducerRing {
     }
 }
 
-/// Consumer Event Ring backed by 1 DMA page (256 Event TRBs).
+/// Consumer Event Ring backed by contiguous DMA pages (default 4 pages = 1024 Event TRBs).
 #[derive(Clone, Copy)]
 pub struct EventRing {
     pub va: usize,
     pub pa: u64,
+    pub len_trbs: usize,
     pub deq: usize,
     pub cycle: bool,
 }
 
 impl EventRing {
     pub fn new(slice: DmaSlice) -> Self {
+        let len_trbs = (slice.len / core::mem::size_of::<Trb>()).max(1);
         Self {
             va: slice.va,
             pa: slice.pa,
+            len_trbs,
             deq: 0,
             cycle: true,
         }
@@ -319,20 +328,20 @@ impl EventRing {
     pub fn has_pending(&self) -> bool {
         fence(Ordering::Acquire);
         let ptr = (self.va + self.deq * core::mem::size_of::<Trb>()) as *const Trb;
-        // SAFETY: `self.deq < PAGE_TRBS` lies within the 4 KiB Event Ring DMA page.
+        // SAFETY: `self.deq < self.len_trbs` lies within the Event Ring DMA buffer.
         unsafe { read_volatile(ptr) }.cycle() == self.cycle
     }
 
     pub fn pop(&mut self) -> Option<Trb> {
         fence(Ordering::Acquire);
         let ptr = (self.va + self.deq * core::mem::size_of::<Trb>()) as *const Trb;
-        // SAFETY: `self.deq < PAGE_TRBS` lies within the 4 KiB Event Ring DMA page.
+        // SAFETY: `self.deq < self.len_trbs` lies within the Event Ring DMA buffer.
         let trb = unsafe { read_volatile(ptr) };
         if trb.cycle() != self.cycle {
             return None;
         }
         self.deq += 1;
-        if self.deq >= PAGE_TRBS {
+        if self.deq >= self.len_trbs {
             self.deq = 0;
             self.cycle = !self.cycle;
         }
@@ -467,6 +476,7 @@ pub struct SlotState {
     pub ep0_mps: u16,
     pub dev_ctx: DmaSlice,
     pub rings: [Option<ProducerRing>; MAX_DCI],
+    pub ep_mps: [u16; MAX_DCI],
 }
 
 impl SlotState {
@@ -483,6 +493,7 @@ impl SlotState {
             ep0_mps: 8,
             dev_ctx: DmaSlice::default(),
             rings: [None; MAX_DCI],
+            ep_mps: [0; MAX_DCI],
         }
     }
 }
@@ -601,7 +612,7 @@ impl<M: MmioSpace> XhciController<M> {
         }
         let cmd_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
         let erst = arena.alloc_pages(1).ok_or(-12)?;
-        let event_ring_slice = arena.alloc_pages(1).ok_or(-12)?;
+        let event_ring_slice = arena.alloc_pages(4).ok_or(-12)?;
         let input_ctx = arena.alloc_pages(1).ok_or(-12)?;
 
         let cmd_ring = ProducerRing::init(cmd_ring_slice);
@@ -614,7 +625,7 @@ impl<M: MmioSpace> XhciController<M> {
                 erst.va as *mut ErstEntry,
                 ErstEntry {
                     seg_base: event_ring.pa,
-                    seg_size: PAGE_TRBS as u32,
+                    seg_size: event_ring.len_trbs as u32,
                     _res: 0,
                 },
             );
@@ -780,6 +791,37 @@ impl<M: MmioSpace> XhciController<M> {
         count
     }
 
+    /// Read xHCI Endpoint State (`0=Disabled, 1=Running, 2=Halted, 3=Stopped, 4=Error`)
+    /// from the controller's Output Device Context for `(slot_id, dci)`.
+    pub fn endpoint_state(&self, slot_id: u8, dci: u8) -> u8 {
+        let sid = slot_id as usize;
+        let d = dci as usize;
+        if sid == 0
+            || sid >= self.slots.len()
+            || !self.slots[sid].active
+            || !(1..MAX_DCI).contains(&d)
+        {
+            return 0;
+        }
+        let dev_ctx = self.slots[sid].dev_ctx;
+        if dev_ctx.va == 0 {
+            return 0;
+        }
+        let off = d * self.ctx_stride;
+        if off + 4 > dev_ctx.len {
+            return 0;
+        }
+        // SAFETY: `off + 4 <= dev_ctx.len` lies within the mapped Device Context DMA page.
+        let dw0 = unsafe { read_volatile((dev_ctx.va + off) as *const u32) };
+        (dw0 & 0x7) as u8
+    }
+
+    /// Program Interrupter 0 Moderation Interval (`IMODI`, units of 250 ns, xHCI §5.5.2.2).
+    pub fn set_imod(&self, imodi: u16) {
+        let ir0 = self.rt_base + INTR0_OFF;
+        self.mmio.write32(ir0 + INTR_IMOD, imodi as u32);
+    }
+
     /// Acknowledge Interrupter 0 + `USBSTS.EINT`, drain all ready Event Ring TRBs, and advance `ERDP`.
     pub fn drain_events(&mut self) -> Vec<XhciEvent> {
         let mut events = Vec::new();
@@ -943,6 +985,7 @@ impl<M: MmioSpace> XhciController<M> {
             ep0_mps,
             dev_ctx,
             rings: [None; MAX_DCI],
+            ep_mps: [0; MAX_DCI],
         };
         self.slots[sid].rings[1] = Some(ep0_ring);
 
@@ -1068,6 +1111,7 @@ impl<M: MmioSpace> XhciController<M> {
                     len: DMA_PAGE_SIZE,
                 });
             }
+            self.slots[sid].ep_mps[dci] = ep.max_packet_size;
             add_flags |= 1u32 << dci;
 
             let ctx_idx = 1 + dci;
@@ -1204,6 +1248,7 @@ impl<M: MmioSpace> XhciController<M> {
         if sid == 0 || sid >= self.slots.len() || !(2..MAX_DCI).contains(&d) || len == 0 {
             return Err(-22);
         }
+        let mps = (self.slots[sid].ep_mps[d] as usize).max(512);
         let ring = self.slots[sid].rings[d].as_mut().ok_or(-22)?;
 
         let mut cur_pa = buf_pa;
@@ -1212,7 +1257,15 @@ impl<M: MmioSpace> XhciController<M> {
         while rem > 0 {
             let until_64k = 0x10000usize - ((cur_pa as usize) & 0xFFFF);
             let chunk = rem.min(until_64k).min(0x10000);
-            let is_last = chunk == rem;
+            let rem_after = rem - chunk;
+            let is_last = rem_after == 0;
+            // xHCI 1.2 §4.11.2.4: TD Size encodes remaining packets in this TD (capped at 31; 0 on last TRB)
+            // so SuperSpeed endpoints burst continuously across 64 KiB TRB boundaries without EOB stalls.
+            let td_size = if is_last {
+                0u32
+            } else {
+                rem_after.div_ceil(mps).min(31) as u32
+            };
             let mut ctrl = TRB_TYPE_NORMAL << 10;
             if is_in {
                 ctrl |= TRB_FLAG_ISP;
@@ -1226,11 +1279,11 @@ impl<M: MmioSpace> XhciController<M> {
             }
             last_pa = ring.push(Trb {
                 param: cur_pa,
-                status: chunk as u32,
+                status: (chunk as u32) | (td_size << 17),
                 control: ctrl,
             });
             cur_pa += chunk as u64;
-            rem -= chunk;
+            rem = rem_after;
         }
         Ok(last_pa)
     }
@@ -1355,7 +1408,7 @@ mod tests {
         let mmio = FakeXhciMmio::new();
         let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("init fake xhci");
         let baseline_used = arena.used_pages();
-        assert_eq!(baseline_used, 5); // DCBAA + cmd + erst + event + input_ctx
+        assert_eq!(baseline_used, 8); // DCBAA + cmd + erst + 4-page event ring + input_ctx
 
         // Simulate 200 plug/unplug cycles across MSC (2 bulk EPs), HID (2 intr EPs), and NIC (3 EPs + RX/TX/INTR DMA).
         let msc_eps = [
