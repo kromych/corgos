@@ -25,7 +25,7 @@ use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::{
     SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE,
 };
-use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
+use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
@@ -203,44 +203,62 @@ impl Ps2KbdState {
         }
     }
 
-    fn decode(&mut self, sc: u8) -> Option<u8> {
+    /// Decode a Set-1 PS/2 scancode byte into 0..=4 UTF-8 / ANSI VT100 bytes.
+    fn decode(&mut self, sc: u8, out: &mut [u8; 4]) -> usize {
         if sc == 0xE0 {
             self.extended = true;
-            return None;
+            return 0;
         }
         let ext = self.extended;
         self.extended = false;
         let released = (sc & 0x80) != 0;
         let code = sc & 0x7F;
         match code {
-            0x2A | 0x36 => {
+            0x2A | 0x36 if !ext => {
                 self.shift = !released;
-                return None;
+                return 0;
             }
             0x1D => {
                 self.ctrl = !released;
-                return None;
+                return 0;
             }
-            0x3A if !released => {
+            0x3A if !ext && !released => {
                 self.caps = !self.caps;
-                return None;
+                return 0;
             }
             _ => {}
         }
-        if released || ext {
-            return None;
+        if released {
+            return 0;
+        }
+        if ext {
+            let seq: &[u8] = match code {
+                0x48 => b"\x1b[A",  // Up
+                0x50 => b"\x1b[B",  // Down
+                0x4D => b"\x1b[C",  // Right
+                0x4B => b"\x1b[D",  // Left
+                0x47 => b"\x1b[H",  // Home
+                0x4F => b"\x1b[F",  // End
+                0x53 => b"\x1b[3~", // Delete
+                0x1C => b"\n",      // Keypad Enter
+                0x35 => b"/",       // Keypad Slash
+                _ => return 0,
+            };
+            out[..seq.len()].copy_from_slice(seq);
+            return seq.len();
         }
         const LOWER: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
         const UPPER: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
         if (code as usize) >= LOWER.len() {
-            return None;
+            return 0;
         }
         let base = LOWER[code as usize];
         if base == 0 {
-            return None;
+            return 0;
         }
         if self.ctrl && base.is_ascii_lowercase() {
-            return Some(base - b'a' + 1);
+            out[0] = base - b'a' + 1;
+            return 1;
         }
         let is_alpha = base.is_ascii_lowercase();
         let use_upper = if is_alpha {
@@ -248,11 +266,8 @@ impl Ps2KbdState {
         } else {
             self.shift
         };
-        Some(if use_upper {
-            UPPER[code as usize]
-        } else {
-            base
-        })
+        out[0] = if use_upper { UPPER[code as usize] } else { base };
+        1
     }
 }
 
@@ -395,9 +410,13 @@ impl SerialHw {
                 if (status & 0x20) != 0 {
                     continue;
                 }
-                if let Some(ch) = self.ps2.decode(sc) {
-                    if out.len() < UART_RX_BUF_CAP {
-                        out.push_back(ch);
+                let mut decoded = [0u8; 4];
+                let dlen = self.ps2.decode(sc, &mut decoded);
+                if dlen > 0 {
+                    for &ch in &decoded[..dlen] {
+                        if out.len() < UART_RX_BUF_CAP {
+                            out.push_back(ch);
+                        }
                     }
                     got_any = true;
                 }
@@ -418,7 +437,7 @@ impl SerialHw {
                 for b in chunk.iter_mut().take(n) {
                     *b = tx_q.pop_front().unwrap_or(0);
                 }
-                sys::debug_write(&chunk[..n]);
+                let _ = sys::fb_console_write(CAP_PERF_READER, &chunk[..n]);
             }
             return;
         }
@@ -579,6 +598,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         SERIAL_VIRTIO_CONSOLE => "VirtIO-Console DMA",
         SERIAL_PL011_MMIO => "PL011 UART",
         SERIAL_UART16550_IO => "16550A UART",
+        SERIAL_GOP_FB => "GOP-FB + i8042",
         _ => "none",
     };
     uprintln!(
@@ -651,7 +671,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let op = msg.tag;
                 if op == PosixOp::SerialWrite as u64 {
                     let len = (msg.words[0] as usize).min(4096);
-                    let mirror_debug = cfg.hw_present == 0 || cfg.serial_kind == SERIAL_GOP_FB;
+                    let use_fb = cfg.serial_kind == SERIAL_GOP_FB;
+                    let mirror_debug = !use_fb && cfg.hw_present == 0;
                     if msg.cap_count > 0 && len > 0 {
                         let shm = msg.caps[0];
                         if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
@@ -659,7 +680,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             let src = unsafe {
                                 core::slice::from_raw_parts(scratch_va as *const u8, len)
                             };
-                            if mirror_debug {
+                            if use_fb {
+                                let _ = sys::fb_console_write(CAP_PERF_READER, src);
+                            } else if mirror_debug {
                                 let mut off = 0usize;
                                 while off < src.len() {
                                     let chunk = (src.len() - off).min(512);
@@ -679,7 +702,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             inline[w * 8..(w + 1) * 8]
                                 .copy_from_slice(&msg.words[w + 1].to_le_bytes());
                         }
-                        if mirror_debug {
+                        if use_fb {
+                            let _ = sys::fb_console_write(CAP_PERF_READER, &inline[..len]);
+                        } else if mirror_debug {
                             sys::debug_write(&inline[..len]);
                         } else {
                             tty.enqueue_tx(&inline[..len]);

@@ -656,6 +656,31 @@ pub fn console_log_bind(auth_cap: CapId, notif: CapId) -> Result<(), SysError> {
     Ok(())
 }
 
+pub fn console_log_clear(auth_cap: CapId) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(SYS_CONSOLE_LOG, auth_cap as u64, 2, 0, 0, 0))?;
+    Ok(())
+}
+
+pub fn fb_console_write(auth_cap: CapId, data: &[u8]) -> Result<usize, SysError> {
+    let mut off = 0usize;
+    while off < data.len() {
+        let chunk = (data.len() - off).min(512);
+        let n = SysError::from_raw(raw_syscall(
+            SYS_CONSOLE_LOG,
+            auth_cap as u64,
+            3,
+            data[off..].as_ptr() as u64,
+            chunk as u64,
+            0,
+        ))?;
+        off += n as usize;
+        if n == 0 {
+            break;
+        }
+    }
+    Ok(off)
+}
+
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERF_PROFILE,

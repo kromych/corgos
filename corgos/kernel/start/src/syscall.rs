@@ -615,8 +615,8 @@ fn sys_console_log(
         0 => {
             // Read unread bytes from kernel console ring: `a2` = `&mut cursor`, `a3` = `dst_va`, `a4` = `dst_len`.
             let cursor: u64 = copy_struct_from_user(aspace_id, a2)?;
-            let want = (a4 as usize).min(1024);
-            let mut tmp = [0u8; 1024];
+            let want = (a4 as usize).min(4096);
+            let mut tmp = [0u8; 4096];
             let (got, next_cursor) = console::read_log(cursor, &mut tmp[..want]);
             if got > 0 {
                 sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a3, &tmp[..got]))?;
@@ -635,6 +635,21 @@ fn sys_console_log(
                 console::bind_log_notif(notif.object_id);
                 Ok(0)
             }
+        }
+        2 => {
+            // Clear visible kernel log ring for subsequent `dmesg` reads.
+            console::clear_log();
+            Ok(0)
+        }
+        3 => {
+            // Interactive GOP framebuffer TTY output (`a2` = `src_va`, `a3` = `src_len`).
+            let len = (a3 as usize).min(512);
+            let mut tmp = [0u8; 512];
+            if len > 0 {
+                sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, a2, &mut tmp[..len]))?;
+                console::write_tty_fb(&tmp[..len]);
+            }
+            Ok(len as u64)
         }
         _ => Err(SysError::InvalidArg),
     }

@@ -25,6 +25,7 @@ struct FbConsole {
     cell_w: usize,
     cell_h: usize,
     wm: CorgiWatermark,
+    drawn_cursor: Option<(usize, usize)>,
 }
 
 static FB: Mutex<Option<FbConsole>> = Mutex::new(None);
@@ -58,7 +59,7 @@ impl FbConsole {
         }
     }
 
-    fn draw_glyph(&self, col: usize, row: usize, ch: u8, panic_color: bool) {
+    fn draw_glyph(&self, col: usize, row: usize, ch: u8, panic_color: bool, underline_cursor: bool) {
         let fg = if panic_color {
             self.fg_panic
         } else {
@@ -78,7 +79,7 @@ impl FbConsole {
         }
         let in_wm =
             self.wm.row_intersects(y0, y0 + gh) && (x0 + gw) > self.wm.x0 && x0 < self.wm.x1;
-        if idx == 0 && !in_wm {
+        if idx == 0 && !in_wm && !underline_cursor {
             let bg = self.wm.bg_packed;
             let pair = (bg as u64) | ((bg as u64) << 32);
             let pairs = gw / 2;
@@ -104,7 +105,8 @@ impl FbConsole {
             return;
         }
         let glyph = FONT_8X8[idx];
-        for (gy, &bits) in glyph.iter().enumerate() {
+        for (gy, &raw_bits) in glyph.iter().enumerate() {
+            let bits = if underline_cursor && gy == 7 { 0xFF } else { raw_bits };
             for dy in 0..self.sy {
                 let py = y0 + gy * self.sy + dy;
                 let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
@@ -187,6 +189,7 @@ pub fn init(boot_info: &BootInfo) {
         cell_w,
         cell_h,
         wm: CorgiWatermark::new(width, height, is_bgr),
+        drawn_cursor: None,
     };
     FB_GRID.lock().reset(cols, rows);
     con.clear_all();
@@ -194,11 +197,19 @@ pub fn init(boot_info: &BootInfo) {
 }
 
 fn write_impl(bytes: &[u8], panic_color: bool) {
-    if let Some(fb_guard) = FB.try_lock() {
-        if let Some(ref fb) = *fb_guard {
+    if let Some(mut fb_guard) = FB.try_lock() {
+        if let Some(ref mut fb) = *fb_guard {
             if let Some(mut grid) = FB_GRID.try_lock() {
+                if let Some((oc, or)) = fb.drawn_cursor.take() {
+                    let (ch, is_p) = grid.cell_info(oc, or);
+                    fb.draw_glyph(oc, or, ch, is_p, false);
+                }
                 grid.write_bytes(bytes, panic_color);
-                grid.flush_diff(|c, r, ch, is_panic| fb.draw_glyph(c, r, ch, is_panic));
+                grid.flush_diff(|c, r, ch, is_panic| fb.draw_glyph(c, r, ch, is_panic, false));
+                let (nc, nr) = grid.cursor();
+                let (ch, is_p) = grid.cell_info(nc, nr);
+                fb.draw_glyph(nc, nr, ch, is_p, true);
+                fb.drawn_cursor = Some((nc, nr));
             }
         }
     }

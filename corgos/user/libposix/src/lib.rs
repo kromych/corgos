@@ -495,6 +495,17 @@ pub fn isatty(fd: i32) -> bool {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
 }
 
+pub fn set_tty_mode(fd: i32, canonical: bool, echo: bool) -> i32 {
+    let mut req = posix_msg(PosixOp::SerialSetMode);
+    req.words[0] = fd as u64;
+    req.words[1] = u64::from(canonical);
+    req.words[2] = u64::from(echo);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => r.words[0] as i64 as i32,
+        Err(_) => -EIO,
+    }
+}
+
 /// Fork the calling process via `posixd` and `SYS_THREAD_FORK`:
 /// 1. Registers a child PID and cloned FD table in `posixd`, receiving a badged endpoint cap.
 /// 2. Tears down the local `SHM` mapping so parent and child do not share a scratch buffer.

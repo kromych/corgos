@@ -152,6 +152,14 @@ path = "src/bin/reboot.rs"
 name = "poweroff"
 path = "src/bin/poweroff.rs"
 
+[[bin]]
+name = "clear"
+path = "src/bin/clear.rs"
+
+[[bin]]
+name = "dmesg"
+path = "src/bin/dmesg.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

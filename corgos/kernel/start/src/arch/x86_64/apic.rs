@@ -330,7 +330,11 @@ pub fn lapic_id() -> u32 {
 }
 
 pub fn monotonic_ns() -> u64 {
-    let dt = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
+    let boot = BOOT_TSC.load(Ordering::Relaxed);
+    if boot == 0 {
+        return 0;
+    }
+    let dt = rdtsc().saturating_sub(boot);
     let khz = TSC_KHZ.load(Ordering::Relaxed).max(1);
     ((dt as u128 * 1_000_000u128) / khz as u128) as u64
 }

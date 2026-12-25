@@ -22,10 +22,10 @@ use core::num::NonZero;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
     parse_ipv4_port, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4, ARCH_X86_64_V2,
-    ARCH_X86_64_V3, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_PANIC_REBOOT, BOOT_FLAG_TEST_HANG,
-    BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
-    FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, MAX_BOOT_MEM_REGIONS, SERIAL_GOP_FB, SERIAL_NONE,
-    SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
+    ARCH_X86_64_V3, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_PANIC_REBOOT,
+    BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, BOOT_INFO_MAGIC,
+    BOOT_INFO_VERSION, FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, MAX_BOOT_MEM_REGIONS, SERIAL_GOP_FB,
+    SERIAL_NONE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
 };
 use corgos_abi::crash::{
     CrashKind, CrashRecord, CRASH_STORE_BYTES, CRASH_STORE_PAGES,
@@ -142,6 +142,9 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
             }
             b"test_resilience" => {
                 config.test_resilience = matches!(value, b"yes" | b"on" | b"1" | b"true");
+            }
+            b"console_log" => {
+                config.console_log = matches!(value, b"yes" | b"on" | b"1" | b"true");
             }
             b"collect_boot_log" => {
                 config.collect_boot_log = matches!(value, b"yes" | b"on" | b"1" | b"true");
@@ -1279,6 +1282,9 @@ fn main() -> Status {
     }
     if config.test_resilience {
         boot_flags |= BOOT_FLAG_TEST_RESILIENCE;
+    }
+    if config.console_log {
+        boot_flags |= BOOT_FLAG_CONSOLE_LOG;
     }
 
     let boot_info = BootInfo {

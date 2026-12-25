@@ -11,7 +11,15 @@ pub const MAX_FB_COLS: usize = 240;
 pub const MAX_FB_ROWS: usize = 72;
 const CELL_PANIC_BIT: u8 = 0x80;
 
-/// Cached-RAM character cell grid supporting real vertical scrolling and differential VRAM
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscMode {
+    Normal,
+    Esc,
+    Csi,
+}
+
+/// Cached-RAM character cell grid supporting real vertical scrolling, ANSI CSI screen/line
+/// control (`ESC[2J`, `ESC[H`, `ESC[K`, `ESC[A/B/C/D`, `ESC[G`), and differential VRAM
 /// repainting without ever reading back from uncached framebuffer memory.
 #[derive(Debug)]
 pub struct FbTextGrid {
@@ -19,6 +27,11 @@ pub struct FbTextGrid {
     rows: usize,
     col: usize,
     row: usize,
+    esc_mode: EscMode,
+    csi_params: [u16; 4],
+    csi_count: usize,
+    csi_cur: u16,
+    csi_has_digit: bool,
     row_len: [u16; MAX_FB_ROWS],
     screen_row_len: [u16; MAX_FB_ROWS],
     cells: [u8; MAX_FB_COLS * MAX_FB_ROWS],
@@ -32,6 +45,11 @@ impl FbTextGrid {
             rows: 25,
             col: 0,
             row: 0,
+            esc_mode: EscMode::Normal,
+            csi_params: [0; 4],
+            csi_count: 0,
+            csi_cur: 0,
+            csi_has_digit: false,
             row_len: [0; MAX_FB_ROWS],
             screen_row_len: [0; MAX_FB_ROWS],
             cells: [b' '; MAX_FB_COLS * MAX_FB_ROWS],
@@ -45,10 +63,130 @@ impl FbTextGrid {
         self.rows = rows.clamp(1, MAX_FB_ROWS);
         self.col = 0;
         self.row = 0;
+        self.esc_mode = EscMode::Normal;
+        self.csi_params = [0; 4];
+        self.csi_count = 0;
+        self.csi_cur = 0;
+        self.csi_has_digit = false;
         self.row_len.fill(0);
         self.screen_row_len.fill(0);
         self.cells.fill(b' ');
         self.screen.fill(b' ');
+    }
+
+    #[inline]
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.col.min(self.cols.saturating_sub(1)), self.row.min(self.rows.saturating_sub(1)))
+    }
+
+    #[inline]
+    pub fn cell_info(&self, col: usize, row: usize) -> (u8, bool) {
+        if col < self.cols && row < self.rows {
+            let v = self.cells[row * MAX_FB_COLS + col];
+            (v & 0x7F, (v & CELL_PANIC_BIT) != 0)
+        } else {
+            (b' ', false)
+        }
+    }
+
+    fn clear_row_range(&mut self, row: usize, start_col: usize, end_col: usize) {
+        if row >= self.rows {
+            return;
+        }
+        let s = start_col.min(self.cols);
+        let e = end_col.min(self.cols);
+        if s >= e {
+            return;
+        }
+        let base = row * MAX_FB_COLS;
+        self.cells[base + s..base + e].fill(b' ');
+        if e >= self.row_len[row] as usize {
+            self.row_len[row] = (self.row_len[row] as usize).min(s) as u16;
+        }
+    }
+
+    fn clear_all_cells(&mut self) {
+        for r in 0..self.rows {
+            let clear_len = (self.row_len[r] as usize).min(self.cols);
+            if clear_len > 0 {
+                let base = r * MAX_FB_COLS;
+                self.cells[base..base + clear_len].fill(b' ');
+                self.row_len[r] = 0;
+            }
+        }
+    }
+
+    fn csi_param(&self, idx: usize, default: usize) -> usize {
+        if idx < self.csi_count {
+            let v = self.csi_params[idx] as usize;
+            if v == 0 { default } else { v }
+        } else {
+            default
+        }
+    }
+
+    fn exec_csi(&mut self, final_byte: u8) {
+        if (self.csi_has_digit || self.csi_count > 0) && self.csi_count < self.csi_params.len() {
+            self.csi_params[self.csi_count] = self.csi_cur;
+            self.csi_count += 1;
+        }
+        match final_byte {
+            b'J' => {
+                let mode = if self.csi_count > 0 { self.csi_params[0] } else { 0 };
+                match mode {
+                    0 => {
+                        self.clear_row_range(self.row, self.col, self.cols);
+                        for r in (self.row + 1)..self.rows {
+                            self.clear_row_range(r, 0, self.cols);
+                        }
+                    }
+                    1 => {
+                        for r in 0..self.row {
+                            self.clear_row_range(r, 0, self.cols);
+                        }
+                        self.clear_row_range(self.row, 0, self.col.saturating_add(1));
+                    }
+                    2 | 3 => self.clear_all_cells(),
+                    _ => {}
+                }
+            }
+            b'K' => {
+                let mode = if self.csi_count > 0 { self.csi_params[0] } else { 0 };
+                match mode {
+                    0 => self.clear_row_range(self.row, self.col, self.cols),
+                    1 => self.clear_row_range(self.row, 0, self.col.saturating_add(1)),
+                    2 => self.clear_row_range(self.row, 0, self.cols),
+                    _ => {}
+                }
+            }
+            b'H' | b'f' => {
+                let r = self.csi_param(0, 1).saturating_sub(1);
+                let c = self.csi_param(1, 1).saturating_sub(1);
+                self.row = r.min(self.rows.saturating_sub(1));
+                self.col = c.min(self.cols.saturating_sub(1));
+            }
+            b'A' => {
+                let n = self.csi_param(0, 1);
+                self.row = self.row.saturating_sub(n);
+            }
+            b'B' => {
+                let n = self.csi_param(0, 1);
+                self.row = (self.row + n).min(self.rows.saturating_sub(1));
+            }
+            b'C' => {
+                let n = self.csi_param(0, 1);
+                self.col = (self.col + n).min(self.cols.saturating_sub(1));
+            }
+            b'D' => {
+                let n = self.csi_param(0, 1);
+                self.col = self.col.saturating_sub(n);
+            }
+            b'G' => {
+                let c = self.csi_param(0, 1).saturating_sub(1);
+                self.col = c.min(self.cols.saturating_sub(1));
+            }
+            _ => {}
+        }
     }
 
     fn scroll_up(&mut self) {
@@ -101,14 +239,46 @@ impl FbTextGrid {
 
     pub fn write_bytes(&mut self, bytes: &[u8], panic_color: bool) {
         for &b in bytes {
+            match self.esc_mode {
+                EscMode::Esc => {
+                    if b == b'[' {
+                        self.esc_mode = EscMode::Csi;
+                        self.csi_params = [0; 4];
+                        self.csi_count = 0;
+                        self.csi_cur = 0;
+                        self.csi_has_digit = false;
+                    } else {
+                        self.esc_mode = EscMode::Normal;
+                    }
+                    continue;
+                }
+                EscMode::Csi => {
+                    if b.is_ascii_digit() {
+                        self.csi_cur = self.csi_cur.saturating_mul(10).saturating_add((b - b'0') as u16);
+                        self.csi_has_digit = true;
+                    } else if b == b';' {
+                        if self.csi_count < self.csi_params.len() {
+                            self.csi_params[self.csi_count] = self.csi_cur;
+                            self.csi_count += 1;
+                        }
+                        self.csi_cur = 0;
+                        self.csi_has_digit = false;
+                    } else if (0x40..=0x7E).contains(&b) {
+                        self.exec_csi(b);
+                        self.esc_mode = EscMode::Normal;
+                    } else if !(0x20..=0x3F).contains(&b) {
+                        self.esc_mode = EscMode::Normal;
+                    }
+                    continue;
+                }
+                EscMode::Normal => {}
+            }
             match b {
+                0x1B => self.esc_mode = EscMode::Esc,
                 b'\n' => self.newline(),
                 b'\r' => self.col = 0,
                 0x08 => {
-                    if self.col > 0 {
-                        self.col -= 1;
-                        self.put_cell(self.col, self.row, b' ', false);
-                    }
+                    self.col = self.col.saturating_sub(1);
                 }
                 b'\t' => {
                     let next = ((self.col + 4) & !3).min(self.cols);
@@ -489,5 +659,32 @@ mod tests {
         let mut second = 0usize;
         g.flush_diff(|_, _, _, _| second += 1);
         assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn text_grid_ansi_clear_erase_line_and_cursor_motion() {
+        let mut g = FbTextGrid::const_empty();
+        g.reset(20, 4);
+        g.write_bytes(b"hello world\nsecond line", false);
+        assert_eq!(g.cursor(), (11, 1));
+
+        // Erase to end of line after moving left by 5 chars ("second" remains).
+        g.write_bytes(b"\x1b[5D\x1b[K", false);
+        assert_eq!(g.cursor(), (6, 1));
+        assert_eq!(g.cell_at(5, 1), b'd');
+        assert_eq!(g.cell_at(6, 1), b' ');
+        assert_eq!(g.cell_at(10, 1), b' ');
+
+        // Clear entire screen and home cursor (`clear` command sequence).
+        g.write_bytes(b"\x1b[2J\x1b[H", false);
+        assert_eq!(g.cursor(), (0, 0));
+        assert_eq!(g.cell_at(0, 0), b' ');
+        assert_eq!(g.cell_at(0, 1), b' ');
+
+        // Write after clear and verify differential flush clears prior cells.
+        g.write_bytes(b"prompt$ ", false);
+        assert_eq!(g.cursor(), (8, 0));
+        assert_eq!(g.cell_at(0, 0), b'p');
+        assert_eq!(g.cell_at(7, 0), b' ');
     }
 }

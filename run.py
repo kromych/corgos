@@ -99,6 +99,8 @@ APPS = [
     "umount",
     "reboot",
     "poweroff",
+    "clear",
+    "dmesg",
 ]
 
 ARCH_CONFIG = {
@@ -333,6 +335,7 @@ def assemble_images(
     test_resilience: bool = False,
     max_cpus: int | None = None,
     max_mem_mib: int | None = None,
+    console_log: bool = False,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -424,9 +427,10 @@ def assemble_images(
     tr_line = "test_resilience = true\n" if test_resilience else ""
     mc_line = f"max_cpus = {max_cpus}\n" if (max_cpus is not None and max_cpus > 0) else ""
     mm_line = f"max_mem_mib = {max_mem_mib}\n" if (max_mem_mib is not None and max_mem_mib > 0) else ""
+    cl_line = "console_log = true\n" if (console_log or autorun_test or test_resilience or gdb_wait) else ""
     (esp / cfg["boot_ini"]).write_text(
         f'revision = "{rev}"\nlog_device = {cfg["log_device"]}\nlog_level = info\n'
-        f"{wait_line}{nc_line}{pr_line}{tr_line}{mc_line}{mm_line}",
+        f"{wait_line}{nc_line}{pr_line}{tr_line}{mc_line}{mm_line}{cl_line}",
         encoding="utf-8",
     )
     return esp, ovmf, disk_img
@@ -462,6 +466,7 @@ def run_qemu(
     smp: int = NUM_PROC,
     max_cpus: int | None = None,
     max_mem_mib: int | None = None,
+    console_log: bool = False,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -479,6 +484,7 @@ def run_qemu(
         test_resilience=test_resilience,
         max_cpus=max_cpus,
         max_mem_mib=max_mem_mib,
+        console_log=console_log,
     )
 
     remote_kvm = kvm_host is not None
@@ -741,6 +747,7 @@ def main() -> int:
     parser.add_argument("--netconsole", type=str, default=None, help="Stream kernel/console logs over UDP to IP:PORT (e.g. 10.0.2.2:16666)")
     parser.add_argument("--panic-reboot", action="store_true", help="Reboot via hardware reset on kernel panic instead of exiting QEMU")
     parser.add_argument("--test-resilience", action="store_true", help="Run automated live daemon-crash + kernel-panic reboot resilience test")
+    parser.add_argument("--console-log", action="store_true", help="Mirror kernel/daemon logs to hardware console in addition to the dmesg ring")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
@@ -785,6 +792,7 @@ def main() -> int:
         smp=args.smp,
         max_cpus=args.max_cpus,
         max_mem_mib=args.max_mem_mib,
+        console_log=args.console_log,
     )
 
 

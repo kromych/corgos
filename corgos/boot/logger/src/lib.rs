@@ -66,6 +66,8 @@ pub struct BootLoaderConfig {
     pub max_cpus: Option<usize>,
     /// Optional cap on usable physical RAM handed to the kernel in MiB (`None` = unlimited).
     pub max_mem_mib: Option<usize>,
+    /// Mirror kernel and daemon logs to hardware serial/framebuffer in addition to the in-memory ring.
+    pub console_log: bool,
 }
 
 impl Default for BootLoaderConfig {
@@ -88,6 +90,7 @@ impl Default for BootLoaderConfig {
             netconsole_port: 6666,
             max_cpus: None,
             max_mem_mib: None,
+            console_log: false,
         }
     }
 }

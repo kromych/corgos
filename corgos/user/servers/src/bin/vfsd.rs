@@ -466,6 +466,20 @@ impl VfsState {
                     snap.sync_count,
                 ))
             }
+            "dmesg" => {
+                let mut cursor = 0u64;
+                let mut out = String::new();
+                let mut buf = [0u8; 4096];
+                while out.len() < 262_144 {
+                    match sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or(""));
+                        }
+                    }
+                }
+                Some(out)
+            }
             "nvme" => self.query_nvme_proc(),
             "usb" => self.query_usb_proc().or_else(|| {
                 self.proc_tables
@@ -1002,7 +1016,7 @@ impl VfsState {
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
                         "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
-                        "iostat", "blk",
+                        "iostat", "blk", "dmesg",
                     ];
                     if self.has_nvme_blk {
                         names.push("nvme");

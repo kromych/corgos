@@ -30,6 +30,7 @@ pub const BOOT_FLAG_TEST_HANG: u32 = 1 << 1;
 pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
 pub const BOOT_FLAG_PANIC_REBOOT: u32 = 1 << 3;
 pub const BOOT_FLAG_TEST_RESILIENCE: u32 = 1 << 4;
+pub const BOOT_FLAG_CONSOLE_LOG: u32 = 1 << 5;
 
 pub const MAX_BOOT_MEM_REGIONS: usize = 256;
 

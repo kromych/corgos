@@ -26,8 +26,8 @@ mod wdat;
 use core::sync::atomic::{AtomicBool, Ordering};
 use corgos_abi::acpi::{self, AcpiPlatformInfo};
 use corgos_abi::boot::{
-    BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_GDB_WAIT, BOOT_FLAG_TEST_PANIC,
-    MAX_BOOT_MEM_REGIONS,
+    BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT,
+    BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, MAX_BOOT_MEM_REGIONS,
 };
 use corgos_abi::vm::phys_to_hhdm;
 use spin::Mutex;
@@ -112,7 +112,10 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     assert!(boot_info.validate(), "Invalid BootInfo magic/version");
 
     arch::init_bsp_early();
-    console::init(boot_info.serial_kind, boot_info.serial_base);
+    let console_echo = (boot_info.boot_flags
+        & (BOOT_FLAG_CONSOLE_LOG | BOOT_FLAG_GDB_WAIT | BOOT_FLAG_TEST_RESILIENCE))
+        != 0;
+    console::init(boot_info.serial_kind, boot_info.serial_base, console_echo);
     fbcon::init(&boot_info);
     kprintln!(
         "\n=== CorgOS Upper-Half Microkernel ({}) ===",

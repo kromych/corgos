@@ -36,7 +36,11 @@ pub fn timer_ppi_intid() -> u32 {
 }
 
 pub fn monotonic_ns() -> u64 {
-    let delta = read_cntpct().saturating_sub(BOOT_CNT.load(Ordering::Relaxed));
+    let boot = BOOT_CNT.load(Ordering::Relaxed);
+    if boot == 0 {
+        return 0;
+    }
+    let delta = read_cntpct().saturating_sub(boot);
     let freq = CNT_FREQ.load(Ordering::Relaxed).max(1);
     ((delta as u128 * 1_000_000_000u128) / freq as u128) as u64
 }

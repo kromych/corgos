@@ -15,31 +15,86 @@ use spin::Mutex;
 static SERIAL_KIND: AtomicU32 = AtomicU32::new(0);
 static SERIAL_BASE: AtomicU64 = AtomicU64::new(0);
 static SERIAL_HANDED_OFF: AtomicBool = AtomicBool::new(false);
+static CONSOLE_ECHO: AtomicBool = AtomicBool::new(false);
 static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
 static CONSOLE_LOG_NOTIF: AtomicU64 = AtomicU64::new(0);
 static SIGNALING_LOG_NOTIF: AtomicBool = AtomicBool::new(false);
 
-const CONSOLE_RING_CAP: usize = 65536;
+const CONSOLE_RING_CAP: usize = 262_144;
 
 struct ConsoleRing {
     buf: [u8; CONSOLE_RING_CAP],
     write_pos: u64,
+    cleared_pos: u64,
+    at_line_start: bool,
 }
 
 static CONSOLE_RING: Mutex<ConsoleRing> = Mutex::new(ConsoleRing {
     buf: [0; CONSOLE_RING_CAP],
     write_pos: 0,
+    cleared_pos: 0,
+    at_line_start: true,
 });
 
-fn append_ring(bytes: &[u8]) {
+fn push_ring_raw(ring: &mut ConsoleRing, bytes: &[u8]) {
+    for &b in bytes {
+        let idx = (ring.write_pos as usize) & (CONSOLE_RING_CAP - 1);
+        ring.buf[idx] = b;
+        ring.write_pos = ring.write_pos.wrapping_add(1);
+    }
+}
+
+fn format_uptime_prefix(ns: u64, out: &mut [u8; 16]) -> usize {
+    let secs = (ns / 1_000_000_000) % 100_000;
+    let usec = (ns % 1_000_000_000) / 1_000;
+    out[0] = b'[';
+    let mut s = secs;
+    for i in (1..6).rev() {
+        out[i] = if s > 0 || i == 5 {
+            b'0' + (s % 10) as u8
+        } else {
+            b' '
+        };
+        s /= 10;
+    }
+    out[6] = b'.';
+    let mut u = usec;
+    for i in (7..13).rev() {
+        out[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    out[13] = b']';
+    out[14] = b' ';
+    15
+}
+
+fn append_ring(bytes: &[u8], with_timestamp: bool) {
     if bytes.is_empty() {
         return;
     }
     if let Some(mut ring) = CONSOLE_RING.try_lock() {
+        let mut ts_buf = [0u8; 16];
+        let ts_len = if with_timestamp {
+            format_uptime_prefix(crate::arch::monotonic_ns(), &mut ts_buf)
+        } else {
+            0
+        };
         for &b in bytes {
-            let idx = (ring.write_pos as usize) & (CONSOLE_RING_CAP - 1);
-            ring.buf[idx] = b;
-            ring.write_pos = ring.write_pos.wrapping_add(1);
+            if b == b'\r' {
+                continue;
+            }
+            if b == b'\n' {
+                push_ring_raw(&mut ring, b"\n");
+                ring.at_line_start = true;
+                continue;
+            }
+            if ring.at_line_start {
+                if ts_len > 0 {
+                    push_ring_raw(&mut ring, &ts_buf[..ts_len]);
+                }
+                ring.at_line_start = false;
+            }
+            push_ring_raw(&mut ring, &[b]);
         }
     }
 }
@@ -70,6 +125,17 @@ pub fn bind_log_notif(notif_obj_id: u64) {
     }
 }
 
+/// Clear the visible kernel log ring for subsequent `dmesg` reads without disrupting
+/// monotonic cursors held by streaming consumers such as `netconsole`.
+pub fn clear_log() {
+    let irq = crate::arch::irq_save_disable();
+    let mut ring = CONSOLE_RING.lock();
+    ring.cleared_pos = ring.write_pos;
+    ring.at_line_start = true;
+    drop(ring);
+    crate::arch::irq_restore(irq);
+}
+
 /// Copy unread bytes from `CONSOLE_RING` starting at monotonic `cursor` into `dst`.
 /// Returns `(copied_bytes, next_cursor)`. If the reader fell behind by more than `CONSOLE_RING_CAP`,
 /// advances `cursor` to the oldest retained byte.
@@ -77,7 +143,9 @@ pub fn read_log(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
     let irq = crate::arch::irq_save_disable();
     let ring = CONSOLE_RING.lock();
     let wpos = ring.write_pos;
-    let oldest = wpos.saturating_sub(CONSOLE_RING_CAP as u64);
+    let oldest = wpos
+        .saturating_sub(CONSOLE_RING_CAP as u64)
+        .max(ring.cleared_pos);
     let mut cur = cursor.max(oldest).min(wpos);
     let avail = (wpos - cur) as usize;
     let take = avail.min(dst.len());
@@ -98,7 +166,9 @@ pub fn read_log_nonblocking(cursor: u64, dst: &mut [u8]) -> (usize, u64) {
         return (0, cursor);
     };
     let wpos = ring.write_pos;
-    let oldest = wpos.saturating_sub(CONSOLE_RING_CAP as u64);
+    let oldest = wpos
+        .saturating_sub(CONSOLE_RING_CAP as u64)
+        .max(ring.cleared_pos);
     let mut cur = cursor.max(oldest).min(wpos);
     let avail = (wpos - cur) as usize;
     let take = avail.min(dst.len());
@@ -124,10 +194,24 @@ pub fn read_tail_nonblocking(dst: &mut [u8]) -> usize {
     avail
 }
 
-pub fn init(kind: u32, base: u64) {
+pub fn init(kind: u32, base: u64, echo_to_console: bool) {
     SERIAL_KIND.store(kind, Ordering::Release);
     SERIAL_BASE.store(base, Ordering::Release);
     SERIAL_HANDED_OFF.store(false, Ordering::Release);
+    CONSOLE_ECHO.store(echo_to_console, Ordering::Release);
+}
+
+/// Write interactive TTY bytes directly to the UEFI GOP framebuffer console without
+/// appending them into the kernel `dmesg` log ring or being muted by ring-only logging.
+pub fn write_tty_fb(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    crate::fbcon::write_bytes(bytes);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
 }
 
 #[allow(dead_code)]
@@ -277,7 +361,10 @@ pub fn try_read_raw_byte() -> Option<u8> {
 }
 
 fn write_bytes_unlocked(bytes: &[u8]) {
-    append_ring(bytes);
+    append_ring(bytes, true);
+    if !CONSOLE_ECHO.load(Ordering::Relaxed) {
+        return;
+    }
     crate::fbcon::write_bytes(bytes);
     let kind = SERIAL_KIND.load(Ordering::Acquire);
     #[cfg(target_arch = "x86_64")]
@@ -307,7 +394,7 @@ pub fn write_bytes(bytes: &[u8]) {
 
 /// Lock-free emergency panic write (never deadlocks even if panic occurred inside console lock).
 pub fn write_panic_str(s: &str) {
-    append_ring(s.as_bytes());
+    append_ring(s.as_bytes(), false);
     crate::fbcon::write_panic_str(s);
     let kind = SERIAL_KIND.load(Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]

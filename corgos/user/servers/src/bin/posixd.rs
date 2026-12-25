@@ -635,6 +635,32 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             );
             reply.words[0] = if is_tty { 1 } else { 0 };
         }
+        x if x == PosixOp::SerialSetMode as u64 => {
+            let fd = msg.words[0] as usize;
+            let tty_opt = match st
+                .procs
+                .get(&pid)
+                .and_then(|p| p.fds.get(fd))
+                .and_then(|s| s.as_ref())
+            {
+                Some(FdKind::SerialTty(tty)) => Some(*tty),
+                _ => None,
+            };
+            if let Some(tty) = tty_opt {
+                let mut req = IpcMsg {
+                    tag: PosixOp::SerialSetMode as u64,
+                    ..IpcMsg::default()
+                };
+                req.words[0] = msg.words[1];
+                req.words[1] = msg.words[2];
+                reply.words[0] = match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
+                    Ok(r) => r.words[0],
+                    Err(_) => (-EIO as i64) as u64,
+                };
+            } else {
+                reply.words[0] = (-corgos_abi::posix::ENOTTY as i64) as u64;
+            }
+        }
         x if x == PosixOp::Socket as u64 => {
             let sock_type = msg.words[1] as i32;
             let proto = if sock_type == SOCK_DGRAM {
