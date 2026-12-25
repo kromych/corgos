@@ -15,6 +15,7 @@ extern crate alloc;
 
 use alloc::string::String;
 
+pub mod ath10k;
 pub mod crypto;
 pub mod ieee80211;
 pub mod iwl7265_fw;

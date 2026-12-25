@@ -33,8 +33,8 @@ use corgos_servers::{
     ServerBootConfig, SERVER_CFG_MAGIC, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_HW_IRQ, SLOT_HW_REG,
     SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
     SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM,
-    SLOT_NIC2_TX_NOTIF, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP,
-    SLOT_VFS_EP, SLOT_WAKE_NOTIF,
+    SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
+    SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
     self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
@@ -793,9 +793,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 2b. Demand-load `nvmed` when a PCIe NVMe controller is present (read-only probe unless
-    //     a GPT `CorgOS-Scratch` partition exists).
+    //     a GPT `CorgOS-Scratch` partition exists). Registered ahead of `Vfs` so `vfsd` can
+    //     mount `CorgOS-Scratch` and serve `/dev/nvme0n1` + live `/proc/nvme` telemetry.
+    let mut nvme_blk_ep: CapId = 0;
     if let Some(nd) = hw.nvme_dev {
-        let nvme_cpu = 2 % n_cpus;
+        let nvme_cpu = 1 % n_cpus;
         let nbva = hw.bus_va(nd.bus);
         let msix_ok = setup_x64_msix_pci(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
         let msi_ok = !msix_ok && setup_x64_msi(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
@@ -816,8 +818,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint nvme irq");
         let nvme_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("nvme ep");
-        let vfs_nvme =
-            sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs nvme send");
         let nvme_cfg = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
@@ -832,7 +832,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             DaemonSpec {
                 id: DaemonId::Nvme,
                 name: "nvmed",
-                deps_mask: DaemonId::Vfs.bit(),
+                deps_mask: 0,
                 policy: RESTART_POLICY,
                 cascade_on_restart: false,
             },
@@ -844,13 +844,13 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                     (nvme_ep, SLOT_SVC_EP),
                     (mmio, SLOT_HW_REG),
                     (ic, SLOT_HW_IRQ),
-                    (vfs_nvme, SLOT_VFS_EP),
                 ],
                 has_ramdisk: false,
                 aspace_cap: 0,
                 tid: 0,
             },
         );
+        nvme_blk_ep = nvme_ep;
     }
 
     // 3. Register optional demand-loaded hardware drivers (`rtl8168d`, `iwlwifid`, `xhcid`).
@@ -953,7 +953,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         if let Some(wd) = hw.iwl7265_dev {
             if wd.bar_phys[0] != 0 {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
-                let wifi_cpu = 3 % n_cpus;
+                let wifi_cpu = if n_cpus >= 5 { 4 } else { 3 % n_cpus };
                 let msi_ok =
                     setup_x64_msi(hw.bus_va(wd.bus), &wd, MSI_IRQ_WIFI, hw.hw_lapic(wifi_cpu));
                 let irq = if msi_ok { MSI_IRQ_WIFI } else { wd.irq_line as u32 };
@@ -1008,6 +1008,82 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 nic1_caps = (shm, rx_wait, tx_sig);
                 net_cfg.hw_present |= 4;
                 net_deps |= DaemonId::IwlWifi.bit();
+            }
+        } else if let Some(qd) = hw.qca6174_dev {
+            if qd.bar_phys[0] != 0 {
+                let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
+                let wifi_cpu = if n_cpus >= 5 { 4 } else { 3 % n_cpus };
+                let qbva = hw.bus_va(qd.bus);
+                if qbva != 0 {
+                    let mut rel = qd;
+                    rel.bus = 0;
+                    // SAFETY: `qbva` maps the 1 MiB PCIe ECAM window for `qd.bus`.
+                    unsafe { pci::disable_pci_aspm(qbva, &rel) };
+                }
+                let msi_ok = setup_x64_msi(qbva, &qd, MSI_IRQ_WIFI, hw.hw_lapic(wifi_cpu));
+                let irq = if msi_ok {
+                    MSI_IRQ_WIFI
+                } else {
+                    if qbva != 0 {
+                        let mut rel = qd;
+                        rel.bus = 0;
+                        // SAFETY: `qbva` maps the 1 MiB PCIe ECAM window for `qd.bus`.
+                        unsafe { pci::enable_pci_bus_master(qbva, &rel) };
+                    }
+                    qd.irq_line as u32
+                };
+                let bar0 = align_down(qd.bar_phys[0], PAGE_SIZE as u64);
+                let bar_size = 2 * 1024 * 1024u64;
+                let mmio = sys::cap_create(
+                    CapKind::MmioRegion,
+                    CAP_ROOT_CPU_CONTROL as u64,
+                    bar0,
+                    bar_size,
+                )
+                .expect("mint qca6174 bar0");
+                let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+                    .expect("mint qca6174 irq");
+                let vfs_wifi = sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0)
+                    .expect("vfs ath10k send");
+                let wifi_cfg = ServerBootConfig {
+                    magic: SERVER_CFG_MAGIC,
+                    irq_num: irq,
+                    target_cpu: wifi_cpu,
+                    hw_present: 1,
+                    bar_phys: bar0,
+                    bar_size,
+                    use_msix: if msi_ok { 1 } else { 0 },
+                    ..Default::default()
+                };
+                // `ath10kd` reads `/etc/wifi.conf`, `firmware-6.bin`, and `board-2.bin` from `vfsd`.
+                sup.register(
+                    DaemonSpec {
+                        id: DaemonId::Ath10k,
+                        name: "ath10kd",
+                        deps_mask: DaemonId::Vfs.bit(),
+                        policy: RESTART_POLICY,
+                        cascade_on_restart: false,
+                    },
+                    DaemonRuntime {
+                        id: DaemonId::Ath10k,
+                        binary: "ath10kd",
+                        cfg: wifi_cfg,
+                        caps: vec![
+                            (mmio, SLOT_HW_REG),
+                            (ic, SLOT_HW_IRQ),
+                            (vfs_wifi, SLOT_VFS_EP),
+                            (shm, SLOT_NIC0_SHM),
+                            (rx_sig, SLOT_NIC0_RX_NOTIF),
+                            (tx_wait, SLOT_NIC0_TX_NOTIF),
+                        ],
+                        has_ramdisk: false,
+                        aspace_cap: 0,
+                        tid: 0,
+                    },
+                );
+                nic1_caps = (shm, rx_wait, tx_sig);
+                net_cfg.hw_present |= 4;
+                net_deps |= DaemonId::Ath10k.bit();
             }
         }
     }
@@ -1085,12 +1161,12 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         net_deps |= DaemonId::Xhci.bit();
     }
 
-    // 4. Register `Vfs` — depends strictly on `PrimaryBlk` (and `Xhci` if present for USB rootfs).
+    // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
     let vfs_cpu = 3 % n_cpus;
     let vfs_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: vfs_cpu,
-        hw_present: if usb_blk_ep != 0 { 1 } else { 0 },
+        hw_present: (if usb_blk_ep != 0 { 1 } else { 0 }) | (if nvme_blk_ep != 0 { 2 } else { 0 }),
         ..Default::default()
     };
     let blk_send =
@@ -1100,9 +1176,17 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     } else {
         0
     };
+    let nvme_blk_send = if nvme_blk_ep != 0 {
+        sys::cap_derive(nvme_blk_ep, CapRights::SEND | CapRights::GRANT, 0).expect("nvme blk send")
+    } else {
+        0
+    };
     let mut vfs_deps = DaemonId::PrimaryBlk.bit();
     if usb_blk_ep != 0 {
         vfs_deps |= DaemonId::Xhci.bit();
+    }
+    if nvme_blk_ep != 0 {
+        vfs_deps |= DaemonId::Nvme.bit();
     }
     sup.register(
         DaemonSpec {
@@ -1120,6 +1204,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (vfs_ep, SLOT_SVC_EP),
                 (blk_send, SLOT_BLK_EP),
                 (usb_blk_send, SLOT_USB_BLK_EP),
+                (nvme_blk_send, SLOT_NVME_EP),
                 (CAP_PERF_READER, CAP_PERF_READER),
             ],
             has_ramdisk: false,
@@ -1189,9 +1274,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut posix_deps = DaemonId::Serial0.bit() | DaemonId::Vfs.bit() | DaemonId::Net.bit();
     if serial1_ep.is_some() {
         posix_deps |= DaemonId::Serial1.bit();
-    }
-    if hw.nvme_dev.is_some() {
-        posix_deps |= DaemonId::Nvme.bit();
     }
     sup.register(
         DaemonSpec {

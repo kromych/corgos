@@ -654,6 +654,50 @@ pub unsafe fn enable_pci_bus_master(ecam_va: u64, dev: &DiscoveredPciDev) {
     }
 }
 
+/// Disable PCIe ASPM (`LnkCtl` bits `[1:0]`) and clear PCI `RETRY_TIMEOUT` (`0x41`) for `dev`.
+///
+/// Required before resetting QCA6174 controllers so PCIe L1 power-saving transitions do not
+/// stall BAR0 register accesses or Copy Engine DMA during firmware bootstrap.
+///
+/// # Safety
+/// `ecam_va` must map the PCIe ECAM configuration space covering `(dev.bus, dev.dev, dev.func)`.
+pub unsafe fn disable_pci_aspm(ecam_va: u64, dev: &DiscoveredPciDev) {
+    // SAFETY: Caller guarantees `ecam_va` covers `dev`'s 256-byte legacy PCI config space.
+    unsafe {
+        // Clear vendor `RETRY_TIMEOUT` byte (`0x41`) inside dword `0x40` if non-zero.
+        let r40 = cfg_read32(ecam_va, dev.bus, dev.dev, dev.func, 0x40);
+        if (r40 & 0x0000_FF00) != 0 {
+            cfg_write32(ecam_va, dev.bus, dev.dev, dev.func, 0x40, r40 & 0xFFFF_00FF);
+        }
+        // Walk PCI capability list to locate PCI Express Capability (`0x10`) and clear ASPM bits `[1:0]`.
+        let status = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x06);
+        if (status & (1 << 4)) != 0 {
+            let mut ptr = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, 0x34) & !0x3;
+            let mut hops = 0u8;
+            while ptr != 0 && hops < 48 {
+                hops += 1;
+                let cap_id = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16);
+                let next = cfg_read8(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16 + 1) & !0x3;
+                if cap_id == 0x10 {
+                    let lnkctl = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, ptr as u16 + 0x10);
+                    if (lnkctl & 0x0003) != 0 {
+                        cfg_write16(
+                            ecam_va,
+                            dev.bus,
+                            dev.dev,
+                            dev.func,
+                            ptr as u16 + 0x10,
+                            lnkctl & !0x0003,
+                        );
+                    }
+                    break;
+                }
+                ptr = next;
+            }
+        }
+    }
+}
+
 /// Enable single-vector x86_64 PCI MSI-X (entry 0) for a generic [`DiscoveredPciDev`],
 /// targeting Local APIC `dest_lapic_id` and IDT vector `vector`.
 ///

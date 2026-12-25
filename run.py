@@ -50,6 +50,7 @@ SERVERS = [
     "nvmed",
     "rtl8168d",
     "iwlwifid",
+    "ath10kd",
     "xhcid",
     "netd",
     "vfsd",

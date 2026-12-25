@@ -35,6 +35,13 @@ pub struct ScannedBss {
     pub capability: u16,
     pub has_rsn_wpa2: bool,
     pub has_ht: bool,
+    pub ht_sec_chan_offset: u8,
+    pub has_vht: bool,
+    pub vht_caps: u32,
+    pub vht_rx_mcs_map: u16,
+    pub vht_tx_mcs_map: u16,
+    pub vht_chan_width: u8,
+    pub vht_center_seg0: u8,
     pub rsn_ie: Vec<u8>,
 }
 
@@ -89,6 +96,13 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
     let mut channel = rx_channel_hint;
     let mut has_rsn_wpa2 = false;
     let mut has_ht = false;
+    let mut ht_sec_chan_offset = 0u8;
+    let mut has_vht = false;
+    let mut vht_caps = 0u32;
+    let mut vht_rx_mcs_map = 0u16;
+    let mut vht_tx_mcs_map = 0u16;
+    let mut vht_chan_width = 0u8;
+    let mut vht_center_seg0 = 0u8;
     let mut rsn_ie = Vec::new();
 
     let mut off = 36usize;
@@ -115,6 +129,20 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
             61 if len >= 1 => {
                 has_ht = true;
                 channel = body[0]; // HT Operation (primary channel for 2.4/5 GHz)
+                if len >= 2 {
+                    ht_sec_chan_offset = body[1] & 0x03; // 0=none, 1=above, 3=below
+                }
+            }
+            191 if len >= 12 => {
+                has_vht = true; // VHT Capabilities (IEEE 802.11ac)
+                vht_caps = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                vht_rx_mcs_map = u16::from_le_bytes([body[4], body[5]]);
+                vht_tx_mcs_map = u16::from_le_bytes([body[8], body[9]]);
+            }
+            192 if len >= 3 => {
+                has_vht = true; // VHT Operation (IEEE 802.11ac)
+                vht_chan_width = body[0];
+                vht_center_seg0 = body[1];
             }
             48 if len >= 8 => {
                 has_rsn_wpa2 = true;
@@ -136,6 +164,13 @@ pub fn parse_beacon_or_probe_resp(frame: &[u8], rx_channel_hint: u8) -> Option<S
         capability,
         has_rsn_wpa2,
         has_ht,
+        ht_sec_chan_offset,
+        has_vht,
+        vht_caps,
+        vht_rx_mcs_map,
+        vht_tx_mcs_map,
+        vht_chan_width,
+        vht_center_seg0,
         rsn_ie,
     })
 }
@@ -195,10 +230,11 @@ pub fn parse_auth_resp(frame: &[u8], our_mac: [u8; 6], bssid: [u8; 6]) -> Option
 }
 
 /// Build an 802.11 Association Request carrying SSID, rates, WPA2-PSK CCMP RSN IE,
-/// and (when `enable_ht` is true) 802.11n HT Capabilities (Tag 45, 20 MHz, Short GI,
-/// 1x1 or 2x2 MIMO MCS 0..15) plus WMM Information Element (Tag 221).
+/// optional 802.11n HT Capabilities (20 MHz or 40 MHz, 1x1 or 2x2 MIMO), optional
+/// 802.11ac VHT Capabilities (Tag 191, 80 MHz, Short GI, LDPC, STBC, 1x1 or 2x2 MCS 0..9),
+/// and WMM Information Element (Tag 221).
 #[allow(clippy::too_many_arguments)]
-pub fn build_assoc_req_ht(
+pub fn build_assoc_req_vht(
     src_mac: [u8; 6],
     bssid: [u8; 6],
     ssid: &str,
@@ -206,9 +242,12 @@ pub fn build_assoc_req_ht(
     is_5ghz: bool,
     include_rsn: bool,
     enable_ht: bool,
+    enable_40mhz: bool,
+    enable_vht: bool,
     mimo_2x2: bool,
+    vht_cap_info: u32,
 ) -> Vec<u8> {
-    let mut f = Vec::with_capacity(144);
+    let mut f = Vec::with_capacity(176);
     f.extend_from_slice(&[0x00, 0x00, 0x3A, 0x01]); // AssocReq
     f.extend_from_slice(&bssid); // DA
     f.extend_from_slice(&src_mac); // SA
@@ -235,21 +274,63 @@ pub fn build_assoc_req_ht(
     }
     if enable_ht {
         // Tag 45: HT Capabilities (26 bytes):
-        // CapInfo = 0x016D (LDPC | SMPS_DISABLED(3<<2) | SHORT_GI_20(1<<5) | TX_STBC(1<<7) | RX_STBC_1(1<<8))
-        // AMPDU params = 0x17 (max RX AMPDU 65535 B, min spacing 4 us)
-        // MCS set = MCS 0..7 (0xFF), plus MCS 8..15 (0xFF) when 2x2 MIMO chains are active.
+        // 20 MHz CapInfo = 0x01AD (LDPC | SMPS_DISABLED | SGI20 | TX_STBC | RX_STBC_1)
+        // 40 MHz CapInfo = 0x01EF (adds 40 MHz channel width bit 1 and SGI40 bit 6).
+        let ht_cap_info: u16 = if enable_40mhz { 0x01EF } else { 0x01AD };
         let mut ht = [0u8; 28];
         ht[0] = 45;
         ht[1] = 26;
-        ht[2..4].copy_from_slice(&0x016Du16.to_le_bytes());
-        ht[4] = 0x17;
+        ht[2..4].copy_from_slice(&ht_cap_info.to_le_bytes());
+        ht[4] = 0x17; // Max RX A-MPDU 65535 B, min spacing 4 us
         ht[5] = 0xFF; // RX MCS 0..7
         ht[6] = if mimo_2x2 { 0xFF } else { 0x00 }; // RX MCS 8..15
         f.extend_from_slice(&ht);
-        // Tag 221: WMM/WME Information Element (required by 802.11n APs to activate HT rates).
+        if enable_vht {
+            // Tag 191: VHT Capabilities (12 bytes: 4-byte cap_info + 8-byte MCS map).
+            let mcs_map: u16 = if mimo_2x2 { 0xFFFA } else { 0xFFFE };
+            let mut vht = [0u8; 14];
+            vht[0] = 191;
+            vht[1] = 12;
+            vht[2..6].copy_from_slice(&vht_cap_info.to_le_bytes());
+            vht[6..8].copy_from_slice(&mcs_map.to_le_bytes());
+            vht[8..10].copy_from_slice(&0u16.to_le_bytes());
+            vht[10..12].copy_from_slice(&mcs_map.to_le_bytes());
+            vht[12..14].copy_from_slice(&0u16.to_le_bytes());
+            f.extend_from_slice(&vht);
+        }
+        // Tag 221: WMM/WME Information Element (required by 802.11n/ac APs to activate HT/VHT rates).
         f.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00]);
     }
     f
+}
+
+/// Build an 802.11 Association Request carrying SSID, rates, WPA2-PSK CCMP RSN IE,
+/// and (when `enable_ht` is true) 802.11n HT Capabilities (Tag 45, 20 MHz, Short GI,
+/// 1x1 or 2x2 MIMO MCS 0..15) plus WMM Information Element (Tag 221).
+#[allow(clippy::too_many_arguments)]
+pub fn build_assoc_req_ht(
+    src_mac: [u8; 6],
+    bssid: [u8; 6],
+    ssid: &str,
+    seq: u16,
+    is_5ghz: bool,
+    include_rsn: bool,
+    enable_ht: bool,
+    mimo_2x2: bool,
+) -> Vec<u8> {
+    build_assoc_req_vht(
+        src_mac,
+        bssid,
+        ssid,
+        seq,
+        is_5ghz,
+        include_rsn,
+        enable_ht,
+        false,
+        false,
+        mimo_2x2,
+        0,
+    )
 }
 
 /// Build an 802.11 Association Request carrying SSID, rates, and WPA2-PSK CCMP RSN IE.
@@ -1231,5 +1312,48 @@ mod tests {
         assert_eq!(auth.len(), 30);
         let assoc = build_assoc_req(sta, bssid, "TestAP", 2, false, true);
         assert!(assoc.len() > 60);
+
+        // Verify 5 GHz VHT80 Beacon IE parsing (Tag 61 HT Op + Tag 191 VHT Caps + Tag 192 VHT Op).
+        let mut bcn5 = vec![0u8; 36];
+        bcn5[0] = 0x80;
+        bcn5[4..10].copy_from_slice(&[0xFF; 6]);
+        bcn5[10..16].copy_from_slice(&bssid);
+        bcn5[16..22].copy_from_slice(&bssid);
+        bcn5[32..34].copy_from_slice(&100u16.to_le_bytes());
+        bcn5[34..36].copy_from_slice(&0x0431u16.to_le_bytes());
+        bcn5.extend_from_slice(&[0, 6, b'T', b'e', b's', b't', b'5', b'G']);
+        bcn5.extend_from_slice(&[61, 22, 153, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut vht_cap = [0u8; 14];
+        vht_cap[0] = 191;
+        vht_cap[1] = 12;
+        vht_cap[2..6].copy_from_slice(&0x0380_01B2u32.to_le_bytes());
+        vht_cap[6..8].copy_from_slice(&0xFFFAu16.to_le_bytes());
+        vht_cap[10..12].copy_from_slice(&0xFFFAu16.to_le_bytes());
+        bcn5.extend_from_slice(&vht_cap);
+        bcn5.extend_from_slice(&[192, 5, 1, 155, 0, 0xFC, 0xFF]); // 80 MHz, center seg0 = ch 155 (5775 MHz)
+
+        let p5 = parse_beacon_or_probe_resp(&bcn5, 153).expect("5g beacon");
+        assert_eq!(p5.channel, 153);
+        assert!(p5.has_ht);
+        assert_eq!(p5.ht_sec_chan_offset, 3);
+        assert!(p5.has_vht);
+        assert_eq!(p5.vht_chan_width, 1);
+        assert_eq!(p5.vht_center_seg0, 155);
+        assert_eq!(p5.vht_rx_mcs_map, 0xFFFA);
+
+        let assoc_vht = build_assoc_req_vht(
+            sta,
+            bssid,
+            "Test5G",
+            3,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            0x0380_01B2,
+        );
+        assert!(assoc_vht.windows(2).any(|w| w == [191, 12]));
     }
 }

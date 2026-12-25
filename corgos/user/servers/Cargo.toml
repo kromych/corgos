@@ -37,6 +37,10 @@ name = "iwlwifid"
 path = "src/bin/iwlwifid.rs"
 
 [[bin]]
+name = "ath10kd"
+path = "src/bin/ath10kd.rs"
+
+[[bin]]
 name = "xhcid"
 path = "src/bin/xhcid.rs"
 

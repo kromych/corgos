@@ -52,6 +52,8 @@ pub const SLOT_NIC2_TX_NOTIF: CapId = 30;
 pub const SLOT_USB_BLK_EP: CapId = 31;
 /// Badged Notification capability signaled by each daemon once initialization completes.
 pub const SLOT_READY_NOTIF: CapId = 32;
+/// Block IPC endpoint for PCIe NVMe storage (`vfsd` -> `nvmed`).
+pub const SLOT_NVME_EP: CapId = 33;
 
 /// Notify root `/init` that this daemon finished startup and is ready to serve dependents.
 pub fn signal_daemon_ready() {
