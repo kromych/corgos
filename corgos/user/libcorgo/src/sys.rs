@@ -523,6 +523,54 @@ pub fn personality_bind(aspace: CapId, ep: CapId, badge: u64) -> Result<(), SysE
     Ok(())
 }
 
+/// Bind a fault notification endpoint onto `aspace` without diverting native CorgOS syscalls.
+pub fn fault_bind(aspace: CapId, ep: CapId, badge: u64) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_PERSONALITY_BIND,
+        aspace as u64,
+        ep as u64,
+        badge,
+        1,
+        0,
+    ))?;
+    Ok(())
+}
+
+/// Read the captured (or live-thread fallback) register/fault snapshot for `aspace`.
+pub fn aspace_inspect_regs(
+    aspace: CapId,
+) -> Result<corgos_abi::crash::FaultCoreSnapshot, SysError> {
+    let mut snap = corgos_abi::crash::FaultCoreSnapshot::default();
+    SysError::from_raw(raw_syscall(
+        SYS_ASPACE_INSPECT,
+        aspace as u64,
+        INSPECT_OP_FAULT_REGS,
+        &mut snap as *mut corgos_abi::crash::FaultCoreSnapshot as u64,
+        0,
+        0,
+    ))?;
+    Ok(snap)
+}
+
+/// Collect coalesced user virtual memory regions from `aspace` into `dst`, returning the count.
+pub fn aspace_inspect_regions(
+    aspace: CapId,
+    dst: &mut [corgos_abi::crash::VmMapRegion],
+) -> Result<usize, SysError> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let n = SysError::from_raw(raw_syscall(
+        SYS_ASPACE_INSPECT,
+        aspace as u64,
+        INSPECT_OP_VM_REGIONS,
+        dst.as_mut_ptr() as u64,
+        dst.len() as u64,
+        0,
+    ))?;
+    Ok(n as usize)
+}
+
 pub fn aspace_set_tls(aspace: CapId, tls: u64) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(SYS_ASPACE_SET_TLS, aspace as u64, tls, 0, 0, 0))?;
     Ok(())
@@ -664,7 +712,7 @@ pub fn console_log_clear(auth_cap: CapId) -> Result<(), SysError> {
 pub fn fb_console_write_vt(auth_cap: CapId, vt: u8, data: &[u8]) -> Result<usize, SysError> {
     let mut off = 0usize;
     while off < data.len() {
-        let chunk = (data.len() - off).min(512);
+        let chunk = (data.len() - off).min(4096);
         let n = SysError::from_raw(raw_syscall(
             SYS_CONSOLE_LOG,
             auth_cap as u64,
@@ -746,6 +794,19 @@ pub fn fb_console_reconfigure(
         sr,
     ))?;
     Ok(())
+}
+
+/// Adjust kernel framebuffer console scale (`0`=auto, `1..=4`=1x..4x, `10`=+1, `11`=-1).
+pub fn fb_console_set_scale(auth_cap: CapId, op: u64) -> Result<usize, SysError> {
+    let s = SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        8,
+        op,
+        0,
+        0,
+    ))?;
+    Ok(s as usize)
 }
 
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {

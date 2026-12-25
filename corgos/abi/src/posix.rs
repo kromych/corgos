@@ -35,7 +35,11 @@ pub const POLLNVAL: i16 = 0x0020;
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGILL: i32 = 4;
+pub const SIGTRAP: i32 = 5;
 pub const SIGABRT: i32 = 6;
+pub const SIGBUS: i32 = 7;
+pub const SIGFPE: i32 = 8;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
 pub const SIGSEGV: i32 = 11;
@@ -45,13 +49,18 @@ pub const SIGALRM: i32 = 14;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
 pub const SIGXCPU: i32 = 24;
+pub const SIGSYS: i32 = 31;
 
 /// Named POSIX signals supported by `kill` and `jail kill`.
 pub const NAMED_SIGNALS: &[(i32, &str)] = &[
     (SIGHUP, "HUP"),
     (SIGINT, "INT"),
     (SIGQUIT, "QUIT"),
+    (SIGILL, "ILL"),
+    (SIGTRAP, "TRAP"),
     (SIGABRT, "ABRT"),
+    (SIGBUS, "BUS"),
+    (SIGFPE, "FPE"),
     (SIGKILL, "KILL"),
     (SIGUSR1, "USR1"),
     (SIGSEGV, "SEGV"),
@@ -61,7 +70,16 @@ pub const NAMED_SIGNALS: &[(i32, &str)] = &[
     (SIGTERM, "TERM"),
     (SIGCHLD, "CHLD"),
     (SIGXCPU, "XCPU"),
+    (SIGSYS, "SYS"),
 ];
+
+/// Return true if POSIX default disposition for `sig` generates an ELF64 core dump.
+pub const fn signal_dumps_core(sig: i32) -> bool {
+    matches!(
+        sig,
+        SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGSYS
+    )
+}
 
 /// Parse a numeric signal (`0..=64`) or case-insensitive signal name with or without a `SIG` prefix.
 pub fn parse_signal(spec: &str) -> Option<i32> {

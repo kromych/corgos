@@ -73,19 +73,51 @@ extern "C" fn arm64_rust_sync_handler(tf: &mut TrapFrame, from_user: u64) {
 
     if from_user != 0 {
         // Resolve Copy-on-Write or demand-zero user write faults (`WnR` bit 6).
-        if ec == EC_DABT_LOWER && (esr & (1 << 6)) != 0 && sched::try_resolve_user_cow_fault(far) {
-            return;
+        if ec == EC_DABT_LOWER && (esr & (1 << 6)) != 0 {
+            match sched::try_resolve_user_cow_fault(far) {
+                crate::mm::virt::CowFaultResult::Resolved => return,
+                crate::mm::virt::CowFaultResult::Oom => {
+                    kprintln!(
+                        "[oom] EL0 CoW/demand-zero physical OOM on CPU {} tid={} FAR={far:#018x} ELR={:#018x}",
+                        current_cpu().cpu_id,
+                        sched::current_tid(),
+                        tf.elr_el1
+                    );
+                    sched::exit_faulted_user_thread(
+                        tf,
+                        corgos_abi::posix::SIGKILL,
+                        far,
+                        true,
+                    );
+                }
+                crate::mm::virt::CowFaultResult::NotCow => {}
+            }
         }
         if ec == EC_DABT_LOWER || ec == EC_IABT_LOWER {
             current_cpu().perf.page_faults.fetch_add(1, Ordering::Relaxed);
         }
+        let sig = match ec {
+            EC_BRK64 | 0x32 => corgos_abi::posix::SIGTRAP,
+            0x00 | 0x0E => corgos_abi::posix::SIGILL,
+            0x22 | 0x26 => corgos_abi::posix::SIGBUS,
+            0x2C => corgos_abi::posix::SIGFPE,
+            _ => corgos_abi::posix::SIGSEGV,
+        };
+        let fault_addr = if ec == EC_DABT_LOWER || ec == EC_IABT_LOWER || ec == 0x22 {
+            far
+        } else {
+            tf.elr_el1
+        };
         kprintln!(
-            "[fault] EL0 sync exception on CPU {} tid={} EC={ec:#x} ESR={esr:#x} FAR={far:#018x} ELR={:#018x}",
+            "[fault] EL0 sync exception (SIG{}={}) on CPU {} tid={} EC={ec:#x} ESR={esr:#x} FAR={far:#018x} ELR={:#018x} SP={:#018x}",
+            corgos_abi::posix::signal_name(sig).unwrap_or("?"),
+            sig,
             current_cpu().cpu_id,
             sched::current_tid(),
-            tf.elr_el1
+            tf.elr_el1,
+            tf.sp_el0
         );
-        sched::exit_faulted_user_thread(if ec == EC_BRK64 { 6 } else { 11 });
+        sched::exit_faulted_user_thread(tf, sig, fault_addr, false);
     }
 
     crate::crash::record_crash(

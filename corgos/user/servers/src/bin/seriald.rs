@@ -200,6 +200,7 @@ enum Ps2Event {
     None,
     Bytes(usize),
     SwitchVt(usize),
+    ScaleFb(u64),
     CtrlAltDel,
 }
 
@@ -290,6 +291,16 @@ impl Ps2KbdState {
         }
         if self.alt() && !ext && (0x02..=0x0A).contains(&code) {
             return Ps2Event::SwitchVt((code - 0x02) as usize);
+        }
+        // `Ctrl++` / `Ctrl+=` zoom console font in (up to 4x), `Ctrl+-` zoom out (down to 1x),
+        // `Ctrl+0` reset to resolution default.
+        if self.ctrl() && !self.alt() && !ext {
+            match code {
+                0x0D | 0x4E => return Ps2Event::ScaleFb(10), // '=' / '+' or keypad '+'
+                0x0C | 0x4A => return Ps2Event::ScaleFb(11), // '-' or keypad '-'
+                0x0B => return Ps2Event::ScaleFb(0),         // '0' reset to auto
+                _ => {}
+            }
         }
         if ext {
             if code == 0x53 && self.ctrl() && self.alt() {
@@ -724,6 +735,9 @@ impl SerialHw {
                         *vt_switch = Some(vt);
                         got_any = true;
                     }
+                    Ps2Event::ScaleFb(op) => {
+                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, op);
+                    }
                     Ps2Event::Bytes(dlen) => {
                         for &ch in &decoded[..dlen] {
                             if out.len() < UART_RX_BUF_CAP {
@@ -759,6 +773,23 @@ impl SerialHw {
                 *vt_switch = Some((ascii - b'1') as usize);
                 got_any = true;
                 continue;
+            }
+            if ev.ctrl() && !ev.alt() {
+                match ascii {
+                    b'+' | b'=' => {
+                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, 10);
+                        continue;
+                    }
+                    b'-' | b'_' => {
+                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, 11);
+                        continue;
+                    }
+                    b'0' => {
+                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, 0);
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let seq: &[u8] = match ev.code {
                 KEY_UP => b"\x1b[A",

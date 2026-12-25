@@ -27,6 +27,58 @@ pub const CRASH_DAEMON_NAME_CAP: usize = 32;
 pub const CRASH_MSG_CAP: usize = 512;
 pub const CRASH_LOG_TAIL_CAP: usize = 14336;
 
+/// Maximum general-purpose register count stored in [`FaultCoreSnapshot`]
+/// (`27` for Linux x86-64 `elf_gregset_t`, `34` for AArch64 `elf_gregset_t`).
+pub const FAULT_GPRS_MAX: usize = 34;
+pub const FAULT_FLAG_OOM: u32 = 1 << 0;
+pub const FAULT_FLAG_HAS_REGS: u32 = 1 << 1;
+
+/// Per-process register and fault metadata captured by the kernel when a user thread
+/// traps or is inspected for an ELF64 `ET_CORE` dump via `SYS_ASPACE_INSPECT`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FaultCoreSnapshot {
+    pub arch: u32,
+    pub signal: i32,
+    pub tid: u32,
+    pub flags: u32,
+    pub fault_addr: u64,
+    pub fault_pc: u64,
+    pub fault_sp: u64,
+    pub tls_base: u64,
+    pub reg_count: u32,
+    pub _pad: u32,
+    /// Registers ordered identically to Linux `elf_gregset_t` for `arch`.
+    pub gprs: [u64; FAULT_GPRS_MAX],
+}
+
+impl Default for FaultCoreSnapshot {
+    fn default() -> Self {
+        Self {
+            arch: 0,
+            signal: 0,
+            tid: 0,
+            flags: 0,
+            fault_addr: 0,
+            fault_pc: 0,
+            fault_sp: 0,
+            tls_base: 0,
+            reg_count: 0,
+            _pad: 0,
+            gprs: [0; FAULT_GPRS_MAX],
+        }
+    }
+}
+
+/// Coalesced virtual memory region returned by `SYS_ASPACE_INSPECT(INSPECT_OP_VM_REGIONS)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmMapRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: u64,
+}
+
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashKind {

@@ -15,7 +15,9 @@ pub const CAP_POSIX_ENDPOINT: CapId = 4;
 pub const CAP_PERF_READER: CapId = 5;
 /// Wayland-style display/compositor endpoint (`gfxd`) installed in POSIX client CSpaces.
 pub const CAP_GFX_ENDPOINT: CapId = 7;
-pub const CAP_FIRST_FREE: CapId = 8;
+/// Audio playback & mixer IPC endpoint (`audiod`) installed in POSIX client CSpaces.
+pub const CAP_AUDIO_ENDPOINT: CapId = 8;
+pub const CAP_FIRST_FREE: CapId = 9;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

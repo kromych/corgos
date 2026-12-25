@@ -9,7 +9,7 @@
 use crate::crash::CrashKind;
 use core::fmt::{self, Write};
 
-pub const MAX_DAEMONS: usize = 12;
+pub const MAX_DAEMONS: usize = 13;
 pub const RESTART_HIST_CAP: usize = 8;
 
 #[repr(u8)]
@@ -27,6 +27,7 @@ pub enum DaemonId {
     Nvme = 9,
     Ath10k = 10,
     Gfx = 11,
+    Audio = 12,
 }
 
 impl DaemonId {
@@ -43,6 +44,7 @@ impl DaemonId {
         Self::Nvme,
         Self::Ath10k,
         Self::Gfx,
+        Self::Audio,
     ];
 
     #[inline]
@@ -69,6 +71,7 @@ impl DaemonId {
             9 => Some(Self::Nvme),
             10 => Some(Self::Ath10k),
             11 => Some(Self::Gfx),
+            12 => Some(Self::Audio),
             _ => None,
         }
     }
@@ -87,6 +90,7 @@ impl DaemonId {
             Self::Nvme => "nvmed",
             Self::Ath10k => "ath10kd",
             Self::Gfx => "gfxd",
+            Self::Audio => "audiod",
         }
     }
 }
@@ -219,6 +223,7 @@ impl DaemonSupervisor {
                 DaemonSlot::absent(DaemonId::Nvme),
                 DaemonSlot::absent(DaemonId::Ath10k),
                 DaemonSlot::absent(DaemonId::Gfx),
+                DaemonSlot::absent(DaemonId::Audio),
             ],
         }
     }

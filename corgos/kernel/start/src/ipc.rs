@@ -558,9 +558,15 @@ pub fn endpoint_send_or_call(
     }
 }
 
-/// Non-blocking fault notification to a bound personality endpoint.
+/// Non-blocking fault notification to a bound fault/personality endpoint.
 /// Safe to call from dedicated per-CPU fault stacks because it never blocks or switches stacks.
-pub fn endpoint_notify_fault(ep_id: u64, badge: u64, exit_code: i32) {
+pub fn endpoint_notify_fault(
+    ep_id: u64,
+    badge: u64,
+    exit_code: i32,
+    fault_addr: u64,
+    flags: u32,
+) {
     let idx = ep_id as usize;
     if idx == 0 || idx >= MAX_ENDPOINTS {
         return;
@@ -568,7 +574,7 @@ pub fn endpoint_notify_fault(ep_id: u64, badge: u64, exit_code: i32) {
     let msg = IpcMsg {
         tag: u64::MAX,
         badge,
-        words: [exit_code as u64, 0, 0, 0, 0, 0],
+        words: [exit_code as u64, fault_addr, flags as u64, 0, 0, 0],
         ..IpcMsg::default()
     };
     let item = PendingSend {

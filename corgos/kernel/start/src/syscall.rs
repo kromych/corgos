@@ -644,9 +644,9 @@ fn sys_console_log(
         }
         3 => {
             // Interactive GOP framebuffer TTY output (`a2` = `src_va`, `a3` = `src_len`, `a4` = `vt`).
-            let len = (a3 as usize).min(512);
+            let len = (a3 as usize).min(4096);
             let vt = a4 as usize;
-            let mut tmp = [0u8; 512];
+            let mut tmp = [0u8; 4096];
             if len > 0 {
                 sched::with_aspace(aspace_id, |pa| copy_from_user(&pa.aspace, a2, &mut tmp[..len]))?;
                 console::write_tty_fb(vt, &tmp[..len]);
@@ -682,6 +682,12 @@ fn sys_console_log(
             } else {
                 Err(SysError::InvalidArg)
             }
+        }
+        8 => {
+            // Adjust kernel framebuffer console scale (`a2`: `0`=auto, `1..=4`=1x..4x, `10`=+1, `11`=-1).
+            console::adjust_tty_fb_scale(a2)
+                .map(|s| s as u64)
+                .ok_or(SysError::InvalidArg)
         }
         _ => Err(SysError::InvalidArg),
     }
@@ -858,6 +864,16 @@ fn sys_thread_fork(
             }
             if let Some(old) = deleted {
                 sched::on_cap_removed(new_aspace_id, &old);
+            }
+            // Inherit the parent's fault endpoint atomically with the child's PID badge
+            // before the forked child thread is enqueued, eliminating any fork-vs-fault race.
+            let parent_fault_ep =
+                sched::with_aspace(aspace_id, |pa| pa.fault_ep.load(Ordering::Acquire));
+            if parent_fault_ep != 0 && entry.badge != 0 {
+                sched::with_aspace(new_aspace_id, |pa| {
+                    pa.fault_ep.store(parent_fault_ep, Ordering::Release);
+                    pa.fault_badge.store(entry.badge, Ordering::Release);
+                });
             }
         }
         let parent_as_slot = if out_aspace_va != 0 {
@@ -1214,9 +1230,14 @@ pub fn dispatch(
             target.and_then(|t| {
                 let e = ep?;
                 let badge = if a2 == 0 { e.badge } else { a2 };
+                let fault_only = a3 != 0;
                 sched::with_aspace(t.object_id, |pa| {
-                    pa.personality_ep.store(e.object_id, Ordering::Release);
-                    pa.personality_badge.store(badge, Ordering::Release);
+                    pa.fault_ep.store(e.object_id, Ordering::Release);
+                    pa.fault_badge.store(badge, Ordering::Release);
+                    if !fault_only {
+                        pa.personality_ep.store(e.object_id, Ordering::Release);
+                        pa.personality_badge.store(badge, Ordering::Release);
+                    }
                 });
                 Ok(0)
             })
@@ -1315,6 +1336,34 @@ pub fn dispatch(
         SYS_CONSOLE_LOG => sys_console_log(aspace_id, a0 as CapId, a1, a2, a3, a4),
         SYS_ASPACE_WATCH => sys_aspace_watch(a0 as CapId, a1 as CapId, a2),
         SYS_CRASH_LOG => sys_crash_log(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
+        SYS_ASPACE_INSPECT => {
+            let target =
+                sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::READ);
+            target.and_then(|t| match a1 {
+                INSPECT_OP_FAULT_REGS => {
+                    let snap = sched::inspect_aspace_regs(t.object_id)?;
+                    copy_struct_to_user(aspace_id, a2, &snap)?;
+                    Ok(0)
+                }
+                INSPECT_OP_VM_REGIONS => {
+                    let max_cnt = (a3 as usize).clamp(1, 256);
+                    let regions = sched::with_aspace(t.object_id, |pa| {
+                        pa.aspace.collect_user_regions(max_cnt)
+                    });
+                    if !regions.is_empty() {
+                        let byte_len =
+                            regions.len() * core::mem::size_of::<corgos_abi::crash::VmMapRegion>();
+                        // SAFETY: `VmMapRegion` is `#[repr(C)]` POD (3x `u64`, zero padding).
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(regions.as_ptr() as *const u8, byte_len)
+                        };
+                        sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a2, bytes))?;
+                    }
+                    Ok(regions.len() as u64)
+                }
+                _ => Err(SysError::InvalidArg),
+            })
+        }
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];

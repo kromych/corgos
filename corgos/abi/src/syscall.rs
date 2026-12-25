@@ -60,6 +60,10 @@ pub const SYS_ASPACE_KILL: u64 = 71;
 pub const SYS_CONSOLE_LOG: u64 = 72;
 pub const SYS_ASPACE_WATCH: u64 = 73;
 pub const SYS_CRASH_LOG: u64 = 74;
+pub const SYS_ASPACE_INSPECT: u64 = 75;
+
+pub const INSPECT_OP_FAULT_REGS: u64 = 0;
+pub const INSPECT_OP_VM_REGIONS: u64 = 1;
 
 pub const CRASH_OP_READ_PREV: u64 = 0;
 pub const CRASH_OP_RECORD: u64 = 1;

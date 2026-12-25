@@ -21,7 +21,7 @@ use crate::sync::{CheckedIrqMutex, CheckedMutex};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE, CAP_SELF_THREAD};
-use corgos_abi::crash::CrashKind;
+use corgos_abi::crash::{CrashKind, FaultCoreSnapshot, FAULT_FLAG_HAS_REGS, FAULT_FLAG_OOM};
 use corgos_abi::ipc::{IpcMsg, IPC_MAX_CAPS};
 use corgos_abi::syscall::SysError;
 use spin::Mutex;
@@ -45,6 +45,11 @@ pub struct ProcessAspace {
     pub cspace: Mutex<CSpace>,
     pub personality_ep: AtomicU64,
     pub personality_badge: AtomicU64,
+    /// Optional fault notification endpoint + badge (bound for both native and Linux processes).
+    pub fault_ep: AtomicU64,
+    pub fault_badge: AtomicU64,
+    /// Captured register & fault snapshot for ELF64 core dump generation (`SYS_ASPACE_INSPECT`).
+    pub fault_snapshot: Mutex<FaultCoreSnapshot>,
     pub user_tls: AtomicU64,
     /// Saved TrapFrame of the most recent reflected personality syscall (for userspace-driven fork).
     pub reflected_tf: Mutex<TrapFrame>,
@@ -154,6 +159,9 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
                 cspace: Mutex::new(CSpace::new()),
                 personality_ep: AtomicU64::new(0),
                 personality_badge: AtomicU64::new(0),
+                fault_ep: AtomicU64::new(0),
+                fault_badge: AtomicU64::new(0),
+                fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
                 user_tls: AtomicU64::new(0),
                 reflected_tf: Mutex::new(TrapFrame::default()),
                 active_threads: AtomicU32::new(0),
@@ -213,6 +221,9 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
                 cspace: Mutex::new(cloned_cs),
                 personality_ep: AtomicU64::new(p_ep),
                 personality_badge: AtomicU64::new(p_badge),
+                fault_ep: AtomicU64::new(0),
+                fault_badge: AtomicU64::new(0),
+                fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
                 user_tls: AtomicU64::new(tls),
                 reflected_tf: Mutex::new(TrapFrame::default()),
                 active_threads: AtomicU32::new(0),
@@ -762,15 +773,120 @@ pub fn spawn_cloned_thread(
     Ok(tid)
 }
 
-pub fn try_resolve_user_cow_fault(fault_va: u64) -> bool {
+pub fn try_resolve_user_cow_fault(fault_va: u64) -> virt::CowFaultResult {
     let tid = current_tid();
     let Some(t) = get_thread(tid) else {
-        return false;
+        return virt::CowFaultResult::NotCow;
     };
     if !t.is_user || t.aspace_id == 0 {
-        return false;
+        return virt::CowFaultResult::NotCow;
     }
-    try_with_aspace(t.aspace_id, |pa| pa.aspace.resolve_cow_fault(fault_va)).unwrap_or(false)
+    try_with_aspace(t.aspace_id, |pa| pa.aspace.resolve_cow_fault(fault_va))
+        .unwrap_or(virt::CowFaultResult::NotCow)
+}
+
+/// Convert an architectural `TrapFrame` into a portable Linux `elf_gregset_t` snapshot.
+pub fn build_fault_snapshot(
+    tf: &TrapFrame,
+    tid: u32,
+    tls_base: u64,
+    signal: i32,
+    fault_addr: u64,
+    is_oom: bool,
+) -> FaultCoreSnapshot {
+    let mut snap = FaultCoreSnapshot {
+        arch: crate::boot_info_snapshot().arch,
+        signal,
+        tid,
+        flags: FAULT_FLAG_HAS_REGS | if is_oom { FAULT_FLAG_OOM } else { 0 },
+        fault_addr,
+        fault_pc: 0,
+        fault_sp: 0,
+        tls_base,
+        reg_count: 0,
+        _pad: 0,
+        gprs: [0; corgos_abi::crash::FAULT_GPRS_MAX],
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        snap.fault_pc = tf.rip;
+        snap.fault_sp = tf.rsp;
+        snap.reg_count = 27;
+        snap.gprs[0] = tf.r15;
+        snap.gprs[1] = tf.r14;
+        snap.gprs[2] = tf.r13;
+        snap.gprs[3] = tf.r12;
+        snap.gprs[4] = tf.rbp;
+        snap.gprs[5] = tf.rbx;
+        snap.gprs[6] = tf.r11;
+        snap.gprs[7] = tf.r10;
+        snap.gprs[8] = tf.r9;
+        snap.gprs[9] = tf.r8;
+        snap.gprs[10] = tf.rax;
+        snap.gprs[11] = tf.rcx;
+        snap.gprs[12] = tf.rdx;
+        snap.gprs[13] = tf.rsi;
+        snap.gprs[14] = tf.rdi;
+        snap.gprs[15] = tf.rax; // orig_rax
+        snap.gprs[16] = tf.rip;
+        snap.gprs[17] = tf.cs;
+        snap.gprs[18] = tf.rflags;
+        snap.gprs[19] = tf.rsp;
+        snap.gprs[20] = tf.ss;
+        snap.gprs[21] = tls_base; // fs_base
+        snap.gprs[22] = 0; // gs_base
+        snap.gprs[23] = crate::arch::x86_64::USER_DS; // ds
+        snap.gprs[24] = crate::arch::x86_64::USER_DS; // es
+        snap.gprs[25] = 0; // fs
+        snap.gprs[26] = 0; // gs
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        snap.fault_pc = tf.elr_el1;
+        snap.fault_sp = tf.sp_el0;
+        snap.reg_count = 34;
+        snap.gprs[..31].copy_from_slice(&tf.x);
+        snap.gprs[31] = tf.sp_el0;
+        snap.gprs[32] = tf.elr_el1;
+        snap.gprs[33] = tf.spsr_el1;
+        if snap.tls_base == 0 {
+            snap.tls_base = tf.tpidr_el0;
+        }
+    }
+    snap
+}
+
+/// Return the captured `FaultCoreSnapshot` for `aspace_id`, falling back to a live thread's
+/// saved `TrapFrame` when dumping core on an external signal (`kill -ABRT`/`-QUIT`).
+pub fn inspect_aspace_regs(aspace_id: u64) -> Result<FaultCoreSnapshot, SysError> {
+    let (stored, default_tls) = try_with_aspace(aspace_id, |pa| {
+        (
+            *pa.fault_snapshot.lock(),
+            pa.user_tls.load(Ordering::Acquire),
+        )
+    })
+    .ok_or(SysError::InvalidCap)?;
+    if (stored.flags & FAULT_FLAG_HAS_REGS) != 0 {
+        return Ok(stored);
+    }
+    for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let slot = slot_lock.0.lock();
+        if let Some(t) = slot.as_ref() {
+            if !t.is_idle
+                && t.is_user
+                && t.aspace_id == aspace_id
+                && t.state.load(Ordering::Acquire) != STATE_DEAD
+            {
+                let t_tls = t.user_tls.load(Ordering::Acquire);
+                let eff_tls = if t_tls != 0 { t_tls } else { default_tls };
+                // SAFETY: Reading a best-effort copy of the target thread's `TrapFrame` while holding
+                // its `THREADS` slot lock produces a snapshot of the thread's most recent trap/syscall state.
+                let tf = unsafe { *t.trap_frame.get() };
+                return Ok(build_fault_snapshot(&tf, tid as u32, eff_tls, 0, 0, false));
+            }
+        }
+    }
+    Ok(stored)
 }
 
 pub fn set_thread_tls(tid: u32, tls: u64) {
@@ -1124,20 +1240,40 @@ pub fn yield_now() {
     crate::arch::irq_restore(irq);
 }
 
-/// Notify any bound personality server (`posixd`) when a userspace thread terminates due to a
-/// hardware exception (`SIGSEGV`/`SIGILL`/`SIGTRAP`), so parent `wait4` does not stall.
-pub fn exit_faulted_user_thread(signal: i32) -> ! {
+/// Capture fault registers into `ProcessAspace::fault_snapshot` and notify any bound fault or
+/// personality endpoint (`posixd`) when a userspace thread terminates due to a hardware fault
+/// or physical CoW/demand-zero OOM, so `posixd` can log, write an ELF64 core dump, and wake `wait4`.
+pub fn exit_faulted_user_thread(
+    tf: &TrapFrame,
+    signal: i32,
+    fault_addr: u64,
+    is_oom: bool,
+) -> ! {
     let aspace_id = current_aspace_id();
     let tid = current_tid();
-    let (p_ep, p_badge) = with_aspace(aspace_id, |pa| {
-        (
-            pa.personality_ep.load(Ordering::Acquire),
-            pa.personality_badge.load(Ordering::Acquire),
-        )
+    let t_tls = get_thread_tls(tid);
+    let (ep, badge) = with_aspace(aspace_id, |pa| {
+        let eff_tls = if t_tls != 0 {
+            t_tls
+        } else {
+            pa.user_tls.load(Ordering::Acquire)
+        };
+        let snap = build_fault_snapshot(tf, tid, eff_tls, signal, fault_addr, is_oom);
+        *pa.fault_snapshot.lock() = snap;
+        let f_ep = pa.fault_ep.load(Ordering::Acquire);
+        if f_ep != 0 {
+            (f_ep, pa.fault_badge.load(Ordering::Acquire))
+        } else {
+            (
+                pa.personality_ep.load(Ordering::Acquire),
+                pa.personality_badge.load(Ordering::Acquire),
+            )
+        }
     });
-    if p_ep != 0 {
-        let full_badge = (p_badge & 0xFFFF_FFFF) | ((tid as u64) << 32);
-        crate::ipc::endpoint_notify_fault(p_ep, full_badge, 128 + signal);
+    let flags = FAULT_FLAG_HAS_REGS | if is_oom { FAULT_FLAG_OOM } else { 0 };
+    if ep != 0 {
+        let full_badge = (badge & 0xFFFF_FFFF) | ((tid as u64) << 32);
+        crate::ipc::endpoint_notify_fault(ep, full_badge, 128 + signal, fault_addr, flags);
     }
     exit_current_thread_with_code(Some(128 + signal))
 }
@@ -1426,19 +1562,48 @@ pub fn maybe_preempt() {
             }
             let act = t.pending_cpu_action.swap(0, Ordering::AcqRel);
             if act == u64::MAX {
-                let (p_ep, p_badge) = try_with_aspace(t.aspace_id, |pa| {
-                    (
-                        pa.personality_ep.load(Ordering::Acquire),
-                        pa.personality_badge.load(Ordering::Acquire),
-                    )
+                let tf = current_trap_frame();
+                let t_tls = t.user_tls.load(Ordering::Acquire);
+                let (ep, badge, pc) = try_with_aspace(t.aspace_id, |pa| {
+                    let eff_tls = if t_tls != 0 {
+                        t_tls
+                    } else {
+                        pa.user_tls.load(Ordering::Acquire)
+                    };
+                    let snap = build_fault_snapshot(
+                        &tf,
+                        tid,
+                        eff_tls,
+                        corgos_abi::posix::SIGXCPU,
+                        0,
+                        false,
+                    );
+                    let pc = snap.fault_pc;
+                    *pa.fault_snapshot.lock() = snap;
+                    let f_ep = pa.fault_ep.load(Ordering::Acquire);
+                    if f_ep != 0 {
+                        (f_ep, pa.fault_badge.load(Ordering::Acquire), pc)
+                    } else {
+                        (
+                            pa.personality_ep.load(Ordering::Acquire),
+                            pa.personality_badge.load(Ordering::Acquire),
+                            pc,
+                        )
+                    }
                 })
-                .unwrap_or((0, 0));
+                .unwrap_or((0, 0, 0));
                 drop(t);
-                if p_ep != 0 {
-                    let full_badge = (p_badge & 0xFFFF_FFFF) | ((tid as u64) << 32);
-                    ipc::endpoint_notify_fault(p_ep, full_badge, 128 + corgos_abi::posix::SIGXCPU);
+                if ep != 0 {
+                    let full_badge = (badge & 0xFFFF_FFFF) | ((tid as u64) << 32);
+                    ipc::endpoint_notify_fault(
+                        ep,
+                        full_badge,
+                        128 + corgos_abi::posix::SIGXCPU,
+                        pc,
+                        FAULT_FLAG_HAS_REGS,
+                    );
                 }
-                exit_current_thread();
+                exit_current_thread_with_code(Some(128 + corgos_abi::posix::SIGXCPU));
             } else if act > 0 {
                 drop(t);
                 let now = crate::arch::monotonic_ns();

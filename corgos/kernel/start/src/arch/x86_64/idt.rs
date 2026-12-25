@@ -122,20 +122,39 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
                     return;
                 }
             }
-            if from_user && (tf.err_code & 2) != 0 && sched::try_resolve_user_cow_fault(cr2) {
-                return;
+            if from_user && (tf.err_code & 2) != 0 {
+                match sched::try_resolve_user_cow_fault(cr2) {
+                    crate::mm::virt::CowFaultResult::Resolved => return,
+                    crate::mm::virt::CowFaultResult::Oom => {
+                        kprintln!(
+                            "[oom] user CoW/demand-zero physical OOM on CPU {} tid={} rip={:#018x} cr2={:#018x}",
+                            current_cpu().cpu_id,
+                            sched::current_tid(),
+                            tf.rip,
+                            cr2
+                        );
+                        sched::exit_faulted_user_thread(
+                            tf,
+                            corgos_abi::posix::SIGKILL,
+                            cr2,
+                            true,
+                        );
+                    }
+                    crate::mm::virt::CowFaultResult::NotCow => {}
+                }
             }
             current_cpu().perf.page_faults.fetch_add(1, Ordering::Relaxed);
             if from_user {
                 kprintln!(
-                    "[fault] user #PF on CPU {} tid={} rip={:#018x} cr2={:#018x} err={:#x}",
+                    "[fault] user #PF (SIGSEGV) on CPU {} tid={} rip={:#018x} cr2={:#018x} rsp={:#018x} err={:#x}",
                     current_cpu().cpu_id,
                     sched::current_tid(),
                     tf.rip,
                     cr2,
+                    tf.rsp,
                     tf.err_code
                 );
-                sched::exit_faulted_user_thread(11);
+                sched::exit_faulted_user_thread(tf, corgos_abi::posix::SIGSEGV, cr2, false);
             }
             crate::crash::record_crash(
                 corgos_abi::crash::CrashKind::KernelException,
@@ -156,15 +175,25 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
             );
         }
         if from_user {
+            let sig = match vec {
+                0 | 16 | 19 => corgos_abi::posix::SIGFPE,
+                1 | 3 => corgos_abi::posix::SIGTRAP,
+                6 => corgos_abi::posix::SIGILL,
+                17 => corgos_abi::posix::SIGBUS,
+                _ => corgos_abi::posix::SIGSEGV,
+            };
             kprintln!(
-                "[fault] user exception vec={} on CPU {} tid={} rip={:#018x} err={:#x}",
+                "[fault] user exception vec={} (SIG{}={}) on CPU {} tid={} rip={:#018x} rsp={:#018x} err={:#x}",
                 vec,
+                corgos_abi::posix::signal_name(sig).unwrap_or("?"),
+                sig,
                 current_cpu().cpu_id,
                 sched::current_tid(),
                 tf.rip,
+                tf.rsp,
                 tf.err_code
             );
-            sched::exit_faulted_user_thread(4);
+            sched::exit_faulted_user_thread(tf, sig, tf.rip, false);
         }
         crate::crash::record_crash(
             corgos_abi::crash::CrashKind::KernelException,
