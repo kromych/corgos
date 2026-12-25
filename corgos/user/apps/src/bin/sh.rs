@@ -19,7 +19,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
+use corgos_abi::posix::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGINT};
 use corgos_elf_posix::line_edit::{CommandHistory, LineEditor, LineEvent};
 use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
@@ -189,7 +189,11 @@ fn run_builtin(cmd: &SimpleCmd, history: &mut CommandHistory) -> bool {
             true
         }
         "wait" => {
-            while posix::waitpid(-1, 0).is_ok() {}
+            while let Ok((_, status)) = posix::waitpid(-1, 0) {
+                if (status & 0x7F) == SIGINT {
+                    break;
+                }
+            }
             true
         }
         "shutdown" => {
@@ -228,21 +232,21 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
     posix::exit(127);
 }
 
-fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistory) {
+fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistory) -> bool {
     let stages: Vec<&[String]> = tokens.split(|t| t == "|").filter(|s| !s.is_empty()).collect();
     if stages.is_empty() {
-        return;
+        return false;
     }
     if stages.len() == 1 {
         let Some(cmd) = parse_simple(stages[0]) else {
-            return;
+            return false;
         };
         if !background
             && cmd.redir_in.is_none()
             && cmd.redir_out.is_none()
             && run_builtin(&cmd, history)
         {
-            return;
+            return false;
         }
         let pid = posix::fork();
         if pid == 0 {
@@ -250,11 +254,11 @@ fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistor
         } else if pid > 0 {
             if background {
                 pprintln!("[bg] started pid {pid}");
-            } else {
-                let _ = posix::waitpid(pid, 0);
+            } else if let Ok((_, status)) = posix::waitpid(pid, 0) {
+                return (status & 0x7F) == SIGINT;
             }
         }
-        return;
+        return false;
     }
 
     // Multi-stage pipeline using POSIX `pipe()` + `fork()` + `dup2()` + `execve()`.
@@ -291,17 +295,23 @@ fn run_pipeline(tokens: &[String], background: bool, history: &mut CommandHistor
             prev_read_fd = None;
         }
     }
+    let mut interrupted = false;
     if !background {
         for cpid in child_pids {
-            let _ = posix::waitpid(cpid, 0);
+            if let Ok((_, status)) = posix::waitpid(cpid, 0) {
+                if (status & 0x7F) == SIGINT {
+                    interrupted = true;
+                }
+            }
         }
     }
+    interrupted
 }
 
-fn execute_line(line: &str, history: &mut CommandHistory) {
+fn execute_line(line: &str, history: &mut CommandHistory) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return;
+        return false;
     }
     let tokens = tokenize(trimmed);
     for segment in tokens.split(|t| t == ";") {
@@ -313,10 +323,11 @@ fn execute_line(line: &str, history: &mut CommandHistory) {
             if !body.is_empty() {
                 run_pipeline(body, true, history);
             }
-        } else {
-            run_pipeline(segment, false, history);
+        } else if run_pipeline(segment, false, history) {
+            return true;
         }
     }
+    false
 }
 
 fn read_line_interactive(
@@ -390,7 +401,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     pprintln!("+ {trimmed}");
-                    execute_line(trimmed, &mut history);
+                    if execute_line(trimmed, &mut history) {
+                        break;
+                    }
                 }
             }
         }

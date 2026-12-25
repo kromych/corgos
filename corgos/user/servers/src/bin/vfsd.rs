@@ -878,7 +878,10 @@ impl VfsState {
                         Ok(0)
                     }
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
-                    if self.render_proc_file(sub).is_some() {
+                    if (sub == "usb" && self.has_usb_blk)
+                        || (sub == "nvme" && self.has_nvme_blk)
+                        || self.render_proc_file(sub).is_some()
+                    {
                         Ok(0)
                     } else {
                         Err(-ENOENT)

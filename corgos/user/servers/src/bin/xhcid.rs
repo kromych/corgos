@@ -61,6 +61,8 @@ use libcorgo::{heap, sys, uprintln};
 const DMA_ARENA_PAGES: usize = 512; // 2 MiB contiguous DMA arena per controller
 const MAX_BLK_BYTES: usize = 65536;
 const MAX_BLK_PAGES: usize = MAX_BLK_BYTES / 4096;
+const MAX_ACTIVE_HUBS: usize = 16;
+const HUB_INTR_STRIDE: usize = 64;
 const NIC_RX_SLOTS: usize = 32;
 const NIC_TX_SLOTS: usize = 32;
 const NIC_BUF_STRIDE: usize = 2048;
@@ -102,6 +104,11 @@ struct ActiveHub {
     is_ss: bool,
     is_mtt: bool,
     port_done: [bool; 16],
+    intr_dci: Option<u8>,
+    intr_mps: u16,
+    intr_buf_slot: usize,
+    intr_armed: bool,
+    intr_errors: u8,
 }
 
 #[derive(Clone)]
@@ -124,6 +131,8 @@ struct XhciHost {
     irq_notif: CapId,
     ctrl_buf: DmaSlice,
     msc_buf: DmaSlice,
+    hub_intr_dma: DmaSlice,
+    next_hub_buf_slot: usize,
     pending: VecDeque<XhciEvent>,
     nic: Option<UsbNicRuntime>,
     root_port_done: [bool; 32],
@@ -369,10 +378,75 @@ impl XhciHost {
         }
     }
 
+    /// Block in `SYS_EVENT_WAIT` until a Control Transfer Event matching `status_pa`
+    /// (or an error completion on `(target_slot, 1)`) arrives, discarding stale completions.
+    fn wait_control_xfer(
+        &mut self,
+        target_slot: u8,
+        status_pa: u64,
+        timeout_ms: u64,
+    ) -> Result<(u8, u32), i32> {
+        let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
+        loop {
+            self.drain_irq();
+            let mut matched: Option<(u8, u32)> = None;
+            let mut keep = VecDeque::with_capacity(self.pending.len());
+            while let Some(ev) = self.pending.pop_front() {
+                if matched.is_none() {
+                    if let XhciEvent::Transfer {
+                        trb_pa,
+                        slot_id,
+                        dci,
+                        cc,
+                        residual,
+                    } = ev
+                    {
+                        if slot_id == target_slot && dci == 1 {
+                            if trb_pa == status_pa || (cc != CC_SUCCESS && cc != CC_SHORT_PACKET) {
+                                matched = Some((cc, residual));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                keep.push_back(ev);
+            }
+            self.pending = keep;
+            self.service_nic_events();
+            if let Some(res) = matched {
+                return Ok(res);
+            }
+            let now = sys::clock_ns();
+            if now >= deadline {
+                return Err(-110);
+            }
+            let rem = (deadline - now).min(50_000_000);
+            let mut wi = [EventWaitItem {
+                cap: self.irq_notif,
+                kind: 0,
+                user_data: 1,
+                triggered_badge: 0,
+            }];
+            let _ = sys::event_wait(&mut wi, rem);
+        }
+    }
+
     fn disable_slot(&mut self, slot_id: u8) {
         if slot_id != 0 {
             let pa = self.hc.submit_disable_slot(slot_id);
             let _ = self.wait_cmd(pa, 500);
+        }
+    }
+
+    fn recover_ep0(&mut self, slot_id: u8, stop_first: bool) {
+        let cmd_pa = if stop_first {
+            self.hc.submit_stop_endpoint(slot_id, 1)
+        } else {
+            self.hc.submit_reset_endpoint(slot_id, 1)
+        };
+        let _ = self.wait_cmd(cmd_pa, 250);
+        if let Ok(d_pa) = self.hc.submit_set_tr_deq(slot_id, 1) {
+            let _ = self.wait_cmd(d_pa, 250);
         }
     }
 
@@ -396,16 +470,16 @@ impl XhciHost {
                 core::ptr::write_bytes(self.ctrl_buf.va as *mut u8, 0, len);
             }
         }
-        let _ = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
-        let (cc, residual) = self.wait_xfer(slot_id, 1, 1000)?;
-        if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-            if cc == CC_STALL {
-                let r_pa = self.hc.submit_reset_endpoint(slot_id, 1);
-                let _ = self.wait_cmd(r_pa, 500);
-                if let Ok(d_pa) = self.hc.submit_set_tr_deq(slot_id, 1) {
-                    let _ = self.wait_cmd(d_pa, 500);
-                }
+        let status_pa = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
+        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, 1000) {
+            Ok(v) => v,
+            Err(e) => {
+                self.recover_ep0(slot_id, true);
+                return Err(e);
             }
+        };
+        if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+            self.recover_ep0(slot_id, cc != CC_STALL);
             return Err(-EIO);
         }
         let got = len.saturating_sub(residual as usize);
@@ -516,6 +590,67 @@ impl XhciHost {
         }
         self.pending = keep;
         saw_change
+    }
+
+    /// Arm one Interrupt IN status-change transfer on `active_hubs[hub_idx]` so downstream
+    /// hotplug/unplug events wake `xhcid` via hardware IRQ without polling hub ports.
+    fn arm_hub_intr(&mut self, hub_idx: usize) {
+        let Some((slot_id, dci, mps, buf_slot)) = self.active_hubs.get(hub_idx).and_then(|h| {
+            if h.intr_armed || h.intr_errors >= 3 || h.intr_buf_slot >= MAX_ACTIVE_HUBS {
+                return None;
+            }
+            h.intr_dci.map(|d| (h.slot_id, d, h.intr_mps, h.intr_buf_slot))
+        }) else {
+            return;
+        };
+        let len = (mps as usize).clamp(1, HUB_INTR_STRIDE);
+        let va = self.hub_intr_dma.va + buf_slot * HUB_INTR_STRIDE;
+        let pa = self.hub_intr_dma.pa + (buf_slot * HUB_INTR_STRIDE) as u64;
+        // SAFETY: `buf_slot < MAX_ACTIVE_HUBS` lies inside the 4 KiB `self.hub_intr_dma` page.
+        unsafe {
+            core::ptr::write_bytes(va as *mut u8, 0, HUB_INTR_STRIDE);
+        }
+        if self.hc.enqueue_bulk(slot_id, dci, pa, len, true).is_ok() {
+            self.hc.ring_doorbell(slot_id, dci as u32);
+            if let Some(h) = self.active_hubs.get_mut(hub_idx) {
+                h.intr_armed = true;
+            }
+        }
+    }
+
+    /// Consume queued Interrupt IN transfer events from external hubs, returning
+    /// `(hub_slot_id, port_change_bitmap)` pairs for hubs that reported status changes.
+    fn take_hub_changes(&mut self) -> Vec<(u8, u16)> {
+        let mut out = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.pending.len());
+        while let Some(ev) = self.pending.pop_front() {
+            if let XhciEvent::Transfer {
+                slot_id, dci, cc, ..
+            } = ev
+            {
+                if let Some(h) = self
+                    .active_hubs
+                    .iter_mut()
+                    .find(|h| h.slot_id == slot_id && h.intr_dci == Some(dci))
+                {
+                    h.intr_armed = false;
+                    if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+                        h.intr_errors = 0;
+                        let va = self.hub_intr_dma.va + h.intr_buf_slot * HUB_INTR_STRIDE;
+                        // SAFETY: `h.intr_buf_slot < MAX_ACTIVE_HUBS` lies inside `self.hub_intr_dma`.
+                        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, 2) };
+                        let bitmap = u16::from_le_bytes([bytes[0], bytes[1]]);
+                        out.push((slot_id, bitmap));
+                    } else {
+                        h.intr_errors = h.intr_errors.saturating_add(1);
+                    }
+                    continue;
+                }
+            }
+            keep.push_back(ev);
+        }
+        self.pending = keep;
+        out
     }
 
     fn purge_port_prefix(&mut self, prefix: &str, msc_dev: &mut Option<UsbMscRuntime>) {
@@ -1183,6 +1318,10 @@ fn configure_and_scan_hub(
     host.sleep_and_drain(settle_ms);
 
     let hub_idx = host.active_hubs.len();
+    let intr_buf_slot = host.next_hub_buf_slot;
+    if intr_buf_slot < MAX_ACTIVE_HUBS {
+        host.next_hub_buf_slot += 1;
+    }
     host.active_hubs.push(ActiveHub {
         slot_id,
         topo,
@@ -1190,14 +1329,21 @@ fn configure_and_scan_hub(
         is_ss: desc.is_superspeed,
         is_mtt: hub_match.is_mtt,
         port_done: [false; 16],
+        intr_dci: hub_match.intr_ep_dci,
+        intr_mps: hub_match.intr_ep_mps,
+        intr_buf_slot,
+        intr_armed: false,
+        intr_errors: 0,
     });
-    scan_hub_ports(host, host_idx, hub_idx, msc_dev, nic_ring_opt);
+    scan_hub_ports(host, host_idx, hub_idx, 0xFFFF, msc_dev, nic_ring_opt);
+    host.arm_hub_intr(hub_idx);
 }
 
 fn scan_hub_ports(
     host: &mut XhciHost,
     host_idx: usize,
     hub_idx: usize,
+    port_mask: u16,
     msc_dev: &mut Option<UsbMscRuntime>,
     nic_ring_opt: Option<NicShmRing>,
 ) {
@@ -1209,6 +1355,9 @@ fn scan_hub_ports(
     };
 
     for p in 1..=num_ports {
+        if port_mask != 0xFFFF && (port_mask & (1u16 << (p as u32).min(15))) == 0 {
+            continue;
+        }
         let Some(st0) = host.get_hub_port_status(hub_slot, p) else {
             continue;
         };
@@ -1239,6 +1388,11 @@ fn scan_hub_ports(
 
         if st0.change != 0 {
             host.clear_hub_port_changes(hub_slot, p, is_ss, st0.change);
+        }
+
+        // Mark port attempted so a stubborn/companion port cannot loop resets on future events.
+        if let Some(h) = host.active_hubs.get_mut(hub_idx) {
+            h.port_done[p as usize] = true;
         }
 
         // USB 2.0 ports always require PORT_RESET before addressing; USB 3.0 ports reset only if not enabled.
@@ -1291,9 +1445,6 @@ fn scan_hub_ports(
         let Some(child_topo) = hub_topo.child(hub_slot, is_mtt, p, child_speed) else {
             continue;
         };
-        if let Some(h) = host.active_hubs.get_mut(hub_idx) {
-            h.port_done[p as usize] = true;
-        }
         enumerate_device_tree(host, host_idx, child_topo, msc_dev, nic_ring_opt);
     }
 }
@@ -1353,12 +1504,12 @@ fn scan_host_ports(
             host.sleep_and_drain(20);
         }
         host.hc.clear_port_changes(port);
+        host.root_port_done[port as usize] = true;
         let psc_after = host.hc.read_portsc(port);
         if (psc_after & PORTSC_PED) == 0 {
             continue;
         }
         let speed = host.hc.port_speed(port);
-        host.root_port_done[port as usize] = true;
         enumerate_device_tree(
             host,
             host_idx,
@@ -1367,12 +1518,33 @@ fn scan_host_ports(
             nic_ring_opt,
         );
     }
+}
 
-    // Rescan already-active external hubs to pick up late-powering or hotplugged downstream devices.
-    let mut hi = 0usize;
-    while hi < host.active_hubs.len() {
-        scan_hub_ports(host, host_idx, hi, msc_dev, nic_ring_opt);
-        hi += 1;
+/// Drain pending xHCI events and process only root-port or external-hub status changes
+/// signaled by hardware interrupts (zero unconditional USB bus control transfers).
+fn service_usb_hotplug(
+    hosts: &mut [XhciHost],
+    msc: &mut Option<UsbMscRuntime>,
+    nic_ring_opt: Option<NicShmRing>,
+) {
+    for (hi, h) in hosts.iter_mut().enumerate() {
+        h.drain_irq();
+        h.service_nic_events();
+        if h.take_port_changes() {
+            scan_host_ports(h, hi, msc, nic_ring_opt);
+        }
+        let hub_changes = h.take_hub_changes();
+        for (hub_slot, bitmap) in hub_changes {
+            if let Some(hub_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot) {
+                if (bitmap & !1) != 0 {
+                    scan_hub_ports(h, hi, hub_idx, bitmap, msc, nic_ring_opt);
+                }
+                if let Some(re_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
+                {
+                    h.arm_hub_intr(re_idx);
+                }
+            }
+        }
     }
 }
 
@@ -1452,6 +1624,7 @@ fn init_single_controller(
 
     let ctrl_buf = arena.alloc_pages(1)?;
     let msc_buf = arena.alloc_pages(MAX_BLK_PAGES)?;
+    let hub_intr_dma = arena.alloc_pages(1)?;
     hc.power_on_root_ports();
 
     uprintln!(
@@ -1472,6 +1645,8 @@ fn init_single_controller(
         irq_notif,
         ctrl_buf,
         msc_buf,
+        hub_intr_dma,
+        next_hub_buf_slot: 0,
         pending: VecDeque::new(),
         nic: None,
         root_port_done: [false; 32],
@@ -1503,11 +1678,7 @@ fn handle_blk_ipc(
                 if shm_cap == 0 {
                     return Err(-EINVAL);
                 }
-                for (hi, h) in hosts.iter_mut().enumerate() {
-                    h.drain_irq();
-                    h.take_port_changes();
-                    scan_host_ports(h, hi, msc, nic_ring_opt);
-                }
+                service_usb_hotplug(hosts, msc, nic_ring_opt);
                 let text = format_proc_usb(hosts);
                 let bytes = text.as_bytes();
                 let n = bytes.len().min(MAX_BLK_BYTES);
@@ -1532,12 +1703,7 @@ fn handle_blk_ipc(
             }
             x if x == PosixOp::BlkInfo as u64 => {
                 if msc.is_none() {
-                    for (hi, h) in hosts.iter_mut().enumerate() {
-                        h.drain_irq();
-                        if h.take_port_changes() || !h.active_hubs.is_empty() {
-                            scan_host_ports(h, hi, msc, nic_ring_opt);
-                        }
-                    }
+                    service_usb_hotplug(hosts, msc, nic_ring_opt);
                 }
                 if let Some(m) = msc.as_ref() {
                     reply.words[0] = m.sector_count;
@@ -1797,6 +1963,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 h.service_nic_events();
                 if h.take_port_changes() {
                     scan_host_ports(h, hi, &mut msc_dev, nic_ring_opt);
+                }
+                let hub_changes = h.take_hub_changes();
+                for (hub_slot, bitmap) in hub_changes {
+                    if let Some(hub_idx) =
+                        h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
+                    {
+                        if (bitmap & !1) != 0 {
+                            scan_hub_ports(h, hi, hub_idx, bitmap, &mut msc_dev, nic_ring_opt);
+                        }
+                        if let Some(re_idx) =
+                            h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
+                        {
+                            h.arm_hub_intr(re_idx);
+                        }
+                    }
                 }
             }
         }

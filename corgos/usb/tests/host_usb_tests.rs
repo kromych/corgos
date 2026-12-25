@@ -890,3 +890,108 @@ fn test_usb_hub_descriptors_port_status_and_nested_xhci_topology() {
     assert_eq!((f_dw1 >> 16) & 0xFF, 13, "RootHubPortNumber must remain 13");
     assert_eq!(f_dw2, 0, "HS device must have TT fields = 0");
 }
+
+#[test]
+fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
+    use corgos_usb::dbc::{Trb, TRB_FLAG_CYCLE, TRB_TYPE_LINK};
+    use corgos_usb::xhci_hcd::{
+        XhciController, PAGE_TRBS, TRB_TYPE_DATA_STAGE, TRB_TYPE_NOOP, TRB_TYPE_SETUP_STAGE,
+        TRB_TYPE_STATUS_STAGE, TRB_TYPE_STOP_EP,
+    };
+
+    let mut backing = alloc_aligned_dma_backing(60);
+    let mut arena = make_arena(&mut backing, 60);
+    let mmio = MockXhciMmio::new(false, 0, 16);
+    let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("init");
+    hc.submit_address_device(1, 1, 3, &mut arena).unwrap();
+
+    // Alternate 2-TRB (no-data) and 3-TRB (IN-data) control transfers across >3 full EP0 ring wraps.
+    for i in 0..320u16 {
+        let ring_before = hc.slots[1].rings[1].unwrap();
+        let setup = if i % 2 == 0 {
+            UsbSetupPacket::set_configuration(1)
+        } else {
+            UsbSetupPacket::get_device_desc(18)
+        };
+        let status_pa = hc.submit_control(1, setup, 0x3000_0000).unwrap();
+        let ring_after = hc.slots[1].rings[1].unwrap();
+        let trb_sz = core::mem::size_of::<Trb>() as u64;
+        let status_idx = ((status_pa - ring_after.pa) / trb_sz) as usize;
+        assert!(status_idx < PAGE_TRBS - 1);
+        let td_slots = if setup.w_length > 0 { 3 } else { 2 };
+        assert!(
+            status_idx >= td_slots - 1,
+            "Control TD straddled Link TRB on iter {i} (before_enq={}, status_idx={status_idx})",
+            ring_before.enq
+        );
+        // Verify Setup/Data/Status TRB types sit contiguously right before `status_idx`.
+        // SAFETY: `ring_after.va` maps a 4 KiB EP0 Transfer Ring page inside `backing`.
+        unsafe {
+            let base = ring_after.va as *const Trb;
+            let st_trb = *base.add(status_idx);
+            assert_eq!(st_trb.trb_type(), TRB_TYPE_STATUS_STAGE);
+            if td_slots == 3 {
+                assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_DATA_STAGE);
+                assert_eq!((*base.add(status_idx - 2)).trb_type(), TRB_TYPE_SETUP_STAGE);
+            } else {
+                assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_SETUP_STAGE);
+            }
+            let link = *base.add(PAGE_TRBS - 1);
+            assert_eq!(link.trb_type(), TRB_TYPE_LINK);
+            if ring_before.enq + td_slots > PAGE_TRBS - 1 {
+                for pad in ring_before.enq..(PAGE_TRBS - 1) {
+                    assert_eq!((*base.add(pad)).trb_type(), TRB_TYPE_NOOP);
+                }
+                assert_ne!(ring_after.cycle, ring_before.cycle);
+                assert_eq!(
+                    (link.control & TRB_FLAG_CYCLE) != 0,
+                    ring_before.cycle,
+                    "Link TRB cycle must match previous cycle on wrap"
+                );
+            }
+        }
+    }
+
+    // Verify `submit_stop_endpoint` encodes TRB_TYPE_STOP_EP with slot + DCI.
+    let stop_pa = hc.submit_stop_endpoint(4, 1);
+    let cmd_idx = ((stop_pa - hc.cmd_ring.pa) / core::mem::size_of::<Trb>() as u64) as usize;
+    // SAFETY: `hc.cmd_ring.va` maps the 4 KiB Command Ring page inside `backing`.
+    let stop_trb = unsafe { *(hc.cmd_ring.va as *const Trb).add(cmd_idx) };
+    assert_eq!(stop_trb.trb_type(), TRB_TYPE_STOP_EP);
+    assert_eq!((stop_trb.control >> 24) & 0xFF, 4);
+    assert_eq!((stop_trb.control >> 16) & 0x1F, 1);
+}
+
+#[test]
+fn test_xhci_drain_events_clears_iman_ip_on_late_arrival() {
+    use corgos_usb::dbc::{Trb, TRB_FLAG_CYCLE, TRB_TYPE_TRANSFER_EVENT};
+    use corgos_usb::xhci::MmioSpace;
+    use corgos_usb::xhci_hcd::{
+        XhciController, IMAN_IE, IMAN_IP, INTR0_OFF, INTR_IMAN, OP_USBSTS, USBSTS_EINT,
+    };
+
+    let mut backing = alloc_aligned_dma_backing(28);
+    let mut arena = make_arena(&mut backing, 28);
+    let mmio = MockXhciMmio::new(false, 0, 16);
+    let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("init");
+
+    // Empty ring with `clear_irq=false` must return 0 without touching MMIO.
+    let ir0 = hc.rt_base + INTR0_OFF;
+    hc.mmio.write32(ir0 + INTR_IMAN, IMAN_IE);
+    assert_eq!(hc.drain_events_with(false, |_| {}), 0);
+
+    // Inject a late Event Ring TRB and verify `drain_events_with(false)` clears IMAN.IP + USBSTS.EINT.
+    // SAFETY: `hc.event_ring.va` maps the 4 KiB Event Ring DMA page inside `backing`.
+    unsafe {
+        *(hc.event_ring.va as *mut Trb) = Trb {
+            param: 0x1234_0000,
+            status: 1 << 24, // CC_SUCCESS
+            control: (TRB_TYPE_TRANSFER_EVENT << 10) | (1 << 16) | (2 << 24) | TRB_FLAG_CYCLE,
+        };
+    }
+    let mut seen = 0usize;
+    assert_eq!(hc.drain_events_with(false, |_| seen += 1), 1);
+    assert_eq!(seen, 1);
+    assert_ne!(hc.mmio.read32(ir0 + INTR_IMAN) & IMAN_IP, 0);
+    assert_ne!(hc.mmio.read32(hc.op_base + OP_USBSTS) & USBSTS_EINT, 0);
+}

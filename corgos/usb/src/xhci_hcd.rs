@@ -78,12 +78,14 @@ pub const ERDP_EHB: u64 = 1 << 3;
 pub const TRB_TYPE_SETUP_STAGE: u32 = 2;
 pub const TRB_TYPE_DATA_STAGE: u32 = 3;
 pub const TRB_TYPE_STATUS_STAGE: u32 = 4;
+pub const TRB_TYPE_NOOP: u32 = 8;
 pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_TYPE_CONFIGURE_EP: u32 = 12;
 pub const TRB_TYPE_EVALUATE_CTX: u32 = 13;
 pub const TRB_TYPE_RESET_EP: u32 = 14;
+pub const TRB_TYPE_STOP_EP: u32 = 15;
 pub const TRB_TYPE_SET_TR_DEQ: u32 = 16;
 pub const TRB_TYPE_NOOP_CMD: u32 = 23;
 pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
@@ -175,16 +177,17 @@ impl ProducerRing {
             cycle: true,
         };
         // Pre-populate final slot with Link TRB pointing back to ring start (`TOGGLE_CYCLE=1`).
-        ring.write_link_trb(false);
+        ring.write_link_trb(false, false);
         ring
     }
 
-    fn write_link_trb(&self, cycle: bool) {
+    fn write_link_trb(&self, cycle: bool, chain: bool) {
         let link = Trb {
             param: self.pa,
             status: 0,
             control: (TRB_TYPE_LINK << 10)
                 | TRB_FLAG_TOGGLE_CYCLE
+                | if chain { TRB_FLAG_CHAIN } else { 0 }
                 | if cycle { TRB_FLAG_CYCLE } else { 0 },
         };
         let ptr = (self.va + (PAGE_TRBS - 1) * core::mem::size_of::<Trb>()) as *mut Trb;
@@ -194,9 +197,24 @@ impl ProducerRing {
         }
     }
 
+    /// Ensure at least `slots` contiguous TRB entries remain before the Link TRB so a
+    /// multi-TRB Control TD (`Setup` + optional `Data` + `Status`) never straddles a wrap.
+    pub fn ensure_contiguous(&mut self, slots: usize) {
+        if self.enq + slots > PAGE_TRBS - 1 {
+            while self.enq != 0 {
+                self.push(Trb {
+                    param: 0,
+                    status: 0,
+                    control: TRB_TYPE_NOOP << 10,
+                });
+            }
+        }
+    }
+
     /// Enqueue one TRB with the ring's current producer cycle state, returning its physical address.
     pub fn push(&mut self, mut trb: Trb) -> u64 {
         let idx = self.enq;
+        let is_chained = (trb.control & TRB_FLAG_CHAIN) != 0;
         if self.cycle {
             trb.control |= TRB_FLAG_CYCLE;
         } else {
@@ -210,8 +228,9 @@ impl ProducerRing {
         }
         self.enq += 1;
         if self.enq >= PAGE_TRBS - 1 {
-            // Seal the Link TRB with the current cycle bit, then wrap and flip producer cycle.
-            self.write_link_trb(self.cycle);
+            // Seal the Link TRB with the current cycle bit (and matching CHAIN bit per xHCI §4.11.5.1),
+            // then wrap and flip producer cycle.
+            self.write_link_trb(self.cycle, is_chained);
             self.enq = 0;
             self.cycle = !self.cycle;
         }
@@ -663,17 +682,17 @@ impl<M: MmioSpace> XhciController<M> {
 
     /// Drain ready Event Ring TRBs into `on_ev` without heap allocation, minimizing MMIO exits.
     /// When `clear_irq` is `false` and the RAM Event Ring has no pending TRB, performs zero MMIO.
+    /// Whenever any event is drained (even if `clear_irq` is `false`), clears `USBSTS.EINT` and
+    /// `IMAN.IP` before updating `ERDP | EHB` so edge-triggered PCI MSI never stalls (xHCI §4.17.5).
     pub fn drain_events_with<F: FnMut(XhciEvent)>(&mut self, clear_irq: bool, mut on_ev: F) -> usize {
         if !clear_irq && !self.event_ring.has_pending() {
             return 0;
         }
         let ir0 = self.rt_base + INTR0_OFF;
-        if clear_irq {
-            // `USBSTS.EINT/PCD` and `IMAN.IP` are RW1C: write directly without extra MMIO reads.
-            self.mmio
-                .write32(self.op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
-            self.mmio.write32(ir0 + INTR_IMAN, IMAN_IP | IMAN_IE);
-        }
+        // `USBSTS.EINT/PCD` and `IMAN.IP` are RW1C: clear before draining and advancing `ERDP`.
+        self.mmio
+            .write32(self.op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
+        self.mmio.write32(ir0 + INTR_IMAN, IMAN_IP | IMAN_IE);
 
         let mut count = 0usize;
         while let Some(trb) = self.event_ring.pop() {
@@ -703,10 +722,8 @@ impl<M: MmioSpace> XhciController<M> {
             on_ev(ev);
             count += 1;
         }
-        if count > 0 || clear_irq {
-            self.mmio
-                .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
-        }
+        self.mmio
+            .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
         count
     }
 
@@ -1038,6 +1055,7 @@ impl<M: MmioSpace> XhciController<M> {
         let ring = self.slots[sid].rings[1].as_mut().ok_or(-22)?;
         let len = setup.w_length;
         let dir_in = setup.is_dir_in();
+        ring.ensure_contiguous(if len > 0 { 3 } else { 2 });
         let trt: u32 = if len == 0 {
             0
         } else if dir_in {
@@ -1132,7 +1150,18 @@ impl<M: MmioSpace> XhciController<M> {
         Ok(last_pa)
     }
 
-    /// Submit `Reset Endpoint` command to recover from a Bulk STALL.
+    /// Submit `Stop Endpoint` command to halt a timed-out or wedged endpoint before dequeue recovery.
+    pub fn submit_stop_endpoint(&mut self, slot_id: u8, dci: u8) -> u64 {
+        self.submit_command(Trb {
+            param: 0,
+            status: 0,
+            control: (TRB_TYPE_STOP_EP << 10)
+                | ((dci as u32) << 16)
+                | ((slot_id as u32) << 24),
+        })
+    }
+
+    /// Submit `Reset Endpoint` command to recover from a Bulk or Control STALL.
     pub fn submit_reset_endpoint(&mut self, slot_id: u8, dci: u8) -> u64 {
         self.submit_command(Trb {
             param: 0,

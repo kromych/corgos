@@ -677,6 +677,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             };
         let mut c1 = virtio_cfg(&d1, irq1, ser1_cpu, use_msix1);
         c1.serial_kind = SERIAL_VIRTIO_CONSOLE;
+        c1.hw_present |= 2; // Bit 1 marks secondary console (`ttyS1`) for per-console SIGINT routing.
         let mmio1 = sys::cap_create(
             CapKind::MmioRegion,
             CAP_ROOT_CPU_CONTROL as u64,

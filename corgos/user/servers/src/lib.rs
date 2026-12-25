@@ -80,8 +80,12 @@ pub fn ipc_call_resilient(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
 
 /// Number of virtual consoles (`Alt+1`..`Alt+9` -> VT indices `0..9`).
 pub const NUM_VTS: usize = 9;
+/// Notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-C` (`SIGINT`) on secondary console (`tty1`).
+pub const WAKE_SIGINT_SEC_BIT: u32 = 4;
 /// Base notification bit in `SLOT_WAKE_NOTIF` for VT activation (`bit 8 + vt`, `vt in 0..9`).
 pub const WAKE_VT_BASE_BIT: u32 = 8;
+/// Base notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-C` (`SIGINT`) on VT `0..9` (`bit 24 + vt`).
+pub const WAKE_SIGINT_VT_BASE_BIT: u32 = 24;
 
 #[inline]
 pub const fn serial_ep_for_tty(tty: u8) -> CapId {

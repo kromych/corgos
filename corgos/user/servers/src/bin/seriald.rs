@@ -11,8 +11,8 @@
 //! canonical line editing, CR-to-LF translation, and echo in `TtyState`.
 //!
 //! Limitations: RX and TX ring buffers are fixed at 8 KiB and 16 KiB (excess bytes are
-//! dropped when full), and line discipline does not implement `SIGINT`/`SIGTSTP` job
-//! control or full `termios` flags.
+//! dropped when full), and line discipline supports canonical line editing plus `Ctrl-C`
+//! (`SIGINT`) foreground termination rather than full `SIGTSTP`/`termios` job control.
 
 #![no_std]
 #![no_main]
@@ -32,7 +32,7 @@ use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_VT_BASE_BIT,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
@@ -195,9 +195,12 @@ enum Ps2Event {
 }
 
 struct Ps2KbdState {
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
+    lshift: bool,
+    rshift: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
     caps: bool,
     extended: bool,
 }
@@ -205,12 +208,30 @@ struct Ps2KbdState {
 impl Ps2KbdState {
     const fn new() -> Self {
         Self {
-            shift: false,
-            ctrl: false,
-            alt: false,
+            lshift: false,
+            rshift: false,
+            lctrl: false,
+            rctrl: false,
+            lalt: false,
+            ralt: false,
             caps: false,
             extended: false,
         }
+    }
+
+    #[inline]
+    fn shift(&self) -> bool {
+        self.lshift || self.rshift
+    }
+
+    #[inline]
+    fn ctrl(&self) -> bool {
+        self.lctrl || self.rctrl
+    }
+
+    #[inline]
+    fn alt(&self) -> bool {
+        self.lalt || self.ralt
     }
 
     /// Decode a Set-1 PS/2 scancode byte into bytes, a VT-switch request (`Alt+1`..`Alt+9`),
@@ -225,16 +246,28 @@ impl Ps2KbdState {
         let released = (sc & 0x80) != 0;
         let code = sc & 0x7F;
         match code {
-            0x2A | 0x36 if !ext => {
-                self.shift = !released;
+            0x2A if !ext => {
+                self.lshift = !released;
+                return Ps2Event::None;
+            }
+            0x36 if !ext => {
+                self.rshift = !released;
                 return Ps2Event::None;
             }
             0x1D => {
-                self.ctrl = !released;
+                if ext {
+                    self.rctrl = !released;
+                } else {
+                    self.lctrl = !released;
+                }
                 return Ps2Event::None;
             }
             0x38 => {
-                self.alt = !released;
+                if ext {
+                    self.ralt = !released;
+                } else {
+                    self.lalt = !released;
+                }
                 return Ps2Event::None;
             }
             0x3A if !ext && !released => {
@@ -246,7 +279,7 @@ impl Ps2KbdState {
         if released {
             return Ps2Event::None;
         }
-        if self.alt && !ext && (0x02..=0x0A).contains(&code) {
+        if self.alt() && !ext && (0x02..=0x0A).contains(&code) {
             return Ps2Event::SwitchVt((code - 0x02) as usize);
         }
         if ext {
@@ -274,15 +307,15 @@ impl Ps2KbdState {
         if base == 0 {
             return Ps2Event::None;
         }
-        if self.ctrl && base.is_ascii_lowercase() {
+        if self.ctrl() && base.is_ascii_lowercase() {
             out[0] = base - b'a' + 1;
             return Ps2Event::Bytes(1);
         }
         let is_alpha = base.is_ascii_lowercase();
         let use_upper = if is_alpha {
-            self.shift ^ self.caps
+            self.shift() ^ self.caps
         } else {
-            self.shift
+            self.shift()
         };
         out[0] = if use_upper { UPPER[code as usize] } else { base };
         Ps2Event::Bytes(1)
@@ -300,9 +333,10 @@ impl SerialHw {
     fn init(cfg: &ServerBootConfig, irq_notif: CapId) -> Self {
         let mut mmio_va = 0u64;
         let mut vcon = None;
-        if cfg.serial_kind == SERIAL_VIRTIO_CONSOLE && cfg.hw_present != 0 {
+        let hw_present = (cfg.hw_present & 1) != 0;
+        if cfg.serial_kind == SERIAL_VIRTIO_CONSOLE && hw_present {
             vcon = Some(VirtioConsoleHw::init(cfg, irq_notif));
-        } else if cfg.serial_kind == SERIAL_PL011_MMIO && cfg.hw_present != 0 {
+        } else if cfg.serial_kind == SERIAL_PL011_MMIO && hw_present {
             mmio_va = heap::reserve_va_range(4096);
             sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, mmio_va, 1)
                 .expect("seriald: failed to map PL011 MMIO");
@@ -316,7 +350,7 @@ impl SerialHw {
                 write_volatile((mmio_va + 0x38) as *mut u32, (1 << 4) | (1 << 6)); // `IMSC`: `RXIM | RTIM`
             }
             sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("seriald irq_bind");
-        } else if cfg.serial_kind == SERIAL_UART16550_IO && cfg.hw_present != 0 {
+        } else if cfg.serial_kind == SERIAL_UART16550_IO && hw_present {
             // Configure 16550A for interrupt-driven RX (`ERBFI`, bit 0) and set `OUT2` (bit 3) to gate IRQ routing.
             sys::ioport_out(SLOT_HW_REG, 1, 1, 0x00); // IER = 0
             sys::ioport_out(SLOT_HW_REG, 3, 1, 0x80); // DLAB = 1
@@ -327,7 +361,7 @@ impl SerialHw {
             sys::ioport_out(SLOT_HW_REG, 4, 1, 0x0B); // MCR: DTR | RTS | OUT2 (IRQ enable)
             sys::ioport_out(SLOT_HW_REG, 1, 1, 0x01); // IER: ERBFI (RX IRQ on, TX IRQ on-demand)
             sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("seriald irq_bind");
-        } else if cfg.serial_kind == SERIAL_GOP_FB && cfg.hw_present != 0 {
+        } else if cfg.serial_kind == SERIAL_GOP_FB && hw_present {
             // Drain any stale i8042 output buffer bytes and bind PS/2 keyboard IRQ 1.
             for _ in 0..32 {
                 if (sys::ioport_in(SLOT_HW_REG, 4, 1) & 0x01) == 0 {
@@ -623,10 +657,11 @@ struct TtyMux {
     tx_q: VecDeque<u8>,
     esc_meta_pending: bool,
     is_fb: bool,
+    is_secondary: bool,
 }
 
 impl TtyMux {
-    fn new(is_fb: bool) -> Self {
+    fn new(is_fb: bool, is_secondary: bool) -> Self {
         let mut vts = Vec::with_capacity(NUM_VTS);
         for _ in 0..NUM_VTS {
             vts.push(VtChannel::new());
@@ -637,6 +672,7 @@ impl TtyMux {
             tx_q: VecDeque::new(),
             esc_meta_pending: false,
             is_fb,
+            is_secondary,
         }
     }
 
@@ -703,22 +739,26 @@ impl TtyMux {
 
     fn satisfy_and_signal(&mut self, scratch_va: u64) {
         let mut any_rx = false;
-        let mut any_sigint = false;
-        for ch in &mut self.vts {
+        let mut sigint_mask = 0u64;
+        for (vt, ch) in self.vts.iter_mut().enumerate() {
             ch.satisfy_readers(scratch_va);
             if !ch.ready_rx.is_empty() {
                 any_rx = true;
             }
             if ch.sigint_pending {
                 ch.sigint_pending = false;
-                any_sigint = true;
+                if self.is_secondary {
+                    sigint_mask |= 1u64 << WAKE_SIGINT_SEC_BIT;
+                } else {
+                    sigint_mask |= 1u64 << (WAKE_SIGINT_VT_BASE_BIT + vt as u32);
+                }
             }
         }
         if any_rx {
             let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1);
         }
-        if any_sigint {
-            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << 3);
+        if sigint_mask != 0 {
+            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, sigint_mask);
         }
     }
 }
@@ -729,9 +769,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let cfg = read_boot_config(arg0);
     let _ = sys::thread_set_affinity(cfg.target_cpu);
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("seriald notif");
+    let hw_present = (cfg.hw_present & 1) != 0;
+    let is_secondary = (cfg.hw_present & 2) != 0;
     let mut hw = SerialHw::init(&cfg, irq_notif);
     let is_fb = cfg.serial_kind == SERIAL_GOP_FB;
-    let mut mux = TtyMux::new(is_fb);
+    let mut mux = TtyMux::new(is_fb, is_secondary);
     let mut raw_rx = VecDeque::new();
     let scratch_va = heap::reserve_va_range(4096);
 
@@ -785,7 +827,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             hw.pump_tx(mux.active_vt, &mut mux.tx_q);
             mux.satisfy_and_signal(scratch_va);
-            if cfg.hw_present != 0 {
+            if hw_present {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
                 // Re-drain after IRQ unmask and pulse 16550A `IER` so edge-triggered ISA IRQs
                 // cannot stall if RX/TX activity occurred while the IOAPIC pin was masked.
@@ -810,7 +852,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if op == PosixOp::SerialWrite as u64 {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
                     let vt = ((msg.words[0] >> 16) as usize).min(NUM_VTS - 1);
-                    let mirror_debug = !is_fb && cfg.hw_present == 0;
+                    let mirror_debug = !is_fb && !hw_present;
                     if msg.cap_count > 0 && len > 0 {
                         let shm = msg.caps[0];
                         if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {

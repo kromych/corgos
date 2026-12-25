@@ -431,6 +431,8 @@ pub struct PosixState {
     pub active_vt: u8,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
+    /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
+    pub secondary_shell_pid: u32,
 }
 
 impl PosixState {
@@ -486,6 +488,7 @@ impl PosixState {
             pending_bw_delay_ns: 0,
             active_vt: 0,
             vt_shell_pids: [0; NUM_VTS],
+            secondary_shell_pid: 0,
         }
     }
 
@@ -1977,6 +1980,106 @@ impl PosixState {
             self.reap_if_orphaned(target_pid);
         }
         0
+    }
+
+    /// Terminate the foreground job tree on `tty` (waited foreground process, any pipeline
+    /// siblings connected via shared pipes, and all live descendants) without killing the
+    /// interactive shell owning `tty`, unrelated background jobs, or PID 1.
+    pub fn kill_tty_foreground(&mut self, tty: u8, shell_pid: u32, sig: i32) -> usize {
+        let eff_shell = if tty == 0 && shell_pid == 0 {
+            1
+        } else {
+            shell_pid
+        };
+        let proc_on_tty = |p: &PosixProc| -> bool {
+            p.fds
+                .iter()
+                .take(3)
+                .any(|f| matches!(f.as_ref(), Some(FdKind::SerialTty(t)) if *t == tty))
+        };
+
+        let mut victims = BTreeSet::new();
+        if eff_shell != 0 {
+            if let Some(sh) = self.procs.get(&eff_shell) {
+                if !sh.waiters.is_empty() {
+                    let mut wait_any = false;
+                    for w in &sh.waiters {
+                        if w.target_pid > 0 {
+                            let tpid = w.target_pid as u32;
+                            if tpid > 1 && tpid != eff_shell {
+                                victims.insert(tpid);
+                            }
+                        } else {
+                            wait_any = true;
+                        }
+                    }
+                    if wait_any {
+                        for p in self.procs.values() {
+                            if p.pid > 1 && p.pid != eff_shell && !p.exited && p.ppid == eff_shell {
+                                victims.insert(p.pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if victims.is_empty() {
+            for p in self.procs.values() {
+                if p.pid > 1 && p.pid != eff_shell && !p.exited && proc_on_tty(p) {
+                    victims.insert(p.pid);
+                }
+            }
+        }
+
+        // Transitively collect all pipeline siblings (sharing a pipe ID) and live descendants.
+        loop {
+            let mut pipe_ids = BTreeSet::new();
+            for &vpid in &victims {
+                if let Some(p) = self.procs.get(&vpid) {
+                    for fd in p.fds.iter().flatten() {
+                        if let FdKind::PipeRead(id) | FdKind::PipeWrite(id) = *fd {
+                            pipe_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            let cur: Vec<u32> = self
+                .procs
+                .values()
+                .filter(|p| {
+                    if p.pid <= 1 || p.pid == eff_shell || p.exited || victims.contains(&p.pid) {
+                        return false;
+                    }
+                    if victims.contains(&p.ppid) {
+                        return true;
+                    }
+                    p.ppid == eff_shell
+                        && p.fds.iter().flatten().any(|fd| {
+                            matches!(
+                                *fd,
+                                FdKind::PipeRead(id) | FdKind::PipeWrite(id) if pipe_ids.contains(&id)
+                            )
+                        })
+                })
+                .map(|p| p.pid)
+                .collect();
+            if cur.is_empty() {
+                break;
+            }
+            for cpid in cur {
+                victims.insert(cpid);
+            }
+        }
+
+        let mut ordered: Vec<u32> = victims.into_iter().collect();
+        ordered.sort_unstable_by(|a, b| b.cmp(a));
+        let mut killed = 0usize;
+        for vpid in ordered {
+            if self.kill_process(0, vpid, sig) == 0 {
+                killed += 1;
+            }
+        }
+        killed
     }
 
     /// Deliver POSIX signal `sig` to all live processes confined to the jail identified by

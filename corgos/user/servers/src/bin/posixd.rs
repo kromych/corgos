@@ -35,7 +35,7 @@ use corgos_servers::posix_state::{
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_NET_EP,
-    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_VT_BASE_BIT,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::{sys, uprintln};
 
@@ -165,6 +165,11 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                     st.next_pid += 1;
                     let tty = if msg.words[1] == 1 { 1 } else { 0 };
                     st.procs.insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
+                    if tty == 1 {
+                        st.secondary_shell_pid = np;
+                    } else if st.vt_shell_pids[0] == 0 {
+                        st.vt_shell_pids[0] = np;
+                    }
                     np
                 } else {
                     pid
@@ -1175,24 +1180,25 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 state.ensure_vt_shell(vt as u8);
             }
         }
-        if (wait_items[0].triggered_badge & (1 << 3)) != 0 {
-            // Ctrl-C (`SIGINT`) from active virtual console: terminate newest foreground non-shell child.
+        let mut handled_sigint = false;
+        for vt in 0..NUM_VTS {
+            if (wait_items[0].triggered_badge & (1u64 << (WAKE_SIGINT_VT_BASE_BIT + vt as u32))) != 0
+            {
+                let tty = tty_for_vt(vt as u8);
+                let shell_pid = state.vt_shell_pids[vt];
+                state.kill_tty_foreground(tty, shell_pid, SIGINT);
+                handled_sigint = true;
+            }
+        }
+        if (wait_items[0].triggered_badge & (1u64 << WAKE_SIGINT_SEC_BIT)) != 0 {
+            let shell_pid = state.secondary_shell_pid;
+            state.kill_tty_foreground(1, shell_pid, SIGINT);
+            handled_sigint = true;
+        }
+        if !handled_sigint && (wait_items[0].triggered_badge & (1 << 3)) != 0 {
             let active_tty = tty_for_vt(state.active_vt);
             let shell_pid = state.vt_shell_pids[state.active_vt as usize];
-            let victim = state
-                .procs
-                .values()
-                .filter(|p| {
-                    p.pid > 1
-                        && p.pid != shell_pid
-                        && !p.exited
-                        && matches!(p.fds.first().and_then(|f| f.as_ref()), Some(FdKind::SerialTty(t)) if *t == active_tty)
-                })
-                .map(|p| p.pid)
-                .max();
-            if let Some(vpid) = victim {
-                let _ = state.kill_process(0, vpid, SIGINT);
-            }
+            state.kill_tty_foreground(active_tty, shell_pid, SIGINT);
         }
         let mut wake_mask = 0u32;
         if (wait_items[0].triggered_badge & 1) != 0 {
