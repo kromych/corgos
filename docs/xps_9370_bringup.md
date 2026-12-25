@@ -2,9 +2,9 @@
 
 ## Target Hardware Summary
 
-- **Platform**: Dell XPS 13 9370 (`192.168.1.32`, Dell BIOS 1.21.0, AMI Aptio V EFI v2.4, Secure Boot disabled).
+- **Platform**: Dell XPS 13 9370 (`192.168.1.32` in Fedora, Dell BIOS 1.21.0, AMI Aptio V EFI v2.4, Secure Boot disabled).
 - **CPU**: Intel Core i7-8550U (4 cores / 8 hardware threads, `x86-64-v3`, 39-bit PA, 1 GiB pages, x2APIC, SMEP, SMAP, AVX2). Non-contiguous MADT LAPIC IDs: `0, 2, 4, 6, 1, 3, 5, 7`.
-- **Memory**: 16 GiB RAM (`15,870 MiB` usable reported by CorgOS; `16,600,208 KiB` `MemTotal`), `MemoryOverwriteRequestControl = 0`.
+- **Memory**: 16 GiB RAM (`16,600,208 KiB` `MemTotal`), `MemoryOverwriteRequestControl = 0`.
 - **Console / Input**:
   - No legacy 16550A serial UART.
   - Display: Intel UHD Graphics 620 (`[8086:5917]`), UEFI GOP `3840x2160` (`stride=3840`, BGRX, `PA=0x50000000`).
@@ -16,58 +16,91 @@
   - `00:02.0` Intel UHD Graphics 620 `[8086:5917]`
   - `00:14.0` Intel Sunrise Point-LP xHCI 1.2 `[8086:9d2f]` (`BAR0=0xdc410000`, 18 ports, MSI)
   - `01:00.0` Realtek RTS525A PCIe Card Reader `[10ec:525a]`
-  - `02:00.0` Qualcomm Atheros QCA6174 hw3.2 Wi-Fi `[168c:003e]` (`BAR0=0xdc000000`, MSI)
-  - `6e:00.0` WD PC SN730 NVMe 512 GB `[15b7:5006]` (`BAR0=0xdc200000`, MSI-X 65 vectors). Internal disk carries three GPT partitions (`nvme0n1p1` 600 MiB FAT32 ESP, `nvme0n1p2` 1 GiB `/boot`, `nvme0n1p3` 475.4 GiB btrfs) with no unallocated space.
+  - `02:00.0` Qualcomm Atheros QCA6174 hw3.2 Wi-Fi `[168c:003e]` (Killer 1435 `1a56:143a`, `BAR0=0xdc000000`, MSI)
+  - `6e:00.0` WD PC SN730 NVMe 512 GB `[15b7:5006]` (`BAR0=0xdc200000`, MSI-X 65 vectors). Partition layout: `nvme0n1p1` 600 MiB FAT32 ESP, `nvme0n1p2` 1 GiB `/boot`, `nvme0n1p3` 473.4 GiB btrfs (shrunk by 2 GiB), `nvme0n1p4` 2048 MiB GPT partition labeled `CorgOS-Scratch` (`LBA 996020224..=1000214527`).
 
 ## Boot Layout and Safety Controls
 
-- CorgOS files are installed under `/boot/efi/EFI/CORGOS/` (`bootx64.efi`, `corgos`, `initrd.tar`, `corgos-boot-x86_64.ini`) using an embedded 16 MiB `live_rootfs.img` ext2 RAM disk so internal NVMe partitions remain untouched.
+- CorgOS boot artifacts are installed under `/boot/efi/EFI/CORGOS/` (`bootx64.efi`, `corgos`, `initrd.tar`, `corgos-boot-x86_64.ini`).
+- Persistent ext2 root filesystem resides on `/dev/nvme0n1p4` (`CorgOS-Scratch`, 2048 MiB), carrying `/bin`, `/etc`, `/lib/firmware/ath10k/QCA6174/hw3.0/{firmware-6.bin,board-2.bin}`, `/etc/wifi.conf` (mode `0600`, provisioned locally on-device), and `/linux`.
 - UEFI boot entry `Boot0002* CorgOS` points to `\EFI\CORGOS\bootx64.efi`. `BootOrder` stays fixed at `0003,0001` (`Boot0003* Fedora` default). Unattended runs always use one-shot `efibootmgr -n 0002`.
 - Both `boot_loader` and `kernel_start` arm `intel_oc_wdt` at `0x1854` (`watchdog_sec = 30`) so a firmware or kernel stall triggers a hardware reboot back into Fedora.
-- `nvmed` operates in read-only probe mode unless a GPT partition explicitly labeled `CorgOS-Scratch` is found; all write requests return `-EROFS`.
+- `nvmed` verifies every read/write/batch run against the `CorgOS-Scratch` GPT bounds before submitting NVMe SQEs and refuses any write outside `CorgOS-Scratch` with `-EROFS`.
 
-## Software Additions for `krom-9370`
+## Root Cause and Fix: Linux Mount `"structure needs cleaning"` (`EUCLEAN`)
+
+Mounting a CorgOS ext2 filesystem under Linux failed with `EUCLEAN` due to five metadata inconsistencies between `tools/mkext2.py`, `corgos/fs/src/ext4.rs`, and Linux `ext4`/`e2fsck`:
+
+1. **`EXT2_FEATURE_INCOMPAT_FILETYPE` missing**: Directory entries stored `file_type` (`1=reg, 2=dir, 7=symlink`), while the superblock left `s_feature_incompat = 0`, causing `e2fsck` to reject non-zero `file_type` bytes.
+2. **Backup superblocks and GDT copies**: `mkext2.py` set `EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER` (`0x0001`) without populating backup superblocks/GDTs at power-of-3/5/7 groups (`1, 3, 5, 7, 9, ...`), and `ext4.rs` only updated primary metadata.
+3. **Trailing inode bitmap padding bits**: `mkext2.py` marked unused padding bits beyond `inodes_per_group` as `0` instead of `1`, triggering `Inode bitmap padding` errors in `e2fsck`.
+4. **Directory link counts and cross-directory rename**: `ext4.rs::mkdir` and `unlink`/`rmdir` did not adjust parent `i_links_count` for `".."`, and cross-directory `rename` of a directory did not rewrite `".."` or transfer the parent link count.
+5. **`ENOSPC` inode rollback**: When a volume reached 0 free blocks, `mkdir`, `create_file`, and `create_symlink` allocated an inode before failing block allocation or directory growth without freeing the inode, leaving an orphan bit in the inode bitmap.
+
+After fixing `tools/mkext2.py` and `corgos/fs/src/ext4.rs` (with host regression tests in `corgos/fs/tests/host_fs_tests.rs`), `e2fsck -fn /dev/nvme0n1p4` exits `0` with zero errors and Linux `mount -t ext2 /dev/nvme0n1p4 /mnt/corgos` succeeds before and after every bare-metal stress run.
+
+## Driver and Kernel Architecture Additions
 
 1. **UEFI GOP Framebuffer Console (`corgos/abi/src/fbcon.rs`, `corgos/boot/logger`, `corgos/kernel/start/src/fbcon.rs`)**:
-   - Calls UEFI `gop.blt(BltOp::VideoFill)` to erase the Dell BGRT splash logo, clears all `0..height` pixel rows, and renders a centered alpha-blended Blue Merle Cardigan Welsh Corgi watermark behind the text.
-   - Uses rectangular 1:2 aspect-ratio integer scaling (`sx=2, sy=4` on `3840x2160` -> `16x32` glyphs, `18x36` cells, `213x60` console) instead of square blocks.
-   - Fixed a post-`ExitBootServices` logging bug in `boot_logger` where `LogOutput::Stdout` called `boot::get_handle_for_protocol` because `uefi::table::system_table_raw()` remains `Some` after `ExitBootServices`.
+   - Clears the Dell BGRT splash logo via UEFI `gop.blt(BltOp::VideoFill)`, maintains a cached-RAM character cell grid (`FB_GRID`) for vertical scrolling without VRAM readbacks, renders 1:2 HiDPI glyphs (`16x32` on `3840x2160`), and keeps a centered alpha-blended Blue Merle Cardigan Welsh Corgi watermark behind text.
 2. **PS/2 `i8042` Keyboard Input (`corgos/user/servers/src/bin/seriald.rs`)**:
    - Event-driven IRQ 1 Set-1 scancode decoder for `SERIAL_GOP_FB`, routing output through `SYS_DEBUG_WRITE` to `fbcon` and `CONSOLE_RING`.
-   - `arch/x86_64/mod.rs` skips auto-claiming `00:14.0` xHCI for USB3 DbC when GOP framebuffer console is active (`log_device = fb`), leaving xHCI available to `xhcid`.
-3. **Full PCIe Bridge Walk and Read-Only NVMe 1.3/1.4 Driver (`corgos/nvme`, `corgos/user/servers/src/bin/nvmed.rs`, `init.rs`)**:
-   - BFS enumeration over multi-function Type-1 PCI-to-PCI bridges up to `MCFG.end_bus` with per-bus 1 MiB ECAM mapping discovered `02:00.0` (QCA6174) and `6e:00.0` (SN730 NVMe).
-   - `nvmed` depends on `vfsd` in the supervision DAG, initializes Admin + I/O queues over MSI-X, executes `Identify Controller` and `Identify Namespace 1`, parses GPT headers read-only, refuses writes without `CorgOS-Scratch`, and publishes `/proc/nvme` before signaling readiness.
-4. **1:1 Physical-Mode UEFI Runtime `SetVariable` Crash Persistence (`corgos/boot/loader/src/paging.rs`, `corgos/kernel/start/src/crash.rs`)**:
-   - `boot_loader` builds a dedicated `efi_rt_pt_phys` page table mapping `0..4 GiB` 1:1 (marking UEFI MMIO regions uncached) without calling `SetVirtualAddressMap`.
-   - On fatal panics, fatal daemon escalations, or `reboot --save-log`, `kernel_start` syncs live upper-half PML4 entries `256..512`, switches temporarily to `efi_rt_pt_phys` with interrupts disabled, and writes formatted crash/boot logs to UEFI SPI flash NVRAM (`CorgosLog0..3` under vendor GUID `7d4a6c21-91f8-4e0c-b23e-5a8d1f4c9031`), surviving warm resets, cold resets, and power loss.
+3. **NVMe 1.3/1.4 Storage Stack (`corgos/nvme`, `corgos/user/servers/src/bin/nvmed.rs`, `corgos/fs/src/{cache.rs,ext4.rs}`)**:
+   - Full PCIe bridge walk (`MCFG`), MSI-X/MSI interrupt handling, SMART/Health log reporting in `/proc/nvme`, GPT `CorgOS-Scratch` write confinement, up to 512 KiB transfers with `MDTS` splitting, and QD=16 single-doorbell `PosixOp::BlkWriteBatch` (`io_lbas_batch`).
+   - **x86-64 Coherent DMA Mapping (`corgos/kernel/start/src/syscall.rs`)**: `CapKind::DmaFrame` now maps Write-Back (`WB`) on `x86_64` (hardware cache-coherent PCIe DMA, preserving `UNCACHED` on `aarch64`), producing a 6.7x bare-metal SN730 NVMe speedup (`81.5 -> 543.5 MiB/s`).
+   - **O(1) Write-Through Block Cache and Batched Ext2 Metadata**: Replaced `BTreeMap` cache indexing and full-cache dirty scans with a flat open-addressed power-of-2 table (backward-shift deletion) plus explicit `dirty_blks` tracking, 256 MiB cache sizing on >= 4 GiB systems, batched contiguous block-bitmap allocation, and single-read indirect-table run mapping in `ext4.rs`. Write-through `flush_dirty_blocks()` preserves crash durability without issuing per-write NAND `NVM_OP_FLUSH` barriers (flushed on `PosixOp::Sync` and 500 ms idle timer).
+4. **Qualcomm Atheros QCA6174 hw3.2 802.11ac Wi-Fi (`corgos/wifi/src/ath10k/*`, `corgos/user/servers/src/bin/ath10kd.rs`)**:
+   - Demand-loaded by `init` on CPU 4 when PCI `[168c:003e]` is detected; loads `/lib/firmware/ath10k/QCA6174/hw3.0/{firmware-6.bin,board-2.bin}` over VFS IPC.
+   - Executes QCA6174 cold+warm reset, Copy Engine `CE0..CE7` setup, PLL clock init, BMI + CE7 diagnostic segmented firmware download, HTC (with `HTC_FLAG_NEED_CREDIT_UPDATE`), WMI-TLV, and HTT-TLV bringup.
+   - Negotiates 5 GHz 80 MHz VHT80 2x2 MIMO (`MODE_11AC_VHT80`, Tag 191/192 VHT Capabilities/Operation, `WMI_TLV_PEER_VHT | WMI_TLV_PEER_80MHZ`, intersected VHT MCS 0..9 map `0xFFFA`) and WPA2-PSK 4-way handshake with hardware AES-CCMP.
+   - Data path uses a 1024-entry HTT RX ring (`fill=511`), 256-slot HTT TX pool, zero-copy `eth_to_nwifi_tx_into` / `extract_rx_eth_frame_into`, batched CE4 doorbell kicks, zero-drop TX capacity pre-checks, and `NicShmRing::tx_blocked` wakeup signaling to `netd`.
+   - Hot-plug link promotion uses `CorgosNetStack::activate_external_link(mac)` so pre-bound `sshd` listeners on port 22 survive Wi-Fi association.
+5. **1:1 Physical-Mode UEFI Runtime Crash Persistence (`corgos/boot/loader/src/paging.rs`, `corgos/kernel/start/src/crash.rs`)**:
+   - Writes kernel panics, daemon crash escalations, and `reboot --save-log` tails to UEFI SPI flash NVRAM (`CorgosLog0..3`).
+6. **Multi-CPU Scheduling and Runtime Fixes**:
+   - Fixed `pick_user_cpu` in `posix_state.rs` to distribute workloads across all 8 CPUs (`0..7`), separated daemon CPU assignments (`posixd` CPU 0, `nvmed` CPU 1, `netd` CPU 2, `vfsd` CPU 3, `ath10kd` CPU 4), raised `SYS_VM_READ`/`SYS_VM_WRITE` kernel bounce limit to 256 KiB with full-slice looping in `libcorgo::sys`, updated `libcorgo::rt::user_panic` to send `PosixOp::Exit(101)` before `thread_exit`, and gated `sshd` per-session console logs behind `-v`/`--verbose` to avoid 4K GOP framebuffer scroll stalls under concurrent SSH load.
 
-## Bare-Metal Verification Results
+## 16x16 Duplex Stress and Performance Tuning Results
 
-### 1. Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)
-- `boot_loader` armed `intel_oc_wdt` at `0x1854` and halted with interrupts disabled.
-- Hardware watchdog triggered a physical reset and returned to Fedora (`Boot0003`).
-- `OC_WDT_CTL` at `0x1854` transitioned from `0x0000203b` to `0x0080203b` (`OC_WDT_NO_ICCSURV_STS = 1`), confirming hardware watchdog expiration.
+### KVM Reference Progression (`xps-8930.local`, 8 vCPU, 4 GiB RAM, 1 GiB NVMe, VirtIO-Net)
 
-### 2. Full System Bringup and Test Suite (`log_device = fb`, `watchdog_sec = 30`)
-Recovered from `/sys/firmware/efi/efivars/CorgosLog0..2` (`8,715` bytes console tail, `uptime_ms=7551` including 5s display delay):
-- `ISA`: `x86-64-v3`, `8/8` CPUs online with hardware APIC IDs `0, 2, 4, 6, 1, 3, 5, 7`, `TSC=1991999 kHz` (matching Linux PM-timer/TSC calibration to 1 kHz).
-- `GOP`: `3840x2160` (`stride=3840`, `fmt=2`, `PA=0x0050000000`).
-- `Hardware PMU`: active (`HW_PMU=yes`) on all 8 hardware threads (`perf` reported real cycle and retired instruction counts across CPUs 0..7).
-- `NVMe`: `PC SN730 NVMe WDC 512GB`, serial `21304P802192`, firmware `11170012`, `1,000,215,216 LBAs x 512B` (`476 GiB`), 3 GPT partitions detected, writes refused (`scratch_partition: absent`), `/proc/nvme` populated.
-- `xHCI`: Intel `8086:9d2f` online on CPU 1 (`irq=133, ports=18, slots=16, ctx=32B`).
-- `Daemons`: 7/7 daemons `ready` (`seriald`, `blkdevd`, `xhcid`, `vfsd`, `netd`, `nvmed`, `posixd`) in dependency order with 0 restarts.
-- `posixtest`: `ALL 8/8 SUITES PASSED` (including stack profiler `samples=33`, foreign Linux ELF64 chroot jail, memory/disk/network/CPU rlimits, and firewall).
-- `stresstest`: `ALL 4/4 MULTI-CPU STRESS PHASES PASSED` (`cpus=8/8, ctx_switches=7729, page_faults=0, free_ram=15842 MiB`).
-- Warm-reboot DRAM `CrashStore` recovery also succeeded on bare metal (`Previous boot crash recovered: seq=2 kind=boot_log`).
+| Workload | Baseline #1 | Wave 1 | Wave 2 (KVM) | Wave 2 + Storage Batching | Total Gain |
+|---|---|---|---|---|---|
+| **16x16 NVMe Disk** (128 MiB W + 384 MiB R) | 178.8 MiB/s | 413.2 MiB/s | 533.8 MiB/s | **785.2 MiB/s** (196.3 W / 588.9 R, 652 ms) | **4.39x** |
+| **16x16 HTTPS TLS 1.3** (128 MiB RX + 128 MiB TX) | 271.7 MiB/s | 306.5 MiB/s | **316.4 MiB/s** | 307.6 MiB/s (153.8 / 153.8, 2.58 Gbps) | **1.16x** |
+| **16x16 SCP `-O`** (256 MiB DL + 256 MiB UL) | 47.36 MiB/s | 117.54 MiB/s | 123.67 MiB/s | **152.02 MiB/s** (3.37 s, 16/16 SHA-256) | **3.21x** |
+| **Post-stress `e2fsck -fn`** | 0 errors | 0 errors | 0 errors | **0 errors** | Pass |
 
-### 3. Bare-Metal Durable Kernel Panic Verification (`test_panic = true`, `panic_reboot = true`)
-Recovered from `/sys/firmware/efi/efivars/CorgosLog0` (826 bytes; trailing `CorgosLog1..2` automatically cleared):
-- `kind=kernel_panic`, `seq=5`, `cpu=0`, `exit=-1`
-- Kernel stack backtrace captured: `0xffffffff8003d87f 0xffffffff8002c927 0xffffffff8004689c`
-- Panic message and console tail preserved intact across hardware reset back into Fedora.
+### Bare-Metal `krom-9370` Progression (i7-8550U 8T, 16 GiB RAM, WD PC SN730 NVMe, QCA6174 5 GHz Wi-Fi ch 153)
 
-## Remaining Work for `krom-9370`
+Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines measured on the same laptop under Fedora 45 (`iw dev wlp2s0 link`: `780-866.7 MBit/s VHT-MCS 8/9 80 MHz short GI NSS 2`, `-48..-53 dBm`):
+- Fedora raw direct NVMe read (`dd bs=256K iflag=direct`): `1.9 GB/s`
+- Fedora unencrypted 16x16 duplex TCP over Wi-Fi (`krom-9370` <-> `192.168.1.42`): **`53.71 MiB/s` (`450.5 Mbps`)**
 
-- **Wi-Fi (`02:00.0` Qualcomm Atheros QCA6174 hw3.2)**: Device is enumerated by `init`; a dedicated `ath10kd` userspace driver loading `firmware-6.bin` / `board-2.bin` (or an external USB-C Ethernet adapter supported by existing `xhcid` CDC-ECM/RNDIS) is needed for bare-metal networking.
-- **Persistent NVMe Storage**: Creating a dedicated `CorgOS-Scratch` GPT partition (if space is ever freed on `nvme0n1`) will automatically unlock bounded read/write NVMe storage in `nvmed`.
+| Workload | Initial Bare-Metal (UC DMA / HT20) | Baseline #1 (WB DMA / HT20) | Wave 1 (VHT80 + O(1) Cache) | Wave 2 (Fixed Point) | Share of HW Limit / Gain |
+|---|---|---|---|---|---|
+| **16x16 SN730 NVMe Disk** (256 MiB W + 768 MiB R, write-through durable) | 76.9 MiB/s | 511.7 MiB/s (2001 ms) | 694.2 MiB/s (1475 ms) | **744.1 MiB/s** (186.0 W / 558.1 R, 1376 ms) | **9.68x** over initial |
+| **16x16 HTTPS TLS 1.3 over 5 GHz Wi-Fi** (32 MiB RX + 32 MiB TX) | -- | 11.9 MiB/s (99.8 Mbps) | 48.6 MiB/s (407.7 Mbps) | **53.8 MiB/s (451.3 Mbps)** (26.9 / 26.9, 1189 ms) | **100.2%** of Fedora raw TCP ceiling (**4.52x**) |
+| **16x16 SCP `-O` over 5 GHz Wi-Fi <-> SN730 NVMe** (64 MiB DL + 64 MiB UL) | -- | 7.27 MiB/s (61.0 Mbps) | 16.74 MiB/s (140.4 Mbps) | **50.89 MiB/s (426.9 Mbps)** (2.52 s, 16/16 SHA-256) | **94.8%** of Fedora raw TCP ceiling (**7.00x**) |
+| **Post-stress `e2fsck -fn /dev/nvme0n1p4` + Linux `mount`** | 0 errors | 0 errors | 0 errors | **0 errors (`LINUX_MOUNT_OK`)** | Pass |
+
+## Simultaneous Resource Exhaustion and Throughput Verification (`stresstest --combo`)
+
+Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVMe disk loops, continuous 8x8 duplex TLS 1.3 HTTPS loops, and a 256 MiB burst-allocation SIGKILL reclaim test:
+
+- **Bare-metal `krom-9370` (8 CPUs, 16 GiB RAM, Wave 2)**:
+  - `[EXHAUST 1/5 PASS]`: `kill` semantics (`PID 1` `-EPERM`, spinner/pipe/sleeper SIGKILL in 25 ms, `/bin/kill` CLI).
+  - `[EXHAUST 2/5 PASS]`: Process storm reached kernel cap (`peak=233, err=-11, killed=116, exited=117, recovered=12`).
+  - `[EXHAUST 3/5 PASS]`: Foreign Linux `clone()` thread storm (`spawned=208, recovered=16`) + 17-thread SIGKILL teardown.
+  - `[EXHAUST 4/5 PASS]`: FD exhaustion (`-EMFILE`), 16 pipes, 16 bound sockets, and 63 MiB RAM reclaimed on SIGKILL.
+  - `[EXHAUST 5/5 PASS]`: Confined jail fork-bomb (`max_procs=12`) terminated via `/bin/kill --jail` and `/bin/jail kill`.
+  - `[COMBO-MEM]`: Reclaimed 256 MiB burst allocation on SIGKILL during active I/O.
+  - `[COMBO-DISK]`: 10 overlapping 8x8 rounds (640 MiB total) at **952 MiB/s** (`238 MiB/s` W + `714 MiB/s` R).
+  - `[COMBO-HTTPS]`: Overlapping 8x8 TLS 1.3 rounds over QCA6174 80 MHz Wi-Fi (up to **54 MiB/s / 453 Mbps**).
+  - Final telemetry: `page_faults=0`, `free_ram=15516 MiB` (0 MiB net leak vs start `15516 MiB`), `smart_media_errors=0`, `e2fsck -fn /dev/nvme0n1p4` = 0 errors.
+
+## Prior Hardware Verification Retained
+
+- **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).
+- **Durable Kernel Panic (`test_panic = true`, `panic_reboot = true`)**: Saved panic backtrace and console tail to UEFI NVRAM `CorgosLog0` across hardware reset.
+- **Resilience Suite (`--test-resilience`)**: All 4 daemon kills (`seriald`, `blkdevd`, `vfsd`, `netd`) + kernel panic reboot passed with 0 data loss.
