@@ -963,13 +963,13 @@ pub fn nanosleep(ns: u64) {
     sys::thread_sleep_ns(ns);
 }
 
-pub fn read_file_to_string(path: &str) -> Result<String, i32> {
+pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, i32> {
     let fd = open(path, O_RDONLY, 0);
     if fd < 0 {
         return Err(fd);
     }
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; 32768];
     loop {
         let n = read(fd, &mut buf);
         if n <= 0 {
@@ -978,6 +978,11 @@ pub fn read_file_to_string(path: &str) -> Result<String, i32> {
         out.extend_from_slice(&buf[..n as usize]);
     }
     close(fd);
+    Ok(out)
+}
+
+pub fn read_file_to_string(path: &str) -> Result<String, i32> {
+    let out = read_file_bytes(path)?;
     Ok(String::from(core::str::from_utf8(&out).unwrap_or("")))
 }
 

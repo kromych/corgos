@@ -40,7 +40,7 @@ pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
-/// Generic discovered PCIe endpoint (Type 0 header) across any bus/device/function.
+/// Generic discovered PCIe device (Type-0 endpoint or Type-1 PCI-to-PCI bridge).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DiscoveredPciDev {
     pub bus: u8,
@@ -48,6 +48,9 @@ pub struct DiscoveredPciDev {
     pub func: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub subsys_vendor_id: u16,
+    pub subsys_device_id: u16,
+    pub is_bridge: bool,
     pub class_code: u8,
     pub subclass: u8,
     pub prog_if: u8,
@@ -377,9 +380,36 @@ pub unsafe fn scan_single_ecam_bus(
             // SAFETY: Header Type register at offset `0x0E`.
             let hdr_type = unsafe { cfg_read8(bus_va, 0, dev, func, 0x0E) } & 0x7F;
             if hdr_type == 1 {
-                // Type-1 PCI-to-PCI bridge: read Secondary Bus (`0x19`) and Subordinate Bus (`0x1A`).
+                // Type-1 PCI-to-PCI bridge: record bridge for `/proc/pci` and queue Secondary Bus (`0x19`).
                 // SAFETY: Valid Type-1 bridge header within `bus_va`.
-                let sec_bus = unsafe { cfg_read8(bus_va, 0, dev, func, 0x19) };
+                let (device_id, prog_if, subclass, class_code, sec_bus, irq_line, irq_pin) = unsafe {
+                    (
+                        cfg_read16(bus_va, 0, dev, func, 0x02),
+                        cfg_read8(bus_va, 0, dev, func, 0x09),
+                        cfg_read8(bus_va, 0, dev, func, 0x0A),
+                        cfg_read8(bus_va, 0, dev, func, 0x0B),
+                        cfg_read8(bus_va, 0, dev, func, 0x19),
+                        cfg_read8(bus_va, 0, dev, func, 0x3C),
+                        cfg_read8(bus_va, 0, dev, func, 0x3D),
+                    )
+                };
+                if *dev_count < out_devs.len() {
+                    out_devs[*dev_count] = Some(DiscoveredPciDev {
+                        bus,
+                        dev,
+                        func,
+                        vendor_id,
+                        device_id,
+                        is_bridge: true,
+                        class_code,
+                        subclass,
+                        prog_if,
+                        irq_line,
+                        irq_pin,
+                        ..Default::default()
+                    });
+                    *dev_count += 1;
+                }
                 if sec_bus > bus
                     && *bridge_count < out_bridges.len()
                     && !out_bridges[..*bridge_count].contains(&sec_bus)
@@ -393,12 +423,24 @@ pub unsafe fn scan_single_ecam_bus(
                 continue;
             }
             // SAFETY: Valid Type-0 PCIe endpoint configuration space within `bus_va`.
-            let (device_id, prog_if, subclass, class_code, irq_line, irq_pin, status) = unsafe {
+            let (
+                device_id,
+                prog_if,
+                subclass,
+                class_code,
+                subsys_vendor_id,
+                subsys_device_id,
+                irq_line,
+                irq_pin,
+                status,
+            ) = unsafe {
                 (
                     cfg_read16(bus_va, 0, dev, func, 0x02),
                     cfg_read8(bus_va, 0, dev, func, 0x09),
                     cfg_read8(bus_va, 0, dev, func, 0x0A),
                     cfg_read8(bus_va, 0, dev, func, 0x0B),
+                    cfg_read16(bus_va, 0, dev, func, 0x2C),
+                    cfg_read16(bus_va, 0, dev, func, 0x2E),
                     cfg_read8(bus_va, 0, dev, func, 0x3C),
                     cfg_read8(bus_va, 0, dev, func, 0x3D),
                     cfg_read16(bus_va, 0, dev, func, 0x06),
@@ -411,6 +453,9 @@ pub unsafe fn scan_single_ecam_bus(
                 func,
                 vendor_id,
                 device_id,
+                subsys_vendor_id,
+                subsys_device_id,
+                is_bridge: false,
                 class_code,
                 subclass,
                 prog_if,
@@ -510,12 +555,24 @@ pub unsafe fn scan_ecam_buses(
                     continue; // Skip PCI-to-PCI bridges (type 1) and CardBus bridges (type 2).
                 }
                 // SAFETY: Valid Type-0 PCIe endpoint configuration space within mapped ECAM.
-                let (device_id, prog_if, subclass, class_code, irq_line, irq_pin, status) = unsafe {
+                let (
+                    device_id,
+                    prog_if,
+                    subclass,
+                    class_code,
+                    subsys_vendor_id,
+                    subsys_device_id,
+                    irq_line,
+                    irq_pin,
+                    status,
+                ) = unsafe {
                     (
                         cfg_read16(ecam_va, bus, dev, func, 0x02),
                         cfg_read8(ecam_va, bus, dev, func, 0x09),
                         cfg_read8(ecam_va, bus, dev, func, 0x0A),
                         cfg_read8(ecam_va, bus, dev, func, 0x0B),
+                        cfg_read16(ecam_va, bus, dev, func, 0x2C),
+                        cfg_read16(ecam_va, bus, dev, func, 0x2E),
                         cfg_read8(ecam_va, bus, dev, func, 0x3C),
                         cfg_read8(ecam_va, bus, dev, func, 0x3D),
                         cfg_read16(ecam_va, bus, dev, func, 0x06),
@@ -528,6 +585,9 @@ pub unsafe fn scan_ecam_buses(
                     func,
                     vendor_id,
                     device_id,
+                    subsys_vendor_id,
+                    subsys_device_id,
+                    is_bridge: false,
                     class_code,
                     subclass,
                     prog_if,

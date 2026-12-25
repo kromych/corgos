@@ -304,6 +304,20 @@ def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
         pass
 
 
+def stage_hwdata(rootfs: Path) -> None:
+    """Reassemble chunked `data/hwdata/pci.ids.gz.*` into `/usr/share/hwdata/pci.ids.gz`."""
+    hwdata_src = ROOT / "data" / "hwdata"
+    parts = sorted(hwdata_src.glob("pci.ids.gz.*"))
+    if not parts:
+        return
+    blob = b"".join(p.read_bytes() for p in parts)
+    # Verify gzip stream integrity before embedding into any rootfs image.
+    gzip.decompress(blob)
+    dst_dir = rootfs / "usr" / "share" / "hwdata"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    (dst_dir / "pci.ids.gz").write_bytes(blob)
+
+
 def assemble_images(
     arch: str,
     release: bool,
@@ -388,6 +402,7 @@ def assemble_images(
     (linux_jail / "etc" / "motd").write_text(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
+    stage_hwdata(rootfs)
     if rc_cmd is not None:
         (rootfs / "etc" / "rc.sh").write_text(rc_cmd.rstrip() + "\n", encoding="utf-8")
     elif autorun_test:

@@ -528,6 +528,7 @@ def build_media(
         (rootfs_dir / "etc" / "motd").write_text(
             f"CorgOS Live ({arch} / {isa}) — Upper-Half Microkernel + POSIX\n", encoding="utf-8"
         )
+        corgos_run.stage_hwdata(rootfs_dir)
         if rc_cmd is not None:
             (rootfs_dir / "etc" / "rc.sh").write_text(rc_cmd + "\n", encoding="utf-8")
 

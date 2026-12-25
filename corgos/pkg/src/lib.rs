@@ -14,6 +14,7 @@ pub mod archive;
 pub mod bzip2;
 pub mod debian;
 pub mod decompress;
+pub mod pci_ids;
 pub mod rpm;
 
 use alloc::string::String;

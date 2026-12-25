@@ -288,7 +288,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
 
     for d in pci_devs.iter().take(pci_cnt).flatten() {
         hw.pci_table.push_str(&format!(
-            "{:02x}:{:02x}.{} {:04x}:{:04x} {:02x}{:02x}{:02x} {} {:x} {:x} {:x}\n",
+            "{:02x}:{:02x}.{} {:04x}:{:04x} {:02x}{:02x}{:02x} {} {:x} {:x} {:x} {:04x}:{:04x}\n",
             d.bus,
             d.dev,
             d.func,
@@ -301,7 +301,12 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             d.bar_phys[0],
             d.bar_phys[2],
             d.bar_phys[5],
+            d.subsys_vendor_id,
+            d.subsys_device_id,
         ));
+        if d.is_bridge {
+            continue;
+        }
         if d.class_code == PCI_CLASS_MASS_STORAGE
             && d.subclass == PCI_SUBCLASS_SATA
             && d.prog_if == PCI_PROGIF_AHCI
