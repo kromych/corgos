@@ -200,9 +200,18 @@ impl<D: BlockDevice> CacheInner<D> {
     }
 
     fn flush_dirty_blocks(&mut self) -> Result<(), i32> {
-        if self.dirty_count == 0 {
-            self.dirty_blks.clear();
-            return Ok(());
+        let _ = self.flush_dirty_up_to(usize::MAX)?;
+        Ok(())
+    }
+
+    /// Flush up to `max_blocks` dirty cached blocks in sorted contiguous batches (`<= MAX_BATCH_BLOCKS`
+    /// per device call), leaving any remaining dirty blocks queued for subsequent incremental flushes.
+    fn flush_dirty_up_to(&mut self, max_blocks: usize) -> Result<usize, i32> {
+        if self.dirty_count == 0 || max_blocks == 0 {
+            if self.dirty_count == 0 {
+                self.dirty_blks.clear();
+            }
+            return Ok(0);
         }
         const MAX_RUNS: usize = 16;
         let mut pending = core::mem::take(&mut self.dirty_blks);
@@ -212,13 +221,15 @@ impl<D: BlockDevice> CacheInner<D> {
         let mut runs = [(0u32, 0usize); MAX_RUNS];
         let mut slot_list = [0usize; MAX_BATCH_BLOCKS];
         let mut pos = 0usize;
+        let mut flushed_total = 0usize;
 
-        while pos < pending.len() {
+        while pos < pending.len() && flushed_total < max_blocks {
             self.batch_buf.clear();
             let mut run_count = 0usize;
             let mut total_blks = 0usize;
+            let batch_cap = (max_blocks - flushed_total).min(MAX_BATCH_BLOCKS);
 
-            while pos < pending.len() && run_count < MAX_RUNS && total_blks < MAX_BATCH_BLOCKS {
+            while pos < pending.len() && run_count < MAX_RUNS && total_blks < batch_cap {
                 let start_blk = pending[pos];
                 let Some(first_idx) = self.index.get(start_blk) else {
                     pos += 1;
@@ -231,7 +242,7 @@ impl<D: BlockDevice> CacheInner<D> {
 
                 let mut cur = start_blk;
                 let mut rlen = 0usize;
-                while pos < pending.len() && total_blks + rlen < MAX_BATCH_BLOCKS {
+                while pos < pending.len() && total_blks + rlen < batch_cap {
                     if pending[pos] != cur {
                         break;
                     }
@@ -287,12 +298,18 @@ impl<D: BlockDevice> CacheInner<D> {
                 self.slots[slot_idx].dirty = false;
                 self.dirty_count = self.dirty_count.saturating_sub(1);
             }
+            flushed_total += total_blks;
         }
-        // Keep backing buffer capacity for reuse without repeated allocations.
-        pending.clear();
-        self.dirty_blks = pending;
-        self.dirty_count = 0;
-        Ok(())
+        // Keep any remaining unflushed blocks in `dirty_blks` for the next incremental flush.
+        if pos < pending.len() {
+            pending.drain(..pos);
+            self.dirty_blks = pending;
+        } else {
+            pending.clear();
+            self.dirty_blks = pending;
+            self.dirty_count = 0;
+        }
+        Ok(flushed_total)
     }
 
     fn flush_all(&mut self) -> Result<(), i32> {
@@ -338,6 +355,12 @@ impl<D: BlockDevice> CachedBlockDev<D> {
         self.inner.lock().flush_dirty_blocks()
     }
 
+    /// Incrementally flush up to `max_blocks` sorted dirty blocks so secondary USB writeback
+    /// stays bounded per request without stalling concurrent reader streams.
+    pub fn flush_dirty_up_to(&self, max_blocks: usize) -> Result<usize, i32> {
+        self.inner.lock().flush_dirty_up_to(max_blocks)
+    }
+
     /// Flush all dirty cached blocks back to the underlying `BlockDevice` and issue a device sync barrier.
     pub fn flush_all(&self) -> Result<(), i32> {
         self.inner.lock().flush_all()
@@ -346,6 +369,11 @@ impl<D: BlockDevice> CachedBlockDev<D> {
     /// Return `true` if any cached block currently holds unflushed writes (O(1)).
     pub fn has_dirty(&self) -> bool {
         self.inner.lock().dirty_count > 0
+    }
+
+    /// Return the exact count of currently dirty 4 KiB blocks in cache (O(1)).
+    pub fn dirty_count(&self) -> usize {
+        self.inner.lock().dirty_count
     }
 
     /// Return `true` if dirty blocks remain or a write occurred since the last device flush barrier.

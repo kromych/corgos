@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use libposix::{self as posix, pprint, pprintln};
 
@@ -60,8 +61,25 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("mount: failed to mount '{}' on '{}' (err={rc})", pos[0], pos[1]);
         posix::exit(1);
     }
-    if pos[0].starts_with("/dev/") {
-        pprintln!("mounted {} on {} (ext2/3/4, rw)", pos[0], pos[1]);
+    let target_clean = pos[1].trim_end_matches('/');
+    let mut fs_desc = None;
+    if let Ok(mounts) = posix::read_file_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut cols = line.split_whitespace();
+            let src = cols.next().unwrap_or("");
+            let mp = cols.next().unwrap_or("");
+            let fstype = cols.next().unwrap_or("");
+            let opts = cols.next().unwrap_or("ro");
+            if src == pos[0] && mp == target_clean {
+                fs_desc = Some((fstype.to_string(), opts.to_string()));
+                break;
+            }
+        }
+    }
+    if let Some((fstype, opts)) = fs_desc {
+        pprintln!("mounted {} on {} ({fstype}, {opts})", pos[0], pos[1]);
+    } else if pos[0].starts_with("/dev/") {
+        pprintln!("mounted {} on {} (rw)", pos[0], pos[1]);
     } else {
         pprintln!("mounted {} on {} (iso9660, ro)", pos[0], pos[1]);
     }

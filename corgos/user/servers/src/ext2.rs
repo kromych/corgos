@@ -8,7 +8,8 @@ use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENOSYS};
 use corgos_abi::vm::VmPerms;
-use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
+use corgos_fs::fat32::Fat32Bpb;
+use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use libcorgo::{heap, sys};
 
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / 512) as u64;
@@ -22,6 +23,7 @@ const VFSD_CACHE_BLOCKS_XLARGE: usize = 65536;
 
 pub struct BlkIpcDevice {
     blk_ep: CapId,
+    dev_idx: u64,
     shm_cap: CapId,
     shm_va: u64,
     part_start_sector: u64,
@@ -44,6 +46,7 @@ impl Drop for BlkIpcDevice {
 /// verifying the ext2 magic (`0xEF53`) at `first_lba + 2`. Returns `(first_lba, sector_count)`.
 fn probe_gpt_ext2_partition(
     blk_ep: CapId,
+    dev_idx: u64,
     shm_cap: CapId,
     shm_va: u64,
     disk_sectors: u64,
@@ -59,45 +62,75 @@ fn probe_gpt_ext2_partition(
         };
         req.words[0] = lba;
         req.words[1] = cnt;
+        req.words[2] = dev_idx;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
         crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
     };
 
-    if disk_sectors < 64 || !read_secs(1, 1) {
-        return None;
-    }
-    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 4096` RW owned exclusively by `BlkIpcDevice::connect`.
-    let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
-    if &hdr[0..8] != b"EFI PART" {
-        return None;
-    }
-    let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-    let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(32) as usize;
-    let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
-    if !(128..=512).contains(&entry_sz) || part_lba == 0 || part_lba + 8 >= disk_sectors {
-        return None;
-    }
-    let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
-    if !read_secs(part_lba, table_secs) {
+    if disk_sectors < 64 {
         return None;
     }
     let mut candidates = alloc::vec::Vec::new();
-    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
-    let table = unsafe { core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512) };
-    for i in 0..num_parts {
-        let off = i * entry_sz;
-        if off + 128 > table.len() {
-            break;
+    if read_secs(1, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 4096` RW owned exclusively by `BlkIpcDevice::connect_dev`.
+        let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if &hdr[0..8] == b"EFI PART" {
+            let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+            let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(32) as usize;
+            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+            if (128..=512).contains(&entry_sz) && part_lba > 0 && part_lba + 8 < disk_sectors {
+                let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
+                if read_secs(part_lba, table_secs) {
+                    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
+                    let table = unsafe {
+                        core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512)
+                    };
+                    for i in 0..num_parts {
+                        let off = i * entry_sz;
+                        if off + 128 > table.len() {
+                            break;
+                        }
+                        let ent = &table[off..off + 128];
+                        if ent[0..16] != LINUX_FS_GUID {
+                            continue;
+                        }
+                        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
+                        let last_lba = u64::from_le_bytes(ent[40..48].try_into().ok()?);
+                        if first_lba >= 34 && last_lba > first_lba + 16 && last_lba < disk_sectors {
+                            candidates.push((first_lba, last_lba - first_lba + 1));
+                        }
+                    }
+                }
+            }
         }
-        let ent = &table[off..off + 128];
-        if ent[0..16] != LINUX_FS_GUID {
-            continue;
-        }
-        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
-        let last_lba = u64::from_le_bytes(ent[40..48].try_into().ok()?);
-        if first_lba >= 34 && last_lba > first_lba + 16 && last_lba < disk_sectors {
-            candidates.push((first_lba, last_lba - first_lba + 1));
+    }
+    if candidates.is_empty() && read_secs(0, 1) {
+        // Fallback: check MBR primary partition table (Linux type 0x83).
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let mbr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if mbr[510] == 0x55 && mbr[511] == 0xAA {
+            for p in 0..4usize {
+                let off = 446 + p * 16;
+                let ptype = mbr[off + 4];
+                if ptype == 0x83 {
+                    let start = u32::from_le_bytes([
+                        mbr[off + 8],
+                        mbr[off + 9],
+                        mbr[off + 10],
+                        mbr[off + 11],
+                    ]) as u64;
+                    let cnt = u32::from_le_bytes([
+                        mbr[off + 12],
+                        mbr[off + 13],
+                        mbr[off + 14],
+                        mbr[off + 15],
+                    ]) as u64;
+                    if start > 0 && cnt > 16 && start + cnt <= disk_sectors {
+                        candidates.push((start, cnt));
+                    }
+                }
+            }
         }
     }
     for (first_lba, part_secs) in candidates {
@@ -113,38 +146,187 @@ fn probe_gpt_ext2_partition(
     None
 }
 
+/// Probe GPT Microsoft Basic Data (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`), MBR FAT32
+/// (`0x0B`/`0x0C`/`0x0E`/`0x06`), or superfloppy LBA 0 for a valid FAT32 volume.
+fn probe_fat32_partition(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    const MS_BASIC_DATA_GUID: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
+        0xC7,
+    ];
+    let read_secs = |lba: u64, cnt: u64| -> bool {
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkRead as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = lba;
+        req.words[1] = cnt;
+        req.words[2] = dev_idx;
+        req.caps[0] = shm_cap;
+        req.cap_count = 1;
+        crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
+    };
+    if disk_sectors < 65600 {
+        return None;
+    }
+    let mut candidates = alloc::vec::Vec::new();
+    // 1. Check GPT partition table at LBA 1.
+    if read_secs(1, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if &hdr[0..8] == b"EFI PART" {
+            let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+            let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(32) as usize;
+            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+            if (128..=512).contains(&entry_sz) && part_lba > 0 && part_lba + 8 < disk_sectors {
+                let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
+                if read_secs(part_lba, table_secs) {
+                    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
+                    let table = unsafe {
+                        core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512)
+                    };
+                    for i in 0..num_parts {
+                        let off = i * entry_sz;
+                        if off + 128 > table.len() {
+                            break;
+                        }
+                        let ent = &table[off..off + 128];
+                        if ent[0..16] != MS_BASIC_DATA_GUID {
+                            continue;
+                        }
+                        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
+                        let last_lba = u64::from_le_bytes(ent[40..48].try_into().ok()?);
+                        if first_lba >= 34 && last_lba > first_lba + 65525 && last_lba < disk_sectors
+                        {
+                            candidates.push((first_lba, last_lba - first_lba + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check MBR primary partition table (FAT32 / LBA types 0x0B, 0x0C, 0x0E, 0x06).
+    if candidates.is_empty() && read_secs(0, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let mbr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if mbr[510] == 0x55 && mbr[511] == 0xAA {
+            for p in 0..4usize {
+                let off = 446 + p * 16;
+                let ptype = mbr[off + 4];
+                if matches!(ptype, 0x0B | 0x0C | 0x0E | 0x06) {
+                    let start = u32::from_le_bytes([
+                        mbr[off + 8],
+                        mbr[off + 9],
+                        mbr[off + 10],
+                        mbr[off + 11],
+                    ]) as u64;
+                    let cnt = u32::from_le_bytes([
+                        mbr[off + 12],
+                        mbr[off + 13],
+                        mbr[off + 14],
+                        mbr[off + 15],
+                    ]) as u64;
+                    if start > 0 && cnt > 65525 && start + cnt <= disk_sectors {
+                        candidates.push((start, cnt));
+                    }
+                }
+            }
+        }
+    }
+    // 3. Superfloppy fallback (FAT32 volume starting directly at LBA 0).
+    candidates.push((0, disk_sectors));
+
+    for (first_lba, part_secs) in candidates {
+        if read_secs(first_lba, 1) {
+            let mut sec0 = [0u8; 512];
+            // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+            unsafe {
+                core::ptr::copy_nonoverlapping(shm_va as *const u8, sec0.as_mut_ptr(), 512);
+            }
+            if Fat32Bpb::parse(&sec0).is_ok() {
+                return Some((first_lba, part_secs));
+            }
+        }
+    }
+    None
+}
+
+type PartProbeFn = fn(CapId, u64, CapId, u64, u64) -> Option<(u64, u64)>;
+
 impl BlkIpcDevice {
     pub fn connect(blk_ep: CapId) -> Option<Self> {
+        Self::connect_dev(blk_ep, 0)
+    }
+
+    fn connect_with_range(
+        blk_ep: CapId,
+        dev_idx: u64,
+        probe: PartProbeFn,
+        fallback_raw: bool,
+    ) -> Option<Self> {
         let (shm_cap, _) = sys::frame_alloc(IPC_SHM_PAGES).ok()?;
         let shm_va = heap::reserve_va_range(IPC_BUF_BYTES as u64);
-        sys::vm_map(
+        if sys::vm_map(
             CAP_SELF_ASPACE,
             shm_cap,
             shm_va,
             VmPerms::READ | VmPerms::WRITE,
             IPC_SHM_PAGES as u64,
         )
-        .ok()?;
-
-        let info_req = IpcMsg {
+        .is_err()
+        {
+            let _ = sys::cap_delete(shm_cap);
+            return None;
+        }
+        let mut info_req = IpcMsg {
             tag: PosixOp::BlkInfo as u64,
             ..IpcMsg::default()
         };
-        let info_rep = crate::ipc_call_resilient(blk_ep, &info_req).ok()?;
+        info_req.words[0] = dev_idx;
+        let Some(info_rep) = crate::ipc_call_resilient(blk_ep, &info_req).ok() else {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, IPC_SHM_PAGES as u64);
+            let _ = sys::cap_delete(shm_cap);
+            return None;
+        };
         let sectors = info_rep.words[0];
         if sectors < 16 {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, IPC_SHM_PAGES as u64);
+            let _ = sys::cap_delete(shm_cap);
             return None;
         }
-        let (part_start_sector, eff_sectors) =
-            probe_gpt_ext2_partition(blk_ep, shm_cap, shm_va, sectors).unwrap_or((0, sectors));
+        let range = probe(blk_ep, dev_idx, shm_cap, shm_va, sectors)
+            .or(if fallback_raw { Some((0, sectors)) } else { None });
+        let Some((part_start_sector, eff_sectors)) = range else {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, IPC_SHM_PAGES as u64);
+            let _ = sys::cap_delete(shm_cap);
+            return None;
+        };
         Some(Self {
             blk_ep,
+            dev_idx,
             shm_cap,
             shm_va,
             part_start_sector,
             total_blocks: eff_sectors / SECTORS_PER_BLOCK,
             supports_write_batch: true,
         })
+    }
+
+    pub fn connect_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_gpt_ext2_partition, true)
+    }
+
+    pub fn connect_fat_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_fat32_partition, false)
+    }
+
+    pub fn connect_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, |_, _, _, _, _| None, true)
     }
 }
 
@@ -172,6 +354,7 @@ impl BlockDevice for BlkIpcDevice {
             req.words[0] =
                 self.part_start_sector + (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
+            req.words[2] = self.dev_idx;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
             let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
@@ -210,6 +393,7 @@ impl BlockDevice for BlkIpcDevice {
             req.words[0] =
                 self.part_start_sector + (start_blk as u64 + done as u64) * SECTORS_PER_BLOCK;
             req.words[1] = (batch as u64) * SECTORS_PER_BLOCK;
+            req.words[2] = self.dev_idx;
             req.caps[0] = self.shm_cap;
             req.cap_count = 1;
             let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
@@ -269,6 +453,7 @@ impl BlockDevice for BlkIpcDevice {
         };
         req.words[0] = run_cnt as u64;
         req.words[1] = data_bytes as u64;
+        req.words[2] = self.dev_idx;
         req.caps[0] = self.shm_cap;
         req.cap_count = 1;
         let rep = crate::ipc_call_resilient(self.blk_ep, &req).map_err(|_| -EIO)?;
@@ -289,10 +474,11 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn flush(&mut self) -> Result<(), i32> {
-        let req = IpcMsg {
+        let mut req = IpcMsg {
             tag: PosixOp::BlkFlush as u64,
             ..IpcMsg::default()
         };
+        req.words[0] = self.dev_idx;
         match crate::ipc_call_resilient(self.blk_ep, &req) {
             Ok(rep) => {
                 let rv = rep.words[0] as i64;
@@ -308,11 +494,11 @@ impl BlockDevice for BlkIpcDevice {
 }
 
 pub type Ext2Fs = ExtFs<CachedBlockDev<BlkIpcDevice>>;
+pub type FatFs = Fat32Fs<CachedBlockDev<BlkIpcDevice>>;
 
-pub fn mount_ipc_ext(blk_ep: CapId) -> Option<Ext2Fs> {
-    let dev = BlkIpcDevice::connect(blk_ep)?;
+fn choose_cache_blocks() -> usize {
     let ram_mib = sys::sysinfo().map_or(256, |i| i.total_ram_bytes / (1024 * 1024));
-    let cache_blocks = if ram_mib >= 4096 {
+    if ram_mib >= 4096 {
         VFSD_CACHE_BLOCKS_XLARGE
     } else if ram_mib >= 1024 {
         VFSD_CACHE_BLOCKS_LARGE
@@ -320,7 +506,26 @@ pub fn mount_ipc_ext(blk_ep: CapId) -> Option<Ext2Fs> {
         VFSD_CACHE_BLOCKS_MEDIUM
     } else {
         VFSD_CACHE_BLOCKS_SMALL
-    };
-    let cached = CachedBlockDev::new(dev, cache_blocks);
+    }
+}
+
+pub fn mount_ipc_ext(blk_ep: CapId) -> Option<Ext2Fs> {
+    mount_ipc_ext_dev(blk_ep, 0)
+}
+
+pub fn mount_ipc_ext_dev(blk_ep: CapId, dev_idx: u64) -> Option<Ext2Fs> {
+    let dev = BlkIpcDevice::connect_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
     ExtFs::mount(cached).ok()
+}
+
+pub fn mount_ipc_fat_dev(blk_ep: CapId, dev_idx: u64) -> Option<FatFs> {
+    let dev = BlkIpcDevice::connect_fat_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
+    Fat32Fs::mount(cached).ok()
+}
+
+pub fn open_ipc_cached_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<CachedBlockDev<BlkIpcDevice>> {
+    let dev = BlkIpcDevice::connect_raw_dev(blk_ep, dev_idx)?;
+    Some(CachedBlockDev::new(dev, choose_cache_blocks().min(4096)))
 }

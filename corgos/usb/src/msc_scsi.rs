@@ -289,6 +289,44 @@ pub trait UsbBulkTransport {
     fn clear_halt(&mut self, _is_in: bool) -> Result<(), i32> {
         Ok(())
     }
+
+    /// Execute a complete BOT transaction (`CBW` -> optional `Data` -> `CSW`).
+    /// Host controllers with multi-TD rings may override this to pipeline CBW/Data/CSW
+    /// doorbells and reduce per-command interrupt latency.
+    fn execute_bot_xfer(
+        &mut self,
+        cbw: &[u8; CBW_LEN],
+        dir_in: bool,
+        mut data_in: Option<&mut [u8]>,
+        data_out: Option<&[u8]>,
+        csw_out: &mut [u8; CSW_LEN],
+    ) -> Result<usize, i32> {
+        self.bulk_out(cbw)?;
+        let data_len = if dir_in {
+            data_in.as_ref().map_or(0, |d| d.len())
+        } else {
+            data_out.map_or(0, |d| d.len())
+        };
+        if data_len > 0 {
+            let xfer_res = if dir_in {
+                let dst = data_in.take().ok_or(-22)?;
+                self.bulk_in(dst)
+            } else {
+                let src = data_out.ok_or(-22)?;
+                self.bulk_out(src)
+            };
+            if xfer_res.is_err() {
+                let _ = self.clear_halt(dir_in);
+            }
+        }
+        match self.bulk_in(csw_out) {
+            Ok(n) => Ok(n),
+            Err(_) => {
+                let _ = self.clear_halt(true);
+                self.bulk_in(csw_out)
+            }
+        }
+    }
 }
 
 /// Stateful USB Mass Storage SCSI disk operating over a [`UsbBulkTransport`].
@@ -349,30 +387,10 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             cb,
         };
         let cbw_bytes = cbw.to_bytes();
-        self.transport.bulk_out(&cbw_bytes)?;
-
-        if data_len > 0 {
-            let xfer_res = if dir_in {
-                let dst = data.take().ok_or(-22)?;
-                self.transport.bulk_in(dst)
-            } else {
-                let src = out_data.ok_or(-22)?;
-                self.transport.bulk_out(src)
-            };
-            if xfer_res.is_err() {
-                // BOT §6.7: recover stalled data pipe before reading CSW.
-                let _ = self.transport.clear_halt(dir_in);
-            }
-        }
-
         let mut csw_buf = [0u8; CSW_LEN];
-        let got = match self.transport.bulk_in(&mut csw_buf) {
-            Ok(n) => n,
-            Err(_) => {
-                let _ = self.transport.clear_halt(true);
-                self.transport.bulk_in(&mut csw_buf)?
-            }
-        };
+        let got = self
+            .transport
+            .execute_bot_xfer(&cbw_bytes, dir_in, data.take(), out_data, &mut csw_buf)?;
         if got < CSW_LEN {
             return Err(-5);
         }

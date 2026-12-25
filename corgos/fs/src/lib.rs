@@ -13,12 +13,14 @@ extern crate alloc;
 
 pub mod cache;
 pub mod ext4;
+pub mod fat32;
 pub mod gpt;
 pub mod iso9660;
 pub mod mkfs;
 
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};
+pub use fat32::Fat32Fs;
 
 /// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (512 KiB).
 pub const MAX_BATCH_BLOCKS: usize = 128;

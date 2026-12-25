@@ -580,7 +580,8 @@ impl<M: MmioSpace> XhciController<M> {
         mmio.write64(ir0 + INTR_ERDP, event_ring.current_erdp() | ERDP_EHB);
         mmio.write64(ir0 + INTR_ERSTBA, erst.pa);
         // 40 us hardware interrupt moderation (160 x 250 ns, xHCI §5.5.2.2) coalesces packet bursts.
-        mmio.write32(ir0 + INTR_IMOD, 160);
+        // Interrupter moderation: 8 * 250 ns = 2 us (minimizes BOT CBW/DATA/CSW latency).
+        mmio.write32(ir0 + INTR_IMOD, 8);
         mmio.write32(ir0 + INTR_IMAN, IMAN_IE | IMAN_IP);
 
         // Clear any latched status bits, then start the controller with interrupts enabled.
@@ -1101,6 +1102,20 @@ impl<M: MmioSpace> XhciController<M> {
         len: usize,
         is_in: bool,
     ) -> Result<u64, i32> {
+        self.enqueue_bulk_opts(slot_id, dci, buf_pa, len, is_in, true)
+    }
+
+    /// Enqueue a Bulk IN or Bulk OUT transfer with explicit `IOC` control (used to pipeline
+    /// multi-TD bursts such as USB Mass Storage CBW + Data under one doorbell and IRQ).
+    pub fn enqueue_bulk_opts(
+        &mut self,
+        slot_id: u8,
+        dci: u8,
+        buf_pa: u64,
+        len: usize,
+        is_in: bool,
+        ioc: bool,
+    ) -> Result<u64, i32> {
         let sid = slot_id as usize;
         let d = dci as usize;
         if sid == 0 || sid >= self.slots.len() || !(2..MAX_DCI).contains(&d) || len == 0 {
@@ -1120,7 +1135,9 @@ impl<M: MmioSpace> XhciController<M> {
                 ctrl |= TRB_FLAG_ISP;
             }
             if is_last {
-                ctrl |= TRB_FLAG_IOC;
+                if ioc {
+                    ctrl |= TRB_FLAG_IOC;
+                }
             } else {
                 ctrl |= TRB_FLAG_CHAIN;
             }
