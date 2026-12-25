@@ -17,14 +17,14 @@ use crate::ipc;
 use crate::mm::virt::{self, AddressSpace};
 use crate::perf;
 use crate::percpu::{cpu_by_id, current_cpu, current_cpu_id, total_cpus, CrossCpuMsg, MAX_CPUS};
-use crate::sync::{CheckedIrqMutex, CheckedMutex};
+use crate::sync::CheckedIrqMutex;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE, CAP_SELF_THREAD};
 use corgos_abi::crash::{CrashKind, FaultCoreSnapshot, FAULT_FLAG_HAS_REGS, FAULT_FLAG_OOM};
 use corgos_abi::ipc::{IpcMsg, IPC_MAX_CAPS};
 use corgos_abi::syscall::SysError;
-use spin::Mutex;
+use spin::{Mutex, RwLock};
 
 pub const MAX_THREADS: usize = 256;
 pub const MAX_ASPACES: usize = 256;
@@ -42,7 +42,7 @@ const NO_CPU: u32 = u32::MAX;
 
 pub struct ProcessAspace {
     pub aspace: AddressSpace,
-    pub cspace: Mutex<CSpace>,
+    pub cspace: RwLock<CSpace>,
     pub personality_ep: AtomicU64,
     pub personality_badge: AtomicU64,
     /// Optional fault notification endpoint + badge (bound for both native and Linux processes).
@@ -75,9 +75,35 @@ pub struct ProcessAspace {
     pub comm_hi: AtomicU64,
 }
 
-static ASPACES: CheckedMutex<[Option<Arc<ProcessAspace>>; MAX_ASPACES]> =
-    CheckedMutex::new("ASPACES", [const { None }; MAX_ASPACES]);
+#[repr(align(64))]
+struct AspaceSlot(CheckedIrqMutex<Option<Arc<ProcessAspace>>>);
+
+static ASPACES: [AspaceSlot; MAX_ASPACES] =
+    [const { AspaceSlot(CheckedIrqMutex::new("ASPACE_SLOT", None)) }; MAX_ASPACES];
+static ASPACE_RESERVED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Non-zero whenever at least one dead thread or unreferenced address space awaits reaping.
+static DEAD_RESOURCES_PENDING: AtomicU32 = AtomicU32::new(0);
 static ROOT_INIT_ASPACE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_aspace_id() -> Option<u64> {
+    for id in 1..MAX_ASPACES {
+        let w = id / 64;
+        let bit = 1u64 << (id % 64);
+        if (ASPACE_RESERVED[w].fetch_or(bit, Ordering::AcqRel) & bit) == 0 {
+            return Some(id as u64);
+        }
+    }
+    None
+}
+
+fn release_aspace_id(id: u64) {
+    let idx = id as usize;
+    if idx > 0 && idx < MAX_ASPACES {
+        let w = idx / 64;
+        let bit = 1u64 << (idx % 64);
+        ASPACE_RESERVED[w].fetch_and(!bit, Ordering::Release);
+    }
+}
 
 pub fn set_root_init_aspace(aspace_id: u64) {
     ROOT_INIT_ASPACE_ID.store(aspace_id, Ordering::Release);
@@ -117,13 +143,24 @@ pub fn inc_aspace_external_ref(aspace_id: u64) {
 }
 
 pub fn dec_aspace_external_ref(aspace_id: u64) {
-    let _ = try_with_aspace(aspace_id, |pa| {
+    let hit_zero = try_with_aspace(aspace_id, |pa| {
+        let mut now_zero = false;
         let _ = pa
             .external_refs
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                if v > 0 { Some(v - 1) } else { None }
+                if v > 0 {
+                    now_zero = v == 1;
+                    Some(v - 1)
+                } else {
+                    None
+                }
             });
-    });
+        now_zero
+    })
+    .unwrap_or(false);
+    if hit_zero {
+        DEAD_RESOURCES_PENDING.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Helper: update kernel object reference counts whenever a capability is inserted into or
@@ -150,119 +187,126 @@ pub fn on_cap_removed(owner_aspace_id: u64, entry: &CapEntry) {
 
 pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
     reap_dead_resources();
-    let aspace = AddressSpace::create()?;
-    let mut table = ASPACES.lock();
-    for (idx, slot) in table.iter_mut().enumerate().skip(1) {
-        if slot.is_none() {
-            *slot = Some(Arc::new(ProcessAspace {
-                aspace,
-                cspace: Mutex::new(CSpace::new()),
-                personality_ep: AtomicU64::new(0),
-                personality_badge: AtomicU64::new(0),
-                fault_ep: AtomicU64::new(0),
-                fault_badge: AtomicU64::new(0),
-                fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
-                user_tls: AtomicU64::new(0),
-                reflected_tf: Mutex::new(TrapFrame::default()),
-                active_threads: AtomicU32::new(0),
-                live_threads: AtomicU32::new(0),
-                exited: AtomicBool::new(false),
-                last_exit_code: AtomicI32::new(0),
-                exit_watch_notif: AtomicU64::new(0),
-                exit_watch_badge: AtomicU64::new(0),
-                external_refs: AtomicU32::new(initial_external_refs),
-                jail_id: AtomicU32::new(0),
-                jail_charged_bytes: AtomicU64::new(0),
-                comm_lo: AtomicU64::new(0),
-                comm_hi: AtomicU64::new(0),
-            }));
-            return Ok(idx as u64);
+    let Some(id) = reserve_aspace_id() else {
+        return Err(SysError::OutOfMemory);
+    };
+    let aspace = match AddressSpace::create() {
+        Ok(a) => a,
+        Err(e) => {
+            release_aspace_id(id);
+            return Err(e);
         }
-    }
-    drop(table);
-    aspace.reclaim_exclusive_and_tables();
-    Err(SysError::OutOfMemory)
+    };
+    *ASPACES[id as usize].0.lock() = Some(Arc::new(ProcessAspace {
+        aspace,
+        cspace: RwLock::new(CSpace::new()),
+        personality_ep: AtomicU64::new(0),
+        personality_badge: AtomicU64::new(0),
+        fault_ep: AtomicU64::new(0),
+        fault_badge: AtomicU64::new(0),
+        fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
+        user_tls: AtomicU64::new(0),
+        reflected_tf: Mutex::new(TrapFrame::default()),
+        active_threads: AtomicU32::new(0),
+        live_threads: AtomicU32::new(0),
+        exited: AtomicBool::new(false),
+        last_exit_code: AtomicI32::new(0),
+        exit_watch_notif: AtomicU64::new(0),
+        exit_watch_badge: AtomicU64::new(0),
+        external_refs: AtomicU32::new(initial_external_refs),
+        jail_id: AtomicU32::new(0),
+        jail_charged_bytes: AtomicU64::new(0),
+        comm_lo: AtomicU64::new(0),
+        comm_hi: AtomicU64::new(0),
+    }));
+    Ok(id)
 }
 
 pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<u64, SysError> {
     reap_dead_resources();
-    let (cloned_vm, cloned_cs, p_ep, p_badge, tls, parent_jail_id, comm_lo, comm_hi, copied_ext_as, copied_frames) =
-        with_aspace(src_id, |pa| {
-            let vm = pa.aspace.clone_for_fork()?;
-            let mut ext_refs: Vec<u64> = Vec::new();
-            let mut frame_refs: Vec<(u64, usize)> = Vec::new();
-            let cs = pa.cspace.lock().clone_for_fork(|slot, e| {
-                // CAP_SELF_ASPACE is immediately replaced with the child's own id; track other AddressSpace and Frame caps.
-                if slot != CAP_SELF_ASPACE as usize && e.kind == CapKind::AddressSpace {
-                    ext_refs.push(e.object_id);
-                } else if e.kind == CapKind::Frame {
-                    frame_refs.push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
-                }
-            });
-            Ok((
-                vm,
-                cs,
-                pa.personality_ep.load(Ordering::Acquire),
-                pa.personality_badge.load(Ordering::Acquire),
-                pa.user_tls.load(Ordering::Acquire),
-                pa.jail_id.load(Ordering::Acquire),
-                pa.comm_lo.load(Ordering::Acquire),
-                pa.comm_hi.load(Ordering::Acquire),
-                ext_refs,
-                frame_refs,
-            ))
-        })?;
-    let mut table = ASPACES.lock();
-    for (idx, slot) in table.iter_mut().enumerate().skip(1) {
-        if slot.is_none() {
-            let new_id = idx as u64;
-            *slot = Some(Arc::new(ProcessAspace {
-                aspace: cloned_vm,
-                cspace: Mutex::new(cloned_cs),
-                personality_ep: AtomicU64::new(p_ep),
-                personality_badge: AtomicU64::new(p_badge),
-                fault_ep: AtomicU64::new(0),
-                fault_badge: AtomicU64::new(0),
-                fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
-                user_tls: AtomicU64::new(tls),
-                reflected_tf: Mutex::new(TrapFrame::default()),
-                active_threads: AtomicU32::new(0),
-                live_threads: AtomicU32::new(0),
-                exited: AtomicBool::new(false),
-                last_exit_code: AtomicI32::new(0),
-                exit_watch_notif: AtomicU64::new(0),
-                exit_watch_badge: AtomicU64::new(0),
-                external_refs: AtomicU32::new(initial_external_refs),
-                jail_id: AtomicU32::new(parent_jail_id),
-                jail_charged_bytes: AtomicU64::new(0),
-                comm_lo: AtomicU64::new(comm_lo),
-                comm_hi: AtomicU64::new(comm_hi),
-            }));
-            drop(table);
-            for target_id in copied_ext_as {
-                if target_id != new_id {
-                    inc_aspace_external_ref(target_id);
-                }
+    let Some(new_id) = reserve_aspace_id() else {
+        return Err(SysError::OutOfMemory);
+    };
+    let res = with_aspace(src_id, |pa| {
+        let vm = pa.aspace.clone_for_fork()?;
+        let mut ext_refs: Vec<u64> = Vec::new();
+        let mut frame_refs: Vec<(u64, usize)> = Vec::new();
+        let cs = pa.cspace.read().clone_for_fork(|slot, e| {
+            // CAP_SELF_ASPACE is immediately replaced with the child's own id; track other AddressSpace and Frame caps.
+            if slot != CAP_SELF_ASPACE as usize && e.kind == CapKind::AddressSpace {
+                ext_refs.push(e.object_id);
+            } else if e.kind == CapKind::Frame {
+                frame_refs.push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
             }
-            for (pa, pages) in copied_frames {
-                crate::mm::phys::cow_share_inc_range(pa, pages);
-            }
-            return Ok(new_id);
+        });
+        Ok((
+            vm,
+            cs,
+            pa.personality_ep.load(Ordering::Acquire),
+            pa.personality_badge.load(Ordering::Acquire),
+            pa.user_tls.load(Ordering::Acquire),
+            pa.jail_id.load(Ordering::Acquire),
+            pa.comm_lo.load(Ordering::Acquire),
+            pa.comm_hi.load(Ordering::Acquire),
+            ext_refs,
+            frame_refs,
+        ))
+    });
+    let (
+        cloned_vm,
+        cloned_cs,
+        p_ep,
+        p_badge,
+        tls,
+        parent_jail_id,
+        comm_lo,
+        comm_hi,
+        copied_ext_as,
+        copied_frames,
+    ) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            release_aspace_id(new_id);
+            return Err(e);
+        }
+    };
+    *ASPACES[new_id as usize].0.lock() = Some(Arc::new(ProcessAspace {
+        aspace: cloned_vm,
+        cspace: RwLock::new(cloned_cs),
+        personality_ep: AtomicU64::new(p_ep),
+        personality_badge: AtomicU64::new(p_badge),
+        fault_ep: AtomicU64::new(0),
+        fault_badge: AtomicU64::new(0),
+        fault_snapshot: Mutex::new(FaultCoreSnapshot::default()),
+        user_tls: AtomicU64::new(tls),
+        reflected_tf: Mutex::new(TrapFrame::default()),
+        active_threads: AtomicU32::new(0),
+        live_threads: AtomicU32::new(0),
+        exited: AtomicBool::new(false),
+        last_exit_code: AtomicI32::new(0),
+        exit_watch_notif: AtomicU64::new(0),
+        exit_watch_badge: AtomicU64::new(0),
+        external_refs: AtomicU32::new(initial_external_refs),
+        jail_id: AtomicU32::new(parent_jail_id),
+        jail_charged_bytes: AtomicU64::new(0),
+        comm_lo: AtomicU64::new(comm_lo),
+        comm_hi: AtomicU64::new(comm_hi),
+    }));
+    for target_id in copied_ext_as {
+        if target_id != new_id {
+            inc_aspace_external_ref(target_id);
         }
     }
-    drop(table);
-    cloned_vm.reclaim_exclusive_and_tables();
-    Err(SysError::OutOfMemory)
+    for (pa, pages) in copied_frames {
+        crate::mm::phys::cow_share_inc_range(pa, pages);
+    }
+    Ok(new_id)
 }
 
 pub fn with_aspace<R>(aspace_id: u64, f: impl FnOnce(&ProcessAspace) -> R) -> R {
     let pa = {
-        let table = ASPACES.lock();
-        Arc::clone(
-            table[aspace_id as usize]
-                .as_ref()
-                .expect("invalid aspace_id"),
-        )
+        let slot = ASPACES[aspace_id as usize].0.lock();
+        Arc::clone(slot.as_ref().expect("invalid aspace_id"))
     };
     f(&pa)
 }
@@ -273,8 +317,8 @@ pub fn try_with_aspace<R>(aspace_id: u64, f: impl FnOnce(&ProcessAspace) -> R) -
         return None;
     }
     let pa = {
-        let table = ASPACES.lock();
-        Arc::clone(table[idx].as_ref()?)
+        let slot = ASPACES[idx].0.lock();
+        Arc::clone(slot.as_ref()?)
     };
     Some(f(&pa))
 }
@@ -305,6 +349,8 @@ pub struct Thread {
     pub sleep_deadline_ns: AtomicU64,
     pub wake_pending: AtomicU8,
     pub killed: AtomicBool,
+    pub stopped: AtomicBool,
+    pub parked_stopped: AtomicBool,
     pub ipc_done: AtomicBool,
     pub ipc_aborted: AtomicBool,
     pub ipc_msg: Mutex<IpcMsg>,
@@ -340,6 +386,8 @@ impl Thread {
             sleep_deadline_ns: AtomicU64::new(0),
             wake_pending: AtomicU8::new(0),
             killed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            parked_stopped: AtomicBool::new(false),
             ipc_done: AtomicBool::new(false),
             ipc_aborted: AtomicBool::new(false),
             ipc_msg: Mutex::new(IpcMsg::default()),
@@ -398,24 +446,35 @@ fn require_thread(tid: u32) -> Arc<Thread> {
 /// and `Arc::strong_count == 1`), freeing their guarded kernel stacks, and reclaim any
 /// `ProcessAspace` with no active threads, external caps, active CPUs, or live `Arc` references.
 pub fn reap_dead_resources() {
+    let pending = DEAD_RESOURCES_PENDING.load(Ordering::Acquire);
+    if pending == 0 {
+        return;
+    }
+
+    let mut still_waiting = false;
+
     // 1. Collect and detach safely-reclaimable dead threads.
     let mut dead_threads: Vec<(u32, u64)> = Vec::new();
     for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let w = tid / 64;
+        if (TID_RESERVED[w].load(Ordering::Acquire) & (1u64 << (tid % 64))) == 0 {
+            continue;
+        }
         let mut slot = slot_lock.0.lock();
-        let can_reap = match slot.as_ref() {
-            Some(t) => {
-                !t.is_idle
-                    && t.state.load(Ordering::Acquire) == STATE_DEAD
-                    && t.running_on_cpu.load(Ordering::Acquire) == NO_CPU
-                    && Arc::strong_count(t) == 1
-            }
-            None => false,
+        let (is_dead, can_reap) = match slot.as_ref() {
+            Some(t) if !t.is_idle && t.state.load(Ordering::Acquire) == STATE_DEAD => (
+                true,
+                t.running_on_cpu.load(Ordering::Acquire) == NO_CPU && Arc::strong_count(t) == 1,
+            ),
+            _ => (false, false),
         };
         if can_reap {
             if let Some(dead) = slot.take() {
                 dead_threads.push((tid as u32, dead.aspace_id));
                 drop(dead);
             }
+        } else if is_dead {
+            still_waiting = true;
         }
     }
 
@@ -442,21 +501,47 @@ pub fn reap_dead_resources() {
     // 2. Collect and reclaim any unreferenced `ProcessAspace` (cascading any external refs it held).
     loop {
         let mut dead_aspaces: Vec<(u64, Arc<ProcessAspace>)> = Vec::new();
-        {
-            let mut table = ASPACES.lock();
-            for id in 1..MAX_ASPACES {
-                let can_reap = match table[id].as_ref() {
-                    Some(pa) => {
-                        pa.active_threads.load(Ordering::Acquire) == 0
-                            && pa.external_refs.load(Ordering::Acquire) == 0
-                            && pa.aspace.active_cpus.load(Ordering::Acquire) == 0
-                            && Arc::strong_count(pa) == 1
-                    }
-                    None => false,
-                };
-                if can_reap {
-                    if let Some(dead_pa) = table[id].take() {
-                        dead_aspaces.push((id as u64, dead_pa));
+        for (id, aspace_slot) in ASPACES.iter().enumerate().skip(1) {
+            let w = id / 64;
+            if (ASPACE_RESERVED[w].load(Ordering::Acquire) & (1u64 << (id % 64))) == 0 {
+                continue;
+            }
+            let mut slot = aspace_slot.0.lock();
+            let (ready_no_refs, active_mask, can_reap) = match slot.as_ref() {
+                Some(pa) => {
+                    let no_refs = pa.active_threads.load(Ordering::Acquire) == 0
+                        && pa.external_refs.load(Ordering::Acquire) == 0;
+                    let ac = pa.aspace.active_cpus.load(Ordering::Acquire);
+                    (no_refs, ac, no_refs && ac == 0 && Arc::strong_count(pa) == 1)
+                }
+                None => (false, 0, false),
+            };
+            if can_reap {
+                if let Some(dead_pa) = slot.take() {
+                    dead_aspaces.push((id as u64, dead_pa));
+                }
+            } else if ready_no_refs {
+                still_waiting = true;
+                drop(slot);
+                if active_mask != 0 {
+                    let my_cpu = current_cpu_id();
+                    let n_cpus = total_cpus().min(MAX_CPUS as u32);
+                    for c in 0..n_cpus {
+                        if (active_mask & (1u64 << c)) != 0 {
+                            if c == my_cpu {
+                                let cpu = current_cpu();
+                                if cpu.current_aspace_id.load(Ordering::Relaxed) != id as u64
+                                    && cpu.lazy_aspace_id.load(Ordering::Relaxed) == id as u64
+                                {
+                                    let _ = try_with_aspace(id as u64, |pa| pa.aspace.deactivate());
+                                    cpu.lazy_aspace_id.store(0, Ordering::Relaxed);
+                                }
+                            } else {
+                                let dst = cpu_by_id(c);
+                                let _ = dst.inbox.push(CrossCpuMsg::DropLazyAspace(id as u64));
+                                crate::arch::send_resched_ipi(c);
+                            }
+                        }
                     }
                 }
             }
@@ -468,7 +553,7 @@ pub fn reap_dead_resources() {
             let mut ext_to_dec: Vec<u64> = Vec::new();
             let mut frames_to_release: Vec<(u64, usize)> = Vec::new();
             let mut replies_to_abort: Vec<u64> = Vec::new();
-            dead_pa.cspace.lock().drain_all(|e| {
+            dead_pa.cspace.write().drain_all(|e| {
                 if e.kind == CapKind::AddressSpace && e.object_id != dead_id {
                     ext_to_dec.push(e.object_id);
                 } else if e.kind == CapKind::Frame {
@@ -494,7 +579,17 @@ pub fn reap_dead_resources() {
             }
             dead_pa.aspace.reclaim_exclusive_and_tables();
             drop(dead_pa);
+            release_aspace_id(dead_id);
         }
+    }
+
+    if !still_waiting {
+        let _ = DEAD_RESOURCES_PENDING.compare_exchange(
+            pending,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -666,7 +761,7 @@ pub fn spawn_user_thread(
     with_aspace(aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
         pa.live_threads.fetch_add(1, Ordering::AcqRel);
-        let mut cs = pa.cspace.lock();
+        let mut cs = pa.cspace.write();
         if cs.get_any(CAP_SELF_ASPACE).is_err() {
             let _ = cs.insert_at(
                 CAP_SELF_ASPACE,
@@ -958,7 +1053,7 @@ pub fn spawn_forked_thread(
     with_aspace(child_aspace_id, |pa| {
         pa.active_threads.fetch_add(1, Ordering::AcqRel);
         pa.live_threads.fetch_add(1, Ordering::AcqRel);
-        let mut cs = pa.cspace.lock();
+        let mut cs = pa.cspace.write();
         let _ = cs.insert_at(
             CAP_SELF_ASPACE,
             CapEntry {
@@ -1008,21 +1103,40 @@ extern "C" fn user_thread_trampoline() -> ! {
         drop(t);
         exit_current_thread();
     }
-    let tls = with_aspace(t.aspace_id, |pa| {
-        pa.aspace.activate();
+    let cpu = current_cpu();
+    let prev_lazy = cpu.lazy_aspace_id.load(Ordering::Relaxed);
+    if prev_lazy != 0 && prev_lazy != t.aspace_id {
+        let _ = try_with_aspace(prev_lazy, |pa| pa.aspace.deactivate());
+    }
+    let (tls, clo, chi, has_p) = with_aspace(t.aspace_id, |pa| {
+        if prev_lazy != t.aspace_id {
+            pa.aspace.activate();
+        }
         let t_tls = t.user_tls.load(Ordering::Acquire);
-        if t_tls != 0 {
+        let eff_tls = if t_tls != 0 {
             t_tls
         } else {
             pa.user_tls.load(Ordering::Acquire)
-        }
+        };
+        (
+            eff_tls,
+            pa.comm_lo.load(Ordering::Relaxed),
+            pa.comm_hi.load(Ordering::Relaxed),
+            pa.personality_ep.load(Ordering::Acquire) != 0,
+        )
     });
+    cpu.lazy_aspace_id.store(t.aspace_id, Ordering::Relaxed);
+    cpu.lazy_comm_lo.store(clo, Ordering::Relaxed);
+    cpu.lazy_comm_hi.store(chi, Ordering::Relaxed);
+    cpu.lazy_has_personality.store(has_p, Ordering::Relaxed);
+    cpu.current_aspace_id.store(t.aspace_id, Ordering::Relaxed);
+    cpu.current_comm_lo.store(clo, Ordering::Relaxed);
+    cpu.current_comm_hi.store(chi, Ordering::Relaxed);
+    cpu.current_has_personality.store(has_p, Ordering::Relaxed);
     if tls != 0 {
         crate::arch::set_user_tls(tls);
     }
-    current_cpu()
-        .kernel_rsp
-        .store(t.kstack_top, Ordering::Release);
+    cpu.kernel_rsp.store(t.kstack_top, Ordering::Release);
     crate::arch::set_kernel_stack_for_cpu(t.kstack_top);
     t.last_run_ns
         .store(crate::arch::monotonic_ns(), Ordering::Release);
@@ -1048,8 +1162,14 @@ pub fn current_tid() -> u32 {
     current_cpu().current_tid.load(Ordering::Acquire)
 }
 
+#[inline]
 pub fn current_aspace_id() -> u64 {
-    require_thread(current_tid()).aspace_id
+    let id = current_cpu().current_aspace_id.load(Ordering::Relaxed);
+    if id != 0 {
+        id
+    } else {
+        require_thread(current_tid()).aspace_id
+    }
 }
 
 pub fn current_trap_frame() -> TrapFrame {
@@ -1158,6 +1278,112 @@ pub fn is_current_killed() -> bool {
     get_thread(current_tid()).is_some_and(|t| t.killed.load(Ordering::Acquire))
 }
 
+/// Block the current user thread while its address space is job-control stopped
+/// (`SIGSTOP` / `SIGTSTP`), resuming immediately on `continue_aspace` (`SIGCONT`)
+/// or exiting on `kill_aspace`.
+pub fn block_while_stopped() {
+    let tid = current_tid();
+    if tid == current_cpu().idle_tid.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        let (is_stopped, is_killed) = get_thread(tid).map_or((false, false), |t| {
+            (
+                t.stopped.load(Ordering::Acquire),
+                t.killed.load(Ordering::Acquire),
+            )
+        });
+        if is_killed {
+            exit_current_thread();
+        }
+        if !is_stopped {
+            return;
+        }
+        if let Some(t) = get_thread(tid) {
+            t.parked_stopped.store(true, Ordering::Release);
+        }
+        prepare_block(tid);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let still = get_thread(tid).is_some_and(|t| {
+            t.stopped.load(Ordering::Acquire) && !t.killed.load(Ordering::Acquire)
+        });
+        if !still {
+            cancel_block(tid);
+            if let Some(t) = get_thread(tid) {
+                t.parked_stopped.store(false, Ordering::Release);
+            }
+            continue;
+        }
+        commit_block(None);
+        if let Some(t) = get_thread(tid) {
+            t.parked_stopped.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Suspend all live user threads belonging to `target_aspace_id` (`SIGSTOP`/`SIGTSTP`).
+/// Threads running on any CPU receive a reschedule IPI and park inside `block_while_stopped()`.
+pub fn stop_aspace(target_aspace_id: u64) -> u32 {
+    if target_aspace_id == 0 {
+        return 0;
+    }
+    let mut targets: Vec<(u32, u32)> = Vec::new();
+    for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let slot = slot_lock.0.lock();
+        if let Some(t) = slot.as_ref() {
+            if !t.is_idle
+                && t.aspace_id == target_aspace_id
+                && t.state.load(Ordering::Acquire) != STATE_DEAD
+            {
+                t.stopped.store(true, Ordering::Release);
+                let run_cpu = t.running_on_cpu.load(Ordering::Acquire);
+                targets.push((tid as u32, run_cpu));
+            }
+        }
+    }
+    let my_cpu = current_cpu_id();
+    for &(_tid, run_cpu) in &targets {
+        if run_cpu != NO_CPU && run_cpu < total_cpus() {
+            if run_cpu == my_cpu {
+                current_cpu().need_resched.store(true, Ordering::Release);
+            } else {
+                cpu_by_id(run_cpu).need_resched.store(true, Ordering::Release);
+                crate::arch::send_resched_ipi(run_cpu);
+            }
+        }
+    }
+    targets.len() as u32
+}
+
+/// Resume all job-control stopped user threads belonging to `target_aspace_id` (`SIGCONT`).
+pub fn continue_aspace(target_aspace_id: u64) -> u32 {
+    if target_aspace_id == 0 {
+        return 0;
+    }
+    let mut to_wake: Vec<u32> = Vec::new();
+    let mut count = 0u32;
+    for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        let slot = slot_lock.0.lock();
+        if let Some(t) = slot.as_ref() {
+            if !t.is_idle
+                && t.aspace_id == target_aspace_id
+                && t.state.load(Ordering::Acquire) != STATE_DEAD
+            {
+                t.stopped.store(false, Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if t.parked_stopped.load(Ordering::Acquire) {
+                    to_wake.push(tid as u32);
+                }
+                count += 1;
+            }
+        }
+    }
+    for tid in to_wake {
+        wake_thread(tid);
+    }
+    count
+}
+
 /// Forcibly mark every live user thread belonging to `target_aspace_id` as killed, scrub any
 /// blocked IPC/notification wait registrations, wake blocked threads so they unwind on
 /// their own stacks, and send reschedule IPIs to any CPU actively executing them.
@@ -1181,6 +1407,7 @@ pub fn kill_aspace(target_aspace_id: u64) -> u32 {
                 && t.aspace_id == target_aspace_id
                 && t.state.load(Ordering::Acquire) != STATE_DEAD
             {
+                t.stopped.store(false, Ordering::Release);
                 t.killed.store(true, Ordering::Release);
                 t.ipc_done.store(true, Ordering::Release);
                 let run_cpu = t.running_on_cpu.load(Ordering::Acquire);
@@ -1298,7 +1525,7 @@ pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
             if prev_live == 1 {
                 pa.exited.store(true, Ordering::Release);
                 let mut replies = Vec::new();
-                pa.cspace.lock().drain_replies(|rid| replies.push(rid));
+                pa.cspace.write().drain_replies(|rid| replies.push(rid));
                 core::sync::atomic::fence(Ordering::SeqCst);
                 let notif = pa.exit_watch_notif.load(Ordering::Acquire);
                 let badge = pa.exit_watch_badge.load(Ordering::Acquire);
@@ -1338,6 +1565,7 @@ pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
         t.state.store(STATE_DEAD, Ordering::Release);
         // Drop `Arc<Thread>` before switching off this dead stack so `strong_count` can reach 1.
     }
+    DEAD_RESOURCES_PENDING.fetch_add(1, Ordering::Release);
     schedule_locked(false);
     crate::arch::irq_restore(irq);
     loop {
@@ -1400,6 +1628,17 @@ pub fn drain_local_inbox() {
                 crate::arch::flush_tlb_all();
                 cpu.tlb_ack_seq.fetch_add(1, Ordering::Release);
             }
+            CrossCpuMsg::DropLazyAspace(target_id) => {
+                if cpu.current_aspace_id.load(Ordering::Relaxed) != target_id
+                    && cpu.lazy_aspace_id.load(Ordering::Relaxed) == target_id
+                {
+                    let _ = try_with_aspace(target_id, |pa| pa.aspace.deactivate());
+                    cpu.lazy_aspace_id.store(0, Ordering::Relaxed);
+                    cpu.lazy_comm_lo.store(0, Ordering::Relaxed);
+                    cpu.lazy_comm_hi.store(0, Ordering::Relaxed);
+                    cpu.lazy_has_personality.store(false, Ordering::Relaxed);
+                }
+            }
             CrossCpuMsg::RearmProfileTimer => {
                 if !cpu.is_idle.load(Ordering::Relaxed) {
                     if let Some(p_ns) = perf::profile_period_ns() {
@@ -1410,7 +1649,7 @@ pub fn drain_local_inbox() {
                             .next_timer_deadline()
                             .map_or(next_perf, |t| t.min(next_perf))
                             .min(now.saturating_add(p_ns));
-                        crate::arch::timer_program_deadline_ns(next_dl);
+                        program_timer_cached(cpu, now, next_dl);
                     }
                 }
             }
@@ -1424,6 +1663,20 @@ pub fn drain_local_inbox() {
     }
 }
 
+/// Program the local hardware one-shot timer only when `deadline_ns` actually differs from
+/// the currently armed deadline, eliminating millions of redundant LAPIC MMIO writes/VM exits
+/// on high-frequency context switches and idle entries.
+#[inline]
+fn program_timer_cached(cpu: &crate::percpu::CpuLocal, now_ns: u64, deadline_ns: u64) {
+    let cur = cpu.programmed_timer_deadline_ns.load(Ordering::Relaxed);
+    if cur == deadline_ns && cur > now_ns {
+        return;
+    }
+    cpu.programmed_timer_deadline_ns
+        .store(deadline_ns, Ordering::Relaxed);
+    crate::arch::timer_program_deadline_ns(deadline_ns);
+}
+
 /// Immediately shorten the current CPU's hardware timer deadline to begin sampling within one period.
 pub fn rearm_local_timer_for_profile(now_ns: u64, period_ns: u64) {
     let irq = crate::arch::irq_save_disable();
@@ -1435,7 +1688,7 @@ pub fn rearm_local_timer_for_profile(now_ns: u64, period_ns: u64) {
         .next_timer_deadline()
         .map_or(next_perf, |t| t.min(next_perf))
         .min(now_ns.saturating_add(period_ns));
-    crate::arch::timer_program_deadline_ns(next_dl);
+    program_timer_cached(cpu, now_ns, next_dl);
     crate::arch::irq_restore(irq);
 }
 
@@ -1447,14 +1700,21 @@ pub fn set_aspace_name(aspace_id: u64, comm_lo: u64, comm_hi: u64) {
     });
     let cpu = current_cpu();
     if cpu.current_aspace_id.load(Ordering::Relaxed) == aspace_id {
-        cpu.current_comm_lo.store(comm_lo, Ordering::Release);
-        cpu.current_comm_hi.store(comm_hi, Ordering::Release);
+        cpu.current_comm_lo.store(comm_lo, Ordering::Relaxed);
+        cpu.current_comm_hi.store(comm_hi, Ordering::Relaxed);
+    }
+    if cpu.lazy_aspace_id.load(Ordering::Relaxed) == aspace_id {
+        cpu.lazy_comm_lo.store(comm_lo, Ordering::Relaxed);
+        cpu.lazy_comm_hi.store(comm_hi, Ordering::Relaxed);
     }
 }
 
 /// Local timer ISR entry on each CPU: periodic perf sample + stack profiler + local timers + quantum check.
 pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     let now = crate::arch::monotonic_ns();
+    current_cpu()
+        .programmed_timer_deadline_ns
+        .store(0, Ordering::Relaxed);
     let next_perf = perf::sample_if_due(now);
     let next_prof = perf::profile_sample_if_due(now, tf, from_user);
     drain_local_inbox();
@@ -1547,7 +1807,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     };
     drop(s);
 
-    crate::arch::timer_program_deadline_ns(final_dl);
+    program_timer_cached(current_cpu(), now, final_dl);
 }
 
 /// Preemption point called before returning from IRQ to userspace if `need_resched` is set.
@@ -1559,6 +1819,12 @@ pub fn maybe_preempt() {
                 drop(t);
                 current_cpu().need_resched.store(false, Ordering::Release);
                 exit_current_thread();
+            }
+            if t.stopped.load(Ordering::Acquire) {
+                drop(t);
+                current_cpu().need_resched.store(false, Ordering::Release);
+                block_while_stopped();
+                return;
             }
             let act = t.pending_cpu_action.swap(0, Ordering::AcqRel);
             if act == u64::MAX {
@@ -1722,7 +1988,7 @@ fn schedule_locked(blocking: bool) {
     };
     drop(s);
 
-    crate::arch::timer_program_deadline_ns(final_dl);
+    program_timer_cached(cpu, now, final_dl);
 
     if next_tid == cur_tid {
         let cur = require_thread(cur_tid);
@@ -1752,33 +2018,66 @@ fn schedule_locked(blocking: bool) {
                 crate::arch::save_fp_state(prev.fp_state.get());
             }
         }
-        if prev.is_user && prev.aspace_id != next.aspace_id && prev.aspace_id != 0 {
-            with_aspace(prev.aspace_id, |pa| pa.aspace.deactivate());
-        }
+        let prev_dead = prev.state.load(Ordering::Acquire) == STATE_DEAD;
+        let cur_lazy = cpu.lazy_aspace_id.load(Ordering::Relaxed);
         if next.is_user && next.aspace_id != 0 {
             let t_tls = next.user_tls.load(Ordering::Acquire);
-            let (clo, chi) = with_aspace(next.aspace_id, |pa| {
-                pa.aspace.activate();
-                let tls = if t_tls != 0 {
-                    t_tls
-                } else {
-                    pa.user_tls.load(Ordering::Acquire)
-                };
-                if tls != 0 {
-                    crate::arch::set_user_tls(tls);
+            if cur_lazy == next.aspace_id {
+                // Fast lazy-CR3 path: returning from idle (or sibling thread) into the exact same
+                // address space requires zero `ASPACES` lock, zero `active_cpus` RMW, and zero TLB flush.
+                if t_tls != 0 {
+                    crate::arch::set_user_tls(t_tls);
                 }
-                (
-                    pa.comm_lo.load(Ordering::Relaxed),
-                    pa.comm_hi.load(Ordering::Relaxed),
-                )
-            });
-            cpu.current_aspace_id.store(next.aspace_id, Ordering::Relaxed);
-            cpu.current_comm_lo.store(clo, Ordering::Relaxed);
-            cpu.current_comm_hi.store(chi, Ordering::Relaxed);
+                cpu.current_aspace_id.store(next.aspace_id, Ordering::Relaxed);
+                cpu.current_comm_lo
+                    .store(cpu.lazy_comm_lo.load(Ordering::Relaxed), Ordering::Relaxed);
+                cpu.current_comm_hi
+                    .store(cpu.lazy_comm_hi.load(Ordering::Relaxed), Ordering::Relaxed);
+                cpu.current_has_personality.store(
+                    cpu.lazy_has_personality.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            } else {
+                if cur_lazy != 0 {
+                    let _ = try_with_aspace(cur_lazy, |pa| pa.aspace.deactivate());
+                }
+                let (clo, chi, has_p) = with_aspace(next.aspace_id, |pa| {
+                    pa.aspace.activate();
+                    let tls = if t_tls != 0 {
+                        t_tls
+                    } else {
+                        pa.user_tls.load(Ordering::Acquire)
+                    };
+                    if tls != 0 {
+                        crate::arch::set_user_tls(tls);
+                    }
+                    (
+                        pa.comm_lo.load(Ordering::Relaxed),
+                        pa.comm_hi.load(Ordering::Relaxed),
+                        pa.personality_ep.load(Ordering::Acquire) != 0,
+                    )
+                });
+                cpu.lazy_aspace_id.store(next.aspace_id, Ordering::Relaxed);
+                cpu.lazy_comm_lo.store(clo, Ordering::Relaxed);
+                cpu.lazy_comm_hi.store(chi, Ordering::Relaxed);
+                cpu.lazy_has_personality.store(has_p, Ordering::Relaxed);
+                cpu.current_aspace_id.store(next.aspace_id, Ordering::Relaxed);
+                cpu.current_comm_lo.store(clo, Ordering::Relaxed);
+                cpu.current_comm_hi.store(chi, Ordering::Relaxed);
+                cpu.current_has_personality.store(has_p, Ordering::Relaxed);
+            }
         } else {
+            if prev_dead && cur_lazy != 0 {
+                let _ = try_with_aspace(cur_lazy, |pa| pa.aspace.deactivate());
+                cpu.lazy_aspace_id.store(0, Ordering::Relaxed);
+                cpu.lazy_comm_lo.store(0, Ordering::Relaxed);
+                cpu.lazy_comm_hi.store(0, Ordering::Relaxed);
+                cpu.lazy_has_personality.store(false, Ordering::Relaxed);
+            }
             cpu.current_aspace_id.store(0, Ordering::Relaxed);
             cpu.current_comm_lo.store(0, Ordering::Relaxed);
             cpu.current_comm_hi.store(0, Ordering::Relaxed);
+            cpu.current_has_personality.store(false, Ordering::Relaxed);
         }
         if next.is_user {
             // SAFETY: IRQs are disabled and `next` is pinned in `THREADS` and about to run on this CPU.
@@ -1841,8 +2140,9 @@ pub fn enter_idle_loop() -> ! {
             .lock()
             .next_timer_deadline()
             .map_or(next_perf, |t| t.min(next_perf));
-        perf::account_time(crate::arch::monotonic_ns(), false);
-        crate::arch::timer_program_deadline_ns(next_dl);
+        let idle_enter_ns = crate::arch::monotonic_ns();
+        perf::account_time(idle_enter_ns, false);
+        program_timer_cached(cpu, idle_enter_ns, next_dl);
         crate::arch::cpu_enable_irqs_and_halt();
         perf::account_time(crate::arch::monotonic_ns(), true);
         cpu.is_idle.store(false, Ordering::Release);
@@ -1862,7 +2162,7 @@ pub fn install_received_caps(
     let dst_aspace = t.aspace_id;
     let mut installed_caps: Vec<CapEntry> = Vec::new();
     let reply_slot = with_aspace(dst_aspace, |pa| {
-        let mut cs = pa.cspace.lock();
+        let mut cs = pa.cspace.write();
         let mut installed = 0u8;
         for cap in caps.iter().take(cap_count.min(IPC_MAX_CAPS)) {
             if let Ok(slot) = cs.alloc_slot(*cap) {
@@ -1945,6 +2245,6 @@ pub fn take_thread_ipc_reply(tid: u32) -> IpcMsg {
 
 pub fn get_current_cap(cap: CapId, kind: CapKind, rights: CapRights) -> Result<CapEntry, SysError> {
     with_aspace(current_aspace_id(), |pa| {
-        pa.cspace.lock().get(cap, kind, rights)
+        pa.cspace.read().get(cap, kind, rights)
     })
 }

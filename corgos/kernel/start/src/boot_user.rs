@@ -284,7 +284,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
             VmPerms::READ | VmPerms::USER,
         )?;
         // Grant root CpuControl capability exclusively to /init.
-        let mut cs = asp.cspace.lock();
+        let mut cs = asp.cspace.write();
         let _ = cs.insert_at(
             CAP_ROOT_CPU_CONTROL,
             CapEntry {

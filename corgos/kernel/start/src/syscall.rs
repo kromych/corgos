@@ -52,7 +52,7 @@ fn extract_transfer_caps(
         return Ok((out, 0));
     }
     sched::with_aspace(aspace_id, |pa| {
-        let cs = pa.cspace.lock();
+        let cs = pa.cspace.read();
         for i in 0..count {
             let entry = cs.get_any(msg.caps[i])?;
             if !entry.rights.contains(CapRights::GRANT) {
@@ -102,7 +102,7 @@ fn sys_ipc_recv(
 
 fn sys_ipc_reply(aspace_id: u64, reply_cap: CapId, msg_va: u64) -> Result<u64, SysError> {
     let entry = sched::with_aspace(aspace_id, |pa| {
-        let mut cs = pa.cspace.lock();
+        let mut cs = pa.cspace.write();
         let e = cs.get(reply_cap, CapKind::Reply, CapRights::SEND)?;
         let _ = cs.delete(reply_cap);
         Ok::<_, SysError>(e)
@@ -131,7 +131,7 @@ fn sys_event_wait(
         item.triggered_badge = 0;
     }
     sched::with_aspace(aspace_id, |pa| {
-        let cs = pa.cspace.lock();
+        let cs = pa.cspace.read();
         for i in 0..count {
             let e = cs.get_any(items[i].cap)?;
             match e.kind {
@@ -265,7 +265,7 @@ fn sys_cap_create(
         }
         _ => return Err(SysError::InvalidArg),
     };
-    match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(entry)) {
+    match sched::with_aspace(aspace_id, |pa| pa.cspace.write().alloc_slot(entry)) {
         Ok(slot) => Ok(slot as u64),
         Err(e) => {
             // Roll back kernel object allocation so a full CSpace does not leak objects.
@@ -333,7 +333,7 @@ fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64)
         generation: 0,
         parent_gen: 0,
     };
-    let slot = sched::with_aspace(aspace_id, |p| p.cspace.lock().alloc_slot(entry))?;
+    let slot = sched::with_aspace(aspace_id, |p| p.cspace.write().alloc_slot(entry))?;
     let _ = frame_guard.defuse();
     Ok(slot as u64)
 }
@@ -374,7 +374,7 @@ fn sys_vm_map(
         res?;
         return Ok(0);
     }
-    let frame = sched::with_aspace(cur_aspace_id, |pa| pa.cspace.lock().get_any(frame_cap))?;
+    let frame = sched::with_aspace(cur_aspace_id, |pa| pa.cspace.read().get_any(frame_cap))?;
     if !frame.rights.contains(CapRights::MAP) {
         return Err(SysError::AccessDenied);
     }
@@ -836,7 +836,7 @@ fn sys_thread_fork(
 ) -> Result<u64, SysError> {
     let replacement = if replace_cap != CAP_NULL && replace_slot != CAP_NULL {
         let e = sched::with_aspace(aspace_id, |pa| {
-            let e = pa.cspace.lock().get_any(replace_cap)?;
+            let e = pa.cspace.read().get_any(replace_cap)?;
             if !e.rights.contains(CapRights::GRANT) {
                 return Err(SysError::AccessDenied);
             }
@@ -849,7 +849,7 @@ fn sys_thread_fork(
     sched::clone_aspace_for_fork(aspace_id, 1).and_then(|new_aspace_id| {
         if let Some(entry) = replacement {
             let (replaced, deleted) = sched::with_aspace(new_aspace_id, |pa| {
-                let mut cs = pa.cspace.lock();
+                let mut cs = pa.cspace.write();
                 let rep = cs.insert_at(replace_slot, entry).ok().flatten();
                 let del = if replace_cap != replace_slot {
                     cs.delete(replace_cap).ok()
@@ -886,7 +886,7 @@ fn sys_thread_fork(
                 generation: 0,
                 parent_gen: 0,
             };
-            let slot = match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(as_entry)) {
+            let slot = match sched::with_aspace(aspace_id, |pa| pa.cspace.write().alloc_slot(as_entry)) {
                 Ok(s) => s,
                 Err(e) => {
                     sched::dec_aspace_external_ref(new_aspace_id);
@@ -894,7 +894,7 @@ fn sys_thread_fork(
                 }
             };
             if let Err(e) = copy_struct_to_user(aspace_id, out_aspace_va, &slot) {
-                let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(slot));
+                let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.write().delete(slot));
                 sched::dec_aspace_external_ref(new_aspace_id);
                 return Err(e);
             }
@@ -913,7 +913,7 @@ fn sys_thread_fork(
             }
             Err(e) => {
                 if let Some(slot) = parent_as_slot {
-                    let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(slot));
+                    let _ = sched::with_aspace(aspace_id, |pa| pa.cspace.write().delete(slot));
                 }
                 sched::dec_aspace_external_ref(new_aspace_id);
                 Err(e)
@@ -938,15 +938,18 @@ pub fn dispatch(
     }
     let aspace_id = sched::current_aspace_id();
 
-    // Personality reflection: if this AddressSpace is bound to a userspace personality
-    // server (e.g., Linux ELF64 ABI via `posixd`), forward all syscalls as synchronous IPC
-    // calls so foreign-OS syscall handling stays in userspace.
-    let (p_ep, p_badge) = sched::with_aspace(aspace_id, |pa| {
-        (
-            pa.personality_ep.load(Ordering::Acquire),
-            pa.personality_badge.load(Ordering::Acquire),
-        )
-    });
+    // Personality reflection: check cached per-CPU flag first so native CorgOS servers
+    // incur zero `ASPACES` locks on syscall entry (`SYS_CLOCK_NS`, `SYS_NOTIFY_WAIT`, `SYS_IRQ_ACK`).
+    let (p_ep, p_badge) = if current_cpu().current_has_personality.load(Ordering::Relaxed) {
+        sched::with_aspace(aspace_id, |pa| {
+            (
+                pa.personality_ep.load(Ordering::Acquire),
+                pa.personality_badge.load(Ordering::Acquire),
+            )
+        })
+    } else {
+        (0, 0)
+    };
     if p_ep != 0 {
         let cur_tid = sched::current_tid();
         let saved_tf = sched::current_trap_frame();
@@ -967,6 +970,7 @@ pub fn dispatch(
                 if rep.tag == 0xDEAD_E001 || sched::is_current_killed() {
                     sched::exit_current_thread();
                 }
+                sched::block_while_stopped();
                 let t_tls = sched::get_thread_tls(cur_tid);
                 let tls = if t_tls != 0 {
                     t_tls
@@ -1018,7 +1022,7 @@ pub fn dispatch(
             let mask = CapRights::from_bits_truncate(a1 as u32);
             let badge = if a2 == 0 { None } else { Some(a2) };
             let (slot, derived_entry) = match sched::with_aspace(aspace_id, |pa| {
-                let mut cs = pa.cspace.lock();
+                let mut cs = pa.cspace.write();
                 let s = cs.derive(a0 as CapId, mask, badge)?;
                 let e = cs.get_any(s)?;
                 Ok::<_, SysError>((s, e))
@@ -1033,7 +1037,7 @@ pub fn dispatch(
             let dst_as = sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::WRITE);
             dst_as.and_then(|dst| {
                 let src = sched::with_aspace(aspace_id, |pa| {
-                    let e = pa.cspace.lock().get_any(a0 as CapId)?;
+                    let e = pa.cspace.read().get_any(a0 as CapId)?;
                     if !e.rights.contains(CapRights::GRANT) {
                         return Err(SysError::AccessDenied);
                     }
@@ -1041,7 +1045,7 @@ pub fn dispatch(
                 })?;
                 let slot = a2 as CapId;
                 let (out_slot, replaced) = sched::with_aspace(dst.object_id, |pa| {
-                    let mut cs = pa.cspace.lock();
+                    let mut cs = pa.cspace.write();
                     if slot == CAP_NULL {
                         cs.alloc_slot(src).map(|c| (c as u64, None))
                     } else {
@@ -1056,7 +1060,7 @@ pub fn dispatch(
             })
         }
         SYS_CAP_DELETE => {
-            let removed = sched::with_aspace(aspace_id, |pa| pa.cspace.lock().delete(a0 as CapId));
+            let removed = sched::with_aspace(aspace_id, |pa| pa.cspace.write().delete(a0 as CapId));
             removed.map(|old| {
                 sched::on_cap_removed(aspace_id, &old);
                 if old.kind == CapKind::AddressSpace {
@@ -1069,7 +1073,7 @@ pub fn dispatch(
             let mut removed_caps = alloc::vec::Vec::new();
             let res = sched::with_aspace(aspace_id, |pa| {
                 pa.cspace
-                    .lock()
+                    .write()
                     .revoke_children_with(a0 as CapId, |e| removed_caps.push(e))
                     .map(|n| n as u64)
             });
@@ -1082,7 +1086,7 @@ pub fn dispatch(
         SYS_FRAME_ALLOC => sys_frame_alloc(aspace_id, a0 as usize, false, a1),
         SYS_DMA_ALLOC => sys_frame_alloc(aspace_id, a0 as usize, true, a1),
         SYS_FRAME_PHYS => sched::with_aspace(aspace_id, |pa| {
-            let e = pa.cspace.lock().get_any(a0 as CapId)?;
+            let e = pa.cspace.read().get_any(a0 as CapId)?;
             if matches!(e.kind, CapKind::Frame | CapKind::DmaFrame | CapKind::MmioRegion) {
                 Ok(e.object_id)
             } else {
@@ -1159,7 +1163,7 @@ pub fn dispatch(
                     generation: 0,
                     parent_gen: 0,
                 };
-                match sched::with_aspace(aspace_id, |pa| pa.cspace.lock().alloc_slot(entry)) {
+                match sched::with_aspace(aspace_id, |pa| pa.cspace.write().alloc_slot(entry)) {
                     Ok(c) => Ok(c as u64),
                     Err(e) => {
                         sched::dec_aspace_external_ref(new_id);
@@ -1237,6 +1241,13 @@ pub fn dispatch(
                     if !fault_only {
                         pa.personality_ep.store(e.object_id, Ordering::Release);
                         pa.personality_badge.store(badge, Ordering::Release);
+                        let cpu = current_cpu();
+                        if cpu.current_aspace_id.load(Ordering::Relaxed) == t.object_id {
+                            cpu.current_has_personality.store(true, Ordering::Relaxed);
+                        }
+                        if cpu.lazy_aspace_id.load(Ordering::Relaxed) == t.object_id {
+                            cpu.lazy_has_personality.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
                 Ok(0)
@@ -1330,7 +1341,12 @@ pub fn dispatch(
                 if t.object_id == aspace_id {
                     return Err(SysError::InvalidArg);
                 }
-                Ok(sched::kill_aspace(t.object_id) as u64)
+                match a1 {
+                    0 => Ok(sched::kill_aspace(t.object_id) as u64),
+                    1 => Ok(sched::stop_aspace(t.object_id) as u64),
+                    2 => Ok(sched::continue_aspace(t.object_id) as u64),
+                    _ => Err(SysError::InvalidArg),
+                }
             })
         }
         SYS_CONSOLE_LOG => sys_console_log(aspace_id, a0 as CapId, a1, a2, a3, a4),
@@ -1400,6 +1416,7 @@ pub fn dispatch(
     if sched::is_current_killed() {
         sched::exit_current_thread();
     }
+    sched::block_while_stopped();
     match res {
         Ok(v) => v,
         Err(e) => e.as_raw(),
