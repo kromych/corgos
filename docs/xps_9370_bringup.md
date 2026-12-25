@@ -142,6 +142,21 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
     - Read-only `mount -t ext2 -o ro /dev/sda` + `sha256sum` matched both upstream official SHA-256 digests bit-for-bit.
     - Post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
 
+## xHCI Hub Interrupt IN Hotplug (`lsusb` Stall Fix) and `Ctrl+C` SIGINT
+
+- **Root Causes Fixed**:
+  - `lsusb` previously triggered `PosixOp::BlkProcInfo` three times per invocation (`Open`, `Read(0)`, `Read(EOF)`), and `xhcid` synchronously polled every port of every nested hub over EP0 (`GET_PORT_STATUS`) on each call (~48 control transfers per `lsusb`).
+  - `XhciController::drain_events_with(false)` did not clear `IMAN.IP` / `USBSTS.EINT` when an Event TRB arrived after `irq_ack`, stalling edge-triggered Intel PCH xHCI PCI MSI delivery.
+  - EP0 Control TDs (`Setup` + `[Data]` + `Status`) could straddle the Producer Ring Link TRB on wrap without `TRB_TYPE_NOOP` padding or `TRB_FLAG_CHAIN` propagation, and timed-out EP0 transfers left EP0 wedged without `Stop Endpoint` + `Set TR Dequeue` recovery.
+  - `Ctrl+C` (`SIGINT`) previously inspected only `fds[0]` and killed a single PID per console, missing redirected pipelines, multi-process foreground trees (`sh -c ...`), `;`-chained commands, and secondary consoles.
+- **Implementation**:
+  - `xhci_hcd`: padded Control TDs across ring wraps via `ProducerRing::ensure_contiguous`, propagated `TRB_FLAG_CHAIN` on Link TRBs, added `submit_stop_endpoint`, and cleared `IMAN.IP`/`USBSTS.EINT` on any late event drained in `drain_events_with`.
+  - `xhcid`: armed per-hub Interrupt IN status-change transfers (`ActiveHub.intr_dci`) so downstream plug/unplug events wake `xhcid` via xHCI interrupts while `lsusb` reads the cached topology with zero synchronous USB bus polling; added status-TRB matching and EP0 `Stop`/`Reset` + `Set TR Dequeue` recovery.
+  - `seriald` / `posixd` / `sh`: separated left/right PS/2 modifier state, routed per-VT and secondary-console `SIGINT` notification bits (`WAKE_SIGINT_VT_BASE_BIT + vt`, `WAKE_SIGINT_SEC_BIT`), killed the full foreground job tree (waited child, pipe siblings, redirected commands, and descendants) while sparing shells and background jobs, and aborted `;`-chained commands and `/etc/rc.sh` on `SIGINT`.
+- **Verification**:
+  - **KVM (`xps-8930.local`, two nested USB hubs + `usb-storage`)**: 25 consecutive `lsusb` calls completed in `0.12s` (`4.8 ms/call`); live QEMU `device_add` and `device_del` behind hub tier 2 were detected via Hub Interrupt IN; `Ctrl+C` terminated `cat ; echo SHOULD_NOT_RUN` (without running the chained `echo`), `dd if=/dev/zero bs=4096 < /dev/null | cat > /dev/null`, and `sh -c "cat"` with zero leaked processes while leaving background `cat /dev/zero > /dev/null &` alive.
+  - **Bare-Metal `krom-9370` (Intel PCH xHCI `00:14.0`, 11 real devices across 4 nested USB 3.2/2.1 hubs)**: 25 consecutive `lsusb` calls plus `lsblk`, `dmesg`, `sync`, and `reboot --save-log` completed in `187 ms` (`2.572s -> 2.759s` boot uptime) with identical 11-device output across all 25 runs, zero EP0 errors, and post-boot `e2fsck -fn /dev/nvme0n1p4` exit code `0`.
+
 ## Prior Hardware Verification Retained
 
 - **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).
