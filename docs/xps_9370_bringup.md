@@ -171,6 +171,10 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - `/proc/gfx` verified live hardware VBlank MSI interrupts (`vblank_count: 150 -> 377`), `fifo_underruns: 0`, hardware frame counter (`pipe_frmcount: 698 -> 964`), and RAM diff blitter (`vram_px: 8643956` across 6 frames = 1 full 4K frame + ~0.8%/frame incremental).
   - `/bin/desktop --smoke --frames 6 --hold-ms 2500 --screenshot /var/log/xps_comp.png --vram-shot /var/log/xps_vram.png`: `PASS`, compositor PNG and physical BAR2 VRAM readback PNG matched byte-for-byte (`1920x1080`, `43,536 B`), plus `/bin/screenshot --vram` captured the restored `fbcon` screen (`23,859 B`).
   - Post-reboot `e2fsck -fn /dev/nvme0n1p4` exited `0`, `BootOrder: 0003,0001,0004` preserved.
+- **Desktop Color Themes & USB-C DisplayPort Alt Mode External Output Switching**:
+  - Added 5 live desktop color themes (`slate`, `amber`, `nord`, `forest`, `paper`) switchable via topbar pill, `F3`, Start Menu, or `desktop --theme <name>`.
+  - Added Intel Gen9.5 PCH HPD MSI (`SDEISR/IMR/IIR/IER` + `SHOTPLUG_CTL` for DDI B `DP-1` and DDI C `DP-2`, routed from XPS 13 9370's USB-C PD / Alpine Ridge Alt Mode controllers), DP AUX DPCD + I2C-over-AUX EDID probing, SKL/KBL `DPLL1` (`LCPLL2_CTL`) clocking, full CR/EQ DisplayPort 1.2 link training (`kbl_u_trans_dp`), Pipe B scanout + GGTT mapping, integrated eDP Pipe A + backlight (`SBLC_PWM_CTL1` / `PP_CONTROL`) suspend on external lock and automatic restore on disconnect, `fbcon` live reconfiguration (`SYS_CONSOLE_LOG` op 7), Wayland `INPUT_DISPLAY_CHANGED` resize, and `/bin/display`.
+  - Bare-metal verified: `display status` reported `Intel UHD 620 (KBL-R) (8086:5917)`, `Max External Pixel Clock: 539500 kHz`, `HPD Live: 0x0 (DDI-B=low, DDI-C=low)`, `Policy: auto-switch-external`; `desktop --theme paper` and `--theme amber` passed with `vblank_count: 150 -> 463`, `fifo_underruns: 0`, byte-for-byte compositor vs BAR2 VRAM PNG match (`44,658 B`), and `e2fsck -fn /dev/nvme0n1p4` exit `0`.
 
 ## Prior Hardware Verification Retained
 

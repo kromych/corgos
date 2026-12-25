@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod render;
+pub mod theme;
 
 use alloc::format;
 use alloc::string::String;
@@ -12,11 +13,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::input::{
     InputEvent, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS, KEY_DELETE, KEY_DOWN,
-    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_PGDN, KEY_PGUP, KEY_UP, MOUSE_BTN_LEFT,
+    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_PGDN, KEY_PGUP, KEY_UP, MOUSE_BTN_LEFT,
 };
 
 use crate::blit::Rect;
 use crate::wayland::{CLIP_MIME_FILE_COPY, CLIP_MIME_FILE_CUT, CLIP_MIME_NONE, CLIP_MIME_TEXT};
+pub use theme::{ThemeId, ThemePalette, ALL_THEMES};
 
 pub const TOP_BAR_H: i32 = 34;
 pub const TITLE_BAR_H: i32 = 28;
@@ -37,9 +39,12 @@ pub const PLACES: &[(&str, &str)] = &[
     ("Home /root", "/root"),
 ];
 
+pub const THEME_PILL_X: i32 = 418;
+pub const THEME_PILL_W: i32 = 66;
+
 pub const TERM_PRESETS: &[(&str, &str)] = &[
     ("uname", "uname -a"),
-    ("gfx", "cat /proc/gfx"),
+    ("disp", "display status"),
     ("lsusb", "lsusb"),
     ("lspci", "lspci"),
     ("ip", "ip addr"),
@@ -52,6 +57,8 @@ pub enum StartItemKind {
     OpenTextPad,
     OpenTerminal,
     OpenSysMon,
+    CycleTheme,
+    SwitchDisplay,
     LaunchScreensaver,
     LaunchBtop,
     ExitToConsole,
@@ -86,6 +93,16 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         kind: StartItemKind::OpenSysMon,
         label: "System Monitor",
         badge: "MON",
+    },
+    StartMenuItem {
+        kind: StartItemKind::CycleTheme,
+        label: "Next Color Theme",
+        badge: "THM",
+    },
+    StartMenuItem {
+        kind: StartItemKind::SwitchDisplay,
+        label: "Switch Display",
+        badge: "DSP",
     },
     StartMenuItem {
         kind: StartItemKind::LaunchScreensaver,
@@ -213,6 +230,8 @@ pub enum DesktopAction {
     RunCommand(String),
     LaunchConsoleApp(String),
     ClipboardSet { mime: u32, data: Vec<u8> },
+    ThemeChanged(ThemeId),
+    SwitchDisplay,
     ExitToConsole,
     Reboot,
     Poweroff,
@@ -313,6 +332,7 @@ impl TerminalState {
 pub struct DesktopShell {
     pub width: i32,
     pub height: i32,
+    pub theme: ThemeId,
     pub windows: Vec<WindowFrame>,
     pub start_menu_open: bool,
     pub start_hover: usize,
@@ -385,6 +405,7 @@ impl DesktopShell {
         Self {
             width: w,
             height: h,
+            theme: ThemeId::Slate,
             windows,
             start_menu_open: false,
             start_hover: 0,
@@ -399,6 +420,54 @@ impl DesktopShell {
             drag_win: None,
             needs_redraw: true,
         }
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeId) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn next_theme(&mut self) -> ThemeId {
+        self.theme = self.theme.next();
+        self.needs_redraw = true;
+        self.theme
+    }
+
+    /// Re-layout desktop windows for a new logical display resolution (e.g., hotplug to HDMI/DP).
+    pub fn resize(&mut self, width: i32, height: i32) {
+        let w = width.max(640);
+        let h = height.max(480);
+        self.width = w;
+        self.height = h;
+        let pad = 16;
+        let avail_h = h - TOP_BAR_H - pad * 2;
+        let exp_w = ((w * 56) / 100).clamp(520, 1020);
+        let exp_h = avail_h.clamp(380, 740);
+        let mon_x = pad + exp_w + pad;
+        let mon_w = (w - mon_x - pad).clamp(360, 760);
+        let mon_h = ((avail_h * 52) / 100).clamp(260, 420);
+        let term_y = TOP_BAR_H + pad + mon_h + pad;
+        let term_h = (h - term_y - pad).clamp(220, 340);
+
+        for win in &mut self.windows {
+            win.rect = match win.kind {
+                WindowKind::TextPad => Rect::new(
+                    pad + 64,
+                    TOP_BAR_H + pad + 44,
+                    620.min(w - 100),
+                    420.min(avail_h - 40),
+                ),
+                WindowKind::Terminal => Rect::new(mon_x.min(w - 400), term_y.min(h - 240), mon_w, term_h),
+                WindowKind::SystemMonitor => Rect::new(mon_x.min(w - 380), TOP_BAR_H + pad, mon_w, mon_h),
+                WindowKind::FileExplorer => Rect::new(pad, TOP_BAR_H + pad, exp_w, exp_h),
+            };
+        }
+        self.pointer_x = self.pointer_x.clamp(0, w - 1);
+        self.pointer_y = self.pointer_y.clamp(0, h - 1);
+        self.drag_win = None;
+        self.needs_redraw = true;
     }
 
     pub fn focused_window(&self) -> Option<WindowKind> {
@@ -515,6 +584,12 @@ impl DesktopShell {
                     self.focus_or_open(kind);
                     return;
                 }
+            }
+            if (THEME_PILL_X..THEME_PILL_X + THEME_PILL_W).contains(&x) {
+                let next = self.next_theme();
+                self.explorer.status_msg = format!("Theme: {}", next.label());
+                actions.push(DesktopAction::ThemeChanged(next));
+                return;
             }
             self.needs_redraw = true;
             return;
@@ -731,6 +806,12 @@ impl DesktopShell {
         }
         if ev.code == KEY_F2 || (ev.alt() && ev.ascii() == b'\t') {
             self.cycle_window();
+            return;
+        }
+        if ev.code == KEY_F3 {
+            let next = self.next_theme();
+            self.explorer.status_msg = format!("Theme: {}", next.label());
+            actions.push(DesktopAction::ThemeChanged(next));
             return;
         }
         if self.start_menu_open {
@@ -998,6 +1079,14 @@ impl DesktopShell {
             StartItemKind::OpenTextPad => self.focus_or_open(WindowKind::TextPad),
             StartItemKind::OpenTerminal => self.focus_or_open(WindowKind::Terminal),
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
+            StartItemKind::CycleTheme => {
+                let next = self.next_theme();
+                self.explorer.status_msg = format!("Theme: {}", next.label());
+                actions.push(DesktopAction::ThemeChanged(next));
+            }
+            StartItemKind::SwitchDisplay => {
+                actions.push(DesktopAction::SwitchDisplay);
+            }
             StartItemKind::LaunchScreensaver => {
                 actions.push(DesktopAction::LaunchConsoleApp(String::from("/bin/screensaver")));
             }
@@ -1105,6 +1194,76 @@ mod tests {
         assert!(sh.start_menu_open);
         let _ = sh.handle_input(InputEvent::key(KEY_F1, 0, 0, true), 250);
         assert!(!sh.start_menu_open);
+
+        // Press F3 cycles theme Slate -> Amber; clicking topbar theme pill cycles Amber -> Nord.
+        assert_eq!(sh.theme, ThemeId::Slate);
+        let t1 = sh.handle_input(InputEvent::key(KEY_F3, 0, 0, true), 300);
+        assert_eq!(t1, vec![DesktopAction::ThemeChanged(ThemeId::Amber)]);
+        assert_eq!(sh.theme, ThemeId::Amber);
+        let _ = sh.handle_input(InputEvent::mouse_move((THEME_PILL_X + 10) as i16, 14, 0), 310);
+        let t2 = sh.handle_input(
+            InputEvent::mouse_move((THEME_PILL_X + 10) as i16, 14, MOUSE_BTN_LEFT),
+            320,
+        );
+        assert_eq!(t2, vec![DesktopAction::ThemeChanged(ThemeId::Nord)]);
+        assert_eq!(sh.theme, ThemeId::Nord);
+
+        // Dynamic resize preserves cwd, theme, and clamps pointer.
+        sh.resize(1920, 1080);
+        assert_eq!((sh.width, sh.height), (1920, 1080));
+        assert_eq!(sh.theme, ThemeId::Nord);
+        assert_eq!(sh.explorer.cwd, "/tmp");
+    }
+
+    #[test]
+    fn test_all_five_desktop_themes_render_distinctly() {
+        use crate::png::encode_argb_png;
+        let w = 1280usize;
+        let h = 720usize;
+        let mut top_pixels = Vec::new();
+        for &thm in ALL_THEMES {
+            let mut sh = DesktopShell::new(w as i32, h as i32);
+            sh.set_theme(thm);
+            sh.metrics.utc_time = String::from("23:15:00");
+            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.cpu_pct = 24;
+            sh.metrics.cpus_online = 4;
+            sh.metrics.mem_used_mib = 512;
+            sh.metrics.mem_total_mib = 8192;
+            sh.metrics.net_up = true;
+            sh.metrics.net_iface = String::from("wlan0");
+            sh.metrics.net_ip = String::from("192.168.1.44");
+            sh.metrics.gpu_badge = String::from("HDMI 1080p");
+            sh.explorer.set_entries(
+                String::from("/"),
+                vec![
+                    FileEntry { name: String::from("bin"), is_dir: true, is_exec: false, size: 0 },
+                    FileEntry { name: String::from("etc"), is_dir: true, is_exec: false, size: 0 },
+                    FileEntry { name: String::from("desktop"), is_dir: false, is_exec: true, size: 420_000 },
+                    FileEntry { name: String::from("README.txt"), is_dir: false, is_exec: false, size: 1200 },
+                ],
+            );
+            let mut buf = vec![0u32; w * h];
+            {
+                let mut canvas = Canvas::new(&mut buf, w, h);
+                render::render_desktop(&sh, &mut canvas);
+            }
+            top_pixels.push((thm, buf[5 * w + 5], buf[(h / 2) * w + (w / 2)]));
+            if let Ok(dir) = std::env::var("CORGOS_PREVIEW_DIR") {
+                let png = encode_argb_png(&buf, w as u32, h as u32);
+                std::fs::write(format!("{dir}/theme_{}.png", thm.slug()), &png).unwrap();
+            }
+        }
+        // Verify every theme produces a distinct palette.
+        for i in 0..top_pixels.len() {
+            for j in (i + 1)..top_pixels.len() {
+                assert_ne!(
+                    top_pixels[i].1, top_pixels[j].1,
+                    "themes {:?} and {:?} share identical bar color",
+                    top_pixels[i].0, top_pixels[j].0
+                );
+            }
+        }
     }
 
     #[test]

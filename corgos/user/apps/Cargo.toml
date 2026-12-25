@@ -180,6 +180,10 @@ path = "src/bin/desktop.rs"
 name = "screenshot"
 path = "src/bin/screenshot.rs"
 
+[[bin]]
+name = "display"
+path = "src/bin/display.rs"
+
 [dependencies]
 corgos_abi.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }

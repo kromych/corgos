@@ -503,8 +503,8 @@ impl IntelGen9Display {
     }
 
     /// Handle a Display Engine MSI interrupt following Intel's Gen8/Gen9 master-gate sequence.
-    /// Returns `(saw_vblank, saw_fifo_underrun)`.
-    pub fn handle_irq<M: Gen9Mmio>(&mut self, mmio: &mut M) -> (bool, bool) {
+    /// Returns `(saw_vblank, saw_fifo_underrun, hpd_port_mask)`.
+    pub fn handle_irq<M: Gen9Mmio>(&mut self, mmio: &mut M) -> (bool, bool, u32) {
         // Gate master interrupt control while draining IIR so MSI re-triggers on new edges.
         let master = mmio.read32(GEN8_MASTER_IRQ);
         mmio.write32(GEN8_MASTER_IRQ, master & !GEN8_MASTER_IRQ_CONTROL);
@@ -528,12 +528,48 @@ impl IntelGen9Display {
                 }
             }
         }
+        let hpd_mask = crate::intel_ext::handle_hpd_irq(mmio, master, self.gpu.gen);
 
         if self.vblank_enabled {
             mmio.write32(GEN8_MASTER_IRQ, GEN8_MASTER_IRQ_CONTROL);
             let _ = mmio.read32(GEN8_MASTER_IRQ);
         }
-        (saw_vblank, saw_underrun)
+        (saw_vblank, saw_underrun, hpd_mask)
+    }
+
+    /// Re-target VBlank/cursor tracking to `new_pipe` (e.g., Pipe B on external display switch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_active_pipe<M: Gen9Mmio>(
+        &mut self,
+        mmio: &mut M,
+        new_pipe: u8,
+        plane_width: u32,
+        plane_height: u32,
+        plane_stride_bytes: u32,
+        plane_surf_ggtt: u32,
+        plane_buf_cfg: u32,
+    ) {
+        let was_vbl = self.vblank_enabled;
+        if self.hw_cursor_visible {
+            self.disable_hw_cursor(mmio);
+        }
+        if was_vbl {
+            self.disable_vblank_irq(mmio);
+        }
+        self.pipe_info.pipe = new_pipe;
+        self.pipe_info.plane_width = plane_width;
+        self.pipe_info.plane_height = plane_height;
+        self.pipe_info.plane_stride_bytes = plane_stride_bytes;
+        self.pipe_info.plane_surf_ggtt = plane_surf_ggtt;
+        self.pipe_info.plane_buf_cfg = plane_buf_cfg;
+        self.pipe_info.pipe_src_width = plane_width;
+        self.pipe_info.pipe_src_height = plane_height;
+        self.orig_plane_buf_cfg = plane_buf_cfg;
+        self.orig_cur_buf_cfg = 0;
+        self.ddb_carved = false;
+        if was_vbl {
+            self.enable_vblank_irq(mmio);
+        }
     }
 
     pub fn read_frame_count<M: Gen9Mmio>(&self, mmio: &M) -> u32 {
@@ -862,7 +898,7 @@ mod tests {
         mmio.regs32
             .insert(GEN8_MASTER_IRQ, GEN8_MASTER_IRQ_CONTROL | GEN8_DE_PIPE_A_IRQ);
         mmio.regs32.insert(GEN8_DE_PIPE_IIR_BASE, GEN8_PIPE_VBLANK);
-        assert_eq!(disp.handle_irq(&mut mmio), (true, false));
+        assert_eq!(disp.handle_irq(&mut mmio), (true, false, 0));
         assert_eq!(disp.vblank_count, 1);
         assert_eq!(mmio.read32(GEN8_DE_PIPE_IIR_BASE), 0);
 

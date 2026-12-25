@@ -283,6 +283,78 @@ pub fn set_suspended(suspended: bool) {
     }
 }
 
+/// Retarget the kernel framebuffer console to a new linear framebuffer (e.g., when
+/// `gfxd` switches scanout to an external HDMI/USB-C DisplayPort monitor or back).
+pub fn reconfigure(
+    fb_phys: u64,
+    phys_w: u32,
+    phys_h: u32,
+    phys_stride: u32,
+    rotation: u32,
+) -> bool {
+    if fb_phys == 0 || phys_w < 64 || phys_h < 64 || phys_stride < phys_w {
+        return false;
+    }
+    let fb_bytes = (phys_stride as u64)
+        .saturating_mul(phys_h as u64)
+        .saturating_mul(4);
+    let max_mmio = if cfg!(target_arch = "x86_64") {
+        512u64 << 30
+    } else {
+        4u64 << 30
+    };
+    if fb_phys.saturating_add(fb_bytes) > max_mmio {
+        return false;
+    }
+    let Some(mut fb_guard) = FB.try_lock() else {
+        return false;
+    };
+    let is_bgr = fb_guard.as_ref().is_none_or(|f| f.is_bgr);
+    let suspended = fb_guard.as_ref().is_some_and(|f| f.suspended);
+    let phys_width = phys_w as usize;
+    let phys_height = phys_h as usize;
+    let rotate_cw90 = rotation == FB_ROTATE_CW90;
+    let (width, height) = if rotate_cw90 {
+        (phys_height, phys_width)
+    } else {
+        (phys_width, phys_height)
+    };
+    let (sx, sy) = fb_scale_for_resolution(width as u32, height as u32);
+    let (cell_w, cell_h) = fb_cell_size(sx, sy);
+    let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
+    let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
+    let mut con = FbConsole {
+        va: KERNEL_MMIO_BASE + fb_phys,
+        phys_width,
+        width,
+        height,
+        stride: phys_stride as usize,
+        is_bgr,
+        rotate_cw90,
+        suspended,
+        sx,
+        sy,
+        cell_w,
+        cell_h,
+        wm: CorgiWatermark::new(width, height, is_bgr),
+        drawn_cursor: None,
+    };
+    if let Some(mut vts) = FB_VTS.try_lock() {
+        vts.reset(cols, rows);
+        if !con.suspended {
+            con.clear_all();
+            if vts.cursor_visible() {
+                let (nc, nr) = vts.cursor();
+                let cell = vts.cell_at(nc, nr);
+                con.draw_cell(nc, nr, cell, true);
+                con.drawn_cursor = Some((nc, nr));
+            }
+        }
+    }
+    *fb_guard = Some(con);
+    true
+}
+
 /// Query active UEFI GOP framebuffer text geometry `(cols, rows)`, if initialized.
 pub fn size() -> Option<(usize, usize)> {
     let fb_guard = FB.try_lock()?;

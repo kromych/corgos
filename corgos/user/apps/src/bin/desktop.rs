@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_F4, KEY_MOD_CTRL};
+use corgos_abi::input::{InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_F4, KEY_MOD_CTRL};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, S_IFDIR, S_IFMT};
 use corgos_abi::time::CivilTime;
@@ -25,13 +25,14 @@ use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
 use corgos_gfx::blit::{Canvas, Rect, Rotation};
 use corgos_gfx::desktop::render::render_desktop;
-use corgos_gfx::desktop::{join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry};
+use corgos_gfx::desktop::{join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry, ThemeId};
 use corgos_gfx::intel_gen9::lookup_intel_gpu;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
     WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES,
-    WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_HW_FLAG_INTEL_GEN9,
-    WL_OP_CAPTURE_SCREENSHOT, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE,
+    WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_DISP_TOGGLE, WL_HW_FLAG_EXTERNAL_ACTIVE,
+    WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_INTEL_GEN9, WL_OP_CAPTURE_SCREENSHOT,
+    WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL,
     WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_OP_REGISTER_WAKE,
     WL_OP_SET_CLIPBOARD, WL_SURFACE_FLAG_OPAQUE,
 };
@@ -102,6 +103,34 @@ impl WlClient {
             },
             info,
         ))
+    }
+
+    fn get_display_info(&self) -> Option<WlDisplayInfo> {
+        let req = IpcMsg {
+            tag: WL_OP_GET_DISPLAY_INFO,
+            ..IpcMsg::default()
+        };
+        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
+        let info = WlDisplayInfo::unpack_words([
+            rep.words[0],
+            rep.words[1],
+            rep.words[2],
+            rep.words[3],
+        ]);
+        if info.logical_w == 0 || info.logical_h == 0 {
+            None
+        } else {
+            Some(info)
+        }
+    }
+
+    fn toggle_display(&self) {
+        let mut req = IpcMsg {
+            tag: WL_OP_DISPLAY_CTRL,
+            ..IpcMsg::default()
+        };
+        req.words[0] = WL_DISP_TOGGLE;
+        let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
     }
 
     fn create_surface(&self, w: u32, h: u32) -> Result<WlSurface, &'static str> {
@@ -320,31 +349,47 @@ struct TelemetryTracker {
     gpu_badge: String,
 }
 
+fn format_gpu_badge(di: &WlDisplayInfo) -> String {
+    let rot = Rotation::from_abi(di.rotation);
+    if (di.hw_flags & WL_HW_FLAG_EXTERNAL_ACTIVE) != 0 {
+        let proto = if (di.hw_flags & WL_HW_FLAG_EXT_HDMI) != 0 {
+            "HDMI"
+        } else if (di.hw_flags & WL_HW_FLAG_EXT_DP) != 0 {
+            "DP"
+        } else {
+            "EXT"
+        };
+        if di.scale > 1 {
+            format!("{proto} {}p {}x", di.phys_h, di.scale)
+        } else {
+            format!("{proto} {}p", di.phys_h)
+        }
+    } else if (di.hw_flags & WL_HW_FLAG_INTEL_GEN9) != 0 {
+        let short = match lookup_intel_gpu(0x8086, di.pci_device_id) {
+            Some(g) if g.device_id == 0x5917 => "UHD620",
+            Some(g) if g.device_id == 0x3185 => "UHD600",
+            _ => "Intel9",
+        };
+        if rot != Rotation::Deg0 {
+            format!("{short} {}", rot.label())
+        } else if di.scale > 1 {
+            format!("{short} {}x", di.scale)
+        } else {
+            String::from(short)
+        }
+    } else if di.phys_w > 0 {
+        if rot != Rotation::Deg0 {
+            format!("GOP {}", rot.label())
+        } else {
+            format!("GOP {}x{}", di.logical_w, di.logical_h)
+        }
+    } else {
+        String::from("VIRT")
+    }
+}
+
 impl TelemetryTracker {
     fn new(di: &WlDisplayInfo) -> Self {
-        let rot = Rotation::from_abi(di.rotation);
-        let gpu_badge = if (di.hw_flags & WL_HW_FLAG_INTEL_GEN9) != 0 {
-            let short = match lookup_intel_gpu(0x8086, di.pci_device_id) {
-                Some(g) if g.device_id == 0x5917 => "UHD620",
-                Some(g) if g.device_id == 0x3185 => "UHD600",
-                _ => "Intel9",
-            };
-            if rot != Rotation::Deg0 {
-                format!("{short} {}", rot.label())
-            } else if di.scale > 1 {
-                format!("{short} {}x", di.scale)
-            } else {
-                String::from(short)
-            }
-        } else if di.phys_w > 0 {
-            if rot != Rotation::Deg0 {
-                format!("GOP {}", rot.label())
-            } else {
-                format!("GOP {}x{}", di.logical_w, di.logical_h)
-            }
-        } else {
-            String::from("VIRT")
-        };
         Self {
             prev_ts_ns: 0,
             prev_busy: Vec::new(),
@@ -353,8 +398,12 @@ impl TelemetryTracker {
             prev_io_w: 0,
             prev_net_rx: 0,
             prev_net_tx: 0,
-            gpu_badge,
+            gpu_badge: format_gpu_badge(di),
         }
+    }
+
+    fn refresh_display_badge(&mut self, di: &WlDisplayInfo) {
+        self.gpu_badge = format_gpu_badge(di);
     }
 
     fn update(&mut self, m: &mut DesktopMetrics) {
@@ -730,6 +779,20 @@ fn execute_action(
             shell.clipboard.data = data;
             shell.needs_redraw = true;
         }
+        DesktopAction::ThemeChanged(theme) => {
+            let _ = posix::mkdir("/tmp", 0o755);
+            let fd = posix::open("/tmp/desktop.theme", O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+            if fd >= 0 {
+                let _ = posix::write(fd, theme.slug().as_bytes());
+                let _ = posix::close(fd);
+            }
+            shell.needs_redraw = true;
+        }
+        DesktopAction::SwitchDisplay => {
+            wl.toggle_display();
+            shell.explorer.status_msg = String::from("Toggled display output");
+            shell.needs_redraw = true;
+        }
         DesktopAction::ExitToConsole => return true,
         DesktopAction::Reboot => {
             if let Some(s) = surf.take() {
@@ -863,7 +926,7 @@ fn run_smoke_test(
 
     let rot = Rotation::from_abi(di.rotation).label();
     pprintln!(
-        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} frames={} clipboard=ok file_copy_paste=ok net={}:{}",
+        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} theme={} frames={} clipboard=ok file_copy_paste=ok net={}:{}",
         di.logical_w,
         di.logical_h,
         di.phys_w,
@@ -871,6 +934,7 @@ fn run_smoke_test(
         di.scale,
         rot,
         shell.metrics.gpu_badge,
+        shell.theme.slug(),
         last_seq,
         shell.metrics.net_iface,
         shell.metrics.net_ip
@@ -883,6 +947,7 @@ fn run_smoke_test(
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let mut smoke = false;
+    let mut cli_theme: Option<ThemeId> = None;
     let mut smoke_opts = SmokeOpts {
         frames: 3,
         hold_ms: 0,
@@ -893,10 +958,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
-                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F4=Screenshot, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
+                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
+            }
+            "--theme" if i + 1 < args.len() => {
+                cli_theme = ThemeId::from_name(&args[i + 1]);
+                if cli_theme.is_none() {
+                    pprintln!("desktop: unknown theme '{}' (options: slate, amber, nord, forest, paper)", args[i + 1]);
+                    posix::exit(1);
+                }
+                i += 2;
             }
             "--smoke" => {
                 smoke = true;
@@ -922,7 +995,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    let (wl, di) = match WlClient::connect() {
+    let (wl, mut di) = match WlClient::connect() {
         Ok(v) => v,
         Err(e) => {
             pprintln!("desktop: cannot connect to gfxd: {e}");
@@ -938,6 +1011,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
 
     let mut shell = DesktopShell::new(di.logical_w as i32, di.logical_h as i32);
+    if let Some(t) = cli_theme {
+        shell.set_theme(t);
+    } else if let Ok(saved) = posix::read_file_to_string("/tmp/desktop.theme") {
+        if let Some(t) = ThemeId::from_name(&saved) {
+            shell.set_theme(t);
+        }
+    }
     let mut telemetry = TelemetryTracker::new(&di);
     telemetry.update(&mut shell.metrics);
     let root_entries = read_dir_entries("/");
@@ -980,6 +1060,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         // Drain all queued `wl_seat` hardware events.
         let mut exit_requested = false;
         while let Some(ev) = wl.poll_event() {
+            if ev.kind == INPUT_DISPLAY_CHANGED {
+                if let Some(new_di) = wl.get_display_info() {
+                    di = new_di;
+                    // Create replacement surface before destroying old one so `gfxd` keeps
+                    // display ownership and `wake_notif` registration uninterrupted.
+                    if let Ok(new_s) = wl.create_surface(di.logical_w, di.logical_h) {
+                        if let Some(old_s) = surf.replace(new_s) {
+                            wl.destroy_surface(old_s);
+                        }
+                    }
+                    shell.resize(di.logical_w as i32, di.logical_h as i32);
+                    telemetry.refresh_display_badge(&di);
+                    telemetry.update(&mut shell.metrics);
+                    shell.explorer.status_msg = format!(
+                        "Display switched: {}x{} ({})",
+                        di.phys_w, di.phys_h, shell.metrics.gpu_badge
+                    );
+                    shell.needs_redraw = true;
+                }
+                continue;
+            }
             if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
                 let _ = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/tmp/screenshot.png");
                 shell.explorer.status_msg = String::from("Saved /tmp/screenshot.png");

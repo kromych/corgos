@@ -7,6 +7,7 @@ pub const INPUT_NONE: u8 = 0;
 pub const INPUT_KEY: u8 = 1;
 pub const INPUT_MOUSE_MOVE: u8 = 2;
 pub const INPUT_MOUSE_SCROLL: u8 = 3;
+pub const INPUT_DISPLAY_CHANGED: u8 = 4;
 
 pub const KEY_FLAG_PRESSED: u8 = 1 << 0;
 pub const KEY_MOD_SHIFT: u8 = 1 << 1;
@@ -88,6 +89,20 @@ impl InputEvent {
             code: 0,
             dx: 0,
             dy: delta,
+            timestamp_ms: 0,
+            _pad: 0,
+        }
+    }
+
+    /// Notify Wayland clients that the active display output geometry changed.
+    #[inline]
+    pub const fn display_changed(logical_w: u16, logical_h: u16) -> Self {
+        Self {
+            kind: INPUT_DISPLAY_CHANGED,
+            flags: 0,
+            code: 0,
+            dx: logical_w as i16,
+            dy: logical_h as i16,
             timestamp_ms: 0,
             _pad: 0,
         }

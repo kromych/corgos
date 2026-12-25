@@ -304,7 +304,7 @@ impl Drop for ContigFrameGuard {
 }
 
 fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64) -> Result<u64, SysError> {
-    if pages == 0 || pages > 4096 {
+    if pages == 0 || pages > 8192 {
         return Err(SysError::InvalidArg);
     }
     let frame_guard = ContigFrameGuard {
@@ -668,6 +668,19 @@ fn sys_console_log(
             // when userspace `gfxd` claims or releases the display scanout.
             console::set_fb_tty_suspended(a2 != 0);
             Ok(0)
+        }
+        7 => {
+            // Retarget kernel framebuffer console to a new linear framebuffer (`a2` = phys,
+            // `a3` = `phys_w | (phys_h << 32)`, `a4` = `stride | (rotation << 32)`).
+            let phys_w = (a3 & 0xFFFF_FFFF) as u32;
+            let phys_h = (a3 >> 32) as u32;
+            let stride = (a4 & 0xFFFF_FFFF) as u32;
+            let rot = (a4 >> 32) as u32;
+            if console::reconfigure_tty_fb(a2, phys_w, phys_h, stride, rot) {
+                Ok(0)
+            } else {
+                Err(SysError::InvalidArg)
+            }
         }
         _ => Err(SysError::InvalidArg),
     }

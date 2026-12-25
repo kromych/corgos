@@ -27,27 +27,35 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{INPUT_KEY, KEY_BS};
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_gfx::blit::{
     build_arrow_cursor_64x64, DisplayGeometry, PixelOrder, Rect, Rotation,
 };
+use corgos_gfx::intel_ext::{
+    disable_external_output, enable_external_output, enable_hpd_irq, max_pixel_clock_khz,
+    probe_external_sink, read_hpd_live_mask, ActiveExternal, DdiPort, ExtProto, ProbedSink,
+    SavedInternalPanel, EXT_FB_GGTT_BASE, EXT_PIPE,
+};
 use corgos_gfx::intel_gen9::{
     choose_cursor_ggtt_addr, lookup_intel_gpu, pipe_offset, transform_cursor_bitmap,
-    transform_cursor_pos, Gen9Mmio, IntelGen9Display, CURSOR_DIM, CURSOR_PAGES, CUR_BUF_CFG_BASE,
-    CUR_CTL_BASE, CUR_WM_0_BASE, EDP_PSR_CTL, GEN9_BAR0_SIZE, PLANE_BUF_CFG_1_BASE,
-    PLANE_CTL_1_BASE, PLANE_SURF_1_BASE,
+    transform_cursor_pos, ActivePipeInfo, Gen9Mmio, IntelGen9Display, CURSOR_DIM, CURSOR_PAGES,
+    CUR_BUF_CFG_BASE, CUR_CTL_BASE, CUR_WM_0_BASE, EDP_PSR_CTL, GEN9_BAR0_SIZE,
+    PLANE_BUF_CFG_1_BASE, PLANE_CTL_1_BASE, PLANE_SURF_1_BASE,
 };
 use corgos_gfx::wayland::{
     Compositor, WlDisplayInfo, MAX_CLIPBOARD_BYTES, WL_CAPTURE_COMPOSITOR,
-    WL_CAPTURE_VRAM_LOGICAL, WL_CAPTURE_VRAM_RAW, WL_HW_FLAG_HW_CURSOR, WL_HW_FLAG_INTEL_GEN9,
+    WL_CAPTURE_VRAM_LOGICAL, WL_CAPTURE_VRAM_RAW, WL_DISP_AUTO, WL_DISP_EXTERNAL,
+    WL_DISP_INTERNAL, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE, WL_HW_FLAG_EXTERNAL_ACTIVE,
+    WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_HW_CURSOR, WL_HW_FLAG_INTEL_GEN9,
     WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE,
-    WL_OP_DESTROY_SURFACE, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT,
-    WL_OP_QUERY_STATUS, WL_OP_REGISTER_WAKE, WL_OP_SET_CLIPBOARD, WL_OP_SET_SURFACE_POS,
-    WL_SURFACE_FLAG_RAISE,
+    WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO,
+    WL_OP_POLL_EVENT, WL_OP_QUERY_STATUS, WL_OP_REGISTER_WAKE, WL_OP_SET_CLIPBOARD,
+    WL_OP_SET_SURFACE_POS, WL_SURFACE_FLAG_RAISE,
 };
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
@@ -104,12 +112,44 @@ impl Gen9Mmio for RawGen9Mmio {
     }
 }
 
+const MAX_EXT_FB_BYTES: u64 = 32 * 1024 * 1024;
+const EXT_CURSOR_GGTT_ADDR: u32 = EXT_FB_GGTT_BASE + 0x0210_0000;
+
 struct IntelBackend {
     mmio: RawGen9Mmio,
     disp: IntelGen9Display,
+    internal_pipe_info: ActivePipeInfo,
+    internal_cursor_ggtt: Option<u32>,
     cursor_phys: u64,
+    cursor_va: u64,
     cursor_ggtt: Option<u32>,
     vblank_notif: Option<CapId>,
+    saved_internal: SavedInternalPanel,
+    ext_active: Option<ActiveExternal>,
+    ext_fb_cap: CapId,
+    ext_fb_phys: u64,
+    ext_fb_va: u64,
+    ext_fb_pages: u64,
+}
+
+fn delay_us_sleep(us: u64) {
+    sys::thread_sleep_ns(us.saturating_mul(1_000));
+}
+
+fn upload_cursor_bitmap(cursor_va: u64, rotation: Rotation, scale: u32) {
+    if cursor_va == 0 {
+        return;
+    }
+    let logical = build_arrow_cursor_64x64();
+    let mut phys_bmp = [0u32; CURSOR_DIM * CURSOR_DIM];
+    transform_cursor_bitmap(&logical, &mut phys_bmp, rotation, scale);
+    // SAFETY: `cursor_va` maps `CURSOR_PAGES * 4096 = 16384` bytes (`64*64*4`) RW uncached.
+    let dst =
+        unsafe { core::slice::from_raw_parts_mut(cursor_va as *mut u32, CURSOR_DIM * CURSOR_DIM) };
+    for (d, &s) in dst.iter_mut().zip(phys_bmp.iter()) {
+        // SAFETY: `d` points inside the uncached DMA cursor buffer mapped by `init_intel_backend`.
+        unsafe { write_volatile(d as *mut u32, s) };
+    }
 }
 
 struct MappedSurface {
@@ -480,10 +520,28 @@ fn format_proc_gfx(
         let c_ddb = ig.mmio.read32(CUR_BUF_CFG_BASE + off);
         let c_wm0 = ig.mmio.read32(CUR_WM_0_BASE + off);
         let psr = ig.mmio.read32(EDP_PSR_CTL);
+        let hpd_live = read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen);
+        let output_desc = if let Some(ref ext) = ig.ext_active {
+            format!(
+                "external {} {} ({} {}x{}@{}Hz)",
+                ext.proto.label(),
+                ext.port.name(),
+                ext.monitor_name,
+                ext.mode.width,
+                ext.mode.height,
+                ext.mode.refresh_hz
+            )
+        } else {
+            String::from("internal")
+        };
         format!(
-            "driver: intel_gen9\ndevice: {} (8086:{:04x})\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
+            "driver: intel_gen9\ndevice: {} (8086:{:04x})\noutput: {}\nhpd_live: {:#x} (DDI-B={} DDI-C={})\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
             ig.disp.gpu.name,
             ig.disp.gpu.device_id,
+            output_desc,
+            hpd_live,
+            if (hpd_live & DdiPort::B.bit()) != 0 { "connected" } else { "disconnected" },
+            if (hpd_live & DdiPort::C.bit()) != 0 { "connected" } else { "disconnected" },
             pipe_ch,
             geom.phys_w,
             geom.phys_h,
@@ -559,7 +617,9 @@ fn init_intel_backend(
     let mut mmio = unsafe { RawGen9Mmio::new(bar0_va as usize, GEN9_BAR0_SIZE) };
     let mut disp = IntelGen9Display::probe(gpu, &mmio)?;
 
+    let internal_pipe_info = disp.pipe_info;
     let mut cursor_phys = 0u64;
+    let mut cursor_va = 0u64;
     let mut cursor_ggtt = None;
     if let Ok((cur_cap, cur_pa)) = sys::dma_alloc(CURSOR_PAGES) {
         let cur_va = heap::reserve_va_range((CURSOR_PAGES * 4096) as u64);
@@ -572,18 +632,9 @@ fn init_intel_backend(
         )
         .is_ok()
         {
-            let logical = build_arrow_cursor_64x64();
-            let mut phys_bmp = [0u32; CURSOR_DIM * CURSOR_DIM];
-            transform_cursor_bitmap(&logical, &mut phys_bmp, geom.rotation, geom.scale);
-            // SAFETY: `cur_va` maps `CURSOR_PAGES * 4096 = 16384` bytes (`64*64*4`) RW uncached.
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(cur_va as *mut u32, CURSOR_DIM * CURSOR_DIM)
-            };
-            for (d, &s) in dst.iter_mut().zip(phys_bmp.iter()) {
-                // SAFETY: `d` points inside uncached DMA memory mapped above.
-                unsafe { write_volatile(d as *mut u32, s) };
-            }
+            upload_cursor_bitmap(cur_va, geom.rotation, geom.scale);
             cursor_phys = cur_pa;
+            cursor_va = cur_va;
             cursor_ggtt = choose_cursor_ggtt_addr(
                 disp.pipe_info.plane_surf_ggtt,
                 fb_bytes,
@@ -596,6 +647,7 @@ fn init_intel_backend(
         if let Ok(notif) = sys::cap_create(CapKind::Notification, 0, 0, 0) {
             if sys::irq_bind(SLOT_HW_IRQ, notif, 1, target_cpu).is_ok() {
                 disp.enable_vblank_irq(&mut mmio);
+                enable_hpd_irq(&mut mmio, gpu.gen);
                 Some(notif)
             } else {
                 let _ = sys::cap_delete(notif);
@@ -605,15 +657,25 @@ fn init_intel_backend(
             None
         }
     } else {
+        enable_hpd_irq(&mut mmio, gpu.gen);
         None
     };
 
     Some(IntelBackend {
         mmio,
         disp,
+        internal_pipe_info,
+        internal_cursor_ggtt: cursor_ggtt,
         cursor_phys,
+        cursor_va,
         cursor_ggtt,
         vblank_notif,
+        saved_internal: SavedInternalPanel::default(),
+        ext_active: None,
+        ext_fb_cap: 0,
+        ext_fb_phys: 0,
+        ext_fb_va: 0,
+        ext_fb_pages: 0,
     })
 }
 
@@ -621,6 +683,10 @@ struct ServerState {
     geom: DisplayGeometry,
     fb_phys: u64,
     fb_va: u64,
+    internal_geom: DisplayGeometry,
+    internal_fb_phys: u64,
+    internal_fb_va: u64,
+    force_internal: bool,
     input_ring: Option<InputShmRing>,
     intel: Option<IntelBackend>,
     comp: Compositor,
@@ -713,6 +779,354 @@ impl ServerState {
         }
     }
 
+    fn notify_display_changed(&mut self) {
+        let ev = InputEvent::display_changed(self.geom.logical_w as u16, self.geom.logical_h as u16);
+        let _ = self.comp.push_input(ev);
+        if let Some(wn) = self.client_wake_notif {
+            let _ = sys::notify_signal(wn, 1);
+        }
+    }
+
+    fn apply_active_hw_cursor(&mut self) {
+        if !self.display_acquired {
+            return;
+        }
+        let mut hw_cur_ok = false;
+        if let Some(ref mut ig) = self.intel {
+            if let Some(ggtt) = ig.cursor_ggtt {
+                if ig.cursor_phys != 0 {
+                    let (px, py) = transform_cursor_pos(
+                        self.comp.cursor_x,
+                        self.comp.cursor_y,
+                        self.geom.phys_w,
+                        self.geom.phys_h,
+                        self.geom.rotation,
+                        self.geom.scale,
+                    );
+                    hw_cur_ok = ig.disp.enable_hw_cursor(
+                        &mut ig.mmio,
+                        ig.cursor_phys,
+                        ggtt,
+                        px,
+                        py,
+                        |_| {
+                            sys::thread_sleep_ns(20_000_000);
+                        },
+                    );
+                }
+            }
+        }
+        self.comp.hw_cursor = hw_cur_ok;
+        self.comp.damage.mark_all(self.geom.logical_bounds());
+        self.composite_and_present();
+    }
+
+    fn switch_to_external(&mut self, sink: ProbedSink) -> Result<(), &'static str> {
+        let ext_bytes = sink.mode.fb_bytes();
+        let ext_pages = ext_bytes.div_ceil(4096) as usize;
+        if ext_pages == 0 || ext_pages > 8192 {
+            return Err("external mode exceeds 32 MiB framebuffer limit");
+        }
+        let (fb_cap, fb_phys) = sys::dma_alloc(ext_pages).map_err(|_| "external dma_alloc failed")?;
+        let fb_va = heap::reserve_va_range((ext_pages * 4096) as u64);
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            fb_cap,
+            fb_va,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::UNCACHED,
+            ext_pages as u64,
+        )
+        .is_err()
+        {
+            let _ = sys::cap_delete(fb_cap);
+            return Err("external fb vm_map failed");
+        }
+
+        let enabled = if let Some(ref mut ig) = self.intel {
+            if ig.disp.hw_cursor_visible {
+                ig.disp.disable_hw_cursor(&mut ig.mmio);
+            }
+            let mut delay = delay_us_sleep;
+            enable_external_output(
+                &mut ig.mmio,
+                ig.disp.gpu.gen,
+                ig.internal_pipe_info.pipe,
+                &sink,
+                fb_phys,
+                ext_pages,
+                &mut ig.saved_internal,
+                &mut delay,
+            )
+        } else {
+            None
+        };
+
+        let Some(active) = enabled else {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, fb_va, ext_pages as u64);
+            let _ = sys::cap_delete(fb_cap);
+            return Err("external link training or PLL lock failed");
+        };
+
+        let new_geom = DisplayGeometry::new(
+            active.mode.width,
+            active.mode.height,
+            active.stride_px,
+            Rotation::Deg0,
+            PixelOrder::Bgrx,
+        );
+        if let Some(ref mut ig) = self.intel {
+            ig.disp.switch_active_pipe(
+                &mut ig.mmio,
+                EXT_PIPE,
+                active.mode.width,
+                active.mode.height,
+                active.stride_px * 4,
+                active.ggtt_base,
+                active.plane_ddb,
+            );
+            ig.cursor_ggtt = Some(EXT_CURSOR_GGTT_ADDR);
+            upload_cursor_bitmap(ig.cursor_va, new_geom.rotation, new_geom.scale);
+            ig.ext_fb_cap = fb_cap;
+            ig.ext_fb_phys = fb_phys;
+            ig.ext_fb_va = fb_va;
+            ig.ext_fb_pages = ext_pages as u64;
+            uprintln!(
+                "[gfxd] Switched to external {} {} ({} {}x{}@{}Hz, logical={}x{} scale={}); integrated screen off",
+                active.proto.label(),
+                active.port.name(),
+                active.monitor_name,
+                active.mode.width,
+                active.mode.height,
+                active.mode.refresh_hz,
+                new_geom.logical_w,
+                new_geom.logical_h,
+                new_geom.scale
+            );
+            ig.ext_active = Some(active);
+        }
+
+        self.geom = new_geom;
+        self.fb_phys = fb_phys;
+        self.fb_va = fb_va;
+        self.prev_vram = vec![0u32; (new_geom.logical_w as usize) * (new_geom.logical_h as usize)];
+        self.vram_valid = false;
+        let hw_cur = self
+            .intel
+            .as_ref()
+            .is_some_and(|ig| ig.cursor_ggtt.is_some() && ig.cursor_phys != 0);
+        self.comp.resize(new_geom, hw_cur);
+        let _ = sys::fb_console_reconfigure(
+            CAP_PERF_READER,
+            fb_phys,
+            new_geom.phys_w,
+            new_geom.phys_h,
+            new_geom.phys_stride,
+            FB_ROTATE_0,
+        );
+        self.apply_active_hw_cursor();
+        self.notify_display_changed();
+        Ok(())
+    }
+
+    fn switch_to_internal(&mut self) {
+        let mut old_fb: Option<(CapId, u64, u64)> = None;
+        if let Some(ref mut ig) = self.intel {
+            let Some(active) = ig.ext_active.take() else {
+                return;
+            };
+            if ig.disp.hw_cursor_visible {
+                ig.disp.disable_hw_cursor(&mut ig.mmio);
+            }
+            let mut delay = delay_us_sleep;
+            disable_external_output(
+                &mut ig.mmio,
+                ig.disp.gpu.gen,
+                &active,
+                &mut ig.saved_internal,
+                &mut delay,
+            );
+            let pi = ig.internal_pipe_info;
+            ig.disp.switch_active_pipe(
+                &mut ig.mmio,
+                pi.pipe,
+                pi.plane_width,
+                pi.plane_height,
+                pi.plane_stride_bytes,
+                pi.plane_surf_ggtt,
+                pi.plane_buf_cfg,
+            );
+            ig.cursor_ggtt = ig.internal_cursor_ggtt;
+            upload_cursor_bitmap(ig.cursor_va, self.internal_geom.rotation, self.internal_geom.scale);
+            if ig.ext_fb_cap != 0 {
+                old_fb = Some((ig.ext_fb_cap, ig.ext_fb_va, ig.ext_fb_pages));
+                ig.ext_fb_cap = 0;
+                ig.ext_fb_phys = 0;
+                ig.ext_fb_va = 0;
+                ig.ext_fb_pages = 0;
+            }
+            uprintln!(
+                "[gfxd] Restored integrated panel {}x{} (rot={}); external {} {} disabled",
+                self.internal_geom.phys_w,
+                self.internal_geom.phys_h,
+                self.internal_geom.rotation.label(),
+                active.proto.label(),
+                active.port.name()
+            );
+        }
+        if let Some((cap, va, pages)) = old_fb {
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages);
+            let _ = sys::cap_delete(cap);
+        }
+        self.geom = self.internal_geom;
+        self.fb_phys = self.internal_fb_phys;
+        self.fb_va = self.internal_fb_va;
+        self.prev_vram = vec![
+            0u32;
+            (self.internal_geom.logical_w as usize) * (self.internal_geom.logical_h as usize)
+        ];
+        self.vram_valid = false;
+        let hw_cur = self
+            .intel
+            .as_ref()
+            .is_some_and(|ig| ig.cursor_ggtt.is_some() && ig.cursor_phys != 0);
+        self.comp.resize(self.internal_geom, hw_cur);
+        if self.internal_fb_phys != 0 {
+            let _ = sys::fb_console_reconfigure(
+                CAP_PERF_READER,
+                self.internal_fb_phys,
+                self.internal_geom.phys_w,
+                self.internal_geom.phys_h,
+                self.internal_geom.phys_stride,
+                self.internal_geom.rotation.to_abi(),
+            );
+        }
+        self.apply_active_hw_cursor();
+        self.notify_display_changed();
+    }
+
+    fn rescan_outputs(&mut self, force_external: bool) -> String {
+        let probed = if let Some(ref mut ig) = self.intel {
+            let mut delay = delay_us_sleep;
+            probe_external_sink(&mut ig.mmio, ig.disp.gpu.gen, MAX_EXT_FB_BYTES, &mut delay)
+        } else {
+            return String::from("No Intel Gen9/Gen9LP hardware GPU detected (GOP/virtual display).");
+        };
+
+        if let Some(sink) = probed {
+            if !self.force_internal || force_external {
+                let already_same = self.intel.as_ref().is_some_and(|ig| {
+                    ig.ext_active.as_ref().is_some_and(|e| {
+                        e.port == sink.port
+                            && e.proto == sink.proto
+                            && e.mode.width == sink.mode.width
+                            && e.mode.height == sink.mode.height
+                    })
+                });
+                if already_same {
+                    return format!(
+                        "Active external {} {} ({} {}x{}@{}Hz)",
+                        sink.proto.label(),
+                        sink.port.name(),
+                        sink.monitor_name,
+                        sink.mode.width,
+                        sink.mode.height,
+                        sink.mode.refresh_hz
+                    );
+                }
+                if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
+                    self.switch_to_internal();
+                }
+                match self.switch_to_external(sink.clone()) {
+                    Ok(()) => format!(
+                        "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
+                        sink.proto.label(),
+                        sink.port.name(),
+                        sink.monitor_name,
+                        sink.mode.width,
+                        sink.mode.height,
+                        sink.mode.refresh_hz
+                    ),
+                    Err(e) => {
+                        uprintln!("[gfxd] External output bringup failed ({e}); keeping integrated panel");
+                        format!("External bringup failed ({e}); kept integrated panel")
+                    }
+                }
+            } else {
+                format!(
+                    "External {} {} detected ({} {}x{}), staying on internal (forced)",
+                    sink.proto.label(),
+                    sink.port.name(),
+                    sink.monitor_name,
+                    sink.mode.width,
+                    sink.mode.height
+                )
+            }
+        } else {
+            if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
+                self.switch_to_internal();
+                String::from("External monitor disconnected; restored integrated panel")
+            } else {
+                String::from("No external HDMI/USB-C DisplayPort monitor connected; using integrated panel")
+            }
+        }
+    }
+
+    fn format_display_status(&self) -> String {
+        if let Some(ref ig) = self.intel {
+            let hpd = read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen);
+            let max_pclk = max_pixel_clock_khz(&ig.mmio, ig.disp.gpu.gen);
+            let mut out = format!(
+                "GPU: {} (8086:{:04x})\nIntegrated: {}x{} rot={} scale={}\nMax External Pixel Clock: {} kHz\nHPD Live: {:#x} (DDI-B={}, DDI-C={})\nPolicy: {}\n",
+                ig.disp.gpu.name,
+                ig.disp.gpu.device_id,
+                self.internal_geom.phys_w,
+                self.internal_geom.phys_h,
+                self.internal_geom.rotation.label(),
+                self.internal_geom.scale,
+                max_pclk,
+                hpd,
+                if (hpd & DdiPort::B.bit()) != 0 { "HIGH" } else { "low" },
+                if (hpd & DdiPort::C.bit()) != 0 { "HIGH" } else { "low" },
+                if self.force_internal { "forced-internal" } else { "auto-switch-external" },
+            );
+            if let Some(ref ext) = ig.ext_active {
+                out.push_str(&format!(
+                    "Active Output: EXTERNAL {} {} ({})\nMode: {}x{}@{}Hz pclk={} kHz link={} kHz x{}\nLogical Desktop: {}x{} scale={}\nIntegrated Panel: STOPPED\n",
+                    ext.proto.label(),
+                    ext.port.name(),
+                    ext.monitor_name,
+                    ext.mode.width,
+                    ext.mode.height,
+                    ext.mode.refresh_hz,
+                    ext.mode.pixel_clock_khz,
+                    ext.link_rate_khz,
+                    ext.lane_count,
+                    self.geom.logical_w,
+                    self.geom.logical_h,
+                    self.geom.scale,
+                ));
+            } else {
+                out.push_str(&format!(
+                    "Active Output: INTEGRATED PANEL\nLogical Desktop: {}x{} scale={} rot={}\n",
+                    self.geom.logical_w,
+                    self.geom.logical_h,
+                    self.geom.scale,
+                    self.geom.rotation.label(),
+                ));
+            }
+            out
+        } else {
+            format!(
+                "GPU: UEFI GOP / Virtual\nActive Output: {}x{} logical={}x{} rot={}\nExternal HDMI/USB-C switching requires Intel Gen9/Gen9LP hardware.\n",
+                self.geom.phys_w,
+                self.geom.phys_h,
+                self.geom.logical_w,
+                self.geom.logical_h,
+                self.geom.rotation.label(),
+            )
+        }
+    }
+
     fn handle_ipc(&mut self, msg: IpcMsg) -> IpcMsg {
         let mut reply = IpcMsg::default();
         let cap0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -729,6 +1143,13 @@ impl ServerState {
                     }
                     if ig.disp.vblank_enabled {
                         hw_flags |= WL_HW_FLAG_VBLANK_IRQ;
+                    }
+                    if let Some(ref ext) = ig.ext_active {
+                        hw_flags |= WL_HW_FLAG_EXTERNAL_ACTIVE;
+                        match ext.proto {
+                            ExtProto::Hdmi => hw_flags |= WL_HW_FLAG_EXT_HDMI,
+                            ExtProto::DisplayPort => hw_flags |= WL_HW_FLAG_EXT_DP,
+                        }
                     }
                     pci_dev_id = ig.disp.gpu.device_id;
                 }
@@ -757,7 +1178,7 @@ impl ServerState {
                 let len_u32 = (w as usize).saturating_mul(h as usize);
                 let bytes = len_u32.saturating_mul(4);
                 let pages = bytes.div_ceil(4096) as u64;
-                if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 4096 {
+                if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 8192 {
                     reply.words[0] = (-EINVAL as i64) as u64;
                 } else {
                     let va = heap::reserve_va_range(pages * 4096);
@@ -965,6 +1386,62 @@ impl ServerState {
                     &self.geom,
                 );
             }
+            WL_OP_DISPLAY_CTRL => {
+                let text = match msg.words[0] {
+                    WL_DISP_AUTO => {
+                        self.force_internal = false;
+                        self.rescan_outputs(false)
+                    }
+                    WL_DISP_INTERNAL => {
+                        self.force_internal = true;
+                        self.switch_to_internal();
+                        String::from("Active Output: INTEGRATED PANEL (forced)")
+                    }
+                    WL_DISP_EXTERNAL => {
+                        self.force_internal = false;
+                        self.rescan_outputs(true)
+                    }
+                    WL_DISP_TOGGLE => {
+                        if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
+                            self.force_internal = true;
+                            self.switch_to_internal();
+                            String::from("Switched to integrated panel")
+                        } else {
+                            self.force_internal = false;
+                            self.rescan_outputs(true)
+                        }
+                    }
+                    WL_DISP_STATUS_TEXT => self.format_display_status(),
+                    _ => {
+                        reply.words[0] = (-EINVAL as i64) as u64;
+                        String::new()
+                    }
+                };
+                let bytes = text.as_bytes();
+                let n = bytes.len().min(4096);
+                if cap0 != 0
+                    && n > 0
+                    && sys::vm_map(
+                        CAP_SELF_ASPACE,
+                        cap0,
+                        self.scratch_va,
+                        VmPerms::READ | VmPerms::WRITE,
+                        1,
+                    )
+                    .is_ok()
+                {
+                    // SAFETY: `scratch_va` maps `cap0` RW for 4096 bytes (`n <= 4096`).
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            self.scratch_va as *mut u8,
+                            n,
+                        );
+                    }
+                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
+                }
+                reply.words[1] = n as u64;
+            }
             _ => {
                 reply.words[0] = (-ENOSYS as i64) as u64;
             }
@@ -1094,6 +1571,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         geom,
         fb_phys: info.fb_phys,
         fb_va,
+        internal_geom: geom,
+        internal_fb_phys: info.fb_phys,
+        internal_fb_va: fb_va,
+        force_internal: false,
         input_ring,
         intel,
         comp,
@@ -1106,6 +1587,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         scratch_va: heap::reserve_va_range(4096),
         capture_va: heap::reserve_va_range(CAPTURE_CHUNK_PAGES * 4096),
     };
+
+    // If an external HDMI or USB-C DisplayPort monitor is already plugged in at boot, switch now.
+    if state.intel.is_some() {
+        let _ = state.rescan_outputs(false);
+    }
 
     signal_daemon_ready();
 
@@ -1148,12 +1634,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             continue;
         }
 
-        // 1. Hardware VBlank / FIFO-underrun MSI from Intel Display Engine:
+        // 1. Hardware VBlank / FIFO-underrun / HPD MSI from Intel Display Engine:
         if let Some(vi) = vblank_slot {
             if wait_items[vi].triggered_badge != 0 {
                 let mut underrun_fallback = false;
+                let mut hpd_mask = 0u32;
                 if let Some(ref mut ig) = state.intel {
-                    let (_vbl, underrun) = ig.disp.handle_irq(&mut ig.mmio);
+                    let (_vbl, underrun, hpd) = ig.disp.handle_irq(&mut ig.mmio);
+                    hpd_mask = hpd;
                     if underrun && ig.disp.hw_cursor_visible {
                         ig.disp.disable_hw_cursor(&mut ig.mmio);
                         underrun_fallback = true;
@@ -1167,6 +1655,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     if state.display_acquired {
                         state.composite_and_present();
                     }
+                }
+                if hpd_mask != 0 {
+                    // Debounce cable plug/unplug and USB-C PD Alt Mode negotiation before probing.
+                    sys::thread_sleep_ns(150_000_000);
+                    uprintln!("[gfxd] Hotplug interrupt mask={:#x}; rescanning outputs", hpd_mask);
+                    let _ = state.rescan_outputs(false);
                 }
             }
         }

@@ -583,24 +583,34 @@ impl<'a> Canvas<'a> {
         self.draw_text_scaled(x, y, text, color, 1, 1);
     }
 
-    /// Render the dark slate gradient + alpha-blended Blue Merle Cardigan Welsh Corgi wallpaper.
+    /// Render the default dark slate gradient + alpha-blended Blue Merle Cardigan Welsh Corgi wallpaper.
     pub fn draw_corgi_wallpaper(&mut self) {
-        self.fill_vgradient(
-            self.bounds(),
+        self.draw_corgi_wallpaper_themed(
             rgb(0x0D, 0x15, 0x22),
             rgb(0x16, 0x24, 0x36),
+            rgba(0x3B, 0x5B, 0x82, 0x24),
+            0xB0,
         );
-        // Subtle horizon grid accents in the lower-third background.
-        let grid_c = rgba(0x3B, 0x5B, 0x82, 0x24);
+    }
+
+    /// Render a themed gradient + subtle grid + alpha-blended Blue Merle Cardigan Welsh Corgi wallpaper.
+    pub fn draw_corgi_wallpaper_themed(
+        &mut self,
+        top: u32,
+        bottom: u32,
+        grid_color: u32,
+        wm_alpha: u8,
+    ) {
+        self.fill_vgradient(self.bounds(), top, bottom);
         let step = 48i32;
         let mut x = 0i32;
         while x < self.width as i32 {
-            self.fill_rect(Rect::new(x, 0, 1, self.height as i32), grid_c);
+            self.fill_rect(Rect::new(x, 0, 1, self.height as i32), grid_color);
             x += step;
         }
         let mut y = 32i32;
         while y < self.height as i32 {
-            self.fill_rect(Rect::new(0, y, self.width as i32, 1), grid_c);
+            self.fill_rect(Rect::new(0, y, self.width as i32, 1), grid_color);
             y += step;
         }
         // Centered Blue Merle Cardigan Welsh Corgi watermark blended over the gradient.
@@ -613,7 +623,7 @@ impl<'a> Canvas<'a> {
                         ((c >> 16) & 0xFF) as u8,
                         ((c >> 8) & 0xFF) as u8,
                         (c & 0xFF) as u8,
-                        0xB0,
+                        wm_alpha,
                     );
                     self.blend_pixel(px as i32, py as i32, argb);
                 }

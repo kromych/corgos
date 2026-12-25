@@ -726,6 +726,28 @@ pub fn fb_console_set_suspended(auth_cap: CapId, suspended: bool) -> Result<(), 
     Ok(())
 }
 
+/// Retarget kernel framebuffer text console to an external or restored internal framebuffer.
+pub fn fb_console_reconfigure(
+    auth_cap: CapId,
+    fb_phys: u64,
+    phys_w: u32,
+    phys_h: u32,
+    stride: u32,
+    rotation: u32,
+) -> Result<(), SysError> {
+    let dims = (phys_w as u64) | ((phys_h as u64) << 32);
+    let sr = (stride as u64) | ((rotation as u64) << 32);
+    SysError::from_raw(raw_syscall(
+        SYS_CONSOLE_LOG,
+        auth_cap as u64,
+        7,
+        fb_phys,
+        dims,
+        sr,
+    ))?;
+    Ok(())
+}
+
 pub fn perf_profile_start(perf_cap: CapId, sample_hz: u32) -> Result<(), SysError> {
     SysError::from_raw(raw_syscall(
         SYS_PERF_PROFILE,

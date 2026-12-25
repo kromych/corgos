@@ -8,6 +8,8 @@ extern crate alloc;
 
 pub mod blit;
 pub mod desktop;
+pub mod edid;
+pub mod intel_ext;
 pub mod intel_gen9;
 pub mod png;
 pub mod wayland;

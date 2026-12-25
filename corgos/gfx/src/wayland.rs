@@ -33,6 +33,14 @@ pub const WL_OP_SET_CLIPBOARD: u64 = 8;
 pub const WL_OP_GET_CLIPBOARD: u64 = 9;
 pub const WL_OP_QUERY_STATUS: u64 = 10;
 pub const WL_OP_CAPTURE_SCREENSHOT: u64 = 11;
+pub const WL_OP_DISPLAY_CTRL: u64 = 12;
+
+/// Sub-commands for `WL_OP_DISPLAY_CTRL`.
+pub const WL_DISP_AUTO: u64 = 0;
+pub const WL_DISP_INTERNAL: u64 = 1;
+pub const WL_DISP_EXTERNAL: u64 = 2;
+pub const WL_DISP_STATUS_TEXT: u64 = 3;
+pub const WL_DISP_TOGGLE: u64 = 4;
 
 /// Screenshot capture source modes for `WL_OP_CAPTURE_SCREENSHOT`.
 pub const WL_CAPTURE_COMPOSITOR: u64 = 0;
@@ -45,6 +53,9 @@ pub const WL_SURFACE_FLAG_RAISE: u32 = 1 << 1;
 pub const WL_HW_FLAG_INTEL_GEN9: u32 = 1 << 0;
 pub const WL_HW_FLAG_HW_CURSOR: u32 = 1 << 1;
 pub const WL_HW_FLAG_VBLANK_IRQ: u32 = 1 << 2;
+pub const WL_HW_FLAG_EXTERNAL_ACTIVE: u32 = 1 << 3;
+pub const WL_HW_FLAG_EXT_HDMI: u32 = 1 << 4;
+pub const WL_HW_FLAG_EXT_DP: u32 = 1 << 5;
 
 pub const CLIP_MIME_NONE: u32 = 0;
 pub const CLIP_MIME_TEXT: u32 = 1;
@@ -187,6 +198,24 @@ impl Compositor {
 
     pub fn active_surface_count(&self) -> usize {
         self.surfaces.len()
+    }
+
+    /// Resize compositor backbuffer and wallpaper when switching display outputs.
+    pub fn resize(&mut self, geom: DisplayGeometry, hw_cursor: bool) {
+        self.geom = geom;
+        self.hw_cursor = hw_cursor;
+        let pixels = (geom.logical_w as usize).saturating_mul(geom.logical_h as usize);
+        self.wallpaper = vec![0u32; pixels];
+        {
+            let mut canvas =
+                Canvas::new(&mut self.wallpaper, geom.logical_w as usize, geom.logical_h as usize);
+            canvas.draw_corgi_wallpaper();
+        }
+        self.backbuffer = self.wallpaper.clone();
+        self.cursor_x = (geom.logical_w / 2) as i32;
+        self.cursor_y = (geom.logical_h / 2) as i32;
+        self.prev_sw_cursor = None;
+        self.damage.mark_all(geom.logical_bounds());
     }
 
     pub fn create_surface(&mut self, x: i32, y: i32, w: u32, h: u32, flags: u32) -> Option<u32> {

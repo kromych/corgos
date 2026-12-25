@@ -107,6 +107,7 @@ APPS = [
     "screensaver",
     "desktop",
     "screenshot",
+    "display",
 ]
 
 ARCH_CONFIG = {

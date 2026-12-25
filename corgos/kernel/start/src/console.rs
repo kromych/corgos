@@ -242,6 +242,22 @@ pub fn set_fb_tty_suspended(suspended: bool) {
     crate::arch::irq_restore(irq);
 }
 
+/// Retarget kernel framebuffer console to a new scanout buffer on external display switch.
+pub fn reconfigure_tty_fb(
+    fb_phys: u64,
+    phys_w: u32,
+    phys_h: u32,
+    phys_stride: u32,
+    rotation: u32,
+) -> bool {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    let ok = crate::fbcon::reconfigure(fb_phys, phys_w, phys_h, phys_stride, rotation);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+    ok
+}
+
 #[allow(dead_code)]
 pub fn mark_handed_off() {
     SERIAL_HANDED_OFF.store(true, Ordering::Release);
