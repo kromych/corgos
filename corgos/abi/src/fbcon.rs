@@ -9,8 +9,8 @@ pub const FB_BG_RGB: (u8, u8, u8) = (0x10, 0x15, 0x1C);
 pub const FB_FG_RGB: (u8, u8, u8) = (0xE6, 0xED, 0xF3);
 pub const FB_PANIC_RGB: (u8, u8, u8) = (0xFF, 0x55, 0x55);
 
-pub const MAX_FB_COLS: usize = 240;
-pub const MAX_FB_ROWS: usize = 72;
+pub const MAX_FB_COLS: usize = 320;
+pub const MAX_FB_ROWS: usize = 120;
 pub const MAX_FB_VTS: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,6 +542,25 @@ impl FbVtSet {
         self.screen.fill(FbCell::BLANK);
     }
 
+    /// Resize the visible text viewport while preserving existing VT buffers and clamping cursors.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.cols = cols.clamp(1, MAX_FB_COLS);
+        self.rows = rows.clamp(1, MAX_FB_ROWS);
+        for vt in &mut self.vts {
+            if vt.col >= self.cols {
+                vt.col = self.cols.saturating_sub(1);
+            }
+            if vt.row >= self.rows {
+                let shift = vt.row + 1 - self.rows;
+                for _ in 0..shift {
+                    vt.scroll_up(self.cols, self.rows);
+                }
+            }
+        }
+        self.screen_row_len.fill(0);
+        self.screen.fill(FbCell::BLANK);
+    }
+
     #[inline]
     pub fn cols(&self) -> usize {
         self.cols
@@ -627,6 +646,19 @@ pub const fn fb_scale_for_resolution(width: u32, height: u32) -> (usize, usize) 
     } else {
         (1, 2)
     }
+}
+
+/// Convert an explicit integer console scale factor (`1..=4`) into `(sx, sy)` preserving
+/// narrow 1:2 terminal typography.
+pub const fn fb_scale_from_factor(factor: usize) -> (usize, usize) {
+    let f = if factor < 1 {
+        1
+    } else if factor > 4 {
+        4
+    } else {
+        factor
+    };
+    (f, f * 2)
 }
 
 /// Cell pitch `(cell_w, cell_h)` including 1x horizontal kerning and 1x vertical leading.
@@ -972,9 +1004,11 @@ mod tests {
         assert_eq!(g.cell_at(7, 0), b' ');
     }
 
+    static TEST_VTS: std::sync::Mutex<FbVtSet> = std::sync::Mutex::new(FbVtSet::const_empty());
+
     #[test]
     fn vt_set_preserves_independent_screens_and_diffs_on_switch() {
-        let mut set = FbVtSet::const_empty();
+        let mut set = TEST_VTS.lock().unwrap();
         set.reset(20, 4);
         assert!(set.write_vt(0, b"vt1 hello", false));
         let mut drawn = 0usize;
@@ -1000,13 +1034,20 @@ mod tests {
         assert_eq!(set.cell_info(0, 0).0, b'v');
         assert_eq!(set.cell_info(2, 0).0, b'1');
         assert_eq!(set.cell_info(4, 0).0, b'h');
+
+        // Resize preserves content and maps 1x..=4x scale factors.
+        set.resize(280, 80);
+        assert_eq!((set.cols(), set.rows()), (280, 80));
+        assert_eq!(set.cell_info(0, 0).0, b'v');
+        assert_eq!(fb_scale_from_factor(1), (1, 2));
+        assert_eq!(fb_scale_from_factor(4), (4, 8));
     }
 
     #[test]
     fn vt_set_sgr_utf8_box_braille_and_cursor_visibility() {
         use crate::fbcon_glyphs::{glyph_bitmap, GLYPH_BRAILLE_BASE, GLYPH_EXTRA_BASE};
 
-        let mut set = FbVtSet::const_empty();
+        let mut set = TEST_VTS.lock().unwrap();
         set.reset(40, 6);
         assert!(set.cursor_visible());
         assert!(set.write_vt(

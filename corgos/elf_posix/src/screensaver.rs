@@ -754,7 +754,9 @@ mod tests {
         saver.render(&mut canvas);
         let ansi = diff_canvas_to_ansi(None, &canvas);
 
-        let mut vts = FbVtSet::const_empty();
+        static TEST_VTS: std::sync::Mutex<FbVtSet> =
+            std::sync::Mutex::new(FbVtSet::const_empty());
+        let mut vts = TEST_VTS.lock().unwrap();
         vts.reset(cols, rows);
         assert!(vts.write_vt(0, b"\x1b[?25l", false));
         assert!(vts.write_vt(0, ansi.as_bytes(), false));

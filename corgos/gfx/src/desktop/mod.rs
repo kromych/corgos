@@ -333,6 +333,7 @@ pub struct DesktopShell {
     pub width: i32,
     pub height: i32,
     pub theme: ThemeId,
+    pub font_scale: u32,
     pub windows: Vec<WindowFrame>,
     pub start_menu_open: bool,
     pub start_hover: usize,
@@ -345,7 +346,13 @@ pub struct DesktopShell {
     pub pointer_y: i32,
     pub prev_buttons: u8,
     drag_win: Option<(WindowKind, i32, i32)>,
+    pub dirty_rect: Rect,
     pub needs_redraw: bool,
+}
+
+#[inline]
+pub const fn window_shadow_rect(r: Rect) -> Rect {
+    Rect::new(r.x, r.y, r.w + 6, r.h + 6)
 }
 
 impl DesktopShell {
@@ -406,6 +413,7 @@ impl DesktopShell {
             width: w,
             height: h,
             theme: ThemeId::Slate,
+            font_scale: 1,
             windows,
             start_menu_open: false,
             start_hover: 0,
@@ -418,20 +426,91 @@ impl DesktopShell {
             pointer_y: h / 2,
             prev_buttons: 0,
             drag_win: None,
+            dirty_rect: Rect::new(0, 0, w, h),
             needs_redraw: true,
+        }
+    }
+
+    #[inline]
+    pub const fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        let clamped = rect.intersect(self.bounds());
+        if !clamped.is_empty() {
+            self.dirty_rect = self.dirty_rect.union(clamped);
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn mark_full_dirty(&mut self) {
+        self.dirty_rect = self.bounds();
+        self.needs_redraw = true;
+    }
+
+    pub fn mark_top_bar_dirty(&mut self) {
+        self.mark_dirty(Rect::new(0, 0, self.width, TOP_BAR_H));
+    }
+
+    pub fn mark_window_dirty(&mut self, kind: WindowKind) {
+        if let Some(r) = self
+            .windows
+            .iter()
+            .find(|w| w.kind == kind)
+            .map(|w| window_shadow_rect(w.rect))
+        {
+            self.mark_dirty(r);
+        }
+    }
+
+    /// Mark only the top telemetry strip (and System Monitor window if visible) dirty.
+    pub fn mark_telemetry_dirty(&mut self) {
+        self.mark_top_bar_dirty();
+        if let Some(r) = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::SystemMonitor && w.open)
+            .map(|w| window_shadow_rect(w.rect))
+        {
+            self.mark_dirty(r);
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> Rect {
+        let r = if !self.dirty_rect.is_empty() {
+            self.dirty_rect.intersect(self.bounds())
+        } else if self.needs_redraw {
+            self.bounds()
+        } else {
+            Rect::default()
+        };
+        self.dirty_rect = Rect::default();
+        self.needs_redraw = false;
+        r
+    }
+
+    pub fn set_font_scale(&mut self, scale: u32) {
+        let clamped = scale.clamp(1, 4);
+        if self.font_scale != clamped {
+            self.font_scale = clamped;
+            self.terminal.status_msg = format!("Font scale: {clamped}x");
+            self.textpad.status_msg = format!("Font scale: {clamped}x");
+            self.mark_window_dirty(WindowKind::Terminal);
+            self.mark_window_dirty(WindowKind::TextPad);
         }
     }
 
     pub fn set_theme(&mut self, theme: ThemeId) {
         if self.theme != theme {
             self.theme = theme;
-            self.needs_redraw = true;
+            self.mark_full_dirty();
         }
     }
 
     pub fn next_theme(&mut self) -> ThemeId {
         self.theme = self.theme.next();
-        self.needs_redraw = true;
+        self.mark_full_dirty();
         self.theme
     }
 
@@ -467,7 +546,7 @@ impl DesktopShell {
         self.pointer_x = self.pointer_x.clamp(0, w - 1);
         self.pointer_y = self.pointer_y.clamp(0, h - 1);
         self.drag_win = None;
-        self.needs_redraw = true;
+        self.mark_full_dirty();
     }
 
     pub fn focused_window(&self) -> Option<WindowKind> {
@@ -475,18 +554,34 @@ impl DesktopShell {
     }
 
     pub fn focus_or_open(&mut self, kind: WindowKind) {
+        let prev_focus = self.focused_window();
         if let Some(pos) = self.windows.iter().position(|w| w.kind == kind) {
             let mut win = self.windows.remove(pos);
             win.open = true;
+            let r = window_shadow_rect(win.rect);
             self.windows.push(win);
-            self.needs_redraw = true;
+            self.mark_dirty(r);
+            self.mark_top_bar_dirty();
+            if let Some(pf) = prev_focus {
+                if pf != kind {
+                    self.mark_window_dirty(pf);
+                }
+            }
         }
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        let mut closed_r = Rect::default();
         if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
             w.open = false;
-            self.needs_redraw = true;
+            closed_r = window_shadow_rect(w.rect);
+        }
+        if !closed_r.is_empty() {
+            self.mark_dirty(closed_r);
+            self.mark_top_bar_dirty();
+            if let Some(nf) = self.focused_window() {
+                self.mark_window_dirty(nf);
+            }
         }
     }
 
@@ -518,14 +613,19 @@ impl DesktopShell {
                 }
                 if let Some((kind, ox, oy)) = self.drag_win {
                     if left_down {
+                        let mut dirty_union = Rect::default();
                         if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
                             let nx = (self.pointer_x - ox).clamp(-w.rect.w + 80, self.width - 80);
                             let ny = (self.pointer_y - oy).clamp(TOP_BAR_H, self.height - 40);
                             if w.rect.x != nx || w.rect.y != ny {
+                                let old_r = window_shadow_rect(w.rect);
                                 w.rect.x = nx;
                                 w.rect.y = ny;
-                                self.needs_redraw = true;
+                                dirty_union = old_r.union(window_shadow_rect(w.rect));
                             }
+                        }
+                        if !dirty_union.is_empty() {
+                            self.mark_dirty(dirty_union);
                         }
                         return actions;
                     }
@@ -538,7 +638,7 @@ impl DesktopShell {
                             as usize;
                         if self.start_hover != idx {
                             self.start_hover = idx;
-                            self.needs_redraw = true;
+                            self.mark_dirty(window_shadow_rect(mr));
                         }
                     }
                 }
@@ -553,7 +653,7 @@ impl DesktopShell {
                     } else if ev.dy < 0 && self.explorer.scroll + 2 < self.explorer.entries.len() {
                         self.explorer.scroll += 2;
                     }
-                    self.needs_redraw = true;
+                    self.mark_window_dirty(WindowKind::FileExplorer);
                 }
             }
             INPUT_KEY if ev.is_pressed() => {
@@ -564,15 +664,24 @@ impl DesktopShell {
         actions
     }
 
+    fn mark_start_menu_dirty(&mut self) {
+        let mr = window_shadow_rect(self.start_menu_rect());
+        self.mark_dirty(mr);
+        self.mark_top_bar_dirty();
+    }
+
     fn handle_left_click(&mut self, x: i32, y: i32, now_ms: u64, actions: &mut Vec<DesktopAction>) {
         // 1. Top bar: Start button and taskbar window pills.
         if y < TOP_BAR_H {
             if x < START_BTN_W + 8 {
                 self.start_menu_open = !self.start_menu_open;
-                self.needs_redraw = true;
+                self.mark_start_menu_dirty();
                 return;
             }
-            self.start_menu_open = false;
+            if self.start_menu_open {
+                self.start_menu_open = false;
+                self.mark_start_menu_dirty();
+            }
             let pills = [
                 (WindowKind::FileExplorer, 112, 74),
                 (WindowKind::TextPad, 190, 74),
@@ -591,7 +700,6 @@ impl DesktopShell {
                 actions.push(DesktopAction::ThemeChanged(next));
                 return;
             }
-            self.needs_redraw = true;
             return;
         }
 
@@ -602,12 +710,12 @@ impl DesktopShell {
                 let idx = ((y - mr.y - 6) / START_ITEM_H)
                     .clamp(0, START_MENU_ITEMS.len() as i32 - 1) as usize;
                 self.start_menu_open = false;
+                self.mark_start_menu_dirty();
                 self.activate_start_item(START_MENU_ITEMS[idx].kind, actions);
-                self.needs_redraw = true;
                 return;
             }
             self.start_menu_open = false;
-            self.needs_redraw = true;
+            self.mark_start_menu_dirty();
         }
 
         // 3. Topmost open window under pointer.
@@ -618,13 +726,20 @@ impl DesktopShell {
         let Some(pos) = hit_pos else {
             return;
         };
+        let prev_focus = self.focused_window();
         let kind = self.windows[pos].kind;
         let rect = self.windows[pos].rect;
         if pos + 1 < self.windows.len() {
             let win = self.windows.remove(pos);
             self.windows.push(win);
+            self.mark_top_bar_dirty();
+            if let Some(pf) = prev_focus {
+                if pf != kind {
+                    self.mark_window_dirty(pf);
+                }
+            }
         }
-        self.needs_redraw = true;
+        self.mark_dirty(window_shadow_rect(rect));
 
         // Titlebar close button `[X]` or drag start.
         if y < rect.y + TITLE_BAR_H {
@@ -785,7 +900,8 @@ impl DesktopShell {
             return;
         }
         // Run button on bottom command line.
-        let bar_y = rect.y2() - 30;
+        let bar_h = (16 * (self.font_scale as i32) + 14).max(30);
+        let bar_y = rect.y2() - bar_h;
         if y >= bar_y && x >= rect.x2() - 60 {
             let cmd = self.terminal.cmd_input.trim();
             if !cmd.is_empty() {
@@ -795,13 +911,30 @@ impl DesktopShell {
     }
 
     fn handle_key(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
-        self.needs_redraw = true;
         if ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'q') {
             actions.push(DesktopAction::ExitToConsole);
             return;
         }
+        if ev.ctrl() && !ev.alt() {
+            match ev.ascii() {
+                b'+' | b'=' => {
+                    self.set_font_scale(self.font_scale.saturating_add(1));
+                    return;
+                }
+                b'-' | b'_' => {
+                    self.set_font_scale(self.font_scale.saturating_sub(1));
+                    return;
+                }
+                b'0' => {
+                    self.set_font_scale(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if ev.code == KEY_F1 || (ev.alt() && ev.ascii() == b' ') {
             self.start_menu_open = !self.start_menu_open;
+            self.mark_start_menu_dirty();
             return;
         }
         if ev.code == KEY_F2 || (ev.alt() && ev.ascii() == b'\t') {
@@ -816,19 +949,25 @@ impl DesktopShell {
         }
         if self.start_menu_open {
             match ev.code {
-                KEY_ESC => self.start_menu_open = false,
+                KEY_ESC => {
+                    self.start_menu_open = false;
+                    self.mark_start_menu_dirty();
+                }
                 KEY_UP => {
                     self.start_hover = if self.start_hover == 0 {
                         START_MENU_ITEMS.len() - 1
                     } else {
                         self.start_hover - 1
                     };
+                    self.mark_dirty(window_shadow_rect(self.start_menu_rect()));
                 }
                 KEY_DOWN => {
                     self.start_hover = (self.start_hover + 1) % START_MENU_ITEMS.len();
+                    self.mark_dirty(window_shadow_rect(self.start_menu_rect()));
                 }
                 KEY_ENTER => {
                     self.start_menu_open = false;
+                    self.mark_start_menu_dirty();
                     self.activate_start_item(START_MENU_ITEMS[self.start_hover].kind, actions);
                 }
                 _ => {}
@@ -847,14 +986,27 @@ impl DesktopShell {
     fn key_explorer(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
         if ev.ctrl() {
             match ev.ascii().to_ascii_lowercase() {
-                b'c' => self.explorer_copy(false, actions),
-                b'x' => self.explorer_copy(true, actions),
-                b'v' => self.explorer_paste(actions),
-                b'n' => self.explorer_mkdir(actions),
+                b'c' => {
+                    self.explorer_copy(false, actions);
+                    self.mark_window_dirty(WindowKind::FileExplorer);
+                }
+                b'x' => {
+                    self.explorer_copy(true, actions);
+                    self.mark_window_dirty(WindowKind::FileExplorer);
+                }
+                b'v' => {
+                    self.explorer_paste(actions);
+                    self.mark_window_dirty(WindowKind::FileExplorer);
+                }
+                b'n' => {
+                    self.explorer_mkdir(actions);
+                    self.mark_window_dirty(WindowKind::FileExplorer);
+                }
                 _ => {}
             }
             return;
         }
+        let mut changed = false;
         match ev.code {
             KEY_UP => {
                 if self.explorer.selected > 0 {
@@ -862,6 +1014,7 @@ impl DesktopShell {
                     if self.explorer.selected < self.explorer.scroll {
                         self.explorer.scroll = self.explorer.selected;
                     }
+                    changed = true;
                 }
             }
             KEY_DOWN => {
@@ -871,27 +1024,46 @@ impl DesktopShell {
                     if self.explorer.selected >= self.explorer.scroll + vis {
                         self.explorer.scroll = self.explorer.selected + 1 - vis;
                     }
+                    changed = true;
                 }
             }
             KEY_PGUP => {
-                self.explorer.selected = self.explorer.selected.saturating_sub(10);
-                self.explorer.scroll = self.explorer.scroll.min(self.explorer.selected);
+                let next = self.explorer.selected.saturating_sub(10);
+                if next != self.explorer.selected {
+                    self.explorer.selected = next;
+                    self.explorer.scroll = self.explorer.scroll.min(self.explorer.selected);
+                    changed = true;
+                }
             }
             KEY_PGDN => {
                 let max_i = self.explorer.entries.len().saturating_sub(1);
-                self.explorer.selected = (self.explorer.selected + 10).min(max_i);
-                let vis = self.explorer_visible_rows();
-                if self.explorer.selected >= self.explorer.scroll + vis {
-                    self.explorer.scroll = self.explorer.selected + 1 - vis;
+                let next = (self.explorer.selected + 10).min(max_i);
+                if next != self.explorer.selected {
+                    self.explorer.selected = next;
+                    let vis = self.explorer_visible_rows();
+                    if self.explorer.selected >= self.explorer.scroll + vis {
+                        self.explorer.scroll = self.explorer.selected + 1 - vis;
+                    }
+                    changed = true;
                 }
             }
-            KEY_ENTER => self.explorer_open_selected(actions),
+            KEY_ENTER => {
+                self.explorer_open_selected(actions);
+                changed = true;
+            }
             KEY_BS => {
                 let p = parent_path(&self.explorer.cwd);
                 actions.push(DesktopAction::ListDir(p));
+                changed = true;
             }
-            KEY_DELETE => self.explorer_delete(actions),
+            KEY_DELETE => {
+                self.explorer_delete(actions);
+                changed = true;
+            }
             _ => {}
+        }
+        if changed {
+            self.mark_window_dirty(WindowKind::FileExplorer);
         }
     }
 
@@ -905,8 +1077,12 @@ impl DesktopShell {
                         mime: CLIP_MIME_TEXT,
                         data: bytes,
                     });
+                    self.mark_window_dirty(WindowKind::TextPad);
                 }
-                b'v' => self.textpad_paste(),
+                b'v' => {
+                    self.textpad_paste();
+                    self.mark_window_dirty(WindowKind::TextPad);
+                }
                 b's' => {
                     self.textpad.dirty = false;
                     self.textpad.status_msg = format!("Saved {}", self.textpad.path);
@@ -914,27 +1090,36 @@ impl DesktopShell {
                         path: self.textpad.path.clone(),
                         data: self.textpad.text.as_bytes().to_vec(),
                     });
+                    self.mark_window_dirty(WindowKind::TextPad);
                 }
                 _ => {}
             }
             return;
         }
+        let mut changed = false;
         match ev.code {
             KEY_BS => {
-                self.textpad.text.pop();
-                self.textpad.dirty = true;
+                if self.textpad.text.pop().is_some() {
+                    self.textpad.dirty = true;
+                    changed = true;
+                }
             }
             KEY_ENTER => {
                 self.textpad.text.push('\n');
                 self.textpad.dirty = true;
+                changed = true;
             }
             _ => {
                 let ch = ev.ascii();
                 if (0x20..=0x7E).contains(&ch) && self.textpad.text.len() < 16384 {
                     self.textpad.text.push(ch as char);
                     self.textpad.dirty = true;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.mark_window_dirty(WindowKind::TextPad);
         }
     }
 
@@ -945,31 +1130,56 @@ impl DesktopShell {
                 mime: CLIP_MIME_TEXT,
                 data: joined.into_bytes(),
             });
+            self.mark_window_dirty(WindowKind::Terminal);
             return;
         }
+        let mut prompt_changed = false;
         match ev.code {
             KEY_BS => {
-                self.terminal.cmd_input.pop();
+                if self.terminal.cmd_input.pop().is_some() {
+                    prompt_changed = true;
+                }
             }
             KEY_ENTER => {
                 let cmd = self.terminal.cmd_input.trim();
                 if !cmd.is_empty() {
                     actions.push(DesktopAction::RunCommand(String::from(cmd)));
+                    self.mark_window_dirty(WindowKind::Terminal);
                 }
             }
             _ => {
                 let ch = ev.ascii();
                 if (0x20..=0x7E).contains(&ch) && self.terminal.cmd_input.len() < 120 {
                     self.terminal.cmd_input.push(ch as char);
+                    prompt_changed = true;
                 }
+            }
+        }
+        if prompt_changed {
+            // Dirty only the bottom command prompt strip of the focused Terminal window.
+            let bar_h = (16 * (self.font_scale as i32) + 14).max(30);
+            if let Some(r) = self
+                .windows
+                .iter()
+                .find(|w| w.kind == WindowKind::Terminal)
+                .map(|w| Rect::new(w.rect.x, w.rect.y2() - bar_h, w.rect.w, bar_h))
+            {
+                self.mark_dirty(r);
             }
         }
     }
 
     fn cycle_window(&mut self) {
+        let prev = self.focused_window();
         if let Some(pos) = self.windows.iter().position(|w| w.open) {
             let w = self.windows.remove(pos);
+            let r = window_shadow_rect(w.rect);
             self.windows.push(w);
+            self.mark_dirty(r);
+            self.mark_top_bar_dirty();
+            if let Some(pf) = prev {
+                self.mark_window_dirty(pf);
+            }
         }
     }
 
@@ -1213,6 +1423,67 @@ mod tests {
         assert_eq!((sh.width, sh.height), (1920, 1080));
         assert_eq!(sh.theme, ThemeId::Nord);
         assert_eq!(sh.explorer.cwd, "/tmp");
+
+        // Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 adjust font_scale 1..=4.
+        assert_eq!(sh.font_scale, 1);
+        let _ = sh.handle_input(InputEvent::key(b'=' as u16, b'=', KEY_MOD_CTRL, true), 400);
+        assert_eq!(sh.font_scale, 2);
+        let _ = sh.handle_input(InputEvent::key(b'+' as u16, b'+', KEY_MOD_CTRL, true), 410);
+        assert_eq!(sh.font_scale, 3);
+        let _ = sh.handle_input(InputEvent::key(b'+' as u16, b'+', KEY_MOD_CTRL, true), 420);
+        assert_eq!(sh.font_scale, 4);
+        let _ = sh.handle_input(InputEvent::key(b'+' as u16, b'+', KEY_MOD_CTRL, true), 430);
+        assert_eq!(sh.font_scale, 4);
+        let _ = sh.handle_input(InputEvent::key(b'-' as u16, b'-', KEY_MOD_CTRL, true), 440);
+        assert_eq!(sh.font_scale, 3);
+        let _ = sh.handle_input(InputEvent::key(b'0' as u16, b'0', KEY_MOD_CTRL, true), 450);
+        assert_eq!(sh.font_scale, 1);
+    }
+
+    #[test]
+    fn test_dirty_rect_render_matches_full_render_bit_for_bit() {
+        let w = 1280usize;
+        let h = 720usize;
+        let mut sh = DesktopShell::new(w as i32, h as i32);
+        sh.focus_or_open(WindowKind::Terminal);
+        let full_dirty = sh.take_dirty();
+        assert!(!full_dirty.is_empty());
+
+        let mut cache = render::DesktopWallpaperCache::new();
+        let mut inc_buf = vec![0u32; w * h];
+        {
+            let mut c = Canvas::new(&mut inc_buf, w, h);
+            render::render_desktop_dirty(&sh, &mut c, &mut cache, sh.bounds());
+        }
+
+        // Type into Terminal -> dirty rect must be strictly narrower than full screen.
+        let _ = sh.handle_input(InputEvent::key(b'l' as u16, b'l', 0, true), 10);
+        let _ = sh.handle_input(InputEvent::key(b's' as u16, b's', 0, true), 20);
+        let prompt_dirty = sh.take_dirty();
+        assert!(!prompt_dirty.is_empty());
+        assert!(prompt_dirty.h <= 40, "expected narrow prompt bar dirty rect, got {prompt_dirty:?}");
+        {
+            let mut c = Canvas::new(&mut inc_buf, w, h);
+            render::render_desktop_dirty(&sh, &mut c, &mut cache, prompt_dirty);
+        }
+
+        // 1 Hz telemetry update -> dirty only top bar + SysMon.
+        sh.metrics.cpu_pct = 62;
+        sh.metrics.utc_time = String::from("12:34:56");
+        sh.mark_telemetry_dirty();
+        let tel_dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut inc_buf, w, h);
+            render::render_desktop_dirty(&sh, &mut c, &mut cache, tel_dirty);
+        }
+
+        // Full reference render must match incremental buffer pixel-for-pixel.
+        let mut ref_buf = vec![0u32; w * h];
+        {
+            let mut c = Canvas::new(&mut ref_buf, w, h);
+            render::render_desktop(&sh, &mut c);
+        }
+        assert_eq!(inc_buf, ref_buf, "dirty-rect rendering diverged from full render");
     }
 
     #[test]

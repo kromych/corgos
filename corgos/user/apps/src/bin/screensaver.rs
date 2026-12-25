@@ -10,8 +10,8 @@
 extern crate alloc;
 
 use alloc::string::String;
-use corgos_abi::boot::SERIAL_GOP_FB;
 use corgos_abi::cap::CAP_PERF_READER;
+use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
 use corgos_abi::posix::{PollFd, POLLIN};
 use corgos_elf_posix::screensaver::{diff_canvas_to_ansi, SaverCanvas, Screensaver};
 use libcorgo::sys;
@@ -29,8 +29,8 @@ struct CliOpts {
 
 fn parse_size_arg(s: &str) -> Option<(usize, usize)> {
     let (w_s, h_s) = s.split_once('x').or_else(|| s.split_once('X'))?;
-    let w = w_s.parse::<usize>().ok()?.clamp(32, 240);
-    let h = h_s.parse::<usize>().ok()?.clamp(12, 72);
+    let w = w_s.parse::<usize>().ok()?.clamp(32, MAX_FB_COLS);
+    let h = h_s.parse::<usize>().ok()?.clamp(12, MAX_FB_ROWS);
     Some((w, h))
 }
 
@@ -90,13 +90,13 @@ fn parse_cli(args: &[String]) -> CliOpts {
     opts
 }
 
-fn detect_screen_size(size_override: Option<(usize, usize)>, serial_kind: u32) -> (usize, usize) {
+fn detect_screen_size(size_override: Option<(usize, usize)>) -> (usize, usize) {
     if let Some(sz) = size_override {
         return sz;
     }
-    if serial_kind == SERIAL_GOP_FB && posix::isatty(1) {
+    if posix::isatty(1) {
         if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
-            return (c.clamp(32, 240), r.clamp(12, 72));
+            return (c.clamp(32, MAX_FB_COLS), r.clamp(12, MAX_FB_ROWS));
         }
     }
     (80, 24)
@@ -126,8 +126,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
-    let info = sys::sysinfo().unwrap_or_default();
-    let (cols, rows) = detect_screen_size(opts.size_override, info.serial_kind);
+    let (mut cols, mut rows) = detect_screen_size(opts.size_override);
     let interactive = opts.max_frames.is_none() && posix::isatty(0);
     let frame_ms = (1000 / opts.fps).max(33);
     let seed = sys::clock_ns() ^ ((posix::getpid() as u64) << 32) ^ 0xC061_2026_1337;
@@ -144,6 +143,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut frames_rendered: u32 = 0;
     loop {
+        if opts.size_override.is_none() && posix::isatty(1) {
+            if let Some((nc, nr)) = sys::fb_console_size(CAP_PERF_READER) {
+                let nc = nc.clamp(32, MAX_FB_COLS);
+                let nr = nr.clamp(12, MAX_FB_ROWS);
+                if nc != cols || nr != rows {
+                    cols = nc;
+                    rows = nr;
+                    saver = Screensaver::new(
+                        cols,
+                        rows,
+                        opts.corgis,
+                        opts.ascii_only,
+                        seed ^ (frames_rendered as u64),
+                    );
+                    curr_canvas = SaverCanvas::new(cols, rows);
+                    prev_canvas = None;
+                    write_all(b"\x1b[2J\x1b[H");
+                }
+            }
+        }
         saver.step();
         saver.render(&mut curr_canvas);
         let ansi = diff_canvas_to_ansi(prev_canvas.as_ref(), &curr_canvas);

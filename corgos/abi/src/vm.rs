@@ -38,6 +38,8 @@ pub const KERNEL_HEAP_BASE: u64 = 0xFFFF_B000_0000_0000;
 pub const KERNEL_HEAP_SIZE: u64 = 0x0000_0100_0000_0000; // 1 TiB
 pub const KERNEL_KSTACK_BASE: u64 = 0xFFFF_C000_0000_0000;
 pub const KERNEL_KSTACK_SIZE: u64 = 0x0000_0100_0000_0000; // 1 TiB (hardware-guarded stacks)
+pub const KERNEL_FB_WC_BASE: u64 = 0xFFFF_D000_0000_0000;
+pub const KERNEL_FB_WC_SIZE: u64 = 0x0000_0100_0000_0000; // 1 TiB (Write-Combining framebuffer window)
 /// 64 KiB slot layout: `[+0..+4K)` unmapped overflow guard | `[+4K..+4K+N*4K)` RW NX stack | `[+4K+N*4K..+64K)` unmapped underflow guard.
 pub const KERNEL_KSTACK_STRIDE: u64 = 64 * 1024;
 /// Dedicated fault/IST/SError stack slots start after `MAX_THREADS` (slots `256..512`, 4 slots/CPU).
@@ -141,6 +143,12 @@ pub const CANONICAL_REGIONS: &[VaRegion] = &[
         is_kernel: true,
     },
     VaRegion {
+        name: "kernel_fb_wc",
+        start: KERNEL_FB_WC_BASE,
+        end_inclusive: KERNEL_FB_WC_BASE + KERNEL_FB_WC_SIZE - 1,
+        is_kernel: true,
+    },
+    VaRegion {
         name: "kernel_recursive_foreign",
         start: KERNEL_RECURSIVE_FOREIGN_BASE,
         end_inclusive: KERNEL_RECURSIVE_FOREIGN_BASE + KERNEL_RECURSIVE_FOREIGN_SIZE - 1,
@@ -174,6 +182,9 @@ bitflags! {
         /// Shared IPC/SHM frame mapping: preserved directly writable across `fork()`
         /// without Copy-on-Write detachment (still reference-counted on unmap/exit).
         const SHARED   = 1 << 7;
+        /// Write-Combining (WC) memory type (x86_64 PAT entry 1 `PWT=1,PCD=0`) for
+        /// high-bandwidth linear framebuffer / display scanout writes.
+        const WRITE_COMBINE = 1 << 8;
     }
 }
 
@@ -184,10 +195,12 @@ impl VmPerms {
         !(self.contains(Self::WRITE) && self.contains(Self::EXEC))
     }
 
-    /// Device/MMIO mappings must never be executable.
+    /// Device/MMIO and Write-Combining mappings must never be executable.
     #[inline]
     pub const fn is_valid(self) -> bool {
-        self.satisfies_wx() && !(self.contains(Self::DEVICE) && self.contains(Self::EXEC))
+        self.satisfies_wx()
+            && !(self.contains(Self::DEVICE) && self.contains(Self::EXEC))
+            && !(self.contains(Self::WRITE_COMBINE) && self.contains(Self::EXEC))
     }
 }
 

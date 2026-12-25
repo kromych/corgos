@@ -126,7 +126,9 @@ mod pte {
         if !perms.contains(VmPerms::EXEC) {
             f |= NX;
         }
-        if perms.contains(VmPerms::DEVICE) || perms.contains(VmPerms::UNCACHED) {
+        if perms.contains(VmPerms::WRITE_COMBINE) {
+            f |= PWT;
+        } else if perms.contains(VmPerms::DEVICE) || perms.contains(VmPerms::UNCACHED) {
             f |= PWT | PCD;
         }
         if owned_exclusive {
@@ -156,7 +158,9 @@ mod pte {
         if (entry & USER) != 0 {
             p |= VmPerms::USER;
         }
-        if (entry & PCD) != 0 {
+        if (entry & (PWT | PCD)) == PWT {
+            p |= VmPerms::DEVICE | VmPerms::WRITE_COMBINE;
+        } else if (entry & PCD) != 0 {
             p |= VmPerms::DEVICE;
         }
         if (entry & SHARED) != 0 {
@@ -409,7 +413,7 @@ pub fn init_guarded_kstack_root() {
     let _g = KERNEL_PT_LOCK.lock();
     {
         let mut guard = PtWriteGuard::kernel();
-        for base in [KERNEL_HEAP_BASE, KERNEL_KSTACK_BASE] {
+        for base in [KERNEL_HEAP_BASE, KERNEL_KSTACK_BASE, corgos_abi::vm::KERNEL_FB_WC_BASE] {
             let [i0, _, _, _] = page_indices_4level(base);
             if !pte::is_valid(guard.self_l0_mut()[i0]) {
                 let child = phys::alloc_page().expect("alloc upper-half L1 table");
@@ -466,6 +470,64 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
     }
     crate::arch::irq_restore(irq);
     res
+}
+
+/// Map a linear physical framebuffer into the shared kernel `KERNEL_FB_WC_BASE` window with
+/// Write-Combining (`VmPerms::WRITE_COMBINE`) attributes for fast burst console painting.
+pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
+    if fb_phys == 0 || fb_bytes == 0 {
+        return None;
+    }
+    let pa_base = fb_phys & !(PAGE_SIZE as u64 - 1);
+    let page_off = fb_phys - pa_base;
+    let total_pages = page_off.saturating_add(fb_bytes).div_ceil(PAGE_SIZE as u64);
+    if total_pages == 0 || total_pages > 16384 {
+        return None;
+    }
+    let perms = VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE;
+    let irq = crate::arch::irq_save_disable();
+    let _g = KERNEL_PT_LOCK.lock();
+    let ok = {
+        let mut guard = PtWriteGuard::kernel();
+        let mut mapped_ok = true;
+        for p in 0..total_pages {
+            let va = corgos_abi::vm::KERNEL_FB_WC_BASE + p * (PAGE_SIZE as u64);
+            let pa = pa_base + p * (PAGE_SIZE as u64);
+            let [i0, i1, i2, i3] = page_indices_4level(va);
+            if !pte::is_valid(guard.self_l0_mut()[i0]) {
+                mapped_ok = false;
+                break;
+            }
+            if !pte::is_valid(guard.self_l1_mut(i0)[i1]) {
+                let Some(child) = phys::alloc_page() else {
+                    mapped_ok = false;
+                    break;
+                };
+                guard.zero_new_pt_frame(child);
+                guard.self_l1_mut(i0)[i1] = pte::branch_entry(child, false);
+                flush_local_va(recursive_l2_va(i0, i1));
+            }
+            if !pte::is_valid(guard.self_l2_mut(i0, i1)[i2]) {
+                let Some(child) = phys::alloc_page() else {
+                    mapped_ok = false;
+                    break;
+                };
+                guard.zero_new_pt_frame(child);
+                guard.self_l2_mut(i0, i1)[i2] = pte::branch_entry(child, false);
+                flush_local_va(recursive_l3_va(i0, i1, i2));
+            }
+            guard.self_l3_mut(i0, i1, i2)[i3] = pte::leaf_entry(pa, perms, false);
+        }
+        publish_pt_store_barrier();
+        mapped_ok
+    };
+    crate::arch::flush_tlb_all();
+    crate::arch::irq_restore(irq);
+    if ok {
+        Some(corgos_abi::vm::KERNEL_FB_WC_BASE + page_off)
+    } else {
+        None
+    }
 }
 
 /// Unmap a 4 KiB kernel virtual page via recursive mapping and return its old physical address.
@@ -735,6 +797,17 @@ pub struct AddressSpace {
     pub asid: u16,
     pub active_cpus: AtomicU64,
     lock: CheckedMutex<()>,
+}
+
+/// Outcome of resolving a user write page fault on a `PTE_COW` / demand-zero page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CowFaultResult {
+    /// Page was converted/copied to writable RAM; retry the faulting instruction.
+    Resolved,
+    /// Faulting VA is not a valid `PTE_COW` page (genuine `SIGSEGV`).
+    NotCow,
+    /// Valid `PTE_COW` page could not be materialized due to physical memory exhaustion.
+    Oom,
 }
 
 impl AddressSpace {
@@ -1199,10 +1272,10 @@ impl AddressSpace {
     }
 
     /// Resolve a user write page-fault on a Copy-on-Write or demand-zero page (`PTE_COW`).
-    pub fn resolve_cow_fault(&self, fault_va: u64) -> bool {
+    pub fn resolve_cow_fault(&self, fault_va: u64) -> CowFaultResult {
         let va = fault_va & !(PAGE_SIZE as u64 - 1);
         if !is_user_mappable_va(va) {
-            return false;
+            return CowFaultResult::NotCow;
         }
         let zero_pa = phys::zero_page_phys().unwrap_or(0);
         let [i0, i1, i2, i3] = page_indices_4level(va);
@@ -1212,19 +1285,19 @@ impl AddressSpace {
             let rg = PtForeignReadGuard::acquire(self.root_phys);
             let e0 = rg.target_l0()[i0];
             if !pte::is_valid(e0) {
-                return false;
+                return CowFaultResult::NotCow;
             }
             let e1 = rg.target_l1(i0)[i1];
             if !pte::is_valid(e1) || pte::is_huge(e1) {
-                return false;
+                return CowFaultResult::NotCow;
             }
             let e2 = rg.target_l2(i0, i1)[i2];
             if !pte::is_valid(e2) || pte::is_huge(e2) {
-                return false;
+                return CowFaultResult::NotCow;
             }
             let e3 = rg.target_l3(i0, i1, i2)[i3];
             if !pte::is_valid(e3) || !pte::is_cow(e3) {
-                return false;
+                return CowFaultResult::NotCow;
             }
             (e3 & pte::ADDR_MASK, pte::decode_perms(e3), pte::is_owned_exclusive(e3))
         };
@@ -1239,11 +1312,11 @@ impl AddressSpace {
                 publish_pt_store_barrier();
             }
             self.shootdown_page(va);
-            return true;
+            return CowFaultResult::Resolved;
         }
 
         let Some(new_pa) = phys::alloc_page() else {
-            return false;
+            return CowFaultResult::Oom;
         };
         if old_pa == zero_pa && zero_pa != 0 {
             // SAFETY: `new_pa` is a freshly allocated exclusive 4 KiB RAM page mapped RW via HHDM.
@@ -1269,7 +1342,100 @@ impl AddressSpace {
         if old_owned {
             phys::release_owned_page(old_pa);
         }
-        true
+        CowFaultResult::Resolved
+    }
+
+    /// Walk lower-half user page tables read-only and return up to `max_regions` coalesced
+    /// materialized RAM regions for ELF64 core dump generation (`SYS_ASPACE_INSPECT`).
+    pub fn collect_user_regions(
+        &self,
+        max_regions: usize,
+    ) -> Vec<corgos_abi::crash::VmMapRegion> {
+        let mut out = Vec::new();
+        if max_regions == 0 {
+            return out;
+        }
+        let zero_pa = phys::zero_page_phys().unwrap_or(0);
+        let _g = self.lock.lock();
+        let mut l0_snap = Box::new([0u64; 256]);
+        let mut l1_snap = Box::new([0u64; 512]);
+        let mut l2_snap = Box::new([0u64; 512]);
+        let mut l3_snap = Box::new([0u64; 512]);
+
+        {
+            let rg = PtForeignReadGuard::acquire(self.root_phys);
+            l0_snap.copy_from_slice(&rg.target_l0()[..256]);
+        }
+
+        'walk: for i0 in 0..256 {
+            if !pte::is_valid(l0_snap[i0]) {
+                continue;
+            }
+            {
+                let rg = PtForeignReadGuard::acquire(self.root_phys);
+                l1_snap.copy_from_slice(rg.target_l1(i0));
+            }
+            for i1 in 0..512 {
+                if !pte::is_valid(l1_snap[i1]) || pte::is_huge(l1_snap[i1]) {
+                    continue;
+                }
+                {
+                    let rg = PtForeignReadGuard::acquire(self.root_phys);
+                    l2_snap.copy_from_slice(rg.target_l2(i0, i1));
+                }
+                for i2 in 0..512 {
+                    if !pte::is_valid(l2_snap[i2]) || pte::is_huge(l2_snap[i2]) {
+                        continue;
+                    }
+                    {
+                        let rg = PtForeignReadGuard::acquire(self.root_phys);
+                        l3_snap.copy_from_slice(rg.target_l3(i0, i1, i2));
+                    }
+                    for i3 in 0..512 {
+                        let e3 = l3_snap[i3];
+                        if !pte::is_valid(e3) {
+                            continue;
+                        }
+                        let mut perms = pte::decode_perms(e3);
+                        if !perms.contains(VmPerms::USER) || perms.contains(VmPerms::DEVICE) {
+                            continue;
+                        }
+                        let pa = e3 & pte::ADDR_MASK;
+                        if !pte::is_owned_exclusive(e3) && zero_pa != 0 && pa == zero_pa {
+                            // Omit untouched demand-zero reservation pages (e.g. unused 8 MiB stack tail).
+                            continue;
+                        }
+                        let va = ((i0 as u64) << 39)
+                            | ((i1 as u64) << 30)
+                            | ((i2 as u64) << 21)
+                            | ((i3 as u64) << 12);
+                        if !is_user_mappable_va(va) {
+                            continue;
+                        }
+                        if pte::is_cow(e3) && !perms.contains(VmPerms::EXEC) {
+                            perms |= VmPerms::WRITE;
+                        }
+                        let norm = (perms & (VmPerms::READ | VmPerms::WRITE | VmPerms::EXEC)).bits();
+                        let end = va + PAGE_SIZE as u64;
+                        if let Some(last) = out.last_mut() {
+                            if last.end == va && last.perms == norm {
+                                last.end = end;
+                                continue;
+                            }
+                        }
+                        if out.len() >= max_regions {
+                            break 'walk;
+                        }
+                        out.push(corgos_abi::crash::VmMapRegion {
+                            start: va,
+                            end,
+                            perms: norm,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Translate a user VA strictly through R/O recursive page-table mapping, returning
@@ -1704,10 +1870,17 @@ pub fn copy_to_user(aspace: &AddressSpace, user_va: u64, src: &[u8]) -> Result<(
             return Err(SysError::Fault);
         }
         if !perms.contains(VmPerms::WRITE) {
-            if is_cow && aspace.resolve_cow_fault(va) {
-                let (new_pa, new_perms, _) = aspace.translate_ex(va).ok_or(SysError::Fault)?;
-                pa = new_pa;
-                perms = new_perms;
+            if is_cow {
+                match aspace.resolve_cow_fault(va) {
+                    CowFaultResult::Resolved => {
+                        let (new_pa, new_perms, _) =
+                            aspace.translate_ex(va).ok_or(SysError::Fault)?;
+                        pa = new_pa;
+                        perms = new_perms;
+                    }
+                    CowFaultResult::Oom => return Err(SysError::OutOfMemory),
+                    CowFaultResult::NotCow => {}
+                }
             }
             if !perms.contains(VmPerms::WRITE) {
                 return Err(SysError::Fault);

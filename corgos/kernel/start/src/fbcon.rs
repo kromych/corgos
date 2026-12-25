@@ -1,28 +1,48 @@
-//! UEFI GOP linear framebuffer console with 1:2 HiDPI typography, real vertical scrolling,
-//! and a stationary centered Blue Merle Cardigan Welsh Corgi watermark.
+//! UEFI GOP / Intel Gen9 linear framebuffer console with Write-Combining burst
+//! rendering, live 1x-4x font scaling (`Ctrl++`, `Ctrl+=`, `Ctrl+-`, `Ctrl+0`),
+//! real vertical scrolling, and a stationary Blue Merle Cardigan Welsh Corgi watermark.
 //!
-//! Maintains a cached-RAM character cell grid (`FB_GRID`) so scrolling shifts lines in RAM
-//! and repaints only changed cells to the framebuffer with 64-bit volatile writes (zero VRAM
-//! readbacks, keeping the centered Cardigan Corgi watermark fixed behind scrolling text).
+//! Maintains a cached-RAM character cell grid (`FB_VTS`) so scrolling shifts lines in RAM
+//! and repaints only changed cells to Write-Combining VRAM via contiguous row copies
+//! (zero VRAM readbacks).
 
 use corgos_abi::boot::{BootInfo, FB_FMT_BGRX, FB_FMT_RGBX, FB_ROTATE_CW90};
 use corgos_abi::fbcon::{
-    fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbVtSet, MAX_FB_COLS,
-    MAX_FB_ROWS,
+    fb_cell_size, fb_scale_for_resolution, fb_scale_from_factor, pack_fb_pixel, CorgiWatermark,
+    FbVtSet, MAX_FB_COLS, MAX_FB_ROWS,
 };
 use corgos_abi::fbcon_glyphs::{glyph_bitmap, FbCell};
 use corgos_abi::vm::KERNEL_MMIO_BASE;
 use spin::Mutex;
 
+const MAX_SCANLINE_PX: usize = 4096;
+
+#[inline]
+fn wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` flushes Write-Combining store buffers to display RAM/BAR2.
+    unsafe {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dmb ishst` orders prior stores to display memory.
+    unsafe {
+        core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
+    }
+}
+
 struct FbConsole {
+    fb_phys: u64,
     va: u64,
     phys_width: usize,
+    phys_height: usize,
     width: usize,
     height: usize,
     stride: usize,
     is_bgr: bool,
     rotate_cw90: bool,
     suspended: bool,
+    scale_override: Option<usize>,
     sx: usize,
     sy: usize,
     cell_w: usize,
@@ -33,6 +53,7 @@ struct FbConsole {
 
 static FB: Mutex<Option<FbConsole>> = Mutex::new(None);
 static FB_VTS: Mutex<FbVtSet> = Mutex::new(FbVtSet::const_empty());
+static ROW_SCRATCH: Mutex<[u32; MAX_SCANLINE_PX]> = Mutex::new([0u32; MAX_SCANLINE_PX]);
 
 impl FbConsole {
     #[inline]
@@ -44,44 +65,48 @@ impl FbConsole {
         };
         let ptr = (self.va as *mut u32).wrapping_add(py * self.stride + px);
         // SAFETY: Callers bound `lx < self.width` and `ly < self.height`, which map inside
-        // `px < self.phys_width <= self.stride` and `py < self.phys_height` of the GOP framebuffer.
-        unsafe { core::ptr::write_volatile(ptr, color) };
+        // `px < self.phys_width <= self.stride` and `py < self.phys_height` of the mapped FB.
+        unsafe { core::ptr::write(ptr, color) };
     }
 
     fn clear_all(&self) {
         if self.rotate_cw90 {
-            for ly in 0..self.height {
-                for lx in 0..self.width {
-                    let c = self.wm.bg_pixel(lx, ly);
-                    self.write_pixel(lx, ly, c);
+            // Write physical scanlines linearly (`py = 0..phys_height`, `px = 0..phys_width`)
+            // so Write-Combining buffers coalesce full 64-byte bursts even when rotated CW90.
+            let mut row = ROW_SCRATCH.lock();
+            let pw = self.phys_width.min(MAX_SCANLINE_PX);
+            for py in 0..self.phys_height {
+                let lx = py;
+                for px in 0..pw {
+                    let ly = self.phys_width - 1 - px;
+                    row[px] = self.wm.bg_pixel(lx, ly);
                 }
+                let dst = (self.va as *mut u32).wrapping_add(py * self.stride);
+                // SAFETY: `py < self.phys_height` and `pw <= self.phys_width <= self.stride`.
+                unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), dst, pw) };
             }
+            wc_fence();
             return;
         }
+        let mut row = ROW_SCRATCH.lock();
+        let w = self.width.min(MAX_SCANLINE_PX);
         let bg = self.wm.bg_packed;
-        let pair = (bg as u64) | ((bg as u64) << 32);
-        let pairs = self.width / 2;
+        row[..w].fill(bg);
         for y in 0..self.height {
-            let row_ptr = (self.va as *mut u32).wrapping_add(y * self.stride);
+            let dst = (self.va as *mut u32).wrapping_add(y * self.stride);
             if y < self.wm.y0 || y >= self.wm.y1 {
-                let row64 = row_ptr as *mut u64;
-                for i in 0..pairs {
-                    // SAFETY: `y < self.height` and `2*i + 1 < self.width <= self.stride` lie inside
-                    // the validated UEFI GOP framebuffer mapped under `KERNEL_MMIO_BASE`.
-                    unsafe { core::ptr::write_volatile(row64.add(i), pair) };
-                }
-                if (self.width & 1) != 0 {
-                    // SAFETY: `self.width - 1 < self.stride` lies inside the GOP framebuffer.
-                    unsafe { core::ptr::write_volatile(row_ptr.add(self.width - 1), bg) };
-                }
+                // SAFETY: `y < self.height` and `w <= self.width <= self.stride`.
+                unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), dst, w) };
             } else {
-                for x in 0..self.width {
-                    let c = self.wm.bg_pixel(x, y);
-                    // SAFETY: `y < self.height` and `x < self.width <= self.stride` lie inside GOP.
-                    unsafe { core::ptr::write_volatile(row_ptr.add(x), c) };
+                for x in 0..w {
+                    row[x] = self.wm.bg_pixel(x, y);
                 }
+                // SAFETY: `y < self.height` and `w <= self.width <= self.stride`.
+                unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), dst, w) };
+                row[self.wm.x0.min(w)..self.wm.x1.min(w)].fill(bg);
             }
         }
+        wc_fence();
     }
 
     fn draw_cell(&self, col: usize, row: usize, cell: FbCell, underline_cursor: bool) {
@@ -97,35 +122,133 @@ impl FbConsole {
             && self.wm.row_intersects(y0, y0 + self.cell_h)
             && (x0 + self.cell_w) > self.wm.x0
             && x0 < self.wm.x1;
+        let flat_bg = solid_bg.unwrap_or(self.wm.bg_packed);
 
-        if !self.rotate_cw90 && cell.is_blank_transparent() && !in_wm && !underline_cursor {
-            let bg = self.wm.bg_packed;
-            let pair = (bg as u64) | ((bg as u64) << 32);
-            let pairs = self.cell_w / 2;
-            for py in y0..(y0 + self.cell_h) {
-                let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
-                if (row_ptr as usize & 7) == 0 {
-                    let row64 = row_ptr as *mut u64;
-                    for i in 0..pairs {
-                        // SAFETY: `row_ptr` is 8-byte aligned and `x0 + cell_w <= width <= stride`, `py < height`.
-                        unsafe { core::ptr::write_volatile(row64.add(i), pair) };
+        // Fast WC scanline burst path for non-rotated displays (`cell_w <= 64`, up to 4x scale = 36 px).
+        if !self.rotate_cw90 && self.cell_w <= 64 {
+            let mut line = [0u32; 64];
+            if cell.is_blank_transparent() && !in_wm && !underline_cursor {
+                line[..self.cell_w].fill(flat_bg);
+                for py in y0..(y0 + self.cell_h) {
+                    let dst = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                    // SAFETY: `x0 + self.cell_w <= self.width <= self.stride` and `py < self.height`.
+                    unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dst, self.cell_w) };
+                }
+                return;
+            }
+            let (glyph, ext_right, ext_bottom) = glyph_bitmap(cell.glyph());
+            for gy in 0..9usize {
+                let raw_bits = if gy < 8 {
+                    glyph[gy]
+                } else if ext_bottom {
+                    glyph[7]
+                } else {
+                    0
+                };
+                let bits = if underline_cursor && gy == 7 {
+                    0xFF
+                } else {
+                    raw_bits
+                };
+                let right_lit = ext_right && (bits & 0x01) != 0;
+
+                if !in_wm {
+                    for gx in 0..9usize {
+                        let lit = if gx < 8 {
+                            (bits & (0x80 >> gx)) != 0
+                        } else {
+                            right_lit
+                        };
+                        let c = if lit { fg } else { flat_bg };
+                        let off = gx * self.sx;
+                        for dx in 0..self.sx {
+                            line[off + dx] = c;
+                        }
                     }
-                    if (self.cell_w & 1) != 0 {
-                        // SAFETY: `x0 + cell_w - 1 < width <= stride` verified above.
-                        unsafe { core::ptr::write_volatile(row_ptr.add(self.cell_w - 1), bg) };
+                    for dy in 0..self.sy {
+                        let py = y0 + gy * self.sy + dy;
+                        let dst = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                        // SAFETY: `x0 + self.cell_w <= self.width <= self.stride` and `py < self.height`.
+                        unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dst, self.cell_w) };
                     }
                 } else {
-                    for ox in 0..self.cell_w {
-                        // SAFETY: `x0 + ox < width <= stride` and `py < height` verified above.
-                        unsafe { core::ptr::write_volatile(row_ptr.add(ox), bg) };
+                    for dy in 0..self.sy {
+                        let py = y0 + gy * self.sy + dy;
+                        for gx in 0..9usize {
+                            let lit = if gx < 8 {
+                                (bits & (0x80 >> gx)) != 0
+                            } else {
+                                right_lit
+                            };
+                            let off = gx * self.sx;
+                            for dx in 0..self.sx {
+                                let ox = off + dx;
+                                line[ox] = if lit {
+                                    fg
+                                } else {
+                                    self.wm.bg_pixel(x0 + ox, py)
+                                };
+                            }
+                        }
+                        let dst = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
+                        // SAFETY: `x0 + self.cell_w <= self.width <= self.stride` and `py < self.height`.
+                        unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dst, self.cell_w) };
                     }
                 }
             }
             return;
         }
 
+        // Rotated CW90 path: rasterize cell into physical rows (`py = x0..x0+cell_w`,
+        // `px = (phys_width - y0 - cell_h)..(phys_width - y0)`) so each physical row is a
+        // contiguous Write-Combining burst copy.
         let (glyph, ext_right, ext_bottom) = glyph_bitmap(cell.glyph());
-        let flat_bg = solid_bg.unwrap_or(self.wm.bg_packed);
+        if self.rotate_cw90 && self.cell_h <= 128 {
+            let mut phys_row = [0u32; 128];
+            let px0 = self.phys_width - y0 - self.cell_h;
+            for gx in 0..9usize {
+                for dx in 0..self.sx {
+                    let ox = gx * self.sx + dx;
+                    let py = x0 + ox;
+                    for gy in 0..9usize {
+                        let raw_bits = if gy < 8 {
+                            glyph[gy]
+                        } else if ext_bottom {
+                            glyph[7]
+                        } else {
+                            0
+                        };
+                        let bits = if underline_cursor && gy == 7 {
+                            0xFF
+                        } else {
+                            raw_bits
+                        };
+                        let lit = if gx < 8 {
+                            (bits & (0x80 >> gx)) != 0
+                        } else {
+                            ext_right && (bits & 0x01) != 0
+                        };
+                        for dy in 0..self.sy {
+                            let ly = y0 + gy * self.sy + dy;
+                            let idx = (self.phys_width - 1 - ly) - px0;
+                            phys_row[idx] = if lit {
+                                fg
+                            } else if in_wm {
+                                self.wm.bg_pixel(x0 + ox, ly)
+                            } else {
+                                flat_bg
+                            };
+                        }
+                    }
+                    let dst = (self.va as *mut u32).wrapping_add(py * self.stride + px0);
+                    // SAFETY: `py < self.width == self.phys_height` and `px0 + self.cell_h <= self.phys_width <= self.stride`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(phys_row.as_ptr(), dst, self.cell_h);
+                    }
+                }
+            }
+            return;
+        }
 
         for gy in 0..9usize {
             let raw_bits = if gy < 8 {
@@ -135,30 +258,15 @@ impl FbConsole {
             } else {
                 0
             };
-            let bits = if underline_cursor && gy == 7 { 0xFF } else { raw_bits };
+            let bits = if underline_cursor && gy == 7 {
+                0xFF
+            } else {
+                raw_bits
+            };
             let right_lit = ext_right && (bits & 0x01) != 0;
-
             for dy in 0..self.sy {
                 let py = y0 + gy * self.sy + dy;
-                if !self.rotate_cw90 {
-                    let row_ptr = (self.va as *mut u32).wrapping_add(py * self.stride + x0);
-                    if self.sx == 2 && !in_wm && (row_ptr as usize & 7) == 0 {
-                        let row64 = row_ptr as *mut u64;
-                        let fg_pair = (fg as u64) | ((fg as u64) << 32);
-                        let bg_pair = (flat_bg as u64) | ((flat_bg as u64) << 32);
-                        for gx in 0..8 {
-                            let p = if (bits & (0x80 >> gx)) != 0 { fg_pair } else { bg_pair };
-                            // SAFETY: `x0 + 18 <= width <= stride` and `py < height` verified above;
-                            // `x0 = col * 18` is even, so `row64.add(gx)` stays 8-byte aligned on even strides.
-                            unsafe { core::ptr::write_volatile(row64.add(gx), p) };
-                        }
-                        let p8 = if right_lit { fg_pair } else { bg_pair };
-                        // SAFETY: `x0 + 18 <= width <= stride` verified above; `row64.add(8)` is pixels 16..18.
-                        unsafe { core::ptr::write_volatile(row64.add(8), p8) };
-                        continue;
-                    }
-                }
-                for gx in 0..9 {
+                for gx in 0..9usize {
                     let lit = if gx < 8 {
                         (bits & (0x80 >> gx)) != 0
                     } else {
@@ -178,6 +286,17 @@ impl FbConsole {
                 }
             }
         }
+    }
+
+    fn effective_scale(&self) -> (usize, usize) {
+        match self.scale_override {
+            Some(f) => fb_scale_from_factor(f),
+            None => fb_scale_for_resolution(self.width as u32, self.height as u32),
+        }
+    }
+
+    fn current_scale_factor(&self) -> usize {
+        self.scale_override.unwrap_or_else(|| self.sx.clamp(1, 4))
     }
 }
 
@@ -217,14 +336,17 @@ pub fn init(boot_info: &BootInfo) {
     let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
     let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
     let con = FbConsole {
+        fb_phys: boot_info.fb_phys,
         va: KERNEL_MMIO_BASE + boot_info.fb_phys,
         phys_width,
+        phys_height,
         width,
         height,
         stride: boot_info.fb_stride as usize,
         is_bgr,
         rotate_cw90,
         suspended: false,
+        scale_override: None,
         sx,
         sy,
         cell_w,
@@ -235,6 +357,29 @@ pub fn init(boot_info: &BootInfo) {
     FB_VTS.lock().reset(cols, rows);
     con.clear_all();
     *FB.lock() = Some(con);
+}
+
+/// Upgrade the active boot framebuffer console mapping to Write-Combining (`WC`)
+/// once recursive kernel page tables and `KERNEL_FB_WC_BASE` are initialized.
+pub fn remap_wc() {
+    let params = {
+        let g = FB.lock();
+        g.as_ref().map(|fb| {
+            let bytes = (fb.stride as u64)
+                .saturating_mul(fb.phys_height as u64)
+                .saturating_mul(4);
+            (fb.fb_phys, bytes)
+        })
+    };
+    if let Some((phys, bytes)) = params {
+        if let Some(wc_va) = crate::mm::virt::map_kernel_fb_wc(phys, bytes) {
+            if let Some(ref mut fb) = *FB.lock() {
+                if fb.fb_phys == phys {
+                    fb.va = wc_va;
+                }
+            }
+        }
+    }
 }
 
 fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
@@ -252,6 +397,27 @@ fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
         fb.draw_cell(nc, nr, cell, true);
         fb.drawn_cursor = Some((nc, nr));
     }
+    wc_fence();
+}
+
+fn redraw_full_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
+    if fb.suspended {
+        return;
+    }
+    fb.clear_all();
+    fb.drawn_cursor = None;
+    vts.flush_diff(|c, r, cell| {
+        if !cell.is_blank_transparent() {
+            fb.draw_cell(c, r, cell, false);
+        }
+    });
+    if vts.cursor_visible() {
+        let (nc, nr) = vts.cursor();
+        let cell = vts.cell_at(nc, nr);
+        fb.draw_cell(nc, nr, cell, true);
+        fb.drawn_cursor = Some((nc, nr));
+    }
+    wc_fence();
 }
 
 /// Suspend or resume GOP console painting (used when userspace `gfxd` owns the display).
@@ -261,26 +427,43 @@ pub fn set_suspended(suspended: bool) {
             let was = fb.suspended;
             fb.suspended = suspended;
             if was && !suspended {
-                fb.clear_all();
-                if let Some(vts) = FB_VTS.try_lock() {
-                    for r in 0..vts.rows() {
-                        for c in 0..vts.cols() {
-                            let cell = vts.cell_at(c, r);
-                            if !cell.is_blank_transparent() {
-                                fb.draw_cell(c, r, cell, false);
-                            }
-                        }
-                    }
-                    if vts.cursor_visible() {
-                        let (nc, nr) = vts.cursor();
-                        let cell = vts.cell_at(nc, nr);
-                        fb.draw_cell(nc, nr, cell, true);
-                        fb.drawn_cursor = Some((nc, nr));
-                    }
+                if let Some(mut vts) = FB_VTS.try_lock() {
+                    let (cols, rows) = (vts.cols(), vts.rows());
+                    vts.resize(cols, rows);
+                    redraw_full_active(fb, &mut vts);
                 }
             }
         }
     }
+}
+
+/// Adjust console font scale (`0` = auto, `1..=4` = explicit `1x..=4x`, `10` = zoom in `+1`,
+/// `11` = zoom out `-1`). Preserves VT text and repaints immediately.
+pub fn adjust_scale(op: u64) -> Option<usize> {
+    let mut fb_guard = FB.try_lock()?;
+    let fb = fb_guard.as_mut()?;
+    let cur = fb.current_scale_factor();
+    let next_override = match op {
+        0 => None,
+        1..=4 => Some(op as usize),
+        10 => Some((cur + 1).min(4)),
+        11 => Some(cur.saturating_sub(1).max(1)),
+        _ => return None,
+    };
+    fb.scale_override = next_override;
+    let (sx, sy) = fb.effective_scale();
+    let (cell_w, cell_h) = fb_cell_size(sx, sy);
+    let cols = (fb.width / cell_w).clamp(1, MAX_FB_COLS);
+    let rows = (fb.height / cell_h).clamp(1, MAX_FB_ROWS);
+    fb.sx = sx;
+    fb.sy = sy;
+    fb.cell_w = cell_w;
+    fb.cell_h = cell_h;
+    if let Some(mut vts) = FB_VTS.try_lock() {
+        vts.resize(cols, rows);
+        redraw_full_active(fb, &mut vts);
+    }
+    Some(fb.current_scale_factor())
 }
 
 /// Retarget the kernel framebuffer console to a new linear framebuffer (e.g., when
@@ -306,11 +489,14 @@ pub fn reconfigure(
     if fb_phys.saturating_add(fb_bytes) > max_mmio {
         return false;
     }
+    let va = crate::mm::virt::map_kernel_fb_wc(fb_phys, fb_bytes)
+        .unwrap_or(KERNEL_MMIO_BASE + fb_phys);
     let Some(mut fb_guard) = FB.try_lock() else {
         return false;
     };
     let is_bgr = fb_guard.as_ref().is_none_or(|f| f.is_bgr);
     let suspended = fb_guard.as_ref().is_some_and(|f| f.suspended);
+    let scale_override = fb_guard.as_ref().and_then(|f| f.scale_override);
     let phys_width = phys_w as usize;
     let phys_height = phys_h as usize;
     let rotate_cw90 = rotation == FB_ROTATE_CW90;
@@ -319,19 +505,25 @@ pub fn reconfigure(
     } else {
         (phys_width, phys_height)
     };
-    let (sx, sy) = fb_scale_for_resolution(width as u32, height as u32);
+    let (sx, sy) = match scale_override {
+        Some(f) => fb_scale_from_factor(f),
+        None => fb_scale_for_resolution(width as u32, height as u32),
+    };
     let (cell_w, cell_h) = fb_cell_size(sx, sy);
     let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
     let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
     let mut con = FbConsole {
-        va: KERNEL_MMIO_BASE + fb_phys,
+        fb_phys,
+        va,
         phys_width,
+        phys_height,
         width,
         height,
         stride: phys_stride as usize,
         is_bgr,
         rotate_cw90,
         suspended,
+        scale_override,
         sx,
         sy,
         cell_w,
@@ -340,16 +532,8 @@ pub fn reconfigure(
         drawn_cursor: None,
     };
     if let Some(mut vts) = FB_VTS.try_lock() {
-        vts.reset(cols, rows);
-        if !con.suspended {
-            con.clear_all();
-            if vts.cursor_visible() {
-                let (nc, nr) = vts.cursor();
-                let cell = vts.cell_at(nc, nr);
-                con.draw_cell(nc, nr, cell, true);
-                con.drawn_cursor = Some((nc, nr));
-            }
-        }
+        vts.resize(cols, rows);
+        redraw_full_active(&mut con, &mut vts);
     }
     *fb_guard = Some(con);
     true

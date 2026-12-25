@@ -10,15 +10,109 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::blit::{Canvas, Rect};
 
-use super::theme::ThemePalette;
+use super::theme::{ThemeId, ThemePalette};
 use super::{
-    format_size_short, DesktopShell, StartItemKind, WindowFrame, WindowKind, EXPLORER_ROW_H,
-    EXPLORER_SIDEBAR_W, EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES, START_BTN_W, START_ITEM_H,
-    START_MENU_ITEMS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H, TOP_BAR_H,
+    format_size_short, window_shadow_rect, DesktopShell, StartItemKind, WindowFrame, WindowKind,
+    EXPLORER_ROW_H, EXPLORER_SIDEBAR_W, EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES,
+    START_BTN_W, START_ITEM_H, START_MENU_ITEMS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X,
+    TITLE_BAR_H, TOP_BAR_H,
 };
+
+/// Pre-rendered gradient + grid + Cardigan Welsh Corgi wallpaper buffer.
+/// Rebuilt only when logical display dimensions or color theme change so
+/// incremental repaints (typing, telemetry ticks, window drags) never
+/// recompute per-pixel alpha blending over millions of pixels.
+pub struct DesktopWallpaperCache {
+    width: usize,
+    height: usize,
+    theme: ThemeId,
+    pixels: Vec<u32>,
+}
+
+impl Default for DesktopWallpaperCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopWallpaperCache {
+    pub const fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            theme: ThemeId::Slate,
+            pixels: Vec::new(),
+        }
+    }
+
+    pub fn ensure(&mut self, width: usize, height: usize, theme: ThemeId) {
+        let needed = width.saturating_mul(height);
+        if self.width == width && self.height == height && self.theme == theme && self.pixels.len() == needed {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.theme = theme;
+        self.pixels.resize(needed, 0);
+        let pal = theme.palette();
+        let mut wp = Canvas::new(&mut self.pixels, width, height);
+        wp.draw_corgi_wallpaper_themed(
+            pal.wall_top,
+            pal.wall_bottom,
+            pal.wall_grid,
+            pal.wall_wm_alpha,
+        );
+    }
+}
+
+/// Render only `dirty` pixels of the desktop shell using `cache` for background restoration.
+/// Produces bit-for-bit identical output inside `dirty` to a full `render_desktop` pass.
+pub fn render_desktop_dirty(
+    shell: &DesktopShell,
+    canvas: &mut Canvas<'_>,
+    cache: &mut DesktopWallpaperCache,
+    dirty: Rect,
+) {
+    let clipped = dirty.intersect(canvas.bounds());
+    if clipped.is_empty() {
+        return;
+    }
+    cache.ensure(canvas.width, canvas.height, shell.theme);
+    let prev_clip = canvas.clip();
+    canvas.set_clip(clipped);
+    canvas.copy_rect_from(&cache.pixels, clipped);
+
+    let pal = shell.theme.palette();
+    let focused = shell.focused_window();
+    for win in &shell.windows {
+        if !win.open {
+            continue;
+        }
+        if window_shadow_rect(win.rect).intersect(clipped).is_empty() {
+            continue;
+        }
+        render_window(shell, pal, win, focused == Some(win.kind), canvas);
+    }
+
+    if !Rect::new(0, 0, shell.width, TOP_BAR_H)
+        .intersect(clipped)
+        .is_empty()
+    {
+        render_top_bar(shell, pal, canvas);
+    }
+    if shell.start_menu_open
+        && !window_shadow_rect(shell.start_menu_rect())
+            .intersect(clipped)
+            .is_empty()
+    {
+        render_start_menu(shell, pal, canvas);
+    }
+    canvas.set_clip(prev_clip);
+}
 
 /// Render the entire desktop shell into `canvas` (`logical_w x logical_h`).
 pub fn render_desktop(shell: &DesktopShell, canvas: &mut Canvas<'_>) {
@@ -440,14 +534,19 @@ fn render_textpad(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mu
 
     let edit_y = tb_y + 30;
     let edit_y2 = r.y2() - 24;
-    let max_cols = ((r.w - 20) / 8).max(10) as usize;
-    let max_lines = ((edit_y2 - edit_y) / 18).max(1) as usize;
+    let fs = shell.font_scale.clamp(1, 4) as i32;
+    let char_w = 8 * fs;
+    let line_h = 16 * fs + 2;
+    let max_cols = ((r.w - 20) / char_w).max(4) as usize;
+    let max_lines = ((edit_y2 - edit_y) / line_h).max(1) as usize;
     for (i, line) in shell.textpad.text.split('\n').take(max_lines).enumerate() {
-        canvas.draw_text(
+        canvas.draw_text_scaled(
             r.x + 10,
-            edit_y + (i as i32) * 18,
+            edit_y + (i as i32) * line_h,
             trim_str(line, max_cols),
             pal.text,
+            fs,
+            fs * 2,
         );
     }
 
@@ -482,37 +581,50 @@ fn render_terminal(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &m
     canvas.stroke_rect(copy_r, pal.btn_border);
     canvas.draw_text(copy_r.x + 8, copy_r.y + 3, "Copy", pal.green);
 
+    let fs = shell.font_scale.clamp(1, 4) as i32;
+    let char_w = 8 * fs;
+    let line_h = 16 * fs + 2;
+    let bar_h = (16 * fs + 14).max(30);
     let out_y = tb_y + 30;
-    let bar_y = r.y2() - 30;
+    let bar_y = r.y2() - bar_h;
     canvas.fill_rect(
         Rect::new(r.x + 2, out_y, r.w - 4, (bar_y - out_y).max(0)),
         pal.win_term_bg,
     );
-    let max_cols = ((r.w - 18) / 8).max(10) as usize;
-    let max_rows = ((bar_y - out_y - 4) / 18).max(1) as usize;
+    let max_cols = ((r.w - 18) / char_w).max(4) as usize;
+    let max_rows = ((bar_y - out_y - 4) / line_h).max(1) as usize;
     let start = shell.terminal.output_lines.len().saturating_sub(max_rows);
     for (i, line) in shell.terminal.output_lines[start..].iter().enumerate() {
         let col = if line.starts_with('$') { pal.green } else { pal.text };
-        canvas.draw_text(
+        canvas.draw_text_scaled(
             r.x + 8,
-            out_y + 2 + (i as i32) * 18,
+            out_y + 2 + (i as i32) * line_h,
             trim_str(line, max_cols),
             col,
+            fs,
+            fs * 2,
         );
     }
 
     // Bottom command prompt + Run button.
-    canvas.fill_rect(Rect::new(r.x + 1, bar_y, r.w - 2, 29), pal.win_alt);
+    canvas.fill_rect(Rect::new(r.x + 1, bar_y, r.w - 2, bar_h - 1), pal.win_alt);
     canvas.fill_rect(Rect::new(r.x + 1, bar_y, r.w - 2, 1), pal.win_border);
     let prompt_w = (r.w - 76).max(40);
-    let pr = Rect::new(r.x + 6, bar_y + 4, prompt_w, 22);
+    let pr = Rect::new(r.x + 6, bar_y + 4, prompt_w, bar_h - 8);
     canvas.fill_rect(pr, pal.win_input);
     canvas.stroke_rect(pr, pal.accent);
-    let in_chars = ((prompt_w - 20) / 8).max(4) as usize;
+    let in_chars = ((prompt_w - 16) / char_w).max(4) as usize;
     let prompt_txt = format!("$ {}_", shell.terminal.cmd_input);
-    canvas.draw_text(pr.x + 6, pr.y + 3, trim_str(&prompt_txt, in_chars), pal.text);
+    canvas.draw_text_scaled(
+        pr.x + 6,
+        pr.y + 3,
+        trim_str(&prompt_txt, in_chars),
+        pal.text,
+        fs,
+        fs * 2,
+    );
 
-    let run_r = Rect::new(r.x2() - 60, bar_y + 4, 52, 22);
+    let run_r = Rect::new(r.x2() - 60, bar_y + (bar_h - 22) / 2, 52, 22);
     canvas.fill_rounded_rect(run_r, 3, pal.accent_dark);
     canvas.stroke_rect(run_r, pal.accent);
     canvas.draw_text(run_r.x + 12, run_r.y + 3, "Run", pal.accent_text);

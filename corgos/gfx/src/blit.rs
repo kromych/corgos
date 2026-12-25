@@ -388,20 +388,36 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-/// Mutable 2D drawing view over a packed `0xAARRGGBB` buffer.
+/// Mutable 2D drawing view over a packed `0xAARRGGBB` buffer with optional clipping rectangle.
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
     pub height: usize,
+    clip: Rect,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize) -> Self {
+        let clip = Rect::new(0, 0, width as i32, height as i32);
         Self {
             pixels,
             width,
             height,
+            clip,
         }
+    }
+
+    pub fn set_clip(&mut self, rect: Rect) {
+        self.clip = rect.intersect(self.bounds());
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip = self.bounds();
+    }
+
+    #[inline]
+    pub fn clip(&self) -> Rect {
+        self.clip
     }
 
     #[inline]
@@ -409,9 +425,28 @@ impl<'a> Canvas<'a> {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
 
+    /// Copy a sub-rectangle from a full-sized (`width * height`) source buffer into `self`.
+    pub fn copy_rect_from(&mut self, src: &[u32], rect: Rect) {
+        let r = rect.intersect(self.clip);
+        if r.is_empty() || src.len() < self.width.saturating_mul(self.height) {
+            return;
+        }
+        let x0 = r.x as usize;
+        let x1 = r.x2() as usize;
+        for y in r.y..r.y2() {
+            let row = (y as usize) * self.width;
+            let start = row + x0;
+            let end = row + x1;
+            if end > self.pixels.len() {
+                break;
+            }
+            self.pixels[start..end].copy_from_slice(&src[start..end]);
+        }
+    }
+
     #[inline]
     pub fn put_pixel(&mut self, x: i32, y: i32, color: u32) {
-        if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
+        if self.clip.contains(x, y) {
             let idx = (y as usize) * self.width + (x as usize);
             if idx < self.pixels.len() {
                 self.pixels[idx] = color;
@@ -421,7 +456,7 @@ impl<'a> Canvas<'a> {
 
     #[inline]
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: u32) {
-        if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
+        if self.clip.contains(x, y) {
             let idx = (y as usize) * self.width + (x as usize);
             if idx < self.pixels.len() {
                 self.pixels[idx] = blend_over(self.pixels[idx], color);
@@ -430,7 +465,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: u32) {
-        let r = rect.intersect(self.bounds());
+        let r = rect.intersect(self.clip);
         if r.is_empty() {
             return;
         }
@@ -493,7 +528,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_vgradient(&mut self, rect: Rect, top: u32, bottom: u32) {
-        let r = rect.intersect(self.bounds());
+        let r = rect.intersect(self.clip);
         if r.is_empty() {
             return;
         }
@@ -532,17 +567,20 @@ impl<'a> Canvas<'a> {
     ) {
         let sx = sx.max(1);
         let sy = sy.max(1);
+        if self.clip.is_empty() || y + 8 * sy <= self.clip.y || y >= self.clip.y2() {
+            return;
+        }
         let adv = 8 * sx;
         let mut cx = x;
         for b in text.bytes() {
             if b == b'\n' {
                 break;
             }
-            if cx + adv <= 0 {
+            if cx + adv <= self.clip.x {
                 cx += adv;
                 continue;
             }
-            if cx >= self.width as i32 {
+            if cx >= self.clip.x2() {
                 break;
             }
             let idx = if (0x20..=0x7E).contains(&b) {

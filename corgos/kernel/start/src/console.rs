@@ -258,6 +258,16 @@ pub fn reconfigure_tty_fb(
     ok
 }
 
+/// Adjust console font scale (`0` = auto, `1..=4` = explicit `1x..=4x`, `10` = +1, `11` = -1).
+pub fn adjust_tty_fb_scale(op: u64) -> Option<usize> {
+    let irq = crate::arch::irq_save_disable();
+    let _guard = CONSOLE_LOCK.lock();
+    let res = crate::fbcon::adjust_scale(op);
+    drop(_guard);
+    crate::arch::irq_restore(irq);
+    res
+}
+
 #[allow(dead_code)]
 pub fn mark_handed_off() {
     SERIAL_HANDED_OFF.store(true, Ordering::Release);

@@ -29,8 +29,10 @@ use corgos_abi::time::CivilTime;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
 use corgos_gfx::blit::{Canvas, Rect, Rotation};
-use corgos_gfx::desktop::render::render_desktop;
-use corgos_gfx::desktop::{join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry, ThemeId};
+use corgos_gfx::desktop::render::{render_desktop_dirty, DesktopWallpaperCache};
+use corgos_gfx::desktop::{
+    join_path, DesktopAction, DesktopMetrics, DesktopShell, FileEntry, ThemeId, WindowKind,
+};
 use corgos_gfx::intel_gen9::lookup_intel_gpu;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
@@ -89,16 +91,6 @@ impl WlClient {
 
         let wake_notif =
             sys::cap_create(CapKind::Notification, 0, 0, 0).map_err(|_| "wake notif")?;
-        let wake_sig = sys::cap_derive(wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0)
-            .map_err(|_| "wake sig")?;
-        let mut wreq = IpcMsg {
-            tag: WL_OP_REGISTER_WAKE,
-            ..IpcMsg::default()
-        };
-        wreq.caps[0] = wake_sig;
-        wreq.cap_count = 1;
-        let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &wreq);
-        let _ = sys::cap_delete(wake_sig);
 
         Ok((
             Self {
@@ -108,6 +100,23 @@ impl WlClient {
             },
             info,
         ))
+    }
+
+    /// Register `wake_notif` with `gfxd` after display acquisition so stale console input
+    /// never pre-latches a wakeup before the initial desktop frame is presented.
+    fn register_wake(&self) {
+        if let Ok(wake_sig) =
+            sys::cap_derive(self.wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0)
+        {
+            let mut wreq = IpcMsg {
+                tag: WL_OP_REGISTER_WAKE,
+                ..IpcMsg::default()
+            };
+            wreq.caps[0] = wake_sig;
+            wreq.cap_count = 1;
+            let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &wreq);
+            let _ = sys::cap_delete(wake_sig);
+        }
     }
 
     fn get_display_info(&self) -> Option<WlDisplayInfo> {
@@ -492,21 +501,24 @@ impl TelemetryTracker {
         m.io_read_ops = r_ops;
         m.io_write_ops = w_ops;
 
-        // 4. Network status and throughput from `net_stat(1)`.
+        // 4. Network status and throughput from `net_stat(1)` (exclude loopback `lo`).
         let net_if_raw = posix::net_stat(1).unwrap_or_default();
         let ifaces = parse_net_ifaces(&net_if_raw);
         let active = ifaces
             .iter()
+            .filter(|i| i.name != "lo")
             .find(|i| i.up && !i.cidr.is_empty() && !i.cidr.starts_with("0.0.0.0"))
-            .or_else(|| ifaces.iter().find(|i| i.up))
-            .or_else(|| ifaces.first());
+            .or_else(|| ifaces.iter().filter(|i| i.name != "lo").find(|i| i.up))
+            .or_else(|| ifaces.iter().find(|i| i.name != "lo"));
         let mut cur_rx = 0u64;
         let mut cur_tx = 0u64;
         if let Some(ifc) = active {
             m.net_up = ifc.up;
             m.net_iface = ifc.name.clone();
             let ip_only = ifc.cidr.split('/').next().unwrap_or("");
-            m.net_ip = if ip_only.is_empty() {
+            m.net_ip = if !ifc.up {
+                String::from("no-link")
+            } else if ip_only.is_empty() || ip_only == "0.0.0.0" {
                 String::from("no-ip")
             } else {
                 String::from(ip_only)
@@ -782,14 +794,22 @@ fn run_simple_bin(path: &str) {
     }
 }
 
-fn draw_and_commit(wl: &WlClient, surf: &WlSurface, shell: &mut DesktopShell) -> Result<u64, ()> {
+fn draw_and_commit(
+    wl: &WlClient,
+    surf: &WlSurface,
+    shell: &mut DesktopShell,
+    wp_cache: &mut DesktopWallpaperCache,
+) -> Result<u64, ()> {
+    let dirty = shell.take_dirty();
+    if dirty.is_empty() {
+        return Ok(0);
+    }
     let len = (surf.w as usize) * (surf.h as usize);
     // SAFETY: `surf.va` maps `surf.pages * 4096 >= len * 4` bytes RW exclusively for `desktop`.
     let pixels = unsafe { core::slice::from_raw_parts_mut(surf.va as *mut u32, len) };
     let mut canvas = Canvas::new(pixels, surf.w as usize, surf.h as usize);
-    render_desktop(shell, &mut canvas);
-    shell.needs_redraw = false;
-    wl.commit_surface(surf, Rect::new(0, 0, surf.w as i32, surf.h as i32))
+    render_desktop_dirty(shell, &mut canvas, wp_cache, dirty);
+    wl.commit_surface(surf, dirty)
 }
 
 fn execute_action(
@@ -804,7 +824,7 @@ fn execute_action(
             let entries = read_dir_entries(&path);
             shell.explorer.status_msg = format!("Opened {path}");
             shell.explorer.set_entries(path, entries);
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
@@ -821,7 +841,7 @@ fn execute_action(
                     shell.textpad.status_msg = format!("Failed to read {path}");
                 }
             }
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::TextPad);
         }
         DesktopAction::SaveFile { path, data } => {
             let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
@@ -832,7 +852,8 @@ fn execute_action(
                 let entries = read_dir_entries(&cur);
                 shell.explorer.set_entries(cur, entries);
             }
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
+            shell.mark_window_dirty(WindowKind::TextPad);
         }
         DesktopAction::CopyFile { src, dst_dir, is_cut } => {
             match copy_file_vfs(&src, &dst_dir, is_cut) {
@@ -848,7 +869,7 @@ fn execute_action(
                     shell.explorer.status_msg = format!("Paste error: {e}");
                 }
             }
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::MakeDir(path) => {
             if posix::mkdir(&path, 0o755) == 0 {
@@ -859,7 +880,7 @@ fn execute_action(
             let cur = shell.explorer.cwd.clone();
             let entries = read_dir_entries(&cur);
             shell.explorer.set_entries(cur, entries);
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::DeletePath(path) => {
             let ok = posix::unlink(&path) == 0 || posix::rmdir(&path) == 0;
@@ -871,12 +892,12 @@ fn execute_action(
             let cur = shell.explorer.cwd.clone();
             let entries = read_dir_entries(&cur);
             shell.explorer.set_entries(cur, entries);
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::RunCommand(cmd) => {
             let out = run_command_capture(&cmd, wl);
             shell.terminal.set_output(&cmd, &out);
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::Terminal);
         }
         DesktopAction::LaunchConsoleApp(path) => {
             if let Some(s) = surf.take() {
@@ -886,14 +907,15 @@ fn execute_action(
             if let Ok(new_s) = wl.create_surface(di.logical_w, di.logical_h) {
                 *surf = Some(new_s);
             }
-            shell.needs_redraw = true;
+            wl.register_wake();
+            shell.mark_full_dirty();
         }
         DesktopAction::ClipboardSet { mime, data } => {
             let seq = wl.set_clipboard(mime, &data);
             shell.clipboard.mime = mime;
             shell.clipboard.seq = seq;
             shell.clipboard.data = data;
-            shell.needs_redraw = true;
+            shell.mark_top_bar_dirty();
         }
         DesktopAction::ThemeChanged(theme) => {
             let _ = posix::mkdir("/tmp", 0o755);
@@ -902,12 +924,12 @@ fn execute_action(
                 let _ = posix::write(fd, theme.slug().as_bytes());
                 let _ = posix::close(fd);
             }
-            shell.needs_redraw = true;
+            shell.mark_full_dirty();
         }
         DesktopAction::SwitchDisplay => {
             wl.toggle_display();
             shell.explorer.status_msg = String::from("Toggled display output");
-            shell.needs_redraw = true;
+            shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::ExitToConsole => return true,
         DesktopAction::Reboot => {
@@ -941,6 +963,7 @@ fn run_smoke_test(
     di: &WlDisplayInfo,
     shell: &mut DesktopShell,
     telemetry: &mut TelemetryTracker,
+    wp_cache: &mut DesktopWallpaperCache,
     opts: &SmokeOpts,
 ) -> i32 {
     // 1. Verify Wayland wl_data_device text clipboard roundtrip.
@@ -1004,15 +1027,20 @@ fn run_smoke_test(
     // 3. Populate root `/` listing + live telemetry and render `frames` Wayland frames.
     let root_entries = read_dir_entries("/");
     shell.explorer.set_entries(String::from("/"), root_entries);
+    shell.mark_full_dirty();
     let mut last_seq = 0u64;
     let total_frames = opts.frames.max(1);
     for f in 0..total_frames {
         telemetry.update(&mut shell.metrics);
+        if f > 0 {
+            shell.mark_telemetry_dirty();
+        }
         if f + 1 == total_frames {
             shell.start_menu_open = true;
+            shell.mark_full_dirty();
         }
         if let Some(ref s) = surf {
-            match draw_and_commit(wl, s, shell) {
+            match draw_and_commit(wl, s, shell, wp_cache) {
                 Ok(seq) => last_seq = seq,
                 Err(_) => {
                     pprintln!("[desktop-smoke] FAIL: commit_surface failed");
@@ -1133,6 +1161,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
 
     let mut shell = DesktopShell::new(di.logical_w as i32, di.logical_h as i32);
+    let mut wp_cache = DesktopWallpaperCache::new();
     if let Some(t) = cli_theme {
         shell.set_theme(t);
     } else if let Ok(saved) = posix::read_file_to_string("/tmp/desktop.theme") {
@@ -1144,6 +1173,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     telemetry.update(&mut shell.metrics);
     let root_entries = read_dir_entries("/");
     shell.explorer.set_entries(String::from("/"), root_entries);
+    // Sync initial Wayland clipboard before Frame 1 so iteration 1 does not trigger a second draw.
+    let (init_cm, init_cs, init_cd) = wl.get_clipboard();
+    shell.clipboard.mime = init_cm;
+    shell.clipboard.seq = init_cs;
+    shell.clipboard.data = init_cd;
 
     if smoke {
         let o_uname = run_command_capture("uname -a", &wl);
@@ -1167,16 +1201,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             posix::exit(1);
         }
-        let rc = run_smoke_test(&wl, &mut surf, &di, &mut shell, &mut telemetry, &smoke_opts);
+        let rc = run_smoke_test(
+            &wl,
+            &mut surf,
+            &di,
+            &mut shell,
+            &mut telemetry,
+            &mut wp_cache,
+            &smoke_opts,
+        );
         if let Some(s) = surf.take() {
             wl.destroy_surface(s);
         }
         posix::exit(rc);
     }
 
+    shell.mark_full_dirty();
     if let Some(ref s) = surf {
-        let _ = draw_and_commit(&wl, s, &mut shell);
+        let _ = draw_and_commit(&wl, s, &mut shell, &mut wp_cache);
     }
+    // Drain any pre-frame stale events (e.g. shell Enter release) before arming wakeup.
+    while wl.poll_event().is_some() {}
+    wl.register_wake();
 
     let mut last_tick_ns = sys::clock_ns();
     loop {
@@ -1197,7 +1243,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             shell.clipboard.mime = cm;
             shell.clipboard.seq = cs;
             shell.clipboard.data = cd;
-            shell.needs_redraw = true;
+            shell.mark_top_bar_dirty();
         }
 
         // Drain all queued `wl_seat` hardware events.
@@ -1220,14 +1266,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         "Display switched: {}x{} ({})",
                         di.phys_w, di.phys_h, shell.metrics.gpu_badge
                     );
-                    shell.needs_redraw = true;
+                    shell.mark_full_dirty();
                 }
                 continue;
             }
             if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
                 let _ = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/tmp/screenshot.png");
                 shell.explorer.status_msg = String::from("Saved /tmp/screenshot.png");
-                shell.needs_redraw = true;
+                shell.mark_window_dirty(WindowKind::FileExplorer);
                 continue;
             }
             let acts = shell.handle_input(ev, now_ms);
@@ -1245,16 +1291,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             break;
         }
 
-        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network).
+        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network) — dirty only top bar + SysMon.
         if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
             telemetry.update(&mut shell.metrics);
             last_tick_ns = now_ns;
-            shell.needs_redraw = true;
+            shell.mark_telemetry_dirty();
         }
 
         if shell.needs_redraw {
             if let Some(ref s) = surf {
-                let _ = draw_and_commit(&wl, s, &mut shell);
+                let _ = draw_and_commit(&wl, s, &mut shell, &mut wp_cache);
             }
         }
     }

@@ -272,6 +272,11 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
         );
     }
 
+    // Program IA32_PAT (MSR 0x277) so PAT1 (`PWT=1, PCD=0, PAT=0`) selects Write-Combining (`WC=0x01`)
+    // while preserving PAT0=`WB(6)`, PAT2=`UC-(7)`, and PAT3=`UC(0)` for normal RAM and MMIO.
+    const MSR_IA32_PAT: u32 = 0x0000_0277;
+    wrmsr(MSR_IA32_PAT, 0x0007_0106_0007_0106);
+
     // Configure SYSCALL/SYSRET MSRs:
     // STAR[47:32] = 0x08 (Kernel CS=0x08, SS=0x10)
     // STAR[63:48] = 0x18 (`sysretq` SS=0x23, CS=0x2B)

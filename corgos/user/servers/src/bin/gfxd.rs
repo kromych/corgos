@@ -159,8 +159,22 @@ struct MappedSurface {
     len_u32: usize,
 }
 
+#[inline]
+fn wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is a non-privileged architectural store-buffer flush for WC memory.
+    unsafe {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dmb ishst` orders prior stores to display memory without side effects.
+    unsafe {
+        core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
+    }
+}
+
 /// Diff `src` against the cached RAM shadow `prev` and blit only changed pixels/tiles
-/// to physical VRAM using 64-bit volatile writes. Eliminates full-screen uncached BAR2
+/// to physical VRAM using Write-Combining burst copies. Eliminates full-screen VRAM
 /// rewrites on incremental clock/telemetry/menu updates.
 fn present_diff_to_vram(
     fb_va: u64,
@@ -190,47 +204,53 @@ fn present_diff_to_vram(
 
     match (geom.rotation, geom.scale, geom.order) {
         (Rotation::Deg0, 1, PixelOrder::Bgrx) => {
-            for y in y0..y1 {
-                let row = y * lw;
-                let mut x = x0;
-                while x < x1 {
-                    if !force_full && src[row + x] == prev[row + x] {
-                        x += 1;
-                        continue;
-                    }
-                    let rs = x;
-                    while x < x1 && (force_full || src[row + x] != prev[row + x]) {
-                        prev[row + x] = src[row + x];
-                        x += 1;
-                    }
-                    let n = x - rs;
-                    let d_off = y * pstride + rs;
-                    let s_off = row + rs;
-                    let mut i = 0usize;
-                    if ((d_off & 1) == 1) && i < n {
-                        // SAFETY: `y < ph` and `rs < pw <= pstride` lie within mapped VRAM.
-                        unsafe { write_volatile(base.add(d_off), src[s_off] & 0x00FF_FFFF) };
-                        i += 1;
-                    }
-                    while i + 1 < n {
-                        let p0 = (src[s_off + i] & 0x00FF_FFFF) as u64;
-                        let p1 = (src[s_off + i + 1] & 0x00FF_FFFF) as u64;
-                        // SAFETY: `d_off + i` is 8-byte aligned and inside mapped VRAM.
-                        unsafe {
-                            write_volatile(base.add(d_off + i) as *mut u64, p0 | (p1 << 32));
-                        }
-                        i += 2;
-                    }
-                    if i < n {
-                        // SAFETY: `d_off + i < ph * pstride` lies inside mapped VRAM.
-                        unsafe { write_volatile(base.add(d_off + i), src[s_off + i] & 0x00FF_FFFF) };
+            if force_full {
+                let n = x1 - x0;
+                for y in y0..y1 {
+                    let s_off = y * lw + x0;
+                    let d_off = y * pstride + x0;
+                    prev[s_off..s_off + n].copy_from_slice(&src[s_off..s_off + n]);
+                    // SAFETY: `y < ph` and `x0 + n <= pw <= pstride` lie within mapped WC VRAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src.as_ptr().add(s_off), base.add(d_off), n);
                     }
                     written += n as u64;
                 }
+            } else {
+                for y in y0..y1 {
+                    let row = y * lw;
+                    let mut x = x0;
+                    while x < x1 {
+                        if src[row + x] == prev[row + x] {
+                            x += 1;
+                            continue;
+                        }
+                        let rs = x;
+                        while x < x1 && src[row + x] != prev[row + x] {
+                            prev[row + x] = src[row + x];
+                            x += 1;
+                        }
+                        let n = x - rs;
+                        let d_off = y * pstride + rs;
+                        let s_off = row + rs;
+                        // SAFETY: `y < ph` and `rs + n <= pw <= pstride` lie within mapped WC VRAM.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                src.as_ptr().add(s_off),
+                                base.add(d_off),
+                                n,
+                            );
+                        }
+                        written += n as u64;
+                    }
+                }
             }
+            wc_fence();
         }
         (Rotation::Deg0, 2, order) => {
-            let even_stride = (pstride & 1) == 0;
+            // Write-Combining scanline-buffered 2x2 HiDPI blit: expands each changed logical
+            // run in L1 cache and writes contiguous bursts to row `2*y` and row `2*y+1`.
+            let mut row_buf = [0u32; 4096];
             for y in y0..y1 {
                 let py0 = y * 2;
                 let py1 = py0 + 1;
@@ -240,36 +260,37 @@ fn present_diff_to_vram(
                 let row = y * lw;
                 let d0 = py0 * pstride;
                 let d1 = py1 * pstride;
-                for x in x0..x1 {
-                    let pix = src[row + x];
-                    if !force_full && pix == prev[row + x] {
+                let mut x = x0;
+                while x < x1 {
+                    if !force_full && src[row + x] == prev[row + x] {
+                        x += 1;
                         continue;
                     }
-                    prev[row + x] = pix;
-                    let c = order.convert(pix);
-                    let px = x * 2;
-                    if even_stride {
-                        let pair = (c as u64) | ((c as u64) << 32);
-                        // SAFETY: `px` and `pstride` are even so `d0 + px` and `d1 + px` are 8-byte aligned inside VRAM.
-                        unsafe {
-                            write_volatile(base.add(d0 + px) as *mut u64, pair);
-                            write_volatile(base.add(d1 + px) as *mut u64, pair);
-                        }
-                    } else {
-                        // SAFETY: `px + 1 < pw <= pstride` and `py1 < ph` lie inside mapped VRAM.
-                        unsafe {
-                            write_volatile(base.add(d0 + px), c);
-                            write_volatile(base.add(d0 + px + 1), c);
-                            write_volatile(base.add(d1 + px), c);
-                            write_volatile(base.add(d1 + px + 1), c);
-                        }
+                    let rs = x;
+                    while x < x1 && (force_full || src[row + x] != prev[row + x]) && (x - rs) < 2048
+                    {
+                        let pix = src[row + x];
+                        prev[row + x] = pix;
+                        let c = order.convert(pix);
+                        let bi = (x - rs) * 2;
+                        row_buf[bi] = c;
+                        row_buf[bi + 1] = c;
+                        x += 1;
                     }
-                    written += 4;
+                    let n2 = (x - rs) * 2;
+                    let px = rs * 2;
+                    // SAFETY: `px + n2 <= pw <= pstride` and `py1 < ph` lie inside mapped WC VRAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(row_buf.as_ptr(), base.add(d0 + px), n2);
+                        core::ptr::copy_nonoverlapping(row_buf.as_ptr(), base.add(d1 + px), n2);
+                    }
+                    written += (n2 * 2) as u64;
                 }
             }
+            wc_fence();
         }
         (Rotation::Cw90, 1, order) => {
-            // 8x8 cache-tiled CW90 diff blit: skips unchanged 8x8 tiles completely in RAM.
+            // 8x8 cache-tiled CW90 diff blit into Write-Combining VRAM.
             let mut tile = [0u32; 64];
             let mut by = y0;
             while by < y1 {
@@ -303,27 +324,13 @@ fn present_diff_to_vram(
                         for tx in 0..tw {
                             let py = bx + tx;
                             let d_off = py * pstride + px_start;
-                            let mut k = 0usize;
-                            if ((d_off & 1) == 1) && k < th {
-                                // SAFETY: `py < ph` and `px_start < pw <= pstride` lie within VRAM.
-                                unsafe { write_volatile(base.add(d_off), tile[tx * 8]) };
-                                k += 1;
-                            }
-                            while k + 1 < th {
-                                let p0 = tile[tx * 8 + k] as u64;
-                                let p1 = tile[tx * 8 + k + 1] as u64;
-                                // SAFETY: `d_off + k` is 8-byte aligned and inside mapped VRAM.
-                                unsafe {
-                                    write_volatile(
-                                        base.add(d_off + k) as *mut u64,
-                                        p0 | (p1 << 32),
-                                    );
-                                }
-                                k += 2;
-                            }
-                            if k < th {
-                                // SAFETY: `px_start + k < pw <= pstride` lies within mapped VRAM.
-                                unsafe { write_volatile(base.add(d_off + k), tile[tx * 8 + k]) };
+                            // SAFETY: `py < ph` and `px_start + th <= pw <= pstride` lie within WC VRAM.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    tile.as_ptr().add(tx * 8),
+                                    base.add(d_off),
+                                    th,
+                                );
                             }
                         }
                         written += (tw * th) as u64;
@@ -332,6 +339,7 @@ fn present_diff_to_vram(
                 }
                 by += 8;
             }
+            wc_fence();
         }
         _ => {
             let s = geom.scale as usize;
@@ -693,6 +701,7 @@ struct ServerState {
     comp: Compositor,
     prev_vram: Vec<u32>,
     vram_valid: bool,
+    backbuffer_stale: bool,
     vram_pixels_written: u64,
     surfaces: BTreeMap<u32, MappedSurface>,
     client_wake_notif: Option<CapId>,
@@ -708,9 +717,12 @@ impl ServerState {
         }
         self.display_acquired = true;
         self.vram_valid = false;
+        self.backbuffer_stale = false;
         let _ = sys::fb_console_set_suspended(CAP_PERF_READER, true);
         if let Some(ring) = self.input_ring {
             ring.set_gfx_active(true);
+            // Drain any stale pre-acquisition events already sitting in the shared ring.
+            while ring.pop().is_some() {}
         }
         let mut hw_cur_ok = false;
         if let Some(ref mut ig) = self.intel {
@@ -739,6 +751,9 @@ impl ServerState {
             }
         }
         self.comp.hw_cursor = hw_cur_ok;
+        // Drop stale console key-release events (e.g. shell Enter release) so newly launched
+        // Wayland clients do not receive a spurious wake and double-redraw at startup.
+        self.comp.seat_events.clear();
         self.comp.damage.mark_all(self.geom.logical_bounds());
     }
 
@@ -748,6 +763,7 @@ impl ServerState {
         }
         self.display_acquired = false;
         self.vram_valid = false;
+        self.backbuffer_stale = false;
         if let Some(ref mut ig) = self.intel {
             ig.disp.disable_hw_cursor(&mut ig.mmio);
         }
@@ -758,6 +774,174 @@ impl ServerState {
     }
 
     fn composite_and_present(&mut self) {
+        // Direct single-opaque-surface Write-Combining fast path: bypasses `comp.backbuffer`
+        // and `prev_vram` diffing when one opaque surface covers the entire damage rect on
+        // 1x/2x Deg0 or 1x CW90 BGRX scanouts with hardware cursor active.
+        if self.display_acquired
+            && self.fb_va != 0
+            && self.comp.hw_cursor
+            && self.geom.order == PixelOrder::Bgrx
+            && ((self.geom.rotation == Rotation::Deg0 && matches!(self.geom.scale, 1 | 2))
+                || (self.geom.rotation == Rotation::Cw90 && self.geom.scale == 1))
+            && self.comp.surfaces.len() == 1
+        {
+            let s = &self.comp.surfaces[0];
+            if s.opaque && s.committed {
+                let s_rect = s.rect();
+                let s_id = s.id;
+                let sw = s.w as usize;
+                let sh = s.h as usize;
+                let sx = s.x;
+                let sy = s.y;
+                if let Some(ms) = self.surfaces.get(&s_id) {
+                    if ms.len_u32 >= sw.saturating_mul(sh) {
+                        let dirty = if !self.vram_valid {
+                            let _ = self.comp.damage.take();
+                            self.geom.logical_bounds()
+                        } else {
+                            self.comp.damage.take().intersect(self.geom.logical_bounds())
+                        };
+                        if dirty.is_empty() {
+                            return;
+                        }
+                        if s_rect.intersect(dirty) == dirty {
+                            let pstride = self.geom.phys_stride as usize;
+                            let base = self.fb_va as *mut u32;
+                            let src_base = ms.va as *const u32;
+                            let copy_w = dirty.w as usize;
+                            let lx = (dirty.x - sx) as usize;
+                            if self.geom.rotation == Rotation::Cw90 {
+                                // Direct 8x8 tiled CW90 WC burst blit (GPD MicroPC internal 720x1280).
+                                let pw = self.geom.phys_w as usize;
+                                let x0 = dirty.x as usize;
+                                let y0 = dirty.y as usize;
+                                let x1 = dirty.x2() as usize;
+                                let y1 = dirty.y2() as usize;
+                                let mut tile = [0u32; 64];
+                                let mut by = y0;
+                                while by < y1 {
+                                    let th = (y1 - by).min(8);
+                                    let mut bx = x0;
+                                    while bx < x1 {
+                                        let tw = (x1 - bx).min(8);
+                                        for ty in 0..th {
+                                            let s_off = ((by + ty) - (sy as usize)) * sw
+                                                + (bx - (sx as usize));
+                                            let dst_col = th - 1 - ty;
+                                            for tx in 0..tw {
+                                                // SAFETY: `dirty` lies within `s_rect` (`ms.len_u32 >= sw * sh`).
+                                                tile[tx * 8 + dst_col] =
+                                                    unsafe { *src_base.add(s_off + tx) };
+                                            }
+                                        }
+                                        let px_start = pw - (by + th);
+                                        for tx in 0..tw {
+                                            let py = bx + tx;
+                                            let d_off = py * pstride + px_start;
+                                            // SAFETY: `py < phys_h` and `px_start + th <= pw <= pstride` in WC VRAM.
+                                            unsafe {
+                                                core::ptr::copy_nonoverlapping(
+                                                    tile.as_ptr().add(tx * 8),
+                                                    base.add(d_off),
+                                                    th,
+                                                );
+                                            }
+                                        }
+                                        bx += 8;
+                                    }
+                                    by += 8;
+                                }
+                                wc_fence();
+                                self.vram_valid = true;
+                                self.backbuffer_stale = true;
+                                self.comp.frames_composited =
+                                    self.comp.frames_composited.wrapping_add(1);
+                                self.vram_pixels_written = self
+                                    .vram_pixels_written
+                                    .saturating_add((dirty.w as u64) * (dirty.h as u64));
+                                return;
+                            } else if self.geom.scale == 1 {
+                                for gy in dirty.y..dirty.y2() {
+                                    let ly = (gy - sy) as usize;
+                                    let s_off = ly * sw + lx;
+                                    let d_off = (gy as usize) * pstride + (dirty.x as usize);
+                                    // SAFETY: `dirty` is clipped to both `s_rect` and `logical_bounds`,
+                                    // `ms.va` maps `sw * sh` readable u32s, and `base` maps WC VRAM.
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            src_base.add(s_off),
+                                            base.add(d_off),
+                                            copy_w,
+                                        );
+                                    }
+                                }
+                                wc_fence();
+                                self.vram_valid = true;
+                                self.backbuffer_stale = true;
+                                self.comp.frames_composited =
+                                    self.comp.frames_composited.wrapping_add(1);
+                                self.vram_pixels_written = self
+                                    .vram_pixels_written
+                                    .saturating_add((dirty.w as u64) * (dirty.h as u64));
+                                return;
+                            } else if copy_w <= 2048 {
+                                let mut row_buf = [0u32; 4096];
+                                let ph = self.geom.phys_h as usize;
+                                let px = (dirty.x as usize) * 2;
+                                let n2 = copy_w * 2;
+                                for gy in dirty.y..dirty.y2() {
+                                    let py0 = (gy as usize) * 2;
+                                    let py1 = py0 + 1;
+                                    if py1 >= ph {
+                                        break;
+                                    }
+                                    let ly = (gy - sy) as usize;
+                                    let s_off = ly * sw + lx;
+                                    // SAFETY: `s_off + copy_w <= sw * sh <= ms.len_u32`.
+                                    let s_row = unsafe {
+                                        core::slice::from_raw_parts(src_base.add(s_off), copy_w)
+                                    };
+                                    for (i, &c) in s_row.iter().enumerate() {
+                                        row_buf[i * 2] = c;
+                                        row_buf[i * 2 + 1] = c;
+                                    }
+                                    // SAFETY: `px + n2 <= phys_w <= pstride` and `py1 < ph` inside WC VRAM.
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            row_buf.as_ptr(),
+                                            base.add(py0 * pstride + px),
+                                            n2,
+                                        );
+                                        core::ptr::copy_nonoverlapping(
+                                            row_buf.as_ptr(),
+                                            base.add(py1 * pstride + px),
+                                            n2,
+                                        );
+                                    }
+                                }
+                                wc_fence();
+                                self.vram_valid = true;
+                                self.backbuffer_stale = true;
+                                self.comp.frames_composited =
+                                    self.comp.frames_composited.wrapping_add(1);
+                                self.vram_pixels_written = self
+                                    .vram_pixels_written
+                                    .saturating_add((dirty.w as u64) * (dirty.h as u64) * 4);
+                                return;
+                            }
+                        }
+                        // Restore damage if it extended outside the single surface.
+                        self.comp.damage.mark(dirty, self.geom.logical_bounds());
+                    }
+                }
+            }
+        }
+
+        if self.backbuffer_stale {
+            self.comp.damage.mark_all(self.geom.logical_bounds());
+            self.vram_valid = false;
+            self.backbuffer_stale = false;
+        }
         let surfaces = &self.surfaces;
         let dirty = self.comp.composite(|id| {
             surfaces.get(&id).map(|ms| {
@@ -835,7 +1019,7 @@ impl ServerState {
             CAP_SELF_ASPACE,
             fb_cap,
             fb_va,
-            VmPerms::READ | VmPerms::WRITE | VmPerms::UNCACHED,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE,
             ext_pages as u64,
         )
         .is_err()
@@ -915,6 +1099,7 @@ impl ServerState {
         self.fb_va = fb_va;
         self.prev_vram = vec![0u32; (new_geom.logical_w as usize) * (new_geom.logical_h as usize)];
         self.vram_valid = false;
+        self.backbuffer_stale = false;
         let hw_cur = self
             .intel
             .as_ref()
@@ -990,6 +1175,7 @@ impl ServerState {
             (self.internal_geom.logical_w as usize) * (self.internal_geom.logical_h as usize)
         ];
         self.vram_valid = false;
+        self.backbuffer_stale = false;
         let hw_cur = self
             .intel
             .as_ref()
@@ -1386,6 +1572,18 @@ impl ServerState {
                 reply.words[3] = frm as u64;
             }
             WL_OP_CAPTURE_SCREENSHOT => {
+                if msg.words[0] == WL_CAPTURE_COMPOSITOR && msg.words[1] == 0 && self.backbuffer_stale
+                {
+                    let surfaces = &self.surfaces;
+                    self.comp.damage.mark_all(self.geom.logical_bounds());
+                    let _ = self.comp.composite(|id| {
+                        surfaces.get(&id).map(|ms| {
+                            // SAFETY: `ms.va` maps `ms.pages * 4096 >= ms.len_u32 * 4` readable.
+                            unsafe { core::slice::from_raw_parts(ms.va as *const u32, ms.len_u32) }
+                        })
+                    });
+                    self.backbuffer_stale = false;
+                }
                 reply = handle_capture_screenshot(
                     msg.words[0],
                     msg.words[1] as usize,
@@ -1490,7 +1688,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let fb_va = if has_fb && (cfg.hw_present & 4) != 0 {
         let fb_pages = fb_bytes_u64.div_ceil(4096);
         let va = heap::reserve_va_range(fb_pages * 4096);
-        if sys::mmio_map(CAP_SELF_ASPACE, SLOT_FB_MMIO, va, fb_pages).is_ok() {
+        if sys::vm_map(
+            CAP_SELF_ASPACE,
+            SLOT_FB_MMIO,
+            va,
+            VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE,
+            fb_pages,
+        )
+        .is_ok()
+        {
             va
         } else {
             0
@@ -1592,6 +1798,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         comp,
         prev_vram: vec![0u32; logical_pixels],
         vram_valid: false,
+        backbuffer_stale: false,
         vram_pixels_written: 0,
         surfaces: BTreeMap::new(),
         client_wake_notif: None,

@@ -189,6 +189,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     time::init(&boot_info);
     mm::virt::init_guarded_kstack_root();
     mm::pt_protect::init_recursive_roots(boot_info.root_pt_phys);
+    fbcon::remap_wc();
     arch::upgrade_fault_stacks_guarded(0);
     mm::pt_protect::verify_boot_self_test();
     perf::init_current_cpu();
