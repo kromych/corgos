@@ -1,0 +1,210 @@
+//! Stereo PCM ring buffer, linear resampler, and master volume attenuator (`#![forbid(unsafe_code)]`).
+//!
+//! Converts incoming 16-bit mono/stereo PCM at arbitrary sample rates (e.g. Doom's 22,050 Hz
+//! or 44,100 Hz) to native 48,000 Hz stereo `i16` frames with safe default 10% master volume.
+
+use crate::protocol::{AUDIO_OUTPUT_RATE, DEFAULT_VOLUME_PCT};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Ring capacity in stereo frames (`32,768` frames @ 48 kHz = ~682 ms).
+pub const MIXER_RING_FRAMES: usize = 32_768;
+const MIXER_RING_MASK: usize = MIXER_RING_FRAMES - 1;
+
+/// Stereo 48 kHz PCM playback ring with resampling, volume scaling, and click-free underrun fade.
+pub struct PcmPlaybackRing {
+    buf: Vec<[i16; 2]>,
+    head: usize,
+    tail: usize,
+    volume_pct: u32,
+    last_sample: [i16; 2],
+    pub frames_played: u64,
+    pub underruns: u64,
+}
+
+impl PcmPlaybackRing {
+    pub fn new() -> Self {
+        Self {
+            buf: vec![[0, 0]; MIXER_RING_FRAMES],
+            head: 0,
+            tail: 0,
+            volume_pct: DEFAULT_VOLUME_PCT,
+            last_sample: [0, 0],
+            frames_played: 0,
+            underruns: 0,
+        }
+    }
+
+    pub fn volume_pct(&self) -> u32 {
+        self.volume_pct
+    }
+
+    pub fn set_volume_pct(&mut self, pct: u32) {
+        self.volume_pct = pct.min(100);
+    }
+
+    pub fn queued_frames(&self) -> usize {
+        self.tail.wrapping_sub(self.head)
+    }
+
+    pub fn free_frames(&self) -> usize {
+        MIXER_RING_FRAMES.saturating_sub(self.queued_frames() + 1)
+    }
+
+    /// Push little-endian 16-bit PCM bytes (`channels` = 1 or 2, `src_rate` Hz),
+    /// resampling linearly to 48,000 Hz stereo. Returns source byte count accepted.
+    pub fn push_pcm_bytes(&mut self, pcm_le: &[u8], src_rate: u32, channels: u32) -> usize {
+        let ch = if channels == 1 { 1usize } else { 2usize };
+        let frame_bytes = ch * 2;
+        let src_frames = pcm_le.len() / frame_bytes;
+        if src_frames == 0 {
+            return 0;
+        }
+        let rate = src_rate.clamp(4_000, 192_000);
+        let free = self.free_frames();
+        if free == 0 {
+            return 0;
+        }
+
+        let read_frame = |idx: usize| -> [i16; 2] {
+            let off = idx * frame_bytes;
+            let l = i16::from_le_bytes([pcm_le[off], pcm_le[off + 1]]);
+            let r = if ch == 2 {
+                i16::from_le_bytes([pcm_le[off + 2], pcm_le[off + 3]])
+            } else {
+                l
+            };
+            [l, r]
+        };
+
+        if rate == AUDIO_OUTPUT_RATE {
+            let take = src_frames.min(free);
+            for i in 0..take {
+                let s = read_frame(i);
+                self.buf[self.tail & MIXER_RING_MASK] = s;
+                self.tail = self.tail.wrapping_add(1);
+            }
+            return take * frame_bytes;
+        }
+
+        // Fixed-point 16.16 linear resampling (`step = (rate << 16) / 48000`).
+        let step_fp: u64 = ((rate as u64) << 16) / (AUDIO_OUTPUT_RATE as u64);
+        let est_out = ((src_frames as u64) * (AUDIO_OUTPUT_RATE as u64)).div_ceil(rate as u64) as usize;
+        if est_out > free {
+            // Accept only as many source frames as fit within `free`.
+            let max_src = ((free as u64) * (rate as u64) / (AUDIO_OUTPUT_RATE as u64)) as usize;
+            if max_src == 0 {
+                return 0;
+            }
+            return self.push_pcm_bytes(&pcm_le[..max_src * frame_bytes], rate, channels);
+        }
+
+        let limit_fp = (src_frames as u64) << 16;
+        let mut pos_fp: u64 = 0;
+        while pos_fp < limit_fp && self.free_frames() > 0 {
+            let idx = (pos_fp >> 16) as usize;
+            let frac = (pos_fp & 0xFFFF) as i32;
+            let a = read_frame(idx);
+            let b = if idx + 1 < src_frames {
+                read_frame(idx + 1)
+            } else {
+                a
+            };
+            let l = (a[0] as i32) + (((b[0] as i32 - a[0] as i32) * frac) >> 16);
+            let r = (a[1] as i32) + (((b[1] as i32 - a[1] as i32) * frac) >> 16);
+            self.buf[self.tail & MIXER_RING_MASK] = [
+                l.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                r.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ];
+            self.tail = self.tail.wrapping_add(1);
+            pos_fp += step_fp;
+        }
+        src_frames * frame_bytes
+    }
+
+    /// Pop `dst_bytes.len() / 4` stereo 48 kHz frames into a DMA period buffer,
+    /// scaling by `self.volume_pct` (default 10%). Decays to silence on underrun.
+    pub fn drain_to_dma_period(&mut self, dst_bytes: &mut [u8]) {
+        let frames = dst_bytes.len() / 4;
+        let vol = self.volume_pct.min(100) as i32;
+        let mut had_underrun = false;
+        let mut played_any = false;
+
+        for i in 0..frames {
+            let sample = if self.head != self.tail {
+                let raw = self.buf[self.head & MIXER_RING_MASK];
+                self.head = self.head.wrapping_add(1);
+                let l = ((raw[0] as i32) * vol) / 100;
+                let r = ((raw[1] as i32) * vol) / 100;
+                let s = [l as i16, r as i16];
+                self.last_sample = s;
+                played_any = true;
+                self.frames_played = self.frames_played.wrapping_add(1);
+                s
+            } else {
+                if played_any {
+                    had_underrun = true;
+                }
+                // Exponential decay to zero avoids pops when audio stops or underruns.
+                self.last_sample[0] /= 2;
+                self.last_sample[1] /= 2;
+                self.last_sample
+            };
+            let off = i * 4;
+            dst_bytes[off..off + 2].copy_from_slice(&sample[0].to_le_bytes());
+            dst_bytes[off + 2..off + 4].copy_from_slice(&sample[1].to_le_bytes());
+        }
+        if had_underrun {
+            self.underruns = self.underruns.wrapping_add(1);
+        }
+    }
+}
+
+impl Default for PcmPlaybackRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_volume_is_10_percent_and_scales_cleanly() {
+        let mut ring = PcmPlaybackRing::new();
+        assert_eq!(ring.volume_pct(), 10);
+
+        let mut src = Vec::new();
+        for _ in 0..16 {
+            src.extend_from_slice(&20000i16.to_le_bytes());
+            src.extend_from_slice(&(-10000i16).to_le_bytes());
+        }
+        let accepted = ring.push_pcm_bytes(&src, 48_000, 2);
+        assert_eq!(accepted, src.len());
+
+        let mut dma = [0u8; 64];
+        ring.drain_to_dma_period(&mut dma);
+        let l0 = i16::from_le_bytes([dma[0], dma[1]]);
+        let r0 = i16::from_le_bytes([dma[2], dma[3]]);
+        assert_eq!(l0, 2000); // 10% of 20000
+        assert_eq!(r0, -1000); // 10% of -10000
+    }
+
+    #[test]
+    fn test_resample_22050_to_48000_stereo() {
+        let mut ring = PcmPlaybackRing::new();
+        ring.set_volume_pct(100);
+        // 2205 frames @ 22,050 Hz (100 ms) -> ~4800 frames @ 48,000 Hz.
+        let mut src = Vec::with_capacity(2205 * 4);
+        for i in 0..2205i16 {
+            let v = (i % 100) * 100;
+            src.extend_from_slice(&v.to_le_bytes());
+            src.extend_from_slice(&(-v).to_le_bytes());
+        }
+        let accepted = ring.push_pcm_bytes(&src, 22_050, 2);
+        assert_eq!(accepted, src.len());
+        let q = ring.queued_frames();
+        assert!((4750..=4850).contains(&q), "unexpected resampled frame count: {q}");
+    }
+}

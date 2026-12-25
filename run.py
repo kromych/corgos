@@ -59,6 +59,7 @@ SERVERS = [
     "vfsd",
     "posixd",
     "gfxd",
+    "audiod",
 ]
 APPS = [
     "sh",
@@ -108,6 +109,11 @@ APPS = [
     "desktop",
     "screenshot",
     "display",
+    "fetch",
+    "cowsay",
+    "ssh",
+    "volume",
+    "aynid",
 ]
 
 ARCH_CONFIG = {
@@ -343,6 +349,7 @@ def assemble_images(
     max_cpus: int | None = None,
     max_mem_mib: int | None = None,
     console_log: bool = False,
+    doom_wad: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -413,6 +420,10 @@ def assemble_images(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
     stage_hwdata(rootfs)
+    if doom_wad is not None and doom_wad.exists():
+        doom_dir = rootfs / "usr" / "share" / "doom"
+        doom_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(doom_wad, doom_dir / doom_wad.name)
     if rc_cmd is not None:
         (rootfs / "etc" / "rc.sh").write_text(rc_cmd.rstrip() + "\n", encoding="utf-8")
     elif autorun_test:
@@ -420,9 +431,12 @@ def assemble_images(
             "uname\nls /\nls /bin\nposixtest\nstresstest\nperf\nshutdown\n", encoding="utf-8"
         )
 
-    eff_disk_mib = disk_mib if disk_mib is not None else (
-        128 if (bootstrap_dir is not None and bootstrap_dir.exists()) else 16
-    )
+    default_mib = 16
+    if bootstrap_dir is not None and bootstrap_dir.exists():
+        default_mib = max(default_mib, 128)
+    if doom_wad is not None and doom_wad.exists():
+        default_mib = max(default_mib, 64)
+    eff_disk_mib = disk_mib if disk_mib is not None else default_mib
     if not (reuse_disk and disk_img.exists()):
         mkext2.build_ext2_image(rootfs, disk_img, size_mib=eff_disk_mib)
 
@@ -474,6 +488,8 @@ def run_qemu(
     max_cpus: int | None = None,
     max_mem_mib: int | None = None,
     console_log: bool = False,
+    audio: bool = False,
+    doom_wad: Path | None = None,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -492,6 +508,7 @@ def run_qemu(
         max_cpus=max_cpus,
         max_mem_mib=max_mem_mib,
         console_log=console_log,
+        doom_wad=doom_wad,
     )
 
     remote_kvm = kvm_host is not None
@@ -614,6 +631,17 @@ def run_qemu(
                 f"usb-net,bus=xhci.0,netdev={usb_net_id}",
             ]
 
+    audio_args: list[str] = []
+    if audio:
+        audio_args = [
+            "-audiodev",
+            "none,id=snd0",
+            "-device",
+            "intel-hda",
+            "-device",
+            "hda-duplex,audiodev=snd0",
+        ]
+
     qemu_cmd = [
         f"qemu-system-{arch}",
         "-nodefaults",
@@ -638,6 +666,7 @@ def run_qemu(
         *blk_args,
         *net_args,
         *usb_args,
+        *audio_args,
         "-nographic",
     ]
     if remote_kvm:
@@ -755,6 +784,8 @@ def main() -> int:
     parser.add_argument("--panic-reboot", action="store_true", help="Reboot via hardware reset on kernel panic instead of exiting QEMU")
     parser.add_argument("--test-resilience", action="store_true", help="Run automated live daemon-crash + kernel-panic reboot resilience test")
     parser.add_argument("--console-log", action="store_true", help="Mirror kernel/daemon logs to hardware console in addition to the dmesg ring")
+    parser.add_argument("--audio", action="store_true", help="Attach QEMU Intel HDA audio device (-device intel-hda -device hda-duplex)")
+    parser.add_argument("--doom-wad", type=Path, default=None, help="Stage an IWAD file into /usr/share/doom/ on the rootfs image")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
 
@@ -800,6 +831,8 @@ def main() -> int:
         max_cpus=args.max_cpus,
         max_mem_mib=args.max_mem_mib,
         console_log=args.console_log,
+        audio=args.audio,
+        doom_wad=args.doom_wad,
     )
 
 

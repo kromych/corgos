@@ -24,6 +24,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "aynid_engine"
+version = "1.0.0"
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -167,7 +171,9 @@ dependencies = [
 name = "corgos_apps"
 version = "0.1.0"
 dependencies = [
+ "aynid_engine",
  "corgos_abi",
+ "corgos_audio",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",
@@ -176,6 +182,10 @@ dependencies = [
  "libcorgo",
  "libposix",
 ]
+
+[[package]]
+name = "corgos_audio"
+version = "0.1.0"
 
 [[package]]
 name = "corgos_elf_posix"
@@ -259,6 +269,7 @@ name = "corgos_servers"
 version = "0.1.0"
 dependencies = [
  "corgos_abi",
+ "corgos_audio",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",

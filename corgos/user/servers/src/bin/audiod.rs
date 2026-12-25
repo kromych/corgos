@@ -1,0 +1,882 @@
+//! Userspace Intel High Definition Audio (HDA / Azalia) driver and mixer daemon (`audiod`).
+//!
+//! Drives Intel HDA controllers (Sunrise Point-LP `8086:9d71` on XPS 13 9370, Gemini Lake
+//! `8086:3198` on GPD MicroPC, and QEMU `intel-hda`/`hda-duplex` `8086:2668`/`8086:293e`)
+//! using CORB/RIRB verb rings (with Immediate Command fallback), dynamic codec widget graph
+//! routing (analog Speaker + Headphone + LineOut), and a 4-period 48 kHz 16-bit stereo DMA
+//! BDL output stream serviced via `SYS_EVENT_WAIT` on hardware IOC interrupts.
+//!
+//! Defaults strictly to 10% master output volume (`DEFAULT_VOLUME_PCT = 10`) on boot.
+//! Falls back to a virtual software sink when no HDA PCIe controller is present.
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
+use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::vm::{VmPerms, PAGE_SIZE};
+use corgos_audio::hda::*;
+use corgos_audio::mixer::PcmPlaybackRing;
+use corgos_audio::protocol::*;
+use corgos_servers::{
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP,
+};
+use libcorgo::{heap, sys, uprintln};
+
+const BDL_PERIODS: usize = 4;
+const PERIOD_BYTES: usize = 4096; // 1024 stereo 16-bit frames @ 48 kHz (~21.3 ms)
+const RING_DMA_BYTES: usize = BDL_PERIODS * PERIOD_BYTES;
+const STREAM_TAG: u8 = 1;
+
+struct HdaHw {
+    mmio_va: u64,
+    vendor_id: u16,
+    device_id: u16,
+    iss: usize,
+    oss: usize,
+    out_sd_idx: usize,
+    // CORB / RIRB DMA
+    corb_va: u64,
+    rirb_va: u64,
+    corb_entries: usize,
+    rirb_entries: usize,
+    corb_wp: u16,
+    rirb_rp: u16,
+    use_immediate: bool,
+    // Output stream BDL + 4 x 4 KiB DMA period buffers
+    pcm_dma_va: u64,
+    last_filled_period: usize,
+    codec_addr: u8,
+    codec_vendor: u32,
+    paths: Vec<HdaOutputPath>,
+    stream_running: bool,
+    irq_count: u64,
+}
+
+impl HdaHw {
+    #[inline]
+    fn r8(&self, off: usize) -> u8 {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; all offsets are < 4096.
+        unsafe { read_volatile((self.mmio_va as usize + off) as *const u8) }
+    }
+
+    #[inline]
+    fn w8(&self, off: usize, v: u8) {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; all offsets are < 4096.
+        unsafe { write_volatile((self.mmio_va as usize + off) as *mut u8, v) }
+    }
+
+    #[inline]
+    fn r16(&self, off: usize) -> u16 {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; `off` is 2-byte aligned.
+        unsafe { read_volatile((self.mmio_va as usize + off) as *const u16) }
+    }
+
+    #[inline]
+    fn w16(&self, off: usize, v: u16) {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; `off` is 2-byte aligned.
+        unsafe { write_volatile((self.mmio_va as usize + off) as *mut u16, v) }
+    }
+
+    #[inline]
+    fn r32(&self, off: usize) -> u32 {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; `off` is 4-byte aligned.
+        unsafe { read_volatile((self.mmio_va as usize + off) as *const u32) }
+    }
+
+    #[inline]
+    fn w32(&self, off: usize, v: u32) {
+        // SAFETY: `self.mmio_va` maps 16 KiB of Intel HDA Device MMIO; `off` is 4-byte aligned.
+        unsafe { write_volatile((self.mmio_va as usize + off) as *mut u32, v) }
+    }
+
+    fn init(mmio_va: u64, vendor_id: u16, device_id: u16) -> Option<Self> {
+        let mut hw = Self {
+            mmio_va,
+            vendor_id,
+            device_id,
+            iss: 0,
+            oss: 0,
+            out_sd_idx: 0,
+            corb_va: 0,
+            rirb_va: 0,
+            corb_entries: 256,
+            rirb_entries: 256,
+            corb_wp: 0,
+            rirb_rp: 0,
+            use_immediate: false,
+            pcm_dma_va: 0,
+            last_filled_period: BDL_PERIODS - 1,
+            codec_addr: 0,
+            codec_vendor: 0,
+            paths: Vec::new(),
+            stream_running: false,
+            irq_count: 0,
+        };
+
+        let gcap = hw.r16(HDA_REG_GCAP);
+        let (iss, oss, _bss, _ok64) = decode_gcap(gcap);
+        if oss == 0 {
+            uprintln!("[audiod] HDA GCAP={gcap:#06x} reports 0 output streams");
+            return None;
+        }
+        hw.iss = iss;
+        hw.oss = oss;
+        hw.out_sd_idx = iss;
+
+        // 1. Controller global reset (`GCTL.CRST`: 0 -> 1).
+        hw.w32(HDA_REG_INTCTL, 0);
+        hw.w32(HDA_REG_GCTL, 0);
+        for _ in 0..50 {
+            if (hw.r32(HDA_REG_GCTL) & GCTL_CRST) == 0 {
+                break;
+            }
+            sys::thread_sleep_ns(1_000_000);
+        }
+        hw.w32(HDA_REG_GCTL, GCTL_CRST);
+        let mut up = false;
+        for _ in 0..100 {
+            if (hw.r32(HDA_REG_GCTL) & GCTL_CRST) != 0 {
+                up = true;
+                break;
+            }
+            sys::thread_sleep_ns(1_000_000);
+        }
+        if !up {
+            uprintln!("[audiod] HDA controller failed to exit reset");
+            return None;
+        }
+        // Wait for codecs on the HDA link to finish frame sync and report in STATESTS.
+        sys::thread_sleep_ns(5_000_000);
+        let statests = hw.r16(HDA_REG_STATESTS);
+        hw.w16(HDA_REG_STATESTS, statests);
+        if (statests & 0x7FFF) == 0 {
+            uprintln!("[audiod] HDA controller online (GCAP={gcap:#06x}) but STATESTS=0 (no codecs)");
+            return None;
+        }
+
+        // 2. Allocate 1 DMA page for CORB (offset 0) + RIRB (offset 2048).
+        let (cr_cap, cr_phys) = sys::dma_alloc(1).ok()?;
+        let cr_va = heap::reserve_va_range(PAGE_SIZE as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            cr_cap,
+            cr_va,
+            VmPerms::READ | VmPerms::WRITE,
+            1,
+        )
+        .ok()?;
+        hw.corb_va = cr_va;
+        hw.rirb_va = cr_va + 2048;
+        hw.init_corb_rirb(cr_phys, cr_phys + 2048);
+
+        // 3. Probe codecs in STATESTS to locate an analog Speaker/HP/LineOut route.
+        let mut best_codec: Option<(u8, u32, Vec<HdaOutputPath>)> = None;
+        for codec in 0..15u8 {
+            if (statests & (1u16 << codec)) == 0 {
+                continue;
+            }
+            let Some(vid) = hw.verb(codec, 0, VERB_GET_PARAM, PARAM_VENDOR_ID as u8) else {
+                continue;
+            };
+            if vid == 0 || vid == 0xFFFF_FFFF {
+                continue;
+            }
+            let routes = hw.probe_codec_routes(codec);
+            uprintln!(
+                "[audiod] HDA codec #{codec} vendor={vid:#010x}: discovered {} analog output path(s)",
+                routes.len()
+            );
+            if !routes.is_empty() && best_codec.is_none() {
+                best_codec = Some((codec, vid, routes));
+            }
+        }
+
+        let (codec_addr, codec_vendor, paths) = best_codec?;
+        hw.codec_addr = codec_addr;
+        hw.codec_vendor = codec_vendor;
+        hw.paths = paths;
+
+        // 4. Configure codec routes with safe 10% default night-time volume.
+        hw.configure_routes(DEFAULT_VOLUME_PCT);
+
+        // 5. Allocate BDL (1 page) + 4 x 4 KiB output DMA buffers (4 contiguous pages).
+        let (bdl_cap, bdl_phys) = sys::dma_alloc(1).ok()?;
+        let bdl_va = heap::reserve_va_range(PAGE_SIZE as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            bdl_cap,
+            bdl_va,
+            VmPerms::READ | VmPerms::WRITE,
+            1,
+        )
+        .ok()?;
+
+        let (pcm_cap, pcm_phys) = sys::dma_alloc(BDL_PERIODS).ok()?;
+        let pcm_va = heap::reserve_va_range(RING_DMA_BYTES as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            pcm_cap,
+            pcm_va,
+            VmPerms::READ | VmPerms::WRITE,
+            BDL_PERIODS as u64,
+        )
+        .ok()?;
+        hw.pcm_dma_va = pcm_va;
+
+        let bdl = build_bdl_ring(pcm_phys, PERIOD_BYTES as u32, BDL_PERIODS);
+        for (i, entry) in bdl.iter().enumerate() {
+            // SAFETY: `bdl_va` maps a freshly allocated 4 KiB DMA page; `i < 4` fits well within 4096 bytes.
+            unsafe {
+                write_volatile((bdl_va as *mut HdaBdlEntry).add(i), *entry);
+            }
+        }
+
+        hw.start_output_stream(bdl_phys);
+        Some(hw)
+    }
+
+    fn init_corb_rirb(&mut self, corb_phys: u64, rirb_phys: u64) {
+        self.w8(HDA_REG_CORBCTL, 0);
+        self.w8(HDA_REG_RIRBCTL, 0);
+        for _ in 0..20 {
+            if (self.r8(HDA_REG_CORBCTL) & CORBCTL_RUN) == 0
+                && (self.r8(HDA_REG_RIRBCTL) & RIRBCTL_DMAEN) == 0
+            {
+                break;
+            }
+            sys::thread_sleep_ns(200_000);
+        }
+
+        // Choose largest supported CORB size (256 -> 16 -> 2).
+        let csz = self.r8(HDA_REG_CORBSIZE);
+        let (c_sel, c_len) = if (csz & 0x40) != 0 {
+            (0x02, 256)
+        } else if (csz & 0x20) != 0 {
+            (0x01, 16)
+        } else {
+            (0x00, 2)
+        };
+        self.w8(HDA_REG_CORBSIZE, (csz & 0xFC) | c_sel);
+        self.corb_entries = c_len;
+        self.w32(HDA_REG_CORBLBASE, corb_phys as u32);
+        self.w32(HDA_REG_CORBUBASE, (corb_phys >> 32) as u32);
+        self.w16(HDA_REG_CORBRP, CORBRP_RST);
+        for _ in 0..50 {
+            if (self.r16(HDA_REG_CORBRP) & CORBRP_RST) != 0 {
+                break;
+            }
+            sys::thread_sleep_ns(100_000);
+        }
+        self.w16(HDA_REG_CORBRP, 0);
+        for _ in 0..50 {
+            if (self.r16(HDA_REG_CORBRP) & CORBRP_RST) == 0 {
+                break;
+            }
+            sys::thread_sleep_ns(100_000);
+        }
+        self.w16(HDA_REG_CORBWP, 0);
+        self.corb_wp = 0;
+
+        // Choose largest supported RIRB size (256 -> 16 -> 2).
+        let rsz = self.r8(HDA_REG_RIRBSIZE);
+        let (r_sel, r_len) = if (rsz & 0x40) != 0 {
+            (0x02, 256)
+        } else if (rsz & 0x20) != 0 {
+            (0x01, 16)
+        } else {
+            (0x00, 2)
+        };
+        self.w8(HDA_REG_RIRBSIZE, (rsz & 0xFC) | r_sel);
+        self.rirb_entries = r_len;
+        self.w32(HDA_REG_RIRBLBASE, rirb_phys as u32);
+        self.w32(HDA_REG_RIRBUBASE, (rirb_phys >> 32) as u32);
+        self.w16(HDA_REG_RIRBWP, RIRBWP_RST);
+        self.w16(HDA_REG_RINTCNT, 1);
+        self.rirb_rp = 0;
+
+        self.w8(HDA_REG_CORBCTL, CORBCTL_RUN);
+        self.w8(HDA_REG_RIRBCTL, RIRBCTL_DMAEN);
+    }
+
+    fn send_raw_verb_immediate(&self, verb: u32) -> Option<u32> {
+        for _ in 0..200 {
+            if (self.r16(HDA_REG_ICIS) & ICIS_ICB) == 0 {
+                break;
+            }
+            sys::thread_sleep_ns(50_000);
+        }
+        self.w16(HDA_REG_ICIS, ICIS_IRV);
+        self.w32(HDA_REG_ICOI, verb);
+        self.w16(HDA_REG_ICIS, ICIS_ICB);
+        for _ in 0..200 {
+            let st = self.r16(HDA_REG_ICIS);
+            if (st & ICIS_ICB) == 0 && (st & ICIS_IRV) != 0 {
+                let resp = self.r32(HDA_REG_ICII);
+                self.w16(HDA_REG_ICIS, ICIS_IRV);
+                return Some(resp);
+            }
+            sys::thread_sleep_ns(50_000);
+        }
+        None
+    }
+
+    fn send_raw_verb(&mut self, verb: u32) -> Option<u32> {
+        if self.use_immediate {
+            return self.send_raw_verb_immediate(verb);
+        }
+        let next_wp = ((self.corb_wp as usize + 1) % self.corb_entries) as u16;
+        // SAFETY: `self.corb_va` maps a DMA buffer of `self.corb_entries` 32-bit slots.
+        unsafe {
+            write_volatile((self.corb_va as *mut u32).add(next_wp as usize), verb);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.corb_wp = next_wp;
+        self.w16(HDA_REG_CORBWP, next_wp);
+
+        for _ in 0..200 {
+            let wp = (self.r16(HDA_REG_RIRBWP) as usize) % self.rirb_entries;
+            while (self.rirb_rp as usize) != wp {
+                let next_rp = ((self.rirb_rp as usize + 1) % self.rirb_entries) as u16;
+                self.rirb_rp = next_rp;
+                // SAFETY: `self.rirb_va` maps `self.rirb_entries` 8-byte `(resp, resp_ex)` entries.
+                let (resp, resp_ex) = unsafe {
+                    let base = (self.rirb_va as *const u32).add((next_rp as usize) * 2);
+                    (read_volatile(base), read_volatile(base.add(1)))
+                };
+                if (resp_ex & 0x10) == 0 {
+                    // Solicited response
+                    return Some(resp);
+                }
+            }
+            sys::thread_sleep_ns(50_000);
+        }
+        // Fall back to Immediate Command Interface if CORB/RIRB DMA did not advance.
+        if let Some(resp) = self.send_raw_verb_immediate(verb) {
+            self.use_immediate = true;
+            return Some(resp);
+        }
+        None
+    }
+
+    fn verb(&mut self, codec: u8, nid: u8, verb_id: u32, payload: u8) -> Option<u32> {
+        self.send_raw_verb(hda_verb12(codec, nid, verb_id, payload))
+    }
+
+    fn verb4(&mut self, codec: u8, nid: u8, verb_id_hi: u32, payload: u16) -> Option<u32> {
+        self.send_raw_verb(hda_verb4(codec, nid, verb_id_hi, payload))
+    }
+
+    fn probe_codec_routes(&mut self, codec: u8) -> Vec<HdaOutputPath> {
+        let Some(root_sub) = self.verb(codec, 0, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8) else {
+            return Vec::new();
+        };
+        let fg_start = ((root_sub >> 16) & 0xFF) as u8;
+        let fg_count = (root_sub & 0xFF) as u8;
+        for fg_idx in 0..fg_count {
+            let fg_nid = fg_start.wrapping_add(fg_idx);
+            let fgt = self
+                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_FUNC_GROUP_TYPE as u8)
+                .unwrap_or(0);
+            if (fgt & 0xFF) as u8 != FGT_AUDIO_FUNCTION_GROUP {
+                continue;
+            }
+            // Power on AFG (D0).
+            let _ = self.verb(codec, fg_nid, VERB_SET_POWER_STATE, 0x00);
+            sys::thread_sleep_ns(2_000_000);
+
+            let afg_out_amp = self
+                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)
+                .unwrap_or(0);
+            let sub = self
+                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8)
+                .unwrap_or(0);
+            let w_start = ((sub >> 16) & 0xFF) as u8;
+            let w_count = (sub & 0xFF) as u8;
+
+            let mut widgets = Vec::with_capacity(w_count as usize);
+            for i in 0..w_count {
+                let nid = w_start.wrapping_add(i);
+                let wcap = self
+                    .verb(codec, nid, VERB_GET_PARAM, PARAM_AUDIO_WIDGET_CAP as u8)
+                    .unwrap_or(0);
+                let wtype = ((wcap >> 20) & 0x0F) as u8;
+                let pin_caps = if wtype == WTYPE_PIN {
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_PIN_CAPS as u8)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let config_default = if wtype == WTYPE_PIN {
+                    self.verb(codec, nid, VERB_GET_CONFIG_DEFAULT, 0).unwrap_or(0)
+                } else {
+                    0
+                };
+                let out_amp_cap = if (wcap & (1 << 2)) != 0 {
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let in_amp_cap = if (wcap & (1 << 1)) != 0 {
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_IN_AMP_CAP as u8)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut conn_list = Vec::new();
+                if (wcap & (1 << 8)) != 0 {
+                    let cl_len_raw = self
+                        .verb(codec, nid, VERB_GET_PARAM, PARAM_CONN_LIST_LEN as u8)
+                        .unwrap_or(0);
+                    let long_form = (cl_len_raw & 0x80) != 0;
+                    let cl_len = (cl_len_raw & 0x7F) as usize;
+                    if !long_form {
+                        let mut off = 0usize;
+                        while off < cl_len {
+                            let raw = self
+                                .verb(codec, nid, VERB_GET_CONN_LIST, off as u8)
+                                .unwrap_or(0);
+                            decode_conn_list_short(raw, cl_len - off, &mut conn_list);
+                            off += 4;
+                        }
+                    } else {
+                        let mut off = 0usize;
+                        while off < cl_len {
+                            let raw = self
+                                .verb(codec, nid, VERB_GET_CONN_LIST, off as u8)
+                                .unwrap_or(0);
+                            for k in 0..2 {
+                                if off + k < cl_len {
+                                    let nid16 = ((raw >> (k * 16)) & 0xFFFF) as u16;
+                                    if nid16 != 0 && nid16 < 256 {
+                                        conn_list.push(nid16 as u8);
+                                    }
+                                }
+                            }
+                            off += 2;
+                        }
+                    }
+                }
+                widgets.push(HdaWidgetInfo {
+                    nid,
+                    wtype,
+                    wcap,
+                    pin_caps,
+                    config_default,
+                    out_amp_cap,
+                    in_amp_cap,
+                    conn_list,
+                });
+            }
+            let paths = find_output_paths(&widgets, afg_out_amp);
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+        Vec::new()
+    }
+
+    fn configure_routes(&mut self, volume_pct: u32) {
+        let codec = self.codec_addr;
+        let paths = self.paths.clone();
+        for p in &paths {
+            let _ = self.verb(codec, p.dac_nid, VERB_SET_POWER_STATE, 0x00);
+            let _ = self.verb(codec, p.pin_nid, VERB_SET_POWER_STATE, 0x00);
+            let _ = self.verb4(
+                codec,
+                p.dac_nid,
+                VERB_SET_STREAM_FORMAT,
+                HDA_FMT_48KHZ_16BIT_STEREO,
+            );
+            let _ = self.verb(
+                codec,
+                p.dac_nid,
+                VERB_SET_CONV_STREAM_CHAN,
+                STREAM_TAG << 4,
+            );
+
+            for &(hop_nid, conn_idx) in &p.hops {
+                let _ = self.verb(codec, hop_nid, VERB_SET_POWER_STATE, 0x00);
+                let _ = self.verb(codec, hop_nid, VERB_SET_CONN_SELECT, conn_idx);
+                // Unmute input amp on mixer/selector hops.
+                let _ = self.send_raw_verb(hda_amp_verb(
+                    codec, hop_nid, false, true, conn_idx, false, 0,
+                ));
+                let _ = self.send_raw_verb(hda_amp_verb(
+                    codec, hop_nid, true, false, 0, false, 0,
+                ));
+            }
+
+            let (dac_mute, dac_gain) = compute_hw_amp_gain(p.dac_out_amp_cap, volume_pct);
+            let _ = self.send_raw_verb(hda_amp_verb(
+                codec, p.dac_nid, true, false, 0, dac_mute, dac_gain,
+            ));
+
+            let (pin_mute, pin_gain) = compute_hw_amp_gain(p.pin_out_amp_cap, volume_pct);
+            let _ = self.send_raw_verb(hda_amp_verb(
+                codec, p.pin_nid, true, false, 0, pin_mute, pin_gain,
+            ));
+
+            let pin_ctrl = 0x40u8 | if p.pin_hp_drive { 0x80 } else { 0 };
+            let _ = self.verb(codec, p.pin_nid, VERB_SET_PIN_WIDGET_CTRL, pin_ctrl);
+            if p.pin_has_eapd {
+                let _ = self.verb(codec, p.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
+            }
+        }
+    }
+
+    fn apply_volume(&mut self, volume_pct: u32) {
+        let codec = self.codec_addr;
+        let paths = self.paths.clone();
+        for p in &paths {
+            let (dac_mute, dac_gain) = compute_hw_amp_gain(p.dac_out_amp_cap, volume_pct);
+            let _ = self.send_raw_verb(hda_amp_verb(
+                codec, p.dac_nid, true, false, 0, dac_mute, dac_gain,
+            ));
+            let (pin_mute, pin_gain) = compute_hw_amp_gain(p.pin_out_amp_cap, volume_pct);
+            let _ = self.send_raw_verb(hda_amp_verb(
+                codec, p.pin_nid, true, false, 0, pin_mute, pin_gain,
+            ));
+        }
+    }
+
+    fn start_output_stream(&mut self, bdl_phys: u64) {
+        let base = hda_sd_base(self.out_sd_idx);
+        // Reset stream descriptor.
+        self.w32(base + HDA_SD_CTL, 0);
+        for _ in 0..50 {
+            if (self.r32(base + HDA_SD_CTL) & SD_CTL_RUN) == 0 {
+                break;
+            }
+            sys::thread_sleep_ns(100_000);
+        }
+        self.w32(base + HDA_SD_CTL, SD_CTL_SRST);
+        for _ in 0..50 {
+            if (self.r32(base + HDA_SD_CTL) & SD_CTL_SRST) != 0 {
+                break;
+            }
+            sys::thread_sleep_ns(100_000);
+        }
+        self.w32(base + HDA_SD_CTL, 0);
+        for _ in 0..50 {
+            if (self.r32(base + HDA_SD_CTL) & SD_CTL_SRST) == 0 {
+                break;
+            }
+            sys::thread_sleep_ns(100_000);
+        }
+
+        // Clear stream status flags and program cyclic BDL parameters.
+        self.w8(base + HDA_SD_STS, SD_STS_BCIS | SD_STS_FIFOE | SD_STS_DESE);
+        self.w32(base + HDA_SD_CBL, RING_DMA_BYTES as u32);
+        self.w16(base + HDA_SD_LVI, (BDL_PERIODS - 1) as u16);
+        self.w16(base + HDA_SD_FMT, HDA_FMT_48KHZ_16BIT_STEREO);
+        self.w32(base + HDA_SD_BDPL, bdl_phys as u32);
+        self.w32(base + HDA_SD_BDPU, (bdl_phys >> 32) as u32);
+
+        // Enable controller global + output stream interrupts.
+        let int_mask = INTCTL_GIE | INTCTL_CIE | (1u32 << self.out_sd_idx);
+        self.w32(HDA_REG_INTCTL, int_mask);
+
+        // Start DMA output stream (tag = 1 in bits 23:20).
+        let ctl = SD_CTL_RUN
+            | SD_CTL_IOCE
+            | SD_CTL_FEIE
+            | SD_CTL_DEIE
+            | ((STREAM_TAG as u32) << 20);
+        self.w32(base + HDA_SD_CTL, ctl);
+        self.stream_running = true;
+    }
+
+    fn refill_completed_periods(&mut self, ring: &mut PcmPlaybackRing) {
+        if !self.stream_running {
+            return;
+        }
+        let base = hda_sd_base(self.out_sd_idx);
+        let sts = self.r8(base + HDA_SD_STS);
+        if (sts & (SD_STS_BCIS | SD_STS_FIFOE | SD_STS_DESE)) != 0 {
+            self.w8(base + HDA_SD_STS, sts & (SD_STS_BCIS | SD_STS_FIFOE | SD_STS_DESE));
+        }
+        let rirb_sts = self.r8(HDA_REG_RIRBSTS);
+        if (rirb_sts & RIRBSTS_RINTFL) != 0 {
+            self.w8(HDA_REG_RIRBSTS, rirb_sts);
+        }
+
+        let lpib = (self.r32(base + HDA_SD_LPIB) as usize) % RING_DMA_BYTES;
+        let cur_period = lpib / PERIOD_BYTES;
+        let mut guard = 0usize;
+        while ((self.last_filled_period + 1) % BDL_PERIODS) != cur_period && guard < BDL_PERIODS {
+            let p = (self.last_filled_period + 1) % BDL_PERIODS;
+            // SAFETY: `self.pcm_dma_va` maps `BDL_PERIODS * PERIOD_BYTES` RW DMA bytes exclusively in `audiod`.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (self.pcm_dma_va as usize + p * PERIOD_BYTES) as *mut u8,
+                    PERIOD_BYTES,
+                )
+            };
+            ring.drain_to_dma_period(dst);
+            self.last_filled_period = p;
+            guard += 1;
+        }
+    }
+}
+
+fn format_proc_audio(hw: Option<&HdaHw>, ring: &PcmPlaybackRing) -> String {
+    match hw {
+        Some(h) => {
+            let mut routes_str = String::new();
+            for p in &h.paths {
+                let kind = match p.pin_device {
+                    PIN_DEV_SPEAKER => "speaker",
+                    PIN_DEV_HP_OUT => "headphone",
+                    PIN_DEV_LINE_OUT => "lineout",
+                    _ => "analog",
+                };
+                if !routes_str.is_empty() {
+                    routes_str.push_str(", ");
+                }
+                routes_str.push_str(&format!("{kind}(dac={:#x}->pin={:#x})", p.dac_nid, p.pin_nid));
+            }
+            format!(
+                "driver: intel_hda\npci: {:04x}:{:04x}\ncodec: #{} vendor={:#010x}\nroutes: {}\nstreams: iss={} oss={} active_out_sd={}\nformat: {}Hz 16bit {}ch\nvolume: {}%\nrunning: {}\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\nirqs: {}\n",
+                h.vendor_id,
+                h.device_id,
+                h.codec_addr,
+                h.codec_vendor,
+                routes_str,
+                h.iss,
+                h.oss,
+                h.out_sd_idx,
+                AUDIO_OUTPUT_RATE,
+                AUDIO_OUTPUT_CHANNELS,
+                ring.volume_pct(),
+                if h.stream_running { "yes" } else { "no" },
+                ring.queued_frames(),
+                ring.frames_played,
+                ring.underruns,
+                h.irq_count,
+            )
+        }
+        None => format!(
+            "driver: virtual\nformat: {}Hz 16bit {}ch\nvolume: {}%\nrunning: yes\nqueued_frames: {}\nframes_played: {}\nunderruns: {}\n",
+            AUDIO_OUTPUT_RATE,
+            AUDIO_OUTPUT_CHANNELS,
+            ring.volume_pct(),
+            ring.queued_frames(),
+            ring.frames_played,
+            ring.underruns,
+        ),
+    }
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn _start(arg0: u64) -> ! {
+    let cfg = read_boot_config(arg0);
+    let _ = sys::thread_set_affinity(cfg.target_cpu);
+
+    let mut ring = PcmPlaybackRing::new();
+    let scratch_va = heap::reserve_va_range(AUDIO_MAX_IPC_BYTES as u64);
+
+    let mut hw: Option<HdaHw> = None;
+    let mut irq_notif: CapId = 0;
+
+    if (cfg.hw_present & 1) != 0 && cfg.bar_phys != 0 {
+        let mmio_pages = (cfg.bar_size.max(16384) as usize).div_ceil(PAGE_SIZE) as u64;
+        let mmio_va = heap::reserve_va_range(mmio_pages * PAGE_SIZE as u64);
+        if sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, mmio_va, mmio_pages).is_ok() {
+            let vid = (cfg.device_cfg_off & 0xFFFF) as u16;
+            let did = (cfg.device_cfg_off >> 16) as u16;
+            if let Ok(n) = sys::cap_create(CapKind::Notification, 0, 0, 0) {
+                if sys::irq_bind(SLOT_HW_IRQ, n, 1, cfg.target_cpu).is_ok() {
+                    irq_notif = n;
+                }
+            }
+            hw = HdaHw::init(mmio_va, vid, did);
+            if let Some(ref h) = hw {
+                uprintln!(
+                    "[audiod] Intel HDA ({:04x}:{:04x}) codec={} online on CPU {} (irq={}, 48kHz 16-bit stereo, volume={}%)",
+                    h.vendor_id,
+                    h.device_id,
+                    h.codec_addr,
+                    cfg.target_cpu,
+                    cfg.irq_num,
+                    ring.volume_pct()
+                );
+            }
+        }
+    }
+
+    if hw.is_none() {
+        uprintln!(
+            "[audiod] virtual audio sink online on CPU {} (48kHz 16-bit stereo, volume={}%)",
+            cfg.target_cpu,
+            ring.volume_pct()
+        );
+    }
+
+    signal_daemon_ready();
+
+    let mut last_virtual_ns = sys::clock_ns();
+    let mut virtual_sink_buf = [0u8; PERIOD_BYTES];
+
+    loop {
+        let mut wait_items = [
+            EventWaitItem {
+                cap: SLOT_SVC_EP,
+                kind: 1,
+                user_data: 1,
+                triggered_badge: 0,
+            },
+            EventWaitItem {
+                cap: irq_notif,
+                kind: 0,
+                user_data: 2,
+                triggered_badge: 0,
+            },
+        ];
+        let wait_count = if irq_notif != 0 { 2 } else { 1 };
+        // When audio is queued, keep a 20 ms fallback wake for virtual sink or coalesced IRQs;
+        // when idle with no queued audio, block indefinitely with zero CPU usage.
+        let timeout_ns = if ring.queued_frames() > 0 {
+            20_000_000
+        } else {
+            0
+        };
+        let _ = sys::event_wait(&mut wait_items[..wait_count], timeout_ns);
+
+        if wait_count == 2 && wait_items[1].triggered_badge != 0 {
+            if let Some(ref mut h) = hw {
+                h.irq_count = h.irq_count.saturating_add(1);
+                h.refill_completed_periods(&mut ring);
+            }
+            let _ = sys::irq_ack(SLOT_HW_IRQ);
+        } else if let Some(ref mut h) = hw {
+            if ring.queued_frames() > 0 {
+                h.refill_completed_periods(&mut ring);
+            }
+        } else if ring.queued_frames() > 0 {
+            let now = sys::clock_ns();
+            let elapsed_ns = now.saturating_sub(last_virtual_ns);
+            let due_frames = ((elapsed_ns as u128 * AUDIO_OUTPUT_RATE as u128) / 1_000_000_000) as usize;
+            if due_frames >= 256 {
+                last_virtual_ns = now;
+                let mut rem = due_frames.min(4096);
+                while rem > 0 {
+                    let take = rem.min(PERIOD_BYTES / 4);
+                    ring.drain_to_dma_period(&mut virtual_sink_buf[..take * 4]);
+                    rem -= take;
+                }
+            }
+        } else {
+            last_virtual_ns = sys::clock_ns();
+        }
+
+        if wait_items[0].triggered_badge != 0 {
+            let batch = (wait_items[0].triggered_badge as usize).clamp(1, 16);
+            for _ in 0..batch {
+                let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
+                    break;
+                };
+                let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                let mut rep = IpcMsg::default();
+                match msg.tag {
+                    AUDIO_OP_GET_INFO => {
+                        let info = AudioInfo {
+                            hw_present: hw.is_some(),
+                            stream_running: hw.as_ref().is_none_or(|h| h.stream_running),
+                            sample_rate: AUDIO_OUTPUT_RATE,
+                            channels: AUDIO_OUTPUT_CHANNELS,
+                            volume_pct: ring.volume_pct(),
+                            queued_frames: ring.queued_frames() as u32,
+                            frames_played: ring.frames_played,
+                            underruns: ring.underruns,
+                            irq_count: hw.as_ref().map_or(0, |h| h.irq_count),
+                        };
+                        rep.words = info.pack_words();
+                    }
+                    AUDIO_OP_SET_VOLUME => {
+                        let vol = (msg.words[0] as u32).min(100);
+                        ring.set_volume_pct(vol);
+                        if let Some(ref mut h) = hw {
+                            h.apply_volume(vol);
+                        }
+                        rep.words[0] = vol as u64;
+                    }
+                    AUDIO_OP_GET_QUEUED => {
+                        rep.words[0] = ring.queued_frames() as u64;
+                        rep.words[1] = ring.free_frames() as u64;
+                    }
+                    AUDIO_OP_WRITE_PCM => {
+                        let byte_len = (msg.words[0] as usize).min(AUDIO_MAX_IPC_BYTES);
+                        let src_rate = if msg.words[1] == 0 {
+                            AUDIO_OUTPUT_RATE
+                        } else {
+                            msg.words[1] as u32
+                        };
+                        let channels = if msg.words[2] == 0 {
+                            AUDIO_OUTPUT_CHANNELS
+                        } else {
+                            msg.words[2] as u32
+                        };
+                        let mut accepted = 0usize;
+                        if shm0 != 0 && byte_len > 0 {
+                            let pages = byte_len.div_ceil(PAGE_SIZE) as u64;
+                            if sys::vm_map(CAP_SELF_ASPACE, shm0, scratch_va, VmPerms::READ, pages)
+                                .is_ok()
+                            {
+                                // SAFETY: `scratch_va` maps `shm0` readable for `pages * 4096 >= byte_len` bytes.
+                                let src = unsafe {
+                                    core::slice::from_raw_parts(scratch_va as *const u8, byte_len)
+                                };
+                                accepted = ring.push_pcm_bytes(src, src_rate, channels);
+                                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                            }
+                        }
+                        if let Some(ref mut h) = hw {
+                            h.refill_completed_periods(&mut ring);
+                        }
+                        rep.words[0] = accepted as u64;
+                        rep.words[1] = ring.queued_frames() as u64;
+                    }
+                    AUDIO_OP_PROC_INFO => {
+                        let text = format_proc_audio(hw.as_ref(), &ring);
+                        let bytes = text.as_bytes();
+                        let n = bytes.len().min(4096);
+                        if shm0 != 0
+                            && n > 0
+                            && sys::vm_map(
+                                CAP_SELF_ASPACE,
+                                shm0,
+                                scratch_va,
+                                VmPerms::READ | VmPerms::WRITE,
+                                1,
+                            )
+                            .is_ok()
+                        {
+                            // SAFETY: `scratch_va` maps `shm0` RW for 4096 >= n bytes.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(scratch_va as *mut u8, n)
+                            };
+                            dst.copy_from_slice(&bytes[..n]);
+                            let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
+                            rep.words[0] = n as u64;
+                        }
+                    }
+                    _ => {}
+                }
+                if shm0 != 0 {
+                    let _ = sys::cap_delete(shm0);
+                }
+                let _ = sys::ipc_reply(reply_cap, &rep);
+            }
+        }
+    }
+}

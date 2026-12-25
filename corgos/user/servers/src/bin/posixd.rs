@@ -89,6 +89,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 if jail_id != 0 {
                     st.jails.dec_proc(jail_id);
                 }
+                uprintln!("[oom] pid={pid} exe={exe_path} fork capability allocation failed (-ENOMEM)");
                 reply.words[0] = (-ENOMEM as i64) as u64;
                 return Some((reply, false, false));
             };
@@ -118,11 +119,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         }
         x if x == PosixOp::ForkBind as u64 => {
             let child_pid = msg.words[0] as u32;
+            let mut deferred_fault = None;
             if shm0 != 0 {
                 match st.procs.get_mut(&child_pid) {
                     Some(p) if !p.exited => {
                         if p.aspace_cap.is_none() {
+                            let _ = sys::fault_bind(shm0, st.linux_ep, child_pid as u64);
                             p.aspace_cap = Some(shm0);
+                            deferred_fault = p.pending_fault.take();
                         } else {
                             // Child already replaced its address space via `execve`.
                             let _ = sys::cap_delete(shm0);
@@ -134,6 +138,11 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                         let _ = sys::cap_delete(shm0);
                     }
                 }
+            }
+            if let Some((ftid, fcode, faddr, fflags)) = deferred_fault {
+                corgos_servers::coredump_mgr::handle_process_fault(
+                    st, child_pid, ftid, fcode, faddr, fflags,
+                );
             }
             reply.words[0] = 0;
             return Some((reply, false, true));

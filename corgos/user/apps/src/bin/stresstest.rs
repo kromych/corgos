@@ -275,7 +275,7 @@ fn phase3_concurrent_network_stress() {
     );
 }
 
-fn phase4_stability_and_perf_audit(seq_before: &[u64]) {
+fn phase4_stability_and_perf_audit(seq_before: &[u64], pf_before: u64) {
     let info = sys::sysinfo().expect("sysinfo audit");
     // Ensure at least one new 250 ms periodic PMU sample completes after stress.
     posix::nanosleep(280_000_000);
@@ -291,12 +291,16 @@ fn phase4_stability_and_perf_audit(seq_before: &[u64]) {
             advanced += 1;
         }
     }
+    let delta_pf = total_pf.saturating_sub(pf_before);
     assert_eq!(
         advanced, info.cpu_count,
         "Not all CPUs kept taking periodic perf reads under stress ({advanced}/{})",
         info.cpu_count
     );
-    assert_eq!(total_pf, 0, "Unexpected user/kernel page faults during stress test: {total_pf}");
+    assert_eq!(
+        delta_pf, 0,
+        "Unexpected user/kernel page faults during stress test: {delta_pf} (before={pf_before}, after={total_pf})"
+    );
     pprintln!(
         "[STRESSTEST] ALL 4/4 MULTI-CPU STRESS PHASES PASSED (cpus={}/{}, ctx_switches={}, page_faults=0, free_ram={} MiB)",
         info.online_cpus,
@@ -1154,7 +1158,7 @@ fn run_https_duplex(
     (rx_bytes, tx_bytes, elapsed_ms)
 }
 
-fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u64]) {
+fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u64], pf_before: u64) {
     pprintln!("=== CorgOS Simultaneous Resource Exhaustion + Duplex Throughput Test ===");
     let info0 = sys::sysinfo().expect("sysinfo combo");
     pprintln!(
@@ -1314,7 +1318,7 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
         info_end.free_ram_bytes >> 20
     );
     print_perf_snapshot("COMBO", seq_before);
-    phase4_stability_and_perf_audit(seq_before);
+    phase4_stability_and_perf_audit(seq_before, pf_before);
     pprintln!("[STRESSTEST-COMBO] SIMULTANEOUS EXHAUSTION + THROUGHPUT PASSED");
 }
 
@@ -1324,8 +1328,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let info = sys::sysinfo().expect("sysinfo");
     let mut seq_before = Vec::new();
+    let mut pf_before = 0u64;
     for c in 0..info.cpu_count {
-        seq_before.push(sys::perf_read(CAP_PERF_READER, c).unwrap().latest.sample_seq);
+        let ro = sys::perf_read(CAP_PERF_READER, c).unwrap();
+        seq_before.push(ro.latest.sample_seq);
+        pf_before += ro.latest.page_faults;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--disk16") {
@@ -1350,7 +1357,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             (tot_kbs % 1024) * 10 / 1024,
         );
         print_perf_snapshot("DISK16", &seq_before);
-        phase4_stability_and_perf_audit(&seq_before);
+        phase4_stability_and_perf_audit(&seq_before, pf_before);
     } else if let Some(pos) = args.iter().position(|a| a == "--https16") {
         let url = args
             .get(pos + 1)
@@ -1379,10 +1386,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             (tot_kbs % 1024) * 10 / 1024,
         );
         print_perf_snapshot("HTTPS16", &seq_before);
-        phase4_stability_and_perf_audit(&seq_before);
+        phase4_stability_and_perf_audit(&seq_before, pf_before);
     } else if let Some(pos) = args.iter().position(|a| a == "--combo") {
         let url = args.get(pos + 1).map(String::as_str);
-        run_combo_exhaustion_and_throughput(url, &seq_before);
+        run_combo_exhaustion_and_throughput(url, &seq_before, pf_before);
     } else if args.iter().any(|a| a == "--exhaust" || a == "-e") {
         pprintln!("=== CorgOS Process, Thread & Resource Exhaustion Stress Test ===");
         exhaust_1_kill_semantics();
@@ -1390,14 +1397,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         exhaust_3_thread_storm(false);
         exhaust_4_fd_pipe_socket_mem(false);
         exhaust_5_jail_bomb_and_kill_jail();
-        phase4_stability_and_perf_audit(&seq_before);
+        phase4_stability_and_perf_audit(&seq_before, pf_before);
         pprintln!("[STRESSTEST-EXHAUST] ALL 5/5 EXHAUSTION & KILL PHASES PASSED");
     } else {
         pprintln!("=== CorgOS Multi-CPU SMP Stress Test ===");
         let _ = phase1_process_churn_and_reclamation();
         let _ = phase2_concurrent_file_io();
         phase3_concurrent_network_stress();
-        phase4_stability_and_perf_audit(&seq_before);
+        phase4_stability_and_perf_audit(&seq_before, pf_before);
     }
     posix::exit(0);
 }

@@ -16,8 +16,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{
-    CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_NULL, CAP_PERF_READER, CAP_POSIX_ENDPOINT,
-    CAP_SELF_ASPACE,
+    CapId, CapKind, CapRights, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_NULL, CAP_PERF_READER,
+    CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE,
 };
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::ipc::IpcMsg;
@@ -34,8 +34,8 @@ use corgos_elf_posix::jail::{
 use corgos_elf_posix::linux_abi::*;
 use crate::jail_mgr::JailManager;
 use crate::{
-    serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_GFX_EP, SLOT_JAIL_CTRL,
-    SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP,
+    serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_AUDIO_EP, SLOT_GFX_EP,
+    SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP,
 };
 use libcorgo::{heap, sys};
 
@@ -245,6 +245,9 @@ pub struct PosixProc {
     pub fd_nonblock: Vec<bool>,
     pub waiters: Vec<PendingWaitPid>,
     pub aspace_cap: Option<CapId>,
+    /// Deferred fault notification `(tid, raw_code, fault_addr, flags)` if a forked child
+    /// faulted before the parent's `PosixOp::ForkBind` delivered `aspace_cap`.
+    pub pending_fault: Option<(u32, i32, u64, u32)>,
     pub brk_cur: u64,
     pub mmap_next: u64,
 }
@@ -284,6 +287,7 @@ impl PosixProc {
             fd_nonblock: vec![false; MAX_FDS],
             waiters: Vec::new(),
             aspace_cap: None,
+            pending_fault: None,
             brk_cur: 0x0000_0000_0080_0000,
             mmap_next: USER_MMAP_BASE + 0x1000_0000,
         }
@@ -760,7 +764,7 @@ impl PosixState {
         n
     }
 
-    fn write_shm_data(&self, bytes: &[u8]) -> usize {
+    pub fn write_shm_data(&self, bytes: &[u8]) -> usize {
         let n = bytes.len().min(IPC_SHM_MAX);
         // SAFETY: `self.shm_data_va` is a mapped `IPC_SHM_MAX` RW buffer exclusively owned by `posixd`.
         let dst = unsafe { core::slice::from_raw_parts_mut(self.shm_data_va as *mut u8, n) };
@@ -1032,7 +1036,15 @@ impl PosixState {
         };
         let plan = self.load_or_plan_elf(&cur_host, &jail_root, expected_machine)?;
 
-        let aspace = sys::cap_create(CapKind::AddressSpace, 0, 0, 0).map_err(|_| -ENOMEM)?;
+        let aspace = match sys::cap_create(CapKind::AddressSpace, 0, 0, 0) {
+            Ok(a) => a,
+            Err(_) => {
+                libcorgo::uprintln!(
+                    "[oom] pid={pid} exe={cur_virt} execve AddressSpace allocation failed (-ENOMEM)"
+                );
+                return Err(-ENOMEM);
+            }
+        };
         let _ = sys::aspace_set_name(aspace, &cur_virt);
         if plan.is_foreign_linux {
             if existing_jid == 0 && !self.jails.inc_proc(target_jail_id) {
@@ -1137,6 +1149,11 @@ impl PosixState {
         let init_sp = match map_res {
             Ok(sp) => sp,
             Err(e) => {
+                if e == -ENOMEM {
+                    libcorgo::uprintln!(
+                        "[oom] pid={pid} exe={cur_virt} execve memory map failed (-ENOMEM, jail={target_jail_id})"
+                    );
+                }
                 if plan.is_foreign_linux && existing_jid == 0 {
                     self.jails.dec_proc(target_jail_id);
                 }
@@ -1151,6 +1168,7 @@ impl PosixState {
             if plan.is_foreign_linux {
                 sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
             } else {
+                let _ = sys::fault_bind(aspace, self.linux_ep, pid as u64);
                 let badged_ep =
                     sys::cap_derive(SLOT_SVC_EP, CapRights::SEND | CapRights::GRANT, pid as u64)
                         .map_err(|_| -ENOMEM)?;
@@ -1159,6 +1177,7 @@ impl PosixState {
                 cp_res.map_err(|_| -ENOMEM)?;
                 let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
                 let _ = sys::cap_copy(SLOT_GFX_EP, aspace, CAP_GFX_ENDPOINT);
+                let _ = sys::cap_copy(SLOT_AUDIO_EP, aspace, CAP_AUDIO_ENDPOINT);
             }
 
             let target_cpu = pick_user_cpu(pid, self.cpu_count);
@@ -1943,6 +1962,18 @@ impl PosixState {
     /// Deliver POSIX signal `sig` from `caller_pid` (`0` = kernel/TTY) to `target_pid`.
     /// Enforces jail isolation and protects PID 1 from fatal signals.
     pub fn kill_process(&mut self, caller_pid: u32, target_pid: u32, sig: i32) -> i32 {
+        self.kill_process_with_reason(caller_pid, target_pid, sig, "")
+    }
+
+    /// Deliver POSIX signal `sig` to `target_pid`, logging all fatal terminations and writing
+    /// an ELF64 core dump into `/var/cores/` for core-generating signals.
+    pub fn kill_process_with_reason(
+        &mut self,
+        caller_pid: u32,
+        target_pid: u32,
+        sig: i32,
+        reason: &str,
+    ) -> i32 {
         if !(0..=64).contains(&sig) {
             return -EINVAL;
         }
@@ -1951,8 +1982,8 @@ impl PosixState {
         } else {
             self.procs.get(&caller_pid).map_or(0, |p| p.jail_id)
         };
-        let (target_jail, target_exited) = match self.procs.get(&target_pid) {
-            Some(p) => (p.jail_id, p.exited),
+        let (target_jail, target_exited, target_exe) = match self.procs.get(&target_pid) {
+            Some(p) => (p.jail_id, p.exited, p.exe_path.clone()),
             None => return -ESRCH,
         };
         if target_exited {
@@ -1972,8 +2003,30 @@ impl PosixState {
             p.pending_signals |= 1u64 << ((sig as u32) & 63);
         }
         if is_fatal {
+            let core_info = if signal_dumps_core(sig) {
+                crate::coredump_mgr::write_core_dump_for_proc(self, target_pid, 0, sig, 0)
+            } else {
+                None
+            };
+            let sig_str = signal_name(sig).unwrap_or("?");
+            let src = if !reason.is_empty() {
+                String::from(reason)
+            } else if caller_pid == 0 {
+                String::from("system")
+            } else {
+                format!("pid {caller_pid}")
+            };
+            if let Some((ref path, bytes)) = core_info {
+                libcorgo::uprintln!(
+                    "[proc] pid={target_pid} exe={target_exe} killed by {src} (SIG{sig_str}={sig}) core={path} ({bytes} B)"
+                );
+            } else {
+                libcorgo::uprintln!(
+                    "[proc] pid={target_pid} exe={target_exe} killed by {src} (SIG{sig_str}={sig})"
+                );
+            }
             self.cleanup_proc_resources(target_pid, true);
-            let status = sig & 0x7F;
+            let status = (sig & 0x7F) | if core_info.is_some() { 0x80 } else { 0 };
             if let Some(p) = self.procs.get_mut(&target_pid) {
                 p.exited = true;
                 p.exit_status = status;
@@ -2077,7 +2130,7 @@ impl PosixState {
         ordered.sort_unstable_by(|a, b| b.cmp(a));
         let mut killed = 0usize;
         for vpid in ordered {
-            if self.kill_process(0, vpid, sig) == 0 {
+            if self.kill_process_with_reason(0, vpid, sig, "Ctrl+C") == 0 {
                 killed += 1;
             }
         }
@@ -2125,7 +2178,7 @@ impl PosixState {
         }
         let mut killed = 0i32;
         for vpid in victims {
-            if self.kill_process(caller_pid, vpid, sig) == 0 {
+            if self.kill_process_with_reason(caller_pid, vpid, sig, "jail-kill") == 0 {
                 killed += 1;
             }
         }

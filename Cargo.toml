@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "corgos/abi",
+  "corgos/audio",
   "corgos/boot/loader",
   "corgos/boot/logger",
   "corgos/elf_posix",
@@ -34,6 +35,7 @@ spin = { version = "0.10", default-features = false, features = ["spin_mutex", "
 uefi = { version = "0.41", default-features = false }
 
 corgos_abi = { path = "corgos/abi" }
+corgos_audio = { path = "corgos/audio" }
 corgos_elf_posix = { path = "corgos/elf_posix" }
 corgos_fs = { path = "corgos/fs" }
 corgos_gdb = { path = "corgos/gdb" }

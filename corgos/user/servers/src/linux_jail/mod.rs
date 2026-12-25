@@ -26,9 +26,17 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
     let caller_tid = (msg.badge >> 32) as u32;
     let aspace = st.procs.get(&pid).and_then(|p| p.aspace_cap).unwrap_or(0);
     st.pending_bw_delay_ns = 0;
-    // Synthetic kernel fault notification (`tag == u64::MAX`): exit the guest group and wake any parent `wait4`.
+    // Synthetic kernel fault/OOM notification (`tag == u64::MAX`) from either a native
+    // CorgOS process or a confined Linux guest: log, write ELF64 core dump, and wake `wait4`.
     if msg.tag == u64::MAX {
-        proc::handle_linux_exit(st, pid, caller_tid, aspace, msg.words[0] as i32, true, reply_cap);
+        crate::coredump_mgr::handle_process_fault(
+            st,
+            pid,
+            caller_tid,
+            msg.words[0] as i32,
+            msg.words[1],
+            msg.words[2] as u32,
+        );
         return;
     }
     let arch = if cfg!(target_arch = "x86_64") {

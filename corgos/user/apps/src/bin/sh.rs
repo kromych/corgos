@@ -204,7 +204,7 @@ fn run_builtin(
             pprintln!("Builtins: cd, pwd, clear, history [-c], help, exit, sync, wait, shutdown");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, date, ntpdate, jail, perf, btop,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
-            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, scp, pkgget");
+            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, ssh, scp, fetch, cowsay, volume, aynid, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-L clear, Alt+1..9 consoles");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;)");
             true
@@ -293,7 +293,17 @@ fn run_pipeline(
             if background {
                 pprintln!("[bg] started pid {pid}");
             } else if let Ok((_, status)) = posix::waitpid(pid, 0) {
-                return (status & 0x7F) == SIGINT;
+                let sig = status & 0x7F;
+                if sig != 0 && sig != SIGINT {
+                    let sname = corgos_abi::posix::signal_name(sig).unwrap_or("?");
+                    let dumped = if (status & 0x80) != 0 {
+                        " (core dumped)"
+                    } else {
+                        ""
+                    };
+                    pprintln!("sh: pid {pid} terminated by SIG{sname}({sig}){dumped}");
+                }
+                return sig == SIGINT;
             }
         }
         return false;

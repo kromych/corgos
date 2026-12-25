@@ -36,6 +36,7 @@ U_LDS = ROOT / "build" / "user.lds"
 
 HOST_CRATES = [
     ("corgos/abi", "corgos_abi"),
+    ("corgos/audio", "corgos_audio"),
     ("corgos/fs", "corgos_fs"),
     ("corgos/usb", "corgos_usb"),
     ("corgos/wifi", "corgos_wifi"),

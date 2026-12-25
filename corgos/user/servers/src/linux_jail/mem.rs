@@ -16,7 +16,7 @@ use alloc::vec;
 use corgos_abi::cap::{CapId, CAP_NULL};
 use corgos_abi::posix::*;
 use corgos_abi::vm::{align_up, VmPerms, PAGE_SIZE};
-use libcorgo::sys;
+use libcorgo::{sys, uprintln};
 
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
@@ -94,6 +94,13 @@ pub fn handle_linux_brk(st: &mut PosixState, pid: u32, aspace: CapId, req_brk: u
     }
     if map_anon_chunked(aspace, proc.brk_cur, pages, VmPerms::READ | VmPerms::WRITE).is_ok() {
         proc.brk_cur = new_brk;
+    } else {
+        let exe = proc.exe_path.clone();
+        let jid = proc.jail_id;
+        uprintln!(
+            "[oom] pid={pid} exe={exe} brk failed (-ENOMEM, req={} B, jail={jid})",
+            pages * PAGE_SIZE as u64
+        );
     }
     proc.brk_cur as i64
 }
@@ -149,6 +156,11 @@ pub fn handle_linux_mmap(
     if let Some(fid) = file_fid {
         // Map RW demand-zero first, copy file data in 64 KiB chunks via `vm_write`, then apply final W^X perms.
         if map_anon_chunked(aspace, base, pages, VmPerms::READ | VmPerms::WRITE).is_err() {
+            let (exe, jid) = st
+                .procs
+                .get(&pid)
+                .map_or(("", 0), |p| (p.exe_path.as_str(), p.jail_id));
+            uprintln!("[oom] pid={pid} exe={exe} mmap(file) failed (-ENOMEM, req={len} B, jail={jid})");
             return -ENOMEM as i64;
         }
         let mut done = 0u64;
@@ -176,6 +188,11 @@ pub fn handle_linux_mmap(
             return -ENOMEM as i64;
         }
     } else if map_anon_chunked(aspace, base, pages, perms).is_err() {
+        let (exe, jid) = st
+            .procs
+            .get(&pid)
+            .map_or(("", 0), |p| (p.exe_path.as_str(), p.jail_id));
+        uprintln!("[oom] pid={pid} exe={exe} mmap(anon) failed (-ENOMEM, req={len} B, jail={jid})");
         return -ENOMEM as i64;
     }
 

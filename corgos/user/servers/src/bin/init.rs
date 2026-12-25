@@ -31,20 +31,21 @@ use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
 use corgos_servers::{
-    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_AUX_IRQ, SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_FB_MMIO,
-    SLOT_GFX_EP, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG, SLOT_HW_REG1, SLOT_INPUT_NOTIF,
-    SLOT_INPUT_SHM, SLOT_CON_INPUT_NOTIF, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM,
-    SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF, SLOT_NIC2_RX_NOTIF,
-    SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP, SLOT_SERIAL_EP, SLOT_SVC_EP,
-    SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
+    ServerBootConfig, SERVER_CFG_MAGIC, SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_BLK_EP, SLOT_CLOCK_CTRL,
+    SLOT_CON_INPUT_NOTIF, SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG,
+    SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
+    SLOT_NIC2_RX_NOTIF, SLOT_NIC2_SHM, SLOT_NIC2_TX_NOTIF, SLOT_NVME_EP, SLOT_SERIAL1_EP,
+    SLOT_SERIAL_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP, SLOT_VFS_EP, SLOT_WAKE_NOTIF,
 };
 use libcorgo::pci::{
     self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_DISPLAY, PCI_CLASS_MASS_STORAGE,
-    PCI_CLASS_SERIAL_BUS, PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_QCA6174, PCI_DEV_RTL8168,
-    PCI_PROGIF_AHCI, PCI_PROGIF_NVME, PCI_PROGIF_XHCI, PCI_SUBCLASS_NVME, PCI_SUBCLASS_SATA,
-    PCI_SUBCLASS_USB, PCI_VENDOR_INTEL, PCI_VENDOR_QCA, PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN,
-    VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN, VIRTIO_DEV_CONSOLE_TRANS,
-    VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
+    PCI_CLASS_MULTIMEDIA, PCI_CLASS_SERIAL_BUS, PCI_DEV_IWL7265, PCI_DEV_IWL7265_B,
+    PCI_DEV_QCA6174, PCI_DEV_RTL8168, PCI_PROGIF_AHCI, PCI_PROGIF_NVME, PCI_PROGIF_XHCI,
+    PCI_SUBCLASS_HDA, PCI_SUBCLASS_NVME, PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL,
+    PCI_VENDOR_QCA, PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS,
+    VIRTIO_DEV_CONSOLE_MODERN, VIRTIO_DEV_CONSOLE_TRANS, VIRTIO_DEV_NET_MODERN,
+    VIRTIO_DEV_NET_TRANS,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -60,6 +61,7 @@ const MSI_IRQ_XHCI: u32 = 133;
 const MSI_IRQ_NVME: u32 = 134;
 const MSI_IRQ_XHCI1: u32 = 135;
 const MSI_IRQ_GFX: u32 = 136;
+const MSI_IRQ_AUDIO: u32 = 137;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -80,6 +82,7 @@ struct DiscoveredHardware {
     iwl7265_dev: Option<DiscoveredPciDev>,
     qca6174_dev: Option<DiscoveredPciDev>,
     intel_gfx_dev: Option<DiscoveredPciDev>,
+    hda_dev: Option<DiscoveredPciDev>,
     xhci_devs: [Option<DiscoveredPciDev>; 2],
     pci_table: String,
 }
@@ -230,6 +233,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         iwl7265_dev: None,
         qca6174_dev: None,
         intel_gfx_dev: None,
+        hda_dev: None,
         xhci_devs: [None; 2],
         pci_table: String::new(),
     };
@@ -400,6 +404,22 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
                 d.msi_cap_off
             );
             hw.intel_gfx_dev = Some(*d);
+        } else if d.class_code == PCI_CLASS_MULTIMEDIA
+            && d.subclass == PCI_SUBCLASS_HDA
+            && d.bar_phys[0] != 0
+            && hw.hda_dev.is_none()
+        {
+            uprintln!(
+                "[init] PCIe {:02x}:{:02x}.{} Intel HDA Audio ({:#06x}:{:#06x}) BAR0={:#x} MSI={:#x}",
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor_id,
+                d.device_id,
+                d.bar_phys[0],
+                d.msi_cap_off
+            );
+            hw.hda_dev = Some(*d);
         } else if d.class_code == PCI_CLASS_SERIAL_BUS
             && d.subclass == PCI_SUBCLASS_USB
             && d.prog_if == PCI_PROGIF_XHCI
@@ -604,6 +624,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let vfs_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("vfs ep");
     let posix_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posix ep");
     let gfx_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("gfx ep");
+    let audio_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("audio ep");
     let (input_shm, input_sig, input_wait) = alloc_input_shm_channel();
     let con_input_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("con input notif");
     let con_input_sig =
@@ -1362,6 +1383,77 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
+    // 3b. Register `Audio` (`audiod`) — Intel HDA controller (default 10% volume) or virtual sink.
+    let audio_cpu = 2 % n_cpus;
+    let mut audio_cfg = ServerBootConfig {
+        magic: SERVER_CFG_MAGIC,
+        target_cpu: audio_cpu,
+        ..Default::default()
+    };
+    let mut audio_caps = vec![(audio_ep, SLOT_SVC_EP)];
+    if let Some(hd) = hw.hda_dev {
+        let hbva = hw.bus_va(hd.bus);
+        if hbva != 0 {
+            let mut rel = hd;
+            rel.bus = 0;
+            // SAFETY: `hbva` maps the 1 MiB PCIe ECAM window for `hd.bus`.
+            unsafe {
+                pci::enable_pci_bus_master(hbva, &rel);
+                if hd.vendor_id == PCI_VENDOR_INTEL {
+                    // Clear TCSEL bits 2:0 (PCI config 0x44) to select TC0 for isochronous HDA DMA.
+                    let tcsel = pci::cfg_read8(hbva, 0, rel.dev, rel.func, 0x44);
+                    let w32 = pci::cfg_read32(hbva, 0, rel.dev, rel.func, 0x44);
+                    pci::cfg_write32(
+                        hbva,
+                        0,
+                        rel.dev,
+                        rel.func,
+                        0x44,
+                        (w32 & !0xFF) | ((tcsel & !0x07) as u32),
+                    );
+                }
+            }
+        }
+        let msi_ok = setup_x64_msi(hbva, &hd, MSI_IRQ_AUDIO, hw.hw_lapic(audio_cpu));
+        let irq = if msi_ok {
+            MSI_IRQ_AUDIO
+        } else {
+            pci::resolve_pci_irq(hd.dev, hd.irq_pin, hd.irq_line)
+        };
+        let bar0 = align_down(hd.bar_phys[0], PAGE_SIZE as u64);
+        if let (Ok(mmio), Ok(ic)) = (
+            sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar0, 16384),
+            sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0),
+        ) {
+            audio_cfg.hw_present = 1;
+            audio_cfg.irq_num = irq;
+            audio_cfg.bar_phys = bar0;
+            audio_cfg.bar_size = 16384;
+            audio_cfg.device_cfg_off = (hd.vendor_id as u32) | ((hd.device_id as u32) << 16);
+            audio_cfg.use_msix = u32::from(msi_ok);
+            audio_caps.push((mmio, SLOT_HW_REG));
+            audio_caps.push((ic, SLOT_HW_IRQ));
+        }
+    }
+    sup.register(
+        DaemonSpec {
+            id: DaemonId::Audio,
+            name: "audiod",
+            deps_mask: 0,
+            policy: RESTART_POLICY,
+            cascade_on_restart: false,
+        },
+        DaemonRuntime {
+            id: DaemonId::Audio,
+            binary: "audiod",
+            cfg: audio_cfg,
+            caps: audio_caps,
+            has_ramdisk: false,
+            aspace_cap: 0,
+            tid: 0,
+        },
+    );
+
     // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
     let vfs_cpu = 3 % n_cpus;
     let vfs_cfg = ServerBootConfig {
@@ -1369,11 +1461,14 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         target_cpu: vfs_cpu,
         hw_present: (if usb_blk_ep != 0 { 1 } else { 0 })
             | (if nvme_blk_ep != 0 { 2 } else { 0 })
-            | 4,
+            | 4
+            | 8,
         ..Default::default()
     };
     let gfx_send_vfs =
         sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT, 0).expect("gfx vfs send");
+    let audio_send_vfs =
+        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio vfs send");
     let blk_send =
         sys::cap_derive(blk_ep, CapRights::SEND | CapRights::GRANT, 0).expect("blk send");
     let usb_blk_send = if usb_blk_ep != 0 {
@@ -1411,6 +1506,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (usb_blk_send, SLOT_USB_BLK_EP),
                 (nvme_blk_send, SLOT_NVME_EP),
                 (gfx_send_vfs, SLOT_GFX_EP),
+                (audio_send_vfs, SLOT_AUDIO_EP),
                 (CAP_PERF_READER, CAP_PERF_READER),
             ],
             has_ramdisk: false,
@@ -1477,10 +1573,15 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         sys::cap_derive(net_ep, CapRights::SEND | CapRights::GRANT, 0).expect("net send");
     let gfx_send =
         sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT, 0).expect("gfx send");
+    let audio_send =
+        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio send");
     let jail_ctrl = sys::cap_create(CapKind::JailControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint jail ctrl");
-    let mut posix_deps =
-        DaemonId::Serial0.bit() | DaemonId::Vfs.bit() | DaemonId::Net.bit() | DaemonId::Gfx.bit();
+    let mut posix_deps = DaemonId::Serial0.bit()
+        | DaemonId::Vfs.bit()
+        | DaemonId::Net.bit()
+        | DaemonId::Gfx.bit()
+        | DaemonId::Audio.bit();
     if serial1_ep.is_some() {
         posix_deps |= DaemonId::Serial1.bit();
     }
@@ -1503,6 +1604,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (ser1_send, SLOT_SERIAL1_EP),
                 (net_send, SLOT_NET_EP),
                 (gfx_send, SLOT_GFX_EP),
+                (audio_send, SLOT_AUDIO_EP),
                 (CAP_PERF_READER, CAP_PERF_READER),
                 (wake_wait, SLOT_WAKE_NOTIF),
                 (jail_ctrl, SLOT_JAIL_CTRL),

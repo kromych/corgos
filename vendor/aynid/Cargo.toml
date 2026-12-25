@@ -1,0 +1,13 @@
+[package]
+name = "aynid_engine"
+version = "1.0.0"
+edition = "2024"
+
+[lib]
+name = "aynid_engine"
+path = "lib.rs"
+crate-type = ["rlib"]
+
+[features]
+default = ["desktop"]
+desktop = []

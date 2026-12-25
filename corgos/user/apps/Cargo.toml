@@ -184,8 +184,30 @@ path = "src/bin/screenshot.rs"
 name = "display"
 path = "src/bin/display.rs"
 
+[[bin]]
+name = "fetch"
+path = "src/bin/fetch.rs"
+
+[[bin]]
+name = "cowsay"
+path = "src/bin/cowsay.rs"
+
+[[bin]]
+name = "ssh"
+path = "src/bin/ssh.rs"
+
+[[bin]]
+name = "volume"
+path = "src/bin/volume.rs"
+
+[[bin]]
+name = "aynid"
+path = "src/bin/aynid.rs"
+
 [dependencies]
+aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true
+corgos_audio.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }
 corgos_fs.workspace = true
 corgos_gfx.workspace = true

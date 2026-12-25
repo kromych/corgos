@@ -258,7 +258,67 @@ fn test_fork_pipe_poll_exec_waitpid() {
     let (_, est) = posix::waitpid(epid, 0).expect("waitpid exec");
     assert_eq!((est >> 8) & 0xFF, 0);
     assert_eq!(&ebuf[..total], b"execve-elf-ok\n");
-    pprintln!("[TEST 4/8 PASS] POSIX fork + pipe + poll + execve(/bin/echo) + waitpid (exit=42, SMP child)");
+
+    // Verify abnormal process termination logging + ELF64 core dump generation on SIGSEGV.
+    let segv_pid = posix::fork();
+    assert!(segv_pid >= 0, "fork() for SIGSEGV core test failed");
+    if segv_pid == 0 {
+        let bad_ptr = core::hint::black_box(0x0000_0000_0000_1000usize as *const u64);
+        // SAFETY: Deliberate unmapped-page read in forked child to exercise kernel SIGSEGV
+        // fault notification, register capture, and ELF64 `ET_CORE` generation.
+        let _ = core::hint::black_box(unsafe { core::ptr::read_volatile(bad_ptr) });
+        posix::exit(0);
+    }
+    let (wpid_s, wst_s) = posix::waitpid(segv_pid, 0).expect("waitpid segv");
+    assert_eq!(wpid_s, segv_pid as u32);
+    assert_eq!(
+        wst_s & 0x7F,
+        SIGSEGV,
+        "expected SIGSEGV termination status, got {wst_s:#x}"
+    );
+    assert_ne!(
+        wst_s & 0x80,
+        0,
+        "expected WCOREDUMP bit (0x80) set for SIGSEGV, got {wst_s:#x}"
+    );
+    let core_path = alloc::format!("/var/cores/core.posixtest.{segv_pid}");
+    let core_st = posix::stat(&core_path).expect("core dump file missing in /var/cores/");
+    assert!(
+        core_st.st_size >= 4096,
+        "expected ELF64 core dump >= 4096 B, got {}",
+        core_st.st_size
+    );
+    let cfd = posix::open(&core_path, O_RDONLY, 0);
+    assert!(cfd >= 0, "open core dump failed: {cfd}");
+    let mut ehdr = [0u8; 64];
+    assert_eq!(posix::read(cfd, &mut ehdr), 64);
+    posix::close(cfd);
+    assert_eq!(&ehdr[0..4], &[0x7F, b'E', b'L', b'F'], "bad ELF magic in core");
+    assert_eq!(
+        u16::from_le_bytes([ehdr[16], ehdr[17]]),
+        corgos_elf_posix::coredump::ET_CORE,
+        "core dump e_type != ET_CORE"
+    );
+    let _ = posix::unlink(&core_path);
+
+    // Verify `SIGKILL` delivery terminates child and is logged.
+    let kpid = posix::fork();
+    assert!(kpid >= 0, "fork() for SIGKILL test failed");
+    if kpid == 0 {
+        loop {
+            posix::nanosleep(50_000_000);
+        }
+    }
+    posix::nanosleep(20_000_000);
+    assert_eq!(posix::kill(kpid as u32, SIGKILL), 0);
+    let (wpid_k, wst_k) = posix::waitpid(kpid, 0).expect("waitpid kill");
+    assert_eq!(wpid_k, kpid as u32);
+    assert_eq!(wst_k & 0x7F, SIGKILL);
+
+    pprintln!(
+        "[TEST 4/8 PASS] POSIX fork + pipe + poll + execve + waitpid + SIGSEGV ELF64 core dump ({} B) + SIGKILL",
+        core_st.st_size
+    );
 }
 
 fn test_mmap_and_wx_enforcement() {
@@ -437,7 +497,12 @@ fn capture_exec_stdout(path: &str, args: &[&str]) -> (i32, alloc::string::String
     }
     posix::close(rfd);
     let (_, st) = posix::waitpid(pid, 0).expect("waitpid capture");
-    let code = (st >> 8) & 0xFF;
+    let sig = st & 0x7F;
+    let code = if sig != 0 {
+        128 + sig
+    } else {
+        (st >> 8) & 0xFF
+    };
     (code, alloc::string::String::from(core::str::from_utf8(&out).unwrap_or("")))
 }
 

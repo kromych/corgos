@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod coredump_mgr;
 pub mod ext2;
 pub mod input_ring;
 pub mod jail_mgr;
@@ -69,6 +70,8 @@ pub const SLOT_AUX_IRQ: CapId = 39;
 pub const SLOT_FB_MMIO: CapId = 40;
 /// Notification capability signaling console USB HID keyboard input (`xhcid` -> `seriald`).
 pub const SLOT_CON_INPUT_NOTIF: CapId = 41;
+/// Audio playback & mixer IPC endpoint (`audiod`).
+pub const SLOT_AUDIO_EP: CapId = 42;
 
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
 /// platform reset via `SYS_SHUTDOWN(2)`. Invoked by `seriald`, `xhcid`, and `gfxd` on

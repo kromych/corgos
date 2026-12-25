@@ -23,7 +23,7 @@ use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::*;
 use corgos_elf_posix::linux_abi::*;
-use libcorgo::sys;
+use libcorgo::{sys, uprintln};
 
 fn read_guest_cstr_array(
     st: &PosixState,
@@ -133,6 +133,7 @@ pub fn handle_linux_clone(
 
     let Ok(child_aspace) = sys::vm_clone(parent_aspace) else {
         st.jails.dec_proc(jail_id);
+        uprintln!("[oom] pid={pid} exe={exe_path} clone/fork vm_clone failed (-ENOMEM, jail={jail_id})");
         return -ENOMEM as i64;
     };
     if sys::personality_bind(child_aspace, st.linux_ep, child_pid as u64).is_err() {

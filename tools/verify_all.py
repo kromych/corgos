@@ -275,7 +275,7 @@ def main() -> int:
         "8. Live Daemon Resilience & Durable Kernel Panic Reboot Test (x86-64-v3)",
         x64_res_cmd,
         required_substrings=[
-            "[init] Validated 6-daemon dependency DAG:",
+            "[init] Validated 7-daemon dependency DAG:",
             "[RESILIENCE-TEST] PASS: vfsd recovered",
             "[RESILIENCE-TEST] PASS: blkdevd recovered",
             "[RESILIENCE-TEST] PASS: netd recovered",
@@ -295,7 +295,7 @@ def main() -> int:
         "9. Live Daemon Resilience & Durable Kernel Panic Reboot Test (ARMv8.4-A)",
         arm64_res_cmd,
         required_substrings=[
-            "[init] Validated 6-daemon dependency DAG:",
+            "[init] Validated 7-daemon dependency DAG:",
             "[RESILIENCE-TEST] PASS: vfsd recovered",
             "[RESILIENCE-TEST] PASS: blkdevd recovered",
             "[RESILIENCE-TEST] PASS: netd recovered",
