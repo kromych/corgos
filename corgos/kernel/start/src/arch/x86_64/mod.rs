@@ -10,15 +10,37 @@ pub mod xhci_dbc;
 use crate::perf::HwPmuCounters;
 use crate::percpu::{cpu_by_id, current_cpu, init_cpu_slot};
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use corgos_abi::acpi::AcpiPlatformInfo;
 use corgos_abi::boot::BootInfo;
 
 pub(crate) static GS_BASE_READY: AtomicBool = AtomicBool::new(false);
 static XCR0_ACTIVE_MASK: AtomicU32 = AtomicU32::new(3);
+/// Active x86-64 FPU/SIMD save engine: `0` = `FXSAVE64`, `1` = `XSAVE64`, `2` = `XSAVEOPT64`.
+static FP_SAVE_MODE: AtomicU8 = AtomicU8::new(1);
+static XSAVE_AREA_BYTES: AtomicU32 = AtomicU32::new(512);
 
-pub(crate) fn set_xcr0_mask(mask: u32) {
-    XCR0_ACTIVE_MASK.store(mask, Ordering::Release);
+pub const FP_MODE_FXSAVE: u8 = 0;
+pub const FP_MODE_XSAVE: u8 = 1;
+pub const FP_MODE_XSAVEOPT: u8 = 2;
+
+pub(crate) fn configure_fp_engine(mode: u8, xcr0_mask: u32, area_bytes: u32) {
+    FP_SAVE_MODE.store(mode, Ordering::Release);
+    XCR0_ACTIVE_MASK.store(xcr0_mask, Ordering::Release);
+    XSAVE_AREA_BYTES.store(area_bytes, Ordering::Release);
+}
+
+pub fn fp_engine_summary() -> (&'static str, u32, u32) {
+    let name = match FP_SAVE_MODE.load(Ordering::Acquire) {
+        FP_MODE_XSAVEOPT => "XSAVEOPT64",
+        FP_MODE_XSAVE => "XSAVE64",
+        _ => "FXSAVE64",
+    };
+    (
+        name,
+        XCR0_ACTIVE_MASK.load(Ordering::Acquire),
+        XSAVE_AREA_BYTES.load(Ordering::Acquire),
+    )
 }
 
 pub const KERNEL_CS: u64 = 0x08;
@@ -125,39 +147,66 @@ impl FpState {
     }
 }
 
-/// Save the running user thread's live x87/SSE (and AVX if supported) state into `dst` via `xsave64`.
+/// Save the running user thread's live x87/SSE (and AVX if enabled) state into `dst` using the
+/// fastest CPU-supported instruction (`XSAVEOPT64` -> `XSAVE64` -> `FXSAVE64`).
 ///
 /// # Safety
 /// `dst` must point to a valid, exclusively owned, 64-byte-aligned `FpState` with interrupts disabled.
 pub unsafe fn save_fp_state(dst: *mut FpState) {
+    let mode = FP_SAVE_MODE.load(Ordering::Relaxed);
     let mask = XCR0_ACTIVE_MASK.load(Ordering::Relaxed);
-    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = mask`; `dst` is 64-byte aligned and 1024 B.
+    // SAFETY: `cpu::init_cpu` verified CPUID leaf `0x0D` area size <= 1024 B and enabled
+    // `CR4.OSXSAVE` + `XCR0 = mask` whenever `mode != FP_MODE_FXSAVE`; `dst` is 64-byte aligned.
     unsafe {
-        asm!(
-            "xsave64 [{p}]",
-            p = in(reg) dst,
-            in("eax") mask,
-            in("edx") 0u32,
-            options(nostack, preserves_flags),
-        );
+        match mode {
+            FP_MODE_XSAVEOPT => asm!(
+                "xsaveopt64 [{p}]",
+                p = in(reg) dst,
+                in("eax") mask,
+                in("edx") 0u32,
+                options(nostack, preserves_flags),
+            ),
+            FP_MODE_XSAVE => asm!(
+                "xsave64 [{p}]",
+                p = in(reg) dst,
+                in("eax") mask,
+                in("edx") 0u32,
+                options(nostack, preserves_flags),
+            ),
+            _ => asm!(
+                "fxsave64 [{p}]",
+                p = in(reg) dst,
+                options(nostack, preserves_flags),
+            ),
+        }
     }
 }
 
-/// Restore a user thread's x87/SSE (and AVX if supported) state from `src` via `xrstor64`.
+/// Restore a user thread's x87/SSE (and AVX if enabled) state from `src` via `XRSTOR64` or `FXRSTOR64`.
 ///
 /// # Safety
 /// `src` must point to a valid, 64-byte-aligned `FpState` with interrupts disabled.
 pub unsafe fn restore_fp_state(src: *const FpState) {
+    let mode = FP_SAVE_MODE.load(Ordering::Relaxed);
     let mask = XCR0_ACTIVE_MASK.load(Ordering::Relaxed);
-    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = mask`; `src` is 64-byte aligned and 1024 B.
+    // SAFETY: `cpu::init_cpu` enabled `CR4.OSXSAVE` and `XCR0 = mask` whenever `mode != FP_MODE_FXSAVE`;
+    // `src` is 64-byte aligned and 1024 B.
     unsafe {
-        asm!(
-            "xrstor64 [{p}]",
-            p = in(reg) src,
-            in("eax") mask,
-            in("edx") 0u32,
-            options(nostack, preserves_flags),
-        );
+        if mode == FP_MODE_FXSAVE {
+            asm!(
+                "fxrstor64 [{p}]",
+                p = in(reg) src,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            asm!(
+                "xrstor64 [{p}]",
+                p = in(reg) src,
+                in("eax") mask,
+                in("edx") 0u32,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 
@@ -195,6 +244,13 @@ pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     idt::init_global_idt();
     idt::load_idt();
     apic::init_bsp(platform);
+    let (fp_name, fp_xcr0, fp_bytes) = fp_engine_summary();
+    crate::kprintln!(
+        "[cpu0] FPU/SIMD context switch: {} (XCR0={:#x}, area={} B)",
+        fp_name,
+        fp_xcr0,
+        fp_bytes
+    );
 
     // On headless systems without a physical 16550A COM1 port (or when DbC is explicitly requested),
     // activate the xHCI USB3 Debug Capability console. When UEFI GOP framebuffer console is active

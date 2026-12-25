@@ -228,17 +228,31 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     wrmsr(MSR_KERNEL_GS_BASE, 0);
     crate::arch::x86_64::GS_BASE_READY.store(true, core::sync::atomic::Ordering::Release);
 
-    // Enable x86-64 user SIMD/XSAVE (+ AVX when CPUID advertises it) and SMEP/SMAP/PGE/WP/NXE.
+    // Probe CPUID for XSAVE/XSAVEOPT, AVX, SMEP, and SMAP.
     let (_, _, ecx1, _) = cpuid(1, 0);
     let (_, ebx7, _, _) = cpuid(7, 0);
-    let has_avx = (ecx1 & (1 << 28)) != 0;
+    let has_xsave = (ecx1 & (1 << 26)) != 0;
+    let has_avx = has_xsave && (ecx1 & (1 << 28)) != 0;
     let has_smep = (ebx7 & (1 << 7)) != 0;
     let has_smap = (ebx7 & (1 << 20)) != 0;
-    let xcr0_bits: u32 = if has_avx { 7 } else { 3 }; // x87 | SSE [| AVX]
-    crate::arch::x86_64::set_xcr0_mask(xcr0_bits);
 
-    // SAFETY: Executes in Ring 0 during CPU init to enable WP, SMEP, SMAP, PGE, `OSXSAVE`, and
-    // x87/SSE (plus AVX when supported by CPUID) XCR0 bits.
+    let (xcr0_bits, fp_mode, area_bytes) = if has_xsave {
+        let (xcr0_hw, _, _, _) = cpuid(0x0D, 0);
+        let (xsave_ext, _, _, _) = cpuid(0x0D, 1);
+        let desired = if has_avx { 7u32 } else { 3u32 }; // x87 | SSE [| AVX]
+        let active = (desired & xcr0_hw) | 3;
+        let mode = if (xsave_ext & 1) != 0 {
+            crate::arch::x86_64::FP_MODE_XSAVEOPT
+        } else {
+            crate::arch::x86_64::FP_MODE_XSAVE
+        };
+        (active, mode, 576u32)
+    } else {
+        (3u32, crate::arch::x86_64::FP_MODE_FXSAVE, 512u32)
+    };
+
+    // SAFETY: Executes in Ring 0 during CPU init to enable WP, SMEP, SMAP, PGE, OSFXSR,
+    // and (when CPUID advertises XSAVE) `OSXSAVE` + `XCR0`.
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -248,7 +262,10 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
 
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        cr4 |= (1 << 7) | (1 << 9) | (1 << 10) | (1 << 18); // `PGE` | `OSFXSR` | `OSXMMEXCPT` | `OSXSAVE`
+        cr4 |= (1 << 7) | (1 << 9) | (1 << 10); // `PGE` | `OSFXSR` | `OSXMMEXCPT`
+        if has_xsave {
+            cr4 |= 1 << 18; // `OSXSAVE`
+        }
         if has_smep {
             cr4 |= 1 << 20;
         }
@@ -257,20 +274,36 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
         }
         asm!("mov cr4, {}", in(reg) cr4, options(nostack));
 
-        // Enable x87 (bit 0) + SSE (bit 1) [+ AVX (bit 2) if supported] in XCR0.
-        // Pin `xcr0_bits` to `esi` so it cannot alias `eax`/`ecx`/`edx` written by `xgetbv`.
-        asm!(
-            "xor ecx, ecx",
-            "xgetbv",
-            "or eax, esi",
-            "xsetbv",
-            in("esi") xcr0_bits,
-            out("eax") _,
-            out("ecx") _,
-            out("edx") _,
-            options(nomem, nostack),
-        );
+        if has_xsave {
+            // Enable x87 (bit 0) + SSE (bit 1) [+ AVX (bit 2) if supported] in XCR0.
+            // Pin `xcr0_bits` to `esi` so it cannot alias `eax`/`ecx`/`edx` written by `xgetbv`.
+            asm!(
+                "xor ecx, ecx",
+                "xgetbv",
+                "or eax, esi",
+                "xsetbv",
+                in("esi") xcr0_bits,
+                out("eax") _,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem, nostack),
+            );
+        }
     }
+
+    // Read the architectural save-area byte size required for the now-active `XCR0` mask
+    // (`CPUID.(EAX=0Dh,ECX=0):EBX`) and fall back to FXSAVE if it ever exceeds `FpState` (1024 B).
+    let (final_mode, final_area) = if has_xsave {
+        let (_, req_bytes, _, _) = cpuid(0x0D, 0);
+        if req_bytes as usize <= core::mem::size_of::<crate::arch::x86_64::FpState>() {
+            (fp_mode, req_bytes.max(area_bytes))
+        } else {
+            (crate::arch::x86_64::FP_MODE_FXSAVE, 512)
+        }
+    } else {
+        (crate::arch::x86_64::FP_MODE_FXSAVE, 512)
+    };
+    crate::arch::x86_64::configure_fp_engine(final_mode, xcr0_bits, final_area);
 
     // Program IA32_PAT (MSR 0x277) so PAT1 (`PWT=1, PCD=0, PAT=0`) selects Write-Combining (`WC=0x01`)
     // while preserving PAT0=`WB(6)`, PAT2=`UC-(7)`, and PAT3=`UC(0)` for normal RAM and MMIO.
