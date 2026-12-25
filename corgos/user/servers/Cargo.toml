@@ -25,6 +25,10 @@ name = "ahcid"
 path = "src/bin/ahcid.rs"
 
 [[bin]]
+name = "nvmed"
+path = "src/bin/nvmed.rs"
+
+[[bin]]
 name = "rtl8168d"
 path = "src/bin/rtl8168d.rs"
 
@@ -52,6 +56,7 @@ path = "src/bin/posixd.rs"
 corgos_abi.workspace = true
 corgos_elf_posix.workspace = true
 corgos_fs.workspace = true
+corgos_nvme.workspace = true
 corgos_usb.workspace = true
 corgos_wifi.workspace = true
 corgos_net = { path = "../../net", default-features = false }

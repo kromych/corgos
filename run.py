@@ -47,6 +47,7 @@ SERVERS = [
     "seriald",
     "blkdevd",
     "ahcid",
+    "nvmed",
     "rtl8168d",
     "iwlwifid",
     "xhcid",

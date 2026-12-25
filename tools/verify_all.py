@@ -67,7 +67,7 @@ def run_all_clippy() -> None:
             "2a. Clippy host crates + tests (-D warnings)",
             [
                 "cargo", "clippy", "--offline", "--tests",
-                "-p", "corgos_abi", "-p", "corgos_fs", "-p", "corgos_usb", "-p", "corgos_net",
+                "-p", "corgos_abi", "-p", "corgos_fs", "-p", "corgos_usb", "-p", "corgos_net", "-p", "corgos_nvme",
                 "-p", "corgos_pkg", "-p", "corgos_elf_posix", "-p", "corgos_gdb", "-p", "corgos_formal",
                 "-p", "page_bitmap", "-p", "ini_file", "-p", "uefi_guids",
                 "--", "-D", "warnings",
@@ -168,6 +168,7 @@ def main() -> int:
                 "-p", "corgos_usb",
                 "-p", "corgos_fs",
                 "-p", "corgos_net",
+                "-p", "corgos_nvme",
                 "-p", "corgos_pkg",
                 "-p", "corgos_elf_posix",
                 "-p", "corgos_gdb",

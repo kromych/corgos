@@ -20,7 +20,8 @@ use alloc::string::String;
 use alloc::vec;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
-    BOOT_FLAG_TEST_RESILIENCE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE,
+    BOOT_FLAG_TEST_RESILIENCE, SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO,
+    SERIAL_VIRTIO_CONSOLE,
 };
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::daemon::{DaemonId, DaemonPolicy, DaemonSpec};
@@ -37,10 +38,11 @@ use corgos_servers::{
 };
 use libcorgo::pci::{
     self, DiscoveredPciDev, DiscoveredVirtioDev, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
-    PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_RTL8168, PCI_PROGIF_AHCI, PCI_PROGIF_XHCI,
-    PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL, PCI_VENDOR_REALTEK,
-    VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN,
-    VIRTIO_DEV_CONSOLE_TRANS, VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
+    PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_DEV_QCA6174, PCI_DEV_RTL8168, PCI_PROGIF_AHCI,
+    PCI_PROGIF_NVME, PCI_PROGIF_XHCI, PCI_SUBCLASS_NVME, PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB,
+    PCI_VENDOR_INTEL, PCI_VENDOR_QCA, PCI_VENDOR_REALTEK, VIRTIO_DEV_BLK_MODERN,
+    VIRTIO_DEV_BLK_TRANS, VIRTIO_DEV_CONSOLE_MODERN, VIRTIO_DEV_CONSOLE_TRANS,
+    VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANS,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -53,6 +55,7 @@ const MSI_IRQ_CON0: u32 = 130;
 const MSI_IRQ_CON1: u32 = 131;
 const MSI_IRQ_WIFI: u32 = 132;
 const MSI_IRQ_XHCI: u32 = 133;
+const MSI_IRQ_NVME: u32 = 134;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -61,15 +64,17 @@ const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
 };
 
 struct DiscoveredHardware {
-    ecam_mapped_va: u64,
+    ecam_bus_va: [u64; 256],
     lapic_ids: [u32; 64],
     blk_dev: Option<DiscoveredVirtioDev>,
     net_dev: Option<DiscoveredVirtioDev>,
     console_dev: Option<DiscoveredVirtioDev>,
     console_dev_1: Option<DiscoveredVirtioDev>,
     ahci_dev: Option<DiscoveredPciDev>,
+    nvme_dev: Option<DiscoveredPciDev>,
     rtl8168_dev: Option<DiscoveredPciDev>,
     iwl7265_dev: Option<DiscoveredPciDev>,
+    qca6174_dev: Option<DiscoveredPciDev>,
     xhci_dev: Option<DiscoveredPciDev>,
     pci_table: String,
 }
@@ -77,6 +82,10 @@ struct DiscoveredHardware {
 impl DiscoveredHardware {
     fn hw_lapic(&self, cpu: u32) -> u32 {
         self.lapic_ids[(cpu as usize).min(63)]
+    }
+
+    fn bus_va(&self, bus: u8) -> u64 {
+        self.ecam_bus_va[bus as usize]
     }
 }
 
@@ -105,7 +114,7 @@ fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
     (shm, rx_sig, rx_wait, tx_sig, tx_wait)
 }
 
-fn discover_acpi_platform(rsdp_phys: u64) -> (Option<u64>, [u32; 64]) {
+fn discover_acpi_platform(rsdp_phys: u64) -> (Option<(u64, u8)>, [u32; 64]) {
     let mut lapic_ids = [0u32; 64];
     for (i, slot) in lapic_ids.iter_mut().enumerate() {
         *slot = i as u32;
@@ -153,54 +162,60 @@ fn discover_acpi_platform(rsdp_phys: u64) -> (Option<u64>, [u32; 64]) {
         }
     }
     let ecam = if info.ecam_count > 0 {
-        Some(info.ecams[0].base_phys)
+        Some((info.ecams[0].base_phys, info.ecams[0].end_bus))
     } else {
         None
     };
     (ecam, lapic_ids)
 }
 
+fn map_ecam_bus(ecam_phys: u64, bus: u8) -> Option<u64> {
+    const BUS_BYTES: u64 = 1024 * 1024;
+    let phys = ecam_phys.checked_add((bus as u64) << 20)?;
+    let cap = sys::cap_create(
+        CapKind::MmioRegion,
+        CAP_ROOT_CPU_CONTROL as u64,
+        phys,
+        BUS_BYTES,
+    )
+    .ok()?;
+    let va = heap::reserve_va_range(BUS_BYTES);
+    if sys::mmio_map(CAP_SELF_ASPACE, cap, va, BUS_BYTES / PAGE_SIZE as u64).is_err() {
+        let _ = sys::cap_delete(cap);
+        return None;
+    }
+    Some(va)
+}
+
 fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware {
     let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
     let mut hw = DiscoveredHardware {
-        ecam_mapped_va: 0,
+        ecam_bus_va: [0; 256],
         lapic_ids,
         blk_dev: None,
         net_dev: None,
         console_dev: None,
         console_dev_1: None,
         ahci_dev: None,
+        nvme_dev: None,
         rtl8168_dev: None,
         iwl7265_dev: None,
+        qca6174_dev: None,
         xhci_dev: None,
         pci_table: String::new(),
     };
 
-    let Some(ecam_phys) = ecam_opt else {
+    let Some((ecam_phys, end_bus)) = ecam_opt else {
         return hw;
     };
-    const ECAM_BUSES: u8 = 4;
-    let ecam_bytes = ((ECAM_BUSES as u64) + 1) * 1024 * 1024;
-    uprintln!("[init] ACPI MCFG PCIe ECAM @ {ecam_phys:#012x} (scanning buses 0..={ECAM_BUSES})");
-    let ecam_cap = sys::cap_create(
-        CapKind::MmioRegion,
-        CAP_ROOT_CPU_CONTROL as u64,
-        ecam_phys,
-        ecam_bytes,
-    )
-    .expect("mint ECAM mmio cap");
-    let ecam_va = heap::reserve_va_range(ecam_bytes);
-    sys::mmio_map(
-        CAP_SELF_ASPACE,
-        ecam_cap,
-        ecam_va,
-        ecam_bytes / PAGE_SIZE as u64,
-    )
-    .expect("map ECAM");
-    hw.ecam_mapped_va = ecam_va;
+    let Some(bus0_va) = map_ecam_bus(ecam_phys, 0) else {
+        return hw;
+    };
+    hw.ecam_bus_va[0] = bus0_va;
+    uprintln!("[init] ACPI MCFG PCIe ECAM @ {ecam_phys:#012x} (bridge walk up to bus {end_bus})");
 
-    // SAFETY: `ecam_va` was just mapped to 5 MiB of PCIe ECAM Device MMIO (buses 0..=4).
-    let (devs, cnt) = unsafe { pci::scan_bus0_virtio(ecam_va) };
+    // SAFETY: `bus0_va` maps 1 MiB of bus-0 PCIe ECAM Device MMIO.
+    let (devs, cnt) = unsafe { pci::scan_bus0_virtio(bus0_va) };
     for d in devs.iter().take(cnt).flatten() {
         let irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         uprintln!(
@@ -232,8 +247,44 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         }
     }
 
-    // SAFETY: `ecam_va` maps 5 MiB covering buses `0..=ECAM_BUSES`.
-    let (pci_devs, pci_cnt) = unsafe { pci::scan_ecam_buses(ecam_va, ECAM_BUSES) };
+    // BFS walk starting from bus 0 over Type-1 PCI-to-PCI bridge secondary buses.
+    let mut pci_devs = [None; 64];
+    let mut pci_cnt = 0usize;
+    let mut queue = [0u8; 64];
+    let mut q_head = 0usize;
+    let mut q_tail = 1usize;
+    let mut visited = [false; 256];
+    visited[0] = true;
+
+    while q_head < q_tail {
+        let bus = queue[q_head];
+        q_head += 1;
+        if bus > end_bus {
+            continue;
+        }
+        let bva = if hw.ecam_bus_va[bus as usize] != 0 {
+            hw.ecam_bus_va[bus as usize]
+        } else if let Some(va) = map_ecam_bus(ecam_phys, bus) {
+            hw.ecam_bus_va[bus as usize] = va;
+            va
+        } else {
+            continue;
+        };
+        let mut bridges = [0u8; 32];
+        let mut b_cnt = 0usize;
+        // SAFETY: `bva` maps 1 MiB of PCIe ECAM Device MMIO exclusively for `bus`.
+        unsafe {
+            pci::scan_single_ecam_bus(bva, bus, &mut pci_devs, &mut pci_cnt, &mut bridges, &mut b_cnt);
+        }
+        for &sec in &bridges[..b_cnt] {
+            if sec <= end_bus && !visited[sec as usize] && q_tail < queue.len() {
+                visited[sec as usize] = true;
+                queue[q_tail] = sec;
+                q_tail += 1;
+            }
+        }
+    }
+
     for d in pci_devs.iter().take(pci_cnt).flatten() {
         hw.pci_table.push_str(&format!(
             "{:02x}:{:02x}.{} {:04x}:{:04x} {:02x}{:02x}{:02x} {} {:x} {:x} {:x}\n",
@@ -257,6 +308,24 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             && hw.ahci_dev.is_none()
         {
             hw.ahci_dev = Some(*d);
+        } else if d.class_code == PCI_CLASS_MASS_STORAGE
+            && d.subclass == PCI_SUBCLASS_NVME
+            && d.prog_if == PCI_PROGIF_NVME
+            && d.bar_phys[0] != 0
+            && hw.nvme_dev.is_none()
+        {
+            uprintln!(
+                "[init] PCIe {:02x}:{:02x}.{} NVMe ({:#06x}:{:#06x}) BAR0={:#x} MSI-X={:#x} MSI={:#x}",
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor_id,
+                d.device_id,
+                d.bar_phys[0],
+                d.msix_cap_off,
+                d.msi_cap_off
+            );
+            hw.nvme_dev = Some(*d);
         } else if d.vendor_id == PCI_VENDOR_REALTEK
             && d.device_id == PCI_DEV_RTL8168
             && hw.rtl8168_dev.is_none()
@@ -267,6 +336,19 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             && hw.iwl7265_dev.is_none()
         {
             hw.iwl7265_dev = Some(*d);
+        } else if d.vendor_id == PCI_VENDOR_QCA
+            && d.device_id == PCI_DEV_QCA6174
+            && hw.qca6174_dev.is_none()
+        {
+            uprintln!(
+                "[init] PCIe {:02x}:{:02x}.{} Qualcomm QCA6174 Wi-Fi BAR0={:#x} MSI={:#x}",
+                d.bus,
+                d.dev,
+                d.func,
+                d.bar_phys[0],
+                d.msi_cap_off
+            );
+            hw.qca6174_dev = Some(*d);
         } else if d.class_code == PCI_CLASS_SERIAL_BUS
             && d.subclass == PCI_SUBCLASS_USB
             && d.prog_if == PCI_PROGIF_XHCI
@@ -357,12 +439,12 @@ fn setup_x64_msix(_ecam_va: u64, _dev: &DiscoveredVirtioDev, _irq_num: u32, _des
 
 #[cfg(target_arch = "x86_64")]
 fn setup_x64_msix_pci(
-    ecam_va: u64,
+    bus_va: u64,
     dev: &DiscoveredPciDev,
     irq_num: u32,
     dest_lapic_id: u32,
 ) -> bool {
-    if ecam_va == 0 || dev.msix_cap_off == 0 {
+    if bus_va == 0 || dev.msix_cap_off == 0 {
         return false;
     }
     let bar_phys = dev.bar_phys[(dev.msix_table_bar as usize).min(5)];
@@ -385,11 +467,13 @@ fn setup_x64_msix_pci(
         let _ = sys::cap_delete(mmio);
         return false;
     }
-    // SAFETY: `ecam_va` maps PCIe ECAM for `dev` and `va + page_off` maps its MSI-X table entry 0.
+    let mut rel = *dev;
+    rel.bus = 0;
+    // SAFETY: `bus_va` maps the 1 MiB PCIe ECAM window for `dev.bus` and `va + page_off` maps entry 0.
     unsafe {
         pci::enable_msix_entry0_pci(
-            ecam_va,
-            dev,
+            bus_va,
+            &rel,
             va + page_off,
             dest_lapic_id,
             (0x20 + irq_num) as u8,
@@ -402,7 +486,7 @@ fn setup_x64_msix_pci(
 
 #[cfg(not(target_arch = "x86_64"))]
 fn setup_x64_msix_pci(
-    _ecam_va: u64,
+    _bus_va: u64,
     _dev: &DiscoveredPciDev,
     _irq_num: u32,
     _dest_lapic_id: u32,
@@ -411,16 +495,18 @@ fn setup_x64_msix_pci(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn setup_x64_msi(ecam_va: u64, dev: &DiscoveredPciDev, irq_num: u32, dest_lapic_id: u32) -> bool {
-    if ecam_va == 0 || dev.msi_cap_off == 0 {
+fn setup_x64_msi(bus_va: u64, dev: &DiscoveredPciDev, irq_num: u32, dest_lapic_id: u32) -> bool {
+    if bus_va == 0 || dev.msi_cap_off == 0 {
         return false;
     }
-    // SAFETY: `ecam_va` maps PCIe buses `0..=4` covering `(dev.bus, dev.dev, dev.func)`.
-    unsafe { pci::enable_msi_x64(ecam_va, dev, dest_lapic_id, (0x20 + irq_num) as u8) }
+    let mut rel = *dev;
+    rel.bus = 0;
+    // SAFETY: `bus_va` maps the 1 MiB PCIe ECAM window for `dev.bus`.
+    unsafe { pci::enable_msi_x64(bus_va, &rel, dest_lapic_id, (0x20 + irq_num) as u8) }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn setup_x64_msi(_ecam_va: u64, _dev: &DiscoveredPciDev, _irq_num: u32, _dest_lapic_id: u32) -> bool {
+fn setup_x64_msi(_bus_va: u64, _dev: &DiscoveredPciDev, _irq_num: u32, _dest_lapic_id: u32) -> bool {
     false
 }
 
@@ -485,7 +571,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 1. Register `Serial0` (and optional `Serial1`) — root daemons (`deps_mask = 0`).
     let (serial_cfg, serial_hw, serial_irq) = if let Some(d) = hw.console_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
-        let use_msix = if setup_x64_msix(hw.ecam_mapped_va, &d, MSI_IRQ_CON0, hw.hw_lapic(0)) {
+        let use_msix = if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_CON0, hw.hw_lapic(0)) {
             irq = MSI_IRQ_CON0;
             true
         } else {
@@ -507,6 +593,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let h = if info.serial_kind == SERIAL_UART16550_IO {
             sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, info.serial_base, 8)
                 .expect("mint COM1 ioport")
+        } else if info.serial_kind == SERIAL_GOP_FB {
+            sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, 0x60, 8)
+                .expect("mint i8042 kbd ioport")
         } else if info.serial_kind == SERIAL_PL011_MMIO {
             sys::cap_create(
                 CapKind::MmioRegion,
@@ -518,17 +607,17 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         } else {
             0
         };
-        let ic = sys::cap_create(
-            CapKind::Irq,
-            CAP_ROOT_CPU_CONTROL as u64,
-            info.serial_irq as u64,
-            0,
-        )
-        .expect("mint serial irq");
+        let irq_num = if info.serial_kind == SERIAL_GOP_FB {
+            1
+        } else {
+            info.serial_irq
+        };
+        let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq_num as u64, 0)
+            .expect("mint serial irq");
         let c = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             serial_kind: info.serial_kind,
-            irq_num: info.serial_irq,
+            irq_num,
             target_cpu: 0,
             hw_present: if h != 0 { 1 } else { 0 },
             ..Default::default()
@@ -563,7 +652,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let ser1_cpu = 3 % n_cpus;
         let mut irq1 = pci::resolve_pci_irq(d1.dev, d1.irq_pin, d1.irq_line);
         let use_msix1 =
-            if setup_x64_msix(hw.ecam_mapped_va, &d1, MSI_IRQ_CON1, hw.hw_lapic(ser1_cpu)) {
+            if setup_x64_msix(hw.bus_va(0), &d1, MSI_IRQ_CON1, hw.hw_lapic(ser1_cpu)) {
                 irq1 = MSI_IRQ_CON1;
                 true
             } else {
@@ -612,7 +701,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         if let Some(d) = hw.blk_dev {
             let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
             let use_msix =
-                if setup_x64_msix(hw.ecam_mapped_va, &d, MSI_IRQ_BLK, hw.hw_lapic(blk_cpu)) {
+                if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_BLK, hw.hw_lapic(blk_cpu)) {
                     irq = MSI_IRQ_BLK;
                     true
                 } else {
@@ -640,7 +729,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             };
             ("blkdevd", c, 0, 0, true)
         } else if let Some(ad) = hw.ahci_dev {
-            let msi_ok = setup_x64_msi(hw.ecam_mapped_va, &ad, MSI_IRQ_BLK, hw.hw_lapic(blk_cpu));
+            let msi_ok = setup_x64_msi(hw.bus_va(ad.bus), &ad, MSI_IRQ_BLK, hw.hw_lapic(blk_cpu));
             let irq = if msi_ok { MSI_IRQ_BLK } else { ad.irq_line as u32 };
             let bar5_phys = align_down(ad.bar_phys[5], PAGE_SIZE as u64);
             let c = ServerBootConfig {
@@ -703,6 +792,67 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
+    // 2b. Demand-load `nvmed` when a PCIe NVMe controller is present (read-only probe unless
+    //     a GPT `CorgOS-Scratch` partition exists).
+    if let Some(nd) = hw.nvme_dev {
+        let nvme_cpu = 2 % n_cpus;
+        let nbva = hw.bus_va(nd.bus);
+        let msix_ok = setup_x64_msix_pci(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
+        let msi_ok = !msix_ok && setup_x64_msi(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
+        let irq = if msix_ok || msi_ok {
+            MSI_IRQ_NVME
+        } else {
+            if nbva != 0 {
+                let mut rel = nd;
+                rel.bus = 0;
+                // SAFETY: `nbva` maps the 1 MiB PCIe ECAM window for `nd.bus`.
+                unsafe { pci::enable_pci_bus_master(nbva, &rel) };
+            }
+            nd.irq_line as u32
+        };
+        let bar0 = align_down(nd.bar_phys[0], PAGE_SIZE as u64);
+        let mmio = sys::cap_create(CapKind::MmioRegion, CAP_ROOT_CPU_CONTROL as u64, bar0, 16384)
+            .expect("mint nvme bar0");
+        let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
+            .expect("mint nvme irq");
+        let nvme_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("nvme ep");
+        let vfs_nvme =
+            sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs nvme send");
+        let nvme_cfg = ServerBootConfig {
+            magic: SERVER_CFG_MAGIC,
+            irq_num: irq,
+            target_cpu: nvme_cpu,
+            hw_present: 1,
+            bar_phys: bar0,
+            bar_size: 16384,
+            use_msix: if msix_ok || msi_ok { 1 } else { 0 },
+            ..Default::default()
+        };
+        sup.register(
+            DaemonSpec {
+                id: DaemonId::Nvme,
+                name: "nvmed",
+                deps_mask: DaemonId::Vfs.bit(),
+                policy: RESTART_POLICY,
+                cascade_on_restart: false,
+            },
+            DaemonRuntime {
+                id: DaemonId::Nvme,
+                binary: "nvmed",
+                cfg: nvme_cfg,
+                caps: vec![
+                    (nvme_ep, SLOT_SVC_EP),
+                    (mmio, SLOT_HW_REG),
+                    (ic, SLOT_HW_IRQ),
+                    (vfs_nvme, SLOT_VFS_EP),
+                ],
+                has_ramdisk: false,
+                aspace_cap: 0,
+                tid: 0,
+            },
+        );
+    }
+
     // 3. Register optional demand-loaded hardware drivers (`rtl8168d`, `iwlwifid`, `xhcid`).
     let net_cpu = 2 % n_cpus;
     let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId);
@@ -714,7 +864,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let (mut net_cfg, net_mmio, net_irq_cap) = if let Some(d) = hw.net_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix =
-            if setup_x64_msix(hw.ecam_mapped_va, &d, MSI_IRQ_NET, hw.hw_lapic(net_cpu)) {
+            if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_NET, hw.hw_lapic(net_cpu)) {
                 irq = MSI_IRQ_NET;
                 true
             } else {
@@ -749,7 +899,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
                 let eth_cpu = 2 % n_cpus;
                 let msi_ok =
-                    setup_x64_msi(hw.ecam_mapped_va, &rd, MSI_IRQ_NET, hw.hw_lapic(eth_cpu));
+                    setup_x64_msi(hw.bus_va(rd.bus), &rd, MSI_IRQ_NET, hw.hw_lapic(eth_cpu));
                 let irq = if msi_ok { MSI_IRQ_NET } else { rd.irq_line as u32 };
                 let bar2 = align_down(rd.bar_phys[2], PAGE_SIZE as u64);
                 let mmio = sys::cap_create(
@@ -805,7 +955,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
                 let wifi_cpu = 3 % n_cpus;
                 let msi_ok =
-                    setup_x64_msi(hw.ecam_mapped_va, &wd, MSI_IRQ_WIFI, hw.hw_lapic(wifi_cpu));
+                    setup_x64_msi(hw.bus_va(wd.bus), &wd, MSI_IRQ_WIFI, hw.hw_lapic(wifi_cpu));
                 let irq = if msi_ok { MSI_IRQ_WIFI } else { wd.irq_line as u32 };
                 let bar0 = align_down(wd.bar_phys[0], PAGE_SIZE as u64);
                 let mmio = sys::cap_create(
@@ -865,16 +1015,17 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     if let Some(xd) = hw.xhci_dev {
         let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
         let xhci_cpu = 1 % n_cpus;
-        let msix_ok =
-            setup_x64_msix_pci(hw.ecam_mapped_va, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
-        let msi_ok =
-            !msix_ok && setup_x64_msi(hw.ecam_mapped_va, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
+        let xbva = hw.bus_va(xd.bus);
+        let msix_ok = setup_x64_msix_pci(xbva, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
+        let msi_ok = !msix_ok && setup_x64_msi(xbva, &xd, MSI_IRQ_XHCI, hw.hw_lapic(xhci_cpu));
         let irq = if msix_ok || msi_ok {
             MSI_IRQ_XHCI
         } else {
-            if hw.ecam_mapped_va != 0 {
-                // SAFETY: `ecam_mapped_va` covers `xd`'s PCI configuration space.
-                unsafe { pci::enable_pci_bus_master(hw.ecam_mapped_va, &xd) };
+            if xbva != 0 {
+                let mut rel = xd;
+                rel.bus = 0;
+                // SAFETY: `xbva` maps the 1 MiB PCIe ECAM window for `xd.bus`.
+                unsafe { pci::enable_pci_bus_master(xbva, &rel) };
             }
             pci::resolve_pci_irq(xd.dev, xd.irq_pin, xd.irq_line)
         };
@@ -1038,6 +1189,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut posix_deps = DaemonId::Serial0.bit() | DaemonId::Vfs.bit() | DaemonId::Net.bit();
     if serial1_ep.is_some() {
         posix_deps |= DaemonId::Serial1.bit();
+    }
+    if hw.nvme_dev.is_some() {
+        posix_deps |= DaemonId::Nvme.bit();
     }
     sup.register(
         DaemonSpec {

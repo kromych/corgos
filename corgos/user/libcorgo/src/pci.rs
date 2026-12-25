@@ -13,13 +13,17 @@ use core::ptr::{read_volatile, write_volatile};
 pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 pub const PCI_VENDOR_REALTEK: u16 = 0x10EC;
+pub const PCI_VENDOR_QCA: u16 = 0x168C;
 pub const PCI_DEV_RTL8168: u16 = 0x8168;
 pub const PCI_DEV_IWL7265: u16 = 0x095A;
 pub const PCI_DEV_IWL7265_B: u16 = 0x095B;
+pub const PCI_DEV_QCA6174: u16 = 0x003E;
 
 pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
 pub const PCI_SUBCLASS_SATA: u8 = 0x06;
 pub const PCI_PROGIF_AHCI: u8 = 0x01;
+pub const PCI_SUBCLASS_NVME: u8 = 0x08;
+pub const PCI_PROGIF_NVME: u8 = 0x02;
 pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
 pub const PCI_SUBCLASS_USB: u8 = 0x03;
 pub const PCI_PROGIF_XHCI: u8 = 0x30;
@@ -337,6 +341,137 @@ pub unsafe fn enable_msix_entry0(
         // Disable legacy INTx (Command bit 10) while keeping Memory + Bus Master set.
         let cmd = cfg_read16(ecam_va, dev.bus, dev.dev, dev.func, 0x04);
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, 0x04, cmd | 0x0406);
+    }
+}
+
+/// Scan a single 1 MiB mapped ECAM bus window (`bus_va` = `ecam_phys + (bus << 20)`).
+/// Appends discovered Type-0 endpoints into `out_devs` (returning new total `dev_count`)
+/// and appends any downstream Type-1 PCI-to-PCI bridge `secondary_bus` numbers into `out_bridges`.
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB PCIe ECAM Device MMIO window for `bus`.
+pub unsafe fn scan_single_ecam_bus(
+    bus_va: u64,
+    bus: u8,
+    out_devs: &mut [Option<DiscoveredPciDev>],
+    dev_count: &mut usize,
+    out_bridges: &mut [u8],
+    bridge_count: &mut usize,
+) {
+    for dev in 0..32u8 {
+        // SAFETY: `bus_va` maps 1 MiB for this single bus (pass `bus = 0` relative to `bus_va`).
+        let vendor0 = unsafe { cfg_read16(bus_va, 0, dev, 0, 0x00) };
+        if vendor0 == 0xFFFF {
+            continue;
+        }
+        // SAFETY: Function 0 exists within `bus_va`.
+        let hdr0 = unsafe { cfg_read8(bus_va, 0, dev, 0, 0x0E) };
+        let max_func = if (hdr0 & 0x80) != 0 { 8u8 } else { 1u8 };
+
+        for func in 0..max_func {
+            // SAFETY: `(dev, func)` lies within the mapped 1 MiB `bus_va` window.
+            let vendor_id = unsafe { cfg_read16(bus_va, 0, dev, func, 0x00) };
+            if vendor_id == 0xFFFF {
+                continue;
+            }
+            // SAFETY: Header Type register at offset `0x0E`.
+            let hdr_type = unsafe { cfg_read8(bus_va, 0, dev, func, 0x0E) } & 0x7F;
+            if hdr_type == 1 {
+                // Type-1 PCI-to-PCI bridge: read Secondary Bus (`0x19`) and Subordinate Bus (`0x1A`).
+                // SAFETY: Valid Type-1 bridge header within `bus_va`.
+                let sec_bus = unsafe { cfg_read8(bus_va, 0, dev, func, 0x19) };
+                if sec_bus > bus
+                    && *bridge_count < out_bridges.len()
+                    && !out_bridges[..*bridge_count].contains(&sec_bus)
+                {
+                    out_bridges[*bridge_count] = sec_bus;
+                    *bridge_count += 1;
+                }
+                continue;
+            }
+            if hdr_type != 0 {
+                continue;
+            }
+            // SAFETY: Valid Type-0 PCIe endpoint configuration space within `bus_va`.
+            let (device_id, prog_if, subclass, class_code, irq_line, irq_pin, status) = unsafe {
+                (
+                    cfg_read16(bus_va, 0, dev, func, 0x02),
+                    cfg_read8(bus_va, 0, dev, func, 0x09),
+                    cfg_read8(bus_va, 0, dev, func, 0x0A),
+                    cfg_read8(bus_va, 0, dev, func, 0x0B),
+                    cfg_read8(bus_va, 0, dev, func, 0x3C),
+                    cfg_read8(bus_va, 0, dev, func, 0x3D),
+                    cfg_read16(bus_va, 0, dev, func, 0x06),
+                )
+            };
+
+            let mut d = DiscoveredPciDev {
+                bus,
+                dev,
+                func,
+                vendor_id,
+                device_id,
+                class_code,
+                subclass,
+                prog_if,
+                irq_line,
+                irq_pin,
+                ..Default::default()
+            };
+
+            let mut bar_i = 0usize;
+            while bar_i < 6 {
+                let off = (0x10 + bar_i * 4) as u16;
+                // SAFETY: Type-0 BAR registers sit at offsets `0x10..0x28` inside `bus_va`.
+                let raw = unsafe { cfg_read32(bus_va, 0, dev, func, off) };
+                if (raw & 1) == 0 && raw != 0 {
+                    let is_64 = ((raw >> 1) & 0x3) == 0x2;
+                    let lo = (raw & !0xF) as u64;
+                    let hi = if is_64 && bar_i + 1 < 6 {
+                        // SAFETY: High 32 bits of 64-bit MMIO BAR at `off + 4`.
+                        (unsafe { cfg_read32(bus_va, 0, dev, func, off + 4) } as u64) << 32
+                    } else {
+                        0
+                    };
+                    d.bar_phys[bar_i] = lo | hi;
+                    bar_i += if is_64 { 2 } else { 1 };
+                } else {
+                    bar_i += 1;
+                }
+            }
+
+            if (status & (1 << 4)) != 0 {
+                // SAFETY: Capabilities list pointer at offset `0x34` is valid when `Status[4] == 1`.
+                let mut ptr = unsafe { cfg_read8(bus_va, 0, dev, func, 0x34) } & !0x3;
+                let mut hops = 0u8;
+                while ptr != 0 && hops < 48 {
+                    hops += 1;
+                    // SAFETY: Capability header lies within the function's 256-byte legacy config space.
+                    let cap_id = unsafe { cfg_read8(bus_va, 0, dev, func, ptr as u16) };
+                    // SAFETY: Next capability pointer at `ptr + 1`.
+                    let next = unsafe { cfg_read8(bus_va, 0, dev, func, ptr as u16 + 1) } & !0x3;
+                    if cap_id == 0x05 {
+                        // SAFETY: MSI Message Control register at `ptr + 2`.
+                        let mctrl = unsafe { cfg_read16(bus_va, 0, dev, func, ptr as u16 + 2) };
+                        d.msi_cap_off = ptr as u16;
+                        d.msi_is_64 = (mctrl & (1 << 7)) != 0;
+                        d.msi_maskable = (mctrl & (1 << 8)) != 0;
+                    } else if cap_id == 0x11 {
+                        // SAFETY: MSI-X Table Offset/BIR register at `ptr + 4`.
+                        let tbl = unsafe { cfg_read32(bus_va, 0, dev, func, ptr as u16 + 4) };
+                        d.msix_cap_off = ptr as u16;
+                        d.msix_table_bar = (tbl & 0x7) as u8;
+                        d.msix_table_off = tbl & !0x7;
+                    }
+                    ptr = next;
+                }
+            }
+
+            if *dev_count < out_devs.len() {
+                out_devs[*dev_count] = Some(d);
+                *dev_count += 1;
+            }
+        }
     }
 }
 
