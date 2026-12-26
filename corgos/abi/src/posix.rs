@@ -288,6 +288,22 @@ impl Default for PosixDirent {
     }
 }
 
+pub const PRIVATE_FILE_MAX: usize = 4096;
+
+/// Only a nonempty, single-link regular file readable solely by its owner.
+/// Privileged callers must also own the file. Reject special permission bits.
+pub fn private_file_len(st: &PosixStat, euid: u32) -> Result<usize, i32> {
+    if st.st_uid != euid || st.st_nlink != 1
+        || (st.st_mode != S_IFREG | 0o400 && st.st_mode != S_IFREG | 0o600)
+    {
+        return Err(-EACCES);
+    }
+    if !(1..=PRIVATE_FILE_MAX as i64).contains(&st.st_size) {
+        return Err(-EINVAL);
+    }
+    Ok(st.st_size as usize)
+}
+
 pub const MAX_CORE_FILES: usize = 32;
 const MAX_CORE_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CORE_BYTES: usize = 8 * 1024 * 1024;
@@ -451,6 +467,8 @@ pub enum PosixOp {
     Fsync = 69,
     /// Per-user terminal session rendezvous. Bulk traffic uses pipes.
     Tmux = 70,
+    /// Atomic owner-only file read. Only posixd supplies the euid to vfsd.
+    ReadPrivate = 71,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -518,6 +536,27 @@ pub const fn same_tmux_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_files_require_exact_permissions_owner_links_and_length() {
+        let mut st = PosixStat {
+            st_mode: S_IFREG | 0o400, st_uid: 27, st_nlink: 1,
+            st_size: PRIVATE_FILE_MAX as i64, ..Default::default()
+        };
+        assert_eq!(private_file_len(&st, 27), Ok(PRIVATE_FILE_MAX));
+        assert_eq!(private_file_len(&st, 0), Err(-EACCES));
+        for n in [0, 2, u32::MAX] {
+            assert_eq!(private_file_len(&PosixStat { st_nlink: n, ..st }, 27), Err(-EACCES));
+        }
+        for n in [-1, 0, PRIVATE_FILE_MAX as i64 + 1, i64::MAX] {
+            assert_eq!(private_file_len(&PosixStat { st_size: n, ..st }, 27), Err(-EINVAL));
+        }
+        st.st_size = 1;
+        for mode in 0..=0o177777 {
+            st.st_mode = mode;
+            assert_eq!(private_file_len(&st, 27).is_ok(), matches!(mode, 0o100400 | 0o100600));
+        }
+    }
 
     fn dirent(name: &str) -> PosixDirent {
         let mut entry = PosixDirent {

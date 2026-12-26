@@ -1711,6 +1711,31 @@ impl VfsState {
         None
     }
 
+    /// Only the root ext filesystem and native tmpfs provide the required
+    /// owner and link semantics here. Never fall through a mount to the root.
+    fn read_private_into(
+        &mut self,
+        path: &str,
+        euid: u32,
+        dst: &mut [u8; PRIVATE_FILE_MAX],
+    ) -> Result<usize, i32> {
+        if let Some(sub) = path.strip_prefix("/tmp/") {
+            let len = private_file_len(&self.stat_path_entry(path, true, 0)?, euid)?;
+            let file = self.tmpfs.get(sub).ok_or(-ENOENT)?;
+            if file.read_at(0, dst) != len {
+                return Err(-EIO);
+            }
+            return Ok(len);
+        }
+        if virtual_path(path) || self.find_iso_mount(path).is_some()
+            || self.find_fat_mount_sub(path).is_some() || self.find_ntfs_mount_sub(path).is_some()
+            || self.find_ext_mount_sub(path).is_some()
+        {
+            return Err(-EOPNOTSUPP);
+        }
+        self.ext2.as_ref().ok_or(-ENODEV)?.read_private_into(path, euid, dst)
+    }
+
     fn handle_stat_open_read(
         &mut self,
         op: u64,
@@ -1723,7 +1748,7 @@ impl VfsState {
         let file_op = opening || op == PosixOp::Stat as u64 || op == PosixOp::Lstat as u64
             || op == PosixOp::Read as u64 || op == PosixOp::Write as u64
             || op == PosixOp::GetDents as u64 || op == PosixOp::Truncate as u64
-            || op == PosixOp::Fsync as u64;
+            || op == PosixOp::Fsync as u64 || op == PosixOp::ReadPrivate as u64;
         if op == PosixOp::Truncate as u64 && self.raw_blk_ep(path).is_some() {
             reply.words[0] = (-EINVAL as i64) as u64;
             return Some(reply);
@@ -1746,6 +1771,19 @@ impl VfsState {
             }
         }
         match op {
+            x if x == PosixOp::ReadPrivate as u64 => {
+                // Complete the check and read in one serialized dispatch.
+                // A failed or short read must never publish partial contents.
+                let mut buf = [0; PRIVATE_FILE_MAX];
+                let result = self.read_private_into(path, msg.words[1] as u32, &mut buf);
+                reply.words[0] = match result {
+                    Ok(n) if write_shm_bytes(data_shm, &buf[..n], self.scratch_va) == n => n as u64,
+                    Ok(_) => (-EIO as i64) as u64,
+                    Err(e) => (e as i64) as u64,
+                };
+                buf.fill(0);
+                core::hint::black_box(&buf);
+            }
             x if x == PosixOp::Stat as u64 || x == PosixOp::Lstat as u64 => {
                 let nofollow = x == PosixOp::Lstat as u64;
                 match self.stat_path_entry(path, nofollow, msg.words[3]) {

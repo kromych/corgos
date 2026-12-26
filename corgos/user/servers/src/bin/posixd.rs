@@ -773,6 +773,11 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
 fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) -> Option<IpcMsg> {
     let mut reply = IpcMsg::default();
     match msg.tag {
+        x if x == PosixOp::ReadPrivate as u64 => {
+            reply.words[0] = st.read_private(pid, msg.words[0] as usize, shm0)
+                .map_or_else(|e| (e as i64) as u64, |n| n as u64);
+            Some(reply)
+        }
         x if x == PosixOp::Stat as u64
             || x == PosixOp::Lstat as u64
             || x == PosixOp::Mkdir as u64

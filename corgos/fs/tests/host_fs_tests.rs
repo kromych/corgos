@@ -213,6 +213,29 @@ fn test_ext4_extent_tree_read() {
 }
 
 #[test]
+fn private_reads_validate_the_current_inode_before_copying() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    let mut out = [0; PRIVATE_FILE_MAX];
+    fs.create_file_owned("/private", 0o600, 27, 42).unwrap();
+    fs.write_file("/private", 0, b"fixture").unwrap();
+    fs.create_symlink("/alias", "/private").unwrap();
+    assert_eq!(fs.read_private_into("/alias", 27, &mut out), Err(-EACCES));
+    assert_eq!(fs.read_private_into("/private", 0, &mut out), Err(-EACCES));
+    fs.create_hard_link("/private", "/link").unwrap();
+    assert_eq!(fs.read_private_into("/private", 27, &mut out), Err(-EACCES));
+    fs.unlink("/link").unwrap();
+    fs.chmod("/private", 0o644).unwrap();
+    assert_eq!(fs.read_private_into("/private", 27, &mut out), Err(-EACCES));
+    assert!(out.iter().all(|&b| b == 0));
+    fs.chmod("/private", 0o400).unwrap();
+    assert_eq!(fs.read_private_into("/private", 27, &mut out), Ok(7));
+    assert_eq!(&out[..7], b"fixture");
+    fs.write_file("/private", 0, &[5; PRIVATE_FILE_MAX + 1]).unwrap();
+    assert_eq!(fs.read_private_into("/private", 27, &mut out), Err(-EINVAL));
+    assert_eq!(&out[..7], b"fixture");
+}
+
+#[test]
 fn test_links_symlinks_rmdir_truncate_chmod_and_reclamation() {
     let dev = MemBlockDev::format_ext2(256);
     let mut fs = ExtFs::mount(dev).expect("mount");

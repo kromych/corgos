@@ -638,6 +638,33 @@ pub fn tmux(op: u64, name: &str) -> Result<(i32, i32, String), i32> {
     })
 }
 
+/// Read an owner-only, single-link UTF-8 file of at most 4096 bytes.
+/// The returned text belongs to the caller. Clear the shared IPC copy here.
+pub fn read_private_text(path: &str) -> Result<String, i32> {
+    if path.len() > 4095 {
+        return Err(-ENAMETOOLONG);
+    }
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::ReadPrivate);
+        req.words[0] = shm.write_path(path) as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let result = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO).and_then(|r| {
+            let n = r.words[0] as i64;
+            if n < 0 {
+                return Err(n as i32);
+            }
+            if !(1..=PRIVATE_FILE_MAX as i64).contains(&n) {
+                return Err(-EIO);
+            }
+            core::str::from_utf8(&shm.bytes[..n as usize]).map(String::from).map_err(|_| -EINVAL)
+        });
+        shm.bytes[..PRIVATE_FILE_MAX].fill(0);
+        core::hint::black_box(&shm.bytes[..PRIVATE_FILE_MAX]);
+        result
+    })
+}
+
 pub fn lstat(path: &str) -> Result<PosixStat, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);

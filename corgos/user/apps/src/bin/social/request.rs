@@ -11,24 +11,15 @@ use libposix as posix;
 
 pub const MAX_BODY: usize = 512 * 1024;
 
-fn read(path: &str, limit: usize, private: bool) -> Result<String, &'static str> {
+pub fn file(path: &str) -> Result<String, &'static str> {
     let stat = posix::lstat(path).map_err(|_| "cannot stat file")?;
-    if stat.st_mode & S_IFMT != S_IFREG || stat.st_size < 0 || stat.st_size as usize > limit {
+    if stat.st_mode & S_IFMT != S_IFREG || !(0..=MAX_BODY as i64).contains(&stat.st_size) {
         return Err("not a regular file or file too large");
-    }
-    if private
-        && (stat.st_uid != posix::geteuid()
-            || stat.st_nlink != 1
-            || !matches!(stat.st_mode & 0o7777, 0o400 | 0o600))
-    {
-        return Err("expected a private token file owned by you (mode 0400 or 0600)");
     }
     let fd = posix::open(path, O_RDONLY, 0);
     if fd < 0 {
         return Err("cannot open file");
     }
-    // A byte beyond the stat size detects growth without ever reallocating
-    // a buffer containing an access token.
     let size = stat.st_size as usize;
     let mut bytes = alloc::vec![0; size + 1];
     let mut used = 0;
@@ -39,44 +30,17 @@ fn read(path: &str, limit: usize, private: bool) -> Result<String, &'static str>
         }
         used += n as usize;
     };
-    let close = posix::close(fd);
-    let result = (|| {
-        if n != 0 || close != 0 || used != size {
-            return Err("file changed or read failed");
-        }
-        if !private {
-            bytes.truncate(used);
-            return String::from_utf8(core::mem::take(&mut bytes)).map_err(|_| "expected UTF-8");
-        }
-        let after = posix::lstat(path).map_err(|_| "file changed")?;
-        if after.st_dev != stat.st_dev
-            || after.st_ino != stat.st_ino
-            || after.st_mode != stat.st_mode
-            || after.st_uid != stat.st_uid
-            || after.st_nlink != 1
-            || after.st_size != stat.st_size
-            || after.st_mtime != stat.st_mtime
-            || after.st_ctime != stat.st_ctime
-        {
-            return Err("token file changed");
-        }
-        core::str::from_utf8(&bytes[..used])
-            .map(String::from)
-            .map_err(|_| "expected UTF-8")
-    })();
-    if private {
-        bytes.fill(0);
-        core::hint::black_box(&bytes);
+    if posix::close(fd) != 0 || n != 0 || used != size {
+        return Err("file changed or read failed");
     }
-    result
-}
-
-pub fn file(path: &str) -> Result<String, &'static str> {
-    read(path, MAX_BODY, false)
+    bytes.truncate(used);
+    String::from_utf8(bytes).map_err(|_| "expected UTF-8")
 }
 
 pub fn bearer(path: &str) -> Result<Secret, &'static str> {
-    auth::authorization(Secret(read(path, 4096, true)?))
+    let data = posix::read_private_text(path)
+        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")?;
+    auth::authorization(Secret(data))
 }
 
 pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {

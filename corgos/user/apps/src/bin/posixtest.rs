@@ -183,6 +183,20 @@ fn test_periodic_perf_reads() {
     );
 }
 
+// Exercise the native checked read on each storage fixture before its
+// ordinary unlink. No credentials or external services are involved.
+fn test_private_read(path: &str, expected: &[u8]) {
+    let original = posix::lstat(path).unwrap().st_mode & 0o7777;
+    for mode in [0o400, 0o600] {
+        assert_eq!(posix::chmod(path, mode), 0);
+        assert_eq!(posix::read_private_text(path).unwrap().as_bytes(), expected);
+    }
+    assert_eq!(posix::chmod(path, 0o640), 0);
+    let denied = posix::read_private_text(path);
+    assert_eq!(posix::chmod(path, original), 0);
+    assert_eq!(denied, Err(-EACCES));
+}
+
 fn test_tmpfs_tree_and_open_files() {
     let dir = "/tmp/posixtest-tree";
     let moved = "/tmp/posixtest-moved";
@@ -196,6 +210,7 @@ fn test_tmpfs_tree_and_open_files() {
     assert_eq!(posix::write(fd, b"abc"), 3);
     assert_eq!(posix::open(file, O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 0o600), -EEXIST);
     assert_eq!(posix::read_file_bytes(file).unwrap(), b"abc");
+    test_private_read(file, b"abc");
     assert_eq!(posix::rmdir(file), -ENOTDIR);
     assert_eq!(posix::unlink(dir), -EISDIR);
     assert_eq!(posix::rmdir(dir), -ENOTEMPTY);
@@ -249,6 +264,7 @@ fn test_ext2_storage_driver() {
     assert_eq!(posix::fsync(fd), -EBADF);
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
+    test_private_read("/testdir/file.txt", payload);
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 
