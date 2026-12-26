@@ -12,3 +12,5 @@ pub mod page_allocator;
 pub mod percpu_scheduler;
 pub mod thread_reclaim;
 pub mod topo_deps;
+
+pub mod crash_archive;

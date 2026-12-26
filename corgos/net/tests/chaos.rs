@@ -1,0 +1,203 @@
+//! In-memory Ethernet only. Replay the fault schedule with CORGOS_CHAOS_SEED.
+
+use corgos_abi::posix::SOCK_STREAM;
+use corgos_net::stack::{CorgosNetStack, FrameBuf};
+use smoltcp::wire::{
+    EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber, UdpPacket,
+};
+
+const SERVER: [u8; 4] = [10, 0, 2, 2];
+
+fn endpoints() -> (CorgosNetStack, CorgosNetStack) {
+    let client = [10, 0, 2, 15];
+    (
+        CorgosNetStack::new([2, 0, 0, 0, 0, 1], client, SERVER),
+        CorgosNetStack::new([2, 0, 0, 0, 0, 2], SERVER, client),
+    )
+}
+
+fn deliver(src: &mut CorgosNetStack, dst: &mut CorgosNetStack) {
+    while let Some(frame) = src.pop_tx_frame() {
+        dst.ingest_rx_slice(&frame);
+        src.recycle_frame(frame);
+    }
+}
+
+fn tick(a: &mut CorgosNetStack, b: &mut CorgosNetStack, now: &mut u64) {
+    *now += 5_000_000;
+    deliver(a, b);
+    deliver(b, a);
+    a.poll(*now);
+    b.poll(*now);
+}
+
+fn ipv4(frame: &FrameBuf) -> Option<Ipv4Packet<&[u8]>> {
+    let eth = EthernetFrame::new_checked(frame.as_slice()).unwrap();
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    Some(Ipv4Packet::new_checked(eth.payload()).unwrap())
+}
+
+fn data_sequence(frame: &FrameBuf) -> Option<TcpSeqNumber> {
+    let ip = ipv4(frame)?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    (!tcp.payload().is_empty()).then(|| tcp.seq_number())
+}
+
+/// Wait for a flight of distinct data segments, then change A B C to C C B.
+/// Neither the sender nor the receiver gets a second copy of A from the wire.
+fn disrupt(src: &mut CorgosNetStack, dst: &mut CorgosNetStack, seed: u64) -> Option<TcpSeqNumber> {
+    let flight = &mut src.dev.tx_queue;
+    let threshold = 3 + (seed % 4) as usize;
+    if flight.len() < threshold || !flight.iter().all(|f| data_sequence(f).is_some()) {
+        return None;
+    }
+    let at = (seed.rotate_left(17) % (flight.len() - 2) as u64) as usize;
+    let lost = flight.remove(at).unwrap();
+    let seq = data_sequence(&lost).unwrap();
+    flight.swap(at, at + 1);
+    src.recycle_frame(lost);
+    for i in 0..=at {
+        let frame = src.pop_tx_frame().unwrap();
+        dst.ingest_rx_slice(&frame);
+        if i == at {
+            dst.ingest_rx_slice(&frame);
+        }
+        src.recycle_frame(frame);
+    }
+    Some(seq)
+}
+
+#[test]
+fn chaos_tcp_recovers_after_loss_duplication_and_reordering() {
+    let seed = std::env::var("CORGOS_CHAOS_SEED")
+        .map(|s| {
+            s.parse::<u64>()
+                .expect("CORGOS_CHAOS_SEED must be a decimal u64")
+        })
+        .unwrap_or(20261226);
+    eprintln!("CORGOS_CHAOS_SEED={seed}");
+    let (mut client, mut server) = endpoints();
+    let baseline = (client.sockets.iter().count(), server.sockets.iter().count());
+    let mut now = 0;
+    let ip = u32::from_be_bytes(SERVER);
+    let listener = server.create_socket(SOCK_STREAM).unwrap();
+    server.bind(listener, ip, 8080).unwrap();
+    server.listen(listener).unwrap();
+    let sender = client.create_socket(SOCK_STREAM).unwrap();
+    client.connect(sender, ip, 8080, now).unwrap();
+    for _ in 0..20 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    let receiver = server.accept_try(listener).unwrap().expect("TCP handshake");
+    assert!(client.is_tcp_established(sender));
+
+    // Distinct offsets make whole-segment swaps detectable. Submit once so
+    // that only TCP itself can replace the omitted segment.
+    let payload: Vec<u8> = (0..32_768u32).flat_map(u32::to_le_bytes).collect();
+    let sent = client.send_data(sender, 0, 0, &payload, now).unwrap().0;
+    assert_eq!(sent, payload.len());
+    let mut lost = None;
+    let mut retransmitted = false;
+    let mut received = 0;
+    let mut buf = [0; 4093];
+    for _ in 0..4_000 {
+        if let Some(seq) = lost {
+            retransmitted |= client
+                .dev
+                .tx_queue
+                .iter()
+                .any(|f| data_sequence(f) == Some(seq));
+        } else {
+            lost = disrupt(&mut client, &mut server, seed);
+        }
+        tick(&mut client, &mut server, &mut now);
+        if let Some((n, _, _)) = server.try_recv_into(receiver, &mut buf, now).unwrap() {
+            assert_ne!(n, 0, "unexpected EOF at byte {received}");
+            assert_eq!(
+                &buf[..n],
+                &payload[received..received + n],
+                "offset {received}"
+            );
+            received += n;
+            if received == sent {
+                break;
+            }
+        }
+    }
+    assert!(lost.is_some(), "fault schedule did not run");
+    assert!(retransmitted, "missing TCP retransmission");
+    assert_eq!(received, sent, "delivery stalled after recovery");
+
+    client.close_socket(sender, now);
+    for _ in 0..100 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    let eof = server
+        .try_recv_into(receiver, &mut buf, now)
+        .unwrap()
+        .expect("FIN");
+    assert_eq!(eof.0, 0, "duplicate data after the payload");
+    server.close_socket(receiver, now);
+    server.close_socket(listener, now);
+    for _ in 0..100 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    assert!(client.list_sockets().is_empty() && server.list_sockets().is_empty());
+    assert_eq!(
+        (client.sockets.iter().count(), server.sockets.iter().count()),
+        baseline
+    );
+}
+
+#[test]
+fn chaos_canceled_dns_batches_stop_retransmitting() {
+    fn drop_queries(stack: &mut CorgosNetStack) -> usize {
+        let mut count = 0;
+        while let Some(frame) = stack.pop_tx_frame() {
+            if let Some(ip) = ipv4(&frame) {
+                if ip.next_header() == IpProtocol::Udp
+                    && UdpPacket::new_checked(ip.payload()).unwrap().dst_port() == 53
+                {
+                    count += 1;
+                }
+            }
+            stack.recycle_frame(frame);
+        }
+        count
+    }
+
+    // Resolve ARP first so only the DNS request datagrams are lost.
+    let (mut client, mut server) = endpoints();
+    let mut now = 0;
+    client.set_dns_servers(&[SERVER]);
+    client.send_icmp_ping(SERVER, 1, now);
+    for _ in 0..20 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    assert!(client.take_ping_reply(1));
+    for _ in 0..32 {
+        let batch: Vec<_> = (0..8)
+            .map(|_| client.dns_start("cancel.example", now).unwrap())
+            .collect();
+        assert_eq!(drop_queries(&mut client), batch.len());
+        for handle in batch.into_iter().rev() {
+            assert_eq!(client.dns_poll(handle, now).unwrap(), None);
+            client.dns_cancel(handle);
+        }
+    }
+
+    // Retain one live query as a positive control across the retransmit timer.
+    let active = client.dns_start("active.example", now).unwrap();
+    assert_eq!(drop_queries(&mut client), 1);
+    now += 1_100_000_000;
+    client.poll(now);
+    assert_eq!(drop_queries(&mut client), 1);
+    client.dns_cancel(active);
+    client.poll(now + 2_100_000_000);
+    assert_eq!(drop_queries(&mut client), 0);
+}

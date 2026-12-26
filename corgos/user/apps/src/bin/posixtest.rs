@@ -194,6 +194,8 @@ fn test_tmpfs_tree_and_open_files() {
     let fd = posix::open(file, O_CREAT | O_RDWR, 0o600);
     assert!(fd >= 0);
     assert_eq!(posix::write(fd, b"abc"), 3);
+    assert_eq!(posix::open(file, O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 0o600), -EEXIST);
+    assert_eq!(posix::read_file_bytes(file).unwrap(), b"abc");
     assert_eq!(posix::rmdir(file), -ENOTDIR);
     assert_eq!(posix::unlink(dir), -EISDIR);
     assert_eq!(posix::rmdir(dir), -ENOTEMPTY);
@@ -297,6 +299,21 @@ fn test_fd_failure_cleanup() {
 }
 
 fn test_fork_pipe_poll_exec_waitpid() {
+    // Exercise the real debug syscall with a burst crossing at most one
+    // normal budget boundary. The parent must retain its own allowance.
+    let writer = posix::fork();
+    assert!(writer >= 0);
+    if writer == 0 {
+        for _ in 0..768 {
+            sys::debug_write(b".");
+        }
+        posix::nanosleep(1_050_000_000);
+        sys::debug_write(b"\n[LOG] writer resumed\n");
+        posix::exit(0);
+    }
+    sys::debug_write(b"[LOG] independent writer active\n");
+    assert_eq!(posix::waitpid(writer, 0).unwrap().1, 0);
+
     test_fd_failure_cleanup();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();

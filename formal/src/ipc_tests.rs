@@ -106,3 +106,78 @@ fn last_cap_and_last_waiter_control_reuse_across_fork_revoke_and_exit() {
         }
     }
 }
+
+/// Replay receiver pressure and delayed copy-out failures against real CSpace
+/// slots. A failed transaction must not take any preexisting or reused slot.
+#[test]
+fn chaos_ipc_late_abort_preserves_replaced_grants_and_reply_slots() {
+    let seed: u64 = std::env::var("CORGOS_CHAOS_SEED")
+        .map(|s| s.parse().expect("decimal CORGOS_CHAOS_SEED"))
+        .unwrap_or(167);
+    let mut state = seed;
+    let mut draw = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) as usize
+    };
+    let mut cs = CSpace::new();
+    const WIDTH: usize = IPC_MAX_CAPS + 1;
+    let base = MAX_CSPACE_SLOTS - WIDTH;
+    for i in CAP_FIRST_FREE as usize..base {
+        cs.insert_at(i as u32, entry(CapKind::Frame, i as u64))
+            .unwrap();
+    }
+    for round in 0..4096 {
+        let occupied = draw() & ((1 << WIDTH) - 1);
+        let mut expected = [None; WIDTH];
+        for (i, slot) in expected.iter_mut().enumerate() {
+            if occupied & (1 << i) != 0 {
+                let id = (base + i) as u64;
+                cs.insert_at(id as u32, entry(CapKind::Frame, id)).unwrap();
+                *slot = Some(id);
+            }
+        }
+        let width = draw() % (IPC_MAX_CAPS + 1);
+        let reply = (draw() & 1 != 0).then(|| entry(CapKind::Reply, 5001));
+        let caps = [entry(CapKind::Frame, 5000); IPC_MAX_CAPS];
+        let install = cs.install_ipc(IpcMsg::default(), &caps[..width], reply);
+        let needed = width + usize::from(reply.is_some());
+        if needed > WIDTH - occupied.count_ones() as usize {
+            assert!(
+                matches!(install, Err(SysError::OutOfMemory)),
+                "seed={seed} round={round}"
+            );
+        } else {
+            let delivery = install.unwrap();
+            let mut survivors = 0;
+            for &id in delivery.msg.caps[..width]
+                .iter()
+                .chain([delivery.reply].iter())
+            {
+                if id != 0 && draw() & 1 != 0 {
+                    let replacement = (10_000 + id) as u64;
+                    cs.insert_at(id, entry(CapKind::Frame, replacement))
+                        .unwrap();
+                    expected[id as usize - base] = Some(replacement);
+                    survivors += 1;
+                }
+            }
+            let mut removed = 0;
+            cs.undo_ipc(&delivery, |_| removed += 1);
+            assert_eq!(removed + survivors, needed, "seed={seed} round={round}");
+            cs.undo_ipc(&delivery, |_| {
+                panic!("repeat abort seed={seed} round={round}")
+            });
+        }
+        for (i, id) in expected.iter().enumerate() {
+            let slot = (base + i) as u32;
+            assert_eq!(
+                cs.get_any(slot).ok().map(|e| e.object_id),
+                *id,
+                "seed={seed} round={round}"
+            );
+            if id.is_some() {
+                cs.delete(slot).unwrap();
+            }
+        }
+    }
+}

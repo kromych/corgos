@@ -8,10 +8,11 @@
 6. Live 4-CPU SMP QEMU run on `x86-64-v3` with `--debug-pt-protect` (R/O PT probe, 9/9 POSIX suite, Linux jail, 4/4 stresstest).
 7. Live 4-CPU SMP QEMU run on `ARMv8.4-A` with `--debug-pt-protect` (R/O PT probe, 9/9 POSIX suite, Linux jail, 4/4 stresstest).
 8–9. Six daemon restarts and durable panic recovery on x86_64 and aarch64.
+10. Three x86_64 boots with a failed disk snapshot followed by a normal shutdown save.
 
 Known limitations:
 - Cargo runs offline by default. Set CORGOS_ONLINE=1 to allow downloads.
-- Steps 5–9 require `lldb`, `qemu-system-x86_64`, and `qemu-system-aarch64` (or `--kvm-host` for x86_64).
+- Steps 5–10 require `lldb`, `qemu-system-x86_64`, and `qemu-system-aarch64` (or `--kvm-host` for x86_64).
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ def run_step(
     cmd: list[str],
     required_substrings: list[str] | None = None,
     ok_codes: set[int] | None = None,
-) -> None:
+) -> str:
     print(f"\n=== [{name}] ===")
     env = os.environ.copy()
     env.pop("RUSTFLAGS", None)
@@ -47,6 +48,7 @@ def run_step(
                 print(combined[-4000:])
                 raise SystemExit(f"[FAIL] {name} missing expected output: {needle!r}")
     print(f"[PASS] {name}")
+    return combined
 
 
 def main() -> int:
@@ -81,6 +83,8 @@ def main() -> int:
         required_substrings=["ALL LIVE GDB/LLDB BREAKPOINT + BACKTRACE CHECKS PASSED!"],
     )
     smp_markers = [
+        "[e2fsck] status=clean errors=0 warnings=0",
+        "e2fsck startup status=clean errors=0 warnings=0",
         "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED",
         "[time] Realtime clock seeded from uefi-rtc:",
         "[seriald] VirtIO-Console DMA TTY online",
@@ -92,6 +96,9 @@ def main() -> int:
         "[TEST 8/8 PASS] Self-hosting git topological DAG verified",
         "[TEST 9/9 PASS] Multi-user DAC permissions",
         "[IPC] Pool reuse, full CSpace and failed reply recovery passed",
+        "[debug] aspace=",
+        "[LOG] independent writer active",
+        "[LOG] writer resumed",
         "[POSIXTEST] ALL 9/9 SUITES PASSED",
         "[STRESSTEST] ALL 4/4 MULTI-CPU STRESS PHASES PASSED",
     ]
@@ -122,6 +129,7 @@ def main() -> int:
         ok_codes={0},
     )
     recovery_markers = [
+        "[RESILIENCE-TEST] PASS: crash log deduplication and rotation",
         "[init] Validated 7-daemon dependency DAG:",
         "[RESILIENCE-TEST] PASS: vfsd recovered",
         "[RESILIENCE-TEST] PASS: blkdevd recovered",
@@ -130,6 +138,9 @@ def main() -> int:
         "[RESILIENCE-TEST] PASS: gfxd recovered",
         "[RESILIENCE-TEST] PASS: audiod recovered",
         "Recovered durable crash from previous boot:",
+        "[previous] reason=kernel_panic uptime_ms=",
+        "[previous] interrupts irq=",
+        "[e2fsck] status=clean errors=0 warnings=0",
         "Archived crash report",
         "[RESILIENCE-TEST] ALL PASS",
     ]
@@ -157,6 +168,36 @@ def main() -> int:
         required_substrings=recovery_markers,
         ok_codes={0},
     )
+    # The shell loads the whole startup file before running it. On this
+    # disposable image each boot therefore stages the next boot's commands.
+    # A read-only boot record must trigger a one-shot UEFI fallback, never
+    # a chmod or replacement of the protected file by the shutdown path.
+    script = """echo 'chmod 600 /.corgos-boot' > /etc/rc.sh
+echo 'echo shutdown > /etc/rc.sh' >> /etc/rc.sh
+echo reboot >> /etc/rc.sh
+chmod 400 /.corgos-boot
+reboot"""
+    history_cmd = [
+        sys.executable, str(ROOT / "run.py"), "-a", "x86_64",
+        "--console-log", "--rc-cmd", script, "--timeout", "120",
+        "--disk-img", str(ROOT / "target" / "verify-boot-history.img"),
+    ]
+    if args.kvm_host:
+        history_cmd += ["--kvm-host", args.kvm_host]
+    history = run_step(
+        "10. Recover the shutdown summary from UEFI, then disk",
+        history_cmd,
+        required_substrings=["UEFI fallback=true", "Orderly poweroff complete"],
+        ok_codes={0, 15},
+    )
+    reports = [line for line in history.splitlines() if "[previous] reason=reboot uptime_ms=" in line]
+    if len(reports) != 2 or "source=uefi" not in reports[0] or "source=disk" not in reports[1]:
+        raise SystemExit(f"[FAIL] Unexpected previous-boot records: {reports}")
+    for marker in ("memory total_bytes=", "interrupts irq=", "io devices=", "network rx_packets="):
+        if history.count("[previous] " + marker) != 2:
+            raise SystemExit(f"[FAIL] Missing or repeated previous-boot counters: {marker}")
+    if history.count("[e2fsck] status=clean errors=0 warnings=0") != 3:
+        raise SystemExit("[FAIL] Expected three clean startup checks")
     print("\n============================================================")
     print("[ALL PASS] Live GDB/LLDB, dual-arch SMP, POSIX, stress, daemon and crash recovery tests passed.")
     print("============================================================")
