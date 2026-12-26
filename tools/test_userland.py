@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import run  # noqa: E402
 
+SMOKE = "desktop --smoke --frames 1"
 COMMANDS = """sleep 1
 clear
 uname -a
@@ -34,15 +38,83 @@ view /sample.png
 view --sixel /sample.png > /tmp/band.six && xxd -p -l 4 /tmp/band.six
 desktop --theme nord --calendar --view /sample.png --smoke --frames 1 --screenshot /desktop.png
 view --info /desktop.png
-sync
-poweroff"""
+sync"""
+
+
+def run_console(cmd: list[str], log: Path) -> int:
+    """Drive tty1 over the primary virtconsole, saving its full transcript."""
+    with log.open("wb") as out, subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as proc:
+        assert proc.stdin and proc.stdout
+        deadline = time.monotonic() + 240
+        pending = bytearray()
+
+        def expect(marker: bytes) -> bytes:
+            while marker not in pending:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    raise TimeoutError(f"waiting for {marker!r}: {pending[-300:]!r}")
+                chunk = os.read(proc.stdout.fileno(), 16384)
+                if not chunk:
+                    raise RuntimeError(f"console EOF waiting for {marker!r}: {pending[-300:]!r}")
+                out.write(chunk)
+                pending.extend(chunk)
+            end = pending.index(marker) + len(marker)
+            result = bytes(pending[:end])
+            del pending[:end]
+            return result
+
+        def send(line: str) -> None:
+            proc.stdin.write(line.encode() + b"\n")
+            proc.stdin.flush()
+
+        def check_denial(output: bytes, phase: str) -> None:
+            if b"requires the active local console" not in output or b"[desktop-smoke] PASS" in output:
+                raise RuntimeError(f"expected desktop refusal {phase}: {output[-400:]!r}")
+
+        try:
+            check_denial(expect(b"tty1 login: "), "before login")
+            send("root")
+            expect(b"Password: ")
+            send("corgos")
+            prompt = b"corgos:/# "
+            expect(prompt)
+            # Wait for this job without bringing it into the foreground.
+            send(SMOKE + " & wait %+")
+            check_denial(expect(prompt), "in the background")
+            print("Desktop refused pre-login and background launches on tty1")
+            # Observe real scanout acquisition via a separate terminal job.
+            # Switch away while desktop is alive, then verify the old shell
+            # regained control and the next graphics client can acquire it.
+            send("sh -c 'sleep 2; cat /proc/gfx' & desktop")
+            expect(b"acquired: yes")
+            proc.stdin.write(b"\x1b2")
+            proc.stdin.flush()
+            expect(b"tty2 login: ")
+            proc.stdin.write(b"\x1b1")
+            proc.stdin.flush()
+            send("cat /proc/gfx")
+            expect(b"acquired: no")
+            expect(prompt)
+            print("Switching to tty2 released the desktop and restored tty1")
+            for command in COMMANDS.splitlines():
+                send(command)
+                expect(prompt)
+            send("poweroff")
+            tail, _ = proc.communicate(timeout=deadline - time.monotonic())
+            out.write(tail)
+            return proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def exercise(work: Path) -> None:
     cfg = run.ARCH_CONFIG["x86_64"]
     esp, ovmf, disk = run.assemble_images(
         "x86_64", True, False, output_dir=work, disk_mib=64,
-        rc_cmd=COMMANDS, console_log=True,
+        rc_cmd=SMOKE, console_log=True,
     )
     root = work / "target" / "rootfs-x86_64"
     shutil.copytree(ROOT / "corgos/net/tests/fixtures/social", root / "fixtures")
@@ -61,9 +133,7 @@ def exercise(work: Path) -> None:
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on", "-device", "virtio-rng-pci",
         "-no-reboot", "-monitor", "none",
     ]
-    with (work / "console.log").open("wb") as out:
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=subprocess.STDOUT, timeout=240)
+    returncode = run_console(cmd, work / "console.log")
     text = (work / "console.log").read_text(errors="replace")
     checks = [
         "work: detached", "Saved /terminal.png", "February 2024", "CorgOS news", "Atom post", "Local news", "X sample", "Matrix sample",
@@ -76,10 +146,10 @@ def exercise(work: Path) -> None:
     if not shot or shot[1] not in text.splitlines():
         missing.append("displayed size of saved desktop image")
     uart = (work / "uart.log").read_text(errors="replace")
-    if result.returncode not in (0, 15) or missing or "PANIC" in text or "PANIC" in uart:
+    if returncode not in (0, 15) or missing or "PANIC" in text or "PANIC" in uart:
         print("\n".join(line[:160] for line in text.splitlines()[-60:]))
         print(uart[-850:])
-        raise SystemExit(f"Guest returned {result.returncode}, missing {missing}")
+        raise SystemExit(f"Guest returned {returncode}, missing {missing}")
     print("Offline feeds, Matrix, IRC/mail help, calendar, image viewer and desktop passed")
 
 

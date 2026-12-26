@@ -12,7 +12,7 @@ use crate::posix_state::{FdKind, PosixState};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_PERF_READER};
+use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::jail::JailRlimits;
 use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
@@ -121,7 +121,6 @@ impl PosixState {
     pub fn sync_client_caps(&self, aspace: CapId, enabled: bool) -> Result<(), i32> {
         for (src, dst) in [
             (CAP_PERF_READER, CAP_PERF_READER),
-            (crate::SLOT_GFX_EP, CAP_GFX_ENDPOINT),
             (crate::SLOT_AUDIO_EP, CAP_AUDIO_ENDPOINT),
         ] {
             let source = if enabled { src } else { CAP_PERF_READER };
@@ -134,6 +133,7 @@ impl PosixState {
     }
 
     pub fn close_private_fds(&mut self, pid: u32) {
+        self.release_display(pid);
         let mut closed = Vec::new();
         if let Some(p) = self.procs.get_mut(&pid) {
             Self::stop_captures(core::mem::take(&mut p.cap_ids));

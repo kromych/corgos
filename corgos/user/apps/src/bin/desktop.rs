@@ -203,7 +203,6 @@ impl WlClient {
         req.words[0] = (w as u64) | ((h as u64) << 32);
         req.words[1] = 0; // (x=0, y=0)
         req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
-        req.words[3] = posix::getpid() as u64;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
         let rep = match sys::ipc_call(CAP_GFX_ENDPOINT, &req) {
@@ -269,7 +268,10 @@ impl WlClient {
             ..IpcMsg::default()
         };
         req.words[0] = self.surface_id.get() as u64;
-        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
+        let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
+            self.surface_id.set(0);
+            return None;
+        };
         if (rep.words[0] as i64) < 0 {
             // Emergency release revoked the surface. Never poll the next owner's seat.
             self.surface_id.set(0);
@@ -1842,6 +1844,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
+    posix::require_console_display("desktop");
     let (wl, mut di) = match WlClient::connect() {
         Ok(v) => v,
         Err(e) => {

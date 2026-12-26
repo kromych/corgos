@@ -111,6 +111,7 @@ impl PosixState {
                         self.close_fd_kind(fd);
                     }
                 }
+                self.check_display_owner();
                 self.mux_listen(pid, name)?
             }
             TMUX_ATTACH => {

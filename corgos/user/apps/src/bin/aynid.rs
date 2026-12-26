@@ -797,7 +797,6 @@ fn create_wl_surface(info: WlDisplayInfo) -> Option<WlSurface> {
     req.words[0] = (w as u64) | ((h as u64) << 32);
     req.words[1] = 0;
     req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
-    req.words[3] = posix::getpid() as u64;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
     let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
@@ -999,7 +998,8 @@ fn poll_host_input(h: &mut HostState) {
             };
             req.words[0] = surface.id as u64;
             let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
-                break;
+                h.should_quit = true;
+                return;
             };
             if (rep.words[0] as i64) < 0 {
                 h.should_quit = true;
@@ -1423,6 +1423,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         i += 1;
     }
 
+    posix::require_console_display("aynid");
     if !has_iwad {
         if let Some(found) = find_default_iwad() {
             iwad_path = String::from(found);

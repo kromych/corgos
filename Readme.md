@@ -151,7 +151,9 @@ Each session starts one `tmuxd` under your account. The daemon keeps up to eight
 
 ### Desktop, Audio, and Games
 
-As host root, run `desktop` on a framebuffer console to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. As host root, capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+Log in on the active local console and run `desktop` or `aynid` in the foreground as host root. The same rule applies to `screenshot`, changes to display outputs and console scaling. SSH, tmux, background jobs and `/etc/rc.sh` cannot take over the screen. Root can still run `display status` over SSH. Switching virtual consoles releases the desktop and returns the keyboard to the text console.
+
+Run `desktop` to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop follows the UTC clock in the top bar. In the shell, `cal` uses local time. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -372,7 +374,7 @@ python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_userland.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key, disconnects a client and reattaches to its running shell. The desktop test runs with the network disabled. It captures the console and compositor, checks the viewer output and reopens the saved desktop PNG. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key, disconnects a client and reattaches to its running shell. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop, captures the console and compositor, checks the viewer output and reopens the saved desktop PNG. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 

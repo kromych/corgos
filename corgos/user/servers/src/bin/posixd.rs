@@ -197,6 +197,12 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 st.dup_fd_kind(fd);
             }
             st.procs.insert(child_pid, child);
+            if msg.words[0] == 1 {
+                if let Some(p) = st.procs.get_mut(&pid) {
+                    p.fg_pid = child_pid;
+                }
+                st.check_display_owner();
+            }
 
             reply.words[0] = child_pid as u64;
             reply.words[1] = pick_user_cpu(child_pid, st.cpu_count) as u64;
@@ -365,6 +371,12 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 }
             }
         }
+        x if x == PosixOp::AcquireDisplay as u64 => {
+            reply.words[0] = st.acquire_display(pid).err().unwrap_or(0) as u64;
+        }
+        x if x == PosixOp::DisplayStatus as u64 => {
+            reply = st.display_status(pid, shm0);
+        }
         x if x == PosixOp::SetFgPid as u64 => {
             let fg_pid = msg.words[0] as u32;
             let caller_creds = st.proc_creds(pid);
@@ -383,6 +395,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 reply.words[0] = (-EPERM as i64) as u64;
             } else if let Some(p) = st.procs.get_mut(&pid) {
                 p.fg_pid = fg_pid;
+                st.check_display_owner();
                 reply.words[0] = 0;
             } else {
                 reply.words[0] = (-ESRCH as i64) as u64;
@@ -545,7 +558,13 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
         x if x == PosixOp::Close as u64 => {
             let old = st.procs.get_mut(&pid).and_then(|p| p.fds.get_mut(msg.words[0] as usize)).and_then(|s| s.take());
             match old {
-                Some(k) => { st.close_fd_kind(k); reply.words[0] = 0; }
+                Some(k) => {
+                    st.close_fd_kind(k);
+                    if msg.words[0] == 0 {
+                        st.check_display_owner();
+                    }
+                    reply.words[0] = 0;
+                }
                 None => reply.words[0] = (-EBADF as i64) as u64,
             }
         }
@@ -1577,13 +1596,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         state.step_pending_shutdown(after);
         // Preserve an early VT switch without letting a --no-rc shell claim PID 1.
         let primary_pending = state.vt_shell_pids[0] == 0;
-        for vt in 0..NUM_VTS {
-            if (wait_items[0].triggered_badge & (1u64 << (WAKE_VT_BASE_BIT + vt as u32))) != 0 {
-                state.active_vt = vt as u8;
-                if !primary_pending {
-                    state.ensure_vt_shell(vt as u8);
-                }
-            }
+        // Notification bits coalesce. Only seriald knows which VT was selected last.
+        let vt_mask = ((1u64 << NUM_VTS) - 1) << WAKE_VT_BASE_BIT;
+        if wait_items[0].triggered_badge & vt_mask != 0 && state.refresh_active_vt().is_ok()
+            && !primary_pending
+        {
+            state.ensure_vt_shell(state.active_vt);
         }
         let mut handled_sigint = false;
         for vt in 0..NUM_VTS {

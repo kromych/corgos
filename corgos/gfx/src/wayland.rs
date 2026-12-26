@@ -35,6 +35,8 @@ pub const WL_OP_QUERY_STATUS: u64 = 10;
 pub const WL_OP_CAPTURE_SCREENSHOT: u64 = 11;
 pub const WL_OP_DISPLAY_CTRL: u64 = 12;
 pub const WL_OP_CLIENT_EXIT: u64 = 13;
+/// Only posixd can authorize a PID-badged endpoint to control the seat.
+pub const WL_OP_CLIENT_ENTER: u64 = 14;
 
 /// Sub-commands for `WL_OP_DISPLAY_CTRL`.
 pub const WL_DISP_AUTO: u64 = 0;

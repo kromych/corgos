@@ -1598,7 +1598,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     break;
                 };
                 let op = msg.tag;
-                if op == PosixOp::SerialWrite as u64 {
+                if op == PosixOp::SerialActiveVt as u64 {
+                    let mut reply = IpcMsg::default();
+                    reply.words[0] = (mux.active_vt + 1) as u64;
+                    let _ = sys::ipc_reply(reply_cap, &reply);
+                } else if op == PosixOp::SerialWrite as u64 {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
                     let vt = ((msg.words[0] >> 16) as usize).min(NUM_VTS - 1);
                     let mirror_debug = !is_fb && !hw_present;

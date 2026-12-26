@@ -2405,7 +2405,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let net_send =
         sys::cap_derive(net_ep, CapRights::SEND | CapRights::GRANT, 0).expect("net send");
     let gfx_send =
-        sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT, 0).expect("gfx send");
+        sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT | CapRights::DERIVE, 0)
+            .expect("gfx send");
     let audio_send =
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio send");
     let jail_ctrl = sys::cap_create(CapKind::JailControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)

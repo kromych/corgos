@@ -2,6 +2,8 @@
 
 pub mod asid_allocator;
 pub mod capability_system;
+#[cfg(test)]
+mod console;
 pub mod cow_refcount;
 pub mod daemon_supervision;
 pub mod elf_layout;

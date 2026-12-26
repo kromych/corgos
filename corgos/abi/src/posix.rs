@@ -473,6 +473,10 @@ pub enum PosixOp {
     ReadPrivate = 71,
     /// Child confirms its badged endpoint with its own address space.
     ForkReady = 72,
+    /// Request the compositor endpoint for the active console's foreground job.
+    AcquireDisplay = 73,
+    /// Ask for read-only display information without granting screen access.
+    DisplayStatus = 74,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -499,6 +503,8 @@ pub enum PosixOp {
     SerialRead = 100,
     SerialWrite = 101,
     SerialSetMode = 102,
+    /// Primary terminal multiplexer returns a one-based active VT.
+    SerialActiveVt = 103,
     NetCapOpen = 105,
     NetCapClose = 106,
     JailCreate = 110,

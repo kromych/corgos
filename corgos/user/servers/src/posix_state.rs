@@ -270,6 +270,8 @@ impl DeferredIo {
 
 #[path = "tmux.rs"]
 mod tmux;
+#[path = "display.rs"]
+mod display;
 
 /// Weak identities only. A controlling terminal must never hold a pipe open
 /// or delay EOF on disconnect. Pipe IDs are monotonic for the server lifetime.
@@ -597,6 +599,8 @@ pub struct PosixState {
     pub pending_bw_delay_ns: u64,
     /// Currently displayed primary virtual console (`0..NUM_VTS`, `Alt+1`..`Alt+9`).
     pub active_vt: u8,
+    /// One foreground process may control scanout and physical input.
+    display_pid: Option<u32>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
@@ -673,6 +677,7 @@ impl PosixState {
             jails: JailManager::new(),
             pending_bw_delay_ns: 0,
             active_vt: 0,
+            display_pid: None,
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
             init_sshd_pid: 0,
@@ -779,7 +784,15 @@ impl PosixState {
                 if !self.is_host_root(caller_pid) {
                     return Err(-EPERM);
                 }
-                let (key, action) = self.sysctl.set_assignment(arg)?;
+                let mut updated = self.sysctl;
+                let (key, action) = updated.set_assignment(arg)?;
+                if matches!(action, SysctlAction::SetDisplayAutoSwitch(_) | SysctlAction::SetConsoleScale(_)) {
+                    self.refresh_active_vt()?;
+                    if !self.foreground_console(caller_pid) {
+                        return Err(-EPERM);
+                    }
+                }
+                self.sysctl = updated;
                 match action {
                     SysctlAction::None => {}
                     SysctlAction::SetHostname(h) => {
@@ -1662,6 +1675,7 @@ impl PosixState {
         if plan.is_foreign_linux {
             self.close_private_fds(pid);
         }
+        self.release_display(pid);
         // Close `O_CLOEXEC` file descriptors across `execve` and adopt the new address space.
         let mut to_close = Vec::new();
         let mut adopted = false;
@@ -1676,6 +1690,7 @@ impl PosixState {
                     }
                 }
             }
+            proc.fg_pid = 0;
             proc.exe_path = cur_virt;
             proc.images = images;
             proc.core_files = core_files;
@@ -1708,6 +1723,7 @@ impl PosixState {
                 self.exec_log.record(launch, path, &cur_host);
             }
         }
+        self.check_display_owner();
         if !adopted {
             let _ = sys::cap_delete(aspace);
         }
@@ -2138,6 +2154,7 @@ impl PosixState {
         } else {
             None
         };
+        self.check_display_owner();
         Ok(())
     }
 
@@ -2224,6 +2241,9 @@ impl PosixState {
         proc.fd_nonblock[new] = nonblock;
         if let Some(prev) = proc.fds[new].replace(kind) {
             self.close_fd_kind(prev);
+        }
+        if new == 0 {
+            self.check_display_owner();
         }
         Ok(new as i32)
     }
@@ -2800,6 +2820,9 @@ impl PosixState {
         if self.procs.get(&child).is_some_and(|p| {
             p.ppid == parent && !p.exited && p.fork_pending
         }) {
+            if let Some(p) = self.procs.get_mut(&parent).filter(|p| p.fg_pid == child) {
+                p.fg_pid = 0;
+            }
             self.cleanup_proc_resources(child, false);
             self.procs.remove(&child);
         }
@@ -2809,6 +2832,7 @@ impl PosixState {
     /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
     /// and any already-exited orphan children).
     pub fn cleanup_proc_resources(&mut self, target_pid: u32, kill_aspace: bool) {
+        self.release_display(target_pid);
         self.cleanup_mux(target_pid);
         let (aspace_cap, old_fds, old_waiters, old_cap_ids, was_alive, jail_id) =
             match self.procs.get_mut(&target_pid) {
@@ -2887,14 +2911,7 @@ impl PosixState {
             self.close_fd_kind(fd);
         }
         Self::stop_captures(old_cap_ids);
-        if kill_aspace {
-            let mut req = IpcMsg {
-                tag: WL_OP_CLIENT_EXIT,
-                ..IpcMsg::default()
-            };
-            req.words[0] = target_pid as u64;
-            let _ = crate::ipc_call_resilient(SLOT_GFX_EP, &req);
-        }
+        self.check_display_owner();
         if was_alive && jail_id != 0 {
             self.jails.dec_proc(jail_id);
         }
@@ -3019,6 +3036,7 @@ impl PosixState {
             if let Some(as_cap) = as_cap_opt {
                 let _ = sys::aspace_stop(as_cap);
             }
+            self.check_display_owner();
             if !was_stopped {
                 self.notify_parent_state_change(target_pid, make_stopped_status(sig), false);
             }

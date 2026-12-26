@@ -494,6 +494,19 @@ pub fn sethostname(name: &str) -> i32 {
     })
 }
 
+/// Request exclusive access before using the physical screen, input or clipboard.
+pub fn require_console_display(program: &str) {
+    let req = posix_msg(PosixOp::AcquireDisplay);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map(|r| r.words[0] as i32) {
+        Ok(0) => return,
+        Ok(code) if code == -EPERM => {
+            crate::pprintln!("{program}: requires the active local console in the foreground as root");
+        }
+        _ => crate::pprintln!("{program}: display unavailable or busy"),
+    }
+    exit(1);
+}
+
 pub fn set_fg_pid(fg_pid: u32) -> i32 {
     let mut req = posix_msg(PosixOp::SetFgPid);
     req.words[0] = fg_pid as u64;
@@ -952,7 +965,14 @@ pub fn discard_fork_scratch() {
 ///    installs `child_ep` at `CAP_POSIX_ENDPOINT`, and schedules the child on `target_cpu`
 ///    (returning `0` in the child and the child PID in the parent).
 pub fn fork() -> i32 {
-    let req = posix_msg(PosixOp::Fork);
+    fork_job(false)
+}
+
+/// Register a foreground job before its first instruction. The child may
+/// run and request the display before the parent returns from fork.
+pub fn fork_job(foreground: bool) -> i32 {
+    let mut req = posix_msg(PosixOp::Fork);
+    req.words[0] = u64::from(foreground);
     let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
         return -ENOMEM;
     };

@@ -136,6 +136,19 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     )
     if b"CorgOS (" not in plain or b"--More--" in plain or b"\x1b[2J" in plain:
         raise RuntimeError(f"unexpected non-interactive pager output: {plain[:120]!r}")
+    display = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "desktop --smoke --frames 1 < /dev/console || display status"],
+        stdin=subprocess.DEVNULL, timeout=30,
+    )
+    if b"requires the active local console" not in display or b"GPU: UEFI GOP" not in display:
+        raise RuntimeError(f"unexpected remote display permissions: {display[-300:]!r}")
+    print("SSH display status remained available without screen access, even with console stdin")
+    policies = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "sysctl -w hw.display.auto_switch=0 || echo denied"],
+        stdin=subprocess.DEVNULL, timeout=30,
+    )
+    if b"permission denied" not in policies or b"denied" not in policies.splitlines():
+        raise RuntimeError(f"unexpected remote display control: {policies[-300:]!r}")
     raw = bytes(range(256)) * 37
     if subprocess.check_output([*ssh, "-T", "root@127.0.0.1", "less"], input=raw, timeout=30) != raw:
         raise RuntimeError("non-interactive pager changed input bytes")
@@ -215,6 +228,13 @@ def exercise_session(ssh: list[str]) -> None:
             try:
                 expect(b"# ")
                 if not resume:
+                    # A root PTY may run terminal apps, but cannot take over the display.
+                    for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):
+                        send(program + b" || echo gfx-refused\n")
+                        expect(b"requires the active local console", timeout=5)
+                        expect(b"\ngfx-refused", timeout=5)
+                        expect(b"corgos:/root# ", timeout=5)
+                    print("SSH graphics commands refused screen access and returned to the shell")
                     check_pager(b"more", b"--More--", b"corgos:/root# ")
                     check_pager(b"less", b"(stdin) lines 1-", b"corgos:/root# ")
                     print("SSH more and less stayed idle, accepted q and restored the shell")
@@ -232,6 +252,9 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"corgos:/tmp# ")
                     send(b"pwd\n")
                     expect(b"\n/tmp")
+                    expect(b"corgos:/tmp# ")
+                    send(b"desktop --smoke --frames 1\n")
+                    expect(b"requires the active local console")
                     expect(b"corgos:/tmp# ")
                     check_pager(b"more", b"--More--", b"corgos:/tmp# ")
                     send(b"\x02d")

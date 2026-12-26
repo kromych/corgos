@@ -31,7 +31,7 @@ use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_KP_ADD, KEY_KP_SUBTRACT};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{EBUSY, EINVAL, ENOMEM, ENOSYS};
+use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS, EPERM};
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_gfx::blit::{
@@ -56,12 +56,12 @@ use corgos_gfx::wayland::{
     WL_DISP_INTERNAL, WL_DISP_SET_SCALE, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE,
     WL_HW_FLAG_EXTERNAL_ACTIVE,
     WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_HW_CURSOR, WL_HW_FLAG_INTEL_GEN9,
-    WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_CLIENT_EXIT, WL_OP_COMMIT_SURFACE,
+    WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_CLIENT_ENTER, WL_OP_CLIENT_EXIT, WL_OP_COMMIT_SURFACE,
     WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO,
     WL_OP_POLL_EVENT, WL_OP_QUERY_STATUS, WL_OP_REGISTER_WAKE, WL_OP_SET_CLIPBOARD,
     WL_OP_SET_SURFACE_POS, WL_SURFACE_FLAG_RAISE,
 };
-use corgos_servers::input_ring::InputShmRing;
+use corgos_servers::input_ring::{InputShmRing, INPUT_RING_CAP};
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_FB_MMIO,
     SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
@@ -161,7 +161,6 @@ struct MappedSurface {
     va: u64,
     pages: u64,
     len_u32: usize,
-    owner_pid: u32,
 }
 
 #[inline]
@@ -743,6 +742,7 @@ struct ServerState {
     vram_pixels_written: u64,
     surfaces: BTreeMap<u32, MappedSurface>,
     client_wake_notif: Option<CapId>,
+    client_pid: u32,
     display_acquired: bool,
     scratch_va: u64,
     capture_va: u64,
@@ -758,9 +758,13 @@ impl ServerState {
         self.backbuffer_stale = false;
         let _ = sys::fb_console_set_suspended(CAP_PERF_READER, true);
         if let Some(ring) = self.input_ring {
+            // Discard stale input before routing new events, with bounded work.
+            for _ in 0..INPUT_RING_CAP {
+                if ring.pop().is_none() {
+                    break;
+                }
+            }
             ring.set_gfx_active(true);
-            // Drain any stale pre-acquisition events already sitting in the shared ring.
-            while ring.pop().is_some() {}
         }
         let mut hw_cur_ok = false;
         if let Some(ref mut ig) = self.intel {
@@ -811,11 +815,11 @@ impl ServerState {
         let _ = sys::fb_console_set_suspended(CAP_PERF_READER, false);
     }
 
-    /// Remove one surface, all surfaces of an exiting process, or everything on emergency release.
-    fn remove_surfaces(&mut self, id: Option<u32>, pid: u32) -> usize {
+    /// All mapped surfaces belong to the single authorized client.
+    fn remove_surfaces(&mut self, id: Option<u32>) -> usize {
         let before = self.surfaces.len();
         self.surfaces.retain(|&sid, ms| {
-            if id.is_some_and(|id| id != sid) || (pid != 0 && pid != ms.owner_pid) {
+            if id.is_some_and(|id| id != sid) {
                 return true;
             }
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
@@ -1491,12 +1495,33 @@ impl ServerState {
         }
     }
 
+    fn end_client(&mut self) -> usize {
+        self.client_pid = 0;
+        self.comp.seat_events.clear();
+        self.comp.clipboard.clear();
+        if let Some(wn) = self.client_wake_notif.take() {
+            let _ = sys::notify_signal(wn, 1);
+            let _ = sys::cap_delete(wn);
+        }
+        self.remove_surfaces(None)
+    }
+
     fn handle_ipc(&mut self, msg: IpcMsg) -> IpcMsg {
         let mut reply = IpcMsg::default();
         let cap0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
         let mut cap0_consumed = false;
 
+        // Zero is reserved for the unbadged service endpoints. A queued
+        // client request cannot reclaim the seat after posixd releases it.
         match msg.tag {
+            _ if msg.badge != 0 && (msg.badge != u64::from(self.client_pid)
+                || matches!(msg.tag, WL_OP_CLIENT_ENTER | WL_OP_CLIENT_EXIT)) => {
+                reply.words[0] = (-EPERM as i64) as u64;
+            }
+            WL_OP_CLIENT_ENTER => {
+                self.end_client();
+                self.client_pid = msg.words[0] as u32;
+            }
             WL_OP_GET_DISPLAY_INFO => {
                 let mut hw_flags = 0u32;
                 let mut pci_dev_id = 0u16;
@@ -1539,18 +1564,10 @@ impl ServerState {
                 let x = (msg.words[1] & 0xFFFF_FFFF) as u32 as i32;
                 let y = (msg.words[1] >> 32) as u32 as i32;
                 let flags = msg.words[2] as u32;
-                let owner_pid = msg.words[3] as u32;
                 let len_u32 = (w as usize).saturating_mul(h as usize);
                 let bytes = len_u32.saturating_mul(4);
                 let pages = bytes.div_ceil(4096) as u64;
-                let conflict = owner_pid != 0
-                    && self
-                        .surfaces
-                        .values()
-                        .any(|ms| ms.owner_pid != 0 && ms.owner_pid != owner_pid);
-                if conflict {
-                    reply.words[0] = (-EBUSY as i64) as u64;
-                } else if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 8192 {
+                if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 8192 {
                     reply.words[0] = (-EINVAL as i64) as u64;
                 } else {
                     let va = heap::reserve_va_range(pages * 4096);
@@ -1563,7 +1580,6 @@ impl ServerState {
                                     va,
                                     pages,
                                     len_u32,
-                                    owner_pid,
                                 },
                             );
                             cap0_consumed = true;
@@ -1594,7 +1610,7 @@ impl ServerState {
                 }
             }
             WL_OP_DESTROY_SURFACE => {
-                self.remove_surfaces(Some(msg.words[0] as u32), 0);
+                self.remove_surfaces(Some(msg.words[0] as u32));
                 reply.words[0] = 0;
             }
             WL_OP_SET_SURFACE_POS => {
@@ -1831,7 +1847,9 @@ impl ServerState {
                 reply.words[1] = n as u64;
             }
             WL_OP_CLIENT_EXIT => {
-                reply.words[0] = self.remove_surfaces(None, msg.words[0] as u32) as u64;
+                if msg.words[0] == 0 || msg.words[0] == u64::from(self.client_pid) {
+                    reply.words[0] = self.end_client() as u64;
+                }
             }
             _ => {
                 reply.words[0] = (-ENOSYS as i64) as u64;
@@ -1906,6 +1924,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     } else {
         None
     };
+
+    // A supervised restart loses the old client's surfaces. The shared
+    // keyboard route and kernel text console outlive the old gfxd.
+    if let Some(ring) = input_ring {
+        ring.set_gfx_active(false);
+    }
+    let _ = sys::fb_console_set_suspended(CAP_PERF_READER, false);
 
     let intel = if (cfg.hw_present & 1) != 0 {
         init_intel_backend(
@@ -1985,6 +2010,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         vram_pixels_written: 0,
         surfaces: BTreeMap::new(),
         client_wake_notif: None,
+        client_pid: 0,
         display_acquired: false,
         scratch_va: heap::reserve_va_range(4096),
         capture_va: heap::reserve_va_range(CAPTURE_CHUNK_PAGES * 4096),
@@ -2158,7 +2184,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         got_any = true;
                     }
                     if emergency_release && state.display_acquired {
-                        state.remove_surfaces(None, 0);
+                        state.end_client();
                     }
                     if moved && state.display_acquired {
                         if state.comp.hw_cursor {
