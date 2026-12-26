@@ -4,12 +4,12 @@
 //! An explicitly selected root partition is reformatted. Requires a pre-existing
 //! FAT32 EFI System Partition with enough space for the loader and kernel, plus
 //! either a pre-created Linux/CorgOS GPT partition (`--root-part N`) or at least
-//! 64 MiB of unallocated GPT free space. Replaces the UEFI fallback loader for
-//! the running architecture on the selected ESP.
+//! 64 MiB of unallocated GPT free space. Replaces the architecture's fallback
+//! loader by default. With `--shared-esp`, write only under `/EFI/CORGOS`.
 //!
 //! Usage:
 //!   `install --list`
-//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--hostname NAME] [--yes]`
+//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--shared-esp] [--hostname NAME] [--yes]`
 //!   `install` (interactive mode)
 
 #![no_std]
@@ -21,10 +21,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::kernel_image::KernelImage;
 use corgos_abi::posix::{
-    validate_hostname, EEXIST, EIO, ENOENT, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
+    validate_hostname, EEXIST, EIO, ENOENT, EROFS, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
     S_IFMT, S_IFREG,
 };
 use corgos_fs::gpt::{
@@ -200,6 +201,73 @@ fn open_disk_gpt(dev: &str, flags: u32) -> Result<(i32, u64, GptTable), String> 
     }
 }
 
+/// Bound advisory discovery even when reading a long or cyclic FAT chain.
+/// Charge cache hits too, since the FAT reader builds directory entries in memory.
+struct EspProbe {
+    dev: CachedBlockDev<PartitionFdBlockDev>,
+    reads_left: Cell<usize>,
+}
+
+impl BlockDevice for EspProbe {
+    fn block_count(&self) -> u64 {
+        self.dev.block_count()
+    }
+
+    fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.reads_left.set(self.reads_left.get().checked_sub(1).ok_or(-EIO)?);
+        self.dev.read_block(blk_num, dst)
+    }
+
+    fn write_block(&mut self, _blk_num: u32, _src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        Err(-EROFS)
+    }
+}
+
+/// Names are hints only. Never print a vendor-supplied path or follow it outside /EFI.
+fn report_boot_managers(fd: i32, bounds: GptPartitionBounds) {
+    let probe = EspProbe {
+        dev: CachedBlockDev::new(PartitionFdBlockDev::new(fd, bounds), 32),
+        reads_left: Cell::new(512),
+    };
+    let Ok(mut fat) = Fat32Fs::mount(probe) else {
+        return;
+    };
+    if u64::from(fat.bpb().total_sectors) > fat.device().block_count() * SECTORS_PER_BLOCK {
+        return;
+    }
+    if fat.stat_path("/EFI/Microsoft/Boot/bootmgfw.efi").is_ok_and(|st| st.st_mode & S_IFMT == S_IFREG) {
+        pprintln!("      Windows Boot Manager found");
+    }
+
+    // Search EFI, vendor directories and one further level, skipping the fallback directory.
+    let mut dirs = vec![String::from("/EFI")];
+    let mut i = 0;
+    while i < dirs.len() {
+        let path = &dirs[i];
+        let Ok(entries) = fat.list_dir(path) else {
+            i += 1;
+            continue;
+        };
+        let descend = path.matches('/').count() < 3;
+        for (_, kind, name) in entries {
+            if kind == 1 && ["grubx64.efi", "grubaa64.efi", "grubia32.efi", "grub.efi"]
+                .iter().any(|file| name.eq_ignore_ascii_case(file))
+            {
+                pprintln!("      GRUB found");
+                return;
+            }
+            if kind == 2 && descend && dirs.len() < 32 && name.len() <= 64
+                && !matches!(name.as_str(), "" | "." | "..")
+                && !(i == 0 && name.eq_ignore_ascii_case("BOOT"))
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(&b))
+            {
+                dirs.push(format!("{}/{name}", dirs[i]));
+            }
+        }
+        i += 1;
+    }
+}
+
 fn list_disks() {
     let mounts = mounted_sources();
     pprintln!("VirtIO and USB disks (UEFI/GPT scan, no partition shrinking):");
@@ -215,11 +283,11 @@ fn list_disks() {
         pprintln!("  {dev}  ({mib} MiB, {status})");
         match open_disk_gpt(dev, O_RDONLY) {
             Ok((fd, _, tbl)) => {
-                posix::close(fd);
+                let mut probes_left = 4;
                 for p in &tbl.partitions {
                     let pmib = p.size_bytes() >> 20;
                     pprintln!(
-                        "    part {}: {:<15} {:>6} MiB  LBA {}..={}  \"{}\"",
+                        "    part {}: {:<15} {:>6} MiB  LBA {}..={}  {:?}",
                         p.part_num,
                         p.type_label(),
                         pmib,
@@ -227,7 +295,12 @@ fn list_disks() {
                         p.last_lba,
                         p.name
                     );
+                    if p.is_esp() && probes_left > 0 {
+                        report_boot_managers(fd, p.bounds());
+                        probes_left -= 1;
+                    }
                 }
+                posix::close(fd);
                 let gaps = tbl.find_free_gaps(2048);
                 let max_gap_mib = gaps
                     .iter()
@@ -381,16 +454,22 @@ fn fat_write_whole(
 
 type EspFs = Fat32Fs<CachedBlockDev<PartitionFdBlockDev>>;
 
+#[derive(Clone, Copy)]
 struct BootTarget {
     efi_name: &'static str,
     ini_name: &'static str,
     pe_machine: u16,
     elf_machine: u16,
+    shared_esp: bool,
 }
 
 impl BootTarget {
-    fn fallback_path(&self) -> String {
-        format!("/EFI/BOOT/{}", self.efi_name)
+    fn directories(&self) -> impl Iterator<Item = &'static str> {
+        ["/EFI", "/EFI/CORGOS"].into_iter().chain((!self.shared_esp).then_some("/EFI/BOOT"))
+    }
+
+    fn fallback_path(&self) -> Option<String> {
+        (!self.shared_esp).then(|| format!("/EFI/BOOT/{}", self.efi_name))
     }
 }
 
@@ -494,7 +573,7 @@ fn prepare_esp(
     if u64::from(fat.bpb().total_sectors) > fat.device().block_count() * SECTORS_PER_BLOCK {
         return Err(String::from("FAT32 volume exceeds ESP bounds"));
     }
-    for path in ["/EFI", "/EFI/CORGOS", "/EFI/BOOT"] {
+    for path in target.directories() {
         match fat.stat_path(path) {
             Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
             Err(e) if e == -ENOENT => {}
@@ -505,15 +584,15 @@ fn prepare_esp(
         format!("/EFI/CORGOS/{}", target.efi_name),
         format!("/EFI/CORGOS/{}", target.ini_name),
         String::from("/EFI/CORGOS/corgos"),
-        target.fallback_path(),
-    ] {
+    ].into_iter().chain(target.fallback_path()) {
         match fat.stat_path(&path) {
             Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o200 != 0 => {}
             Err(e) if e == -ENOENT => {}
             _ => return Err(format!("invalid or unwritable ESP path {path}")),
         }
     }
-    let need_bytes = (efi_bytes.len() * 2 + kern_bytes.len() + ini_bytes.len()) as u64
+    let loader_copies = if target.shared_esp { 1 } else { 2 };
+    let need_bytes = (efi_bytes.len() * loader_copies + kern_bytes.len() + ini_bytes.len()) as u64
         + 2 * 1024 * 1024;
     let free_bytes = fat
         .count_free_bytes()
@@ -531,7 +610,7 @@ fn prepare_esp(
 
 fn install_to_esp(esp: PreparedEsp) -> Result<(), String> {
     let PreparedEsp { mut fat, target, efi_bytes, kern_bytes, ini_bytes } = esp;
-    for dir in ["/EFI", "/EFI/CORGOS", "/EFI/BOOT"] {
+    for dir in target.directories() {
         match fat.mkdir(dir) {
             Ok(()) => {}
             Err(e) if e == -EEXIST => {}
@@ -546,11 +625,15 @@ fn install_to_esp(esp: PreparedEsp) -> Result<(), String> {
     fat_write_whole(&mut fat, &corgos_ini, &ini_bytes)?;
 
     let fallback_efi = target.fallback_path();
-    fat_write_whole(&mut fat, &fallback_efi, &efi_bytes)?;
+    if let Some(path) = &fallback_efi {
+        fat_write_whole(&mut fat, path, &efi_bytes)?;
+    }
     fat.device_mut()
         .flush_all()
         .map_err(|e| format!("ESP flush failed (err={e})"))?;
-    pprintln!("  Installed default UEFI loader: {fallback_efi}");
+    if let Some(path) = fallback_efi {
+        pprintln!("  Installed default UEFI loader: {path}");
+    }
     Ok(())
 }
 
@@ -600,16 +683,18 @@ fn partition_number(value: &str) -> usize {
 
 fn usage() {
     pprintln!("Usage: install [options]");
-    pprintln!("  --list                 List VirtIO and USB disks, GPT partitions, and unallocated space");
+    pprintln!("  --list                 List VirtIO and USB disks, partitions, boot managers and free space");
     pprintln!("  --disk <dev>           Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)");
     pprintln!("  --esp-part <N>         1-based GPT partition number of existing FAT32 ESP");
     pprintln!("  --root-part <N>        1-based GPT partition number of pre-created Linux/CorgOS partition");
     pprintln!("                         (omit to allocate a new partition in existing unallocated GPT space)");
     pprintln!("  --hostname <name>      Hostname for the installed system (default: corgos)");
+    pprintln!("  --default-boot         Replace this architecture's fallback EFI loader (default)");
+    pprintln!("  --shared-esp           Write only to /EFI/CORGOS on the ESP, keeping the fallback loader");
     pprintln!("  --yes                  Skip interactive confirmation prompt");
     pprintln!("");
     pprintln!("Requirements: UEFI/GPT systems only. Existing partitions are never shrunk or moved.");
-    pprintln!("Installation formats the selected root and replaces the UEFI fallback loader for this architecture.");
+    pprintln!("Installation formats the selected root. With --shared-esp, add a firmware entry or use GRUB.");
 }
 
 #[no_mangle]
@@ -622,6 +707,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut root_part: Option<usize> = None;
     let mut hostname = String::from("corgos");
     let mut assume_yes = false;
+    let mut shared_esp = false;
+    let mut default_boot = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -647,7 +734,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 hostname = args[i + 1].clone();
                 i += 1;
             }
-            "--default-boot" => {} // Accepted for older installation scripts.
+            "--default-boot" => default_boot = true,
+            "--shared-esp" => shared_esp = true,
             "--yes" | "-y" => assume_yes = true,
             other => {
                 pprintln!("install: unknown option '{other}'");
@@ -658,6 +746,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         i += 1;
     }
 
+    if shared_esp && default_boot {
+        pprintln!("install: --shared-esp and --default-boot cannot be used together");
+        posix::exit(1);
+    }
     if posix::getuid() != 0 {
         pprintln!("install: root privileges required");
         posix::exit(1);
@@ -679,12 +771,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             ini_name: "corgos-boot-aarch64.ini",
             pe_machine: 0xaa64,
             elf_machine: EM_AARCH64,
+            shared_esp,
         },
         "x86_64" => BootTarget {
             efi_name: "BOOTX64.EFI",
             ini_name: "corgos-boot-x86_64.ini",
             pe_machine: 0x8664,
             elf_machine: EM_X86_64,
+            shared_esp,
         },
         _ => {
             pprintln!("install: unsupported UEFI architecture {arch}");
@@ -783,10 +877,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
     pprintln!("  Hostname    : {hostname}");
-    pprintln!(
-        "  UEFI fallback loader: write {} and replace any existing loader there",
-        target.fallback_path()
-    );
+    report_boot_managers(fd, plan.esp_bounds);
+    if let Some(path) = target.fallback_path() {
+        pprintln!("  UEFI fallback loader: write {path} and replace any existing loader there");
+    } else {
+        pprintln!("  Shared ESP  : write only under /EFI/CORGOS and leave the fallback loader unchanged");
+    }
 
     if !assume_yes {
         let confirm = read_line_prompt("Proceed with installation? Type YES to continue: ");
@@ -963,5 +1059,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(1);
     }
     pprintln!("CorgOS UEFI installation complete. Remove the Live media and reboot.");
+    if shared_esp {
+        pprintln!("Add a UEFI firmware entry for /EFI/CORGOS/{} or chainload it from GRUB.", target.efi_name);
+        pprintln!("The firmware boot order is unchanged.");
+    }
     posix::exit(0);
 }

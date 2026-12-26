@@ -59,11 +59,11 @@ Release builds produce UEFI-only Live ISO images and GPT USB flash images for x8
 
 ### Installing to Disk
 
-The `/bin/install` utility requires a writable raw GPT disk with 512-byte logical sectors and a partition entry array of at most 256 KiB. Use a VirtIO block device or USB mass storage device. The internal AHCI and NVMe drivers export a selected GPT partition with partition-relative sector numbers. They do not grant the installer whole-disk writes.
+Use `install` with a VirtIO or USB mass storage disk. It requires GPT, 512-byte logical sectors and a partition entry array of at most 256 KiB. Installation to internal AHCI and NVMe disks is not supported yet.
 
-Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root filesystem, either in one unallocated gap or in an existing Linux/CorgOS partition. The installer checks the boot files and available ESP space before changing the GPT or formatting the root. Allow space for the kernel, two copies of the EFI loader, the boot INI, and 2 MiB of headroom. The installer does not shrink or resize partitions.
+Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root filesystem, either in one unallocated gap or in an existing Linux/CorgOS partition. The installer checks the boot files and available ESP space before changing the GPT or formatting the root. It does not shrink or resize partitions.
 
-**Back up the target disk and its EFI loader first.** Installation formats the selected root as ext2 and always replaces the architecture's fallback loader at `/EFI/BOOT/BOOTX64.EFI` on x86-64 or `/EFI/BOOT/BOOTAA64.EFI` on ARM64. The installer also writes the loader, kernel, and boot INI under `/EFI/CORGOS/`.
+**Back up the target disk and its EFI loaders first.** Installation formats the selected root as ext2. It writes the loader, kernel and boot INI under `/EFI/CORGOS/`. By default it also replaces the fallback loader at `/EFI/BOOT/BOOTX64.EFI` on x86-64 or `/EFI/BOOT/BOOTAA64.EFI` on ARM64.
 
 Inspect candidate disks, existing partitions, and unallocated space before writing anything.
 
@@ -83,15 +83,17 @@ Alternatively, to use partition 1 as the ESP and **erase and reformat existing p
 install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
 ```
 
-The installed INI records the selected GPT partition GUID in `root_part_guid`. When this setting is present, the loader uses the kernel’s bundled initrd and VFS requires a matching root. Update the UEFI loader, kernel, initrd and userspace together. BootInfo version 3 carries a one-time random seed and all user programs must be PIEs.
+For a disk shared with Windows or GRUB, add `--shared-esp` to leave the fallback loader in place. The following command still **erases partition 2**.
 
-AHCI and NVMe validate the primary GPT header, entry array, CRCs and partition bounds before enabling writes. With `root_part_guid` set, the selected Linux or CorgOS partition must match that GUID and contain an ext filesystem signature. If no partition matches, VFS reports the missing root and leaves persistent storage unmounted.
+```sh
+install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
+```
 
-The original GPD MicroPC and XPS 9370 installations use `CorgOS-Scratch` as their persistent root. Without `root_part_guid`, the internal drivers require a single partition with that exact name and the CorgOS type GUID (`434f5247-4f53-5343-5241-544348000001`). NVMe also accepts the Linux filesystem type with that name. With no usable selection, AHCI refuses disk I/O and NVMe allows read-only inspection. A Live ISO boot keeps its root in RAM.
+`install --list` and the confirmation screen report common Windows Boot Manager and GRUB filenames on the ESP. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
 
-AHCI issues one command at a time. While a command is in flight the driver waits for an interrupt and rechecks completion every 250 ms. Runtime I/O times out after 10 seconds. NVMe allows two seconds for a single command and four seconds for a batch. It checks the queue and command ID on each completion. On timeout the driver reports an I/O error, takes the affected AHCI port or NVMe controller offline and keeps its DMA buffers reserved until reboot. Both drivers wait for the device to complete a cache flush before reporting success.
+After installation, remove the Live medium. For the default installation, select the target disk in UEFI firmware. With `--shared-esp`, select `/EFI/CORGOS/BOOTX64.EFI` or `/EFI/CORGOS/BOOTAA64.EFI` in the firmware file browser or chainload it from GRUB. For example, with GRUB's root set to the target ESP on x86-64, run `chainloader /EFI/CORGOS/BOOTX64.EFI` followed by `boot`.
 
-After installation finishes, remove the Live medium and select the target disk in UEFI firmware. The installer leaves the firmware boot order unchanged.
+The installed INI identifies the root partition by its GPT GUID (`root_part_guid`). If the selected filesystem is missing, CorgOS leaves persistent storage unmounted. Keep the UEFI loader, kernel, initrd and userspace together when upgrading.
 
 ### Consoles, Shortcuts, and Shell
 

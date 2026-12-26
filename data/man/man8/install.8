@@ -4,24 +4,26 @@ NAME
     install - install CorgOS from Live UEFI media onto a target disk
 
 SYNOPSIS
-    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--hostname name] [--yes]
+    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--shared-esp] [--hostname name] [--yes]
 
 DESCRIPTION
-    Requires a writable GPT disk with 512-byte sectors and an existing FAT32 EFI System Partition (ESP). Formats the selected root partition as ext2, erasing its contents. If --root-part is omitted, creates a partition in the largest unallocated gap. Either choice requires at least 64 MiB. Copies the system files and writes the loader, kernel and boot configuration under /EFI/CORGOS/ on the ESP. Always replaces any existing fallback loader at /EFI/BOOT/BOOTX64.EFI on x86-64 or /EFI/BOOT/BOOTAA64.EFI on AArch64.
+    Requires a writable GPT disk with 512-byte sectors and an existing FAT32 EFI System Partition (ESP). Formats the selected root partition as ext2, erasing its contents. If --root-part is omitted, creates a partition in the largest unallocated gap. Either choice requires at least 64 MiB. Copies the system files and writes the loader, kernel and boot configuration under /EFI/CORGOS/ on the ESP. By default replaces the fallback loader at /EFI/BOOT/BOOTX64.EFI on x86-64 or /EFI/BOOT/BOOTAA64.EFI on AArch64.
 
 OPTIONS
     --list
-        List VirtIO and USB disks, GPT partitions, and unallocated space
+        List VirtIO and USB disks, GPT partitions, free space and recognized Windows or GRUB loaders
     --disk dev
         Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)
     --esp-part N
         1-based GPT partition number of existing FAT32 ESP
     --root-part N
         1-based GPT partition number of pre-created Linux/CorgOS partition
+    --shared-esp
+        Write only under /EFI/CORGOS/ on the ESP. Boot the loader from firmware or chainload it from GRUB. Does not change the boot order or configure other boot managers.
     --hostname name
         Hostname for installed system
     -y, --yes
-        Skip confirmation of root formatting and fallback loader replacement
+        Skip confirmation of root formatting and EFI file writes
 
 SEE ALSO
     lsblk(8), mkfs(8), mount(8)
