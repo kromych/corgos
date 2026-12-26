@@ -1251,6 +1251,7 @@ impl PosixState {
                 let peer = self.socket_meta.get(sid).ok_or(-EINVAL)?;
                 let method = match *method {
                     "publickey" => "publickey",
+                    "key-offer" if *status == "failure" => "key-offer",
                     "password" => "password",
                     _ => "other",
                 };
