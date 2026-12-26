@@ -86,10 +86,21 @@ const CORGOS_INITRD_PATHS: &[&CStr16] = &[
 const CORGOS_BARF: u64 = u64::from_le_bytes(*b"CORGBARF");
 
 fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
+    // The INI parser treats NUL as EOF, which could hide a root selector.
+    if bytes.contains(&0) {
+        return None;
+    }
     let mut config = BootLoaderConfig::default();
     let mut parser = ini_file::Parser::new(bytes);
-    while let Ok(Some(ini_file::KeyValue { key, value })) = parser.parse() {
+    while let Some(ini_file::KeyValue { key, value }) = parser.parse().ok()? {
         match key {
+            b"root_part_guid" => {
+                if value.len() != 36 || config.root_part_guid != [0; 16] {
+                    return None;
+                }
+                config.root_part_guid = corgos_abi::efi::parse_guid(core::str::from_utf8(value).ok()?)
+                    .filter(|g| *g != [0; 16])?;
+            }
             b"log_device" => match value {
                 b"null" => config.log_device = LogDevice::Null,
                 b"com1" => config.log_device = LogDevice::Com1,
@@ -204,22 +215,26 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
 }
 
 fn get_config() -> BootLoaderConfig {
-    let mut config = BootLoaderConfig::default();
     if let Some(mut root) = open_boot_esp_root() {
         for &ini_path in CORGOS_INI_PATHS {
             if let Ok(file) = root.open(ini_path, FileMode::Read, FileAttribute::empty()) {
                 if let Some(mut regular) = file.into_regular_file() {
-                    let mut buf = [0u8; 4096];
-                    let n = regular.read(&mut buf).unwrap_or(0);
-                    if let Some(parsed) = parse_config(&buf[..n]) {
-                        config = parsed;
-                        break;
+                    let mut buf = [0u8; 4097];
+                    let mut n = 0;
+                    while n < buf.len() {
+                        let got = regular.read(&mut buf[n..]).expect("Cannot read boot INI");
+                        if got == 0 {
+                            break;
+                        }
+                        n += got;
                     }
+                    assert!(n < buf.len(), "Boot INI exceeds 4096 bytes");
+                    return parse_config(&buf[..n]).expect("Invalid CorgOS boot INI");
                 }
             }
         }
     }
-    config
+    BootLoaderConfig::default()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1001,7 +1016,13 @@ fn main() -> Status {
     }
 
     let kernel = load_kernel_elf(CORGOS_KERNEL_PATHS);
-    let initrd = load_initrd(CORGOS_INITRD_PATHS);
+    // Installed and USB media pin a persistent root and carry matching servers
+    // in the kernel. A stale Live initrd on a shared ESP must not override it.
+    let initrd = if config.root_part_guid == [0; 16] {
+        load_initrd(CORGOS_INITRD_PATHS)
+    } else {
+        None
+    };
 
     // Pre-allocate all boot structures using standard `LOADER_DATA` (avoids AMI UEFI issues
     // with custom memory types `>= 0x8000_0000` during `ExitBootServices`).
@@ -1351,6 +1372,7 @@ fn main() -> Status {
         efi_scratch_phys,
         max_cpus: config.max_cpus.unwrap_or(0) as u32,
         max_mem_mib: config.max_mem_mib.unwrap_or(0) as u32,
+        root_part_guid: config.root_part_guid,
         mem_regions: regions,
     };
     // SAFETY: `boot_info_phys` is a freshly allocated, 4 KiB-aligned buffer sized for `BootInfo`.

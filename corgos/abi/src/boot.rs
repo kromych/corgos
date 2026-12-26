@@ -3,7 +3,7 @@
 //! Memory maps are bounded to `MAX_BOOT_MEM_REGIONS` entries.
 
 pub const BOOT_INFO_MAGIC: u64 = 0x434F_5247_424F_4F54; // ASCII `"CORGBOOT"`
-pub const BOOT_INFO_VERSION: u32 = 1;
+pub const BOOT_INFO_VERSION: u32 = 2;
 
 pub const ARCH_X86_64_V3: u32 = 1;
 pub const ARCH_AARCH64_V8_4: u32 = 2;
@@ -164,6 +164,8 @@ pub struct BootInfo {
     pub max_cpus: u32,
     /// Optional cap on usable RAM in MiB from boot `.ini` (`0` = unlimited).
     pub max_mem_mib: u32,
+    /// GPT partition GUID in on-disk byte order. Zero selects legacy CorgOS media.
+    pub root_part_guid: [u8; 16],
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 

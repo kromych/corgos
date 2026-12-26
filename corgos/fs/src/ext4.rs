@@ -289,6 +289,24 @@ impl<D: BlockDevice> ExtFs<D> {
         self.dev
     }
 
+    /// Acknowledge the exact record just archived by init. The reserved boot
+    /// area shares a cached block with the superblock. Bypassing this cache
+    /// would replay the old record on the next metadata write.
+    pub fn consume_boot_crash(&mut self, seq: u64, crc: u32) -> Result<(), i32> {
+        use corgos_abi::crash::{DiskCrashRecord, DISK_CRASH_BYTES};
+
+        let mut block = [0u8; BLOCK_SIZE];
+        self.dev.read_block(0, &mut block)?;
+        let raw = block.first_chunk_mut::<DISK_CRASH_BYTES>().ok_or(-EINVAL)?;
+        let mut record = DiskCrashRecord::decode(raw).ok_or(-EINVAL)?;
+        if record.consumed != 0 || record.seq != seq || record.crc32 != crc {
+            return Err(-EINVAL);
+        }
+        record.consumed = 1;
+        *raw = record.encode();
+        self.dev.write_block(0, &block)
+    }
+
     fn flush_meta(&mut self, group_idx: usize) -> Result<(), i32> {
         self.meta_dirty = true;
         if group_idx < self.dirty_groups.len() {

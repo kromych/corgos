@@ -216,14 +216,30 @@ impl<D: BlockDevice> Fat32Fs<D> {
         if self.free_clusters != 0xFFFF_FFFF && self.free_clusters <= self.bpb.total_clusters {
             return Ok((self.free_clusters as u64) * clus_bytes);
         }
+        self.count_free_bytes()
+    }
+
+    /// Recount from the FAT before destructive installation steps. FSInfo can be stale.
+    pub fn count_free_bytes(&mut self) -> Result<u64, i32> {
+        let entries = u64::from(self.bpb.total_clusters) + 2;
+        let per_sector = (SECTOR_SIZE / 4) as u64;
+        if entries > u64::from(self.bpb.fat_size_sectors) * per_sector {
+            return Err(-EINVAL);
+        }
         let mut free_cnt = 0u32;
-        for c in 2..(self.bpb.total_clusters + 2) {
-            if self.read_fat_entry(c)? == 0 {
-                free_cnt = free_cnt.saturating_add(1);
+        let mut buf = [0u8; SECTOR_SIZE];
+        for i in 0..entries.div_ceil(per_sector) {
+            self.read_sector(u64::from(self.bpb.reserved_sectors) + i, &mut buf)?;
+            let first = if i == 0 { 2 } else { 0 };
+            let n = (entries - i * per_sector).min(per_sector) as usize;
+            for bytes in buf[first * 4..n * 4].as_chunks::<4>().0 {
+                if u32::from_le_bytes(*bytes) & FAT_ENTRY_MASK == 0 {
+                    free_cnt += 1;
+                }
             }
         }
         self.free_clusters = free_cnt;
-        Ok((free_cnt as u64) * clus_bytes)
+        Ok(u64::from(free_cnt) * self.bpb.cluster_bytes as u64)
     }
 
     fn read_sector(&self, sec: u64, dst: &mut [u8; SECTOR_SIZE]) -> Result<(), i32> {
@@ -1370,6 +1386,16 @@ mod tests {
             dev.write_block(f_sec / 8, &fb).unwrap();
         }
         dev
+    }
+
+    #[test]
+    fn recount_ignores_stale_fsinfo_and_fat_padding() {
+        let dev = make_test_fat32_dev();
+        dev.blocks.lock()[0][1000..1004].copy_from_slice(&65600u32.to_le_bytes());
+        let mut fs = Fat32Fs::mount(dev).unwrap();
+        assert_eq!(fs.free_bytes(), Ok(65600 * 512));
+        assert_eq!(fs.count_free_bytes(), Ok(65599 * 512));
+        assert_eq!(fs.free_bytes(), Ok(65599 * 512));
     }
 
     #[test]

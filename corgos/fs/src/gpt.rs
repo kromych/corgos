@@ -322,6 +322,37 @@ pub struct GptTable {
     pub raw_entries: Vec<u8>,
 }
 
+/// Read a complete primary table in bounded transfers. Validate its placement against
+/// the device before any installer writes or root partition selection.
+pub fn read_disk_table(
+    sectors: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<GptTable, &'static str> {
+    let mut header = [0u8; 512];
+    if !read(1, &mut header) {
+        return Err("cannot read GPT header");
+    }
+    let h = parse_gpt_header(&header).ok_or("invalid GPT header")?;
+    let bytes = u64::from(h.num_part_entries) * u64::from(h.part_entry_size);
+    let count = bytes.div_ceil(512);
+    if bytes > 256 * 1024
+        || h.part_entry_lba.checked_add(count).is_none_or(|lba| lba > h.first_usable_lba)
+        || h.alternate_lba >= sectors
+        || h.alternate_lba.saturating_sub(count) <= h.last_usable_lba
+    {
+        return Err("invalid GPT table geometry");
+    }
+    let mut entries = alloc::vec![0; count as usize * 512];
+    let mut lba = h.part_entry_lba;
+    for chunk in entries.chunks_mut(64 * 1024) {
+        if !read(lba, chunk) {
+            return Err("cannot read GPT entries");
+        }
+        lba += chunk.len() as u64 / 512;
+    }
+    parse_gpt_table(&header, &entries)
+}
+
 /// Parse and verify both header CRC32 and partition entry array CRC32 for a GPT disk.
 pub fn parse_gpt_table(header_sector: &[u8], entries_bytes: &[u8]) -> Result<GptTable, &'static str> {
     let hdr = parse_gpt_header(header_sector).ok_or("invalid or missing GPT header at LBA 1")?;
@@ -370,6 +401,17 @@ pub fn parse_gpt_table(header_sector: &[u8], entries_bytes: &[u8]) -> Result<Gpt
         });
     }
 
+    let mut ordered: Vec<_> = partitions.iter().collect();
+    ordered.sort_unstable_by_key(|p| p.first_lba);
+    if ordered.windows(2).any(|pair| pair[0].last_lba >= pair[1].first_lba) {
+        return Err("overlapping GPT partitions");
+    }
+    ordered.sort_unstable_by_key(|p| p.part_guid);
+    if ordered.first().is_some_and(|p| p.part_guid == [0; 16])
+        || ordered.windows(2).any(|pair| pair[0].part_guid == pair[1].part_guid)
+    {
+        return Err("missing or duplicate GPT partition GUID");
+    }
     Ok(GptTable {
         header: hdr,
         disk_guid,
@@ -379,6 +421,36 @@ pub fn parse_gpt_table(header_sector: &[u8], entries_bytes: &[u8]) -> Result<Gpt
 }
 
 impl GptTable {
+    /// A configured PARTUUID must match exactly. Older media have a CorgOS
+    /// partition name or ext2 volume label. Never take an arbitrary Linux volume.
+    pub fn root_partition(
+        &self,
+        guid: [u8; 16],
+        mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Option<GptPartitionBounds> {
+        let mut found = None;
+        for p in &self.partitions {
+            if !p.is_linux_or_corgos() || (guid != [0; 16] && p.part_guid != guid) {
+                continue;
+            }
+            let bounds = p.bounds();
+            let mut sb = [0u8; 512];
+            if !read(bounds.checked_phys_lba(2, 1)?, &mut sb) {
+                return None;
+            }
+            let label = sb[120..136].split(|&b| b == 0).next()?;
+            if sb[56..58] != [0x53, 0xef]
+                || (guid == [0; 16] && p.name != CORGOS_ROOT_LABEL && label != CORGOS_ROOT_LABEL.as_bytes())
+            {
+                continue;
+            }
+            if found.replace(bounds).is_some() {
+                return None;
+            }
+        }
+        found
+    }
+
     /// Return all unallocated LBA intervals aligned up to `align_lbas` (e.g., 2048 for 1 MiB)
     /// that do not overlap any existing GPT partition.
     pub fn find_free_gaps(&self, align_lbas: u64) -> Vec<FreeGap> {
@@ -591,6 +663,9 @@ pub fn encode_add_gpt_partition(
     disk_total_sectors: u64,
 ) -> Result<EncodedGptUpdate, &'static str> {
     let stride = table.header.part_entry_size as usize;
+    if part_guid == [0; 16] || table.partitions.iter().any(|p| p.part_guid == part_guid) {
+        return Err("missing or duplicate GPT partition GUID");
+    }
     if slot_part_num == 0 || slot_part_num > table.header.num_part_entries as usize {
         return Err("GPT slot out of range");
     }
@@ -778,6 +853,70 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
 
         hdr[0] ^= 0xFF;
         assert!(find_corgos_scratch_partition(&hdr, &ents).is_none());
+    }
+
+    #[test]
+    fn root_guid_selects_precreated_partition_beyond_first_page() {
+        let (header, entries) = make_synthetic_gpt(40960, &[
+            (2, LINUX_FS_TYPE_GUID, 2048, 4095, "Other"),
+            (33, LINUX_FS_TYPE_GUID, 4096, 8191, "Existing"),
+        ]);
+        let table = parse_gpt_table(&header, &entries).unwrap();
+        let root = table.partitions[1].bounds();
+        let ext = |_: u64, sb: &mut [u8]| {
+            sb[56..58].copy_from_slice(&[0x53, 0xef]);
+            true
+        };
+        assert_eq!(table.root_partition([0; 16], ext), None);
+        assert_eq!(table.root_partition([33; 16], |lba, sb| {
+            assert_eq!(lba, root.first_lba + 2);
+            ext(lba, sb)
+        }), Some(root));
+        assert_eq!(table.root_partition([33; 16], |_, _| false), None);
+        let labeled = |lba, sb: &mut [u8]| {
+            sb[120..120 + CORGOS_ROOT_LABEL.len()].copy_from_slice(CORGOS_ROOT_LABEL.as_bytes());
+            ext(lba, sb)
+        };
+        assert_eq!(table.root_partition([42; 16], labeled), None);
+        assert_eq!(table.root_partition([0; 16], labeled), None);
+        assert_eq!(table.root_partition([0; 16], |lba, sb| {
+            if lba == root.first_lba + 2 { labeled(lba, sb) } else { ext(lba, sb) }
+        }), Some(root));
+    }
+
+    #[test]
+    fn reject_unsafe_gpt_before_using_partition_bounds() {
+        let disk = 40960;
+        let first = (1, EFI_SYSTEM_PART_GUID, 2048, 4095, "ESP");
+        let second = (2, LINUX_FS_TYPE_GUID, 4095, 8191, "Overlaps");
+        let (header, entries) = make_synthetic_gpt(disk, &[first, second]);
+        assert!(parse_gpt_table(&header, &entries).is_err());
+        let (mut header, mut entries) = make_synthetic_gpt(disk, &[first]);
+        let read = |lba, dst: &mut [u8]| {
+            dst.copy_from_slice(match lba {
+                1 => &header[..],
+                2 => &entries[..],
+                _ => panic!("out of range read"),
+            });
+            true
+        };
+        assert!(read_disk_table(disk - 1, read).is_err());
+        assert!(read_disk_table(disk, |lba, dst| lba == 1 && read(lba, dst)).is_err());
+        let table = read_disk_table(disk, read).unwrap();
+        for guid in [[0; 16], [1; 16]] {
+            assert!(encode_add_gpt_partition(
+                &table, 2, LINUX_FS_TYPE_GUID, guid,
+                GptPartitionBounds { first_lba: 4096, last_lba: 8191, sector_count: 4096 },
+                "Root", disk,
+            ).is_err());
+        }
+        entries[16..32].fill(0);
+        assert!(parse_gpt_table(&header, &entries).is_err()); // bad entries CRC
+        header[88..92].copy_from_slice(&crc32_ieee(&entries).to_le_bytes());
+        header[16..20].fill(0);
+        let crc = crc32_ieee(&header[..92]);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        assert!(parse_gpt_table(&header, &entries).is_err()); // null unique GUID
     }
 
     #[test]

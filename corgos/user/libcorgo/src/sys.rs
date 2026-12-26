@@ -931,6 +931,21 @@ pub fn sysinfo() -> Result<SysInfo, SysError> {
     Ok(info)
 }
 
+/// Query the boot volume selector without changing the original SysInfo ABI.
+pub fn root_partition_guid() -> Result<[u8; 16], SysError> {
+    let mut info = SysInfo::default();
+    let mut guid = [0u8; 16];
+    SysError::from_raw(raw_syscall(
+        SYS_SYSINFO,
+        &mut info as *mut SysInfo as u64,
+        guid.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+    ))?;
+    Ok(guid)
+}
+
 pub fn mem_stats() -> Result<KernelMemStats, SysError> {
     let mut stats = KernelMemStats::default();
     SysError::from_raw(raw_syscall(

@@ -385,6 +385,34 @@ mod tests {
     }
 
     #[test]
+    fn consume_only_archived_boot_record_and_preserve_superblock() {
+        use corgos_abi::crash::{CrashKind, CrashRecord, DiskCrashRecord, DISK_CRASH_BYTES};
+
+        let mut dev = SparseBlockDev::new(4096);
+        format_ext2(&mut dev, "TEST", 1_798_170_000).unwrap();
+        let mut record = CrashRecord::zeroed();
+        record.kind = CrashKind::FatalDaemonExit as u32;
+        record.seq = 17;
+        let disk = DiskCrashRecord::from_crash(&record);
+        let mut block = [0u8; BLOCK_SIZE];
+        dev.read_block(0, &mut block).unwrap();
+        block[..DISK_CRASH_BYTES].copy_from_slice(&disk.encode());
+        dev.write_block(0, &block).unwrap();
+        let mut fs = ExtFs::mount(crate::CachedBlockDev::new(dev, 64)).unwrap();
+        assert!(fs.consume_boot_crash(18, disk.crc32).is_err());
+        assert!(fs.consume_boot_crash(17, disk.crc32 ^ 1).is_err());
+        fs.consume_boot_crash(17, disk.crc32).unwrap();
+        assert!(fs.consume_boot_crash(17, disk.crc32).is_err());
+        fs.mkdir("/new", 0o755).unwrap();
+        fs.device().flush_all().unwrap();
+        let fs = ExtFs::mount(fs.into_device()).unwrap();
+        fs.device().read_block(0, &mut block).unwrap();
+        let stored = DiskCrashRecord::decode(block.first_chunk().unwrap()).unwrap();
+        assert_eq!(stored.consumed, 1);
+        assert!(fs.stat_path("/new").is_ok());
+    }
+
+    #[test]
     fn format_16mib_ext2_and_check_directory_ops() {
         let mut dev = SparseBlockDev::new(4096); // 16 MiB
         let stats = format_ext2(&mut dev, "TEST16M", 1_798_170_000).expect("format 16 MiB");
