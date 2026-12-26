@@ -957,7 +957,20 @@ pub fn fork() -> i32 {
     // and receiving a parent-side child `AddressSpace` capability so `posixd` can enforce `kill()`.
     let res = sys::thread_fork_with_aspace(child_ep, CAP_POSIX_ENDPOINT, target_cpu);
     match res {
-        Ok((0, _)) => 0, // Child path: kernel already replaced `CAP_POSIX_ENDPOINT` and removed the source slot.
+        Ok((0, _)) => {
+            // The child may run first. Register through its PID-badged
+            // endpoint before application code can use inherited FDs.
+            let mut ready = posix_msg(PosixOp::ForkReady);
+            ready.caps[0] = CAP_SELF_ASPACE;
+            ready.cap_count = 1;
+            match sys::ipc_call(CAP_POSIX_ENDPOINT, &ready) {
+                Ok(reply) if reply.words[0] == 0 => 0,
+                // Parent cleanup already discarded this reservation.
+                Ok(reply) if reply.words[0] as i64 == -i64::from(ESRCH) => sys::thread_exit(127),
+                // An IPC failure may leave a bound record to clean up.
+                _ => exit(127),
+            }
+        }
         Ok((_, child_aspace)) => {
             if child_aspace != 0 {
                 let mut bind = posix_msg(PosixOp::ForkBind);

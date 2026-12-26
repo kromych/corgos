@@ -310,6 +310,8 @@ pub struct PosixProc {
     pub fd_nonblock: Vec<bool>,
     pub waiters: Vec<PendingWaitPid>,
     pub aspace_cap: Option<CapId>,
+    /// Native fork reservation until either side supplies the child's address space.
+    pub fork_pending: bool,
     /// Deferred fault notification `(tid, raw_code, fault_addr, flags)` if a forked child
     /// faulted before the parent's `PosixOp::ForkBind` delivered `aspace_cap`.
     pub pending_fault: Option<(u32, i32, u64, u32)>,
@@ -378,6 +380,7 @@ impl PosixProc {
             fd_nonblock: vec![false; MAX_FDS],
             waiters: Vec::new(),
             aspace_cap: None,
+            fork_pending: false,
             pending_fault: None,
             cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
@@ -1668,6 +1671,8 @@ impl PosixState {
             proc.core_files = core_files;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
+            // A legacy child can exec before the parent's ForkBind arrives.
+            proc.fork_pending = false;
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
                 let _ = sys::cap_delete(old_as);
             }
@@ -2739,6 +2744,15 @@ impl PosixState {
         0
     }
 
+    pub fn abort_fork(&mut self, parent: u32, child: u32) {
+        if self.procs.get(&child).is_some_and(|p| {
+            p.ppid == parent && !p.exited && p.fork_pending
+        }) {
+            self.cleanup_proc_resources(child, false);
+            self.procs.remove(&child);
+        }
+    }
+
     /// Tear down all server-side and kernel resources owned by `target_pid` (address space,
     /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
     /// and any already-exited orphan children).
@@ -2833,15 +2847,18 @@ impl PosixState {
             self.jails.dec_proc(jail_id);
         }
 
-        // Reap any already-exited zombie children of `target_pid` so they cannot leak in `procs`.
-        let orphan_zombies: Vec<u32> = self
+        // An interrupted fork may never have created a thread. Either the
+        // parent's ForkBind or the child's ForkReady protects a live child.
+        let orphans: Vec<_> = self
             .procs
             .values()
-            .filter(|p| p.ppid == target_pid && p.exited)
-            .map(|p| p.pid)
+            .filter(|p| p.ppid == target_pid && (p.exited || p.fork_pending))
+            .map(|p| (p.pid, p.exited))
             .collect();
-        for zpid in orphan_zombies {
-            if let Some(old_proc) = self.procs.remove(&zpid) {
+        for (child, exited) in orphans {
+            if !exited {
+                self.abort_fork(target_pid, child);
+            } else if let Some(old_proc) = self.procs.remove(&child) {
                 if let Some(as_cap) = old_proc.aspace_cap {
                     let _ = sys::cap_delete(as_cap);
                 }

@@ -469,6 +469,8 @@ pub enum PosixOp {
     Tmux = 70,
     /// Atomic owner-only file read. Only posixd supplies the euid to vfsd.
     ReadPrivate = 71,
+    /// Child confirms its badged endpoint with its own address space.
+    ForkReady = 72,
 
     // Driver-internal RPCs
     BlkInfo = 80,

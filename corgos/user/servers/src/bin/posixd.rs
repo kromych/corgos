@@ -32,7 +32,7 @@ use corgos_abi::posix::*;
 use corgos_servers::posix_auth::pack_owner;
 use corgos_servers::posix_state::{
     pick_user_cpu, DeferredIo, FdKind, PendingPipeRead, PendingWaitPid, PosixProc,
-    PosixState, SocketMeta, IPC_SHM_MAX, MAX_FDS, MAX_PROCS, WAKE_NET, WAKE_PIPE,
+    PosixState, SocketMeta, IPC_SHM_MAX, MAX_PROCS, WAKE_NET, WAKE_PIPE,
     WAKE_SERIAL, WAKE_TIMER,
 };
 use corgos_servers::{
@@ -41,15 +41,6 @@ use corgos_servers::{
     WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::{sys, uprintln};
-
-fn abort_fork(st: &mut PosixState, pid: u32, child_pid: u32) {
-    if st.procs.get(&child_pid).is_some_and(|p| {
-        p.ppid == pid && !p.exited && p.aspace_cap.is_none()
-    }) {
-        st.cleanup_proc_resources(child_pid, false);
-        st.procs.remove(&child_pid);
-    }
-}
 
 fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> Option<(IpcMsg, bool, bool)> {
     let mut reply = IpcMsg::default();
@@ -155,42 +146,15 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 reply.words[0] = (-EAGAIN as i64) as u64;
                 return Some((reply, false, false));
             }
-            let caller_uid = st.proc_creds(pid).uid;
-            if let Err(e) = st.check_user_proc_limit(caller_uid) {
+            let Some(parent) = st.procs.get(&pid).filter(|p| !p.exited && !p.fork_pending) else {
+                reply.words[0] = (-ESRCH as i64) as u64;
+                return Some((reply, false, false));
+            };
+            if let Err(e) = st.check_user_proc_limit(parent.uid) {
                 reply.words[0] = (e as i64) as u64;
                 return Some((reply, false, false));
             }
-            let (creds, cwd, exe_path, envp, umask, jail_id, jail_root, fds, fd_cloexec, fd_nonblock) = st
-                .procs
-                .get(&pid)
-                .map(|p| {
-                    (
-                        p.creds(),
-                        p.cwd.clone(),
-                        p.exe_path.clone(),
-                        p.envp.clone(),
-                        p.umask,
-                        p.jail_id,
-                        p.jail_root.clone(),
-                        p.fds.clone(),
-                        p.fd_cloexec.clone(),
-                        p.fd_nonblock.clone(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        st.proc_creds(pid),
-                        String::from("/"),
-                        String::from("/bin/sh"),
-                        Vec::new(),
-                        0o022,
-                        0,
-                        None,
-                        vec![None; MAX_FDS],
-                        vec![false; MAX_FDS],
-                        vec![false; MAX_FDS],
-                    )
-                });
+            let jail_id = parent.jail_id;
             if jail_id != 0 && !st.jails.inc_proc(jail_id) {
                 reply.words[0] = (-EAGAIN as i64) as u64;
                 return Some((reply, false, false));
@@ -203,36 +167,33 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 if jail_id != 0 {
                     st.jails.dec_proc(jail_id);
                 }
-                uprintln!("[oom] pid={pid} exe={exe_path} fork capability allocation failed (-ENOMEM)");
+                uprintln!("[oom] pid={pid} exe={} fork capability allocation failed (-ENOMEM)", parent.exe_path);
                 reply.words[0] = (-ENOMEM as i64) as u64;
                 return Some((reply, false, false));
             };
-            for fd in fds.iter().flatten() {
-                st.dup_fd_kind(fd);
+            let mut child = PosixProc::new(child_pid, pid, parent.cwd.clone());
+            child.fork_pending = true;
+            child.console_session = parent.console_session;
+            child.uid = parent.uid;
+            child.gid = parent.gid;
+            child.euid = parent.euid;
+            child.egid = parent.egid;
+            child.exe_path.clone_from(&parent.exe_path);
+            child.origin_uid = parent.origin_uid;
+            child.images = parent.images;
+            child.core_files.clone_from(&parent.core_files);
+            if !parent.envp.is_empty() {
+                child.envp.clone_from(&parent.envp);
             }
-            let mut child = PosixProc::new(child_pid, pid, cwd);
-            child.console_session = st.procs.get(&pid).map_or(0, |p| p.console_session);
-            child.uid = creds.uid;
-            child.gid = creds.gid;
-            child.euid = creds.euid;
-            child.egid = creds.egid;
-            child.exe_path = exe_path;
-            if let Some(parent) = st.procs.get(&pid) {
-                child.origin_uid = parent.origin_uid;
-                child.images = parent.images;
-                child.core_files.clone_from(&parent.core_files);
-            }
-            if !envp.is_empty() {
-                child.envp = envp;
-            }
-            child.umask = umask;
+            child.umask = parent.umask;
             child.jail_id = jail_id;
-            child.jail_root = jail_root;
-            child.fds = fds;
-            child.fd_cloexec = fd_cloexec;
-            child.fd_nonblock = fd_nonblock;
-            if let Some(parent) = st.procs.get(&pid) {
-                parent.inherit_mux(&mut child);
+            child.jail_root.clone_from(&parent.jail_root);
+            child.fds.clone_from(&parent.fds);
+            child.fd_cloexec.clone_from(&parent.fd_cloexec);
+            child.fd_nonblock.clone_from(&parent.fd_nonblock);
+            parent.inherit_mux(&mut child);
+            for fd in child.fds.iter().flatten() {
+                st.dup_fd_kind(fd);
             }
             st.procs.insert(child_pid, child);
 
@@ -243,52 +204,55 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             // If endpoint delivery fails, the caller never learns the child
             // PID and cannot issue ForkAbort to release the inherited FDs.
             if sys::ipc_reply(reply_cap, &reply).is_err() {
-                abort_fork(st, pid, child_pid);
+                st.abort_fork(pid, child_pid);
             }
             let _ = sys::cap_delete(badged);
             return Some((reply, true, false));
         }
-        x if x == PosixOp::ForkBind as u64 => {
-            let child_pid = msg.words[0] as u32;
+        x if x == PosixOp::ForkBind as u64 || x == PosixOp::ForkReady as u64 => {
+            let from_child = x == PosixOp::ForkReady as u64;
+            let child_pid = if from_child { pid } else { msg.words[0] as u32 };
             let mut deferred_fault = None;
-            let mut rc = 0i32;
-            if shm0 != 0 {
-                match st.procs.get_mut(&child_pid) {
-                    Some(p) if p.ppid != pid => {
-                        // Reject cross-process ForkBind hijack attempts without touching child.
-                        let _ = sys::cap_delete(shm0);
-                        rc = -EPERM;
-                    }
-                    Some(p) if !p.exited => {
-                        if p.aspace_cap.is_none() {
-                            let _ = sys::fault_bind(shm0, st.linux_ep, child_pid as u64);
-                            p.aspace_cap = Some(shm0);
-                            deferred_fault = p.pending_fault.take();
-                            if st.is_host_root(child_pid) {
-                                let _ = st.sync_client_caps(shm0, true);
-                            }
-                        } else {
-                            // Child already replaced its address space via `execve`.
-                            let _ = sys::cap_delete(shm0);
+            let mut keep_aspace = false;
+            let rc = match st.procs.get_mut(&child_pid) {
+                _ if shm0 == 0 => -EINVAL,
+                Some(p) if !from_child && p.ppid != pid => -EPERM,
+                Some(p) if !p.exited => {
+                    if !p.fork_pending {
+                        // The other side already bound this child. It may
+                        // even have exec'd into a new address space.
+                        0
+                    } else if sys::fault_bind(shm0, st.linux_ep, child_pid as u64).is_err() {
+                        -EINVAL
+                    } else {
+                        p.fork_pending = false;
+                        p.aspace_cap = Some(shm0);
+                        keep_aspace = true;
+                        deferred_fault = p.pending_fault.take();
+                        if st.is_host_root(child_pid) {
+                            let _ = st.sync_client_caps(shm0, true);
                         }
-                    }
-                    _ => {
-                        // Child exited or was killed before `ForkBind` arrived: shoot down & drop cap.
-                        let _ = sys::aspace_kill(shm0);
-                        let _ = sys::cap_delete(shm0);
+                        0
                     }
                 }
-            }
+                _ => {
+                    if !from_child {
+                        // The child was killed before its parent could bind it.
+                        let _ = sys::aspace_kill(shm0);
+                    }
+                    -ESRCH
+                }
+            };
             if let Some((ftid, fcode, faddr, fflags)) = deferred_fault {
                 corgos_servers::coredump_mgr::handle_process_fault(
                     st, child_pid, ftid, fcode, faddr, fflags,
                 );
             }
             reply.words[0] = (rc as i64) as u64;
-            return Some((reply, false, true));
+            return Some((reply, false, keep_aspace));
         }
         x if x == PosixOp::ForkAbort as u64 => {
-            abort_fork(st, pid, msg.words[0] as u32);
+            st.abort_fork(pid, msg.words[0] as u32);
             reply.words[0] = 0;
         }
         x if x == PosixOp::ExecVe as u64 => {

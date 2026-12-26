@@ -53,7 +53,9 @@ impl Window {
         posix::close(failed);
         posix::close(r);
         posix::close(w);
-        let launched = pid > 0 && posix::read(status, &mut [0]) == 0;
+        let launched = pid > 0
+            && posix::read(status, &mut [0]) == 0
+            && matches!(posix::waitpid(pid, WNOHANG), Ok((0, _)));
         posix::close(status);
         if !launched {
             posix::close(input);

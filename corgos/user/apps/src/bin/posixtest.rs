@@ -347,6 +347,29 @@ fn test_poll_implicit_close() {
     assert_eq!(status, 0);
 }
 
+// Simulate a parent disappearing after the Fork reply, before it calls
+// SYS_THREAD_FORK or sends ForkAbort. No thread can close the extra writer.
+fn test_abandoned_fork() {
+    use corgos_abi::cap::CAP_POSIX_ENDPOINT;
+    use corgos_abi::ipc::IpcMsg;
+
+    let (read, write) = posix::pipe().expect("abandoned fork pipe");
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        let req = IpcMsg { tag: PosixOp::Fork as u64, ..IpcMsg::default() };
+        let reservation = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).unwrap();
+        assert!(reservation.words[0] as i64 > 0 && reservation.cap_count == 1);
+        posix::exit(0);
+    }
+    assert_eq!(posix::close(write), 0);
+    assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::close(read), 0);
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
     // Exercise the real debug syscall with a burst crossing at most one
     // normal budget boundary. The parent must retain its own allowance.
@@ -365,6 +388,7 @@ fn test_fork_pipe_poll_exec_waitpid() {
 
     test_fd_failure_cleanup();
     test_poll_implicit_close();
+    test_abandoned_fork();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();
     assert!(pid >= 0, "fork() failed: {pid}");
