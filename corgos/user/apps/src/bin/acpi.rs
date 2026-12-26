@@ -29,6 +29,7 @@ fn print_usage() {
     pprintln!("  info                           Print decoded platform ACPI summary");
     pprintln!("  show <SIG> [inst]              Decode a specific table (e.g. FACP, APIC, ECDT, DSDT)");
     pprintln!("  aml [SIG|all] [inst] [filter]  Scan DSDT/SSDT AML for _HID, OperationRegion, methods");
+    pprintln!("  battery                        Show ACPI EC battery status (when present)");
     pprintln!("  dump <SIG> [inst] [-o FILE] [--hex]  Dump raw table bytes to file or hex to stdout");
 }
 
@@ -652,6 +653,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     t.instance
                 );
                 scan_aml_table(&lbl, &raw, filter);
+            }
+        }
+        "battery" | "bat" => {
+            match posix::read_file_to_string("/proc/battery") {
+                Ok(text) => {
+                    let mut present = false;
+                    for line in text.lines() {
+                        if line.trim() == "present: 1" {
+                            present = true;
+                        }
+                    }
+                    if !present {
+                        pprintln!("No ACPI battery present");
+                    } else {
+                        for line in text.lines() {
+                            pprintln!("{line}");
+                        }
+                    }
+                }
+                Err(_) => pprintln!("No ACPI battery present"),
             }
         }
         "dump" => {

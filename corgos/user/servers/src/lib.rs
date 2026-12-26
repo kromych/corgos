@@ -84,6 +84,10 @@ pub const SLOT_HW_IRQ3: CapId = 46;
 pub const SLOT_NIC3_SHM: CapId = 47;
 pub const SLOT_NIC3_RX_NOTIF: CapId = 48;
 pub const SLOT_NIC3_TX_NOTIF: CapId = 49;
+/// Scoped 1-byte ACPI Embedded Controller I/O ports granted to `vfsd` for `/proc/battery`
+/// when firmware advertises a supported `PNP0C0A` battery.
+pub const SLOT_EC_DATA_IO: CapId = 50;
+pub const SLOT_EC_CMD_IO: CapId = 51;
 
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
 /// platform reset via `SYS_SHUTDOWN(2)`. Invoked by `seriald`, `xhcid`, and `gfxd` on
@@ -233,15 +237,25 @@ pub struct ServerBootConfig {
     pub _extra_pad: u32,
     pub extra_nics: [VirtioExtraNicCfg; 3],
     pub tbt_hp: TbtHotplugCfg,
+    pub battery: corgos_abi::acpi::AcpiBatteryDiscovery,
 }
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
 
 /// Helper to read `ServerBootConfig` from `arg0`.
+/// Refuses to proceed if invoked outside `/init`'s supervisor (invalid VA or magic).
 pub fn read_boot_config(arg0: u64) -> ServerBootConfig {
-    if arg0 == 0 {
-        return ServerBootConfig::default();
+    if arg0 != SERVER_CFG_VA {
+        libcorgo::uprintln!("[server] refused to start outside /init supervisor (invalid config VA)");
+        libcorgo::sys::thread_exit(1);
     }
-    // SAFETY: When non-zero, `init` mapped a read-only 4 KiB-aligned `ServerBootConfig` page at `arg0` (`SERVER_CFG_VA`).
-    unsafe { *(arg0 as *const ServerBootConfig) }
+    // SAFETY: `init` maps a read-only 4 KiB-aligned `ServerBootConfig` page at `SERVER_CFG_VA`.
+    let cfg = unsafe { *(arg0 as *const ServerBootConfig) };
+    if cfg.magic != SERVER_CFG_MAGIC {
+        libcorgo::uprintln!(
+            "[server] refused to start outside /init supervisor (invalid config magic)"
+        );
+        libcorgo::sys::thread_exit(1);
+    }
+    cfg
 }

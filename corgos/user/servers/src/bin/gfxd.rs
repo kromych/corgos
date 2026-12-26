@@ -31,7 +31,7 @@ use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_DELETE, KEY_KP_ADD, KEY_KP_SUBTRACT};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS};
+use corgos_abi::posix::{EBUSY, EINVAL, ENOMEM, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_gfx::blit::{
@@ -53,7 +53,8 @@ use corgos_gfx::intel_gen9::{
 use corgos_gfx::wayland::{
     Compositor, WlDisplayInfo, MAX_CLIPBOARD_BYTES, WL_CAPTURE_COMPOSITOR,
     WL_CAPTURE_VRAM_LOGICAL, WL_CAPTURE_VRAM_RAW, WL_DISP_AUTO, WL_DISP_EXTERNAL,
-    WL_DISP_INTERNAL, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE, WL_HW_FLAG_EXTERNAL_ACTIVE,
+    WL_DISP_INTERNAL, WL_DISP_SET_SCALE, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE,
+    WL_HW_FLAG_EXTERNAL_ACTIVE,
     WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_HW_CURSOR, WL_HW_FLAG_INTEL_GEN9,
     WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_CLIENT_EXIT, WL_OP_COMMIT_SURFACE,
     WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO,
@@ -731,6 +732,7 @@ struct ServerState {
     internal_fb_phys: u64,
     internal_fb_va: u64,
     force_internal: bool,
+    user_scale: Option<u32>,
     has_vfs: bool,
     has_audio: bool,
     input_ring: Option<InputShmRing>,
@@ -921,15 +923,18 @@ impl ServerState {
                                     .vram_pixels_written
                                     .saturating_add((dirty.w as u64) * (dirty.h as u64));
                                 return;
-                            } else if copy_w <= 2048 {
+                            } else if self.geom.scale >= 2
+                                && self.geom.scale <= 4
+                                && copy_w.saturating_mul(self.geom.scale as usize) <= 4096
+                            {
+                                let s = self.geom.scale as usize;
                                 let mut row_buf = [0u32; 4096];
                                 let ph = self.geom.phys_h as usize;
-                                let px = (dirty.x as usize) * 2;
-                                let n2 = copy_w * 2;
+                                let px = (dirty.x as usize) * s;
+                                let ns = copy_w * s;
                                 for gy in dirty.y..dirty.y2() {
-                                    let py0 = (gy as usize) * 2;
-                                    let py1 = py0 + 1;
-                                    if py1 >= ph {
+                                    let py0 = (gy as usize) * s;
+                                    if py0 + s > ph {
                                         break;
                                     }
                                     let ly = (gy - sy) as usize;
@@ -939,21 +944,20 @@ impl ServerState {
                                         core::slice::from_raw_parts(src_base.add(s_off), copy_w)
                                     };
                                     for (i, &c) in s_row.iter().enumerate() {
-                                        row_buf[i * 2] = c;
-                                        row_buf[i * 2 + 1] = c;
+                                        let bi = i * s;
+                                        for k in 0..s {
+                                            row_buf[bi + k] = c;
+                                        }
                                     }
-                                    // SAFETY: `px + n2 <= phys_w <= pstride` and `py1 < ph` inside WC VRAM.
+                                    // SAFETY: `px + ns <= phys_w <= pstride` and `py0 + s <= ph` inside WC VRAM.
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            row_buf.as_ptr(),
-                                            base.add(py0 * pstride + px),
-                                            n2,
-                                        );
-                                        core::ptr::copy_nonoverlapping(
-                                            row_buf.as_ptr(),
-                                            base.add(py1 * pstride + px),
-                                            n2,
-                                        );
+                                        for dy in 0..s {
+                                            core::ptr::copy_nonoverlapping(
+                                                row_buf.as_ptr(),
+                                                base.add((py0 + dy) * pstride + px),
+                                                ns,
+                                            );
+                                        }
                                     }
                                 }
                                 wc_fence();
@@ -963,7 +967,7 @@ impl ServerState {
                                     self.comp.frames_composited.wrapping_add(1);
                                 self.vram_pixels_written = self
                                     .vram_pixels_written
-                                    .saturating_add((dirty.w as u64) * (dirty.h as u64) * 4);
+                                    .saturating_add((dirty.w as u64) * (dirty.h as u64) * (s * s) as u64);
                                 return;
                             }
                         }
@@ -999,6 +1003,73 @@ impl ServerState {
             self.vram_pixels_written = self.vram_pixels_written.saturating_add(px);
             self.vram_valid = true;
         }
+    }
+
+    fn apply_scale(&mut self, requested: Option<u32>) -> (bool, String) {
+        self.user_scale = requested.map(|v| v.clamp(1, 4));
+        let new_geom = DisplayGeometry::with_scale(
+            self.geom.phys_w,
+            self.geom.phys_h,
+            self.geom.phys_stride,
+            self.geom.rotation,
+            self.geom.order,
+            self.user_scale,
+        );
+        if new_geom.scale == self.geom.scale
+            && new_geom.logical_w == self.geom.logical_w
+            && new_geom.logical_h == self.geom.logical_h
+        {
+            return (
+                false,
+                format!(
+                    "Desktop scale: {}x ({}x{} logical)",
+                    self.geom.scale, self.geom.logical_w, self.geom.logical_h
+                ),
+            );
+        }
+        self.geom = new_geom;
+        // Release old VRAM shadow buffer before allocating the new one to avoid doubling peak RAM.
+        self.prev_vram = Vec::new();
+        let logical_pixels = (new_geom.logical_w as usize).saturating_mul(new_geom.logical_h as usize);
+        self.prev_vram = vec![0u32; logical_pixels];
+        self.vram_valid = false;
+        self.backbuffer_stale = false;
+
+        // Hardware cursor plane is 64x64 physical pixels; use software cursor when scale > 2.
+        let use_hw_cur = new_geom.scale <= 2
+            && self
+                .intel
+                .as_ref()
+                .is_some_and(|ig| ig.cursor_ggtt.is_some() && ig.cursor_va != 0);
+        if let Some(ref mut ig) = self.intel {
+            if use_hw_cur {
+                upload_cursor_bitmap(ig.cursor_va, new_geom.rotation, new_geom.scale);
+            } else if ig.disp.hw_cursor_visible {
+                ig.disp.disable_hw_cursor(&mut ig.mmio);
+            }
+        }
+        self.comp.resize(new_geom, use_hw_cur);
+        if use_hw_cur {
+            self.apply_active_hw_cursor();
+        } else if self.display_acquired {
+            self.composite_and_present();
+        }
+        self.notify_display_changed();
+        uprintln!(
+            "[gfxd] Desktop scale set to {}x (logical={}x{} phys={}x{})",
+            new_geom.scale,
+            new_geom.logical_w,
+            new_geom.logical_h,
+            new_geom.phys_w,
+            new_geom.phys_h
+        );
+        (
+            true,
+            format!(
+                "Desktop scale: {}x ({}x{} logical)",
+                new_geom.scale, new_geom.logical_w, new_geom.logical_h
+            ),
+        )
     }
 
     fn notify_display_changed(&mut self) {
@@ -1445,7 +1516,14 @@ impl ServerState {
                 let len_u32 = (w as usize).saturating_mul(h as usize);
                 let bytes = len_u32.saturating_mul(4);
                 let pages = bytes.div_ceil(4096) as u64;
-                if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 8192 {
+                let conflict = owner_pid != 0
+                    && self
+                        .surfaces
+                        .values()
+                        .any(|ms| ms.owner_pid != 0 && ms.owner_pid != owner_pid);
+                if conflict {
+                    reply.words[0] = (-EBUSY as i64) as u64;
+                } else if cap0 == 0 || len_u32 == 0 || pages == 0 || pages > 8192 {
                     reply.words[0] = (-EINVAL as i64) as u64;
                 } else {
                     let va = heap::reserve_va_range(pages * 4096);
@@ -1695,6 +1773,15 @@ impl ServerState {
                         }
                     }
                     WL_DISP_STATUS_TEXT => self.format_display_status(),
+                    WL_DISP_SET_SCALE => {
+                        let req_s = if msg.words[1] == 0 {
+                            None
+                        } else {
+                            Some((msg.words[1] as u32).clamp(1, 4))
+                        };
+                        let (_, s_txt) = self.apply_scale(req_s);
+                        s_txt
+                    }
                     _ => {
                         reply.words[0] = (-EINVAL as i64) as u64;
                         String::new()
@@ -1895,6 +1982,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         internal_fb_phys: info.fb_phys,
         internal_fb_va: fb_va,
         force_internal: false,
+        user_scale: None,
         has_vfs: (cfg.hw_present & 16) != 0,
         has_audio: (cfg.hw_present & 32) != 0,
         input_ring,
@@ -2061,6 +2149,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                     let vol = (rep.words[0] as u16).min(100);
                                     let muted = rep.words[1] != 0;
                                     let _ = state.comp.push_input(InputEvent::audio_changed(vol, muted));
+                                    got_any = true;
+                                }
+                                continue;
+                            }
+                        }
+                        // Global desktop scaling hotkeys: `Ctrl++`/`Ctrl+=` (zoom in),
+                        // `Ctrl+-` (zoom out), `Ctrl+0` (reset auto scale), matching console scaling.
+                        if ev.kind == INPUT_KEY && ev.is_pressed() && ev.ctrl() && !ev.alt() {
+                            let asc = ev.ascii();
+                            let scale_target = if ev.code == KEY_KP_ADD || asc == b'+' || asc == b'='
+                            {
+                                Some(Some((state.geom.scale + 1).min(4)))
+                            } else if ev.code == KEY_KP_SUBTRACT || asc == b'-' || asc == b'_' {
+                                Some(Some(state.geom.scale.saturating_sub(1).max(1)))
+                            } else if asc == b'0' {
+                                Some(None)
+                            } else {
+                                None
+                            };
+                            if let Some(req_scale) = scale_target {
+                                let (changed, _) = state.apply_scale(req_scale);
+                                if changed {
                                     got_any = true;
                                 }
                                 continue;

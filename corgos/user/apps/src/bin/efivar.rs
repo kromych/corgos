@@ -23,7 +23,9 @@ fn print_usage() {
     pprintln!("Usage: efivar <subcommand> [options]");
     pprintln!("  list [-g GUID] [--filter SUB]          List UEFI NVRAM variables (default)");
     pprintln!("  info                                   Query UEFI NVRAM storage usage");
-    pprintln!("  boot                                   Show UEFI BootOrder, BootCurrent, and BootXXXX");
+    pprintln!("  boot                                   Show UEFI BootOrder, BootCurrent, BootNext, and BootXXXX");
+    pprintln!("  bootnext <XXXX|clear> [--force]        Set or clear one-shot UEFI BootNext (root only)");
+    pprintln!("  bootorder <XXXX,YYYY,...> [--force]    Set UEFI BootOrder sequence (root only)");
     pprintln!("  get <NAME> [-g GUID] [--hex|--str|--raw]  Read a UEFI variable");
     pprintln!("  set <NAME> [-g GUID] [--attr HEX] (--str S | --u16 N | --hex H | --file F)");
     pprintln!("  delete <NAME> [-g GUID] [--force]      Delete a UEFI variable (root only)");
@@ -260,6 +262,43 @@ fn read_global_var(name: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn parse_boot_num(s: &str) -> Option<u16> {
+    let trimmed = s
+        .strip_prefix("Boot")
+        .or_else(|| s.strip_prefix("boot"))
+        .or_else(|| s.strip_prefix("0x"))
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if trimmed.is_empty() || trimmed.len() > 4 {
+        return None;
+    }
+    u16::from_str_radix(trimmed, 16).ok()
+}
+
+fn print_boot_entry(num: u16, extra: bool) {
+    let name = format!("Boot{num:04X}");
+    let Some(raw) = read_global_var(&name) else {
+        return;
+    };
+    let tag = if extra { " [not in BootOrder]" } else { "" };
+    if let Some(opt) = parse_load_option(&raw) {
+        let desc = utf16le_to_string(opt.desc_utf16_bytes);
+        let active = if opt.active { "*" } else { " " };
+        let mut detail = String::new();
+        if let Some((part, pguid)) = find_device_path_gpt(opt.device_path) {
+            let gf = format_guid(&pguid);
+            let gs = core::str::from_utf8(&gf).unwrap_or("?");
+            detail.push_str(&format!(" HD({part},GPT,{gs})"));
+        }
+        if let Some(fp) = find_device_path_file_utf16(opt.device_path) {
+            detail.push_str(&format!(" File({})", utf16le_to_string(fp)));
+        }
+        pprintln!("{name}{active} {desc}{detail}{tag}");
+    } else {
+        pprintln!("{name}  ({} bytes raw){tag}", raw.len());
+    }
+}
+
 fn cmd_boot() {
     if let Some(v) = read_global_var("BootCurrent") {
         if v.len() >= 2 {
@@ -303,26 +342,137 @@ fn cmd_boot() {
         pprintln!("{s}");
     }
 
-    for num in order {
-        let name = format!("Boot{num:04X}");
-        let Some(raw) = read_global_var(&name) else {
-            continue;
+    for &num in &order {
+        print_boot_entry(num, false);
+    }
+
+    // Also list any `BootXXXX` entries present in NVRAM outside `BootOrder` (e.g. one-shot entries).
+    let mut extras: Vec<u16> = Vec::new();
+    let mut nbuf = [0u8; 256];
+    let mut clen = 0usize;
+    let mut guid = [0u8; 16];
+    for _ in 0..512 {
+        let Ok((st, nlen)) = sys::efi_var_next(CAP_PERF_READER, &mut nbuf, clen, &mut guid) else {
+            break;
         };
-        if let Some(opt) = parse_load_option(&raw) {
-            let desc = utf16le_to_string(opt.desc_utf16_bytes);
-            let active = if opt.active { "*" } else { " " };
-            let mut detail = String::new();
-            if let Some((part, pguid)) = find_device_path_gpt(opt.device_path) {
-                let gf = format_guid(&pguid);
-                let gs = core::str::from_utf8(&gf).unwrap_or("?");
-                detail.push_str(&format!(" HD({part},GPT,{gs})"));
+        if st != EFI_SUCCESS || nlen == 0 {
+            break;
+        }
+        clen = nlen;
+        if guid == EFI_GLOBAL_VARIABLE_GUID && nlen == 8 && &nbuf[..4] == b"Boot" {
+            if let Ok(hex) = core::str::from_utf8(&nbuf[4..8]) {
+                if let Ok(num) = u16::from_str_radix(hex, 16) {
+                    if !order.contains(&num) && !extras.contains(&num) {
+                        extras.push(num);
+                    }
+                }
             }
-            if let Some(fp) = find_device_path_file_utf16(opt.device_path) {
-                detail.push_str(&format!(" File({})", utf16le_to_string(fp)));
+        }
+    }
+    extras.sort_unstable();
+    for num in extras {
+        print_boot_entry(num, true);
+    }
+}
+
+fn cmd_bootnext(arg: &str, force: bool) {
+    if posix::geteuid() != 0 {
+        pprintln!("efivar bootnext: operation not permitted (root required)");
+        posix::exit(1);
+    }
+    if arg == "clear" || arg == "none" || arg == "delete" {
+        match sys::efi_var_set(CAP_PERF_READER, b"BootNext", &EFI_GLOBAL_VARIABLE_GUID, 0, &[]) {
+            Ok(EFI_SUCCESS) => pprintln!("Cleared UEFI BootNext"),
+            Ok(EFI_NOT_FOUND) => pprintln!("UEFI BootNext was not set"),
+            Ok(st) => {
+                pprintln!("efivar bootnext: firmware returned {}", efi_status_name(st));
+                posix::exit(1);
             }
-            pprintln!("{name}{active} {desc}{detail}");
-        } else {
-            pprintln!("{name}  ({} bytes raw)", raw.len());
+            Err(_) => {
+                pprintln!("efivar bootnext: kernel rejected SYS_EFI_VAR (capability/permission denied)");
+                posix::exit(1);
+            }
+        }
+        return;
+    }
+    let Some(num) = parse_boot_num(arg) else {
+        pprintln!("efivar bootnext: invalid boot entry '{arg}' (expected 4-digit hex e.g. 0002 or 'clear')");
+        posix::exit(2);
+    };
+    let entry_name = format!("Boot{num:04X}");
+    if !force && read_global_var(&entry_name).is_none() {
+        pprintln!("efivar bootnext: {entry_name} does not exist in UEFI NVRAM (pass --force to override)");
+        posix::exit(1);
+    }
+    let val = num.to_le_bytes();
+    match sys::efi_var_set(
+        CAP_PERF_READER,
+        b"BootNext",
+        &EFI_GLOBAL_VARIABLE_GUID,
+        EFI_VARIABLE_DEFAULT_NV_BS_RT,
+        &val,
+    ) {
+        Ok(EFI_SUCCESS) => pprintln!("Set UEFI BootNext = {num:04X} ({entry_name})"),
+        Ok(st) => {
+            pprintln!("efivar bootnext: firmware returned {}", efi_status_name(st));
+            posix::exit(1);
+        }
+        Err(_) => {
+            pprintln!("efivar bootnext: kernel rejected SYS_EFI_VAR (capability/permission denied)");
+            posix::exit(1);
+        }
+    }
+}
+
+fn cmd_bootorder(spec: &str, force: bool) {
+    if posix::geteuid() != 0 {
+        pprintln!("efivar bootorder: operation not permitted (root required)");
+        posix::exit(1);
+    }
+    let mut nums: Vec<u16> = Vec::new();
+    for tok in spec.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Some(n) = parse_boot_num(t) else {
+            pprintln!("efivar bootorder: invalid boot entry '{t}'");
+            posix::exit(2);
+        };
+        if !force && read_global_var(&format!("Boot{n:04X}")).is_none() {
+            pprintln!("efivar bootorder: Boot{n:04X} does not exist in UEFI NVRAM (pass --force to override)");
+            posix::exit(1);
+        }
+        if !nums.contains(&n) {
+            nums.push(n);
+        }
+    }
+    if nums.is_empty() {
+        pprintln!("efivar bootorder: at least one boot entry is required");
+        posix::exit(2);
+    }
+    let mut payload = Vec::with_capacity(nums.len() * 2);
+    for &n in &nums {
+        payload.extend_from_slice(&n.to_le_bytes());
+    }
+    match sys::efi_var_set(
+        CAP_PERF_READER,
+        b"BootOrder",
+        &EFI_GLOBAL_VARIABLE_GUID,
+        EFI_VARIABLE_DEFAULT_NV_BS_RT,
+        &payload,
+    ) {
+        Ok(EFI_SUCCESS) => {
+            let formatted: Vec<String> = nums.iter().map(|n| format!("{n:04X}")).collect();
+            pprintln!("Set UEFI BootOrder = {}", formatted.join(","));
+        }
+        Ok(st) => {
+            pprintln!("efivar bootorder: firmware returned {}", efi_status_name(st));
+            posix::exit(1);
+        }
+        Err(_) => {
+            pprintln!("efivar bootorder: kernel rejected SYS_EFI_VAR (capability/permission denied)");
+            posix::exit(1);
         }
     }
 }
@@ -444,6 +594,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         "info" => cmd_info(),
         "boot" => cmd_boot(),
+        "bootnext" => {
+            let Some(arg) = args.get(2) else {
+                pprintln!("efivar bootnext: missing boot number (e.g. 0002 or 'clear')");
+                posix::exit(2);
+            };
+            let force = args.iter().skip(3).any(|a| a == "--force");
+            cmd_bootnext(arg, force);
+        }
+        "bootorder" => {
+            let Some(arg) = args.get(2) else {
+                pprintln!("efivar bootorder: missing comma-separated boot list (e.g. 0003,0002)");
+                posix::exit(2);
+            };
+            let force = args.iter().skip(3).any(|a| a == "--force");
+            cmd_bootorder(arg, force);
+        }
         "get" => {
             let Some(name) = args.get(2) else {
                 pprintln!("efivar get: missing variable name");

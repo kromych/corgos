@@ -4,10 +4,10 @@ NAME
     acpi - inspect ACPI firmware tables and scan DSDT/SSDT AML
 
 SYNOPSIS
-    acpi <list | info | show <SIG> [inst] | aml [SIG|all] [inst] [filter] | dump <SIG> [inst] [-o FILE] [--hex]>
+    acpi <list | info | show <SIG> [inst] | aml [SIG|all] [inst] [filter] | battery | dump <SIG> [inst] [-o FILE] [--hex]>
 
 DESCRIPTION
-    Queries the microkernel SYS_ACPI_TABLE interface to enumerate RSDP, XSDT/RSDT, FADT, MADT, MCFG, HPET, ECDT, WDAT, BGRT, DSDT, SSDT, and FACS tables, decode platform headers, scan AML bytecode for _HID devices, OperationRegion blocks, and control methods, or dump raw binary tables.
+    Queries the microkernel SYS_ACPI_TABLE interface to enumerate RSDP, XSDT/RSDT, FADT, MADT, MCFG, HPET, ECDT, WDAT, BGRT, DSDT, SSDT, and FACS tables, decode platform headers, scan AML bytecode for _HID devices, OperationRegion blocks, and control methods, read ACPI EC battery telemetry, or dump raw binary tables.
 
 OPTIONS
     list, -l
@@ -18,6 +18,8 @@ OPTIONS
         Decode a specific ACPI table signature and optional instance index
     aml [SIG|all] [inst] [filter]
         Scan DSDT/SSDT AML bytecode for _HID, OperationRegion, and methods
+    battery, bat
+        Display ACPI EC battery percentage, charge state, and voltage when present
     dump <SIG> [inst] [-o FILE] [--hex]
         Dump raw binary table bytes to FILE or hex+ASCII to stdout
 

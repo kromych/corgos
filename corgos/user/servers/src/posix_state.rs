@@ -1208,8 +1208,8 @@ impl PosixState {
                     String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
                     String::from("HOME=/root"),
                     String::from("TERM=vt100"),
-                    String::from("LANG=C"),
-                    String::from("LC_ALL=C"),
+                    String::from("LANG=C.UTF-8"),
+                    String::from("LC_ALL=C.UTF-8"),
                     String::from("TMPDIR=/tmp"),
                 ]
             });

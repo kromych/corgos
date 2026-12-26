@@ -123,6 +123,29 @@ pub struct AcpiEcDiscovery {
     pub ecwr_offset: Option<u8>,
 }
 
+/// Discovered ACPI Embedded Controller battery register layout kind.
+pub const BATTERY_KIND_NONE: u8 = 0;
+/// GPD MicroPC / standard `ECF2` EC fields (`ECWR`, `B1FC`, `B1ST`, `B1RC`, `B1VT`, `BPCN`).
+pub const BATTERY_KIND_GPD_ECF2: u8 = 1;
+/// Dell `ECDV` EC layout (`ECOR` + `ECG5`/`ECG6`/`ECG9`, select `BAT0` via reg `0x03 = 1`).
+pub const BATTERY_KIND_DELL_ECDV: u8 = 2;
+
+/// Compact ACPI battery EC discovery descriptor shared between `init` and `vfsd`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpiBatteryDiscovery {
+    pub kind: u8,
+    pub ecwr_off: u8,
+    pub b1st_off: u8,
+    pub b1fc_off: u8,
+    pub b1rc_off: u8,
+    pub b1vt_off: u8,
+    pub bpcn_off: u8,
+    pub _pad: u8,
+    pub data_port: u16,
+    pub cmd_port: u16,
+}
+
 pub const ACPI_GAS_SYSTEM_MEM: u8 = 0;
 pub const ACPI_GAS_SYSTEM_IO: u8 = 1;
 
@@ -733,13 +756,16 @@ pub fn discover_dsdt_ec(dsdt: &[u8]) -> Option<AcpiEcDiscovery> {
         .position(|w| w == PNP0C09_EISA)
         .or_else(|| aml.windows(7).position(|w| w == b"PNP0C09"))?;
 
-    // Extract the first two Small I/O Port Descriptors (`0x47`) inside `_CRS` following `PNP0C09`.
+    // Extract EC I/O port pair from `_CRS` following `PNP0C09`:
+    // 1. Static Small I/O Port Descriptors (`0x47`), or
+    // 2. Dynamic `Method (_CRS)` assignments (`Store(WordPrefix 0x0B <u16>, Local0)` before `DMIN`/`CMIN`,
+    //    as used by Dell `ECDV` on XPS 13 9370 for ports `0x0930` / `0x0934`).
     let mut data_port = 0x62u16;
     let mut cmd_port = 0x66u16;
     let search_end = (pnp_pos + 4096).min(aml.len());
     if let Some(rel_crs) = aml[pnp_pos..search_end].windows(4).position(|w| w == b"_CRS") {
         let crs_start = pnp_pos + rel_crs + 4;
-        let crs_end = (crs_start + 128).min(aml.len());
+        let crs_end = (crs_start + 192).min(aml.len());
         let mut ports = [0u16; 2];
         let mut found = 0usize;
         let mut j = crs_start;
@@ -760,6 +786,32 @@ pub fn discover_dsdt_ec(dsdt: &[u8]) -> Option<AcpiEcDiscovery> {
         if found == 2 {
             data_port = ports[0];
             cmd_port = ports[1];
+        } else {
+            // Scan for Dell-style `Store(0x0B <u16>, Local0)` followed by `DMIN`/`CMIN`.
+            let slice = &aml[crs_start..crs_end];
+            let mut d_port = None;
+            let mut c_port = None;
+            let mut last_word = None;
+            let mut k = 0usize;
+            while k + 4 <= slice.len() {
+                if slice[k] == 0x70 && slice[k + 1] == 0x0B {
+                    last_word = Some(u16::from_le_bytes([slice[k + 2], slice[k + 3]]));
+                    k += 4;
+                    continue;
+                }
+                if &slice[k..k + 4] == b"DMIN" && d_port.is_none() {
+                    d_port = last_word;
+                } else if &slice[k..k + 4] == b"CMIN" && c_port.is_none() {
+                    c_port = last_word;
+                }
+                k += 1;
+            }
+            if let (Some(dp), Some(cp)) = (d_port, c_port) {
+                if dp != 0 && cp != 0 {
+                    data_port = dp;
+                    cmd_port = cp;
+                }
+            }
         }
     }
 
@@ -842,6 +894,142 @@ pub fn discover_dsdt_ec(dsdt: &[u8]) -> Option<AcpiEcDiscovery> {
         kbcd_offset,
         ecwr_offset,
     })
+}
+
+/// Scan a DSDT for an ACPI Control Method Battery (`PNP0C0A`) and a supported Embedded
+/// Controller register layout (`GPD ECF2` or `Dell ECDV`). Returns `None` on machines without
+/// a battery (such as QEMU or desktops).
+pub fn discover_dsdt_battery(dsdt: &[u8]) -> Option<AcpiBatteryDiscovery> {
+    if dsdt.len() <= 36 {
+        return None;
+    }
+    let aml = &dsdt[36..];
+    // Require `PNP0C0A` (`0x0A0CD041` -> LE `[0x41, 0xD0, 0x0C, 0x0A]`) or ASCII `"PNP0C0A"`.
+    const PNP0C0A_EISA: [u8; 4] = [0x41, 0xD0, 0x0C, 0x0A];
+    let has_battery_hid = aml.windows(4).any(|w| w == PNP0C0A_EISA)
+        || aml.windows(7).any(|w| w == b"PNP0C0A");
+    if !has_battery_hid {
+        return None;
+    }
+
+    let ec = discover_dsdt_ec(dsdt)?;
+
+    // Check for Dell `ECDV` + `ECOR` + `ECG5`/`ECG6`/`ECG9` battery layout.
+    let is_dell_ecdv = aml.windows(4).any(|w| w == b"ECDV")
+        && aml.windows(4).any(|w| w == b"ECOR")
+        && aml.windows(4).any(|w| w == b"ECG5")
+        && aml.windows(4).any(|w| w == b"ECG6");
+    if is_dell_ecdv {
+        return Some(AcpiBatteryDiscovery {
+            kind: BATTERY_KIND_DELL_ECDV,
+            ecwr_off: 0x06,
+            b1st_off: 0x10,
+            b1fc_off: 0x1E,
+            b1rc_off: 0x16,
+            b1vt_off: 0x14,
+            bpcn_off: 0x20, // design capacity fallback offset
+            _pad: 0,
+            data_port: ec.data_port,
+            cmd_port: ec.cmd_port,
+        });
+    }
+
+    // Collect `EmbeddedControl` `OperationRegion` names and scan for `ECWR`/`B1ST`/`B1FC`/`B1RC`/`B1VT`/`BPCN`.
+    let mut ec_regions = [[0u8; 4]; 8];
+    let mut ec_reg_cnt = 0usize;
+    let mut i = 0usize;
+    while i + 7 <= aml.len() {
+        if aml[i] == 0x5B
+            && aml[i + 1] == 0x80
+            && is_aml_nameseg(&aml[i + 2..i + 6])
+            && aml[i + 6] == 0x03
+            && ec_reg_cnt < ec_regions.len()
+        {
+            ec_regions[ec_reg_cnt].copy_from_slice(&aml[i + 2..i + 6]);
+            ec_reg_cnt += 1;
+        }
+        i += 1;
+    }
+
+    let mut ecwr_off = None;
+    let mut b1st_off = None;
+    let mut b1fc_off = None;
+    let mut b1rc_off = None;
+    let mut b1vt_off = None;
+    let mut bpcn_off = None;
+
+    let mut pos = 0usize;
+    while pos + 8 <= aml.len() {
+        if aml[pos] == 0x5B && aml[pos + 1] == 0x81 {
+            if let Some((pkg_len, pkg_hdr)) = parse_aml_pkg_len(aml, pos + 2) {
+                let body_start = pos + 2 + pkg_hdr;
+                let body_end = (pos + 2 + pkg_len).min(aml.len());
+                if body_start + 5 <= body_end && is_aml_nameseg(&aml[body_start..body_start + 4]) {
+                    let mut rname = [0u8; 4];
+                    rname.copy_from_slice(&aml[body_start..body_start + 4]);
+                    if ec_regions[..ec_reg_cnt].contains(&rname) {
+                        let mut cur = body_start + 5;
+                        let mut bit_off = 0usize;
+                        while cur < body_end {
+                            let tag = aml[cur];
+                            if tag == 0x00 {
+                                let Some((bits, used)) = parse_aml_pkg_len(aml, cur + 1) else {
+                                    break;
+                                };
+                                bit_off = bit_off.saturating_add(bits);
+                                cur += 1 + used;
+                            } else if tag == 0x01 {
+                                cur = cur.saturating_add(3);
+                            } else if tag == 0x03 {
+                                cur = cur.saturating_add(4);
+                            } else if cur + 5 <= body_end && is_aml_nameseg(&aml[cur..cur + 4]) {
+                                let fname = &aml[cur..cur + 4];
+                                let Some((bits, used)) = parse_aml_pkg_len(aml, cur + 4) else {
+                                    break;
+                                };
+                                let byte_off = bit_off / 8;
+                                if byte_off <= u8::MAX as usize {
+                                    let bo = byte_off as u8;
+                                    match fname {
+                                        b"ECWR" if ecwr_off.is_none() => ecwr_off = Some(bo),
+                                        b"B1ST" if b1st_off.is_none() => b1st_off = Some(bo),
+                                        b"B1FC" if b1fc_off.is_none() => b1fc_off = Some(bo),
+                                        b"B1RC" if b1rc_off.is_none() => b1rc_off = Some(bo),
+                                        b"B1VT" if b1vt_off.is_none() => b1vt_off = Some(bo),
+                                        b"BPCN" if bpcn_off.is_none() => bpcn_off = Some(bo),
+                                        _ => {}
+                                    }
+                                }
+                                bit_off = bit_off.saturating_add(bits);
+                                cur += 4 + used;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    if let (Some(ecwr), Some(b1st), Some(b1fc), Some(b1rc)) =
+        (ecwr_off, b1st_off, b1fc_off, b1rc_off)
+    {
+        return Some(AcpiBatteryDiscovery {
+            kind: BATTERY_KIND_GPD_ECF2,
+            ecwr_off: ecwr,
+            b1st_off: b1st,
+            b1fc_off: b1fc,
+            b1rc_off: b1rc,
+            b1vt_off: b1vt_off.unwrap_or(0),
+            bpcn_off: bpcn_off.unwrap_or(0),
+            _pad: 0,
+            data_port: ec.data_port,
+            cmd_port: ec.cmd_port,
+        });
+    }
+    None
 }
 
 fn fill_sdt_summary(phys: u64, table: &[u8], instance: u8, check_csum: bool) -> AcpiTableSummary {
@@ -1293,5 +1481,29 @@ mod tests {
         assert_eq!(ec.cmd_port, 0x66);
         assert_eq!(ec.kbcd_offset, Some(0x11));
         assert_eq!(ec.ecwr_offset, Some(0x80));
+        // Without PNP0C0A, discover_dsdt_battery returns None.
+        assert_eq!(discover_dsdt_battery(&dsdt), None);
+    }
+
+    #[test]
+    fn test_discover_dsdt_battery_dell_ecdv_layout() {
+        let mut dsdt = [0u8; 36 + 128];
+        dsdt[0..4].copy_from_slice(b"DSDT");
+        let aml: &[u8] = &[
+            // Device ECDV + PNP0C09 + dynamic Method(_CRS) with 0x0930/0x0934 + ECOR + ECG5/ECG6 + PNP0C0A
+            b'E', b'C', b'D', b'V',
+            0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0C, 0x09,
+            0x14, 0x24, b'_', b'C', b'R', b'S', 0x00,
+            0x70, 0x0B, 0x30, 0x09, 0x60, 0x70, 0x60, b'D', b'M', b'I', b'N',
+            0x70, 0x0B, 0x34, 0x09, 0x60, 0x70, 0x60, b'C', b'M', b'I', b'N',
+            0x5B, 0x80, b'E', b'C', b'O', b'R', 0x03, 0x00, 0x0A, 0xFF,
+            b'E', b'C', b'G', b'5', b'E', b'C', b'G', b'6',
+            0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0C, 0x0A,
+        ];
+        dsdt[36..36 + aml.len()].copy_from_slice(aml);
+        let bat = discover_dsdt_battery(&dsdt).expect("discover Dell ECDV battery");
+        assert_eq!(bat.kind, BATTERY_KIND_DELL_ECDV);
+        assert_eq!(bat.data_port, 0x0930);
+        assert_eq!(bat.cmd_port, 0x0934);
     }
 }

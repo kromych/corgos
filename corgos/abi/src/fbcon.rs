@@ -39,6 +39,7 @@ struct FbVtBuf {
     reverse: bool,
     cursor_visible: bool,
     utf8_code: u32,
+    utf8_min: u32,
     utf8_rem: u8,
     row_len: [u16; MAX_FB_ROWS],
     cells: [FbCell; MAX_FB_COLS * MAX_FB_ROWS],
@@ -62,6 +63,7 @@ impl FbVtBuf {
             reverse: false,
             cursor_visible: true,
             utf8_code: 0,
+            utf8_min: 0,
             utf8_rem: 0,
             row_len: [0; MAX_FB_ROWS],
             cells: [FbCell::BLANK; MAX_FB_COLS * MAX_FB_ROWS],
@@ -84,6 +86,7 @@ impl FbVtBuf {
         self.reverse = false;
         self.cursor_visible = true;
         self.utf8_code = 0;
+        self.utf8_min = 0;
         self.utf8_rem = 0;
         self.row_len.fill(0);
         self.cells.fill(FbCell::BLANK);
@@ -184,6 +187,13 @@ impl FbVtBuf {
     }
 
     fn put_codepoint(&mut self, cols: usize, rows: usize, cp: u32, panic_color: bool) {
+        // Ignore zero-width formatting / combining codepoints (BOM, ZWJ, variation selectors, combining diacritics).
+        if matches!(
+            cp,
+            0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F | 0xFEFF
+        ) {
+            return;
+        }
         if self.col >= cols {
             self.newline(cols, rows);
         }
@@ -378,11 +388,21 @@ impl FbVtBuf {
                     self.utf8_rem -= 1;
                     if self.utf8_rem == 0 {
                         let cp = self.utf8_code;
-                        self.put_codepoint(cols, rows, cp, panic_color);
+                        let valid = cp >= self.utf8_min
+                            && cp <= 0x10_FFFF
+                            && !(0xD800..=0xDFFF).contains(&cp);
+                        self.put_codepoint(
+                            cols,
+                            rows,
+                            if valid { cp } else { 0xFFFD },
+                            panic_color,
+                        );
                     }
                     continue;
                 } else {
+                    // Truncated multi-byte sequence: emit U+FFFD and re-process `b`.
                     self.utf8_rem = 0;
+                    self.put_codepoint(cols, rows, 0xFFFD, panic_color);
                 }
             }
             match b {
@@ -404,15 +424,21 @@ impl FbVtBuf {
                 }
                 0xC2..=0xDF => {
                     self.utf8_code = (b & 0x1F) as u32;
+                    self.utf8_min = 0x80;
                     self.utf8_rem = 1;
                 }
                 0xE0..=0xEF => {
                     self.utf8_code = (b & 0x0F) as u32;
+                    self.utf8_min = 0x800;
                     self.utf8_rem = 2;
                 }
                 0xF0..=0xF4 => {
                     self.utf8_code = (b & 0x07) as u32;
+                    self.utf8_min = 0x10000;
                     self.utf8_rem = 3;
+                }
+                0x80..=0xC1 | 0xF5..=0xFF => {
+                    self.put_codepoint(cols, rows, 0xFFFD, panic_color);
                 }
                 _ => {}
             }
@@ -1081,6 +1107,51 @@ mod tests {
 
         assert!(set.write_vt(0, b"\x1b[?25h", false));
         assert!(set.cursor_visible());
+    }
+
+    #[test]
+    fn vt_set_full_utf8_latin1_cyrillic_greek_symbols_and_invalid_sequences() {
+        use crate::fbcon_glyphs::{
+            glyph_bitmap, unicode_to_glyph, GLYPH_CYRILLIC_BASE, GLYPH_GREEK_BASE,
+            GLYPH_LATIN1_BASE, GLYPH_REPLACEMENT, GLYPH_SYM_BASE,
+        };
+
+        // 10-bit FbCell packing preserves high glyph bit (bit 31) alongside fg/bg/flags.
+        let g_lat = unicode_to_glyph('é' as u32);
+        let g_cyr = unicode_to_glyph('Я' as u32);
+        let g_grk = unicode_to_glyph('Ω' as u32);
+        assert_eq!(g_lat, GLYPH_LATIN1_BASE + (0xE9 - 0xA0));
+        assert_eq!(g_cyr, GLYPH_CYRILLIC_BASE + (0x042F - 0x0410));
+        assert_eq!(g_grk, GLYPH_GREEK_BASE + 23);
+
+        let cell = FbCell::new(g_cyr, Some(10), Some(17), true, false, false, false);
+        assert_eq!(cell.glyph(), g_cyr);
+        assert!(!cell.is_panic());
+        let (rows, _, _) = glyph_bitmap(g_cyr);
+        assert!(rows.iter().any(|&r| r != 0));
+
+        let mut set = TEST_VTS.lock().unwrap();
+        set.reset(64, 4);
+        // Write UTF-8 text: Latin-1 ("café"), Cyrillic ("Привет"), Greek ("πΩ"), symbols ("€✓→"), BOM ignored.
+        assert!(set.write_vt(0, "\u{FEFF}café Привет πΩ €✓→".as_bytes(), false));
+        assert_eq!(set.cell_at(0, 0).glyph(), (b'c' - 0x20) as u16);
+        assert_eq!(set.cell_at(3, 0).glyph(), g_lat); // é
+        assert_eq!(set.cell_at(5, 0).glyph(), unicode_to_glyph('П' as u32));
+        assert_eq!(set.cell_at(12, 0).glyph(), unicode_to_glyph('π' as u32));
+        assert_eq!(set.cell_at(13, 0).glyph(), g_grk);
+        assert_eq!(set.cell_at(15, 0).glyph(), GLYPH_SYM_BASE + 17); // €
+        assert_eq!(set.cell_at(16, 0).glyph(), GLYPH_SYM_BASE + 6); // ✓
+        assert_eq!(set.cell_at(17, 0).glyph(), GLYPH_SYM_BASE + 2); // →
+
+        // Overlong UTF-8 (0xC0 0xAF), UTF-16 surrogate (0xED 0xA0 0x80), and truncated lead before 'A'
+        // must decode to U+FFFD without swallowing following ASCII.
+        set.reset(40, 4);
+        assert!(set.write_vt(0, &[0xC0, 0xAF, 0xED, 0xA0, 0x80, 0xC3, b'A'], false));
+        assert_eq!(set.cell_at(0, 0).glyph(), GLYPH_REPLACEMENT);
+        assert_eq!(set.cell_at(1, 0).glyph(), GLYPH_REPLACEMENT);
+        assert_eq!(set.cell_at(2, 0).glyph(), GLYPH_REPLACEMENT);
+        assert_eq!(set.cell_at(3, 0).glyph(), GLYPH_REPLACEMENT);
+        assert_eq!(set.cell_at(4, 0).glyph(), (b'A' - 0x20) as u16);
     }
 
     #[test]

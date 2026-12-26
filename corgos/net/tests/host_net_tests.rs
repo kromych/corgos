@@ -1486,3 +1486,528 @@ fn test_ssh_pty_req_emitted_for_openssh_tt_client() {
         "client stdout must receive PTY response"
     );
 }
+
+// --- In-process DER X.509 v3 + CRL test builders and strict/insecure HTTPS verification tests ---
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 6);
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_tlv(0x30, &body)
+}
+
+fn der_int_u64(v: u64) -> Vec<u8> {
+    let be = v.to_be_bytes();
+    let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+    let mut bytes = Vec::new();
+    if (be[first] & 0x80) != 0 {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&be[first..]);
+    der_tlv(0x02, &bytes)
+}
+
+fn der_bit_string(unused_bits: u8, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(payload.len() + 1);
+    body.push(unused_bits);
+    body.extend_from_slice(payload);
+    der_tlv(0x03, &body)
+}
+
+fn der_cn_name(cn: &str) -> Vec<u8> {
+    // OID 2.5.4.3 (commonName)
+    let oid_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+    let val = der_tlv(0x0C, cn.as_bytes()); // UTF8String
+    let atv = der_seq(&[&oid_cn, &val]);
+    let rdn = der_tlv(0x31, &atv); // SET
+    der_seq(&[&rdn])
+}
+
+fn der_ecdsa_sha256_alg() -> Vec<u8> {
+    // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256), no NULL params
+    let oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]);
+    der_seq(&[&oid])
+}
+
+fn der_p256_spki(pub_sec1: &[u8]) -> Vec<u8> {
+    // id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+    let oid_ec = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
+    let oid_p256 = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
+    let alg = der_seq(&[&oid_ec, &oid_p256]);
+    let bits = der_bit_string(0, pub_sec1);
+    der_seq(&[&alg, &bits])
+}
+
+fn der_extension(oid_bytes: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
+    let oid = der_tlv(0x06, oid_bytes);
+    let oct = der_tlv(0x04, value_der);
+    if critical {
+        let crit = der_tlv(0x01, &[0xFF]);
+        der_seq(&[&oid, &crit, &oct])
+    } else {
+        der_seq(&[&oid, &oct])
+    }
+}
+
+fn sign_der_tbs(signer: &P256TlsSigningKey, tbs: &[u8]) -> Vec<u8> {
+    use rustls::sign::SigningKey;
+    let s = signer
+        .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+        .expect("P256 signer scheme");
+    s.sign(tbs).expect("ECDSA P-256 sign")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_x509_cert(
+    serial: u64,
+    issuer_cn: &str,
+    subject_cn: &str,
+    not_before_utc: &str,
+    not_after_utc: &str,
+    subject_pub_sec1: &[u8],
+    is_ca: bool,
+    san_dns: Option<&str>,
+    issuer_key: &P256TlsSigningKey,
+) -> CertificateDer<'static> {
+    let ver = der_tlv(0xA0, &der_int_u64(2)); // v3
+    let ser = der_int_u64(serial);
+    let alg = der_ecdsa_sha256_alg();
+    let issuer = der_cn_name(issuer_cn);
+    let nb = der_tlv(0x17, not_before_utc.as_bytes());
+    let na = der_tlv(0x17, not_after_utc.as_bytes());
+    let validity = der_seq(&[&nb, &na]);
+    let subject = der_cn_name(subject_cn);
+    let spki = der_p256_spki(subject_pub_sec1);
+
+    let mut exts = Vec::new();
+    if is_ca {
+        // basicConstraints: CA=TRUE
+        let bc = der_seq(&[&der_tlv(0x01, &[0xFF])]);
+        exts.push(der_extension(&[0x55, 0x1D, 0x13], true, &bc));
+        // keyUsage: keyCertSign (bit 5) + cRLSign (bit 6) => 0x06, 1 unused bit
+        let ku = der_bit_string(1, &[0x06]);
+        exts.push(der_extension(&[0x55, 0x1D, 0x0F], true, &ku));
+    } else {
+        // basicConstraints: CA=FALSE
+        let bc = der_seq(&[]);
+        exts.push(der_extension(&[0x55, 0x1D, 0x13], true, &bc));
+        // keyUsage: digitalSignature (bit 0) => 0x80, 7 unused bits
+        let ku = der_bit_string(7, &[0x80]);
+        exts.push(der_extension(&[0x55, 0x1D, 0x0F], true, &ku));
+        // extKeyUsage: id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+        let eku_oid = der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
+        let eku = der_seq(&[&eku_oid]);
+        exts.push(der_extension(&[0x55, 0x1D, 0x25], false, &eku));
+        if let Some(dns) = san_dns {
+            let gn = der_tlv(0x82, dns.as_bytes()); // dNSName [2] IMPLICIT IA5String
+            let san = der_seq(&[&gn]);
+            exts.push(der_extension(&[0x55, 0x1D, 0x11], false, &san));
+        }
+    }
+    let ext_refs: Vec<&[u8]> = exts.iter().map(|v| v.as_slice()).collect();
+    let exts_seq = der_seq(&ext_refs);
+    let exts_tagged = der_tlv(0xA3, &exts_seq);
+
+    let tbs = der_seq(&[&ver, &ser, &alg, &issuer, &validity, &subject, &spki, &exts_tagged]);
+    let sig = sign_der_tbs(issuer_key, &tbs);
+    let sig_bits = der_bit_string(0, &sig);
+    CertificateDer::from(der_seq(&[&tbs, &alg, &sig_bits]))
+}
+
+fn build_x509_crl(
+    issuer_cn: &str,
+    this_update_utc: &str,
+    next_update_utc: &str,
+    revoked_serials: &[(u64, &str)],
+    issuer_key: &P256TlsSigningKey,
+) -> Vec<u8> {
+    let ver = der_int_u64(1); // v2
+    let alg = der_ecdsa_sha256_alg();
+    let issuer = der_cn_name(issuer_cn);
+    let this_u = der_tlv(0x17, this_update_utc.as_bytes());
+    let next_u = der_tlv(0x17, next_update_utc.as_bytes());
+
+    let mut entries = Vec::new();
+    for &(serial, rev_date) in revoked_serials {
+        let s = der_int_u64(serial);
+        let d = der_tlv(0x17, rev_date.as_bytes());
+        entries.push(der_seq(&[&s, &d]));
+    }
+    let ent_refs: Vec<&[u8]> = entries.iter().map(|v| v.as_slice()).collect();
+    let rev_seq = der_seq(&ent_refs);
+
+    // RFC 5280 v2 CRL extension: cRLNumber (OID 2.5.29.20) = INTEGER 1 wrapped in [0] EXPLICIT.
+    let crl_num_ext = der_extension(&[0x55, 0x1D, 0x14], false, &der_int_u64(1));
+    let crl_exts = der_tlv(0xA0, &der_seq(&[&crl_num_ext]));
+
+    let tbs = if entries.is_empty() {
+        der_seq(&[&ver, &alg, &issuer, &this_u, &next_u, &crl_exts])
+    } else {
+        der_seq(&[&ver, &alg, &issuer, &this_u, &next_u, &rev_seq, &crl_exts])
+    };
+    let sig = sign_der_tbs(issuer_key, &tbs);
+    let sig_bits = der_bit_string(0, &sig);
+    der_seq(&[&tbs, &alg, &sig_bits])
+}
+
+fn run_https_handshake_check(
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: Arc<P256TlsSigningKey>,
+    client_host: &str,
+    now_unix_secs: u64,
+    trust_store: &corgos_net::pki::TrustStore,
+    verify_mode: corgos_net::pki::TlsVerifyMode,
+) -> Result<String, corgos_net::http::HttpError> {
+    use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    struct FixedResolver(Arc<rustls::sign::CertifiedKey>);
+    impl std::fmt::Debug for FixedResolver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FixedResolver")
+        }
+    }
+    impl rustls::server::ResolvesServerCert for FixedResolver {
+        fn resolve(
+            &self,
+            _ch: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let ck = Arc::new(rustls::sign::CertifiedKey::new(server_chain, server_key));
+    let provider = Arc::new(crypto_provider());
+    let time_prov = Arc::new(CorgosTimeProvider(now_unix_secs));
+    let srv_cfg = Arc::new(
+        ServerConfig::builder_with_details(provider, time_prov)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedResolver(ck))),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test https listener");
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let mut conn = UnbufferedServerConnection::new(srv_cfg).unwrap();
+        let mut net_in = Vec::new();
+        let mut net_out = Vec::new();
+        let mut scratch = vec![0u8; 32768];
+        let mut tmp = [0u8; 8192];
+        let mut req_received = false;
+        let mut resp_sent = false;
+        for _ in 0..200 {
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut net_in);
+            let mut need_read = false;
+            let mut done = false;
+            match state {
+                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                    if let Ok(n) = enc.encode(&mut scratch) {
+                        net_out.extend_from_slice(&scratch[..n]);
+                    }
+                }
+                Ok(ConnectionState::TransmitTlsData(st)) => {
+                    if !net_out.is_empty() {
+                        if tcp.write_all(&net_out).is_err() {
+                            done = true;
+                        }
+                        net_out.clear();
+                    }
+                    st.done();
+                }
+                Ok(ConnectionState::BlockedHandshake) => need_read = true,
+                Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                    while let Some(Ok(rec)) = rt.next_record() {
+                        if !rec.payload.is_empty() {
+                            req_received = true;
+                        }
+                    }
+                    if !req_received {
+                        need_read = true;
+                    }
+                }
+                Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                    if req_received && !resp_sent {
+                        let resp =
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nTLS-OK!";
+                        if let Ok(n) = wt.encrypt(resp, &mut scratch) {
+                            let _ = tcp.write_all(&scratch[..n]);
+                        }
+                        if let Ok(n) = wt.queue_close_notify(&mut scratch) {
+                            let _ = tcp.write_all(&scratch[..n]);
+                        }
+                        resp_sent = true;
+                        done = true;
+                    } else {
+                        need_read = true;
+                    }
+                }
+                Ok(ConnectionState::Closed) | Err(_) => done = true,
+                _ => need_read = true,
+            }
+            if discard > 0 {
+                net_in.drain(..discard);
+            }
+            if done {
+                break;
+            }
+            if need_read {
+                match tcp.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => net_in.extend_from_slice(&tmp[..n]),
+                }
+            }
+        }
+    });
+
+    struct LoopbackStream(TcpStream);
+    impl HttpStream for LoopbackStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+            self.0.read(buf).map_err(|_| HttpError::IoError)
+        }
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+            self.0.write_all(buf).map_err(|_| HttpError::IoError)
+        }
+    }
+    struct LoopbackConnector(u16);
+    impl HttpConnector for LoopbackConnector {
+        type Stream = LoopbackStream;
+        fn connect(&mut self, _host: &str, _port: u16) -> Result<Self::Stream, HttpError> {
+            let s = TcpStream::connect(("127.0.0.1", self.0)).map_err(|_| HttpError::ConnectFailed)?;
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            Ok(LoopbackStream(s))
+        }
+    }
+
+    let url = format!("https://{client_host}:{port}/check");
+    let mut body = Vec::new();
+    let mut conn = LoopbackConnector(port);
+    let res = http_get_stream_with_options(
+        &mut conn,
+        &url,
+        now_unix_secs,
+        Some(trust_store),
+        verify_mode,
+        0,
+        &[],
+        |_, _, _| Ok(()),
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    );
+    let _ = srv_thread.join();
+    res.map(|_| String::from_utf8_lossy(&body).into_owned())
+}
+
+#[test]
+fn test_https_strict_verification_rejects_untrusted_expired_mismatch_revoked_and_allows_insecure_override() {
+    use corgos_net::http::HttpError;
+    use corgos_net::pki::{encode_base64, TlsVerifyMode, TrustStore};
+
+    tls::mix_entropy(b"tls-strict-verification-suite-2026");
+
+    let ca_key = P256TlsSigningKey::from_raw_bytes(&[0x11; 32]).unwrap();
+    let rogue_ca_key = P256TlsSigningKey::from_raw_bytes(&[0x22; 32]).unwrap();
+    let leaf_key = Arc::new(P256TlsSigningKey::from_raw_bytes(&[0x33; 32]).unwrap());
+
+    // Valid window: 2026-01-01 00:00:00Z .. 2027-01-01 00:00:00Z
+    // Test "now":   2026-06-15 00:00:00Z = 1_781_481_600
+    let now_valid: u64 = 1_781_481_600;
+    let now_before: u64 = 1_735_689_600; // 2025-01-01 (before NotBefore)
+    let now_expired: u64 = 1_830_297_600; // 2028-01-01 (after NotAfter)
+
+    let ca_cert = build_x509_cert(
+        1,
+        "CorgOS Test Root CA",
+        "CorgOS Test Root CA",
+        "250101000000Z",
+        "300101000000Z",
+        &ca_key.verifying_key_sec1(),
+        true,
+        None,
+        &ca_key,
+    );
+    let valid_leaf = build_x509_cert(
+        42,
+        "CorgOS Test Root CA",
+        "pkg.corgos.test",
+        "260101000000Z",
+        "270101000000Z",
+        &leaf_key.verifying_key_sec1(),
+        false,
+        Some("pkg.corgos.test"),
+        &ca_key,
+    );
+    let untrusted_leaf = build_x509_cert(
+        99,
+        "Rogue Untrusted CA",
+        "pkg.corgos.test",
+        "260101000000Z",
+        "270101000000Z",
+        &leaf_key.verifying_key_sec1(),
+        false,
+        Some("pkg.corgos.test"),
+        &rogue_ca_key,
+    );
+
+    let mut store = TrustStore::empty();
+    store.add_der_cert(ca_cert.as_ref()).expect("add test CA");
+
+    // 1. Valid trusted certificate succeeds under Strict.
+    let ok = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_valid,
+        &store,
+        TlsVerifyMode::Strict,
+    );
+    assert_eq!(ok.as_deref(), Ok("TLS-OK!"), "valid cert must succeed");
+
+    // 2. Untrusted / unknown issuer is rejected under Strict, allowed under InsecureNoVerify.
+    let err_untrusted = run_https_handshake_check(
+        vec![untrusted_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_valid,
+        &store,
+        TlsVerifyMode::Strict,
+    );
+    assert!(
+        matches!(err_untrusted, Err(HttpError::TlsError(_))),
+        "untrusted CA must fail strict TLS, got {err_untrusted:?}"
+    );
+    let ok_untrusted_k = run_https_handshake_check(
+        vec![untrusted_leaf],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_valid,
+        &store,
+        TlsVerifyMode::InsecureNoVerify,
+    );
+    assert_eq!(ok_untrusted_k.as_deref(), Ok("TLS-OK!"), "insecure override must allow untrusted CA");
+
+    // 3. Expired certificate is rejected under Strict, allowed under InsecureNoVerify.
+    let err_expired = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_expired,
+        &store,
+        TlsVerifyMode::Strict,
+    );
+    assert!(
+        matches!(err_expired, Err(HttpError::TlsError(_))),
+        "expired cert must fail strict TLS, got {err_expired:?}"
+    );
+    let ok_expired_k = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_expired,
+        &store,
+        TlsVerifyMode::InsecureNoVerify,
+    );
+    assert_eq!(ok_expired_k.as_deref(), Ok("TLS-OK!"), "insecure override must allow expired cert");
+
+    // 4. Not-yet-valid certificate is rejected under Strict.
+    let err_not_yet = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_before,
+        &store,
+        TlsVerifyMode::Strict,
+    );
+    assert!(
+        matches!(err_not_yet, Err(HttpError::TlsError(_))),
+        "not-yet-valid cert must fail strict TLS, got {err_not_yet:?}"
+    );
+
+    // 5. Wrong hostname (SAN mismatch) is rejected under Strict, allowed under InsecureNoVerify.
+    let err_host = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "wrong.corgos.test",
+        now_valid,
+        &store,
+        TlsVerifyMode::Strict,
+    );
+    assert!(
+        matches!(err_host, Err(HttpError::TlsError(_))),
+        "hostname mismatch must fail strict TLS, got {err_host:?}"
+    );
+    let ok_host_k = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "wrong.corgos.test",
+        now_valid,
+        &store,
+        TlsVerifyMode::InsecureNoVerify,
+    );
+    assert_eq!(ok_host_k.as_deref(), Ok("TLS-OK!"), "insecure override must allow hostname mismatch");
+
+    // 6. Revoked certificate listed in a signed CA PEM CRL is rejected under Strict, allowed under InsecureNoVerify.
+    let crl_der = build_x509_crl(
+        "CorgOS Test Root CA",
+        "260601000000Z",
+        "270601000000Z",
+        &[(42, "260602000000Z")],
+        &ca_key,
+    );
+    let crl_pem = format!(
+        "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----\n",
+        encode_base64(&crl_der)
+    );
+    let mut store_with_crl = store.clone();
+    assert_eq!(store_with_crl.add_crl_pem_bundle(&crl_pem), 1);
+    assert_eq!(store_with_crl.crl_count(), 1);
+
+    let err_revoked = run_https_handshake_check(
+        vec![valid_leaf.clone()],
+        leaf_key.clone(),
+        "pkg.corgos.test",
+        now_valid,
+        &store_with_crl,
+        TlsVerifyMode::Strict,
+    );
+    assert!(
+        matches!(err_revoked, Err(HttpError::TlsError(_))),
+        "CRL-revoked cert must fail strict TLS, got {err_revoked:?}"
+    );
+    let ok_revoked_k = run_https_handshake_check(
+        vec![valid_leaf],
+        leaf_key,
+        "pkg.corgos.test",
+        now_valid,
+        &store_with_crl,
+        TlsVerifyMode::InsecureNoVerify,
+    );
+    assert_eq!(ok_revoked_k.as_deref(), Ok("TLS-OK!"), "insecure override must allow revoked cert");
+}

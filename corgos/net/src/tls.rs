@@ -23,6 +23,8 @@ use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::point::AffineCoordinates;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{AffinePoint, NonZeroScalar, ProjectivePoint, PublicKey, Scalar, SecretKey, U256};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::cipher::{
     make_tls13_aad, AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter,
     MessageEncrypter, Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
@@ -32,18 +34,20 @@ use rustls::crypto::hash::{Context as HashCtx, Hash, HashAlgorithm, Output as Ha
 use rustls::crypto::hmac::{Hmac as RustlsHmac, Key as RustlsHmacKey, Tag as RustlsHmacTag};
 use rustls::crypto::tls13::HkdfUsingHmac;
 use rustls::crypto::{
-    ActiveKeyExchange, CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SharedSecret,
-    SupportedKxGroup, WebPkiSupportedAlgorithms,
+    verify_tls12_signature, verify_tls13_signature, ActiveKeyExchange, CryptoProvider,
+    GetRandomFailed, KeyProvider, SecureRandom, SharedSecret, SupportedKxGroup,
+    WebPkiSupportedAlgorithms,
 };
 use rustls::pki_types::{
-    AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm, UnixTime,
+    AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, ServerName,
+    SignatureVerificationAlgorithm, UnixTime,
 };
 use rustls::sign::{Signer, SigningKey};
 use rustls::time_provider::TimeProvider;
 use rustls::{
-    CipherSuite, CipherSuiteCommon, ClientConfig, ConnectionTrafficSecrets, ContentType, Error,
-    NamedGroup, ProtocolVersion, SignatureAlgorithm, SignatureScheme,
-    SupportedCipherSuite, Tls13CipherSuite,
+    CipherSuite, CipherSuiteCommon, ClientConfig, ConnectionTrafficSecrets, ContentType,
+    DigitallySignedStruct, Error, NamedGroup, ProtocolVersion, SignatureAlgorithm,
+    SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
 };
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::PublicKey as RsaPublicKey;
@@ -768,19 +772,96 @@ impl TimeProvider for CorgosTimeProvider {
     }
 }
 
-/// Build a `rustls::ClientConfig` from a [`crate::pki::TrustStore`] using `unix_secs` as current time.
+#[derive(Debug)]
+struct InsecureSkipCertVerifier {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for InsecureSkipCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Build a `rustls::ClientConfig` from a [`crate::pki::TrustStore`] using `unix_secs` as current
+/// time and explicit [`crate::pki::TlsVerifyMode`].
+///
+/// In [`crate::pki::TlsVerifyMode::Strict`], enforces X.509 trust chain, SAN hostname match,
+/// `NotBefore`/`NotAfter` validity timestamps, and any CRLs registered in `store`.
+pub fn build_tls_client_config_with_mode(
+    store: &crate::pki::TrustStore,
+    unix_secs: u64,
+    mode: crate::pki::TlsVerifyMode,
+) -> Result<Arc<ClientConfig>, Error> {
+    let provider = Arc::new(crypto_provider());
+    let builder = ClientConfig::builder_with_details(
+        provider.clone(),
+        Arc::new(CorgosTimeProvider(unix_secs)),
+    )
+    .with_safe_default_protocol_versions()?;
+
+    let cfg = match mode {
+        crate::pki::TlsVerifyMode::Strict => {
+            let roots = Arc::new(store.to_rustls_root_store());
+            let mut vb = WebPkiServerVerifier::builder_with_provider(roots, provider);
+            if !store.crls().is_empty() {
+                vb = vb.with_crls(store.crls().to_vec());
+                if !store.strict_revocation() {
+                    vb = vb.allow_unknown_revocation_status();
+                }
+            }
+            let verifier = vb
+                .build()
+                .map_err(|e| Error::General(alloc::format!("TLS verifier build failed: {e}")))?;
+            builder.with_webpki_verifier(verifier).with_no_client_auth()
+        }
+        crate::pki::TlsVerifyMode::InsecureNoVerify => {
+            let algs = provider.signature_verification_algorithms;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureSkipCertVerifier { algs }))
+                .with_no_client_auth()
+        }
+    };
+    Ok(Arc::new(cfg))
+}
+
+/// Build a strict `rustls::ClientConfig` from a [`crate::pki::TrustStore`] using `unix_secs` as
+/// current time (enforcing CA trust, SAN hostname, certificate validity dates, and loaded CRLs).
 pub fn build_tls_client_config_with_store(
     store: &crate::pki::TrustStore,
     unix_secs: u64,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let cfg = ClientConfig::builder_with_details(
-        Arc::new(crypto_provider()),
-        Arc::new(CorgosTimeProvider(unix_secs)),
-    )
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(store.to_rustls_root_store())
-    .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    build_tls_client_config_with_mode(store, unix_secs, crate::pki::TlsVerifyMode::Strict)
 }
 
 /// Build a `rustls::ClientConfig` pre-loaded with the Mozilla `webpki-roots` CA bundle.

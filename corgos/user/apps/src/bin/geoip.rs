@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use corgos_abi::posix::{AF_INET, IPPROTO_TCP, O_CREAT, O_TRUNC, O_WRONLY, SOCK_STREAM};
 use corgos_abi::tz::validate_timezone_name;
 use corgos_net::geoip::{lookup_offline_ipv4, parse_geoip_json, GeoIpInfo};
-use corgos_net::http::{http_get_stream_with_store, HttpConnector, HttpError, HttpStream};
-use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
+use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
+use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
 use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -82,16 +82,18 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     Some([a, b, c, d])
 }
 
-fn fetch_json(url: &str, store: &TrustStore) -> Option<String> {
+fn fetch_json(url: &str, store: &TrustStore, verify_mode: TlsVerifyMode) -> Result<String, HttpError> {
     let mut conn = Connector;
     let mut body = Vec::new();
     let now_secs = sys::clock_realtime_ns() / 1_000_000_000;
-    http_get_stream_with_store(
+    http_get_stream_with_options(
         &mut conn,
         url,
         now_secs,
         Some(store),
+        verify_mode,
         0,
+        &[],
         |_, _, _| Ok(()),
         |chunk| {
             if body.len() + chunk.len() <= 32768 {
@@ -99,9 +101,8 @@ fn fetch_json(url: &str, store: &TrustStore) -> Option<String> {
             }
             Ok(())
         },
-    )
-    .ok()?;
-    String::from_utf8(body).ok()
+    )?;
+    String::from_utf8(body).map_err(|_| HttpError::BadResponse)
 }
 
 fn load_trust_store() -> TrustStore {
@@ -109,6 +110,7 @@ fn load_trust_store() -> TrustStore {
     for path in [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/ssl/local-roots.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
     ] {
         if let Ok(st) = posix::lstat(path) {
             if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
@@ -118,10 +120,27 @@ fn load_trust_store() -> TrustStore {
             }
         }
     }
+    for path in [
+        "/etc/ssl/crl.pem",
+        "/etc/ssl/crls.pem",
+        "/etc/pki/tls/crl.pem",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_crl_pem_bundle(&pem);
+                }
+            }
+        }
+    }
     store
 }
 
-fn query_geoip(ip_arg: Option<&str>, offline_only: bool) -> Option<GeoIpInfo> {
+fn query_geoip(
+    ip_arg: Option<&str>,
+    offline_only: bool,
+    verify_mode: TlsVerifyMode,
+) -> Option<GeoIpInfo> {
     if !offline_only {
         tls::mix_entropy(&sys::clock_ns().to_le_bytes());
         tls::mix_entropy(&posix::getpid().to_le_bytes());
@@ -130,16 +149,25 @@ fn query_geoip(ip_arg: Option<&str>, offline_only: bool) -> Option<GeoIpInfo> {
             Some(ip) => format!("https://ipwho.is/{ip}"),
             None => String::from("https://ipwho.is/"),
         };
-        if let Some(json) = fetch_json(&url_https, &store) {
-            if let Some(info) = parse_geoip_json(&json, "https://ipwho.is") {
-                return Some(info);
+        match fetch_json(&url_https, &store, verify_mode) {
+            Ok(json) => {
+                if let Some(info) = parse_geoip_json(&json, "https://ipwho.is") {
+                    return Some(info);
+                }
             }
+            Err(HttpError::TlsError(msg)) => {
+                pprintln!(
+                    "geoip: TLS verification failed for {url_https}: {msg} (pass -k / --insecure to bypass)"
+                );
+                return None;
+            }
+            Err(_) => {}
         }
         let url_http = match ip_arg {
             Some(ip) => format!("http://ip-api.com/json/{ip}"),
             None => String::from("http://ip-api.com/json"),
         };
-        if let Some(json) = fetch_json(&url_http, &store) {
+        if let Ok(json) = fetch_json(&url_http, &store, verify_mode) {
             if let Some(info) = parse_geoip_json(&json, "http://ip-api.com") {
                 return Some(info);
             }
@@ -155,21 +183,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut ip_arg: Option<String> = None;
     let mut set_tz = false;
     let mut offline_only = false;
+    let mut verify_mode = TlsVerifyMode::Strict;
 
     for a in args.iter().skip(1) {
         match a.as_str() {
             "-h" | "--help" => {
-                pprintln!("usage: geoip [ipv4] [--set-tz] [--offline]");
+                pprintln!("usage: geoip [ipv4] [--set-tz] [--offline] [-k|--insecure]");
                 posix::exit(0);
             }
             "--set-tz" => set_tz = true,
             "--offline" => offline_only = true,
+            "-k" | "--insecure" => verify_mode = TlsVerifyMode::InsecureNoVerify,
             other if !other.starts_with('-') => ip_arg = Some(String::from(other)),
             other => {
                 pprintln!("geoip: unknown option '{other}'");
                 posix::exit(1);
             }
         }
+    }
+
+    if verify_mode == TlsVerifyMode::InsecureNoVerify {
+        pprintln!("geoip: warning: TLS certificate verification disabled (-k/--insecure)");
     }
 
     if let Some(ref ip) = ip_arg {
@@ -179,7 +213,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    let Some(info) = query_geoip(ip_arg.as_deref(), offline_only) else {
+    let Some(info) = query_geoip(ip_arg.as_deref(), offline_only, verify_mode) else {
         pprintln!("geoip: lookup failed (no network connectivity and no offline IPv4 given)");
         posix::exit(1);
     };

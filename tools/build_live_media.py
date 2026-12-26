@@ -520,9 +520,16 @@ def build_media(
             else:
                 dst = rootfs_dir / "bin" / app
             dst.write_bytes(raw)
-            os.chmod(dst, 0o755)
+            os.chmod(dst, 0o700 if app == "sshd" else 0o755)
             if app in ("sshd", "scp"):
                 corgos_run.extract_nm_syms(user_dir / app, rootfs_dir / "etc" / "syms" / f"{app}.syms")
+
+        for priv_dir in (rootfs_dir / "root", rootfs_dir / "etc" / "ssh", rootfs_dir / "var" / "cores"):
+            priv_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(priv_dir, 0o700)
+        for pub_dir in (rootfs_dir / "home", rootfs_dir / "var" / "run"):
+            pub_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(pub_dir, 0o755)
 
         isa = "x86-64-v2" if (arch == "x86_64" and x86_v2) else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
         (rootfs_dir / "etc" / "motd").write_text(

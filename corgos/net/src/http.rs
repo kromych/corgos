@@ -8,8 +8,10 @@
 //! `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies; does not pool
 //! keep-alive connections across requests or support other HTTP methods or request bodies.
 
-use crate::pki::TrustStore;
-use crate::tls::{build_default_tls_client_config, build_tls_client_config_with_store};
+use crate::pki::{TlsVerifyMode, TrustStore};
+use crate::tls::{
+    build_default_tls_client_config, build_tls_client_config_with_mode,
+};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -139,15 +141,21 @@ struct TlsHttpStream<S: HttpStream> {
 }
 
 impl<S: HttpStream> TlsHttpStream<S> {
-    fn connect_with_store(
+    fn connect_with_options(
         inner: S,
         host: &str,
         unix_secs: u64,
         store: Option<&TrustStore>,
+        verify_mode: TlsVerifyMode,
     ) -> Result<Self, HttpError> {
-        let cfg = match store {
-            Some(st) => build_tls_client_config_with_store(st, unix_secs),
-            None => build_default_tls_client_config(unix_secs),
+        let cfg = match (store, verify_mode) {
+            (Some(st), mode) => build_tls_client_config_with_mode(st, unix_secs, mode),
+            (None, TlsVerifyMode::Strict) => build_default_tls_client_config(unix_secs),
+            (None, TlsVerifyMode::InsecureNoVerify) => build_tls_client_config_with_mode(
+                &TrustStore::empty(),
+                unix_secs,
+                TlsVerifyMode::InsecureNoVerify,
+            ),
         }
         .map_err(|e| HttpError::TlsError(format!("{e}")))?;
         let server_name =
@@ -574,13 +582,45 @@ where
 }
 
 /// Streaming HTTP/HTTPS `GET` with optional custom [`TrustStore`], extra request headers
-/// (e.g., `Authorization`), and byte-range resume.
+/// (e.g., `Authorization`), and byte-range resume. Uses strict TLS verification.
 #[allow(clippy::too_many_arguments)]
 pub fn http_get_stream_with_headers<C, H, F>(
     connector: &mut C,
     initial_url: &str,
     unix_secs: u64,
     trust_store: Option<&TrustStore>,
+    resume_offset: u64,
+    extra_headers: &[(&str, &str)],
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    http_get_stream_with_options(
+        connector,
+        initial_url,
+        unix_secs,
+        trust_store,
+        TlsVerifyMode::Strict,
+        resume_offset,
+        extra_headers,
+        on_headers,
+        on_chunk,
+    )
+}
+
+/// Streaming HTTP/HTTPS `GET` with optional custom [`TrustStore`], explicit [`TlsVerifyMode`],
+/// extra request headers, and byte-range resume.
+#[allow(clippy::too_many_arguments)]
+pub fn http_get_stream_with_options<C, H, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    trust_store: Option<&TrustStore>,
+    verify_mode: TlsVerifyMode,
     resume_offset: u64,
     extra_headers: &[(&str, &str)],
     mut on_headers: H,
@@ -597,11 +637,12 @@ where
         let parsed = parse_url(&current_url)?;
         let tcp = connector.connect(&parsed.host, parsed.port)?;
         let mut stream = if parsed.https {
-            AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_store(
+            AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_options(
                 tcp,
                 &parsed.host,
                 unix_secs,
                 trust_store,
+                verify_mode,
             )?))
         } else {
             AnyStream::Plain(tcp)
@@ -737,11 +778,12 @@ where
     let parsed = parse_url(url)?;
     let tcp = connector.connect(&parsed.host, parsed.port)?;
     let mut stream = if parsed.https {
-        AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_store(
+        AnyStream::Tls(alloc::boxed::Box::new(TlsHttpStream::connect_with_options(
             tcp,
             &parsed.host,
             unix_secs,
             trust_store,
+            TlsVerifyMode::Strict,
         )?))
     } else {
         AnyStream::Plain(tcp)

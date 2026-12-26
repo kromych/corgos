@@ -35,7 +35,8 @@ use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_
 use corgos_servers::TbtHotplugCfg;
 use corgos_servers::{
     ServerBootConfig, VirtioExtraNicCfg, SERVER_CFG_MAGIC, SLOT_AUDIO_EP, SLOT_AUX_IRQ,
-    SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_CON_INPUT_NOTIF, SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ,
+    SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_CON_INPUT_NOTIF, SLOT_EC_CMD_IO, SLOT_EC_DATA_IO,
+    SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ,
     SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_IRQ3, SLOT_HW_REG, SLOT_HW_REG1, SLOT_HW_REG2,
     SLOT_HW_REG3, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_JAIL_CTRL, SLOT_NET_EP,
     SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM,
@@ -1023,14 +1024,14 @@ fn ec_write_byte(cmd_cap: CapId, data_cap: CapId, offset: u8, val: u8) -> bool {
 /// Leaves `FADT.SMI_CMD` / `SCI_EN` untouched on platforms without an AML/SCI interpreter
 /// so SMM-managed laptop hardware (e.g. Dell XPS OpRegion/audio/hotplug) is never disrupted.
 #[cfg(target_arch = "x86_64")]
-fn init_acpi_and_ec() {
+fn init_acpi_and_ec() -> acpi::AcpiBatteryDiscovery {
     use corgos_abi::acpi::{
         discover_dsdt_ec, parse_ecdt_table, AcpiTableSummary, MAX_ACPI_TABLES,
     };
 
     let mut tables = vec![AcpiTableSummary::default(); MAX_ACPI_TABLES];
     let Ok(cnt) = sys::acpi_list_tables(CAP_PERF_READER, &mut tables) else {
-        return;
+        return acpi::AcpiBatteryDiscovery::default();
     };
     tables.truncate(cnt.min(MAX_ACPI_TABLES));
 
@@ -1049,6 +1050,7 @@ fn init_acpi_and_ec() {
             }
         }
     }
+    let mut bat_discovery = acpi::AcpiBatteryDiscovery::default();
     if let Some(dsdt_raw) = read_acpi_table_by_sig(&tables, b"DSDT") {
         if let Some(ec) = discover_dsdt_ec(&dsdt_raw) {
             if ec_ports.is_none() {
@@ -1057,16 +1059,25 @@ fn init_acpi_and_ec() {
             kbcd_off = ec.kbcd_offset;
             ecwr_off = ec.ecwr_offset;
         }
+        if let Some(mut bat) = acpi::discover_dsdt_battery(&dsdt_raw) {
+            if let Some((dp, cp)) = ec_ports {
+                if bat.kind == acpi::BATTERY_KIND_GPD_ECF2 {
+                    bat.data_port = dp;
+                    bat.cmd_port = cp;
+                }
+            }
+            bat_discovery = bat;
+        }
     }
 
     let (Some((data_port, cmd_port)), Some(off)) = (ec_ports, kbcd_off) else {
-        return;
+        return bat_discovery;
     };
     let (Ok(data_cap), Ok(cmd_cap)) = (
         sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, data_port as u64, 1),
         sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, cmd_port as u64, 1),
     ) else {
-        return;
+        return bat_discovery;
     };
 
     let sts0 = sys::ioport_in(cmd_cap, 0, 1) as u8;
@@ -1114,6 +1125,7 @@ fn init_acpi_and_ec() {
 
     let _ = sys::cap_delete(data_cap);
     let _ = sys::cap_delete(cmd_cap);
+    bat_discovery
 }
 
 #[no_mangle]
@@ -1135,7 +1147,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let initrd =
         unsafe { core::slice::from_raw_parts(initrd_va as *const u8, info.initrd_size as usize) };
     #[cfg(target_arch = "x86_64")]
-    init_acpi_and_ec();
+    let battery_cfg = init_acpi_and_ec();
     let hw = discover_hardware(&info);
 
     // Allocate persistent service IPC endpoints owned by `/init` so restarted daemons
@@ -2193,6 +2205,42 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
     let vfs_cpu = 3 % n_cpus;
     let has_live_rd = live_ramdisk.is_some();
+    #[cfg(target_arch = "x86_64")]
+    let (vfs_battery_cfg, ec_data_cap, ec_cmd_cap) = if battery_cfg.kind != acpi::BATTERY_KIND_NONE
+        && battery_cfg.data_port != 0
+        && battery_cfg.cmd_port != 0
+    {
+        if let (Ok(dc), Ok(cc)) = (
+            sys::cap_create(
+                CapKind::IoPort,
+                CAP_ROOT_CPU_CONTROL as u64,
+                battery_cfg.data_port as u64,
+                1,
+            ),
+            sys::cap_create(
+                CapKind::IoPort,
+                CAP_ROOT_CPU_CONTROL as u64,
+                battery_cfg.cmd_port as u64,
+                1,
+            ),
+        ) {
+            uprintln!(
+                "[init] ACPI battery EC granted to vfsd (kind={}, ports={:#x}/{:#x})",
+                battery_cfg.kind,
+                battery_cfg.data_port,
+                battery_cfg.cmd_port
+            );
+            (battery_cfg, dc, cc)
+        } else {
+            (acpi::AcpiBatteryDiscovery::default(), 0, 0)
+        }
+    } else {
+        (acpi::AcpiBatteryDiscovery::default(), 0, 0)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (vfs_battery_cfg, ec_data_cap, ec_cmd_cap) =
+        (acpi::AcpiBatteryDiscovery::default(), 0 as CapId, 0 as CapId);
+
     let vfs_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: vfs_cpu,
@@ -2203,6 +2251,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             | (if has_live_rd { 16 } else { 0 }),
         bar_phys: if has_live_rd { LIVE_RAMDISK_VA } else { 0 },
         bar_size: live_ramdisk.map_or(0, |rd| rd.len() as u64),
+        battery: vfs_battery_cfg,
         ..Default::default()
     };
     let gfx_send_vfs =
@@ -2251,6 +2300,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (nvme_blk_send, SLOT_NVME_EP),
                 (gfx_send_vfs, SLOT_GFX_EP),
                 (audio_send_vfs, SLOT_AUDIO_EP),
+                (ec_data_cap, SLOT_EC_DATA_IO),
+                (ec_cmd_cap, SLOT_EC_CMD_IO),
                 (perf_srv_cap, CAP_PERF_READER),
             ],
             has_ramdisk: has_live_rd,

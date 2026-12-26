@@ -5,13 +5,20 @@
 #![forbid(unsafe_code)]
 
 use crate::fbcon::{FB_BG_RGB, FB_FG_RGB, FB_PANIC_RGB, FONT_8X8};
+use crate::fbcon_unicode::{CYRILLIC_GLYPHS, GREEK_GLYPHS, LATIN1_GLYPHS, SYM_GLYPHS};
 
 pub type Rgb = (u8, u8, u8);
 
 pub const GLYPH_EXTRA_BASE: u16 = 96;
+pub const GLYPH_SYM_BASE: u16 = 176;
 pub const GLYPH_BRAILLE_BASE: u16 = 256;
+pub const GLYPH_LATIN1_BASE: u16 = 512;
+pub const GLYPH_CYRILLIC_BASE: u16 = 608;
+pub const GLYPH_GREEK_BASE: u16 = 682;
+pub const GLYPH_REPLACEMENT: u16 = GLYPH_SYM_BASE;
 
-const CELL_GLYPH_MASK: u32 = 0x1FF;
+const CELL_GLYPH_LO_MASK: u32 = 0x1FF;
+const CELL_GLYPH_HI_BIT: u32 = 1 << 31;
 const CELL_FG_SHIFT: u32 = 9;
 const CELL_FG_SET_BIT: u32 = 1 << 17;
 const CELL_BG_SHIFT: u32 = 18;
@@ -22,7 +29,9 @@ const CELL_REV_BIT: u32 = 1 << 29;
 const CELL_PANIC_BIT: u32 = 1 << 30;
 
 /// 32-bit packed framebuffer terminal cell:
-/// - bits `0..9`: glyph index (`0..95` ASCII, `96..144` box/block/symbols, `256..512` Braille)
+/// - bits `0..9` + bit `31`: 10-bit glyph index (`0..95` ASCII, `96..176` box/block/Katakana,
+///   `176..224` symbols/arrows/math/U+FFFD, `256..512` Braille, `512..608` Latin-1 Supplement,
+///   `608..682` Cyrillic, `682..731` Greek)
 /// - bits `9..17` + bit `17`: optional xterm-256 foreground color
 /// - bits `18..26` + bit `26`: optional xterm-256 background color (when unset, watermark shows through)
 /// - bits `27..31`: `bold`, `dim`, `reverse`, `panic` flags
@@ -42,7 +51,10 @@ impl FbCell {
         reverse: bool,
         panic: bool,
     ) -> Self {
-        let mut bits = (glyph as u32) & CELL_GLYPH_MASK;
+        let mut bits = (glyph as u32) & CELL_GLYPH_LO_MASK;
+        if (glyph & 0x200) != 0 {
+            bits |= CELL_GLYPH_HI_BIT;
+        }
         if let Some(c) = fg {
             bits |= ((c as u32) << CELL_FG_SHIFT) | CELL_FG_SET_BIT;
         }
@@ -66,7 +78,12 @@ impl FbCell {
 
     #[inline]
     pub const fn glyph(self) -> u16 {
-        (self.0 & CELL_GLYPH_MASK) as u16
+        let lo = (self.0 & CELL_GLYPH_LO_MASK) as u16;
+        if (self.0 & CELL_GLYPH_HI_BIT) != 0 {
+            lo | 0x200
+        } else {
+            lo
+        }
     }
 
     #[inline]
@@ -389,14 +406,100 @@ const EXTRA_GLYPHS: [([u8; 8], bool, bool); 80] = [
     ([0x60, 0x30, 0x02, 0x06, 0x0C, 0x38, 0xE0, 0x00], false, false),
 ];
 
-/// Map a Unicode scalar value to a compact 9-bit framebuffer glyph index.
+/// Map a Unicode scalar value to a compact 10-bit framebuffer glyph index.
 #[inline]
 pub const fn unicode_to_glyph(cp: u32) -> u16 {
     if cp >= 0x20 && cp <= 0x7E {
         return (cp - 0x20) as u16;
     }
+    if cp >= 0x00A0 && cp <= 0x00FF {
+        return GLYPH_LATIN1_BASE + (cp - 0x00A0) as u16;
+    }
     if cp >= 0x2800 && cp <= 0x28FF {
         return GLYPH_BRAILLE_BASE + (cp - 0x2800) as u16;
+    }
+    // Cyrillic А..Я, а..я, plus Ёё and Ukrainian letters
+    if cp >= 0x0410 && cp <= 0x044F {
+        return GLYPH_CYRILLIC_BASE + (cp - 0x0410) as u16;
+    }
+    match cp {
+        0x0401 => return GLYPH_CYRILLIC_BASE + 64, // Ё
+        0x0451 => return GLYPH_CYRILLIC_BASE + 65, // ё
+        0x0406 => return GLYPH_CYRILLIC_BASE + 66, // І
+        0x0456 => return GLYPH_CYRILLIC_BASE + 67, // і
+        0x0407 => return GLYPH_CYRILLIC_BASE + 68, // Ї
+        0x0457 => return GLYPH_CYRILLIC_BASE + 69, // ї
+        0x0404 => return GLYPH_CYRILLIC_BASE + 70, // Є
+        0x0454 => return GLYPH_CYRILLIC_BASE + 71, // є
+        0x0490 => return GLYPH_CYRILLIC_BASE + 72, // Ґ
+        0x0491 => return GLYPH_CYRILLIC_BASE + 73, // ґ
+        _ => {}
+    }
+    // Greek Α..Ω and α..ω
+    if cp >= 0x0391 && cp <= 0x03A1 {
+        return GLYPH_GREEK_BASE + (cp - 0x0391) as u16;
+    }
+    if cp >= 0x03A3 && cp <= 0x03A9 {
+        return GLYPH_GREEK_BASE + 17 + (cp - 0x03A3) as u16;
+    }
+    if cp >= 0x03B1 && cp <= 0x03C9 {
+        return GLYPH_GREEK_BASE + 24 + (cp - 0x03B1) as u16;
+    }
+    // Extended UI/math/currency/arrow symbols
+    let sym = match cp {
+        0xFFFD => Some(0),
+        0x2190 => Some(1),  // ←
+        0x2192 => Some(2),  // →
+        0x2194 => Some(3),  // ↔
+        0x21D0 => Some(4),  // ⇐
+        0x21D2 => Some(5),  // ⇒
+        0x2713 | 0x2714 => Some(6),  // ✓ / ✔
+        0x2717 | 0x2718 => Some(7),  // ✗ / ✘
+        0x2605 => Some(8),  // ★
+        0x2606 => Some(9),  // ☆
+        0x266A => Some(10), // ♪
+        0x266B => Some(11), // ♫
+        0x26A1 => Some(12), // ⚡
+        0x2665 => Some(13), // ♥
+        0x2666 => Some(14), // ♦
+        0x2663 => Some(15), // ♣
+        0x2660 => Some(16), // ♠
+        0x20AC => Some(17), // €
+        0x2026 => Some(18), // …
+        0x2018 => Some(19), // ‘
+        0x2019 => Some(20), // ’
+        0x201C => Some(21), // “
+        0x201D => Some(22), // ”
+        0x2248 => Some(23), // ≈
+        0x2260 => Some(24), // ≠
+        0x2264 => Some(25), // ≤
+        0x2265 => Some(26), // ≥
+        0x221E => Some(27), // ∞
+        0x221A => Some(28), // √
+        0x2211 => Some(29), // ∑
+        0x222B => Some(30), // ∫
+        0x2560 => Some(31), // ╠
+        0x2563 => Some(32), // ╣
+        0x2566 => Some(33), // ╦
+        0x2569 => Some(34), // ╩
+        0x256C => Some(35), // ╬
+        0x25C0 | 0x25C4 => Some(36), // ◀ / ◄
+        0x25B6 | 0x25BA => Some(37), // ▶ / ►
+        0x25CB | 0x25E6 => Some(38), // ○ / ◦
+        0x25A1 => Some(39), // □
+        0x2318 => Some(40), // ⌘
+        0x2020 => Some(41), // †
+        0x2021 => Some(42), // ‡
+        0x2122 => Some(43), // ™
+        0x0152 => Some(44), // Œ
+        0x0153 => Some(45), // œ
+        0x0141 => Some(46), // Ł
+        0x0142 => Some(47), // ł
+        0x2126 => return GLYPH_GREEK_BASE + 23, // Ω (ohm sign -> Ω)
+        _ => None,
+    };
+    if let Some(s) = sym {
+        return GLYPH_SYM_BASE + s;
     }
     let extra = match cp {
         0x2500 | 0x2014 | 0x2013 => 0,  // ─ / — / –
@@ -443,8 +546,6 @@ pub const fn unicode_to_glyph(cp: u32) -> u16 {
         0x25BC | 0x25BE | 0x2193 => 41, // ▼ / ↓
         0x25A0 | 0x25AA => 42,          // ■
         0x25CF | 0x2022 => 43,          // ● / •
-        0x00B0 => 44,                   // °
-        0x00B7 => 45,                   // ·
         0x2580 => 46,                   // ▀
         0xFF71 | 0x30A2 => 47,          // ｱ / ア
         0xFF72 | 0x30A4 => 48,          // ｲ / イ
@@ -479,11 +580,36 @@ pub const fn unicode_to_glyph(cp: u32) -> u16 {
         0xFF90 | 0x30DF => 77,          // ﾐ / ミ
         0xFF97 | 0x30E9 => 78,          // ﾗ / ラ
         0xFF9D | 0x30F3 => 79,          // ﾝ / ン
-        0x00B9 => return (b'1' - 0x20) as u16, // ¹
-        0x00B2 => return (b'2' - 0x20) as u16, // ²
-        0x00B3 => return (b'3' - 0x20) as u16, // ³
         0x2074 => return (b'4' - 0x20) as u16, // ⁴
-        _ => return (b'?' - 0x20) as u16,
+        // Common Latin Extended-A ASCII/Latin-1 fallbacks for clean legibility
+        0x0104 | 0x0100 | 0x0102 => return (b'A' - 0x20) as u16,
+        0x0105 | 0x0101 | 0x0103 => return (b'a' - 0x20) as u16,
+        0x0106 | 0x010C => return (b'C' - 0x20) as u16,
+        0x0107 | 0x010D => return (b'c' - 0x20) as u16,
+        0x010E | 0x0110 => return (b'D' - 0x20) as u16,
+        0x010F | 0x0111 => return (b'd' - 0x20) as u16,
+        0x0118 | 0x011A | 0x0112 => return (b'E' - 0x20) as u16,
+        0x0119 | 0x011B | 0x0113 => return (b'e' - 0x20) as u16,
+        0x011E => return (b'G' - 0x20) as u16,
+        0x011F => return (b'g' - 0x20) as u16,
+        0x0130 => return (b'I' - 0x20) as u16,
+        0x0131 => return (b'i' - 0x20) as u16,
+        0x0143 | 0x0147 => return (b'N' - 0x20) as u16,
+        0x0144 | 0x0148 => return (b'n' - 0x20) as u16,
+        0x0150 | 0x014C => return (b'O' - 0x20) as u16,
+        0x0151 | 0x014D => return (b'o' - 0x20) as u16,
+        0x0158 => return (b'R' - 0x20) as u16,
+        0x0159 => return (b'r' - 0x20) as u16,
+        0x015A | 0x015E | 0x0160 => return (b'S' - 0x20) as u16,
+        0x015B | 0x015F | 0x0161 => return (b's' - 0x20) as u16,
+        0x0164 | 0x0162 => return (b'T' - 0x20) as u16,
+        0x0165 | 0x0163 => return (b't' - 0x20) as u16,
+        0x016E | 0x0170 | 0x016A => return (b'U' - 0x20) as u16,
+        0x016F | 0x0171 | 0x016B => return (b'u' - 0x20) as u16,
+        0x0179 | 0x017B | 0x017D => return (b'Z' - 0x20) as u16,
+        0x017A | 0x017C | 0x017E => return (b'z' - 0x20) as u16,
+        0x0178 => return (b'Y' - 0x20) as u16,
+        _ => return GLYPH_REPLACEMENT,
     };
     GLYPH_EXTRA_BASE + extra
 }
@@ -493,6 +619,12 @@ pub const fn unicode_to_glyph(cp: u32) -> u16 {
 pub const fn glyph_bitmap(glyph_id: u16) -> ([u8; 8], bool, bool) {
     if glyph_id < 95 {
         return (FONT_8X8[glyph_id as usize], false, false);
+    }
+    if glyph_id >= GLYPH_EXTRA_BASE && glyph_id < GLYPH_EXTRA_BASE + EXTRA_GLYPHS.len() as u16 {
+        return EXTRA_GLYPHS[(glyph_id - GLYPH_EXTRA_BASE) as usize];
+    }
+    if glyph_id >= GLYPH_SYM_BASE && glyph_id < GLYPH_SYM_BASE + SYM_GLYPHS.len() as u16 {
+        return SYM_GLYPHS[(glyph_id - GLYPH_SYM_BASE) as usize];
     }
     if glyph_id >= GLYPH_BRAILLE_BASE && glyph_id < GLYPH_BRAILLE_BASE + 256 {
         let mask = (glyph_id - GLYPH_BRAILLE_BASE) as u8;
@@ -510,10 +642,20 @@ pub const fn glyph_bitmap(glyph_id: u16) -> ([u8; 8], bool, bool) {
         rows[6] = r3;
         return (rows, false, false);
     }
-    let eidx = (glyph_id.saturating_sub(GLYPH_EXTRA_BASE)) as usize;
-    if eidx < EXTRA_GLYPHS.len() {
-        EXTRA_GLYPHS[eidx]
-    } else {
-        (FONT_8X8[(b'?' - 0x20) as usize], false, false)
+    if glyph_id >= GLYPH_LATIN1_BASE && glyph_id < GLYPH_LATIN1_BASE + LATIN1_GLYPHS.len() as u16 {
+        return (LATIN1_GLYPHS[(glyph_id - GLYPH_LATIN1_BASE) as usize], false, false);
     }
+    if glyph_id >= GLYPH_CYRILLIC_BASE
+        && glyph_id < GLYPH_CYRILLIC_BASE + CYRILLIC_GLYPHS.len() as u16
+    {
+        return (
+            CYRILLIC_GLYPHS[(glyph_id - GLYPH_CYRILLIC_BASE) as usize],
+            false,
+            false,
+        );
+    }
+    if glyph_id >= GLYPH_GREEK_BASE && glyph_id < GLYPH_GREEK_BASE + GREEK_GLYPHS.len() as u16 {
+        return (GREEK_GLYPHS[(glyph_id - GLYPH_GREEK_BASE) as usize], false, false);
+    }
+    SYM_GLYPHS[0]
 }

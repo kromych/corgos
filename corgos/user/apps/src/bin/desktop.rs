@@ -49,7 +49,8 @@ use corgos_gfx::intel_gen9::lookup_intel_gpu;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
     WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES,
-    WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_DISP_TOGGLE, WL_HW_FLAG_EXTERNAL_ACTIVE,
+    WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_DISP_SET_SCALE, WL_DISP_TOGGLE,
+    WL_HW_FLAG_EXTERNAL_ACTIVE,
     WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_INTEL_GEN9, WL_OP_CAPTURE_SCREENSHOT,
     WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL,
     WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_OP_REGISTER_WAKE,
@@ -157,6 +158,17 @@ impl WlClient {
         };
         req.words[0] = WL_DISP_TOGGLE;
         let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
+    }
+
+    fn set_scale(&self, scale: u32) -> Option<WlDisplayInfo> {
+        let mut req = IpcMsg {
+            tag: WL_OP_DISPLAY_CTRL,
+            ..IpcMsg::default()
+        };
+        req.words[0] = WL_DISP_SET_SCALE;
+        req.words[1] = scale as u64;
+        let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
+        self.get_display_info()
     }
 
     fn create_surface(&self, w: u32, h: u32) -> Result<WlSurface, &'static str> {
@@ -392,6 +404,10 @@ struct TelemetryTracker {
     prev_io_w: u64,
     prev_net_rx: u64,
     prev_net_tx: u64,
+    prev_usb_devices: Vec<String>,
+    prev_blk_devices: Vec<String>,
+    prev_net_devices: Vec<String>,
+    devices_initialized: bool,
     gpu_badge: String,
 }
 
@@ -426,6 +442,8 @@ fn format_gpu_badge(di: &WlDisplayInfo) -> String {
     } else if di.phys_w > 0 {
         if rot != Rotation::Deg0 {
             format!("GOP {}", rot.label())
+        } else if di.scale > 1 {
+            format!("GOP {}x{} {}x", di.logical_w, di.logical_h, di.scale)
         } else {
             format!("GOP {}x{}", di.logical_w, di.logical_h)
         }
@@ -444,15 +462,129 @@ impl TelemetryTracker {
             prev_io_w: 0,
             prev_net_rx: 0,
             prev_net_tx: 0,
+            prev_usb_devices: Vec::new(),
+            prev_blk_devices: Vec::new(),
+            prev_net_devices: Vec::new(),
+            devices_initialized: false,
             gpu_badge: format_gpu_badge(di),
         }
+    }
+
+    /// Parse `/proc/battery` (hidden when `present: 0`) and diff live USB / Storage / NIC lists
+    /// returning an optional hotplug event `(title, detail, attached)`.
+    fn poll_devices_and_battery(
+        &mut self,
+        m: &mut DesktopMetrics,
+        blk_raw: &str,
+        net_if_raw: &str,
+    ) -> Option<(String, String, bool)> {
+        // 5. Battery status from `/proc/battery` (omitted completely if no battery is present).
+        let bat_raw = posix::read_file_to_string("/proc/battery").unwrap_or_default();
+        let mut bat_present = false;
+        let mut bat_pct = 0u8;
+        let mut bat_ac = false;
+        let mut bat_state = String::new();
+        let mut rem_mah = 0u32;
+        let mut full_mah = 0u32;
+        let mut volt_mv = 0u32;
+        for line in bat_raw.lines() {
+            let l = line.trim();
+            if l == "present: 1" {
+                bat_present = true;
+            } else if l == "ac_online: 1" {
+                bat_ac = true;
+            } else if let Some(v) = l.strip_prefix("percent:") {
+                bat_pct = v.trim().parse::<u32>().unwrap_or(0).min(100) as u8;
+            } else if let Some(v) = l.strip_prefix("state:") {
+                bat_state = String::from(v.trim());
+            } else if let Some(v) = l.strip_prefix("remaining_mah:") {
+                rem_mah = v.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(v) = l.strip_prefix("full_mah:") {
+                full_mah = v.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(v) = l.strip_prefix("voltage_mv:") {
+                volt_mv = v.trim().parse::<u32>().unwrap_or(0);
+            }
+        }
+        m.battery_present = bat_present;
+        m.battery_pct = bat_pct;
+        m.battery_ac_online = bat_ac;
+        m.battery_charging = bat_state == "charging";
+        m.battery_state = bat_state;
+        m.battery_detail = if bat_present && full_mah > 0 {
+            format!(
+                "{rem_mah}/{full_mah} mAh {}.{:02}V",
+                volt_mv / 1000,
+                (volt_mv % 1000) / 10
+            )
+        } else {
+            String::new()
+        };
+
+        // 6. Connected / hotplugged USB, Block Storage, and Network devices.
+        let usb_raw = posix::read_file_to_string("/proc/usb").unwrap_or_default();
+        let mut usb_list: Vec<String> = Vec::new();
+        for line in usb_raw.lines() {
+            let t = line.trim();
+            if t.is_empty()
+                || t.starts_with("BUS ")
+                || t.starts_with("xHCI ")
+                || t.starts_with("Controller")
+                || t.starts_with("---")
+            {
+                continue;
+            }
+            if t.contains(':') {
+                usb_list.push(String::from(t));
+            }
+        }
+
+        let mut blk_list: Vec<String> = Vec::new();
+        for line in blk_raw.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[0] != "NAME" {
+                blk_list.push(format!("{}  {}  {}", cols[0], cols[1], cols[2]));
+            }
+        }
+
+        let mut net_list: Vec<String> = Vec::new();
+        for line in net_if_raw.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5 && cols[0] == "IFACE" && cols[1] != "lo" {
+                net_list.push(format!("{} {} {}", cols[1], cols[2], cols[4]));
+            }
+        }
+
+        let mut event: Option<(String, String, bool)> = None;
+        if self.devices_initialized {
+            if let Some(added) = usb_list.iter().find(|d| !self.prev_usb_devices.contains(d)) {
+                event = Some((String::from("USB Device Attached"), added.clone(), true));
+            } else if let Some(rem) = self.prev_usb_devices.iter().find(|d| !usb_list.contains(d)) {
+                event = Some((String::from("USB Device Detached"), rem.clone(), false));
+            } else if let Some(added) = blk_list.iter().find(|d| !self.prev_blk_devices.contains(d)) {
+                event = Some((String::from("Storage Attached"), added.clone(), true));
+            } else if let Some(rem) = self.prev_blk_devices.iter().find(|d| !blk_list.contains(d)) {
+                event = Some((String::from("Storage Detached"), rem.clone(), false));
+            } else if let Some(added) = net_list.iter().find(|d| !self.prev_net_devices.contains(d)) {
+                event = Some((String::from("Network Interface Up"), added.clone(), true));
+            } else if let Some(rem) = self.prev_net_devices.iter().find(|d| !net_list.contains(d)) {
+                event = Some((String::from("Network Interface Removed"), rem.clone(), false));
+            }
+        }
+        self.prev_usb_devices = usb_list.clone();
+        self.prev_blk_devices = blk_list.clone();
+        self.prev_net_devices = net_list.clone();
+        self.devices_initialized = true;
+        m.usb_devices = usb_list;
+        m.blk_devices = blk_list;
+        m.net_devices = net_list;
+        event
     }
 
     fn refresh_display_badge(&mut self, di: &WlDisplayInfo) {
         self.gpu_badge = format_gpu_badge(di);
     }
 
-    fn update(&mut self, m: &mut DesktopMetrics) {
+    fn update(&mut self, m: &mut DesktopMetrics) -> Option<(String, String, bool)> {
         let now_ns = sys::clock_ns();
         let dt_ms = if self.prev_ts_ns > 0 {
             (now_ns.saturating_sub(self.prev_ts_ns) / 1_000_000).max(1)
@@ -570,6 +702,7 @@ impl TelemetryTracker {
         let net_pct = ((m.net_rx_kib_s + m.net_tx_kib_s).min(4096) * 100 / 4096) as u8;
         m.push_history(m.cpu_pct, io_pct, net_pct);
         self.prev_ts_ns = now_ns;
+        self.poll_devices_and_battery(m, &blk_raw, &net_if_raw)
     }
 }
 
@@ -1394,6 +1527,7 @@ struct SmokeOpts {
     hold_ms: u64,
     shot_path: Option<String>,
     vram_shot_path: Option<String>,
+    bark_demo: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1468,17 +1602,71 @@ fn run_smoke_test(
     // 3. Populate root `/` listing + live telemetry and render `frames` Wayland frames.
     let root_entries = read_dir_entries("/");
     shell.explorer.set_entries(String::from("/"), root_entries);
+    if opts.bark_demo {
+        shell.focus_or_open(WindowKind::BarkPlayer);
+        if !shell.bark.tracks.is_empty() {
+            bark.load_track(0, shell);
+        } else {
+            shell.bark.tracks.push(BarkTrackInfo {
+                path: String::from("/usr/share/music/01_corgi_trot.mp3"),
+                title: String::from("01_corgi_trot"),
+                artist: String::from("CorgOS Synth"),
+                duration_ms: 42_000,
+                bitrate_kbps: 192,
+                sample_rate: 44_100,
+            });
+            shell.bark.current_idx = Some(0);
+            shell.bark.dur_ms = 42_000;
+        }
+        shell.bark.playing = true;
+        shell.bark.pos_ms = (shell.bark.dur_ms * 38) / 100;
+        shell.bark.bars = [58, 82, 94, 71, 88, 64, 76, 48];
+        shell.bark.status_msg = String::from("Playing: /usr/share/music (44.1 kHz stereo)");
+        // Position Bark on the lower center so File Explorer, System Monitor, and Bark are all visible.
+        let w = shell.width;
+        let h = shell.height;
+        let pad = if w >= 1100 { 16 } else { 10 };
+        let bw = 440.min(w - pad * 2);
+        let bh = 320.min(h - 34 - pad * 2);
+        if let Some(bw_win) = shell
+            .windows
+            .iter_mut()
+            .find(|win| win.kind == WindowKind::BarkPlayer)
+        {
+            bw_win.rect = corgos_gfx::blit::Rect::new(
+                (w / 2 - bw / 2).max(pad),
+                (h - bh - pad).max(46),
+                bw,
+                bh,
+            );
+        }
+    }
     shell.mark_full_dirty();
     let mut last_seq = 0u64;
     let total_frames = opts.frames.max(1);
     for f in 0..total_frames {
-        telemetry.update(&mut shell.metrics);
+        let _ = telemetry.update(&mut shell.metrics);
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames {
+        if f + 1 == total_frames && !opts.bark_demo {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
+        }
+        if opts.bark_demo {
+            // Animate Bark VU equalizer bars slightly per frame for live visual feedback.
+            let phase = ((f as u8) * 11) % 30;
+            shell.bark.bars = [
+                54 + (phase % 22),
+                76 + (phase % 18),
+                86 + (phase % 14),
+                64 + (phase % 25),
+                82 + (phase % 16),
+                58 + (phase % 24),
+                70 + (phase % 20),
+                44 + (phase % 19),
+            ];
+            shell.mark_window_dirty(WindowKind::BarkPlayer);
         }
         if let Some(ref s) = surf {
             match draw_and_commit(wl, s, shell, wp_cache) {
@@ -1539,19 +1727,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let mut smoke = false;
     let mut cli_theme: Option<ThemeId> = None;
+    let mut cli_scale: Option<u32> = None;
     let mut smoke_opts = SmokeOpts {
         frames: 3,
         hold_ms: 0,
         shot_path: None,
         vram_shot_path: None,
+        bark_demo: false,
     };
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--bark-demo] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
-                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
+                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
             }
             "--theme" if i + 1 < args.len() => {
@@ -1561,6 +1751,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     posix::exit(1);
                 }
                 i += 2;
+            }
+            "--scale" if i + 1 < args.len() => {
+                cli_scale = args[i + 1].parse::<u32>().ok().map(|s| s.clamp(1, 4));
+                i += 2;
+            }
+            "--bark-demo" => {
+                smoke_opts.bark_demo = true;
+                i += 1;
             }
             "--smoke" => {
                 smoke = true;
@@ -1593,6 +1791,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::exit(1);
         }
     };
+    if let Some(sc) = cli_scale {
+        if let Some(new_di) = wl.set_scale(sc) {
+            di = new_di;
+        }
+    }
     let mut surf = match wl.create_surface(di.logical_w, di.logical_h) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -1611,7 +1814,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
     let mut telemetry = TelemetryTracker::new(&di);
-    telemetry.update(&mut shell.metrics);
+    let _ = telemetry.update(&mut shell.metrics);
     let mut bark = BarkAudioPlayer::new();
     let init_audio = bark.query_audio_info();
     shell.metrics.audio_vol_pct = init_audio.volume_pct;
@@ -1743,10 +1946,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                     shell.resize(di.logical_w as i32, di.logical_h as i32);
                     telemetry.refresh_display_badge(&di);
-                    telemetry.update(&mut shell.metrics);
-                    shell.explorer.status_msg = format!(
-                        "Display switched: {}x{} ({})",
-                        di.phys_w, di.phys_h, shell.metrics.gpu_badge
+                    let _ = telemetry.update(&mut shell.metrics);
+                    let disp_msg = format!(
+                        "{}x{} logical ({}x scale, {})",
+                        di.logical_w, di.logical_h, di.scale, shell.metrics.gpu_badge
+                    );
+                    shell.explorer.status_msg = format!("Display updated: {disp_msg}");
+                    shell.push_hotplug_toast(
+                        String::from("Display Geometry Changed"),
+                        disp_msg,
+                        true,
+                        now_ms,
                     );
                     shell.mark_full_dirty();
                 }
@@ -1773,9 +1983,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             break;
         }
 
-        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio) — dirty only top bar + SysMon.
+        // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio, Battery, Hotplugged Devices).
         if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
-            telemetry.update(&mut shell.metrics);
+            if let Some((title, detail, attached)) = telemetry.update(&mut shell.metrics) {
+                shell.push_hotplug_toast(title, detail, attached, now_ms);
+            } else {
+                shell.expire_hotplug_toast(now_ms);
+            }
             let ainfo = bark.query_audio_info();
             shell.metrics.audio_vol_pct = ainfo.volume_pct;
             shell.metrics.audio_muted = ainfo.muted;

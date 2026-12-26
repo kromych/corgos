@@ -131,6 +131,36 @@ fn parse_net_summary() -> String {
         .unwrap_or_else(|| String::from("offline"))
 }
 
+fn parse_battery_summary() -> Option<String> {
+    let raw = read_proc_text("/proc/battery");
+    let mut present = false;
+    let mut pct: Option<u32> = None;
+    let mut state = String::new();
+    let mut ac_online = false;
+    for line in raw.lines() {
+        let l = line.trim();
+        if l == "present: 1" {
+            present = true;
+        } else if let Some(v) = l.strip_prefix("percent:") {
+            pct = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = l.strip_prefix("state:") {
+            state = String::from(v.trim());
+        } else if l == "ac_online: 1" {
+            ac_online = true;
+        }
+    }
+    if !present {
+        return None;
+    }
+    let p = pct?;
+    let ac = if ac_online { ", AC" } else { "" };
+    if state.is_empty() {
+        Some(format!("{p}%{ac}"))
+    } else {
+        Some(format!("{p}% ({state}{ac})"))
+    }
+}
+
 const CORGI_ART: &[&str] = &[
     "    /\\____/\\     ",
     "   /  o  o  \\    ",
@@ -202,6 +232,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
     rows.push(format!("{c_key}Storage{c_rst}: {disks}"));
     rows.push(format!("{c_key}Network{c_rst}: {net}"));
+    if let Some(bat) = parse_battery_summary() {
+        rows.push(format!("{c_key}Battery{c_rst}: {bat}"));
+    }
     rows.push(format!("{c_key}Shell{c_rst}:   /bin/sh  (theme: {theme_str})"));
     if !plain {
         rows.push(String::from(

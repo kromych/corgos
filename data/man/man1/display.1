@@ -4,10 +4,10 @@ NAME
     display - inspect or switch graphics outputs
 
 SYNOPSIS
-    display [status | auto | external | internal | toggle]
+    display [status | auto | external | internal | toggle | scale <1..4|auto>]
 
 DESCRIPTION
-    Queries Intel Gen9 / UEFI GOP display status and hotplug state across internal eDP and external HDMI/DP/USB-C outputs, or switches the active scanout target.
+    Queries Intel Gen9 / UEFI GOP display status and hotplug state across internal eDP and external HDMI/DP/USB-C outputs, switches the active scanout target, or adjusts desktop UI scale.
 
 OPTIONS
     status
@@ -20,6 +20,8 @@ OPTIONS
         Switch scanout back to internal panel
     toggle
         Toggle between internal and external outputs
+    scale <N|auto>
+        Set desktop UI scale factor (1..4 or auto)
 
 SEE ALSO
     desktop(1), screenshot(1)

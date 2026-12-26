@@ -445,7 +445,7 @@ def assemble_images(
         else:
             dst = rootfs / "bin" / app
         dst.write_bytes(raw)
-        os.chmod(dst, 0o755)
+        os.chmod(dst, 0o700 if app == "sshd" else 0o755)
         if app in ("sshd", "scp"):
             extract_nm_syms(user_dir / app, rootfs / "etc" / "syms" / f"{app}.syms")
     (rootfs / "etc" / "motd").write_text(
@@ -459,8 +459,9 @@ def assemble_images(
     for priv_dir in (rootfs / "root", rootfs / "etc" / "ssh", rootfs / "var" / "cores"):
         priv_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(priv_dir, 0o700)
-    (rootfs / "home").mkdir(parents=True, exist_ok=True)
-    os.chmod(rootfs / "home", 0o755)
+    for pub_dir in (rootfs / "home", rootfs / "var" / "run"):
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(pub_dir, 0o755)
     (linux_jail / "etc" / "motd").write_text(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )

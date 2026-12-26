@@ -112,6 +112,13 @@ pub fn render_desktop_dirty(
     {
         render_start_menu(shell, pal, canvas);
     }
+    if shell.metrics.hotplug_toast.is_some()
+        && !window_shadow_rect(shell.hotplug_toast_rect())
+            .intersect(clipped)
+            .is_empty()
+    {
+        render_hotplug_toast(shell, pal, canvas);
+    }
     canvas.set_clip(prev_clip);
 }
 
@@ -131,6 +138,9 @@ pub fn render_desktop(shell: &DesktopShell, canvas: &mut Canvas<'_>) {
     render_top_bar(shell, pal, canvas);
     if shell.start_menu_open {
         render_start_menu(shell, pal, canvas);
+    }
+    if shell.metrics.hotplug_toast.is_some() {
+        render_hotplug_toast(shell, pal, canvas);
     }
 }
 
@@ -175,9 +185,12 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         canvas.stroke_rect(r, if is_focus { pal.accent } else { pal.bar_border });
         let fg = if is_open { pal.text } else { pal.muted };
         canvas.draw_text(px + 8, 9, label, fg);
-        if is_open || (kind == WindowKind::BarkPlayer && shell.bark.playing) {
+        if is_open
+            || (kind == WindowKind::BarkPlayer && shell.bark.playing)
+            || (kind == WindowKind::Devices && !shell.metrics.usb_devices.is_empty())
+        {
             canvas.fill_rect(
-                Rect::new(px + 8, r.y2() - 2, pw - 16, 2),
+                Rect::new(px + 6, r.y2() - 2, pw - 12, 2),
                 if is_focus { pal.accent } else { pal.green },
             );
         }
@@ -187,8 +200,8 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     let thm_r = Rect::new(THEME_PILL_X, 5, THEME_PILL_W, TOP_BAR_H - 11);
     canvas.fill_rounded_rect(thm_r, 3, pal.badge_bg);
     canvas.stroke_rect(thm_r, pal.accent);
-    canvas.fill_rect(Rect::new(thm_r.x + 5, thm_r.y + 7, 6, 9), pal.accent);
-    canvas.draw_text(thm_r.x + 14, 9, trim_str(shell.theme.label(), 5), pal.text);
+    canvas.fill_rect(Rect::new(thm_r.x + 5, thm_r.y + 7, 5, 9), pal.accent);
+    canvas.draw_text(thm_r.x + 13, 9, trim_str(shell.theme.label(), 5), pal.text);
 
     // Clickable master audio control pill: `[-]` `[V: 10% / MUTE]` `[+]` (synced with Alt+-/+/=).
     let aud_r = Rect::new(AUDIO_PILL_X, 5, AUDIO_PILL_W, TOP_BAR_H - 11);
@@ -201,9 +214,9 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
             pal.bar_border
         },
     );
-    canvas.draw_text(aud_r.x + 7, 9, "-", pal.text);
+    canvas.draw_text(aud_r.x + 6, 9, "-", pal.text);
     canvas.fill_rect(
-        Rect::new(aud_r.x + 22, aud_r.y + 3, 1, aud_r.h - 6),
+        Rect::new(aud_r.x + 19, aud_r.y + 3, 1, aud_r.h - 6),
         pal.bar_border,
     );
     let vol_lbl = if shell.metrics.audio_muted {
@@ -212,7 +225,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         format!("V:{:>3}%", shell.metrics.audio_vol_pct.min(100))
     };
     canvas.draw_text(
-        aud_r.x + 30,
+        aud_r.x + 25,
         9,
         &vol_lbl,
         if shell.metrics.audio_muted {
@@ -222,13 +235,13 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         },
     );
     canvas.fill_rect(
-        Rect::new(aud_r.x2() - 23, aud_r.y + 3, 1, aud_r.h - 6),
+        Rect::new(aud_r.x2() - 20, aud_r.y + 3, 1, aud_r.h - 6),
         pal.bar_border,
     );
-    canvas.draw_text(aud_r.x2() - 16, 9, "+", pal.text);
+    canvas.draw_text(aud_r.x2() - 14, 9, "+", pal.text);
 
-    // Right-aligned live telemetry strip (lays out right-to-left to fit 1280px+ displays).
-    let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 8;
+    // Right-aligned live telemetry strip (lays out right-to-left to fit 960px+ displays).
+    let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 6;
     let mut rx = w - 8;
 
     // 1. Live UTC Clock.
@@ -237,11 +250,49 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     } else {
         format!("{}Z", shell.metrics.utc_time)
     };
-    let clock_w = (clock_str.len() as i32) * 8 + 16;
+    let clock_w = (clock_str.len() as i32) * 8 + 14;
     rx -= clock_w;
     draw_pill(canvas, Rect::new(rx, 5, clock_w, 24), pal.btn_bg, pal.bar_border);
-    canvas.draw_text(rx + 8, 9, &clock_str, pal.text);
+    canvas.draw_text(rx + 7, 9, &clock_str, pal.text);
     rx -= 6;
+
+    // 1b. Battery percentage pill (shown ONLY when an ACPI battery is present).
+    if shell.metrics.battery_present {
+        let pct = shell.metrics.battery_pct.min(100);
+        let prefix = if shell.metrics.battery_charging {
+            "+"
+        } else if shell.metrics.battery_ac_online {
+            "="
+        } else {
+            ""
+        };
+        let bat_txt = format!("{prefix}{pct}%");
+        let bat_w = (bat_txt.len() as i32) * 8 + 32;
+        if rx - bat_w > left_limit {
+            rx -= bat_w;
+            let bat_col = if shell.metrics.battery_charging {
+                pal.cyan
+            } else if pct < 20 {
+                pal.red
+            } else if pct < 50 {
+                pal.amber
+            } else {
+                pal.green
+            };
+            draw_pill(canvas, Rect::new(rx, 5, bat_w, 24), pal.btn_bg, pal.bar_border);
+            // Mini battery cell icon (16x10 + 2x4 terminal nub).
+            let bx = rx + 6;
+            let by = 12;
+            canvas.stroke_rect(Rect::new(bx, by, 16, 10), bat_col);
+            canvas.fill_rect(Rect::new(bx + 16, by + 3, 2, 4), bat_col);
+            let fill = ((pct as i32) * 12 + 50) / 100;
+            if fill > 0 {
+                canvas.fill_rect(Rect::new(bx + 2, by + 2, fill.min(12), 6), bat_col);
+            }
+            canvas.draw_text(rx + 26, 9, &bat_txt, bat_col);
+            rx -= 6;
+        }
+    }
 
     // 2. GPU / display badge.
     let gpu_s = trim_str(&shell.metrics.gpu_badge, 14);
@@ -346,7 +397,8 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenTextPad
             | StartItemKind::OpenTerminal
             | StartItemKind::OpenSysMon
-            | StartItemKind::OpenBark => pal.cyan,
+            | StartItemKind::OpenBark
+            | StartItemKind::OpenDevices => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
             StartItemKind::LaunchScreensaver | StartItemKind::LaunchBtop => pal.green,
             StartItemKind::ExitToConsole => pal.amber,
@@ -423,6 +475,7 @@ fn render_window(
             WindowKind::Terminal => render_terminal(shell, pal, r, canvas),
             WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
+            WindowKind::Devices => render_devices(shell, pal, r, canvas),
         }
         // Bottom-right diagonal resize grip indicator.
         let grip_col = if shell.is_resizing(win.kind) {
@@ -963,6 +1016,98 @@ fn render_bark(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut C
         r.x + 10,
         st_y + 3,
         trim_str(&b.status_msg, ((r.w - 20) / 8).max(10) as usize),
+        pal.muted,
+    );
+}
+
+fn render_hotplug_toast(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<'_>) {
+    let Some(ref toast) = shell.metrics.hotplug_toast else {
+        return;
+    };
+    let tr = shell.hotplug_toast_rect();
+    let accent = if toast.attached { pal.green } else { pal.amber };
+    canvas.fill_rect(Rect::new(tr.x + 4, tr.y + 4, tr.w, tr.h), pal.shadow);
+    canvas.fill_rounded_rect(tr, 5, pal.menu_bg);
+    canvas.stroke_rect(tr, accent);
+    canvas.fill_rect(Rect::new(tr.x + 2, tr.y + 4, 4, tr.h - 8), accent);
+    let max_c = ((tr.w - 22) / 8).max(12) as usize;
+    canvas.draw_text(tr.x + 12, tr.y + 8, trim_str(&toast.title, max_c), accent);
+    canvas.draw_text(tr.x + 12, tr.y + 28, trim_str(&toast.detail, max_c), pal.text);
+}
+
+fn render_devices(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    let m = &shell.metrics;
+    let x = r.x + 12;
+    let inner_w = (r.w - 24).max(120);
+    let max_chars = ((inner_w - 12) / 8).max(16) as usize;
+    let mut y = r.y + TITLE_BAR_H + 10;
+
+    // 1. USB Devices section.
+    let usb_hdr = format!("USB Devices ({})", m.usb_devices.len());
+    canvas.draw_text(x, y, &usb_hdr, pal.accent);
+    y += 20;
+    if m.usb_devices.is_empty() {
+        canvas.draw_text(x + 8, y, "No USB devices attached", pal.muted);
+        y += 18;
+    } else {
+        for dev in m.usb_devices.iter().take(6) {
+            if y + 18 > r.y2() - 28 {
+                break;
+            }
+            canvas.fill_rounded_rect(Rect::new(x + 2, y + 4, 6, 6), 2, pal.green);
+            canvas.draw_text(x + 14, y, trim_str(dev, max_chars.saturating_sub(2)), pal.text);
+            y += 18;
+        }
+    }
+
+    y += 6;
+    if y + 40 < r.y2() - 24 {
+        let blk_hdr = format!("Storage ({})", m.blk_devices.len());
+        canvas.draw_text(x, y, &blk_hdr, pal.amber);
+        y += 20;
+        if m.blk_devices.is_empty() {
+            canvas.draw_text(x + 8, y, "No block devices", pal.muted);
+            y += 18;
+        } else {
+            for blk in m.blk_devices.iter().take(4) {
+                if y + 18 > r.y2() - 28 {
+                    break;
+                }
+                canvas.draw_text(x + 8, y, trim_str(blk, max_chars), pal.text);
+                y += 18;
+            }
+        }
+    }
+
+    y += 6;
+    if y + 40 < r.y2() - 24 {
+        let net_hdr = format!("Network ({})", m.net_devices.len());
+        canvas.draw_text(x, y, &net_hdr, pal.cyan);
+        y += 20;
+        for net in m.net_devices.iter().take(3) {
+            if y + 18 > r.y2() - 28 {
+                break;
+            }
+            canvas.draw_text(x + 8, y, trim_str(net, max_chars), pal.text);
+            y += 18;
+        }
+    }
+
+    if m.battery_present && y + 38 < r.y2() - 24 {
+        y += 6;
+        let bat_line = format!(
+            "Battery: {}% ({}) {}",
+            m.battery_pct, m.battery_state, m.battery_detail
+        );
+        canvas.draw_text(x, y, trim_str(&bat_line, max_chars), pal.green);
+    }
+
+    let st_y = r.y2() - 22;
+    canvas.fill_rect(Rect::new(r.x + 1, st_y, r.w - 2, 21), pal.win_alt);
+    canvas.draw_text(
+        r.x + 10,
+        st_y + 3,
+        trim_str("Live hotplug monitor (USB / Storage / NIC / Display)", max_chars),
         pal.muted,
     );
 }

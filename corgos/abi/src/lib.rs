@@ -13,6 +13,7 @@ pub mod efi;
 pub mod elf64;
 pub mod fbcon;
 pub mod fbcon_glyphs;
+pub mod fbcon_unicode;
 pub mod input;
 pub mod ipc;
 pub mod jail;

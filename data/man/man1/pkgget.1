@@ -4,10 +4,10 @@ NAME
     pkgget - fetch packages, Debian/RPM toolchains, and HTTPS files
 
 SYNOPSIS
-    pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--untar FILE -C DIR]
+    pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--ca PEM] [--crl PEM] [-k|--insecure] [--untar FILE -C DIR]
 
 DESCRIPTION
-    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and installs Debian or RPM packages into Linux jails.
+    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and /etc/ssl/crl.pem revocation lists, rejecting untrusted, expired, mismatched, or revoked certificates unless -k/--insecure is passed.
 
 OPTIONS
     --fetch URL -o OUT
@@ -24,6 +24,12 @@ OPTIONS
         Target jail root directory (default /linux)
     --sha256 HEX
         Verify downloaded file SHA-256 digest
+    --ca PEM
+        Load additional PEM root CA certificates
+    --crl PEM
+        Load additional PEM X.509 CRLs for revocation checking
+    -k, --insecure
+        Bypass TLS certificate verification
     --untar FILE -C DIR
         Extract tar.{gz,bz2,xz} archive into DIR
 

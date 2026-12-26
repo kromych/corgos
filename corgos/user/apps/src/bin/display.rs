@@ -13,13 +13,13 @@ use corgos_abi::cap::{CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::vm::VmPerms;
 use corgos_gfx::wayland::{
-    WL_DISP_AUTO, WL_DISP_EXTERNAL, WL_DISP_INTERNAL, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE,
-    WL_OP_DISPLAY_CTRL,
+    WL_DISP_AUTO, WL_DISP_EXTERNAL, WL_DISP_INTERNAL, WL_DISP_SET_SCALE, WL_DISP_STATUS_TEXT,
+    WL_DISP_TOGGLE, WL_OP_DISPLAY_CTRL,
 };
 use libcorgo::{heap, sys};
 use libposix::{self as posix, pprintln};
 
-fn call_display_ctrl(op: u64) -> Result<(u64, String), &'static str> {
+fn call_display_ctrl(op: u64, arg1: u64) -> Result<(u64, String), &'static str> {
     let (shm_cap, _) = sys::frame_alloc(1).map_err(|_| "frame_alloc failed")?;
     let va = heap::reserve_va_range(4096);
     if sys::vm_map(
@@ -39,6 +39,7 @@ fn call_display_ctrl(op: u64) -> Result<(u64, String), &'static str> {
         ..IpcMsg::default()
     };
     req.words[0] = op;
+    req.words[1] = arg1;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
     let res = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
@@ -66,28 +67,46 @@ fn call_display_ctrl(op: u64) -> Result<(u64, String), &'static str> {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("status");
-    let op = match cmd {
+    let (op, arg1) = match cmd {
         "-h" | "--help" => {
-            pprintln!("Usage: display [status | auto | external | internal | toggle]");
-            pprintln!("  status   : show active output, HPD status, and external HDMI/USB-C DP info");
-            pprintln!("  auto     : probe HDMI / USB-C DP Alt Mode and auto-switch if connected");
-            pprintln!("  external : switch to connected external monitor and stop integrated panel");
-            pprintln!("  internal : switch back to integrated panel and stop external output");
-            pprintln!("  toggle   : alternate between external and integrated output");
+            pprintln!("Usage: display [status | auto | external | internal | toggle | scale <1..4|auto>]");
+            pprintln!("  status       : show active output, HPD status, and external HDMI/USB-C DP info");
+            pprintln!("  auto         : probe HDMI / USB-C DP Alt Mode and auto-switch if connected");
+            pprintln!("  external     : switch to connected external monitor and stop integrated panel");
+            pprintln!("  internal     : switch back to integrated panel and stop external output");
+            pprintln!("  toggle       : alternate between external and integrated output");
+            pprintln!("  scale <N|auto> : set desktop scaling factor (1..4, or auto)");
             posix::exit(0);
         }
-        "status" => WL_DISP_STATUS_TEXT,
-        "auto" | "probe" => WL_DISP_AUTO,
-        "external" | "ext" => WL_DISP_EXTERNAL,
-        "internal" | "int" => WL_DISP_INTERNAL,
-        "toggle" => WL_DISP_TOGGLE,
+        "status" => (WL_DISP_STATUS_TEXT, 0),
+        "auto" | "probe" => (WL_DISP_AUTO, 0),
+        "external" | "ext" => (WL_DISP_EXTERNAL, 0),
+        "internal" | "int" => (WL_DISP_INTERNAL, 0),
+        "toggle" => (WL_DISP_TOGGLE, 0),
+        "scale" => {
+            let val = args.get(2).map(|s| s.as_str()).unwrap_or("auto");
+            let s = if val == "auto" || val == "0" {
+                0
+            } else if let Ok(v) = val.parse::<u64>() {
+                if (1..=4).contains(&v) {
+                    v
+                } else {
+                    pprintln!("display scale: expected 1..4 or auto");
+                    posix::exit(1);
+                }
+            } else {
+                pprintln!("display scale: invalid scale '{val}'");
+                posix::exit(1);
+            };
+            (WL_DISP_SET_SCALE, s)
+        }
         other => {
             pprintln!("display: unknown command '{other}' (try: display --help)");
             posix::exit(1);
         }
     };
 
-    match call_display_ctrl(op) {
+    match call_display_ctrl(op, arg1) {
         Ok((rc, text)) => {
             if !text.is_empty() {
                 for line in text.lines() {

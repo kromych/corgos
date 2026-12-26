@@ -22,14 +22,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
     signal_name, wifstopped, wstopsig, PollFd, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    POLLIN, SIGCONT, SIGINT, WCONTINUED, WNOHANG, WUNTRACED,
+    POLLIN, SIGCONT, SIGINT, S_IFDIR, S_IFMT, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};
 use corgos_elf_posix::job_control::{
     format_job_cmd, format_job_line, split_command_segments, tokenize_shell_line, JobState,
     JobTable,
 };
-use corgos_elf_posix::line_edit::{CommandHistory, LineEditor, LineEvent};
+use corgos_elf_posix::line_edit::{
+    compute_completion, extract_completion_context, format_completion_columns, CommandHistory,
+    CompletionOutcome, LineEditor, LineEvent,
+};
 use libposix::{self as posix, pprint, pprintln};
 
 const HISTORY_MAX_ENTRIES: usize = 256;
@@ -354,7 +357,7 @@ fn run_builtin(
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
             pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
-            pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
+            pprintln!("Keys: Tab autocomplete, Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;), background jobs (&)");
             true
         }
@@ -548,6 +551,113 @@ fn run_idle_screensaver() {
     }
 }
 
+const SHELL_BUILTINS: &[&str] = &[
+    "bg",
+    "cd",
+    "clear",
+    "exit",
+    "fg",
+    "help",
+    "history",
+    "jobs",
+    "pwd",
+    "screensaver",
+    "sync",
+    "umask",
+    "wait",
+];
+
+fn list_dir_names(dir: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(ents) = posix::getdents(dir) {
+        for ent in ents {
+            let nlen = (ent.d_namlen as usize).min(ent.d_name.len());
+            if let Ok(name) = core::str::from_utf8(&ent.d_name[..nlen]) {
+                if !name.is_empty() && name != "." && name != ".." {
+                    names.push(String::from(name));
+                }
+            }
+        }
+    }
+    names
+}
+
+fn handle_tab_completion(prompt: &str, editor: &mut LineEditor, out_buf: &mut Vec<u8>) {
+    let ctx = extract_completion_context(editor.buffer_str(), editor.cursor());
+    let mut candidates: Vec<String> = Vec::new();
+    let (dir_prefix, match_prefix, is_path_mode) = if ctx.is_command_pos {
+        for &b in SHELL_BUILTINS {
+            candidates.push(String::from(b));
+        }
+        for name in list_dir_names("/bin") {
+            candidates.push(name);
+        }
+        (String::new(), ctx.token.clone(), false)
+    } else {
+        let (dir_disp, search_dir, base_prefix) = match ctx.token.rfind('/') {
+            Some(slash) => {
+                let disp = &ctx.token[..=slash];
+                let sdir = if slash == 0 { "/" } else { &ctx.token[..slash] };
+                (String::from(disp), String::from(sdir), String::from(&ctx.token[slash + 1..]))
+            }
+            None => (String::new(), posix::getcwd(), ctx.token.clone()),
+        };
+        let show_hidden = base_prefix.starts_with('.');
+        for name in list_dir_names(&search_dir) {
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let full_check = if search_dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{}/{name}", search_dir.trim_end_matches('/'))
+            };
+            let is_dir = posix::stat(&full_check)
+                .is_ok_and(|st| (st.st_mode & S_IFMT) == S_IFDIR);
+            if is_dir {
+                candidates.push(format!("{name}/"));
+            } else {
+                candidates.push(name);
+            }
+        }
+        (dir_disp, base_prefix, true)
+    };
+
+    match compute_completion(&match_prefix, &candidates) {
+        CompletionOutcome::None => {}
+        CompletionOutcome::Unique(chosen) => {
+            let mut repl = format!("{dir_prefix}{chosen}");
+            if !is_path_mode || !chosen.ends_with('/') {
+                repl.push(' ');
+            }
+            out_buf.clear();
+            editor.replace_range(ctx.token_start, ctx.token_end, &repl, prompt, out_buf);
+            if !out_buf.is_empty() {
+                let _ = posix::write(1, out_buf);
+            }
+        }
+        CompletionOutcome::CommonPrefix { prefix, .. } => {
+            let repl = format!("{dir_prefix}{prefix}");
+            out_buf.clear();
+            editor.replace_range(ctx.token_start, ctx.token_end, &repl, prompt, out_buf);
+            if !out_buf.is_empty() {
+                let _ = posix::write(1, out_buf);
+            }
+        }
+        CompletionOutcome::Ambiguous(matches) => {
+            let cols = posix::tty_size(1).map(|(c, _)| c).unwrap_or(80);
+            let grid = format_completion_columns(&matches, cols);
+            let _ = posix::write(1, b"\n");
+            let _ = posix::write(1, grid.as_bytes());
+            out_buf.clear();
+            editor.redraw(prompt, out_buf);
+            if !out_buf.is_empty() {
+                let _ = posix::write(1, out_buf);
+            }
+        }
+    }
+}
+
 fn read_line_interactive(
     prompt: &str,
     editor: &mut LineEditor,
@@ -567,6 +677,9 @@ fn read_line_interactive(
             }
             match ev {
                 LineEvent::Continue => {}
+                LineEvent::Complete => {
+                    handle_tab_completion(prompt, editor, &mut out_buf);
+                }
                 LineEvent::Submit(line) => break 'outer Some(line),
                 LineEvent::Interrupt => {
                     pprint!("{prompt}");
@@ -587,7 +700,7 @@ fn read_line_interactive(
                 let _ = posix::set_tty_mode(0, false, false);
                 let cur_text = editor.buffer_str();
                 pprint!("{prompt}{cur_text}");
-                let back = cur_text.len().saturating_sub(editor.cursor());
+                let back = editor.tail_display_cols();
                 if back > 0 {
                     let seq = format!("\x1b[{back}D");
                     let _ = posix::write(1, seq.as_bytes());

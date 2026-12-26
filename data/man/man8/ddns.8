@@ -4,10 +4,10 @@ NAME
     ddns - perform dynamic DNS and mDNS updates
 
 SYNOPSIS
-    ddns <status | announce | update | rfc2136 <server[:port]> <zone> <fqdn> <ip|auto|delete> [--ttl N] [--tsig name:b64] | http <url> [--user U] [--pass P] [--ip ip|auto] [--host H]>
+    ddns <status | announce | update [-k] | rfc2136 <server[:port]> <zone> <fqdn> <ip|auto|delete> [--ttl N] [--tsig name:b64] | http <url> [--user U] [--pass P] [--ip ip|auto] [--host H] [-k|--insecure]>
 
 DESCRIPTION
-    Publishes host IPv4 records via RFC 6762 mDNS, RFC 2136 DNS UPDATE with optional TSIG HMAC-SHA256, or DynDNS2 HTTPS using credentials from /etc/ddns.conf (0600 root:root).
+    Publishes host IPv4 records via RFC 6762 mDNS, RFC 2136 DNS UPDATE with optional TSIG HMAC-SHA256, or strictly verified DynDNS2 HTTPS using credentials from /etc/ddns.conf (0600 root:root).
 
 OPTIONS
     --ttl N
@@ -18,6 +18,8 @@ OPTIONS
         HTTP Basic credentials for DynDNS2
     --ip <ipv4|auto>
         Explicit IPv4 address or automatic detection
+    -k, --insecure
+        Bypass TLS certificate verification for HTTPS updates
 
 SEE ALSO
     hostname(1), ip(8)

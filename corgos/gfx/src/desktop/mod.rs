@@ -23,10 +23,10 @@ pub use theme::{ThemeId, ThemePalette, ALL_THEMES};
 
 pub const TOP_BAR_H: i32 = 34;
 pub const TITLE_BAR_H: i32 = 28;
-pub const START_BTN_W: i32 = 96;
+pub const START_BTN_W: i32 = 88;
 pub const START_MENU_W: i32 = 236;
-pub const START_ITEM_H: i32 = 32;
-pub const EXPLORER_SIDEBAR_W: i32 = 128;
+pub const START_ITEM_H: i32 = 30;
+pub const EXPLORER_SIDEBAR_W: i32 = 120;
 pub const EXPLORER_TOOLBAR_H: i32 = 30;
 pub const EXPLORER_ROW_H: i32 = 22;
 pub const EXPLORER_STATUS_H: i32 = 24;
@@ -50,17 +50,18 @@ pub const PLACES: &[(&str, &str)] = &[
     ("Home /root", "/root"),
 ];
 
-pub const THEME_PILL_X: i32 = 452;
-pub const THEME_PILL_W: i32 = 64;
-pub const AUDIO_PILL_X: i32 = 520;
-pub const AUDIO_PILL_W: i32 = 114;
+pub const THEME_PILL_X: i32 = 404;
+pub const THEME_PILL_W: i32 = 58;
+pub const AUDIO_PILL_X: i32 = 466;
+pub const AUDIO_PILL_W: i32 = 102;
 
 pub const TASKBAR_PILLS: &[(WindowKind, &str, i32, i32)] = &[
-    (WindowKind::FileExplorer, "Files", 112, 66),
-    (WindowKind::TextPad, "Notes", 182, 64),
-    (WindowKind::Terminal, "Run", 250, 54),
-    (WindowKind::SystemMonitor, "SysMon", 308, 70),
-    (WindowKind::BarkPlayer, "Bark", 382, 66),
+    (WindowKind::FileExplorer, "Files", 100, 54),
+    (WindowKind::TextPad, "Notes", 158, 54),
+    (WindowKind::Terminal, "Run", 216, 40),
+    (WindowKind::SystemMonitor, "Mon", 260, 42),
+    (WindowKind::BarkPlayer, "Bark", 306, 48),
+    (WindowKind::Devices, "Dev", 358, 42),
 ];
 
 pub const TERM_PRESETS: &[(&str, &str)] = &[
@@ -79,6 +80,7 @@ pub enum StartItemKind {
     OpenTerminal,
     OpenSysMon,
     OpenBark,
+    OpenDevices,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -120,6 +122,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         kind: StartItemKind::OpenBark,
         label: "Bark Music Player",
         badge: "MP3",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenDevices,
+        label: "Connected Devices",
+        badge: "DEV",
     },
     StartMenuItem {
         kind: StartItemKind::CycleTheme,
@@ -165,17 +172,19 @@ pub enum WindowKind {
     Terminal,
     SystemMonitor,
     BarkPlayer,
+    Devices,
 }
 
 impl WindowKind {
     /// Minimum `(width, height)` allowed when interactively resizing this window.
     pub const fn min_size(self) -> (i32, i32) {
         match self {
-            Self::FileExplorer => (360, 240),
-            Self::TextPad => (300, 200),
-            Self::Terminal => (300, 180),
-            Self::SystemMonitor => (260, 180),
-            Self::BarkPlayer => (340, 260),
+            Self::FileExplorer => (320, 220),
+            Self::TextPad => (280, 180),
+            Self::Terminal => (280, 160),
+            Self::SystemMonitor => (240, 160),
+            Self::BarkPlayer => (320, 240),
+            Self::Devices => (300, 200),
         }
     }
 }
@@ -273,6 +282,14 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotplugToast {
+    pub title: String,
+    pub detail: String,
+    pub attached: bool,
+    pub expires_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopMetrics {
     pub utc_time: String,
@@ -299,6 +316,16 @@ pub struct DesktopMetrics {
     pub gfx_proc: String,
     pub audio_vol_pct: u32,
     pub audio_muted: bool,
+    pub battery_present: bool,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub battery_ac_online: bool,
+    pub battery_state: String,
+    pub battery_detail: String,
+    pub usb_devices: Vec<String>,
+    pub blk_devices: Vec<String>,
+    pub net_devices: Vec<String>,
+    pub hotplug_toast: Option<HotplugToast>,
 }
 
 impl DesktopMetrics {
@@ -549,45 +576,75 @@ pub const fn window_shadow_rect(r: Rect) -> Rect {
 impl DesktopShell {
     pub fn new(width: i32, height: i32) -> Self {
         let w = width.max(640);
-        let h = height.max(480);
-        let pad = 16;
-        let avail_h = h - TOP_BAR_H - pad * 2;
-        let exp_w = ((w * 56) / 100).clamp(520, 1020);
-        let exp_h = avail_h.clamp(380, 740);
+        let h = height.max(360);
+        let pad = if w >= 1100 { 16 } else { 10 };
+        let avail_h = (h - TOP_BAR_H - pad * 2).max(240);
+        let exp_w = ((w * 54) / 100).clamp(340, 1020).min(w - pad * 2);
+        let exp_h = avail_h.clamp(240, 740);
         let mon_x = pad + exp_w + pad;
-        let mon_w = (w - mon_x - pad).clamp(360, 760);
-        let mon_h = ((avail_h * 52) / 100).clamp(260, 420);
+        let mon_w = (w - mon_x - pad).clamp(260, 760);
+        let mon_h = ((avail_h * 52) / 100).clamp(180, 420);
         let term_y = TOP_BAR_H + pad + mon_h + pad;
-        let term_h = (h - term_y - pad).clamp(220, 340);
+        let term_h = (h - term_y - pad).clamp(160, 340);
+        let dev_w = 460.min(w - pad * 2);
+        let dev_h = 340.min(avail_h);
+        let bark_w = 460.min(w - pad * 2);
+        let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Devices,
+                title: String::from("Connected Devices"),
+                rect: Rect::new(
+                    (w - dev_w - pad).max(pad),
+                    TOP_BAR_H + pad + 24,
+                    dev_w,
+                    dev_h,
+                ),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::BarkPlayer,
                 title: String::from("Bark Music Player"),
                 rect: Rect::new(
-                    pad + 96,
-                    TOP_BAR_H + pad + 64,
-                    500.min(w - 60),
-                    390.min(avail_h - 32),
+                    (pad + 48).min((w - bark_w - pad).max(pad)),
+                    TOP_BAR_H + pad + 28,
+                    bark_w,
+                    bark_h,
                 ),
                 open: false,
             },
             WindowFrame {
                 kind: WindowKind::TextPad,
                 title: String::from("Text Pad"),
-                rect: Rect::new(pad + 64, TOP_BAR_H + pad + 44, 620.min(w - 100), 420.min(avail_h - 40)),
+                rect: Rect::new(
+                    (pad + 40).min((w - 300).max(pad)),
+                    TOP_BAR_H + pad + 28,
+                    600.min(w - pad * 2),
+                    400.min(avail_h),
+                ),
                 open: false,
             },
             WindowFrame {
                 kind: WindowKind::Terminal,
                 title: String::from("Terminal / Runner"),
-                rect: Rect::new(mon_x.min(w - 400), term_y.min(h - 240), mon_w, term_h),
+                rect: Rect::new(
+                    mon_x.min((w - mon_w - pad).max(pad)),
+                    term_y.min((h - term_h - pad).max(TOP_BAR_H + pad)),
+                    mon_w,
+                    term_h,
+                ),
                 open: h >= 680,
             },
             WindowFrame {
                 kind: WindowKind::SystemMonitor,
                 title: String::from("System Monitor"),
-                rect: Rect::new(mon_x.min(w - 380), TOP_BAR_H + pad, mon_w, mon_h),
+                rect: Rect::new(
+                    mon_x.min((w - mon_w - pad).max(pad)),
+                    TOP_BAR_H + pad,
+                    mon_w,
+                    mon_h,
+                ),
                 open: true,
             },
             WindowFrame {
@@ -671,16 +728,49 @@ impl DesktopShell {
         }
     }
 
-    /// Mark only the top telemetry strip (and System Monitor window if visible) dirty.
+    /// Rectangle for the top-right transient hotplug notification banner.
+    pub fn hotplug_toast_rect(&self) -> Rect {
+        let tw = 340.min(self.width - 24);
+        Rect::new(self.width - tw - 12, TOP_BAR_H + 10, tw, 54)
+    }
+
+    /// Show a hotplug toast notification (auto-dismissed after 5 seconds) and mark its area dirty.
+    pub fn push_hotplug_toast(&mut self, title: String, detail: String, attached: bool, now_ms: u64) {
+        self.metrics.hotplug_toast = Some(HotplugToast {
+            title,
+            detail,
+            attached,
+            expires_ms: now_ms.saturating_add(5_000),
+        });
+        let r = window_shadow_rect(self.hotplug_toast_rect());
+        self.mark_dirty(r);
+        self.mark_top_bar_dirty();
+        self.mark_window_dirty(WindowKind::Devices);
+    }
+
+    /// Dismiss expired hotplug toast notifications and mark their region dirty.
+    pub fn expire_hotplug_toast(&mut self, now_ms: u64) {
+        if let Some(ref t) = self.metrics.hotplug_toast {
+            if now_ms >= t.expires_ms {
+                self.metrics.hotplug_toast = None;
+                let r = window_shadow_rect(self.hotplug_toast_rect());
+                self.mark_dirty(r);
+            }
+        }
+    }
+
+    /// Mark only the top telemetry strip (and System Monitor / Devices windows if visible) dirty.
     pub fn mark_telemetry_dirty(&mut self) {
         self.mark_top_bar_dirty();
-        if let Some(r) = self
-            .windows
-            .iter()
-            .find(|w| w.kind == WindowKind::SystemMonitor && w.open)
-            .map(|w| window_shadow_rect(w.rect))
-        {
-            self.mark_dirty(r);
+        for kind in [WindowKind::SystemMonitor, WindowKind::Devices] {
+            if let Some(r) = self
+                .windows
+                .iter()
+                .find(|w| w.kind == kind && w.open)
+                .map(|w| window_shadow_rect(w.rect))
+            {
+                self.mark_dirty(r);
+            }
         }
     }
 
@@ -722,38 +812,58 @@ impl DesktopShell {
         self.theme
     }
 
-    /// Re-layout desktop windows for a new logical display resolution (e.g., hotplug to HDMI/DP).
+    /// Re-layout desktop windows for a new logical display resolution (e.g., hotplug or Ctrl scaling).
     pub fn resize(&mut self, width: i32, height: i32) {
         let w = width.max(640);
-        let h = height.max(480);
+        let h = height.max(360);
         self.width = w;
         self.height = h;
-        let pad = 16;
-        let avail_h = h - TOP_BAR_H - pad * 2;
-        let exp_w = ((w * 56) / 100).clamp(520, 1020);
-        let exp_h = avail_h.clamp(380, 740);
+        let pad = if w >= 1100 { 16 } else { 10 };
+        let avail_h = (h - TOP_BAR_H - pad * 2).max(240);
+        let exp_w = ((w * 54) / 100).clamp(340, 1020).min(w - pad * 2);
+        let exp_h = avail_h.clamp(240, 740);
         let mon_x = pad + exp_w + pad;
-        let mon_w = (w - mon_x - pad).clamp(360, 760);
-        let mon_h = ((avail_h * 52) / 100).clamp(260, 420);
+        let mon_w = (w - mon_x - pad).clamp(260, 760);
+        let mon_h = ((avail_h * 52) / 100).clamp(180, 420);
         let term_y = TOP_BAR_H + pad + mon_h + pad;
-        let term_h = (h - term_y - pad).clamp(220, 340);
+        let term_h = (h - term_y - pad).clamp(160, 340);
+        let dev_w = 460.min(w - pad * 2);
+        let dev_h = 340.min(avail_h);
+        let bark_w = 460.min(w - pad * 2);
+        let bark_h = 360.min(avail_h);
 
         for win in &mut self.windows {
             win.rect = match win.kind {
+                WindowKind::Devices => Rect::new(
+                    (w - dev_w - pad).max(pad),
+                    TOP_BAR_H + pad + 24,
+                    dev_w,
+                    dev_h,
+                ),
                 WindowKind::BarkPlayer => Rect::new(
-                    pad + 96,
-                    TOP_BAR_H + pad + 64,
-                    500.min(w - 60),
-                    390.min(avail_h - 32),
+                    (pad + 48).min((w - bark_w - pad).max(pad)),
+                    TOP_BAR_H + pad + 28,
+                    bark_w,
+                    bark_h,
                 ),
                 WindowKind::TextPad => Rect::new(
-                    pad + 64,
-                    TOP_BAR_H + pad + 44,
-                    620.min(w - 100),
-                    420.min(avail_h - 40),
+                    (pad + 40).min((w - 300).max(pad)),
+                    TOP_BAR_H + pad + 28,
+                    600.min(w - pad * 2),
+                    400.min(avail_h),
                 ),
-                WindowKind::Terminal => Rect::new(mon_x.min(w - 400), term_y.min(h - 240), mon_w, term_h),
-                WindowKind::SystemMonitor => Rect::new(mon_x.min(w - 380), TOP_BAR_H + pad, mon_w, mon_h),
+                WindowKind::Terminal => Rect::new(
+                    mon_x.min((w - mon_w - pad).max(pad)),
+                    term_y.min((h - term_h - pad).max(TOP_BAR_H + pad)),
+                    mon_w,
+                    term_h,
+                ),
+                WindowKind::SystemMonitor => Rect::new(
+                    mon_x.min((w - mon_w - pad).max(pad)),
+                    TOP_BAR_H + pad,
+                    mon_w,
+                    mon_h,
+                ),
                 WindowKind::FileExplorer => Rect::new(pad, TOP_BAR_H + pad, exp_w, exp_h),
             };
         }
@@ -1176,7 +1286,7 @@ impl DesktopShell {
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
-            WindowKind::SystemMonitor => {}
+            WindowKind::SystemMonitor | WindowKind::Devices => {}
         }
     }
 
@@ -1888,6 +1998,7 @@ impl DesktopShell {
             StartItemKind::OpenTerminal => self.focus_or_open(WindowKind::Terminal),
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
+            StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();
                 self.explorer.status_msg = format!("Theme: {}", next.label());
@@ -2492,5 +2603,72 @@ mod tests {
             .rect;
         assert!(left_resized.x >= 0);
         assert!(left_resized.w > shrunk.w);
+    }
+
+    #[test]
+    fn test_desktop_scaling_devices_hotplug_toast_and_battery_visibility() {
+        use crate::blit::{DisplayGeometry, PixelOrder, Rotation};
+
+        // 1. Scale clamping across 4K, 1080p, and 720p displays.
+        let g4k = DisplayGeometry::with_scale(3840, 2160, 3840, Rotation::Deg0, PixelOrder::Bgrx, Some(4));
+        assert_eq!((g4k.scale, g4k.logical_w, g4k.logical_h), (4, 960, 540));
+        let g1080 = DisplayGeometry::with_scale(1920, 1080, 1920, Rotation::Deg0, PixelOrder::Bgrx, Some(2));
+        assert_eq!((g1080.scale, g1080.logical_w, g1080.logical_h), (2, 960, 540));
+        let g720 = DisplayGeometry::with_scale(1280, 720, 1280, Rotation::Deg0, PixelOrder::Bgrx, Some(4));
+        assert_eq!((g720.scale, g720.logical_w, g720.logical_h), (2, 640, 360));
+
+        // 2. Render 960x540 (2x on 1080p) without battery, then enable battery + hotplug toast + Devices window.
+        let mut sh = DesktopShell::new(960, 540);
+        let mut wp = render::DesktopWallpaperCache::new();
+        let mut buf_no_bat = vec![0u32; 960 * 540];
+        {
+            let mut c = Canvas::new(&mut buf_no_bat, 960, 540);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, sh.bounds());
+        }
+        let _ = sh.take_dirty();
+
+        sh.metrics.battery_present = true;
+        sh.metrics.battery_pct = 84;
+        sh.metrics.battery_charging = true;
+        sh.metrics.battery_state = String::from("charging");
+        sh.metrics.battery_detail = String::from("4200/5000 mAh 7.80V");
+        sh.metrics.usb_devices.push(String::from("0781:5583 SanDisk Ultra"));
+        sh.metrics.blk_devices.push(String::from("usb0  usb  32GiB"));
+        sh.focus_or_open(WindowKind::Devices);
+        sh.push_hotplug_toast(
+            String::from("USB Device Attached"),
+            String::from("0781:5583 SanDisk Ultra"),
+            true,
+            1000,
+        );
+
+        let mut dirty_buf = buf_no_bat.clone();
+        let dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 960, 540);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, dirty);
+        }
+        assert_ne!(dirty_buf, buf_no_bat, "battery + devices + toast must render visible changes");
+
+        let mut full_buf = vec![0u32; 960 * 540];
+        {
+            let mut c = Canvas::new(&mut full_buf, 960, 540);
+            render::render_desktop(&sh, &mut c);
+        }
+        assert_eq!(dirty_buf, full_buf, "toast + devices + battery dirty render must match full render");
+
+        // 3. Toast auto-expires and dirty repaint restores background pixel-for-pixel.
+        sh.expire_hotplug_toast(6500);
+        assert!(sh.metrics.hotplug_toast.is_none());
+        let exp_dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 960, 540);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, exp_dirty);
+        }
+        {
+            let mut c = Canvas::new(&mut full_buf, 960, 540);
+            render::render_desktop(&sh, &mut c);
+        }
+        assert_eq!(dirty_buf, full_buf, "toast expiration dirty render must match full render");
     }
 }

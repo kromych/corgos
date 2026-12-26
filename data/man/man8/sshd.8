@@ -7,7 +7,7 @@ SYNOPSIS
     sshd [-p port] [--daemon] [--once] [-v]
 
 DESCRIPTION
-    Generates a persistent 0600 ECDSA P-256 host key at /etc/ssh/ssh_host_ecdsa_key, authenticates users via /etc/shadow or StrictModes authorized_keys, drops privileges, and allocates SSH PTYs.
+    Root-only (mode 0700) SSH-2 server daemon. Uses /var/run/sshd.pid to reject duplicate instances on the same port, generates a persistent 0600 ECDSA P-256 host key at /etc/ssh/ssh_host_ecdsa_key, authenticates users via /etc/shadow or StrictModes authorized_keys, drops privileges, and allocates SSH PTYs.
 
 OPTIONS
     -p, --port port

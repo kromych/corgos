@@ -4,16 +4,18 @@ NAME
     geoip - query IP geolocation and optional timezone
 
 SYNOPSIS
-    geoip [ipv4] [--set-tz] [--offline]
+    geoip [ipv4] [--set-tz] [--offline] [-k|--insecure]
 
 DESCRIPTION
-    Resolves country, city, coordinates, ISP, and IANA timezone via HTTPS (ipwho.is) with HTTP (ip-api.com) and offline IPv4 table fallback.
+    Resolves country, city, coordinates, ISP, and IANA timezone via strictly verified HTTPS (ipwho.is) with HTTP (ip-api.com) and offline IPv4 table fallback.
 
 OPTIONS
     --set-tz
         Write resolved IANA timezone to /etc/timezone (root only)
     --offline
         Skip network lookup and query offline table only
+    -k, --insecure
+        Bypass TLS certificate verification
 
 SEE ALSO
     date(1), ip(8), timezone(5)

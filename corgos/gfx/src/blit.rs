@@ -94,19 +94,40 @@ pub struct DisplayGeometry {
 }
 
 impl DisplayGeometry {
-    pub const fn new(
+    pub const fn default_scale(rot_w: u32, rot_h: u32) -> u32 {
+        // Use 2x HiDPI scaling on 4K/QHD panels (e.g. XPS 13 9370 3840x2160 -> 1920x1080).
+        if rot_w >= 2560 && rot_h >= 1440 { 2 } else { 1 }
+    }
+
+    pub const fn max_scale_for(rot_w: u32, rot_h: u32) -> u32 {
+        let mut s = 4u32;
+        while s > 1 {
+            if rot_w / s >= 640 && rot_h / s >= 360 {
+                return s;
+            }
+            s -= 1;
+        }
+        1
+    }
+
+    pub const fn with_scale(
         phys_w: u32,
         phys_h: u32,
         phys_stride: u32,
         rotation: Rotation,
         order: PixelOrder,
+        requested_scale: Option<u32>,
     ) -> Self {
         let (rot_w, rot_h) = match rotation {
             Rotation::Deg0 | Rotation::Deg180 => (phys_w, phys_h),
             Rotation::Cw90 | Rotation::Cw270 => (phys_h, phys_w),
         };
-        // Use 2x HiDPI scaling on 4K/QHD panels (e.g. XPS 13 9370 3840x2160 -> 1920x1080).
-        let scale = if rot_w >= 2560 && rot_h >= 1440 { 2 } else { 1 };
+        let max_s = Self::max_scale_for(rot_w, rot_h);
+        let raw = match requested_scale {
+            Some(v) if v >= 1 && v <= 4 => v,
+            _ => Self::default_scale(rot_w, rot_h),
+        };
+        let scale = if raw > max_s { max_s } else { raw };
         let logical_w = rot_w / scale;
         let logical_h = rot_h / scale;
         Self {
@@ -119,6 +140,16 @@ impl DisplayGeometry {
             logical_h,
             order,
         }
+    }
+
+    pub const fn new(
+        phys_w: u32,
+        phys_h: u32,
+        phys_stride: u32,
+        rotation: Rotation,
+        order: PixelOrder,
+    ) -> Self {
+        Self::with_scale(phys_w, phys_h, phys_stride, rotation, order, None)
     }
 
     #[inline]

@@ -4,10 +4,10 @@ NAME
     efivar - inspect and manage UEFI Runtime NVRAM variables
 
 SYNOPSIS
-    efivar <list [-g GUID] [--filter SUB] | info | boot | get <NAME> [-g GUID] [--hex|--str|--raw] | set <NAME> [-g GUID] [--attr HEX] (--str S | --u16 N | --hex H | --file F) | delete <NAME> [-g GUID] [--force]>
+    efivar <list [-g GUID] [--filter SUB] | info | boot | bootnext <XXXX|clear> [--force] | bootorder <XXXX,...> [--force] | get <NAME> [-g GUID] [--hex|--str|--raw] | set <NAME> [-g GUID] [--attr HEX] (--str S | --u16 N | --hex H | --file F) | delete <NAME> [-g GUID] [--force]>
 
 DESCRIPTION
-    Calls UEFI Runtime Services (GetVariable, GetNextVariableName, SetVariable, QueryVariableInfo) through the microkernel SYS_EFI_VAR interface. Read operations use CAP_PERF_READER READ; set and delete require host root with CapRights::CONTROL.
+    Calls UEFI Runtime Services (GetVariable, GetNextVariableName, SetVariable, QueryVariableInfo) through the microkernel SYS_EFI_VAR interface. Read operations use CAP_PERF_READER READ; set, bootnext, bootorder, and delete require host root with CapRights::CONTROL.
 
 OPTIONS
     list, -l
@@ -15,7 +15,11 @@ OPTIONS
     info
         Query NVRAM storage capacity, remaining space, and max variable size
     boot
-        Decode BootCurrent, BootNext, BootOrder, SecureBoot, and BootXXXX entries
+        Decode BootCurrent, BootNext, BootOrder, SecureBoot, and all BootXXXX entries
+    bootnext <XXXX|clear>
+        Set or clear UEFI BootNext for a one-shot next boot entry (host root only)
+    bootorder <XXXX,...>
+        Update UEFI BootOrder priority list (host root only)
     get <NAME>
         Read and display a variable (--hex, --str, or --raw)
     set <NAME>

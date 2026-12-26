@@ -1,26 +1,36 @@
-//! `no_std + alloc` X.509 root CA trust store and PEM/DER certificate loader.
+//! `no_std + alloc` X.509 root CA trust store, CRL loader, and PEM/DER utilities.
 //!
 //! Pre-populated with Mozilla's NSS root CA bundle (`webpki-roots 1.0`) and extensible with
 //! custom PEM or DER root certificates (e.g. from `/etc/ssl/certs/ca-certificates.crt` or
-//! `/etc/ssl/local-roots.pem`).
-//!
-//! Limitation: `parse_pem_certificates` extracts `CERTIFICATE` blocks only and ignores
-//! certificate revocation metadata and non-certificate PEM sections.
+//! `/etc/ssl/local-roots.pem`) and X.509 Certificate Revocation Lists (`/etc/ssl/crl.pem`).
 
 #![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
-use rustls::pki_types::{CertificateDer, TrustAnchor};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, TrustAnchor};
 use rustls::RootCertStore;
 
 /// Number of Mozilla NSS root trust anchors compiled into CorgOS.
 pub const MOZILLA_ROOT_COUNT: usize = webpki_roots::TLS_SERVER_ROOTS.len();
 
-/// System trust store holding Mozilla NSS roots plus optional custom PEM/DER root CAs.
+/// TLS server certificate verification policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsVerifyMode {
+    /// Enforce X.509 trust chain, SAN hostname match, validity timestamps (`NotBefore`/`NotAfter`),
+    /// and CRL revocation checks against the active [`TrustStore`].
+    #[default]
+    Strict,
+    /// Skip X.509 certificate verification. Requires an explicit user override (`-k` / `--insecure`).
+    InsecureNoVerify,
+}
+
+/// System trust store holding Mozilla NSS roots, optional custom PEM/DER root CAs, and X.509 CRLs.
 #[derive(Clone)]
 pub struct TrustStore {
     mozilla_enabled: bool,
     extra_anchors: Vec<TrustAnchor<'static>>,
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    strict_revocation: bool,
 }
 
 impl Default for TrustStore {
@@ -35,6 +45,8 @@ impl TrustStore {
         Self {
             mozilla_enabled: true,
             extra_anchors: Vec::new(),
+            crls: Vec::new(),
+            strict_revocation: false,
         }
     }
 
@@ -43,6 +55,8 @@ impl TrustStore {
         Self {
             mozilla_enabled: false,
             extra_anchors: Vec::new(),
+            crls: Vec::new(),
+            strict_revocation: false,
         }
     }
 
@@ -67,6 +81,49 @@ impl TrustStore {
             }
         }
         added
+    }
+
+    /// Parse a single DER-encoded X.509 CRL and register it for certificate revocation checks.
+    pub fn add_crl_der(&mut self, der: &[u8]) -> Result<(), &'static str> {
+        webpki::BorrowedCertRevocationList::from_der(der)
+            .map_err(|_| "invalid X.509 DER CRL")?;
+        self.crls
+            .push(CertificateRevocationListDer::from(der.to_vec()));
+        Ok(())
+    }
+
+    /// Parse every `-----BEGIN X509 CRL-----` block in a PEM bundle and register all valid CRLs.
+    /// Returns the number of newly added CRLs.
+    pub fn add_crl_pem_bundle(&mut self, pem: &str) -> usize {
+        let mut added = 0usize;
+        for crl in parse_pem_crls(pem) {
+            if webpki::BorrowedCertRevocationList::from_der(crl.as_ref()).is_ok() {
+                self.crls.push(crl);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Registered DER X.509 Certificate Revocation Lists.
+    pub fn crls(&self) -> &[CertificateRevocationListDer<'static>] {
+        &self.crls
+    }
+
+    /// Number of registered CRLs.
+    pub fn crl_count(&self) -> usize {
+        self.crls.len()
+    }
+
+    /// Configure whether certificates from issuers without a loaded CRL are rejected
+    /// (`true`) or permitted as unknown status while still enforcing all loaded CRLs (`false`).
+    pub fn set_strict_revocation(&mut self, strict: bool) {
+        self.strict_revocation = strict;
+    }
+
+    /// Return whether strict fail-closed revocation checking is enabled.
+    pub fn strict_revocation(&self) -> bool {
+        self.strict_revocation
     }
 
     /// Total trusted root CAs active in this store.
@@ -117,6 +174,28 @@ pub fn parse_pem_certificates(pem: &str) -> Vec<CertificateDer<'static>> {
         rest = &after_begin[end + END.len()..];
     }
     certs
+}
+
+/// Decode all `-----BEGIN X509 CRL-----` blocks from a PEM string into DER CRLs.
+pub fn parse_pem_crls(pem: &str) -> Vec<CertificateRevocationListDer<'static>> {
+    const BEGIN: &str = "-----BEGIN X509 CRL-----";
+    const END: &str = "-----END X509 CRL-----";
+    let mut crls = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            break;
+        };
+        let b64_body = &after_begin[..end];
+        if let Some(der) = decode_base64(b64_body) {
+            if !der.is_empty() {
+                crls.push(CertificateRevocationListDer::from(der));
+            }
+        }
+        rest = &after_begin[end + END.len()..];
+    }
+    crls
 }
 
 /// RFC 4648 standard Base64 decoder (`no_std`) ignoring ASCII whitespace.

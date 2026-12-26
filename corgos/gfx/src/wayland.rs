@@ -42,6 +42,8 @@ pub const WL_DISP_INTERNAL: u64 = 1;
 pub const WL_DISP_EXTERNAL: u64 = 2;
 pub const WL_DISP_STATUS_TEXT: u64 = 3;
 pub const WL_DISP_TOGGLE: u64 = 4;
+/// Set desktop UI scale (`words[1]` = `0` for auto, or `1..=4` explicit scale factor).
+pub const WL_DISP_SET_SCALE: u64 = 5;
 
 /// Screenshot capture source modes for `WL_OP_CAPTURE_SCREENSHOT`.
 pub const WL_CAPTURE_COMPOSITOR: u64 = 0;

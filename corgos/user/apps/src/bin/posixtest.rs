@@ -914,6 +914,13 @@ fn test_users_permissions_and_sysctl() {
         posix::close(sock);
         assert_eq!(posix::kill(1, SIGTERM), -EPERM);
         assert_eq!(posix::kill(parent_pid, SIGTERM), -EPERM);
+        // Non-root must not be able to execute `/bin/sshd` (mode 0700) or signal the live sshd PID.
+        assert_eq!(posix::execve("/bin/sshd", &["sshd", "-p", "2222"]), -EACCES);
+        if let Ok(pid_txt) = posix::read_file_to_string("/var/run/sshd.pid") {
+            if let Ok(sshd_pid) = pid_txt.trim().parse::<u32>() {
+                assert_eq!(posix::kill(sshd_pid, SIGTERM), -EPERM);
+            }
+        }
         assert_eq!(
             posix::auth_useradd("mallory", None, None, "", "", "x"),
             Err(-EPERM)

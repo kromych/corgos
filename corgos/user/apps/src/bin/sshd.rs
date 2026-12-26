@@ -698,6 +698,35 @@ fn load_server_config() -> (SshServerConfig, usize) {
     (cfg, auth_keys)
 }
 
+fn pidfile_path(port: u16) -> String {
+    if port == 22 {
+        String::from("/var/run/sshd.pid")
+    } else {
+        alloc::format!("/var/run/sshd-{port}.pid")
+    }
+}
+
+fn check_existing_instance(pid_path: &str, my_pid: u32) -> Option<u32> {
+    let text = posix::read_file_to_string(pid_path).ok()?;
+    let pid = text.trim().parse::<u32>().ok()?;
+    if pid > 1 && pid != my_pid && posix::kill(pid, 0) == 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn write_pidfile(pid_path: &str, pid: u32) {
+    let _ = posix::mkdir("/var", 0o755);
+    let _ = posix::mkdir("/var/run", 0o755);
+    let fd = posix::open(pid_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if fd >= 0 {
+        let line = alloc::format!("{pid}\n");
+        let _ = posix::write(fd, line.as_bytes());
+        posix::close(fd);
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -725,6 +754,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
+    if posix::geteuid() != 0 {
+        if daemon {
+            libcorgo::uprintln!("[sshd] permission denied: root privileges required");
+        } else {
+            pprintln!("[sshd] permission denied: root privileges required");
+        }
+        posix::exit(126);
+    }
+
+    let my_pid = posix::getpid();
+    let pid_path = pidfile_path(port);
+    if let Some(existing_pid) = check_existing_instance(&pid_path, my_pid) {
+        if daemon {
+            libcorgo::uprintln!(
+                "[sshd] already running on port {port} (pid {existing_pid})"
+            );
+        } else {
+            pprintln!("[sshd] already running on port {port} (pid {existing_pid})");
+        }
+        posix::exit(2);
+    }
+
     tls::mix_entropy(&sys::clock_ns().to_le_bytes());
 
     let (_cfg, auth_keys) = load_server_config();
@@ -740,9 +791,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
     if posix::bind(lfd, 0, port) != 0 {
         if daemon {
-            libcorgo::uprintln!("[sshd] bind(0.0.0.0:{port}) failed (already listening?)");
+            libcorgo::uprintln!(
+                "[sshd] bind(0.0.0.0:{port}) failed: port already in use"
+            );
         } else {
-            pprintln!("[sshd] bind(0.0.0.0:{port}) failed (already listening?)");
+            pprintln!("[sshd] bind(0.0.0.0:{port}) failed: port already in use");
         }
         posix::close(lfd);
         posix::exit(2);
@@ -756,13 +809,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::close(lfd);
         posix::exit(3);
     }
+    write_pidfile(&pid_path, my_pid);
     if daemon {
         libcorgo::uprintln!(
-            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
+            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (pid={my_pid}, concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
         );
     } else {
         pprintln!(
-            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
+            "[sshd] CorgOS SSH-2 server listening on 0.0.0.0:{port} (pid={my_pid}, concurrent fork, ecdh-sha2-nistp256, chacha20-poly1305@openssh.com, authorized_keys={auth_keys})"
         );
     }
 
@@ -816,6 +870,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::close(client_fd);
         }
     }
+    let _ = posix::unlink(&pid_path);
     posix::close(lfd);
     posix::exit(0);
 }

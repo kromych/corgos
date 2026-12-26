@@ -2,7 +2,7 @@
 
 CorgOS is an upper-half Rust microkernel operating system with POSIX userspace and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
 
-![CorgOS 2D Desktop on Dell XPS 13 9370](docs/screenshots/desktop.png)
+![CorgOS 2D Desktop with Bark Music Player on Dell XPS 13 9370](docs/screenshots/desktop.png)
 
 ![CorgOS btop System Monitor on 8-core Intel UHD 620](docs/screenshots/btop.png)
 
@@ -41,9 +41,30 @@ After installation finishes, remove the Live medium and reboot into UEFI firmwar
 
 ### Consoles, Shortcuts, and Shell
 
-CorgOS provides nine virtual text consoles switched with `Alt+1` through `Alt+9`. On the framebuffer console, `Ctrl+=` or `Ctrl++` zooms font scale up to 4x, `Ctrl+-` zooms out to 1x, and `Ctrl+0` restores automatic scaling. `Alt++` raises audio volume, `Alt+-` lowers volume, and `Alt+=` toggles mute. `Ctrl+Alt+Del` flushes filesystems and triggers a system reboot.
+CorgOS provides nine UTF-8 virtual text consoles switched with `Alt+1` through `Alt+9`, rendering ASCII, Latin-1 Supplement, Cyrillic, Greek, box drawing, Braille, Katakana, and mathematical/UI symbols with RFC 3629 validation (`U+FFFD` replacement).
 
-The interactive shell `/bin/sh` supports command pipelines (`|`), redirection (`<`, `>`, `>>`), sequencing (`;`), background jobs (`&`), job control (`jobs`, `fg`, `bg`, `Ctrl+Z`, `Ctrl+C`), command history (`history`, `Up`, `Down`, `!!`, `!<n>`), and startup execution of `/etc/rc.sh`. Manual pages for all included tools are installed under `/usr/share/man` and viewed with `man`.
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `Alt+1` .. `Alt+9` | Console | Switch active virtual terminal (`tty1` through `tty9`) |
+| `Ctrl++` / `Ctrl+=` | Console and Desktop | Zoom font or desktop UI scale up (up to 4x) |
+| `Ctrl+-` | Console and Desktop | Zoom font or desktop UI scale down (to 1x) |
+| `Ctrl+0` | Console and Desktop | Restore automatic display scaling |
+| `Alt++` / `Alt+-` | Global | Increase or decrease master audio volume by 5% |
+| `Alt+=` | Global | Toggle master audio mute |
+| `Ctrl+Alt+Del` | Global | Flush filesystems via `vfsd` and trigger platform reboot |
+| `Ctrl+Alt+Backspace` | Desktop | Emergency release graphics mode back to console |
+| `Tab` | Shell (`/bin/sh`) | Autocomplete builtins, `/bin` commands, and file/directory paths |
+| `Up` / `Down` (`Ctrl+P`/`N`) | Shell (`/bin/sh`) | Navigate command history while preserving current draft |
+| `Left` / `Right` / `Home` / `End` | Shell (`/bin/sh`) | Move cursor across UTF-8 characters (`Ctrl+A`/`E`/`B`/`F`) |
+| `Ctrl+W` / `Ctrl+U` / `Ctrl+K` | Shell (`/bin/sh`) | Delete previous word, erase to start, or erase to end of line |
+| `Ctrl+L` | Shell (`/bin/sh`) | Clear terminal screen and redraw prompt |
+| `Ctrl+C` / `Ctrl+Z` / `Ctrl+D` | Shell (`/bin/sh`) | Send `SIGINT`, suspend foreground job (`SIGTSTP`), or send EOF |
+| `F1` / `Alt+Space` | Desktop | Open or close Program Start menu |
+| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save `/tmp/screenshot.png` |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Desktop | Copy, cut, or paste text and files via Wayland clipboard |
+| `Ctrl+Q` | Desktop | Exit desktop back to virtual console |
+
+The interactive UTF-8 shell `/bin/sh` supports Tab autocompletion, command pipelines (`|`), redirection (`<`, `>`, `>>`), sequencing (`;`), background jobs (`&`), job control (`jobs`, `fg`, `bg`, `Ctrl+Z`, `Ctrl+C`), command history (`history`, `Up`, `Down`, `!!`, `!<n>`), and startup execution of `/etc/rc.sh`. Manual pages for all included tools are installed under `/usr/share/man` and viewed with `man`.
 
 ```sh
 man ls
@@ -53,7 +74,7 @@ man --list
 
 ### Desktop, Audio, and Games
 
-Run `desktop` on a framebuffer console to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+Run `desktop` on a framebuffer console to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards. Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Run `screensaver` for the Matrix rain and Cardigan Corgi animation or configure automatic idle activation in the shell with `screensaver -t 180`.
 
@@ -93,7 +114,9 @@ Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`,
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. Account passwords are stored as salted SHA-256 digests in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.
 
-TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`. Private key directories `/etc/ssh`, `/etc/ssl/private`, and `/etc/pki/tls/private` are restricted to mode `0700` owned by root. On first boot, `sshd` generates a unique CSPRNG ECDSA P-256 host key at `/etc/ssh/ssh_host_ecdsa_key` (`0600`) and refuses private keys with permissive modes or mismatched ownership. The `ssh` client enforces the same checks on identity files.
+TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) enforce strict chain, SAN hostname, validity-date, and CRL revocation checks by default and reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. Private key directories `/etc/ssh`, `/etc/ssl/private`, and `/etc/pki/tls/private` are restricted to mode `0700` owned by root. On first boot, `sshd` (installed mode `0700`, root only, single-instance guarded by `/var/run/sshd.pid`) generates a unique CSPRNG ECDSA P-256 host key at `/etc/ssh/ssh_host_ecdsa_key` (`0600`) and refuses private keys with permissive modes or mismatched ownership. Core microkernel servers reside only in the kernel-embedded initrd outside the POSIX PID table and refuse startup without `/init`'s `ServerBootConfig` capability page. Regular users cannot start or kill system daemons or `sshd`. The `ssh` client enforces the same `0600` checks on identity files.
+
+UEFI Runtime NVRAM variables can be inspected with `efivar list`, `efivar info`, and `efivar boot`, and updated by host root (`CapRights::CONTROL`) with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`.
 
 Create confined Linux ELF64 jails from `.tar.gz`, `.tar.bz2`, or `.tar.xz` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. Whenever a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login automatically attaches that process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and blocks all path and symlink traversal outside the jail boundary.
 
@@ -252,7 +275,7 @@ Supported `log_device` targets include `com1`, `com2`, `fb`, `dbc` (xHCI Debug C
 
 ### Virtual Filesystem Interfaces
 
-`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, `/proc/acpi` (firmware table inventory), `/proc/efi` (UEFI Runtime NVRAM storage and variable inventory), and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
+`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, `/proc/acpi` (firmware table inventory), `/proc/efi` (UEFI Runtime NVRAM storage and variable inventory), `/proc/battery` (ACPI EC battery telemetry when present), and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
 
 ### Origin Notes
 

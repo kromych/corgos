@@ -94,8 +94,123 @@ impl CommandHistory {
 pub enum LineEvent {
     Continue,
     Submit(String),
+    Complete,
     Interrupt,
     Eof,
+}
+
+/// Active shell token context at the cursor for Tab autocompletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionContext {
+    pub token_start: usize,
+    pub token_end: usize,
+    pub token: String,
+    pub is_command_pos: bool,
+}
+
+/// Result of matching a prefix against candidate names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionOutcome {
+    None,
+    Unique(String),
+    CommonPrefix {
+        prefix: String,
+        matches: Vec<String>,
+    },
+    Ambiguous(Vec<String>),
+}
+
+/// Extract the token ending at `cursor` (byte offset) and whether it sits in command position.
+pub fn extract_completion_context(line: &str, cursor: usize) -> CompletionContext {
+    let mut end = cursor.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &line[..end];
+    let mut start = end;
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>') {
+            break;
+        }
+        start = idx;
+    }
+    let token = String::from(&line[start..end]);
+    let prefix_before = line[..start].trim_end();
+    let is_command_pos = !token.contains('/')
+        && (prefix_before.is_empty()
+            || prefix_before.ends_with(';')
+            || prefix_before.ends_with('|')
+            || prefix_before.ends_with('&'));
+    CompletionContext {
+        token_start: start,
+        token_end: end,
+        token,
+        is_command_pos,
+    }
+}
+
+/// Compute Tab completion outcome from a list of candidate strings matching `prefix`.
+pub fn compute_completion(prefix: &str, candidates: &[String]) -> CompletionOutcome {
+    let mut matches: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.starts_with(prefix))
+        .cloned()
+        .collect();
+    matches.sort();
+    matches.dedup();
+    if matches.is_empty() {
+        return CompletionOutcome::None;
+    }
+    if matches.len() == 1 {
+        return CompletionOutcome::Unique(matches.remove(0));
+    }
+    // Compute UTF-8 char-boundary longest common prefix across sorted first & last entries.
+    let first = &matches[0];
+    let last = &matches[matches.len() - 1];
+    let mut lcp_len = 0usize;
+    for ((idx, ca), (_, cb)) in first.char_indices().zip(last.char_indices()) {
+        if ca != cb {
+            break;
+        }
+        lcp_len = idx + ca.len_utf8();
+    }
+    let lcp = String::from(&first[..lcp_len]);
+    if lcp.len() > prefix.len() {
+        CompletionOutcome::CommonPrefix {
+            prefix: lcp,
+            matches,
+        }
+    } else {
+        CompletionOutcome::Ambiguous(matches)
+    }
+}
+
+/// Format completion candidates into evenly spaced terminal columns.
+pub fn format_completion_columns(matches: &[String], term_cols: usize) -> String {
+    if matches.is_empty() {
+        return String::new();
+    }
+    let max_w = matches
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(1);
+    let col_w = (max_w + 2).max(4);
+    let cols = (term_cols.max(col_w) / col_w).max(1);
+    let mut out = String::new();
+    for (idx, item) in matches.iter().enumerate() {
+        out.push_str(item);
+        let is_row_end = (idx + 1) % cols == 0 || idx + 1 == matches.len();
+        if is_row_end {
+            out.push('\n');
+        } else {
+            let pad = col_w.saturating_sub(item.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +220,13 @@ enum EscParse {
     Csi { param: u8, has_param: bool },
 }
 
-/// Stateful raw-mode VT100 line editor that emits minimal ANSI terminal updates.
+/// Count terminal display columns for a valid UTF-8 byte slice.
+#[inline]
+fn display_cols(bytes: &[u8]) -> usize {
+    core::str::from_utf8(bytes).map_or(bytes.len(), |s| s.chars().count())
+}
+
+/// Stateful UTF-8 raw-mode VT100 line editor that emits minimal ANSI terminal updates.
 pub struct LineEditor {
     buf: Vec<u8>,
     cursor: usize,
@@ -113,6 +234,9 @@ pub struct LineEditor {
     saved_draft: Vec<u8>,
     esc: EscParse,
     prev_cr: bool,
+    utf8_buf: [u8; 4],
+    utf8_len: u8,
+    utf8_expected: u8,
 }
 
 impl LineEditor {
@@ -124,6 +248,9 @@ impl LineEditor {
             saved_draft: Vec::new(),
             esc: EscParse::Normal,
             prev_cr: false,
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_expected: 0,
         }
     }
 
@@ -133,6 +260,8 @@ impl LineEditor {
         self.hist_pos = None;
         self.saved_draft.clear();
         self.esc = EscParse::Normal;
+        self.utf8_len = 0;
+        self.utf8_expected = 0;
     }
 
     pub fn buffer_str(&self) -> &str {
@@ -143,12 +272,63 @@ impl LineEditor {
         self.cursor
     }
 
+    /// Number of display columns after the cursor to the end of the line.
+    pub fn tail_display_cols(&self) -> usize {
+        display_cols(&self.buf[self.cursor.min(self.buf.len())..])
+    }
+
+    /// Redraw `prompt + current buffer` and reposition cursor at its exact display column.
+    pub fn redraw(&self, prompt: &str, out: &mut Vec<u8>) {
+        self.redraw_line(prompt, out);
+    }
+
+    /// Replace byte range `[start..end]` with `replacement`, place cursor after replacement,
+    /// and redraw the line.
+    pub fn replace_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        prompt: &str,
+        out: &mut Vec<u8>,
+    ) {
+        let s = start.min(self.buf.len());
+        let e = end.min(self.buf.len()).max(s);
+        self.buf.splice(s..e, replacement.as_bytes().iter().copied());
+        self.cursor = s + replacement.len();
+        self.redraw_line(prompt, out);
+    }
+
+    fn prev_char_boundary(&self, pos: usize) -> usize {
+        let mut i = pos.min(self.buf.len());
+        if i == 0 {
+            return 0;
+        }
+        i -= 1;
+        while i > 0 && (self.buf[i] & 0xC0) == 0x80 {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_char_boundary(&self, pos: usize) -> usize {
+        let mut i = pos.min(self.buf.len());
+        if i >= self.buf.len() {
+            return self.buf.len();
+        }
+        i += 1;
+        while i < self.buf.len() && (self.buf[i] & 0xC0) == 0x80 {
+            i += 1;
+        }
+        i
+    }
+
     fn redraw_line(&self, prompt: &str, out: &mut Vec<u8>) {
         out.push(b'\r');
         out.extend_from_slice(prompt.as_bytes());
         out.extend_from_slice(&self.buf);
         out.extend_from_slice(b"\x1b[K");
-        let back = self.buf.len().saturating_sub(self.cursor);
+        let back = display_cols(&self.buf[self.cursor..]);
         if back > 0 {
             let seq = format!("\x1b[{back}D");
             out.extend_from_slice(seq.as_bytes());
@@ -158,22 +338,26 @@ impl LineEditor {
     fn move_cursor_to(&mut self, target: usize, out: &mut Vec<u8>) {
         let t = target.min(self.buf.len());
         if t < self.cursor {
-            let d = self.cursor - t;
-            let seq = if d == 1 {
-                String::from("\x1b[D")
-            } else {
-                format!("\x1b[{d}D")
-            };
-            out.extend_from_slice(seq.as_bytes());
+            let d = display_cols(&self.buf[t..self.cursor]);
+            if d > 0 {
+                let seq = if d == 1 {
+                    String::from("\x1b[D")
+                } else {
+                    format!("\x1b[{d}D")
+                };
+                out.extend_from_slice(seq.as_bytes());
+            }
             self.cursor = t;
         } else if t > self.cursor {
-            let d = t - self.cursor;
-            let seq = if d == 1 {
-                String::from("\x1b[C")
-            } else {
-                format!("\x1b[{d}C")
-            };
-            out.extend_from_slice(seq.as_bytes());
+            let d = display_cols(&self.buf[self.cursor..t]);
+            if d > 0 {
+                let seq = if d == 1 {
+                    String::from("\x1b[C")
+                } else {
+                    format!("\x1b[{d}C")
+                };
+                out.extend_from_slice(seq.as_bytes());
+            }
             self.cursor = t;
         }
     }
@@ -225,13 +409,14 @@ impl LineEditor {
         if self.cursor == 0 {
             return;
         }
+        let prev = self.prev_char_boundary(self.cursor);
         if self.cursor == self.buf.len() {
-            self.buf.pop();
-            self.cursor -= 1;
+            self.buf.truncate(prev);
+            self.cursor = prev;
             out.extend_from_slice(b"\x08 \x08");
         } else {
-            self.cursor -= 1;
-            self.buf.remove(self.cursor);
+            self.buf.drain(prev..self.cursor);
+            self.cursor = prev;
             self.redraw_line(prompt, out);
         }
     }
@@ -240,7 +425,8 @@ impl LineEditor {
         if self.cursor >= self.buf.len() {
             return;
         }
-        self.buf.remove(self.cursor);
+        let next = self.next_char_boundary(self.cursor);
+        self.buf.drain(self.cursor..next);
         self.redraw_line(prompt, out);
     }
 
@@ -249,15 +435,43 @@ impl LineEditor {
             return;
         }
         let mut start = self.cursor;
-        while start > 0 && self.buf[start - 1] == b' ' {
-            start -= 1;
+        while start > 0 {
+            let prev = self.prev_char_boundary(start);
+            let is_ws = core::str::from_utf8(&self.buf[prev..start])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .is_some_and(char::is_whitespace);
+            if !is_ws {
+                break;
+            }
+            start = prev;
         }
-        while start > 0 && self.buf[start - 1] != b' ' {
-            start -= 1;
+        while start > 0 {
+            let prev = self.prev_char_boundary(start);
+            let is_ws = core::str::from_utf8(&self.buf[prev..start])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .is_some_and(char::is_whitespace);
+            if is_ws {
+                break;
+            }
+            start = prev;
         }
         self.buf.drain(start..self.cursor);
         self.cursor = start;
         self.redraw_line(prompt, out);
+    }
+
+    fn insert_utf8_bytes(&mut self, bytes: &[u8], prompt: &str, out: &mut Vec<u8>) {
+        if self.cursor == self.buf.len() {
+            self.buf.extend_from_slice(bytes);
+            self.cursor += bytes.len();
+            out.extend_from_slice(bytes);
+        } else {
+            self.buf.splice(self.cursor..self.cursor, bytes.iter().copied());
+            self.cursor += bytes.len();
+            self.redraw_line(prompt, out);
+        }
     }
 
     /// Process one raw input byte and append any terminal output bytes to `out`.
@@ -273,6 +487,27 @@ impl LineEditor {
             return LineEvent::Continue;
         }
         self.prev_cr = false;
+
+        if self.utf8_expected > 0 {
+            if (b & 0xC0) == 0x80 {
+                let idx = self.utf8_len as usize;
+                self.utf8_buf[idx] = b;
+                self.utf8_len += 1;
+                if self.utf8_len == self.utf8_expected {
+                    let seq_len = self.utf8_len as usize;
+                    let seq = self.utf8_buf;
+                    self.utf8_len = 0;
+                    self.utf8_expected = 0;
+                    if core::str::from_utf8(&seq[..seq_len]).is_ok() {
+                        self.insert_utf8_bytes(&seq[..seq_len], prompt, out);
+                    }
+                }
+                return LineEvent::Continue;
+            }
+            // Aborted multi-byte sequence: discard partial bytes and process `b`.
+            self.utf8_len = 0;
+            self.utf8_expected = 0;
+        }
 
         match self.esc {
             EscParse::Esc => {
@@ -299,8 +534,14 @@ impl LineEditor {
                 match b {
                     b'A' => self.history_prev(prompt, history, out),
                     b'B' => self.history_next(prompt, history, out),
-                    b'C' => self.move_cursor_to(self.cursor.saturating_add(1), out),
-                    b'D' => self.move_cursor_to(self.cursor.saturating_sub(1), out),
+                    b'C' => {
+                        let next = self.next_char_boundary(self.cursor);
+                        self.move_cursor_to(next, out);
+                    }
+                    b'D' => {
+                        let prev = self.prev_char_boundary(self.cursor);
+                        self.move_cursor_to(prev, out);
+                    }
                     b'H' => self.move_cursor_to(0, out),
                     b'F' => self.move_cursor_to(self.buf.len(), out),
                     b'~' if has_param => match param {
@@ -321,6 +562,7 @@ impl LineEditor {
                 self.esc = EscParse::Esc;
                 LineEvent::Continue
             }
+            b'\t' => LineEvent::Complete,
             b'\r' | b'\n' => {
                 if b == b'\r' {
                     self.prev_cr = true;
@@ -353,8 +595,9 @@ impl LineEditor {
                 LineEvent::Continue
             }
             0x02 => {
-                // Ctrl-B: cursor left
-                self.move_cursor_to(self.cursor.saturating_sub(1), out);
+                // Ctrl-B: cursor left one UTF-8 scalar value
+                let prev = self.prev_char_boundary(self.cursor);
+                self.move_cursor_to(prev, out);
                 LineEvent::Continue
             }
             0x05 => {
@@ -363,8 +606,9 @@ impl LineEditor {
                 LineEvent::Continue
             }
             0x06 => {
-                // Ctrl-F: cursor right
-                self.move_cursor_to(self.cursor.saturating_add(1), out);
+                // Ctrl-F: cursor right one UTF-8 scalar value
+                let next = self.next_char_boundary(self.cursor);
+                self.move_cursor_to(next, out);
                 LineEvent::Continue
             }
             0x0B => {
@@ -406,15 +650,25 @@ impl LineEditor {
                 LineEvent::Continue
             }
             0x20..=0x7E => {
-                if self.cursor == self.buf.len() {
-                    self.buf.push(b);
-                    self.cursor += 1;
-                    out.push(b);
-                } else {
-                    self.buf.insert(self.cursor, b);
-                    self.cursor += 1;
-                    self.redraw_line(prompt, out);
-                }
+                self.insert_utf8_bytes(&[b], prompt, out);
+                LineEvent::Continue
+            }
+            0xC2..=0xDF => {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 2;
+                LineEvent::Continue
+            }
+            0xE0..=0xEF => {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 3;
+                LineEvent::Continue
+            }
+            0xF0..=0xF4 => {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = 4;
                 LineEvent::Continue
             }
             _ => LineEvent::Continue,
@@ -503,5 +757,84 @@ mod tests {
 
         let (evs_eof, _) = feed_slice(&mut ed, b"\x04", prompt, &h);
         assert_eq!(evs_eof, alloc::vec![LineEvent::Eof]);
+    }
+
+    #[test]
+    fn line_editor_utf8_editing_and_tab_completion() {
+        let h = CommandHistory::new(8);
+        let mut ed = LineEditor::new();
+        let prompt = "corgos:/# ";
+
+        // Type UTF-8 string "echo café Я", move left 1 char ('Я'), delete ' ', insert "—", backspace 'é'.
+        let (_, out) = feed_slice(&mut ed, "echo café Я".as_bytes(), prompt, &h);
+        assert_eq!(ed.buffer_str(), "echo café Я");
+        assert_eq!(out, "echo café Я".as_bytes());
+
+        // Move left 1 char (skips 2-byte 'Я'), verify ANSI move is 1 column (`\x1b[D`).
+        let (_, mv_out) = feed_slice(&mut ed, b"\x1b[D", prompt, &h);
+        assert_eq!(mv_out, b"\x1b[D");
+        assert_eq!(ed.tail_display_cols(), 1);
+
+        // Backspace removes ' ', then backspace removes the 2-byte 'é' scalar value.
+        let (_, _) = feed_slice(&mut ed, b"\x7f\x7f", prompt, &h);
+        assert_eq!(ed.buffer_str(), "echo cafЯ");
+
+        // Ctrl-W removes "caf" (up to cursor), leaving "echo Я".
+        let (_, _) = feed_slice(&mut ed, b"\x17", prompt, &h);
+        assert_eq!(ed.buffer_str(), "echo Я");
+
+        // Tab emits LineEvent::Complete.
+        ed.reset();
+        let (evs, _) = feed_slice(&mut ed, b"ls /et\t", prompt, &h);
+        assert_eq!(evs, alloc::vec![LineEvent::Complete]);
+        let ctx = extract_completion_context(ed.buffer_str(), ed.cursor());
+        assert_eq!(ctx.token, "/et");
+        assert!(!ctx.is_command_pos);
+
+        // Command-position extraction across pipes/semicolons.
+        let ctx_cmd = extract_completion_context("dmesg | gr", 10);
+        assert_eq!(ctx_cmd.token, "gr");
+        assert!(ctx_cmd.is_command_pos);
+        let ctx_path_cmd = extract_completion_context("/bin/ef", 7);
+        assert!(!ctx_path_cmd.is_command_pos);
+
+        // Completion outcomes: Unique, CommonPrefix, Ambiguous, and replace_range.
+        let cands = alloc::vec![
+            String::from("lsblk"),
+            String::from("lspci"),
+            String::from("lsusb"),
+            String::from("less"),
+        ];
+        assert_eq!(
+            compute_completion("le", &cands),
+            CompletionOutcome::Unique(String::from("less"))
+        );
+        assert_eq!(
+            compute_completion("l", &cands),
+            CompletionOutcome::Ambiguous(alloc::vec![
+                String::from("less"),
+                String::from("lsblk"),
+                String::from("lspci"),
+                String::from("lsusb"),
+            ])
+        );
+        let cands2 = alloc::vec![
+            String::from("efivar"),
+            String::from("efiboot"),
+        ];
+        assert_eq!(
+            compute_completion("e", &cands2),
+            CompletionOutcome::CommonPrefix {
+                prefix: String::from("efi"),
+                matches: alloc::vec![String::from("efiboot"), String::from("efivar")],
+            }
+        );
+
+        let mut repl_out = Vec::new();
+        ed.replace_range(ctx.token_start, ctx.token_end, "/etc/", prompt, &mut repl_out);
+        assert_eq!(ed.buffer_str(), "ls /etc/");
+
+        let cols = format_completion_columns(&cands, 40);
+        assert!(cols.contains("lsblk") && cols.contains("lsusb") && cols.ends_with('\n'));
     }
 }

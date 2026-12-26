@@ -27,7 +27,8 @@ use corgos_abi::jail::{
     FILTER_PROTO_UDP,
 };
 use corgos_abi::posix::*;
-use corgos_net::http::{http_get_stream, HttpConnector, HttpError, HttpStream};
+use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
+use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
 use corgos_pkg::archive::extract_tar_stream;
 use corgos_pkg::decompress::{detect_compression, AutoDecompressor};
 use corgos_pkg::{FsSink, PkgError};
@@ -452,16 +453,66 @@ fn print_filter_policy(name: &str, fw: &JailFilterPolicy) {
     }
 }
 
-fn read_archive_source(src: &str) -> Result<Vec<u8>, String> {
+fn load_system_trust_store() -> TrustStore {
+    let mut store = TrustStore::with_mozilla_roots();
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/local-roots.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    for path in [
+        "/etc/ssl/crl.pem",
+        "/etc/ssl/crls.pem",
+        "/etc/pki/tls/crl.pem",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_crl_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    store
+}
+
+fn read_archive_source(src: &str, verify_mode: TlsVerifyMode) -> Result<Vec<u8>, String> {
     if src.starts_with("http://") || src.starts_with("https://") {
+        if verify_mode == TlsVerifyMode::InsecureNoVerify {
+            pprintln!("[jail] warning: TLS certificate verification disabled (-k/--insecure)");
+        }
         let mut conn = PosixConnector;
         let mut out = Vec::new();
         let unix_secs = sys::clock_realtime_ns() / 1_000_000_000;
-        http_get_stream(&mut conn, src, unix_secs, |chunk| {
-            out.extend_from_slice(chunk);
-            Ok(())
-        })
-        .map_err(|e| format!("download {src} failed: {e:?}"))?;
+        let store = load_system_trust_store();
+        http_get_stream_with_options(
+            &mut conn,
+            src,
+            unix_secs,
+            Some(&store),
+            verify_mode,
+            0,
+            &[],
+            |_, _, _| Ok(()),
+            |chunk| {
+                out.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            HttpError::TlsError(msg) => format!(
+                "TLS verification failed for {src}: {msg} (pass -k / --insecure to bypass)"
+            ),
+            other => format!("download {src} failed: {other:?}"),
+        })?;
         Ok(out)
     } else {
         let fd = posix::open(src, O_RDONLY, 0);
@@ -484,15 +535,20 @@ fn read_archive_source(src: &str) -> Result<Vec<u8>, String> {
 
 fn cmd_create(args: &[String]) -> i32 {
     if args.len() < 2 {
-        pprintln!("usage: jail create <name> <root.tar.{{gz|bz2|xz|zst|tar}}|url> [--root DIR] [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE]");
+        pprintln!("usage: jail create <name> <root.tar.{{gz|bz2|xz|zst|tar}}|url> [--root DIR] [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [-k|--insecure]");
         return 1;
     }
     let name = &args[0];
     let archive_src = &args[1];
+    let verify_mode = if args[2..].iter().any(|a| a == "-k" || a == "--insecure") {
+        TlsVerifyMode::InsecureNoVerify
+    } else {
+        TlsVerifyMode::Strict
+    };
     let (limits, fw_opt, root_opt, strip) = parse_rlimit_flags(&args[2..], JailRlimits::UNLIMITED);
     let root_path = root_opt.unwrap_or_else(|| format!("/jails/{name}"));
 
-    let archive = match read_archive_source(archive_src) {
+    let archive = match read_archive_source(archive_src, verify_mode) {
         Ok(b) => b,
         Err(e) => {
             pprintln!("[jail] {e}");

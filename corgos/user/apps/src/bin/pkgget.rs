@@ -26,9 +26,9 @@ use alloc::vec::Vec;
 use corgos_abi::boot::is_x86_64_arch;
 use corgos_abi::posix::*;
 use corgos_net::http::{
-    http_get_stream_with_store, HttpConnector, HttpError, HttpStream,
+    http_get_stream_with_options, HttpConnector, HttpError, HttpStream,
 };
-use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
+use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
 use corgos_net::tls;
 use corgos_pkg::archive::{extract_deb_to_jail, extract_rpm_to_jail, extract_tar_stream};
 use corgos_pkg::debian::{DebIndex, DEBIAN_BOOKWORM_MIRROR, TOOLCHAIN_SEED_PACKAGES};
@@ -183,7 +183,14 @@ fn current_unix_secs() -> u64 {
     sys::clock_realtime_ns() / 1_000_000_000
 }
 
-fn load_system_trust_store() -> TrustStore {
+#[derive(Clone, Default)]
+struct TlsClientOpts {
+    verify_mode: TlsVerifyMode,
+    extra_ca: Option<String>,
+    extra_crl: Option<String>,
+}
+
+fn load_system_trust_store(opts: &TlsClientOpts) -> TrustStore {
     let mut store = TrustStore::with_mozilla_roots();
     for path in [
         "/etc/ssl/certs/ca-certificates.crt",
@@ -198,21 +205,46 @@ fn load_system_trust_store() -> TrustStore {
             }
         }
     }
+    for path in [
+        "/etc/ssl/crl.pem",
+        "/etc/ssl/crls.pem",
+        "/etc/pki/tls/crl.pem",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_crl_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    if let Some(ref ca_path) = opts.extra_ca {
+        if let Ok(pem) = posix::read_file_to_string(ca_path) {
+            let _ = store.add_pem_bundle(&pem);
+        }
+    }
+    if let Some(ref crl_path) = opts.extra_crl {
+        if let Ok(pem) = posix::read_file_to_string(crl_path) {
+            let _ = store.add_crl_pem_bundle(&pem);
+        }
+    }
     store
 }
 
-fn download_to_vec(url: &str) -> Result<Vec<u8>, HttpError> {
-    let store = load_system_trust_store();
+fn download_to_vec(url: &str, tls_opts: &TlsClientOpts) -> Result<Vec<u8>, HttpError> {
+    let store = load_system_trust_store(tls_opts);
     let mut last_err = HttpError::IoError;
     for attempt in 1..=5u32 {
         let mut conn = PosixConnector;
         let mut buf = Vec::new();
-        match http_get_stream_with_store(
+        match http_get_stream_with_options(
             &mut conn,
             url,
             current_unix_secs(),
             Some(&store),
+            tls_opts.verify_mode,
             0,
+            &[],
             |_, _, _| Ok(()),
             |chunk| {
                 buf.extend_from_slice(chunk);
@@ -220,6 +252,12 @@ fn download_to_vec(url: &str) -> Result<Vec<u8>, HttpError> {
             },
         ) {
             Ok(_) => return Ok(buf),
+            Err(HttpError::TlsError(msg)) => {
+                pprintln!(
+                    "[pkgget] TLS verification failed for {url}: {msg} (pass -k / --insecure to bypass)"
+                );
+                return Err(HttpError::TlsError(msg));
+            }
             Err(e) => {
                 pprintln!(
                     "[pkgget] download attempt {attempt}/5 failed ({e:?}, got={} B) for {url}",
@@ -285,7 +323,7 @@ fn flush_write_buf(fd: i32, wbuf: &mut Vec<u8>) -> Result<(), HttpError> {
     Ok(())
 }
 
-fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
+fn download_to_file(url: &str, dst_path: &str, tls_opts: &TlsClientOpts) -> Result<u64, HttpError> {
     const WRITE_CHUNK: usize = 262_144;
     let tag = dst_path.rsplit('/').next().unwrap_or(dst_path);
     let mut last_err = HttpError::IoError;
@@ -342,14 +380,16 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
         });
         state.borrow_mut().wbuf.clear();
 
-        let store = load_system_trust_store();
+        let store = load_system_trust_store(tls_opts);
         let mut conn = PosixConnector;
-        let res = http_get_stream_with_store(
+        let res = http_get_stream_with_options(
             &mut conn,
             url,
             current_unix_secs(),
             Some(&store),
+            tls_opts.verify_mode,
             resume_from,
+            &[],
             |status, full_len, resumed| {
                 let mut st = state.borrow_mut();
                 st.total_expected = full_len;
@@ -461,6 +501,12 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
             (Err(HttpError::CallbackFailed), _) => {
                 // Disk write error (e.g. ENOSPC): do not retry endlessly.
                 return Err(HttpError::CallbackFailed);
+            }
+            (Err(HttpError::TlsError(msg)), _) => {
+                pprintln!(
+                    "[pkgget] TLS verification failed for {url}: {msg} (pass -k / --insecure to bypass)"
+                );
+                return Err(HttpError::TlsError(msg));
             }
             (Err(e), _) => {
                 resume_from = cur_bytes;
@@ -597,7 +643,12 @@ fn ensure_jail_postinstall(sink: &mut PosixFsSink, jail_root: &str) {
     }
 }
 
-fn install_deb_packages(mirror: &str, jail_root: &str, seeds: &[&str]) -> i32 {
+fn install_deb_packages(
+    mirror: &str,
+    jail_root: &str,
+    seeds: &[&str],
+    tls_opts: &TlsClientOpts,
+) -> i32 {
     let info = sys::sysinfo().expect("sysinfo");
     let deb_arch = if is_x86_64_arch(info.arch) {
         "amd64"
@@ -629,7 +680,7 @@ fn install_deb_packages(mirror: &str, jail_root: &str, seeds: &[&str]) -> i32 {
         b
     } else {
         pprintln!("[pkgget] Downloading Debian Bookworm ({deb_arch}) index: {idx_url}");
-        let b = match download_to_vec(&idx_url) {
+        let b = match download_to_vec(&idx_url, tls_opts) {
             Ok(b) => b,
             Err(e) => {
                 pprintln!("[pkgget] ERROR downloading index: {e:?}");
@@ -684,7 +735,7 @@ fn install_deb_packages(mirror: &str, jail_root: &str, seeds: &[&str]) -> i32 {
             pkg.name,
             pkg.size.div_ceil(1024)
         );
-        let deb = match download_to_vec(&url) {
+        let deb = match download_to_vec(&url, tls_opts) {
             Ok(b) => b,
             Err(e) => {
                 pprintln!("[pkgget] ERROR fetching {}: {e:?}", pkg.name);
@@ -732,10 +783,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     if args.len() < 2 {
         pprintln!(
-            "Usage:\n  pkgget --deb-profile toolchain [--mirror URL] [--jail /linux]\n  \
+            "Usage:\n  pkgget --deb-profile toolchain [--mirror URL] [--jail /linux] [-k|--insecure] [--ca PEM] [--crl PEM]\n  \
              pkgget --deb-pkgs <pkg1> [pkg2 ...]\n  \
-             pkgget --rpm-url <url> [--jail /linux]\n  \
-             pkgget --fetch <url> -o <dest_path> [--sha256 <hex>]\n  \
+             pkgget --rpm-url <url> [--jail /linux] [-k|--insecure]\n  \
+             pkgget --fetch <url> -o <dest_path> [--sha256 <hex>] [-k|--insecure] [--ca PEM] [--crl PEM]\n  \
              pkgget --sha256-file <path> [--expect <hex>]\n  \
              pkgget --untar <archive> -C <dir> [--strip N]"
         );
@@ -744,6 +795,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut jail_root = String::from("/linux");
     let mut mirror = String::from(DEBIAN_BOOKWORM_MIRROR);
+    let mut tls_opts = TlsClientOpts::default();
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--jail" && i + 1 < args.len() {
@@ -752,29 +804,45 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else if args[i] == "--mirror" && i + 1 < args.len() {
             mirror = args[i + 1].clone();
             i += 2;
+        } else if args[i] == "--ca" && i + 1 < args.len() {
+            tls_opts.extra_ca = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--crl" && i + 1 < args.len() {
+            tls_opts.extra_crl = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "-k" || args[i] == "--insecure" {
+            tls_opts.verify_mode = TlsVerifyMode::InsecureNoVerify;
+            i += 1;
         } else {
             i += 1;
         }
     }
+    if tls_opts.verify_mode == TlsVerifyMode::InsecureNoVerify {
+        pprintln!("[pkgget] warning: TLS certificate verification disabled (-k/--insecure)");
+    }
 
     let rc = match args[1].as_str() {
-        "--deb-profile" => install_deb_packages(&mirror, &jail_root, TOOLCHAIN_SEED_PACKAGES),
+        "--deb-profile" => {
+            install_deb_packages(&mirror, &jail_root, TOOLCHAIN_SEED_PACKAGES, &tls_opts)
+        }
         "--deb-pkgs" => {
             let mut pkgs = Vec::new();
             let mut j = 2usize;
             while j < args.len() {
-                if args[j] == "--jail" || args[j] == "--mirror" {
+                if matches!(args[j].as_str(), "--jail" | "--mirror" | "--ca" | "--crl") {
                     j += 2;
+                } else if args[j] == "-k" || args[j] == "--insecure" {
+                    j += 1;
                 } else {
                     pkgs.push(args[j].as_str());
                     j += 1;
                 }
             }
-            install_deb_packages(&mirror, &jail_root, &pkgs)
+            install_deb_packages(&mirror, &jail_root, &pkgs, &tls_opts)
         }
         "--rpm-url" if args.len() >= 3 => {
             pprintln!("[pkgget] Downloading RPM: {}", args[2]);
-            match download_to_vec(&args[2]) {
+            match download_to_vec(&args[2], &tls_opts) {
                 Ok(rpm_bytes) => {
                     let mut sink = PosixFsSink::new();
                     match extract_rpm_to_jail(&rpm_bytes, &jail_root, &mut sink) {
@@ -800,7 +868,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 .find(|w| w[0] == "--sha256")
                 .map(|w| w[1].as_str());
             pprintln!("[pkgget] Fetching {} -> {}", args[2], args[4]);
-            match download_to_file(&args[2], &args[4]) {
+            match download_to_file(&args[2], &args[4], &tls_opts) {
                 Ok(bytes) => {
                     let _ = posix::sync();
                     pprintln!("[pkgget] Saved {bytes} bytes to {}", args[4]);

@@ -41,6 +41,8 @@ use corgos_servers::ext2::{
     mount_ipc_hpfs_dev, mount_ipc_ntfs_dev, mount_ramdisk_ext, open_ipc_cached_raw_dev, ApfsVolume,
     BlkIpcDevice, Ext2Fs, FatFs, HfsPlusVolume, HpfsVolume, NtfsVolume,
 };
+#[cfg(target_arch = "x86_64")]
+use corgos_servers::{SLOT_EC_CMD_IO, SLOT_EC_DATA_IO};
 use corgos_servers::{
     ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_BLK_EP,
     SLOT_GFX_EP, SLOT_NVME_EP, SLOT_SVC_EP, SLOT_USB_BLK_EP,
@@ -361,6 +363,16 @@ impl TmpFile {
             chunks: Vec::new(),
         }
     }
+
+    fn new_dir(mode: u32, uid: u32, gid: u32) -> Self {
+        Self {
+            len: 0,
+            mode: S_IFDIR | (mode & 0o7777),
+            uid,
+            gid,
+            chunks: Vec::new(),
+        }
+    }
     fn len(&self) -> usize {
         self.len
     }
@@ -455,6 +467,7 @@ struct VfsState {
     usb_shm_va: u64,
     usb_blk_info_cache: [Option<BlkDevInfo>; MAX_USB_BLK],
     nvme_blk_info_cache: Option<BlkDevInfo>,
+    battery: corgos_abi::acpi::AcpiBatteryDiscovery,
 }
 
 #[derive(Clone, Copy)]
@@ -969,6 +982,174 @@ impl VfsState {
         None
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn ec_wait_ibf_clear() -> bool {
+        for _ in 0..20_000 {
+            if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x02) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ec_wait_obf_set() -> bool {
+        for _ in 0..20_000 {
+            if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) != 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ec_read_u8(offset: u8) -> Option<u8> {
+        if !Self::ec_wait_ibf_clear() {
+            return None;
+        }
+        sys::ioport_out(SLOT_EC_CMD_IO, 0, 1, 0x80); // RD_EC
+        if !Self::ec_wait_ibf_clear() {
+            return None;
+        }
+        sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, offset as u32);
+        if !Self::ec_wait_obf_set() {
+            return None;
+        }
+        Some(sys::ioport_in(SLOT_EC_DATA_IO, 0, 1) as u8)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ec_write_u8(offset: u8, val: u8) -> bool {
+        if !Self::ec_wait_ibf_clear() {
+            return false;
+        }
+        sys::ioport_out(SLOT_EC_CMD_IO, 0, 1, 0x81); // WR_EC
+        if !Self::ec_wait_ibf_clear() {
+            return false;
+        }
+        sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, offset as u32);
+        if !Self::ec_wait_ibf_clear() {
+            return false;
+        }
+        sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, val as u32);
+        Self::ec_wait_ibf_clear()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ec_read_u16_le(offset: u8) -> Option<u16> {
+        let lo = Self::ec_read_u8(offset)?;
+        let hi = Self::ec_read_u8(offset.wrapping_add(1))?;
+        Some(u16::from_le_bytes([lo, hi]))
+    }
+
+    fn query_battery_proc(&self) -> String {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = self.battery;
+            String::from("present: 0\n")
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use corgos_abi::acpi::{BATTERY_KIND_DELL_ECDV, BATTERY_KIND_GPD_ECF2, BATTERY_KIND_NONE};
+
+            let b = self.battery;
+            if b.kind == BATTERY_KIND_NONE || b.data_port == 0 || b.cmd_port == 0 {
+                return String::from("present: 0\n");
+            }
+            let sts0 = sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) as u8;
+            if sts0 == 0xFF {
+                return String::from("present: 0\n");
+            }
+            for _ in 0..8 {
+                if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) == 0 {
+                    break;
+                }
+                let _ = sys::ioport_in(SLOT_EC_DATA_IO, 0, 1);
+            }
+
+            let (present, ac_online, bst_flags, rem, full, volt, direct_pct, src_label) =
+                match b.kind {
+                    BATTERY_KIND_GPD_ECF2 => {
+                        let Some(ecwr) = Self::ec_read_u8(b.ecwr_off) else {
+                            return String::from("present: 0\n");
+                        };
+                        let ac = (ecwr & 0x01) != 0;
+                        let pres = (ecwr & 0x02) != 0;
+                        if !pres {
+                            return String::from("present: 0\n");
+                        }
+                        let st = Self::ec_read_u8(b.b1st_off).unwrap_or(0);
+                        let fc = Self::ec_read_u16_le(b.b1fc_off).unwrap_or(0);
+                        let rc = Self::ec_read_u16_le(b.b1rc_off).unwrap_or(0);
+                        let vt = if b.b1vt_off != 0 {
+                            Self::ec_read_u16_le(b.b1vt_off).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let dp = if b.bpcn_off != 0 {
+                            Self::ec_read_u8(b.bpcn_off).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (pres, ac, st, rc, fc, vt, dp, "acpi-ec-ecf2")
+                    }
+                    BATTERY_KIND_DELL_ECDV => {
+                        let Some(ecg5) = Self::ec_read_u8(0x06) else {
+                            return String::from("present: 0\n");
+                        };
+                        let pres = (ecg5 & 0x02) != 0;
+                        if !pres {
+                            return String::from("present: 0\n");
+                        }
+                        let ac = Self::ec_read_u8(0x00).is_some_and(|v| (v & 0x01) != 0);
+                        let _ = Self::ec_write_u8(0x03, 1);
+                        let st = Self::ec_read_u8(0x10).unwrap_or(0);
+                        let rc = Self::ec_read_u16_le(0x16).unwrap_or(0);
+                        let vt = Self::ec_read_u16_le(0x14).unwrap_or(0);
+                        let mut fc = Self::ec_read_u16_le(0x1E).unwrap_or(0);
+                        if fc == 0 || fc == 0xFFFF {
+                            fc = Self::ec_read_u16_le(0x20).unwrap_or(0);
+                        }
+                        (pres, ac, st, rc, fc, vt, 0u8, "dell-ecdv")
+                    }
+                    _ => return String::from("present: 0\n"),
+                };
+            if !present {
+                return String::from("present: 0\n");
+            }
+            let pct: u32 = if (1..=100).contains(&direct_pct) {
+                direct_pct as u32
+            } else if full > 0 && full != 0xFFFF && rem != 0xFFFF {
+                ((rem as u32)
+                    .saturating_mul(100)
+                    .saturating_add(full as u32 / 2)
+                    / (full as u32))
+                    .min(100)
+            } else {
+                0
+            };
+            let state = if (bst_flags & 0x04) != 0 {
+                "critical"
+            } else if (bst_flags & 0x02) != 0 {
+                "charging"
+            } else if (bst_flags & 0x01) != 0 {
+                "discharging"
+            } else if ac_online && pct >= 99 {
+                "full"
+            } else {
+                "idle"
+            };
+            format!(
+                "present: 1\nac_online: {}\nstate: {state}\npercent: {pct}\nremaining_mah: {rem}\nfull_mah: {full}\nvoltage_mv: {volt}\nsource: {src_label} ({:#x}/{:#x})\n",
+                if ac_online { 1 } else { 0 },
+                b.data_port,
+                b.cmd_port
+            )
+        }
+    }
+
     fn render_proc_file(&self, name: &str) -> Option<String> {
         match name {
             "perf" => {
@@ -1253,6 +1434,7 @@ impl VfsState {
                 }
                 Some(out)
             }
+            "battery" => Some(self.query_battery_proc()),
             "efi" => {
                 use corgos_abi::efi::*;
                 let mut out = String::new();
@@ -2161,7 +2343,7 @@ impl VfsState {
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
                         "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
-                        "iostat", "blk", "dmesg", "uefi", "acpi", "efi",
+                        "iostat", "blk", "dmesg", "uefi", "acpi", "efi", "battery",
                     ];
                     if self.has_nvme_blk {
                         names.push("nvme");
@@ -2226,11 +2408,41 @@ impl VfsState {
                 } else if path == "/tmp" {
                     let list: Vec<(u64, u8, &str)> = self
                         .tmpfs
-                        .keys()
+                        .iter()
+                        .filter(|(k, _)| !k.contains('/'))
                         .enumerate()
-                        .map(|(i, k)| ((i + 1) as u64, 1, k.as_str()))
+                        .map(|(i, (k, v))| {
+                            let dtype = if (v.mode & S_IFMT) == S_IFDIR { 2 } else { 1 };
+                            ((i + 1) as u64, dtype, k.as_str())
+                        })
                         .collect();
                     Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                } else if let Some(sub) = path.strip_prefix("/tmp/") {
+                    let clean = sub.trim_end_matches('/');
+                    if self
+                        .tmpfs
+                        .get(clean)
+                        .is_some_and(|v| (v.mode & S_IFMT) == S_IFDIR)
+                    {
+                        let prefix = format!("{clean}/");
+                        let list: Vec<(u64, u8, &str)> = self
+                            .tmpfs
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                let rest = k.strip_prefix(&prefix)?;
+                                if rest.is_empty() || rest.contains('/') {
+                                    return None;
+                                }
+                                let dtype = if (v.mode & S_IFMT) == S_IFDIR { 2 } else { 1 };
+                                Some((dtype, rest))
+                            })
+                            .enumerate()
+                            .map(|(i, (dt, name))| ((i + 1) as u64, dt, name))
+                            .collect();
+                        Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                    } else {
+                        Err(-ENOENT)
+                    }
                 } else if let Some((m, sub)) = self.find_iso_mount(path) {
                     let ents_res = match &m.backing {
                         IsoBacking::BlkDev(dev) => {
@@ -2461,7 +2673,20 @@ impl VfsState {
             x if x == PosixOp::Mkdir as u64 => {
                 let mode = msg.words[1] as u32;
                 let (uid, gid) = unpack_owner(msg.words[3]);
-                let res = if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
+                let res = if let Some(sub) = path.strip_prefix("/tmp/") {
+                    let clean = sub.trim_end_matches('/');
+                    if clean.is_empty() || self.tmpfs.contains_key(clean) {
+                        Err(-EEXIST)
+                    } else if self.tmpfs.len() >= MAX_TMPFS_FILES {
+                        Err(-ENOSPC)
+                    } else {
+                        self.tmpfs.insert(
+                            String::from(clean),
+                            TmpFile::new_dir(mode, uid, gid),
+                        );
+                        Ok(0u64)
+                    }
+                } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.mkdir(sub).map(|()| 0u64)
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
@@ -2981,6 +3206,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         usb_shm_va,
         usb_blk_info_cache: [None; MAX_USB_BLK],
         nvme_blk_info_cache: None,
+        battery: cfg.battery,
     };
     let mut wait_items = [EventWaitItem {
         cap: SLOT_SVC_EP,

@@ -1228,7 +1228,15 @@ impl VtChannel {
             b = b'\n';
         }
         if b == 0x7F || b == 0x08 {
-            if self.line_edit.pop_back().is_some() && self.echo {
+            // Erase a full UTF-8 scalar value (lead byte + any trailing 0x80..=0xBF bytes).
+            let mut popped = false;
+            while let Some(prev) = self.line_edit.pop_back() {
+                popped = true;
+                if (prev & 0xC0) != 0x80 {
+                    break;
+                }
+            }
+            if popped && self.echo {
                 enqueue_tx_buf(tx_q, b"\x08 \x08");
                 if let Some(vt) = mirror_vt {
                     let _ = sys::fb_console_write_vt(CAP_PERF_READER, vt as u8, b"\x08 \x08");

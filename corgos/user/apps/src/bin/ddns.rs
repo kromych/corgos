@@ -22,8 +22,9 @@ use corgos_net::ddns::{
     parse_dyndns2_outcome, parse_rfc2136_response, sign_rfc2136_tsig_sha256, DdnsConfig,
     DdnsHttpOutcome,
 };
-use corgos_net::http::{http_get_stream_with_headers, HttpConnector, HttpError, HttpStream};
+use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
 use corgos_net::mdns::canonical_mdns_fqdn;
+use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
 use corgos_net::stack::parse_ipv4_literal;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -191,7 +192,48 @@ fn run_rfc2136(
     }
 }
 
-fn run_http_update(url_tmpl: &str, user: &str, pass: &str, ip: [u8; 4], hostname: &str) -> i32 {
+fn load_system_trust_store() -> TrustStore {
+    let mut store = TrustStore::with_mozilla_roots();
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/local-roots.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    for path in [
+        "/etc/ssl/crl.pem",
+        "/etc/ssl/crls.pem",
+        "/etc/pki/tls/crl.pem",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_crl_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    store
+}
+
+fn run_http_update(
+    url_tmpl: &str,
+    user: &str,
+    pass: &str,
+    ip: [u8; 4],
+    hostname: &str,
+    verify_mode: TlsVerifyMode,
+) -> i32 {
+    if verify_mode == TlsVerifyMode::InsecureNoVerify {
+        pprintln!("ddns: warning: TLS certificate verification disabled (-k/--insecure)");
+    }
     let url = expand_ddns_url(url_tmpl, hostname, ip);
     let mut headers: Vec<(&str, String)> = Vec::new();
     if !user.is_empty() || !pass.is_empty() {
@@ -199,13 +241,15 @@ fn run_http_update(url_tmpl: &str, user: &str, pass: &str, ip: [u8; 4], hostname
     }
     let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let unix_secs = sys::clock_realtime_ns() / 1_000_000_000;
+    let store = load_system_trust_store();
     let mut body = Vec::new();
     let mut conn = PosixConnector;
-    match http_get_stream_with_headers(
+    match http_get_stream_with_options(
         &mut conn,
         &url,
         unix_secs,
-        None,
+        Some(&store),
+        verify_mode,
         0,
         &hdr_refs,
         |_, _, _| Ok(()),
@@ -237,6 +281,10 @@ fn run_http_update(url_tmpl: &str, user: &str, pass: &str, ip: [u8; 4], hostname
                     if (200..300).contains(&meta.status) { 0 } else { 1 }
                 }
             }
+        }
+        Err(HttpError::TlsError(msg)) => {
+            pprintln!("ddns: TLS verification failed: {msg} (pass -k / --insecure to bypass)");
+            1
         }
         Err(e) => {
             pprintln!("ddns: HTTP update failed: {e:?}");
@@ -283,8 +331,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("  ddns status");
             pprintln!("  ddns announce");
             pprintln!("  ddns rfc2136 <server[:port]> <zone> <fqdn> <ipv4|auto|delete> [--ttl N] [--tsig name:b64]");
-            pprintln!("  ddns http <url> [--user U] [--pass P] [--ip <ipv4|auto>] [--host H]");
-            pprintln!("  ddns update   (reads {DDNS_CONF_PATH})");
+            pprintln!("  ddns http <url> [--user U] [--pass P] [--ip <ipv4|auto>] [--host H] [-k|--insecure]");
+            pprintln!("  ddns update [-k|--insecure]   (reads {DDNS_CONF_PATH})");
             posix::exit(0);
         }
         "announce" => {
@@ -343,13 +391,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         "http" => {
             if args.len() < 3 {
-                pprintln!("usage: ddns http <url> [--user U] [--pass P] [--ip <ipv4|auto>] [--host H]");
+                pprintln!("usage: ddns http <url> [--user U] [--pass P] [--ip <ipv4|auto>] [--host H] [-k|--insecure]");
                 posix::exit(1);
             }
             let mut user = String::new();
             let mut pass = String::new();
             let mut host = posix::gethostname();
             let mut ip = current_primary_ip().unwrap_or([0, 0, 0, 0]);
+            let mut verify_mode = TlsVerifyMode::Strict;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -373,13 +422,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         }
                         i += 2;
                     }
+                    "-k" | "--insecure" => {
+                        verify_mode = TlsVerifyMode::InsecureNoVerify;
+                        i += 1;
+                    }
                     _ => i += 1,
                 }
             }
-            let code = run_http_update(&args[2], &user, &pass, ip, &host);
+            let code = run_http_update(&args[2], &user, &pass, ip, &host, verify_mode);
             posix::exit(code);
         }
         "update" => {
+            let verify_mode = if args.iter().skip(2).any(|a| a == "-k" || a == "--insecure") {
+                TlsVerifyMode::InsecureNoVerify
+            } else {
+                TlsVerifyMode::Strict
+            };
             let Ok(text) = posix::read_file_to_string(DDNS_CONF_PATH) else {
                 pprintln!("ddns: {DDNS_CONF_PATH} not found; running mDNS announce");
                 let _ = posix::net_ddns_announce();
@@ -405,7 +463,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     run_rfc2136(&cfg.server, &cfg.zone, &host, Some(ip), cfg.ttl, tsig)
                 }
                 "http" | "https" | "dyndns2" => {
-                    run_http_update(&cfg.url, &cfg.user, &cfg.pass, ip, &host)
+                    run_http_update(&cfg.url, &cfg.user, &cfg.pass, ip, &host, verify_mode)
                 }
                 _ => {
                     let rc = posix::net_ddns_announce();
