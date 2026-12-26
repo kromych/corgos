@@ -1,0 +1,25 @@
+MORE(1)                   CorgOS Manual                   MORE(1)
+
+NAME
+    more - view text files one screen at a time
+
+SYNOPSIS
+    more [-N] [-S] [-i] [-F] [+LINE] [file...]
+
+DESCRIPTION
+    Displays files or standard input page by page on interactive terminals and passes raw text through when stdout is piped. Exits automatically when advancing past end-of-file.
+
+OPTIONS
+    -N
+        Display 1-based line numbers
+    -S
+        Chop long lines instead of wrapping
+    -i
+        Case-insensitive pattern search
+    -F
+        Exit immediately if the file fits on one screen
+    +LINE
+        Start display at line number LINE
+
+SEE ALSO
+    less(1), cat(1), man(1), grep(1)

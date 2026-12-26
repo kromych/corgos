@@ -296,6 +296,14 @@ path = "src/bin/loderunner.rs"
 name = "install"
 path = "src/bin/install.rs"
 
+[[bin]]
+name = "more"
+path = "src/bin/more.rs"
+
+[[bin]]
+name = "less"
+path = "src/bin/less.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

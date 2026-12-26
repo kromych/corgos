@@ -490,6 +490,19 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
             let eff_mode = (if mode == 0 { 0o666 } else { mode & 0o777 }) & !umask;
             let kind_res: Result<FdKind, i32> = match norm.as_str() {
+                "/dev/tty" => {
+                    let ctty = st.procs.get(&pid).and_then(|p| {
+                        [1usize, 2, 0].iter().find_map(|&fd| match p.fds.get(fd) {
+                            Some(Some(FdKind::SerialTty(t))) => Some(*t),
+                            _ => None,
+                        })
+                    });
+                    match ctty {
+                        Some(t) => Ok(FdKind::SerialTty(t)),
+                        None if creds.is_root() => Ok(FdKind::SerialTty(0)),
+                        None => Err(-ENODEV),
+                    }
+                }
                 "/dev/ttyS0" | "/dev/console" | "/dev/tty1" => {
                     if creds.is_root() { Ok(FdKind::SerialTty(0)) } else { Err(-EACCES) }
                 }

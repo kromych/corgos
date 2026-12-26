@@ -17,5 +17,6 @@ pub mod jail;
 pub mod job_control;
 pub mod line_edit;
 pub mod linux_abi;
+pub mod pager;
 pub mod screensaver;
 pub mod symtab;

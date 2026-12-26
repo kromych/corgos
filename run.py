@@ -137,6 +137,8 @@ APPS = [
     "tetris",
     "loderunner",
     "install",
+    "more",
+    "less",
 ]
 
 ARCH_CONFIG = {

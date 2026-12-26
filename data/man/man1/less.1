@@ -1,0 +1,27 @@
+LESS(1)                   CorgOS Manual                   LESS(1)
+
+NAME
+    less - interactive forward and backward text pager
+
+SYNOPSIS
+    less [-N] [-S] [-i] [-F] [-e] [+LINE] [file...]
+
+DESCRIPTION
+    Displays files or standard input with forward/backward scrolling (Space/b/j/k/d/u/g/G/arrows), pattern search (/ and ?, n/N), horizontal panning (-S), line numbers (-N), and multi-file navigation (:n/:p). Holds at end-of-file until q, Esc, or Ctrl+C.
+
+OPTIONS
+    -N
+        Display 1-based line numbers
+    -S
+        Chop long lines and pan horizontally with Left/Right
+    -i
+        Case-insensitive pattern search
+    -F
+        Exit immediately if content fits on one screen
+    -e, -E
+        Exit when advancing past end-of-file
+    +LINE
+        Start display at line number LINE
+
+SEE ALSO
+    more(1), cat(1), man(1), grep(1)

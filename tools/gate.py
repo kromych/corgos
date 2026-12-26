@@ -194,6 +194,10 @@ def run_commit_gate() -> None:
     if bootstrap.exists():
         run_step("Bootstrap extractor self-test", [sys.executable, str(bootstrap), "--self-test"])
 
+    man_test = ROOT / "tools" / "test_manpages.py"
+    if man_test.exists():
+        run_step("Inbox manual page coverage check", [sys.executable, str(man_test)])
+
 
 def run_push_gate() -> None:
     run_commit_gate()
