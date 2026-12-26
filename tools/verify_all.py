@@ -104,7 +104,7 @@ def main() -> int:
         "[mm] Verified kernel segment permissions, direct aliases and boot stack guards",
         "[e2fsck] status=clean errors=0 warnings=0",
         "e2fsck startup status=clean errors=0 warnings=0",
-        "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED",
+        "[mm] Recursive PT mapping active, debug hardware R/O write-fault probe PASSED",
         "[time] Realtime clock seeded from uefi-rtc:",
         "[seriald] VirtIO-Console DMA TTY online",
         "[netd] DHCPv4 lease acquired on ",

@@ -758,11 +758,9 @@ pub fn verify_boot_self_test() {
         );
 
         crate::kprintln!(
-            "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED"
+            "[mm] Recursive PT mapping active, debug hardware R/O write-fault probe PASSED"
         );
     } else {
-        crate::kprintln!(
-            "[mm] Recursive PT mapping active (slots 510/509; release mode)"
-        );
+        crate::kprintln!("[mm] Recursive PT mapping active (release mode)");
     }
 }

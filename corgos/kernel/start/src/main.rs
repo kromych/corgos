@@ -145,7 +145,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         corgos_abi::build_info::GIT_REV,
     );
     kprintln!(
-        "[boot] Randomized kernel image ({} KiB) and six independent windows, boot ABI v{}",
+        "[boot] Randomized kernel image ({} KiB), boot ABI v{}",
         boot_info.kernel_size / 1024,
         boot_info.version
     );
