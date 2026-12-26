@@ -4,10 +4,28 @@ NAME
     pkgget - fetch packages, Debian/RPM toolchains, and HTTPS files
 
 SYNOPSIS
-    pkgget [--fetch url out] [--deb-install ...] [--rpm-install ...]
+    pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--untar FILE -C DIR]
 
 DESCRIPTION
-    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and installs packages into Linux jails.
+    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and installs Debian or RPM packages into Linux jails.
+
+OPTIONS
+    --fetch URL -o OUT
+        Download URL over HTTPS to OUT
+    --deb-profile PROFILE
+        Install predefined Debian package set (e.g. toolchain)
+    --deb-pkgs LIST
+        Install comma-separated Debian packages
+    --rpm-url URL
+        Download and unpack an RPM package
+    --mirror URL
+        Override Debian repository mirror URL
+    --jail DIR
+        Target jail root directory (default /linux)
+    --sha256 HEX
+        Verify downloaded file SHA-256 digest
+    --untar FILE -C DIR
+        Extract tar.{gz,bz2,xz} archive into DIR
 
 SEE ALSO
     buildgit(1), jail(8)

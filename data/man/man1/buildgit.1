@@ -4,7 +4,7 @@ NAME
     buildgit - topological dependency builder for self-hosted Git
 
 SYNOPSIS
-    buildgit [--plan | --build]
+    buildgit [--plan | --verify | --fetch URL -o OUT | --untar ARCHIVE -C DIR]
 
 DESCRIPTION
     Topologically sorts and builds expat, zlib, openssl, curl, pcre2, and git inside the confined Linux ELF64 jail.
@@ -12,6 +12,12 @@ DESCRIPTION
 OPTIONS
     --plan
         Print topological dependency order without building
+    --verify
+        Verify built git binary inside the Linux jail
+    --fetch URL -o OUT
+        Download source archive over HTTPS
+    --untar ARCHIVE -C DIR
+        Extract source archive into DIR
 
 SEE ALSO
     pkgget(1), jail(8)

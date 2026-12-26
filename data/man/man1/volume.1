@@ -4,10 +4,20 @@ NAME
     volume - inspect or adjust audio output volume
 
 SYNOPSIS
-    volume [get|set 0..100|up|down|mute]
+    volume [0..100 | +N | -N | mute | unmute | toggle | beep]
 
 DESCRIPTION
     Controls Intel HDA or virtual audio sink gain and mute state (default boot level is 10%). Also controllable via Alt+-, Alt++, Alt+=.
+
+OPTIONS
+    0..100
+        Set output volume percentage
+    +N, -N
+        Increase or decrease volume by N percent
+    mute, unmute, toggle
+        Control mute state
+    beep
+        Play a short verification tone
 
 SEE ALSO
     bark(1), aynid(1)

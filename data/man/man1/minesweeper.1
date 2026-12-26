@@ -4,14 +4,20 @@ NAME
     minesweeper - terminal Minesweeper puzzle game
 
 SYNOPSIS
-    minesweeper [-s easy|medium|hard] [--once]
+    minesweeper [--easy | --medium | --hard] [--seed N] [--once]
 
 DESCRIPTION
     Classic grid mine-clearing game playable on console or SSH PTY. Arrows/hjkl move cursor, Space reveals, f flags, r restarts, q quits.
 
 OPTIONS
-    -s level
-        Board size: easy (9x9, 10 mines), medium (16x16, 40 mines), hard (30x16, 99 mines)
+    --easy
+        9x9 board with 10 mines
+    --medium
+        16x16 board with 40 mines (default)
+    --hard
+        30x16 board with 99 mines
+    --seed N
+        Deterministic RNG seed
     --once
         Render initial frame and exit
 

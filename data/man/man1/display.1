@@ -1,13 +1,25 @@
 DISPLAY(1)                   CorgOS Manual                   DISPLAY(1)
 
 NAME
-    display - inspect or switch graphics outputs and scaling
+    display - inspect or switch graphics outputs
 
 SYNOPSIS
-    display [status|switch|scale N]
+    display [status | auto | external | internal | toggle]
 
 DESCRIPTION
-    Queries Intel Gen9 / UEFI GOP display status, hotplug state across internal eDP and external HDMI/DP/USB-C outputs, and switches active monitor.
+    Queries Intel Gen9 / UEFI GOP display status and hotplug state across internal eDP and external HDMI/DP/USB-C outputs, or switches the active scanout target.
+
+OPTIONS
+    status
+        Display active GPU, resolution, and connected outputs (default)
+    auto
+        Prefer external display when connected, otherwise internal
+    external
+        Switch scanout to connected external HDMI/DP output
+    internal
+        Switch scanout back to internal panel
+    toggle
+        Toggle between internal and external outputs
 
 SEE ALSO
     desktop(1), screenshot(1)

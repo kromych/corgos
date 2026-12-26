@@ -4,18 +4,24 @@ NAME
     screensaver - Matrix digital rain and jumping corgi terminal screensaver
 
 SYNOPSIS
-    screensaver [-c 1..6] [--fps 5..30] [--size WxH] [--ascii] [--once]
+    screensaver [-c 1..6] [--fps 5..30] [--size WxH] [--ascii] [--once] [--frames N] [--no-clear]
 
 DESCRIPTION
     Animates falling Katakana columns and jumping Blue Merle Cardigan Corgi sprites. Exits on any keypress.
 
 OPTIONS
-    -c N
+    -c, --corgis N
         Number of corgis (1..6)
     --fps N
-        Frame rate (default 12)
-    --once
-        Render one frame and exit
+        Frame rate (5..30, default 12)
+    --size WxH
+        Override terminal dimensions
+    --ascii
+        Use ASCII glyphs instead of Katakana
+    --once, --frames N
+        Render one or N frames and exit
+    --no-clear
+        Do not clear screen before drawing
 
 SEE ALSO
     desktop(1), screenshot(1)

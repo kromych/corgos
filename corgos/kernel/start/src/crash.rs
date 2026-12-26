@@ -20,9 +20,6 @@ use corgos_abi::vm::{is_canonical_48, is_kernel_va, phys_to_hhdm};
 
 static CRASH_STORE_PHYS: AtomicU64 = AtomicU64::new(0);
 static PREV_CRASH_PHYS: AtomicU64 = AtomicU64::new(0);
-static EFI_RT_SERVICES_PHYS: AtomicU64 = AtomicU64::new(0);
-static EFI_RT_PT_PHYS: AtomicU64 = AtomicU64::new(0);
-static EFI_SCRATCH_PHYS: AtomicU64 = AtomicU64::new(0);
 static CRASH_ARCH: AtomicU32 = AtomicU32::new(0);
 static CRASH_BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
 static CRASH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -33,9 +30,6 @@ static LAST_WATCHDOG_HB_NS: AtomicU64 = AtomicU64::new(0);
 pub fn init(boot_info: &BootInfo) {
     CRASH_STORE_PHYS.store(boot_info.crash_store_phys, Ordering::Release);
     PREV_CRASH_PHYS.store(boot_info.prev_crash_phys, Ordering::Release);
-    EFI_RT_SERVICES_PHYS.store(boot_info.efi_rt_services_phys, Ordering::Release);
-    EFI_RT_PT_PHYS.store(boot_info.efi_rt_pt_phys, Ordering::Release);
-    EFI_SCRATCH_PHYS.store(boot_info.efi_scratch_phys, Ordering::Release);
     CRASH_ARCH.store(boot_info.arch, Ordering::Release);
     CRASH_BOOT_FLAGS.store(boot_info.boot_flags, Ordering::Release);
 
@@ -141,38 +135,20 @@ struct CrashParams<'a> {
     persist_nvram: bool,
 }
 
-#[cfg(target_arch = "x86_64")]
 static EFI_NVRAM_REPORT_BUF: spin::Mutex<[u8; 16384]> = spin::Mutex::new([0u8; 16384]);
 
-/// Persist a formatted crash or boot log into UEFI non-volatile SPI flash NVRAM (`CorgosLog0..3`
-/// under vendor GUID `7d4a6c21-91f8-4e0c-b23e-5a8d1f4c9031`) by switching temporarily to the
-/// 1:1 physical-mode `EFI_RT_PT_PHYS` table and invoking `EFI_RUNTIME_SERVICES.SetVariable`.
+/// Persist a formatted crash or boot log into UEFI non-volatile NVRAM (`CorgosLog0..3`
+/// under vendor GUID `7d4a6c21-91f8-4e0c-b23e-5a8d1f4c9031`) via [`crate::efi_rt`].
 ///
 /// Survives warm resets, cold PCH resets, DDR4 scrambling, and power loss, and is immediately
-/// readable from Linux via `/sys/firmware/efi/efivars/CorgosLog*`.
-#[cfg(target_arch = "x86_64")]
+/// readable from Linux via `/sys/firmware/efi/efivars/CorgosLog*` or CorgOS `/bin/efivar`.
 fn persist_report_to_efi_nvram(rec: &CrashRecord) {
-    const EFI_RT_SIG: u64 = 0x5652_4553_544E_5552; // "RUNTSERV"
-    const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
-    const CORGOS_GUID: [u8; 16] = [
-        0x21, 0x6C, 0x4A, 0x7D, 0xF8, 0x91, 0x0C, 0x4E, 0xB2, 0x3E, 0x5A, 0x8D, 0x1F, 0x4C, 0x90,
-        0x31,
-    ];
     const CHUNK_BYTES: usize = 3800;
     const MAX_CHUNKS: usize = 4;
 
-    let rt_phys = EFI_RT_SERVICES_PHYS.load(Ordering::Acquire);
-    let rt_pt = EFI_RT_PT_PHYS.load(Ordering::Acquire);
-    let scratch_phys = EFI_SCRATCH_PHYS.load(Ordering::Acquire);
-    if rt_phys == 0
-        || rt_pt == 0
-        || scratch_phys == 0
-        || rt_phys >= (4u64 << 30)
-        || scratch_phys >= (4u64 << 30)
-    {
+    if !crate::efi_rt::is_available() {
         return;
     }
-
     let Some(mut report_buf) = EFI_NVRAM_REPORT_BUF.try_lock() else {
         return;
     };
@@ -181,99 +157,24 @@ fn persist_report_to_efi_nvram(rec: &CrashRecord) {
         return;
     }
 
-    let rt_hhdm = phys_to_hhdm(rt_phys) as *const u64;
-    // SAFETY: `rt_phys` points to the UEFI `EFI_RUNTIME_SERVICES` table preserved in reserved RAM.
-    let (sig, set_var_addr) = unsafe {
-        (
-            core::ptr::read_volatile(rt_hhdm),
-            core::ptr::read_volatile(rt_hhdm.byte_add(0x58)),
-        )
-    };
-    if sig != EFI_RT_SIG || set_var_addr == 0 || set_var_addr >= (4u64 << 30) {
-        return;
-    }
-
-    let irq = arch::irq_save_disable();
-    let old_cr3: u64;
-    // SAFETY: Reading `cr3` in Ring 0 with interrupts disabled.
-    unsafe {
-        core::arch::asm!("mov {}, cr3", out(reg) old_cr3, options(nomem, nostack));
-    }
-    let cur_pml4_phys = old_cr3 & 0x000F_FFFF_FFFF_F000;
-
-    // Sync live upper-half PML4 entries (heap, guarded stacks, per-CPU mappings) into `rt_pt`
-    // while preserving `rt_pt[0]` (the 1:1 lower 4 GiB UEFI runtime identity mapping).
-    // SAFETY: Both `cur_pml4_phys` and `rt_pt` are valid 4 KiB page tables mapped RW via HHDM;
-    // interrupts are disabled and `CRASH_RECORDED` serializes callers.
-    unsafe {
-        let src = phys_to_hhdm(cur_pml4_phys) as *const u64;
-        let dst = phys_to_hhdm(rt_pt) as *mut u64;
-        core::ptr::copy_nonoverlapping(src.add(256), dst.add(256), 256);
-    }
-
-    type SetVariableFn =
-        unsafe extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> usize;
-    // SAFETY: `set_var_addr` was validated from `EFI_RUNTIME_SERVICES` (`sig == "RUNTSERV"`,
-    // offset `0x58`, below 4 GiB) and will be called while `rt_pt` identity-maps `0..4 GiB`.
-    let set_var: SetVariableFn = unsafe { core::mem::transmute(set_var_addr as usize) };
-
-    let scratch_hhdm = phys_to_hhdm(scratch_phys) as *mut u8;
-    // SAFETY: Switching to `rt_pt` preserves all live upper-half kernel mappings (`256..512`)
-    // and activates the 1:1 physical mapping of `0..4 GiB` needed by UEFI `SetVariable`.
-    unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) rt_pt, options(nostack));
-    }
-
     for idx in 0..MAX_CHUNKS {
         let off = idx * CHUNK_BYTES;
         let len = total_len.saturating_sub(off).min(CHUNK_BYTES);
-        let mut name_u16 = [0u16; 12];
-        let base = b"CorgosLog";
-        for (i, &b) in base.iter().enumerate() {
-            name_u16[i] = b as u16;
-        }
-        name_u16[base.len()] = (b'0' + idx as u8) as u16;
-        name_u16[base.len() + 1] = 0;
-
-        // SAFETY: `scratch_phys` owns 8 KiB (<4 GiB) identity-mapped RW; offsets `0..24`, `64..80`,
-        // and `128..128+3800` are disjoint and fit inside 8192 bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                name_u16.as_ptr() as *const u8,
-                scratch_hhdm,
-                core::mem::size_of_val(&name_u16),
-            );
-            core::ptr::copy_nonoverlapping(CORGOS_GUID.as_ptr(), scratch_hhdm.add(64), 16);
-            if len > 0 {
-                core::ptr::copy_nonoverlapping(
-                    report_buf.as_ptr().add(off),
-                    scratch_hhdm.add(128),
-                    len,
-                );
-            }
-            let _status = set_var(
-                scratch_phys as *const u16,
-                (scratch_phys + 64) as *const [u8; 16],
-                EFI_VAR_NV_BS_RT,
-                len,
-                if len > 0 {
-                    (scratch_phys + 128) as *const u8
-                } else {
-                    core::ptr::null()
-                },
-            );
-        }
+        let mut name = *b"CorgosLog0";
+        name[9] = b'0' + idx as u8;
+        let slice = if len > 0 {
+            &report_buf[off..off + len]
+        } else {
+            &[]
+        };
+        let _ = crate::efi_rt::set_variable_panic_safe(
+            &name,
+            &corgos_abi::efi::CORGOS_VENDOR_GUID,
+            corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+            slice,
+        );
     }
-
-    // SAFETY: Restoring original kernel CR3 and interrupt state.
-    unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) old_cr3, options(nostack));
-    }
-    arch::irq_restore(irq);
 }
-
-#[cfg(not(target_arch = "x86_64"))]
-fn persist_report_to_efi_nvram(_rec: &CrashRecord) {}
 
 fn write_record_to_store(p: CrashParams<'_>) {
     let pa = CRASH_STORE_PHYS.load(Ordering::Acquire);

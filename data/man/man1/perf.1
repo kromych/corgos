@@ -4,14 +4,32 @@ NAME
     perf - read hardware PMU counters and sampling stack profiles
 
 SYNOPSIS
-    perf [stacks [ms] [hz]]
+    perf [stat | stacks [secs] | top [secs] | record [secs] | start | stop | report] [--hz N] [--top K] [--interval MS] [--out FILE] [--include-idle]
 
 DESCRIPTION
-    Prints per-CPU cycle, instruction, syscall, IPC, IRQ, context-switch, busy/idle counters, or captures non-idle stack backtraces.
+    Prints per-CPU cycle, instruction, syscall, IPC, IRQ, context-switch, and busy/idle counters, or captures and aggregates timer-sampled frame-pointer stack backtraces across online CPUs.
 
 OPTIONS
-    stacks
-        Collect timer-driven frame-pointer stack samples across online CPUs
+    stat
+        Print hardware PMU and per-CPU telemetry table (default)
+    stacks [secs]
+        Sample stack backtraces and print hot functions and call chains
+    top [secs]
+        Refresh live hot-function and stack view periodically
+    record [secs]
+        Record stack samples and export folded stacks with --out
+    start | stop | report
+        Control background sampling rings manually
+    -F, --hz N
+        Sampling frequency in Hz
+    --top K, -n K
+        Number of top symbols/stacks to display
+    --interval MS
+        Refresh interval for perf top
+    -o, --out FILE
+        Write folded stack counts to FILE
+    --include-idle
+        Include idle thread samples in aggregation
 
 SEE ALSO
     btop(1), iostat(1), ps(1)

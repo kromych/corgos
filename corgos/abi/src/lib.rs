@@ -9,6 +9,7 @@ pub mod boot;
 pub mod cap;
 pub mod crash;
 pub mod daemon;
+pub mod efi;
 pub mod elf64;
 pub mod fbcon;
 pub mod fbcon_glyphs;

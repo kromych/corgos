@@ -4,10 +4,18 @@ NAME
     tree - list directory contents in a tree diagram
 
 SYNOPSIS
-    tree [path]
+    tree [-a] [-d] [-L depth] [path]
 
 DESCRIPTION
     Displays a nested ASCII hierarchy of directories and files.
+
+OPTIONS
+    -a
+        Include hidden dot entries
+    -d
+        List directories only
+    -L depth
+        Descend at most depth levels
 
 SEE ALSO
     ls(1), du(1), find(1)

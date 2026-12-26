@@ -1,7 +1,12 @@
 //! Raw userspace microkernel syscall bindings for x86-64-v3 (`syscall`) and ARMv8.4-A (`svc #0`).
 
 use core::arch::asm;
+use corgos_abi::acpi::{AcpiTableSummary, ACPI_OP_LIST, ACPI_OP_READ};
 use corgos_abi::cap::{CapId, CapKind, CapRights};
+use corgos_abi::efi::{
+    EfiVarReq, EfiVarStorageInfo, EFI_VAR_OP_GET, EFI_VAR_OP_NEXT, EFI_VAR_OP_QUERY_INFO,
+    EFI_VAR_OP_SET,
+};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{JailKernelConfig, JailKernelUsage, JAIL_OP_SET, JAIL_OP_STAT};
 use corgos_abi::perf::{
@@ -930,6 +935,166 @@ pub fn mem_stats() -> Result<KernelMemStats, SysError> {
         0,
     ))?;
     Ok(stats)
+}
+
+/// Enumerate ACPI tables into `out`, returning the total number of tables discovered by the kernel.
+pub fn acpi_list_tables(
+    auth_cap: CapId,
+    out: &mut [AcpiTableSummary],
+) -> Result<usize, SysError> {
+    let n = SysError::from_raw(raw_syscall6(
+        SYS_ACPI_TABLE,
+        auth_cap as u64,
+        ACPI_OP_LIST,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+    ))?;
+    Ok(n as usize)
+}
+
+/// Read up to `dst.len()` bytes of ACPI table `table_idx` starting at byte `offset`.
+pub fn acpi_read_table(
+    auth_cap: CapId,
+    table_idx: usize,
+    offset: usize,
+    dst: &mut [u8],
+) -> Result<usize, SysError> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let n = SysError::from_raw(raw_syscall6(
+        SYS_ACPI_TABLE,
+        auth_cap as u64,
+        ACPI_OP_READ,
+        table_idx as u64,
+        offset as u64,
+        dst.as_mut_ptr() as u64,
+        dst.len() as u64,
+    ))?;
+    Ok(n as usize)
+}
+
+/// Read a UEFI NVRAM variable into `data_out`. Returns `(efi_status, attributes, reported_len)`.
+pub fn efi_var_get(
+    auth_cap: CapId,
+    name: &[u8],
+    guid: &[u8; 16],
+    data_out: &mut [u8],
+) -> Result<(u64, u32, usize), SysError> {
+    let mut req = EfiVarReq {
+        guid: *guid,
+        name_va: name.as_ptr() as u64,
+        name_len: name.len() as u32,
+        name_cap: name.len() as u32,
+        data_va: if data_out.is_empty() {
+            0
+        } else {
+            data_out.as_mut_ptr() as u64
+        },
+        data_len: 0,
+        data_cap: data_out.len() as u32,
+        attributes: 0,
+        _pad: 0,
+        efi_status: 0,
+    };
+    SysError::from_raw(raw_syscall(
+        SYS_EFI_VAR,
+        auth_cap as u64,
+        EFI_VAR_OP_GET,
+        &mut req as *mut EfiVarReq as u64,
+        0,
+        0,
+    ))?;
+    Ok((req.efi_status, req.attributes, req.data_len as usize))
+}
+
+/// Advance UEFI NVRAM variable enumeration. Pass empty `name_buf[..name_len]` for the first entry.
+/// Updates `name_buf` and `guid` in place and returns `(efi_status, next_name_len)`.
+pub fn efi_var_next(
+    auth_cap: CapId,
+    name_buf: &mut [u8],
+    cur_name_len: usize,
+    guid: &mut [u8; 16],
+) -> Result<(u64, usize), SysError> {
+    let mut req = EfiVarReq {
+        guid: *guid,
+        name_va: name_buf.as_mut_ptr() as u64,
+        name_len: cur_name_len as u32,
+        name_cap: name_buf.len() as u32,
+        data_va: 0,
+        data_len: 0,
+        data_cap: 0,
+        attributes: 0,
+        _pad: 0,
+        efi_status: 0,
+    };
+    SysError::from_raw(raw_syscall(
+        SYS_EFI_VAR,
+        auth_cap as u64,
+        EFI_VAR_OP_NEXT,
+        &mut req as *mut EfiVarReq as u64,
+        0,
+        0,
+    ))?;
+    *guid = req.guid;
+    Ok((req.efi_status, req.name_len as usize))
+}
+
+/// Write or delete (when `data.is_empty()`) a UEFI NVRAM variable. Requires `CapRights::CONTROL`.
+pub fn efi_var_set(
+    auth_cap: CapId,
+    name: &[u8],
+    guid: &[u8; 16],
+    attributes: u32,
+    data: &[u8],
+) -> Result<u64, SysError> {
+    let mut req = EfiVarReq {
+        guid: *guid,
+        name_va: name.as_ptr() as u64,
+        name_len: name.len() as u32,
+        name_cap: name.len() as u32,
+        data_va: if data.is_empty() {
+            0
+        } else {
+            data.as_ptr() as u64
+        },
+        data_len: data.len() as u32,
+        data_cap: data.len() as u32,
+        attributes,
+        _pad: 0,
+        efi_status: 0,
+    };
+    SysError::from_raw(raw_syscall(
+        SYS_EFI_VAR,
+        auth_cap as u64,
+        EFI_VAR_OP_SET,
+        &mut req as *mut EfiVarReq as u64,
+        0,
+        0,
+    ))?;
+    Ok(req.efi_status)
+}
+
+/// Query UEFI NVRAM storage capacity for the specified attribute bitmask.
+pub fn efi_var_query_info(
+    auth_cap: CapId,
+    attributes: u32,
+) -> Result<EfiVarStorageInfo, SysError> {
+    let mut info = EfiVarStorageInfo {
+        attributes,
+        ..EfiVarStorageInfo::default()
+    };
+    SysError::from_raw(raw_syscall(
+        SYS_EFI_VAR,
+        auth_cap as u64,
+        EFI_VAR_OP_QUERY_INFO,
+        &mut info as *mut EfiVarStorageInfo as u64,
+        0,
+        0,
+    ))?;
+    Ok(info)
 }
 
 pub fn clock_ns() -> u64 {

@@ -4,16 +4,18 @@ NAME
     sysctl - view or modify non-security runtime policies
 
 SYNOPSIS
-    sysctl [-a | key | -w key=value]
+    sysctl [-a] [-n] [-w] [key | key=value ...]
 
 DESCRIPTION
     Reads or updates runtime policies in posixd. Immutable security.* keys reject writes with EPERM even as root.
 
 OPTIONS
-    -a
+    -a, --all
         List all keys and current values
-    -w key=value
-        Update a writable non-security key (host root only)
+    -n, --values
+        Print values without key names
+    -w, --write
+        Update writable non-security keys (host root only)
 
 SEE ALSO
     ulimit(1), hostname(1)

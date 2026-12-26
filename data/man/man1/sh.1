@@ -4,7 +4,7 @@ NAME
     sh - interactive POSIX command shell
 
 SYNOPSIS
-    sh [--no-rc] [--pty] [--tty1] [--vt N] [-c cmd]
+    sh [--no-rc] [--pty] [--tty1] [--vt N] [-l] [-t SEC] [-c cmd]
 
 DESCRIPTION
     Reads commands from the active TTY, SSH PTY, or a script string. Supports pipelines, redirection (<, >, >>), background execution (&), job control (jobs, fg, bg, Ctrl+Z), command history, and builtins (cd, pwd, clear, history, umask, screensaver, sync, wait, exit).
@@ -16,6 +16,10 @@ OPTIONS
         Skip executing /etc/rc.sh on startup
     --pty
         Run with SSH pseudo-terminal line discipline
+    --tty1, --vt N
+        Attach shell to a specific virtual console
+    -t, --timeout SEC
+        Configure idle screensaver timeout in seconds
 
 SEE ALSO
-    jobs(1), ps(1), kill(1), man(1)
+    ps(1), kill(1), man(1)

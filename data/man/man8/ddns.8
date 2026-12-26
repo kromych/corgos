@@ -1,13 +1,23 @@
 DDNS(8)                   CorgOS Manual                   DDNS(8)
 
 NAME
-    ddns - perform RFC 2136 dynamic DNS updates
+    ddns - perform dynamic DNS and mDNS updates
 
 SYNOPSIS
-    ddns [status|update]
+    ddns <status | announce | update | rfc2136 <server[:port]> <zone> <fqdn> <ip|auto|delete> [--ttl N] [--tsig name:b64] | http <url> [--user U] [--pass P] [--ip ip|auto] [--host H]>
 
 DESCRIPTION
-    Reads TSIG credentials from /etc/ddns.conf (0600 root:root) and publishes A records for active interfaces.
+    Publishes host IPv4 records via RFC 6762 mDNS, RFC 2136 DNS UPDATE with optional TSIG HMAC-SHA256, or DynDNS2 HTTPS using credentials from /etc/ddns.conf (0600 root:root).
+
+OPTIONS
+    --ttl N
+        DNS record TTL in seconds for rfc2136
+    --tsig name:b64
+        TSIG HMAC-SHA256 key for rfc2136
+    --user U, --pass P
+        HTTP Basic credentials for DynDNS2
+    --ip <ipv4|auto>
+        Explicit IPv4 address or automatic detection
 
 SEE ALSO
     hostname(1), ip(8)

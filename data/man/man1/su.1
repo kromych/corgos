@@ -4,14 +4,18 @@ NAME
     su - switch user identity
 
 SYNOPSIS
-    su [username] [-c cmd]
+    su [- | -l] [username] [-c cmd] [--no-rc]
 
 DESCRIPTION
     Authenticates through posixd, switches UID/GID, confines the session automatically if the target home lies inside a jail, and starts the target shell.
 
 OPTIONS
+    -, -l
+        Start a login shell in the target user's home directory
     -c cmd
         Execute single command as target user
+    --no-rc
+        Skip executing /etc/rc.sh
 
 SEE ALSO
     id(1), passwd(1), ulimit(1)

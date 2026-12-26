@@ -140,6 +140,8 @@ APPS = [
     "install",
     "more",
     "less",
+    "acpi",
+    "efivar",
 ]
 
 ARCH_CONFIG = {

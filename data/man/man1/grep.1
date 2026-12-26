@@ -4,7 +4,7 @@ NAME
     grep - search text using regular expressions or fixed strings
 
 SYNOPSIS
-    grep [-E|-F] [-i] [-v] [-n] [-c] [-l] [-r|-R] [-o] [-H|-h] [-q] <pattern> [file...]
+    grep [-E|-F] [-i] [-v] [-n] [-c] [-l] [-r|-R] [-o] [-H|-h] [-q] [-e pattern] <pattern> [file...]
 
 DESCRIPTION
     Searches files or standard input for lines matching pattern. Exits 0 on match, 1 on no match, 2 on error.
@@ -28,6 +28,8 @@ OPTIONS
         Search directories recursively
     -o
         Print only the matched substring
+    -e pattern
+        Specify search pattern explicitly
     -q
         Quiet mode (exit status only)
 

@@ -4,10 +4,16 @@ NAME
     screenshot - capture framebuffer to PNG or PPM image
 
 SYNOPSIS
-    screenshot [output.png]
+    screenshot [--vram | --raw-vram] [output.png]
 
 DESCRIPTION
-    Reads the active framebuffer via gfxd and saves a lossless PNG or PPM screenshot.
+    Reads the compositor backbuffer or live hardware scanout VRAM via gfxd and saves a lossless PNG or PPM screenshot.
+
+OPTIONS
+    --vram
+        Read live hardware scanout VRAM and apply panel rotation
+    --raw-vram
+        Read raw unrotated hardware scanout VRAM
 
 SEE ALSO
     desktop(1), display(1)

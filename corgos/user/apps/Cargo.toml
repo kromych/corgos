@@ -308,6 +308,14 @@ path = "src/bin/more.rs"
 name = "less"
 path = "src/bin/less.rs"
 
+[[bin]]
+name = "acpi"
+path = "src/bin/acpi.rs"
+
+[[bin]]
+name = "efivar"
+path = "src/bin/efivar.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

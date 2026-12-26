@@ -4,10 +4,16 @@ NAME
     lspci - list PCIe devices with vendor and device names
 
 SYNOPSIS
-    lspci
+    lspci [-n] [-v]
 
 DESCRIPTION
     Reads enumerated PCIe configuration space from /proc/pci and resolves vendor/device IDs from pci.ids.
 
+OPTIONS
+    -n
+        Show numeric vendor:device IDs
+    -v
+        Verbose BAR, IRQ, and capability details
+
 SEE ALSO
-    lsusb(8), lsblk(8), dmesg(8)
+    lsusb(8), lsblk(8), acpi(8), dmesg(8)

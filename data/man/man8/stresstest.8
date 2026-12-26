@@ -4,10 +4,20 @@ NAME
     stresstest - run in-OS multi-thread, filesystem, and network load test
 
 SYNOPSIS
-    stresstest
+    stresstest [--disk16] [--https16] [--exhaust] [--combo] [--jail]
 
 DESCRIPTION
     Spawns concurrent worker threads performing scheduling, IPC, filesystem I/O, and network operations to validate system stability under sustained utilization.
+
+OPTIONS
+    --disk16
+        Run 16-way concurrent disk I/O stress
+    --https16
+        Run 16-way concurrent HTTPS transfer stress
+    --exhaust
+        Run thread/process exhaustion and OOM resilience checks
+    --combo
+        Run throughput and exhaustion tests simultaneously
 
 SEE ALSO
     posixtest(8), perf(1), btop(1)

@@ -4,10 +4,22 @@ NAME
     jail - manage confined Linux ELF64 and filesystem jails
 
 SYNOPSIS
-    jail <create|list|stat|limits|filter|exec|kill> ...
+    jail <create|list|stat|limits|fw|exec|kill> ...
 
 DESCRIPTION
-    Creates and manages root-confined jails with memory, CPU, disk, process, and network bandwidth limits plus ingress/egress IPv4 firewall rules.
+    Creates and manages root-confined jails from root.tar.{gz,bz2,xz,zst} archives with memory, CPU, disk, process, and network bandwidth limits plus ingress/egress IPv4 firewall rules.
+
+OPTIONS
+    create <name> <archive|url> [--root DIR] [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]
+        Create and populate a confined jail
+    limits <name> [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]
+        Update jail resource limits
+    fw <show|policy|add|del|flush> <name> ...
+        Inspect or edit jail IPv4 ingress/egress traffic rules
+    exec <name> <cmd> [args...]
+        Execute a program inside the jail
+    kill <name> [-s SIG]
+        Signal all processes inside the jail
 
 SEE ALSO
-    useradd(8), ulimit(1), buildgit(1)
+    useradd(8), ulimit(1), kill(1), buildgit(1)

@@ -4,10 +4,22 @@ NAME
     scp - secure file copy endpoint
 
 SYNOPSIS
-    scp -t|-f <path>
+    scp (-t | -f) [-r] [-d] [-p] <path>
 
 DESCRIPTION
     Implements legacy SCP sink and source protocol invoked automatically by sshd for scp -O transfers.
+
+OPTIONS
+    -t
+        Sink mode (receive files)
+    -f
+        Source mode (send files)
+    -r
+        Copy directories recursively
+    -d
+        Target must be a directory
+    -p
+        Preserve file modes and timestamps
 
 SEE ALSO
     ssh(1), sshd(8), sftp_server(8)

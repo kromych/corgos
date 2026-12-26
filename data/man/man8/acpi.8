@@ -1,0 +1,25 @@
+ACPI(8)                   CorgOS Manual                   ACPI(8)
+
+NAME
+    acpi - inspect ACPI firmware tables and scan DSDT/SSDT AML
+
+SYNOPSIS
+    acpi <list | info | show <SIG> [inst] | aml [SIG|all] [inst] [filter] | dump <SIG> [inst] [-o FILE] [--hex]>
+
+DESCRIPTION
+    Queries the microkernel SYS_ACPI_TABLE interface to enumerate RSDP, XSDT/RSDT, FADT, MADT, MCFG, HPET, ECDT, WDAT, BGRT, DSDT, SSDT, and FACS tables, decode platform headers, scan AML bytecode for _HID devices, OperationRegion blocks, and control methods, or dump raw binary tables.
+
+OPTIONS
+    list, -l
+        List all discovered ACPI tables with checksum status (default)
+    info, -i
+        Print decoded FADT, MADT, MCFG, HPET, ECDT, WDAT, and BGRT summaries
+    show <SIG> [inst]
+        Decode a specific ACPI table signature and optional instance index
+    aml [SIG|all] [inst] [filter]
+        Scan DSDT/SSDT AML bytecode for _HID, OperationRegion, and methods
+    dump <SIG> [inst] [-o FILE] [--hex]
+        Dump raw binary table bytes to FILE or hex+ASCII to stdout
+
+SEE ALSO
+    efivar(8), lspci(8), dmesg(8)

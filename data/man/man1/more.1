@@ -4,13 +4,13 @@ NAME
     more - view text files one screen at a time
 
 SYNOPSIS
-    more [-N] [-S] [-i] [-F] [+LINE] [file...]
+    more [-N] [-S] [-i] [-F] [-e] [+LINE] [file...]
 
 DESCRIPTION
     Displays files or standard input page by page on interactive terminals and passes raw text through when stdout is piped. Exits automatically when advancing past end-of-file.
 
 OPTIONS
-    -N
+    -N, --line-numbers
         Display 1-based line numbers
     -S
         Chop long lines instead of wrapping
@@ -18,6 +18,8 @@ OPTIONS
         Case-insensitive pattern search
     -F
         Exit immediately if the file fits on one screen
+    -e, -E
+        Exit when advancing past end-of-file
     +LINE
         Start display at line number LINE
 

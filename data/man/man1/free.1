@@ -7,19 +7,19 @@ SYNOPSIS
     free [-k | -m | -b | -h | -v]
 
 DESCRIPTION
-    Shows usable physical RAM managed by the microkernel allocator, how much
-    is currently allocated by the OS, and how much is free.
+    Shows usable, used, and free physical RAM reported by the microkernel via SYS_SYSINFO, or a detailed 7-category physical-page ownership and reclamation conservation breakdown via SYS_MEM_STATS.
 
 OPTIONS
-    -k          Display sizes in KiB (default).
-    -m          Display sizes in MiB.
-    -b          Display sizes in bytes.
-    -h          Display human-readable units.
-    -v          Display full breakdown from SYS_MEM_STATS, including UEFI
-                boot/firmware reserved RAM, per-category live page counts
-                (FrameCaps, DmaCaps, UserAnon, PageTables, KernelHeap,
-                KernelStacks, KernelOther), cumulative alloc/free counts,
-                and conservation invariants.
+    -k
+        Display memory in KiB (default)
+    -m
+        Display memory in MiB
+    -b
+        Display memory in bytes
+    -h
+        Display human-readable units
+    -v, --verbose
+        Show physical total, boot/firmware reserved, per-category page accounting, allocation/free totals, and conservation deltas
 
 SEE ALSO
-    uptime(1), btop(1), ps(1), fetch(1)
+    uptime(1), btop(1), fetch(1), ps(1)

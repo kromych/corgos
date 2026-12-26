@@ -4,10 +4,18 @@ NAME
     mount - mount filesystems onto directory mountpoints
 
 SYNOPSIS
-    mount [source target]
+    mount [-t fstype] [-o opts] [source target] | mount -u <mountpoint>
 
 DESCRIPTION
-    Auto-detects and mounts ext2/ext3/ext4 (rw), FAT32 (rw), NTFS (ro), HFS+ (ro), APFS (ro), HPFS (ro), and ISO 9660 (ro) block devices or images. Prints active mounts with no arguments.
+    Auto-detects and mounts ext2/ext3/ext4 (rw/ro), FAT32 (rw), NTFS (ro), HFS+ (ro), APFS (ro), HPFS (ro), and ISO 9660 (ro) block devices or images. Prints active mounts with no arguments.
+
+OPTIONS
+    -t fstype
+        Optional filesystem type hint
+    -o opts
+        Mount options
+    -u mountpoint
+        Unmount target mountpoint
 
 SEE ALSO
     umount(8), lsblk(8), mkfs(8)

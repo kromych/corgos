@@ -879,6 +879,238 @@ fn setup_x64_msi(_bus_va: u64, _dev: &DiscoveredPciDev, _irq_num: u32, _dest_lap
     false
 }
 
+#[cfg(target_arch = "x86_64")]
+fn read_acpi_table_by_sig(
+    tables: &[corgos_abi::acpi::AcpiTableSummary],
+    sig: &[u8; 4],
+) -> Option<Vec<u8>> {
+    let (idx, t) = tables
+        .iter()
+        .enumerate()
+        .find(|(_, e)| &e.signature == sig && e.instance == 0)?;
+    let len = (t.length as usize).min(512 * 1024);
+    let mut buf = vec![0u8; len];
+    let mut off = 0usize;
+    while off < len {
+        let chunk = (len - off).min(65536);
+        let Ok(n) = sys::acpi_read_table(CAP_PERF_READER, idx, off, &mut buf[off..off + chunk])
+        else {
+            return None;
+        };
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    buf.truncate(off);
+    Some(buf)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ec_wait_ibf_clear(cmd_cap: CapId) -> bool {
+    for _ in 0..50 {
+        if (sys::ioport_in(cmd_cap, 0, 1) & 0x02) == 0 {
+            return true;
+        }
+        sys::thread_sleep_ns(1_000_000);
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ec_wait_obf_set(cmd_cap: CapId) -> bool {
+    for _ in 0..50 {
+        if (sys::ioport_in(cmd_cap, 0, 1) & 0x01) != 0 {
+            return true;
+        }
+        sys::thread_sleep_ns(1_000_000);
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ec_read_byte(cmd_cap: CapId, data_cap: CapId, offset: u8) -> Option<u8> {
+    if !ec_wait_ibf_clear(cmd_cap) {
+        return None;
+    }
+    sys::ioport_out(cmd_cap, 0, 1, 0x80); // RD_EC
+    if !ec_wait_ibf_clear(cmd_cap) {
+        return None;
+    }
+    sys::ioport_out(data_cap, 0, 1, offset as u32);
+    if !ec_wait_obf_set(cmd_cap) {
+        return None;
+    }
+    Some(sys::ioport_in(data_cap, 0, 1) as u8)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ec_write_byte(cmd_cap: CapId, data_cap: CapId, offset: u8, val: u8) -> bool {
+    if !ec_wait_ibf_clear(cmd_cap) {
+        return false;
+    }
+    sys::ioport_out(cmd_cap, 0, 1, 0x81); // WR_EC
+    if !ec_wait_ibf_clear(cmd_cap) {
+        return false;
+    }
+    sys::ioport_out(data_cap, 0, 1, offset as u32);
+    if !ec_wait_ibf_clear(cmd_cap) {
+        return false;
+    }
+    sys::ioport_out(data_cap, 0, 1, val as u32);
+    ec_wait_ibf_clear(cmd_cap)
+}
+
+/// Enable ACPI mode via FADT `SMI_CMD` (`SCI_EN`) and initialize any ACPI Embedded Controller
+/// (`ECDT` or DSDT `PNP0C09`) using scoped temporary `IoPort` capabilities.
+///
+/// Clears firmware keyboard-disable EC fields (such as GPD MicroPC `ECF2.KBCD` cleared by
+/// ACPI `BAT0._BIF`) and drains queued `SCI_EVT` EC queries without busy-waiting.
+#[cfg(target_arch = "x86_64")]
+fn init_acpi_and_ec() {
+    use corgos_abi::acpi::{
+        discover_dsdt_ec, parse_ecdt_table, parse_fadt_detail, AcpiTableSummary, MAX_ACPI_TABLES,
+    };
+
+    let mut tables = vec![AcpiTableSummary::default(); MAX_ACPI_TABLES];
+    let Ok(cnt) = sys::acpi_list_tables(CAP_PERF_READER, &mut tables) else {
+        return;
+    };
+    tables.truncate(cnt.min(MAX_ACPI_TABLES));
+
+    // 1. Transition chipset from legacy/SMI mode into ACPI mode if `PM1a_CNT.SCI_EN == 0`.
+    if let Some(facp) = read_acpi_table_by_sig(&tables, b"FACP") {
+        if let Some(fadt) = parse_fadt_detail(&facp) {
+            if fadt.smi_cmd != 0
+                && fadt.smi_cmd <= u16::MAX as u32
+                && fadt.acpi_enable != 0
+                && fadt.pm1a_cnt_blk != 0
+                && fadt.pm1a_cnt_blk <= (u16::MAX as u32) - 2
+            {
+                if let (Ok(smi_cap), Ok(pm_cap)) = (
+                    sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, fadt.smi_cmd as u64, 1),
+                    sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, fadt.pm1a_cnt_blk as u64, 2),
+                ) {
+                    let before = sys::ioport_in(pm_cap, 0, 2) as u16;
+                    if (before & 1) == 0 {
+                        sys::ioport_out(smi_cap, 0, 1, fadt.acpi_enable as u32);
+                        let mut after = before;
+                        for _ in 0..20 {
+                            sys::thread_sleep_ns(5_000_000);
+                            after = sys::ioport_in(pm_cap, 0, 2) as u16;
+                            if (after & 1) != 0 {
+                                break;
+                            }
+                        }
+                        uprintln!(
+                            "[init] ACPI mode transition: SMI_CMD={:#x}<-{:#x} PM1a_CNT({:#x}) {:#06x}->{:#06x}",
+                            fadt.smi_cmd,
+                            fadt.acpi_enable,
+                            fadt.pm1a_cnt_blk,
+                            before,
+                            after
+                        );
+                    }
+                    let _ = sys::cap_delete(smi_cap);
+                    let _ = sys::cap_delete(pm_cap);
+                }
+            }
+        }
+    }
+
+    // 2. Discover ACPI Embedded Controller (`ECDT` or DSDT `PNP0C09`).
+    let mut ec_ports: Option<(u16, u16)> = None;
+    let mut kbcd_off: Option<u8> = None;
+    let mut ecwr_off: Option<u8> = None;
+
+    if let Some(ecdt_raw) = read_acpi_table_by_sig(&tables, b"ECDT") {
+        if let Some(ecdt) = parse_ecdt_table(&ecdt_raw) {
+            if ecdt.ec_data_space == 1
+                && ecdt.ec_control_space == 1
+                && ecdt.ec_data_addr <= u16::MAX as u64
+                && ecdt.ec_control_addr <= u16::MAX as u64
+            {
+                ec_ports = Some((ecdt.ec_data_addr as u16, ecdt.ec_control_addr as u16));
+            }
+        }
+    }
+    if let Some(dsdt_raw) = read_acpi_table_by_sig(&tables, b"DSDT") {
+        if let Some(ec) = discover_dsdt_ec(&dsdt_raw) {
+            if ec_ports.is_none() {
+                ec_ports = Some((ec.data_port, ec.cmd_port));
+            }
+            kbcd_off = ec.kbcd_offset;
+            ecwr_off = ec.ecwr_offset;
+        }
+    }
+
+    let Some((data_port, cmd_port)) = ec_ports else {
+        return;
+    };
+    let (Ok(data_cap), Ok(cmd_cap)) = (
+        sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, data_port as u64, 1),
+        sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, cmd_port as u64, 1),
+    ) else {
+        return;
+    };
+
+    let sts0 = sys::ioport_in(cmd_cap, 0, 1) as u8;
+    if sts0 != 0xFF {
+        // Drain stale OBF bytes and queued SCI_EVT notifications so EC transactions succeed.
+        for _ in 0..16 {
+            if (sys::ioport_in(cmd_cap, 0, 1) & 0x01) == 0 {
+                break;
+            }
+            let _ = sys::ioport_in(data_cap, 0, 1);
+        }
+        let mut drained_q = 0u32;
+        for _ in 0..16 {
+            if (sys::ioport_in(cmd_cap, 0, 1) & 0x20) == 0 {
+                break;
+            }
+            if !ec_wait_ibf_clear(cmd_cap) {
+                break;
+            }
+            sys::ioport_out(cmd_cap, 0, 1, 0x84); // QR_EC
+            if !ec_wait_obf_set(cmd_cap) {
+                break;
+            }
+            let _q = sys::ioport_in(data_cap, 0, 1);
+            drained_q += 1;
+        }
+
+        let ecwr_val = ecwr_off.and_then(|o| ec_read_byte(cmd_cap, data_cap, o));
+        if let Some(off) = kbcd_off {
+            let old_val = ec_read_byte(cmd_cap, data_cap, off);
+            let wrote = ec_write_byte(cmd_cap, data_cap, off, 0x00);
+            let new_val = ec_read_byte(cmd_cap, data_cap, off);
+            uprintln!(
+                "[init] ACPI EC ({:#x}/{:#x}) sts={:#04x} q_drained={} ECWR={:?} KBCD[{:#x}] {:?} -> {:?} (wr={})",
+                data_port,
+                cmd_port,
+                sts0,
+                drained_q,
+                ecwr_val,
+                off,
+                old_val,
+                new_val,
+                wrote
+            );
+        } else {
+            uprintln!(
+                "[init] ACPI EC ({:#x}/{:#x}) online (sts={:#04x}, q_drained={})",
+                data_port,
+                cmd_port,
+                sts0,
+                drained_q
+            );
+        }
+    }
+
+    let _ = sys::cap_delete(data_cap);
+    let _ = sys::cap_delete(cmd_cap);
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(initrd_va: u64) -> ! {
@@ -897,6 +1129,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // SAFETY: Kernel mapped the read-only initrd image at `initrd_va` with length `info.initrd_size`.
     let initrd =
         unsafe { core::slice::from_raw_parts(initrd_va as *const u8, info.initrd_size as usize) };
+    #[cfg(target_arch = "x86_64")]
+    init_acpi_and_ec();
     let hw = discover_hardware(&info);
 
     // Allocate persistent service IPC endpoints owned by `/init` so restarted daemons

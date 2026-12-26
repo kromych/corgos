@@ -9,6 +9,7 @@ mod boot_user;
 mod cap;
 mod console;
 mod crash;
+mod efi_rt;
 mod fbcon;
 mod gdb;
 mod ipc;
@@ -138,6 +139,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     );
 
     *BOOT_INFO_COPY.lock() = Some(boot_info);
+    efi_rt::init(&boot_info);
     crash::init(&boot_info);
 
     // 1. Initialize upper-half page tables & purge bootloader lower-half trampoline.

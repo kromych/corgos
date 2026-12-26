@@ -4,10 +4,16 @@ NAME
     hostname - display or set system hostname
 
 SYNOPSIS
-    hostname [new_name]
+    hostname [-f | -i | -I] [new_name]
 
 DESCRIPTION
-    Prints the active hostname or updates /etc/hostname and mDNS/DHCP identity (root only).
+    Prints the active hostname, FQDN, or interface IP addresses, or updates /etc/hostname and mDNS/DHCP identity (root only).
+
+OPTIONS
+    -f, --fqdn
+        Print mDNS fully qualified domain name (<host>.local)
+    -i, -I, --ip-address
+        Print active interface IPv4 address(es)
 
 SEE ALSO
     sysctl(8), ip(8), ddns(8)

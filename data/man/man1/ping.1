@@ -4,7 +4,7 @@ NAME
     ping - send ICMPv4 echo requests
 
 SYNOPSIS
-    ping [-c count] <host|ip>
+    ping [-c count] [-i interval_ms] <host|ip>
 
 DESCRIPTION
     Resolves host via DNS/mDNS and sends ICMP echo probes through netd, reporting round-trip latency.
@@ -12,6 +12,8 @@ DESCRIPTION
 OPTIONS
     -c count
         Number of echo requests to send
+    -i interval_ms
+        Delay between probes in milliseconds
 
 SEE ALSO
     ip(8), netstat(1)

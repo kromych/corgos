@@ -4,10 +4,18 @@ NAME
     du - estimate directory disk usage
 
 SYNOPSIS
-    du [path...]
+    du [-a] [-s] [-h] [path...]
 
 DESCRIPTION
     Reports recursive byte usage under each path via vfsd.
+
+OPTIONS
+    -a
+        Include individual files as well as directories
+    -s
+        Display only a summary total for each argument
+    -h, --human-readable
+        Print sizes in human-readable units
 
 SEE ALSO
     tree(1), ls(1), lsblk(8)

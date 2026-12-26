@@ -4,10 +4,18 @@ NAME
     bark - console MP3 music player
 
 SYNOPSIS
-    bark [file.mp3 | --list]
+    bark [-l | --list] [--play-sec N] [--bench] [file.mp3 | dir ...]
 
 DESCRIPTION
     Decodes and plays bundled or user-supplied MP3 audio tracks through audiod without busy-waiting.
+
+OPTIONS
+    -l, --list
+        List available tracks without playing
+    --play-sec N
+        Play at most N seconds per track
+    --bench
+        Decode track without audio output and report throughput
 
 SEE ALSO
     volume(1), desktop(1)

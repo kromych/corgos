@@ -869,6 +869,188 @@ fn sys_mem_stats(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
     copy_struct_to_user(aspace_id, out_va, &stats).map(|()| 0)
 }
 
+fn require_firmware_read_cap(auth_cap: CapId) -> Result<(), SysError> {
+    sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
+        .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::READ))
+        .map(|_| ())
+}
+
+fn require_firmware_ctrl_cap(auth_cap: CapId) -> Result<(), SysError> {
+    sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::CONTROL)
+        .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL))
+        .map(|_| ())
+}
+
+fn sys_acpi_table(
+    aspace_id: u64,
+    auth_cap: CapId,
+    op: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Result<u64, SysError> {
+    require_firmware_read_cap(auth_cap)?;
+    let rsdp = crate::boot_info_snapshot().rsdp_phys;
+    if rsdp == 0 {
+        return Err(SysError::NotFound);
+    }
+    let mut entries =
+        alloc::vec![corgos_abi::acpi::AcpiTableSummary::default(); corgos_abi::acpi::MAX_ACPI_TABLES];
+    // SAFETY: `rsdp` was validated by `boot_loader` and all ACPI physical tables lie within HHDM.
+    let count = unsafe {
+        corgos_abi::acpi::enumerate_tables(
+            rsdp,
+            |p| corgos_abi::vm::phys_to_hhdm(p) as *const u8,
+            &mut entries,
+        )
+    };
+    match op {
+        corgos_abi::acpi::ACPI_OP_LIST => {
+            let out_va = a1;
+            let max_items = (a2 as usize).min(count);
+            if out_va != 0 && max_items > 0 {
+                let byte_len =
+                    max_items * core::mem::size_of::<corgos_abi::acpi::AcpiTableSummary>();
+                // SAFETY: `AcpiTableSummary` is `#[repr(C)]` POD with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(entries.as_ptr() as *const u8, byte_len)
+                };
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, out_va, bytes))?;
+            }
+            Ok(count as u64)
+        }
+        corgos_abi::acpi::ACPI_OP_READ => {
+            let idx = a1 as usize;
+            let offset = a2 as usize;
+            let out_va = a3;
+            let req_len = (a4 as usize).min(65536);
+            if idx >= count {
+                return Err(SysError::NotFound);
+            }
+            let entry = entries[idx];
+            let tbl_len = entry.length as usize;
+            if offset >= tbl_len || req_len == 0 {
+                return Ok(0);
+            }
+            let take = (tbl_len - offset).min(req_len);
+            if entry.phys_addr.saturating_add(tbl_len as u64) > corgos_abi::vm::MAX_PHYS_MEMORY {
+                return Err(SysError::Fault);
+            }
+            // SAFETY: `entry.phys_addr..entry.phys_addr + tbl_len` is a validated ACPI table mapped in HHDM.
+            let src = unsafe {
+                core::slice::from_raw_parts(
+                    (corgos_abi::vm::phys_to_hhdm(entry.phys_addr) as *const u8).add(offset),
+                    take,
+                )
+            };
+            sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, out_va, src))?;
+            Ok(take as u64)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
+fn sys_efi_var(aspace_id: u64, auth_cap: CapId, op: u64, req_va: u64) -> Result<u64, SysError> {
+    use corgos_abi::efi::*;
+    match op {
+        EFI_VAR_OP_GET => {
+            require_firmware_read_cap(auth_cap)?;
+            let mut req: EfiVarReq = copy_struct_from_user(aspace_id, req_va)?;
+            let nlen = req.name_len as usize;
+            if nlen == 0 || nlen > EFI_VAR_MAX_NAME_BYTES || req.name_va == 0 {
+                return Err(SysError::InvalidArg);
+            }
+            let mut name_buf = alloc::vec![0u8; nlen];
+            sched::with_aspace(aspace_id, |pa| {
+                copy_from_user(&pa.aspace, req.name_va, &mut name_buf)
+            })?;
+            let max_out = (req.data_cap as usize).min(EFI_VAR_MAX_DATA_BYTES);
+            let (status, attrs, reported_len, data) =
+                crate::efi_rt::get_variable(&name_buf, &req.guid, max_out);
+            req.efi_status = status;
+            req.attributes = attrs;
+            req.data_len = reported_len as u32;
+            if status == EFI_SUCCESS && !data.is_empty() && req.data_va != 0 {
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, req.data_va, &data))?;
+            }
+            copy_struct_to_user(aspace_id, req_va, &req)?;
+            Ok(0)
+        }
+        EFI_VAR_OP_NEXT => {
+            require_firmware_read_cap(auth_cap)?;
+            let mut req: EfiVarReq = copy_struct_from_user(aspace_id, req_va)?;
+            let nlen = req.name_len as usize;
+            if nlen > EFI_VAR_MAX_NAME_BYTES || req.name_va == 0 || req.name_cap == 0 {
+                return Err(SysError::InvalidArg);
+            }
+            let mut cur_name = alloc::vec![0u8; nlen];
+            if nlen > 0 {
+                sched::with_aspace(aspace_id, |pa| {
+                    copy_from_user(&pa.aspace, req.name_va, &mut cur_name)
+                })?;
+            }
+            let (status, next_name, next_guid) =
+                crate::efi_rt::get_next_variable_name(&cur_name, &req.guid);
+            req.efi_status = status;
+            if status == EFI_SUCCESS {
+                req.guid = next_guid;
+                req.name_len = next_name.len() as u32;
+                if next_name.len() > req.name_cap as usize {
+                    req.efi_status = EFI_BUFFER_TOO_SMALL;
+                } else if !next_name.is_empty() {
+                    sched::with_aspace(aspace_id, |pa| {
+                        copy_to_user(&pa.aspace, req.name_va, &next_name)
+                    })?;
+                }
+            }
+            copy_struct_to_user(aspace_id, req_va, &req)?;
+            Ok(0)
+        }
+        EFI_VAR_OP_SET => {
+            require_firmware_ctrl_cap(auth_cap)?;
+            let mut req: EfiVarReq = copy_struct_from_user(aspace_id, req_va)?;
+            let nlen = req.name_len as usize;
+            let dlen = req.data_len as usize;
+            if nlen == 0
+                || nlen > EFI_VAR_MAX_NAME_BYTES
+                || req.name_va == 0
+                || dlen > EFI_VAR_MAX_DATA_BYTES
+                || (dlen > 0 && req.data_va == 0)
+            {
+                return Err(SysError::InvalidArg);
+            }
+            let mut name_buf = alloc::vec![0u8; nlen];
+            sched::with_aspace(aspace_id, |pa| {
+                copy_from_user(&pa.aspace, req.name_va, &mut name_buf)
+            })?;
+            let mut data_buf = alloc::vec![0u8; dlen];
+            if dlen > 0 {
+                sched::with_aspace(aspace_id, |pa| {
+                    copy_from_user(&pa.aspace, req.data_va, &mut data_buf)
+                })?;
+            }
+            req.efi_status =
+                crate::efi_rt::set_variable(&name_buf, &req.guid, req.attributes, &data_buf);
+            copy_struct_to_user(aspace_id, req_va, &req)?;
+            Ok(0)
+        }
+        EFI_VAR_OP_QUERY_INFO => {
+            require_firmware_read_cap(auth_cap)?;
+            let req: EfiVarStorageInfo = copy_struct_from_user(aspace_id, req_va)?;
+            let attrs = if req.attributes == 0 {
+                EFI_VARIABLE_DEFAULT_NV_BS_RT
+            } else {
+                req.attributes
+            };
+            let info = crate::efi_rt::query_variable_info(attrs);
+            copy_struct_to_user(aspace_id, req_va, &info)?;
+            Ok(0)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
 /// Atomically clone the calling AddressSpace and CSpace at the current syscall TrapFrame,
 /// optionally replace `replace_slot` with `replace_cap` in the child CSpace, optionally
 /// return a parent-side child `AddressSpace` capability at `out_aspace_va`, and spawn the child.
@@ -1459,6 +1641,8 @@ pub fn dispatch(
         SYS_CRASH_LOG => sys_crash_log(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
         SYS_ASPACE_INSPECT => sys_aspace_inspect(aspace_id, a0 as CapId, a1, a2, a3),
         SYS_MEM_STATS => sys_mem_stats(aspace_id, a0),
+        SYS_ACPI_TABLE => sys_acpi_table(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
+        SYS_EFI_VAR => sys_efi_var(aspace_id, a0 as CapId, a1, a2),
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];

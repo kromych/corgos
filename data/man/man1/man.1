@@ -4,16 +4,18 @@ NAME
     man - display manual pages
 
 SYNOPSIS
-    man [section] <name> | man -k <keyword> | man --list
+    man [-a] [section] <name> | man -k <keyword> | man --list
 
 DESCRIPTION
     Displays documentation pages from /usr/share/man/man{1,5,8}/. Uses an interactive pager on TTY output and writes plain text when piped.
 
 OPTIONS
+    -a
+        Display all matching pages across sections
     -k keyword
         Search page names and summaries
     --list
         List all installed manual pages
 
 SEE ALSO
-    sh(1), find(1)
+    sh(1), more(1), less(1), find(1)

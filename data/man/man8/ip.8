@@ -4,10 +4,10 @@ NAME
     ip - inspect or configure network interfaces and routes
 
 SYNOPSIS
-    ip [addr|route|fwd|up|down] ...
+    ip [addr [add <dev> <ip>/<len> [gw <ip>]] | link | route [show|add|del] | neigh [show|add] | forward [status|on|off|reset]]
 
 DESCRIPTION
-    Displays IPv4 interface status, routing tables, and forwarding state, or updates interface configuration (root only).
+    Displays IPv4 interface status, neighbor cache, routing tables, and forwarding state, or updates interface and forwarding configuration (root only).
 
 SEE ALSO
     netstat(1), ping(1), tcpdump(8), ddns(8)

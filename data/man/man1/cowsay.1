@@ -4,10 +4,24 @@ NAME
     cowsay - render text inside a speech bubble
 
 SYNOPSIS
-    cowsay <message...>
+    cowsay [-f cow|corgi|tux|small] [-e eyes] [-T tongue] [-W width] [-n] [-l] [message...]
 
 DESCRIPTION
-    Draws an ASCII speech bubble above a Cardigan Corgi figure.
+    Draws an ASCII speech bubble above a Cardigan Corgi or alternate figure. Reads stdin when no message argument is supplied.
+
+OPTIONS
+    -f figure
+        Select art template: corgi (default), cow, tux, or small
+    -e eyes
+        Custom two-character eye string
+    -T tongue
+        Custom two-character tongue string
+    -W width
+        Wrap message text at column width
+    -n
+        Preserve input line breaks without wrapping
+    -l
+        List available figure templates
 
 SEE ALSO
     fetch(1)

@@ -4,18 +4,32 @@ NAME
     tcpdump - capture live network packets to terminal or pcap file
 
 SYNOPSIS
-    tcpdump [-i iface] [-c count] [-w file.pcap] [proto]
+    tcpdump [-i iface|any] [-c count] [-t secs] [-s snaplen] [-w file.pcap] [-r file.pcap] [-e] [-q] [-n] [-x|-X] [filter]
 
 DESCRIPTION
-    Captures Ethernet/IPv4/TCP/UDP/ICMP frames from netd via lock-free shared-memory ring (root only).
+    Captures Ethernet/IPv4/TCP/UDP/ICMP frames from netd via a shared-memory ring or reads libpcap files offline (live capture requires root).
 
 OPTIONS
     -i iface
         Interface name or any
     -c count
         Stop after count packets
+    -t secs
+        Stop after secs seconds
+    -s snaplen
+        Capture byte limit per packet
     -w file.pcap
         Write standard libpcap file
+    -r file.pcap
+        Read and decode packets from a pcap file
+    -e
+        Print link-level Ethernet headers
+    -q
+        Quiet single-line protocol summary
+    -n
+        Do not resolve addresses or ports
+    -x, -X
+        Print packet payload in hex (-x) or hex+ASCII (-X)
 
 SEE ALSO
     ip(8), netstat(1), xxd(1)

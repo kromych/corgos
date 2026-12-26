@@ -942,6 +942,18 @@ fn test_users_permissions_and_sysctl() {
             posix::set_user_limits(alice_uid, &corgos_abi::perm::UserResourceLimits::unlimited()),
             Err(-EPERM)
         );
+        // Non-root must not be able to write UEFI NVRAM variables (lacks CapRights::CONTROL).
+        assert!(
+            sys::efi_var_set(
+                CAP_PERF_READER,
+                b"CorgosUnprivTest",
+                &corgos_abi::efi::CORGOS_VENDOR_GUID,
+                corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+                b"no"
+            )
+            .is_err(),
+            "non-root process must be denied SYS_EFI_VAR(SET)"
+        );
         posix::exit(0);
     }
 
@@ -1020,8 +1032,89 @@ fn test_users_permissions_and_sysctl() {
     let (_, jst) = posix::waitpid(jchild, 0).expect("waitpid jail_bob");
     assert_eq!(jst, 0, "jail-home confinement child failed (status={jst})");
 
+    // 6. Verify ACPI table inspection (`SYS_ACPI_TABLE` + `/proc/acpi`) and UEFI NVRAM (`SYS_EFI_VAR` + `/proc/efi`).
+    let mut acpi_tbls =
+        alloc::vec![corgos_abi::acpi::AcpiTableSummary::default(); corgos_abi::acpi::MAX_ACPI_TABLES];
+    let acpi_cnt = sys::acpi_list_tables(CAP_PERF_READER, &mut acpi_tbls).expect("acpi_list_tables");
+    assert!(acpi_cnt >= 3, "expected RSDP/XSDT/FACP in ACPI tables, got {acpi_cnt}");
+    assert_eq!(&acpi_tbls[0].signature, b"RSDP");
+    let mut rsdp_head = [0u8; 8];
+    let nread = sys::acpi_read_table(CAP_PERF_READER, 0, 0, &mut rsdp_head).expect("read RSDP");
+    assert_eq!(nread, 8);
+    assert_eq!(&rsdp_head, b"RSD PTR ");
+    assert!(sys::acpi_read_table(CAP_PERF_READER, 999, 0, &mut rsdp_head).is_err());
+
+    let pfd = posix::open("/proc/acpi", O_RDONLY, 0);
+    assert!(pfd >= 0, "/proc/acpi must be readable");
+    let mut pbuf = [0u8; 512];
+    let pn = posix::read(pfd, &mut pbuf);
+    posix::close(pfd);
+    assert!(pn > 0);
+    let ptxt = core::str::from_utf8(&pbuf[..pn as usize]).unwrap_or("");
+    assert!(ptxt.contains("RSDP") && ptxt.contains("FACP"));
+
+    let efd = posix::open("/proc/efi", O_RDONLY, 0);
+    assert!(efd >= 0, "/proc/efi must be readable");
+    let en = posix::read(efd, &mut pbuf);
+    posix::close(efd);
+    assert!(en > 0);
+
+    let qinfo = sys::efi_var_query_info(
+        CAP_PERF_READER,
+        corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+    )
+    .expect("efi_var_query_info");
+    if qinfo.supported != 0 {
+        let mut nbuf = [0u8; 256];
+        let mut guid = [0u8; 16];
+        let (st, nlen) = sys::efi_var_next(CAP_PERF_READER, &mut nbuf, 0, &mut guid).expect("efi_var_next");
+        assert_eq!(st, corgos_abi::efi::EFI_SUCCESS);
+        assert!(nlen > 0);
+
+        let payload = b"corgos-rt-ok";
+        let set_st = sys::efi_var_set(
+            CAP_PERF_READER,
+            b"CorgosSelfTest",
+            &corgos_abi::efi::CORGOS_VENDOR_GUID,
+            corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+            payload,
+        )
+        .expect("efi_var_set");
+        assert_eq!(set_st, corgos_abi::efi::EFI_SUCCESS);
+
+        let mut got = [0u8; 64];
+        let (gst, gattrs, glen) = sys::efi_var_get(
+            CAP_PERF_READER,
+            b"CorgosSelfTest",
+            &corgos_abi::efi::CORGOS_VENDOR_GUID,
+            &mut got,
+        )
+        .expect("efi_var_get");
+        assert_eq!(gst, corgos_abi::efi::EFI_SUCCESS);
+        assert_eq!(gattrs & corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT, corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT);
+        assert_eq!(&got[..glen], payload);
+
+        let del_st = sys::efi_var_set(
+            CAP_PERF_READER,
+            b"CorgosSelfTest",
+            &corgos_abi::efi::CORGOS_VENDOR_GUID,
+            0,
+            &[],
+        )
+        .expect("efi_var_delete");
+        assert_eq!(del_st, corgos_abi::efi::EFI_SUCCESS);
+        let (gst2, _, _) = sys::efi_var_get(
+            CAP_PERF_READER,
+            b"CorgosSelfTest",
+            &corgos_abi::efi::CORGOS_VENDOR_GUID,
+            &mut got,
+        )
+        .expect("efi_var_get after delete");
+        assert_eq!(gst2, corgos_abi::efi::EFI_NOT_FOUND);
+    }
+
     let _ = posix::unlink("/tmp/root_sticky_test");
-    pprintln!("[TEST 9/9 PASS] Multi-user DAC permissions, sticky /tmp, PBKDF2 auth, capability downgrade, per-user limits, jail-home confinement, PKI, and sysctl verified");
+    pprintln!("[TEST 9/9 PASS] Multi-user DAC permissions, sticky /tmp, PBKDF2 auth, capability downgrade, per-user limits, jail-home confinement, PKI, sysctl, ACPI, and UEFI NVRAM verified");
 }
 
 #[no_mangle]

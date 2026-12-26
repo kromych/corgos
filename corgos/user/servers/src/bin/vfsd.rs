@@ -1233,6 +1233,73 @@ impl VfsState {
                     if self.root_on_ramdisk { 1 } else { 0 }
                 ))
             }
+            "acpi" => {
+                let mut tables =
+                    alloc::vec![corgos_abi::acpi::AcpiTableSummary::default(); corgos_abi::acpi::MAX_ACPI_TABLES];
+                let count = sys::acpi_list_tables(CAP_PERF_READER, &mut tables).ok()?;
+                let n = count.min(tables.len());
+                let mut out = String::from(
+                    "IDX SIG  INST REV  LENGTH   PHYS               OEM    TABLE_ID CSUM\n",
+                );
+                for (i, t) in tables[..n].iter().enumerate() {
+                    let sig = core::str::from_utf8(&t.signature).unwrap_or("????");
+                    let oem = core::str::from_utf8(&t.oem_id).unwrap_or("").trim();
+                    let tid = core::str::from_utf8(&t.oem_table_id).unwrap_or("").trim();
+                    let ok = if t.checksum_ok != 0 { "ok" } else { "bad" };
+                    out.push_str(&format!(
+                        "{:<3} {:<4} {:<4} {:<4} {:<8} {:#018x} {:<6} {:<8} {ok}\n",
+                        i, sig, t.instance, t.revision, t.length, t.phys_addr, oem, tid
+                    ));
+                }
+                Some(out)
+            }
+            "efi" => {
+                use corgos_abi::efi::*;
+                let mut out = String::new();
+                if let Ok(info) = sys::efi_var_query_info(CAP_PERF_READER, EFI_VARIABLE_DEFAULT_NV_BS_RT) {
+                    if info.supported != 0 {
+                        out.push_str(&format!(
+                            "nvram_max_bytes: {}\nnvram_remaining_bytes: {}\nnvram_max_var_bytes: {}\n",
+                            info.max_storage_bytes,
+                            info.remaining_storage_bytes,
+                            info.max_variable_bytes
+                        ));
+                    } else {
+                        out.push_str("nvram_runtime: unavailable\n");
+                    }
+                }
+                let mut name_buf = [0u8; 256];
+                let mut cur_len = 0usize;
+                let mut guid = [0u8; 16];
+                let mut count = 0usize;
+                let mut val_buf = alloc::vec![0u8; EFI_VAR_MAX_DATA_BYTES];
+                while count < 256 {
+                    let Ok((st, next_len)) =
+                        sys::efi_var_next(CAP_PERF_READER, &mut name_buf, cur_len, &mut guid)
+                    else {
+                        break;
+                    };
+                    if st != EFI_SUCCESS || next_len == 0 {
+                        break;
+                    }
+                    cur_len = next_len;
+                    count += 1;
+                    let name = core::str::from_utf8(&name_buf[..next_len]).unwrap_or("?");
+                    let g_fmt = format_guid(&guid);
+                    let g_str = core::str::from_utf8(&g_fmt).unwrap_or("?");
+                    let (attrs, size) = match sys::efi_var_get(
+                        CAP_PERF_READER,
+                        &name_buf[..next_len],
+                        &guid,
+                        &mut val_buf,
+                    ) {
+                        Ok((_, a, sz)) => (a, sz),
+                        Err(_) => (0, 0),
+                    };
+                    out.push_str(&format!("{name}-{g_str} attrs={attrs:#x} size={size}\n"));
+                }
+                Some(out)
+            }
             "blk" => {
                 let mut out = String::new();
                 let root_on_primary =
@@ -2094,7 +2161,7 @@ impl VfsState {
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
                         "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
-                        "iostat", "blk", "dmesg", "uefi",
+                        "iostat", "blk", "dmesg", "uefi", "acpi", "efi",
                     ];
                     if self.has_nvme_blk {
                         names.push("nvme");

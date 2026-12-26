@@ -1061,16 +1061,12 @@ fn main() -> Status {
     .expect("Failed to allocate page table pool")
     .as_ptr() as u64;
 
-    let efi_scratch_phys = if cfg!(target_arch = "x86_64") {
-        boot::allocate_pages(
-            AllocateType::MaxAddress(0xFFFF_FFFF),
-            MemoryType::LOADER_DATA,
-            2,
-        )
-        .map_or(0, |p| p.as_ptr() as u64)
-    } else {
-        0
-    };
+    let efi_scratch_phys = boot::allocate_pages(
+        AllocateType::MaxAddress(0xFFFF_FFFF),
+        MemoryType::LOADER_DATA,
+        2,
+    )
+    .map_or(0, |p| p.as_ptr() as u64);
     let efi_rt_services_phys = uefi::table::system_table_raw().map_or(0u64, |st| {
         // SAFETY: `system_table_raw` returns the valid UEFI System Table pointer before `ExitBootServices`.
         unsafe { (*st.as_ptr()).runtime_services as u64 }

@@ -4,14 +4,18 @@ NAME
     dmesg - display or clear kernel message ring
 
 SYNOPSIS
-    dmesg [-c]
+    dmesg [-n LINES] [-c] [-C]
 
 DESCRIPTION
-    Reads kernel boot and runtime log entries from the in-memory log ring (requires root / CONTROL capability).
+    Reads kernel boot and runtime log entries from the in-memory log ring. Clearing the ring requires host root (CAP_PERF_READER CONTROL right).
 
 OPTIONS
+    -n LINES
+        Print only the trailing LINES lines
     -c
-        Clear ring after printing
+        Print the ring buffer and then clear it
+    -C
+        Clear the ring buffer without printing
 
 SEE ALSO
-    lsblk(8), lspci(8), lsusb(8)
+    lsblk(8), lspci(8), lsusb(8), acpi(8)

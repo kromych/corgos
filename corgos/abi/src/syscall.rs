@@ -62,6 +62,8 @@ pub const SYS_ASPACE_WATCH: u64 = 73;
 pub const SYS_CRASH_LOG: u64 = 74;
 pub const SYS_ASPACE_INSPECT: u64 = 75;
 pub const SYS_MEM_STATS: u64 = 76;
+pub const SYS_ACPI_TABLE: u64 = 77;
+pub const SYS_EFI_VAR: u64 = 78;
 
 pub const INSPECT_OP_FAULT_REGS: u64 = 0;
 pub const INSPECT_OP_VM_REGIONS: u64 = 1;

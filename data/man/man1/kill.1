@@ -1,17 +1,21 @@
 KILL(1)                   CorgOS Manual                   KILL(1)
 
 NAME
-    kill - send a signal to a process
+    kill - send a signal to processes or a jail
 
 SYNOPSIS
-    kill [-SIG] <pid>...
+    kill [-s SIG | -SIG] <pid>... | kill -j <jail> [-s SIG] | kill -l
 
 DESCRIPTION
-    Delivers a POSIX signal to each target PID. Non-root callers may only signal processes owned by the same UID.
+    Delivers a POSIX signal to each target PID or terminates all processes inside a named jail. Non-root callers may only signal processes owned by the same UID.
 
 OPTIONS
-    -SIG
+    -s SIG, --signal SIG, -SIG
         Signal name or number (default TERM; e.g. -9, -KILL, -INT, -STOP, -CONT)
+    -j, --jail <name|id>
+        Signal all processes in the specified jail (root only)
+    -l, --list
+        List supported signal names and numbers
 
 SEE ALSO
-    ps(1), btop(1)
+    ps(1), jail(8), btop(1)

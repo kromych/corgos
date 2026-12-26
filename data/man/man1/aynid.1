@@ -4,10 +4,26 @@ NAME
     aynid - Doom game engine port (AllYouNeedIsDoom)
 
 SYNOPSIS
-    aynid [iwad_path]
+    aynid [--bench [N]] [--screenshot PATH] [-classic] [-render-scale 1|2|4] [-art-scale 1|2|4|8] [-iwad FILE] [-nosound]
 
 DESCRIPTION
-    Runs Doom on the framebuffer or terminal with Intel HDA audio and full keyboard controls.
+    Runs Doom on the framebuffer or terminal with Intel HDA audio and full keyboard/mouse controls.
+
+OPTIONS
+    --bench [N]
+        Run N timed frames and report FPS
+    --screenshot PATH
+        Capture rendered frame to PATH
+    -classic
+        Use classic software palette rendering
+    -render-scale N
+        Framebuffer resolution scale factor (1, 2, or 4)
+    -art-scale N
+        Sprite/texture upscaling factor (1, 2, 4, or 8)
+    -iwad FILE
+        Explicit path to Doom IWAD file
+    -nosound
+        Disable audio playback
 
 SEE ALSO
     volume(1), minesweeper(1), tetris(1), loderunner(1)

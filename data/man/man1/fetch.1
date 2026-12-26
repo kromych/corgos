@@ -4,10 +4,14 @@ NAME
     fetch - display system summary with Cardigan Corgi artwork
 
 SYNOPSIS
-    fetch
+    fetch [--plain | --no-color]
 
 DESCRIPTION
-    Prints kernel ISA, CPU count, display mode, memory, disks, network, and uptime alongside ASCII art.
+    Prints kernel ISA, CPU count, display mode, usable and firmware-reserved memory, disks, network, and uptime alongside ASCII art.
+
+OPTIONS
+    --plain, --no-color
+        Disable ANSI color escape sequences
 
 SEE ALSO
-    uname(1), cowsay(1), btop(1)
+    uname(1), free(1), cowsay(1), btop(1)

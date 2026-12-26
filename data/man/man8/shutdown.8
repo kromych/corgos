@@ -10,9 +10,9 @@ DESCRIPTION
     Performs an orderly teardown by signaling processes, closing active SSH and TCP connections, flushing mounted filesystems and block-device write caches, and halting or rebooting the machine (root only).
 
 OPTIONS
-    -h, -P
+    -h, -P, --halt, --poweroff
         Power off after teardown (default).
-    -r
+    -r, --reboot
         Reboot after teardown.
     -f, --force
         Skip orderly process and network teardown and act immediately.

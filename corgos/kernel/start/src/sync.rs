@@ -150,6 +150,22 @@ impl<T> CheckedIrqMutex<T> {
             core::hint::spin_loop();
         }
     }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<CheckedIrqMutexGuard<'_, T>> {
+        let saved_irq = crate::arch::irq_save_disable();
+        if let Some(g) = self.inner.try_lock() {
+            self.owner_cpu.store(current_cpu_id(), Ordering::Release);
+            Some(CheckedIrqMutexGuard {
+                owner_cpu: &self.owner_cpu,
+                guard: ManuallyDrop::new(g),
+                saved_irq,
+            })
+        } else {
+            crate::arch::irq_restore(saved_irq);
+            None
+        }
+    }
 }
 
 impl<T> Deref for CheckedIrqMutexGuard<'_, T> {

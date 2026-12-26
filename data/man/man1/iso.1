@@ -4,10 +4,16 @@ NAME
     iso - inspect, unpack, or pack ISO 9660 images
 
 SYNOPSIS
-    iso <list|unpack|pack> ...
+    iso <list <file.iso> | unpack <file.iso> <dest> | pack [--label VOLID] [--efi efi.img] <src_dir> <out.iso>>
 
 DESCRIPTION
-    Lists contents, extracts files, or builds ISO 9660 images on disk.
+    Lists contents, extracts files, or builds bootable El Torito ISO 9660 images on disk.
+
+OPTIONS
+    --label VOLID
+        Set ISO 9660 volume identifier during pack
+    --efi efi.img
+        Embed UEFI El Torito boot image during pack
 
 SEE ALSO
     mount(8), dd(1)

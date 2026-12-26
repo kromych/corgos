@@ -441,6 +441,58 @@ mod arm64 {
         ttbr1_l0
     }
 
+    /// Build a standalone 4 GiB 1:1 `TTBR0_EL1` page table for physical-mode UEFI Runtime
+    /// Services calls (`GetVariable`, `GetNextVariableName`, `SetVariable`, `QueryVariableInfo`),
+    /// mapping UEFI MMIO descriptors as `Device_nGnRnE` and RAM as executable `Normal_WB` EL1.
+    pub fn build_efi_runtime_tables(
+        pool: &mut PtPool,
+        regions: &[corgos_abi::boot::MemRegion],
+    ) -> u64 {
+        let l0 = pool.alloc_zeroed();
+        let l1 = pool.alloc_zeroed();
+        table_mut(l0)[0] = (l1 & ADDR_MASK) | DESC_TABLE;
+
+        for gb in 0..4usize {
+            let l2 = pool.alloc_zeroed();
+            table_mut(l1)[gb] = (l2 & ADDR_MASK) | DESC_TABLE;
+            let l2_tbl = table_mut(l2);
+            for (m, entry) in l2_tbl.iter_mut().enumerate() {
+                let start = ((gb as u64) << 30) | ((m as u64) << 21);
+                let end = start + (1u64 << 21);
+                let mut is_mmio = false;
+                for r in regions {
+                    if r.kind == corgos_abi::boot::MemRegionKind::Mmio as u32 && r.page_count > 0 {
+                        let rs = r.phys_start;
+                        let re = rs.saturating_add(r.page_count.saturating_mul(PAGE_SIZE as u64));
+                        if rs < end && re > start {
+                            is_mmio = true;
+                            break;
+                        }
+                    }
+                }
+                *entry = if is_mmio {
+                    (start & 0x0000_FFFF_FFE0_0000)
+                        | DESC_BLOCK
+                        | DESC_AF
+                        | ATTR_DEVICE
+                        | DESC_SH_NONE
+                        | DESC_AP_RW_EL1
+                        | DESC_PXN
+                        | DESC_UXN
+                } else {
+                    (start & 0x0000_FFFF_FFE0_0000)
+                        | DESC_BLOCK
+                        | DESC_AF
+                        | ATTR_NORMAL_WB
+                        | DESC_SH_INNER
+                        | DESC_AP_RW_EL1
+                        | DESC_UXN
+                };
+            }
+        }
+        l0
+    }
+
     /// Activate `TTBR1_EL1` upper-half tables and branch into `kernel_start`.
     ///
     /// # Safety
@@ -530,8 +582,8 @@ pub fn build_efi_runtime_tables(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = (pool, root_pt_phys, regions);
-        0
+        let _ = root_pt_phys;
+        arm64::build_efi_runtime_tables(pool, regions)
     }
 }
 

@@ -4,14 +4,24 @@ NAME
     desktop - hardware-accelerated 2D graphical desktop environment
 
 SYNOPSIS
-    desktop [--theme name]
+    desktop [--theme slate|amber|nord|forest|paper] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]
 
 DESCRIPTION
-    Starts the Wayland-style compositor client with file explorer, terminal, music player (Bark), CPU/network monitor, copy/paste, and clock.
+    Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, terminal, Bark MP3 player, CPU/network monitor, copy/paste, and clock.
 
 OPTIONS
     --theme name
-        Select visual color palette
+        Select palette: slate, amber, nord, forest, or paper
+    --smoke
+        Run non-interactive compositor smoke verification
+    --frames N
+        Exit after rendering N frames
+    --hold-ms MS
+        Hold display for MS milliseconds before exiting
+    --screenshot PATH
+        Save compositor backbuffer PNG to PATH
+    --vram-shot PATH
+        Save hardware scanout VRAM PNG to PATH
 
 SEE ALSO
     display(1), screenshot(1), bark(1)
