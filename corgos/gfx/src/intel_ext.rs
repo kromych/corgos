@@ -2174,11 +2174,17 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
             if !glk_phy_init(mmio, sink.port, delay_us) {
                 return Err("GLK DPIO PHY init timeout".to_string());
             }
-            if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                return Err("GLK DDI power well timeout".to_string());
-            }
+            // Per Intel GLK BSpec / Linux `intel_ddi_pre_enable_hdmi`, PORT_PLL must lock
+            // before requesting `DDI_IO` in `HSW_PWR_WELL_CTL2` (otherwise DDI_IO times out
+            // whenever firmware did not pre-enable the port at boot).
             if !glk_enable_port_pll(mmio, sink.port, &pll, delay_us) {
+                glk_phy_uninit(mmio, sink.port.glk_phy());
                 return Err("GLK PORT_PLL lock timeout".to_string());
+            }
+            if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
+                glk_disable_port_pll(mmio, sink.port, delay_us);
+                glk_phy_uninit(mmio, sink.port.glk_phy());
+                return Err("GLK DDI power well timeout".to_string());
             }
             glk_set_tx_signal_levels(mmio, sink.port, BXT_HDMI_DEFAULT_TX);
             glk_set_lane_latency_optim(mmio, sink.port, 4);
@@ -2190,14 +2196,8 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                 if !glk_phy_init(mmio, sink.port, delay_us) {
                     return Err("GLK DPIO PHY init timeout".to_string());
                 }
-                if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                    return Err("GLK DDI power well timeout".to_string());
-                }
             } else {
                 let _ = set_power_well(mmio, PW_IDX_MISC_IO, true, delay_us);
-                if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
-                    return Err("SKL/KBL DDI power well timeout".to_string());
-                }
             }
             // Build `(mode, rate, lanes)` attempts: first for `sink.mode`, then automatic
             // 2-lane and 1-lane mode downgrades so USB-C Pin Assignment D docks (2 DP lanes
@@ -2239,6 +2239,15 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                     errors.push(format!("PLL lock timeout @{rate}"));
                     continue;
                 }
+                if !set_power_well(mmio, sink.port.pw_ddi_idx(), true, delay_us) {
+                    if gen == IntelGen::Gen9Lp {
+                        glk_disable_port_pll(mmio, sink.port, delay_us);
+                    } else {
+                        skl_disable_dpll1(mmio, sink.port);
+                    }
+                    errors.push(format!("DDI power well timeout @{rate}"));
+                    continue;
+                }
                 match dp_train_link(mmio, gen, sink.port, rate, lanes, dpcd, delay_us) {
                     Ok(()) => {
                         trained = Some((cand_mode, rate, lanes));
@@ -2250,6 +2259,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                         let tp_reg = DP_TP_CTL_BASE + sink.port.idx() * 0x100;
                         mmio.write32(buf_reg, 0);
                         mmio.write32(tp_reg, 0);
+                        let _ = set_power_well(mmio, sink.port.pw_ddi_idx(), false, delay_us);
                         if gen == IntelGen::Gen9Lp {
                             glk_disable_port_pll(mmio, sink.port, delay_us);
                         } else {
@@ -2260,7 +2270,12 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
             }
             let (mode_ok, rate, lanes) = match trained {
                 Some(triple) => triple,
-                None => return Err(format!("DP LT failed: {}", errors.join("; "))),
+                None => {
+                    if gen == IntelGen::Gen9Lp {
+                        glk_phy_uninit(mmio, sink.port.glk_phy());
+                    }
+                    return Err(format!("DP LT failed: {}", errors.join("; ")));
+                }
             };
             (mode_ok, rate, lanes, Some(compute_dp_m_n(mode_ok.pixel_clock_khz, rate, lanes)))
         }
@@ -2348,14 +2363,13 @@ pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         delay_us(50);
     }
 
-    // 4. Disable port PLL and DDI IO power well.
+    // 4. Disable DDI IO power well before stopping port PLL (reverse of `intel_ddi_pre_enable`).
+    let _ = set_power_well(mmio, active.port.pw_ddi_idx(), false, delay_us);
     if gen == IntelGen::Gen9Lp {
         glk_disable_port_pll(mmio, active.port, delay_us);
-        let _ = set_power_well(mmio, active.port.pw_ddi_idx(), false, delay_us);
         glk_phy_uninit(mmio, active.port.glk_phy());
     } else {
         skl_disable_dpll1(mmio, active.port);
-        let _ = set_power_well(mmio, active.port.pw_ddi_idx(), false, delay_us);
     }
 
     // 5. Resume integrated panel immediately.
@@ -2382,6 +2396,7 @@ mod tests {
         trained_lanes: u8,
         dp_i2c_pos: usize,
         dp_aux_port: DdiPort,
+        require_glk_pll_for_ddi_b: bool,
     }
 
     impl MockExtHw {
@@ -2404,6 +2419,7 @@ mod tests {
                 trained_lanes: 4,
                 dp_i2c_pos: 0,
                 dp_aux_port,
+                require_glk_pll_for_ddi_b: false,
             }
         }
 
@@ -2532,13 +2548,24 @@ mod tests {
 
         fn write32(&mut self, offset: usize, val: u32) {
             if offset == HSW_PWR_WELL_CTL2 {
-                // Mirror every requested power well bit into its state bit.
+                // Mirror every requested power well bit into its state bit, enforcing real GLK
+                // hardware ordering where `DDI_IO_B` requires `PORT_PLL_B` locked first.
+                let pll_b_locked = (*self
+                    .regs32
+                    .get(&(BXT_PORT_PLL_ENABLE_A + DdiPort::B.idx() * 4))
+                    .unwrap_or(&0)
+                    & PORT_PLL_LOCK)
+                    != 0;
                 let mut st = val;
                 for idx in 0..16u32 {
                     let req = 1u32 << (idx * 2 + 1);
                     let state = 1u32 << (idx * 2);
                     if (val & req) != 0 {
-                        st |= state;
+                        if idx == PW_IDX_DDI_B && self.require_glk_pll_for_ddi_b && !pll_b_locked {
+                            st &= !state;
+                        } else {
+                            st |= state;
+                        }
                     } else {
                         st &= !state;
                     }
@@ -2636,12 +2663,16 @@ mod tests {
 
     #[test]
     fn test_gpd_glk_hdmi_hotplug_switch_and_restore() {
+        let mut inner = MockExtHw::new(
+            &DisplayMode::MODE_1920X1080_60,
+            "LG HDMI 1080",
+            DdiPort::C,
+        );
+        // Enforce real Gemini Lake silicon behavior: `DDI_IO_B` power well only asserts
+        // `STATE=1` after `PORT_PLL_B` is locked.
+        inner.require_glk_pll_for_ddi_b = true;
         let mut hw = AdvancingMock {
-            inner: core::cell::RefCell::new(MockExtHw::new(
-                &DisplayMode::MODE_1920X1080_60,
-                "LG HDMI 1080",
-                DdiPort::C,
-            )),
+            inner: core::cell::RefCell::new(inner),
         };
         // Seed Pipe A MIPI-DSI + backlight + GLK CDCLK (158.4 MHz) + HPD on DDI B.
         hw.write32(CDCLK_CTL, 0x0080_013B);

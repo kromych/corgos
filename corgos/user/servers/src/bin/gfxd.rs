@@ -40,13 +40,15 @@ use corgos_gfx::blit::{
 use corgos_gfx::intel_ext::{
     disable_external_output, enable_external_output, enable_hpd_irq, max_pixel_clock_khz,
     probe_external_sink, read_hpd_live_mask, ActiveExternal, DdiPort, ExtProto, ProbedSink,
-    SavedInternalPanel, EXT_FB_GGTT_BASE, EXT_PIPE,
+    SavedInternalPanel, BXT_PORT_PLL_ENABLE_A, DDI_BUF_CTL_BASE, EXT_FB_GGTT_BASE, EXT_PIPE,
+    GEN8_DE_PORT_IER, GEN8_DE_PORT_IMR, GEN8_DE_PORT_ISR, HSW_PWR_WELL_CTL2, SDEIER, SDEIMR,
+    SDEISR, SHOTPLUG_CTL, TRANS_DDI_FUNC_CTL_BASE,
 };
 use corgos_gfx::intel_gen9::{
     choose_cursor_ggtt_addr, lookup_intel_gpu, pipe_offset, transform_cursor_bitmap,
-    transform_cursor_pos, ActivePipeInfo, Gen9Mmio, IntelGen9Display, CURSOR_DIM, CURSOR_PAGES,
-    CUR_BUF_CFG_BASE, CUR_CTL_BASE, CUR_WM_0_BASE, EDP_PSR_CTL, GEN9_BAR0_SIZE,
-    PLANE_BUF_CFG_1_BASE, PLANE_CTL_1_BASE, PLANE_SURF_1_BASE,
+    transform_cursor_pos, ActivePipeInfo, Gen9Mmio, IntelGen, IntelGen9Display, CURSOR_DIM,
+    CURSOR_PAGES, CUR_BUF_CFG_BASE, CUR_CTL_BASE, CUR_WM_0_BASE, EDP_PSR_CTL, GEN8_MASTER_IRQ,
+    GEN9_BAR0_SIZE, PIPE_CONF_BASE, PLANE_BUF_CFG_1_BASE, PLANE_CTL_1_BASE, PLANE_SURF_1_BASE,
 };
 use corgos_gfx::wayland::{
     Compositor, WlDisplayInfo, MAX_CLIPBOARD_BYTES, WL_CAPTURE_COMPOSITOR,
@@ -530,6 +532,27 @@ fn format_proc_gfx(
         let c_wm0 = ig.mmio.read32(CUR_WM_0_BASE + off);
         let psr = ig.mmio.read32(EDP_PSR_CTL);
         let hpd_live = read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen);
+        let shotplug = ig.mmio.read32(SHOTPLUG_CTL);
+        let master_irq = ig.mmio.read32(GEN8_MASTER_IRQ);
+        let (hp_isr, hp_imr, hp_ier) = if ig.disp.gpu.gen == IntelGen::Gen9Lp {
+            (
+                ig.mmio.read32(GEN8_DE_PORT_ISR),
+                ig.mmio.read32(GEN8_DE_PORT_IMR),
+                ig.mmio.read32(GEN8_DE_PORT_IER),
+            )
+        } else {
+            (
+                ig.mmio.read32(SDEISR),
+                ig.mmio.read32(SDEIMR),
+                ig.mmio.read32(SDEIER),
+            )
+        };
+        let ddi_b_buf = ig.mmio.read32(DDI_BUF_CTL_BASE + DdiPort::B.idx() * 0x100);
+        let pll_b = ig.mmio.read32(BXT_PORT_PLL_ENABLE_A + DdiPort::B.idx() * 4);
+        let pw2 = ig.mmio.read32(HSW_PWR_WELL_CTL2);
+        let pipe_b_off = pipe_offset(EXT_PIPE);
+        let trans_ddi_b = ig.mmio.read32(TRANS_DDI_FUNC_CTL_BASE + pipe_b_off);
+        let pipe_conf_b = ig.mmio.read32(PIPE_CONF_BASE + pipe_b_off);
         let output_desc = if let Some(ref ext) = ig.ext_active {
             format!(
                 "external {} {} ({} {}x{}@{}Hz)",
@@ -544,7 +567,7 @@ fn format_proc_gfx(
             String::from("internal")
         };
         format!(
-            "driver: intel_gen9\ndevice: {} (8086:{:04x})\noutput: {}\nhpd_live: {:#x} (DDI-B={} DDI-C={} DDI-D={})\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
+            "driver: intel_gen9\ndevice: {} (8086:{:04x})\noutput: {}\nhpd_live: {:#x} (DDI-B={} DDI-C={} DDI-D={})\next_regs: shotplug={:#010x} master={:#010x} hp_isr={:#010x} hp_imr={:#010x} hp_ier={:#010x} pw2={:#010x} pll_b={:#010x} ddi_b={:#010x} trans_b={:#010x} pipe_b={:#010x}\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
             ig.disp.gpu.name,
             ig.disp.gpu.device_id,
             output_desc,
@@ -552,6 +575,16 @@ fn format_proc_gfx(
             if (hpd_live & DdiPort::B.bit()) != 0 { "connected" } else { "disconnected" },
             if (hpd_live & DdiPort::C.bit()) != 0 { "connected" } else { "disconnected" },
             if (hpd_live & DdiPort::D.bit()) != 0 { "connected" } else { "disconnected" },
+            shotplug,
+            master_irq,
+            hp_isr,
+            hp_imr,
+            hp_ier,
+            pw2,
+            pll_b,
+            ddi_b_buf,
+            trans_ddi_b,
+            pipe_conf_b,
             pipe_ch,
             geom.phys_w,
             geom.phys_h,
@@ -1076,6 +1109,7 @@ impl ServerState {
                 active.ggtt_base,
                 active.plane_ddb,
             );
+            enable_hpd_irq(&mut ig.mmio, ig.disp.gpu.gen);
             ig.cursor_ggtt = Some(EXT_CURSOR_GGTT_ADDR);
             upload_cursor_bitmap(ig.cursor_va, new_geom.rotation, new_geom.scale);
             ig.ext_fb_cap = fb_cap;
@@ -1148,6 +1182,7 @@ impl ServerState {
                 pi.plane_surf_ggtt,
                 pi.plane_buf_cfg,
             );
+            enable_hpd_irq(&mut ig.mmio, ig.disp.gpu.gen);
             ig.cursor_ggtt = ig.internal_cursor_ggtt;
             upload_cursor_bitmap(ig.cursor_va, self.internal_geom.rotation, self.internal_geom.scale);
             if ig.ext_fb_cap != 0 {
