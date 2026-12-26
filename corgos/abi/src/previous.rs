@@ -115,7 +115,21 @@ counters!(
 
 pub const FIRMWARE_NAME: &[u8] = b"CorgosLastBoot";
 
+/// Zero is reserved for firmware that could not persist a generation.
+pub fn next_generation(last: u16) -> u16 {
+    last.wrapping_add(1).max(1)
+}
+
 impl BootStats {
+    /// An unavailable generation on either side leaves the root file as
+    /// the only source. Never present a known older record as current.
+    pub fn precedes(&self, current: u64) -> bool {
+        let Ok(old) = u16::try_from(self.generation) else {
+            return false;
+        };
+        old == 0 || current == 0 || u64::from(next_generation(old)) == current
+    }
+
     /// The loader advances the generation on every boot, including boots
     /// following a failed firmware write or an unconsumed older report.
     pub fn from_firmware(raw: &[u8], previous: u16) -> Option<Self> {
@@ -203,6 +217,14 @@ mod tests {
             generation: 7,
             ..BootStats::default()
         };
+        assert!(stats.precedes(8));
+        assert!(!stats.precedes(9));
+        assert!(stats.precedes(0));
+        assert!(BootStats {
+            generation: 65535,
+            ..stats
+        }
+        .precedes(1));
         let mut bytes = stats.encode();
         assert_eq!(BootStats::from_firmware(&bytes, 7), Some(stats));
         assert_eq!(BootStats::from_firmware(&bytes, 0), None);

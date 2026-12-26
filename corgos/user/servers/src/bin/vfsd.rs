@@ -2101,7 +2101,7 @@ impl VfsState {
                 reply.words[0] = result.err().unwrap_or(0) as u64;
             }
             x if x == PosixOp::BootSnapshot as u64 => {
-                use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
+                use corgos_abi::previous::{BootReason, BootStats, BOOT_STATS_BYTES};
                 let mut raw = [0; BOOT_STATS_BYTES];
                 let exchange = msg.words[2] == 1;
                 let result = (|| {
@@ -2116,9 +2116,12 @@ impl VfsState {
                     let stats = BootStats::decode(&raw).ok_or(-EINVAL)?;
                     let fs = self.ext2.as_mut().ok_or(-ENODEV)?;
                     let previous = fs.save_boot_stats(&stats)?;
-                    if exchange {
-                        // Make the running marker durable before starting applications.
+                    // Busy readers can indefinitely defer the idle flush. Commit
+                    // even a running checkpoint now. Final saves use shutdown sync.
+                    if exchange || stats.reason == BootReason::Running as u64 {
                         fs.device().flush_all()?;
+                    }
+                    if exchange {
                         if let Some(old) = previous {
                             if write_shm_bytes(data_shm, &old.encode(), self.scratch_va) != raw.len() {
                                 return Err(-EIO);

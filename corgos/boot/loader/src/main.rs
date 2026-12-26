@@ -873,7 +873,7 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
             }
         }
     }
-    let mut generation = previous.wrapping_add(1).max(1);
+    let mut generation = corgos_abi::previous::next_generation(previous);
     let mut pointer = [0u8; 16];
     pointer[..8].copy_from_slice(&crash_store_phys.to_le_bytes());
     pointer[8..10].copy_from_slice(&generation.to_le_bytes());

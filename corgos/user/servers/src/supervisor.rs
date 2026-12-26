@@ -921,6 +921,7 @@ fn exchange_boot_stats(vfs: WatchedEndpoint) -> Result<Option<corgos_abi::previo
     use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
     let frame = IpcFrame::new(1).ok_or(-EIO)?;
     let now = BootStats {
+        generation: sys::sysinfo().map_or(0, |info| u64::from(info.boot_generation)),
         uptime_ms: sys::clock_ns() / 1_000_000,
         unix_secs: sys::clock_realtime_ns() / 1_000_000_000,
         ..BootStats::default()
@@ -936,7 +937,12 @@ fn exchange_boot_stats(vfs: WatchedEndpoint) -> Result<Option<corgos_abi::previo
     }
     let mut raw = [0; BOOT_STATS_BYTES];
     frame.read(&mut raw);
-    BootStats::decode(&raw).map(Some).ok_or(-EIO)
+    let previous = BootStats::decode(&raw).ok_or(-EIO)?;
+    if !previous.precedes(now.generation) {
+        uprintln!("[previous] ignoring an older boot record on this root");
+        return Ok(None);
+    }
+    Ok(Some(previous))
 }
 
 fn vfs_sync(vfs_ep: WatchedEndpoint) -> bool {

@@ -47,7 +47,9 @@ pub fn init(boot_info: &BootInfo) {
             CRASH_SEQ.store(store.record.seq.saturating_add(1), Ordering::Release);
             crate::kprintln!("{prev}");
         }
-    } else if boot_info.crash_store_phys != 0 && boot_info.boot_generation != 0 {
+    } else if boot_info.crash_store_phys != 0 {
+        // The loader may have consumed a valid report even if it could
+        // not reserve a firmware generation for this new boot.
         let ptr = phys_to_hhdm(boot_info.crash_store_phys) as *const CrashStore;
         // SAFETY: the loader zeroed and exclusively handed us the four-page
         // store. This runs before enabling any heartbeat or user writers.
