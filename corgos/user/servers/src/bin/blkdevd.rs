@@ -30,7 +30,7 @@ use libcorgo::{heap, sys, uprintln};
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const SECTOR_SIZE: usize = 512;
-const MAX_SECTORS_PER_REQ: usize = 512; // 256 KiB (64 x 4 KiB blocks)
+const MAX_SECTORS_PER_REQ: usize = corgos_abi::posix::PRIMARY_BLK_MAX_SECTORS;
 const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
 const DMA_SLOTS: usize = 8;

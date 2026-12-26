@@ -4,6 +4,9 @@
 /// BlkInfo words[1] marks a verified GPT window with partition-relative LBAs.
 pub const BLK_INFO_PARTITION: u64 = 1 << 41;
 
+/// The primary endpoint uses 256 KiB DMA buffers for both AHCI and VirtIO.
+pub const PRIMARY_BLK_MAX_SECTORS: usize = 512;
+
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;

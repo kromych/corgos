@@ -185,6 +185,17 @@ impl Volume {
 }
 
 impl BlkIpcDevice {
+    /// Cache writeback can coalesce a 256 KiB write and its adjacent indirect
+    /// block. Split the entire run before IPC, including the metadata tail.
+    fn transfer_blocks(&self, remaining: usize) -> usize {
+        let limit = if self.blk_ep == crate::SLOT_BLK_EP {
+            corgos_abi::posix::PRIMARY_BLK_MAX_SECTORS / SECTORS_PER_BLOCK as usize
+        } else {
+            MAX_BATCH_BLOCKS
+        };
+        remaining.min(limit).min(MAX_BATCH_BLOCKS)
+    }
+
     pub fn connect(blk_ep: CapId) -> Option<Self> {
         Self::connect_dev(blk_ep, 0)
     }
@@ -317,7 +328,7 @@ impl BlockDevice for BlkIpcDevice {
         }
         let mut done = 0usize;
         while done < dst.len() {
-            let batch = (dst.len() - done).min(MAX_BATCH_BLOCKS);
+            let batch = self.transfer_blocks(dst.len() - done);
             let mut req = IpcMsg {
                 tag: PosixOp::BlkRead as u64,
                 ..IpcMsg::default()
@@ -363,7 +374,7 @@ impl BlockDevice for BlkIpcDevice {
         }
         let mut done = 0usize;
         while done < blocks.len() {
-            let batch = (blocks.len() - done).min(MAX_BATCH_BLOCKS);
+            let batch = self.transfer_blocks(blocks.len() - done);
             let bytes = batch * BLOCK_SIZE;
             // SAFETY: `self.shm_va` maps `self.shm_cap` RW for `IPC_BUF_BYTES >= bytes` owned exclusively by `self`.
             let shm_slice =

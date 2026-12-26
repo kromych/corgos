@@ -196,25 +196,20 @@ fn open_on_ext(
 ) -> Result<u64, i32> {
     let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let lookup = if exclusive { fs.resolve_path_nofollow(path) } else { fs.resolve_path(path) };
-    let op_res = match lookup {
-        Ok(_) if exclusive => Err(-EEXIST),
-        Ok(_) => {
-            if (flags & O_TRUNC) != 0 {
-                fs.truncate_file(path).map(|()| 0)
-            } else {
-                Ok(0)
-            }
+    match lookup {
+        Ok(_) if exclusive => return Err(-EEXIST),
+        Ok(_) if flags & O_TRUNC != 0 => fs.truncate_file(path)?,
+        // A prior writeback error must not block an unrelated read-only open.
+        Ok(_) => return Ok(0),
+        Err(e) if e == -ENOENT && flags & O_CREAT != 0 => {
+            fs.create_file_owned(path, mode, uid, gid)?;
         }
-        Err(e) if e == -ENOENT && (flags & O_CREAT) != 0 => {
-            fs.create_file_owned(path, mode, uid, gid).map(|_| 0)
-        }
-        Err(e) => Err(e),
-    };
-    if op_res.is_ok() && fs.device().has_dirty() {
-        fs.device().flush_dirty_blocks().and(op_res)
-    } else {
-        op_res
+        Err(e) => return Err(e),
     }
+    if fs.device().has_dirty() {
+        fs.device().flush_dirty_blocks()?;
+    }
+    Ok(0)
 }
 
 fn read_on_ext(
@@ -307,22 +302,16 @@ impl IsoSource for BlkIsoSource<'_> {
 }
 
 fn open_on_fat(fs: &mut FatFs, path: &str, flags: u32) -> Result<u64, i32> {
-    let op_res = match fs.stat_path(path) {
-        Ok(_) => {
-            if (flags & O_TRUNC) != 0 {
-                fs.truncate_file(path).map(|()| 0)
-            } else {
-                Ok(0)
-            }
-        }
-        Err(e) if e == -ENOENT && (flags & O_CREAT) != 0 => fs.create_file(path).map(|()| 0),
-        Err(e) => Err(e),
-    };
-    if op_res.is_ok() && fs.device().has_dirty() {
-        fs.device().flush_dirty_blocks().and(op_res)
-    } else {
-        op_res
+    match fs.stat_path(path) {
+        Ok(_) if flags & O_TRUNC != 0 => fs.truncate_file(path)?,
+        Ok(_) => return Ok(0),
+        Err(e) if e == -ENOENT && flags & O_CREAT != 0 => fs.create_file(path)?,
+        Err(e) => return Err(e),
     }
+    if fs.device().has_dirty() {
+        fs.device().flush_dirty_blocks()?;
+    }
+    Ok(0)
 }
 
 fn read_on_fat(

@@ -168,6 +168,7 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
     if write < 0 or flush <= write:
         raise SystemExit(f"[storage] FAIL: {case} no cache flush after write")
     if (f"/dev/{dev} / ext2 rw" not in log or DECOY.decode() in log
+            or "[DISK16 PASS]" not in log or "USER PANIC" in log
             or MARKER.decode() not in log.splitlines() or "System is going down for poweroff" not in log
             or MARKER + b"\n" not in written):
         sys.stderr.write(log)
@@ -183,8 +184,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="corgos-storage-") as tmp:
         work = Path(tmp)
         esp, ovmf, image = run.assemble_images(
-            "x86_64", True, False, output_dir=work, console_log=True,
-            rc_cmd="cat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nsync\npoweroff",
+            "x86_64", True, False, output_dir=work, console_log=True, disk_mib=64,
+            rc_cmd="cat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nstresstest --disk16 768\nsync\npoweroff",
         )
         root = image.read_bytes()
         if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):

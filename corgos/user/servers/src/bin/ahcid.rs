@@ -32,7 +32,7 @@ use corgos_servers::{
 use libcorgo::{heap, sys, uprintln};
 
 const SECTOR_SIZE: usize = 512;
-const MAX_SECTORS_PER_REQ: usize = 512; // 256 KiB (64 x 4 KiB filesystem blocks)
+const MAX_SECTORS_PER_REQ: usize = corgos_abi::posix::PRIMARY_BLK_MAX_SECTORS;
 const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
 const AHCI_DMA_PAGES: usize = 1 + MAX_TRANSFER_PAGES; // 1 page cmd/FIS + 64 pages (256 KiB) data
