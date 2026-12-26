@@ -262,5 +262,13 @@ fn separate_draws_for_disjoint_regions_and_guarded_stacks() {
         assert!(is_user_mappable_va(l.stack - 1));
         assert!(!is_user_mappable_va(bottom - 1));
         assert!(!is_user_mappable_va(l.stack));
+        use corgos_abi::vm::{SMALL_STACK_PAGES, STACK_BAND_SIZE};
+        let short_top = l.stack - STACK_BAND_SIZE;
+        let short_bottom = short_top - SMALL_STACK_PAGES as u64 * PAGE;
+        assert!(short_bottom > USER_MMAP_LIMIT);
+        assert!(is_user_mappable_va(short_bottom));
+        assert!(is_user_mappable_va(short_top - 1));
+        assert!(!is_user_mappable_va(short_bottom - 1));
+        assert!(!is_user_mappable_va(short_top));
     }
 }

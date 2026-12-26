@@ -12,7 +12,8 @@ pub const MAX_PHYS_MEMORY: u64 = 64 << 30; // 64 GiB
 
 // Lower half: User address space (Ring 3 / EL0)
 pub const USER_GUARD_END: u64 = 0x0000_0000_0001_0000;
-pub const USER_ELF_BASE: u64 = 0x0000_0000_0040_0000;
+pub const USER_ELF_BASE: u64 = 512 << 30;
+pub const USER_LINUX_MMAP_BASE: u64 = 4096 << 30;
 pub const USER_HEAP_BASE: u64 = 0x0000_0000_4000_0000;
 pub const USER_HEAP_LIMIT: u64 = 0x0000_0008_0000_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_0010_0000_0000;
@@ -21,6 +22,9 @@ pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 /// Top 16 TiB are reserved for independently selected stack slots. Each
 /// slot has guard pages that even fixed mappings cannot overwrite.
 pub const STACK_STRIDE: u64 = 4 << 20;
+/// The lower stack band reserves short stacks for low-memory Linux jails.
+pub const STACK_BAND_SIZE: u64 = 8 << 40;
+pub const SMALL_STACK_PAGES: usize = 64;
 pub const USER_STACK_PAGES: usize = 512; // 2 MiB demand-zero user stack (sized for deep compiler recursion)
 pub const USER_STACK_BOTTOM: u64 = USER_STACK_TOP - (USER_STACK_PAGES as u64 * PAGE_SIZE as u64);
 /// Permanently unmapped 4 KiB overflow guard page strictly below every user stack.
@@ -92,12 +96,6 @@ pub const CANONICAL_REGIONS: &[VaRegion] = &[
         is_kernel: false,
     },
     VaRegion {
-        name: "user_elf",
-        start: USER_ELF_BASE,
-        end_inclusive: USER_HEAP_BASE - 1,
-        is_kernel: false,
-    },
-    VaRegion {
         name: "user_heap",
         start: USER_HEAP_BASE,
         end_inclusive: USER_HEAP_LIMIT - 1,
@@ -106,12 +104,24 @@ pub const CANONICAL_REGIONS: &[VaRegion] = &[
     VaRegion {
         name: "user_mmap",
         start: USER_MMAP_BASE,
+        end_inclusive: USER_ELF_BASE - 1,
+        is_kernel: false,
+    },
+    VaRegion {
+        name: "user_images_and_boot_data",
+        start: USER_ELF_BASE,
+        end_inclusive: USER_LINUX_MMAP_BASE - 1,
+        is_kernel: false,
+    },
+    VaRegion {
+        name: "linux_mmap",
+        start: USER_LINUX_MMAP_BASE,
         end_inclusive: USER_MMAP_LIMIT - 1,
         is_kernel: false,
     },
     VaRegion {
         name: "user_stack",
-        start: USER_STACK_BOTTOM,
+        start: USER_MMAP_LIMIT,
         end_inclusive: USER_STACK_TOP - 1,
         is_kernel: false,
     },
@@ -227,7 +237,12 @@ pub const fn is_user_mappable_va(va: u64) -> bool {
         && va < USER_STACK_GUARD_UPPER
         && (va < USER_MMAP_LIMIT || {
             let within = va % STACK_STRIDE;
-            within >= STACK_STRIDE - (USER_STACK_PAGES as u64 + 1) * PAGE_SIZE as u64
+            let pages = if va < USER_MMAP_LIMIT + STACK_BAND_SIZE {
+                SMALL_STACK_PAGES
+            } else {
+                USER_STACK_PAGES
+            };
+            within >= STACK_STRIDE - (pages as u64 + 1) * PAGE_SIZE as u64
                 && within < STACK_STRIDE - PAGE_SIZE as u64
         })
 }

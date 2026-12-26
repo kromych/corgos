@@ -31,7 +31,7 @@ use corgos_abi::sysctl::{SysctlAction, SysctlStore, SYSCTL_OP_GET, SYSCTL_OP_LIS
 use corgos_audio::protocol::AUDIO_OP_SET_VOLUME;
 use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL};
 use corgos_abi::vm::{
-    VmPerms, PAGE_SIZE, USER_STACK_PAGES,
+    VmPerms, PAGE_SIZE, SMALL_STACK_PAGES, STACK_BAND_SIZE, USER_STACK_PAGES,
 };
 use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
@@ -1472,12 +1472,18 @@ impl PosixState {
                 .get(target_jail_id)
                 .map_or(0, |j| j.limits.max_mem_bytes);
             if mem_lim > 0 && mem_lim < 4 * 1024 * 1024 {
-                64 // 256 KiB stack for tightly memory-bounded jails (< 4 MiB)
+                SMALL_STACK_PAGES // 256 KiB stack for tightly memory-bounded jails (< 4 MiB)
             } else {
                 USER_STACK_PAGES
             }
         } else {
             USER_STACK_PAGES
+        };
+
+        let stack_top = if stack_pages == SMALL_STACK_PAGES {
+            layout.stack - STACK_BAND_SIZE
+        } else {
+            layout.stack
         };
 
         // Map each segment demand-zero RW (`CAP_NULL`), populate non-zero runs via `vm_write`, then apply W^X perms.
@@ -1528,7 +1534,7 @@ impl PosixState {
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
             let proc_creds = self.proc_creds(pid);
             let (top_pages, init_sp) = build_initial_stack_pages_with_creds(
-                layout.stack,
+                stack_top,
                 init_stack_pages,
                 &cur_args,
                 envs,
@@ -1536,7 +1542,7 @@ impl PosixState {
                 seed,
                 proc_creds,
             );
-            let stack_bottom = layout.stack - (stack_pages * PAGE_SIZE) as u64;
+            let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
                 aspace,
                 CAP_NULL,
@@ -1545,7 +1551,7 @@ impl PosixState {
                 stack_pages as u64,
             )
             .map_err(|_| -ENOMEM)?;
-            let first_init_va = layout.stack - (init_stack_pages * PAGE_SIZE) as u64;
+            let first_init_va = stack_top - (init_stack_pages * PAGE_SIZE) as u64;
             let mut soff = 0usize;
             while soff < top_pages.len() {
                 let chunk = (top_pages.len() - soff).min(IPC_SHM_MAX);

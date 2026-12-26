@@ -44,17 +44,17 @@ pub struct Layout {
 
 impl Layout {
     pub fn random(mut draw: impl FnMut() -> u64) -> Self {
-        use corgos_abi::vm::{STACK_STRIDE, USER_STACK_TOP};
+        use corgos_abi::vm::{STACK_BAND_SIZE, STACK_STRIDE, USER_ELF_BASE, USER_LINUX_MMAP_BASE, USER_STACK_TOP};
         // Independent draws in disjoint windows. Leave space between each
         // window for the largest allowed image and for heap growth.
         let mut page = |width: u64| draw() & (width - PAGE_SIZE as u64);
-        let image = 512 * GIB + page(512 * GIB);
+        let image = USER_ELF_BASE + page(512 * GIB);
         let interp = 1280 * GIB + page(512 * GIB);
-        let mmap = 4096 * GIB + page(8192 * GIB);
+        let mmap = USER_LINUX_MMAP_BASE + page(8192 * GIB);
         let brk_gap = PAGE_SIZE as u64 + page(4 * GIB);
         let config = CONFIG_BASE + page(CONFIG_LIMIT - CONFIG_BASE);
         let ramdisk = 3072 * GIB + page(512 * GIB);
-        let stack = USER_STACK_TOP - (1 + (draw() & ((1 << 21) - 1))) * STACK_STRIDE;
+        let stack = USER_STACK_TOP - (draw() & (STACK_BAND_SIZE - STACK_STRIDE));
         Self {
             image,
             interp,

@@ -90,6 +90,7 @@ def main() -> int:
         "[seriald] VirtIO-Console DMA TTY online",
         "[netd] DHCPv4 lease acquired on ",
         "+ stack profiler (samples=",
+        "[ASLR] Text, stack, heap and mmap varied across repeated exec",
         "[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified",
         "[TEST 6/8 PASS] Networking (smoltcp 0.14)",
         "[TEST 7/8 PASS] Foreign Linux-ABI ELF64 chroot/jail confinement, rlimits & firewall verified",
