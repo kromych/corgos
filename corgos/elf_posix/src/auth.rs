@@ -515,6 +515,22 @@ pub fn find_group_by_name<'a>(entries: &'a [GroupEntry], name: &str) -> Option<&
     entries.iter().find(|e| e.name == name)
 }
 
+/// Only explicit membership grants sudo. A primary GID, a duplicate UID, or
+/// the private group created by `useradd sudo` must never grant it implicitly.
+pub fn sudo_member<'a>(
+    users: &'a [PasswdEntry],
+    groups: &[GroupEntry],
+    uid: u32,
+) -> Option<&'a PasswdEntry> {
+    let mut matching = users.iter().filter(|u| u.uid == uid);
+    let user = matching.next()?;
+    if uid == 0 || matching.next().is_some() || user.name == "sudo" {
+        return None;
+    }
+    let group = find_group_by_name(groups, "sudo")?;
+    group.members.contains(&user.name).then_some(user)
+}
+
 pub fn find_group_by_gid(entries: &[GroupEntry], gid: u32) -> Option<&GroupEntry> {
     entries.iter().find(|e| e.gid == gid)
 }
@@ -636,6 +652,21 @@ pub fn default_shadow_text(root_password: &str, root_salt: &[u8; PBKDF2_SALT_LEN
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_requires_unambiguous_explicit_membership() {
+        let mut users = parse_passwd(
+            "alice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:27::/home/bob:/bin/sh\n\
+             sudo:x:1002:27::/home/sudo:/bin/sh\n",
+        );
+        let groups = parse_group("sudo:x:27:alice,sudo\n");
+        assert_eq!(sudo_member(&users, &groups, 1000).unwrap().name, "alice");
+        assert!(sudo_member(&users, &groups, 1001).is_none());
+        assert!(sudo_member(&users, &groups, 1002).is_none());
+        assert!(sudo_member(&users, &[], 1000).is_none());
+        users[1].uid = 1000;
+        assert!(sudo_member(&users, &groups, 1000).is_none());
+    }
 
     #[test]
     fn sha256_and_hmac_rfc_vectors() {

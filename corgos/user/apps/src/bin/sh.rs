@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
     signal_name, wifstopped, wstopsig, PollFd, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    POLLIN, SIGCONT, SIGINT, S_IFDIR, S_IFMT, WCONTINUED, WNOHANG, WUNTRACED,
+    POLLIN, SIGCONT, SIGINT, S_IFDIR, S_IFMT, S_IFREG, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};
 use corgos_elf_posix::job_control::{
@@ -356,6 +356,7 @@ fn run_builtin(
             pprintln!("CorgOS shell");
             pprintln!("Builtins: cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
+            pprintln!("           nano, su, sudo, passwd, useradd,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
             pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, e2fsck, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
             pprintln!("Keys: Tab autocomplete, Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
@@ -725,14 +726,46 @@ fn read_line_interactive(
     result
 }
 
+fn trusted_startup_script() -> bool {
+    [("/", S_IFDIR), ("/etc", S_IFDIR), ("/etc/rc.sh", S_IFREG)]
+        .iter()
+        .all(|&(path, kind)| {
+            posix::lstat(path).is_ok_and(|st| {
+                st.st_dev == 1 && st.st_uid == 0 && st.st_mode & (S_IFMT | 0o022) == kind
+                    && (kind != S_IFREG || st.st_nlink == 1)
+            })
+        })
+}
+
+fn login(args: &[String]) -> ! {
+    loop {
+        if let Ok((uid, _)) = posix::console_login() {
+            if uid != 0 {
+                let _ = posix::chdir(&user_home_dir());
+            }
+            // Drop the entire boot shell, including its history, jobs, and
+            // privileged address space. The server keeps the console role.
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            posix::execve("/bin/sh", &argv);
+            pprintln!("login: cannot start shell");
+            posix::exit(1);
+        }
+        pprintln!("Login incorrect");
+        posix::nanosleep(1_000_000_000);
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
+    // Only posixd can designate a console. No command-line flag, including
+    // --pty or -c, can suppress authentication for a new console.
+    let needs_login = posix::console_login_required().unwrap_or_else(|_| posix::exit(1));
     let mut history = CommandHistory::new(HISTORY_MAX_ENTRIES);
     let mut jobs = JobTable::new();
     let mut saver_idle_sec = DEFAULT_SAVER_IDLE_SEC;
-    if args.len() >= 3 && args[1] == "-c" {
+    if !needs_login && args.len() >= 3 && args[1] == "-c" {
         execute_line(&args[2], &mut history, &mut jobs, &mut saver_idle_sec);
         posix::exit(0);
     }
@@ -749,18 +782,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         saver_idle_sec = 0;
     }
 
-    if is_tty1 {
-        pprintln!("\nCorgOS tty1");
-        pprintln!("Type 'perf top' or 'perf stacks 3' to inspect stack backtraces.");
-    } else if let Some(n) = vt_num {
-        pprintln!("\nCorgOS tty{n}");
-    } else {
-        pprintln!("\nCorgOS");
-        pprintln!("Type 'help' for commands, 'dmesg' for logs, Alt+1..9 for consoles.");
-    }
-
-    // Run `/etc/rc.sh` on startup when present and not suppressed.
-    if !no_rc {
+    // Only the primary boot shell runs the trusted startup script, once.
+    if needs_login && posix::getpid() == 1 && !no_rc && trusted_startup_script() {
         if let Ok(script) = posix::read_file_to_string("/etc/rc.sh") {
             for line in script.lines() {
                 let trimmed = line.trim();
@@ -772,6 +795,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
             }
         }
+    }
+
+    if needs_login {
+        login(&args);
+    }
+    if is_tty1 {
+        pprintln!("\nCorgOS tty1");
+        pprintln!("Type 'perf top' or 'perf stacks 3' to inspect stack backtraces.");
+    } else if let Some(n) = vt_num {
+        pprintln!("\nCorgOS tty{n}");
+    } else {
+        pprintln!("\nCorgOS");
+        pprintln!("Type 'help' for commands, 'dmesg' for logs, Alt+1..9 for consoles.");
     }
 
     let hist_path = user_history_path();

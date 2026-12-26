@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Check console login, CPU snapshots, editor and sudo in a disposable QEMU guest."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def exercise(proc: subprocess.Popen, cpus: int) -> None:
+    pending = b""
+
+    def expect(pattern: bytes, limit: int = 20) -> bytes:
+        nonlocal pending
+        deadline = time.monotonic() + limit
+        while True:
+            match = re.search(pattern, pending)
+            if match:
+                result, pending = pending[:match.end()], pending[match.end():]
+                return result
+            if time.monotonic() >= deadline or proc.poll() is not None:
+                raise RuntimeError(f"no {pattern!r}, console tail {pending[-260:]!r}")
+            if select.select([proc.stdout], [], [], 0.2)[0]:
+                pending = (pending + os.read(proc.stdout.fileno(), 16384))[-131072:]
+
+    def send(data: bytes) -> None:
+        proc.stdin.write(data)
+        proc.stdin.flush()
+
+    def login(name: bytes, password: bytes) -> None:
+        send(name + b"\n")
+        expect(b"Password: ")
+        send(password + b"\n")
+
+    root = rb"corgos:/# "
+    user = rb"corgos:[^\r\n]*\$ "
+    first = expect(b"login: ", 120)
+    assert not re.search(root, first), "interactive shell opened before authentication"
+    login(b"root", b"invalid")
+    assert b"invalid" not in expect(b"Login incorrect")
+    expect(b"login: ")
+    login(b"root", b"corgos")
+    assert b"corgos\r\n" not in expect(root)
+    send(b"cat /proc/stacks\n")
+    snapshot = expect(root)
+    for cpu in range(cpus):
+        assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
+    print("Login and per-CPU snapshots passed")
+    send(b"nano /tmp/test.py\n")
+    expect(rb"\^O Write Out")
+    send(b"print(123)\x13")
+    expect(b"Wrote 10 bytes")
+    send(b"\x18")
+    expect(root)
+    send(b"cat /tmp/test.py\n")
+    assert b"print(123)" in expect(root)
+    print("Interactive editor save passed")
+    send(b"useradd -p sample123 alice\n")
+    expect(root)
+    send(b"echo sudo:x:27:alice >> /etc/group\n")
+    expect(root)
+    send(b"exit\n")
+    expect(b"login: ")
+    login(b"alice", b"sample123")
+    expect(user)
+    send(b"sudo whoami\n")
+    expect(b"Password: ")
+    send(b"invalid\n")
+    assert b"permission denied" in expect(user)
+    send(b"sudo whoami\n")
+    expect(b"Password: ")
+    send(b"sample123\n")
+    assert re.search(rb"\broot\r?\n", expect(user))
+    send(b"whoami\n")
+    assert re.search(rb"\balice\r?\n", expect(user))
+    send(b"exit\n")
+    expect(b"login: ")
+    print("Logout, sudo rejection, command execution and uid restoration passed")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], default="x86_64")
+    parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--skip-build", action="store_true")
+    args = parser.parse_args()
+    disk = ROOT / "target" / f"console-{args.arch}.img"
+    script = (
+        "import run,sys; from pathlib import Path; "
+        "sys.argv[4]=='1' and run.build_arch(sys.argv[1], True, False); "
+        "sys.exit(run.run_qemu(sys.argv[1], sys.argv[2]=='1', True, True, None, "
+        "rc_cmd='echo console-test', disk_img_override=Path(sys.argv[3]), smp=4))"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-Bu", "-c", script, args.arch, str(int(args.accel)), str(disk), str(int(not args.skip_build))],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        exercise(proc, 4)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

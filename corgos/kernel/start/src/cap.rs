@@ -284,6 +284,14 @@ impl CSpace {
         let mut dst = Self::new();
         for i in 1..MAX_CSPACE_SLOTS {
             let e = self.slots[i];
+            // The child may drop credentials before its parent binds the new
+            // address space. posixd issues client grants only after ForkBind.
+            use corgos_abi::cap::{CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT};
+            if e.kind == CapKind::PerfReader
+                || (e.kind == CapKind::Endpoint && matches!(i as CapId, CAP_AUDIO_ENDPOINT | CAP_GFX_ENDPOINT))
+            {
+                continue;
+            }
             if !e.is_empty() && e.kind != CapKind::Reply {
                 // The source CSpace still owns this slot while its read lock is held.
                 ipc_refs::retain_cap(e.kind, e.object_id).expect("live fork capability");

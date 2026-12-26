@@ -336,3 +336,7 @@ libposix = { path = "../libposix" }
 [[bin]]
 name = "nano"
 path = "src/bin/nano.rs"
+
+[[bin]]
+name = "sudo"
+path = "src/bin/sudo.rs"

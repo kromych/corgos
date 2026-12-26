@@ -226,21 +226,31 @@ fn chown_inner(path: &str, uid: Option<u32>, gid: Option<u32>, nofollow: bool) -
 }
 
 fn auth_ipc(subop: u64, fields: &[&str]) -> Result<(u32, u32), i32> {
+    let mut len = fields.len().saturating_sub(1);
+    for field in fields {
+        len = len.saturating_add(field.len());
+        if len > corgos_abi::perm::AUTH_PAYLOAD_MAX || field.as_bytes().contains(&0) {
+            return Err(-EINVAL);
+        }
+    }
     with_shm(|shm| {
-        let mut buf = Vec::new();
+        let mut n = 0;
         for (i, f) in fields.iter().enumerate() {
             if i > 0 {
-                buf.push(0);
+                shm.bytes[n] = 0;
+                n += 1;
             }
-            buf.extend_from_slice(f.as_bytes());
+            shm.bytes[n..n + f.len()].copy_from_slice(f.as_bytes());
+            n += f.len();
         }
-        let n = shm.write_bytes(&buf);
         let mut req = posix_msg(PosixOp::Auth);
         req.words[0] = subop;
         req.words[1] = n as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
-        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req);
+        shm.bytes[..n].fill(0);
+        let rep = rep.map_err(|_| -EIO)?;
         let rc = rep.words[0] as i64;
         if rc < 0 {
             Err(rc as i32)
@@ -256,6 +266,120 @@ pub fn auth_verify(username: &str, password: &str) -> Result<(u32, u32), i32> {
 
 pub fn auth_login(username: &str, password: &str) -> Result<(u32, u32), i32> {
     auth_ipc(corgos_abi::perm::AUTH_OP_LOGIN, &[username, password])
+}
+
+pub fn console_login_required() -> Result<bool, i32> {
+    auth_ipc(corgos_abi::perm::AUTH_OP_CONSOLE_STATUS, &[]).map(|r| r.0 != 0)
+}
+
+/// Read exactly one field in raw mode. Drain invalid or overlong lines so
+/// their trailing bytes cannot be interpreted as the next field.
+fn login_field<'a>(
+    prompt: &str,
+    echo: bool,
+    buf: &'a mut [u8],
+    after_cr: &mut bool,
+) -> Result<&'a str, i32> {
+    if write(2, prompt.as_bytes()) != prompt.len() as isize {
+        return Err(-EIO);
+    }
+    let mut n = 0;
+    let mut invalid = false;
+    loop {
+        let mut b = [0u8];
+        if read(0, &mut b) != 1 {
+            return Err(-EIO);
+        }
+        // Treat a CRLF pair as one terminator, including a pair split across
+        // reads. A stray LF must not turn the password into the next username.
+        if core::mem::take(after_cr) && b[0] == b'\n' {
+            continue;
+        }
+        match b[0] {
+            b'\r' | b'\n' => {
+                *after_cr = b[0] == b'\r';
+                break;
+            }
+            3 | 4 | 26 => return Err(-EINTR),
+            8 | 127 => {
+                if n > 0 && !invalid {
+                    n -= 1;
+                    while n > 0 && buf[n] & 0xc0 == 0x80 {
+                        n -= 1;
+                    }
+                    if echo {
+                        let _ = write(2, b"\x08 \x08");
+                    }
+                }
+            }
+            c if c >= 0x20 && n < buf.len() && !invalid => {
+                buf[n] = c;
+                n += 1;
+                if echo && c.is_ascii() {
+                    let _ = write(2, &b);
+                }
+            }
+            _ => invalid = true,
+        }
+    }
+    if invalid {
+        return Err(-EINVAL);
+    }
+    core::str::from_utf8(&buf[..n]).map_err(|_| -EINVAL)
+}
+
+/// Disable echo before showing either prompt, including when the user pastes
+/// both lines at once. Restore canonical mode before any credential change.
+pub fn prompt_auth<T>(
+    ask_username: bool,
+    authenticate: impl FnOnce(&str, &str) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if !isatty(0) || set_tty_mode(0, false, false) < 0 {
+        return Err(-ENOTTY);
+    }
+    let mut name = [0u8; 32];
+    let mut secret = [0u8; 256];
+    let mut after_cr = false;
+    let user = if ask_username {
+        let user = login_field("login: ", true, &mut name, &mut after_cr);
+        let _ = write(2, b"\n");
+        // Consume a password even after a malformed username. Do not echo
+        // the next pasted line as a username on the next attempt.
+        user.or_else(|err| if err == -EINVAL { Ok("") } else { Err(err) })
+    } else {
+        Ok("")
+    };
+    let credentials = user.and_then(|u| {
+        login_field("Password: ", false, &mut secret, &mut after_cr).map(|p| (u, p))
+    });
+    let _ = write(2, b"\n");
+    let result = if set_tty_mode(0, true, true) < 0 {
+        Err(-EIO)
+    } else {
+        credentials.and_then(|(user, password)| authenticate(user, password))
+    };
+    secret.fill(0);
+    core::hint::black_box(&secret);
+    result
+}
+
+pub fn console_login() -> Result<(u32, u32), i32> {
+    prompt_auth(true, |user, password| {
+        auth_ipc(corgos_abi::perm::AUTH_OP_CONSOLE_LOGIN, &[user, password])
+    })
+}
+
+pub fn sudo_exec(args: &[String]) -> i32 {
+    let run = |_: &str, password: &str| {
+        let mut fields = Vec::with_capacity(args.len() + 1);
+        fields.push(password);
+        fields.extend(args.iter().map(String::as_str));
+        auth_ipc(corgos_abi::perm::AUTH_OP_SUDO, &fields)
+    };
+    match if getuid() == 0 { run("", "") } else { prompt_auth(false, run) } {
+        Ok(_) => sys::thread_exit(0),
+        Err(err) => err,
+    }
 }
 
 pub fn auth_passwd(username: &str, old_password: &str, new_password: &str) -> Result<(u32, u32), i32> {

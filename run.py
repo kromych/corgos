@@ -142,11 +142,15 @@ APPS = [
     "loderunner",
     "install",
     "nano",
+    "sudo",
     "more",
     "less",
     "acpi",
     "efivar",
 ]
+
+# Same host /bin policy as corgos_abi::perm::ROOT_ONLY_APPS.
+ROOT_ONLY_APPS = {"acpi", "dmesg", "e2fsck", "efivar", "perf", "screenshot", "sshd", "tcpdump"}
 
 ARCH_CONFIG = {
     "x86_64": {
@@ -354,8 +358,7 @@ def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
         if sym_lines:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             dst_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
-            if dst_path.name == "kernel.syms":
-                dst_path.chmod(0o600)
+            dst_path.chmod(0o600)
     except Exception:
         pass
 
@@ -386,10 +389,16 @@ def stage_manpages(rootfs: Path) -> None:
 
 def set_rootfs_modes(rootfs: Path) -> None:
     """Make generated system paths independent of the host umask. Leave imported jail modes alone."""
-    for name in (".", "bin", "etc", "etc/syms", "var", "usr", "usr/share", "usr/share/corgos-boot"):
+    for name in (".", "bin", "etc", "var", "usr", "usr/share", "usr/share/corgos-boot"):
         path = rootfs / name
         if path.is_dir():
             path.chmod(0o755)
+    syms = rootfs / "etc/syms"
+    syms.mkdir(exist_ok=True)
+    syms.chmod(0o700)
+    for path in (rootfs / "etc/kernel.syms", *syms.glob("*.syms")):
+        if path.is_file():
+            path.chmod(0o600)
     for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd", *(rootfs / "usr/share/corgos-boot").glob("*")):
         if path.is_file():
             path.chmod(0o644)
@@ -471,7 +480,7 @@ def assemble_images(
         else:
             dst = rootfs / "bin" / app
         dst.write_bytes(raw)
-        os.chmod(dst, 0o700 if app == "sshd" else 0o755)
+        os.chmod(dst, 0o700 if app in ROOT_ONLY_APPS else 0o755)
         if app in ("sshd", "scp"):
             extract_nm_syms(user_dir / app, rootfs / "etc" / "syms" / f"{app}.syms")
     (rootfs / "etc" / "motd").write_text(
@@ -790,6 +799,8 @@ def run_qemu(
         deadline = time.monotonic() + (timeout_s or 120)
         buf = b""
         sent_idx = 0
+        # Only answer login prompts on newly provisioned test images.
+        login_stage = 2 if reuse_disk else 0
         lines = [ln for ln in stdin_cmd.splitlines() if ln.strip()]
         while True:
             rem = deadline - time.monotonic()
@@ -806,22 +817,30 @@ def run_qemu(
                 sys.stdout.buffer.flush()
                 buf = (buf + chunk)[-256:]
                 stripped = buf.rstrip()
-                if sent_idx < len(lines) and b"corgos:" in buf and (
+                if login_stage == 0 and stripped.endswith(b"login:"):
+                    line_bytes = b"root\n"
+                    login_stage = 1
+                elif login_stage == 1 and stripped.endswith(b"Password:"):
+                    line_bytes = b"corgos\n"
+                    login_stage = 2
+                elif sent_idx < len(lines) and b"corgos:" in buf and (
                     stripped.endswith(b"$") or stripped.endswith(b"#")
                 ):
                     line_bytes = (lines[sent_idx] + "\n").encode("utf-8")
-                    if use_vcon:
-                        # VirtIO-Console transfers full DMA buffers, so no 16-byte UART FIFO pacing is needed.
-                        proc.stdin.write(line_bytes)
-                        proc.stdin.flush()
-                    else:
-                        # Pace writes to respect the 16-byte PL011/16550A UART RX FIFO depth.
-                        for pos in range(0, len(line_bytes), 8):
-                            proc.stdin.write(line_bytes[pos : pos + 8])
-                            proc.stdin.flush()
-                            time.sleep(0.005)
                     sent_idx += 1
-                    buf = b""
+                else:
+                    continue
+                if use_vcon:
+                    # VirtIO-Console transfers full DMA buffers, so no 16-byte UART FIFO pacing is needed.
+                    proc.stdin.write(line_bytes)
+                    proc.stdin.flush()
+                else:
+                    # Pace writes to respect the 16-byte PL011/16550A UART RX FIFO depth.
+                    for pos in range(0, len(line_bytes), 8):
+                        proc.stdin.write(line_bytes[pos : pos + 8])
+                        proc.stdin.flush()
+                        time.sleep(0.005)
+                buf = b""
             elif proc.poll() is not None:
                 break
         return proc.wait()

@@ -8,16 +8,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::posix_state::PosixState;
+use crate::posix_state::{FdKind, PosixState};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CapRights, CAP_PERF_READER};
+use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::jail::JailRlimits;
 use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
     detect_jail_root_for_home, validate_passwd_path, validate_username, Credentials,
-    UserResourceLimits, AUTH_OP_LOGIN, AUTH_OP_PASSWD, AUTH_OP_USERADD, AUTH_OP_VERIFY,
+    UserResourceLimits, AUTH_OP_CONSOLE_LOGIN, AUTH_OP_CONSOLE_STATUS, AUTH_OP_LOGIN,
+    AUTH_OP_PASSWD, AUTH_OP_SUDO, AUTH_OP_USERADD, AUTH_OP_VERIFY,
     CHOWN_NO_CHANGE, R_OK, S_ISGID, S_ISUID, USER_LIMIT_OP_GET, USER_LIMIT_OP_SET, W_OK, X_OK,
 };
 use corgos_abi::posix::*;
@@ -25,12 +26,23 @@ use corgos_elf_posix::auth::{
     default_group_text, default_limits_conf_text, default_passwd_text, default_shadow_text,
     dummy_verify_work, find_group_by_name, find_user_by_name, find_user_by_uid, format_group,
     format_passwd, format_shadow, format_user_limits, hash_password, next_free_gid, next_free_uid,
-    parse_group, parse_passwd, parse_shadow, parse_user_limits, sha256, verify_password,
+    parse_group, parse_passwd, parse_shadow, parse_user_limits, sudo_member, verify_password,
     GroupEntry, LimitSubject, PasswdEntry, ShadowEntry, UserLimitsEntry, DEFAULT_PBKDF2_ITERS,
     MAX_PASSWORD_LEN, PBKDF2_SALT_LEN,
 };
 use corgos_elf_posix::jail::{is_confined_to_jail, resolve_in_jail};
 use libcorgo::sys;
+
+pub fn host_private(path: &str) -> bool {
+    path.strip_prefix("/proc/").is_some_and(corgos_abi::perm::root_only_proc)
+        || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | "/.corgos-boot" | "/.sh_history"
+        | "/dev/vda" | "/dev/sda" | "/dev/nvme0n1" | "/dev/ram0")
+        || path.starts_with("/dev/usb")
+        || path.starts_with("/var/log/corgos-crash.log")
+        || path.strip_prefix("/bin/").is_some_and(|name| corgos_abi::perm::ROOT_ONLY_APPS.contains(&name))
+        || ["/var/cores", "/etc/syms", "/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private"]
+            .iter().any(|base| path.strip_prefix(base).is_some_and(|s| s.is_empty() || s.starts_with('/')))
+}
 
 /// Pack `(uid, gid)` into one 64-bit IPC word for `vfsd` creator metadata.
 #[inline]
@@ -103,36 +115,45 @@ impl PosixState {
             .is_some_and(|p| p.euid == 0 && p.jail_id == 0)
     }
 
-    /// Install the least-privileged `CAP_PERF_READER` right set into `aspace`:
-    /// - Host root (`euid == 0 && jail_id == 0`): `READ | CONTROL | GRANT` (no `WRITE`/`DERIVE`).
-    /// - Non-root or jailed: `READ | GRANT` only (kernel blocks `SYS_SHUTDOWN`, `dmesg -c`, `perf` control).
-    pub fn sync_aspace_perf_cap(&self, aspace: CapId, creds: Credentials, jail_id: u32) {
-        if aspace == 0 {
-            return;
+    /// Root-only grants cannot be passed on by applications or retained
+    /// through fork, a credential drop, or entering a jail.
+    pub fn sync_client_caps(&self, aspace: CapId, enabled: bool) -> Result<(), i32> {
+        for (src, dst) in [
+            (CAP_PERF_READER, CAP_PERF_READER),
+            (crate::SLOT_GFX_EP, CAP_GFX_ENDPOINT),
+            (crate::SLOT_AUDIO_EP, CAP_AUDIO_ENDPOINT),
+        ] {
+            let source = if enabled { src } else { CAP_PERF_READER };
+            let result = sys::client_cap(source, aspace, dst, enabled);
+            if (!enabled || dst == CAP_PERF_READER) && result.is_err() {
+                return Err(-EPERM);
+            }
         }
-        let rights = if creds.is_root() && jail_id == 0 {
-            CapRights::READ | CapRights::CONTROL | CapRights::GRANT
-        } else {
-            CapRights::READ | CapRights::GRANT
-        };
-        if let Ok(derived) = sys::cap_derive(CAP_PERF_READER, rights, 0) {
-            let _ = sys::cap_copy(derived, aspace, CAP_PERF_READER);
-            let _ = sys::cap_delete(derived);
+        Ok(())
+    }
+
+    pub fn close_private_fds(&mut self, pid: u32) {
+        let mut closed = Vec::new();
+        if let Some(p) = self.procs.get_mut(&pid) {
+            Self::stop_captures(core::mem::take(&mut p.cap_ids));
+            for (i, slot) in p.fds.iter_mut().enumerate() {
+                if let Some(FdKind::VfsFile(fid)) = slot {
+                    if self.open_files.get(fid).is_some_and(|f| f.private || host_private(&f.path)) {
+                        closed.push(slot.take().unwrap());
+                        p.fd_cloexec[i] = false;
+                        p.fd_nonblock[i] = false;
+                    }
+                }
+            }
+        }
+        for kind in closed {
+            self.close_fd_kind(kind);
         }
     }
 
-    /// Generate a fresh 16-byte password salt by hashing clock, monotonic counter, and system entropy.
     fn next_auth_salt(&mut self) -> [u8; PBKDF2_SALT_LEN] {
-        self.auth_salt_ctr = self.auth_salt_ctr.wrapping_add(1);
-        let mut seed = Vec::with_capacity(48);
-        seed.extend_from_slice(&sys::clock_ns().to_le_bytes());
-        seed.extend_from_slice(&sys::clock_realtime_ns().to_le_bytes());
-        seed.extend_from_slice(&self.auth_salt_ctr.to_le_bytes());
-        seed.extend_from_slice(&(self.next_pid as u64).to_le_bytes());
-        seed.extend_from_slice(self.hostname.as_bytes());
-        let h = sha256(&seed);
-        let mut salt = [0u8; PBKDF2_SALT_LEN];
-        salt.copy_from_slice(&h[..PBKDF2_SALT_LEN]);
+        let mut salt = [0; PBKDF2_SALT_LEN];
+        sys::random_bytes(&mut salt);
         salt
     }
 
@@ -255,6 +276,7 @@ impl PosixState {
             ("/etc/pki/tls/private", 0o700),
             ("/var", 0o755),
             ("/var/cores", 0o700),
+            ("/etc/syms", 0o700),
         ] {
             if dir != "/" && self.boot_stat(dir).is_err_and(|e| e == -ENOENT) {
                 let _ = self.vfs_call_owned(PosixOp::Mkdir, dir, mode as u64, 0, 0);
@@ -321,9 +343,14 @@ impl PosixState {
             ("/etc/host_secret", 0o600),
             ("/etc/kernel.syms", 0o600),
             ("/var/log/corgos-crash.log", 0o600),
+            ("/var/log/corgos-crash.log.1", 0o600),
+            ("/.corgos-boot", 0o600),
             ("/.sh_history", 0o600),
         ] {
             self.set_boot_metadata(path, mode, false);
+        }
+        for app in corgos_abi::perm::ROOT_ONLY_APPS {
+            self.set_boot_metadata(&format!("/bin/{app}"), 0o700, false);
         }
         let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
     }
@@ -654,6 +681,9 @@ impl PosixState {
 
         let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
         let eff_path = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !exclusive, 0)?;
+        if !self.is_host_root(pid) && host_private(&eff_path) {
+            return Err(-EACCES);
+        }
         let op = if exclusive { PosixOp::Lstat } else { PosixOp::Stat };
         let st_rep = self.vfs_call(op, &eff_path, 0, 0)?;
         let rc = st_rep.words[0] as i64 as i32;
@@ -693,6 +723,9 @@ impl PosixState {
         let creds = self.proc_creds(pid);
         let jr = self.proc_jail_root(pid);
         let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
+        if !self.is_host_root(pid) && host_private(&eff) {
+            return Err(-EACCES);
+        }
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -731,6 +764,9 @@ impl PosixState {
         let creds = self.proc_creds(pid);
         let jr = self.proc_jail_root(pid);
         let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
+        if !self.is_host_root(pid) && host_private(&eff) {
+            return Err(-EACCES);
+        }
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -918,6 +954,9 @@ impl PosixState {
         let creds = self.proc_creds(pid);
         let jr = self.proc_jail_root(pid);
         let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
+        if !self.is_host_root(pid) && host_private(&eff) {
+            return Err(-EACCES);
+        }
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -934,9 +973,16 @@ impl PosixState {
     }
 
     pub fn set_proc_uid(&mut self, pid: u32, target_uid: u32) -> i32 {
-        let Some(p) = self.procs.get_mut(&pid) else {
+        let Some(p) = self.procs.get(&pid) else {
             return -ESRCH;
         };
+        if p.euid == 0 && target_uid != 0 {
+            if let Some(aspace) = p.aspace_cap {
+                if self.sync_client_caps(aspace, false).is_err() { return -EPERM; }
+            }
+            self.close_private_fds(pid);
+        }
+        let Some(p) = self.procs.get_mut(&pid) else { return -ESRCH };
         if p.euid == 0 {
             p.uid = target_uid;
             p.euid = target_uid;
@@ -956,10 +1002,6 @@ impl PosixState {
                 self.maybe_confine_proc_for_home(pid, &home);
             }
         }
-        if let Some(p) = self.procs.get(&pid) {
-            let (aspace, creds, jid) = (p.aspace_cap.unwrap_or(0), p.creds(), p.jail_id);
-            self.sync_aspace_perf_cap(aspace, creds, jid);
-        }
         0
     }
 
@@ -978,39 +1020,64 @@ impl PosixState {
         0
     }
 
+    /// Sensitive inputs are single-link host files under a root-owned, non-writable
+    /// directory. Never fall back to a synthetic account when the disk read fails.
+    fn trusted_auth_file(&self, path: &str) -> Result<PosixStat, i32> {
+        for dir in ["/", split_parent_dir(path).0] {
+            let st = self.boot_stat(dir)?;
+            if st.st_uid != 0 || st.st_mode & (S_IFMT | 0o022) != S_IFDIR {
+                return Err(-EACCES);
+            }
+        }
+        let st = self.boot_stat(path)?;
+        let forbidden = if path == "/etc/shadow" { 0o077 } else { 0o022 };
+        if st.st_uid != 0 || st.st_mode & (S_IFMT | forbidden) != S_IFREG {
+            return Err(-EACCES);
+        }
+        Ok(st)
+    }
+
+    fn account_text(&self, path: &str) -> Result<String, i32> {
+        let st = self.trusted_auth_file(path)?;
+        self.vfs_read_text_internal(path, 65536)
+            .filter(|s| s.len() == st.st_size as usize)
+            .ok_or(-EIO)
+    }
+
     fn verify_user_password(&self, username: &str, password: &str) -> Result<(u32, u32, String), i32> {
         if !validate_username(username) || password.len() > MAX_PASSWORD_LEN {
             let _ = dummy_verify_work(password);
             return Err(-EACCES);
         }
-        let pw_text = self
-            .vfs_read_text_internal("/etc/passwd", 65536)
-            .unwrap_or_else(default_passwd_text);
+        let pw_text = self.account_text("/etc/passwd")?;
         let users = parse_passwd(&pw_text);
         let Some(user) = find_user_by_name(&users, username) else {
             let _ = dummy_verify_work(password);
             return Err(-EACCES);
         };
-        let sh_text = self
-            .vfs_read_text_internal("/etc/shadow", 65536)
-            .unwrap_or_default();
+        self.verify_account_password(user, password)?;
+        Ok((user.uid, user.gid, user.home.clone()))
+    }
+
+    fn verify_account_password(&self, user: &PasswdEntry, password: &str) -> Result<(), i32> {
+        let sh_text = self.account_text("/etc/shadow")?;
         let shadows = parse_shadow(&sh_text);
-        let Some(sh) = shadows.iter().find(|s| s.name == username) else {
+        let Some(sh) = shadows.iter().find(|s| s.name == user.name) else {
             let _ = dummy_verify_work(password);
             return Err(-EACCES);
         };
         if verify_password(password, &sh.hash) {
-            Ok((user.uid, user.gid, user.home.clone()))
+            Ok(())
         } else {
             Err(-EACCES)
         }
     }
 
-    fn check_auth_rate_limit(&mut self, pid: u32) -> Result<(), i32> {
+    fn check_auth_rate_limit(&self, key: u64) -> Result<(), i32> {
         const WINDOW_NS: u64 = 10_000_000_000; // 10 seconds
         const MAX_FAILS_PER_WINDOW: u32 = 10;
         let now = sys::clock_ns();
-        if let Some(&(start_ns, fails)) = self.auth_fails.get(&pid) {
+        if let Some(&(start_ns, fails)) = self.auth_fails.get(&key) {
             if now.saturating_sub(start_ns) < WINDOW_NS && fails >= MAX_FAILS_PER_WINDOW {
                 return Err(-EAGAIN);
             }
@@ -1018,23 +1085,86 @@ impl PosixState {
         Ok(())
     }
 
-    fn record_auth_outcome(&mut self, pid: u32, ok: bool) {
+    fn record_auth_outcome(&mut self, key: u64, ok: bool) {
         const WINDOW_NS: u64 = 10_000_000_000;
         if ok {
-            self.auth_fails.remove(&pid);
+            self.auth_fails.remove(&key);
             return;
         }
         let now = sys::clock_ns();
-        if self.auth_fails.len() >= 256 && !self.auth_fails.contains_key(&pid) {
+        if self.auth_fails.len() >= 256 && !self.auth_fails.contains_key(&key) {
             self.auth_fails
                 .retain(|_, (start_ns, _)| now.saturating_sub(*start_ns) < WINDOW_NS);
         }
-        let entry = self.auth_fails.entry(pid).or_insert((now, 0));
+        let entry = self.auth_fails.entry(key).or_insert((now, 0));
         if now.saturating_sub(entry.0) >= WINDOW_NS {
             *entry = (now, 1);
         } else {
             entry.1 = entry.1.saturating_add(1);
         }
+    }
+
+    fn sudo_exec(&mut self, pid: u32, fields: &[&str]) -> Result<(u32, u32), i32> {
+        let [password, cmd, ..] = fields else { return Err(-EINVAL) };
+        if cmd.is_empty() || cmd.len() >= 4096 || password.len() > MAX_PASSWORD_LEN {
+            return Err(-EINVAL);
+        }
+        let p = self.procs.get(&pid).ok_or(-ESRCH)?;
+        let creds = p.creds();
+        if p.exited || p.jail_id != 0 || p.exe_path != "/bin/sudo"
+            || creds.uid != creds.euid || creds.gid != creds.egid
+        {
+            return Err(-EPERM);
+        }
+        self.trusted_auth_file("/bin/sudo")?;
+        if creds.uid != 0 {
+            // A sudo process normally lives for one attempt. Account for failed
+            // attempts across invocations, independently of process lifetime.
+            let key = (1u64 << 32) | u64::from(creds.uid);
+            self.check_auth_rate_limit(key)?;
+            let users = parse_passwd(&self.account_text("/etc/passwd")?);
+            let groups = parse_group(&self.account_text("/etc/group")?);
+            let member = sudo_member(&users, &groups, creds.uid).ok_or(-EPERM)?;
+            let result = self.verify_account_password(member, password);
+            self.record_auth_outcome(key, result.is_ok());
+            result?;
+        }
+        let path = if cmd.starts_with('/') {
+            self.normalize_path(pid, cmd)
+        } else if cmd.contains('/') || matches!(*cmd, "." | "..") || cmd.len() + 5 >= 4096 {
+            return Err(-EINVAL);
+        } else {
+            format!("/bin/{cmd}")
+        };
+        let args: Vec<String> = fields[1..].iter().map(|s| String::from(*s)).collect();
+        let env = [
+            String::from("PATH=/bin"), String::from("HOME=/root"),
+            String::from("USER=root"), String::from("LOGNAME=root"),
+            String::from("TERM=vt100"), String::from("LANG=C"),
+        ];
+        // posixd serializes requests. Change credentials for the loader only,
+        // restore them on every error, and never return an elevation token.
+        let p = self.procs.get_mut(&pid).ok_or(-ESRCH)?;
+        let cloexec = p.fd_cloexec.clone();
+        let umask = p.umask;
+        p.fd_cloexec[3..].fill(true);
+        p.umask |= 0o022;
+        p.uid = 0;
+        p.gid = 0;
+        p.euid = 0;
+        p.egid = 0;
+        if let Err(e) = self.spawn_elf_process_with_env(pid, &path, &args, &env) {
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.uid = creds.uid;
+                p.gid = creds.gid;
+                p.euid = creds.euid;
+                p.egid = creds.egid;
+                p.fd_cloexec = cloexec;
+                p.umask = umask;
+            }
+            return Err(e);
+        }
+        Ok((0, 0))
     }
 
     /// Handle central authentication and account management RPCs (`PosixOp::Auth`).
@@ -1044,62 +1174,84 @@ impl PosixState {
         subop: u64,
         payload: &[u8],
     ) -> Result<(u32, u32), i32> {
+        let registered = pid != 0 && (self.vt_shell_pids.contains(&pid) || self.secondary_shell_pid == pid);
+        let login_required = registered && self.procs.get(&pid).ok_or(-ESRCH)?.console_session == 0;
+        if subop == AUTH_OP_CONSOLE_STATUS {
+            if !self.procs.contains_key(&pid) {
+                return Err(-ESRCH);
+            }
+            return Ok((u32::from(login_required), 0));
+        }
         if pid != 0 && self.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
             return Err(-EPERM);
         }
         let fields: Vec<&str> = payload
             .split(|&b| b == 0)
-            .map(|s| core::str::from_utf8(s).unwrap_or(""))
-            .collect();
+            .take(258)
+            .map(core::str::from_utf8)
+            .collect::<Result<_, _>>()
+            .map_err(|_| -EINVAL)?;
+        if fields.len() > 257 {
+            return Err(-EINVAL);
+        }
         match subop {
+            AUTH_OP_SUDO => self.sudo_exec(pid, &fields),
             AUTH_OP_VERIFY => {
                 if fields.len() < 2 {
                     return Err(-EINVAL);
                 }
-                self.check_auth_rate_limit(pid)?;
+                self.check_auth_rate_limit(u64::from(pid))?;
                 let res = self.verify_user_password(fields[0], fields[1]);
-                self.record_auth_outcome(pid, res.is_ok());
+                self.record_auth_outcome(u64::from(pid), res.is_ok());
                 let (uid, gid, _) = res?;
                 Ok((uid, gid))
             }
-            AUTH_OP_LOGIN => {
-                if fields.len() < 2 {
+            AUTH_OP_LOGIN | AUTH_OP_CONSOLE_LOGIN => {
+                if fields.len() != 2 {
                     return Err(-EINVAL);
+                }
+                let console = subop == AUTH_OP_CONSOLE_LOGIN;
+                if console != login_required {
+                    return Err(-EPERM);
                 }
                 let username = fields[0];
                 let password = fields[1];
-                let caller_root = self.is_host_root(pid);
+                let caller_root = !console && self.is_host_root(pid);
                 let (uid, gid, home) = if caller_root {
                     if !validate_username(username) {
                         return Err(-EINVAL);
                     }
-                    let pw_text = self
-                        .vfs_read_text_internal("/etc/passwd", 65536)
-                        .unwrap_or_else(default_passwd_text);
+                    let pw_text = self.account_text("/etc/passwd")?;
                     let users = parse_passwd(&pw_text);
                     let user = find_user_by_name(&users, username).ok_or(-ENOENT)?;
                     (user.uid, user.gid, user.home.clone())
                 } else {
-                    self.check_auth_rate_limit(pid)?;
+                    self.check_auth_rate_limit(u64::from(pid))?;
                     let res = self.verify_user_password(username, password);
-                    self.record_auth_outcome(pid, res.is_ok());
+                    self.record_auth_outcome(u64::from(pid), res.is_ok());
                     res?
                 };
+                if let Some(aspace) = self.procs.get(&pid).and_then(|p| p.aspace_cap) {
+                    self.sync_client_caps(aspace, false)?;
+                }
+                self.close_private_fds(pid);
                 if let Some(p) = self.procs.get_mut(&pid) {
                     p.uid = uid;
                     p.gid = gid;
                     p.euid = uid;
                     p.egid = gid;
-                    p.envp.retain(|e| !e.starts_with("HOME="));
+                    if console {
+                        p.console_session = pid;
+                    }
+                    p.envp.retain(|e| !e.starts_with("HOME=") && !e.starts_with("USER=") && !e.starts_with("LOGNAME="));
                     p.envp.push(format!("HOME={home}"));
+                    p.envp.push(format!("USER={username}"));
+                    p.envp.push(format!("LOGNAME={username}"));
                 } else {
                     return Err(-ESRCH);
                 }
                 self.maybe_confine_proc_for_home(pid, &home);
-                if let Some(p) = self.procs.get(&pid) {
-                    let (aspace, creds, jid) = (p.aspace_cap.unwrap_or(0), p.creds(), p.jail_id);
-                    self.sync_aspace_perf_cap(aspace, creds, jid);
-                }
+                // The authenticated shell receives grants in its fresh address space.
                 Ok((uid, gid))
             }
             AUTH_OP_PASSWD => {
@@ -1126,9 +1278,9 @@ impl PosixState {
                     if caller_ent.name != target.name {
                         return Err(-EPERM);
                     }
-                    self.check_auth_rate_limit(pid)?;
+                    self.check_auth_rate_limit(u64::from(pid))?;
                     let res = self.verify_user_password(target_user, old_pw);
-                    self.record_auth_outcome(pid, res.is_ok());
+                    self.record_auth_outcome(u64::from(pid), res.is_ok());
                     res?;
                 }
                 let sh_text = self

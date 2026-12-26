@@ -1556,7 +1556,7 @@ impl VfsState {
                 ..Default::default()
             })
         } else if let Some(sub) = path.strip_prefix("/proc/") {
-            let mode = if matches!(sub, "dmesg" | "previous_boot" | "e2fsck" | "stacks" | "perf" | "profile" | "acpi" | "efi" | "uefi") {
+            let mode = if corgos_abi::perm::root_only_proc(sub) {
                 S_IFREG | 0o400
             } else {
                 S_IFREG | 0o444

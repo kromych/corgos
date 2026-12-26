@@ -8,6 +8,20 @@
 
 use crate::posix::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFSOCK};
 
+/// Host /bin programs installed as root:root 0700. Also used by the root audit.
+pub const ROOT_ONLY_APPS: &[&str] = &[
+    "acpi", "dmesg", "e2fsck", "efivar", "perf", "screenshot", "sshd", "tcpdump",
+];
+
+/// Sensitive procfs snapshots, including raw firmware and disk identity.
+pub fn root_only_proc(name: &str) -> bool {
+    matches!(
+        name,
+        "dmesg" | "previous_boot" | "e2fsck" | "stacks" | "perf" | "profile"
+            | "acpi" | "efi" | "uefi" | "nvme"
+    )
+}
+
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
 pub const S_ISVTX: u32 = 0o1000;
@@ -34,6 +48,11 @@ pub const AUTH_OP_VERIFY: u64 = 1;
 pub const AUTH_OP_LOGIN: u64 = 2;
 pub const AUTH_OP_PASSWD: u64 = 3;
 pub const AUTH_OP_USERADD: u64 = 4;
+pub const AUTH_OP_CONSOLE_STATUS: u64 = 5;
+pub const AUTH_OP_CONSOLE_LOGIN: u64 = 6;
+pub const AUTH_OP_SUDO: u64 = 7;
+/// Maximum total byte length of an Auth IPC payload including separators.
+pub const AUTH_PAYLOAD_MAX: usize = 64 * 1024;
 
 /// Authoritative per-process UNIX identity tracked inside `posixd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -176,8 +176,15 @@ def main() -> int:
         try:
             qmp = QmpClient(control)
             sess = SerialSession(proc)
-            sess.wait_for("USB_STRESS_READY", timeout=30.0)
-            time.sleep(0.3)
+            boot = sess.wait_for("login: ", timeout=30.0)
+            assert "USB_STRESS_READY" in boot
+            assert proc.stdin is not None
+            proc.stdin.write(b"root\n")
+            proc.stdin.flush()
+            sess.wait_for("Password: ")
+            proc.stdin.write(b"corgos\n")
+            proc.stdin.flush()
+            sess.wait_for("corgos:/# ")
 
             # Measure the empty controller before exercising simultaneous devices.
             assert "error" not in qmp.cmd(
@@ -247,7 +254,7 @@ def main() -> int:
             assert "usb0" in dual_up and "usb1" in dual_up, f"expected usb0+usb1:\n{dual_up}"
             before_raw = usb_a.read_bytes()
             # Hold a raw writer open while the slot is unplugged, reused and opened anew.
-            sess.run_cmd("sh -c 'sleep 3; echo STALE' | dd of=/dev/usb0 bs=6 count=1 & sleep 0.1", "RAW_OPEN")
+            opened = sess.run_cmd("sh -c 'sleep 3; echo STALE' | dd of=/dev/usb0 bs=6 count=1 & sleep 0.1", "RAW_OPEN")
             assert "error" not in qmp.cmd("device_del", {"id": "dual_a"})
             time.sleep(0.4)
             dual_mid = sess.run_cmd(
@@ -261,7 +268,8 @@ def main() -> int:
             time.sleep(0.5)
             raw = sess.run_cmd("dd if=/dev/usb0 of=/tmp/u0 bs=512 count=1; cat /tmp/u0; wait", "RAW_AGAIN")
             assert "CORGOS-USB-DISK-A-MARKER" in raw, f"fresh descriptor failed:\n{raw}"
-            assert "dd: write error (-19)" in raw, f"stale raw writer was not rejected:\n{raw}"
+            transcript = opened + dual_mid + raw
+            assert "dd: write error (-19)" in raw, f"stale raw writer was not rejected:\n{transcript}"
             assert usb_a.read_bytes() == before_raw, "stale descriptor modified the reattached disk"
             assert "error" not in qmp.cmd("device_del", {"id": "raw_again"})
             assert "error" not in qmp.cmd("device_del", {"id": "dual_b"})

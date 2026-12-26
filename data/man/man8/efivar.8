@@ -7,7 +7,7 @@ SYNOPSIS
     efivar <list [-g GUID] [--filter SUB] | info | boot | bootnext <XXXX|clear> [--force] | bootorder <XXXX,...> [--force] | get <NAME> [-g GUID] [--hex|--str|--raw] | set <NAME> [-g GUID] [--attr HEX] (--str S | --u16 N | --hex H | --file F) | delete <NAME> [-g GUID] [--force]>
 
 DESCRIPTION
-    Calls UEFI Runtime Services (GetVariable, GetNextVariableName, SetVariable, QueryVariableInfo) through the microkernel SYS_EFI_VAR interface. Read operations use CAP_PERF_READER READ; set, bootnext, bootorder, and delete require host root with CapRights::CONTROL.
+    Requires host root. Calls UEFI Runtime Services (GetVariable, GetNextVariableName, SetVariable, QueryVariableInfo) through the microkernel SYS_EFI_VAR interface. Changes to nonvolatile variables persist across reboots.
 
 OPTIONS
     list, -l

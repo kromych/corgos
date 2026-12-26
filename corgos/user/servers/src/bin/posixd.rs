@@ -77,8 +77,16 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         }
         x if x == PosixOp::Auth as u64 => {
             let subop = msg.words[0];
-            let raw = st.read_client_bytes(shm0, msg.words[1] as usize);
-            match st.handle_auth_op(pid, subop, &raw) {
+            let len = msg.words[1] as usize;
+            if len > corgos_abi::perm::AUTH_PAYLOAD_MAX {
+                reply.words[0] = (-EINVAL as i64) as u64;
+                return Some((reply, false, false));
+            }
+            let mut raw = st.read_client_bytes(shm0, len);
+            let result = st.handle_auth_op(pid, subop, &raw);
+            raw.fill(0);
+            core::hint::black_box(&raw);
+            match result {
                 Ok((uid, gid)) => {
                     reply.words[0] = uid as u64;
                     reply.words[1] = gid as u64;
@@ -172,6 +180,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 st.dup_fd_kind(fd);
             }
             let mut child = PosixProc::new(child_pid, pid, cwd);
+            child.console_session = st.procs.get(&pid).map_or(0, |p| p.console_session);
             child.uid = creds.uid;
             child.gid = creds.gid;
             child.euid = creds.euid;
@@ -216,6 +225,9 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                             let _ = sys::fault_bind(shm0, st.linux_ep, child_pid as u64);
                             p.aspace_cap = Some(shm0);
                             deferred_fault = p.pending_fault.take();
+                            if st.is_host_root(child_pid) {
+                                let _ = st.sync_client_caps(shm0, true);
+                            }
                         } else {
                             // Child already replaced its address space via `execve`.
                             let _ = sys::cap_delete(shm0);

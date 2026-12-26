@@ -1057,7 +1057,57 @@ fn test_git_toposort_orchestrator() {
     pprintln!("[TEST 8/8 PASS] Self-hosting git topological DAG verified (/bin/buildgit --plan: expat -> zlib -> openssl -> curl -> pcre2 -> git)");
 }
 
+/// Exercise both the VFS and raw kernel interfaces after setuid and again
+/// after exec. A device being absent must not count as a permission denial.
+fn assert_unprivileged_diagnostics() {
+    use corgos_abi::syscall::SysError;
+
+    fn denied<T>(result: Result<T, SysError>) {
+        assert!(matches!(result, Err(SysError::InvalidCap | SysError::AccessDenied | SysError::Revoked)));
+    }
+
+    assert_ne!(posix::getuid(), 0);
+    assert_ne!(posix::geteuid(), 0);
+    for path in [
+        "/proc/dmesg", "/proc/stacks", "/proc/previous_boot", "/proc/e2fsck",
+        "/proc/perf", "/proc/profile", "/proc/uefi", "/proc/efi", "/proc/acpi", "/proc/nvme",
+    ] {
+        assert_eq!(posix::open(path, O_RDONLY, 0), -EACCES, "{path}");
+    }
+    for app in corgos_abi::perm::ROOT_ONLY_APPS {
+        let path = alloc::format!("/bin/{app}");
+        assert_eq!(posix::open(&path, O_RDONLY, 0), -EACCES, "{path}");
+    }
+    let mut cursor = 0u64;
+    let mut buf = [0u8; 64];
+    denied(sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut buf));
+    denied(sys::perf_read(CAP_PERF_READER, 0));
+    denied(sys::perf_profile_status(CAP_PERF_READER));
+    denied(sys::perf_snapshot(CAP_PERF_READER));
+    let mut table = [corgos_abi::acpi::AcpiTableSummary::default()];
+    denied(sys::acpi_list_tables(CAP_PERF_READER, &mut table));
+    denied(sys::acpi_read_table(CAP_PERF_READER, 0, 0, &mut buf));
+    denied(sys::efi_var_query_info(
+        CAP_PERF_READER,
+        corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+    ));
+    denied(sys::efi_var_get(
+        CAP_PERF_READER,
+        b"CorgosSelfTest",
+        &corgos_abi::efi::CORGOS_VENDOR_GUID,
+        &mut buf,
+    ));
+}
+
 fn test_users_permissions_and_sysctl() {
+    assert_eq!(posix::console_login_required(), Ok(false));
+    assert_eq!(posix::sudo_exec(&[alloc::string::String::from("echo")]), -EPERM);
+    let (code, out) = capture_exec_stdout("/bin/sudo", &["sudo", "--", "echo", "a; echo b", "c"]);
+    assert_eq!(code, 0, "sudo echo failed");
+    assert_eq!(out.trim(), "a; echo b c", "sudo must not interpret shell syntax");
+    let (code, _) = capture_exec_stdout("/bin/sudo", &["sudo", "./echo"]);
+    assert_ne!(code, 0, "sudo must not resolve a relative command from cwd");
+
     // 1. Verify root filesystem security layout established by `posixd`.
     let sh_st = posix::stat("/etc/shadow").expect("stat /etc/shadow");
     assert_eq!(sh_st.st_mode & 0o7777, 0o600, "/etc/shadow must be 0600");
@@ -1115,8 +1165,11 @@ fn test_users_permissions_and_sysctl() {
     let child = posix::fork();
     assert!(child >= 0, "fork failed");
     if child == 0 {
+        let private = posix::open("/proc/stacks", O_RDONLY, 0);
+        assert!(private >= 0);
         assert_eq!(posix::setgid(alice_gid), 0, "setgid failed");
         assert_eq!(posix::setuid(alice_uid), 0, "setuid failed");
+        assert_eq!(posix::read(private, &mut [0; 8]), -(EBADF as isize));
         assert_eq!(posix::getuid(), alice_uid);
         assert_eq!(posix::geteuid(), alice_uid);
 
@@ -1127,15 +1180,14 @@ fn test_users_permissions_and_sysctl() {
         // Secret files, /proc/dmesg, and raw TTYs must deny non-root.
         assert_eq!(posix::open("/etc/shadow", O_RDONLY, 0), -EACCES);
         assert_eq!(posix::open("/etc/host_secret", O_RDONLY, 0), -EACCES);
-        assert_eq!(posix::open("/proc/dmesg", O_RDONLY, 0), -EACCES);
         assert_eq!(posix::open("/dev/ttyS0", O_RDONLY, 0), -EACCES);
         assert_eq!(posix::chdir("/root"), -EACCES);
         assert_eq!(posix::chdir("/etc/ssh"), -EACCES);
 
-        // Kernel capability downgrade must block direct `SYS_CONSOLE_LOG` read.
-        let mut cursor = 0u64;
-        let mut kbuf = [0u8; 64];
-        assert!(sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut kbuf).is_err());
+        assert_unprivileged_diagnostics();
+        let (code, out) = capture_exec_stdout("/bin/posixtest", &["posixtest", "--check-unprivileged"]);
+        assert_eq!(code, 0, "exec restored privileged diagnostics: {out}");
+        assert_eq!(out.trim(), "unprivileged");
 
         // Hardlink and symlink attacks targeting `/etc/shadow` must be blocked.
         assert_eq!(posix::link("/etc/shadow", "/home/sec_alice/hl_shadow"), -EPERM);
@@ -1391,6 +1443,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         Some("--layout-1") => probe_layout(arg0, 1),
         Some("--layout-2") => probe_layout(arg0, 2),
         Some("--layout-3") => probe_layout(arg0, 3),
+        Some("--check-unprivileged") => {
+            assert_unprivileged_diagnostics();
+            pprintln!("unprivileged");
+            posix::exit(0);
+        }
         _ => {}
     }
     pprintln!("=== CorgOS End-to-End POSIX & Microkernel Verification Suite ===");

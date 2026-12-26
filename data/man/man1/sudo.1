@@ -1,0 +1,17 @@
+SUDO(1)                   CorgOS Manual                   SUDO(1)
+
+NAME
+    sudo - run one command as root
+
+SYNOPSIS
+    sudo [--] command [args...]
+
+DESCRIPTION
+    Runs a host command with root credentials and a fresh environment. Give an absolute path or a command name in /bin. A non-root caller must be listed by name in the sudo group in /etc/group and enter their own password on a terminal for each invocation. Root skips the prompt. Unavailable inside a jail. Authentication or usage errors return 1. A missing command returns 127 and other execution failures return 126.
+
+OPTIONS
+    --
+        End option processing before the command name
+
+SEE ALSO
+    su(1), id(1), passwd(1), useradd(8)

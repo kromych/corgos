@@ -528,7 +528,7 @@ def build_media(
             else:
                 dst = rootfs_dir / "bin" / app
             dst.write_bytes(raw)
-            os.chmod(dst, 0o700 if app == "sshd" else 0o755)
+            os.chmod(dst, 0o700 if app in corgos_run.ROOT_ONLY_APPS else 0o755)
             if app in ("sshd", "scp"):
                 corgos_run.extract_nm_syms(user_dir / app, rootfs_dir / "etc" / "syms" / f"{app}.syms")
 

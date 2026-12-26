@@ -285,6 +285,7 @@ def run_qemu_uefi(
     out_buf = bytearray()
     cmd_idx = 0
     seen_prompts = 0
+    login_stage = 0
     import select
     import time
 
@@ -297,6 +298,15 @@ def run_qemu_uefi(
                 break
             out_buf.extend(chunk)
             text_so_far = out_buf.decode("utf-8", errors="replace")
+            # Freshly installed test images require an interactive login.
+            if login_stage == 0 and text_so_far.rstrip().endswith("login:"):
+                proc.stdin.write(b"root\r")
+                proc.stdin.flush()
+                login_stage = 1
+            elif login_stage == 1 and text_so_far.rstrip().endswith("Password:"):
+                proc.stdin.write(b"corgos\r")
+                proc.stdin.flush()
+                login_stage = 2
             prompt_count = text_so_far.count(":/# ")
             if prompt_count > seen_prompts and cmd_idx < len(serial_commands):
                 seen_prompts = prompt_count

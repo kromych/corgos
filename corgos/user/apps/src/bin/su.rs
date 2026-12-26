@@ -10,38 +10,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use corgos_elf_posix::auth::{find_user_by_name, parse_passwd};
-use libposix::{self as posix, pprint, pprintln};
-
-fn read_password_prompt() -> String {
-    pprint!("Password: ");
-    let is_tty = posix::isatty(0);
-    if is_tty {
-        let _ = posix::set_tty_mode(0, false, false);
-    }
-    let mut out = String::new();
-    let mut b = [0u8; 1];
-    loop {
-        let n = posix::read(0, &mut b);
-        if n <= 0 {
-            break;
-        }
-        if b[0] == b'\r' || b[0] == b'\n' {
-            break;
-        }
-        if (b[0] == 0x7F || b[0] == 0x08) && !out.is_empty() {
-            out.pop();
-            continue;
-        }
-        if b[0] >= 0x20 && out.len() < 256 {
-            out.push(b[0] as char);
-        }
-    }
-    if is_tty {
-        let _ = posix::set_tty_mode(0, true, true);
-    }
-    pprintln!("");
-    out
-}
+use libposix::{self as posix, pprintln};
 
 #[no_mangle]
 #[link_section = ".text.entry"]
@@ -75,13 +44,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    let password = if posix::geteuid() == 0 {
-        String::new()
+    let result = if posix::geteuid() == 0 {
+        posix::auth_login(&target_user, "")
     } else {
-        read_password_prompt()
+        posix::prompt_auth(false, |_, password| posix::auth_login(&target_user, password))
     };
 
-    if let Err(e) = posix::auth_login(&target_user, &password) {
+    if let Err(e) = result {
         pprintln!("su: authentication failure for '{target_user}' (err={e})");
         posix::exit(1);
     }

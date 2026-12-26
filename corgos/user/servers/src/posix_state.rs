@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{
-    CapId, CapKind, CapRights, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_NULL, CAP_PERF_READER,
+    CapId, CapKind, CapRights, CAP_NULL, CAP_PERF_READER,
     CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE,
 };
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
@@ -102,6 +102,7 @@ pub enum FdKind {
 
 /// Shared POSIX Open File Description (`struct file`) referenced by one or more FDs across processes.
 pub struct OpenFileDesc {
+    pub private: bool,
     pub path: String,
     /// Attachment or mount selected at Open. Shared by dup/fork, zero on the built-in filesystems.
     pub media_id: u64,
@@ -270,6 +271,9 @@ impl DeferredIo {
 pub struct PosixProc {
     pub pid: u32,
     pub ppid: u32,
+    /// Authenticated console leader PID, inherited across fork/exec. Zero for
+    /// pre-login boot jobs, login prompts and non-console processes.
+    pub console_session: u32,
     pub uid: u32,
     pub gid: u32,
     pub euid: u32,
@@ -328,6 +332,7 @@ impl PosixProc {
         Self {
             pid,
             ppid,
+            console_session: 0,
             uid: 0,
             gid: 0,
             euid: 0,
@@ -575,10 +580,8 @@ pub struct PosixState {
     pub hostname: String,
     /// Non-security runtime policy registry (`sysctl`).
     pub sysctl: SysctlStore,
-    /// Monotonic counter mixed into PBKDF2 password salts.
-    pub auth_salt_ctr: u64,
-    /// Per-PID failed auth rate-limit state: `pid -> (window_start_ns, fail_count)`.
-    pub auth_fails: BTreeMap<u32, (u64, u32)>,
+    /// Failed auth by PID or, for short-lived sudo commands, (1 << 32) | UID.
+    pub auth_fails: BTreeMap<u64, (u64, u32)>,
     /// Per-UID resource limits loaded from `/etc/limits.conf` and updated via `PosixOp::UserLimits`.
     pub user_limits: BTreeMap<u32, corgos_abi::perm::UserResourceLimits>,
     /// Default resource limits applied to non-root UIDs without an explicit per-UID rule.
@@ -644,7 +647,6 @@ impl PosixState {
             init_sshd_pid: 0,
             hostname: String::from("corgos"),
             sysctl: SysctlStore::new("corgos"),
-            auth_salt_ctr: 0,
             auth_fails: BTreeMap::new(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
@@ -1591,10 +1593,8 @@ impl PosixState {
                 let _ = sys::cap_delete(badged_ep);
                 cp_res.map_err(|_| -ENOMEM)?;
                 let proc_creds = self.proc_creds(pid);
-                self.sync_aspace_perf_cap(aspace, proc_creds, existing_jid);
                 if proc_creds.is_root() && existing_jid == 0 {
-                    let _ = sys::cap_copy(SLOT_GFX_EP, aspace, CAP_GFX_ENDPOINT);
-                    let _ = sys::cap_copy(SLOT_AUDIO_EP, aspace, CAP_AUDIO_ENDPOINT);
+                    self.sync_client_caps(aspace, true)?;
                 }
             }
 
@@ -1621,6 +1621,9 @@ impl PosixState {
             }
         };
 
+        if plan.is_foreign_linux {
+            self.close_private_fds(pid);
+        }
         // Close `O_CLOEXEC` file descriptors across `execve` and adopt the new address space.
         let mut to_close = Vec::new();
         let mut adopted = false;
@@ -2131,6 +2134,7 @@ impl PosixState {
         self.open_files.insert(
             fid,
             OpenFileDesc {
+                private: crate::posix_auth::host_private(&path),
                 path,
                 media_id,
                 offset: 0,
@@ -2140,6 +2144,17 @@ impl PosixState {
             },
         );
         Ok(FdKind::VfsFile(fid))
+    }
+
+    pub fn stop_captures(ids: Vec<u32>) {
+        for cap_id in ids {
+            let mut req = IpcMsg {
+                tag: PosixOp::NetCapClose as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = cap_id as u64;
+            let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
+        }
     }
 
     pub fn dup_fd_kind(&mut self, kind: &FdKind) {
@@ -2751,18 +2766,11 @@ impl PosixState {
         }
 
         self.threads.retain(|_, m| m.pid != target_pid);
-        self.auth_fails.remove(&target_pid);
+        self.auth_fails.remove(&u64::from(target_pid));
         for fd in old_fds.into_iter().flatten() {
             self.close_fd_kind(fd);
         }
-        for cap_id in old_cap_ids {
-            let mut req = IpcMsg {
-                tag: PosixOp::NetCapClose as u64,
-                ..IpcMsg::default()
-            };
-            req.words[0] = cap_id as u64;
-            let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
-        }
+        Self::stop_captures(old_cap_ids);
         if kill_aspace {
             let mut req = IpcMsg {
                 tag: WL_OP_CLIENT_EXIT,
@@ -2808,7 +2816,31 @@ impl PosixState {
                 if let Some(as_cap) = old_proc.aspace_cap {
                     let _ = sys::cap_delete(as_cap);
                 }
+                if old_proc.console_session == child_pid && self.pending_shutdown.is_none() {
+                    self.end_console_session(child_pid);
+                }
             }
+        }
+    }
+
+    /// A background process from the previous session must not keep reading
+    /// the terminal while a new user enters their password.
+    fn end_console_session(&mut self, leader: u32) {
+        let remaining: Vec<u32> = self.procs.values()
+            .filter(|p| p.console_session == leader && !p.exited)
+            .map(|p| p.pid)
+            .collect();
+        for pid in remaining {
+            let _ = self.kill_process_with_reason(0, pid, SIGKILL, "logout");
+        }
+        if self.secondary_shell_pid == leader {
+            let args = [String::from("sh"), String::from("--tty1")];
+            let _ = self.spawn_init_process(1, "/bin/sh", &args);
+        } else if self.vt_shell_pids[0] == leader {
+            let args = [String::from("sh"), String::from("--no-rc")];
+            let _ = self.spawn_init_process(0, "/bin/sh", &args);
+        } else if let Some(idx) = self.vt_shell_pids.iter().position(|&pid| pid == leader) {
+            self.ensure_vt_shell(idx as u8);
         }
     }
 

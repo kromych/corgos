@@ -322,6 +322,11 @@ pub fn core_dump_budget(
         if st.st_ino != entry.d_ino || st.st_mode & S_IFMT != S_IFREG {
             return Err(-EIO);
         }
+        if st.st_uid != 0 || st.st_gid != 0 || st.st_nlink != 1
+            || !matches!(st.st_mode & 0o7777, 0o400 | 0o600)
+        {
+            return Err(-EACCES);
+        }
         let bytes = usize::try_from(st.st_size).map_err(|_| -EIO)?;
         left = left.checked_sub(bytes).ok_or(-EDQUOT)?;
     }
@@ -502,6 +507,7 @@ mod tests {
         let mut st = PosixStat {
             st_mode: S_IFREG | 0o600,
             st_ino: 11,
+            st_nlink: 1,
             ..Default::default()
         };
         assert_eq!(core_dump_budget(&entries, |_| Ok(st)), Ok(MAX_CORE_BYTES));
@@ -520,6 +526,16 @@ mod tests {
         assert_eq!(core_dump_budget(&entries, |_| Err(-EACCES)), Err(-EACCES));
         let symlink = PosixStat { st_mode: S_IFLNK, st_ino: 11, ..Default::default() };
         assert_eq!(core_dump_budget(&entries, |_| Ok(symlink)), Err(-EIO));
+        let private = PosixStat { st_mode: S_IFREG | 0o400, st_ino: 11, st_nlink: 1, ..Default::default() };
+        assert_eq!(core_dump_budget(&entries, |_| Ok(private)), Ok(MAX_CORE_BYTES));
+        for insecure in [
+            PosixStat { st_uid: 1, ..private },
+            PosixStat { st_gid: 1, ..private },
+            PosixStat { st_nlink: 2, ..private },
+            PosixStat { st_mode: S_IFREG | 0o644, ..private },
+        ] {
+            assert_eq!(core_dump_budget(&entries, |_| Ok(insecure)), Err(-EACCES));
+        }
         let mut bad = entries;
         bad[2].d_namlen = 63;
         assert_eq!(core_dump_budget(&bad, |_| unreachable!()), Err(-EIO));

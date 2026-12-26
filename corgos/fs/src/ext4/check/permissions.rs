@@ -2,6 +2,7 @@
 //! Work only from the scanned directory entries and raw inode metadata.
 
 use super::*;
+use corgos_abi::perm::ROOT_ONLY_APPS;
 
 const DIR: u32 = S_IFDIR | 0o755;
 const PRIVATE_DIR: u32 = S_IFDIR | 0o700;
@@ -48,7 +49,7 @@ const PATHS: &[(&str, u32)] = &[
     ("/etc/ddns.conf", SECRET),
     ("/etc/host_secret", SECRET),
     ("/etc/kernel.syms", SECRET),
-    ("/etc/syms", DIR),
+    ("/etc/syms", PRIVATE_DIR),
     ("/root", PRIVATE_DIR),
     ("/root/.sh_history", SECRET),
     ("/root/.ssh", PRIVATE_DIR),
@@ -132,7 +133,7 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
         inspect(tree, report, ino, format_args!("{path}"), expected);
         let child_mode = match path {
             "/bin" => PROGRAM,
-            "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores" => SECRET,
+            "/etc/syms" | "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores" => SECRET,
             "/usr/share/corgos-boot" | "/lib/firmware/ath10k/QCA6174/hw3.0" => FILE,
             _ => continue,
         };
@@ -141,12 +142,16 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
             if matches!(name.as_slice(), b"." | b"..") || (path == "/bin" && name == b"sh") {
                 continue;
             }
-            let mode = if path == "/bin" && name == b"sshd" { S_IFREG | 0o700 } else { child_mode };
             // Never put control sequences or non-UTF-8 bytes in dmesg or /proc.
             let label = core::str::from_utf8(name)
                 .ok()
                 .filter(|s| s.bytes().all(|b| b.is_ascii_graphic() && b != b'/'))
                 .unwrap_or("<entry>");
+            let mode = if path == "/bin" && ROOT_ONLY_APPS.contains(&label) {
+                S_IFREG | 0o700
+            } else {
+                child_mode
+            };
             inspect(tree, report, child, format_args!("{path}/{label}"), mode);
         }
     }
@@ -198,6 +203,30 @@ mod tests {
         add(&mut tree, ssh, b"ssh_host_ecdsa_key", SECRET);
         let report = audit(&tree);
         assert_eq!((report.errors, report.warnings, report.paths), (0, 0, 11));
+    }
+
+    #[test]
+    fn sensitive_programs_and_symbol_maps_are_private() {
+        let (mut tree, bin, etc) = fresh();
+        let syms = add(&mut tree, etc, b"syms", PRIVATE_DIR);
+        let map = add(&mut tree, syms, b"posixd.syms", SECRET);
+        add(&mut tree, bin, b"sudo", PROGRAM);
+        for &name in ROOT_ONLY_APPS {
+            if name != "sshd" {
+                add(&mut tree, bin, name.as_bytes(), S_IFREG | 0o700);
+            }
+        }
+        assert_eq!(audit(&tree).errors, 0);
+        for &name in ROOT_ONLY_APPS {
+            let ino = tree.entry(bin, name.as_bytes()).unwrap();
+            tree.nodes.get_mut(&ino).unwrap().mode |= 0o055;
+        }
+        tree.nodes.get_mut(&syms).unwrap().mode |= 0o055;
+        tree.nodes.get_mut(&map).unwrap().mode |= 0o044;
+        let report = audit(&tree);
+        assert_eq!(report.errors as usize, ROOT_ONLY_APPS.len() + 2);
+        assert!(report.details.contains("/bin/perf"));
+        assert!(report.details.contains("/etc/syms/posixd.syms"));
     }
 
     #[test]

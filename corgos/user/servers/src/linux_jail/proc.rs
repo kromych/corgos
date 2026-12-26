@@ -151,6 +151,7 @@ pub fn handle_linux_clone(
     }
 
     let mut child = PosixProc::new(child_pid, pid, cwd);
+    child.console_session = st.procs.get(&pid).map_or(0, |p| p.console_session);
     child.uid = creds.uid;
     child.gid = creds.gid;
     child.euid = creds.euid;
