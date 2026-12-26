@@ -645,9 +645,9 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
             if let Ok((pbytes, _)) =
                 runtime::get_variable(CRASH_BUF_VAR, &CORGOS_VENDOR, &mut var_buf)
             {
-                if pbytes.len() == 8 {
+                if matches!(pbytes.len(), 8 | 16) {
                     let mut raw = [0u8; 8];
-                    raw.copy_from_slice(pbytes);
+                    raw.copy_from_slice(&pbytes[..8]);
                     prev_pa = u64::from_le_bytes(raw);
                     if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
                         // SAFETY: `prev_pa` was stored by Boot #1 and points to 16 KiB identity-mapped RAM.
@@ -754,13 +754,19 @@ fn capture_gop_framebuffer() -> (u64, u32, u32, u32, u32) {
     (pa, w as u32, h as u32, stride as u32, fmt)
 }
 
-fn recover_and_alloc_crash_store() -> (u64, u64) {
+fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
+    use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
+    let mut previous = 0u16;
     let mut prev_crash_phys = 0u64;
     let mut var_buf = [0u8; 16];
     if let Ok((bytes, _)) = runtime::get_variable(CRASH_BUF_VAR, &CORGOS_VENDOR, &mut var_buf) {
-        if bytes.len() == 8 {
+        // Legacy loaders wrote only the physical address.
+        if matches!(bytes.len(), 8 | 16) {
+            if bytes.len() == 16 {
+                previous = u16::from_le_bytes([bytes[8], bytes[9]]);
+            }
             let mut raw = [0u8; 8];
-            raw.copy_from_slice(bytes);
+            raw.copy_from_slice(&bytes[..8]);
             let prev_pa = u64::from_le_bytes(raw);
             if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
                 // SAFETY: `prev_pa` was stored by our previous boot into UEFI NVRAM and points to
@@ -853,21 +859,40 @@ fn recover_and_alloc_crash_store() -> (u64, u64) {
     let attrs = VariableAttributes::NON_VOLATILE
         | VariableAttributes::BOOTSERVICE_ACCESS
         | VariableAttributes::RUNTIME_ACCESS;
+    // Only the immediately preceding CorgOS boot can supply the one-shot
+    // summary. Prefer the full RAM record and consume stale copies as well.
+    let name = uefi::cstr16!("CorgosLastBoot");
+    let mut raw = [0u8; BOOT_STATS_BYTES];
+    if let Ok((bytes, _)) = runtime::get_variable(name, &CORGOS_VENDOR, &mut raw) {
+        let summary = BootStats::from_firmware(bytes, previous);
+        if runtime::delete_variable(name, &CORGOS_VENDOR).is_ok() && prev_crash_phys == 0 {
+            if let Some(stats) = summary {
+                // SAFETY: crash_ptr is the exclusive zeroed, aligned 16 KiB store allocated above.
+                let store = unsafe { &mut *crash_ptr.as_ptr().cast::<corgos_abi::crash::CrashStore>() };
+                store.firmware = stats.encode();
+            }
+        }
+    }
+    let mut generation = previous.wrapping_add(1).max(1);
+    let mut pointer = [0u8; 16];
+    pointer[..8].copy_from_slice(&crash_store_phys.to_le_bytes());
+    pointer[8..10].copy_from_slice(&generation.to_le_bytes());
     // Delete any pre-existing variable first so attribute upgrades never hit EFI_INVALID_PARAMETER.
     let _ = runtime::delete_variable(CRASH_BUF_VAR, &CORGOS_VENDOR);
     if let Err(e) = runtime::set_variable(
         CRASH_BUF_VAR,
         &CORGOS_VENDOR,
         attrs,
-        &crash_store_phys.to_le_bytes(),
+        &pointer,
     ) {
+        generation = 0;
         log::warn!("Failed to persist CorgosCrashBufPa UEFI variable: {e:?}");
     } else {
         log::info!(
             "CrashStore reserved @ PA={crash_store_phys:#012x} ({CRASH_STORE_BYTES} bytes, prev={prev_crash_phys:#012x})"
         );
     }
-    (crash_store_phys, prev_crash_phys)
+    (crash_store_phys, prev_crash_phys, generation)
 }
 
 fn find_acpi_and_dtb() -> (u64, u64) {
@@ -1003,7 +1028,7 @@ fn main() -> Status {
     );
 
     let cpu_features = cpu_check::verify_boot_cpu();
-    let (crash_store_phys, prev_crash_phys) = recover_and_alloc_crash_store();
+    let (crash_store_phys, prev_crash_phys, boot_generation) = recover_and_alloc_crash_store();
     let (fb_phys, fb_width, fb_height, fb_stride, fb_pixel_format) = capture_gop_framebuffer();
     let (rsdp_phys, dtb_phys) = find_acpi_and_dtb();
 
@@ -1357,7 +1382,7 @@ fn main() -> Status {
         auto_reboot_sec: config.auto_reboot_seconds.unwrap_or(0) as u32,
         netconsole_ip: config.netconsole_ip,
         netconsole_port: config.netconsole_port,
-        _netconsole_pad: 0,
+        boot_generation,
         crash_store_phys,
         prev_crash_phys,
         fb_phys,

@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::arch::{FpState, KernelContext, TrapFrame};
 use crate::cap::{CSpace, CapEntry, Delivery};
+use crate::debug_limit::DebugLimit;
 use crate::ipc;
 use crate::mm::virt::{self, AddressSpace};
 use crate::perf;
@@ -43,6 +44,7 @@ const NO_CPU: u32 = u32::MAX;
 pub struct ProcessAspace {
     pub aspace: AddressSpace,
     pub cspace: RwLock<CSpace>,
+    pub debug_limit: CheckedIrqMutex<DebugLimit>,
     pub personality_ep: AtomicU64,
     pub personality_badge: AtomicU64,
     /// Optional fault notification endpoint + badge (bound for both native and Linux processes).
@@ -213,6 +215,7 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
     *ASPACES[id as usize].0.lock() = Some(Arc::new(ProcessAspace {
         aspace,
         cspace: RwLock::new(CSpace::new()),
+        debug_limit: CheckedIrqMutex::new("debug log budget", DebugLimit::default()),
         personality_ep: AtomicU64::new(0),
         personality_badge: AtomicU64::new(0),
         fault_ep: AtomicU64::new(0),
@@ -286,6 +289,7 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
     *ASPACES[new_id as usize].0.lock() = Some(Arc::new(ProcessAspace {
         aspace: cloned_vm,
         cspace: RwLock::new(cloned_cs),
+        debug_limit: CheckedIrqMutex::new("debug log budget", DebugLimit::default()),
         personality_ep: AtomicU64::new(p_ep),
         personality_badge: AtomicU64::new(p_badge),
         fault_ep: AtomicU64::new(0),

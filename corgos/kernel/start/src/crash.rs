@@ -7,7 +7,7 @@
 
 use crate::arch;
 use crate::console;
-use crate::mm::virt;
+use crate::mm::{phys, virt};
 use crate::percpu;
 use crate::sync::CheckedIrqMutex;
 use crate::time;
@@ -15,7 +15,8 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use corgos_abi::boot::{BootInfo, BOOT_FLAG_PANIC_REBOOT};
 use corgos_abi::crash::{
-    CrashKind, CrashRecord, CRASH_BACKTRACE_MAX, CRASH_MSG_CAP, CRASH_STORE_BYTES,
+    CrashCounters, CrashKind, CrashRecord, CrashStore, CRASH_BACKTRACE_MAX, CRASH_MSG_CAP,
+    CRASH_STORE_BYTES,
 };
 use corgos_abi::vm::{is_canonical_48, is_kernel_va, phys_to_hhdm};
 
@@ -23,6 +24,7 @@ static CRASH_STORE_PHYS: AtomicU64 = AtomicU64::new(0);
 static PREV_CRASH_PHYS: AtomicU64 = AtomicU64::new(0);
 static CRASH_ARCH: AtomicU32 = AtomicU32::new(0);
 static CRASH_BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
+static BOOT_GENERATION: AtomicU32 = AtomicU32::new(0);
 static CRASH_SEQ: AtomicU64 = AtomicU64::new(1);
 static STORE_SEALED: AtomicBool = AtomicBool::new(false);
 static TRANSIENT_WRITER: CheckedIrqMutex<()> = CheckedIrqMutex::new("crash writer", ());
@@ -31,24 +33,27 @@ static LAST_WATCHDOG_HB_NS: AtomicU64 = AtomicU64::new(0);
 /// Initialize `CrashStore` physical pointers from `BootInfo`.
 pub fn init(boot_info: &BootInfo) {
     CRASH_STORE_PHYS.store(boot_info.crash_store_phys, Ordering::Release);
+    BOOT_GENERATION.store(u32::from(boot_info.boot_generation), Ordering::Release);
     PREV_CRASH_PHYS.store(boot_info.prev_crash_phys, Ordering::Release);
     CRASH_ARCH.store(boot_info.arch, Ordering::Release);
     CRASH_BOOT_FLAGS.store(boot_info.boot_flags, Ordering::Release);
 
     if boot_info.prev_crash_phys != 0 {
-        let ptr = phys_to_hhdm(boot_info.prev_crash_phys) as *const CrashRecord;
-        // SAFETY: `boot_loader` allocated and populated `prev_crash_phys` as a valid 16 KiB
-        // `CrashRecord` buffer mapped via HHDM and immutable until `consume_prev`.
-        let rec = unsafe { &*ptr };
-        if rec.is_valid() {
-            CRASH_SEQ.store(rec.seq.saturating_add(1), Ordering::Release);
-            crate::kprintln!(
-                "[crash] Previous boot crash recovered: seq={} kind={} daemon={} exit={}",
-                rec.seq,
-                CrashKind::from_u32(rec.kind).as_str(),
-                rec.daemon_name_str(),
-                rec.exit_code
-            );
+        let ptr = phys_to_hhdm(boot_info.prev_crash_phys) as *const CrashStore;
+        // SAFETY: the loader copied all 16 KiB into page-aligned LOADER_DATA.
+        // The HHDM mapping is immutable until the supervisor calls consume_prev.
+        let store = unsafe { &*ptr };
+        if let Some(prev) = store.previous_boot() {
+            CRASH_SEQ.store(store.record.seq.saturating_add(1), Ordering::Release);
+            crate::kprintln!("{prev}");
+        }
+    } else if boot_info.crash_store_phys != 0 && boot_info.boot_generation != 0 {
+        let ptr = phys_to_hhdm(boot_info.crash_store_phys) as *const CrashStore;
+        // SAFETY: the loader zeroed and exclusively handed us the four-page
+        // store. This runs before enabling any heartbeat or user writers.
+        let store = unsafe { &*ptr };
+        if let Some(prev) = corgos_abi::previous::BootStats::decode(&store.firmware) {
+            crate::kprintln!("{prev:#}");
         }
     }
 }
@@ -133,8 +138,80 @@ struct CrashParams<'a> {
     fault_sp: u64,
     msg: &'a [u8],
     capture_bt: bool,
-    capture_console: bool,
-    persist_nvram: bool,
+    transient: bool,
+}
+
+/// Read only atomic counters. A stopped CPU may be inside a PMU update, and
+/// a panic or watchdog ISR must never wait for the scheduler or allocator.
+fn sample_counters() -> CrashCounters {
+    let (aspaces, threads) = crate::sched::live_object_counts();
+    let (total_bytes, usable_bytes, free_bytes) = phys::crash_memory_bytes();
+    let cpus = percpu::total_cpus();
+    let mut s = CrashCounters {
+        cpus: u64::from(cpus),
+        aspaces,
+        threads,
+        total_bytes,
+        usable_bytes,
+        free_bytes,
+        ..Default::default()
+    };
+    for id in 0..cpus {
+        let cpu = percpu::cpu_by_id(id);
+        if !cpu.online.load(Ordering::Acquire) {
+            continue;
+        }
+        let p = &cpu.perf;
+        s.online += 1;
+        s.busy_ns = s.busy_ns.saturating_add(p.busy_ns.load(Ordering::Relaxed));
+        s.idle_ns = s.idle_ns.saturating_add(p.idle_ns.load(Ordering::Relaxed));
+        s.syscalls = s.syscalls.saturating_add(p.syscalls.load(Ordering::Relaxed));
+        s.ipc_calls = s.ipc_calls.saturating_add(p.ipc_calls.load(Ordering::Relaxed));
+        s.irqs = s.irqs.saturating_add(p.irqs.load(Ordering::Relaxed));
+        s.ipis = s.ipis.saturating_add(p.ipis_recv.load(Ordering::Relaxed));
+        s.ctx_switches = s.ctx_switches.saturating_add(p.ctx_switches.load(Ordering::Relaxed));
+        s.page_faults = s.page_faults.saturating_add(p.page_faults.load(Ordering::Relaxed));
+    }
+    s
+}
+
+// One independent variable fits the system summary even when a complete
+// crash-log archive cannot be saved. Never called for periodic heartbeats.
+fn persist_summary(store: &CrashStore) {
+    use corgos_abi::previous::{BootReason, BootStats, FIRMWARE_NAME};
+    let generation = BOOT_GENERATION.load(Ordering::Relaxed);
+    if generation == 0 || !crate::efi_rt::is_available() {
+        return;
+    }
+    let Some(prev) = store.previous_boot() else { return };
+    let Some(s) = prev.counters else { return };
+    let reason = match CrashKind::from_u32(store.record.kind) {
+        CrashKind::KernelPanic => BootReason::KernelPanic,
+        CrashKind::KernelException => BootReason::KernelException,
+        CrashKind::InitExited => BootReason::InitExited,
+        CrashKind::FatalDaemonExit => BootReason::FatalDaemon,
+        CrashKind::DaemonRestartStorm => BootReason::RestartStorm,
+        CrashKind::BootLog if prev.reason == "auto_reboot" => BootReason::AutoReboot,
+        CrashKind::BootLog if prev.reason == "reboot_save_log" => BootReason::SaveLog,
+        _ => return,
+    };
+    let stats = BootStats {
+        reason: reason as u64,
+        generation: u64::from(generation),
+        uptime_ms: prev.uptime_ns / 1_000_000,
+        unix_secs: prev.unix_secs,
+        cpus: s.cpus, online: s.online, procs: s.aspaces,
+        total_bytes: s.total_bytes, usable_bytes: s.usable_bytes, free_bytes: s.free_bytes,
+        irqs: s.irqs, ipis: s.ipis, switches: s.ctx_switches,
+        syscalls: s.syscalls, cpu_samples: s.online,
+        ..BootStats::default()
+    };
+    let _ = crate::efi_rt::set_variable_panic_safe(
+        FIRMWARE_NAME,
+        &corgos_abi::efi::CORGOS_VENDOR_GUID,
+        corgos_abi::efi::EFI_VARIABLE_DEFAULT_NV_BS_RT,
+        &stats.encode(),
+    );
 }
 
 static EFI_NVRAM_REPORT_BUF: spin::Mutex<[u8; 16384]> = spin::Mutex::new([0u8; 16384]);
@@ -203,7 +280,8 @@ fn write_record_to_store(p: CrashParams<'_>) {
     let va = phys_to_hhdm(pa);
     // SAFETY: `CRASH_STORE_PHYS` is a dedicated 16 KiB UEFI-reserved RAM buffer mapped RW via HHDM.
     // The caller holds TRANSIENT_WRITER and checked STORE_SEALED or won try_seal_for_report().
-    let dst = unsafe { &mut *(va as *mut CrashRecord) };
+    let store = unsafe { &mut *(va as *mut CrashStore) };
+    let dst = &mut store.record;
     dst.clear_in_place();
     dst.kind = p.kind as u32;
     dst.seq = CRASH_SEQ.fetch_add(1, Ordering::AcqRel);
@@ -221,14 +299,15 @@ fn write_record_to_store(p: CrashParams<'_>) {
     }
     dst.set_daemon_name(p.daemon_name);
     dst.set_msg(p.msg);
-    if p.capture_console {
+    if !p.transient {
         let n = console::read_tail_nonblocking(&mut dst.log_tail);
         dst.log_tail_len = n as u32;
     }
-    dst.finalize();
+    store.finalize(sample_counters(), p.transient);
     flush_to_poc(va, CRASH_STORE_BYTES);
-    if p.persist_nvram {
-        persist_report_to_efi_nvram(dst);
+    if !p.transient {
+        persist_summary(store);
+        persist_report_to_efi_nvram(&store.record);
     }
 }
 
@@ -254,8 +333,7 @@ pub fn record_crash(
         fault_sp,
         msg,
         capture_bt: true,
-        capture_console: true,
-        persist_nvram: true,
+        transient: false,
     });
 }
 
@@ -315,8 +393,7 @@ pub fn record_user_event(kind: CrashKind, daemon_name: &[u8], exit_code: i32, ms
         fault_sp: 0,
         msg,
         capture_bt: false,
-        capture_console: false,
-        persist_nvram: false,
+        transient: true,
     });
 }
 
@@ -341,7 +418,8 @@ pub fn heartbeat_watchdog(now_ns: u64) {
     let va = phys_to_hhdm(pa);
     // SAFETY: The dedicated 16 KiB HHDM buffer is exclusively ours until
     // TRANSIENT_WRITER is released. We checked STORE_SEALED under that lock.
-    let dst = unsafe { &mut *(va as *mut CrashRecord) };
+    let store = unsafe { &mut *(va as *mut CrashStore) };
+    let dst = &mut store.record;
     let seq = if dst.magic == corgos_abi::crash::CRASH_STORE_MAGIC
         && dst.kind == CrashKind::WatchdogReset as u32
     {
@@ -359,11 +437,11 @@ pub fn heartbeat_watchdog(now_ns: u64) {
     dst.unix_secs = snap.unix_sec.max(0) as u64;
     dst.uptime_ns = now_ns;
     dst.set_daemon_name(b"watchdog");
-    dst.set_msg(b"hardware watchdog reset while kernel was unresponsive");
+    dst.set_msg(b"last watchdog heartbeat before a possible unclean reset");
     let n = console::read_tail_nonblocking(&mut dst.log_tail);
     dst.log_tail_len = n as u32;
-    dst.finalize();
-    flush_to_poc(va, core::mem::size_of::<CrashRecord>());
+    store.finalize(sample_counters(), false);
+    flush_to_poc(va, core::mem::size_of::<CrashStore>());
 }
 
 /// Persist the trailing 14 KiB of `CONSOLE_RING` into `CrashStore` as `CrashKind::BootLog`
@@ -381,8 +459,7 @@ pub fn record_boot_log(reason: &[u8]) {
         fault_sp: 0,
         msg: reason,
         capture_bt: false,
-        capture_console: true,
-        persist_nvram: true,
+        transient: false,
     });
 }
 

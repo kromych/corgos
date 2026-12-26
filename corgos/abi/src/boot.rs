@@ -140,7 +140,8 @@ pub struct BootInfo {
     pub netconsole_ip: u32,
     /// Optional UDP netconsole destination port (host byte order; default `6666`).
     pub netconsole_port: u16,
-    pub _netconsole_pad: u16,
+    /// UEFI crash-store generation. Zero disables the firmware fallback.
+    pub boot_generation: u16,
     /// Physical address of the 16 KiB UEFI-reserved `CrashStore` buffer for the current boot.
     pub crash_store_phys: u64,
     /// Physical address of a recovered 16 KiB `CrashRecord` from the previous crashed boot (0 if none).

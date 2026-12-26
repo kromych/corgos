@@ -26,7 +26,7 @@ fn read_all_ring() -> Result<String, i32> {
             Err(_) => return Err(-1),
         }
     }
-    Ok(String::from(core::str::from_utf8(&raw).unwrap_or("")))
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn write_all_stdout(bytes: &[u8]) {

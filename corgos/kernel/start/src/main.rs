@@ -9,6 +9,7 @@ mod boot_user;
 mod cap;
 mod console;
 mod crash;
+mod debug_limit;
 mod efi_rt;
 mod fbcon;
 mod gdb;

@@ -35,6 +35,8 @@ pub enum PageTag {
 
 const PAGE_TAG_COUNT: usize = 7;
 
+static PHYS_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static BOOT_USABLE_PAGES: AtomicU64 = AtomicU64::new(0);
 static ALLOC_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FREED_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -338,9 +340,7 @@ pub fn release_owned_pages_batch(pages: &[u64]) {
 
 struct GlobalPhys {
     bitmap: Option<&'static mut DefaultPageBitmap>,
-    phys_total: u64,
     usable_ram: u64,
-    boot_usable_pages: u64,
 }
 
 // SAFETY: Access to `GlobalPhys` is serialized by `GLOBAL_PHYS` (`CheckedIrqMutex`).
@@ -350,9 +350,7 @@ static GLOBAL_PHYS: CheckedIrqMutex<GlobalPhys> = CheckedIrqMutex::new(
     "GLOBAL_PHYS",
     GlobalPhys {
         bitmap: None,
-        phys_total: 0,
         usable_ram: 0,
-        boot_usable_pages: 0,
     },
 );
 
@@ -373,10 +371,10 @@ pub fn init(boot_info: &BootInfo) {
     let phys_total = boot_info.total_ram_bytes.max(usable_ram);
 
     let mut g = GLOBAL_PHYS.lock();
-    g.phys_total = phys_total;
     g.usable_ram = usable_ram;
-    g.boot_usable_pages = boot_usable_pages;
     g.bitmap = Some(bm);
+    PHYS_TOTAL_BYTES.store(phys_total, Ordering::Relaxed);
+    BOOT_USABLE_PAGES.store(boot_usable_pages, Ordering::Release);
 }
 
 /// Allocate one 4 KiB zeroed physical page tagged with `tag`.
@@ -521,6 +519,17 @@ pub fn usable_ram_bytes() -> u64 {
     GLOBAL_PHYS.lock().usable_ram
 }
 
+/// Sample (total, usable, free) bytes without locks even if the allocator is
+/// interrupted. Clamp skew from concurrent frees to the usable memory range.
+pub fn crash_memory_bytes() -> (u64, u64, u64) {
+    let usable = BOOT_USABLE_PAGES.load(Ordering::Acquire);
+    let total = PHYS_TOTAL_BYTES.load(Ordering::Relaxed);
+    let allocated = ALLOC_PAGES_TOTAL.load(Ordering::Acquire);
+    let freed = FREED_PAGES_TOTAL.load(Ordering::Acquire);
+    let free = usable.saturating_sub(allocated.saturating_sub(freed));
+    (total, usable.saturating_mul(PAGE_SIZE as u64), free.saturating_mul(PAGE_SIZE as u64))
+}
+
 /// Capture an exact physical memory accounting and conservation snapshot for `SYS_MEM_STATS`.
 /// Retries briefly if a remote CPU was mid-update between its local magazine counter and
 /// global page counters so SMP snapshots do not report transient 1-page tearing.
@@ -551,9 +560,9 @@ pub fn mem_stats(initrd_bytes: u64, active_aspaces: u64, active_threads: u64) ->
                 *slot = TAG_LIVE_PAGES[i].load(Ordering::Acquire);
             }
             (
-                g.phys_total,
+                PHYS_TOTAL_BYTES.load(Ordering::Relaxed),
                 g.usable_ram,
-                g.boot_usable_pages,
+                BOOT_USABLE_PAGES.load(Ordering::Acquire),
                 avail,
                 mag,
                 alloc_tot,

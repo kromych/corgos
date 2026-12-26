@@ -27,6 +27,44 @@ pub const CRASH_DAEMON_NAME_CAP: usize = 32;
 pub const CRASH_MSG_CAP: usize = 512;
 pub const CRASH_LOG_TAIL_CAP: usize = 14336;
 
+/// Maximum size of each of init's two on-disk crash log generations.
+pub const CRASH_LOG_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CrashLogAction {
+    Sync,
+    Append,
+    Rotate,
+}
+
+/// Plan one append from a bounded tail read. A failed barrier can leave a
+/// complete record at the limit. Retry the barrier before considering rotation.
+pub fn crash_log_action(size: usize, tail: &[u8], record: &[u8]) -> Option<CrashLogAction> {
+    if record.is_empty() || record.len() > CRASH_STORE_BYTES || tail.len() != size.min(record.len()) {
+        return None;
+    }
+    Some(if tail == record {
+        CrashLogAction::Sync
+    } else if size > CRASH_LOG_BYTES - record.len() {
+        CrashLogAction::Rotate
+    } else {
+        CrashLogAction::Append
+    })
+}
+
+/// Only replace a private, single-link log from an earlier rotation. The
+/// active log may also be empty or still have the legacy creation mode.
+pub fn valid_crash_log(st: &crate::posix::PosixStat, header: &[u8], rotated: bool) -> bool {
+    use crate::posix::S_IFREG;
+    st.st_uid == 0
+        && st.st_gid == 0
+        && st.st_nlink == 1
+        && (st.st_mode == S_IFREG | 0o600 || (!rotated && st.st_mode == S_IFREG | 0o644))
+        && ((!rotated && st.st_size == 0)
+            || header.starts_with(b"=== CORGOS CRASH EVENT ")
+            || header.starts_with(b"=== CORGOS DAEMON CRASH "))
+}
+
 /// Maximum general-purpose register count stored in [`FaultCoreSnapshot`]
 /// (`27` for Linux x86-64 `elf_gregset_t`, `34` for AArch64 `elf_gregset_t`).
 pub const FAULT_GPRS_MAX: usize = 34;
@@ -184,8 +222,139 @@ pub struct CrashRecord {
     pub log_tail: [u8; CRASH_LOG_TAIL_CAP],
 }
 
-const _CHECK_CRASH_RECORD_FITS: () =
-    assert!(core::mem::size_of::<CrashRecord>() <= CRASH_STORE_BYTES);
+/// Approximate system-wide counters sampled without taking allocator or scheduler locks.
+#[repr(C)]
+#[derive(Default)]
+pub struct CrashCounters {
+    pub cpus: u64,
+    pub online: u64,
+    pub aspaces: u64,
+    pub threads: u64,
+    pub total_bytes: u64,
+    pub usable_bytes: u64,
+    pub free_bytes: u64,
+    pub busy_ns: u64,
+    pub idle_ns: u64,
+    pub syscalls: u64,
+    pub ipc_calls: u64,
+    pub irqs: u64,
+    pub ipis: u64,
+    pub ctx_switches: u64,
+    pub page_faults: u64,
+}
+
+/// Keep the original record and checksum at offset zero. Loaders copy all four
+/// pages, including this optional extension. Use only integer fields in RAM so
+/// an older loader's unused bytes are valid to read before checking the tag.
+#[repr(C)]
+pub struct CrashStore {
+    pub record: CrashRecord,
+    tag: u32,
+    crc32: u32,
+    counters: CrashCounters,
+    /// One-shot fallback placed in the new, zeroed store by the loader.
+    pub firmware: [u8; crate::previous::BOOT_STATS_BYTES],
+}
+
+const _: () = assert!(core::mem::size_of::<CrashStore>() <= CRASH_STORE_BYTES);
+
+pub struct PreviousBoot<'a> {
+    pub reason: &'static str,
+    pub last_observation: bool,
+    pub uptime_ns: u64,
+    pub unix_secs: u64,
+    pub counters: Option<&'a CrashCounters>,
+}
+
+impl fmt::Display for PreviousBoot<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let time = if self.last_observation { "last_sample" } else { "uptime" };
+        write!(
+            f,
+            "[previous] reason={} {time}_ms={} source=ram unix={} {time}_ns={}",
+            self.reason, self.uptime_ns / 1_000_000, self.unix_secs, self.uptime_ns
+        )?;
+        if let Some(s) = self.counters {
+            write!(
+                f,
+                "\n[previous] system online_cpus={}/{} aspaces={} threads={} busy_ms={} idle_ms={}",
+                s.online, s.cpus, s.aspaces, s.threads, s.busy_ns / 1_000_000, s.idle_ns / 1_000_000
+            )?;
+            if s.usable_bytes != 0 {
+                write!(
+                    f,
+                    "\n[previous] memory total_bytes={} usable_bytes={} free_bytes={} approximate=yes",
+                    s.total_bytes, s.usable_bytes, s.free_bytes
+                )?;
+            }
+            write!(
+                f,
+                "\n[previous] interrupts irq={} ipi={} switches={} syscalls={} sampled_cpus={} ipc_calls={} page_faults={}",
+                s.irqs, s.ipis, s.ctx_switches, s.syscalls, s.online, s.ipc_calls, s.page_faults
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl CrashStore {
+    const SNAPSHOT: u32 = u32::from_le_bytes(*b"CS01");
+    const DAEMON_EVENT: u32 = u32::from_le_bytes(*b"CE01");
+
+    fn counters_crc32(&self) -> u32 {
+        // The record CRC covers kind, sequence and uptime. A stale snapshot
+        // must not attach to a new record, even when reusing a watchdog seq.
+        let c = crc32_update(!0, &self.record.crc32.to_le_bytes());
+        let mut c = crc32_update(c, &self.tag.to_le_bytes());
+        let s = &self.counters;
+        for value in [
+            s.cpus, s.online, s.aspaces, s.threads, s.total_bytes, s.usable_bytes, s.free_bytes,
+            s.busy_ns, s.idle_ns, s.syscalls, s.ipc_calls, s.irqs, s.ipis, s.ctx_switches,
+            s.page_faults,
+        ] {
+            c = crc32_update(c, &value.to_le_bytes());
+        }
+        crc32_finalize(c)
+    }
+
+    pub fn finalize(&mut self, counters: CrashCounters, daemon_event: bool) {
+        self.record.finalize();
+        self.tag = if daemon_event { Self::DAEMON_EVENT } else { Self::SNAPSHOT };
+        self.counters = counters;
+        self.crc32 = self.counters_crc32();
+    }
+
+    pub fn previous_boot(&self) -> Option<PreviousBoot<'_>> {
+        let rec = &self.record;
+        if !rec.is_valid_unconsumed() {
+            return None;
+        }
+        let valid = matches!(self.tag, Self::SNAPSHOT | Self::DAEMON_EVENT)
+            && self.crc32 == self.counters_crc32();
+        let kind = CrashKind::from_u32(rec.kind);
+        // Older supervisors also wrote FatalDaemonExit for successful restarts.
+        // Without an intact extension that event alone cannot prove a reset.
+        let (reason, last_observation) = match kind {
+            _ if valid && self.tag == Self::DAEMON_EVENT => ("unknown", true),
+            CrashKind::FatalDaemonExit if !valid => ("unknown", true),
+            CrashKind::WatchdogReset => ("possible_watchdog_reset", true),
+            CrashKind::BootLog => match rec.msg_str() {
+                "auto_reboot_sec limit reached" => ("auto_reboot", false),
+                "userspace reboot --save-log" => ("reboot_save_log", false),
+                _ => ("unknown", true),
+            },
+            CrashKind::None => ("unknown", true),
+            _ => (kind.as_str(), false),
+        };
+        Some(PreviousBoot {
+            reason,
+            last_observation,
+            uptime_ns: rec.uptime_ns,
+            unix_secs: rec.unix_secs,
+            counters: valid.then_some(&self.counters),
+        })
+    }
+}
 
 impl CrashRecord {
     pub const fn zeroed() -> Self {
@@ -550,6 +719,148 @@ impl Write for SliceWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_boot(kind: CrashKind, msg: &[u8], transient: bool) -> CrashStore {
+        let mut store = CrashStore {
+            record: CrashRecord::zeroed(),
+            tag: 0,
+            crc32: 0,
+            counters: CrashCounters::default(),
+            firmware: [0; crate::previous::BOOT_STATS_BYTES],
+        };
+        store.record.kind = kind as u32;
+        store.record.uptime_ns = 9_876_543_210;
+        store.record.set_msg(msg);
+        let counters = CrashCounters {
+            cpus: 8,
+            online: 7,
+            total_bytes: 8192,
+            usable_bytes: 4096,
+            irqs: 42,
+            ..Default::default()
+        };
+        store.finalize(counters, transient);
+        store
+    }
+
+    #[test]
+    fn previous_boot_reports_exact_uptime_and_counters_without_console_text() {
+        let store = saved_boot(CrashKind::KernelPanic, b"panic details", false);
+        let text = store.previous_boot().unwrap().to_string();
+        assert!(text.starts_with("[previous] reason=kernel_panic uptime_ms=9876 source=ram"));
+        assert!(text.contains("uptime_ns=9876543210"));
+        assert!(text.contains("online_cpus=7/8"));
+        assert!(text.contains("usable_bytes=4096 free_bytes=0"));
+        assert!(text.contains("interrupts irq=42"));
+        assert!(!text.contains("panic details"));
+        let auto = saved_boot(CrashKind::BootLog, b"auto_reboot_sec limit reached", false);
+        assert_eq!(auto.previous_boot().unwrap().reason, "auto_reboot");
+        let saved = saved_boot(CrashKind::BootLog, b"userspace reboot --save-log", false);
+        assert_eq!(saved.previous_boot().unwrap().reason, "reboot_save_log");
+    }
+
+    #[test]
+    fn previous_boot_distinguishes_observations_from_terminal_events() {
+        let wd = saved_boot(CrashKind::WatchdogReset, b"", false);
+        let text = wd.previous_boot().unwrap().to_string();
+        assert!(text.contains("reason=possible_watchdog_reset last_sample_ms=9876"));
+        assert!(!text.contains("uptime_ms="));
+        let restarted = saved_boot(CrashKind::FatalDaemonExit, b"", true);
+        let prev = restarted.previous_boot().unwrap();
+        assert_eq!(prev.reason, "unknown");
+        assert!(prev.last_observation);
+        let mut fatal = saved_boot(CrashKind::FatalDaemonExit, b"", false);
+        assert_eq!(fatal.previous_boot().unwrap().reason, "fatal_daemon_exit");
+        fatal.tag = 0; // Older kernels used the same kind for both events.
+        assert_eq!(fatal.previous_boot().unwrap().reason, "unknown");
+    }
+
+    #[test]
+    fn previous_boot_accepts_legacy_records_and_ignores_torn_or_stale_counters() {
+        assert_eq!(core::mem::offset_of!(CrashStore, record), 0);
+        assert_eq!(core::mem::size_of::<CrashRecord>(), 15104);
+        let mut store = saved_boot(CrashKind::KernelException, b"", false);
+        store.counters.irqs ^= 1;
+        assert!(store.record.is_valid());
+        assert!(store.previous_boot().unwrap().counters.is_none());
+        store.counters.irqs ^= 1;
+        store.record.uptime_ns += 1;
+        assert!(store.previous_boot().is_none());
+        store.record.finalize();
+        assert!(store.previous_boot().unwrap().counters.is_none());
+        store.tag = 0;
+        assert_eq!(store.previous_boot().unwrap().reason, "kernel_exception");
+        store.record.consumed = 1;
+        assert!(store.previous_boot().is_none());
+    }
+
+    #[test]
+    fn full_crash_report_preserves_the_newest_console_bytes() {
+        let mut rec = CrashRecord {
+            kind: CrashKind::DaemonRestartStorm as u32,
+            seq: u64::MAX,
+            arch: u32::MAX,
+            cpu_id: u32::MAX,
+            exit_code: i32::MIN,
+            unix_secs: u64::MAX,
+            uptime_ns: u64::MAX,
+            fault_pc: u64::MAX,
+            fault_addr: u64::MAX,
+            fault_sp: u64::MAX,
+            backtrace_len: CRASH_BACKTRACE_MAX as u32,
+            backtrace: [u64::MAX; CRASH_BACKTRACE_MAX],
+            ..CrashRecord::zeroed()
+        };
+        rec.set_daemon_name(&[b'd'; CRASH_DAEMON_NAME_CAP]);
+        rec.set_msg(&[b'm'; CRASH_MSG_CAP]);
+        rec.set_log_tail(&[b'x'; CRASH_LOG_TAIL_CAP]);
+        rec.log_tail[CRASH_LOG_TAIL_CAP - 4..].copy_from_slice(b"last");
+        rec.finalize();
+
+        let mut buf = [0; CRASH_STORE_BYTES];
+        let n = rec.format_report(&mut buf);
+        let report = &buf[..n];
+        assert!(report.ends_with(b"last\n--- end console tail ---\n"));
+        assert_eq!(crash_log_action(0, &[], report), Some(CrashLogAction::Append));
+    }
+
+    #[test]
+    fn crash_log_retries_barrier_without_rotating_or_duplicating() {
+        use CrashLogAction::*;
+        let event = b"crash";
+        assert_eq!(crash_log_action(0, &[], event), Some(Append));
+        assert_eq!(crash_log_action(CRASH_LOG_BYTES - 5, b"older", event), Some(Append));
+        assert_eq!(crash_log_action(CRASH_LOG_BYTES - 4, b"older", event), Some(Rotate));
+        assert_eq!(crash_log_action(usize::MAX, b"older", event), Some(Rotate));
+        assert_eq!(crash_log_action(CRASH_LOG_BYTES, event, event), Some(Sync));
+        assert_eq!(crash_log_action(CRASH_LOG_BYTES, b"cras", event), None);
+        assert_eq!(crash_log_action(0, &[], &[0; CRASH_STORE_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn crash_log_rotation_rejects_unrelated_files_aliases_and_legacy_modes() {
+        use crate::posix::{PosixStat, S_IFLNK, S_IFREG};
+        let header = b"=== CORGOS CRASH EVENT seq=12";
+        let log = PosixStat {
+            st_mode: S_IFREG | 0o600,
+            st_nlink: 1,
+            st_size: 128,
+            ..PosixStat::default()
+        };
+        let legacy = PosixStat { st_mode: S_IFREG | 0o644, ..log };
+        assert!(valid_crash_log(&legacy, header, false));
+        assert!(valid_crash_log(&log, b"=== CORGOS DAEMON CRASH unix=1", true));
+        assert!(!valid_crash_log(&log, b"unrelated", true));
+        for invalid in [
+            legacy,
+            PosixStat { st_mode: S_IFLNK | 0o600, ..log },
+            PosixStat { st_uid: 1, ..log },
+            PosixStat { st_gid: 1, ..log },
+            PosixStat { st_nlink: 2, ..log },
+        ] {
+            assert!(!valid_crash_log(&invalid, header, true));
+        }
+    }
 
     #[test]
     fn test_crash_record_crc_and_tamper_detection() {

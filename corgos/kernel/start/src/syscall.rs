@@ -788,7 +788,7 @@ fn sys_crash_log(
                 .or_else(|_| {
                     sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)
                 })?;
-            let max_len = (a3 as usize).min(12288);
+            let max_len = (a3 as usize).min(corgos_abi::crash::CRASH_STORE_BYTES);
             if max_len == 0 {
                 return Ok(0);
             }
@@ -880,7 +880,7 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64, root_guid_va: u64) -> Result<u64, Sy
         cpu_features_hi: bi.cpu_features_hi,
         netconsole_ip: bi.netconsole_ip,
         netconsole_port: bi.netconsole_port,
-        _netconsole_pad: 0,
+        boot_generation: bi.boot_generation,
         boot_flags: bi.boot_flags,
         fb_rotation: bi.fb_rotation,
         fb_phys: bi.fb_phys,
@@ -1679,10 +1679,22 @@ pub fn dispatch(
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
             sched::with_aspace(aspace_id, |pa| {
-                copy_from_user(&pa.aspace, a0, &mut buf[..len])
+                copy_from_user(&pa.aspace, a0, &mut buf[..len])?;
+                let now = crate::arch::monotonic_ns();
+                Ok(pa.debug_limit.lock().admit(now, &buf[..len]))
             })
-            .map(|()| {
-                console::write_bytes(&buf[..len]);
+            .map(|admitted| {
+                // Drop the budget lock before taking any console or IPC lock.
+                if let Some(skipped) = admitted {
+                    if skipped.writes != 0 {
+                        crate::kprintln!(
+                            "[debug] aspace={aspace_id} suppressed {} writes ({} bytes)",
+                            skipped.writes, skipped.bytes
+                        );
+                    }
+                    console::write_bytes(&buf[..len]);
+                }
+                // Debug output is best effort. Never make a caller retry a dropped write.
                 len as u64
             })
         }

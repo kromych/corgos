@@ -149,7 +149,8 @@ pub struct SysInfo {
     pub cpu_features_hi: u64,
     pub netconsole_ip: u32,
     pub netconsole_port: u16,
-    pub _netconsole_pad: u16,
+    /// UEFI crash-store generation. Zero disables the firmware fallback.
+    pub boot_generation: u16,
     pub boot_flags: u32,
     pub fb_rotation: u32,
     pub fb_phys: u64,
