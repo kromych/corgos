@@ -453,6 +453,15 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                             sess.send_exit_and_close(126);
                         }
                     }
+                    SshEvent::Signal { signal_name, .. } => {
+                        if let Some((pid, in_w, _)) = child {
+                            if signal_name == "INT" && pty_allocated && in_w >= 0 {
+                                let _ = posix::write(in_w, &[0x03]);
+                            } else if let Some(sig) = corgos_abi::posix::parse_signal(&signal_name) {
+                                let _ = posix::kill(pid, sig);
+                            }
+                        }
+                    }
                     SshEvent::ChannelData { data, .. } => {
                         if let Some((_, in_w, _)) = child {
                             if in_w >= 0 {

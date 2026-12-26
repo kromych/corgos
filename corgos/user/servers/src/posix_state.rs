@@ -25,7 +25,7 @@ use corgos_abi::perm::{check_kill_allowed, Credentials};
 use corgos_abi::posix::*;
 use corgos_abi::sysctl::{SysctlAction, SysctlStore, SYSCTL_OP_GET, SYSCTL_OP_LIST, SYSCTL_OP_SET};
 use corgos_audio::protocol::AUDIO_OP_SET_VOLUME;
-use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_DISPLAY_CTRL};
+use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL};
 use corgos_abi::vm::{
     VmPerms, PAGE_SIZE, USER_MMAP_BASE, USER_STACK_PAGES, USER_STACK_TOP,
 };
@@ -289,6 +289,9 @@ pub struct PosixProc {
     /// Deferred fault notification `(tid, raw_code, fault_addr, flags)` if a forked child
     /// faulted before the parent's `PosixOp::ForkBind` delivered `aspace_cap`.
     pub pending_fault: Option<(u32, i32, u64, u32)>,
+    /// Active `netd` packet capture session IDs opened by this process (`NetCapOpen`),
+    /// automatically closed on process exit or signal termination so rings cannot leak.
+    pub cap_ids: Vec<u32>,
     pub brk_cur: u64,
     pub mmap_next: u64,
 }
@@ -346,6 +349,7 @@ impl PosixProc {
             waiters: Vec::new(),
             aspace_cap: None,
             pending_fault: None,
+            cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
             mmap_next: USER_MMAP_BASE + 0x1000_0000,
         }
@@ -467,6 +471,16 @@ impl CachedElf {
     }
 }
 
+/// Orderly reboot/poweroff state machine driven by `posixd`'s main timer loop so
+/// active `sshd` sessions can flush SSH channel close + TCP FIN before platform reset.
+pub struct PendingShutdown {
+    pub mode: u64,
+    pub nosync: bool,
+    pub phase: u8,
+    pub phase_start_ns: u64,
+    pub phase_deadline_ns: u64,
+}
+
 pub struct PosixState {
     pub procs: BTreeMap<u32, PosixProc>,
     pub threads: BTreeMap<u32, ThreadMeta>,
@@ -517,6 +531,8 @@ pub struct PosixState {
     pub user_limits: BTreeMap<u32, corgos_abi::perm::UserResourceLimits>,
     /// Default resource limits applied to non-root UIDs without an explicit per-UID rule.
     pub default_user_limits: corgos_abi::perm::UserResourceLimits,
+    /// Active orderly reboot/poweroff sequence (`None` during normal operation).
+    pub pending_shutdown: Option<PendingShutdown>,
 }
 
 impl PosixState {
@@ -579,6 +595,7 @@ impl PosixState {
             auth_fails: BTreeMap::new(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
+            pending_shutdown: None,
         }
     }
 
@@ -811,6 +828,14 @@ impl PosixState {
     /// Next wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
     pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
         let mut best: Option<u64> = None;
+        if let Some(ref ps) = self.pending_shutdown {
+            let rem = if ps.phase == 0 {
+                ps.phase_deadline_ns.saturating_sub(now_ns).clamp(1_000_000, 20_000_000)
+            } else {
+                15_000_000
+            };
+            best = Some(rem);
+        }
         if self.has_timed_futexes() {
             best = Some(5_000_000);
         }
@@ -1554,6 +1579,7 @@ impl PosixState {
     /// Zero-allocation pipe write directly from `client_shm` into `Pipe::buf`, then wakes readers.
     pub fn pipe_write_from_shm(&mut self, pipe_id: u32, client_shm: CapId, len: usize) -> i64 {
         let n = len.min(IPC_SHM_MAX);
+        let mut pty_sig: Option<i32> = None;
         let res = match self.pipes.get_mut(&pipe_id) {
             None => Err(-EBADF),
             Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
@@ -1575,7 +1601,28 @@ impl PosixState {
                         let src = unsafe {
                             core::slice::from_raw_parts(self.scratch_va as *const u8, to_copy)
                         };
-                        let written = pipe.push_slice(src);
+                        let written = if pipe.is_pty && pipe.pty_canonical {
+                            let mut filtered = Vec::with_capacity(src.len());
+                            for &b in src {
+                                if b == 0x03 {
+                                    pipe.buf.clear();
+                                    filtered.clear();
+                                    pty_sig = Some(SIGINT);
+                                } else if b == 0x1A {
+                                    pipe.buf.clear();
+                                    filtered.clear();
+                                    pty_sig = Some(SIGTSTP);
+                                } else {
+                                    filtered.push(b);
+                                }
+                            }
+                            if !filtered.is_empty() {
+                                let _ = pipe.push_slice(&filtered);
+                            }
+                            to_copy
+                        } else {
+                            pipe.push_slice(src)
+                        };
                         let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
                         Ok(written)
                     } else {
@@ -1586,6 +1633,9 @@ impl PosixState {
                 }
             }
         };
+        if let Some(sig) = pty_sig {
+            let _ = self.signal_pty_foreground(pipe_id, sig);
+        }
         if res.is_ok() {
             self.flush_pipe_readers(pipe_id);
         }
@@ -1593,6 +1643,205 @@ impl PosixState {
             Ok(w) => w as i64,
             Err(e) => e as i64,
         }
+    }
+
+    /// Deliver `SIGINT` (`Ctrl+C`) or `SIGTSTP` (`Ctrl+Z`) generated by canonical PTY input
+    /// on `pipe_id` (e.g., an SSH session) to the foreground job tree without killing the shell.
+    pub fn signal_pty_foreground(&mut self, pipe_id: u32, sig: i32) -> usize {
+        let mut shell_candidate: Option<u32> = None;
+        let mut direct_candidates: Vec<u32> = Vec::new();
+        for p in self.procs.values() {
+            if p.pid <= 1 || p.exited {
+                continue;
+            }
+            let reads_pipe = p
+                .fds
+                .iter()
+                .take(3)
+                .any(|f| matches!(f.as_ref(), Some(FdKind::PipeRead(id)) if *id == pipe_id));
+            if !reads_pipe {
+                continue;
+            }
+            if p.fg_pid > 1 || !p.waiters.is_empty() {
+                shell_candidate = Some(p.pid);
+                break;
+            }
+            direct_candidates.push(p.pid);
+        }
+
+        let mut out_pipe_id: Option<u32> = None;
+        let killed = if let Some(sh_pid) = shell_candidate {
+            if let Some(sh) = self.procs.get(&sh_pid) {
+                if let Some(Some(FdKind::PipeWrite(oid))) = sh.fds.get(1) {
+                    if self.pipes.get(oid).is_some_and(|op| op.is_pty && op.pty_echo) {
+                        out_pipe_id = Some(*oid);
+                    }
+                }
+            }
+            self.kill_tty_foreground(255, sh_pid, sig)
+        } else {
+            let reason = if sig == SIGTSTP { "Ctrl+Z" } else { "Ctrl+C" };
+            let mut n = 0usize;
+            direct_candidates.sort_unstable_by(|a, b| b.cmp(a));
+            for cpid in direct_candidates {
+                if let Some(p) = self.procs.get(&cpid) {
+                    if out_pipe_id.is_none() {
+                        if let Some(Some(FdKind::PipeWrite(oid))) = p.fds.get(1) {
+                            if self.pipes.get(oid).is_some_and(|op| op.is_pty && op.pty_echo) {
+                                out_pipe_id = Some(*oid);
+                            }
+                        }
+                    }
+                    if p.exe_path == "/bin/sh" {
+                        continue;
+                    }
+                }
+                if self.kill_process_with_reason(0, cpid, sig, reason) == 0 {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        if killed > 0 {
+            if let Some(oid) = out_pipe_id {
+                let echo: &[u8] = if sig == SIGTSTP { b"^Z\n" } else { b"^C\n" };
+                if let Some(op) = self.pipes.get_mut(&oid) {
+                    let _ = op.push_slice(echo);
+                }
+                self.flush_pipe_readers(oid);
+            }
+        }
+        killed
+    }
+
+    /// Initiate an orderly or forced system shutdown/reboot (`mode`: `0`=poweroff, `2`=reboot,
+    /// `3`=reboot with boot log saved). Root on host only.
+    pub fn start_system_shutdown(
+        &mut self,
+        caller_pid: u32,
+        mode: u64,
+        flags: u64,
+        delay_ms: u64,
+    ) -> i32 {
+        if !self.is_host_root(caller_pid) {
+            return -EPERM;
+        }
+        let force = (flags & SYS_SHUTDOWN_FORCE) != 0;
+        let nosync = (flags & SYS_SHUTDOWN_NOSYNC) != 0;
+        let act = if mode == 0 { "poweroff" } else { "reboot" };
+        if force {
+            libcorgo::uprintln!(
+                "[posixd] Forced {act} requested by pid {caller_pid} (nosync={nosync})"
+            );
+            if !nosync {
+                let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+            }
+            sys::shutdown(mode);
+        }
+        if self.pending_shutdown.is_some() {
+            return 0;
+        }
+        let now = sys::clock_ns();
+        let wait_ms = delay_ms.clamp(40, 600_000);
+        libcorgo::uprintln!(
+            "[posixd] Orderly {act} initiated by pid {caller_pid} (delay_ms={delay_ms})"
+        );
+        self.pending_shutdown = Some(PendingShutdown {
+            mode,
+            nosync,
+            phase: 0,
+            phase_start_ns: now,
+            phase_deadline_ns: now.saturating_add(wait_ms.saturating_mul(1_000_000)),
+        });
+        0
+    }
+
+    /// Advance an in-progress orderly shutdown without blocking `posixd`'s main loop so
+    /// active `sshd` sessions can flush SSH channel close + TCP FIN before hardware reset.
+    pub fn step_pending_shutdown(&mut self, now_ns: u64) {
+        let Some(ps) = self.pending_shutdown.as_ref() else {
+            return;
+        };
+        let (mode, nosync, phase, start_ns, deadline_ns) = (
+            ps.mode,
+            ps.nosync,
+            ps.phase,
+            ps.phase_start_ns,
+            ps.phase_deadline_ns,
+        );
+        if phase == 0 {
+            if now_ns < deadline_ns {
+                return;
+            }
+            // Terminate all non-sshd user processes first (highest PID first) so SSH shells
+            // close stdout and `sshd` workers send exit-status/EOF/CLOSE + TCP FIN.
+            let mut victims: Vec<u32> = self
+                .procs
+                .values()
+                .filter(|p| p.pid > 1 && !p.exited && p.exe_path != "/bin/sshd")
+                .map(|p| p.pid)
+                .collect();
+            victims.sort_unstable_by(|a, b| b.cmp(a));
+            for vpid in victims {
+                let _ = self.kill_process_with_reason(0, vpid, SIGTERM, "shutdown");
+            }
+            self.retry_deferred_io(WAKE_PIPE | WAKE_NET);
+            if let Some(ref mut ps_mut) = self.pending_shutdown {
+                ps_mut.phase = 1;
+                ps_mut.phase_start_ns = now_ns;
+                ps_mut.phase_deadline_ns = now_ns.saturating_add(800_000_000);
+            }
+            return;
+        }
+
+        // Phase 1: wait for active `sshd` session workers to flush SSH close + TCP FIN and exit.
+        let has_ssh_workers = self
+            .procs
+            .values()
+            .any(|p| p.pid > 1 && !p.exited && p.exe_path == "/bin/sshd" && p.ppid > 1);
+        let elapsed = now_ns.saturating_sub(start_ns);
+        if (has_ssh_workers || elapsed < 80_000_000) && now_ns < deadline_ns {
+            return;
+        }
+
+        // Phase 2 (final): kill remaining user processes, release graphics, close remaining
+        // sockets + flush NIC TX rings in `netd`, flush filesystems/disks in `vfsd`, then reset.
+        let mut rest: Vec<u32> = self
+            .procs
+            .values()
+            .filter(|p| p.pid > 1 && !p.exited)
+            .map(|p| p.pid)
+            .collect();
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+        for vpid in rest {
+            let _ = self.kill_process_with_reason(0, vpid, SIGKILL, "shutdown");
+        }
+
+        let gfx_req = IpcMsg {
+            tag: WL_OP_CLIENT_EXIT,
+            ..IpcMsg::default()
+        };
+        let _ = crate::ipc_call_resilient(SLOT_GFX_EP, &gfx_req);
+
+        let nlen = self.write_shm_path(b"shutdown");
+        let mut net_req = IpcMsg {
+            tag: PosixOp::NetCtl as u64,
+            ..IpcMsg::default()
+        };
+        net_req.words[0] = nlen as u64;
+        net_req.caps[0] = self.shm_path;
+        net_req.cap_count = 1;
+        let _ = crate::ipc_call_resilient(SLOT_NET_EP, &net_req);
+
+        if !nosync {
+            let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+        }
+        let act = if mode == 0 { "poweroff" } else { "reboot" };
+        libcorgo::uprintln!(
+            "[posixd] Orderly {act} complete (sockets closed, filesystems synced)"
+        );
+        sys::shutdown(mode);
     }
 
     pub fn flush_pipe_readers(&mut self, pipe_id: u32) {
@@ -2150,17 +2399,19 @@ impl PosixState {
     /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
     /// and any already-exited orphan children).
     pub fn cleanup_proc_resources(&mut self, target_pid: u32, kill_aspace: bool) {
-        let (aspace_cap, old_fds, old_waiters, was_alive, jail_id) = match self.procs.get_mut(&target_pid) {
-            Some(p) => {
-                let was_alive = !p.exited;
-                let jid = p.jail_id;
-                let as_cap = p.aspace_cap.take();
-                let fds = core::mem::take(&mut p.fds);
-                let waiters = core::mem::take(&mut p.waiters);
-                (as_cap, fds, waiters, was_alive, jid)
-            }
-            None => return,
-        };
+        let (aspace_cap, old_fds, old_waiters, old_cap_ids, was_alive, jail_id) =
+            match self.procs.get_mut(&target_pid) {
+                Some(p) => {
+                    let was_alive = !p.exited;
+                    let jid = p.jail_id;
+                    let as_cap = p.aspace_cap.take();
+                    let fds = core::mem::take(&mut p.fds);
+                    let waiters = core::mem::take(&mut p.waiters);
+                    let cap_ids = core::mem::take(&mut p.cap_ids);
+                    (as_cap, fds, waiters, cap_ids, was_alive, jid)
+                }
+                None => return,
+            };
 
         if let Some(as_cap) = aspace_cap {
             if kill_aspace {
@@ -2223,6 +2474,22 @@ impl PosixState {
         self.auth_fails.remove(&target_pid);
         for fd in old_fds.into_iter().flatten() {
             self.close_fd_kind(fd);
+        }
+        for cap_id in old_cap_ids {
+            let mut req = IpcMsg {
+                tag: PosixOp::NetCapClose as u64,
+                ..IpcMsg::default()
+            };
+            req.words[0] = cap_id as u64;
+            let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
+        }
+        if kill_aspace {
+            let mut req = IpcMsg {
+                tag: WL_OP_CLIENT_EXIT,
+                ..IpcMsg::default()
+            };
+            req.words[0] = target_pid as u64;
+            let _ = crate::ipc_call_resilient(SLOT_GFX_EP, &req);
         }
         if was_alive && jail_id != 0 {
             self.jails.dec_proc(jail_id);
@@ -3198,11 +3465,33 @@ impl PosixState {
             }
             Some(FdKind::VfsFile(fid)) => self.vfs_file_write(fid, None, data),
             Some(FdKind::PipeWrite(pipe_id)) => {
+                let mut pty_sig: Option<i32> = None;
                 let res = match self.pipes.get_mut(&pipe_id) {
                     None => Err(-EBADF),
                     Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
                     Some(pipe) => {
-                        let written = pipe.push_slice(data);
+                        let written = if pipe.is_pty && pipe.pty_canonical {
+                            let mut filtered = Vec::with_capacity(data.len());
+                            for &b in data {
+                                if b == 0x03 {
+                                    pipe.buf.clear();
+                                    filtered.clear();
+                                    pty_sig = Some(SIGINT);
+                                } else if b == 0x1A {
+                                    pipe.buf.clear();
+                                    filtered.clear();
+                                    pty_sig = Some(SIGTSTP);
+                                } else {
+                                    filtered.push(b);
+                                }
+                            }
+                            if !filtered.is_empty() {
+                                let _ = pipe.push_slice(&filtered);
+                            }
+                            data.len()
+                        } else {
+                            pipe.push_slice(data)
+                        };
                         if written == 0 && !data.is_empty() {
                             Err(-EAGAIN)
                         } else {
@@ -3210,6 +3499,9 @@ impl PosixState {
                         }
                     }
                 };
+                if let Some(sig) = pty_sig {
+                    let _ = self.signal_pty_foreground(pipe_id, sig);
+                }
                 if res.is_ok() {
                     self.flush_pipe_readers(pipe_id);
                 }

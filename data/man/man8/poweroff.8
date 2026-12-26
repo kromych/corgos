@@ -1,13 +1,21 @@
 POWEROFF(8)                   CorgOS Manual                   POWEROFF(8)
 
 NAME
-    poweroff - sync filesystems and power off system
+    poweroff - orderly or forced system power-off
 
 SYNOPSIS
-    poweroff
+    poweroff [-f] [-n] [--delay SEC]
 
 DESCRIPTION
-    Flushes all mounted filesystems and triggers ACPI S5 / PSCI shutdown (root only).
+    By default initiates an orderly power-off through posixd: terminates user processes, closes active SSH and TCP sockets, flushes all mounted filesystems and disk caches, and triggers ACPI S5 / PSCI shutdown (root only).
+
+OPTIONS
+    -f, --force
+        Skip orderly process and network teardown and power off immediately.
+    -n, --no-sync
+        Skip filesystem sync (only effective with -f).
+    --delay SEC
+        Wait SEC seconds before starting teardown.
 
 SEE ALSO
-    reboot(8)
+    reboot(8), shutdown(8)

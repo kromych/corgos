@@ -307,6 +307,10 @@ pub struct SockAddrIn {
     pub sin_zero: [u8; 8],
 }
 
+/// Flags for `PosixOp::SystemShutdown`.
+pub const SYS_SHUTDOWN_FORCE: u64 = 1 << 0;
+pub const SYS_SHUTDOWN_NOSYNC: u64 = 1 << 1;
+
 /// Shared IPC opcodes sent to `posixd`, `vfsd`, `seriald`, `blkdevd`, and `netd`.
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +389,7 @@ pub enum PosixOp {
     Chown = 65,
     PtyCtl = 66,
     UserLimits = 67,
+    SystemShutdown = 68,
 
     // Driver-internal RPCs
     BlkInfo = 80,

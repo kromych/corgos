@@ -442,6 +442,10 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 Err(e) => reply.words[0] = (e as i64) as u64,
             }
         }
+        x if x == PosixOp::SystemShutdown as u64 => {
+            reply.words[0] = (st.start_system_shutdown(pid, msg.words[0], msg.words[1], msg.words[2])
+                as i64) as u64;
+        }
         x if x == PosixOp::Chdir as u64 => {
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
             let s = core::str::from_utf8(&raw).unwrap_or("");
@@ -1336,6 +1340,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+                let cid = reply.words[0] as i64;
+                if cid > 0 {
+                    if let Some(p) = st.procs.get_mut(&pid) {
+                        p.cap_ids.push(cid as u32);
+                    }
+                }
             }
             if msg.cap_count > 1 && msg.caps[1] != 0 {
                 let _ = sys::cap_delete(msg.caps[1]);
@@ -1345,6 +1355,10 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
+                let cid = msg.words[0] as u32;
+                if let Some(p) = st.procs.get_mut(&pid) {
+                    p.cap_ids.retain(|&id| id != cid);
+                }
                 reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
             }
         }
@@ -1611,6 +1625,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             state.expire_timed_futexes(after);
         }
         state.flush_bw_delays(after);
+        state.step_pending_shutdown(after);
         for vt in 0..NUM_VTS {
             if (wait_items[0].triggered_badge & (1u64 << (WAKE_VT_BASE_BIT + vt as u32))) != 0 {
                 state.active_vt = vt as u8;

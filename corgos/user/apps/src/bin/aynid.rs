@@ -797,6 +797,7 @@ fn create_wl_surface(info: WlDisplayInfo) -> Option<WlSurface> {
     req.words[0] = (w as u64) | ((h as u64) << 32);
     req.words[1] = 0;
     req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
+    req.words[3] = posix::getpid() as u64;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
     let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {

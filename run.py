@@ -101,6 +101,7 @@ APPS = [
     "umount",
     "reboot",
     "poweroff",
+    "shutdown",
     "clear",
     "dmesg",
     "mkfs",

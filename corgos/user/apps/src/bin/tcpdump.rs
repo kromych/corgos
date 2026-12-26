@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::EventWaitItem;
-use corgos_abi::posix::{O_CREAT, O_TRUNC, O_WRONLY};
+use corgos_abi::posix::{PollFd, O_CREAT, O_TRUNC, O_WRONLY, POLLHUP, POLLIN};
 use corgos_abi::vm::VmPerms;
 use corgos_net::pcap::{
     encode_pcap_global_header, encode_pcap_pkt_header, format_hex_dump, format_packet_line,
@@ -30,13 +30,30 @@ use libposix::{self as posix, pprint, pprintln};
 
 fn discover_iface_names() -> Vec<String> {
     let mut names = Vec::new();
-    if let Ok(raw) = posix::net_stat(1) {
+    // Mode 2 returns `<nic_idx> <name>` for every `netd` NIC slot in exact `nic_idx` order,
+    // including inactive/unplugged slots, so `rec.nic_idx` and `filter.nic_mask` always align.
+    if let Ok(raw) = posix::net_stat(2) {
         for line in raw.lines() {
             let mut it = line.split_whitespace();
-            if it.next() == Some("IFACE") {
-                if let Some(name) = it.next() {
-                    if name != "lo" {
-                        names.push(String::from(name));
+            if let (Some(idx_s), Some(name)) = (it.next(), it.next()) {
+                if let Ok(idx) = idx_s.parse::<usize>() {
+                    if idx >= names.len() {
+                        names.resize(idx + 1, String::new());
+                    }
+                    names[idx] = String::from(name);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        if let Ok(raw) = posix::net_stat(1) {
+            for line in raw.lines() {
+                let mut it = line.split_whitespace();
+                if it.next() == Some("IFACE") {
+                    if let Some(name) = it.next() {
+                        if name != "lo" {
+                            names.push(String::from(name));
+                        }
                     }
                 }
             }
@@ -292,6 +309,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             } else if !quiet {
                 let nic_name = iface_names
                     .get(rec.nic_idx as usize)
+                    .filter(|s| !s.is_empty())
                     .map_or("eth?", |s| s.as_str());
                 pprintln!(
                     "{}",
@@ -337,6 +355,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             triggered_badge: 0,
         }];
         let _ = sys::event_wait(&mut wi, wait_ns);
+        // Check non-blocking stdin for raw-mode Ctrl+C / EOF so piped or raw terminals can stop capture.
+        let mut pfd = [PollFd {
+            fd: 0,
+            events: POLLIN,
+            revents: 0,
+        }];
+        if posix::poll_timeout(&mut pfd, 0) > 0 {
+            if (pfd[0].revents & POLLHUP) != 0 {
+                break;
+            }
+            if (pfd[0].revents & POLLIN) != 0 {
+                let mut kb = [0u8; 16];
+                let n = posix::read(0, &mut kb);
+                if n <= 0 || kb[..n as usize].contains(&0x03) {
+                    break;
+                }
+            }
+        }
     }
 
     if out_fd >= 0 {

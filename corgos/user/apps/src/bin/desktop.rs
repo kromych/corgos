@@ -180,6 +180,7 @@ impl WlClient {
         req.words[0] = (w as u64) | ((h as u64) << 32);
         req.words[1] = 0; // (x=0, y=0)
         req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
+        req.words[3] = posix::getpid() as u64;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "create_surface IPC failed")?;
@@ -1666,9 +1667,30 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let wait_ns = if shell.bark.playing {
             35_000_000
         } else {
-            1_000_000_000
+            250_000_000
         };
         let _ = sys::event_wait(&mut wi, wait_ns);
+
+        // Allow Ctrl+C / Ctrl+Q or SSH hangup on controlling stdin to exit desktop.
+        {
+            let mut pfd = [corgos_abi::posix::PollFd {
+                fd: 0,
+                events: corgos_abi::posix::POLLIN,
+                revents: 0,
+            }];
+            if posix::poll_timeout(&mut pfd, 0) > 0 {
+                if (pfd[0].revents & corgos_abi::posix::POLLHUP) != 0 {
+                    break;
+                }
+                if (pfd[0].revents & corgos_abi::posix::POLLIN) != 0 {
+                    let mut kb = [0u8; 16];
+                    let n = posix::read(0, &mut kb);
+                    if n <= 0 || kb[..n as usize].iter().any(|&b| b == 0x03 || b == 0x11) {
+                        break;
+                    }
+                }
+            }
+        }
 
         let now_ns = sys::clock_ns();
         let now_ms = now_ns / 1_000_000;

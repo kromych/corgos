@@ -81,6 +81,7 @@ pub enum SshEvent {
     Exec { channel_id: u32, command: String },
     Shell { channel_id: u32 },
     Subsystem { channel_id: u32, name: String },
+    Signal { channel_id: u32, signal_name: String },
     ChannelData { channel_id: u32, data: Vec<u8> },
     ChannelEof { channel_id: u32 },
     ChannelClose { channel_id: u32 },
@@ -792,6 +793,11 @@ impl SshServerSession {
         self.send_packet(&close);
     }
 
+    /// Send an explicit `SSH_MSG_DISCONNECT` and mark the session closed.
+    pub fn send_disconnect(&mut self, reason: u32, desc: &str) {
+        self.disconnect(reason, desc);
+    }
+
     fn disconnect(&mut self, reason: u32, desc: &str) {
         let mut p = Vec::with_capacity(16 + desc.len());
         p.push(SSH_MSG_DISCONNECT);
@@ -1314,6 +1320,17 @@ impl SshServerSession {
             "shell" => {
                 self.events.push(SshEvent::Shell { channel_id: ch });
                 true
+            }
+            "signal" => {
+                if let Some(sig) = r.read_str() {
+                    self.events.push(SshEvent::Signal {
+                        channel_id: ch,
+                        signal_name: String::from(sig),
+                    });
+                    true
+                } else {
+                    false
+                }
             }
             "subsystem" => {
                 if let Some(name) = r.read_str() {

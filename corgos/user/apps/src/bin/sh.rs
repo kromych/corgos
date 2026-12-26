@@ -6,7 +6,7 @@
 //! `-c <cmd>`, `--tty1`, `--vt <n>`, `--no-rc`, startup execution of `/etc/rc.sh`,
 //! interactive line editing and persistent command history (`Up`/`Down`,
 //! `Left`/`Right`, `Home`/`End`, `Ctrl-A`/`E`/`K`/`U`/`W`/`L`, `!!`, `!<n>`),
-//! and builtins (`cd`, `pwd`, `clear`, `history`, `help`, `exit`, `sync`, `shutdown`).
+//! and builtins (`cd`, `pwd`, `clear`, `history`, `help`, `exit`, `sync`).
 //!
 //! Known limitations: single/double quotes only (no backslash escapes,
 //! variable expansion, globbing, subshells, or control-flow constructs).
@@ -30,7 +30,6 @@ use corgos_elf_posix::job_control::{
     JobTable,
 };
 use corgos_elf_posix::line_edit::{CommandHistory, LineEditor, LineEvent};
-use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
 
 const HISTORY_MAX_ENTRIES: usize = 256;
@@ -351,10 +350,10 @@ fn run_builtin(
         }
         "help" => {
             pprintln!("CorgOS shell");
-            pprintln!("Builtins: cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync, shutdown");
+            pprintln!("Builtins: cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
-            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
+            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
             pprintln!("Keys: Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;), background jobs (&)");
             true
@@ -402,11 +401,6 @@ fn run_builtin(
             }
             let _ = jobs.drain_completed_notifications();
             true
-        }
-        "shutdown" => {
-            pprintln!("Syncing filesystems and shutting down CorgOS...");
-            let _ = posix::sync();
-            sys::shutdown(0);
         }
         _ => false,
     }

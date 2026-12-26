@@ -1,0 +1,23 @@
+SHUTDOWN(8)                   CorgOS Manual                   SHUTDOWN(8)
+
+NAME
+    shutdown - bring the system down in an orderly or forced way
+
+SYNOPSIS
+    shutdown [-h|-P|-r] [-f] [-n] [now|+MIN|SEC]
+
+DESCRIPTION
+    Performs an orderly teardown by signaling processes, closing active SSH and TCP connections, flushing mounted filesystems and block-device write caches, and halting or rebooting the machine (root only).
+
+OPTIONS
+    -h, -P
+        Power off after teardown (default).
+    -r
+        Reboot after teardown.
+    -f, --force
+        Skip orderly process and network teardown and act immediately.
+    -n, --no-sync
+        Skip filesystem sync (only effective with -f).
+
+SEE ALSO
+    reboot(8), poweroff(8)

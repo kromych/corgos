@@ -492,6 +492,15 @@ impl NetServer {
 
     fn format_net_stat(&self, mode: u64) -> String {
         let mut text = String::new();
+        if mode == 2 {
+            for (ni, nic) in self.nics.iter().enumerate() {
+                if matches!(nic.transport, NicTransport::LoopOnly) {
+                    continue;
+                }
+                text.push_str(&format!("{ni} {}\n", nic.name));
+            }
+            return text;
+        }
         if mode == 1 {
             for nic in &self.nics {
                 if matches!(nic.transport, NicTransport::LoopOnly) {
@@ -1766,6 +1775,46 @@ impl NetServer {
                     )),
                     _ => Err(-EINVAL),
                 }
+            }
+            "shutdown" => {
+                // Close all remaining sockets so peers receive TCP FIN/RST and drain NIC TX
+                // queues before platform reboot/poweroff.
+                let total_socks = self.socks.len();
+                for idx in 0..total_socks {
+                    if self.socks[idx].is_some() {
+                        self.close_socket((idx + 1) as u32, now);
+                    }
+                }
+                for ni in 0..self.nics.len() {
+                    self.nics[ni].stack.poll(now);
+                    self.flush_nic_tx(ni, now);
+                }
+                let deadline = sys::clock_ns().saturating_add(150_000_000);
+                while sys::clock_ns() < deadline {
+                    let t = sys::clock_ns();
+                    self.service_all_shm(t);
+                    let mut pending_fin = false;
+                    for ni in 0..self.nics.len() {
+                        self.nics[ni].stack.poll(t);
+                        self.flush_nic_tx(ni, t);
+                        if !self.nics[ni].stack.dev.tx_queue.is_empty() {
+                            pending_fin = true;
+                        }
+                        if self.nics[ni]
+                            .stack
+                            .list_sockets()
+                            .iter()
+                            .any(|s| s.proto == 6 && matches!(s.state, 5 | 6 | 8 | 9 | 10))
+                        {
+                            pending_fin = true;
+                        }
+                    }
+                    if !pending_fin {
+                        break;
+                    }
+                    sys::thread_sleep_ns(10_000_000);
+                }
+                Ok(String::from("netd shutdown complete\n"))
             }
             _ => Err(-EINVAL),
         }

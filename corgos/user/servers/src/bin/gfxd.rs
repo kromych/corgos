@@ -55,8 +55,8 @@ use corgos_gfx::wayland::{
     WL_CAPTURE_VRAM_LOGICAL, WL_CAPTURE_VRAM_RAW, WL_DISP_AUTO, WL_DISP_EXTERNAL,
     WL_DISP_INTERNAL, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE, WL_HW_FLAG_EXTERNAL_ACTIVE,
     WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_HW_CURSOR, WL_HW_FLAG_INTEL_GEN9,
-    WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE,
-    WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO,
+    WL_HW_FLAG_VBLANK_IRQ, WL_OP_CAPTURE_SCREENSHOT, WL_OP_CLIENT_EXIT, WL_OP_COMMIT_SURFACE,
+    WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE, WL_OP_DISPLAY_CTRL, WL_OP_GET_CLIPBOARD, WL_OP_GET_DISPLAY_INFO,
     WL_OP_POLL_EVENT, WL_OP_QUERY_STATUS, WL_OP_REGISTER_WAKE, WL_OP_SET_CLIPBOARD,
     WL_OP_SET_SURFACE_POS, WL_SURFACE_FLAG_RAISE,
 };
@@ -160,6 +160,7 @@ struct MappedSurface {
     va: u64,
     pages: u64,
     len_u32: usize,
+    owner_pid: u32,
 }
 
 #[inline]
@@ -1432,6 +1433,7 @@ impl ServerState {
                 let x = (msg.words[1] & 0xFFFF_FFFF) as u32 as i32;
                 let y = (msg.words[1] >> 32) as u32 as i32;
                 let flags = msg.words[2] as u32;
+                let owner_pid = msg.words[3] as u32;
                 let len_u32 = (w as usize).saturating_mul(h as usize);
                 let bytes = len_u32.saturating_mul(4);
                 let pages = bytes.div_ceil(4096) as u64;
@@ -1448,6 +1450,7 @@ impl ServerState {
                                     va,
                                     pages,
                                     len_u32,
+                                    owner_pid,
                                 },
                             );
                             cap0_consumed = true;
@@ -1710,6 +1713,34 @@ impl ServerState {
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, 1);
                 }
                 reply.words[1] = n as u64;
+            }
+            WL_OP_CLIENT_EXIT => {
+                let target_pid = msg.words[0] as u32;
+                let doomed: Vec<u32> = self
+                    .surfaces
+                    .iter()
+                    .filter(|(_, ms)| target_pid == 0 || (ms.owner_pid != 0 && ms.owner_pid == target_pid))
+                    .map(|(&sid, _)| sid)
+                    .collect();
+                let removed = doomed.len();
+                for sid in doomed {
+                    if let Some(ms) = self.surfaces.remove(&sid) {
+                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
+                        let _ = sys::cap_delete(ms.shm_cap);
+                    }
+                    let _ = self.comp.destroy_surface(sid);
+                }
+                if removed > 0 {
+                    if self.surfaces.is_empty() {
+                        if let Some(wn) = self.client_wake_notif.take() {
+                            let _ = sys::cap_delete(wn);
+                        }
+                        self.release_display();
+                    } else if self.display_acquired {
+                        self.composite_and_present();
+                    }
+                }
+                reply.words[0] = removed as u64;
             }
             _ => {
                 reply.words[0] = (-ENOSYS as i64) as u64;

@@ -1285,6 +1285,21 @@ pub fn nanosleep(ns: u64) {
     sys::thread_sleep_ns(ns);
 }
 
+/// Request an orderly or forced system power-off/reboot through `posixd` (root only).
+///
+/// `mode`: `0` = poweroff, `2` = reboot, `3` = reboot saving boot log.
+/// `flags`: bitmask of `SYS_SHUTDOWN_FORCE` (`-f`) and `SYS_SHUTDOWN_NOSYNC` (`-n`).
+pub fn system_shutdown(mode: u64, flags: u64, delay_ms: u64) -> i32 {
+    let mut req = posix_msg(PosixOp::SystemShutdown);
+    req.words[0] = mode;
+    req.words[1] = flags;
+    req.words[2] = delay_ms;
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(rep) => rep.words[0] as i64 as i32,
+        Err(_) => -EIO,
+    }
+}
+
 pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, i32> {
     let fd = open(path, O_RDONLY, 0);
     if fd < 0 {

@@ -153,6 +153,10 @@ name = "poweroff"
 path = "src/bin/poweroff.rs"
 
 [[bin]]
+name = "shutdown"
+path = "src/bin/shutdown.rs"
+
+[[bin]]
 name = "clear"
 path = "src/bin/clear.rs"
 

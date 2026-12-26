@@ -1,13 +1,21 @@
 REBOOT(8)                   CorgOS Manual                   REBOOT(8)
 
 NAME
-    reboot - sync filesystems and reboot hardware
+    reboot - orderly or forced system reboot
 
 SYNOPSIS
-    reboot
+    reboot [-f] [-n] [--save-log] [--delay SEC]
 
 DESCRIPTION
-    Flushes all mounted ext2/FAT32 caches and triggers ACPI/0xCF9/PSCI hardware reset (root only).
+    By default initiates an orderly reboot through posixd: terminates user processes, allows active SSH sessions to close and flush TCP FINs, drains remaining sockets in netd, flushes all mounted ext2/FAT32 caches and block devices via vfsd, and triggers ACPI/0xCF9/PSCI hardware reset (root only).
+
+OPTIONS
+    -f, --force
+        Skip orderly process and network teardown and reset immediately.
+    -n, --no-sync
+        Skip filesystem sync (only effective with -f).
+    --delay SEC
+        Wait SEC seconds before starting teardown.
 
 SEE ALSO
-    poweroff(8), mount(8)
+    poweroff(8), shutdown(8), mount(8)
