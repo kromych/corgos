@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Verify SSH login history in a disposable, loopback-only guest using existing release artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import run  # noqa: E402
+
+
+def guest_command(arch: str, accel: bool, work: Path, port: int, public_key: str) -> list[str]:
+    cfg = run.ARCH_CONFIG[arch]
+    esp, ovmf, disk = run.assemble_images(
+        arch, True, False, output_dir=work, console_log=True,
+        rc_cmd=f"echo '{public_key}' > /etc/ssh/authorized_keys",
+    )
+    acceleration = ["-accel", "hvf" if sys.platform == "darwin" else "kvm"] if accel else []
+    semihosting = [] if accel and arch == "aarch64" else cfg["semihosting"]
+    return [
+        f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], *acceleration,
+        "-cpu", "host" if accel else cfg["cpu"], "-m", run.MEMORY, "-smp", "4", *semihosting,
+        "-chardev", "stdio,id=con0", "-device", "virtio-serial-pci,disable-legacy=on",
+        "-device", "virtconsole,chardev=con0", "-serial", f"file:{work / 'uart.log'}",
+        "-drive", f"format=raw,file=fat:rw:{esp}",
+        "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_code'].name},readonly=on",
+        "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_vars'].name}",
+        "-drive", f"id=disk0,file={disk},format=raw,if=none",
+        "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
+        "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
+        "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
+        "-device", "virtio-rng-pci", "-nographic",
+    ]
+
+
+def console_host_key(proc: subprocess.Popen, work: Path) -> str:
+    """Pin the guest's own public key over the trusted local console, before opening SSH."""
+    pending = b""
+
+    def expect(marker: bytes, timeout: int = 15) -> bytes:
+        nonlocal pending
+        deadline = time.monotonic() + timeout
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"missing console marker {marker!r}: {pending[-300:]!r}")
+            if select.select([proc.stdout], [], [], 0.2)[0]:
+                pending = (pending + os.read(proc.stdout.fileno(), 8192))[-65536:]
+        before, _, pending = pending.partition(marker)
+        return before
+
+    def send(line: bytes) -> None:
+        proc.stdin.write(line + b"\n")
+        proc.stdin.flush()
+
+    expect(b"tty1 login: ", 120)
+    # Only the freshly assembled guest sees this fixture's local console login.
+    send(b"root")
+    expect(b"Password: ")
+    send(b"corgos")
+    expect(b"corgos:/# ")
+    # init launches the shell and sshd concurrently. Wait for key generation
+    # and listen() to finish, even on slow emulated first boots.
+    deadline = time.monotonic() + 15
+    while True:
+        uart = (work / "uart.log").read_bytes()
+        if b"[sshd] CorgOS SSH-2 server listening on 0.0.0.0:22 " in uart:
+            break
+        if b"refusing to listen" in uart or proc.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("guest sshd did not start")
+        time.sleep(0.1)
+    send(b"cat /etc/ssh/ssh_host_ecdsa_key.pub")
+    output = expect(b"corgos:/# ")
+    key = re.search(rb"(?m)^(ecdsa-sha2-nistp256 [A-Za-z0-9+/=]+) root@corgos\r?$", output)
+    if not key:
+        raise RuntimeError(f"no guest host public key: {output[-300:]!r}")
+    return key[1].decode("ascii")
+
+
+def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
+    known = work / "known_hosts"
+    known.write_text(f"[127.0.0.1]:{port} {host_key}\n", encoding="ascii")
+    ssh = [
+        "ssh", "-F", os.devnull, "-p", str(port), "-i", str(identity),
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentityAgent=none",
+        "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+        "-o", f"GlobalKnownHostsFile={os.devnull}", "-o", "UpdateHostKeys=no",
+    ]
+    shell = subprocess.run(
+        [*ssh, "-tt", "root@127.0.0.1"], input=b"whoami\nexit\n",
+        stdout=subprocess.PIPE, timeout=30, check=True,
+    )
+    if b"root" not in shell.stdout.splitlines():
+        raise RuntimeError(f"unexpected PTY result: {shell.stdout[-300:]!r}")
+    history = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "dmesg --logins"], stdin=subprocess.DEVNULL, timeout=30,
+    )
+    # The OpenSSH method query and unsigned public-key probe are not logins.
+    records = re.findall(
+        rb"(?m)^seq=(\d+) unix=\d+ result=success user=root source=ssh method=publickey peer=10\.0\.2\.2:(\d+)\r?$",
+        history,
+    )
+    if (b"logins success=3 failure=0 " not in history or history.count(b"source=console") != 1
+            or len(records) != 2 or records[0][0] == records[1][0]
+            or any(not 0 < int(peer_port) <= 65535 for _, peer_port in records)):
+        raise RuntimeError(f"unexpected login history: {history!r}")
+    print("SSH PTY and exec logins passed, including peer address, method and counts")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
+    parser.add_argument("--accel", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="corgos-ssh-") as tmp:
+        work = Path(tmp)
+        identity = work / "client"
+        subprocess.run([
+            "ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "test", "-f", str(identity),
+        ], check=True)
+        public_key = identity.with_suffix(".pub").read_text(encoding="ascii").strip()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cmd = guest_command(args.arch, args.accel, work, port, public_key)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                host_key = console_host_key(proc, work)
+                exercise(work, port, identity, host_key)
+            except Exception:
+                uart = work / "uart.log"
+                if uart.exists():
+                    sys.stderr.write(uart.read_bytes()[-1200:].decode(errors="replace"))
+                raise
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+
+if __name__ == "__main__":
+    main()

@@ -258,7 +258,7 @@ python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
 
-Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. With a missing GUID it checks that the whole disk stays unchanged.
+Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an existing release build, an ephemeral client key and a loopback-only guest. It pins the host key from the guest console and checks login records for a PTY and a remote command. With a missing GUID it checks that the whole disk stays unchanged.
 
 ```sh
 python3 tools/test_live_install.py
@@ -266,6 +266,7 @@ python3 tools/test_internal_storage.py
 python3 tools/usb_hotplug_stress.py
 python3 tools/test_console.py -a x86_64
 python3 tools/test_console.py -a aarch64 --accel
+python3 tools/test_ssh_login.py -a aarch64 --accel
 ```
 
 ### Verification Gates and Coding Standards
