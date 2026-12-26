@@ -2,7 +2,8 @@
 //!
 //! Reads the in-memory kernel log ring (`SYS_CONSOLE_LOG` via `CAP_PERF_READER`).
 //! Supports `-n <lines>` (show trailing lines), `-c` (read and clear ring),
-//! and `-C` (clear ring without printing).
+//! and `-C` (clear ring without printing). Separate host-root histories
+//! from posixd are available via `--logins` and `--exec`.
 
 #![no_std]
 #![no_main]
@@ -45,15 +46,20 @@ fn write_all_stdout(bytes: &[u8]) {
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
-    if args.get(1).is_some_and(|arg| arg == "--logins") {
+    if let Some(flag) = args.iter().skip(1).find(|arg| matches!(arg.as_str(), "--logins" | "--exec")) {
         if args.len() != 2 {
-            pprintln!("Usage: dmesg --logins");
+            pprintln!("Usage: dmesg {flag}");
             posix::exit(1);
         }
-        match posix::login_log() {
+        let (name, history) = if flag == "--exec" {
+            ("root execution", posix::exec_log())
+        } else {
+            ("login", posix::login_log())
+        };
+        match history {
             Ok(log) => write_all_stdout(log.as_bytes()),
             Err(_) => {
-                pprintln!("dmesg: cannot read login history");
+                pprintln!("dmesg: cannot read {name} history");
                 posix::exit(1);
             }
         }
@@ -73,8 +79,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
             }
             "-h" | "--help" => {
-                pprintln!("Usage: dmesg [-n LINES] [-c] [-C] | dmesg --logins");
+                pprintln!("Usage: dmesg [-n LINES] [-c] [-C] | dmesg --logins | dmesg --exec");
                 pprintln!("  --logins  show private per-boot login history and totals");
+                pprintln!("  --exec    show root execution history without arguments");
                 pprintln!("  -n LINES  print only the last LINES lines");
                 pprintln!("  -c        print the ring buffer and clear it");
                 pprintln!("  -C        clear the ring buffer without printing");

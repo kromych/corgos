@@ -103,7 +103,8 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if b"root" not in shell.stdout.splitlines():
         raise RuntimeError(f"unexpected PTY result: {shell.stdout[-300:]!r}")
     history = subprocess.check_output(
-        [*ssh, "-T", "root@127.0.0.1", "dmesg --logins"], stdin=subprocess.DEVNULL, timeout=30,
+        [*ssh, "-T", "root@127.0.0.1", "id && dmesg --logins && dmesg --exec"],
+        stdin=subprocess.DEVNULL, timeout=30,
     )
     # The OpenSSH method query and unsigned public-key probe are not logins.
     records = re.findall(
@@ -113,8 +114,18 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if (b"logins success=3 failure=0 " not in history or history.count(b"source=console") != 1
             or len(records) != 2 or records[0][0] == records[1][0]
             or any(not 0 < int(peer_port) <= 65535 for _, peer_port in records)):
-        raise RuntimeError(f"unexpected login history: {history!r}")
+        raise RuntimeError("unexpected SSH login records or totals")
     print("SSH PTY and exec logins passed, including peer address, method and counts")
+    # whoami ran inside the interactive PTY. id ran in the SSH exec request.
+    programs = re.findall(
+        rb"(?m)^seq=\d+ unix=\d+ pid=\d+ ppid=\d+ uid=0 origin_uid=0 jail=0 path=/bin/(whoami|id)\r?$",
+        history,
+    )
+    if programs != [b"whoami", b"id"] or b"uid=0(root)" not in history:
+        raise RuntimeError("missing root executions from the PTY or remote command")
+    if b"--logins" in history or b"--exec" in history or b"ecdsa-sha2-nistp256" in history:
+        raise RuntimeError("arguments leaked into the private histories")
+    print("SSH root executions and argument exclusion passed")
 
 
 def main() -> None:

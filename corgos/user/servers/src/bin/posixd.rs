@@ -27,7 +27,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{
     JailFilterPolicy, JailInfo, JailRlimits, FILTER_PROTO_ICMP, FILTER_PROTO_TCP, FILTER_PROTO_UDP,
 };
-use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed};
+use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed, AUTH_OP_EXEC_LOG, AUTH_OP_LOGIN_LOG};
 use corgos_abi::posix::*;
 use corgos_servers::posix_auth::pack_owner;
 use corgos_servers::posix_state::{
@@ -78,11 +78,15 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::Auth as u64 => {
             let subop = msg.words[0];
             let len = msg.words[1] as usize;
-            if subop == corgos_abi::perm::AUTH_OP_LOGIN_LOG {
+            if matches!(subop, AUTH_OP_LOGIN_LOG | AUTH_OP_EXEC_LOG) {
                 reply.words[0] = if pid == 0 || !st.is_host_root(pid) {
                     (-EPERM as i64) as u64
                 } else {
-                    let log = st.login_log.snapshot();
+                    let log = if subop == AUTH_OP_EXEC_LOG {
+                        st.exec_log.snapshot()
+                    } else {
+                        st.login_log.snapshot()
+                    };
                     if st.write_client_bytes(shm0, log.as_bytes()) == log.len() {
                         log.len() as u64
                     } else {
@@ -200,6 +204,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             child.egid = creds.egid;
             child.exe_path = exe_path;
             if let Some(parent) = st.procs.get(&pid) {
+                child.origin_uid = parent.origin_uid;
                 child.images = parent.images;
                 child.core_files.clone_from(&parent.core_files);
             }

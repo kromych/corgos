@@ -985,6 +985,9 @@ impl PosixState {
         }
         let Some(p) = self.procs.get_mut(&pid) else { return -ESRCH };
         if p.euid == 0 {
+            if p.exe_path == "/bin/sshd" {
+                p.origin_uid = target_uid;
+            }
             p.uid = target_uid;
             p.euid = target_uid;
         } else if target_uid == p.uid || target_uid == p.euid {
@@ -1289,6 +1292,7 @@ impl PosixState {
                     p.egid = gid;
                     if console {
                         p.console_session = pid;
+                        p.origin_uid = uid;
                     }
                     p.envp.retain(|e| !e.starts_with("HOME=") && !e.starts_with("USER=") && !e.starts_with("LOGNAME="));
                     p.envp.push(format!("HOME={home}"));

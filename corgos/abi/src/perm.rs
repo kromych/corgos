@@ -53,6 +53,7 @@ pub const AUTH_OP_CONSOLE_LOGIN: u64 = 6;
 pub const AUTH_OP_SUDO: u64 = 7;
 pub const AUTH_OP_SSH_AUDIT: u64 = 8;
 pub const AUTH_OP_LOGIN_LOG: u64 = 9;
+pub const AUTH_OP_EXEC_LOG: u64 = 10;
 /// Maximum total byte length of an Auth IPC payload including separators.
 pub const AUTH_PAYLOAD_MAX: usize = 64 * 1024;
 

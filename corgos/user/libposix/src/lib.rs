@@ -266,9 +266,17 @@ pub fn ssh_auth_audit(fd: i32, method: &str, user: &str, success: bool) -> Resul
 }
 
 pub fn login_log() -> Result<String, i32> {
+    private_history(corgos_abi::perm::AUTH_OP_LOGIN_LOG)
+}
+
+pub fn exec_log() -> Result<String, i32> {
+    private_history(corgos_abi::perm::AUTH_OP_EXEC_LOG)
+}
+
+fn private_history(subop: u64) -> Result<String, i32> {
     with_shm(|shm| {
         let mut req = posix_msg(PosixOp::Auth);
-        req.words[0] = corgos_abi::perm::AUTH_OP_LOGIN_LOG;
+        req.words[0] = subop;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;

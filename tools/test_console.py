@@ -93,7 +93,9 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert b"print(123)" in expect(root)
     print("Interactive editor save passed")
     send(b"useradd -p sample123 alice\n")
-    expect(root)
+    created = re.search(rb"created user 'alice' \(uid=([1-9]\d*),", expect(root))
+    assert created, "useradd did not report Alice's uid"
+    alice_uid = created[1]
     send(b"echo sudo:x:27:alice >> /etc/group\n")
     expect(root)
     send(b"exit\n")
@@ -123,6 +125,18 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert b"result=success user=alice source=console" in log
     assert b"sample123" not in log and b"invalid" not in log
     print("Private login records and secret exclusion passed")
+    send(b"dmesg --exec\n")
+    executions = expect(root)
+    # Only the successful sudo command ran whoami as root. Alice's own
+    # whoami must not be confused with it, even though both ran on tty1.
+    origins = re.findall(
+        rb"(?m)^seq=\d+ unix=\d+ pid=\d+ ppid=\d+ uid=0 origin_uid=(\d+) jail=0 path=/bin/whoami\r?$",
+        executions,
+    )
+    assert origins == [alice_uid] and executions.count(b"path=/bin/whoami") == 1
+    assert re.search(rb"(?m) uid=0 origin_uid=0 jail=0 path=/bin/useradd\r?$", executions)
+    assert all(arg not in executions for arg in (b"sample123", b"alice", b"--logins"))
+    print("Root execution history, sudo caller and argument exclusion passed")
 
 
 def main() -> None:

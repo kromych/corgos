@@ -4,12 +4,14 @@ NAME
     dmesg - display or clear kernel message ring
 
 SYNOPSIS
-    dmesg [-n LINES] [-c] [-C] | dmesg --logins
+    dmesg [-n LINES] [-c] [-C] | dmesg --logins | dmesg --exec
 
 DESCRIPTION
     Requires host root. Reads kernel boot and runtime log entries from the in-memory log ring. Lines tagged [previous] show the preceding CorgOS release, Git revision, reboot reason and uptime, or the last available sample after an unexpected reset. Orderly shutdown includes CPU, memory, interrupt, block I/O and network counters. The disk summary remains at /proc/previous_boot after the ring wraps.
 
 OPTIONS
+    --exec
+        Show total and latest 256 successful UID 0 program starts from posixd. Includes login UID, jail and executable, without arguments or environment. Both histories disappear on posixd restart.
     --logins
         Show per-boot totals and up to 128 successes and 128 failures for console, SSH, su and sudo. Separate from the kernel ring and unaffected by -c and -C.
     -n LINES

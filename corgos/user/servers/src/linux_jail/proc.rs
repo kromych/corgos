@@ -158,6 +158,7 @@ pub fn handle_linux_clone(
     child.egid = creds.egid;
     child.exe_path = exe_path;
     if let Some(parent) = st.procs.get(&pid) {
+        child.origin_uid = parent.origin_uid;
         child.images = parent.images;
         child.core_files.clone_from(&parent.core_files);
     }

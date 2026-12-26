@@ -1060,7 +1060,8 @@ fn test_git_toposort_orchestrator() {
 /// Exercise both the VFS and raw kernel interfaces after setuid and again
 /// after exec. A device being absent must not count as a permission denial.
 fn assert_unprivileged_diagnostics() {
-    assert!(posix::login_log().is_err());
+    assert!(matches!(posix::login_log(), Err(e) if e == -EPERM));
+    assert!(matches!(posix::exec_log(), Err(e) if e == -EPERM));
     assert!(posix::ssh_auth_audit(0, "password", "root", true).is_err());
     use corgos_abi::syscall::SysError;
 

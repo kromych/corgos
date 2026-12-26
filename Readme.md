@@ -160,6 +160,7 @@ Use these commands as host root on a running system.
 ```sh
 dmesg | grep previous     # Previous build, reboot reason, uptime and last counters
 dmesg --logins            # Successful and failed logins since boot
+dmesg --exec              # Successful program starts with effective UID 0
 e2fsck                    # Review the startup filesystem and permission checks
 free -v                   # Memory use by allocation class
 cat /proc/stacks          # Snapshot each processor now
@@ -172,6 +173,8 @@ iostat                    # Block I/O counters
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
 Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
+
+`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too. Both histories are private to host root and volatile.
 
 A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 

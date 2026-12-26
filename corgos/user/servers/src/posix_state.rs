@@ -274,6 +274,8 @@ pub struct PosixProc {
     /// Authenticated console leader PID, inherited across fork/exec. Zero for
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
+    /// Login UID inherited across fork, su, sudo and exec.
+    pub origin_uid: u32,
     pub uid: u32,
     pub gid: u32,
     pub euid: u32,
@@ -333,6 +335,7 @@ impl PosixProc {
             pid,
             ppid,
             console_session: 0,
+            origin_uid: 0,
             uid: 0,
             gid: 0,
             euid: 0,
@@ -581,6 +584,7 @@ pub struct PosixState {
     /// Non-security runtime policy registry (`sysctl`).
     pub sysctl: SysctlStore,
     /// Host-root-only authentication history, separate from public terminal output.
+    pub exec_log: corgos_elf_posix::exec_log::ExecLog,
     pub login_log: corgos_elf_posix::login_log::LoginLog,
     /// Failed auth by PID or, for short-lived sudo commands, (1 << 32) | UID.
     pub auth_fails: BTreeMap<u64, (u64, u32)>,
@@ -650,6 +654,7 @@ impl PosixState {
             hostname: String::from("corgos"),
             sysctl: SysctlStore::new("corgos"),
             auth_fails: BTreeMap::new(),
+            exec_log: Default::default(),
             login_log: Default::default(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
@@ -1657,6 +1662,18 @@ impl PosixState {
                 proc.jail_root = Some(jail_root);
                 proc.brk_cur = meta.brk_initial;
                 proc.mmap_next = layout.mmap;
+            }
+            // The image is now live. A failed lookup, fork or rejected
+            // sudo never reaches this point. Do not inspect argv or envp.
+            if proc.euid == 0 {
+                let launch = corgos_elf_posix::exec_log::Launch {
+                    unix: sys::clock_realtime_ns() / 1_000_000_000,
+                    pid,
+                    ppid: proc.ppid,
+                    origin_uid: proc.origin_uid,
+                    jail: proc.jail_id,
+                };
+                self.exec_log.record(launch, path, &cur_host);
             }
         }
         if !adopted {

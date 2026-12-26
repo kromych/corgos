@@ -13,6 +13,7 @@ pub mod cli_tools;
 pub mod coredump;
 pub mod editor;
 pub mod elf_loader;
+pub mod exec_log;
 pub mod games;
 pub mod jail;
 pub mod job_control;
