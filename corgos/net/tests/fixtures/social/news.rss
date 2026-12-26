@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Offline</title>
+  <item><title>CorgOS news &amp; updates</title><link>https://news.example/1</link></item>
+  <item><title><![CDATA[Second item]]></title><link>https://news.example/2</link></item>
+</channel></rss>

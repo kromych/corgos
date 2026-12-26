@@ -1,0 +1,21 @@
+FEEDS(1)                   CorgOS Manual                   FEEDS(1)
+
+NAME
+    feeds - read feeds and headlines
+
+SYNOPSIS
+    feeds [-n N] hn | reddit SUB | https://HOST/PATH | FILE | --opml FILE | --token FILE x USER_ID
+
+DESCRIPTION
+    Reads RSS or Atom, Hacker News, a subreddit or an X user timeline. A local file may contain RSS, Atom or X JSON. HTTPS requires a valid clock and trusted certificate.
+
+OPTIONS
+    -n N
+        Show up to 1..100 entries, default 15
+    --opml FILE
+        List subscriptions without fetching them
+    --token FILE x USER_ID
+        Read an X API bearer token from an owned file with mode 0400 or 0600. Use the numeric user ID
+
+SEE ALSO
+    irc(1), matrix(1)
