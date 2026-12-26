@@ -5,6 +5,7 @@ authors = ["kromych"]
 edition = "2021"
 
 [features]
+default = ["all_uefi_table_guids"]
 all_uefi_table_guids = ["uefi_guids/all_uefi_table_guids"]
 x86_64_v2 = []
 

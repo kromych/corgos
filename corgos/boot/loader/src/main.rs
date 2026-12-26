@@ -405,8 +405,7 @@ fn bare_metal_reset_x64() -> ! {
     }
 }
 
-const CORGOS_VENDOR: VariableVendor =
-    VariableVendor(uefi::guid!("7d4a6c21-91f8-4e0c-b23e-5a8d1f4c9031"));
+const CORGOS_VENDOR: VariableVendor = VariableVendor(uefi_guids::CORGOS_VENDOR_GUID);
 const CRASH_BUF_VAR: &CStr16 = uefi::cstr16!("CorgosCrashBufPa");
 const COLLECT_ONCE_VAR: &CStr16 = uefi::cstr16!("CorgosCollectOnce");
 const BOOT_CURRENT_VAR: &CStr16 = uefi::cstr16!("BootCurrent");
@@ -857,19 +856,30 @@ fn recover_and_alloc_crash_store() -> (u64, u64) {
 }
 
 fn find_acpi_and_dtb() -> (u64, u64) {
-    let dtb_guid = uefi::guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
     let mut rsdp_phys = 0u64;
+    let mut rsdp10_phys = 0u64;
     let mut dtb_phys = 0u64;
 
+    log::info!(
+        "Scanning UEFI configuration tables ({} known GUIDs)",
+        uefi_guids::get_uefi_known_guids_count()
+    );
     uefi::system::with_config_table(|tables| {
         for t in tables {
+            let name = uefi_guids::get_uefi_table_name(&t.guid);
+            log::info!("  UEFI table {} ({}) @ {:#012x}", name, t.guid, t.address as u64);
             if t.guid == uefi_guids::EFI_ACPI20_TABLE_GUID {
                 rsdp_phys = t.address as u64;
-            } else if t.guid == dtb_guid {
+            } else if t.guid == uefi_guids::EFI_ACPI10_TABLE_GUID && rsdp10_phys == 0 {
+                rsdp10_phys = t.address as u64;
+            } else if t.guid == uefi_guids::EFI_DTB_TABLE_GUID {
                 dtb_phys = t.address as u64;
             }
         }
     });
+    if rsdp_phys == 0 && rsdp10_phys != 0 {
+        rsdp_phys = rsdp10_phys;
+    }
 
     if rsdp_phys != 0 {
         // SAFETY: Under UEFI identity mapping, `rsdp_phys` from the UEFI config table points to
