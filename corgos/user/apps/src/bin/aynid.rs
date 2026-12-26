@@ -42,8 +42,8 @@ use corgos_abi::input::{
 };
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
-    EISDIR, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PollFd, POLLIN, SEEK_CUR,
-    SEEK_END, SEEK_SET, S_IFDIR, S_IFMT,
+    EINVAL, EIO, EISDIR, ENOMEM, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    PollFd, POLLIN, SEEK_CUR, SEEK_END, SEEK_SET, S_IFDIR, S_IFMT,
 };
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{
@@ -53,8 +53,7 @@ use corgos_gfx::blit::Rect;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
     WlDisplayInfo, WL_OP_COMMIT_SURFACE, WL_OP_CREATE_SURFACE, WL_OP_DESTROY_SURFACE,
-    WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_OP_SET_SURFACE_POS, WL_SURFACE_FLAG_OPAQUE,
-    WL_SURFACE_FLAG_RAISE,
+    WL_OP_GET_DISPLAY_INFO, WL_OP_POLL_EVENT, WL_SURFACE_FLAG_OPAQUE,
 };
 use libcorgo::{heap, sys};
 use libposix::{self as posix, pprintln};
@@ -453,6 +452,33 @@ pub extern "C" fn exit(code: i32) -> ! {
     posix::exit(code)
 }
 
+fn map_shm(pages: usize) -> Option<(CapId, u64)> {
+    let (cap, _) = sys::frame_alloc(pages).ok()?;
+    let bytes = pages as u64 * 4096;
+    let va = heap::reserve_va_range(bytes);
+    if sys::vm_map(
+        CAP_SELF_ASPACE,
+        cap,
+        va,
+        VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
+        pages as u64,
+    )
+    .is_err()
+    {
+        heap::release_va_range(va, bytes);
+        let _ = sys::cap_delete(cap);
+        return None;
+    }
+    Some((cap, va))
+}
+
+fn release_shm(cap: CapId, va: u64, pages: u64) {
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, pages).is_ok() {
+        heap::release_va_range(va, pages * 4096);
+    }
+    let _ = sys::cap_delete(cap);
+}
+
 // ============================================================================
 // Intel HDA audio stream bridge (`CAP_AUDIO_ENDPOINT`, 10% boot volume)
 // ============================================================================
@@ -510,22 +536,9 @@ pub extern "C" fn InitAudioDevice() {
         }
         // Pre-map 2 shared pages (8 KiB) for zero-allocation 1024-frame PCM submissions.
         let pages = 2usize;
-        let Ok((cap, _)) = sys::frame_alloc(pages) else {
+        let Some((cap, va)) = map_shm(pages) else {
             return;
         };
-        let va = heap::reserve_va_range((pages * 4096) as u64);
-        if sys::vm_map(
-            CAP_SELF_ASPACE,
-            cap,
-            va,
-            VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
-            pages as u64,
-        )
-        .is_err()
-        {
-            let _ = sys::cap_delete(cap);
-            return;
-        }
         a.shm_cap = cap;
         a.shm_va = va;
         a.shm_pages = pages as u64;
@@ -542,8 +555,7 @@ pub extern "C" fn IsAudioDeviceReady() -> bool {
 pub extern "C" fn CloseAudioDevice() {
     AUDIO.with(|a| {
         if a.shm_cap != 0 {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, a.shm_va, a.shm_pages);
-            let _ = sys::cap_delete(a.shm_cap);
+            release_shm(a.shm_cap, a.shm_va, a.shm_pages);
             a.shm_cap = 0;
             a.shm_va = 0;
             a.shm_pages = 0;
@@ -730,12 +742,7 @@ fn query_display_info() -> Option<WlDisplayInfo> {
         ..IpcMsg::default()
     };
     let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
-    let info = WlDisplayInfo::unpack_words([rep.words[0], rep.words[1], rep.words[2], rep.words[3]]);
-    if info.logical_w == 0 || info.logical_h == 0 {
-        None
-    } else {
-        Some(info)
-    }
+    WlDisplayInfo::from_reply([rep.words[0], rep.words[1], rep.words[2], rep.words[3]])
 }
 
 fn choose_surface_size(info: WlDisplayInfo) -> (u32, u32) {
@@ -768,62 +775,35 @@ fn choose_surface_size(info: WlDisplayInfo) -> (u32, u32) {
     }
 }
 
-fn create_wl_surface(info: WlDisplayInfo) -> Option<WlSurface> {
+fn create_wl_surface() -> Result<WlSurface, i32> {
+    let info = query_display_info().ok_or(-EIO)?;
     let (w, h) = choose_surface_size(info);
     if w == 0 || h == 0 {
-        return None;
+        return Err(-EINVAL);
     }
     let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     let pages = bytes.div_ceil(4096);
-    let (shm_cap, _) = sys::frame_alloc(pages).ok()?;
-    let va = heap::reserve_va_range((pages * 4096) as u64);
-    if sys::vm_map(
-        CAP_SELF_ASPACE,
-        shm_cap,
-        va,
-        VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
-        pages as u64,
-    )
-    .is_err()
-    {
-        let _ = sys::cap_delete(shm_cap);
-        return None;
-    }
+    let (shm_cap, va) = map_shm(pages).ok_or(-ENOMEM)?;
 
+    // New surfaces are raised on creation. Center this one in the same request.
+    let cx = info.logical_w.saturating_sub(w) / 2;
+    let cy = info.logical_h.saturating_sub(h) / 2;
     let mut req = IpcMsg {
         tag: WL_OP_CREATE_SURFACE,
         ..IpcMsg::default()
     };
     req.words[0] = (w as u64) | ((h as u64) << 32);
-    req.words[1] = 0;
+    req.words[1] = (cx as u64) | ((cy as u64) << 32);
     req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
-    let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
-        let _ = sys::cap_delete(shm_cap);
-        return None;
-    };
-    let id = rep.words[0] as i64;
-    if id <= 0 {
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
-        let _ = sys::cap_delete(shm_cap);
-        return None;
+    let id = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_or(0, |rep| rep.words[0]);
+    if id == 0 || id > u64::from(u32::MAX) {
+        release_shm(shm_cap, va, pages as u64);
+        return Err(-EIO);
     }
 
-    // Center the Doom surface on the active display and raise it above other windows.
-    let cx = info.logical_w.saturating_sub(w) / 2;
-    let cy = info.logical_h.saturating_sub(h) / 2;
-    let mut pos = IpcMsg {
-        tag: WL_OP_SET_SURFACE_POS,
-        ..IpcMsg::default()
-    };
-    pos.words[0] = id as u64;
-    pos.words[1] = (cx as u64) | ((cy as u64) << 32);
-    pos.words[2] = WL_SURFACE_FLAG_RAISE as u64;
-    let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &pos);
-
-    Some(WlSurface {
+    Ok(WlSurface {
         id: id as u32,
         shm_cap,
         va,
@@ -840,11 +820,10 @@ fn destroy_wl_surface(surf: WlSurface) {
     };
     req.words[0] = surf.id as u64;
     let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, surf.va, surf.pages);
-    let _ = sys::cap_delete(surf.shm_cap);
+    release_shm(surf.shm_cap, surf.va, surf.pages);
 }
 
-fn commit_wl_surface(surf: &WlSurface) {
+fn commit_wl_surface(surf: &WlSurface) -> bool {
     let damage = Rect::new(0, 0, surf.w as i32, surf.h as i32);
     let mut req = IpcMsg {
         tag: WL_OP_COMMIT_SURFACE,
@@ -853,7 +832,7 @@ fn commit_wl_surface(surf: &WlSurface) {
     req.words[0] = surf.id as u64;
     req.words[1] = ((damage.x as u32) as u64) | (((damage.y as u32) as u64) << 32);
     req.words[2] = ((damage.w as u32) as u64) | (((damage.h as u32) as u64) << 32);
-    let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
+    sys::ipc_call(CAP_GFX_ENDPOINT, &req).is_ok_and(|rep| (rep.words[0] as i64) >= 0)
 }
 
 fn unshift_gameplay_ascii(ch: u8) -> u8 {
@@ -1011,11 +990,13 @@ fn poll_host_input(h: &mut HostState) {
             let ev = InputEvent::from_u64s(rep.words[1], rep.words[2]);
             match ev.kind {
                 INPUT_DISPLAY_CHANGED => {
-                    if let Some(info) = query_display_info() {
-                        if let Some(old) = h.surface.take() {
-                            destroy_wl_surface(old);
-                        }
-                        h.surface = create_wl_surface(info);
+                    // Keep the seat and the old mapping until the new surface is ready.
+                    let Ok(new_surface) = create_wl_surface() else {
+                        h.should_quit = true;
+                        return;
+                    };
+                    if let Some(old) = h.surface.replace(new_surface) {
+                        destroy_wl_surface(old);
                     }
                 }
                 INPUT_KEY => {
@@ -1088,7 +1069,7 @@ fn poll_host_input(h: &mut HostState) {
         }
     }
 
-    // 2. Non-blocking check on serial stdin for Ctrl+C / Ctrl+Q so SSH or UART sessions can exit.
+    // 2. Non-blocking check on serial stdin for Ctrl+C / Ctrl+Q.
     if h.stdin_tty {
         let mut pfds = [PollFd {
             fd: 0,
@@ -1121,24 +1102,32 @@ fn cleanup_host_resources() {
 
 #[no_mangle]
 pub extern "C" fn aynid_host_init() {
-    HOST.with(|h| {
+    let ready = HOST.with(|h| {
         h.start_ns = sys::clock_ns();
         h.last_frame_end_ns = h.start_ns;
         h.stdin_tty = posix::isatty(0);
-        if let Some(info) = query_display_info() {
-            h.surface = create_wl_surface(info);
+        match create_wl_surface() {
+            Ok(surface) => h.surface = Some(surface),
+            // Only a benchmark may run offscreen after a local allocation failure.
+            Err(e) if e == -ENOMEM && h.bench_frames.is_some() => {
+                if aynid_engine::art::is_enabled() {
+                    h.fallback_w = 1280;
+                    h.fallback_h = 800;
+                }
+                let count = h.fallback_w as usize * h.fallback_h as usize;
+                if h.fallback_fb.try_reserve_exact(count).is_err() {
+                    return false;
+                }
+                h.fallback_fb.resize(count, 0);
+            }
+            Err(_) => return false,
         }
-        if h.surface.is_none() {
-            let (w, h_px) = if aynid_engine::art::is_enabled() {
-                (1280u32, 800u32)
-            } else {
-                (640u32, 400u32)
-            };
-            h.fallback_w = w;
-            h.fallback_h = h_px;
-            h.fallback_fb = vec![0u32; (w as usize) * (h_px as usize)];
-        }
+        true
     });
+    if !ready {
+        pprintln!("aynid: cannot open the console display");
+        exit(1);
+    }
 }
 
 #[no_mangle]
@@ -1170,6 +1159,9 @@ pub extern "C" fn aynid_host_sleep_ms(ms: u32) {
 #[no_mangle]
 pub extern "C" fn aynid_host_draw_frame() {
     HOST.with(|h| {
+        if h.should_quit {
+            return;
+        }
         let now = sys::clock_ns();
         if h.frames_drawn == 0 {
             h.bench_start_ns = now;
@@ -1190,11 +1182,18 @@ pub extern "C" fn aynid_host_draw_frame() {
             }
             let t_gfx = sys::clock_ns();
             h.present_ns = h.present_ns.saturating_add(t_gfx.saturating_sub(t_pres));
-            commit_wl_surface(surf);
+            if !commit_wl_surface(surf) {
+                h.should_quit = true;
+                return;
+            }
             h.gfxd_ns = h.gfxd_ns.saturating_add(sys::clock_ns().saturating_sub(t_gfx));
         } else {
             let w = h.fallback_w as usize;
             let h_px = h.fallback_h as usize;
+            if h.fallback_fb.len() != w * h_px || query_display_info().is_none() {
+                h.should_quit = true;
+                return;
+            }
             // SAFETY: `h.fallback_fb` holds `w * h_px` writable `u32` pixels.
             unsafe {
                 aynid_engine::art::present_xrgb8888(h.fallback_fb.as_mut_ptr(), w, h_px, w);
@@ -1284,7 +1283,7 @@ pub extern "C" fn aynid_host_shutdown() {
     let audio_info = query_audio_info();
     let (chunks, audio_ns) = AUDIO.with(|a| (a.chunks_sent, a.audio_ns));
     HOST.with(|h| {
-        if h.bench_frames.is_some() && h.frames_drawn > 0 {
+        if h.frames_drawn > 0 && h.bench_frames == Some(h.frames_drawn) {
             let total_ns = sys::clock_ns().saturating_sub(h.bench_start_ns).max(1);
             let total_ms = total_ns / 1_000_000;
             let fps_x10 = ((h.frames_drawn as u128) * 10_000_000_000u128 / (total_ns as u128)) as u64;
@@ -1468,5 +1467,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     // SAFETY: `c_ptrs` contains `doom_args.len()` valid NUL-terminated strings that outlive `run_corgos`.
     let rc = unsafe { aynid_engine::desktop::run_corgos(doom_args.len() as i32, c_ptrs.as_mut_ptr()) };
+    if bench_frames.is_some_and(|limit| HOST.with(|h| h.frames_drawn < limit)) {
+        pprintln!("aynid: benchmark interrupted");
+        posix::exit(1);
+    }
     posix::exit(rc)
 }

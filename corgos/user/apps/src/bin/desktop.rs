@@ -77,20 +77,7 @@ struct WlClient {
 
 impl WlClient {
     fn connect() -> Result<(Self, WlDisplayInfo), &'static str> {
-        let req = IpcMsg {
-            tag: WL_OP_GET_DISPLAY_INFO,
-            ..IpcMsg::default()
-        };
-        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "gfxd IPC unavailable")?;
-        let info = WlDisplayInfo::unpack_words([
-            rep.words[0],
-            rep.words[1],
-            rep.words[2],
-            rep.words[3],
-        ]);
-        if info.logical_w == 0 || info.logical_h == 0 {
-            return Err("invalid display geometry");
-        }
+        let info = Self::get_display_info().ok_or("display unavailable")?;
 
         let (clip_shm_cap, _) = sys::frame_alloc(1).map_err(|_| "clipboard shm alloc")?;
         let clip_shm_va = heap::reserve_va_range(4096);
@@ -138,23 +125,13 @@ impl WlClient {
         }
     }
 
-    fn get_display_info(&self) -> Option<WlDisplayInfo> {
+    fn get_display_info() -> Option<WlDisplayInfo> {
         let req = IpcMsg {
             tag: WL_OP_GET_DISPLAY_INFO,
             ..IpcMsg::default()
         };
         let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
-        let info = WlDisplayInfo::unpack_words([
-            rep.words[0],
-            rep.words[1],
-            rep.words[2],
-            rep.words[3],
-        ]);
-        if info.logical_w == 0 || info.logical_h == 0 {
-            None
-        } else {
-            Some(info)
-        }
+        WlDisplayInfo::from_reply([rep.words[0], rep.words[1], rep.words[2], rep.words[3]])
     }
 
     fn toggle_display(&self) {
@@ -174,7 +151,7 @@ impl WlClient {
         req.words[0] = WL_DISP_SET_SCALE;
         req.words[1] = scale as u64;
         let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
-        self.get_display_info()
+        Self::get_display_info()
     }
 
     fn create_surface(&self, w: u32, h: u32) -> Result<WlSurface, &'static str> {
@@ -1953,7 +1930,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         let _ = sys::event_wait(&mut wi, wait_ns);
 
-        // Allow Ctrl+C / Ctrl+Q or SSH hangup on controlling stdin to exit desktop.
+        // Allow Ctrl+C / Ctrl+Q or a console hangup to exit desktop.
         {
             let mut pfd = [corgos_abi::posix::PollFd {
                 fd: 0,
@@ -1999,15 +1976,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             if ev.kind == INPUT_DISPLAY_CHANGED {
-                if let Some(new_di) = wl.get_display_info() {
-                    di = new_di;
-                    // Create replacement surface before destroying old one so `gfxd` keeps
-                    // display ownership and `wake_notif` registration uninterrupted.
-                    if let Ok(new_s) = wl.create_surface(di.logical_w, di.logical_h) {
-                        if let Some(old_s) = surf.replace(new_s) {
-                            wl.destroy_surface(old_s);
-                        }
+                if let Some(new_di) = WlClient::get_display_info() {
+                    // Keep the old surface and its geometry together until the replacement exists.
+                    let Ok(new_s) = wl.create_surface(new_di.logical_w, new_di.logical_h) else {
+                        exit_requested = true;
+                        break;
+                    };
+                    if let Some(old_s) = surf.replace(new_s) {
+                        wl.destroy_surface(old_s);
                     }
+                    di = new_di;
                     shell.resize(di.logical_w as i32, di.logical_h as i32);
                     telemetry.refresh_display_badge(&di);
                     let _ = telemetry.update(&mut shell.metrics);

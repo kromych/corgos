@@ -94,6 +94,18 @@ impl WlDisplayInfo {
         [w0, w1, w2, 0]
     }
 
+    /// The first word carries either packed dimensions or a negative IPC error.
+    pub fn from_reply(words: [u64; 4]) -> Option<Self> {
+        if (words[0] as i64) < 0 {
+            return None;
+        }
+        let info = Self::unpack_words(words);
+        let dimensions = [info.logical_w, info.logical_h, info.phys_w, info.phys_h];
+        (dimensions.into_iter().all(|n| (1..=u16::MAX as u32).contains(&n))
+            && (1..=4).contains(&info.scale))
+            .then_some(info)
+    }
+
     pub const fn unpack_words(w: [u64; 4]) -> Self {
         Self {
             logical_w: (w[0] & 0xFFFF_FFFF) as u32,
@@ -520,6 +532,11 @@ mod tests {
             pci_device_id: 0x3185,
         };
         let words = info.pack_words();
-        assert_eq!(WlDisplayInfo::unpack_words(words), info);
+        assert_eq!(WlDisplayInfo::from_reply(words), Some(info));
+        let mut denied = words;
+        denied[0] = (-i64::from(corgos_abi::posix::EPERM)) as u64;
+        assert_eq!(WlDisplayInfo::from_reply(denied), None);
+        assert_eq!(WlDisplayInfo::from_reply([0; 4]), None);
+        assert_eq!(WlDisplayInfo::from_reply(WlDisplayInfo { scale: 0, ..info }.pack_words()), None);
     }
 }
