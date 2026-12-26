@@ -8,7 +8,6 @@ edition = "2021"
 default = ["tls"]
 tls = [
     "dep:rustls",
-    "dep:rustls-pki-types",
     "dep:rustls-webpki",
     "dep:webpki-roots",
     "dep:sha2",
@@ -40,8 +39,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "auto-icmp-echo-reply",
 ] }
 
-rustls = { version = "0.23", default-features = false, features = ["custom-provider", "hashbrown"], optional = true }
-rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["custom-provider"], optional = true }
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"], optional = true }
 webpki-roots = { version = "1.0", default-features = false, optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }

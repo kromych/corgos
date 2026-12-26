@@ -10,8 +10,6 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64_regs;
 mod cpu_check;
 mod loader;
 mod paging;

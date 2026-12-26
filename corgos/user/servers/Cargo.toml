@@ -75,4 +75,3 @@ corgos_usb.workspace = true
 corgos_wifi.workspace = true
 corgos_net = { path = "../../net", default-features = false }
 libcorgo = { path = "../libcorgo" }
-spin.workspace = true

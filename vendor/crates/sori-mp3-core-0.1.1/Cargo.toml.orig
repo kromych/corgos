@@ -1,0 +1,48 @@
+[package]
+name = "sori-mp3-core"
+description = "Building blocks of the sori-mp3 MP3 (MPEG-1/2/2.5 Layer III) decoder: frame header, frame sync, side info, ISO tables, Huffman decoding, Xing/LAME tags, frame-accurate cut planning. Pure Rust, no_std, no dependencies."
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/sori-mp3-core"
+readme = "README.md"
+keywords = ["mp3", "audio", "decoder", "no_std", "mpeg"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std", "no-std::no-alloc"]
+# What crates.io gets: the library and its docs. Tests with reference data and the table
+# generator stay in the source repository.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**/*.rs",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["alloc", "huffman-lut"]
+# Heap-using API (D-13, D-0318): `BitWriter`, `analyze_stream`, `OwnedFrame`, and a growable
+# `FrameSync` buffer. Off: nothing links `alloc`; `FrameSync` keeps a fixed
+# `SYNC_CAPACITY`-byte buffer and takes input through `push_some`.
+alloc = []
+std = ["alloc"]
+# Huffman decoding with two-level lookup tables (D-14, D-0385), about 14 KB of `const`
+# tables (flash / rodata). Off: the bit-by-bit decoding trees (about 6 KB) for targets
+# with very little flash. Same output, same errors.
+huffman-lut = []
+# Slow reference implementations (D-0006, D-0013): linear-search Huffman decoding.
+reference = []
+# Sample-rate converter `resample` (design 18 §2, D-0182): off by default so builds that
+# use only the decoder side (decoder wasm, Gopang) neither compile nor expose it.
+resample = ["alloc"]
+
+[dependencies]
+
+[lints]
+workspace = true

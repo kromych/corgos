@@ -19,6 +19,3 @@ ini_file.workspace = true
 page_bitmap.workspace = true
 semihosting.workspace = true
 uefi_guids.workspace = true
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-bitfield-struct.workspace = true

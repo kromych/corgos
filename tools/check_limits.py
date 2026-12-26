@@ -230,6 +230,9 @@ def main() -> int:
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        # Skip upstream Cargo sources while still checking local code in vendor/.
+        if Path(dirpath) == root / "vendor" and "crates" in dirnames:
+            dirnames.remove("crates")
         for fname in filenames:
             if fname in SKIP_FILES or fname.endswith((".log", ".img", ".tar", ".efi")):
                 continue

@@ -14,3 +14,4 @@ __pycache__/
 *.qcow2
 *.vmdk
 *.vhdx
+!/vendor/crates/**

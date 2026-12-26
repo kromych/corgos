@@ -11,7 +11,6 @@ debug_pt_protect = []
 x86_64_v2 = []
 
 [dependencies]
-bitflags.workspace = true
 corgos_abi.workspace = true
 corgos_elf_posix.workspace = true
 chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
@@ -19,7 +18,7 @@ corgos_gdb.workspace = true
 corgos_usb.workspace = true
 gdbstub = { version = "0.7", default-features = false, features = ["alloc"] }
 gdbstub_arch = { version = "0.3", default-features = false }
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 page_bitmap.workspace = true
 semihosting.workspace = true
 spin.workspace = true

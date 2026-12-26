@@ -15,8 +15,7 @@ Limitations:
 - Push-mode QEMU verification requires qemu-system-x86_64 and qemu-system-aarch64
   on PATH; if absent (for example in a container without QEMU), set
   CORGOS_SKIP_QEMU_GATE=1 or run on a host with QEMU installed.
-- Uses --offline when a local Cargo cache is present; set CORGOS_ONLINE=1 in
-  fresh CI environments that need crates.io resolution.
+- Cargo runs with --frozen and requires the checked-in lockfile and vendored crates.
 """
 
 from __future__ import annotations
@@ -89,10 +88,6 @@ def run_step(name: str, cmd: list[str], rustflags: str | None = None) -> None:
         raise SystemExit(f"[gate] FAIL: {name} exited with {proc.returncode}")
 
 
-def cargo_offline_flag() -> list[str]:
-    return [] if os.environ.get("CORGOS_ONLINE") == "1" else ["--offline"]
-
-
 def ensure_sysroots(members: set[str]) -> None:
     needs_cross = bool(
         members & {"corgos/boot/loader", "corgos/kernel/start", "corgos/user/servers", "corgos/user/apps"}
@@ -111,16 +106,17 @@ def ensure_sysroots(members: set[str]) -> None:
 
 def run_commit_gate() -> None:
     members = workspace_members()
-    offline = cargo_offline_flag()
 
     # 1. File size, function length, no-polling, and 100% unsafe SAFETY documentation.
     run_step("Structural and unsafe safety check", [sys.executable, str(ROOT / "tools" / "check_limits.py")])
+
+    run_step("Vendored crate checksums", [sys.executable, str(ROOT / "tools" / "check_vendor.py")])
 
     # 2. Clippy (-D warnings) across every workspace target present in this revision.
     ensure_sysroots(members)
     host_pkgs = [pkg for rel, pkg in HOST_CRATES if rel in members and (ROOT / rel / "Cargo.toml").exists()]
     if host_pkgs:
-        cmd = ["cargo", "clippy", *offline, "--tests"]
+        cmd = ["cargo", "clippy", "--frozen", "--tests"]
         for pkg in host_pkgs:
             cmd += ["-p", pkg]
         cmd += ["--", "-D", "warnings"]
@@ -130,7 +126,7 @@ def run_commit_gate() -> None:
         for target in ("x86_64-unknown-uefi", "aarch64-unknown-uefi"):
             run_step(
                 f"Clippy boot_loader {target} (-D warnings)",
-                ["cargo", "clippy", *offline, "--target", target, "-p", "boot_loader", "--", "-D", "warnings"],
+                ["cargo", "clippy", "--frozen", "--target", target, "-p", "boot_loader", "--", "-D", "warnings"],
                 rustflags=f"--sysroot {SYSROOT}",
             )
 
@@ -142,7 +138,7 @@ def run_commit_gate() -> None:
         run_step(
             "Clippy kernel_start x86-64-v3 (-D warnings)",
             [
-                "cargo", "clippy", *offline, "--target", "x86_64-unknown-none",
+                "cargo", "clippy", "--frozen", "--target", "x86_64-unknown-none",
                 "-p", "kernel_start", "--features", "kernel_build,debug_pt_protect",
                 "--", "-D", "warnings",
             ],
@@ -156,7 +152,7 @@ def run_commit_gate() -> None:
         run_step(
             "Clippy kernel_start ARMv8.4-A (-D warnings)",
             [
-                "cargo", "clippy", *offline, "--target", "aarch64-unknown-none-softfloat",
+                "cargo", "clippy", "--frozen", "--target", "aarch64-unknown-none-softfloat",
                 "-p", "kernel_start", "--features", "kernel_build,debug_pt_protect",
                 "--", "-D", "warnings",
             ],
@@ -178,7 +174,7 @@ def run_commit_gate() -> None:
             p_args += ["-p", pkg]
         run_step(
             "Clippy userspace x86-64-v3 (-D warnings)",
-            ["cargo", "clippy", *offline, "--target", "x86_64-unknown-linux-none", *p_args, "--", "-D", "warnings"],
+            ["cargo", "clippy", "--frozen", "--target", "x86_64-unknown-linux-none", *p_args, "--", "-D", "warnings"],
             rustflags=(
                 f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
                 f'--cfg chacha20_backend="avx2" '
@@ -187,14 +183,14 @@ def run_commit_gate() -> None:
         )
         run_step(
             "Clippy userspace ARMv8.4-A (-D warnings)",
-            ["cargo", "clippy", *offline, "--target", "aarch64-unknown-none", *p_args, "--", "-D", "warnings"],
+            ["cargo", "clippy", "--frozen", "--target", "aarch64-unknown-none", *p_args, "--", "-D", "warnings"],
             rustflags=f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}",
         )
 
     # 3. Host crate unit/integration tests and formal verification proofs.
     test_pkgs = [pkg for pkg in host_pkgs if pkg != "uefi_guids"]
     if test_pkgs:
-        cmd = ["cargo", "test", "--release", *offline]
+        cmd = ["cargo", "test", "--release", "--frozen"]
         for pkg in test_pkgs:
             cmd += ["-p", pkg]
         run_step("Host tests and formal verification suite", cmd)

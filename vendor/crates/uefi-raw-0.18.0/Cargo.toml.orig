@@ -1,0 +1,23 @@
+[package]
+name = "uefi-raw"
+version = "0.18.0"
+description = """
+Raw UEFI types and bindings for protocols, boot, and runtime services. This can
+serve as base for an UEFI firmware implementation or a high-level wrapper to
+access UEFI functionality from an UEFI image.
+"""
+
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+uguid.workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]

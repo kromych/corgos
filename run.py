@@ -7,8 +7,9 @@ microkernel (linking a gzip-compressed `initrd.tar.gz` into `.initrd`) for
 or on a remote Linux KVM host over SSH.
 
 Known limitations:
-- Defaults `CORGOS_TOOLCHAIN` to `stable-aarch64-apple-darwin` and invokes
-  Cargo with `--offline` using sysroots built by `tools/build_sysroot.py`.
+- On macOS, `CORGOS_TOOLCHAIN` defaults to `stable-aarch64-apple-darwin`.
+- Invokes Cargo with `--frozen` using the vendored crates and sysroots built
+  by `tools/build_sysroot.py`.
 - `--accel` uses HVF on macOS and KVM on Linux or `--kvm-host`.
 """
 
@@ -212,8 +213,7 @@ def run_cargo(args: list[str], rustflags: str, extra_env: dict[str, str] | None 
     env["RUSTFLAGS"] = rustflags
     if extra_env:
         env.update(extra_env)
-    offline = [] if os.environ.get("CORGOS_ONLINE") == "1" else ["--offline"]
-    subprocess.run(["cargo", "build", *offline] + args, cwd=ROOT, env=env, check=True)
+    subprocess.run(["cargo", "build", "--frozen", *args], cwd=ROOT, env=env, check=True)
 
 
 def pack_compressed_initrd(arch: str, release: bool) -> Path:

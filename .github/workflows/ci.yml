@@ -12,7 +12,6 @@ jobs:
     name: Safety Proofs, 7-Target Clippy, and Formal + Host Tests
     runs-on: ubuntu-latest
     env:
-      CORGOS_ONLINE: "1"
       CORGOS_SKIP_QEMU_GATE: "1"
     steps:
       - name: Checkout repository
@@ -31,8 +30,6 @@ jobs:
     name: Build UEFI Live ISO and Bootable USB Flash Image
     needs: quality-gate
     runs-on: ubuntu-latest
-    env:
-      CORGOS_ONLINE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
