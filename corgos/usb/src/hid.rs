@@ -18,7 +18,7 @@ use corgos_abi::input::{
     KEY_SCROLLLOCK, KEY_TAB, KEY_UP,
 };
 
-use crate::descriptors::{ParsedConfig, UsbSetupPacket};
+use crate::descriptors::{ParsedConfig, UsbSetupPacket, USB_DESC_HID_REPORT, USB_REQ_GET_DESCRIPTOR};
 
 pub const USB_CLASS_HID: u8 = 0x03;
 pub const USB_HID_SUBCLASS_BOOT: u8 = 0x01;
@@ -43,6 +43,7 @@ pub struct UsbHidMatch {
     pub ep_in_dci: u8,
     pub ep_in_mps: u16,
     pub ep_in_interval: u8,
+    pub report_desc_len: u16,
 }
 
 /// Inspect all interfaces of `cfg` and return every USB HID Keyboard or Mouse
@@ -82,6 +83,7 @@ pub fn classify_usb_hid(cfg: &ParsedConfig) -> Vec<UsbHidMatch> {
             ep_in_dci: ep.ep_num * 2 + 1,
             ep_in_mps: ep.max_packet_size.clamp(4, 64),
             ep_in_interval: ep.interval.max(1),
+            report_desc_len: iface.hid_report_desc_len,
         });
     }
     matches
@@ -106,6 +108,40 @@ pub const fn hid_set_idle(iface_num: u8, duration: u8) -> UsbSetupPacket {
         w_value: (duration as u16) << 8,
         w_index: iface_num as u16,
         w_length: 0,
+    }
+}
+
+/// Standard interface-directed `GET_DESCRIPTOR(HID_REPORT = 0x22)`.
+///
+/// Composite USB 1.1 HID microcontrollers (such as the GPD MicroPC `6080:8061`
+/// keyboard/touchpad controller) gate Interrupt IN report generation until the
+/// host retrieves their report descriptor, matching Linux `usbhid_parse`.
+pub const fn hid_get_report_descriptor(iface_num: u8, len: u16) -> UsbSetupPacket {
+    UsbSetupPacket {
+        bm_request_type: 0x81, // Device-to-Host | Standard | Interface
+        b_request: USB_REQ_GET_DESCRIPTOR,
+        w_value: (USB_DESC_HID_REPORT as u16) << 8,
+        w_index: iface_num as u16,
+        w_length: len,
+    }
+}
+
+/// HID class `SET_REPORT` (`report_type`: `2` = Output, `3` = Feature).
+///
+/// Sending a 1-byte Output report `[0x00]` on keyboard interface 0 initializes
+/// LED state and activates keyboard scanning on USB 1.1 composite controllers.
+pub const fn hid_set_report(
+    iface_num: u8,
+    report_type: u8,
+    report_id: u8,
+    len: u16,
+) -> UsbSetupPacket {
+    UsbSetupPacket {
+        bm_request_type: 0x21, // Host-to-Device | Class | Interface
+        b_request: 0x09,       // SET_REPORT
+        w_value: ((report_type as u16) << 8) | (report_id as u16),
+        w_index: iface_num as u16,
+        w_length: len,
     }
 }
 
@@ -342,6 +378,7 @@ mod tests {
                     subclass: USB_HID_SUBCLASS_BOOT,
                     protocol: USB_HID_PROTO_KEYBOARD,
                     cdc_ethernet: None,
+                    hid_report_desc_len: 65,
                     endpoints: vec![ParsedEndpoint {
                         addr: 0x81,
                         ep_num: 1,
@@ -359,6 +396,7 @@ mod tests {
                     subclass: 0,
                     protocol: 0,
                     cdc_ethernet: None,
+                    hid_report_desc_len: 299,
                     endpoints: vec![ParsedEndpoint {
                         addr: 0x82,
                         ep_num: 2,

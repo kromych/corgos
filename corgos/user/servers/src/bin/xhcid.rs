@@ -42,8 +42,9 @@ use corgos_usb::descriptors::{
     usb_speed_name, ParsedConfig, UsbDeviceDescriptor, UsbSetupPacket,
 };
 use corgos_usb::hid::{
-    classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse, hid_set_idle,
-    hid_set_protocol, HidKbdState, HidKind, UsbHidMatch,
+    classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse,
+    hid_get_report_descriptor, hid_set_idle, hid_set_protocol, hid_set_report, HidKbdState,
+    HidKind, UsbHidMatch,
 };
 use corgos_usb::hub::{
     classify_usb_hub, hub_clear_port_feature, hub_get_descriptor, hub_get_port_status,
@@ -2188,19 +2189,51 @@ fn enumerate_device_tree(
 fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[UsbHidMatch]) {
     let mut eps = Vec::new();
     let mut buf_slots = Vec::new();
+    let mut rdesc_got = Vec::new();
     let is_composite = matches.len() > 1;
     for m in matches {
         let Some(bslot) = host.alloc_hid_buf_slot() else {
             break;
         };
         let mut empty = [];
-        // Keep composite keyboard+touchpad MCUs (such as GPD MicroPC `6080:8061`) in their
-        // native Report Protocol matching Linux `usbhid`; only send Boot `SET_PROTOCOL(0)`
-        // to standalone Boot-subclass HID interfaces.
-        if m.is_boot_subclass && !is_composite {
-            let _ = host.control_xfer(slot_id, hid_set_protocol(m.iface_num, true), &mut empty);
-        }
+        // Match Linux `usbhid_parse` + `usbhid_start`:
+        // 1. `SET_IDLE(0)` (stall errors are ignored and recovered on EP0).
         let _ = host.control_xfer(slot_id, hid_set_idle(m.iface_num, 0), &mut empty);
+        // 2. Read the HID Report Descriptor (`0x22`) when advertised by the HID class descriptor.
+        // Composite USB 1.1 keyboard/touchpad controllers (e.g. GPD MicroPC `6080:8061`) gate
+        // Interrupt IN reporting until their report descriptors are retrieved.
+        let mut got_rdesc = 0usize;
+        if m.report_desc_len > 0 {
+            let req_len = m.report_desc_len.min(1024);
+            let mut rdesc_buf = vec![0u8; req_len as usize];
+            match host.control_xfer(
+                slot_id,
+                hid_get_report_descriptor(m.iface_num, req_len),
+                &mut rdesc_buf,
+            ) {
+                Ok(n) => got_rdesc = n,
+                Err(_) => {
+                    host.sleep_and_drain(10);
+                    if let Ok(n) = host.control_xfer(
+                        slot_id,
+                        hid_get_report_descriptor(m.iface_num, req_len),
+                        &mut rdesc_buf,
+                    ) {
+                        got_rdesc = n;
+                    }
+                }
+            }
+        }
+        // 3. Explicitly select Report Protocol (`1`) on composite Boot-subclass interfaces
+        // (leaving UEFI BIOS Boot Protocol behind, matching Linux `usbhid_start`), and Boot
+        // Protocol (`0`) on standalone Boot-subclass HID devices.
+        if m.is_boot_subclass {
+            let _ = host.control_xfer(
+                slot_id,
+                hid_set_protocol(m.iface_num, !is_composite),
+                &mut empty,
+            );
+        }
         eps.push(XhciEpConfig {
             dci: m.ep_in_dci,
             ep_type: EP_TYPE_INTR_IN,
@@ -2209,6 +2242,7 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
             interval: m.ep_in_interval,
         });
         buf_slots.push(bslot);
+        rdesc_got.push(got_rdesc);
     }
     if eps.is_empty() {
         return;
@@ -2228,7 +2262,7 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
         }
         return;
     }
-    for (m, buf_slot) in matches.iter().zip(buf_slots) {
+    for ((m, buf_slot), rdesc_len) in matches.iter().zip(buf_slots).zip(rdesc_got) {
         let idx = host.active_hids.len();
         host.active_hids.push(ActiveHid {
             slot_id,
@@ -2242,21 +2276,30 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
             logged_rx: false,
             kbd: HidKbdState::new(),
         });
+        host.arm_hid_intr(idx);
+        if m.kind == HidKind::Keyboard {
+            // Send 1-byte LED Output report `[0x00]` (Num/Caps/Scroll off) to activate key-matrix
+            // scanning on USB 1.1 keyboard controllers that wait for initial host LED state.
+            let mut led = [0u8; 1];
+            let _ = host.control_xfer(slot_id, hid_set_report(m.iface_num, 2, 0, 1), &mut led);
+        }
+        let ep_st = host.hc.endpoint_state(slot_id, m.ep_in_dci);
         let kind_str = match m.kind {
             HidKind::Keyboard => "Keyboard",
             HidKind::Mouse | HidKind::ReportIdMouse => "Mouse",
         };
         uprintln!(
-            "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={})",
+            "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={}, rdesc={}B, ep_st={})",
             host.bus_num,
             port_path,
             slot_id,
             kind_str,
             m.iface_num,
             m.ep_in_addr,
-            m.ep_in_dci
+            m.ep_in_dci,
+            rdesc_len,
+            ep_st
         );
-        host.arm_hid_intr(idx);
     }
 }
 

@@ -1150,3 +1150,56 @@ fn test_xhci_drain_events_clears_iman_ip_on_late_arrival() {
     assert_ne!(hc.mmio.read32(ir0 + INTR_IMAN) & IMAN_IP, 0);
     assert_ne!(hc.mmio.read32(hc.op_base + OP_USBSTS) & USBSTS_EINT, 0);
 }
+
+#[test]
+fn test_gpd_composite_hid_descriptor_report_len_and_setup_packets() {
+    use corgos_usb::descriptors::parse_config_descriptor;
+    use corgos_usb::hid::{
+        classify_usb_hid, hid_get_report_descriptor, hid_set_report, HidKind,
+    };
+
+    // Exact 59-byte Configuration Descriptor from GPD MicroPC `6080:8061` (AMR-4630):
+    // Config(9) + Iface0(9) + HID0(9, wDescLen=65) + EP81(7)
+    //           + Iface1(9) + HID1(9, wDescLen=299) + EP82(7)
+    let raw: [u8; 59] = [
+        // Config descriptor (9 B, wTotalLength=59, bNumInterfaces=2)
+        9, 2, 59, 0, 2, 1, 0, 0xA0, 50,
+        // Interface 0: HID Boot Keyboard
+        9, 4, 0, 0, 1, 3, 1, 1, 0,
+        // HID Class descriptor (0x21): bcdHID=1.10, bNumDescriptors=1, type=0x22, len=65
+        9, 0x21, 0x10, 0x01, 0, 1, 0x22, 65, 0,
+        // Endpoint 0x81 Interrupt IN, MPS=8, bInterval=10
+        7, 5, 0x81, 3, 8, 0, 10,
+        // Interface 1: HID Mouse/System/Consumer (subclass=0, proto=0)
+        9, 4, 1, 0, 1, 3, 0, 0, 0,
+        // HID Class descriptor (0x21): bcdHID=1.10, bNumDescriptors=1, type=0x22, len=299 (0x012B)
+        9, 0x21, 0x10, 0x01, 0, 1, 0x22, 0x2B, 0x01,
+        // Endpoint 0x82 Interrupt IN, MPS=8, bInterval=10
+        7, 5, 0x82, 3, 8, 0, 10,
+    ];
+    let parsed = parse_config_descriptor(&raw).expect("parse GPD HID config");
+    assert_eq!(parsed.interfaces.len(), 2);
+    assert_eq!(parsed.interfaces[0].hid_report_desc_len, 65);
+    assert_eq!(parsed.interfaces[1].hid_report_desc_len, 299);
+
+    let matches = classify_usb_hid(&parsed);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].kind, HidKind::Keyboard);
+    assert_eq!(matches[0].report_desc_len, 65);
+    assert_eq!(matches[1].kind, HidKind::ReportIdMouse);
+    assert_eq!(matches[1].report_desc_len, 299);
+
+    let rdesc_req = hid_get_report_descriptor(0, 65);
+    assert_eq!(rdesc_req.bm_request_type, 0x81);
+    assert_eq!(rdesc_req.b_request, 0x06);
+    assert_eq!({ rdesc_req.w_value }, 0x2200);
+    assert_eq!({ rdesc_req.w_index }, 0);
+    assert_eq!({ rdesc_req.w_length }, 65);
+
+    let led_req = hid_set_report(0, 2, 0, 1);
+    assert_eq!(led_req.bm_request_type, 0x21);
+    assert_eq!(led_req.b_request, 0x09);
+    assert_eq!({ led_req.w_value }, 0x0200);
+    assert_eq!({ led_req.w_index }, 0);
+    assert_eq!({ led_req.w_length }, 1);
+}

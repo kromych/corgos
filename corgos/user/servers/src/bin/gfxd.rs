@@ -544,13 +544,14 @@ fn format_proc_gfx(
             String::from("internal")
         };
         format!(
-            "driver: intel_gen9\ndevice: {} (8086:{:04x})\noutput: {}\nhpd_live: {:#x} (DDI-B={} DDI-C={})\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
+            "driver: intel_gen9\ndevice: {} (8086:{:04x})\noutput: {}\nhpd_live: {:#x} (DDI-B={} DDI-C={} DDI-D={})\npipe: {}\nphys: {}x{} stride={}\nlogical: {}x{} scale={} rotate={}\nfb_phys: {:#x} fb_mapped: {}\nplane_ctl: {:#010x} plane_surf: {:#010x} plane_ddb: {:#010x}\ncur_ctl: {:#010x} cur_ddb: {:#010x} cur_wm0: {:#010x} psr_ctl: {:#010x}\nhw_cursor: {} active: {}\nvblank_irq: {} vblank_count: {} fifo_underruns: {}\npipe_frmcount: {}\nsurfaces: {} frames_composited: {} vram_px: {}\nacquired: {}\n",
             ig.disp.gpu.name,
             ig.disp.gpu.device_id,
             output_desc,
             hpd_live,
             if (hpd_live & DdiPort::B.bit()) != 0 { "connected" } else { "disconnected" },
             if (hpd_live & DdiPort::C.bit()) != 0 { "connected" } else { "disconnected" },
+            if (hpd_live & DdiPort::D.bit()) != 0 { "connected" } else { "disconnected" },
             pipe_ch,
             geom.phys_w,
             geom.phys_h,
@@ -1217,34 +1218,55 @@ impl ServerState {
                     ig.ext_active.as_ref().is_some_and(|e| {
                         e.port == sink.port
                             && e.proto == sink.proto
-                            && e.mode.width == sink.mode.width
-                            && e.mode.height == sink.mode.height
+                            && ((e.mode.width == sink.mode.width
+                                && e.mode.height == sink.mode.height)
+                                || (e.monitor_name == sink.monitor_name
+                                    && sink.all_modes.iter().any(|m| {
+                                        m.width == e.mode.width && m.height == e.mode.height
+                                    })))
                     })
                 });
                 if already_same {
-                    return format!(
-                        "Active external {} {} ({} {}x{}@{}Hz)",
-                        sink.proto.label(),
-                        sink.port.name(),
-                        sink.monitor_name,
-                        sink.mode.width,
-                        sink.mode.height,
-                        sink.mode.refresh_hz
-                    );
+                    if let Some(ext) = self.intel.as_ref().and_then(|ig| ig.ext_active.as_ref()) {
+                        return format!(
+                            "Active external {} {} ({} {}x{}@{}Hz)",
+                            ext.proto.label(),
+                            ext.port.name(),
+                            ext.monitor_name,
+                            ext.mode.width,
+                            ext.mode.height,
+                            ext.mode.refresh_hz
+                        );
+                    }
                 }
                 if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
                     self.switch_to_internal();
                 }
                 match self.switch_to_external(sink.clone()) {
-                    Ok(()) => format!(
-                        "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
-                        sink.proto.label(),
-                        sink.port.name(),
-                        sink.monitor_name,
-                        sink.mode.width,
-                        sink.mode.height,
-                        sink.mode.refresh_hz
-                    ),
+                    Ok(()) => {
+                        if let Some(ext) = self.intel.as_ref().and_then(|ig| ig.ext_active.as_ref())
+                        {
+                            format!(
+                                "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
+                                ext.proto.label(),
+                                ext.port.name(),
+                                ext.monitor_name,
+                                ext.mode.width,
+                                ext.mode.height,
+                                ext.mode.refresh_hz
+                            )
+                        } else {
+                            format!(
+                                "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
+                                sink.proto.label(),
+                                sink.port.name(),
+                                sink.monitor_name,
+                                sink.mode.width,
+                                sink.mode.height,
+                                sink.mode.refresh_hz
+                            )
+                        }
+                    }
                     Err(e) => {
                         uprintln!("[gfxd] External output bringup failed ({e}); keeping integrated panel");
                         format!("External bringup failed ({e}); kept integrated panel")
@@ -1275,7 +1297,7 @@ impl ServerState {
             let hpd = read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen);
             let max_pclk = max_pixel_clock_khz(&ig.mmio, ig.disp.gpu.gen);
             let mut out = format!(
-                "GPU: {} (8086:{:04x})\nIntegrated: {}x{} rot={} scale={}\nMax External Pixel Clock: {} kHz\nHPD Live: {:#x} (DDI-B={}, DDI-C={})\nPolicy: {}\n",
+                "GPU: {} (8086:{:04x})\nIntegrated: {}x{} rot={} scale={}\nMax External Pixel Clock: {} kHz\nHPD Live: {:#x} (DDI-B={}, DDI-C={}, DDI-D={})\nPolicy: {}\n",
                 ig.disp.gpu.name,
                 ig.disp.gpu.device_id,
                 self.internal_geom.phys_w,
@@ -1286,6 +1308,7 @@ impl ServerState {
                 hpd,
                 if (hpd & DdiPort::B.bit()) != 0 { "HIGH" } else { "low" },
                 if (hpd & DdiPort::C.bit()) != 0 { "HIGH" } else { "low" },
+                if (hpd & DdiPort::D.bit()) != 0 { "HIGH" } else { "low" },
                 if self.force_internal { "forced-internal" } else { "auto-switch-external" },
             );
             if let Some(ref ext) = ig.ext_active {
@@ -1879,23 +1902,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                 }
                 if hpd_mask != 0 {
-                    // Debounce cable plug/unplug and USB-C PD Alt Mode negotiation before probing.
+                    // Debounce cable plug/unplug, USB-C PD Alt Mode negotiation, and DP-to-HDMI
+                    // dock bridge EDID bringup (bridges can take 1.0-2.5 s after HDMI insertion
+                    // before updating DPCD SINK_COUNT and answering I2C-over-AUX DDC).
+                    let was_ext = state
+                        .intel
+                        .as_ref()
+                        .is_some_and(|ig| ig.ext_active.is_some());
                     sys::thread_sleep_ns(300_000_000);
                     uprintln!("[gfxd] Hotplug interrupt mask={:#x}; rescanning outputs", hpd_mask);
-                    for attempt in 0..3u32 {
+                    for attempt in 0..6u32 {
                         let _ = state.rescan_outputs(false);
                         let ext_on = state
                             .intel
                             .as_ref()
                             .is_some_and(|ig| ig.ext_active.is_some());
-                        let hpd_still_high = state
-                            .intel
-                            .as_ref()
-                            .is_some_and(|ig| read_hpd_live_mask(&ig.mmio, ig.disp.gpu.gen) != 0);
-                        if ext_on || !hpd_still_high || attempt == 2 {
+                        // Stop once external output is active, or once a previously active
+                        // external display disconnected back to the integrated panel.
+                        if ext_on || (was_ext && !ext_on) || state.force_internal || attempt == 5 {
                             break;
                         }
-                        sys::thread_sleep_ns(200_000_000);
+                        sys::thread_sleep_ns(400_000_000);
                     }
                 }
             }

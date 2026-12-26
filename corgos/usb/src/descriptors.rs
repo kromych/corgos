@@ -17,6 +17,8 @@ pub const USB_DESC_CONFIG: u8 = 2;
 pub const USB_DESC_STRING: u8 = 3;
 pub const USB_DESC_INTERFACE: u8 = 4;
 pub const USB_DESC_ENDPOINT: u8 = 5;
+pub const USB_DESC_HID: u8 = 0x21;
+pub const USB_DESC_HID_REPORT: u8 = 0x22;
 pub const USB_DESC_CS_INTERFACE: u8 = 0x24;
 pub const USB_DESC_SS_EP_COMPANION: u8 = 48;
 
@@ -274,6 +276,7 @@ pub struct ParsedInterface {
     pub protocol: u8,
     pub endpoints: Vec<ParsedEndpoint>,
     pub cdc_ethernet: Option<CdcEthernetDesc>,
+    pub hid_report_desc_len: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +314,7 @@ pub fn parse_config_descriptor(raw: &[u8]) -> Option<ParsedConfig> {
                     protocol: body[7],
                     endpoints: Vec::new(),
                     cdc_ethernet: None,
+                    hid_report_desc_len: 0,
                 });
             }
             USB_DESC_ENDPOINT if len >= 7 => {
@@ -332,6 +336,22 @@ pub fn parse_config_descriptor(raw: &[u8]) -> Option<ParsedConfig> {
             USB_DESC_SS_EP_COMPANION if len >= 6 => {
                 if let Some(ep) = interfaces.last_mut().and_then(|i| i.endpoints.last_mut()) {
                     ep.max_burst = body[2];
+                }
+            }
+            USB_DESC_HID if len >= 9 => {
+                if let Some(iface) = interfaces.last_mut() {
+                    let num_desc = body[5] as usize;
+                    for d in 0..num_desc {
+                        let base = 6 + d * 3;
+                        if base + 3 > len {
+                            break;
+                        }
+                        if body[base] == USB_DESC_HID_REPORT {
+                            iface.hid_report_desc_len =
+                                u16::from_le_bytes([body[base + 1], body[base + 2]]);
+                            break;
+                        }
+                    }
                 }
             }
             USB_DESC_CS_INTERFACE if len >= 13 && body[2] == USB_CDC_FUNC_ETHERNET => {

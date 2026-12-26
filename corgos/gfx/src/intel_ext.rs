@@ -60,6 +60,9 @@ pub const PORTB_HPD_STATUS_MASK: u32 = 0x3;
 pub const PORTC_HPD_ENABLE: u32 = 1 << 12;
 pub const PORTC_HPD_INVERT: u32 = 1 << 11;
 pub const PORTC_HPD_STATUS_MASK: u32 = 0x3 << 8;
+pub const PORTD_HPD_ENABLE: u32 = 1 << 20;
+pub const PORTD_HPD_INVERT: u32 = 1 << 19;
+pub const PORTD_HPD_STATUS_MASK: u32 = 0x3 << 16;
 
 // --- Power Wells, CDCLK, Backlight, and Panel Power ---
 
@@ -74,6 +77,7 @@ pub const PCH_GMBUSUNIT_CLOCK_GATE_DISABLE: u32 = 1 << 31;
 pub const PW_IDX_MISC_IO: u32 = 0;
 pub const PW_IDX_DDI_B: u32 = 2;
 pub const PW_IDX_DDI_C: u32 = 3;
+pub const PW_IDX_DDI_D: u32 = 4;
 pub const PW_IDX_GLK_AUX_B: u32 = 9;
 pub const PW_IDX_GLK_AUX_C: u32 = 10;
 pub const PW_IDX_PW_1: u32 = 14;
@@ -236,6 +240,7 @@ const BXT_HDMI_DEFAULT_TX: (u32, u32, bool, u32) = (154, 0x9A, true, 128);
 pub enum DdiPort {
     B = 1,
     C = 2,
+    D = 3,
 }
 
 impl DdiPort {
@@ -253,6 +258,7 @@ impl DdiPort {
         match self {
             Self::B => "DDI-B",
             Self::C => "DDI-C",
+            Self::D => "DDI-D",
         }
     }
 
@@ -260,7 +266,7 @@ impl DdiPort {
     const fn glk_phy(self) -> u8 {
         match self {
             Self::B => 0, // DPIO_PHY0
-            Self::C => 2, // DPIO_PHY2
+            Self::C | Self::D => 2, // DPIO_PHY2 (GLK only exposes DDI B/C)
         }
     }
 
@@ -268,7 +274,7 @@ impl DdiPort {
     const fn glk_gmbus_pin(self) -> u32 {
         match self {
             Self::B => 1,
-            Self::C => 2,
+            Self::C | Self::D => 2,
         }
     }
 
@@ -277,6 +283,7 @@ impl DdiPort {
         match self {
             Self::B => PW_IDX_DDI_B,
             Self::C => PW_IDX_DDI_C,
+            Self::D => PW_IDX_DDI_D,
         }
     }
 
@@ -284,7 +291,7 @@ impl DdiPort {
     const fn glk_pw_aux_idx(self) -> u32 {
         match self {
             Self::B => PW_IDX_GLK_AUX_B,
-            Self::C => PW_IDX_GLK_AUX_C,
+            Self::C | Self::D => PW_IDX_GLK_AUX_C,
         }
     }
 }
@@ -311,6 +318,7 @@ pub struct DpcdCaps {
     pub max_lane_count: u8,
     pub enhanced_frame: bool,
     pub tps3_supported: bool,
+    pub is_branch_device: bool,
     pub training_aux_rd_interval_us: u32,
 }
 
@@ -336,6 +344,7 @@ impl DpcdCaps {
             max_lane_count: lanes,
             enhanced_frame: (raw[2] & 0x80) != 0,
             tps3_supported: (raw[2] & 0x40) != 0,
+            is_branch_device: (raw[5] & 0x01) != 0,
             training_aux_rd_interval_us: interval_us,
         })
     }
@@ -356,6 +365,7 @@ pub struct ProbedSink {
     pub proto: ExtProto,
     pub monitor_name: String,
     pub mode: DisplayMode,
+    pub all_modes: Vec<DisplayMode>,
     pub dpcd: Option<DpcdCaps>,
 }
 
@@ -453,13 +463,18 @@ pub fn enable_hpd_irq<M: Gen9Mmio>(mmio: &mut M, gen: IntelGen) {
         let ier = mmio.read32(GEN8_DE_PORT_IER);
         mmio.write32(GEN8_DE_PORT_IER, ier | bits);
     } else {
-        // SKL/KBL-R (Dell XPS 13 9370): PCH SDE hotplug for USB-C DP Alt Mode on DDI B & C.
+        // SKL/KBL-R (Dell XPS 13 9370): PCH SDE hotplug for USB-C DP Alt Mode on DDI B, C, and D.
         let ctl = mmio.read32(SHOTPLUG_CTL);
         mmio.write32(
             SHOTPLUG_CTL,
-            ctl | PORTB_HPD_ENABLE | PORTC_HPD_ENABLE | PORTB_HPD_STATUS_MASK | PORTC_HPD_STATUS_MASK,
+            ctl | PORTB_HPD_ENABLE
+                | PORTC_HPD_ENABLE
+                | PORTD_HPD_ENABLE
+                | PORTB_HPD_STATUS_MASK
+                | PORTC_HPD_STATUS_MASK
+                | PORTD_HPD_STATUS_MASK,
         );
-        let bits = SDE_PORTB_HP | SDE_PORTC_HP;
+        let bits = SDE_PORTB_HP | SDE_PORTC_HP | SDE_PORTD_HP;
         mmio.write32(SDEIIR, bits);
         let imr = mmio.read32(SDEIMR);
         mmio.write32(SDEIMR, imr & !bits);
@@ -494,12 +509,18 @@ pub fn handle_hpd_irq<M: Gen9Mmio>(mmio: &mut M, master: u32, gen: IntelGen) -> 
         if hp_bits != 0 {
             mmio.write32(SDEIIR, hp_bits);
             let ctl = mmio.read32(SHOTPLUG_CTL);
-            mmio.write32(SHOTPLUG_CTL, ctl | PORTB_HPD_STATUS_MASK | PORTC_HPD_STATUS_MASK);
+            mmio.write32(
+                SHOTPLUG_CTL,
+                ctl | PORTB_HPD_STATUS_MASK | PORTC_HPD_STATUS_MASK | PORTD_HPD_STATUS_MASK,
+            );
             if (hp_bits & SDE_PORTB_HP) != 0 {
                 ports |= DdiPort::B.bit();
             }
             if (hp_bits & SDE_PORTC_HP) != 0 {
                 ports |= DdiPort::C.bit();
+            }
+            if (hp_bits & SDE_PORTD_HP) != 0 {
+                ports |= DdiPort::D.bit();
             }
         }
     }
@@ -524,6 +545,9 @@ pub fn read_hpd_live_mask<M: Gen9Mmio>(mmio: &M, gen: IntelGen) -> u32 {
         }
         if (isr & SDE_PORTC_HP) != 0 {
             mask |= DdiPort::C.bit();
+        }
+        if (isr & SDE_PORTD_HP) != 0 {
+            mask |= DdiPort::D.bit();
         }
     }
     mask
@@ -703,7 +727,11 @@ pub fn dp_aux_xfer<M: Gen9Mmio, D: FnMut(u64)>(
         return None;
     }
     let ctl_reg = dp_aux_ctl_reg(port);
-    for _retry in 0..7 {
+    let mut hw_errs = 0u32;
+    // Allow up to 32 DEFER retries so DP-to-HDMI dock bridges translating I2C-over-AUX to
+    // 50-100 kHz physical HDMI DDC finish clock-stretched reads (matching Linux drm_dp_i2c_do_msg),
+    // while bounding hard AUX timeouts/receive errors to 7 retries on disconnected ports.
+    for _retry in 0..32 {
         // Wait for channel idle.
         let mut idle = false;
         for _ in 0..100 {
@@ -756,12 +784,20 @@ pub fn dp_aux_xfer<M: Gen9Mmio, D: FnMut(u64)>(
             || (status & DP_AUX_RECV_ERR) != 0
             || (status & DP_AUX_DONE) == 0
         {
+            hw_errs += 1;
+            if hw_errs >= 7 {
+                return None;
+            }
             delay_us(400);
             continue;
         }
 
         let rx_len = (((status >> 20) & 0x1F) as usize).min(20);
         if rx_len == 0 {
+            hw_errs += 1;
+            if hw_errs >= 7 {
+                return None;
+            }
             delay_us(400);
             continue;
         }
@@ -837,11 +873,11 @@ pub fn dp_write_dpcd<M: Gen9Mmio, D: FnMut(u64)>(
     dp_aux_xfer(mmio, port, &tx[..4 + data.len()], &mut rx, delay_us).is_some()
 }
 
-/// Read one 128-byte EDID block over DisplayPort I2C-over-AUX (`slave 0x50`, byte `offset`).
-pub fn dp_read_edid_block_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
+fn dp_read_edid_block_chunked<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
     port: DdiPort,
     offset: u8,
+    max_chunk: usize,
     delay_us: &mut D,
 ) -> Option<[u8; EDID_BLOCK_LEN]> {
     let mut rx = [0u8; 20];
@@ -851,21 +887,47 @@ pub fn dp_read_edid_block_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
 
     let mut edid = [0u8; EDID_BLOCK_LEN];
     let mut off = 0usize;
+    let mut zero_progress = 0u32;
     while off < EDID_BLOCK_LEN {
-        let chunk = (EDID_BLOCK_LEN - off).min(16);
+        let chunk = (EDID_BLOCK_LEN - off).min(max_chunk);
         let mot = if off + chunk < EDID_BLOCK_LEN { 0x40 } else { 0x00 };
         let rd = [mot | 0x10, 0x00, 0x50, (chunk - 1) as u8]; // I2C_READ (0x1 << 4)
         let n = dp_aux_xfer(mmio, port, &rd, &mut rx, delay_us)?;
-        if n < 1 + chunk {
-            return None;
+        let got = n.saturating_sub(1).min(EDID_BLOCK_LEN - off);
+        if got == 0 {
+            zero_progress += 1;
+            if zero_progress >= 4 {
+                let _ = dp_aux_xfer(mmio, port, &[0x00, 0x00, 0x50], &mut rx, delay_us);
+                return None;
+            }
+            delay_us(500);
+            continue;
         }
-        edid[off..off + chunk].copy_from_slice(&rx[1..1 + chunk]);
-        off += chunk;
+        zero_progress = 0;
+        edid[off..off + got].copy_from_slice(&rx[1..1 + got]);
+        off += got;
     }
     // Issue zero-length MOT=0 write to guarantee I2C STOP.
     let stop = [0x00, 0x00, 0x50];
     let _ = dp_aux_xfer(mmio, port, &stop, &mut rx, delay_us);
     Some(edid)
+}
+
+/// Read one 128-byte EDID block over DisplayPort I2C-over-AUX (`slave 0x50`, byte `offset`).
+/// Tries 16-byte bursts first, then falls back to 8-byte bursts for USB-C dock DP-to-HDMI bridges.
+pub fn dp_read_edid_block_over_aux<M: Gen9Mmio, D: FnMut(u64)>(
+    mmio: &mut M,
+    port: DdiPort,
+    offset: u8,
+    delay_us: &mut D,
+) -> Option<[u8; EDID_BLOCK_LEN]> {
+    if let Some(edid) = dp_read_edid_block_chunked(mmio, port, offset, 16, delay_us) {
+        return Some(edid);
+    }
+    let mut rx = [0u8; 20];
+    let _ = dp_aux_xfer(mmio, port, &[0x00, 0x00, 0x50], &mut rx, delay_us);
+    delay_us(2_000);
+    dp_read_edid_block_chunked(mmio, port, offset, 8, delay_us)
 }
 
 /// Read the 128-byte EDID base block over DisplayPort I2C-over-AUX (`slave 0x50`).
@@ -1725,13 +1787,13 @@ pub fn probe_external_sink<M: Gen9Mmio, D: FnMut(u64)>(
         }
         None
     } else {
-        // Dell XPS 13 9370: USB-C DP Alt Mode routes to DDI B (DP-1) and DDI C (DP-2).
+        // Dell XPS 13 9370: USB-C DP Alt Mode routes to DDI B, DDI C, and DDI D.
         // Probe HPD-high ports first, then remaining ports when direct probing is requested.
         for pass_live_only in [true, false] {
             if !pass_live_only && !probe_even_if_hpd_low {
                 break;
             }
-            for port in [DdiPort::B, DdiPort::C] {
+            for port in [DdiPort::B, DdiPort::C, DdiPort::D] {
                 let is_high = (live & port.bit()) != 0;
                 if pass_live_only != is_high {
                     continue;
@@ -1766,21 +1828,46 @@ fn probe_dp_port<M: Gen9Mmio, D: FnMut(u64)>(
         return None;
     }
     let dpcd = DpcdCaps::parse(&dpcd_raw)?;
+    // Wake sink or DP-to-HDMI dock bridge to D0 before inspecting downstream status / EDID.
     let _ = dp_write_dpcd(mmio, port, 0x00600, &[0x01], delay_us);
-    let parsed = dp_read_edid_block_over_aux(mmio, port, 0, delay_us)
-        .and_then(|raw| {
-            let mut p = parse_edid(&raw)?;
-            if raw[126] > 0 {
-                if let Some(ext) = dp_read_edid_block_over_aux(mmio, port, 128, delay_us) {
-                    parse_cea_extension(&ext, &mut p.modes);
-                }
+    delay_us(2_000);
+    // DP 1.2 §5.3.1.2: branch devices (such as USB-C dock DP-to-HDMI bridges) respond to DPCD
+    // even when no HDMI cable is plugged into the dock; verify `SINK_COUNT` (`DPCD 0x00200`).
+    if dpcd.is_branch_device {
+        let mut sink_cnt = [0u8; 1];
+        if dp_read_dpcd(mmio, port, 0x00200, &mut sink_cnt, delay_us)
+            && (sink_cnt[0] & 0x3F) == 0
+        {
+            return None;
+        }
+    }
+    let read_parsed_edid = |m: &mut M, d: &mut D| -> Option<ParsedEdid> {
+        let raw = dp_read_edid_block_over_aux(m, port, 0, d)?;
+        let mut p = parse_edid(&raw)?;
+        if raw[126] > 0 {
+            if let Some(ext) = dp_read_edid_block_over_aux(m, port, 128, d) {
+                parse_cea_extension(&ext, &mut p.modes);
             }
-            Some(p)
+        }
+        Some(p)
+    };
+    let parsed = read_parsed_edid(mmio, delay_us)
+        .or_else(|| {
+            if dpcd.is_branch_device {
+                delay_us(10_000);
+                read_parsed_edid(mmio, delay_us)
+            } else {
+                None
+            }
         })
         .unwrap_or(ParsedEdid {
             manufacturer: *b"DP ",
             product_code: 0,
-            name: String::from("USB-C DP"),
+            name: String::from(if dpcd.is_branch_device {
+                "USB-C Dock HDMI"
+            } else {
+                "USB-C DP"
+            }),
             digital: true,
             modes: alloc::vec![DisplayMode::MODE_1920X1080_60, DisplayMode::MODE_1280X720_60],
         });
@@ -1810,6 +1897,19 @@ fn sink_from_edid(
         max_pclk
     };
     let mode = select_best_mode(&parsed.modes, eff_max_pclk, max_fb_bytes);
+    let mut all_modes = parsed.modes;
+    if !all_modes
+        .iter()
+        .any(|m| m.width == DisplayMode::MODE_1920X1080_60.width && m.height == DisplayMode::MODE_1920X1080_60.height)
+    {
+        all_modes.push(DisplayMode::MODE_1920X1080_60);
+    }
+    if !all_modes
+        .iter()
+        .any(|m| m.width == DisplayMode::MODE_1280X720_60.width && m.height == DisplayMode::MODE_1280X720_60.height)
+    {
+        all_modes.push(DisplayMode::MODE_1280X720_60);
+    }
     let monitor_name = if parsed.name.is_empty() {
         format!("{} {}", proto.label(), port.name())
     } else {
@@ -1820,6 +1920,7 @@ fn sink_from_edid(
         proto,
         monitor_name,
         mode,
+        all_modes,
         dpcd,
     }
 }
@@ -2062,7 +2163,8 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         return Err("PW2 power well timeout".to_string());
     }
 
-    let (link_rate_khz, lane_count, dp_mn) = match sink.proto {
+    let max_fb_bytes = (ext_fb_pages as u64).saturating_mul(4096);
+    let (chosen_mode, link_rate_khz, lane_count, dp_mn) = match sink.proto {
         ExtProto::Hdmi => {
             if gen != IntelGen::Gen9Lp {
                 return Err("HDMI path requires Gen9LP".to_string());
@@ -2080,14 +2182,10 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
             }
             glk_set_tx_signal_levels(mmio, sink.port, BXT_HDMI_DEFAULT_TX);
             glk_set_lane_latency_optim(mmio, sink.port, 4);
-            (sink.mode.pixel_clock_khz, 4u8, None)
+            (sink.mode, sink.mode.pixel_clock_khz, 4u8, None)
         }
         ExtProto::DisplayPort => {
             let dpcd = sink.dpcd.as_ref().ok_or_else(|| "missing DPCD caps".to_string())?;
-            let candidates = choose_dp_link_candidates(&sink.mode, dpcd);
-            if candidates.is_empty() {
-                return Err("mode exceeds DP link bandwidth".to_string());
-            }
             if gen == IntelGen::Gen9Lp {
                 if !glk_phy_init(mmio, sink.port, delay_us) {
                     return Err("GLK DPIO PHY init timeout".to_string());
@@ -2101,9 +2199,36 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                     return Err("SKL/KBL DDI power well timeout".to_string());
                 }
             }
-            let mut trained: Option<(u32, u8)> = None;
+            // Build `(mode, rate, lanes)` attempts: first for `sink.mode`, then automatic
+            // 2-lane and 1-lane mode downgrades so USB-C Pin Assignment D docks (2 DP lanes
+            // + USB 3.0 whose bridge chip still advertises 4 lanes in DPCD) fall back to
+            // 2-lane 4K@30/1440p@60/1080p@60 instead of aborting on 4-lane CR failure.
+            let max_pclk = max_pixel_clock_khz(mmio, gen);
+            let mut plan: Vec<(DisplayMode, u32, u8)> = Vec::new();
+            for (rate, lanes) in choose_dp_link_candidates(&sink.mode, dpcd) {
+                plan.push((sink.mode, rate, lanes));
+            }
+            for &cap_lanes in &[2u8, 1u8] {
+                if cap_lanes >= dpcd.max_lane_count {
+                    continue;
+                }
+                let mut capped = *dpcd;
+                capped.max_lane_count = cap_lanes;
+                let dp_cap = ((capped.max_link_rate_khz() as u64) * (cap_lanes as u64) * 100 / 306) as u32;
+                let fb_mode = select_best_mode(&sink.all_modes, max_pclk.min(dp_cap), max_fb_bytes);
+                for (rate, lanes) in choose_dp_link_candidates(&fb_mode, &capped) {
+                    if !plan.iter().any(|&(_, r, l)| r == rate && l == lanes) {
+                        plan.push((fb_mode, rate, lanes));
+                    }
+                }
+            }
+            if plan.is_empty() {
+                return Err("mode exceeds DP link bandwidth".to_string());
+            }
+
+            let mut trained: Option<(DisplayMode, u32, u8)> = None;
             let mut errors: Vec<String> = Vec::new();
-            for (rate, lanes) in candidates {
+            for (cand_mode, rate, lanes) in plan {
                 let pll_ok = if gen == IntelGen::Gen9Lp {
                     glk_dp_pll_params(rate)
                         .is_some_and(|pll| glk_enable_port_pll(mmio, sink.port, &pll, delay_us))
@@ -2116,7 +2241,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                 }
                 match dp_train_link(mmio, gen, sink.port, rate, lanes, dpcd, delay_us) {
                     Ok(()) => {
-                        trained = Some((rate, lanes));
+                        trained = Some((cand_mode, rate, lanes));
                         break;
                     }
                     Err(err) => {
@@ -2133,11 +2258,11 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                     }
                 }
             }
-            let (rate, lanes) = match trained {
-                Some(pair) => pair,
+            let (mode_ok, rate, lanes) = match trained {
+                Some(triple) => triple,
                 None => return Err(format!("DP LT failed: {}", errors.join("; "))),
             };
-            (rate, lanes, Some(compute_dp_m_n(sink.mode.pixel_clock_khz, rate, lanes)))
+            (mode_ok, rate, lanes, Some(compute_dp_m_n(mode_ok.pixel_clock_khz, rate, lanes)))
         }
     };
 
@@ -2148,7 +2273,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     let (stride_px, plane_ddb) = program_pipe_b_timings_and_plane(
         mmio,
         gen,
-        &sink.mode,
+        &chosen_mode,
         sink.proto,
         sink.port,
         dp_mn,
@@ -2171,7 +2296,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         port: sink.port,
         proto: sink.proto,
         monitor_name: sink.monitor_name.clone(),
-        mode: sink.mode,
+        mode: chosen_mode,
         link_rate_khz,
         lane_count,
         ggtt_base: EXT_FB_GGTT_BASE,
@@ -2249,6 +2374,12 @@ mod tests {
         edid: [u8; EDID_BLOCK_LEN],
         gmbus_pos: usize,
         dpcd: [u8; 16],
+        sink_count: u8,
+        i2c_defer_countdown: u8,
+        i2c_defer_per_read: u8,
+        i2c_max_chunk: usize,
+        physical_max_lanes: u8,
+        trained_lanes: u8,
         dp_i2c_pos: usize,
         dp_aux_port: DdiPort,
     }
@@ -2265,6 +2396,12 @@ mod tests {
                 edid: build_test_edid(mode, name),
                 gmbus_pos: 0,
                 dpcd,
+                sink_count: 1,
+                i2c_defer_countdown: 0,
+                i2c_defer_per_read: 0,
+                i2c_max_chunk: 16,
+                physical_max_lanes: 4,
+                trained_lanes: 4,
                 dp_i2c_pos: 0,
                 dp_aux_port,
             }
@@ -2291,16 +2428,28 @@ mod tests {
                     if addr == 0x00000 {
                         let n = req.min(self.dpcd.len());
                         rx[1..1 + n].copy_from_slice(&self.dpcd[..n]);
+                    } else if addr == 0x00200 {
+                        rx[1] = self.sink_count;
                     } else if addr == 0x00202 {
-                        // Report CR_DONE | EQ_DONE | SYMBOL_LOCKED on all 4 lanes + interlane align.
-                        rx[1] = 0x77;
-                        rx[2] = 0x77;
-                        rx[3] = 0x01;
+                        // Report CR_DONE | EQ_DONE | SYMBOL_LOCKED only on physically wired lanes.
+                        if self.trained_lanes <= self.physical_max_lanes {
+                            rx[1] = 0x77;
+                            rx[2] = if self.physical_max_lanes >= 4 { 0x77 } else { 0x00 };
+                            rx[3] = 0x01;
+                        } else {
+                            // Lanes 0-1 lock CR, lanes 2-3 unconnected (Pin Assignment D quirk).
+                            rx[1] = 0x11;
+                            rx[2] = 0x00;
+                            rx[3] = 0x00;
+                        }
                     }
                     1 + req
                 }
                 0x8 => {
                     // AUX_NATIVE_WRITE
+                    if addr == 0x00100 && len >= 6 {
+                        self.trained_lanes = tx[5] & 0x1F;
+                    }
                     rx[0] = 0x00;
                     1
                 }
@@ -2315,12 +2464,23 @@ mod tests {
                 0x5 | 0x1 => {
                     // I2C_READ (MOT or STOP)
                     let req = (tx[3] as usize) + 1;
-                    rx[0] = 0x00;
-                    for i in 0..req {
-                        rx[1 + i] = *self.edid.get(self.dp_i2c_pos + i).unwrap_or(&0);
+                    if req > self.i2c_max_chunk {
+                        // Simulate dock bridge rejecting >8-byte I2C-over-AUX bursts with I2C_NACK.
+                        rx[0] = 0x40;
+                        1
+                    } else if self.i2c_defer_countdown > 0 {
+                        self.i2c_defer_countdown -= 1;
+                        rx[0] = 0x80; // I2C_DEFER
+                        1
+                    } else {
+                        self.i2c_defer_countdown = self.i2c_defer_per_read;
+                        rx[0] = 0x00;
+                        for i in 0..req {
+                            rx[1 + i] = *self.edid.get(self.dp_i2c_pos + i).unwrap_or(&0);
+                        }
+                        self.dp_i2c_pos += req;
+                        1 + req
                     }
-                    self.dp_i2c_pos += req;
-                    1 + req
                 }
                 _ => 1,
             };
@@ -2412,6 +2572,7 @@ mod tests {
             }
             if offset == DDI_BUF_CTL_BASE + DdiPort::B.idx() * 0x100
                 || offset == DDI_BUF_CTL_BASE + DdiPort::C.idx() * 0x100
+                || offset == DDI_BUF_CTL_BASE + DdiPort::D.idx() * 0x100
             {
                 let st = if (val & DDI_BUF_CTL_ENABLE) != 0 {
                     val & !DDI_BUF_IS_IDLE
@@ -2654,5 +2815,93 @@ mod tests {
         .expect("enable 2-lane USB-C 1080p60");
         assert_eq!(active.lane_count, 2);
         assert_eq!(active.link_rate_khz, 270_000);
+    }
+
+    #[test]
+    fn test_xps9370_usbc_dock_hdmi_branch_sink_count_defer_and_2lane_fallback() {
+        // Simulate a USB-C dock DP-to-HDMI bridge on DDI-D:
+        // - DPCD reports branch device (`dpcd[5] = 0x01`) + 4 lanes HBR2 (`0xC4`).
+        // - Physical USB-C Pin Assignment D wires only 2 DP lanes (lanes 2-3 used by USB 3.0).
+        // - HDMI DDC bridge only supports 8-byte I2C-over-AUX reads and returns 12 I2C_DEFERs per read.
+        let mut edid = build_test_edid(
+            &DisplayMode {
+                width: 3840,
+                height: 2160,
+                pixel_clock_khz: 533_250,
+                hsync_start: 3888,
+                hsync_end: 3920,
+                htotal: 4000,
+                vsync_start: 2163,
+                vsync_end: 2168,
+                vtotal: 2222,
+                hsync_pos: true,
+                vsync_pos: false,
+                refresh_hz: 60,
+                preferred: true,
+            },
+            "Dock HDMI TV",
+        );
+        // Add 1920x1080@60 in Standard Timings slot 0 and fix EDID checksum.
+        edid[38] = 0xD1;
+        edid[39] = 0xC0;
+        let sum: u8 = edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        edid[127] = 0u8.wrapping_sub(sum);
+
+        let mut inner = MockExtHw::new(&DisplayMode::MODE_1920X1080_60, "Dock HDMI TV", DdiPort::D);
+        inner.edid = edid;
+        inner.dpcd[5] = 0x01; // DWN_STRM_PORT_PRESENT (DP-to-HDMI branch bridge)
+        inner.sink_count = 0; // Dock plugged into laptop, NO HDMI cable plugged into dock yet
+        inner.i2c_defer_per_read = 12;
+        inner.i2c_defer_countdown = 12;
+        inner.i2c_max_chunk = 8;
+        inner.physical_max_lanes = 2; // USB-C Pin Assignment D (2 DP lanes + USB 3.0)
+
+        let mut hw = AdvancingMock {
+            inner: core::cell::RefCell::new(inner),
+        };
+        hw.write32(CDCLK_CTL, 0x0400_0437); // 540 MHz
+        hw.write32(SDEISR, SDE_PORTD_HP);
+        enable_hpd_irq(&mut hw, IntelGen::Gen95);
+        assert_eq!(read_hpd_live_mask(&hw, IntelGen::Gen95), DdiPort::D.bit());
+
+        // 1. Empty dock (`SINK_COUNT == 0`) must NOT report a phantom monitor.
+        let mut nop = |_: u64| {};
+        assert!(
+            probe_external_sink(&mut hw, IntelGen::Gen95, 32 * 1024 * 1024, true, &mut nop).is_none(),
+            "empty USB-C dock with SINK_COUNT=0 must return None"
+        );
+
+        // 2. HDMI cable plugged into dock -> `SINK_COUNT` becomes 1, short HPD fires on DDI-D.
+        hw.inner.borrow_mut().sink_count = 1;
+        hw.write32(SDEIIR, SDE_PORTD_HP);
+        assert_eq!(
+            handle_hpd_irq(&mut hw, GEN8_DE_PCH_IRQ, IntelGen::Gen95),
+            DdiPort::D.bit()
+        );
+
+        let sink = probe_external_sink(&mut hw, IntelGen::Gen95, 32 * 1024 * 1024, true, &mut nop)
+            .expect("probe HDMI monitor behind USB-C dock");
+        assert_eq!(sink.port, DdiPort::D);
+        assert_eq!(sink.monitor_name, "Dock HDMI TV");
+        assert_eq!((sink.mode.width, sink.mode.height), (3840, 2160));
+
+        // 3. 4-lane link training fails CR on Pin Assignment D; driver automatically downgrades
+        //    to 2-lane 1920x1080@60 and enables Pipe B without aborting.
+        let mut saved = SavedInternalPanel::default();
+        let active = enable_external_output(
+            &mut hw,
+            IntelGen::Gen95,
+            0,
+            &sink,
+            0x4000_0000,
+            8100,
+            &mut saved,
+            &mut nop,
+        )
+        .expect("USB-C dock 2-lane fallback must succeed");
+        assert_eq!(active.port, DdiPort::D);
+        assert_eq!(active.lane_count, 2);
+        assert_eq!((active.mode.width, active.mode.height), (1920, 1080));
+        assert!(saved.suspended);
     }
 }

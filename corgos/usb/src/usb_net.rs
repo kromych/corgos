@@ -276,7 +276,7 @@ pub fn ncm_unpack_frames<'a, F: FnMut(&'a [u8])>(ntb: &'a [u8], mut on_frame: F)
     let mut count = 0usize;
     let mut hops = 0usize;
 
-    while ndp_idx != 0 && ndp_idx + 12 <= block_len && hops < 16 {
+    while ndp_idx != 0 && ndp_idx + 12 <= block_len && hops < 16 && count < 64 {
         hops += 1;
         let sig = u32::from_le_bytes([
             ntb[ndp_idx],
@@ -293,7 +293,7 @@ pub fn ncm_unpack_frames<'a, F: FnMut(&'a [u8])>(ntb: &'a [u8], mut on_frame: F)
             break;
         }
         let mut entry = ndp_idx + 8;
-        while entry + 4 <= ndp_idx + ndp_len {
+        while entry + 4 <= ndp_idx + ndp_len && count < 64 {
             let d_idx = u16::from_le_bytes([ntb[entry], ntb[entry + 1]]) as usize;
             let d_len = u16::from_le_bytes([ntb[entry + 2], ntb[entry + 3]]) as usize;
             if d_idx == 0 || d_len == 0 {
