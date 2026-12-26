@@ -580,6 +580,8 @@ pub struct PosixState {
     pub hostname: String,
     /// Non-security runtime policy registry (`sysctl`).
     pub sysctl: SysctlStore,
+    /// Host-root-only authentication history, separate from public terminal output.
+    pub login_log: corgos_elf_posix::login_log::LoginLog,
     /// Failed auth by PID or, for short-lived sudo commands, (1 << 32) | UID.
     pub auth_fails: BTreeMap<u64, (u64, u32)>,
     /// Per-UID resource limits loaded from `/etc/limits.conf` and updated via `PosixOp::UserLimits`.
@@ -648,6 +650,7 @@ impl PosixState {
             hostname: String::from("corgos"),
             sysctl: SysctlStore::new("corgos"),
             auth_fails: BTreeMap::new(),
+            login_log: Default::default(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
             pending_shutdown: None,

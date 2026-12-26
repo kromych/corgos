@@ -31,6 +31,7 @@ use corgos_elf_posix::auth::{
     MAX_PASSWORD_LEN, PBKDF2_SALT_LEN,
 };
 use corgos_elf_posix::jail::{is_confined_to_jail, resolve_in_jail};
+use corgos_elf_posix::login_log::Origin;
 use libcorgo::sys;
 
 pub fn host_private(path: &str) -> bool {
@@ -1174,13 +1175,41 @@ impl PosixState {
         subop: u64,
         payload: &[u8],
     ) -> Result<(u32, u32), i32> {
+        // Attribute events to the caller before sudo replaces its image or
+        // login changes its credentials. A process cannot impersonate a tty.
+        let Some(p) = self.procs.get(&pid) else { return Err(-ESRCH) };
+        let uid = p.uid;
+        let origin = match subop {
+            AUTH_OP_CONSOLE_LOGIN if p.console_session == 0
+                && (self.vt_shell_pids.contains(&pid) || self.secondary_shell_pid == pid) => Origin::Console(pid),
+            AUTH_OP_LOGIN => Origin::Su(uid),
+            AUTH_OP_SUDO if p.exe_path == "/bin/sudo" => Origin::Sudo(uid),
+            _ => return self.auth_request(pid, subop, payload),
+        };
+        let result = self.auth_request(pid, subop, payload);
+        // Never interpret the sudo payload as an account: its first field
+        // contains the caller's password, followed by arbitrary arguments.
+        let user = if subop == AUTH_OP_SUDO {
+            "root"
+        } else {
+            core::str::from_utf8(payload.split(|b| *b == 0).next().unwrap_or_default()).unwrap_or("")
+        };
+        self.login_log.record(sys::clock_realtime_ns() / 1_000_000_000, origin, user, result.is_ok());
+        result
+    }
+
+    fn auth_request(&mut self, pid: u32, subop: u64, payload: &[u8]) -> Result<(u32, u32), i32> {
         let registered = pid != 0 && (self.vt_shell_pids.contains(&pid) || self.secondary_shell_pid == pid);
         let login_required = registered && self.procs.get(&pid).ok_or(-ESRCH)?.console_session == 0;
         if subop == AUTH_OP_CONSOLE_STATUS {
-            if !self.procs.contains_key(&pid) {
-                return Err(-ESRCH);
-            }
-            return Ok((u32::from(login_required), 0));
+            let proc = self.procs.get(&pid).ok_or(-ESRCH)?;
+            // Report the actual input console, independent of shell arguments.
+            let tty = match proc.fds.first() {
+                Some(Some(FdKind::SerialTty(tty))) => u32::from(*tty),
+                _ if login_required => return Err(-ENOTTY),
+                _ => 0,
+            };
+            return Ok((u32::from(login_required), tty));
         }
         if pid != 0 && self.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
             return Err(-EPERM);
@@ -1195,6 +1224,24 @@ impl PosixState {
             return Err(-EINVAL);
         }
         match subop {
+            corgos_abi::perm::AUTH_OP_SSH_AUDIT => {
+                let p = self.procs.get(&pid).ok_or(-ESRCH)?;
+                if !self.is_host_root(pid) || p.exe_path != "/bin/sshd" {
+                    return Err(-EPERM);
+                }
+                let [fd, method, account, status] = fields.as_slice() else { return Err(-EINVAL) };
+                let fd: usize = fd.parse().map_err(|_| -EINVAL)?;
+                let Some(Some(FdKind::Socket(sid))) = p.fds.get(fd) else { return Err(-EINVAL) };
+                let peer = self.socket_meta.get(sid).ok_or(-EINVAL)?;
+                let method = match *method {
+                    "publickey" => "publickey",
+                    "password" => "password",
+                    _ => "other",
+                };
+                let source = Origin::Ssh { ip: peer.peer_ip, port: peer.peer_port, method };
+                self.login_log.record(sys::clock_realtime_ns() / 1_000_000_000, source, account, *status == "success");
+                Ok((0, 0))
+            }
             AUTH_OP_SUDO => self.sudo_exec(pid, &fields),
             AUTH_OP_VERIFY => {
                 if fields.len() < 2 {

@@ -260,6 +260,29 @@ fn auth_ipc(subop: u64, fields: &[&str]) -> Result<(u32, u32), i32> {
     })
 }
 
+pub fn ssh_auth_audit(fd: i32, method: &str, user: &str, success: bool) -> Result<(), i32> {
+    let status = if success { "success" } else { "failure" };
+    auth_ipc(corgos_abi::perm::AUTH_OP_SSH_AUDIT, &[&alloc::format!("{fd}"), method, user, status]).map(|_| ())
+}
+
+pub fn login_log() -> Result<String, i32> {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::Auth);
+        req.words[0] = corgos_abi::perm::AUTH_OP_LOGIN_LOG;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let n = rep.words[0] as i64;
+        if n < 0 {
+            return Err(n as i32);
+        }
+        let bytes = shm.bytes.get_mut(..n as usize).ok_or(-EIO)?;
+        let log = String::from_utf8_lossy(bytes).into_owned();
+        bytes.fill(0);
+        Ok(log)
+    })
+}
+
 pub fn auth_verify(username: &str, password: &str) -> Result<(u32, u32), i32> {
     auth_ipc(corgos_abi::perm::AUTH_OP_VERIFY, &[username, password])
 }
@@ -270,6 +293,21 @@ pub fn auth_login(username: &str, password: &str) -> Result<(u32, u32), i32> {
 
 pub fn console_login_required() -> Result<bool, i32> {
     auth_ipc(corgos_abi::perm::AUTH_OP_CONSOLE_STATUS, &[]).map(|r| r.0 != 0)
+}
+
+fn console_login_prompt() -> Result<String, i32> {
+    use corgos_abi::build_info::{arch_name, GIT_REV, VERSION};
+    let (_, tty) = auth_ipc(corgos_abi::perm::AUTH_OP_CONSOLE_STATUS, &[])?;
+    let terminal = match tty {
+        0 => String::from("tty1"),
+        1 => String::from("ttyS1"),
+        n => alloc::format!("tty{n}"),
+    };
+    let arch = arch_name(sys::sysinfo().unwrap_or_default().arch);
+    Ok(alloc::format!(
+        "CorgOS {arch} on {} v{VERSION}, git {GIT_REV}\n {terminal} login: ",
+        gethostname()
+    ))
 }
 
 /// Read exactly one field in raw mode. Drain invalid or overlong lines so
@@ -334,14 +372,15 @@ pub fn prompt_auth<T>(
     ask_username: bool,
     authenticate: impl FnOnce(&str, &str) -> Result<T, i32>,
 ) -> Result<T, i32> {
+    let prompt = ask_username.then(console_login_prompt).transpose()?;
     if !isatty(0) || set_tty_mode(0, false, false) < 0 {
         return Err(-ENOTTY);
     }
     let mut name = [0u8; 32];
     let mut secret = [0u8; 256];
     let mut after_cr = false;
-    let user = if ask_username {
-        let user = login_field("login: ", true, &mut name, &mut after_cr);
+    let user = if let Some(prompt) = prompt {
+        let user = login_field(&prompt, true, &mut name, &mut after_cr);
         let _ = write(2, b"\n");
         // Consume a password even after a malformed username. Do not echo
         // the next pasted line as a username on the next attempt.

@@ -45,6 +45,20 @@ fn write_all_stdout(bytes: &[u8]) {
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
+    if args.get(1).is_some_and(|arg| arg == "--logins") {
+        if args.len() != 2 {
+            pprintln!("Usage: dmesg --logins");
+            posix::exit(1);
+        }
+        match posix::login_log() {
+            Ok(log) => write_all_stdout(log.as_bytes()),
+            Err(_) => {
+                pprintln!("dmesg: cannot read login history");
+                posix::exit(1);
+            }
+        }
+        posix::exit(0);
+    }
     let mut clear_only = false;
     let mut clear_after = false;
     let mut tail_lines: Option<usize> = None;
@@ -59,7 +73,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
             }
             "-h" | "--help" => {
-                pprintln!("Usage: dmesg [-n LINES] [-c] [-C]");
+                pprintln!("Usage: dmesg [-n LINES] [-c] [-C] | dmesg --logins");
+                pprintln!("  --logins  show private per-boot login history and totals");
                 pprintln!("  -n LINES  print only the last LINES lines");
                 pprintln!("  -c        print the ring buffer and clear it");
                 pprintln!("  -C        clear the ring buffer without printing");

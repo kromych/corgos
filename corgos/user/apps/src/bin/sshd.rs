@@ -30,7 +30,8 @@ use corgos_abi::posix::{
 };
 use corgos_elf_posix::auth::{find_user_by_name, parse_passwd, PasswdEntry};
 use corgos_elf_posix::job_control::{shell_status, SHELL_BUILTINS};
-use corgos_net::pki::{format_openssh_p256_pubkey, is_private_key_mode_safe};
+#[path = "sshd/host_key.rs"]
+mod host_key;
 use corgos_net::ssh::{
     parse_openssh_authorized_p256_line, SshEvent, SshServerConfig, SshServerSession, SshUserAccount,
 };
@@ -374,18 +375,24 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                     in_queue.extend(data);
                 }
             });
+            // Report decisions before writing replies. A disconnected peer
+            // must not suppress the audit record for its last attempt.
+            let events = sess.take_events();
+            for ev in &events {
+                if let SshEvent::AuthResult { username, method, success } = ev {
+                    let _ = posix::ssh_auth_audit(sock, method, username, *success);
+                }
+            }
             // Flush protocol replies (`WINDOW_ADJUST`, `CHANNEL_SUCCESS`, etc.) right away
             // before servicing child stdin pipe backpressure.
             if !flush_sess_tx(sock, &mut sess) {
                 break;
             }
-            for ev in sess.take_events() {
+            for ev in events {
                 match ev {
+                    SshEvent::AuthResult { .. } => {}
                     SshEvent::Authenticated { username } => {
                         authed_user = lookup_user_account(&username);
-                        if verbose {
-                            pprintln!("[sshd] Authenticated user '{username}' via SSH-2");
-                        }
                     }
                     SshEvent::PtyReq { cols, rows, .. } => {
                         pty_allocated = true;
@@ -577,79 +584,15 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     }
 }
 
-fn parse_hex_key32(text: &str) -> Option<[u8; 32]> {
-    let hex = text.trim().as_bytes();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
-        let hi = (chunk[0] as char).to_digit(16)? as u8;
-        let lo = (chunk[1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn load_or_generate_host_key() -> P256TlsSigningKey {
-    const PRIV_PATH: &str = "/etc/ssh/ssh_host_ecdsa_key";
-    const PUB_PATH: &str = "/etc/ssh/ssh_host_ecdsa_key.pub";
-
-    if let Ok(st) = posix::lstat(PRIV_PATH) {
-        if is_private_key_mode_safe(st.st_mode, st.st_uid, 0) {
-            if let Ok(text) = posix::read_file_to_string(PRIV_PATH) {
-                if let Some(seed) = parse_hex_key32(&text) {
-                    if let Ok(key) = P256TlsSigningKey::from_raw_bytes(&seed) {
-                        return key;
-                    }
-                }
-            }
-        }
-    }
-
-    // Generate a fresh host-unique ECDSA P-256 key using CSPRNG mixed with system telemetry.
-    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-    tls::mix_entropy(&sys::clock_realtime_ns().to_le_bytes());
-    tls::mix_entropy(&posix::getpid().to_le_bytes());
-    let host = posix::gethostname();
-    tls::mix_entropy(host.as_bytes());
-    let mut seed = [0u8; 32];
-    let key = loop {
-        tls::fill_random(&mut seed);
-        if let Ok(k) = P256TlsSigningKey::from_raw_bytes(&seed) {
-            break k;
-        }
+fn load_server_config(host_key: &P256TlsSigningKey) -> (SshServerConfig, usize) {
+    let mut cfg = SshServerConfig {
+        host_key: host_key.clone(),
+        allowed_user: String::new(),
+        password: String::new(),
+        authorized_p256_keys: Vec::new(),
+        users: Vec::new(),
+        password_verifier: Some(verify_password_via_posix),
     };
-
-    let _ = posix::mkdir("/etc/ssh", 0o700);
-    let _ = posix::chmod("/etc/ssh", 0o700);
-    let mut hex = alloc::string::String::with_capacity(65);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in &seed {
-        hex.push(HEX[(b >> 4) as usize] as char);
-        hex.push(HEX[(b & 0xF) as usize] as char);
-    }
-    hex.push('\n');
-    let fd = posix::open(PRIV_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
-    if fd >= 0 {
-        let _ = posix::write(fd, hex.as_bytes());
-        posix::close(fd);
-        let _ = posix::chmod(PRIV_PATH, 0o600);
-    }
-    let pub_line = format_openssh_p256_pubkey(&key.verifying_key_sec1(), &alloc::format!("root@{host}"));
-    let pfd = posix::open(PUB_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if pfd >= 0 {
-        let _ = posix::write(pfd, pub_line.as_bytes());
-        posix::close(pfd);
-        let _ = posix::chmod(PUB_PATH, 0o644);
-    }
-    key
-}
-
-fn load_server_config() -> (SshServerConfig, usize) {
-    let mut cfg = SshServerConfig::default_dev([0xC0u8; 32]);
-    cfg.host_key = load_or_generate_host_key();
-    cfg.password_verifier = Some(verify_password_via_posix);
     let mut auth_keys = 0usize;
     let root_global_ak = posix::read_file_to_string("/etc/ssh/authorized_keys").ok();
     let pw_text = posix::read_file_to_string("/etc/passwd")
@@ -781,7 +724,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(2);
     }
     tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-    let (_cfg, auth_keys) = load_server_config();
+    tls::mix_entropy(&sys::clock_realtime_ns().to_le_bytes());
+    tls::mix_entropy(&posix::getpid().to_le_bytes());
+    let host_key = match host_key::load() {
+        Ok(key) => key,
+        Err(e) => {
+            if daemon {
+                libcorgo::uprintln!("[sshd] cannot verify persistent host key (err={e}), refusing to listen");
+            } else {
+                pprintln!("[sshd] cannot verify persistent host key (err={e}), refusing to listen");
+            }
+            posix::close(lfd);
+            posix::exit(3);
+        }
+    };
+    let auth_keys = load_server_config(&host_key).1;
     if posix::listen(lfd, 32) != 0 {
         if daemon {
             libcorgo::uprintln!("[sshd] listen() failed");
@@ -833,8 +790,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::close(client_fd);
             continue;
         }
-        // Reload `/etc/ssh/authorized_keys` and `/etc/ssh/password` on each connection so key updates apply immediately.
-        let (conn_cfg, _) = load_server_config();
+        // Refresh account keys, but keep the same host identity for this listener.
+        let (conn_cfg, _) = load_server_config(&host_key);
         if once {
             handle_client(client_fd, conn_cfg, verbose);
             posix::close(client_fd);

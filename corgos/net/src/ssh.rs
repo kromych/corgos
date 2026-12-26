@@ -67,6 +67,7 @@ pub(crate) const RX_COMPACT_THRESHOLD: usize = 65536;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshEvent {
     Authenticated { username: String },
+    AuthResult { username: String, method: &'static str, success: bool },
     PtyReq {
         channel_id: u32,
         term: String,
@@ -1094,23 +1095,23 @@ impl SshServerSession {
         let mut r = WireReader::new(body);
         let (Some(user), Some(service), Some(method)) = (r.read_str(), r.read_str(), r.read_str())
         else {
-            self.send_auth_failure();
+            self.reject_auth("", "other");
             return;
         };
         if service != "ssh-connection" {
-            self.send_auth_failure();
+            self.reject_auth(user, method);
             return;
         }
         let multi_user = !self.cfg.users.is_empty() || self.cfg.password_verifier.is_some();
         if !multi_user && user != self.cfg.allowed_user {
-            self.send_auth_failure();
+            self.reject_auth(user, method);
             return;
         }
         match method {
             "password" => {
                 let _change = r.read_u8();
                 let Some(pw) = r.read_bytes() else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 let ok = if let Some(verifier) = self.cfg.password_verifier {
@@ -1122,33 +1123,33 @@ impl SshServerSession {
                         && bool::from(pw.ct_eq(expected))
                 };
                 if ok {
-                    self.accept_auth(user);
+                    self.accept_auth(user, method);
                 } else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                 }
             }
             "publickey" => {
                 let has_sig = r.read_u8().unwrap_or(0) != 0;
                 let (Some(alg), Some(pk_blob)) = (r.read_str(), r.read_bytes()) else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 if alg != "ecdsa-sha2-nistp256" {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 }
                 let mut pr = WireReader::new(pk_blob);
                 let (Some(kalg), Some(curve), Some(q_bytes)) =
                     (pr.read_str(), pr.read_str(), pr.read_bytes())
                 else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 if kalg != "ecdsa-sha2-nistp256"
                     || curve != "nistp256"
                     || !self.cfg.key_authorized_for(user, q_bytes)
                 {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 }
                 if !has_sig {
@@ -1160,30 +1161,30 @@ impl SshServerSession {
                     return;
                 }
                 let Some(sig_outer) = r.read_bytes() else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 let Some(sid) = self.session_id else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 let mut sr = WireReader::new(sig_outer);
                 let (Some(salg), Some(rs_bytes)) = (sr.read_str(), sr.read_bytes()) else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 if salg != "ecdsa-sha2-nistp256" {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 }
                 let mut rsr = WireReader::new(rs_bytes);
                 let (Some(r_mp), Some(s_mp)) = (rsr.read_bytes(), rsr.read_bytes()) else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 let (Some(r_be), Some(s_be)) = (mpint_to_fixed32(r_mp), mpint_to_fixed32(s_mp))
                 else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                     return;
                 };
                 // Signed payload per RFC 4252 §7: string(session_id) || byte(50) || user || svc || "publickey" || true || alg || pk_blob
@@ -1197,16 +1198,35 @@ impl SshServerSession {
                 put_str(&mut signed, alg.as_bytes());
                 put_str(&mut signed, pk_blob);
                 if verify_ecdsa_p256_sha256_rs(q_bytes, &signed, &r_be, &s_be) {
-                    self.accept_auth(user);
+                    self.accept_auth(user, method);
                 } else {
-                    self.send_auth_failure();
+                    self.reject_auth(user, method);
                 }
             }
-            _ => self.send_auth_failure(),
+            _ => self.reject_auth(user, method),
         }
     }
 
-    fn accept_auth(&mut self, user: &str) {
+    fn auth_result(&mut self, user: &str, method: &str, success: bool) {
+        let method = match method {
+            "publickey" => "publickey",
+            "password" => "password",
+            _ => "other",
+        };
+        let username = if user.len() <= 32 && !user.contains('\0') { String::from(user) } else { String::new() };
+        self.events.push(SshEvent::AuthResult { username, method, success });
+    }
+
+    fn reject_auth(&mut self, user: &str, method: &str) {
+        // OpenSSH initially asks which methods are available, with no credentials.
+        if method != "none" {
+            self.auth_result(user, method, false);
+        }
+        self.send_auth_failure();
+    }
+
+    fn accept_auth(&mut self, user: &str, method: &str) {
+        self.auth_result(user, method, true);
         self.authed = true;
         self.phase = Phase::Authenticated;
         self.send_packet(&[SSH_MSG_USERAUTH_SUCCESS]);

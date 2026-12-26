@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def exercise(proc: subprocess.Popen, cpus: int) -> None:
+def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     pending = b""
 
     def expect(pattern: bytes, limit: int = 20) -> bytes:
@@ -43,9 +43,17 @@ def exercise(proc: subprocess.Popen, cpus: int) -> None:
     user = rb"corgos:[^\r\n]*\$ "
     first = expect(b"login: ", 120)
     assert not re.search(root, first), "interactive shell opened before authentication"
+    banner = re.search(
+        rb"CorgOS (\S+) on corgos v(\d+\.\d+\.\d+), git ([0-9a-f]{4,12}|dev)\r?\n tty1 login: ",
+        first,
+    )
+    assert banner, first[-200:]
+    arch, release, revision = banner.groups()
+    assert arch.startswith(guest_arch.encode()), arch
+    login_prompt = re.escape(banner.group())
     login(b"root", b"invalid")
     assert b"invalid" not in expect(b"Login incorrect")
-    expect(b"login: ")
+    expect(login_prompt)
     login(b"root", b"corgos")
     assert b"corgos\r\n" not in expect(root)
     send(b"cat /proc/stacks\n")
@@ -53,11 +61,19 @@ def exercise(proc: subprocess.Popen, cpus: int) -> None:
     for cpu in range(cpus):
         assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
     print("Login and per-CPU snapshots passed")
+
     def check_list(command: bytes, wanted: bytes) -> None:
         send(command + b"\n")
         lines = expect(root).splitlines()
         assert wanted in lines and b"WRONG" not in lines, lines[-8:]
 
+    check_list(b"uname -v", revision)
+    check_list(b"uname -r", release)
+    check_list(b"uname -a", b" ".join([b"CorgOS corgos", release, revision, arch]))
+    check_list(b"uname", b" ".join([b"CorgOS", release, revision, arch, f"({cpus} CPUs)".encode()]))
+    send(b"dmesg | grep 'CorgOS ('\n")
+    assert b" v" + release + b", git " + revision in expect(root)
+    print("Console banner, uname and kernel build identity passed")
     check_list(b"false&&echo WRONG||echo OK", b"OK")
     check_list(b"true || echo WRONG && echo '&&' '||' '&'", b"&& || &")
     check_list(b"sh -c 'exit 7' && echo WRONG || echo EXIT", b"EXIT")
@@ -81,7 +97,7 @@ def exercise(proc: subprocess.Popen, cpus: int) -> None:
     send(b"echo sudo:x:27:alice >> /etc/group\n")
     expect(root)
     send(b"exit\n")
-    expect(b"login: ")
+    expect(login_prompt)
     login(b"alice", b"sample123")
     expect(user)
     send(b"sudo whoami\n")
@@ -95,8 +111,18 @@ def exercise(proc: subprocess.Popen, cpus: int) -> None:
     send(b"whoami\n")
     assert re.search(rb"\balice\r?\n", expect(user))
     send(b"exit\n")
-    expect(b"login: ")
+    expect(login_prompt)
     print("Logout, sudo rejection, command execution and uid restoration passed")
+    login(b"root", b"corgos")
+    expect(root)
+    send(b"dmesg --logins\n")
+    log = expect(root)
+    for result in (b"success", b"failure"):
+        assert b"result=" + result + b" user=root source=console" in log
+        assert b"result=" + result + b" user=root source=sudo" in log
+    assert b"result=success user=alice source=console" in log
+    assert b"sample123" not in log and b"invalid" not in log
+    print("Private login records and secret exclusion passed")
 
 
 def main() -> None:
@@ -118,7 +144,7 @@ def main() -> None:
         stderr=subprocess.STDOUT, start_new_session=True,
     )
     try:
-        exercise(proc, 4)
+        exercise(proc, 4, args.arch)
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)

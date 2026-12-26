@@ -78,6 +78,19 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::Auth as u64 => {
             let subop = msg.words[0];
             let len = msg.words[1] as usize;
+            if subop == corgos_abi::perm::AUTH_OP_LOGIN_LOG {
+                reply.words[0] = if pid == 0 || !st.is_host_root(pid) {
+                    (-EPERM as i64) as u64
+                } else {
+                    let log = st.login_log.snapshot();
+                    if st.write_client_bytes(shm0, log.as_bytes()) == log.len() {
+                        log.len() as u64
+                    } else {
+                        (-EIO as i64) as u64
+                    }
+                };
+                return Some((reply, false, false));
+            }
             if len > corgos_abi::perm::AUTH_PAYLOAD_MAX {
                 reply.words[0] = (-EINVAL as i64) as u64;
                 return Some((reply, false, false));

@@ -262,6 +262,10 @@ fn test_round2_ssh_multiuser_auth_isolation() {
         "alice's SSH key must never authenticate as root"
     );
 
+    assert!(srv.take_events().iter().any(|ev| matches!(ev,
+        SshEvent::AuthResult { username, method: "publickey", success: false } if username == "root"
+    )));
+
     // 2. Alice's P-256 key MUST authenticate as `alice`.
     let mut srv2 = SshServerSession::new(srv_cfg.clone());
     let mut cli2 = SshClientSession::new(mk_cli_cfg(
@@ -279,9 +283,12 @@ fn test_round2_ssh_multiuser_auth_isolation() {
         }
     }
     assert!(srv2.is_authenticated());
-    assert!(srv2
-        .take_events()
-        .iter()
+    let events = srv2.take_events();
+    assert_eq!(events.iter().filter(|e| matches!(e, SshEvent::AuthResult { .. })).count(), 1);
+    assert!(events.iter().any(|ev| matches!(ev,
+        SshEvent::AuthResult { username, method: "publickey", success: true } if username == "alice"
+    )));
+    assert!(events.iter()
         .any(|e| matches!(e, SshEvent::Authenticated { username } if username == "alice")));
 
     // 3. Unknown user with valid root password must be rejected.
@@ -301,4 +308,7 @@ fn test_round2_ssh_multiuser_auth_isolation() {
         }
     }
     assert!(!srv3.is_authenticated());
+    assert!(srv3.take_events().iter().any(|ev| matches!(ev,
+        SshEvent::AuthResult { username, method: "password", success: false } if username == "mallory"
+    )));
 }
