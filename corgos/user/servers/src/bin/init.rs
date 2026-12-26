@@ -1,7 +1,7 @@
 //! Root userspace bootstrap and supervision process (`init`).
 //!
-//! - Parses firmware ACPI tables (`MCFG`/`MADT`) to discover PCIe ECAM devices and
-//!   hardware LAPIC IDs, minting scoped MMIO, I/O port, IRQ, clock-control, and
+//! - Discovers PCIe ECAM devices via ACPI and gets online CPU hardware IDs from
+//!   the scheduler, minting scoped MMIO, I/O port, IRQ, clock-control, and
 //!   jail-control capabilities for each driver/server.
 //! - Registers every present daemon into [`corgos_abi::daemon::DaemonSupervisor`] with
 //!   explicit dependency masks and crash policies, validates the dependency DAG, and
@@ -26,6 +26,7 @@ use corgos_abi::boot::{
 };
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::daemon::{DaemonId, DaemonPolicy, DaemonSpec};
+use corgos_abi::syscall::{CpuHardwareIds, CPU_OFFLINE};
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
 use corgos_servers::input_ring::InputShmRing;
@@ -83,7 +84,7 @@ const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
 struct DiscoveredHardware {
     ecam_phys: u64,
     ecam_bus_va: [u64; 256],
-    lapic_ids: [u32; 64],
+    cpu_ids: CpuHardwareIds,
     blk_dev: Option<DiscoveredVirtioDev>,
     net_devs: [Option<DiscoveredVirtioDev>; 4],
     console_dev: Option<DiscoveredVirtioDev>,
@@ -103,7 +104,7 @@ struct DiscoveredHardware {
 
 impl DiscoveredHardware {
     fn hw_lapic(&self, cpu: u32) -> u32 {
-        self.lapic_ids[(cpu as usize).min(63)]
+        self.cpu_ids[cpu as usize] as u32
     }
 
     fn bus_va(&self, bus: u8) -> u64 {
@@ -166,31 +167,24 @@ fn alloc_input_shm_channel() -> (CapId, CapId, CapId) {
     (shm, sig, wait)
 }
 
-fn discover_acpi_platform(rsdp_phys: u64) -> (Option<(u64, u8)>, [u32; 64]) {
-    let mut lapic_ids = [0u32; 64];
-    for (i, slot) in lapic_ids.iter_mut().enumerate() {
-        *slot = i as u32;
-    }
+fn discover_ecam(rsdp_phys: u64) -> Option<(u64, u8)> {
     if rsdp_phys == 0 {
-        return (None, lapic_ids);
+        return None;
     }
     let acpi_va = heap::reserve_va_range(2 * 1024 * 1024);
     let base_pa = align_down(rsdp_phys, 1024 * 1024);
-    if sys::boot_info_map(
+    sys::boot_info_map(
         CAP_SELF_ASPACE,
         CAP_ROOT_CPU_CONTROL,
         base_pa,
         acpi_va,
         2 * 1024 * 1024,
     )
-    .is_err()
-    {
-        return (None, lapic_ids);
-    }
+    .ok()?;
 
     // SAFETY: The closure maps firmware ACPI physical pages read-only via `SYS_BOOT_INFO_MAP`
     // before returning their virtual addresses.
-    let Some(info) = (unsafe {
+    let info = unsafe {
         acpi::parse_platform(rsdp_phys, |phys| {
             if phys >= base_pa && phys < base_pa + 2 * 1024 * 1024 {
                 (acpi_va + (phys - base_pa)) as *const u8
@@ -202,23 +196,8 @@ fn discover_acpi_platform(rsdp_phys: u64) -> (Option<(u64, u8)>, [u32; 64]) {
                 (va + (phys - aligned)) as *const u8
             }
         })
-    }) else {
-        return (None, lapic_ids);
-    };
-
-    let mut idx = 0usize;
-    for c in &info.cpus[..info.cpu_count] {
-        if c.enabled && idx < lapic_ids.len() {
-            lapic_ids[idx] = c.hw_id as u32;
-            idx += 1;
-        }
-    }
-    let ecam = if info.ecam_count > 0 {
-        Some((info.ecams[0].base_phys, info.ecams[0].end_bus))
-    } else {
-        None
-    };
-    (ecam, lapic_ids)
+    }?;
+    info.ecams[..info.ecam_count].first().map(|ecam| (ecam.base_phys, ecam.end_bus))
 }
 
 fn map_ecam_bus(ecam_phys: u64, bus: u8) -> Option<u64> {
@@ -374,12 +353,12 @@ fn enumerate_unconfigured_bridge(
     }
 }
 
-fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware {
-    let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
+fn discover_hardware(info: &corgos_abi::syscall::SysInfo, cpu_ids: CpuHardwareIds) -> DiscoveredHardware {
+    let ecam_opt = discover_ecam(info.rsdp_phys);
     let mut hw = DiscoveredHardware {
         ecam_phys: 0,
         ecam_bus_va: [0; 256],
-        lapic_ids,
+        cpu_ids,
         blk_dev: None,
         net_devs: [None; 4],
         console_dev: None,
@@ -1144,16 +1123,42 @@ fn init_acpi_and_ec() -> acpi::AcpiBatteryDiscovery {
     bat_discovery
 }
 
+/// The lowest topology level describes how many APIC ID bits identify SMT
+/// siblings. A missing topology leaf gives a logical-CPU rotation.
+fn smt_shift() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
+        let max = __cpuid(0).eax;
+        for leaf in [0x1f, 0x0b] {
+            if max >= leaf {
+                let level = __cpuid_count(leaf, 0);
+                if (level.ecx >> 8) & 0xff == 1 && level.ebx & 0xffff != 0 {
+                    return level.eax & 0x1f;
+                }
+            }
+        }
+    }
+    0
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(initrd_va: u64) -> ! {
-    let info = sys::sysinfo().expect("init: SYS_SYSINFO failed");
-    let n_cpus = info.cpu_count.max(1);
+    let (info, mut cpu_ids) = sys::sysinfo_with_cpu_ids().expect("init: SYS_SYSINFO failed");
+    if cpu_ids[0] == CPU_OFFLINE {
+        // An older kernel did not supply CPU IDs. Stay on the BSP for IRQs.
+        #[cfg(target_arch = "x86_64")]
+        let boot_id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as u64;
+        #[cfg(not(target_arch = "x86_64"))]
+        let boot_id = 0;
+        cpu_ids[0] = boot_id;
+    }
     let test_resilience = (info.boot_flags & BOOT_FLAG_TEST_RESILIENCE) != 0;
     uprintln!(
         "[init] Root supervisor started (CPUs={}/{}, RAM={} MiB, initrd={} KiB, resilience_test={})",
         info.online_cpus,
-        n_cpus,
+        info.cpu_count,
         info.total_ram_bytes >> 20,
         info.initrd_size >> 10,
         test_resilience
@@ -1164,7 +1169,24 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         unsafe { core::slice::from_raw_parts(initrd_va as *const u8, info.initrd_size as usize) };
     #[cfg(target_arch = "x86_64")]
     let battery_cfg = init_acpi_and_ec();
-    let hw = discover_hardware(&info);
+    let hw = discover_hardware(&info, cpu_ids);
+    // Plan once. MSI destinations and the supervised boot configs (including
+    // later Thunderbolt hotplug and restarts) must keep the same logical CPU.
+    let smt = smt_shift();
+    let cpus = corgos_servers::affinity::Devices {
+        nvme: hw.nvme_dev.is_some(),
+        primary_blk: hw.blk_dev.is_some() || hw.ahci_dev.is_some(),
+        xhci: hw.xhci_devs[0].is_some(),
+        virtio_net: hw.net_devs[0].is_some(),
+        wifi: hw.iwl7265_dev.or(hw.qca6174_dev).is_some_and(|dev| dev.bar_phys[0] != 0),
+        ethernet: hw.rtl8168_dev.is_some_and(|dev| dev.bar_phys[2] != 0),
+        hda: hw.hda_dev.is_some(),
+    }.place(&hw.cpu_ids, smt);
+    uprintln!(
+        "[init] IRQ affinity: SMT shift={}, CPU hardware IDs={:?}",
+        smt,
+        &hw.cpu_ids[..(info.cpu_count as usize).min(hw.cpu_ids.len())]
+    );
 
     // Allocate persistent service IPC endpoints owned by `/init` so restarted daemons
     // re-attach directly to the same endpoints held by clients.
@@ -1354,7 +1376,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     if let (Some(d1), Some(ep1)) = (hw.console_dev_1, serial1_ep) {
-        let ser1_cpu = 3 % n_cpus;
+        let ser1_cpu = cpus.serial1;
         let mut irq1 = pci::resolve_pci_irq(d1.dev, d1.irq_pin, d1.irq_line);
         let use_msix1 =
             if setup_x64_msix(hw.bus_va(0), &d1, MSI_IRQ_CON1, hw.hw_lapic(ser1_cpu)) {
@@ -1405,7 +1427,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     //    `cascade_on_restart = true` so `vfsd` stops and remounts if storage restarts).
     //    When booted from the Live ISO, `live_rootfs.img` is mapped directly into `vfsd` so
     //    `PrimaryBlk` remains free to drive real VirtIO-Blk / AHCI installation target disks.
-    let blk_cpu = 1 % n_cpus;
+    let blk_cpu = cpus.primary_blk;
     let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap) =
         if let Some(d) = hw.blk_dev {
             let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
@@ -1487,11 +1509,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 2b. Spawn `nvmed` when a PCIe NVMe controller is present (read-only probe unless
-    //     a GPT `CorgOS-Scratch` partition exists). Registered ahead of `Vfs` so `vfsd` can
-    //     mount `CorgOS-Scratch` and serve `/dev/nvme0n1` + live `/proc/nvme` telemetry.
+    //     a verified GPT root partition exists). Registered ahead of `Vfs` so `vfsd` can
+    //     mount the selected root and serve `/dev/nvme0n1` + live `/proc/nvme` telemetry.
     let mut nvme_blk_ep: CapId = 0;
     if let Some(nd) = hw.nvme_dev {
-        let nvme_cpu = 1 % n_cpus;
+        let nvme_cpu = cpus.nvme;
         let nbva = hw.bus_va(nd.bus);
         let msix_ok = setup_x64_msix_pci(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
         let msi_ok = !msix_ok && setup_x64_msi(nbva, &nd, MSI_IRQ_NVME, hw.hw_lapic(nvme_cpu));
@@ -1548,7 +1570,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     }
 
     // 3. Register optional PCIe/USB hardware drivers (`rtl8168d`, `iwlwifid`, `xhcid`).
-    let net_cpu = 2 % n_cpus;
+    let net_cpu = cpus.net;
     let mut nic0_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut nic1_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut nic2_caps = (0 as CapId, 0 as CapId, 0 as CapId);
@@ -1647,8 +1669,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         if let Some(rd) = hw.rtl8168_dev {
             if rd.bar_phys[2] != 0 {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
-                // Place wired GbE DMA/IRQ processing on CPU 1 so it runs concurrently with `netd` (CPU 2) and Wi-Fi (CPU 3).
-                let eth_cpu = 1 % n_cpus;
+                let eth_cpu = cpus.ethernet;
                 let rbva = hw.bus_va(rd.bus);
                 if rbva != 0 {
                     let mut rel = rd;
@@ -1718,7 +1739,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         if let Some(wd) = hw.iwl7265_dev {
             if wd.bar_phys[0] != 0 {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
-                let wifi_cpu = if n_cpus >= 5 { 4 } else { 3 % n_cpus };
+                let wifi_cpu = cpus.wifi;
                 let msi_ok =
                     setup_x64_msi(hw.bus_va(wd.bus), &wd, MSI_IRQ_WIFI, hw.hw_lapic(wifi_cpu));
                 let irq = if msi_ok { MSI_IRQ_WIFI } else { wd.irq_line as u32 };
@@ -1777,7 +1798,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         } else if let Some(qd) = hw.qca6174_dev {
             if qd.bar_phys[0] != 0 {
                 let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
-                let wifi_cpu = if n_cpus >= 5 { 4 } else { 3 % n_cpus };
+                let wifi_cpu = cpus.wifi;
                 let qbva = hw.bus_va(qd.bus);
                 if qbva != 0 {
                     let mut rel = qd;
@@ -1856,7 +1877,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     if let Some(xd) = hw.xhci_devs[0] {
         let (shm, rx_sig, rx_wait, tx_sig, tx_wait) = alloc_nic_shm_channel();
         let (shm1, rx_sig1, rx_wait1, tx_sig1, tx_wait1) = alloc_nic_shm_channel();
-        let xhci_cpu = 1 % n_cpus;
+        let xhci_cpu = cpus.xhci;
         let setup_xhci_irq = |dev: &DiscoveredPciDev, msi_irq: u32| -> (u32, bool) {
             let bva = hw.bus_va(dev.bus);
             let msix_ok = setup_x64_msix_pci(bva, dev, msi_irq, hw.hw_lapic(xhci_cpu));
@@ -2059,7 +2080,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
     //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
-    let gfx_cpu = 2 % n_cpus;
+    let gfx_cpu = cpus.gfx;
     let mut gfx_hw_present = 8u32 | 32u32; // InputShmRing + Audio hotkeys
     let audio_gfx =
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio gfx send");
@@ -2142,7 +2163,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 3b. Register `Audio` (`audiod`) — Intel HDA controller (default 10% volume) or virtual sink.
-    let audio_cpu = 2 % n_cpus;
+    let audio_cpu = cpus.audio;
     let mut audio_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: audio_cpu,
@@ -2213,7 +2234,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 4. Register `Vfs` with all synchronous block and /proc providers.
-    let vfs_cpu = 3 % n_cpus;
+    let vfs_cpu = cpus.vfs;
     let has_live_rd = live_ramdisk.is_some();
     #[cfg(target_arch = "x86_64")]
     let (vfs_battery_cfg, ec_data_cap, ec_cmd_cap) = if battery_cfg.kind != acpi::BATTERY_KIND_NONE

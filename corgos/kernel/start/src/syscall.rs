@@ -856,9 +856,20 @@ fn sys_crash_log(
     }
 }
 
-fn sys_sysinfo(aspace_id: u64, out_va: u64, root_guid_va: u64) -> Result<u64, SysError> {
+fn sys_sysinfo(aspace_id: u64, out_va: u64, root_guid_va: u64, cpu_ids_va: u64) -> Result<u64, SysError> {
     let bi = crate::boot_info_snapshot();
     // Keep the original SysInfo layout for existing userspace binaries.
+    if cpu_ids_va != 0 {
+        sched::get_current_cap(CAP_ROOT_CPU_CONTROL, CapKind::CpuControl, CapRights::CONTROL)?;
+        let mut ids: CpuHardwareIds = [CPU_OFFLINE; corgos_abi::acpi::MAX_ACPI_CPUS];
+        for (index, id) in ids.iter_mut().enumerate().take(total_cpus() as usize) {
+            let cpu = crate::percpu::cpu_by_id(index as u32);
+            if cpu.online.load(Ordering::Acquire) {
+                *id = cpu.hw_id.load(Ordering::Acquire);
+            }
+        }
+        copy_struct_to_user(aspace_id, cpu_ids_va, &ids)?;
+    }
     if root_guid_va != 0 {
         copy_struct_to_user(aspace_id, root_guid_va, &bi.root_part_guid)?;
     }
@@ -1647,7 +1658,7 @@ pub fn dispatch(
             })
         }
         SYS_PERF_PROFILE => sys_perf_profile(aspace_id, a0, a1, a2, a3, a4, a5),
-        SYS_SYSINFO => sys_sysinfo(aspace_id, a0, a1),
+        SYS_SYSINFO => sys_sysinfo(aspace_id, a0, a1, a2),
         SYS_CLOCK_NS => Ok(crate::arch::monotonic_ns()),
         SYS_CLOCK_REALTIME => sys_clock_realtime(aspace_id, a0),
         SYS_CLOCK_SET => sys_clock_set(a0 as CapId, a1, a2, a3, a4),

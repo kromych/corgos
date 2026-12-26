@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod affinity;
 mod boot_stats;
 pub mod coredump_mgr;
 pub mod ext2;

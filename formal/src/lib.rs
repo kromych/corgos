@@ -29,3 +29,7 @@ extern crate alloc;
 #[cfg(test)]
 #[path = "../../corgos/user/servers/src/tmpfs.rs"]
 mod tmpfs;
+
+#[cfg(test)]
+#[path = "../../corgos/user/servers/src/affinity.rs"]
+mod affinity;

@@ -931,6 +931,21 @@ pub fn sysinfo() -> Result<SysInfo, SysError> {
     Ok(info)
 }
 
+/// Query the actual scheduler-to-interrupt-controller mapping. Requires init's CPU control cap.
+pub fn sysinfo_with_cpu_ids() -> Result<(SysInfo, CpuHardwareIds), SysError> {
+    let mut info = SysInfo::default();
+    let mut ids = [CPU_OFFLINE; corgos_abi::acpi::MAX_ACPI_CPUS];
+    SysError::from_raw(raw_syscall(
+        SYS_SYSINFO,
+        &mut info as *mut SysInfo as u64,
+        0,
+        ids.as_mut_ptr() as u64,
+        0,
+        0,
+    ))?;
+    Ok((info, ids))
+}
+
 /// Query the boot volume selector without changing the original SysInfo ABI.
 pub fn root_partition_guid() -> Result<[u8; 16], SysError> {
     let mut info = SysInfo::default();

@@ -128,6 +128,11 @@ impl SysError {
     }
 }
 
+/// Optional third output of `SYS_SYSINFO` for init. Indexed by logical CPU ID,
+/// including offline slots. Older kernels ignore this output.
+pub type CpuHardwareIds = [u64; crate::acpi::MAX_ACPI_CPUS];
+pub const CPU_OFFLINE: u64 = u64::MAX;
+
 /// System summary filled by `SYS_SYSINFO`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
