@@ -6,7 +6,8 @@ Tests on x86_64 UEFI (OVMF):
    occupy the entire disk (0 MiB unallocated) and verifies `/bin/install` refuses to
    shrink any partition and leaves the disk SHA-256 unchanged. Repeats the check on
    a disk with free unpartitioned space but a full ESP and a stale FSInfo hint.
-   Also rejects malformed boot settings and a duplicate root selector before writing.
+   Also rejects internal disk targets, malformed boot settings and a duplicate root
+   selector before writing.
 2. Live UEFI installation: boots the Live ISO with a 144 MiB GPT disk containing only
    a pre-existing 48 MiB FAT32 ESP and 95 MiB of unallocated space; runs
    `install --disk /dev/vda --hostname installed-corgos --default-boot --yes`.
@@ -352,6 +353,8 @@ def main() -> int:
         neg_rc = (
             "cat /proc/mounts\n"
             "install --list\n"
+            "install --disk /dev/sda --yes\n"
+            "install --disk /dev/nvme0n1 --yes\n"
             "install --disk /dev/vda --root-part invalid --yes\n"
             "install --disk /dev/vda --yes\n"
             "echo broken >> /usr/share/corgos-boot/corgos-boot-x86_64.ini\n"
@@ -375,6 +378,10 @@ def main() -> int:
         )
         neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
         after_sha = sha256_file(full_disk)
+        for dev in ("/dev/sda", "/dev/nvme0n1"):
+            if f"install: '{dev}' is not a supported whole disk" not in neg_log:
+                sys.stderr.write(neg_log)
+                raise SystemExit(f"[e2e-install] FAIL: missing internal disk refusal for {dev}")
         if "invalid partition number" not in neg_log:
             sys.stderr.write(neg_log)
             raise SystemExit("[e2e-install] FAIL: malformed partition selection was ignored")

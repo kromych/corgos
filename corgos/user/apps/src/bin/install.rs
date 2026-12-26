@@ -39,10 +39,10 @@ use libposix::{self as posix, pprint, pprintln};
 
 const SECTOR_SIZE: usize = 512;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
-const CANDIDATE_DISKS: [&str; 11] = [
+// Only these nodes expose writable whole disks. AHCI and NVMe export a
+// partition window or, for an unselected NVMe namespace, read-only data.
+const CANDIDATE_DISKS: [&str; 9] = [
     "/dev/vda",
-    "/dev/sda",
-    "/dev/nvme0n1",
     "/dev/usb0",
     "/dev/usb1",
     "/dev/usb2",
@@ -202,7 +202,7 @@ fn open_disk_gpt(dev: &str, flags: u32) -> Result<(i32, u64, GptTable), String> 
 
 fn list_disks() {
     let mounts = mounted_sources();
-    pprintln!("Available block devices (UEFI/GPT scan, no partition shrinking):");
+    pprintln!("VirtIO and USB disks (UEFI/GPT scan, no partition shrinking):");
     let mut found = 0usize;
     for &dev in &CANDIDATE_DISKS {
         let Ok(st) = posix::stat(dev) else {
@@ -242,7 +242,7 @@ fn list_disks() {
         }
     }
     if found == 0 {
-        pprintln!("  (no block devices found)");
+        pprintln!("  (no VirtIO or USB disks found)");
     }
 }
 
@@ -600,8 +600,8 @@ fn partition_number(value: &str) -> usize {
 
 fn usage() {
     pprintln!("Usage: install [options]");
-    pprintln!("  --list                 List block devices, GPT partitions, and unallocated space");
-    pprintln!("  --disk <dev>           Target GPT disk (e.g. /dev/vda, /dev/usb1)");
+    pprintln!("  --list                 List VirtIO and USB disks, GPT partitions, and unallocated space");
+    pprintln!("  --disk <dev>           Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)");
     pprintln!("  --esp-part <N>         1-based GPT partition number of existing FAT32 ESP");
     pprintln!("  --root-part <N>        1-based GPT partition number of pre-created Linux/CorgOS partition");
     pprintln!("                         (omit to allocate a new partition in existing unallocated GPT space)");
@@ -715,6 +715,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
 
+    if !CANDIDATE_DISKS.contains(&target_disk.as_str()) {
+        pprintln!("install: '{target_disk}' is not a supported whole disk. Use /dev/vda or /dev/usb0 through /dev/usb7.");
+        posix::exit(1);
+    }
     if !validate_hostname(&hostname) {
         pprintln!("install: invalid hostname");
         posix::exit(1);

@@ -11,9 +11,9 @@ DESCRIPTION
 
 OPTIONS
     --list
-        List detected disks, GPT partitions, and unallocated free space
+        List VirtIO and USB disks, GPT partitions, and unallocated space
     --disk dev
-        Target GPT block device (e.g. /dev/vda, /dev/usb1)
+        Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)
     --esp-part N
         1-based GPT partition number of existing FAT32 ESP
     --root-part N
