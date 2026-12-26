@@ -15,8 +15,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
-use libposix::{self as posix, pprint, pprintln};
+use libposix::{self as posix, pprintln};
 
 const SECTIONS: &[&str] = &["1", "8", "5"];
 
@@ -49,88 +48,6 @@ fn find_page(section: Option<&str>, name: &str) -> Option<(String, String)> {
         }
     }
     None
-}
-
-fn format_man_lines(text: &str, ansi: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if ansi && !line.is_empty() && !line.starts_with(' ') && line.chars().all(|c| !c.is_ascii_lowercase()) {
-            out.push(format!("\x1b[1m{line}\x1b[0m"));
-        } else {
-            out.push(String::from(line));
-        }
-    }
-    out
-}
-
-fn display_paged(lines: &[String], title: &str) {
-    let is_tty = posix::isatty(1) && posix::isatty(0);
-    if !is_tty {
-        for l in lines {
-            pprintln!("{l}");
-        }
-        return;
-    }
-    let (_, rows) = posix::tty_size(1).unwrap_or((80, 24));
-    let page_h = rows.saturating_sub(1).max(8);
-    if lines.len() <= page_h {
-        for l in lines {
-            pprintln!("{l}");
-        }
-        return;
-    }
-    let _ = posix::set_tty_mode(0, false, false);
-    let mut top = 0usize;
-    let mut kbuf = [0u8; 8];
-    loop {
-        pprint!("\x1b[2J\x1b[H");
-        let end = (top + page_h).min(lines.len());
-        for l in &lines[top..end] {
-            pprintln!("{l}");
-        }
-        pprint!(
-            "\x1b[7m Manual page {title} lines {}-{}/{} (Space/j/k scroll, q quit) \x1b[0m",
-            top + 1,
-            end,
-            lines.len()
-        );
-        let mut pfd = [PollFd {
-            fd: 0,
-            events: POLLIN,
-            revents: 0,
-        }];
-        if posix::poll_timeout(&mut pfd, 60_000) <= 0 {
-            continue;
-        }
-        if (pfd[0].revents & (POLLIN | POLLHUP)) == 0 {
-            continue;
-        }
-        let n = posix::read(0, &mut kbuf);
-        if n <= 0 {
-            break;
-        }
-        match kbuf[0] {
-            b'q' | b'Q' | 0x03 | 0x04 => break,
-            b' ' | b'f' => {
-                if top + page_h < lines.len() {
-                    top = (top + page_h).min(lines.len().saturating_sub(page_h));
-                }
-            }
-            b'b' => top = top.saturating_sub(page_h),
-            b'j' | b'\n' | b'\r' => {
-                if top + page_h < lines.len() {
-                    top += 1;
-                }
-            }
-            b'k' => top = top.saturating_sub(1),
-            b'g' => top = 0,
-            b'G' => top = lines.len().saturating_sub(page_h),
-            _ => {}
-        }
-    }
-    pprint!("\r\x1b[2K");
-    let _ = posix::set_tty_mode(0, true, true);
 }
 
 #[no_mangle]
@@ -197,8 +114,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("No manual entry for {name}");
         posix::exit(1);
     };
-    let lines = format_man_lines(&text, posix::isatty(1));
-    let title = format!("{name}({sec})");
-    display_paged(&lines, &title);
-    posix::exit(0);
+    let ok = corgos_apps::pager::manual(format!("{name}({sec})"), &text);
+    posix::exit(i32::from(!ok));
 }

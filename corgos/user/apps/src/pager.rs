@@ -1,4 +1,4 @@
-//! Shared terminal and file handling for more and less.
+//! Shared terminal and file handling for more, less and man.
 
 use alloc::format;
 use alloc::string::String;
@@ -22,12 +22,7 @@ fn read_document(fd: i32, limit: usize) -> Result<String, ()> {
 }
 
 fn write_all(bytes: &[u8]) -> Result<(), ()> {
-    for chunk in bytes.chunks(4096) {
-        if posix::write(1, chunk) != chunk.len() as isize {
-            return Err(());
-        }
-    }
-    Ok(())
+    crate::terminal::write_frame(bytes).then_some(()).ok_or(())
 }
 
 /// A redirected pipeline needs neither the interactive buffer limit nor UTF-8 conversion.
@@ -42,7 +37,7 @@ fn stream(fd: i32) -> Result<(), ()> {
     }
 }
 
-fn interact(tty: i32, st: &mut PagerState, pending: &mut Vec<u8>) -> Result<PagerOutcome, ()> {
+fn page_loop(tty: i32, st: &mut PagerState, pending: &mut Vec<u8>) -> Result<PagerOutcome, ()> {
     let mut dirty = true;
     let mut expired = false;
     loop {
@@ -52,6 +47,7 @@ fn interact(tty: i32, st: &mut PagerState, pending: &mut Vec<u8>) -> Result<Page
                 match st.config.mode {
                     PagerMode::More => write_all(b"\r\x1b[2K\n")?,
                     PagerMode::Less => write_all(b"\x1b[2J\x1b[H")?,
+                    PagerMode::Man => write_all(b"\r\x1b[2K")?,
                 }
                 return Ok(action);
             }
@@ -92,6 +88,42 @@ fn interact(tty: i32, st: &mut PagerState, pending: &mut Vec<u8>) -> Result<Page
     }
 }
 
+fn interact(tty: i32, st: &mut PagerState, pending: &mut Vec<u8>) -> Result<PagerOutcome, ()> {
+    if posix::set_tty_mode(tty, false, false) < 0 {
+        return Err(());
+    }
+    let result = page_loop(tty, st, pending);
+    if posix::set_tty_mode(tty, true, true) < 0 {
+        return Err(());
+    }
+    result
+}
+
+/// Manual pages arrive as text. Keep short pages and redirected output inline.
+pub fn manual(title: String, text: &str) -> bool {
+    let ansi = posix::isatty(1);
+    if ansi && posix::isatty(0) {
+        let (cols, rows) = posix::tty_size(1).unwrap_or((80, 24));
+        let cfg = PagerConfig::for_mode(PagerMode::Man);
+        let mut st = PagerState::new(title, text, cfg, cols, rows, 0, 1);
+        if !st.fits_one_screen() {
+            return interact(0, &mut st, &mut Vec::new()).is_ok();
+        }
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        if ansi && corgos_elf_posix::pager::manual_heading(line) {
+            out.push_str("\x1b[1m");
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    crate::terminal::write_frame(out.as_bytes())
+}
+
 fn display(cfg: &PagerConfig, files: &[String], tty: Option<i32>) -> Result<i32, ()> {
     let mut pending = Vec::new();
     let mut idx = 0usize;
@@ -100,6 +132,7 @@ fn display(cfg: &PagerConfig, files: &[String], tty: Option<i32>) -> Result<i32,
     let name = match cfg.mode {
         PagerMode::More => "more",
         PagerMode::Less => "less",
+        PagerMode::Man => "man",
     };
     while idx < count {
         let path = files.get(idx).map(String::as_str);
@@ -147,14 +180,7 @@ fn display(cfg: &PagerConfig, files: &[String], tty: Option<i32>) -> Result<i32,
             continue;
         }
 
-        if posix::set_tty_mode(fd, false, false) < 0 {
-            return Err(());
-        }
-        let result = interact(fd, &mut st, &mut pending);
-        if posix::set_tty_mode(fd, true, true) < 0 {
-            return Err(());
-        }
-        match result? {
+        match interact(fd, &mut st, &mut pending)? {
             PagerOutcome::Quit => break,
             PagerOutcome::PrevFile if !files.is_empty() => idx = idx.saturating_sub(1),
             _ => idx += 1,
