@@ -41,7 +41,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
-use corgos_servers::input_ring::InputShmRing;
+use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig,
     CON_INPUT_KEYS, CON_INPUT_REBOOT, NUM_VTS,
@@ -207,7 +207,6 @@ impl VirtioConsoleHw {
 enum Ps2Event {
     None,
     Bytes(usize),
-    SwitchVt(usize),
     ScaleFb(u64),
     AudioVol(i32),
     AudioMute,
@@ -215,6 +214,7 @@ enum Ps2Event {
 }
 
 struct Ps2KbdState {
+    vt_keys: VtKeys,
     lshift: bool,
     rshift: bool,
     lctrl: bool,
@@ -229,8 +229,9 @@ struct Ps2KbdState {
 }
 
 impl Ps2KbdState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
+            vt_keys: VtKeys::default(),
             lshift: false,
             rshift: false,
             lctrl: false,
@@ -265,7 +266,16 @@ impl Ps2KbdState {
         self.lsuper || self.rsuper
     }
 
-    /// Decode a Set-1 PS/2 scancode byte into bytes, a VT-switch request (`Alt+1`..`Alt+9`),
+    /// Intercept unprefixed Set-1 digits before choosing the text or graphics decoder.
+    fn vt_key(&mut self, sc: u8) -> VtKey {
+        let code = sc & 0x7f;
+        if self.extended || self.e1_rem != 0 || !(0x02..=0x0a).contains(&code) {
+            return VtKey::Forward;
+        }
+        self.vt_keys.digit((code - 2) as usize, sc & 0x80 == 0, self.alt() && !self.ctrl())
+    }
+
+    /// Decode a Set-1 PS/2 scancode byte into bytes,
     /// an audio control action (`Alt+-`, `Alt++`, `Alt+=`), or `Ps2Event::None`.
     fn decode(&mut self, sc: u8, out: &mut [u8; 4]) -> Ps2Event {
         if self.e1_rem > 0 {
@@ -327,9 +337,6 @@ impl Ps2KbdState {
             return Ps2Event::None;
         }
         if self.alt() && !self.ctrl() && !ext {
-            if (0x02..=0x0A).contains(&code) {
-                return Ps2Event::SwitchVt((code - 0x02) as usize);
-            }
             // Global audio controls: `Alt+-` vol down, `Alt++` (Shift+= or KP+) vol up, `Alt+=` mute.
             match code {
                 0x0C | 0x4A => return Ps2Event::AudioVol(-5),
@@ -959,6 +966,15 @@ impl SerialHw {
                 }
                 continue;
             }
+            match self.ps2.vt_key(sc) {
+                VtKey::Switch(vt) => {
+                    *vt_switch = Some(vt);
+                    got_any = true;
+                    continue;
+                }
+                VtKey::Consume => continue,
+                VtKey::Forward => {}
+            }
             if gfx_mode {
                 if let Some(ev) = self.ps2.decode_input(sc) {
                     if ev.is_ctrl_alt_delete() {
@@ -977,10 +993,6 @@ impl SerialHw {
                 Ps2Event::None => {}
                 Ps2Event::CtrlAltDel => {
                     emergency_sync_and_reboot(self.has_vfs);
-                }
-                Ps2Event::SwitchVt(vt) => {
-                    *vt_switch = Some(vt);
-                    got_any = true;
                 }
                 Ps2Event::ScaleFb(op) => {
                     let _ = sys::fb_console_set_scale(CAP_PERF_READER, op);
@@ -1007,7 +1019,7 @@ impl SerialHw {
         got_any
     }
 
-    /// Drain console USB HID keyboard events pushed by `xhcid` when `!gfx_active`.
+    /// Drain USB HID text input and global VT shortcuts from `xhcid`.
     fn drain_usb_console_keys(&self, out: &mut VecDeque<u8>, vt_switch: &mut Option<usize>) -> bool {
         let Some(ring) = self.input_ring else {
             return false;

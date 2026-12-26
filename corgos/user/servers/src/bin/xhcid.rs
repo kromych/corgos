@@ -29,7 +29,7 @@ use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
-use corgos_servers::input_ring::InputShmRing;
+use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, TbtHotplugCfg, CON_INPUT_KEYS, CON_INPUT_REBOOT,
@@ -208,6 +208,7 @@ struct ActiveHid {
     errors: u8,
     logged_rx: bool,
     kbd: HidKbdState,
+    vt_keys: VtKeys,
 }
 
 #[derive(Clone)]
@@ -1208,7 +1209,14 @@ impl XhciHost {
                                     continue;
                                 }
                                 let Some(ring) = self.input_ring else { continue };
-                                if gfx_active {
+                                // Only a shortcut press may cross from graphics into
+                                // the console queue. seriald handles the switch itself.
+                                let switch = self.has_con_input && match h.vt_keys.usb(ie) {
+                                    VtKey::Switch(_) => true,
+                                    VtKey::Consume => continue,
+                                    VtKey::Forward => false,
+                                };
+                                if gfx_active && !switch {
                                     pushed_gfx |= ring.push(ie);
                                 } else if self.has_con_input && ie.kind == INPUT_KEY
                                     && ie.is_pressed() && ring.push_console(ie)
@@ -2423,6 +2431,7 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
             errors: 0,
             logged_rx: false,
             kbd: HidKbdState::new(),
+            vt_keys: VtKeys::default(),
         });
         host.arm_hid_intr(idx);
         let ep_st = host.hc.endpoint_state(slot_id, m.ep_in_dci);
