@@ -222,6 +222,7 @@ def run_qemu_uefi(
     shutil.copy2(ovmf_vars_src, vars_copy)
     cmd = [
         "qemu-system-x86_64",
+        "-device", "virtio-rng-pci",
         "-machine",
         "q35" + (",accel=kvm" if use_kvm else ""),
         "-cpu",

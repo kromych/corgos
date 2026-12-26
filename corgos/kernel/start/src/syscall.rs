@@ -18,8 +18,10 @@ use corgos_abi::cap::{
 };
 use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
 use corgos_abi::perf::{
-    PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_RESET,
-    PERF_PROF_SET_NAME, PERF_PROF_START, PERF_PROF_STATUS, PERF_PROF_STOP, PERF_RING_CAP,
+    PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_READ_RVA,
+    PERF_PROF_RESET, PERF_PROF_SET_LAYOUT,
+    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ, PERF_PROF_START,
+    PERF_PROF_STATUS, PERF_PROF_STOP, PERF_RING_CAP,
 };
 use corgos_abi::syscall::*;
 use corgos_abi::vm::{align_down, checked_align_up, VmPerms, PAGE_SIZE};
@@ -609,13 +611,13 @@ fn sys_perf_profile(
             Ok(0)
         }
         PERF_PROF_STATUS => {
-            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
             let hdr: PerfProfileHeader = perf::profile_status();
             copy_struct_to_user(aspace_id, a2, &hdr)?;
             Ok(0)
         }
-        PERF_PROF_READ => {
-            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+        PERF_PROF_READ | PERF_PROF_READ_RVA => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
             let cpu_id = (a2 & 0xFFFF_FFFF) as u32;
             let max_cnt = ((a2 >> 32) as usize).clamp(1, PERF_RING_CAP);
             let min_seq = a3;
@@ -623,7 +625,8 @@ fn sys_perf_profile(
             let out_meta_va = a5;
             let mut tmp = alloc::vec![PerfStackSample::default(); max_cnt];
             let (count, next_seq, dropped) =
-                perf::profile_read_cpu(cpu_id, min_seq, &mut tmp).ok_or(SysError::InvalidArg)?;
+                perf::profile_read_cpu(cpu_id, min_seq, &mut tmp, op == PERF_PROF_READ_RVA)
+                    .ok_or(SysError::InvalidArg)?;
             if count > 0 {
                 let sample_sz = core::mem::size_of::<PerfStackSample>();
                 let byte_len = count * sample_sz;
@@ -638,6 +641,29 @@ fn sys_perf_profile(
                 copy_struct_to_user(aspace_id, out_meta_va, &meta)?;
             }
             Ok(count as u64)
+        }
+        PERF_PROF_SNAPSHOT => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
+            perf::request_snapshot().ok_or(SysError::WouldBlock)
+        }
+        PERF_PROF_SNAPSHOT_READ => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
+            if a2 >= u64::from(crate::percpu::total_cpus()) || a3 == 0 {
+                return Err(SysError::InvalidArg);
+            }
+            let sample = perf::read_snapshot(a2 as u32, a3).ok_or(SysError::WouldBlock)?;
+            copy_struct_to_user(aspace_id, a4, &sample)?;
+            Ok(0)
+        }
+        PERF_PROF_SET_LAYOUT => {
+            let target =
+                sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::CONTROL)?;
+            let images: PerfImages = copy_struct_from_user(aspace_id, a2)?;
+            if !images.valid() {
+                return Err(SysError::InvalidArg);
+            }
+            perf::set_images(target.object_id, images);
+            Ok(0)
         }
         PERF_PROF_SET_NAME => {
             let target =
@@ -658,7 +684,6 @@ fn sys_console_log(
     a4: u64,
 ) -> Result<u64, SysError> {
     let required_rights = match op {
-        5 => CapRights::READ,
         7 => CapRights::WRITE | CapRights::CONTROL,
         _ => CapRights::CONTROL,
     };
@@ -784,7 +809,7 @@ fn sys_crash_log(
 ) -> Result<u64, SysError> {
     match op {
         CRASH_OP_READ_PREV => {
-            let _ = sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
+            let _ = sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::CONTROL)
                 .or_else(|_| {
                     sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL)
                 })?;
@@ -873,7 +898,7 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64, root_guid_va: u64, cpu_ids_va: u64) 
     if root_guid_va != 0 {
         copy_struct_to_user(aspace_id, root_guid_va, &bi.root_part_guid)?;
     }
-    let info = SysInfo {
+    let mut info = SysInfo {
         arch: bi.arch,
         cpu_count: total_cpus(),
         online_cpus: online_cpus(),
@@ -900,7 +925,64 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64, root_guid_va: u64, cpu_ids_va: u64) 
         fb_stride: bi.fb_stride,
         fb_pixel_format: bi.fb_pixel_format,
     };
+    if sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL).is_err()
+        && sched::get_current_cap(CAP_ROOT_CPU_CONTROL, CapKind::CpuControl, CapRights::CONTROL).is_err()
+    {
+        info.rsdp_phys = 0;
+        info.initrd_phys = 0;
+        info.fb_phys = 0;
+        info.serial_base = 0;
+        info.netconsole_ip = 0;
+        info.netconsole_port = 0;
+    }
     copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
+}
+
+fn sys_cap_copy(aspace_id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, SysError> {
+    let dst_as = sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::WRITE);
+    dst_as.and_then(|dst| {
+        let mut src = sched::with_aspace(aspace_id, |pa| {
+            let e = pa.cspace.read().get_any(a0 as CapId)?;
+            if !e.rights.contains(CapRights::GRANT) {
+                return Err(SysError::AccessDenied);
+            }
+            Ok(e)
+        })?;
+        let slot = a2 as CapId;
+        if a3 == CAP_COPY_REMOVE {
+            if src.kind != CapKind::PerfReader || !src.rights.contains(CapRights::CONTROL)
+                || !matches!(slot, CAP_PERF_READER | corgos_abi::cap::CAP_GFX_ENDPOINT
+                    | corgos_abi::cap::CAP_AUDIO_ENDPOINT)
+            {
+                return Err(SysError::AccessDenied);
+            }
+            // Revocation cannot require a spare slot in either CSpace.
+            let old = sched::with_aspace(dst.object_id, |pa| {
+                let mut cs = pa.cspace.write();
+                Ok(cs.delete(slot).ok())
+            })?;
+            if let Some(old) = old {
+                sched::on_cap_removed(dst.object_id, &old);
+            }
+            return Ok(slot as u64);
+        }
+        if a3 == CAP_COPY_CLIENT {
+            src.rights &= CapRights::CONTROL | CapRights::READ | CapRights::SEND;
+        }
+        let (out_slot, replaced) = sched::with_aspace(dst.object_id, |pa| {
+            let mut cs = pa.cspace.write();
+            if slot == CAP_NULL {
+                cs.alloc_slot(src).map(|c| (c as u64, None))
+            } else {
+                cs.insert_at(slot, src).map(|prev| (slot as u64, prev))
+            }
+        })?;
+        if let Some(old) = replaced {
+            sched::on_cap_removed(dst.object_id, &old);
+        }
+        sched::on_cap_inserted(dst.object_id, &src);
+        Ok(out_slot)
+    })
 }
 
 fn sys_mem_stats(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
@@ -911,8 +993,8 @@ fn sys_mem_stats(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
 }
 
 fn require_firmware_read_cap(auth_cap: CapId) -> Result<(), SysError> {
-    sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
-        .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::READ))
+    sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::CONTROL)
+        .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL))
         .map(|_| ())
 }
 
@@ -1192,6 +1274,7 @@ fn sys_thread_fork(
 
 /// Primary syscall entry point invoked from `SYSCALL` (x86_64) or `SVC #0` (aarch64).
 fn sys_aspace_inspect(aspace_id: u64, cap: CapId, op: u64, out_va: u64, max_items: u64) -> Result<u64, SysError> {
+    sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL)?;
     let target = sched::get_current_cap(cap, CapKind::AddressSpace, CapRights::READ)?;
     match op {
         INSPECT_OP_FAULT_REGS => {
@@ -1363,32 +1446,7 @@ pub fn dispatch(
             sched::on_cap_inserted(aspace_id, &derived_entry);
             Ok(slot as u64)
         }
-        SYS_CAP_COPY => {
-            let dst_as = sched::get_current_cap(a1 as CapId, CapKind::AddressSpace, CapRights::WRITE);
-            dst_as.and_then(|dst| {
-                let src = sched::with_aspace(aspace_id, |pa| {
-                    let e = pa.cspace.read().get_any(a0 as CapId)?;
-                    if !e.rights.contains(CapRights::GRANT) {
-                        return Err(SysError::AccessDenied);
-                    }
-                    Ok(e)
-                })?;
-                let slot = a2 as CapId;
-                let (out_slot, replaced) = sched::with_aspace(dst.object_id, |pa| {
-                    let mut cs = pa.cspace.write();
-                    if slot == CAP_NULL {
-                        cs.alloc_slot(src).map(|c| (c as u64, None))
-                    } else {
-                        cs.insert_at(slot, src).map(|prev| (slot as u64, prev))
-                    }
-                })?;
-                if let Some(old) = replaced {
-                    sched::on_cap_removed(dst.object_id, &old);
-                }
-                sched::on_cap_inserted(dst.object_id, &src);
-                Ok(out_slot)
-            })
-        }
+        SYS_CAP_COPY => sys_cap_copy(aspace_id, a0, a1, a2, a3),
         SYS_CAP_DELETE => {
             let removed = sched::with_aspace(aspace_id, |pa| pa.cspace.write().delete(a0 as CapId));
             removed.map(|old| {
@@ -1649,7 +1707,7 @@ pub fn dispatch(
         }
 
         SYS_PERF_READ => {
-            let cap = sched::get_current_cap(a0 as CapId, CapKind::PerfReader, CapRights::READ);
+            let cap = sched::get_current_cap(a0 as CapId, CapKind::PerfReader, CapRights::CONTROL);
             cap.and_then(|_| {
                 let readout: PerfReadout =
                     perf::read_cpu_perf(a1 as u32).ok_or(SysError::InvalidArg)?;
@@ -1660,6 +1718,17 @@ pub fn dispatch(
         SYS_PERF_PROFILE => sys_perf_profile(aspace_id, a0, a1, a2, a3, a4, a5),
         SYS_SYSINFO => sys_sysinfo(aspace_id, a0, a1, a2),
         SYS_CLOCK_NS => Ok(crate::arch::monotonic_ns()),
+        SYS_RANDOM => {
+            if a1 == 0 {
+                Ok(crate::random::word() & i64::MAX as u64)
+            } else {
+                let mut buf = [0; 256];
+                let n = buf.len().min(a1 as usize);
+                crate::random::fill(&mut buf[..n]);
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a0, &buf[..n]))
+                    .map(|_| n as u64)
+            }
+        }
         SYS_CLOCK_REALTIME => sys_clock_realtime(aspace_id, a0),
         SYS_CLOCK_SET => sys_clock_set(a0 as CapId, a1, a2, a3, a4),
         SYS_JAIL_CONFIG => sys_jail_config(aspace_id, a0 as CapId, a1 as u32, a2, a3),

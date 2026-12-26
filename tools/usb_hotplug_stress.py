@@ -128,6 +128,7 @@ def main() -> int:
         qemu_cmd = [
             f"qemu-system-{arch}",
             "-nodefaults",
+            "-device", "virtio-rng-pci",
             "-machine",
             cfg["machine"],
             "-cpu",

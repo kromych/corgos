@@ -398,11 +398,24 @@ fn test_fork_pipe_poll_exec_waitpid() {
         "expected ELF64 core dump >= 4096 B, got {}",
         core_st.st_size
     );
+    assert_eq!(core_st.st_uid, 0);
+    assert_eq!(core_st.st_mode & 0o7777, 0o600);
     let cfd = posix::open(&core_path, O_RDONLY, 0);
     assert!(cfd >= 0, "open core dump failed: {cfd}");
     let mut ehdr = [0u8; 64];
     assert_eq!(posix::read(cfd, &mut ehdr), 64);
+    let mut prefix = vec![0; 32768];
+    let n = posix::read(cfd, &mut prefix);
     posix::close(cfd);
+    assert!(n > 0);
+    let prefix = &prefix[..n as usize];
+    let at = prefix.windows(8).position(|w| w == b"CORGOS\0\0").expect("missing core RVA note");
+    let desc = &prefix[at+8..at+88];
+    let word = |i: usize| u64::from_le_bytes(desc[i*8..i*8+8].try_into().unwrap());
+    assert_eq!(word(0), 1);
+    assert_eq!(word(1), 1);
+    assert_eq!(word(2), word(3) + word(4), "core PC != RVA + image base");
+    assert!((word(5)..word(6)).contains(&word(2)));
     assert_eq!(&ehdr[0..4], &[0x7F, b'E', b'L', b'F'], "bad ELF magic in core");
     assert_eq!(
         u16::from_le_bytes([ehdr[16], ehdr[17]]),
@@ -521,7 +534,59 @@ fn test_ipc_reclamation() {
     pprintln!("[IPC] Pool reuse, full CSpace and failed reply recovery passed");
 }
 
-fn test_mmap_and_wx_enforcement() {
+/// Consecutive execs of the same image exercise the cached ELF template.
+/// Keep the sampled pages inside a private pipe across exec. Only the mask
+/// of regions unchanged on all three launches is returned to the parent.
+fn probe_layout(init_sp: u64, stage: u8) -> ! {
+    use corgos_abi::vm::{PAGE_SIZE, USER_HEAP_BASE, USER_HEAP_LIMIT, USER_MMAP_BASE, USER_MMAP_LIMIT, USER_STACK_TOP};
+
+    let heap = vec![0u8; 4096];
+    let mapping = posix::mmap_anon(1, VmPerms::READ | VmPerms::WRITE).expect("probe mmap");
+    let addrs = [_start as *const () as u64, init_sp, heap.as_ptr() as u64, mapping];
+    assert!((USER_MMAP_LIMIT..USER_STACK_TOP).contains(&init_sp));
+    assert!((USER_HEAP_BASE..USER_HEAP_LIMIT).contains(&addrs[2]));
+    assert!((USER_MMAP_BASE..USER_MMAP_LIMIT).contains(&mapping));
+    let mut sample = [0u8; 33];
+    for (i, addr) in addrs.iter().enumerate() {
+        let page = addr / PAGE_SIZE as u64;
+        sample[i * 8..i * 8 + 8].copy_from_slice(&page.to_ne_bytes());
+    }
+    assert_eq!(posix::munmap(mapping, 1), 0);
+    sample[32] = 0b1111;
+    if stage > 1 {
+        let mut previous = [0u8; 33];
+        if posix::isatty(3) || posix::read(3, &mut previous) != previous.len() as isize {
+            posix::exit(125);
+        }
+        posix::close(3);
+        sample[32] = previous[32];
+        for i in 0..4 {
+            if sample[i * 8..i * 8 + 8] != previous[i * 8..i * 8 + 8] {
+                sample[32] &= !(1 << i);
+            }
+        }
+    }
+    if stage == 3 {
+        posix::exit(i32::from(sample[32]));
+    }
+    let (rfd, wfd) = posix::pipe().expect("layout pipe");
+    assert_eq!(posix::write(wfd, &sample), sample.len() as isize);
+    posix::close(wfd);
+    if rfd != 3 {
+        assert_eq!(posix::dup2(rfd, 3), 3);
+        posix::close(rfd);
+    }
+    let next = if stage == 1 { "--layout-2" } else { "--layout-3" };
+    posix::execve("/bin/posixtest", &["posixtest", next]);
+    posix::exit(127);
+}
+
+fn test_mmap_and_wx_enforcement(init_sp: u64) {
+    use corgos_abi::vm::{align_up, PAGE_SIZE, STACK_STRIDE, USER_STACK_PAGES};
+
+    let (fixed, _) = capture_exec_stdout("/bin/posixtest", &["posixtest", "--layout-1"]);
+    assert_eq!(fixed, 0, "exec ASLR failed (text=1, stack=2, heap=4, mmap=8)");
+    pprintln!("[ASLR] Text, stack, heap and mmap varied across repeated exec");
     test_ipc_reclamation();
     let va = posix::mmap_anon(2, VmPerms::READ | VmPerms::WRITE).expect("mmap RW");
     // SAFETY: `mmap_anon(2, READ | WRITE)` just mapped 2 page-aligned RW pages at `va` owned by this test.
@@ -542,17 +607,18 @@ fn test_mmap_and_wx_enforcement() {
         VmPerms::READ | VmPerms::WRITE | VmPerms::EXEC,
         1,
     );
+    let stack_top = align_up(init_sp, STACK_STRIDE) - PAGE_SIZE as u64;
     let ov_guard_res = sys::vm_map(
         CAP_SELF_ASPACE,
         frame,
-        corgos_abi::vm::USER_STACK_GUARD_LOWER,
+        stack_top - ((USER_STACK_PAGES + 1) * PAGE_SIZE) as u64,
         VmPerms::READ | VmPerms::WRITE,
         1,
     );
     let un_guard_res = sys::vm_map(
         CAP_SELF_ASPACE,
         frame,
-        corgos_abi::vm::USER_STACK_GUARD_UPPER,
+        stack_top,
         VmPerms::READ | VmPerms::WRITE,
         1,
     );
@@ -1320,13 +1386,19 @@ fn test_users_permissions_and_sysctl() {
 
 #[no_mangle]
 #[link_section = ".text.entry"]
-pub extern "C" fn _start(_arg0: u64) -> ! {
+pub extern "C" fn _start(arg0: u64) -> ! {
+    match posix::read_args(arg0).get(1).map(|arg| arg.as_str()) {
+        Some("--layout-1") => probe_layout(arg0, 1),
+        Some("--layout-2") => probe_layout(arg0, 2),
+        Some("--layout-3") => probe_layout(arg0, 3),
+        _ => {}
+    }
     pprintln!("=== CorgOS End-to-End POSIX & Microkernel Verification Suite ===");
     test_isa_and_smp();
     test_periodic_perf_reads();
     test_ext2_storage_driver();
     test_fork_pipe_poll_exec_waitpid();
-    test_mmap_and_wx_enforcement();
+    test_mmap_and_wx_enforcement(arg0);
     test_networking_sockets_and_virtio_net();
     test_foreign_linux_elf64_personality();
     test_git_toposort_orchestrator();

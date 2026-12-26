@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
 import mkext2  # noqa: E402
+from check_user_elf import check_user_elf  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ TOOLCHAIN = os.environ.get(
     "stable-aarch64-apple-darwin" if sys.platform == "darwin" else "",
 )
 SYSROOT = ROOT / "target" / "sysroot"
+USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
 USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
@@ -177,6 +179,7 @@ ARCH_CONFIG = {
 def ensure_sysroot() -> None:
     if (
         not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        or not (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
         or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
         or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
     ):
@@ -258,12 +261,12 @@ def build_arch(
         uflags = (
             f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
             f'--cfg chacha20_backend="{chacha_cfg}" '
-            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+            f"-C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{u_lds}"
         )
     else:
         uflags = (
-            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
-            f"-C force-frame-pointers=yes -C relocation-model=static -C link-arg=-T{u_lds}"
+            f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
+            f"-C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{u_lds}"
         )
     run_cargo(
         profile
@@ -278,6 +281,10 @@ def build_arch(
         uflags,
     )
 
+    user_dir = ROOT / "target" / ARCH_CONFIG[arch]["user_target"] / ("release" if release else "debug")
+    for binary in SERVERS + APPS:
+        check_user_elf(user_dir / binary, arch)
+
     # 3. Pack and gzip-compress initrd.tar so kernel_start links it into `.initrd`
     initrd_gz = pack_compressed_initrd(arch, release)
 
@@ -290,12 +297,14 @@ def build_arch(
             f"--sysroot {k_sysroot} -C target-cpu={k_cpu} "
             f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
             f"-C force-frame-pointers=yes -C debuginfo=2 "
+            '--cfg chacha20_backend="soft" '
             f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{k_lds}"
         )
     else:
         kflags = (
             f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
             f"-C force-frame-pointers=yes -C debuginfo=2 "
+            '--cfg chacha20_backend="soft" '
             f"-C relocation-model=static -C link-arg=-T{k_lds}"
         )
     kfeat_list = ["kernel_build"]
@@ -744,6 +753,7 @@ def run_qemu(
         *net_args,
         *usb_args,
         *audio_args,
+        "-device", "virtio-rng-pci",
         "-nographic",
     ]
     if remote_kvm:

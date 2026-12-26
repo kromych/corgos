@@ -1,7 +1,5 @@
-//! ELF64 `ET_EXEC`, `ET_DYN` (PIE), and `PT_INTERP` load planner and System V `auxv` stack builder.
-//!
-//! Enforces W^X, rejects overlapping `PT_LOAD` ranges and segments larger than
-//! `MAX_ELF_SEG_BYTES`, and places PIE/interpreter images at fixed biases (no address-space randomization).
+//! Shared userspace ELF loader. Plan and validate PIE segments once, then
+//! apply a fresh layout on every launch, including hits in the exec cache.
 
 use alloc::string::String;
 use alloc::vec;
@@ -19,12 +17,69 @@ pub const ET_DYN: u16 = 3;
 pub const ELFOSABI_SYSV: u8 = 0;
 pub const ELFOSABI_LINUX: u8 = 3;
 
+/// Template addresses only. No process runs at these addresses.
 pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
 pub const INTERP_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
 /// Upper bound on any single `PT_LOAD` segment and cumulative ELF image size (256 MiB)
 /// to defend against OOM DoS from hostile multi-segment ELF64 binaries.
 pub const MAX_ELF_SEG_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ELF_PHDRS: usize = 128;
+
+/// OS-specific program header describing the native RELA table.
+const PT_CORGOS_RELA: u32 = 0x6f43_4f52;
+const GIB: u64 = 1 << 30;
+pub const CONFIG_BASE: u64 = 2048 * GIB;
+pub const CONFIG_LIMIT: u64 = CONFIG_BASE + 512 * GIB;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub image: u64,
+    pub interp: u64,
+    pub stack: u64,
+    pub mmap: u64,
+    pub brk_gap: u64,
+    pub config: u64,
+    pub ramdisk: u64,
+}
+
+impl Layout {
+    pub fn random(mut draw: impl FnMut() -> u64) -> Self {
+        use corgos_abi::vm::{STACK_STRIDE, USER_STACK_TOP};
+        // Independent draws in disjoint windows. Leave space between each
+        // window for the largest allowed image and for heap growth.
+        let mut page = |width: u64| draw() & (width - PAGE_SIZE as u64);
+        let image = 512 * GIB + page(512 * GIB);
+        let interp = 1280 * GIB + page(512 * GIB);
+        let mmap = 4096 * GIB + page(8192 * GIB);
+        let brk_gap = PAGE_SIZE as u64 + page(4 * GIB);
+        let config = CONFIG_BASE + page(CONFIG_LIMIT - CONFIG_BASE);
+        let ramdisk = 3072 * GIB + page(512 * GIB);
+        let stack = USER_STACK_TOP - (1 + (draw() & ((1 << 21) - 1))) * STACK_STRIDE;
+        Self {
+            image,
+            interp,
+            stack,
+            mmap,
+            brk_gap,
+            config,
+            ramdisk,
+        }
+    }
+
+    pub fn aligned(mut self, alignment: u64) -> Self {
+        self.image = align_down(self.image, alignment);
+        self.interp = align_down(self.interp, alignment);
+        self
+    }
+
+    pub fn slide(self, va: u64) -> u64 {
+        if va >= INTERP_LOAD_BIAS {
+            self.interp - INTERP_LOAD_BIAS
+        } else {
+            self.image - PIE_LOAD_BIAS
+        }
+    }
+}
 
 /// Standard Linux/SysV ELF Auxiliary Vector tags.
 pub const AT_NULL: u64 = 0;
@@ -49,12 +104,21 @@ pub const AT_EXECFN: u64 = 31;
 #[derive(Debug, Clone)]
 pub struct MappedSegment {
     pub va_start: u64,
+    pub file_offset: u64,
+    alignment: u64,
+    start: u64,
+    file_end: u64,
+    mem_end: u64,
+    /// Sorted word offsets into this segment. Template pages already
+    /// contain the pointer values for PIE_LOAD_BIAS.
+    pub relocations: Vec<u32>,
     pub perms: VmPerms,
     pub pages: Vec<Vec<u8>>, // 4 KiB page-aligned backing images ready to copy into frames
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedElfPlan {
+    pub alignment: u64,
     pub entry_va: u64,
     pub program_entry_va: u64,
     pub phdr_va: u64,
@@ -66,8 +130,21 @@ pub struct LoadedElfPlan {
     pub segments: Vec<MappedSegment>,
 }
 
+impl LoadedElfPlan {
+    pub fn image_end(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|s| s.va_start + (s.pages.len() * PAGE_SIZE) as u64)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// Inspect raw ELF64 header/phdrs to extract `PT_INTERP` path (if dynamically linked).
-pub fn extract_interp_path(elf_bytes: &[u8], expected_machine: u16) -> Result<Option<String>, ElfError> {
+pub fn extract_interp_path(
+    elf_bytes: &[u8],
+    expected_machine: u16,
+) -> Result<Option<String>, ElfError> {
     let elf = Elf64::parse(elf_bytes, expected_machine)?;
     for i in 0..elf.phdr_count() {
         let ph = elf.phdr(i)?;
@@ -94,16 +171,16 @@ pub fn is_foreign_linux_elf(elf_bytes: &[u8], expected_machine: u16) -> bool {
         return true;
     }
     if let Ok(elf) = Elf64::parse(elf_bytes, expected_machine) {
-        if elf.header().e_type == ET_DYN {
-            return true;
-        }
+        let mut native = false;
         for i in 0..elf.phdr_count() {
             if let Ok(ph) = elf.phdr(i) {
+                native |= ph.p_type == PT_CORGOS_RELA;
                 if ph.p_type == PT_INTERP {
                     return true;
                 }
             }
         }
+        return !native;
     }
     false
 }
@@ -114,7 +191,7 @@ fn collect_load_segments(
     occupied_ranges: &mut Vec<(u64, u64)>,
     total_allocated: &mut u64,
 ) -> Result<(Vec<MappedSegment>, u64, u64), ElfError> {
-    if elf.phdr_count() > MAX_ELF_PHDRS {
+    if elf.header().e_type != ET_DYN || elf.phdr_count() > MAX_ELF_PHDRS {
         return Err(ElfError::BadProgramHeader);
     }
     let mut segs = Vec::new();
@@ -125,6 +202,9 @@ fn collect_load_segments(
     for i in 0..elf.phdr_count() {
         let ph = elf.phdr(i)?;
         if ph.p_type == PT_PHDR {
+            if ph.p_vaddr >= GIB {
+                return Err(ElfError::InvalidAddress);
+            }
             phdr_va = load_bias
                 .checked_add(ph.p_vaddr)
                 .ok_or(ElfError::InvalidAddress)?;
@@ -136,7 +216,21 @@ fn collect_load_segments(
         if ph.p_memsz > MAX_ELF_SEG_BYTES {
             return Err(ElfError::SegmentOutOfBounds);
         }
+        if ph
+            .p_vaddr
+            .checked_add(ph.p_memsz)
+            .is_none_or(|end| end > GIB)
+            || ph.p_align > 2 << 20
+            || (ph.p_align > 1
+                && (!ph.p_align.is_power_of_two()
+                    || ph.p_offset % ph.p_align != ph.p_vaddr % ph.p_align))
+        {
+            return Err(ElfError::InvalidAddress);
+        }
         let perms = ph.vm_perms(true)?;
+        if !perms.contains(VmPerms::READ) {
+            return Err(ElfError::BadProgramHeader);
+        }
         let vaddr = load_bias
             .checked_add(ph.p_vaddr)
             .ok_or(ElfError::InvalidAddress)?;
@@ -147,7 +241,8 @@ fn collect_load_segments(
         let raw_end = vaddr
             .checked_add(ph.p_memsz)
             .ok_or(ElfError::InvalidAddress)?;
-        let seg_end = checked_align_up(raw_end, PAGE_SIZE as u64).ok_or(ElfError::InvalidAddress)?;
+        let seg_end =
+            checked_align_up(raw_end, PAGE_SIZE as u64).ok_or(ElfError::InvalidAddress)?;
         if seg_end <= seg_start
             || !is_user_mappable_va(seg_start)
             || seg_end > USER_STACK_GUARD_LOWER
@@ -192,6 +287,12 @@ fn collect_load_segments(
         }
         segs.push(MappedSegment {
             va_start: seg_start,
+            file_offset: align_down(ph.p_offset, PAGE_SIZE as u64),
+            alignment: ph.p_align.max(PAGE_SIZE as u64),
+            start: vaddr,
+            file_end,
+            mem_end: raw_end,
+            relocations: Vec::new(),
             perms,
             pages,
         });
@@ -216,25 +317,114 @@ fn entry_in_executable_segment(entry_va: u64, segments: &[MappedSegment]) -> boo
         if !s.perms.contains(VmPerms::EXEC) {
             return false;
         }
-        let end = s
-            .va_start
-            .saturating_add((s.pages.len() as u64).saturating_mul(PAGE_SIZE as u64));
-        entry_va >= s.va_start && entry_va < end
+        entry_va >= s.start && entry_va < s.file_end
     })
 }
 
-/// Build a complete W^X-validated memory layout plan for a static, PIE, or dynamically linked ELF64.
+/// Validate the native static PIE relocation table once, while the pages
+/// are private loader buffers. A Linux dynamic linker handles its own RELA.
+fn prepare_relocations(
+    elf: &Elf64<'_>,
+    segs: &mut [MappedSegment],
+    has_interp: bool,
+) -> Result<(), ElfError> {
+    let mut seen = false;
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i)?;
+        if ph.p_type != PT_CORGOS_RELA {
+            continue;
+        }
+        if seen || has_interp || ph.p_filesz % 24 != 0 || ph.p_filesz > MAX_ELF_SEG_BYTES / 4 {
+            return Err(ElfError::BadProgramHeader);
+        }
+        seen = true;
+        let relative = if elf.header().e_machine == corgos_abi::elf64::EM_X86_64 {
+            8
+        } else {
+            1027
+        };
+        for record in elf.segment_bytes(&ph)?.as_chunks::<24>().0 {
+            let word = |n: usize| u64::from_le_bytes(record[n..n + 8].try_into().unwrap());
+            let (rva, info, addend) = (word(0), word(8), word(16));
+            if info != relative || rva % 8 != 0 || rva >= GIB || addend >= GIB {
+                return Err(ElfError::BadProgramHeader);
+            }
+            let va = PIE_LOAD_BIAS + rva;
+            let seg = segs
+                .iter_mut()
+                .find(|s| !s.perms.contains(VmPerms::EXEC) && va >= s.start && va + 8 <= s.mem_end)
+                .ok_or(ElfError::InvalidAddress)?;
+            let off = (va - seg.va_start) as usize;
+            seg.relocations.push(off as u32);
+            let page = &mut seg.pages[off / PAGE_SIZE];
+            let pos = off % PAGE_SIZE;
+            page[pos..pos + 8].copy_from_slice(&(PIE_LOAD_BIAS + addend).to_le_bytes());
+        }
+    }
+    for seg in segs {
+        seg.relocations.sort_unstable();
+        if seg.relocations.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ElfError::BadProgramHeader);
+        }
+    }
+    Ok(())
+}
+
+/// Apply only the relocations in a page-aligned slice of the template.
+/// Borrow runs without relocations directly on the hot exec path.
+pub fn relocated_run<'a>(
+    data: &'a [u8],
+    offset: u64,
+    relocs: &[u32],
+    slide: u64,
+) -> alloc::borrow::Cow<'a, [u8]> {
+    use alloc::borrow::Cow;
+    let start = relocs.partition_point(|&off| (off as u64) < offset);
+    let end = relocs.partition_point(|&off| (off as u64) < offset + data.len() as u64);
+    let mut out = Cow::Borrowed(data);
+    for &off in &relocs[start..end] {
+        let i = (off as u64 - offset) as usize;
+        let addr = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        out.to_mut()[i..i + 8].copy_from_slice(&(addr + slide).to_le_bytes());
+    }
+    out
+}
+
+/// Init and supervised services accept only self-contained native PIEs.
+pub fn native_image(bytes: &[u8], machine: u16, layout: Layout) -> Result<LoadedElfPlan, ElfError> {
+    let mut plan = plan_elf64_load(bytes, None, machine)?;
+    if plan.is_foreign_linux {
+        return Err(ElfError::BadProgramHeader);
+    }
+    let slide = layout.aligned(plan.alignment).image - PIE_LOAD_BIAS;
+    plan.entry_va += slide;
+    plan.program_entry_va += slide;
+    plan.phdr_va += slide;
+    plan.brk_initial += slide + layout.brk_gap;
+    for seg in &mut plan.segments {
+        seg.va_start += slide;
+        seg.start += slide;
+        seg.file_end += slide;
+        seg.mem_end += slide;
+        for (i, page) in seg.pages.iter_mut().enumerate() {
+            if let alloc::borrow::Cow::Owned(buf) =
+                relocated_run(page, (i * PAGE_SIZE) as u64, &seg.relocations, slide)
+            {
+                *page = buf;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Build a W^X-validated position-independent executable template.
 pub fn plan_elf64_load(
     elf_bytes: &[u8],
     interp_bytes: Option<&[u8]>,
     expected_machine: u16,
 ) -> Result<LoadedElfPlan, ElfError> {
     let elf = Elf64::parse(elf_bytes, expected_machine)?;
-    let main_bias = if elf.header().e_type == ET_DYN {
-        PIE_LOAD_BIAS
-    } else {
-        0
-    };
+    let main_bias = PIE_LOAD_BIAS;
     let mut occupied: Vec<(u64, u64)> = Vec::new();
     let mut total_allocated = 0u64;
     let (mut segments, phdr_va, max_end) =
@@ -245,16 +435,13 @@ pub fn plan_elf64_load(
     if !entry_in_executable_segment(program_entry_va, &segments) {
         return Err(ElfError::InvalidAddress);
     }
+    prepare_relocations(&elf, &mut segments, interp_bytes.is_some())?;
     let mut entry_va = program_entry_va;
     let mut interp_base = 0u64;
 
     if let Some(ibytes) = interp_bytes {
         let interp = Elf64::parse(ibytes, expected_machine)?;
-        let ibias = if interp.header().e_type == ET_DYN {
-            INTERP_LOAD_BIAS
-        } else {
-            0
-        };
+        let ibias = INTERP_LOAD_BIAS;
         let (isegs, _, _) =
             collect_load_segments(&interp, ibias, &mut occupied, &mut total_allocated)?;
         let ientry = ibias
@@ -269,6 +456,11 @@ pub fn plan_elf64_load(
     }
 
     Ok(LoadedElfPlan {
+        alignment: segments
+            .iter()
+            .map(|s| s.alignment)
+            .max()
+            .unwrap_or(PAGE_SIZE as u64),
         entry_va,
         program_entry_va,
         phdr_va,

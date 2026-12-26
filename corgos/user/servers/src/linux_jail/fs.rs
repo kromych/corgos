@@ -198,16 +198,6 @@ fn synthetic_readlink(st: &PosixState, pid: u32, virt_path: &str) -> Option<Stri
     }
 }
 
-fn fill_random(buf: &mut [u8], seed: u64) {
-    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-    for b in buf.iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *b = x as u8;
-    }
-}
-
 pub fn handle_linux_read(
     st: &mut PosixState,
     pid: u32,
@@ -344,7 +334,7 @@ pub fn handle_linux_read(
         }
         Some(FdKind::RandomDev) => {
             let mut out = vec![0u8; max_len];
-            fill_random(&mut out, sys::clock_ns() ^ (pid as u64));
+            sys::random_bytes(&mut out);
             if sys::vm_write(aspace, dst_va, &out).is_ok() {
                 Some(max_len as i64)
             } else {

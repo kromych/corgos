@@ -23,6 +23,7 @@ use corgos_abi::cap::{
 };
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::ipc::IpcMsg;
+use corgos_abi::perf::PerfImages;
 use corgos_abi::perm::{check_kill_allowed, Credentials};
 use corgos_abi::posix::*;
 use corgos_abi::previous::{BootReason, BootStats};
@@ -30,10 +31,11 @@ use corgos_abi::sysctl::{SysctlAction, SysctlStore, SYSCTL_OP_GET, SYSCTL_OP_LIS
 use corgos_audio::protocol::AUDIO_OP_SET_VOLUME;
 use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL};
 use corgos_abi::vm::{
-    VmPerms, PAGE_SIZE, USER_MMAP_BASE, USER_STACK_PAGES, USER_STACK_TOP,
+    VmPerms, PAGE_SIZE, USER_STACK_PAGES,
 };
+use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
-    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, LoadedElfPlan,
+    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, Layout, LoadedElfPlan,
 };
 use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
@@ -274,6 +276,8 @@ pub struct PosixProc {
     pub egid: u32,
     pub cwd: String,
     pub exe_path: String,
+    pub images: PerfImages,
+    pub core_files: Vec<CoreFileMapping>,
     pub envp: Vec<String>,
     pub umask: u32,
     pub jail_id: u32,
@@ -330,6 +334,8 @@ impl PosixProc {
             egid: 0,
             cwd,
             exe_path: String::from("/bin/sh"),
+            images: PerfImages::default(),
+            core_files: Vec::new(),
             envp: vec![
                 String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
                 String::from("HOME=/root"),
@@ -358,7 +364,7 @@ impl PosixProc {
             pending_fault: None,
             cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
-            mmap_next: USER_MMAP_BASE + 0x1000_0000,
+            mmap_next: 0,
         }
     }
 
@@ -393,13 +399,16 @@ impl PosixProc {
 /// Pre-parsed ELF64 segment with non-zero pages grouped into <= 64 KiB `sys::vm_write` runs.
 pub struct CachedSeg {
     pub va_start: u64,
+    pub file_offset: u64,
     pub total_pages: u64,
     pub perms: VmPerms,
+    pub relocations: Vec<u32>,
     pub write_runs: Vec<(u64, Vec<u8>)>,
 }
 
 /// `(st_mtime, st_size)`-validated parsed ELF64 load plan cached across `execve` calls.
 pub struct CachedElf {
+    pub alignment: u64,
     pub mtime: i64,
     pub size: usize,
     pub total_bytes: usize,
@@ -415,10 +424,39 @@ pub struct CachedElf {
 }
 
 impl CachedElf {
+    /// Relocate the mapping metadata per exec. Never cache a process's
+    /// randomized addresses in the shared ELF template.
+    fn debug_images(
+        &self,
+        layout: corgos_elf_posix::elf_loader::Layout,
+    ) -> (PerfImages, Vec<CoreFileMapping>) {
+        use corgos_elf_posix::elf_loader::INTERP_LOAD_BIAS;
+        let mut images = PerfImages::default();
+        let mut files = Vec::new();
+        for seg in &self.segs {
+            let interp = seg.va_start >= INTERP_LOAD_BIAS;
+            let (object, bias) = if interp {
+                (&mut images.interp, layout.interp)
+            } else {
+                (&mut images.image, layout.image)
+            };
+            let start = seg.va_start + layout.slide(seg.va_start);
+            let end = start + seg.total_pages * PAGE_SIZE as u64;
+            object.bias = bias;
+            object.start = if object.end == 0 { start } else { object.start.min(start) };
+            object.end = object.end.max(end);
+            if !interp && seg.perms.contains(VmPerms::EXEC) {
+                files.push(CoreFileMapping { start, end, file_offset: seg.file_offset });
+            }
+        }
+        (images, files)
+    }
+
     fn from_plan(mtime: i64, size: usize, plan: LoadedElfPlan) -> Self {
         let mut segs = Vec::with_capacity(plan.segments.len());
         let mut total_bytes = 0usize;
         for seg in plan.segments {
+            total_bytes += seg.relocations.len() * core::mem::size_of::<u32>();
             let total_pages = seg.pages.len() as u64;
             let mut write_runs = Vec::new();
             let mut idx = 0usize;
@@ -442,6 +480,8 @@ impl CachedElf {
             }
             segs.push(CachedSeg {
                 va_start: seg.va_start,
+                file_offset: seg.file_offset,
+                relocations: seg.relocations,
                 total_pages,
                 perms: seg.perms,
                 write_runs,
@@ -451,6 +491,7 @@ impl CachedElf {
             mtime,
             size,
             total_bytes,
+            alignment: plan.alignment,
             entry_va: plan.entry_va,
             program_entry_va: plan.program_entry_va,
             phdr_va: plan.phdr_va,
@@ -465,6 +506,7 @@ impl CachedElf {
 
     fn meta_plan(&self) -> LoadedElfPlan {
         LoadedElfPlan {
+            alignment: self.alignment,
             entry_va: self.entry_va,
             program_entry_va: self.program_entry_va,
             phdr_va: self.phdr_va,
@@ -1204,6 +1246,7 @@ impl PosixState {
 
     fn load_or_plan_elf(
         &mut self,
+        pid: u32,
         host_path: &str,
         jail_root: &str,
         expected_machine: u16,
@@ -1228,6 +1271,7 @@ impl PosixState {
                     if !is_confined_to_jail(jail_root, &jailed_interp) {
                         return Err(-EACCES);
                     }
+                    self.check_exec_perm(pid, &jailed_interp)?;
                     Some(self.load_interp_cached(&jailed_interp)?)
                 }
                 None => None,
@@ -1236,7 +1280,8 @@ impl PosixState {
             .map_err(|_| -EINVAL)?;
         let cached = Arc::new(CachedElf::from_plan(mtime, size, plan));
         let bytes_cost = cached.total_bytes;
-        if bytes_cost > 0 && bytes_cost <= self.plan_cache_limit / 2 {
+        // Recheck the interpreter metadata and permissions on each exec.
+        if interp_bytes.is_none() && bytes_cost > 0 && bytes_cost <= self.plan_cache_limit / 2 {
             if let Some(old) = self.plan_cache.remove(host_path) {
                 self.plan_cache_bytes = self.plan_cache_bytes.saturating_sub(old.total_bytes);
             }
@@ -1384,7 +1429,17 @@ impl PosixState {
         } else {
             EM_AARCH64
         };
-        let plan = self.load_or_plan_elf(&cur_host, &jail_root, expected_machine)?;
+        let plan = self.load_or_plan_elf(pid, &cur_host, &jail_root, expected_machine)?;
+        let layout = Layout::random(sys::random_word).aligned(plan.alignment);
+        let slide = |va: u64| layout.slide(va);
+        let mut meta = plan.meta_plan();
+        meta.entry_va += slide(meta.entry_va);
+        meta.program_entry_va += slide(meta.program_entry_va);
+        meta.phdr_va += slide(meta.phdr_va);
+        meta.brk_initial += slide(meta.brk_initial) + layout.brk_gap;
+        if meta.interp_base != 0 {
+            meta.interp_base = layout.interp;
+        }
 
         let aspace = match sys::cap_create(CapKind::AddressSpace, 0, 0, 0) {
             Ok(a) => a,
@@ -1396,6 +1451,8 @@ impl PosixState {
             }
         };
         let _ = sys::aspace_set_name(aspace, &cur_virt);
+        let (images, core_files) = plan.debug_images(layout);
+        let _ = sys::aspace_set_images(aspace, &images);
         if plan.is_foreign_linux {
             if existing_jid == 0 && !self.jails.inc_proc(target_jail_id) {
                 let _ = sys::cap_delete(aspace);
@@ -1431,7 +1488,7 @@ impl PosixState {
                     continue;
                 }
                 let mut rem = total_pages;
-                let mut cur_va = seg.va_start;
+                let mut cur_va = seg.va_start + slide(seg.va_start);
                 while rem > 0 {
                     let chunk = rem.min(65536);
                     sys::vm_map(
@@ -1446,11 +1503,13 @@ impl PosixState {
                     rem -= chunk;
                 }
                 for (va, run_buf) in &seg.write_runs {
-                    sys::vm_write(aspace, *va, run_buf).map_err(|_| -ENOMEM)?;
+                    let delta = slide(seg.va_start);
+                    let data = relocated_run(run_buf, *va - seg.va_start, &seg.relocations, delta);
+                    sys::vm_write(aspace, *va + delta, &data).map_err(|_| -ENOMEM)?;
                 }
                 if seg.perms != (VmPerms::READ | VmPerms::WRITE) {
                     let mut rem_p = total_pages;
-                    let mut cur_p = seg.va_start;
+                    let mut cur_p = seg.va_start + slide(seg.va_start);
                     while rem_p > 0 {
                         let chunk = rem_p.min(65536);
                         sys::vm_protect(aspace, cur_p, chunk, seg.perms).map_err(|_| -ENOMEM)?;
@@ -1461,17 +1520,15 @@ impl PosixState {
             }
 
             // Map the demand-zero user stack in a single `vm_map` call and populate the initial SysV/Linux stack frame.
-            let seed_ts = sys::clock_ns().to_le_bytes();
-            let mut seed = [0xC0u8; 16];
-            seed[..8].copy_from_slice(&seed_ts);
+            let mut seed = [0; 16];
+            sys::random_bytes(&mut seed);
             let str_bytes: usize = cur_args.iter().map(|s| s.len() + 1).sum::<usize>()
                 + envs.iter().map(|s| s.len() + 1).sum::<usize>()
                 + (cur_args.len() + envs.len() + 48) * 8;
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
-            let meta = plan.meta_plan();
             let proc_creds = self.proc_creds(pid);
             let (top_pages, init_sp) = build_initial_stack_pages_with_creds(
-                USER_STACK_TOP,
+                layout.stack,
                 init_stack_pages,
                 &cur_args,
                 envs,
@@ -1479,7 +1536,7 @@ impl PosixState {
                 seed,
                 proc_creds,
             );
-            let stack_bottom = USER_STACK_TOP - (stack_pages * PAGE_SIZE) as u64;
+            let stack_bottom = layout.stack - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
                 aspace,
                 CAP_NULL,
@@ -1488,7 +1545,7 @@ impl PosixState {
                 stack_pages as u64,
             )
             .map_err(|_| -ENOMEM)?;
-            let first_init_va = USER_STACK_TOP - (init_stack_pages * PAGE_SIZE) as u64;
+            let first_init_va = layout.stack - (init_stack_pages * PAGE_SIZE) as u64;
             let mut soff = 0usize;
             while soff < top_pages.len() {
                 let chunk = (top_pages.len() - soff).min(IPC_SHM_MAX);
@@ -1544,7 +1601,7 @@ impl PosixState {
             } else {
                 init_sp
             };
-            sys::thread_spawn(aspace, plan.entry_va, spawn_sp, init_sp, target_cpu)
+            sys::thread_spawn(aspace, meta.entry_va, spawn_sp, init_sp, target_cpu)
                 .map_err(|_| -ENOMEM)
         })();
         let tid = match spawn_res {
@@ -1573,6 +1630,8 @@ impl PosixState {
                 }
             }
             proc.exe_path = cur_virt;
+            proc.images = images;
+            proc.core_files = core_files;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
@@ -1584,8 +1643,8 @@ impl PosixState {
                 }
                 proc.jail_id = target_jail_id;
                 proc.jail_root = Some(jail_root);
-                proc.brk_cur = plan.brk_initial;
-                proc.mmap_next = USER_MMAP_BASE + 0x1000_0000;
+                proc.brk_cur = meta.brk_initial;
+                proc.mmap_next = layout.mmap;
             }
         }
         if !adopted {

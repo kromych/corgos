@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::perf::{
     PerfStackSample, PERF_DEFAULT_PROFILE_HZ, PERF_FLAG_IDLE, PERF_FLAG_USER, PERF_MAX_STACK_DEPTH,
-    PERF_RING_CAP,
+    PERF_PC_INTERP, PERF_PC_OTHER, PERF_RING_CAP,
 };
 use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 use corgos_abi::vm::KERNEL_UPPER_MIN;
@@ -105,6 +105,10 @@ impl SymbolCache {
             } else {
                 format!("[k] {addr:#018x}")
             }
+        } else if addr & PERF_PC_INTERP != 0 {
+            format!("[interp]+{:#x}", addr & !PERF_PC_INTERP)
+        } else if addr & PERF_PC_OTHER != 0 {
+            format!("{comm}![other] {:#x}", addr & !PERF_PC_OTHER)
         } else {
             self.load_user_elf(comm);
             if let Some(tbl) = self.user.get(comm) {
@@ -124,7 +128,13 @@ impl SymbolCache {
 fn comm_str(raw: &[u8; 16]) -> &str {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let s = core::str::from_utf8(&raw[..end]).unwrap_or("unknown");
-    if s.is_empty() { "kernel" } else { s }
+    if s.is_empty() {
+        "kernel"
+    } else if matches!(s, "." | "..") || s.bytes().any(|b| !b.is_ascii_graphic() || matches!(b, b'/' | b';')) {
+        "unknown"
+    } else {
+        s
+    }
 }
 
 #[derive(Default)]
@@ -268,7 +278,7 @@ impl ProfileAgg {
     }
 
     fn write_folded_stacks(&self, syms: &mut SymbolCache, path: &str) -> Result<usize, i32> {
-        let fd = posix::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+        let fd = posix::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
         if fd < 0 {
             return Err(fd);
         }
@@ -296,7 +306,7 @@ fn drain_all_cpus(
 ) {
     for cpu in 0..cpu_count {
         if let Ok((n, next_seq, dropped)) =
-            sys::perf_profile_read(CAP_PERF_READER, cpu, cursors[cpu as usize], scratch)
+            sys::perf_profile_read_rva(CAP_PERF_READER, cpu, cursors[cpu as usize], scratch)
         {
             cursors[cpu as usize] = next_seq;
             agg.dropped = agg.dropped.saturating_add(dropped);

@@ -36,9 +36,9 @@ fn lstat(st: &PosixState, path: &str) -> Result<PosixStat, i32> {
 /// Inspect only the private core directory. A recursive DirUsage call can
 /// return a partial count on an I/O error and walk unrelated subdirectories.
 fn core_budget(st: &PosixState) -> Result<usize, i32> {
-    for (path, mode) in [("/var", 0o755), (CORE_DIR, 0o700)] {
+    for (path, mode) in [("/", 0o755), ("/var", 0o755), (CORE_DIR, 0o700)] {
         let dir = match lstat(st, path) {
-            Err(e) if e == -ENOENT => {
+            Err(e) if e == -ENOENT && path != "/" => {
                 let rc = st.vfs_call(PosixOp::Mkdir, path, mode, 0)?.words[0] as i64;
                 if rc < 0 {
                     return Err(rc as i32);
@@ -47,7 +47,7 @@ fn core_budget(st: &PosixState) -> Result<usize, i32> {
             }
             other => other?,
         };
-        if dir.st_uid != 0 || dir.st_mode & (S_IFMT | 0o022) != S_IFDIR {
+        if dir.st_uid != 0 || dir.st_gid != 0 || dir.st_mode & (S_IFMT | 0o7022) != S_IFDIR {
             return Err(-EACCES);
         }
         if path == CORE_DIR {
@@ -123,10 +123,8 @@ pub fn write_core_dump_for_proc(
     sig: i32,
     fault_addr_hint: u64,
 ) -> Option<(String, usize)> {
-    let (ppid, exe_path, aspace) = {
-        let proc = st.procs.get(&pid)?;
-        (proc.ppid, proc.exe_path.clone(), proc.aspace_cap?)
-    };
+    let proc = st.procs.get(&pid)?;
+    let (ppid, exe_path, aspace) = (proc.ppid, proc.exe_path.as_str(), proc.aspace_cap?);
     if aspace == 0 {
         return None;
     }
@@ -160,7 +158,7 @@ pub fn write_core_dump_for_proc(
     } else {
         CoreArch::Aarch64
     };
-    let comm = sanitize_comm(&exe_path);
+    let comm = sanitize_comm(exe_path);
     let fault_addr = if snap.fault_addr != 0 {
         snap.fault_addr
     } else {
@@ -185,8 +183,10 @@ pub fn write_core_dump_for_proc(
         fault_sp: snap.fault_sp,
         tls_base: snap.tls_base,
         comm: &comm,
-        psargs: &exe_path,
-        exe_path: &exe_path,
+        psargs: exe_path,
+        exe_path,
+        images: proc.images,
+        files: &proc.core_files,
         gprs: &snap.gprs[..greg_n],
     };
 
@@ -195,6 +195,14 @@ pub fn write_core_dump_for_proc(
     let open_flags = (O_CREAT | O_EXCL | O_WRONLY) as u64;
     let open_rep = st.vfs_call(PosixOp::Open, &core_path, open_flags, 0o600).ok()?;
     if (open_rep.words[0] as i64) < 0 {
+        return None;
+    }
+    // The directory is private and posixd serializes namespace mutations.
+    // Check the newly created inode before sending any guest memory.
+    let created = lstat(st, &core_path).ok()?;
+    if created.st_uid != 0 || created.st_gid != 0 || created.st_nlink != 1
+        || created.st_size != 0 || created.st_mode != S_IFREG | 0o600
+    {
         return None;
     }
     let mut file_off = 0u64;
@@ -262,10 +270,10 @@ pub fn handle_process_fault(
     fault_addr_msg: u64,
     flags: u32,
 ) {
-    let Some((exe_path, aspace, already_exited)) = st
+    let Some((exe_path, aspace, already_exited, images)) = st
         .procs
         .get(&pid)
-        .map(|p| (p.exe_path.clone(), p.aspace_cap.unwrap_or(0), p.exited))
+        .map(|p| (p.exe_path.clone(), p.aspace_cap.unwrap_or(0), p.exited, p.images))
     else {
         return;
     };
@@ -291,6 +299,13 @@ pub fn handle_process_fault(
         Default::default()
     };
     let pc = snap.fault_pc;
+    let location = if let Some(rva) = images.image.rva(pc) {
+        format!("rva={rva:#x}")
+    } else if let Some(rva) = images.interp.rva(pc) {
+        format!("interp_rva={rva:#x}")
+    } else {
+        String::from("rva=unknown")
+    };
     let sp = snap.fault_sp;
     let addr = if snap.fault_addr != 0 {
         snap.fault_addr
@@ -314,15 +329,15 @@ pub fn handle_process_fault(
     let sig_str = signal_name(sig).unwrap_or("?");
     if is_oom {
         uprintln!(
-            "[oom] pid={pid} tid={tid} exe={exe_path} killed (SIG{sig_str}={sig}) due to memory exhaustion pc={pc:#018x} addr={addr:#018x} sp={sp:#018x}"
+            "[oom] pid={pid} tid={tid} exe={exe_path} killed (SIG{sig_str}={sig}) due to memory exhaustion pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x}"
         );
     } else if let Some((ref path, bytes)) = core_info {
         uprintln!(
-            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} addr={addr:#018x} sp={sp:#018x} core={path} ({bytes} B)"
+            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x} core={path} ({bytes} B)"
         );
     } else {
         uprintln!(
-            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} addr={addr:#018x} sp={sp:#018x}"
+            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x}"
         );
     }
 

@@ -10,8 +10,10 @@ use corgos_abi::efi::{
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{JailKernelConfig, JailKernelUsage, JAIL_OP_SET, JAIL_OP_STAT};
 use corgos_abi::perf::{
-    comm_to_u64s, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_RESET,
-    PERF_PROF_SET_NAME, PERF_PROF_START, PERF_PROF_STATUS, PERF_PROF_STOP,
+    comm_to_u64s, PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ,
+    PERF_PROF_READ_RVA, PERF_PROF_RESET, PERF_PROF_SET_LAYOUT,
+    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ, PERF_PROF_START,
+    PERF_PROF_STATUS, PERF_PROF_STOP,
 };
 use corgos_abi::syscall::*;
 use corgos_abi::time::{ClockSource, RealtimeClockSnapshot, CLOCK_OP_ADJ_OFFSET, CLOCK_OP_STEP};
@@ -246,6 +248,13 @@ pub fn cap_copy(src: CapId, dst_aspace: CapId, dst_slot: CapId) -> Result<CapId,
         0,
     ))?;
     Ok(id as CapId)
+}
+
+/// Install a non-delegable client capability, or remove the destination slot.
+pub fn client_cap(src: CapId, aspace: CapId, slot: CapId, enable: bool) -> Result<(), SysError> {
+    let op = if enable { CAP_COPY_CLIENT } else { CAP_COPY_REMOVE };
+    SysError::from_raw(raw_syscall(SYS_CAP_COPY, src as u64, aspace as u64, slot as u64, op, 0))?;
+    Ok(())
 }
 
 pub fn cap_delete(cap: CapId) -> Result<(), SysError> {
@@ -888,6 +897,26 @@ pub fn perf_profile_read(
     min_seq: u64,
     out: &mut [PerfStackSample],
 ) -> Result<(usize, u64, u64), SysError> {
+    read_profile_samples(PERF_PROF_READ, perf_cap, cpu_id, min_seq, out)
+}
+
+/// Like perf_profile_read, with image-relative PCs for user profiles.
+pub fn perf_profile_read_rva(
+    perf_cap: CapId,
+    cpu_id: u32,
+    min_seq: u64,
+    out: &mut [PerfStackSample],
+) -> Result<(usize, u64, u64), SysError> {
+    read_profile_samples(PERF_PROF_READ_RVA, perf_cap, cpu_id, min_seq, out)
+}
+
+fn read_profile_samples(
+    op: u64,
+    perf_cap: CapId,
+    cpu_id: u32,
+    min_seq: u64,
+    out: &mut [PerfStackSample],
+) -> Result<(usize, u64, u64), SysError> {
     if out.is_empty() {
         return Ok((0, min_seq, 0));
     }
@@ -895,7 +924,7 @@ pub fn perf_profile_read(
     let mut meta = [0u64; 2];
     let n = SysError::from_raw(raw_syscall6(
         SYS_PERF_PROFILE,
-        PERF_PROF_READ,
+        op,
         perf_cap as u64,
         packed,
         min_seq,
@@ -903,6 +932,48 @@ pub fn perf_profile_read(
         meta.as_mut_ptr() as u64,
     ))?;
     Ok((n as usize, meta[0], meta[1]))
+}
+
+/// Request a one-shot CPU stack snapshot. Nearby requests share a generation.
+pub fn perf_snapshot(perf_cap: CapId) -> Result<u64, SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_PERF_PROFILE,
+        PERF_PROF_SNAPSHOT,
+        perf_cap as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// Returns WouldBlock when this CPU has no sample for the requested generation.
+pub fn perf_snapshot_read(
+    perf_cap: CapId,
+    cpu_id: u32,
+    generation: u64,
+) -> Result<PerfStackSample, SysError> {
+    let mut sample = PerfStackSample::default();
+    SysError::from_raw(raw_syscall(
+        SYS_PERF_PROFILE,
+        PERF_PROF_SNAPSHOT_READ,
+        perf_cap as u64,
+        cpu_id as u64,
+        generation,
+        &mut sample as *mut PerfStackSample as u64,
+    ))?;
+    Ok(sample)
+}
+
+pub fn aspace_set_images(aspace: CapId, images: &PerfImages) -> Result<(), SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_PERF_PROFILE,
+        PERF_PROF_SET_LAYOUT,
+        aspace as u64,
+        images as *const PerfImages as u64,
+        0,
+        0,
+    ))?;
+    Ok(())
 }
 
 pub fn aspace_set_name(aspace: CapId, path_or_name: &str) -> Result<(), SysError> {
@@ -1278,5 +1349,19 @@ pub fn shutdown(code: u64) -> ! {
     raw_syscall(SYS_SHUTDOWN, code, 0, 0, 0, 0);
     loop {
         core::hint::spin_loop();
+    }
+}
+
+/// 63 independent random bits. The sign bit is reserved for syscall errors.
+pub fn random_word() -> u64 {
+    let n = raw_syscall(SYS_RANDOM, 0, 0, 0, 0, 0);
+    assert!((n as i64) >= 0, "kernel RNG unavailable");
+    n
+}
+
+pub fn random_bytes(out: &mut [u8]) {
+    for chunk in out.chunks_mut(256) {
+        let n = raw_syscall(SYS_RANDOM, chunk.as_mut_ptr() as u64, chunk.len() as u64, 0, 0, 0);
+        assert_eq!(n as usize, chunk.len(), "kernel RNG unavailable");
     }
 }

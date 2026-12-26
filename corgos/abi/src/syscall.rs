@@ -66,6 +66,10 @@ pub const SYS_ASPACE_INSPECT: u64 = 75;
 pub const SYS_MEM_STATS: u64 = 76;
 pub const SYS_ACPI_TABLE: u64 = 77;
 pub const SYS_EFI_VAR: u64 = 78;
+pub const SYS_RANDOM: u64 = 79;
+/// Optional SYS_CAP_COPY argument 3. Restrict a client grant or remove it.
+pub const CAP_COPY_CLIENT: u64 = 1;
+pub const CAP_COPY_REMOVE: u64 = 2;
 
 pub const INSPECT_OP_FAULT_REGS: u64 = 0;
 pub const INSPECT_OP_VM_REGIONS: u64 = 1;

@@ -24,6 +24,8 @@ pub const PERF_MAX_FP_STRIDE: u64 = 64 * 1024;
 pub const PERF_FLAG_USER: u32 = 1 << 0;
 pub const PERF_FLAG_KERNEL: u32 = 1 << 1;
 pub const PERF_FLAG_IDLE: u32 = 1 << 2;
+/// An on-demand snapshot found this CPU offline. No interrupt was sent.
+pub const PERF_FLAG_OFFLINE: u32 = 1 << 3;
 
 /// `SYS_PERF_PROFILE` sub-operations.
 pub const PERF_PROF_START: u64 = 0;
@@ -32,6 +34,73 @@ pub const PERF_PROF_READ: u64 = 2;
 pub const PERF_PROF_STATUS: u64 = 3;
 pub const PERF_PROF_RESET: u64 = 4;
 pub const PERF_PROF_SET_NAME: u64 = 5;
+/// Request a single stack per CPU, independently of the profiling rings.
+pub const PERF_PROF_SNAPSHOT: u64 = 6;
+pub const PERF_PROF_SNAPSHOT_READ: u64 = 7;
+pub const PERF_PROF_SET_LAYOUT: u64 = 8;
+pub const PERF_PROF_READ_RVA: u64 = 9;
+/// Coalesce rapid requests to bound cross-CPU interrupt traffic.
+pub const PERF_SNAPSHOT_INTERVAL_NS: u64 = 100_000_000;
+
+/// Tags in the noncanonical gap, used only by PERF_PROF_READ_RVA. Regular
+/// profiling, snapshots and ELF register notes retain the original PCs.
+pub const PERF_PC_INTERP: u64 = 1 << 61;
+pub const PERF_PC_OTHER: u64 = 1 << 62;
+
+/// Actual load bias and half-open virtual address range for an ELF object.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerfImage {
+    pub bias: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl PerfImage {
+    pub fn rva(self, pc: u64) -> Option<u64> {
+        if (self.start..self.end).contains(&pc) {
+            pc.checked_sub(self.bias)
+        } else {
+            None
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.bias <= self.start && self.start < self.end && self.end <= USER_SPACE_MAX
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerfImages {
+    pub image: PerfImage,
+    pub interp: PerfImage,
+}
+
+impl PerfImages {
+    pub fn main(bias: u64, start: u64, end: u64) -> Self {
+        Self { image: PerfImage { bias, start, end }, interp: PerfImage::default() }
+    }
+
+    pub fn valid(self) -> bool {
+        self.image.valid()
+            && (self.interp == PerfImage::default()
+                || (self.interp.valid()
+                    && (self.image.end <= self.interp.start || self.interp.end <= self.image.start)))
+    }
+
+    /// Resolve user PCs before aggregation so two executions of a PIE at
+    /// different addresses contribute to the same symbol and call chain.
+    pub fn profile_pc(self, pc: u64) -> u64 {
+        if let Some(rva) = self.image.rva(pc) {
+            rva
+        } else if let Some(rva) = self.interp.rva(pc) {
+            PERF_PC_INTERP | rva
+        } else {
+            PERF_PC_OTHER | (pc & USER_SPACE_MAX)
+        }
+    }
+}
 
 /// Single periodic performance sample collected independently by each CPU
 /// on its local timer interrupt (zero cross-CPU locks on write path).
@@ -68,7 +137,7 @@ pub struct PerfReadout {
     pub prev: PerfSample,
 }
 
-/// Single interrupt-captured stack backtrace sample (`#[repr(C)]`, 176 bytes POD).
+/// Single interrupt-captured stack backtrace sample (`#[repr(C)]`, 184 bytes POD).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PerfStackSample {
@@ -83,6 +152,34 @@ pub struct PerfStackSample {
     pub comm: [u8; 16],
     /// Stack backtrace PCs: `frames[0]` is interrupted instruction, `frames[1..depth]` are callers.
     pub frames: [u64; PERF_MAX_STACK_DEPTH],
+}
+
+/// Format a root-only stack trace with bounded frame depth and printable names.
+impl core::fmt::Display for PerfStackSample {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "cpu={} ", self.cpu_id)?;
+        if self.flags & PERF_FLAG_OFFLINE != 0 {
+            return f.write_str("state=offline");
+        }
+        if self.flags & PERF_FLAG_IDLE != 0 {
+            return f.write_str("state=idle");
+        }
+        let state = if self.flags & PERF_FLAG_USER != 0 { "user" } else { "kernel" };
+        let depth = (self.depth as usize).min(self.frames.len());
+        write!(
+            f,
+            "state={state} tid={} aspace={} sample_ns={} depth={depth} comm=",
+            self.tid, self.aspace_id, self.timestamp_ns
+        )?;
+        for &b in self.comm.iter().take_while(|&&b| b != 0) {
+            let c = if b.is_ascii_graphic() { b as char } else { '?' };
+            write!(f, "{c}")?;
+        }
+        for (idx, pc) in self.frames[..depth].iter().enumerate() {
+            write!(f, "\n  #{idx:02} {pc:#018x}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Global sampling profiler status header returned by `SYS_PERF_PROFILE(PERF_PROF_STATUS)`.
@@ -172,6 +269,46 @@ pub const fn comm_from_u64s(lo: u64, hi: u64) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rva_aggregation_preserves_object_and_checks_image_bounds() {
+        assert_eq!(core::mem::size_of::<PerfStackSample>(), 184);
+        let mut images = PerfImages::main(0x400000, 0x401000, 0x403000);
+        images.interp = PerfImage { bias: 0x800000, start: 0x801000, end: 0x805000 };
+        assert!(images.valid());
+        assert_eq!(images.profile_pc(0x401abc), 0x1abc);
+        assert_eq!(images.profile_pc(0x801abc), PERF_PC_INTERP | 0x1abc);
+        assert_eq!(images.profile_pc(0x403000), PERF_PC_OTHER | 0x403000);
+        assert_eq!(images.profile_pc(0x400fff), PERF_PC_OTHER | 0x400fff);
+        let relocated = PerfImages::main(0x10000000, 0x10001000, 0x10003000);
+        assert_eq!(relocated.profile_pc(0x10001abc), images.profile_pc(0x401abc));
+        images.interp = images.image;
+        assert!(!images.valid());
+        images.interp = PerfImage::default();
+        images.image.bias = 0x402000;
+        assert!(!images.valid());
+        assert_eq!(images.image.rva(0x401fff), None);
+    }
+
+    #[test]
+    fn snapshot_output_bounds_depth_and_sanitizes_task_names() {
+        let mut sample = PerfStackSample {
+            cpu_id: 3,
+            flags: PERF_FLAG_USER,
+            depth: u32::MAX,
+            frames: [0x1234; PERF_MAX_STACK_DEPTH],
+            ..PerfStackSample::default()
+        };
+        sample.comm[..8].copy_from_slice(b"x\n\x1b\xff \0yz");
+        let output = format!("{sample}");
+        assert!(output.starts_with("cpu=3 state=user "));
+        assert!(output.contains("comm=x????\n  #00 0x0000000000001234"));
+        assert_eq!(output.lines().count(), PERF_MAX_STACK_DEPTH + 1);
+        sample.flags = PERF_FLAG_IDLE;
+        assert_eq!(format!("{sample}"), "cpu=3 state=idle");
+        sample.flags = PERF_FLAG_OFFLINE;
+        assert_eq!(format!("{sample}"), "cpu=3 state=offline");
+    }
 
     #[test]
     fn test_validate_next_fp_bounds_and_privilege_confinement() {

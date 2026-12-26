@@ -62,6 +62,7 @@ TARGETS: dict[str, list[str]] = {
 }
 
 # Separate user sysroot for x86_64-v3 with AVX2, SSE, and `fma` enabled.
+USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 # Separate x86-64-v2 sysroots for CPUs without AVX/AVX2/BMI2 (such as Intel Celeron N4100).
 KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
@@ -197,11 +198,14 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
 
 def main() -> int:
     tc_root = find_toolchain_root()
-    for sr in (SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
+    for sr in (SYSROOT, USER_ARM_SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
         link_host_rustlib(sr, tc_root)
 
     for target, flags in TARGETS.items():
-        build_target(SYSROOT, tc_root, target, flags)
+        if target == "aarch64-unknown-none":
+            build_target(USER_ARM_SYSROOT, tc_root, target, flags + ["-C", "relocation-model=pic"])
+        else:
+            build_target(SYSROOT, tc_root, target, flags)
 
     build_target(
         USER_X64_SYSROOT,

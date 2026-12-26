@@ -226,6 +226,7 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
         VEC_IPI_RESCHED => {
             apic::eoi();
             current_cpu().perf.ipis_recv.fetch_add(1, Ordering::Relaxed);
+            crate::perf::snapshot_ipi(tf, from_user);
             sched::drain_local_inbox();
             if from_user {
                 sched::save_current_trap_frame(tf);

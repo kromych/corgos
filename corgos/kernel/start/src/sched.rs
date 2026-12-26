@@ -212,6 +212,7 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
             return Err(e);
         }
     };
+    perf::set_images(id, Default::default());
     *ASPACES[id as usize].0.lock() = Some(Arc::new(ProcessAspace {
         aspace,
         cspace: RwLock::new(CSpace::new()),
@@ -286,6 +287,7 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
             return Err(e);
         }
     };
+    perf::clone_images(src_id, new_id);
     *ASPACES[new_id as usize].0.lock() = Some(Arc::new(ProcessAspace {
         aspace: cloned_vm,
         cspace: RwLock::new(cloned_cs),

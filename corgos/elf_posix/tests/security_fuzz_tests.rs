@@ -34,7 +34,7 @@ fn test_elf64_rejects_multi_segment_oom_bomb_wx_and_kernel_va() {
     elf[4] = 2; // 64-bit
     elf[5] = 1; // LE
     elf[6] = 1; // version
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
     elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
     elf[20..24].copy_from_slice(&1u32.to_le_bytes());
     elf[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
@@ -93,7 +93,7 @@ fn test_elf64_fuzz_500_hostile_images_and_stack_builder_bounds() {
     ok_elf[4] = 2;
     ok_elf[5] = 1;
     ok_elf[6] = 1;
-    ok_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    ok_elf[16..18].copy_from_slice(&3u16.to_le_bytes());
     ok_elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
     ok_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
     ok_elf[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
@@ -104,6 +104,7 @@ fn test_elf64_fuzz_500_hostile_images_and_stack_builder_bounds() {
     ok_elf[64..68].copy_from_slice(&1u32.to_le_bytes());
     ok_elf[68..72].copy_from_slice(&5u32.to_le_bytes());
     ok_elf[80..88].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+    ok_elf[96..104].copy_from_slice(&(64u64 + 56).to_le_bytes()); // file-backed entry
     ok_elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
     let plan = plan_elf64_load(&ok_elf, None, EM_X86_64).unwrap();
 

@@ -135,6 +135,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures",
+ "rand_core",
 ]
 
 [[package]]
@@ -607,7 +608,9 @@ name = "kernel_start"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "chacha20",
  "corgos_abi",
+ "corgos_elf_posix",
  "corgos_gdb",
  "corgos_usb",
  "gdbstub",

@@ -4,7 +4,7 @@
 //! - 64-byte `Elf64_Ehdr` (`ET_CORE`, `EM_X86_64` or `EM_AARCH64`)
 //! - `PT_NOTE` segment carrying `NT_PRPSINFO`, `NT_PRSTATUS` (with `elf_gregset_t`),
 //!   `NT_SIGINFO` (carrying faulting address), optional `NT_ARM_TLS` (AArch64),
-//!   and optional `NT_FILE` (mapped executable/file regions)
+//!   optional `NT_FILE` (mapped executable/file regions), and a CorgOS load-layout note
 //! - Page-aligned `PT_LOAD` segments streamed forward in 64 KiB chunks with zero
 //!   backward seeks so core files can be written sequentially to VFS or pipes.
 //!
@@ -17,6 +17,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64, PT_LOAD, PT_NOTE};
+use corgos_abi::perf::PerfImages;
 use corgos_abi::vm::PAGE_SIZE;
 
 pub const ET_CORE: u16 = 4;
@@ -25,6 +26,8 @@ pub const NT_PRPSINFO: u32 = 3;
 pub const NT_SIGINFO: u32 = 0x5349_4749;
 pub const NT_FILE: u32 = 0x4649_4C45;
 pub const NT_ARM_TLS: u32 = 0x0401;
+/// Owner CORGOS, fixed little-endian u64 words. See encode_rva_note.
+pub const NT_CORGOS_RVA: u32 = 0x5256_4101;
 
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -72,8 +75,18 @@ pub struct CoreDumpMeta<'a> {
     pub comm: &'a str,
     pub psargs: &'a str,
     pub exe_path: &'a str,
+    pub images: PerfImages,
+    pub files: &'a [CoreFileMapping],
     /// General-purpose registers in Linux `elf_gregset_t` order.
     pub gprs: &'a [u64],
+}
+
+/// Page-aligned executable PT_LOAD mapping of the main ELF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreFileMapping {
+    pub start: u64,
+    pub end: u64,
+    pub file_offset: u64,
 }
 
 /// Single contiguous mapped virtual memory region to record as a `PT_LOAD` segment.
@@ -198,32 +211,61 @@ fn encode_siginfo(meta: &CoreDumpMeta<'_>) -> [u8; 128] {
     b
 }
 
-fn encode_nt_file(exe_path: &str, regions: &[CoreVmRegion]) -> Option<Vec<u8>> {
-    if exe_path.is_empty() {
+fn encode_nt_file(meta: &CoreDumpMeta<'_>, regions: &[CoreVmRegion]) -> Option<Vec<u8>> {
+    if meta.exe_path.is_empty() {
         return None;
     }
-    // Attribute executable (`PF_X`) regions to `exe_path` so GDB can auto-match symbols.
-    let exec_regions: Vec<CoreVmRegion> = regions
-        .iter()
-        .copied()
-        .filter(|r| !r.is_empty() && (r.flags & PF_X) != 0)
-        .collect();
-    if exec_regions.is_empty() {
-        return None;
-    }
+    // Never label an interpreter or a shared library with the main binary's
+    // name. The VM can split a segment, so account for the offset into it.
     let mut desc = Vec::new();
-    push_u64(&mut desc, exec_regions.len() as u64);
+    let mut count = 0u64;
+    push_u64(&mut desc, 0);
     push_u64(&mut desc, PAGE_SIZE as u64);
-    for r in &exec_regions {
-        push_u64(&mut desc, r.start);
-        push_u64(&mut desc, r.end);
-        push_u64(&mut desc, 0); // page offset
+    for r in regions.iter().filter(|r| r.flags & PF_X != 0) {
+        for file in meta.files {
+            let start = r.start.max(file.start);
+            let end = r.end.min(file.end);
+            if start < end {
+                let offset = file.file_offset.checked_add(start - file.start)?;
+                push_u64(&mut desc, start);
+                push_u64(&mut desc, end);
+                push_u64(&mut desc, offset / PAGE_SIZE as u64);
+                count += 1;
+            }
+        }
     }
-    for _ in &exec_regions {
-        desc.extend_from_slice(exe_path.as_bytes());
+    if count == 0 {
+        return None;
+    }
+    desc[..8].copy_from_slice(&count.to_le_bytes());
+    for _ in 0..count {
+        desc.extend_from_slice(meta.exe_path.as_bytes());
         desc.push(0);
     }
     Some(desc)
+}
+
+/// Version, object (0 unknown, 1 main, 2 interpreter), raw fault PC, ELF
+/// relative PC, then (load bias, start, exclusive end) for each object.
+/// The standard PRSTATUS register set always contains the original addresses.
+fn encode_rva_note(images: PerfImages, pc: u64) -> Vec<u8> {
+    let (object, rva) = if let Some(rva) = images.image.rva(pc) {
+        (1, rva)
+    } else if let Some(rva) = images.interp.rva(pc) {
+        (2, rva)
+    } else {
+        (0, 0)
+    };
+    let mut out = Vec::with_capacity(80);
+    for word in [1, object, pc, rva] {
+        push_u64(&mut out, word);
+    }
+    for image in [images.image, images.interp] {
+        for word in [image.bias, image.start, image.end] {
+            push_u64(&mut out, word);
+        }
+    }
+    out
 }
 
 fn build_notes_blob(meta: &CoreDumpMeta<'_>, regions: &[CoreVmRegion]) -> Vec<u8> {
@@ -246,8 +288,12 @@ fn build_notes_blob(meta: &CoreDumpMeta<'_>, regions: &[CoreVmRegion]) -> Vec<u8
         );
     }
 
-    if let Some(nt_file) = encode_nt_file(meta.exe_path, regions) {
+    if let Some(nt_file) = encode_nt_file(meta, regions) {
         append_note(&mut notes, b"CORE", NT_FILE, &nt_file);
+    }
+    if meta.images.valid() {
+        let rva = encode_rva_note(meta.images, meta.fault_pc);
+        append_note(&mut notes, b"CORGOS", NT_CORGOS_RVA, &rva);
     }
     notes
 }
@@ -409,6 +455,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interpreter_faults_and_unknown_pcs_have_distinct_rva_notes() {
+        let mut images = PerfImages::main(0x400000, 0x401000, 0x403000);
+        images.interp = corgos_abi::perf::PerfImage {
+            bias: 0x800000,
+            start: 0x802000,
+            end: 0x804000,
+        };
+        for (pc, object, rva) in [(0x802321, 2, 0x2321), (0x804000, 0, 0)] {
+            let note = encode_rva_note(images, pc);
+            let words: Vec<_> = note.as_chunks::<8>().0.iter()
+                .map(|word| u64::from_le_bytes(*word)).collect();
+            assert_eq!(&words[..4], &[1, object, pc, rva]);
+            assert_eq!(&words[7..], &[0x800000, 0x802000, 0x804000]);
+        }
+    }
+
+    #[test]
     fn test_x86_64_coredump_structure_and_notes() {
         let mut gprs = [0u64; 27];
         gprs[16] = 0x0040_1234; // rip
@@ -426,6 +489,12 @@ mod tests {
             comm: "crash_test",
             psargs: "/bin/crash_test --boom",
             exe_path: "/bin/crash_test",
+            images: PerfImages::main(0x0040_0000, 0x0040_0000, 0x0040_2000),
+            files: &[CoreFileMapping {
+                start: 0x0040_0000,
+                end: 0x0040_2000,
+                file_offset: 0x2000,
+            }],
             gprs: &gprs,
         };
         let regions = [
@@ -495,11 +564,23 @@ mod tests {
             if ntype == NT_PRSTATUS {
                 prstatus_len = descsz;
             }
+            let desc = cursor + 12 + round_up(namesz, 4);
+            if ntype == NT_FILE {
+                let words: Vec<_> = core[desc..desc + 40].as_chunks::<8>().0.iter()
+                    .map(|word| u64::from_le_bytes(*word)).collect();
+                assert_eq!(words, [1, 4096, 0x0040_1000, 0x0040_2000, 3]);
+            }
+            if ntype == NT_CORGOS_RVA {
+                assert_eq!(&core[cursor + 12..cursor + 12 + namesz], b"CORGOS\0");
+                let words: Vec<_> = core[desc..desc + descsz].as_chunks::<8>().0.iter()
+                    .map(|word| u64::from_le_bytes(*word)).collect();
+                assert_eq!(words, [1, 1, 0x0040_1234, 0x1234, 0x0040_0000, 0x0040_0000, 0x0040_2000, 0, 0, 0]);
+            }
             cursor += 12 + round_up(namesz, 4) + round_up(descsz, 4);
         }
         assert_eq!(
             seen_types,
-            alloc::vec![NT_PRPSINFO, NT_PRSTATUS, NT_SIGINFO, NT_FILE]
+            alloc::vec![NT_PRPSINFO, NT_PRSTATUS, NT_SIGINFO, NT_FILE, NT_CORGOS_RVA]
         );
         assert_eq!(prstatus_len, 336);
 
@@ -530,6 +611,8 @@ mod tests {
             comm: "arm_crash",
             psargs: "arm_crash",
             exe_path: "/bin/arm_crash",
+            images: PerfImages::default(),
+            files: &[],
             gprs: &gprs,
         };
         let regions = [

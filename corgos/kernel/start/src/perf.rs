@@ -3,7 +3,7 @@
 //! Each CPU periodically samples hardware counters on its local timer interrupt into a
 //! seqlock-protected buffer. When profiling is enabled via `SYS_PERF_PROFILE`, busy CPUs
 //! also walk the interrupted frame-pointer chain using non-faulting page-table reads and
-//! write stack samples into a per-CPU seqlock ring.
+//! write stack samples into a per-CPU ring without waiting for readers.
 //!
 //! Limitations: stack unwinding relies on frame pointers (`rbp`/`x29`), skips idle CPUs,
 //! and overwrites oldest ring entries when consumers fall behind `PERF_RING_CAP`.
@@ -11,13 +11,12 @@
 use crate::arch::TrapFrame;
 use crate::mm::{phys, virt};
 use crate::percpu::{cpu_by_id, current_cpu, total_cpus, MAX_CPUS};
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use corgos_abi::perf::{
-    comm_from_u64s, ring_slot_index, validate_initial_fp, validate_next_fp, PerfProfileHeader,
+    comm_from_u64s, ring_slot_index, validate_initial_fp, validate_next_fp, PerfImages, PerfProfileHeader,
     PerfReadout, PerfSample, PerfStackSample, PERF_DEFAULT_PERIOD_MS, PERF_DEFAULT_PROFILE_HZ,
-    PERF_FLAG_IDLE, PERF_FLAG_KERNEL, PERF_FLAG_USER, PERF_HISTORY_LEN, PERF_MAX_STACK_DEPTH,
-    PERF_RING_CAP,
+    PERF_FLAG_IDLE, PERF_FLAG_KERNEL, PERF_FLAG_OFFLINE, PERF_FLAG_USER, PERF_HISTORY_LEN,
+    PERF_MAX_STACK_DEPTH, PERF_RING_CAP, PERF_SNAPSHOT_INTERVAL_NS,
 };
 
 pub const PERF_PERIOD_NS: u64 = PERF_DEFAULT_PERIOD_MS * 1_000_000;
@@ -29,100 +28,94 @@ static PROFILE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_HZ: AtomicU32 = AtomicU32::new(PERF_DEFAULT_PROFILE_HZ);
 static PROFILE_TOTAL_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
-struct ProfileSlot {
-    /// Per-slot seqlock: `0` = empty, `2*k + 1` = writer active, `2*k + 2` = published (`seq = k + 1`).
-    seqlock: AtomicU64,
-    sample: UnsafeCell<PerfStackSample>,
+static PROFILE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+// Entries are set by the loader before launching a thread, copied on fork
+// and cleared on ASID reuse. Sampling never waits for a writer.
+static IMAGES: [spin::RwLock<Option<PerfImages>>; crate::sched::MAX_ASPACES] =
+    [const { spin::RwLock::new(None) }; crate::sched::MAX_ASPACES];
+
+pub fn set_images(id: u64, images: PerfImages) {
+    if let Some(entry) = IMAGES.get(id as usize) {
+        *entry.write() = images.valid().then_some(images);
+    }
 }
 
-impl ProfileSlot {
-    const fn new() -> Self {
-        Self {
-            seqlock: AtomicU64::new(0),
-            sample: UnsafeCell::new(PerfStackSample {
-                seq: 0,
-                timestamp_ns: 0,
-                cpu_id: 0,
-                tid: 0,
-                aspace_id: 0,
-                flags: 0,
-                depth: 0,
-                comm: [0; 16],
-                frames: [0; PERF_MAX_STACK_DEPTH],
-            }),
-        }
-    }
+pub fn clone_images(src: u64, dst: u64) {
+    let images = *IMAGES[src as usize].read();
+    *IMAGES[dst as usize].write() = images;
 }
 
 struct PerCpuProfileRing {
     write_seq: AtomicU64,
-    slots: [ProfileSlot; PERF_RING_CAP],
+    reset_at: AtomicU64,
+    // The sample and its layout must be copied together. An ASID may be
+    // reused long before the consumer drains a short-lived process's stack.
+    slots: [spin::RwLock<Option<(PerfStackSample, PerfImages)>>; PERF_RING_CAP],
 }
-
-// SAFETY: Each `PerCpuProfileRing` is written exclusively by its owning CPU inside its local
-// timer ISR with per-slot odd/even seqlock fencing; cross-CPU readers validate matching even
-// seqlock counters before accepting any copied POD `PerfStackSample`.
-unsafe impl Sync for PerCpuProfileRing {}
 
 impl PerCpuProfileRing {
     const fn new() -> Self {
         Self {
             write_seq: AtomicU64::new(0),
-            slots: [const { ProfileSlot::new() }; PERF_RING_CAP],
+            reset_at: AtomicU64::new(0),
+            slots: [const { spin::RwLock::new(None) }; PERF_RING_CAP],
         }
     }
 
     fn push(&self, mut sample: PerfStackSample) {
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        sample.seq = seq;
-        let idx = ring_slot_index(seq);
-        let slot = &self.slots[idx];
-        let odd = seq.wrapping_mul(2).wrapping_sub(1);
-        let even = seq.wrapping_mul(2);
-        slot.seqlock.store(odd, Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
-        // SAFETY: Single writer (owning CPU's timer ISR) while `slot.seqlock` is odd.
-        unsafe {
-            *slot.sample.get() = sample;
+        let mut images = PerfImages::default();
+        if sample.flags & PERF_FLAG_USER != 0 {
+            if let Some(entry) = IMAGES.get(sample.aspace_id as usize).and_then(|s| s.try_read()) {
+                images = entry.unwrap_or_default();
+            }
         }
-        core::sync::atomic::fence(Ordering::Release);
-        slot.seqlock.store(even, Ordering::Release);
+        // Only the owning CPU writes. Publish the sequence after the payload
+        // is visible. Never spin on a reader in interrupt context.
+        let seq = self.write_seq.load(Ordering::Relaxed).wrapping_add(1);
+        let Some(mut slot) = self.slots[ring_slot_index(seq)].try_write() else {
+            PROFILE_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        sample.seq = seq;
+        *slot = Some((sample, images));
+        drop(slot);
+        self.write_seq.store(seq, Ordering::Release);
+        PROFILE_TOTAL_SAMPLES.fetch_add(1, Ordering::Relaxed);
     }
 
     fn reset(&self) {
-        self.write_seq.store(0, Ordering::Release);
-        for slot in &self.slots {
-            slot.seqlock.store(0, Ordering::Release);
-        }
+        // Leave the single-writer sequence monotonic across resets.
+        self.reset_at.fetch_max(self.write_seq.load(Ordering::Acquire), Ordering::Release);
     }
 
-    /// Lock-free cross-CPU snapshot of all samples with `seq >= min_seq`, returning
-    /// `(written_count, next_min_seq, dropped_count)`.
-    fn read_since(&self, min_seq: u64, out: &mut [PerfStackSample]) -> (usize, u64, u64) {
+    /// Return (written_count, next_min_seq, dropped_count) without blocking the producer.
+    fn read_since(&self, min_seq: u64, out: &mut [PerfStackSample], rva: bool) -> (usize, u64, u64) {
+        let floor = self.reset_at.load(Ordering::Acquire).saturating_add(1);
         let latest = self.write_seq.load(Ordering::Acquire);
-        if latest == 0 || min_seq > latest {
+        let requested = min_seq.max(floor);
+        if requested > latest {
             return (0, latest.saturating_add(1), 0);
         }
-        let earliest_avail = latest.saturating_sub(PERF_RING_CAP as u64 - 1).max(1);
-        let start = min_seq.max(earliest_avail);
-        let dropped = start.saturating_sub(min_seq.max(1));
-
+        let mut cursor = latest.saturating_sub(PERF_RING_CAP as u64 - 1).max(requested);
+        let mut dropped = cursor - requested;
         let mut written = 0usize;
-        let mut cursor = start;
         while cursor <= latest && written < out.len() {
-            let slot = &self.slots[ring_slot_index(cursor)];
-            let expected_even = cursor.wrapping_mul(2);
-            let s1 = slot.seqlock.load(Ordering::Acquire);
-            if s1 == expected_even {
-                // SAFETY: `PerfStackSample` is `#[repr(C)]` POD (`Copy`), validated by matching
-                // even `seqlock` counter before and after copy.
-                let snap = unsafe { *slot.sample.get() };
-                core::sync::atomic::fence(Ordering::Acquire);
-                let s2 = slot.seqlock.load(Ordering::Acquire);
-                if s1 == s2 && snap.seq == cursor {
-                    out[written] = snap;
-                    written += 1;
+            let Some(slot) = self.slots[ring_slot_index(cursor)].try_read() else {
+                break;
+            };
+            let entry = *slot;
+            drop(slot);
+            if let Some((mut sample, images)) = entry.filter(|(s, _)| s.seq == cursor) {
+                if rva && sample.flags & PERF_FLAG_USER != 0 {
+                    for pc in sample.frames.iter_mut().take(sample.depth as usize) {
+                        *pc = images.profile_pc(*pc);
+                    }
                 }
+                out[written] = sample;
+                written += 1;
+            } else {
+                dropped += 1;
             }
             cursor += 1;
         }
@@ -131,6 +124,94 @@ impl PerCpuProfileRing {
 }
 
 static PROFILE_RINGS: [PerCpuProfileRing; MAX_CPUS] = [const { PerCpuProfileRing::new() }; MAX_CPUS];
+
+/// The one-shot path never starts, resets or drains the periodic profiler.
+/// No interrupt handler waits for a lock or another CPU. A missed sample is
+/// reported as unavailable instead of falling back to an older generation.
+#[repr(align(64))]
+struct SnapshotSlot {
+    pending: AtomicU64,
+    sample: spin::Mutex<Option<PerfStackSample>>,
+}
+
+static SNAPSHOTS: [SnapshotSlot; MAX_CPUS] = [const {
+    SnapshotSlot {
+        pending: AtomicU64::new(0),
+        sample: spin::Mutex::new(None),
+    }
+}; MAX_CPUS];
+static LAST_SNAPSHOT: spin::Mutex<u64> = spin::Mutex::new(0);
+
+/// Use the monotonic request timestamp as a generation token. Only running
+/// remote CPUs receive an IPI. The caller's user frame is saved on syscall entry.
+pub fn request_snapshot() -> Option<u64> {
+    let mut last = LAST_SNAPSHOT.try_lock()?;
+    let now = crate::arch::monotonic_ns().max(1);
+    if *last != 0 && now.saturating_sub(*last) < PERF_SNAPSHOT_INTERVAL_NS {
+        return Some(*last);
+    }
+    *last = now;
+    let caller = current_cpu().cpu_id;
+    for (idx, slot) in SNAPSHOTS.iter().enumerate().take(total_cpus() as usize) {
+        let cpu_id = idx as u32;
+        let target = cpu_by_id(cpu_id);
+        let online = target.online.load(Ordering::Acquire);
+        let idle = target.is_idle.load(Ordering::Acquire);
+        if cpu_id != caller && online && !idle {
+            slot.pending.store(now, Ordering::Release);
+            crate::arch::send_resched_ipi(cpu_id);
+            continue;
+        }
+        slot.pending.store(0, Ordering::Release);
+        let sample = if cpu_id == caller {
+            capture_stack(now, &crate::sched::current_trap_frame(), true)
+        } else {
+            PerfStackSample {
+                cpu_id,
+                timestamp_ns: now,
+                flags: if online { PERF_FLAG_IDLE } else { PERF_FLAG_OFFLINE },
+                ..PerfStackSample::default()
+            }
+        };
+        if let Some(mut dst) = slot.sample.try_lock() {
+            *dst = Some(PerfStackSample { seq: now, ..sample });
+        }
+    }
+    Some(now)
+}
+
+/// Called before rescheduling on the existing IPI vector. The common path
+/// only reads a CPU-local flag. An old request cannot clear a newer one.
+#[inline]
+pub fn snapshot_ipi(tf: &TrapFrame, from_user: bool) {
+    let slot = &SNAPSHOTS[current_cpu().cpu_id as usize];
+    let seq = slot.pending.load(Ordering::Acquire);
+    if seq == 0 {
+        return;
+    }
+    let Some(mut dst) = slot.sample.try_lock() else {
+        return;
+    };
+    if slot.pending.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let now = crate::arch::monotonic_ns();
+    if now.saturating_sub(seq) < PERF_SNAPSHOT_INTERVAL_NS {
+        *dst = Some(PerfStackSample {
+            seq,
+            ..capture_stack(now, tf, from_user)
+        });
+    }
+}
+
+pub fn read_snapshot(cpu_id: u32, seq: u64) -> Option<PerfStackSample> {
+    let slot = SNAPSHOTS.get(cpu_id as usize)?;
+    if slot.pending.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let sample = (*slot.sample.try_lock()?)?;
+    (sample.seq == seq).then_some(sample)
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HwPmuCounters {
@@ -181,6 +262,7 @@ pub fn profile_stop() {
 /// Clear all per-CPU stack sample rings and total counters.
 pub fn profile_reset() {
     PROFILE_TOTAL_SAMPLES.store(0, Ordering::Release);
+    PROFILE_DROPPED.store(0, Ordering::Release);
     let n = (total_cpus() as usize).min(MAX_CPUS);
     for ring in PROFILE_RINGS.iter().take(n) {
         ring.reset();
@@ -204,7 +286,7 @@ pub fn profile_status() -> PerfProfileHeader {
         cpu_count: total_cpus(),
         ring_cap: PERF_RING_CAP as u32,
         total_samples: PROFILE_TOTAL_SAMPLES.load(Ordering::Acquire),
-        dropped_samples: 0,
+        dropped_samples: PROFILE_DROPPED.load(Ordering::Acquire),
     }
 }
 
@@ -212,13 +294,14 @@ pub fn profile_read_cpu(
     cpu_id: u32,
     min_seq: u64,
     out: &mut [PerfStackSample],
+    rva: bool,
 ) -> Option<(usize, u64, u64)> {
     let n = (total_cpus() as usize).min(MAX_CPUS);
     let idx = cpu_id as usize;
     if idx >= n {
         return None;
     }
-    Some(PROFILE_RINGS[idx].read_since(min_seq, out))
+    Some(PROFILE_RINGS[idx].read_since(min_seq, out, rva))
 }
 
 /// Capture an interrupt-context stack backtrace sample on the current CPU if due.
@@ -235,6 +318,17 @@ pub fn profile_sample_if_due(now_ns: u64, tf: &TrapFrame, from_user: bool) -> u6
     let next_dl = now_ns.saturating_add(period_ns);
     cpu.perf.next_profile_ns.store(next_dl, Ordering::Relaxed);
 
+    let sample = capture_stack(now_ns, tf, from_user);
+    if let Some(ring) = PROFILE_RINGS.get(sample.cpu_id as usize) {
+        ring.push(sample);
+    }
+    next_dl
+}
+
+/// Unwind only the current CPU's interrupted context, using the same bounded
+/// non-faulting reads for periodic and one-shot samples.
+fn capture_stack(now_ns: u64, tf: &TrapFrame, from_user: bool) -> PerfStackSample {
+    let cpu = current_cpu();
     let cpu_id = cpu.cpu_id;
     let tid = cpu.current_tid.load(Ordering::Relaxed);
     let is_idle = cpu.is_idle.load(Ordering::Relaxed) || tid == cpu.idle_tid.load(Ordering::Relaxed);
@@ -318,11 +412,7 @@ pub fn profile_sample_if_due(now_ns: u64, tf: &TrapFrame, from_user: bool) -> u6
     }
 
     sample.depth = depth as u32;
-    if (cpu_id as usize) < MAX_CPUS {
-        PROFILE_RINGS[cpu_id as usize].push(sample);
-        PROFILE_TOTAL_SAMPLES.fetch_add(1, Ordering::Relaxed);
-    }
-    next_dl
+    sample
 }
 
 /// Initialize the current CPU's hardware PMU and schedule its first periodic sample.

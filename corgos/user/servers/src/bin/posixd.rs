@@ -177,6 +177,10 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             child.euid = creds.euid;
             child.egid = creds.egid;
             child.exe_path = exe_path;
+            if let Some(parent) = st.procs.get(&pid) {
+                child.images = parent.images;
+                child.core_files.clone_from(&parent.core_files);
+            }
             if !envp.is_empty() {
                 child.envp = envp;
             }

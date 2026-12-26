@@ -147,6 +147,7 @@ extern "C" fn arm64_rust_irq_handler(tf: &mut TrapFrame, from_user: u64) {
     if intid == gic::SGI_RESCHED {
         gic::eoi_irq(intid);
         current_cpu().perf.ipis_recv.fetch_add(1, Ordering::Relaxed);
+        crate::perf::snapshot_ipi(tf, from_user != 0);
         sched::drain_local_inbox();
         if from_user != 0 {
             sched::save_current_trap_frame(tf);

@@ -1150,6 +1150,7 @@ fn main() -> Status {
         Err(_) => (FALLBACK_UNIX_SECS, 0, ClockSource::FallbackEpoch as u32),
     };
 
+    let boot_seed = boot_entropy();
     log::info!("Exiting UEFI Boot Services...");
     // SAFETY: All UEFI boot-time allocations and filesystem reads are complete; no UEFI boot
     // services will be invoked after this call.
@@ -1351,6 +1352,7 @@ fn main() -> Status {
     let boot_info = BootInfo {
         magic: BOOT_INFO_MAGIC,
         version: BOOT_INFO_VERSION,
+        boot_seed,
         arch: arch_id,
         hhdm_offset: KERNEL_HHDM_BASE,
         rsdp_phys,
@@ -1433,4 +1435,33 @@ fn main() -> Status {
     // SAFETY: `root_pt_phys` maps the kernel ELF, boot stack, HHDM (`boot_info_hhdm_va`), and
     // identity trampoline after `ExitBootServices`.
     unsafe { jump_to_kernel(root_pt_phys, kernel.entry_va, boot_info_hhdm_va) }
+}
+
+/// A clock, a MAC address or a fixed seed cannot provide address randomization.
+fn boot_entropy() -> [u8; 32] {
+    use uefi::proto::rng::Rng;
+    let mut seed = [0u8; 32];
+    if let Ok(handle) = boot::get_handle_for_protocol::<Rng>() {
+        if let Ok(mut rng) = boot::open_protocol_exclusive::<Rng>(handle) {
+            if rng.get_rng(None, &mut seed).is_ok() && seed != [0; 32] {
+                return seed;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 {
+        for chunk in seed.as_chunks_mut::<8>().0 {
+            let mut word = 0;
+            let ok = (0..10).any(|_| {
+                // SAFETY: CPUID confirmed RDRAND support. Only successful draws are used.
+                unsafe { core::arch::x86_64::_rdrand64_step(&mut word) == 1 }
+            });
+            assert!(ok, "Hardware RNG unavailable");
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        if seed != [0; 32] {
+            return seed;
+        }
+    }
+    panic!("No boot entropy available for userspace ASLR");
 }

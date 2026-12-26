@@ -28,9 +28,11 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
 use corgos_abi::cap::{CapId, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::perf::PERF_SNAPSHOT_INTERVAL_NS;
 use corgos_abi::perm::CHOWN_NO_CHANGE;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
@@ -374,6 +376,8 @@ struct VfsState {
     tmpfs: BTreeMap<String, TmpFile>,
     tmpfs_bytes: usize,
     proc_tables: BTreeMap<String, Vec<u8>>,
+    stack_snapshot: String,
+    next_stack_snapshot_ns: u64,
     iso_mounts: Vec<IsoMount>,
     io_buf: Vec<u8>,
     scratch_va: u64,
@@ -1072,6 +1076,44 @@ impl VfsState {
         }
     }
 
+    /// Refresh on a read from offset zero only. Small reads and EOF probes
+    /// consume the cached text without sending another round of IPIs.
+    fn read_stacks(&mut self, offset: usize, max_len: usize) -> usize {
+        if max_len == 0 {
+            return 0;
+        }
+        if self.stack_snapshot.is_empty() || (offset == 0 && sys::clock_ns() >= self.next_stack_snapshot_ns) {
+            self.stack_snapshot.clear();
+            self.next_stack_snapshot_ns = sys::clock_ns().saturating_add(PERF_SNAPSHOT_INTERVAL_NS);
+            if let (Ok(info), Ok(seq)) = (sys::sysinfo(), sys::perf_snapshot(CAP_PERF_READER)) {
+                let _ = writeln!(self.stack_snapshot, "snapshot_ns={seq} cpus={}", info.cpu_count);
+                let samples: Vec<_> = (0..info.cpu_count)
+                    .map(|cpu| sys::perf_snapshot_read(CAP_PERF_READER, cpu, seq).ok())
+                    .collect();
+                // One shared grace period for late IPIs, never a wait per CPU.
+                if samples.iter().any(Option::is_none) {
+                    sys::thread_sleep_ns(250_000);
+                }
+                for (cpu, sample) in samples.into_iter().enumerate() {
+                    let sample = sample.or_else(|| {
+                        sys::perf_snapshot_read(CAP_PERF_READER, cpu as u32, seq).ok()
+                    });
+                    if let Some(sample) = sample {
+                        let _ = writeln!(self.stack_snapshot, "{sample}");
+                    } else {
+                        let _ = writeln!(self.stack_snapshot, "cpu={cpu} state=unavailable");
+                    }
+                }
+            } else {
+                self.stack_snapshot.push_str("stack snapshot unavailable\n");
+            }
+        }
+        let bytes = self.stack_snapshot.as_bytes().get(offset..).unwrap_or_default();
+        let n = bytes.len().min(max_len);
+        self.io_buf[..n].copy_from_slice(&bytes[..n]);
+        n
+    }
+
     fn render_proc_file(&mut self, name: &str) -> Option<String> {
         match name {
             "perf" => {
@@ -1514,14 +1556,16 @@ impl VfsState {
                 ..Default::default()
             })
         } else if let Some(sub) = path.strip_prefix("/proc/") {
-            let mode = if matches!(sub, "dmesg" | "previous_boot" | "e2fsck") {
+            let mode = if matches!(sub, "dmesg" | "previous_boot" | "e2fsck" | "stacks" | "perf" | "profile" | "acpi" | "efi" | "uefi") {
                 S_IFREG | 0o400
             } else {
                 S_IFREG | 0o444
             };
-            // Stat and open are metadata operations. Only reads should contact the EC.
+            // Only reads should contact the EC or request CPU stacks.
             let size = if sub == "battery" {
                 Some(self.battery_cache.as_ref().map_or(0, |(_, s)| s.len()))
+            } else if sub == "stacks" {
+                Some(self.stack_snapshot.len())
             } else {
                 self.render_proc_file(sub).map(|s| s.len())
             };
@@ -1770,7 +1814,7 @@ impl VfsState {
                         || (sub == "nvme" && self.has_nvme_blk)
                         || (sub == "gfx" && self.has_gfx)
                         || (sub == "audio" && self.has_audio)
-                        || sub == "battery"
+                        || matches!(sub, "battery" | "stacks")
                         || self.render_proc_file(sub).is_some()
                     {
                         Ok(0)
@@ -1876,6 +1920,8 @@ impl VfsState {
                         Ok((n, false)) => Ok(n),
                         Err(e) => Err(e),
                     }
+                } else if path == "/proc/stacks" {
+                    Ok(self.read_stacks(offset, max_len))
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
                     match self.render_proc_file(sub) {
                         Some(s) => {
@@ -2425,7 +2471,7 @@ impl VfsState {
                 let start_idx = msg.words[1] as usize;
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
-                        "perf", "profile", "cpuinfo", "meminfo", "uptime", "time", "mounts",
+                        "perf", "profile", "stacks", "cpuinfo", "meminfo", "uptime", "time", "mounts",
                         "iostat", "blk", "dmesg", "uefi", "acpi", "efi", "battery",
                     ];
                     if self.has_nvme_blk {
@@ -3325,6 +3371,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         tmpfs: BTreeMap::new(),
         tmpfs_bytes: 0,
         proc_tables,
+        stack_snapshot: String::new(),
+        next_stack_snapshot_ns: 0,
         iso_mounts: Vec::new(),
         io_buf: alloc::vec![0u8; VFS_SHM_MAX],
         scratch_va,

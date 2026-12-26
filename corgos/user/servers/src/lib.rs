@@ -176,7 +176,6 @@ pub const fn tty_for_vt(vt: u8) -> u8 {
     }
 }
 
-pub const SERVER_CFG_VA: u64 = 0x0000_0003_0000_0000;
 
 /// Additional VirtIO-Net PCI Modern device descriptor passed to `netd` (`eth1`..`eth3`).
 #[repr(C)]
@@ -214,7 +213,7 @@ pub struct TbtHotplugCfg {
     pub mem_limit: u64,
 }
 
-/// Read-only configuration page mapped at `SERVER_CFG_VA` for each driver/server.
+/// Read-only configuration page mapped at a randomized address for each driver/server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ServerBootConfig {
@@ -250,11 +249,12 @@ pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
 /// Helper to read `ServerBootConfig` from `arg0`.
 /// Refuses to proceed if invoked outside `/init`'s supervisor (invalid VA or magic).
 pub fn read_boot_config(arg0: u64) -> ServerBootConfig {
-    if arg0 != SERVER_CFG_VA {
+    use corgos_elf_posix::elf_loader::{CONFIG_BASE, CONFIG_LIMIT};
+    if !(CONFIG_BASE..CONFIG_LIMIT).contains(&arg0) || arg0 & 4095 != 0 {
         libcorgo::uprintln!("[server] refused to start outside /init supervisor (invalid config VA)");
         libcorgo::sys::thread_exit(1);
     }
-    // SAFETY: `init` maps a read-only 4 KiB-aligned `ServerBootConfig` page at `SERVER_CFG_VA`.
+    // SAFETY: `init` maps a read-only 4 KiB-aligned `ServerBootConfig` page at a randomized address.
     let cfg = unsafe { *(arg0 as *const ServerBootConfig) };
     if cfg.magic != SERVER_CFG_MAGIC {
         libcorgo::uprintln!(

@@ -30,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSROOT = ROOT / "target" / "sysroot"
+USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 K_LDS = ROOT / "build" / "kernel.lds"
 U_LDS = ROOT / "build" / "user.lds"
@@ -99,6 +100,7 @@ def ensure_sysroots(members: set[str]) -> None:
         return
     if not (
         (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        and (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
         and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
     ):
         run_step("Build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
@@ -140,6 +142,7 @@ def run_commit_gate() -> None:
             rustflags=(
                 f"--sysroot {SYSROOT} -C target-cpu=x86-64-v3 "
                 f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
+                '--cfg chacha20_backend="soft" '
                 f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{K_LDS}"
             ),
         )
@@ -152,6 +155,7 @@ def run_commit_gate() -> None:
             ],
             rustflags=(
                 f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
+                '--cfg chacha20_backend="soft" '
                 f"-C relocation-model=static -C link-arg=-T{K_LDS}"
             ),
         )
@@ -171,13 +175,13 @@ def run_commit_gate() -> None:
             rustflags=(
                 f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
                 f'--cfg chacha20_backend="avx2" '
-                f"-C relocation-model=static -C link-arg=-T{U_LDS}"
+                f"-C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}"
             ),
         )
         run_step(
             "Clippy userspace ARMv8.4-A (-D warnings)",
             ["cargo", "clippy", *offline, "--target", "aarch64-unknown-none", *p_args, "--", "-D", "warnings"],
-            rustflags=f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=static -C link-arg=-T{U_LDS}",
+            rustflags=f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}",
         )
 
     # 3. Host crate unit/integration tests and formal verification proofs.

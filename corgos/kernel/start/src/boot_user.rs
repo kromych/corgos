@@ -12,11 +12,12 @@ use crate::sched;
 use corgos_abi::boot::BootInfo;
 use corgos_abi::cap::{CapKind, CapRights, CAP_INIT_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::crash::{crc32_finalize, crc32_update};
-use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
+use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
+use corgos_abi::perf::PerfImages;
+use corgos_elf_posix::elf_loader::{native_image, Layout};
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{
-    align_down, align_up, phys_to_hhdm, VmPerms, PAGE_SIZE, USER_STACK_BOTTOM, USER_STACK_PAGES,
-    USER_STACK_TOP,
+    align_up, phys_to_hhdm, VmPerms, PAGE_SIZE, USER_STACK_PAGES,
 };
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
@@ -25,7 +26,6 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_initrd.rs"));
 }
 
-pub const INITRD_USER_MAP_VA: u64 = 0x0000_0002_0000_0000;
 pub const CAP_ROOT_CPU_CONTROL: u32 = 6;
 const MAX_DECOMPRESSED_INITRD_BYTES: usize = 256 * 1024 * 1024;
 
@@ -222,54 +222,31 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     } else {
         EM_AARCH64
     };
-    let elf = Elf64::parse(init_entry.data, expected_machine)
-        .expect("Invalid ELF64 for root /init server");
-    let entry_va = elf.header().e_entry;
-
+    let layout = Layout::random(crate::random::word);
+    let plan = native_image(init_entry.data, expected_machine, layout).expect("Invalid /init PIE");
+    let layout = layout.aligned(plan.alignment);
+    let entry_va = plan.entry_va;
     let aspace_id = sched::create_aspace(1).expect("Failed to create /init AddressSpace");
     sched::set_root_init_aspace(aspace_id);
+    crate::perf::set_images(aspace_id, PerfImages::main(layout.image, layout.image, plan.image_end()));
 
-    // Map all PT_LOAD segments of /init with strict W^X permissions.
-    for i in 0..elf.phdr_count() {
-        let ph = elf.phdr(i).expect("Invalid /init phdr");
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
-            continue;
-        }
-        let perms = ph.vm_perms(true).expect("/init violates strict W^X");
-        let seg_start = align_down(ph.p_vaddr, PAGE_SIZE as u64);
-        let seg_end = align_up(ph.p_vaddr + ph.p_memsz, PAGE_SIZE as u64);
-        let src = elf.segment_bytes(&ph).expect("/init segment OOB");
-
-        let mut va = seg_start;
-        while va < seg_end {
+    for seg in plan.segments {
+        for (i, page) in seg.pages.into_iter().enumerate() {
+            let va = seg.va_start + (i * PAGE_SIZE) as u64;
             let pa = phys::alloc_page_zeroed_tagged(phys::PageTag::UserAnon)
                 .expect("OOM loading /init");
-            // SAFETY: `pa` is a freshly allocated exclusive 4 KiB RAM page mapped RW via HHDM.
-            let page_dst =
-                unsafe { core::slice::from_raw_parts_mut(phys_to_hhdm(pa) as *mut u8, PAGE_SIZE) };
-
-            let file_start_va = ph.p_vaddr;
-            let file_end_va = ph.p_vaddr + ph.p_filesz;
-            let page_end_va = va + PAGE_SIZE as u64;
-            let copy_start = va.max(file_start_va);
-            let copy_end = page_end_va.min(file_end_va);
-            if copy_end > copy_start {
-                let dst_off = (copy_start - va) as usize;
-                let src_off = (copy_start - file_start_va) as usize;
-                let len = (copy_end - copy_start) as usize;
-                page_dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
-            }
-
-            sched::with_aspace(aspace_id, |p| p.aspace.map_user_page(va, pa, perms))
+            // SAFETY: The newly allocated physical page is exclusively held and mapped in HHDM.
+            unsafe { core::slice::from_raw_parts_mut(phys_to_hhdm(pa) as *mut u8, PAGE_SIZE) }
+                .copy_from_slice(&page);
+            sched::with_aspace(aspace_id, |p| p.aspace.map_user_page(va, pa, seg.perms))
                 .expect("Failed to map /init segment page");
-            va += PAGE_SIZE as u64;
         }
     }
 
     // Map /init 2 MiB demand-zero user stack (RW, NX).
     sched::with_aspace(aspace_id, |asp| {
         asp.aspace.map_anon_user_range(
-            USER_STACK_BOTTOM,
+            layout.stack - (USER_STACK_PAGES * PAGE_SIZE) as u64,
             USER_STACK_PAGES as u64,
             VmPerms::READ | VmPerms::WRITE | VmPerms::USER,
         )
@@ -280,7 +257,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     let initrd_pages = align_up(initrd_size, PAGE_SIZE as u64) / PAGE_SIZE as u64;
     sched::with_aspace(aspace_id, |asp| {
         asp.aspace.map_user_range(
-            INITRD_USER_MAP_VA,
+            layout.config,
             initrd_phys,
             initrd_pages,
             VmPerms::READ | VmPerms::USER,
@@ -338,15 +315,15 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
 
     // x86-64 System V ABI expects `rsp % 16 == 8` on entry to an `extern "C" fn` (as after `call`).
     let init_sp = if cfg!(target_arch = "x86_64") {
-        USER_STACK_TOP - 24
+        layout.stack - 24
     } else {
-        USER_STACK_TOP - 16
+        layout.stack - 16
     };
     let tid = sched::spawn_user_thread(
         aspace_id,
         entry_va,
         init_sp,
-        INITRD_USER_MAP_VA,
+        layout.config,
         0,
     )
     .expect("Failed to spawn /init thread");

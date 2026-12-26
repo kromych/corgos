@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod arch;
 mod boot_user;
+mod random;
 mod cap;
 mod console;
 mod crash;
@@ -111,9 +112,15 @@ pub extern "C" fn ap_kernel_main(cpu_id: u32) -> ! {
 pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     assert!(!boot_info_ptr.is_null(), "Null BootInfo pointer");
     // SAFETY: Caller (`boot_loader`) guarantees `boot_info_ptr` points to a valid `BootInfo` in HHDM.
-    let boot_info = unsafe { *boot_info_ptr };
+    let mut boot_info = unsafe { *boot_info_ptr };
     assert!(boot_info.validate(), "Invalid BootInfo magic/version");
 
+    random::init(core::mem::take(&mut boot_info.boot_seed));
+    // SAFETY: Boot services have transferred this writable HHDM page to the BSP.
+    // Remove the secret from the original handoff before starting other CPUs.
+    unsafe {
+        core::ptr::addr_of_mut!((*boot_info_ptr.cast_mut()).boot_seed).write_volatile([0; 32]);
+    }
     arch::init_bsp_early();
     let console_echo = (boot_info.boot_flags
         & (BOOT_FLAG_CONSOLE_LOG | BOOT_FLAG_GDB_WAIT | BOOT_FLAG_TEST_RESILIENCE))

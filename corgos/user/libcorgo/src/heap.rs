@@ -49,8 +49,8 @@ unsafe impl Send for UserSlab {}
 impl UserSlab {
     const fn new() -> Self {
         Self {
-            next_va: USER_HEAP_BASE,
-            next_mmap_va: USER_MMAP_BASE,
+            next_va: 0,
+            next_mmap_va: 0,
             heads: [null_mut(); SIZE_CLASSES.len()],
             large_free: [(0, 0); LARGE_FREE_CAP],
             large_free_len: 0,
@@ -75,6 +75,9 @@ impl UserSlab {
                 }
                 return va;
             }
+        }
+        if self.next_mmap_va == 0 {
+            self.next_mmap_va = USER_MMAP_BASE + (sys::random_word() & ((256 << 30) - PAGE_SIZE as u64));
         }
         let va = self.next_mmap_va;
         self.next_mmap_va = self.next_mmap_va.saturating_add(total);
@@ -137,6 +140,9 @@ impl UserSlab {
                 }
                 return Some(va);
             }
+        }
+        if self.next_va == 0 {
+            self.next_va = USER_HEAP_BASE + (sys::random_word() & ((16 << 30) - PAGE_SIZE as u64));
         }
         let end = self.next_va.checked_add(bytes)?;
         if end > USER_HEAP_LIMIT {

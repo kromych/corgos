@@ -18,6 +18,9 @@ pub const USER_HEAP_LIMIT: u64 = 0x0000_0008_0000_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_0010_0000_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_7000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+/// Top 16 TiB are reserved for independently selected stack slots. Each
+/// slot has guard pages that even fixed mappings cannot overwrite.
+pub const STACK_STRIDE: u64 = 4 << 20;
 pub const USER_STACK_PAGES: usize = 512; // 2 MiB demand-zero user stack (sized for deep compiler recursion)
 pub const USER_STACK_BOTTOM: u64 = USER_STACK_TOP - (USER_STACK_PAGES as u64 * PAGE_SIZE as u64);
 /// Permanently unmapped 4 KiB overflow guard page strictly below every user stack.
@@ -222,7 +225,11 @@ pub const fn is_user_va(va: u64) -> bool {
 pub const fn is_user_mappable_va(va: u64) -> bool {
     va >= USER_GUARD_END
         && va < USER_STACK_GUARD_UPPER
-        && !(va >= USER_STACK_GUARD_LOWER && va < USER_STACK_BOTTOM)
+        && (va < USER_MMAP_LIMIT || {
+            let within = va % STACK_STRIDE;
+            within >= STACK_STRIDE - (USER_STACK_PAGES as u64 + 1) * PAGE_SIZE as u64
+                && within < STACK_STRIDE - PAGE_SIZE as u64
+        })
 }
 
 #[inline]

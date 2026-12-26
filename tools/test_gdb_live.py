@@ -102,6 +102,7 @@ def verify_arch(arch: str, debug_pt_protect: bool = False) -> None:
     qemu_cmd = [
         f"qemu-system-{arch}",
         "-nodefaults",
+        "-device", "virtio-rng-pci",
         "-machine",
         cfg["machine"],
         "-cpu",

@@ -31,7 +31,7 @@ use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
-use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
+use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime};
 #[cfg(target_arch = "x86_64")]
 use corgos_servers::TbtHotplugCfg;
 use corgos_servers::{
@@ -2280,7 +2280,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             | 4
             | 8
             | (if has_live_rd { 16 } else { 0 }),
-        bar_phys: if has_live_rd { LIVE_RAMDISK_VA } else { 0 },
+        bar_phys: 0 /* supervisor fills the per-instance RAM disk VA */,
         bar_size: live_ramdisk.map_or(0, |rd| rd.len() as u64),
         battery: vfs_battery_cfg,
         ..Default::default()

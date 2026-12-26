@@ -22,20 +22,21 @@ use corgos_abi::crash::{
 use corgos_abi::daemon::{
     DaemonId, DaemonSpec, DaemonState, DaemonSupervisor, SupervisorAction, MAX_DAEMONS,
 };
-use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
+use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
+use corgos_abi::perf::PerfImages;
+use corgos_elf_posix::elf_loader::{native_image, Layout};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
     PosixOp, PosixStat, EACCES, EIO, ENOENT, O_CREAT, O_EXCL, O_RDWR, S_IFDIR, S_IFMT, S_IFREG,
 };
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{
-    align_down, align_up, VmPerms, PAGE_SIZE, USER_STACK_BOTTOM, USER_STACK_PAGES, USER_STACK_TOP,
+    VmPerms, PAGE_SIZE, USER_STACK_PAGES,
 };
 use libcorgo::{heap, sys, uprintln};
 
-use crate::{ServerBootConfig, SERVER_CFG_VA, SLOT_READY_NOTIF};
+use crate::{ServerBootConfig, SLOT_READY_NOTIF};
 
-pub const LIVE_RAMDISK_VA: u64 = 0x0000_0004_0000_0000;
 const CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log";
 const OLD_CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log.1";
 const LOG_BATCH: usize = 4;
@@ -732,48 +733,33 @@ fn spawn_daemon_instance(
     } else {
         EM_AARCH64
     };
-    let elf = Elf64::parse(entry.data, expected_machine).expect("Invalid server ELF64");
+    let layout = Layout::random(sys::random_word);
+    let plan = native_image(entry.data, expected_machine, layout).expect("Invalid server PIE");
+    let layout = layout.aligned(plan.alignment);
     let aspace = sys::cap_create(CapKind::AddressSpace, 0, 0, 0).expect("alloc server aspace");
     let scratch_va = heap::reserve_va_range(PAGE_SIZE as u64);
-
-    for i in 0..elf.phdr_count() {
-        let ph = elf.phdr(i).expect("phdr");
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
-            continue;
-        }
-        let perms = ph.vm_perms(true).expect("server violates W^X");
-        let seg_start = align_down(ph.p_vaddr, PAGE_SIZE as u64);
-        let seg_end = align_up(ph.p_vaddr + ph.p_memsz, PAGE_SIZE as u64);
-        let src = elf.segment_bytes(&ph).expect("seg bytes");
-
-        let mut va = seg_start;
-        while va < seg_end {
-            let (frame, _) = sys::frame_alloc(1).expect("OOM loading server");
-            sys::vm_map(CAP_SELF_ASPACE, frame, scratch_va, VmPerms::READ | VmPerms::WRITE, 1)
-                .expect("map scratch");
-            // SAFETY: `scratch_va` maps freshly allocated `frame` RW for `PAGE_SIZE` bytes exclusively in `init`.
-            let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, PAGE_SIZE) };
-            dst.fill(0);
-
-            let cs = va.max(ph.p_vaddr);
-            let ce = (va + PAGE_SIZE as u64).min(ph.p_vaddr + ph.p_filesz);
-            if ce > cs {
-                let doff = (cs - va) as usize;
-                let soff = (cs - ph.p_vaddr) as usize;
-                dst[doff..doff + (ce - cs) as usize]
-                    .copy_from_slice(&src[soff..soff + (ce - cs) as usize]);
+    let images = PerfImages::main(layout.image, layout.image, plan.image_end());
+    sys::aspace_set_images(aspace, &images).expect("record server image");
+    for seg in plan.segments {
+        let pages = seg.pages.len() as u64;
+        sys::vm_map(aspace, corgos_abi::cap::CAP_NULL, seg.va_start,
+            VmPerms::READ | VmPerms::WRITE, pages).expect("map server segment");
+        for (i, page) in seg.pages.into_iter().enumerate() {
+            if page.iter().any(|&b| b != 0) {
+                sys::vm_write(aspace, seg.va_start + (i * PAGE_SIZE) as u64, &page)
+                    .expect("populate server segment");
             }
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
-            sys::vm_map(aspace, frame, va, perms, 1).expect("map server seg");
-            let _ = sys::cap_delete(frame);
-            va += PAGE_SIZE as u64;
         }
+        sys::vm_protect(aspace, seg.va_start, pages, seg.perms).expect("protect server segment");
     }
-
+    let mut cfg = *cfg;
+    if ramdisk.is_some() {
+        cfg.bar_phys = layout.ramdisk;
+    }
     sys::vm_map(
         aspace,
         corgos_abi::cap::CAP_NULL,
-        USER_STACK_BOTTOM,
+        layout.stack - (USER_STACK_PAGES * PAGE_SIZE) as u64,
         VmPerms::READ | VmPerms::WRITE,
         USER_STACK_PAGES as u64,
     )
@@ -783,9 +769,9 @@ fn spawn_daemon_instance(
     sys::vm_map(CAP_SELF_ASPACE, cfg_frame, scratch_va, VmPerms::READ | VmPerms::WRITE, 1)
         .expect("map cfg scratch");
     // SAFETY: `scratch_va` maps freshly allocated `cfg_frame` RW and is 4 KiB-aligned for `ServerBootConfig`.
-    unsafe { core::ptr::write(scratch_va as *mut ServerBootConfig, *cfg) };
+    unsafe { core::ptr::write(scratch_va as *mut ServerBootConfig, cfg) };
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
-    sys::vm_map(aspace, cfg_frame, SERVER_CFG_VA, VmPerms::READ, 1).expect("map server cfg");
+    sys::vm_map(aspace, cfg_frame, layout.config, VmPerms::READ, 1).expect("map server cfg");
     let _ = sys::cap_delete(cfg_frame);
     heap::release_va_range(scratch_va, PAGE_SIZE as u64);
 
@@ -794,7 +780,7 @@ fn spawn_daemon_instance(
         sys::vm_map(
             aspace,
             0,
-            LIVE_RAMDISK_VA,
+            layout.ramdisk,
             VmPerms::READ | VmPerms::WRITE,
             rd_pages as u64,
         )
@@ -802,7 +788,7 @@ fn spawn_daemon_instance(
         let mut off = 0usize;
         while off < rd.len() {
             let chunk = (rd.len() - off).min(65536);
-            sys::vm_write(aspace, LIVE_RAMDISK_VA + off as u64, &rd[off..off + chunk])
+            sys::vm_write(aspace, layout.ramdisk + off as u64, &rd[off..off + chunk])
                 .expect("populate live ramdisk");
             off += chunk;
         }
@@ -819,15 +805,15 @@ fn spawn_daemon_instance(
     sys::aspace_watch(aspace, watch_notif, watch_badge).expect("watch server aspace");
 
     let srv_sp = if cfg!(target_arch = "x86_64") {
-        USER_STACK_TOP - 24
+        layout.stack - 24
     } else {
-        USER_STACK_TOP - 16
+        layout.stack - 16
     };
     let tid = sys::thread_spawn(
         aspace,
-        elf.header().e_entry,
+        plan.entry_va,
         srv_sp,
-        SERVER_CFG_VA,
+        layout.config,
         cfg.target_cpu,
     )
     .expect("spawn server thread");

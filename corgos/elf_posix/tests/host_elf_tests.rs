@@ -1,5 +1,5 @@
 //! Host unit and integration tests for `corgos_elf_posix`:
-//! - Synthetic static (`ET_EXEC`), PIE (`ET_DYN`), and dynamic (`PT_INTERP`) ELF64 loading
+//! - Synthetic PIE (`ET_DYN`) and dynamic (`PT_INTERP`) ELF64 loading
 //! - W^X rejection of writable+executable ELF64 segments
 //! - System V / Linux initial stack layout (`argc`, `argv`, `envp`, `auxv`, 16-byte SP alignment)
 //! - Dual-arch Linux syscall decoding and `utsname`, `stat`, and `linux_dirent64` serialization
@@ -35,7 +35,8 @@ fn build_synthetic_elf64(
     buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
     buf[56..58].copy_from_slice(&phnum.to_le_bytes());
 
-    let code_off = 512usize;
+    let code_off = 4096usize + (entry as usize % 4096);
+    buf.resize(code_off + code.len(), 0);
     buf[code_off..code_off + code.len()].copy_from_slice(code);
 
     // PHDR 0: PT_LOAD
@@ -138,9 +139,39 @@ fn test_pie_and_dynamic_pt_interp_loading_and_auxv_stack() {
 }
 
 #[test]
+fn test_interpreter_requires_pie_and_contributes_to_alignment() {
+    use corgos_abi::elf64::ElfError;
+    let main = build_synthetic_elf64(
+        ET_DYN, EM_AARCH64, ELFOSABI_LINUX, 0x1000, Some(b"/lib/ld.so\0"), &[0; 4], PF_R | PF_X,
+    );
+    let mut interp = build_synthetic_elf64(
+        ET_EXEC, EM_AARCH64, ELFOSABI_LINUX, 0x1000, None, &[0; 4], PF_R | PF_X,
+    );
+    assert_eq!(
+        plan_elf64_load(&main, Some(&interp), EM_AARCH64).unwrap_err(),
+        ElfError::BadProgramHeader
+    );
+    interp[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    interp[64 + 48..64 + 56].copy_from_slice(&65536u64.to_le_bytes());
+    let plan = plan_elf64_load(&main, Some(&interp), EM_AARCH64).unwrap();
+    assert_eq!(plan.alignment, 65536);
+    let layout = Layout::random(|| u64::MAX).aligned(plan.alignment);
+    assert_eq!(layout.image % 65536, 0);
+    assert_eq!(layout.interp % 65536, 0);
+    assert_eq!(plan.entry_va + layout.slide(plan.entry_va), layout.interp + 0x1000);
+    assert_eq!(
+        plan.program_entry_va + layout.slide(plan.program_entry_va),
+        layout.image + 0x1000
+    );
+}
+
+#[test]
 fn test_wx_elf_segment_rejected() {
-    let bad = build_synthetic_elf64(ET_EXEC, EM_AARCH64, ELFOSABI_LINUX, 0x400000, None, &[0], PF_R | PF_W | PF_X);
-    assert!(plan_elf64_load(&bad, None, EM_AARCH64).is_err());
+    let bad = build_synthetic_elf64(ET_DYN, EM_AARCH64, ELFOSABI_LINUX, 0x400000, None, &[0], PF_R | PF_W | PF_X);
+    assert_eq!(
+        plan_elf64_load(&bad, None, EM_AARCH64).unwrap_err(),
+        corgos_abi::elf64::ElfError::WxSegment
+    );
 }
 
 #[test]

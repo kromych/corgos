@@ -10,7 +10,7 @@
 //! Limitations: signals are mostly stubbed (only fatal termination and `SIGCHLD`
 //! handler tracking for interrupting blocked pipe reads are active); `clone3` and `rseq`
 //! return `-ENOSYS`; `nanosleep` is capped at 60 s via `LinuxDelayReply`; and
-//! `getrandom` uses a non-cryptographic xorshift64 PRNG seeded from the monotonic clock.
+//! `getrandom` uses the boot-seeded kernel RNG.
 
 use crate::posix_state::{
     PendingFutex, PendingWaitPid, PosixProc, PosixState, ThreadMeta, MAX_PROCS,
@@ -156,6 +156,10 @@ pub fn handle_linux_clone(
     child.euid = creds.euid;
     child.egid = creds.egid;
     child.exe_path = exe_path;
+    if let Some(parent) = st.procs.get(&pid) {
+        child.images = parent.images;
+        child.core_files.clone_from(&parent.core_files);
+    }
     child.envp = envp;
     child.umask = umask;
     child.sigchld_handled = sigchld_handled;
@@ -794,13 +798,7 @@ pub fn handle_linux_proc_misc(
         LinuxSyscall::GetRandom => {
             let len = (a1 as usize).min(4096);
             let mut out = vec![0u8; len];
-            let mut x = sys::clock_ns() ^ ((pid as u64) << 32) ^ 0x517C_C1B7_2722_0A95;
-            for b in out.iter_mut() {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                *b = x as u8;
-            }
+            sys::random_bytes(&mut out);
             if sys::vm_write(aspace, a0, &out).is_ok() {
                 Some(len as i64)
             } else {
