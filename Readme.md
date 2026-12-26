@@ -71,7 +71,23 @@ date --set-tz Europe/Berlin
 geoip --set-tz
 ```
 
-Standard text and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `head`, `tail`, `wc`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `fetch`, `cowsay`, and `sysctl`.
+Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
+
+### Included Commands
+
+| Category | Commands |
+| :--- | :--- |
+| Shell and documentation | `sh`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
+| Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
+| Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `dd`, `iso`, `iostat`, `install` |
+| Hardware and firmware | `lspci`, `lsusb`, `acpi`, `efivar`, `dmesg`, `display` |
+| Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
+| Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `ulimit`, `jail` |
+| Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
+| Time and location | `date`, `ntpdate`, `geoip` |
+| Graphics, audio, and games | `desktop`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
+| Packages and self-hosting | `pkgget`, `buildgit` |
+| Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `linux_elf_probe` |
 
 ### Users, Limits, PKI, and Jails
 
@@ -205,7 +221,8 @@ Kernel resources are referenced exclusively through per-address-space capability
 | `30..=38` | `VM_MAP`, `UNMAP`, `PROTECT`, `CLONE`, `DMA_ALLOC`, `FRAME_ALLOC`, `FRAME_PHYS`, `VM_READ`, `VM_WRITE` | Virtual memory, physical frames, and DMA allocation |
 | `40..=49` | `THREAD_SPAWN`, `EXIT`, `YIELD`, `SLEEP_NS`, `SET_AFFINITY`, `SELF`, `SET_TLS`, `SET_REGS`, `FORK`, `PERSONALITY_BIND` | Thread scheduling, fork, and Linux personality traps |
 | `50..=55` | `IRQ_BIND`, `IRQ_ACK`, `MMIO_MAP`, `IOPORT_IN`, `IOPORT_OUT`, `ASPACE_SET_TLS` | Userspace device interrupt and register access |
-| `60..=65` | `PERF_READ`, `SYSINFO`, `CLOCK_NS`, `DEBUG_WRITE`, `SHUTDOWN`, `BOOT_INFO_MAP` | Hardware PMU counters, clocks, ACPI/boot info, power control |
+| `60..=65` | `PERF_READ`, `SYSINFO`, `CLOCK_NS`, `DEBUG_WRITE`, `SHUTDOWN`, `BOOT_INFO_MAP` | Hardware PMU counters, clocks, boot info, power control |
+| `66..=78` | `PERF_PROFILE`, `CLOCK_REALTIME`, `CLOCK_SET`, `JAIL_CONFIG`, `ASPACE_SET_JAIL`, `ASPACE_KILL`, `CONSOLE_LOG`, `ASPACE_WATCH`, `CRASH_LOG`, `ASPACE_INSPECT`, `MEM_STATS`, `ACPI_TABLE`, `EFI_VAR` | Stack profiling, wall clock, jails, log ring, crash store, core inspection, memory accounting, ACPI tables, and UEFI Runtime NVRAM |
 
 ### Daemon Supervision and Driver Model
 
@@ -235,8 +252,8 @@ Supported `log_device` targets include `com1`, `com2`, `fb`, `dbc` (xHCI Debug C
 
 ### Virtual Filesystem Interfaces
 
-`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
+`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, `/proc/acpi` (firmware table inventory), `/proc/efi` (UEFI Runtime NVRAM storage and variable inventory), and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
 
 ### Origin Notes
 
-Early serial port, self-relocation, and page-table routines drew inspiration from [aarch64-lab](https://github.com/kromych/aarch64-lab) and ToyOS.
+Early serial port, self-relocation, and page-table routines drew inspiration from [aarch64-lab](https://github.com/kromych/aarch64-lab) and ToyOS (my never released old OS project).

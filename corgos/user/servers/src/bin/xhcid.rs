@@ -1042,7 +1042,7 @@ impl XhciHost {
     /// hotplug/unplug events wake `xhcid` via hardware IRQ without polling hub ports.
     fn arm_hub_intr(&mut self, hub_idx: usize) {
         let Some((slot_id, dci, mps, buf_slot)) = self.active_hubs.get(hub_idx).and_then(|h| {
-            if h.intr_armed || h.intr_errors >= 3 || h.intr_buf_slot >= MAX_ACTIVE_HUBS {
+            if h.intr_armed || h.intr_errors >= 8 || h.intr_buf_slot >= MAX_ACTIVE_HUBS {
                 return None;
             }
             h.intr_dci.map(|d| (h.slot_id, d, h.intr_mps, h.intr_buf_slot))
@@ -1068,6 +1068,7 @@ impl XhciHost {
     /// `(hub_slot_id, port_change_bitmap)` pairs for hubs that reported status changes.
     fn take_hub_changes(&mut self) -> Vec<(u8, u16)> {
         let mut out = Vec::new();
+        let mut stalled: Vec<(u8, u8)> = Vec::new();
         let mut keep = VecDeque::with_capacity(self.pending.len());
         while let Some(ev) = self.pending.pop_front() {
             if let XhciEvent::Transfer {
@@ -1089,6 +1090,21 @@ impl XhciHost {
                         out.push((slot_id, bitmap));
                     } else {
                         h.intr_errors = h.intr_errors.saturating_add(1);
+                        if h.intr_errors <= 4 {
+                            uprintln!(
+                                "[xhcid] Bus {} hub slot {} dci={} intr error cc={} (count={})",
+                                self.bus_num,
+                                slot_id,
+                                dci,
+                                cc,
+                                h.intr_errors
+                            );
+                        }
+                        if cc == CC_STALL {
+                            stalled.push((slot_id, dci));
+                        }
+                        // Return `(slot_id, 0)` so callers re-arm the hub interrupt endpoint.
+                        out.push((slot_id, 0));
                     }
                     continue;
                 }
@@ -1096,6 +1112,13 @@ impl XhciHost {
             keep.push_back(ev);
         }
         self.pending = keep;
+        for (slot_id, dci) in stalled {
+            let rc_pa = self.hc.submit_reset_endpoint(slot_id, dci);
+            let _ = self.wait_cmd(rc_pa, 200);
+            if let Ok(dq_pa) = self.hc.submit_set_tr_deq(slot_id, dci) {
+                let _ = self.wait_cmd(dq_pa, 200);
+            }
+        }
         out
     }
 
@@ -2352,11 +2375,19 @@ fn enumerate_device_tree(
         return true;
     };
     let mut empty = [];
-    let _ = host.control_xfer(
+    if let Err(e) = host.control_xfer(
         slot_id,
         UsbSetupPacket::set_configuration(cfg.config_value),
         &mut empty,
-    );
+    ) {
+        uprintln!(
+            "[xhcid] Bus {} port {} slot {}: SET_CONFIGURATION({}) failed (err={e})",
+            host.bus_num,
+            port_path,
+            slot_id,
+            cfg.config_value
+        );
+    }
 
     if let Some(hub_match) = classify_usb_hub(&dev_desc, &cfg) {
         if topo.hub_depth < MAX_USB_HUB_DEPTH {
@@ -2502,6 +2533,12 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
         return;
     };
     if !matches!(host.wait_cmd(cfg_pa, 1000), Ok((_, CC_SUCCESS))) {
+        uprintln!(
+            "[xhcid] Bus {} port {} slot {}: HID Configure Endpoint failed",
+            host.bus_num,
+            port_path,
+            slot_id
+        );
         for &(_, b, _, _, _, _) in &bound_meta {
             host.free_hid_buf_slot(b);
         }
@@ -2903,6 +2940,12 @@ fn scan_host_ports(
         let ss_stuck = pls == PORTSC_PLS_INACTIVE || pls == PORTSC_PLS_COMPLIANCE;
         if (psc & PORTSC_CCS) == 0 && !ss_stuck {
             if host.root_port_done[port as usize] {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: hotplug disconnect (psc={:#010x})",
+                    host.bus_num,
+                    port,
+                    psc
+                );
                 host.root_port_done[port as usize] = false;
                 let prefix = format!("{port}");
                 host.purge_port_prefix(&prefix, msc_devs, nic_pool);
@@ -2915,11 +2958,25 @@ fn scan_host_ports(
             || (psc & PORTSC_PED) == 0
             || ss_stuck;
         if host.root_port_done[port as usize] && port_changed {
+            uprintln!(
+                "[xhcid] Bus {} port {}: hotplug port bounce/reset (psc={:#010x})",
+                host.bus_num,
+                port,
+                psc
+            );
             host.root_port_done[port as usize] = false;
             let prefix = format!("{port}");
             host.purge_port_prefix(&prefix, msc_devs, nic_pool);
         }
         if !host.root_port_done[port as usize] {
+            if is_hotplug {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: hotplug connect detected (psc={:#010x})",
+                    host.bus_num,
+                    port,
+                    psc
+                );
+            }
             let speed_hint = host.hc.port_speed(port);
             connected_ports.push((port, speed_hint));
         } else if (psc & (PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_PR)) != 0 {
