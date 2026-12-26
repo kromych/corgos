@@ -44,7 +44,7 @@ use corgos_usb::descriptors::{
 use corgos_usb::hid::{
     classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse,
     hid_get_report_descriptor, hid_set_idle, hid_set_protocol, hid_set_report, HidKbdState,
-    HidKind, UsbHidMatch,
+    HidKind, HidMouseLayout, UsbHidMatch,
 };
 use corgos_usb::hub::{
     classify_usb_hub, hub_clear_port_feature, hub_get_descriptor, hub_get_port_status,
@@ -67,9 +67,11 @@ use corgos_usb::usb_net::{
 };
 use corgos_usb::xhci::RawMmio;
 use corgos_usb::xhci_hcd::{
-    DmaArena, DmaSlice, SlotTopology, XhciController, XhciEpConfig, XhciEvent, CC_SHORT_PACKET,
-    CC_STALL, CC_SUCCESS, EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT, EP_TYPE_INTR_IN, PORTSC_CCS,
-    PORTSC_CSC, PORTSC_PED, PORTSC_PR,
+    DmaArena, DmaSlice, SlotTopology, XhciController, XhciEpConfig, XhciEvent, CC_CMD_ABORTED,
+    CC_CMD_RING_STOPPED, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT,
+    EP_TYPE_INTR_IN, PORTSC_CCS, PORTSC_CSC, PORTSC_PEC, PORTSC_PED, PORTSC_PLS_COMPLIANCE,
+    PORTSC_PLS_INACTIVE, PORTSC_PLS_MASK, PORTSC_PLS_POLLING, PORTSC_PLS_SHIFT, PORTSC_PR,
+    PORTSC_WRC, USBSTS_HCE, USBSTS_HCH, USBSTS_HSE,
 };
 use libcorgo::{heap, sys, uprintln};
 
@@ -162,6 +164,7 @@ struct UsbNicRuntime {
 struct UsbMscRuntime {
     host_idx: usize,
     slot_id: u8,
+    iface_num: u8,
     port_path: String,
     ep_in_addr: u8,
     ep_out_addr: u8,
@@ -193,6 +196,7 @@ struct ActiveHid {
     slot_id: u8,
     port_path: String,
     kind: HidKind,
+    mouse_layout: Option<HidMouseLayout>,
     dci: u8,
     mps: u16,
     buf_slot: usize,
@@ -645,6 +649,8 @@ impl XhciHost {
     }
 
     /// Block in `SYS_EVENT_WAIT` until a Command Completion event matching `cmd_pa` arrives.
+    /// On timeout, issues `CRCR.CA` (xHCI 1.2 §4.6.1.2) and drains `CC_CMD_RING_STOPPED`
+    /// so a hung `Address Device` cannot wedge the Command Ring for subsequent hotplug commands.
     fn wait_cmd(&mut self, cmd_pa: u64, timeout_ms: u64) -> Result<(u8, u8), i32> {
         let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
         loop {
@@ -665,6 +671,49 @@ impl XhciHost {
             }
             let now = sys::clock_ns();
             if now >= deadline {
+                // Abort the stalled command on the Command Ring so subsequent commands proceed.
+                self.hc.abort_command_ring();
+                let abort_deadline = sys::clock_ns().saturating_add(250_000_000);
+                let mut late_res: Option<(u8, u8)> = None;
+                let mut ring_stopped = false;
+                while sys::clock_ns() < abort_deadline && !ring_stopped {
+                    self.drain_irq();
+                    let mut keep = VecDeque::with_capacity(self.pending.len());
+                    while let Some(ev) = self.pending.pop_front() {
+                        if let XhciEvent::CmdComplete {
+                            cmd_trb_pa,
+                            slot_id,
+                            cc,
+                        } = ev
+                        {
+                            if cc == CC_CMD_RING_STOPPED {
+                                ring_stopped = true;
+                                continue;
+                            }
+                            if cmd_trb_pa == cmd_pa {
+                                if cc != CC_CMD_ABORTED {
+                                    late_res = Some((slot_id, cc));
+                                }
+                                continue;
+                            }
+                        }
+                        keep.push_back(ev);
+                    }
+                    self.pending = keep;
+                    if ring_stopped {
+                        break;
+                    }
+                    let mut wi = [EventWaitItem {
+                        cap: self.irq_notif,
+                        kind: 0,
+                        user_data: 1,
+                        triggered_badge: 0,
+                    }];
+                    let _ = sys::event_wait(&mut wi, 20_000_000);
+                }
+                if let Some(ok) = late_res {
+                    return Ok(ok);
+                }
                 return Err(-110); // ETIMEDOUT
             }
             let rem = (deadline - now).min(50_000_000);
@@ -1124,9 +1173,14 @@ impl XhciHost {
                             events.clear();
                             match h.kind {
                                 HidKind::Keyboard => h.kbd.feed_report(report, &mut events),
-                                HidKind::Mouse => decode_hid_mouse_report(report, &mut events),
-                                HidKind::ReportIdMouse => {
-                                    decode_hid_report_id_mouse(report, &mut events)
+                                HidKind::Mouse | HidKind::ReportIdMouse => {
+                                    if let Some(layout) = h.mouse_layout {
+                                        layout.decode(report, &mut events);
+                                    } else if h.kind == HidKind::Mouse {
+                                        decode_hid_mouse_report(report, &mut events);
+                                    } else {
+                                        decode_hid_report_id_mouse(report, &mut events);
+                                    }
                                 }
                             }
                             for &ie in &events {
@@ -1211,10 +1265,10 @@ impl XhciHost {
                     && p.starts_with(prefix)
                     && p.as_bytes()[prefix.len()] == b'.')
         };
-        let mut dead_slots = Vec::new();
+        let mut dead_slots: Vec<(usize, u8)> = Vec::new();
         self.devices.retain(|d| {
             if matches_prefix(&d.port_path) {
-                dead_slots.push(d.slot_id);
+                dead_slots.push((d.port_path.len(), d.slot_id));
                 false
             } else {
                 true
@@ -1273,12 +1327,14 @@ impl XhciHost {
             n.ring.set_link_up(false);
             let _ = sys::notify_signal(n.rx_notif, 1);
             nic_pool.release(n.channel);
-            if !dead_slots.contains(&n.slot_id) {
-                dead_slots.push(n.slot_id);
+            if !dead_slots.iter().any(|&(_, s)| s == n.slot_id) {
+                dead_slots.push((n.port_path.len(), n.slot_id));
             }
         }
+        // Per xHCI 1.2 §4.6.4, disable downstream child slots before their parent hub slot.
+        dead_slots.sort_by_key(|a| core::cmp::Reverse(a.0));
         let slot_count = dead_slots.len();
-        for s in dead_slots {
+        for (_, s) in dead_slots {
             self.disable_slot(s);
         }
         // Release NIC RX/TX/INTR DMA pages only after `Disable Slot` completed on the controller.
@@ -1311,6 +1367,7 @@ impl XhciHost {
 struct XhciMscTransport<'a> {
     host: &'a mut XhciHost,
     slot_id: u8,
+    iface_num: u8,
     ep_in_addr: u8,
     ep_out_addr: u8,
     ep_in_dci: u8,
@@ -1403,6 +1460,23 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
         Ok(())
     }
 
+    fn bot_reset(&mut self) -> Result<(), i32> {
+        let mut empty = [];
+        let _ = self.host.control_xfer(
+            self.slot_id,
+            UsbSetupPacket::msc_bulk_only_reset(self.iface_num),
+            &mut empty,
+        );
+        self.host.sleep_and_drain(25);
+        let _ = self.clear_halt(true);
+        let _ = self.clear_halt(false);
+        Ok(())
+    }
+
+    fn delay_ms(&mut self, ms: u64) {
+        self.host.sleep_and_drain(ms);
+    }
+
     fn execute_bot_xfer(
         &mut self,
         cbw: &[u8; 31],
@@ -1416,8 +1490,11 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
         } else {
             data_out.map_or(0, |d| d.len())
         };
-        // Pipelined fast path for single-buffer SCSI READ(10)/WRITE(10) transfers <= MAX_BLK_BYTES.
-        if data_len > 0 && data_len <= MAX_BLK_BYTES {
+        // Pipelined fast path for sector-sized SCSI READ/WRITE transfers (`512..=MAX_BLK_BYTES`).
+        // Sub-sector control commands (`INQUIRY`, `REQUEST SENSE`, `READ CAPACITY`) use the
+        // strictly sequential CBW -> Data -> CSW path below to avoid full-duplex SuperSpeed+
+        // CBW/IN races on USB-to-NVMe bridges (such as Realtek RTL9210).
+        if (512..=MAX_BLK_BYTES).contains(&data_len) {
             let cbw_va = self.host.cbw_csw_buf.va as *mut u8;
             let cbw_pa = self.host.cbw_csw_buf.pa;
             let csw_va = (self.host.cbw_csw_buf.va + 64) as *const u8;
@@ -1600,6 +1677,21 @@ fn bind_usb_msc(
     port_path: String,
     m: UsbMscMatch,
 ) -> Option<UsbMscRuntime> {
+    let mut empty = [];
+    // Explicitly select the BOT alternate setting (e.g., alt 0 on dual BOT/UAS bridges
+    // such as Realtek RTL9210 `0bda:9210`) so data toggles and protocol state start reset.
+    let _ = host.control_xfer(
+        slot_id,
+        UsbSetupPacket::set_interface(m.iface_num, m.alt_setting),
+        &mut empty,
+    );
+    let mut max_lun = [0u8; 1];
+    let _ = host.control_xfer(
+        slot_id,
+        UsbSetupPacket::msc_get_max_lun(m.iface_num),
+        &mut max_lun,
+    );
+
     let eps = [
         XhciEpConfig {
             dci: m.ep_in_dci,
@@ -1616,26 +1708,86 @@ fn bind_usb_msc(
             interval: 0,
         },
     ];
-    let cfg_pa = host
+    let cfg_pa = match host
         .hc
         .submit_configure_endpoints(slot_id, &eps, &mut host.arena)
-        .ok()?;
-    let (_, cc) = host.wait_cmd(cfg_pa, 1000).ok()?;
-    if cc != CC_SUCCESS {
-        return None;
+    {
+        Ok(pa) => pa,
+        Err(e) => {
+            uprintln!(
+                "[xhcid] Bus {} port {} slot {}: MSC submit_configure_endpoints err={}",
+                host.bus_num,
+                port_path,
+                slot_id,
+                e
+            );
+            return None;
+        }
+    };
+    match host.wait_cmd(cfg_pa, 1000) {
+        Ok((_, CC_SUCCESS)) => {}
+        Ok((_, cc)) => {
+            uprintln!(
+                "[xhcid] Bus {} port {} slot {}: MSC Configure Endpoint failed (cc={}, in={:#x}/mps={}/b={}, out={:#x}/mps={}/b={})",
+                host.bus_num,
+                port_path,
+                slot_id,
+                cc,
+                m.ep_in_addr,
+                m.ep_in_mps,
+                m.ep_in_burst,
+                m.ep_out_addr,
+                m.ep_out_mps,
+                m.ep_out_burst
+            );
+            return None;
+        }
+        Err(e) => {
+            uprintln!(
+                "[xhcid] Bus {} port {} slot {}: MSC Configure Endpoint timeout/err={}",
+                host.bus_num,
+                port_path,
+                slot_id,
+                e
+            );
+            return None;
+        }
     }
 
     let bus_num = host.bus_num;
     let transport = XhciMscTransport {
         host,
         slot_id,
+        iface_num: m.iface_num,
         ep_in_addr: m.ep_in_addr,
         ep_out_addr: m.ep_out_addr,
         ep_in_dci: m.ep_in_dci,
         ep_out_dci: m.ep_out_dci,
     };
     let mut disk = UsbScsiDisk::new(transport);
-    if disk.init().is_err() || disk.sector_count == 0 {
+    if let Err(e) = disk.init() {
+        uprintln!(
+            "[xhcid] Bus {} port {} slot {}: USB Mass Storage SCSI init failed (err={}, iface={} alt={} in={:#x}/{} out={:#x}/{})",
+            bus_num,
+            port_path,
+            slot_id,
+            e,
+            m.iface_num,
+            m.alt_setting,
+            m.ep_in_addr,
+            m.ep_in_mps,
+            m.ep_out_addr,
+            m.ep_out_mps
+        );
+        return None;
+    }
+    if disk.sector_count == 0 {
+        uprintln!(
+            "[xhcid] Bus {} port {} slot {}: USB Mass Storage reported 0 sectors (no media)",
+            bus_num,
+            port_path,
+            slot_id
+        );
         return None;
     }
     uprintln!(
@@ -1653,6 +1805,7 @@ fn bind_usb_msc(
     Some(UsbMscRuntime {
         host_idx,
         slot_id,
+        iface_num: m.iface_num,
         port_path,
         ep_in_addr: m.ep_in_addr,
         ep_out_addr: m.ep_out_addr,
@@ -1939,59 +2092,121 @@ fn bind_usb_nic(
 
 /// Enumerate one USB device at `topo` (root port or downstream hub port), binding
 /// external USB 2.0/3.2 hubs recursively (up to tier 5), Mass Storage SCSI, or USB NICs.
+/// Returns `true` if `Address Device` and `GET_DESCRIPTOR(DEVICE)` succeeded.
 fn enumerate_device_tree(
     host: &mut XhciHost,
     host_idx: usize,
     topo: SlotTopology,
+    use_old_scheme: bool,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
     nic_pool: &mut UsbNicPool,
-) {
+) -> bool {
     let en_pa = host.hc.submit_enable_slot();
-    let Ok((slot_id, CC_SUCCESS)) = host.wait_cmd(en_pa, 500) else {
-        return;
+    let Ok((slot_id, CC_SUCCESS)) = host.wait_cmd(en_pa, 1000) else {
+        return false;
     };
     if slot_id == 0 {
-        return;
+        return false;
     }
-    let Ok(addr_pa) = host
-        .hc
-        .submit_address_device_topo(slot_id, topo, &mut host.arena)
-    else {
-        host.disable_slot(slot_id);
-        return;
-    };
-    match host.wait_cmd(addr_pa, 1000) {
-        Ok((_, CC_SUCCESS)) => {}
-        Ok((_, cc)) => {
-            uprintln!(
-                "[xhcid] Bus {} port {}: Address Device failed (slot={}, speed={}, route={:#x}, cc={})",
-                host.bus_num,
-                topo.port_path_string(),
-                slot_id,
-                topo.speed,
-                topo.route_string,
-                cc
-            );
+
+    let mut dev_raw = [0u8; 18];
+    let old_scheme = use_old_scheme && (topo.speed == 1 || topo.speed == 2);
+    if old_scheme {
+        // Linux "old scheme" fallback for USB 1.1/2.0 devices that require an 8-byte
+        // `GET_DESCRIPTOR(DEVICE)` in Default state (`BSR=1`) before `SET_ADDRESS` (`BSR=0`).
+        let Ok(bsr_pa) = host
+            .hc
+            .submit_address_device_topo_ex(slot_id, topo, true, &mut host.arena)
+        else {
             host.disable_slot(slot_id);
-            return;
+            return false;
+        };
+        if !matches!(host.wait_cmd(bsr_pa, 2500), Ok((_, CC_SUCCESS))) {
+            host.disable_slot(slot_id);
+            return false;
         }
-        Err(e) => {
-            uprintln!(
-                "[xhcid] Bus {} port {}: Address Device timeout/err={} (slot={})",
-                host.bus_num,
-                topo.port_path_string(),
-                e,
-                slot_id
-            );
+        host.sleep_and_drain(15);
+        if host
+            .control_xfer(slot_id, UsbSetupPacket::get_device_desc(8), &mut dev_raw[..8])
+            .is_ok()
+            && topo.speed == 1
+            && dev_raw[7] > 8
+        {
+            if let Ok(ev_pa) = host.hc.submit_evaluate_ep0_mps(slot_id, dev_raw[7] as u16) {
+                let _ = host.wait_cmd(ev_pa, 500);
+            }
+        }
+        let Ok(addr_pa) = host.hc.submit_address_device_assign(slot_id) else {
             host.disable_slot(slot_id);
-            return;
+            return false;
+        };
+        match host.wait_cmd(addr_pa, 2500) {
+            Ok((_, CC_SUCCESS)) => {}
+            Ok((_, cc)) => {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: Address Device (old-scheme) failed (slot={}, speed={}, route={:#x}, cc={})",
+                    host.bus_num,
+                    topo.port_path_string(),
+                    slot_id,
+                    topo.speed,
+                    topo.route_string,
+                    cc
+                );
+                host.disable_slot(slot_id);
+                return false;
+            }
+            Err(e) => {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: Address Device (old-scheme) timeout/err={} (slot={})",
+                    host.bus_num,
+                    topo.port_path_string(),
+                    e,
+                    slot_id
+                );
+                host.disable_slot(slot_id);
+                return false;
+            }
+        }
+    } else {
+        let Ok(addr_pa) = host
+            .hc
+            .submit_address_device_topo(slot_id, topo, &mut host.arena)
+        else {
+            host.disable_slot(slot_id);
+            return false;
+        };
+        match host.wait_cmd(addr_pa, 2500) {
+            Ok((_, CC_SUCCESS)) => {}
+            Ok((_, cc)) => {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: Address Device failed (slot={}, speed={}, route={:#x}, cc={})",
+                    host.bus_num,
+                    topo.port_path_string(),
+                    slot_id,
+                    topo.speed,
+                    topo.route_string,
+                    cc
+                );
+                host.disable_slot(slot_id);
+                return false;
+            }
+            Err(e) => {
+                uprintln!(
+                    "[xhcid] Bus {} port {}: Address Device timeout/err={} (slot={})",
+                    host.bus_num,
+                    topo.port_path_string(),
+                    e,
+                    slot_id
+                );
+                host.disable_slot(slot_id);
+                return false;
+            }
         }
     }
     // USB 2.0 §9.2.6.3 SetAddress recovery delay before first descriptor read.
-    host.sleep_and_drain(10);
+    host.sleep_and_drain(15);
 
-    let mut dev_raw = [0u8; 18];
-    if topo.speed == 1 {
+    if !old_scheme && topo.speed == 1 {
         // Full-Speed devices may advertise EP0 MPS 8/16/32/64; probe first 8 bytes before full read.
         if host
             .control_xfer(slot_id, UsbSetupPacket::get_device_desc(8), &mut dev_raw[..8])
@@ -2003,7 +2218,7 @@ fn enumerate_device_tree(
                 .is_err()
             {
                 host.disable_slot(slot_id);
-                return;
+                return false;
             }
         }
         if dev_raw[7] > 8 {
@@ -2028,12 +2243,12 @@ fn enumerate_device_tree(
                 slot_id
             );
             host.disable_slot(slot_id);
-            return;
+            return false;
         }
     }
     let Some(dev_desc) = UsbDeviceDescriptor::from_bytes(&dev_raw) else {
         host.disable_slot(slot_id);
-        return;
+        return false;
     };
 
     let num_cfgs = dev_desc.b_num_configurations.clamp(1, 4);
@@ -2134,7 +2349,7 @@ fn enumerate_device_tree(
     );
 
     let Some(cfg) = parsed_cfg else {
-        return;
+        return true;
     };
     let mut empty = [];
     let _ = host.control_xfer(
@@ -2155,7 +2370,7 @@ fn enumerate_device_tree(
                 nic_pool,
             );
         }
-        return;
+        return true;
     }
 
     if let Some(msc_match) = classify_usb_msc(&cfg) {
@@ -2184,28 +2399,29 @@ fn enumerate_device_tree(
     if !hid_matches.is_empty() {
         bind_usb_hids(host, slot_id, &port_path, &hid_matches);
     }
+    true
 }
 
 fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[UsbHidMatch]) {
     let mut eps = Vec::new();
-    let mut buf_slots = Vec::new();
-    let mut rdesc_got = Vec::new();
-    let is_composite = matches.len() > 1;
-    for m in matches {
-        let Some(bslot) = host.alloc_hid_buf_slot() else {
-            break;
-        };
+    let mut bound_meta: Vec<(UsbHidMatch, usize, usize, String, Option<HidMouseLayout>, bool)> =
+        Vec::new();
+    for &m in matches {
         let mut empty = [];
-        // Match Linux `usbhid_parse` + `usbhid_start`:
+        // Match Linux `usbhid_parse` (`drivers/hid/usbhid/hid-core.c`):
         // 1. `SET_IDLE(0)` (stall errors are ignored and recovered on EP0).
-        let _ = host.control_xfer(slot_id, hid_set_idle(m.iface_num, 0), &mut empty);
+        let idle_ok = host
+            .control_xfer(slot_id, hid_set_idle(m.iface_num, 0), &mut empty)
+            .is_ok();
         // 2. Read the HID Report Descriptor (`0x22`) when advertised by the HID class descriptor.
         // Composite USB 1.1 keyboard/touchpad controllers (e.g. GPD MicroPC `6080:8061`) gate
-        // Interrupt IN reporting until their report descriptors are retrieved.
+        // Interrupt IN reporting until their report descriptors are retrieved, and high-DPI
+        // mice need descriptor parsing so 12/16-bit X/Y bytes are never misdecoded as wheel ticks.
         let mut got_rdesc = 0usize;
+        let mut rdesc_buf = Vec::new();
         if m.report_desc_len > 0 {
             let req_len = m.report_desc_len.min(1024);
-            let mut rdesc_buf = vec![0u8; req_len as usize];
+            rdesc_buf.resize(req_len as usize, 0);
             match host.control_xfer(
                 slot_id,
                 hid_get_report_descriptor(m.iface_num, req_len),
@@ -2224,15 +2440,45 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
                 }
             }
         }
-        // 3. Explicitly select Report Protocol (`1`) on composite Boot-subclass interfaces
-        // (leaving UEFI BIOS Boot Protocol behind, matching Linux `usbhid_start`), and Boot
-        // Protocol (`0`) on standalone Boot-subclass HID devices.
-        if m.is_boot_subclass {
-            let _ = host.control_xfer(
-                slot_id,
-                hid_set_protocol(m.iface_num, !is_composite),
-                &mut empty,
-            );
+        let parsed_mouse =
+            if matches!(m.kind, HidKind::Mouse | HidKind::ReportIdMouse) && got_rdesc > 0 {
+                HidMouseLayout::parse_report_desc(&rdesc_buf[..got_rdesc])
+            } else {
+                None
+            };
+        // Skip non-boot composite interfaces whose report descriptor has no pointer/mouse axes
+        // (e.g. consumer-control/multimedia key interfaces on gaming keyboards).
+        if m.kind == HidKind::ReportIdMouse && got_rdesc > 0 && parsed_mouse.is_none() {
+            continue;
+        }
+        // Per USB 2.0 §9.4.7 and Linux `usbhid`, `SET_CONFIGURATION` already places every HID
+        // interface in Report Protocol; sending `SET_PROTOCOL` to Sino Wealth 8051 keyboard
+        // MCUs (such as GPD MicroPC `6080:8061` iface 0) suppresses Interrupt IN reports.
+        // Only issue `SET_PROTOCOL(0)` when a Boot Mouse has no parseable report descriptor.
+        let mouse_layout = match m.kind {
+            HidKind::Keyboard => None,
+            HidKind::Mouse => {
+                if let Some(layout) = parsed_mouse {
+                    Some(layout)
+                } else {
+                    if m.is_boot_subclass {
+                        let _ = host.control_xfer(
+                            slot_id,
+                            hid_set_protocol(m.iface_num, true),
+                            &mut empty,
+                        );
+                    }
+                    Some(HidMouseLayout::boot_mouse_3b())
+                }
+            }
+            HidKind::ReportIdMouse => parsed_mouse,
+        };
+        let Some(bslot) = host.alloc_hid_buf_slot() else {
+            break;
+        };
+        let mut rdesc_hex = String::new();
+        for &b in rdesc_buf.iter().take(got_rdesc.min(16)) {
+            rdesc_hex.push_str(&format!("{b:02x}"));
         }
         eps.push(XhciEpConfig {
             dci: m.ep_in_dci,
@@ -2241,8 +2487,7 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
             max_burst: 0,
             interval: m.ep_in_interval,
         });
-        buf_slots.push(bslot);
-        rdesc_got.push(got_rdesc);
+        bound_meta.push((m, bslot, got_rdesc, rdesc_hex, mouse_layout, idle_ok));
     }
     if eps.is_empty() {
         return;
@@ -2251,23 +2496,32 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
         .hc
         .submit_configure_endpoints(slot_id, &eps, &mut host.arena)
     else {
-        for b in buf_slots {
+        for &(_, b, _, _, _, _) in &bound_meta {
             host.free_hid_buf_slot(b);
         }
         return;
     };
     if !matches!(host.wait_cmd(cfg_pa, 1000), Ok((_, CC_SUCCESS))) {
-        for b in buf_slots {
+        for &(_, b, _, _, _, _) in &bound_meta {
             host.free_hid_buf_slot(b);
         }
         return;
     }
-    for ((m, buf_slot), rdesc_len) in matches.iter().zip(buf_slots).zip(rdesc_got) {
+    for (m, buf_slot, rdesc_len, rdesc_hex, mouse_layout, idle_ok) in bound_meta {
+        let mut led_ok = false;
+        if m.kind == HidKind::Keyboard {
+            // Initialize keyboard LEDs `[0x00]` before arming Interrupt IN.
+            let mut led = [0u8; 1];
+            led_ok = host
+                .control_xfer(slot_id, hid_set_report(m.iface_num, 2, 0, 1), &mut led)
+                .is_ok();
+        }
         let idx = host.active_hids.len();
         host.active_hids.push(ActiveHid {
             slot_id,
             port_path: String::from(port_path),
             kind: m.kind,
+            mouse_layout,
             dci: m.ep_in_dci,
             mps: m.ep_in_mps,
             buf_slot,
@@ -2277,29 +2531,48 @@ fn bind_usb_hids(host: &mut XhciHost, slot_id: u8, port_path: &str, matches: &[U
             kbd: HidKbdState::new(),
         });
         host.arm_hid_intr(idx);
-        if m.kind == HidKind::Keyboard {
-            // Send 1-byte LED Output report `[0x00]` (Num/Caps/Scroll off) to activate key-matrix
-            // scanning on USB 1.1 keyboard controllers that wait for initial host LED state.
-            let mut led = [0u8; 1];
-            let _ = host.control_xfer(slot_id, hid_set_report(m.iface_num, 2, 0, 1), &mut led);
-        }
         let ep_st = host.hc.endpoint_state(slot_id, m.ep_in_dci);
         let kind_str = match m.kind {
             HidKind::Keyboard => "Keyboard",
             HidKind::Mouse | HidKind::ReportIdMouse => "Mouse",
         };
-        uprintln!(
-            "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={}, rdesc={}B, ep_st={})",
-            host.bus_num,
-            port_path,
-            slot_id,
-            kind_str,
-            m.iface_num,
-            m.ep_in_addr,
-            m.ep_in_dci,
-            rdesc_len,
-            ep_st
-        );
+        if let Some(ml) = mouse_layout {
+            uprintln!(
+                "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={}, rdesc={}B [{}], ep_st={}, rid={:?}, xy={}b@{}b/{}b@{}b, whl={:?})",
+                host.bus_num,
+                port_path,
+                slot_id,
+                kind_str,
+                m.iface_num,
+                m.ep_in_addr,
+                m.ep_in_dci,
+                rdesc_len,
+                rdesc_hex,
+                ep_st,
+                ml.report_id,
+                ml.x.bit_size,
+                ml.x.bit_offset,
+                ml.y.bit_size,
+                ml.y.bit_offset,
+                ml.wheel.map(|w| (w.bit_offset, w.bit_size))
+            );
+        } else {
+            uprintln!(
+                "[xhcid] Bus {} port {} slot {}: USB HID {} bound (iface={}, ep={:#x}, dci={}, rdesc={}B [{}], ep_st={}, idle_ok={}, led_ok={})",
+                host.bus_num,
+                port_path,
+                slot_id,
+                kind_str,
+                m.iface_num,
+                m.ep_in_addr,
+                m.ep_in_dci,
+                rdesc_len,
+                rdesc_hex,
+                ep_st,
+                idle_ok,
+                led_ok
+            );
+        }
     }
 }
 
@@ -2507,83 +2780,128 @@ fn scan_hub_ports(
             host.clear_hub_port_changes(hub_slot, p, is_ss, st0.change);
         }
 
+        // USB 2.0 §7.1.7.3 attach debounce (`T_ATTDB >= 100 ms`) on runtime downstream hotplug.
+        if port_mask != 0xFFFF {
+            host.sleep_and_drain(100);
+            if let Some(st_db) = host.get_hub_port_status(hub_slot, p) {
+                if !st_db.connected() && !(is_ss && st_db.ss_needs_warm_reset()) {
+                    if st_db.change != 0 {
+                        host.clear_hub_port_changes(hub_slot, p, is_ss, st_db.change);
+                    }
+                    continue;
+                }
+                if st_db.change != 0 {
+                    host.clear_hub_port_changes(hub_slot, p, is_ss, st_db.change);
+                }
+            }
+        }
+
         // Mark port attempted so a stubborn/companion port cannot loop resets on future events.
         if let Some(h) = host.active_hubs.get_mut(hub_idx) {
             h.port_done[p as usize] = true;
         }
 
-        // USB 2.0 ports always require PORT_RESET before addressing; USB 3.0 ports warm-reset
-        // if not enabled or stuck in U3 / SS.Inactive / Compliance Mode.
-        if !is_ss || !st0.enabled() || ss_recover {
-            let mut empty = [];
-            let feat = if is_ss {
-                HUB_PORT_FEAT_BH_RESET
-            } else {
-                HUB_PORT_FEAT_RESET
-            };
-            if host
-                .control_xfer(hub_slot, hub_set_port_feature(p, feat), &mut empty)
-                .is_err()
-            {
-                continue;
-            }
-            // Match Linux HUB_RESET_TIMEOUT (800 ms) so SuperSpeed devices (e.g. RTL8153)
-            // complete warm-reset MCU re-init and U0 link training before enumeration.
-            let timeout_ns = if is_ss { 800_000_000 } else { 300_000_000 };
-            let deadline = sys::clock_ns().saturating_add(timeout_ns);
-            while sys::clock_ns() < deadline {
-                host.sleep_and_drain(15);
-                if let Some(st) = host.get_hub_port_status(hub_slot, p) {
-                    let done = !st.in_reset()
-                        && (!is_ss || !st.ss_link_training())
-                        && (st.enabled()
-                            || st.reset_changed()
-                            || (is_ss && (st.change & PORT_CHANGE_BH_RESET) != 0));
-                    if done {
-                        if st.change != 0 {
-                            host.clear_hub_port_changes(hub_slot, p, is_ss, st.change);
+        // Retry downstream port reset + Address Device up to 2 attempts (attempt 2 uses
+        // the USB 1.1/2.0 old-scheme `BSR=1 -> GET_DESCRIPTOR(8) -> BSR=0` sequence).
+        for attempt in 0..2u8 {
+            let need_reset = attempt > 0 || !is_ss || !st0.enabled() || ss_recover;
+            if need_reset {
+                let mut empty = [];
+                let feat = if is_ss {
+                    HUB_PORT_FEAT_BH_RESET
+                } else {
+                    HUB_PORT_FEAT_RESET
+                };
+                if host
+                    .control_xfer(hub_slot, hub_set_port_feature(p, feat), &mut empty)
+                    .is_err()
+                {
+                    break;
+                }
+                // Match Linux HUB_RESET_TIMEOUT (800 ms) so SuperSpeed devices (e.g. RTL8153)
+                // complete warm-reset MCU re-init and U0 link training before enumeration.
+                let timeout_ns = if is_ss { 800_000_000 } else { 300_000_000 };
+                let deadline = sys::clock_ns().saturating_add(timeout_ns);
+                while sys::clock_ns() < deadline {
+                    host.sleep_and_drain(15);
+                    if let Some(st) = host.get_hub_port_status(hub_slot, p) {
+                        let done = !st.in_reset()
+                            && (!is_ss || !st.ss_link_training())
+                            && (st.enabled()
+                                || st.reset_changed()
+                                || (is_ss && (st.change & PORT_CHANGE_BH_RESET) != 0));
+                        if done {
+                            if st.change != 0 {
+                                host.clear_hub_port_changes(hub_slot, p, is_ss, st.change);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                host.sleep_and_drain(30);
             }
-            host.sleep_and_drain(25);
-        }
 
-        let Some(st_after) = host.get_hub_port_status(hub_slot, p) else {
-            continue;
-        };
-        if !st_after.connected() || !st_after.enabled() {
-            uprintln!(
-                "[xhcid] Bus {} port {}.{}: downstream port not enabled (status={:#06x}, change={:#06x})",
-                host.bus_num,
-                hub_topo.port_path_string(),
-                p,
-                st_after.status,
-                st_after.change
-            );
-            continue;
+            let Some(st_after) = host.get_hub_port_status(hub_slot, p) else {
+                break;
+            };
+            if !st_after.connected() || !st_after.enabled() {
+                if attempt == 1 {
+                    uprintln!(
+                        "[xhcid] Bus {} port {}.{}: downstream port not enabled (status={:#06x}, change={:#06x})",
+                        host.bus_num,
+                        hub_topo.port_path_string(),
+                        p,
+                        st_after.status,
+                        st_after.change
+                    );
+                }
+                continue;
+            }
+            let child_speed = st_after.child_speed_id(hub_topo.speed);
+            let Some(child_topo) = hub_topo.child(hub_slot, is_mtt, p, child_speed) else {
+                break;
+            };
+            if enumerate_device_tree(
+                host,
+                host_idx,
+                child_topo,
+                attempt > 0,
+                msc_devs,
+                nic_pool,
+            ) {
+                break;
+            }
+            host.sleep_and_drain(50);
         }
-        let child_speed = st_after.child_speed_id(hub_topo.speed);
-        let Some(child_topo) = hub_topo.child(hub_slot, is_mtt, p, child_speed) else {
-            continue;
-        };
-        enumerate_device_tree(host, host_idx, child_topo, msc_devs, nic_pool);
     }
 }
 
 fn scan_host_ports(
     host: &mut XhciHost,
     host_idx: usize,
+    is_hotplug: bool,
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
     nic_pool: &mut UsbNicPool,
 ) {
     let max_ports = host.hc.max_ports.min(31);
+    let mut powered_any = false;
+    for port in 1..=max_ports {
+        if host.hc.ensure_port_powered(port) {
+            powered_any = true;
+            uprintln!("[xhcid] Bus {} port {}: restored PORTSC.PP", host.bus_num, port);
+        }
+    }
+    if powered_any {
+        host.sleep_and_drain(120);
+    }
+
     let mut connected_ports: Vec<(u8, u8)> = Vec::new();
 
     for port in 1..=max_ports {
         let psc = host.hc.read_portsc(port);
-        if (psc & PORTSC_CCS) == 0 {
+        let pls = ((psc & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) as u8;
+        let ss_stuck = pls == PORTSC_PLS_INACTIVE || pls == PORTSC_PLS_COMPLIANCE;
+        if (psc & PORTSC_CCS) == 0 && !ss_stuck {
             if host.root_port_done[port as usize] {
                 host.root_port_done[port as usize] = false;
                 let prefix = format!("{port}");
@@ -2592,8 +2910,11 @@ fn scan_host_ports(
             host.hc.clear_port_changes(port);
             continue;
         }
-        // Handle fast unplug+replug bounce on the same root port (`CCS=1` and `CSC=1`).
-        if host.root_port_done[port as usize] && (psc & PORTSC_CSC) != 0 {
+        // Handle disconnect+reconnect bounce or port disable/warm-reset on an already-bound root port.
+        let port_changed = (psc & (PORTSC_CSC | PORTSC_PEC | PORTSC_WRC)) != 0
+            || (psc & PORTSC_PED) == 0
+            || ss_stuck;
+        if host.root_port_done[port as usize] && port_changed {
             host.root_port_done[port as usize] = false;
             let prefix = format!("{port}");
             host.purge_port_prefix(&prefix, msc_devs, nic_pool);
@@ -2601,7 +2922,7 @@ fn scan_host_ports(
         if !host.root_port_done[port as usize] {
             let speed_hint = host.hc.port_speed(port);
             connected_ports.push((port, speed_hint));
-        } else if (psc & (PORTSC_CSC | PORTSC_PR)) != 0 {
+        } else if (psc & (PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_PR)) != 0 {
             host.hc.clear_port_changes(port);
         }
     }
@@ -2610,51 +2931,133 @@ fn scan_host_ports(
     connected_ports.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     for (port, _) in connected_ports {
-        let psc = host.hc.read_portsc(port);
-        if (psc & PORTSC_CCS) == 0 {
-            host.hc.clear_port_changes(port);
-            continue;
-        }
-        let did_reset = (psc & PORTSC_PED) == 0;
-        if did_reset {
-            host.hc.start_port_reset(port);
-            let deadline = sys::clock_ns().saturating_add(150_000_000);
-            while sys::clock_ns() < deadline {
+        // Per USB 2.0 §7.1.7.3 (`T_ATTDB = 100 ms`), debounce newly hotplugged root ports
+        // before resetting so connector contact bounce and device MCU POR finish before `SET_ADDRESS`.
+        if is_hotplug {
+            let mut stable_ms = 0u32;
+            let mut elapsed_ms = 0u32;
+            let mut still_present = true;
+            while stable_ms < 100 && elapsed_ms < 400 {
+                host.sleep_and_drain(20);
+                elapsed_ms += 20;
                 let cur = host.hc.read_portsc(port);
-                if (cur & PORTSC_CCS) == 0 {
+                let cur_pls = ((cur & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) as u8;
+                let cur_stuck = cur_pls == PORTSC_PLS_INACTIVE || cur_pls == PORTSC_PLS_COMPLIANCE;
+                if (cur & PORTSC_CCS) == 0 && !cur_stuck {
+                    still_present = false;
                     break;
                 }
-                if (cur & PORTSC_PR) == 0 && (cur & PORTSC_PED) != 0 {
-                    break;
+                if (cur & PORTSC_CSC) != 0 {
+                    host.hc.clear_port_changes(port);
+                    stable_ms = 0;
+                } else {
+                    stable_ms += 20;
                 }
-                let mut wi = [EventWaitItem {
-                    cap: host.irq_notif,
-                    kind: 0,
-                    user_data: 1,
-                    triggered_badge: 0,
-                }];
-                let _ = sys::event_wait(&mut wi, 15_000_000);
-                host.drain_irq();
             }
-            host.sleep_and_drain(20);
+            if !still_present {
+                host.hc.clear_port_changes(port);
+                continue;
+            }
         }
-        host.hc.clear_port_changes(port);
-        let psc_after = host.hc.read_portsc(port);
-        if (psc_after & PORTSC_CCS) == 0 || (psc_after & PORTSC_PED) == 0 {
-            host.root_port_done[port as usize] = false;
-            continue;
+
+        let mut enumerated = false;
+        for attempt in 0..3u8 {
+            let psc = host.hc.read_portsc(port);
+            let pls = ((psc & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) as u8;
+            let ss_stuck = pls == PORTSC_PLS_INACTIVE || pls == PORTSC_PLS_COMPLIANCE;
+            if (psc & PORTSC_CCS) == 0 && !ss_stuck {
+                host.hc.clear_port_changes(port);
+                break;
+            }
+            let speed_hint = host.hc.port_speed(port);
+            let is_ss = speed_hint >= 4 || ss_stuck;
+            let did_reset = attempt > 0 || (psc & PORTSC_PED) == 0 || ss_stuck;
+            if did_reset {
+                if ss_stuck {
+                    host.hc.start_warm_port_reset(port);
+                } else {
+                    host.hc.start_port_reset(port);
+                }
+                let wait_ns = if is_ss { 450_000_000 } else { 250_000_000 };
+                let deadline = sys::clock_ns().saturating_add(wait_ns);
+                while sys::clock_ns() < deadline {
+                    let cur = host.hc.read_portsc(port);
+                    let cur_pls = ((cur & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) as u8;
+                    if !ss_stuck && (cur & PORTSC_CCS) == 0 {
+                        break;
+                    }
+                    if (cur & PORTSC_PR) == 0
+                        && (cur & PORTSC_PED) != 0
+                        && cur_pls != PORTSC_PLS_POLLING
+                    {
+                        break;
+                    }
+                    let mut wi = [EventWaitItem {
+                        cap: host.irq_notif,
+                        kind: 0,
+                        user_data: 1,
+                        triggered_badge: 0,
+                    }];
+                    let _ = sys::event_wait(&mut wi, 15_000_000);
+                    host.drain_irq();
+                }
+                host.sleep_and_drain(30);
+
+                // If a SuperSpeed root port failed Hot Reset, fall back to a Warm Port Reset.
+                let psc_mid = host.hc.read_portsc(port);
+                if !ss_stuck && is_ss && (psc_mid & PORTSC_CCS) != 0 && (psc_mid & PORTSC_PED) == 0
+                {
+                    host.hc.start_warm_port_reset(port);
+                    let w_deadline = sys::clock_ns().saturating_add(450_000_000);
+                    while sys::clock_ns() < w_deadline {
+                        let cur = host.hc.read_portsc(port);
+                        if (cur & PORTSC_PR) == 0 && (cur & PORTSC_PED) != 0 {
+                            break;
+                        }
+                        let mut wi = [EventWaitItem {
+                            cap: host.irq_notif,
+                            kind: 0,
+                            user_data: 1,
+                            triggered_badge: 0,
+                        }];
+                        let _ = sys::event_wait(&mut wi, 15_000_000);
+                        host.drain_irq();
+                    }
+                    host.sleep_and_drain(30);
+                }
+            }
+            host.hc.clear_port_changes(port);
+            let psc_after = host.hc.read_portsc(port);
+            if (psc_after & PORTSC_CCS) == 0 || (psc_after & PORTSC_PED) == 0 {
+                if attempt == 2 && (psc_after & PORTSC_CCS) != 0 {
+                    uprintln!(
+                        "[xhcid] Bus {} port {}: reset did not enable port (psc={:#010x})",
+                        host.bus_num,
+                        port,
+                        psc_after
+                    );
+                }
+                host.sleep_and_drain(50);
+                continue;
+            }
+            let speed = host.hc.port_speed(port);
+            if enumerate_device_tree(
+                host,
+                host_idx,
+                SlotTopology::root(port, speed),
+                attempt == 2,
+                msc_devs,
+                nic_pool,
+            ) {
+                enumerated = true;
+                break;
+            }
+            host.sleep_and_drain(60);
         }
-        host.root_port_done[port as usize] = true;
-        let speed = host.hc.port_speed(port);
-        enumerate_device_tree(
-            host,
-            host_idx,
-            SlotTopology::root(port, speed),
-            msc_devs,
-            nic_pool,
-        );
-        // If the device was unplugged mid-enumeration, purge its partial state immediately.
-        if (host.hc.read_portsc(port) & PORTSC_CCS) == 0 {
+
+        if enumerated && (host.hc.read_portsc(port) & PORTSC_CCS) != 0 {
+            host.root_port_done[port as usize] = true;
+        } else {
             host.root_port_done[port as usize] = false;
             let prefix = format!("{port}");
             host.purge_port_prefix(&prefix, msc_devs, nic_pool);
@@ -2671,12 +3074,26 @@ fn service_usb_hotplug(
     nic_pool: &mut UsbNicPool,
 ) {
     for (hi, h) in hosts.iter_mut().enumerate() {
+        let (_, usbsts, _, _) = h.hc.read_status_regs();
+        if (usbsts & (USBSTS_HCH | USBSTS_HSE | USBSTS_HCE)) != 0 {
+            uprintln!(
+                "[xhcid] Bus {}: controller fault/halt detected (USBSTS={:#010x})",
+                h.bus_num,
+                usbsts
+            );
+        }
         h.drain_irq();
         h.service_nic_events();
         h.service_nic_relinks();
         h.service_hid_events();
-        if h.take_port_changes() {
-            scan_host_ports(h, hi, msc_devs, nic_pool);
+        for _ in 0..4 {
+            if !h.take_port_changes() {
+                break;
+            }
+            scan_host_ports(h, hi, true, msc_devs, nic_pool);
+            h.drain_irq();
+            h.service_nic_events();
+            h.service_hid_events();
         }
         let hub_changes = h.take_hub_changes();
         for (hub_slot, bitmap) in hub_changes {
@@ -2777,7 +3194,6 @@ fn init_single_controller(
     let cbw_csw_buf = arena.alloc_pages(1)?;
     let hub_intr_dma = arena.alloc_pages(1)?;
     let hid_intr_dma = arena.alloc_pages(1)?;
-    hc.power_on_root_ports();
 
     uprintln!(
         "[xhcid] xHCI 1.2 bus {} online on CPU {} (irq={}, ports={}, slots={}, ctx={}B)",
@@ -2814,12 +3230,30 @@ fn init_single_controller(
         devices: Vec::new(),
     };
 
-    let noop_pa = host.hc.submit_noop_cmd();
-    if let Err(e) = host.wait_cmd(noop_pa, 500) {
+    // Verify two consecutive hardware MSI/IRQ edges before powering on root ports so
+    // initial port-status-change interrupts cannot race the No-Op self-test.
+    host.drain_irq();
+    let run_noop_irq_probe = |h: &mut XhciHost| -> (bool, bool) {
+        let noop_pa = h.hc.submit_noop_cmd();
+        let mut wi = [EventWaitItem {
+            cap: h.irq_notif,
+            kind: 0,
+            user_data: 1,
+            triggered_badge: 0,
+        }];
+        let woke = sys::event_wait(&mut wi, 200_000_000).is_ok() && wi[0].triggered_badge != 0;
+        let ok = h.wait_cmd(noop_pa, 500).is_ok();
+        (woke, ok)
+    };
+    let (woke1, ok1) = run_noop_irq_probe(&mut host);
+    let (woke2, ok2) = run_noop_irq_probe(&mut host);
+    if !woke1 || !ok1 || !woke2 || !ok2 {
+        let (usbcmd, usbsts, iman, _erdp) = host.hc.read_status_regs();
         uprintln!(
-            "[xhcid] Bus {bus_num}: warning: No-Op command IRQ check failed (err={e})"
+            "[xhcid] Bus {bus_num}: MSI check noop1=({woke1}/{ok1}) noop2=({woke2}/{ok2}) USBCMD={usbcmd:#x} USBSTS={usbsts:#x} IMAN={iman:#x}"
         );
     }
+    host.hc.power_on_root_ports();
     Some(host)
 }
 
@@ -2901,8 +3335,18 @@ fn handle_blk_ipc(
                 };
                 sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, perms, pages).map_err(|_| -EIO)?;
 
-                let (slot_id, ep_in_addr, ep_out_addr, ep_in_dci, ep_out_dci, sec_cnt, sec_sz) = (
+                let (
+                    slot_id,
+                    iface_num,
+                    ep_in_addr,
+                    ep_out_addr,
+                    ep_in_dci,
+                    ep_out_dci,
+                    sec_cnt,
+                    sec_sz,
+                ) = (
                     m.slot_id,
+                    m.iface_num,
                     m.ep_in_addr,
                     m.ep_out_addr,
                     m.ep_in_dci,
@@ -2913,6 +3357,7 @@ fn handle_blk_ipc(
                 let mut disk = UsbScsiDisk::new(XhciMscTransport {
                     host,
                     slot_id,
+                    iface_num,
                     ep_in_addr,
                     ep_out_addr,
                     ep_in_dci,
@@ -2970,8 +3415,9 @@ fn handle_blk_ipc(
                     }
                 }
                 let sec_sz = (m.sector_size as usize).max(512);
-                let (slot_id, ep_in_addr, ep_out_addr, ep_in_dci, ep_out_dci, sec_cnt) = (
+                let (slot_id, iface_num, ep_in_addr, ep_out_addr, ep_in_dci, ep_out_dci, sec_cnt) = (
                     m.slot_id,
+                    m.iface_num,
                     m.ep_in_addr,
                     m.ep_out_addr,
                     m.ep_in_dci,
@@ -2981,6 +3427,7 @@ fn handle_blk_ipc(
                 let mut disk = UsbScsiDisk::new(XhciMscTransport {
                     host,
                     slot_id,
+                    iface_num,
                     ep_in_addr,
                     ep_out_addr,
                     ep_in_dci,
@@ -3030,6 +3477,7 @@ fn handle_blk_ipc(
                         let mut disk = UsbScsiDisk::new(XhciMscTransport {
                             host,
                             slot_id: m.slot_id,
+                            iface_num: m.iface_num,
                             ep_in_addr: m.ep_in_addr,
                             ep_out_addr: m.ep_out_addr,
                             ep_in_dci: m.ep_in_dci,
@@ -3203,13 +3651,35 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut msc_devs: [Option<UsbMscRuntime>; MAX_USB_MSC] = Default::default();
     for (hi, h) in hosts.iter_mut().enumerate() {
         h.take_port_changes();
-        scan_host_ports(h, hi, &mut msc_devs, &mut nic_pool);
-        // Drain any HID/NIC transfer completions that arrived while later ports enumerated
-        // so all armed interrupt endpoints stay active before blocking in `event_wait`.
+        scan_host_ports(h, hi, false, &mut msc_devs, &mut nic_pool);
+        // Drain any HID/NIC/PortChange completions that arrived while later ports enumerated
+        // so no hotplug event or armed interrupt endpoint is stranded before `event_wait`.
         h.drain_irq();
         h.service_nic_events();
         h.service_nic_relinks();
         h.service_hid_events();
+        for _ in 0..4 {
+            if !h.take_port_changes() {
+                break;
+            }
+            scan_host_ports(h, hi, true, &mut msc_devs, &mut nic_pool);
+            h.drain_irq();
+            h.service_nic_events();
+            h.service_hid_events();
+        }
+        let (cmd, sts, iman, _erdp) = h.hc.read_status_regs();
+        let mut psum = String::new();
+        for p in 1..=h.hc.max_ports.min(31) {
+            let v = h.hc.read_portsc(p);
+            if (v & PORTSC_CCS) != 0 || (v & 0x200) == 0 || ((v >> 5) & 0xF) != 5 {
+                psum.push_str(&format!(" p{p}={v:#x}"));
+            }
+        }
+        uprintln!(
+            "[xhcid] Bus {} ready: USBCMD={cmd:#x} USBSTS={sts:#x} IMAN={iman:#x} ports:[{}]",
+            h.bus_num,
+            psum.trim()
+        );
     }
 
     let scratch_va = heap::reserve_va_range(((MAX_BLK_PAGES + 1) * 4096) as u64);
@@ -3264,8 +3734,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 h.service_nic_events();
                 h.service_nic_relinks();
                 h.service_hid_events();
-                if h.take_port_changes() {
-                    scan_host_ports(h, hi, &mut msc_devs, &mut nic_pool);
+                for _ in 0..4 {
+                    if !h.take_port_changes() {
+                        break;
+                    }
+                    scan_host_ports(h, hi, true, &mut msc_devs, &mut nic_pool);
+                    h.drain_irq();
+                    h.service_nic_events();
+                    h.service_hid_events();
                 }
                 let hub_changes = h.take_hub_changes();
                 for (hub_slot, bitmap) in hub_changes {

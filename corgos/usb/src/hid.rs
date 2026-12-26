@@ -334,6 +334,417 @@ impl HidKbdState {
     }
 }
 
+/// Bit-level descriptor for one relative axis or button field in a HID Input report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidBitField {
+    /// Bit offset from the start of the report payload (after the optional Report ID byte).
+    pub bit_offset: u16,
+    /// Width of the field in bits (`1..=16`).
+    pub bit_size: u8,
+    /// Whether values are two's-complement signed (`logical_min < 0`).
+    pub signed: bool,
+}
+
+/// Decoded relative pointer/mouse report layout parsed from a USB HID Report Descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidMouseLayout {
+    /// Required leading Report ID byte (`None` when the descriptor uses no Report IDs).
+    pub report_id: Option<u8>,
+    pub buttons_offset: u16,
+    pub buttons_count: u8,
+    pub x: HidBitField,
+    pub y: HidBitField,
+    pub wheel: Option<HidBitField>,
+    pub min_report_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HidGlobalState {
+    usage_page: u16,
+    logical_min: i32,
+    report_size: u16,
+    report_count: u16,
+    report_id: Option<u8>,
+}
+
+fn hid_item_u32(data: &[u8]) -> u32 {
+    let mut v = 0u32;
+    for (i, &b) in data.iter().take(4).enumerate() {
+        v |= (b as u32) << (i * 8);
+    }
+    v
+}
+
+fn hid_item_i32(data: &[u8]) -> i32 {
+    match data.len() {
+        0 => 0,
+        1 => (data[0] as i8) as i32,
+        2 => i16::from_le_bytes([data[0], data[1]]) as i32,
+        _ => i32::from_le_bytes([
+            data[0],
+            data[1],
+            *data.get(2).unwrap_or(&0),
+            *data.get(3).unwrap_or(&0),
+        ]),
+    }
+}
+
+fn extract_bits_u32(payload: &[u8], bit_offset: u16, bit_size: u8) -> u32 {
+    let size = bit_size.clamp(1, 16) as u32;
+    let start = bit_offset as usize;
+    let mut val = 0u32;
+    for bit in 0..size {
+        let abs = start + (bit as usize);
+        let byte_idx = abs / 8;
+        if byte_idx >= payload.len() {
+            break;
+        }
+        if ((payload[byte_idx] >> (abs % 8)) & 1) != 0 {
+            val |= 1u32 << bit;
+        }
+    }
+    val
+}
+
+fn extract_bits_i16(payload: &[u8], field: HidBitField) -> i16 {
+    let size = field.bit_size.clamp(1, 16);
+    let raw = extract_bits_u32(payload, field.bit_offset, size);
+    if field.signed && size < 32 {
+        let sign_bit = 1u32 << (size - 1);
+        let signed = if (raw & sign_bit) != 0 {
+            (raw | !((1u32 << size) - 1)) as i32
+        } else {
+            raw as i32
+        };
+        signed.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    } else {
+        (raw as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    }
+}
+
+impl HidMouseLayout {
+    /// Standard 3-byte USB HID Boot Mouse layout (`[buttons, dx: i8, dy: i8]`, no wheel).
+    pub const fn boot_mouse_3b() -> Self {
+        Self {
+            report_id: None,
+            buttons_offset: 0,
+            buttons_count: 3,
+            x: HidBitField {
+                bit_offset: 8,
+                bit_size: 8,
+                signed: true,
+            },
+            y: HidBitField {
+                bit_offset: 16,
+                bit_size: 8,
+                signed: true,
+            },
+            wheel: None,
+            min_report_bytes: 3,
+        }
+    }
+
+    /// Standard 4-byte mouse layout (`[buttons, dx: i8, dy: i8, wheel: i8]`).
+    pub const fn boot_mouse_4b() -> Self {
+        Self {
+            report_id: None,
+            buttons_offset: 0,
+            buttons_count: 3,
+            x: HidBitField {
+                bit_offset: 8,
+                bit_size: 8,
+                signed: true,
+            },
+            y: HidBitField {
+                bit_offset: 16,
+                bit_size: 8,
+                signed: true,
+            },
+            wheel: Some(HidBitField {
+                bit_offset: 24,
+                bit_size: 8,
+                signed: true,
+            }),
+            min_report_bytes: 3,
+        }
+    }
+
+    /// Parse a USB HID 1.11 Report Descriptor (`GET_DESCRIPTOR(0x22)`) and extract the exact
+    /// relative mouse report layout (Report ID, buttons, 8/12/16-bit signed X/Y, and Wheel).
+    pub fn parse_report_desc(rdesc: &[u8]) -> Option<Self> {
+        let mut g = HidGlobalState::default();
+        let mut g_stack: Vec<HidGlobalState> = Vec::new();
+        let mut local_usages: Vec<u32> = Vec::new();
+        let mut usage_min: Option<u32> = None;
+        let mut usage_max: Option<u32> = None;
+
+        // Track bit offsets independently per Report ID (`0` represents no Report ID).
+        let mut bit_offsets: Vec<(u8, u16)> = Vec::new();
+        let mut mouse_rid: Option<u8> = None;
+        let mut in_mouse_app = false;
+        let mut coll_depth = 0u16;
+        let mut mouse_coll_depth = 0u16;
+
+        let mut buttons: Option<(u8, u16, u8)> = None;
+        let mut x_field: Option<(u8, HidBitField)> = None;
+        let mut y_field: Option<(u8, HidBitField)> = None;
+        let mut wheel_field: Option<(u8, HidBitField)> = None;
+
+        let mut i = 0usize;
+        while i < rdesc.len() {
+            let hdr = rdesc[i];
+            if hdr == 0xFE {
+                // Long item: [0xFE, bDataSize, bLongItemTag, data...]
+                if i + 3 > rdesc.len() {
+                    break;
+                }
+                let dlen = rdesc[i + 1] as usize;
+                i = i.saturating_add(3 + dlen);
+                continue;
+            }
+            let size = match hdr & 0x03 {
+                0 => 0usize,
+                1 => 1,
+                2 => 2,
+                _ => 4,
+            };
+            let item_type = (hdr >> 2) & 0x03;
+            let tag = (hdr >> 4) & 0x0F;
+            if i + 1 + size > rdesc.len() {
+                break;
+            }
+            let data = &rdesc[i + 1..i + 1 + size];
+            i += 1 + size;
+
+            match item_type {
+                1 => {
+                    // Global items
+                    match tag {
+                        0x0 => g.usage_page = hid_item_u32(data) as u16,
+                        0x1 => g.logical_min = hid_item_i32(data),
+                        0x7 => g.report_size = (hid_item_u32(data) as u16).min(64),
+                        0x8 => {
+                            let rid = hid_item_u32(data) as u8;
+                            if rid != 0 {
+                                g.report_id = Some(rid);
+                            }
+                        }
+                        0x9 => g.report_count = (hid_item_u32(data) as u16).min(256),
+                        0xA => {
+                            if g_stack.len() < 8 {
+                                g_stack.push(g);
+                            }
+                        }
+                        0xB => {
+                            if let Some(prev) = g_stack.pop() {
+                                g = prev;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                2 => {
+                    // Local items
+                    let full_usage = |raw: u32, page: u16| -> u32 {
+                        if data.len() == 4 {
+                            raw
+                        } else {
+                            ((page as u32) << 16) | (raw & 0xFFFF)
+                        }
+                    };
+                    match tag {
+                        0x0 => {
+                            if local_usages.len() < 64 {
+                                local_usages.push(full_usage(hid_item_u32(data), g.usage_page));
+                            }
+                        }
+                        0x1 => usage_min = Some(full_usage(hid_item_u32(data), g.usage_page)),
+                        0x2 => usage_max = Some(full_usage(hid_item_u32(data), g.usage_page)),
+                        _ => {}
+                    }
+                }
+                0 => {
+                    // Main items
+                    match tag {
+                        0xA => {
+                            // Collection
+                            let coll_type = hid_item_u32(data);
+                            coll_depth = coll_depth.saturating_add(1);
+                            if coll_type == 1 && !in_mouse_app {
+                                // Application Collection: check for Generic Desktop Mouse (0x0001_0002)
+                                // or Pointer (0x0001_0001).
+                                let is_mouse = local_usages
+                                    .iter()
+                                    .any(|&u| u == 0x0001_0002 || u == 0x0001_0001);
+                                if is_mouse {
+                                    in_mouse_app = true;
+                                    mouse_coll_depth = coll_depth;
+                                }
+                            }
+                        }
+                        0xC => {
+                            // End Collection
+                            if in_mouse_app && coll_depth == mouse_coll_depth {
+                                in_mouse_app = false;
+                            }
+                            coll_depth = coll_depth.saturating_sub(1);
+                        }
+                        0x8 => {
+                            // Input item
+                            let flags = hid_item_u32(data);
+                            let is_const = (flags & 0x01) != 0;
+                            let is_var = (flags & 0x02) != 0;
+                            let is_rel = (flags & 0x04) != 0;
+                            let rid_key = g.report_id.unwrap_or(0);
+                            let cur_off = match bit_offsets.iter_mut().find(|(k, _)| *k == rid_key) {
+                                Some((_, off)) => off,
+                                None => {
+                                    bit_offsets.push((rid_key, 0));
+                                    &mut bit_offsets.last_mut()?.1
+                                }
+                            };
+                            let start_bit = *cur_off;
+                            let total_bits = g.report_size.saturating_mul(g.report_count);
+                            *cur_off = cur_off.saturating_add(total_bits);
+
+                            if in_mouse_app && !is_const && is_var && g.report_size > 0 && g.report_count > 0 {
+                                // Resolve usage list for each field index `idx in 0..report_count`.
+                                let mut usages: Vec<u32> = Vec::new();
+                                if !local_usages.is_empty() {
+                                    usages.extend_from_slice(&local_usages);
+                                } else if let (Some(umin), Some(umax)) = (usage_min, usage_max) {
+                                    if umax >= umin {
+                                        let span = (umax - umin).min(31);
+                                        for d in 0..=span {
+                                            usages.push(umin + d);
+                                        }
+                                    }
+                                }
+
+                                // Check Button page (`0x09`) fields.
+                                if buttons.is_none()
+                                    && g.report_size == 1
+                                    && (g.usage_page == 0x09
+                                        || usages.first().is_some_and(|u| (u >> 16) == 0x09))
+                                {
+                                    buttons = Some((
+                                        rid_key,
+                                        start_bit,
+                                        (g.report_count as u8).clamp(1, 8),
+                                    ));
+                                    if mouse_rid.is_none() && rid_key != 0 {
+                                        mouse_rid = Some(rid_key);
+                                    }
+                                }
+
+                                // Check Relative X (0x01:0x30), Y (0x01:0x31), Wheel (0x01:0x38).
+                                if is_rel && g.report_size <= 16 {
+                                    let signed = g.logical_min < 0;
+                                    for idx in 0..(g.report_count as usize) {
+                                        let u = if idx < usages.len() {
+                                            usages[idx]
+                                        } else if let Some(&last) = usages.last() {
+                                            last
+                                        } else {
+                                            0
+                                        };
+                                        let bit_pos = start_bit
+                                            .saturating_add((idx as u16).saturating_mul(g.report_size));
+                                        let fld = HidBitField {
+                                            bit_offset: bit_pos,
+                                            bit_size: g.report_size as u8,
+                                            signed,
+                                        };
+                                        match u {
+                                            0x0001_0030 if x_field.is_none() => {
+                                                x_field = Some((rid_key, fld));
+                                                if mouse_rid.is_none() && rid_key != 0 {
+                                                    mouse_rid = Some(rid_key);
+                                                }
+                                            }
+                                            0x0001_0031 if y_field.is_none() => {
+                                                y_field = Some((rid_key, fld));
+                                            }
+                                            0x0001_0038 if wheel_field.is_none() => {
+                                                wheel_field = Some((rid_key, fld));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    // Main items clear all Local state per HID 1.11 §6.2.2.8.
+                    local_usages.clear();
+                    usage_min = None;
+                    usage_max = None;
+                }
+                _ => {}
+            }
+        }
+
+        let (x_rid, x) = x_field?;
+        let (y_rid, y) = y_field?;
+        if x_rid != y_rid {
+            return None;
+        }
+        let target_rid = x_rid;
+        let (buttons_offset, buttons_count) = match buttons {
+            Some((rid, off, cnt)) if rid == target_rid => (off, cnt),
+            _ => (0, 0),
+        };
+        let wheel = wheel_field.and_then(|(rid, fld)| if rid == target_rid { Some(fld) } else { None });
+        let max_bit = (x.bit_offset as usize + x.bit_size as usize)
+            .max(y.bit_offset as usize + y.bit_size as usize)
+            .max(buttons_offset as usize + buttons_count as usize);
+        let id_bytes = if target_rid != 0 { 1 } else { 0 };
+        let min_report_bytes = id_bytes + max_bit.div_ceil(8);
+        Some(Self {
+            report_id: if target_rid != 0 { Some(target_rid) } else { None },
+            buttons_offset,
+            buttons_count,
+            x,
+            y,
+            wheel,
+            min_report_bytes,
+        })
+    }
+
+    /// Decode one raw Interrupt IN HID mouse report using this exact bitfield layout.
+    pub fn decode(&self, report: &[u8], out: &mut Vec<InputEvent>) {
+        if report.len() < self.min_report_bytes {
+            return;
+        }
+        let payload = if let Some(expected_rid) = self.report_id {
+            if report[0] != expected_rid {
+                return;
+            }
+            &report[1..]
+        } else {
+            report
+        };
+        let buttons = if self.buttons_count > 0 {
+            (extract_bits_u32(payload, self.buttons_offset, self.buttons_count.min(3)) & 0x07) as u8
+        } else {
+            0
+        };
+        let dx = extract_bits_i16(payload, self.x);
+        let dy = extract_bits_i16(payload, self.y);
+        out.push(InputEvent::mouse_move(dx, dy, buttons));
+        if let Some(wf) = self.wheel {
+            let needed = ((wf.bit_offset as usize) + (wf.bit_size as usize)).div_ceil(8);
+            if payload.len() >= needed {
+                let wheel = extract_bits_i16(payload, wf);
+                if wheel != 0 {
+                    out.push(InputEvent::mouse_scroll(wheel, buttons));
+                }
+            }
+        }
+    }
+}
+
 /// Decode a 3-byte or 4-byte USB HID Boot Mouse report into `InputEvent`s.
 pub fn decode_hid_mouse_report(report: &[u8], out: &mut Vec<InputEvent>) {
     if report.len() < 3 {
@@ -464,5 +875,101 @@ mod tests {
         assert_eq!((evs[0].dx, evs[0].dy, evs[0].flags), (-5, 7, MOUSE_BTN_LEFT));
         assert_eq!(evs[1].kind, INPUT_MOUSE_SCROLL);
         assert_eq!(evs[1].dy, -1);
+    }
+
+    #[test]
+    fn test_hid_mouse_report_desc_16bit_xy_no_spurious_scroll() {
+        // Gaming/high-DPI USB mouse descriptor: Report ID 1, 16-bit buttons, 16-bit signed X/Y, 8-bit wheel.
+        // Without a report descriptor parser, byte 3 (x_hi or y_lo) was misdecoded as a scroll wheel.
+        let rdesc: &[u8] = &[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x01, //   Report ID (1)
+            0x09, 0x01, //   Usage (Pointer)
+            0xA1, 0x00, //   Collection (Physical)
+            0x05, 0x09, //     Usage Page (Button)
+            0x19, 0x01, //     Usage Minimum (1)
+            0x29, 0x10, //     Usage Maximum (16)
+            0x15, 0x00, //     Logical Minimum (0)
+            0x25, 0x01, //     Logical Maximum (1)
+            0x75, 0x01, //     Report Size (1)
+            0x95, 0x10, //     Report Count (16)
+            0x81, 0x02, //     Input (Data,Var,Abs)
+            0x05, 0x01, //     Usage Page (Generic Desktop)
+            0x09, 0x30, //     Usage (X)
+            0x09, 0x31, //     Usage (Y)
+            0x16, 0x01, 0x80, // Logical Minimum (-32767)
+            0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+            0x75, 0x10, //     Report Size (16)
+            0x95, 0x02, //     Report Count (2)
+            0x81, 0x06, //     Input (Data,Var,Rel)
+            0x09, 0x38, //     Usage (Wheel)
+            0x15, 0x81, //     Logical Minimum (-127)
+            0x25, 0x7F, //     Logical Maximum (127)
+            0x75, 0x08, //     Report Size (8)
+            0x95, 0x01, //     Report Count (1)
+            0x81, 0x06, //     Input (Data,Var,Rel)
+            0xC0,       //   End Collection
+            0xC0,       // End Collection
+        ];
+        let layout = HidMouseLayout::parse_report_desc(rdesc).expect("parse 16-bit mouse rdesc");
+        assert_eq!(layout.report_id, Some(1));
+        assert_eq!(layout.buttons_offset, 0);
+        assert_eq!(layout.x.bit_offset, 16);
+        assert_eq!(layout.x.bit_size, 16);
+        assert_eq!(layout.y.bit_offset, 32);
+        assert_eq!(layout.y.bit_size, 16);
+        assert_eq!(layout.wheel.map(|w| (w.bit_offset, w.bit_size)), Some((48, 8)));
+
+        // Move dx=-300, dy=+45, wheel=0 (non-zero high bytes on dx and dy).
+        let mut evs = Vec::new();
+        let dx_b = (-300i16).to_le_bytes();
+        let dy_b = 45i16.to_le_bytes();
+        layout.decode(&[0x01, MOUSE_BTN_LEFT, 0x00, dx_b[0], dx_b[1], dy_b[0], dy_b[1], 0x00], &mut evs);
+        assert_eq!(evs.len(), 1, "moving mouse must not emit spurious scroll events");
+        assert_eq!(evs[0].kind, INPUT_MOUSE_MOVE);
+        assert_eq!((evs[0].dx, evs[0].dy, evs[0].flags), (-300, 45, MOUSE_BTN_LEFT));
+
+        // Actual wheel scroll (+1).
+        evs.clear();
+        layout.decode(&[0x01, 0x00, 0x00, 0, 0, 0, 0, 1], &mut evs);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1].kind, INPUT_MOUSE_SCROLL);
+        assert_eq!(evs[1].dy, 1);
+
+        // Wrong Report ID (e.g. consumer control report ID 2 on same interface) is ignored.
+        evs.clear();
+        layout.decode(&[0x02, 0xE9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], &mut evs);
+        assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn test_hid_mouse_report_desc_12bit_packed_xy() {
+        // Common wireless/Logitech 12-bit packed X/Y descriptor: [btns:8, x:12, y:12, wheel:8].
+        let rdesc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+            0x75, 0x03, 0x95, 0x01, 0x81, 0x03, // 3-bit padding
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+            0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, // -2047..2047
+            0x75, 0x0C, 0x95, 0x02, 0x81, 0x06, // 12-bit X, 12-bit Y
+            0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // 8-bit wheel
+            0xC0, 0xC0,
+        ];
+        let layout = HidMouseLayout::parse_report_desc(rdesc).expect("parse 12-bit mouse rdesc");
+        assert_eq!(layout.report_id, None);
+        assert_eq!((layout.x.bit_offset, layout.x.bit_size), (8, 12));
+        assert_eq!((layout.y.bit_offset, layout.y.bit_size), (20, 12));
+        assert_eq!(layout.wheel.map(|w| (w.bit_offset, w.bit_size)), Some((32, 8)));
+
+        // Encode dx = -12 (0xFF4), dy = +34 (0x022), wheel = 0:
+        // byte 1 = 0xF4, byte 2 = (0x2 << 4) | 0xF = 0x2F, byte 3 = 0x02, byte 4 = 0x00.
+        let mut evs = Vec::new();
+        layout.decode(&[0x00, 0xF4, 0x2F, 0x02, 0x00], &mut evs);
+        assert_eq!(evs.len(), 1, "12-bit Y high byte must not trigger scroll");
+        assert_eq!((evs[0].dx, evs[0].dy), (-12, 34));
     }
 }

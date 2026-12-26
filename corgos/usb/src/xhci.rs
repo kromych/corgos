@@ -67,6 +67,32 @@ impl MmioSpace for RawMmio {
             unsafe { core::ptr::write_volatile((self.base_va + offset) as *mut u32, val) }
         }
     }
+
+    #[inline]
+    fn read64(&self, offset: usize) -> u64 {
+        if offset.is_multiple_of(8) && offset + 8 <= self.size {
+            // SAFETY: `RawMmio::new` guarantees `[base_va, base_va + size)` is mapped Device MMIO;
+            // `offset` is 8-byte aligned and `[offset, offset + 8)` lies within the window.
+            unsafe { core::ptr::read_volatile((self.base_va + offset) as *const u64) }
+        } else {
+            let lo = self.read32(offset) as u64;
+            let hi = self.read32(offset + 4) as u64;
+            lo | (hi << 32)
+        }
+    }
+
+    #[inline]
+    fn write64(&self, offset: usize, val: u64) {
+        if offset.is_multiple_of(8) && offset + 8 <= self.size {
+            // SAFETY: `RawMmio::new` guarantees `[base_va, base_va + size)` is mapped Device MMIO;
+            // `offset` is 8-byte aligned and `[offset, offset + 8)` lies within the window.
+            // Atomic 64-bit MMIO writes avoid partial ERDP/EHB updates on Intel xHCI silicon.
+            unsafe { core::ptr::write_volatile((self.base_va + offset) as *mut u64, val) }
+        } else {
+            self.write32(offset, val as u32);
+            self.write32(offset + 4, (val >> 32) as u32);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

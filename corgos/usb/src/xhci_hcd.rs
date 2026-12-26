@@ -38,19 +38,35 @@ pub const OP_DCBAAP: usize = 0x30;
 pub const OP_CONFIG: usize = 0x38;
 pub const OP_PORTSC_BASE: usize = 0x400;
 
+pub const CRCR_RCS: u64 = 1 << 0;
+pub const CRCR_CS: u64 = 1 << 1;
+pub const CRCR_CA: u64 = 1 << 2;
+pub const CRCR_CRR: u64 = 1 << 3;
+
 pub const USBCMD_RS: u32 = 1 << 0;
 pub const USBCMD_HCRST: u32 = 1 << 1;
 pub const USBCMD_INTE: u32 = 1 << 2;
 pub const USBCMD_HSEE: u32 = 1 << 3;
 
 pub const USBSTS_HCH: u32 = 1 << 0;
+pub const USBSTS_HSE: u32 = 1 << 2;
 pub const USBSTS_EINT: u32 = 1 << 3;
 pub const USBSTS_PCD: u32 = 1 << 4;
 pub const USBSTS_CNR: u32 = 1 << 11;
+pub const USBSTS_HCE: u32 = 1 << 12;
 
 pub const PORTSC_CCS: u32 = 1 << 0;
 pub const PORTSC_PED: u32 = 1 << 1;
 pub const PORTSC_PR: u32 = 1 << 4;
+pub const PORTSC_PLS_SHIFT: u32 = 5;
+pub const PORTSC_PLS_MASK: u32 = 0xF << PORTSC_PLS_SHIFT;
+pub const PORTSC_PLS_U0: u8 = 0;
+pub const PORTSC_PLS_U3: u8 = 3;
+pub const PORTSC_PLS_DISABLED: u8 = 4;
+pub const PORTSC_PLS_RXDETECT: u8 = 5;
+pub const PORTSC_PLS_INACTIVE: u8 = 6;
+pub const PORTSC_PLS_POLLING: u8 = 7;
+pub const PORTSC_PLS_COMPLIANCE: u8 = 10;
 pub const PORTSC_PP: u32 = 1 << 9;
 pub const PORTSC_CSC: u32 = 1 << 17;
 pub const PORTSC_PEC: u32 = 1 << 18;
@@ -59,6 +75,7 @@ pub const PORTSC_OCC: u32 = 1 << 20;
 pub const PORTSC_PRC: u32 = 1 << 21;
 pub const PORTSC_PLC: u32 = 1 << 22;
 pub const PORTSC_CEC: u32 = 1 << 23;
+pub const PORTSC_WPR: u32 = 1 << 31;
 pub const PORTSC_CHANGE_BITS: u32 =
     PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 
@@ -93,10 +110,14 @@ pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 pub const TRB_FLAG_ISP: u32 = 1 << 2;
 pub const TRB_FLAG_CHAIN: u32 = 1 << 4;
 pub const TRB_FLAG_IDT: u32 = 1 << 6;
+pub const TRB_FLAG_BSR: u32 = 1 << 9;
 
 pub const CC_SUCCESS: u8 = 1;
+pub const CC_USB_TRANSACTION_ERR: u8 = 4;
 pub const CC_STALL: u8 = 6;
 pub const CC_SHORT_PACKET: u8 = 13;
+pub const CC_CMD_ABORTED: u8 = 24;
+pub const CC_CMD_RING_STOPPED: u8 = 25;
 
 /// Endpoint types for Endpoint Context DW1[5:3] (xHCI 1.2 Table 6-9).
 pub const EP_TYPE_BULK_OUT: u32 = 2;
@@ -596,10 +617,10 @@ impl<M: MmioSpace> XhciController<M> {
         let dcbaa = arena.alloc_pages(1).ok_or(-12)?;
         if max_scratchpads > 0 {
             let sp_arr = arena.alloc_pages(1).ok_or(-12)?;
-            let sp_count = max_scratchpads.min(64);
+            let sp_count = max_scratchpads.min(128);
             for i in 0..sp_count {
                 let buf = arena.alloc_pages(1).ok_or(-12)?;
-                // SAFETY: `sp_arr.va` is a 4 KiB aligned page; `i < 64 < 512` fits in `u64` array.
+                // SAFETY: `sp_arr.va` is a 4 KiB aligned page; `i < 128 < 512` fits in `u64` array.
                 unsafe {
                     write_volatile((sp_arr.va + i * 8) as *mut u64, buf.pa);
                 }
@@ -704,34 +725,61 @@ impl<M: MmioSpace> XhciController<M> {
             .write32(self.op_base + OP_PORTSC_BASE + ((port_id as usize) - 1) * 0x10, val);
     }
 
+    /// Ensure `PORTSC.PP = 1` (Port Power) is asserted on `port_id` without clearing `PED`.
+    /// Returns `true` if port power was previously off and had to be enabled.
+    pub fn ensure_port_powered(&self, port_id: u8) -> bool {
+        let psc = self.read_portsc(port_id);
+        if (psc & PORTSC_PP) == 0 {
+            self.write_portsc(port_id, PORTSC_PP | PORTSC_CHANGE_BITS);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Ensure `PORTSC.PP = 1` (Port Power) is asserted on every root port without clearing
     /// `PED` or asserting a port reset.
     pub fn power_on_root_ports(&self) {
         for port in 1..=self.max_ports {
-            let psc = self.read_portsc(port);
-            if (psc & PORTSC_PP) == 0 {
-                self.write_portsc(port, PORTSC_PP);
-            }
+            let _ = self.ensure_port_powered(port);
         }
     }
 
-    /// Clear RW1C port change bits while preserving `PP` and avoiding unintended `PED` disable.
+    /// Clear RW1C port change bits while keeping `PP = 1` and avoiding unintended `PED` disable.
     pub fn clear_port_changes(&self, port_id: u8) {
-        let cur = self.read_portsc(port_id);
-        let preserve = cur & PORTSC_PP;
-        self.write_portsc(port_id, preserve | PORTSC_CHANGE_BITS);
+        self.write_portsc(port_id, PORTSC_PP | PORTSC_CHANGE_BITS);
     }
 
-    /// Trigger a USB 2.0/3.0 port reset (`PORTSC.PR = 1`) on connected `port_id`.
+    /// Trigger a USB 2.0/3.0 Hot Port Reset (`PORTSC.PR = 1`) on connected `port_id`.
     pub fn start_port_reset(&self, port_id: u8) {
-        let cur = self.read_portsc(port_id);
-        let preserve = cur & PORTSC_PP;
-        self.write_portsc(port_id, preserve | PORTSC_PR);
+        self.write_portsc(port_id, PORTSC_PP | PORTSC_PR);
+    }
+
+    /// Trigger a USB 3.x SuperSpeed Warm Port Reset (`PORTSC.WPR = 1`) to recover ports
+    /// stuck in `SS.Inactive`, `Compliance`, or link training errors after hub disconnect/replug.
+    pub fn start_warm_port_reset(&self, port_id: u8) {
+        self.write_portsc(port_id, PORTSC_PP | PORTSC_WPR);
+    }
+
+    /// Extract Port Link State (`PLS`, `PORTSC[8:5]`).
+    pub fn port_link_state(&self, port_id: u8) -> u8 {
+        ((self.read_portsc(port_id) & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) as u8
     }
 
     /// Extract port speed ID (`1`=FS, `2`=LS, `3`=HS, `4`=SS, `5`=SSP) from `PORTSC`.
     pub fn port_speed(&self, port_id: u8) -> u8 {
         ((self.read_portsc(port_id) >> 10) & 0xF) as u8
+    }
+
+    /// Snapshot `(USBCMD, USBSTS, IMAN, ERDP)` for runtime health diagnostics.
+    pub fn read_status_regs(&self) -> (u32, u32, u32, u64) {
+        let ir0 = self.rt_base + INTR0_OFF;
+        (
+            self.mmio.read32(self.op_base + OP_USBCMD),
+            self.mmio.read32(self.op_base + OP_USBSTS),
+            self.mmio.read32(ir0 + INTR_IMAN),
+            self.mmio.read64(ir0 + INTR_ERDP),
+        )
     }
 
     /// Default initial EP0 max packet size by xHCI port speed ID (xHCI §4.3).
@@ -753,47 +801,61 @@ impl<M: MmioSpace> XhciController<M> {
             return 0;
         }
         let ir0 = self.rt_base + INTR0_OFF;
-        // `USBSTS.EINT/PCD` and `IMAN.IP` are RW1C: clear before draining and advancing `ERDP`.
-        self.mmio
-            .write32(self.op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
-        self.mmio.write32(ir0 + INTR_IMAN, IMAN_IP | IMAN_IE);
-
         let mut count = 0usize;
-        while let Some(trb) = self.event_ring.pop() {
-            let cc = trb.completion_code();
-            let ev = match trb.trb_type() {
-                TRB_TYPE_CMD_COMPLETION => XhciEvent::CmdComplete {
-                    cmd_trb_pa: trb.param,
-                    slot_id: ((trb.control >> 24) & 0xFF) as u8,
-                    cc,
-                },
-                TRB_TYPE_TRANSFER_EVENT => XhciEvent::Transfer {
-                    trb_pa: trb.param,
-                    slot_id: ((trb.control >> 24) & 0xFF) as u8,
-                    dci: ((trb.control >> 16) & 0x1F) as u8,
-                    cc,
-                    residual: trb.residual_len(),
-                },
-                TRB_TYPE_PORT_STATUS_CHANGE => XhciEvent::PortChange {
-                    port_id: ((trb.param >> 24) & 0xFF) as u8,
-                    cc,
-                },
-                other => XhciEvent::Other {
-                    trb_type: other,
-                    cc,
-                },
-            };
-            on_ev(ev);
-            count += 1;
+        // Loop up to 8 passes so any event written by the xHC while draining and updating
+        // `ERDP | EHB` is also consumed and never leaves `IMAN.IP` or `ERDP.EHB` latched.
+        for pass in 0..8usize {
+            if pass > 0 && !self.event_ring.has_pending() {
+                break;
+            }
+            // `USBSTS.EINT/PCD` and `IMAN.IP` are RW1C: clear before draining and advancing `ERDP`.
+            self.mmio
+                .write32(self.op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
+            self.mmio.write32(ir0 + INTR_IMAN, IMAN_IP | IMAN_IE);
+
+            while let Some(trb) = self.event_ring.pop() {
+                let cc = trb.completion_code();
+                let ev = match trb.trb_type() {
+                    TRB_TYPE_CMD_COMPLETION => XhciEvent::CmdComplete {
+                        cmd_trb_pa: trb.param,
+                        slot_id: ((trb.control >> 24) & 0xFF) as u8,
+                        cc,
+                    },
+                    TRB_TYPE_TRANSFER_EVENT => XhciEvent::Transfer {
+                        trb_pa: trb.param,
+                        slot_id: ((trb.control >> 24) & 0xFF) as u8,
+                        dci: ((trb.control >> 16) & 0x1F) as u8,
+                        cc,
+                        residual: trb.residual_len(),
+                    },
+                    TRB_TYPE_PORT_STATUS_CHANGE => XhciEvent::PortChange {
+                        port_id: ((trb.param >> 24) & 0xFF) as u8,
+                        cc,
+                    },
+                    other => XhciEvent::Other {
+                        trb_type: other,
+                        cc,
+                    },
+                };
+                on_ev(ev);
+                count += 1;
+            }
+            self.mmio
+                .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
+            // Flush posted PCIe MMIO writes to Interrupter 0 so EHB clear is visible to silicon.
+            let _ = self.mmio.read32(ir0 + INTR_IMAN);
         }
-        self.mmio
-            .write64(ir0 + INTR_ERDP, self.event_ring.current_erdp() | ERDP_EHB);
         count
     }
 
     /// Read xHCI Endpoint State (`0=Disabled, 1=Running, 2=Halted, 3=Stopped, 4=Error`)
     /// from the controller's Output Device Context for `(slot_id, dci)`.
     pub fn endpoint_state(&self, slot_id: u8, dci: u8) -> u8 {
+        (self.endpoint_ctx_dwords(slot_id, dci)[0] & 0x7) as u8
+    }
+
+    /// Read DW0..DW4 from the controller's Output Device Context for `(slot_id, dci)`.
+    pub fn endpoint_ctx_dwords(&self, slot_id: u8, dci: u8) -> [u32; 5] {
         let sid = slot_id as usize;
         let d = dci as usize;
         if sid == 0
@@ -801,19 +863,29 @@ impl<M: MmioSpace> XhciController<M> {
             || !self.slots[sid].active
             || !(1..MAX_DCI).contains(&d)
         {
-            return 0;
+            return [0; 5];
         }
         let dev_ctx = self.slots[sid].dev_ctx;
         if dev_ctx.va == 0 {
-            return 0;
+            return [0; 5];
         }
         let off = d * self.ctx_stride;
-        if off + 4 > dev_ctx.len {
-            return 0;
+        if off + 20 > dev_ctx.len {
+            return [0; 5];
         }
-        // SAFETY: `off + 4 <= dev_ctx.len` lies within the mapped Device Context DMA page.
-        let dw0 = unsafe { read_volatile((dev_ctx.va + off) as *const u32) };
-        (dw0 & 0x7) as u8
+        let mut out = [0u32; 5];
+        for (i, slot) in out.iter_mut().enumerate() {
+            // SAFETY: `off + (i + 1) * 4 <= off + 20 <= dev_ctx.len` lies within Device Context DMA.
+            *slot = unsafe { read_volatile((dev_ctx.va + off + i * 4) as *const u32) };
+        }
+        out
+    }
+
+    /// Abort the currently stalled Command Ring TRB via `CRCR.CA` (xHCI 1.2 §4.6.1.2)
+    /// so subsequent commands (`Disable Slot`, hotplug `Enable Slot`) are not wedged.
+    pub fn abort_command_ring(&self) {
+        self.mmio.write64(self.op_base + OP_CRCR, CRCR_CA);
+        let _ = self.mmio.read32(self.op_base + OP_USBSTS);
     }
 
     /// Program Interrupter 0 Moderation Interval (`IMODI`, units of 250 ns, xHCI §5.5.2.2).
@@ -951,6 +1023,19 @@ impl<M: MmioSpace> XhciController<M> {
         topo: SlotTopology,
         arena: &mut DmaArena,
     ) -> Result<u64, i32> {
+        self.submit_address_device_topo_ex(slot_id, topo, false, arena)
+    }
+
+    /// Prepare Device Context + EP0 Transfer Ring for `topo` and submit `Address Device`
+    /// with explicit Block Set Address Request (`bsr = true` enters Default state so
+    /// quirky USB 1.1/2.0 devices can answer an 8-byte `GET_DESCRIPTOR(DEVICE)` before `SET_ADDRESS`).
+    pub fn submit_address_device_topo_ex(
+        &mut self,
+        slot_id: u8,
+        topo: SlotTopology,
+        bsr: bool,
+        arena: &mut DmaArena,
+    ) -> Result<u64, i32> {
         let sid = slot_id as usize;
         if sid == 0 || sid >= self.slots.len() || topo.root_port == 0 {
             return Err(-22);
@@ -1000,6 +1085,43 @@ impl<M: MmioSpace> XhciController<M> {
             (3 << 1) | (EP_TYPE_CONTROL << 3) | ((ep0_mps as u32) << 16),
         );
         let deq = ep0_ring.pa | 1;
+        self.write_ctx_dw(2, 2, deq as u32);
+        self.write_ctx_dw(2, 3, (deq >> 32) as u32);
+        self.write_ctx_dw(2, 4, 8);
+
+        fence(Ordering::Release);
+        let mut ctrl = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24);
+        if bsr {
+            ctrl |= TRB_FLAG_BSR;
+        }
+        Ok(self.submit_command(Trb {
+            param: self.input_ctx.pa,
+            status: 0,
+            control: ctrl,
+        }))
+    }
+
+    /// Issue the second-stage `Address Device` (`BSR=0`) command on a slot previously placed
+    /// in Default state via `submit_address_device_topo_ex(..., bsr=true)`.
+    pub fn submit_address_device_assign(&mut self, slot_id: u8) -> Result<u64, i32> {
+        let sid = slot_id as usize;
+        if sid == 0 || sid >= self.slots.len() || !self.slots[sid].active {
+            return Err(-22);
+        }
+        let ep0_ring = self.slots[sid].rings[1].ok_or(-22)?;
+        let ep0_mps = self.slots[sid].ep0_mps;
+
+        self.clear_input_ctx();
+        self.write_ctx_dw(0, 1, (1 << 0) | (1 << 1));
+        self.write_slot_ctx(sid, 1);
+        self.write_ctx_dw(
+            2,
+            1,
+            (3 << 1) | (EP_TYPE_CONTROL << 3) | ((ep0_mps as u32) << 16),
+        );
+        let deq = ep0_ring.pa
+            + (ep0_ring.enq * core::mem::size_of::<Trb>()) as u64
+            + if ep0_ring.cycle { 1 } else { 0 };
         self.write_ctx_dw(2, 2, deq as u32);
         self.write_ctx_dw(2, 3, (deq >> 32) as u32);
         self.write_ctx_dw(2, 4, 8);
@@ -1448,5 +1570,17 @@ mod tests {
                 "DMA page leak on cycle {cycle}"
             );
         }
+
+        // Verify port power restoration and SuperSpeed Warm Port Reset register writes.
+        hc.write_portsc(1, 0); // Simulate Port Power dropped
+        assert!(hc.ensure_port_powered(1));
+        assert_ne!(hc.read_portsc(1) & PORTSC_PP, 0);
+        assert!(!hc.ensure_port_powered(1));
+        hc.start_warm_port_reset(1);
+        assert_eq!(hc.read_portsc(1), PORTSC_PP | PORTSC_WPR);
+        hc.clear_port_changes(1);
+        assert_eq!(hc.read_portsc(1), PORTSC_PP | PORTSC_CHANGE_BITS);
+        hc.abort_command_ring();
+        assert_eq!(hc.mmio.read32(hc.op_base + OP_CRCR), CRCR_CA as u32);
     }
 }

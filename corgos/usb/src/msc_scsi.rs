@@ -184,7 +184,7 @@ impl InquiryData {
         }
         let trim_ascii = |slice: &[u8]| -> String {
             let s = core::str::from_utf8(slice).unwrap_or("");
-            String::from(s.trim())
+            String::from(s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0'))
         };
         Some(Self {
             peripheral_type: raw[0] & 0x1F,
@@ -348,6 +348,15 @@ pub trait UsbBulkTransport {
     fn clear_halt(&mut self, _is_in: bool) -> Result<(), i32> {
         Ok(())
     }
+    /// Perform USB Mass Storage Bulk-Only Reset (`bmRequestType=0x21, bRequest=0xFF`)
+    /// followed by clearing `ENDPOINT_HALT` on both Bulk IN and Bulk OUT pipes.
+    fn bot_reset(&mut self) -> Result<(), i32> {
+        let _ = self.clear_halt(true);
+        let _ = self.clear_halt(false);
+        Ok(())
+    }
+    /// Sleep `ms` milliseconds while allowing the host controller to drain IRQs (no busy-wait).
+    fn delay_ms(&mut self, _ms: u64) {}
 
     /// Execute a complete BOT transaction (`CBW` -> optional `Data` -> `CSW`).
     /// Host controllers with multi-TD rings may override this to pipeline CBW/Data/CSW
@@ -470,62 +479,105 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         SenseData::parse(&buf).ok_or(-5)
     }
 
-    /// Run standard SCSI bringup: `INQUIRY`, `TEST UNIT READY` (clearing Unit Attention),
-    /// and `READ CAPACITY (10)`.
+    /// Run standard SCSI bringup: `INQUIRY`, `TEST UNIT READY` (clearing Unit Attention and
+    /// waiting for USB-NVMe / USB-SATA bridge spin-up), and `READ CAPACITY (10/16)`.
     pub fn init(&mut self) -> Result<(), i32> {
         let (inq_cb, inq_len) = build_cdb_inquiry(36);
         let mut inq_buf = [0u8; 36];
-        let csw = self.execute_bot(inq_cb, inq_len, true, Some(&mut inq_buf), None)?;
-        if csw.status == CSW_STATUS_PASSED {
-            if let Some(inq) = InquiryData::parse(&inq_buf) {
-                self.vendor = inq.vendor;
-                self.product = inq.product;
+        let mut inq_ok = false;
+        let mut last_err = -5i32;
+        for attempt in 0..3 {
+            match self.execute_bot(inq_cb, inq_len, true, Some(&mut inq_buf), None) {
+                Ok(csw) if csw.status == CSW_STATUS_PASSED => {
+                    if let Some(inq) = InquiryData::parse(&inq_buf) {
+                        self.vendor = inq.vendor;
+                        self.product = inq.product;
+                    }
+                    inq_ok = true;
+                    break;
+                }
+                Ok(_) => {
+                    let _ = self.request_sense();
+                    self.transport.delay_ms(100);
+                }
+                Err(e) => {
+                    last_err = e;
+                    let _ = self.transport.bot_reset();
+                    self.transport.delay_ms(100 * (attempt + 1) as u64);
+                }
             }
         }
+        if !inq_ok {
+            return Err(last_err);
+        }
 
+        // USB-to-NVMe bridges (e.g. Realtek RTL9210) can report NOT READY (sense 0x02) for
+        // 500-2500 ms while their internal PCIe NVMe controller finishes link training.
         let (tur_cb, tur_len) = build_cdb_test_unit_ready();
-        for _ in 0..8 {
-            let csw = self.execute_bot(tur_cb, tur_len, true, None, None)?;
-            if csw.status == CSW_STATUS_PASSED {
-                break;
+        for _ in 0..30 {
+            match self.execute_bot(tur_cb, tur_len, true, None, None) {
+                Ok(csw) if csw.status == CSW_STATUS_PASSED => break,
+                Ok(_) => {
+                    let _ = self.request_sense();
+                    self.transport.delay_ms(100);
+                }
+                Err(_) => {
+                    let _ = self.transport.bot_reset();
+                    self.transport.delay_ms(100);
+                }
             }
-            let _ = self.request_sense();
         }
 
         let (cap_cb, cap_len) = build_cdb_read_capacity_10();
         let mut cap_buf = [0u8; 8];
         let mut cap_ok = false;
         let mut need_cap16 = false;
-        for _ in 0..3 {
-            let csw = self.execute_bot(cap_cb, cap_len, true, Some(&mut cap_buf), None)?;
-            if csw.status == CSW_STATUS_PASSED {
-                if ReadCapacity10::needs_capacity_16(&cap_buf) {
-                    need_cap16 = true;
-                    break;
-                }
-                if let Some(cap) = ReadCapacity10::parse(&cap_buf) {
-                    self.sector_count = cap.block_count;
-                    self.sector_size = cap.block_size;
-                    cap_ok = true;
-                    break;
-                }
-            }
-            let _ = self.request_sense();
-        }
-        if need_cap16 || !cap_ok {
-            let (cap16_cb, cap16_len) = build_cdb_read_capacity_16(32);
-            let mut cap16_buf = [0u8; 32];
-            for _ in 0..3 {
-                let csw = self.execute_bot(cap16_cb, cap16_len, true, Some(&mut cap16_buf), None)?;
-                if csw.status == CSW_STATUS_PASSED {
-                    if let Some(cap16) = ReadCapacity16::parse(&cap16_buf) {
-                        self.sector_count = cap16.block_count;
-                        self.sector_size = cap16.block_size;
+        for _ in 0..10 {
+            match self.execute_bot(cap_cb, cap_len, true, Some(&mut cap_buf), None) {
+                Ok(csw) if csw.status == CSW_STATUS_PASSED => {
+                    if ReadCapacity10::needs_capacity_16(&cap_buf) {
+                        need_cap16 = true;
+                        break;
+                    }
+                    if let Some(cap) = ReadCapacity10::parse(&cap_buf) {
+                        self.sector_count = cap.block_count;
+                        self.sector_size = cap.block_size;
                         cap_ok = true;
                         break;
                     }
                 }
-                let _ = self.request_sense();
+                Ok(_) => {
+                    let _ = self.request_sense();
+                    self.transport.delay_ms(100);
+                }
+                Err(_) => {
+                    let _ = self.transport.bot_reset();
+                    self.transport.delay_ms(100);
+                }
+            }
+        }
+        if need_cap16 || !cap_ok {
+            let (cap16_cb, cap16_len) = build_cdb_read_capacity_16(32);
+            let mut cap16_buf = [0u8; 32];
+            for _ in 0..5 {
+                match self.execute_bot(cap16_cb, cap16_len, true, Some(&mut cap16_buf), None) {
+                    Ok(csw) if csw.status == CSW_STATUS_PASSED => {
+                        if let Some(cap16) = ReadCapacity16::parse(&cap16_buf) {
+                            self.sector_count = cap16.block_count;
+                            self.sector_size = cap16.block_size;
+                            cap_ok = true;
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = self.request_sense();
+                        self.transport.delay_ms(100);
+                    }
+                    Err(_) => {
+                        let _ = self.transport.bot_reset();
+                        self.transport.delay_ms(100);
+                    }
+                }
             }
         }
         if !cap_ok {
@@ -615,5 +667,91 @@ mod tests {
         let (wcb, wlen) = build_cdb_write_16(0x1_2345_6789, 128);
         assert_eq!(wlen, 16);
         assert_eq!(wcb[0], SCSI_WRITE_16);
+    }
+
+    #[test]
+    fn scsi_init_handles_nvme_bridge_spinup_and_bot_reset() {
+        struct DelayedNvmeBridge {
+            last_cbw: Option<Cbw>,
+            inq_faults: u32,
+            tur_not_ready: u32,
+            resets: u32,
+            delays_ms: u64,
+        }
+
+        impl UsbBulkTransport for DelayedNvmeBridge {
+            fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32> {
+                self.last_cbw = Cbw::from_bytes(data);
+                Ok(data.len())
+            }
+
+            fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32> {
+                let cbw = self.last_cbw.ok_or(-5)?;
+                let op = cbw.cb[0];
+                if dst.len() == CSW_LEN {
+                    let mut status = CSW_STATUS_PASSED;
+                    if op == SCSI_INQUIRY && self.inq_faults > 0 {
+                        self.inq_faults -= 1;
+                        return Err(-5);
+                    }
+                    if op == SCSI_TEST_UNIT_READY && self.tur_not_ready > 0 {
+                        self.tur_not_ready -= 1;
+                        status = CSW_STATUS_FAILED;
+                    }
+                    let csw = Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status,
+                    };
+                    dst.copy_from_slice(&csw.to_bytes());
+                    return Ok(CSW_LEN);
+                }
+                match op {
+                    SCSI_INQUIRY => {
+                        dst.fill(0);
+                        dst[8..15].copy_from_slice(b"Sabrent");
+                        dst[16..27].copy_from_slice(b"Rocket 1TiB");
+                        Ok(dst.len())
+                    }
+                    SCSI_REQUEST_SENS => {
+                        dst.fill(0);
+                        dst[2] = 0x02; // NOT READY
+                        dst[12] = 0x04;
+                        Ok(dst.len())
+                    }
+                    SCSI_READ_CAPACITY_10 => {
+                        // 1 TiB = 1_953_525_168 sectors (last LBA = 1_953_525_167)
+                        dst[0..4].copy_from_slice(&1_953_525_167u32.to_be_bytes());
+                        dst[4..8].copy_from_slice(&512u32.to_be_bytes());
+                        Ok(8)
+                    }
+                    _ => Ok(dst.len()),
+                }
+            }
+
+            fn bot_reset(&mut self) -> Result<(), i32> {
+                self.resets += 1;
+                Ok(())
+            }
+
+            fn delay_ms(&mut self, ms: u64) {
+                self.delays_ms += ms;
+            }
+        }
+
+        let mut disk = UsbScsiDisk::new(DelayedNvmeBridge {
+            last_cbw: None,
+            inq_faults: 2,
+            tur_not_ready: 12,
+            resets: 0,
+            delays_ms: 0,
+        });
+        disk.init().expect("RTL9210 delayed spinup must succeed");
+        assert_eq!(disk.vendor, "Sabrent");
+        assert_eq!(disk.product, "Rocket 1TiB");
+        assert_eq!(disk.sector_count, 1_953_525_168);
+        assert_eq!(disk.sector_size, 512);
+        assert_eq!(disk.transport_mut().resets, 1);
+        assert!(disk.transport_mut().delays_ms >= 1300);
     }
 }
