@@ -1,0 +1,19 @@
+E2FSCK(8)                   CorgOS Manual                   E2FSCK(8)
+
+NAME
+    e2fsck - display the startup audit or check an offline ext2 image
+
+SYNOPSIS
+    e2fsck [-n IMAGE | --root IMAGE]
+
+DESCRIPTION
+    With no arguments displays /proc/e2fsck from the latest VFS startup. VFS checks the root before account setup, logs bounded diagnostics to dmesg and continues startup. Checks are read-only and require classic 4 KiB ext2. Use a stable image or unmounted device. No journal replay or automatic repairs. Exits 0 when complete without errors (warnings possible), 4 for errors, 8 for incomplete or unavailable checks, and 16 for invalid arguments.
+
+OPTIONS
+    -n IMAGE
+        Check allocation maps, inode and block references, directory records, reachability and link counts
+    --root IMAGE
+        Also check CorgOS ownership and permissions on that image
+
+SEE ALSO
+    dmesg(8), lsblk(8), mkfs(8), umount(8)

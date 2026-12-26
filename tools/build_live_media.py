@@ -566,6 +566,7 @@ def build_media(
         if rc_cmd is not None:
             (rootfs_dir / "etc" / "rc.sh").write_text(rc_cmd + "\n", encoding="utf-8")
 
+        corgos_run.set_rootfs_modes(rootfs_dir)
         rootfs_img = tmp / "live_rootfs.img"
         mkext2.build_ext2_image(rootfs_dir, rootfs_img, size_mib=rootfs_mib)
         rootfs_bytes = rootfs_img.read_bytes()

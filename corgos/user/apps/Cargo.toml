@@ -161,6 +161,10 @@ name = "clear"
 path = "src/bin/clear.rs"
 
 [[bin]]
+name = "e2fsck"
+path = "src/bin/e2fsck.rs"
+
+[[bin]]
 name = "dmesg"
 path = "src/bin/dmesg.rs"
 

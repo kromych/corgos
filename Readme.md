@@ -115,7 +115,7 @@ Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`,
 | :--- | :--- |
 | Shell and documentation | `sh`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
-| Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `dd`, `iso`, `iostat`, `install` |
+| Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
 | Hardware and firmware | `lspci`, `lsusb`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `ulimit`, `jail` |
@@ -142,6 +142,19 @@ Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
 ### Filesystems
 
 Use `mount <source> <mountpoint>` to mount a filesystem. The ext driver requires 4 KiB blocks and 32-bit block addresses. It reads and writes block-mapped ext2 and ext3 files without replaying or updating the ext3 journal. Ext4 extent trees are read-only.
+
+On every boot, including after a panic or an unclean shutdown, `vfsd` checks the root before account setup and before it starts serving requests. The read-only check covers classic 4 KiB ext2 allocation maps, inode and block references, directory entries, reachability, link counts, and the owners and permissions of system paths. It checks the directory entries themselves without following symlinks. The check also runs when `vfsd` restarts.
+
+```sh
+e2fsck                    # Show the latest startup report
+cat /proc/e2fsck          # Same report after the dmesg ring wraps
+e2fsck -n /tmp/data.img   # Check an offline ext2 image
+e2fsck --root /tmp/os.img # Include the CorgOS root permission checks
+```
+
+The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result. The startup budget is 16,384 metadata reads and three seconds, checked between batches of reads. A blocked device request can exceed that time.
+
+Startup continues after the check. CorgOS does not repair the filesystem or replay a journal. If it reports structural errors, stop writes and check a backup of the unmounted volume from Linux before attempting repairs.
 
 CorgOS also mounts FAT32 volumes (read/write with LFN support), ISO 9660 images and discs with Rock Ridge extensions, and read-only NTFS, HFS+, APFS, and OS/2 HPFS volumes.
 
@@ -227,6 +240,12 @@ The push gate adds dual-architecture QEMU verification and GDB/LLDB stub validat
 
 The bounded protocol models in `formal/` check invariants and deadlocks. Progress checks verify that every reachable model state has a path to completion, even when unrelated work could continue indefinitely. This establishes possible progress within the model. Time bounds and starvation under arbitrary schedules remain outside the guarantee. Hosted tests also exercise the kernel's capability table, object lifetimes, and IPC directly.
 
+Replay the hosted IPC, TCP, DNS and storage fault tests with a fixed seed. They exercise delayed cancellation, dropped, reordered and duplicate packets, canceled DNS lookups, failed metadata reads, partial writes and failed flushes. The crash archive model also checks rotation and retries after a lost reply.
+
+```sh
+CORGOS_CHAOS_SEED=167 cargo test --locked --release --offline -p corgos_formal -p corgos_net -p corgos_fs chaos_
+```
+
 Project source and configuration files stay at or below 200,000 bytes and functions stay at or below 500 lines. Library crates enforce `#![forbid(unsafe_code)]` where possible, and `unsafe` items require a `// SAFETY:` comment or `# Safety` documentation. Runtime drivers use interrupts and notification capabilities via `SYS_EVENT_WAIT` to avoid busy-polling hardware.
 
 ### Bare-Metal Verification
@@ -298,7 +317,13 @@ Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2
 
 `vfsd` serves disk filesystems, tmpfs, devfs, and procfs. `netd` provides smoltcp TCP/IP, DHCPv4, DNS, mDNS, SNTP, packet capture, and jail traffic filtering. `posixd` manages POSIX processes, pipes, PTYs, authentication, per-user limits, jail confinement, Linux syscall translation, and ELF core dumps.
 
-Each daemon has a `Restart` or `PanicReboot` policy. Only the primary block service (`blkdevd` or `ahcid`) triggers a cascading restart of its dependents. Crash archival is best effort. The kernel can preserve a crash record in reserved RAM across a warm reset. The supervisor attempts to save reports to `/var/log/corgos-crash.log` and publish the latest report at `/proc/last_crash`. User process faults can produce ELF64 core files under `/var/cores/`.
+Each daemon has a `Restart` or `PanicReboot` policy. Only the primary block service (`blkdevd` or `ahcid`) triggers a cascading restart of its dependents. Crash archival is best effort. The kernel can preserve a crash record in reserved RAM across a warm reset. The supervisor attempts to save reports to `/var/log/corgos-crash.log` and publish the latest report at `/proc/last_crash`. The crash log rotates at 256 KiB and keeps one previous generation in `/var/log/corgos-crash.log.1`. User process faults can produce ELF64 core files under `/var/cores/`, limited to 8 MiB per dump, 32 files and 64 MiB in total.
+
+`/tmp` allows 1,024 entries and charges whole 16 KiB chunks against a 32 MiB data limit. Each address space can issue up to 256 debug writes or 32 KiB including timestamp overhead per second. The first write after suppression reports the dropped counts. Kernel panic output bypasses this limit.
+
+Run `dmesg | grep previous` to see the preceding CorgOS reboot reason, uptime, CPU and memory usage, interrupts, block I/O and network totals. Orderly shutdown samples processes and memory before teardown, then network and storage counters just before the final sync. Device counters cover the current driver lifetime. The private 256-byte record in `/.corgos-boot` survives a boot into Linux. The disk summary is also available at `/proc/previous_boot`.
+
+A running system periodically saves a smaller checkpoint without waking idle CPUs. After an unexpected reset, `last_sample_ms` gives the last observed uptime. A retained panic record can supply the actual crash time and kernel counters. If RAM is lost, the loader can recover a one-shot `CorgosLastBoot` UEFI variable written on a fatal event, a requested boot log, or a failed shutdown save. The loader checks its checksum and boot generation. Periodic samples never write NVRAM. An abrupt loss of power can leave only the checkpoint. Forced shutdown with `--no-sync` skips the final snapshot.
 
 ### Boot Configuration
 

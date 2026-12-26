@@ -357,7 +357,7 @@ fn run_builtin(
             pprintln!("Builtins: cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
-            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
+            pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, e2fsck, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
             pprintln!("Keys: Tab autocomplete, Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
             pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;), background jobs (&)");
             true

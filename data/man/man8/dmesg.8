@@ -7,7 +7,7 @@ SYNOPSIS
     dmesg [-n LINES] [-c] [-C]
 
 DESCRIPTION
-    Reads kernel boot and runtime log entries from the in-memory log ring. Clearing the ring requires host root (CAP_PERF_READER CONTROL right).
+    Reads kernel boot and runtime log entries from the in-memory log ring. Lines tagged [previous] show the preceding CorgOS reboot reason and uptime, or the last available sample after an unexpected reset. Orderly shutdown includes CPU, memory, interrupt, block I/O and network counters. The disk summary remains at /proc/previous_boot after the ring wraps. Clearing the ring requires host root (CAP_PERF_READER CONTROL right).
 
 OPTIONS
     -n LINES

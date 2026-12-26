@@ -104,6 +104,7 @@ APPS = [
     "shutdown",
     "clear",
     "dmesg",
+    "e2fsck",
     "mkfs",
     "btop",
     "screensaver",
@@ -343,6 +344,8 @@ def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
         if sym_lines:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             dst_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
+            if dst_path.name == "kernel.syms":
+                dst_path.chmod(0o600)
     except Exception:
         pass
 
@@ -369,6 +372,17 @@ def stage_manpages(rootfs: Path) -> None:
     man_dst = rootfs / "usr" / "share" / "man"
     man_dst.mkdir(parents=True, exist_ok=True)
     shutil.copytree(man_src, man_dst, dirs_exist_ok=True)
+
+
+def set_rootfs_modes(rootfs: Path) -> None:
+    """Make generated system paths independent of the host umask. Leave imported jail modes alone."""
+    for name in (".", "bin", "etc", "etc/syms", "var", "usr", "usr/share", "usr/share/corgos-boot"):
+        path = rootfs / name
+        if path.is_dir():
+            path.chmod(0o755)
+    for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd", *(rootfs / "usr/share/corgos-boot").glob("*")):
+        if path.is_file():
+            path.chmod(0o644)
 
 
 def assemble_images(
@@ -484,9 +498,10 @@ def assemble_images(
         (rootfs / "etc" / "rc.sh").write_text(rc_cmd.rstrip() + "\n", encoding="utf-8")
     elif autorun_test:
         (rootfs / "etc" / "rc.sh").write_text(
-            "uname\nls /\nls /bin\nposixtest\nstresstest\nperf\nshutdown\n", encoding="utf-8"
+            "uname\nls /\nls /bin\ne2fsck\nposixtest\nstresstest\nperf\nshutdown\n", encoding="utf-8"
         )
 
+    set_rootfs_modes(rootfs)
     default_mib = 24 if has_music else 16
     if bootstrap_dir is not None and bootstrap_dir.exists():
         default_mib = max(default_mib, 128)
