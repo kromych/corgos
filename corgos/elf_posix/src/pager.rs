@@ -67,49 +67,75 @@ pub enum PagerKey {
 
 /// Decode one key or ANSI/VT100 escape sequence from raw TTY bytes.
 pub fn decode_key(buf: &[u8]) -> Option<PagerKey> {
-    let &b0 = buf.first()?;
-    match b0 {
-        0x03 => Some(PagerKey::CtrlC),
-        0x02 => Some(PagerKey::CtrlB),
-        0x04 => Some(PagerKey::CtrlD),
-        0x06 => Some(PagerKey::CtrlF),
-        0x07 => Some(PagerKey::CtrlG),
-        0x15 => Some(PagerKey::CtrlU),
-        b'\r' | b'\n' => Some(PagerKey::Enter),
-        0x08 | 0x7F => Some(PagerKey::Backspace),
-        0x1B => {
-            if buf.len() == 1 {
-                return Some(PagerKey::Esc);
-            }
-            if buf.len() >= 3 && buf[1] == b'[' {
-                return match buf[2] {
-                    b'A' => Some(PagerKey::Up),
-                    b'B' => Some(PagerKey::Down),
-                    b'C' => Some(PagerKey::Right),
-                    b'D' => Some(PagerKey::Left),
-                    b'H' => Some(PagerKey::Home),
-                    b'F' => Some(PagerKey::End),
-                    b'5' if buf.get(3) == Some(&b'~') => Some(PagerKey::PageUp),
-                    b'6' if buf.get(3) == Some(&b'~') => Some(PagerKey::PageDown),
-                    b'1' | b'7' if buf.get(3) == Some(&b'~') => Some(PagerKey::Home),
-                    b'4' | b'8' if buf.get(3) == Some(&b'~') => Some(PagerKey::End),
-                    _ => Some(PagerKey::Esc),
-                };
-            }
-            if buf.len() >= 3 && buf[1] == b'O' {
-                return match buf[2] {
-                    b'A' => Some(PagerKey::Up),
-                    b'B' => Some(PagerKey::Down),
-                    b'C' => Some(PagerKey::Right),
-                    b'D' => Some(PagerKey::Left),
-                    b'H' => Some(PagerKey::Home),
-                    b'F' => Some(PagerKey::End),
-                    _ => Some(PagerKey::Esc),
-                };
-            }
-            Some(PagerKey::Esc)
+    decode_prefix(buf, true).map(|(key, _)| key)
+}
+
+/// A terminal read may contain a burst of keys, or only part of an escape sequence.
+/// Wait briefly for the rest before interpreting a standalone Escape.
+fn decode_prefix(buf: &[u8], expired: bool) -> Option<(PagerKey, usize)> {
+    use PagerKey::*;
+    let (key, used) = match buf {
+        [] => return None,
+        [0x1b] | [0x1b, b'[' | b'O'] | [0x1b, b'[', b'1' | b'4'..=b'8'] => {
+            return expired.then_some((Esc, buf.len()));
         }
-        other => Some(PagerKey::Char(other)),
+        [0x1b, b'[', b'5', b'~', ..] => (PageUp, 4),
+        [0x1b, b'[', b'6', b'~', ..] => (PageDown, 4),
+        [0x1b, b'[', b'1' | b'7', b'~', ..] => (Home, 4),
+        [0x1b, b'[', b'4' | b'8', b'~', ..] => (End, 4),
+        [0x1b, b'[' | b'O', code, ..] => {
+            let key = match code {
+                b'A' => Up,
+                b'B' => Down,
+                b'C' => Right,
+                b'D' => Left,
+                b'H' => Home,
+                b'F' => End,
+                _ => Esc,
+            };
+            (key, 3)
+        }
+        [first, ..] => {
+            let key = match first {
+                0x03 => CtrlC,
+                0x02 => CtrlB,
+                0x04 => CtrlD,
+                0x06 => CtrlF,
+                0x07 => CtrlG,
+                0x15 => CtrlU,
+                b'\r' | b'\n' => Enter,
+                0x08 | 0x7f => Backspace,
+                0x1b => Esc,
+                other => Char(*other),
+            };
+            (key, 1)
+        }
+    };
+    Some((key, used))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagerPoll {
+    Timeout,
+    Read,
+    Hangup,
+    Error,
+}
+
+impl PagerPoll {
+    pub fn from_poll(result: i32, events: i16) -> Self {
+        use corgos_abi::posix::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
+        if result < 0 || events & (POLLERR | POLLNVAL) != 0 {
+            Self::Error
+        } else if result == 0 {
+            Self::Timeout
+        } else if events & POLLHUP != 0 {
+            Self::Hangup
+        } else if events & POLLIN != 0 {
+            Self::Read
+        } else {
+            Self::Error
+        }
     }
 }
 
@@ -302,6 +328,22 @@ impl PagerState {
                 text: String::new(),
             });
         }
+    }
+
+    /// Consume every complete key, preserving a partial sequence or keys for the
+    /// next file. An idle timeout with no pending input needs no redraw.
+    pub fn handle_input(&mut self, pending: &mut Vec<u8>, expired: bool) -> Option<PagerOutcome> {
+        let mut used = 0;
+        let mut outcome = None;
+        while let Some((key, count)) = decode_prefix(&pending[used..], expired) {
+            used += count;
+            outcome = Some(self.handle_key(key));
+            if outcome != Some(PagerOutcome::Redraw) {
+                break;
+            }
+        }
+        pending.drain(..used);
+        outcome
     }
 
     /// Handle one decoded key press, returning the next action for the binary loop.
@@ -678,6 +720,68 @@ impl PagerState {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn poll_distinguishes_idle_disconnect_and_errors() {
+        use corgos_abi::posix::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
+        assert_eq!(PagerPoll::from_poll(0, 0), PagerPoll::Timeout);
+        assert_eq!(PagerPoll::from_poll(1, POLLIN), PagerPoll::Read);
+        for events in [POLLHUP, POLLHUP | POLLIN] {
+            assert_eq!(PagerPoll::from_poll(1, events), PagerPoll::Hangup);
+        }
+        for events in [POLLERR, POLLNVAL, 0] {
+            assert_eq!(PagerPoll::from_poll(1, events), PagerPoll::Error);
+        }
+        assert_eq!(PagerPoll::from_poll(-1, 0), PagerPoll::Error);
+    }
+
+    #[test]
+    fn idle_and_fragmented_keys_only_redraw_on_changes() {
+        let cfg = PagerConfig::for_mode(PagerMode::Less);
+        let mut st = PagerState::new(String::new(), "a\nb\nc\nd\ne\nf", cfg, 50, 4, 0, 1);
+        let mut pending = Vec::new();
+        assert_eq!(st.handle_input(&mut pending, true), None);
+        assert!(!st.resize(50, 4));
+        assert!(st.resize(60, 4));
+        for byte in b"\x1b[6" {
+            pending.push(*byte);
+            assert_eq!(st.handle_input(&mut pending, false), None);
+        }
+        pending.extend_from_slice(b"~\x1bOA");
+        assert_eq!(
+            st.handle_input(&mut pending, false),
+            Some(PagerOutcome::Redraw)
+        );
+        assert_eq!(st.top, 2);
+        assert!(pending.is_empty());
+        pending.push(0x1b);
+        assert_eq!(st.handle_input(&mut pending, false), None);
+        assert_eq!(
+            st.handle_input(&mut pending, true),
+            Some(PagerOutcome::Quit)
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn coalesced_commands_keep_suffix_across_files() {
+        for mode in [PagerMode::More, PagerMode::Less] {
+            let cfg = PagerConfig::for_mode(mode);
+            let mut st = PagerState::new(String::new(), "a\nb\nc\nd", cfg, 50, 4, 0, 2);
+            let mut pending = b":n\r q".to_vec();
+            assert_eq!(
+                st.handle_input(&mut pending, false),
+                Some(PagerOutcome::NextFile)
+            );
+            assert_eq!(pending, b" q");
+            assert_eq!(
+                st.handle_input(&mut pending, false),
+                Some(PagerOutcome::Quit)
+            );
+            assert_eq!(st.top, 1);
+            assert!(pending.is_empty());
+        }
+    }
 
     #[test]
     fn test_more_pages_and_quits_at_eof() {

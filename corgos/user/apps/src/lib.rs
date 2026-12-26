@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod net_client;
+pub mod pager;
 
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
