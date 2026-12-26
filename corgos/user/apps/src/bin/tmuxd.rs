@@ -44,7 +44,11 @@ impl Window {
         };
         if pid == 0 {
             // posixd makes all other daemon descriptors close-on-exec.
-            if posix::dup2(r, 0) >= 0 && posix::dup2(w, 1) >= 0 && posix::dup2(w, 2) >= 0 {
+            if posix::dup2(r, 0) >= 0
+                && posix::dup2(w, 1) >= 0
+                && posix::dup2(w, 2) >= 0
+                && posix::set_controlling_pty(true) == 0
+            {
                 posix::execve("/bin/sh", &["sh", "--no-rc", "--pty"]);
             }
             posix::write(failed, &[1]);

@@ -240,6 +240,8 @@ pub const UTIME_OMIT_IPC: u32 = u32::MAX - 1;
 /// Sub-operations for `PosixOp::PtyCtl`.
 pub const PTY_CTL_SET_SIZE: u64 = 0;
 pub const PTY_CTL_GET_SIZE: u64 = 1;
+/// Bind this process to the two PTY pipes on stdin and stdout, or detach.
+pub const PTY_CTL_SET_CTTY: u64 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

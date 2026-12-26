@@ -171,9 +171,10 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 reply.words[0] = (-ENOMEM as i64) as u64;
                 return Some((reply, false, false));
             };
-            let mut child = PosixProc::new(child_pid, pid, parent.cwd.clone());
+            let mut child = PosixProc::new_detached(child_pid, pid, parent.cwd.clone());
             child.fork_pending = true;
             child.console_session = parent.console_session;
+            child.controlling_tty = parent.controlling_tty;
             child.uid = parent.uid;
             child.gid = parent.gid;
             child.euid = parent.euid;
@@ -472,33 +473,26 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
 
     match msg.tag {
         x if x == PosixOp::Open as u64 => {
-            let caller_uid = st.proc_creds(pid).uid;
-            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
-                reply.words[0] = (e as i64) as u64;
-                return Some((reply, false, false));
-            }
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
             let s = core::str::from_utf8(&raw).unwrap_or("");
             let flags = msg.words[1] as u32;
             let mode = msg.words[2] as u32;
             let norm = st.normalize_path(pid, s);
+            // A jailed shell sees its own controlling tty at the same virtual path.
+            let root = st.procs.get(&pid).and_then(|p| p.jail_root.as_deref()).unwrap_or("");
+            if norm.strip_prefix(root.trim_end_matches('/')) == Some("/dev/tty") {
+                reply.words[0] = st.open_controlling_tty(pid, flags).unwrap_or_else(|e| e) as u64;
+                return Some((reply, false, false));
+            }
+            let caller_uid = st.proc_creds(pid).uid;
+            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
+                reply.words[0] = (e as i64) as u64;
+                return Some((reply, false, false));
+            }
             let creds = st.proc_creds(pid);
             let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
             let eff_mode = (if mode == 0 { 0o666 } else { mode & 0o777 }) & !umask;
             let kind_res: Result<FdKind, i32> = match norm.as_str() {
-                "/dev/tty" => {
-                    let ctty = st.procs.get(&pid).and_then(|p| {
-                        [1usize, 2, 0].iter().find_map(|&fd| match p.fds.get(fd) {
-                            Some(Some(FdKind::SerialTty(t))) => Some(*t),
-                            _ => None,
-                        })
-                    });
-                    match ctty {
-                        Some(t) => Ok(FdKind::SerialTty(t)),
-                        None if creds.is_root() => Ok(FdKind::SerialTty(0)),
-                        None => Err(-ENODEV),
-                    }
-                }
                 "/dev/ttyS0" | "/dev/console" | "/dev/tty1" => {
                     if creds.is_root() { Ok(FdKind::SerialTty(0)) } else { Err(-EACCES) }
                 }
@@ -574,7 +568,9 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
         x if x == PosixOp::Read as u64 => {
             let fd = msg.words[0] as usize;
             let max_len = (msg.words[1] as usize).min(IPC_SHM_MAX);
-            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+            let proc = st.procs.get(&pid);
+            let kind = proc.and_then(|p| p.fds.get(fd)).and_then(|s| s.clone());
+            let nonblock = proc.and_then(|p| p.fd_nonblock.get(fd)).copied().unwrap_or(false);
             match kind {
                 None | Some(FdKind::PipeWrite(_)) => reply.words[0] = (-EBADF as i64) as u64,
                 Some(FdKind::NullDev) => reply.words[0] = 0,
@@ -612,7 +608,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
                     match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
-                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                        Ok(r) if !nonblock && (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap: shm0, max_len: tty_len });
                             deferred = true;
                             keep_shm0 = true;
@@ -634,6 +630,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                             let got = st.pipe_read_to_shm(pipe_id, max_len, shm0);
                             reply.words[0] = got as u64;
                         }
+                        Some(false) if nonblock => reply.words[0] = (-EAGAIN as i64) as u64,
                         Some(false) => {
                             if let Some(pipe) = st.pipes.get_mut(&pipe_id) {
                                 pipe.waiting_reads.push_back(PendingPipeRead {
@@ -940,6 +937,10 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 .and_then(|s| s.as_ref())
                 .cloned();
             match (subop, fd_kind) {
+                (PTY_CTL_SET_CTTY, _) => {
+                    reply.words[0] = st.set_controlling_pty(pid, msg.words[2] != 0)
+                        .err().unwrap_or(0) as u64;
+                }
                 (
                     PTY_CTL_SET_SIZE,
                     Some(FdKind::PipeRead(pipe_id)) | Some(FdKind::PipeWrite(pipe_id)),

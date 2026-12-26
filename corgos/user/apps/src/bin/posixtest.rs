@@ -370,6 +370,68 @@ fn test_abandoned_fork() {
     assert_eq!(posix::close(read), 0);
 }
 
+fn test_controlling_pty() {
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid != 0 {
+        assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
+        return;
+    }
+
+    let (input, keyboard) = posix::pipe().unwrap();
+    let (display, output) = posix::pipe().unwrap();
+    assert_eq!(posix::dup2(input, 0), 0);
+    assert_eq!(posix::dup2(output, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), -ENOTTY);
+    assert_eq!(posix::pty_set_size(input, 80, 24), 0);
+    assert_eq!(posix::pty_set_size(output, 80, 24), 0);
+    assert_eq!(posix::dup2(keyboard, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), -ENOTTY); // same pipe
+    assert_eq!(posix::dup2(output, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), 0);
+    posix::close(input);
+    posix::close(output);
+
+    // Like a piped pager, reopen the controlling terminal after losing stdin.
+    let null = posix::open("/dev/null", O_RDONLY, 0);
+    assert_eq!(posix::dup2(null, 0), 0);
+    let reader = posix::open("/dev/tty", O_RDONLY | O_NONBLOCK, 0);
+    let writer = posix::open("/dev/tty", O_WRONLY, 0);
+    assert!(reader >= 0 && writer >= 0);
+    assert_eq!(posix::read(reader, &mut [0]), -(EAGAIN as isize));
+    for (src, dst, byte) in [(keyboard, reader, b'q'), (writer, display, b'x')] {
+        assert_eq!(posix::write(src, &[byte]), 1);
+        let mut poll = [PollFd { fd: dst, events: POLLIN, revents: 0 }];
+        assert_eq!(posix::poll(&mut poll), 1);
+        assert_eq!(poll[0].revents, POLLIN);
+        let mut buf = [0];
+        assert_eq!(posix::read(dst, &mut buf), 1);
+        assert_eq!(buf[0], byte);
+    }
+
+    while posix::dup(null) >= 0 {}
+    for mode in [O_RDONLY, O_WRONLY] {
+        assert_eq!(posix::open("/dev/tty", mode, 0), -EMFILE);
+    }
+    for fd in [reader, writer, 1] {
+        assert_eq!(posix::close(fd), 0);
+    }
+    assert_eq!(posix::write(keyboard, b"q"), -(EPIPE as isize));
+    let mut poll = [PollFd { fd: display, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::read(display, &mut [0]), 0);
+    posix::close(keyboard);
+    posix::close(display);
+    assert_eq!(posix::open("/dev/tty", O_RDONLY, 0), -ENODEV);
+    assert_eq!(posix::open("/dev/tty", O_WRONLY, 0), -ENODEV);
+    assert_eq!(posix::set_controlling_pty(false), 0);
+    for mode in [O_RDONLY, O_WRONLY] {
+        assert_eq!(posix::open("/dev/tty", mode, 0), -ENODEV);
+    }
+    posix::exit(0);
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
     // Exercise the real debug syscall with a burst crossing at most one
     // normal budget boundary. The parent must retain its own allowance.
@@ -389,6 +451,7 @@ fn test_fork_pipe_poll_exec_waitpid() {
     test_fd_failure_cleanup();
     test_poll_implicit_close();
     test_abandoned_fork();
+    test_controlling_pty();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();
     assert!(pid >= 0, "fork() failed: {pid}");

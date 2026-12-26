@@ -902,6 +902,18 @@ pub fn pty_set_size(fd: i32, cols: u16, rows: u16) -> i32 {
     }
 }
 
+/// Attach to the PTY on stdin/stdout, or drop the inherited controlling terminal.
+/// Children inherit this association through fork, exec and stdio redirection.
+pub fn set_controlling_pty(attached: bool) -> i32 {
+    let mut req = posix_msg(PosixOp::PtyCtl);
+    req.words[1] = PTY_CTL_SET_CTTY;
+    req.words[2] = u64::from(attached);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => r.words[0] as i64 as i32,
+        Err(_) => -EIO,
+    }
+}
+
 /// Query terminal window dimensions `(cols, rows)` for a serial/framebuffer TTY or SSH PTY FD.
 pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
     let mut req = posix_msg(PosixOp::PtyCtl);

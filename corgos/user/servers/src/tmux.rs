@@ -105,6 +105,7 @@ impl PosixState {
                     p.fds[0] = Some(FdKind::NullDev);
                     p.fds[2] = Some(FdKind::NullDev);
                     p.console_session = 0;
+                    p.controlling_tty = None;
                     p.ppid = 0;
                     for fd in old {
                         self.close_fd_kind(fd);

@@ -385,8 +385,12 @@ fn stat_fd_kind(st: &PosixState, kind: &FdKind) -> Result<PosixStat, i32> {
         }),
         FdKind::PipeRead(id) | FdKind::PipeWrite(id) => Ok(PosixStat {
             st_dev: 4,
-            st_ino: *id as u64,
-            st_mode: S_IFIFO | 0o600,
+            st_ino: *id,
+            st_mode: if st.pipes.get(id).is_some_and(|p| p.is_pty) {
+                S_IFCHR | 0o600
+            } else {
+                S_IFIFO | 0o600
+            },
             st_nlink: 1,
             st_blksize: 4096,
             ..PosixStat::default()
@@ -782,23 +786,31 @@ pub fn handle_linux_io_and_fds(
                 .get(&pid)
                 .and_then(|p| p.fds.get(fd))
                 .and_then(|s| s.clone());
-            match (kind, a1) {
-                (Some(FdKind::SerialTty(_)), 0x5413) => {
-                    // `TIOCGWINSZ`: fixed 25 rows x 80 cols window size.
-                    let ws: [u16; 4] = [25, 80, 0, 0];
-                    let mut b = [0u8; 8];
-                    for (i, w) in ws.iter().enumerate() {
-                        b[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            let size = match &kind {
+                Some(FdKind::SerialTty(_)) => Some((25, 80)),
+                Some(FdKind::PipeRead(id) | FdKind::PipeWrite(id)) => st.pipes.get(id)
+                    .filter(|p| p.is_pty)
+                    .map(|p| (p.pty_rows, p.pty_cols)),
+                _ => None,
+            };
+            if let Some((rows, cols)) = size {
+                match a1 {
+                    0x5413 => {
+                        // TIOCGWINSZ
+                        let mut ws = [0u8; 8];
+                        ws[..2].copy_from_slice(&rows.to_le_bytes());
+                        ws[2..4].copy_from_slice(&cols.to_le_bytes());
+                        return Some(sys::vm_write(aspace, a2, &ws).map_or(-EFAULT as i64, |_| 0));
                     }
-                    let _ = sys::vm_write(aspace, a2, &b);
-                    Some(0)
+                    0x5401 => {
+                        // TCGETS, raw kernel termios (4 * u32 + u8 + 19 control characters).
+                        return Some(sys::vm_write(aspace, a2, &[0u8; 36]).map_or(-EFAULT as i64, |_| 0));
+                    }
+                    0x5402..=0x5404 | 0x540F | 0x5410 => return Some(0),
+                    _ => {}
                 }
-                (Some(FdKind::SerialTty(_)), 0x5401) => {
-                    // `TCGETS`: raw Linux kernel `struct termios` is 36 bytes (4 * u32 + u8 + [u8; 19]).
-                    let _ = sys::vm_write(aspace, a2, &[0u8; 36]);
-                    Some(0)
-                }
-                (Some(FdKind::SerialTty(_)), 0x5402..=0x5404 | 0x540F | 0x5410) => Some(0),
+            }
+            match (kind, a1) {
                 (Some(_), 0x5421) => {
                     // `FIONBIO`: toggle non-blocking mode on an FD (used by Rust `std::process` pipes).
                     let mut val = [0u8; 4];
@@ -966,7 +978,9 @@ pub fn handle_linux_path_ops(
                         );
                     }
                     match virt_path.as_str() {
-                        "/dev/tty" | "/dev/ttyS0" | "/dev/console" => Some(
+                        "/dev/tty" => Some(st.open_controlling_tty(pid, flags).unwrap_or_else(|e| e) as i64),
+                        "/dev/ttyS0" | "/dev/ttyS1" | "/dev/console" if !st.is_host_root(pid) => Some(-EACCES as i64),
+                        "/dev/ttyS0" | "/dev/console" => Some(
                             st.procs
                                 .get_mut(&pid)
                                 .unwrap()

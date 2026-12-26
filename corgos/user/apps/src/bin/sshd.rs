@@ -102,35 +102,72 @@ fn flush_sess_tx(sock: i32, sess: &mut SshServerSession) -> bool {
     true
 }
 
+/// Give each SSH channel independent stdio. A command without a PTY must
+/// never inherit the terminal of the operator who started sshd.
+fn spawn_channel(
+    client_sock: i32,
+    user: &PasswdEntry,
+    pty: Option<(u16, u16)>,
+    merge_stderr: bool,
+    exec: impl FnOnce(),
+) -> Option<(u32, i32, i32)> {
+    let (in_r, in_w) = posix::pipe().ok()?;
+    let (out_r, out_w) = posix::pipe()
+        .inspect_err(|_| {
+            posix::close(in_r);
+            posix::close(in_w);
+        })
+        .ok()?;
+    // Publish dimensions before fork so a subsequent window-change always wins.
+    let pid = if pty.is_some_and(|(cols, rows)| {
+        posix::pty_set_size(in_r, cols, rows) < 0 || posix::pty_set_size(out_w, cols, rows) < 0
+    }) {
+        -1
+    } else {
+        posix::fork()
+    };
+    if pid == 0 {
+        posix::close(client_sock);
+        if posix::dup2(in_r, 0) < 0
+            || posix::dup2(out_w, 1) < 0
+            || (merge_stderr && posix::dup2(out_w, 2) < 0)
+            || posix::set_controlling_pty(pty.is_some()) < 0
+        {
+            posix::exit(127);
+        }
+        for fd in [in_r, in_w, out_r, out_w] {
+            if fd > 2 {
+                posix::close(fd);
+            }
+        }
+        if !merge_stderr {
+            // Keep SFTP diagnostics off both the protocol and the operator's tty.
+            posix::close(2);
+            if posix::open("/dev/null", O_WRONLY, 0) != 2 {
+                posix::exit(127);
+            }
+        }
+        drop_privileges_or_exit(user);
+        exec();
+        posix::exit(127);
+    }
+    posix::close(in_r);
+    posix::close(out_w);
+    if pid < 0 {
+        posix::close(in_w);
+        posix::close(out_r);
+        return None;
+    }
+    Some((pid as u32, in_w, out_r))
+}
+
 fn spawn_subsystem(name: &str, client_sock: i32, user: &PasswdEntry) -> Option<(u32, i32, i32)> {
     if name != "sftp" {
         return None;
     }
-    let (in_r, in_w) = posix::pipe().ok()?;
-    let (out_r, out_w) = posix::pipe().ok()?;
-    let pid = posix::fork();
-    if pid == 0 {
-        posix::close(client_sock);
-        let _ = posix::dup2(in_r, 0);
-        let _ = posix::dup2(out_w, 1);
-        posix::close(in_r);
-        posix::close(in_w);
-        posix::close(out_r);
-        posix::close(out_w);
-        drop_privileges_or_exit(user);
+    spawn_channel(client_sock, user, None, false, || {
         posix::execve("/bin/sftp_server", &["sftp-server"]);
-        posix::exit(127);
-    } else if pid > 0 {
-        posix::close(in_r);
-        posix::close(out_w);
-        Some((pid as u32, in_w, out_r))
-    } else {
-        posix::close(in_r);
-        posix::close(in_w);
-        posix::close(out_r);
-        posix::close(out_w);
-        None
-    }
+    })
 }
 
 fn spawn_remote_cmd(
@@ -141,24 +178,8 @@ fn spawn_remote_cmd(
     pty_rows: u16,
     user: &PasswdEntry,
 ) -> Option<(u32, i32, i32)> {
-    let (in_r, in_w) = posix::pipe().ok()?;
-    let (out_r, out_w) = posix::pipe().ok()?;
-    if pty_allocated {
-        let _ = posix::pty_set_size(in_w, pty_cols, pty_rows);
-        let _ = posix::pty_set_size(out_r, pty_cols, pty_rows);
-    }
-    let pid = posix::fork();
-    if pid == 0 {
-        // Close the parent's TCP socket in the child so it never leaks an open socket ref.
-        posix::close(client_sock);
-        let _ = posix::dup2(in_r, 0);
-        let _ = posix::dup2(out_w, 1);
-        let _ = posix::dup2(out_w, 2);
-        posix::close(in_r);
-        posix::close(in_w);
-        posix::close(out_r);
-        posix::close(out_w);
-        drop_privileges_or_exit(user);
+    let pty = pty_allocated.then_some((pty_cols, pty_rows));
+    spawn_channel(client_sock, user, pty, true, || {
         match cmd {
             Some(c) => {
                 // Fast path: invoke `/bin/scp` directly without spawning an intermediate shell
@@ -196,18 +217,7 @@ fn spawn_remote_cmd(
                 }
             }
         }
-        posix::exit(127);
-    } else if pid > 0 {
-        posix::close(in_r);
-        posix::close(out_w);
-        Some((pid as u32, in_w, out_r))
-    } else {
-        posix::close(in_r);
-        posix::close(in_w);
-        posix::close(out_r);
-        posix::close(out_w);
-        None
-    }
+    })
 }
 
 fn flush_child_stdin(

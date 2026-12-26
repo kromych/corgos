@@ -150,7 +150,7 @@ pub fn handle_linux_clone(
         st.dup_fd_kind(fd);
     }
 
-    let mut child = PosixProc::new(child_pid, pid, cwd);
+    let mut child = PosixProc::new_detached(child_pid, pid, cwd);
     child.console_session = st.procs.get(&pid).map_or(0, |p| p.console_session);
     child.uid = creds.uid;
     child.gid = creds.gid;
@@ -159,6 +159,7 @@ pub fn handle_linux_clone(
     child.exe_path = exe_path;
     if let Some(parent) = st.procs.get(&pid) {
         child.origin_uid = parent.origin_uid;
+        child.controlling_tty = parent.controlling_tty;
         child.images = parent.images;
         child.core_files.clone_from(&parent.core_files);
     }
