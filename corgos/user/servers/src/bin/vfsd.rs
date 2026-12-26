@@ -424,10 +424,13 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
         return None;
     }
     let backend = ((rep.words[1] >> 32) & 0xFF) as u32;
-    let partition = matches!(backend, 2 | 3) && rep.words[1] & BLK_INFO_PARTITION != 0;
+    // USB and NVMe both report transport ID 3. Only the internal drivers
+    // return a preselected partition. USB reports an entire attachment.
+    let partition = ep != SLOT_USB_BLK_EP && matches!(backend, 2 | 3)
+        && rep.words[1] & BLK_INFO_PARTITION != 0;
     let writable = match backend {
         2 => partition,
-        3 => partition && rep.words[1] & (1 << 40) != 0,
+        3 => (ep == SLOT_USB_BLK_EP || partition) && rep.words[1] & (1 << 40) != 0,
         _ => true,
     };
     Some(BlkDevInfo {
