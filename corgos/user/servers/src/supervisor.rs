@@ -9,6 +9,7 @@
 //! - Recovers previous-boot kernel panics (`SYS_CRASH_LOG`) and raw ext2 boot-block
 //!   `DiskCrashRecord`s into `/var/log/corgos-crash.log` and `/proc/last_crash`.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -27,7 +28,7 @@ use corgos_abi::vm::{
 };
 use libcorgo::{heap, sys, uprintln};
 
-use crate::{ipc_call_resilient, ServerBootConfig, SERVER_CFG_VA, SLOT_READY_NOTIF};
+use crate::{ServerBootConfig, SERVER_CFG_VA, SLOT_READY_NOTIF};
 
 pub const LIVE_RAMDISK_VA: u64 = 0x0000_0004_0000_0000;
 const CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log";
@@ -48,21 +49,22 @@ pub struct SupervisorRuntime<'a> {
     pub initrd: &'a [u8],
     pub live_ramdisk: Option<&'a [u8]>,
     pub ready_notif: CapId,
+    ready_badges: [u64; MAX_DAEMONS],
     pub watch_notif: CapId,
     pub ctrl_cap: CapId,
     pub vfs_ep: CapId,
     pub blk_ep: CapId,
     pub posix_ep: CapId,
-    pub serial1_present: bool,
     pub pci_table: String,
     pub xhci_present: bool,
     pub arch: u32,
     pub last_crash_report: Vec<u8>,
-    pub pending_crash_logs: Vec<Vec<u8>>,
+    pending_crash_logs: VecDeque<Vec<u8>>,
     pub boot_recovery_done: bool,
-    pub shells_launched: bool,
+    vfs_setup_pending: bool,
+    crash_lba: Option<u64>,
+    pending_launches: [bool; 3],
     pub recovered_prev_kernel_crash: Vec<u8>,
-    pub test_mode: bool,
 }
 
 impl<'a> SupervisorRuntime<'a> {
@@ -88,21 +90,22 @@ impl<'a> SupervisorRuntime<'a> {
             initrd,
             live_ramdisk,
             ready_notif,
+            ready_badges: [0; MAX_DAEMONS],
             watch_notif,
             ctrl_cap,
             vfs_ep,
             blk_ep,
             posix_ep,
-            serial1_present,
             pci_table,
             xhci_present,
             arch,
             last_crash_report: Vec::new(),
-            pending_crash_logs: Vec::new(),
+            pending_crash_logs: VecDeque::new(),
             boot_recovery_done: false,
-            shells_launched: false,
+            vfs_setup_pending: false,
+            crash_lba: None,
+            pending_launches: [!test_mode, !test_mode && serial1_present, !test_mode],
             recovered_prev_kernel_crash: Vec::new(),
-            test_mode,
         }
     }
 
@@ -140,13 +143,20 @@ impl<'a> SupervisorRuntime<'a> {
             self.sup
                 .mark_starting(id)
                 .expect("startable daemon must have satisfied dependencies");
+            // A ready signal and an exit can arrive together. A pending signal from
+            // the old instance must not unlock dependents of its replacement.
+            let idx = id as usize;
+            self.ready_badges[idx] = if self.ready_badges[idx] == id.badge() {
+                id.badge() << MAX_DAEMONS
+            } else {
+                id.badge()
+            };
             let ready_cap = sys::cap_derive(
                 self.ready_notif,
                 CapRights::SIGNAL | CapRights::GRANT,
-                id.badge(),
+                self.ready_badges[idx],
             )
             .expect("derive badged ready notif");
-            let idx = id as usize;
             let Some(rt) = self.daemons[idx].as_mut() else {
                 let _ = sys::cap_delete(ready_cap);
                 continue;
@@ -197,11 +207,47 @@ impl<'a> SupervisorRuntime<'a> {
         let _ = sys::cap_delete(aspace);
     }
 
-    fn on_vfs_ready(&mut self) {
-        ensure_var_log(self.vfs_ep);
-        publish_proc(self.vfs_ep, "pci", self.pci_table.as_bytes());
+    fn endpoint(&self, id: DaemonId, ep: CapId) -> WatchedEndpoint {
+        let mut pending = id.bit();
+        let mut mask = 0;
+        // The daemon or any transitive dependency can exit while we wait.
+        // Check coalesced exits already drained by this supervisor iteration.
+        while pending != 0 {
+            let Some(dep) = DaemonId::from_index(pending.trailing_zeros() as usize) else {
+                return WatchedEndpoint::default();
+            };
+            let cap = self.daemons[dep as usize].as_ref().map_or(0, |rt| rt.aspace_cap);
+            if self.sup.state(dep) != DaemonState::Ready || cap == 0
+                || !sys::aspace_exit_status(cap).is_ok_and(|(exited, _)| !exited)
+            {
+                return WatchedEndpoint::default();
+            }
+            mask |= dep.bit();
+            pending |= self.sup.spec(dep).map_or(0, |s| s.deps_mask);
+            pending &= !mask;
+        }
+        WatchedEndpoint { ep, notif: self.watch_notif, mask: u64::from(mask) }
+    }
+
+    fn block(&self) -> WatchedEndpoint {
+        self.endpoint(DaemonId::PrimaryBlk, self.blk_ep)
+    }
+
+    fn vfs(&self) -> WatchedEndpoint {
+        self.endpoint(DaemonId::Vfs, self.vfs_ep)
+    }
+
+    fn on_vfs_ready(&mut self, vfs: WatchedEndpoint) {
+        // Only the filesystem server knows which volume was actually mounted.
+        // Never infer an installation target from a generic Linux/ext signature.
+        let req = IpcMsg { tag: PosixOp::RootBootBlock as u64, ..IpcMsg::default() };
+        let Some(root) = vfs.call(&req) else { return };
+        let persistent = self.live_ramdisk.is_none() && root.words[1] == 1;
+        self.crash_lba = (persistent && root.words[0] as i64 >= 0).then_some(root.words[0]);
+        ensure_var_log(vfs);
+        publish_proc(vfs, "pci", self.pci_table.as_bytes());
         if !self.xhci_present {
-            publish_proc(self.vfs_ep, "usb", b"");
+            publish_proc(vfs, "usb", b"");
         }
         if !self.boot_recovery_done {
             self.boot_recovery_done = true;
@@ -212,12 +258,14 @@ impl<'a> SupervisorRuntime<'a> {
                 uprintln!(
                     "[init] Recovered durable kernel/boot crash event ({klen} bytes); archiving to {CRASH_LOG_PATH}"
                 );
-                let _ = append_vfs_crash_log(self.vfs_ep, &report);
-                let _ = sys::crash_consume_prev(self.ctrl_cap);
+                // A RAM-backed log may be displayed but cannot acknowledge durable recovery.
+                self.boot_recovery_done = append_vfs_crash_log(vfs, &report)
+                    && persistent && sys::crash_consume_prev(self.ctrl_cap).is_ok();
                 self.recovered_prev_kernel_crash = report.clone();
                 self.last_crash_report = report;
             }
-            if let Some(disk_rec) = read_and_consume_raw_disk_crash(self.blk_ep) {
+            if let Some(disk) = self.crash_lba.and_then(|lba| read_raw_disk_crash(self.block(), lba)) {
+                let disk_rec = disk.to_crash();
                 let mut rbuf = vec![0u8; 4096];
                 let n = disk_rec.format_report(&mut rbuf);
                 if n > 0 {
@@ -226,21 +274,46 @@ impl<'a> SupervisorRuntime<'a> {
                         disk_rec.seq,
                         disk_rec.daemon_name_str()
                     );
-                    let _ = append_vfs_crash_log(self.vfs_ep, &rbuf[..n]);
+                    let mut ack = IpcMsg { tag: PosixOp::ConsumeRootCrash as u64, ..IpcMsg::default() };
+                    ack.words[1] = disk.seq;
+                    ack.words[2] = u64::from(disk.crc32);
+                    self.boot_recovery_done &= append_vfs_crash_log(vfs, &rbuf[..n])
+                        && vfs.call(&ack).is_some_and(|r| r.words[0] == 0);
                     self.last_crash_report = rbuf[..n].to_vec();
                 }
             }
         }
-        if !self.pending_crash_logs.is_empty() {
-            let queued = core::mem::take(&mut self.pending_crash_logs);
-            for entry in queued {
-                let _ = append_vfs_crash_log(self.vfs_ep, &entry);
+        self.boot_recovery_done &= self.vfs().ep != 0;
+        self.vfs_setup_pending = persistent && !self.boot_recovery_done;
+    }
+
+    fn vfs_work_pending(&self) -> bool {
+        self.vfs_setup_pending || !self.pending_crash_logs.is_empty()
+    }
+
+    fn retry_vfs_work(&mut self) {
+        // A provider of a still-running VFS may have just restarted.
+        if !self.vfs_work_pending() {
+            return;
+        }
+        let vfs = self.vfs();
+        if vfs.ep == 0 {
+            return;
+        }
+        if self.vfs_setup_pending {
+            self.on_vfs_ready(vfs);
+        }
+        // Preserve order and stop on the first failed barrier.
+        while let Some(entry) = self.pending_crash_logs.front() {
+            if !append_vfs_crash_log(vfs, entry) {
+                break;
             }
+            self.pending_crash_logs.pop_front();
         }
         if !self.last_crash_report.is_empty() {
-            publish_proc(self.vfs_ep, "last_crash", &self.last_crash_report);
+            publish_proc(vfs, "last_crash", &self.last_crash_report);
         } else {
-            publish_proc(self.vfs_ep, "last_crash", b"none\n");
+            publish_proc(vfs, "last_crash", b"none\n");
         }
     }
 
@@ -250,83 +323,44 @@ impl<'a> SupervisorRuntime<'a> {
         }
         let mut buf = [0u8; 2048];
         let n = self.sup.format_status(&mut buf);
-        publish_proc(self.vfs_ep, "daemons", &buf[..n]);
+        publish_proc(self.vfs(), "daemons", &buf[..n]);
     }
 
     fn launch_shells(&mut self) {
-        let (shm, _) = sys::frame_alloc(1).expect("init exec shm");
-        let va = heap::reserve_va_range(4096);
-        sys::vm_map(CAP_SELF_ASPACE, shm, va, VmPerms::READ | VmPerms::WRITE, 1).expect("map shm");
-        let cmd = b"/bin/sh\0sh\0";
-        // SAFETY: `va` maps freshly allocated `shm` RW for 4096 bytes (`cmd.len() <= 4096`).
-        unsafe { core::ptr::copy_nonoverlapping(cmd.as_ptr(), va as *mut u8, cmd.len()) };
-
-        let mut req = IpcMsg {
-            tag: PosixOp::ExecVe as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = cmd.len() as u64;
-        req.caps[0] = shm;
-        req.cap_count = 1;
-        let rep = ipc_call_resilient(self.posix_ep, &req).expect("init: launch /bin/sh failed");
-        uprintln!("[init] Launched POSIX /bin/sh as PID {}", rep.words[0] as i64);
-
-        if self.serial1_present {
-            let (shm2, _) = sys::frame_alloc(1).expect("init exec2 shm");
-            let va2 = heap::reserve_va_range(4096);
-            sys::vm_map(CAP_SELF_ASPACE, shm2, va2, VmPerms::READ | VmPerms::WRITE, 1)
-                .expect("map shm2");
-            let cmd2 = b"/bin/sh\0sh\0--tty1\0";
-            // SAFETY: `va2` maps freshly allocated `shm2` RW for 4096 bytes (`cmd2.len() <= 4096`).
-            unsafe { core::ptr::copy_nonoverlapping(cmd2.as_ptr(), va2 as *mut u8, cmd2.len()) };
-            let mut req2 = IpcMsg {
-                tag: PosixOp::ExecVe as u64,
-                ..IpcMsg::default()
-            };
-            req2.words[0] = cmd2.len() as u64;
-            req2.words[1] = 1;
-            req2.caps[0] = shm2;
-            req2.cap_count = 1;
-            let rep2 =
-                ipc_call_resilient(self.posix_ep, &req2).expect("init: launch tty1 /bin/sh failed");
-            uprintln!(
-                "[init] Launched secondary console /bin/sh (--tty1) as PID {}",
-                rep2.words[0] as i64
-            );
-        }
-
-        // Auto-start detached SSH-2 daemon (`/bin/sshd --daemon`) on port 22 for remote administration.
-        if let Ok((shm3, _)) = sys::frame_alloc(1) {
-            let va3 = heap::reserve_va_range(4096);
-            if sys::vm_map(CAP_SELF_ASPACE, shm3, va3, VmPerms::READ | VmPerms::WRITE, 1).is_ok() {
-                let cmd3 = b"/bin/sshd\0sshd\0--daemon\0";
-                // SAFETY: `va3` maps freshly allocated `shm3` RW for 4096 bytes (`cmd3.len() <= 4096`).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(cmd3.as_ptr(), va3 as *mut u8, cmd3.len());
-                }
-                let mut req3 = IpcMsg {
-                    tag: PosixOp::ExecVe as u64,
-                    ..IpcMsg::default()
-                };
-                req3.words[0] = cmd3.len() as u64;
-                req3.words[1] = 2; // detached stdio (`/dev/null`)
-                req3.caps[0] = shm3;
-                req3.cap_count = 1;
-                if let Ok(rep3) = ipc_call_resilient(self.posix_ep, &req3) {
-                    let pid3 = rep3.words[0] as i64;
-                    if pid3 > 0 {
-                        uprintln!("[init] Launched background /bin/sshd as PID {pid3}");
-                    }
-                }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, va3, 1);
+        const COMMANDS: [(&[u8], &str); 3] = [
+            (b"/bin/sh\0sh\0", "POSIX /bin/sh"),
+            (b"/bin/sh\0sh\0--tty1\0", "secondary console /bin/sh (--tty1)"),
+            (b"/bin/sshd\0sshd\0--daemon\0", "background /bin/sshd"),
+        ];
+        for (tty, (cmd, label)) in COMMANDS.into_iter().enumerate() {
+            if !self.pending_launches[tty] {
+                continue;
             }
-            let _ = sys::cap_delete(shm3);
+            // A canceled call may still be reading its command in posixd.
+            let Some(frame) = IpcFrame::new(1) else { return };
+            frame.write(cmd);
+            let mut req = IpcMsg { tag: PosixOp::ExecVe as u64, ..IpcMsg::default() };
+            req.words[0] = cmd.len() as u64;
+            req.words[1] = tty as u64;
+            req.caps[0] = frame.cap;
+            req.cap_count = 1;
+            let Some(rep) = self.endpoint(DaemonId::Posix, self.posix_ep).call(&req) else {
+                return;
+            };
+            let pid = rep.words[0] as i64;
+            if pid > 0 {
+                self.pending_launches[tty] = false;
+                uprintln!("[init] Launched {label} as PID {pid}");
+            } else if tty == 0 {
+                // Reserve PID 1 for the primary shell on a failed first launch.
+                return;
+            }
         }
     }
 
     fn handle_ready_bits(&mut self, bits: u64) {
         for id in DaemonId::ALL {
-            if (bits & id.badge()) == 0 {
+            if (bits & self.ready_badges[id as usize]) == 0 {
                 continue;
             }
             if self.sup.state(id) != DaemonState::Starting {
@@ -335,18 +369,10 @@ impl<'a> SupervisorRuntime<'a> {
             self.sup.mark_ready(id);
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
             uprintln!("[init] Daemon {name} signaled ready");
-            if id == DaemonId::Vfs {
-                self.on_vfs_ready();
-            }
+            self.vfs_setup_pending |= id == DaemonId::Vfs;
+            self.retry_vfs_work();
             self.publish_daemon_table();
             self.start_ready_daemons();
-            if !self.shells_launched && self.sup.all_ready() {
-                self.shells_launched = true;
-                self.publish_daemon_table();
-                if !self.test_mode {
-                    self.launch_shells();
-                }
-            }
         }
     }
 
@@ -370,6 +396,9 @@ impl<'a> SupervisorRuntime<'a> {
                 rt.tid = 0;
             }
             let _ = sys::cap_delete(cur_aspace);
+            if id == DaemonId::PrimaryBlk {
+                self.crash_lba = None;
+            }
 
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
             let now_ns = sys::clock_ns();
@@ -382,9 +411,9 @@ impl<'a> SupervisorRuntime<'a> {
             match self.sup.on_daemon_exit(id, now_ns, exit_code) {
                 SupervisorAction::None => {}
                 SupervisorAction::Restart {
-                    failed,
                     stop_mask,
                     restart_count,
+                    ..
                 } => {
                     uprintln!(
                         "[init] Recovering daemon {name} via dependency-ordered restart (attempt #{restart_count}, stop_mask={stop_mask:#x})"
@@ -402,16 +431,14 @@ impl<'a> SupervisorRuntime<'a> {
                         now_ns / 1_000_000
                     );
                     self.last_crash_report = line.as_bytes().to_vec();
-                    let vfs_up = self.sup.state(DaemonId::Vfs) == DaemonState::Ready
-                        && failed != DaemonId::Vfs
-                        && (stop_mask & DaemonId::Vfs.bit()) == 0;
-                    if vfs_up {
-                        let _ = append_vfs_crash_log(self.vfs_ep, line.as_bytes());
-                        publish_proc(self.vfs_ep, "last_crash", &self.last_crash_report);
-                        self.publish_daemon_table();
-                    } else {
-                        self.pending_crash_logs.push(line.into_bytes());
+                    // Restart first. VFS itself may be waiting on the failed daemon.
+                    self.start_ready_daemons();
+                    if self.pending_crash_logs.len() == 64 {
+                        self.pending_crash_logs.pop_front();
                     }
+                    self.pending_crash_logs.push_back(line.into_bytes());
+                    self.retry_vfs_work();
+                    self.publish_daemon_table();
 
                     let _ = sys::crash_record(
                         self.ctrl_cap,
@@ -421,7 +448,6 @@ impl<'a> SupervisorRuntime<'a> {
                         format!("daemon {name} crashed and restarted (attempt #{restart_count})")
                             .as_bytes(),
                     );
-                    self.start_ready_daemons();
                 }
                 SupervisorAction::PanicReboot {
                     trigger: _,
@@ -440,8 +466,8 @@ impl<'a> SupervisorRuntime<'a> {
                         now_ns / 1_000_000
                     );
                     if sync_vfs {
-                        let _ = append_vfs_crash_log(self.vfs_ep, line.as_bytes());
-                        let _ = vfs_sync(self.vfs_ep);
+                        let _ = append_vfs_crash_log(self.vfs(), line.as_bytes());
+                        let _ = vfs_sync(self.vfs());
                     }
                     if self.sup.state(DaemonId::PrimaryBlk) == DaemonState::Ready {
                         let mut rec = CrashRecord::zeroed();
@@ -454,7 +480,10 @@ impl<'a> SupervisorRuntime<'a> {
                         rec.set_daemon_name(name.as_bytes());
                         rec.set_msg(reason.as_bytes());
                         rec.finalize();
-                        let _ = write_raw_disk_crash(self.blk_ep, &rec);
+                        if let Some(lba) = self.crash_lba {
+                            let disk = DiskCrashRecord::from_crash(&rec);
+                            let _ = write_raw_disk_crash(self.block(), lba, &disk);
+                        }
                     }
                     sys::crash_panic_reboot(
                         self.ctrl_cap,
@@ -497,7 +526,24 @@ impl<'a> SupervisorRuntime<'a> {
 
     pub fn run_forever(&mut self) -> ! {
         loop {
-            self.step_once(0);
+            // Keep processing exit and ready events between retries. Allocation
+            // failures may have no corresponding event, so also arm a retry.
+            let mut timeout_ns = 0;
+            if self.pending_launches.contains(&true) && self.sup.all_ready() {
+                self.launch_shells();
+                if self.pending_launches.contains(&true) {
+                    timeout_ns = 1_000_000_000;
+                }
+            }
+            // A failed allocation or storage barrier may recover without
+            // another daemon-ready event. Sleep between attempts.
+            if timeout_ns == 0 && self.vfs_work_pending() && self.sup.all_ready() {
+                timeout_ns = 5_000_000_000;
+            }
+            self.step_once(timeout_ns);
+            if timeout_ns != 0 && self.sup.all_ready() {
+                self.retry_vfs_work();
+            }
         }
     }
 
@@ -529,13 +575,13 @@ impl<'a> SupervisorRuntime<'a> {
         let prev_str = core::str::from_utf8(&self.recovered_prev_kernel_crash).unwrap_or("");
         if prev_str.contains("deliberate resilience verification kernel panic") {
             uprintln!("[RESILIENCE-TEST] Boot #2 detected recovered kernel panic crash record");
-            let readback = vfs_read_file(self.vfs_ep, TEST_PATH, expected_payload.len())
+            let readback = vfs_read_file(self.vfs(), TEST_PATH, expected_payload.len())
                 .expect("[RESILIENCE-TEST] FAIL: could not read persisted payload after panic reboot");
             assert_eq!(
                 readback, expected_payload,
                 "[RESILIENCE-TEST] FAIL: persisted payload corrupted across kernel panic reboot"
             );
-            let crash_log = vfs_read_file(self.vfs_ep, CRASH_LOG_PATH, 32768)
+            let crash_log = vfs_read_file(self.vfs(), CRASH_LOG_PATH, 32768)
                 .expect("[RESILIENCE-TEST] FAIL: missing /var/log/corgos-crash.log");
             let log_str = core::str::from_utf8(&crash_log).unwrap_or("");
             assert!(
@@ -543,10 +589,12 @@ impl<'a> SupervisorRuntime<'a> {
                     && log_str.contains("daemon=blkdevd")
                     && log_str.contains("daemon=netd")
                     && log_str.contains("daemon=seriald")
+                    && log_str.contains("daemon=gfxd")
+                    && log_str.contains("daemon=audiod")
                     && log_str.contains("kind=kernel_panic"),
                 "[RESILIENCE-TEST] FAIL: incomplete durable crash log:\n{log_str}"
             );
-            let proc_crash = vfs_read_file(self.vfs_ep, "/proc/last_crash", 16384)
+            let proc_crash = vfs_read_file(self.vfs(), "/proc/last_crash", 16384)
                 .expect("[RESILIENCE-TEST] FAIL: missing /proc/last_crash");
             let proc_str = core::str::from_utf8(&proc_crash).unwrap_or("");
             assert!(
@@ -554,7 +602,7 @@ impl<'a> SupervisorRuntime<'a> {
                 "[RESILIENCE-TEST] FAIL: /proc/last_crash missing kernel_panic"
             );
             uprintln!(
-                "[RESILIENCE-TEST] Verified: 4 daemon crashes + kernel panic durably archived in {CRASH_LOG_PATH} ({} bytes) and /proc/last_crash; persisted 16 KiB file 100% intact across reboot",
+                "[RESILIENCE-TEST] Verified: 6 daemon crashes + kernel panic durably archived in {CRASH_LOG_PATH} ({} bytes) and /proc/last_crash; persisted 16 KiB file 100% intact across reboot",
                 crash_log.len()
             );
             uprintln!("[RESILIENCE-TEST] ALL PASS");
@@ -564,7 +612,7 @@ impl<'a> SupervisorRuntime<'a> {
         // Boot #1 path: write persistent payload (without explicit Sync), kill daemons one by one,
         // verify automatic recovery + zero data loss, then trigger deliberate kernel panic reboot.
         uprintln!("[RESILIENCE-TEST] Boot #1: writing 16 KiB test payload to {TEST_PATH} (write-through durability)");
-        vfs_write_new_file(self.vfs_ep, TEST_PATH, &expected_payload)
+        vfs_write_new_file(self.vfs(), TEST_PATH, &expected_payload)
             .expect("[RESILIENCE-TEST] FAIL: write test payload");
 
         for target in [
@@ -572,6 +620,8 @@ impl<'a> SupervisorRuntime<'a> {
             DaemonId::PrimaryBlk,
             DaemonId::Net,
             DaemonId::Serial0,
+            DaemonId::Gfx,
+            DaemonId::Audio,
         ] {
             let name = self.sup.spec(target).map_or(target.default_name(), |s| s.name);
             let before_restarts = self.sup.restart_count(target);
@@ -593,7 +643,7 @@ impl<'a> SupervisorRuntime<'a> {
                 );
                 self.step_once((deadline - now).min(100_000_000));
             }
-            let readback = vfs_read_file(self.vfs_ep, TEST_PATH, expected_payload.len())
+            let readback = vfs_read_file(self.vfs(), TEST_PATH, expected_payload.len())
                 .expect("[RESILIENCE-TEST] FAIL: readback after daemon recovery");
             assert_eq!(
                 readback, expected_payload,
@@ -605,13 +655,13 @@ impl<'a> SupervisorRuntime<'a> {
             );
         }
 
-        let daemons_txt = vfs_read_file(self.vfs_ep, "/proc/daemons", 4096)
+        let daemons_txt = vfs_read_file(self.vfs(), "/proc/daemons", 4096)
             .expect("[RESILIENCE-TEST] FAIL: /proc/daemons unreadable");
         uprintln!(
             "[RESILIENCE-TEST] /proc/daemons:\n{}",
             core::str::from_utf8(&daemons_txt).unwrap_or("")
         );
-        let _ = vfs_sync(self.vfs_ep);
+        let _ = vfs_sync(self.vfs());
         uprintln!("[RESILIENCE-TEST] Boot #1 daemon crash tests passed; triggering deliberate kernel panic for reboot recovery test...");
         sys::crash_test_panic(self.ctrl_cap);
     }
@@ -689,6 +739,7 @@ fn spawn_daemon_instance(
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
     sys::vm_map(aspace, cfg_frame, SERVER_CFG_VA, VmPerms::READ, 1).expect("map server cfg");
     let _ = sys::cap_delete(cfg_frame);
+    heap::release_va_range(scratch_va, PAGE_SIZE as u64);
 
     if let Some(rd) = ramdisk {
         let rd_pages = rd.len().div_ceil(PAGE_SIZE);
@@ -735,99 +786,104 @@ fn spawn_daemon_instance(
     (aspace, tid)
 }
 
-pub fn publish_proc(vfs_ep: CapId, key: &str, payload: &[u8]) {
-    let Ok((kcap, _)) = sys::frame_alloc(1) else {
-        return;
-    };
-    let kva = heap::reserve_va_range(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, kcap, kva, VmPerms::READ | VmPerms::WRITE, 1).is_err() {
-        let _ = sys::cap_delete(kcap);
-        return;
-    }
-    let klen = key.len().min(4095);
-    // SAFETY: `kva` maps 4 KiB RW exclusively in `init` (`klen < 4096`).
-    unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), kva as *mut u8, klen) };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, kva, 1);
-
-    let dlen = payload.len().min(65536);
-    let dpages = dlen.div_ceil(4096).clamp(1, 16);
-    let Ok((dcap, _)) = sys::frame_alloc(dpages) else {
-        let _ = sys::cap_delete(kcap);
-        return;
-    };
-    let dva = heap::reserve_va_range((dpages * 4096) as u64);
-    if sys::vm_map(
-        CAP_SELF_ASPACE,
-        dcap,
-        dva,
-        VmPerms::READ | VmPerms::WRITE,
-        dpages as u64,
-    )
-    .is_ok()
-    {
-        if dlen > 0 {
-            // SAFETY: `dva` maps `dpages * 4096 >= dlen` bytes RW exclusively in `init`.
-            unsafe { core::ptr::copy_nonoverlapping(payload.as_ptr(), dva as *mut u8, dlen) };
-        }
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, dva, dpages as u64);
-        let mut msg = IpcMsg {
-            tag: PosixOp::ProcPublish as u64,
-            ..IpcMsg::default()
-        };
-        msg.words[0] = klen as u64;
-        msg.words[1] = dlen as u64;
-        msg.caps[0] = kcap;
-        msg.caps[1] = dcap;
-        msg.cap_count = 2;
-        let _ = ipc_call_resilient(vfs_ep, &msg);
-    }
-    let _ = sys::cap_delete(kcap);
-    let _ = sys::cap_delete(dcap);
+/// Scoped IPC scratch mapping. The supervisor is single-threaded and must
+/// return to its event loop on Revoked instead of retrying its own dead daemon.
+struct IpcFrame {
+    cap: CapId,
+    va: u64,
+    pages: usize,
 }
 
-fn vfs_path_call(vfs_ep: CapId, op: PosixOp, path: &str, w1: u64, w2: u64, data_shm: CapId) -> Option<IpcMsg> {
-    let (pcap, _) = sys::frame_alloc(1).ok()?;
-    let pva = heap::reserve_va_range(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, pcap, pva, VmPerms::READ | VmPerms::WRITE, 1).is_err() {
-        let _ = sys::cap_delete(pcap);
+impl IpcFrame {
+    fn new(pages: usize) -> Option<Self> {
+        let (cap, _) = sys::frame_alloc(pages).ok()?;
+        let size = (pages * PAGE_SIZE) as u64;
+        let va = heap::reserve_va_range(size);
+        if sys::vm_map(CAP_SELF_ASPACE, cap, va, VmPerms::READ | VmPerms::WRITE, pages as u64).is_err() {
+            heap::release_va_range(va, size);
+            let _ = sys::cap_delete(cap);
+            return None;
+        }
+        Some(Self { cap, va, pages })
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.pages * PAGE_SIZE);
+        // SAFETY: the owned mapping is writable and no IPC is outstanding during the copy.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.va as *mut u8, bytes.len()) };
+    }
+
+    fn read(&self, dst: &mut [u8]) {
+        assert!(dst.len() <= self.pages * PAGE_SIZE);
+        // SAFETY: the owned mapping is readable and IPC completed before this copy.
+        unsafe { core::ptr::copy_nonoverlapping(self.va as *const u8, dst.as_mut_ptr(), dst.len()) };
+    }
+}
+
+impl Drop for IpcFrame {
+    fn drop(&mut self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, self.pages as u64).is_ok() {
+            heap::release_va_range(self.va, (self.pages * PAGE_SIZE) as u64);
+        }
+        let _ = sys::cap_delete(self.cap);
+    }
+}
+
+/// Only this supervisor can restart a missing dependency.
+#[derive(Clone, Copy, Default)]
+struct WatchedEndpoint {
+    ep: CapId,
+    notif: CapId,
+    mask: u64,
+}
+
+impl WatchedEndpoint {
+    fn call(self, request: &IpcMsg) -> Option<IpcMsg> {
+        if self.ep == 0 {
+            return None;
+        }
+        sys::ipc_call_watched(self.ep, request, self.notif, self.mask).ok()
+    }
+}
+
+fn publish_proc(vfs_ep: WatchedEndpoint, key: &str, payload: &[u8]) {
+    let n = payload.len().min(65536);
+    let Some(data) = IpcFrame::new(n.div_ceil(PAGE_SIZE).max(1)) else { return };
+    data.write(&payload[..n]);
+    let _ = vfs_path_call(vfs_ep, PosixOp::ProcPublish, key, n as u64, 0, data.cap);
+}
+
+fn vfs_path_call(vfs_ep: WatchedEndpoint, op: PosixOp, path: &str, w1: u64, w2: u64, data_shm: CapId) -> Option<IpcMsg> {
+    if path.len() >= PAGE_SIZE {
         return None;
     }
-    let plen = path.len().min(4095);
-    // SAFETY: `pva` maps 4 KiB RW exclusively in `init`.
-    unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), pva as *mut u8, plen) };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, pva, 1);
-
-    let mut req = IpcMsg {
-        tag: op as u64,
-        ..IpcMsg::default()
-    };
-    req.words[0] = plen as u64;
+    let frame = IpcFrame::new(1)?;
+    frame.write(path.as_bytes());
+    let mut req = IpcMsg { tag: op as u64, ..IpcMsg::default() };
+    req.words[0] = path.len() as u64;
     req.words[1] = w1;
     req.words[2] = w2;
-    req.caps[0] = pcap;
-    req.cap_count = if data_shm != 0 {
-        req.caps[1] = data_shm;
-        2
-    } else {
-        1
-    };
-    let rep = ipc_call_resilient(vfs_ep, &req).ok();
-    let _ = sys::cap_delete(pcap);
-    rep
+    req.caps[0] = frame.cap;
+    req.caps[1] = data_shm;
+    req.cap_count = if data_shm != 0 { 2 } else { 1 };
+    vfs_ep.call(&req)
 }
 
-fn vfs_sync(vfs_ep: CapId) -> bool {
+fn vfs_sync(vfs_ep: WatchedEndpoint) -> bool {
     vfs_path_call(vfs_ep, PosixOp::Sync, "/", 0, 0, 0).is_some_and(|r| (r.words[0] as i64) >= 0)
 }
 
-fn ensure_var_log(vfs_ep: CapId) {
+fn ensure_var_log(vfs_ep: WatchedEndpoint) {
     let _ = vfs_path_call(vfs_ep, PosixOp::Mkdir, "/var", 0o755, 0, 0);
     let _ = vfs_path_call(vfs_ep, PosixOp::Mkdir, "/var/log", 0o755, 0, 0);
 }
 
-fn append_vfs_crash_log(vfs_ep: CapId, data: &[u8]) -> bool {
+fn append_vfs_crash_log(vfs_ep: WatchedEndpoint, data: &[u8]) -> bool {
     if data.is_empty() {
         return true;
+    }
+    if vfs_ep.ep == 0 {
+        return false;
     }
     ensure_var_log(vfs_ep);
     let Some(open_rep) = vfs_path_call(
@@ -844,28 +900,30 @@ fn append_vfs_crash_log(vfs_ep: CapId, data: &[u8]) -> bool {
         return false;
     }
 
-    let mut offset = 0usize;
-    if let Ok((scap, _)) = sys::frame_alloc(1) {
-        if let Some(st_rep) = vfs_path_call(vfs_ep, PosixOp::Stat, CRASH_LOG_PATH, 0, 0, scap) {
-            if (st_rep.words[0] as i64) >= 0 {
-                let sva = heap::reserve_va_range(4096);
-                if sys::vm_map(CAP_SELF_ASPACE, scap, sva, VmPerms::READ, 1).is_ok() {
-                    // SAFETY: `sva` maps `scap` readable containing `PosixStat` from `vfsd`.
-                    let st = unsafe { core::ptr::read_unaligned(sva as *const PosixStat) };
-                    offset = st.st_size.max(0) as usize;
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, sva, 1);
-                }
-            }
-        }
-        let _ = sys::cap_delete(scap);
+    let Some(stat) = IpcFrame::new(1) else { return false };
+    let Some(reply) = vfs_path_call(vfs_ep, PosixOp::Stat, CRASH_LOG_PATH, 0, 0, stat.cap) else {
+        return false;
+    };
+    if (reply.words[0] as i64) < 0 {
+        return false;
     }
-
-    let ok = vfs_write_at(vfs_ep, CRASH_LOG_PATH, offset, data);
-    let _ = vfs_sync(vfs_ep);
-    ok
+    // SAFETY: successful Stat populated this owned readable page with a PosixStat.
+    let st = unsafe { core::ptr::read_unaligned(stat.va as *const PosixStat) };
+    let Ok(offset) = usize::try_from(st.st_size) else { return false };
+    // A lost reply or failed barrier may leave the entire record in cache.
+    // Retry the barrier without growing the log on every failed attempt.
+    let present = if let Some(start) = offset.checked_sub(data.len()) {
+        let Some(tail) = vfs_read_at(vfs_ep, CRASH_LOG_PATH, start, data.len()) else { return false };
+        tail == data
+    } else {
+        false
+    };
+    (present || vfs_write_at(vfs_ep, CRASH_LOG_PATH, offset, data))
+        && vfs_path_call(vfs_ep, PosixOp::Fsync, CRASH_LOG_PATH, 0, 0, 0)
+            .is_some_and(|r| r.words[0] == 0)
 }
 
-fn vfs_write_new_file(vfs_ep: CapId, path: &str, data: &[u8]) -> Result<(), i32> {
+fn vfs_write_new_file(vfs_ep: WatchedEndpoint, path: &str, data: &[u8]) -> Result<(), i32> {
     let open_rep = vfs_path_call(
         vfs_ep,
         PosixOp::Open,
@@ -885,242 +943,70 @@ fn vfs_write_new_file(vfs_ep: CapId, path: &str, data: &[u8]) -> Result<(), i32>
     }
 }
 
-fn vfs_write_at(vfs_ep: CapId, path: &str, start_off: usize, data: &[u8]) -> bool {
+fn vfs_write_at(vfs_ep: WatchedEndpoint, path: &str, start_off: usize, data: &[u8]) -> bool {
     let mut off = 0usize;
     while off < data.len() {
         let chunk = (data.len() - off).min(32768);
-        let pages = chunk.div_ceil(4096).max(1);
-        let Ok((dcap, _)) = sys::frame_alloc(pages) else {
-            return false;
-        };
-        let dva = heap::reserve_va_range((pages * 4096) as u64);
-        if sys::vm_map(
-            CAP_SELF_ASPACE,
-            dcap,
-            dva,
-            VmPerms::READ | VmPerms::WRITE,
-            pages as u64,
-        )
-        .is_err()
-        {
-            let _ = sys::cap_delete(dcap);
+        let Some(frame) = IpcFrame::new(chunk.div_ceil(PAGE_SIZE)) else { return false };
+        frame.write(&data[off..off + chunk]);
+        let Some(rep) = vfs_path_call(
+            vfs_ep, PosixOp::Write, path, (start_off + off) as u64, chunk as u64, frame.cap,
+        ) else { return false };
+        let wrote = rep.words[0] as usize;
+        if wrote == 0 || wrote > chunk {
             return false;
         }
-        // SAFETY: `dva` maps `pages * 4096 >= chunk` bytes RW exclusively in `init`.
-        unsafe { core::ptr::copy_nonoverlapping(data[off..].as_ptr(), dva as *mut u8, chunk) };
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, dva, pages as u64);
-        let rep = vfs_path_call(
-            vfs_ep,
-            PosixOp::Write,
-            path,
-            (start_off + off) as u64,
-            chunk as u64,
-            dcap,
-        );
-        let _ = sys::cap_delete(dcap);
-        match rep {
-            Some(r) if (r.words[0] as i64) >= 0 => {
-                let wrote = r.words[0] as usize;
-                if wrote == 0 {
-                    return false;
-                }
-                off += wrote;
-            }
-            _ => return false,
-        }
+        off += wrote;
     }
     true
 }
 
-fn vfs_read_file(vfs_ep: CapId, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+fn vfs_read_file(vfs_ep: WatchedEndpoint, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    vfs_read_at(vfs_ep, path, 0, max_bytes)
+}
+
+fn vfs_read_at(vfs_ep: WatchedEndpoint, path: &str, start: usize, max_bytes: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    let mut off = 0usize;
-    while off < max_bytes {
-        let chunk = (max_bytes - off).min(32768);
-        let pages = chunk.div_ceil(4096).max(1);
-        let (dcap, _) = sys::frame_alloc(pages).ok()?;
-        let rep = vfs_path_call(vfs_ep, PosixOp::Read, path, off as u64, chunk as u64, dcap);
-        let got = match rep {
-            Some(r) if (r.words[0] as i64) >= 0 => r.words[0] as usize,
-            _ => {
-                let _ = sys::cap_delete(dcap);
-                return if out.is_empty() { None } else { Some(out) };
-            }
-        };
+    while out.len() < max_bytes {
+        let chunk = (max_bytes - out.len()).min(32768);
+        let frame = IpcFrame::new(chunk.div_ceil(PAGE_SIZE))?;
+        let off = out.len();
+        let got = vfs_path_call(
+            vfs_ep, PosixOp::Read, path, (start + off) as u64, chunk as u64, frame.cap,
+        )?.words[0] as usize;
+        if got > chunk {
+            return None;
+        }
         if got == 0 {
-            let _ = sys::cap_delete(dcap);
             break;
         }
-        let dva = heap::reserve_va_range((pages * 4096) as u64);
-        if sys::vm_map(CAP_SELF_ASPACE, dcap, dva, VmPerms::READ, pages as u64).is_ok() {
-            // SAFETY: `dva` maps `pages * 4096 >= got` readable bytes populated by `vfsd`.
-            let s = unsafe { core::slice::from_raw_parts(dva as *const u8, got) };
-            out.extend_from_slice(s);
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, dva, pages as u64);
-        }
-        let _ = sys::cap_delete(dcap);
-        off += got;
-        if got < chunk {
-            break;
-        }
+        out.resize(off + got, 0);
+        frame.read(&mut out[off..]);
     }
     Some(out)
 }
 
-/// Locate the ext2 partition start LBA on `blk_ep` (verifying ext2 magic `0xEF53` at `start + 2`)
-/// so raw `DiskCrashRecord` reads/writes strictly target the reserved 1024-byte ext2 boot block.
-fn find_ext2_boot_block_lba(blk_ep: CapId, shm_cap: CapId, shm_va: u64) -> Option<u64> {
-    let info_req = IpcMsg {
-        tag: PosixOp::BlkInfo as u64,
-        ..IpcMsg::default()
-    };
-    let sectors = ipc_call_resilient(blk_ep, &info_req).ok()?.words[0];
-    if sectors < 16 {
-        return None;
-    }
-    let read_secs = |lba: u64, cnt: u64| -> bool {
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkRead as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = lba;
-        req.words[1] = cnt;
-        req.caps[0] = shm_cap;
-        req.cap_count = 1;
-        ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
-    };
-    // Check raw ext2 superblock at LBA 2 (offset 1024).
-    if read_secs(2, 2) {
-        // SAFETY: `shm_va` maps 4 KiB RW owned by caller.
-        let sb = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 1024) };
-        if u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 {
-            return Some(0);
-        }
-    }
-    // Otherwise inspect GPT table for the first Linux/CorgOS ext2 partition.
-    const LINUX_FS_GUID: [u8; 16] = [
-        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
-        0xE4,
-    ];
-    if sectors >= 64 && read_secs(1, 1) {
-        // SAFETY: `shm_va` maps 4 KiB RW owned by caller.
-        let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
-        if &hdr[0..8] == b"EFI PART" {
-            let part_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-            let num_parts = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(16) as usize;
-            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
-            if (128..=512).contains(&entry_sz) && part_lba > 0 && read_secs(part_lba, 8) {
-                let mut candidates = Vec::new();
-                // SAFETY: `shm_va` maps 4 KiB RW (`8 * 512 = 4096`).
-                let tbl = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 4096) };
-                for i in 0..num_parts {
-                    let off = i * entry_sz;
-                    if off + 128 > tbl.len() {
-                        break;
-                    }
-                    let ent = &tbl[off..off + 128];
-                    if ent[0..16] == LINUX_FS_GUID {
-                        let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
-                        if first_lba >= 34 && first_lba + 8 < sectors {
-                            candidates.push(first_lba);
-                        }
-                    }
-                }
-                for first_lba in candidates {
-                    if read_secs(first_lba + 2, 2) {
-                        // SAFETY: `shm_va` maps 4 KiB RW holding ext2 superblock at `first_lba + 2`.
-                        let sb = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 1024) };
-                        if u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 {
-                            return Some(first_lba);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+fn crash_block_io(ep: WatchedEndpoint, lba: u64, op: PosixOp, cap: CapId) -> bool {
+    let mut req = IpcMsg { tag: op as u64, ..IpcMsg::default() };
+    req.words[0] = lba;
+    req.words[1] = 2;
+    req.caps[0] = cap;
+    req.cap_count = 1;
+    ep.call(&req).is_some_and(|r| r.words[0] == DISK_CRASH_BYTES as u64)
 }
 
-fn write_raw_disk_crash(blk_ep: CapId, rec: &CrashRecord) -> bool {
-    let Ok((shm_cap, _)) = sys::frame_alloc(1) else {
-        return false;
-    };
-    let shm_va = heap::reserve_va_range(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, shm_cap, shm_va, VmPerms::READ | VmPerms::WRITE, 1).is_err() {
-        let _ = sys::cap_delete(shm_cap);
-        return false;
-    }
-    let ok = if let Some(base_lba) = find_ext2_boot_block_lba(blk_ep, shm_cap, shm_va) {
-        let disk = DiskCrashRecord::from_crash(rec);
-        let raw = disk.encode();
-        // SAFETY: `shm_va` maps 4 KiB RW exclusively here (`DISK_CRASH_BYTES == 1024`).
-        unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), shm_va as *mut u8, DISK_CRASH_BYTES) };
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkWrite as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = base_lba;
-        req.words[1] = 2;
-        req.caps[0] = shm_cap;
-        req.cap_count = 1;
-        ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
-    } else {
-        false
-    };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, 1);
-    let _ = sys::cap_delete(shm_cap);
-    ok
+fn write_raw_disk_crash(ep: WatchedEndpoint, lba: u64, rec: &DiskCrashRecord) -> bool {
+    let Some(frame) = IpcFrame::new(1) else { return false };
+    frame.write(&rec.encode());
+    crash_block_io(ep, lba, PosixOp::BlkWrite, frame.cap)
 }
 
-fn read_and_consume_raw_disk_crash(blk_ep: CapId) -> Option<CrashRecord> {
-    let (shm_cap, _) = sys::frame_alloc(1).ok()?;
-    let shm_va = heap::reserve_va_range(4096);
-    if sys::vm_map(CAP_SELF_ASPACE, shm_cap, shm_va, VmPerms::READ | VmPerms::WRITE, 1).is_err() {
-        let _ = sys::cap_delete(shm_cap);
+fn read_raw_disk_crash(ep: WatchedEndpoint, lba: u64) -> Option<DiskCrashRecord> {
+    let frame = IpcFrame::new(1)?;
+    if !crash_block_io(ep, lba, PosixOp::BlkRead, frame.cap) {
         return None;
     }
-    let mut result = None;
-    if let Some(base_lba) = find_ext2_boot_block_lba(blk_ep, shm_cap, shm_va) {
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkRead as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = base_lba;
-        req.words[1] = 2;
-        req.caps[0] = shm_cap;
-        req.cap_count = 1;
-        if ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0) {
-            let mut raw = [0u8; DISK_CRASH_BYTES];
-            // SAFETY: `shm_va` maps 4 KiB RW populated with 2 sectors (1024 bytes).
-            unsafe { core::ptr::copy_nonoverlapping(shm_va as *const u8, raw.as_mut_ptr(), DISK_CRASH_BYTES) };
-            if let Some(mut disk) = DiskCrashRecord::decode(&raw) {
-                if disk.consumed == 0 {
-                    result = Some(disk.to_crash());
-                    // Mark consumed and write back to the reserved boot block.
-                    disk.consumed = 1;
-                    let updated = disk.encode();
-                    // SAFETY: `shm_va` maps 4 KiB RW exclusively here.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            updated.as_ptr(),
-                            shm_va as *mut u8,
-                            DISK_CRASH_BYTES,
-                        );
-                    }
-                    let mut wreq = IpcMsg {
-                        tag: PosixOp::BlkWrite as u64,
-                        ..IpcMsg::default()
-                    };
-                    wreq.words[0] = base_lba;
-                    wreq.words[1] = 2;
-                    wreq.caps[0] = shm_cap;
-                    wreq.cap_count = 1;
-                    let _ = ipc_call_resilient(blk_ep, &wreq);
-                }
-            }
-        }
-    }
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, 1);
-    let _ = sys::cap_delete(shm_cap);
-    result
+    let mut raw = [0u8; DISK_CRASH_BYTES];
+    frame.read(&mut raw);
+    DiskCrashRecord::decode(&raw).filter(|disk| disk.consumed == 0)
 }
