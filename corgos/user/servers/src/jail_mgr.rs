@@ -158,6 +158,13 @@ impl JailManager {
             .map(|j| j.id)
     }
 
+    pub fn registered_roots(&self) -> Vec<(u32, String)> {
+        self.jails
+            .values()
+            .map(|j| (j.id, j.root_path.clone()))
+            .collect()
+    }
+
     pub fn create(
         &mut self,
         name: &str,

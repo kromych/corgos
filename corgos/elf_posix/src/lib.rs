@@ -9,8 +9,10 @@ extern crate alloc;
 
 pub mod auth;
 pub mod btop;
+pub mod cli_tools;
 pub mod coredump;
 pub mod elf_loader;
+pub mod games;
 pub mod jail;
 pub mod job_control;
 pub mod line_edit;

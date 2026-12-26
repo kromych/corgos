@@ -231,6 +231,10 @@ pub const CLOCK_MONOTONIC: i32 = 1;
 pub const UTIME_NOW_IPC: u32 = u32::MAX;
 pub const UTIME_OMIT_IPC: u32 = u32::MAX - 1;
 
+/// Sub-operations for `PosixOp::PtyCtl`.
+pub const PTY_CTL_SET_SIZE: u64 = 0;
+pub const PTY_CTL_GET_SIZE: u64 = 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timespec {
@@ -379,6 +383,8 @@ pub enum PosixOp {
     Umask = 63,
     Auth = 64,
     Chown = 65,
+    PtyCtl = 66,
+    UserLimits = 67,
 
     // Driver-internal RPCs
     BlkInfo = 80,

@@ -1,0 +1,21 @@
+TCPDUMP(8)                   CorgOS Manual                   TCPDUMP(8)
+
+NAME
+    tcpdump - capture live network packets to terminal or pcap file
+
+SYNOPSIS
+    tcpdump [-i iface] [-c count] [-w file.pcap] [proto]
+
+DESCRIPTION
+    Captures Ethernet/IPv4/TCP/UDP/ICMP frames from netd via lock-free shared-memory ring (root only).
+
+OPTIONS
+    -i iface
+        Interface name or any
+    -c count
+        Stop after count packets
+    -w file.pcap
+        Write standard libpcap file
+
+SEE ALSO
+    ip(8), netstat(1), xxd(1)

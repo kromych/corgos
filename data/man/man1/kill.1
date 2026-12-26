@@ -1,0 +1,17 @@
+KILL(1)                   CorgOS Manual                   KILL(1)
+
+NAME
+    kill - send a signal to a process
+
+SYNOPSIS
+    kill [-SIG] <pid>...
+
+DESCRIPTION
+    Delivers a POSIX signal to each target PID. Non-root callers may only signal processes owned by the same UID.
+
+OPTIONS
+    -SIG
+        Signal name or number (default TERM; e.g. -9, -KILL, -INT, -STOP, -CONT)
+
+SEE ALSO
+    ps(1), btop(1)

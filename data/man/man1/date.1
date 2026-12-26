@@ -1,0 +1,29 @@
+DATE(1)                   CorgOS Manual                   DATE(1)
+
+NAME
+    date - display wall-clock time or configure timezone
+
+SYNOPSIS
+    date [-u] [-I] [+%s] [-v] [--tz ZONE] [--set-tz ZONE] [--list-tz]
+
+DESCRIPTION
+    Reads CLOCK_REALTIME and formats local wall time using /etc/timezone or /etc/localtime (TZif).
+
+OPTIONS
+    -u, --utc
+        Display Coordinated Universal Time
+    -I, --iso
+        Display RFC 3339 timestamp with UTC offset
+    +%s
+        Display Unix epoch seconds
+    -v
+        Show clock source, stratum, offset, RTT, and frequency slew
+    --tz ZONE
+        Format time in specified IANA timezone or UTC+/-HH:MM
+    --set-tz ZONE
+        Persist timezone to /etc/timezone (root only)
+    --list-tz
+        List built-in IANA timezones
+
+SEE ALSO
+    ntpdate(8), geoip(1), timezone(5)

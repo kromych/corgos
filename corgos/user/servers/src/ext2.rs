@@ -8,9 +8,15 @@ use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENOSYS};
 use corgos_abi::vm::VmPerms;
+use corgos_fs::apfs::ApfsContainerHeader;
 use corgos_fs::fat32::Fat32Bpb;
+use corgos_fs::hfsplus::HfsPlusHeader;
+use corgos_fs::hpfs::HpfsSuperblock;
 use corgos_fs::ntfs::NtfsBpb;
-use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, NtfsFs, BLOCK_SIZE, MAX_BATCH_BLOCKS};
+use corgos_fs::{
+    ApfsFs, BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, HfsPlusFs, HpfsFs, NtfsFs, BLOCK_SIZE,
+    MAX_BATCH_BLOCKS,
+};
 use libcorgo::{heap, sys};
 
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / 512) as u64;
@@ -27,6 +33,7 @@ pub struct BlkIpcDevice {
     dev_idx: u64,
     shm_cap: CapId,
     shm_va: u64,
+    ram_va: u64,
     part_start_sector: u64,
     total_blocks: u64,
     supports_write_batch: bool,
@@ -34,11 +41,13 @@ pub struct BlkIpcDevice {
 
 impl Drop for BlkIpcDevice {
     fn drop(&mut self) {
-        if self.shm_va != 0 {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, IPC_SHM_PAGES as u64);
-        }
-        if self.shm_cap != 0 {
-            let _ = sys::cap_delete(self.shm_cap);
+        if self.ram_va == 0 {
+            if self.shm_va != 0 {
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, IPC_SHM_PAGES as u64);
+            }
+            if self.shm_cap != 0 {
+                let _ = sys::cap_delete(self.shm_cap);
+            }
         }
     }
 }
@@ -93,7 +102,9 @@ fn probe_gpt_ext2_partition(
                             break;
                         }
                         let ent = &table[off..off + 128];
-                        if ent[0..16] != LINUX_FS_GUID {
+                        if ent[0..16] != LINUX_FS_GUID
+                            && ent[0..16] != corgos_fs::gpt::CORGOS_SCRATCH_TYPE_GUID
+                        {
                             continue;
                         }
                         let first_lba = u64::from_le_bytes(ent[32..40].try_into().ok()?);
@@ -362,6 +373,182 @@ fn probe_ntfs_partition(
     None
 }
 
+/// Collect candidate `(first_lba, sector_count)` partitions matching a GPT type GUID (plus raw LBA 0).
+fn collect_gpt_candidates(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+    type_guid: &[u8; 16],
+) -> alloc::vec::Vec<(u64, u64)> {
+    let read_secs = |lba: u64, cnt: u64| -> bool {
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkRead as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = lba;
+        req.words[1] = cnt;
+        req.words[2] = dev_idx;
+        req.caps[0] = shm_cap;
+        req.cap_count = 1;
+        crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0)
+    };
+    let mut out = alloc::vec::Vec::new();
+    if disk_sectors >= 64 && read_secs(1, 1) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= 512` RW.
+        let hdr = unsafe { core::slice::from_raw_parts(shm_va as *const u8, 512) };
+        if &hdr[0..8] == b"EFI PART" {
+            let part_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+            let num_parts = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(32) as usize;
+            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
+            if (128..=512).contains(&entry_sz) && part_lba > 0 && part_lba + 8 < disk_sectors {
+                let table_secs = (num_parts * entry_sz).div_ceil(512).min(32) as u64;
+                if read_secs(part_lba, table_secs) {
+                    // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= table_secs * 512` RW.
+                    let table = unsafe {
+                        core::slice::from_raw_parts(shm_va as *const u8, (table_secs as usize) * 512)
+                    };
+                    for i in 0..num_parts {
+                        let off = i * entry_sz;
+                        if off + 128 > table.len() {
+                            break;
+                        }
+                        let ent = &table[off..off + 128];
+                        if &ent[0..16] != type_guid {
+                            continue;
+                        }
+                        let first_lba = u64::from_le_bytes(ent[32..40].try_into().unwrap());
+                        let last_lba = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+                        if first_lba >= 34 && last_lba > first_lba + 16 && last_lba < disk_sectors {
+                            out.push((first_lba, last_lba - first_lba + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push((0, disk_sectors));
+    out
+}
+
+fn read_probe_sectors(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    lba: u64,
+    dst: &mut [u8],
+) -> bool {
+    let cnt = dst.len().div_ceil(512) as u64;
+    let mut req = IpcMsg {
+        tag: PosixOp::BlkRead as u64,
+        ..IpcMsg::default()
+    };
+    req.words[0] = lba;
+    req.words[1] = cnt;
+    req.words[2] = dev_idx;
+    req.caps[0] = shm_cap;
+    req.cap_count = 1;
+    if crate::ipc_call_resilient(blk_ep, &req).is_ok_and(|r| (r.words[0] as i64) >= 0) {
+        // SAFETY: `shm_va` maps `IPC_BUF_BYTES >= dst.len()` RW.
+        unsafe {
+            core::ptr::copy_nonoverlapping(shm_va as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn probe_hfsplus_partition(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    const HFS_GUID: [u8; 16] = [
+        0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+    let mut sec2 = [0u8; 512];
+    for (first_lba, part_secs) in
+        collect_gpt_candidates(blk_ep, dev_idx, shm_cap, shm_va, disk_sectors, &HFS_GUID)
+    {
+        if first_lba + 4 <= disk_sectors
+            && read_probe_sectors(blk_ep, dev_idx, shm_cap, shm_va, first_lba + 2, &mut sec2)
+            && HfsPlusHeader::parse(&sec2).is_ok()
+        {
+            return Some((first_lba, part_secs));
+        }
+    }
+    None
+}
+
+fn probe_apfs_partition(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    const APFS_GUID: [u8; 16] = [
+        0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+    let mut blk0 = [0u8; BLOCK_SIZE];
+    for (first_lba, part_secs) in
+        collect_gpt_candidates(blk_ep, dev_idx, shm_cap, shm_va, disk_sectors, &APFS_GUID)
+    {
+        if first_lba + 8 <= disk_sectors
+            && read_probe_sectors(blk_ep, dev_idx, shm_cap, shm_va, first_lba, &mut blk0)
+            && ApfsContainerHeader::parse(&blk0).is_ok()
+        {
+            return Some((first_lba, part_secs));
+        }
+    }
+    None
+}
+
+fn probe_hpfs_partition(
+    blk_ep: CapId,
+    dev_idx: u64,
+    shm_cap: CapId,
+    shm_va: u64,
+    disk_sectors: u64,
+) -> Option<(u64, u64)> {
+    let mut cands = alloc::vec::Vec::new();
+    let mut mbr = [0u8; 512];
+    if disk_sectors >= 32
+        && read_probe_sectors(blk_ep, dev_idx, shm_cap, shm_va, 0, &mut mbr)
+        && mbr[510] == 0x55
+        && mbr[511] == 0xAA
+    {
+        for p in 0..4usize {
+            let off = 446 + p * 16;
+            if mbr[off + 4] == 0x07 {
+                let start = u32::from_le_bytes(mbr[off + 8..off + 12].try_into().unwrap()) as u64;
+                let cnt = u32::from_le_bytes(mbr[off + 12..off + 16].try_into().unwrap()) as u64;
+                if start > 0 && cnt >= 32 && start + cnt <= disk_sectors {
+                    cands.push((start, cnt));
+                }
+            }
+        }
+    }
+    cands.push((0, disk_sectors));
+    let mut sec16 = [0u8; 512];
+    for (first_lba, part_secs) in cands {
+        if first_lba + 20 <= disk_sectors
+            && read_probe_sectors(blk_ep, dev_idx, shm_cap, shm_va, first_lba + 16, &mut sec16)
+            && HpfsSuperblock::parse(&sec16).is_ok()
+        {
+            return Some((first_lba, part_secs));
+        }
+    }
+    None
+}
+
 type PartProbeFn = fn(CapId, u64, CapId, u64, u64) -> Option<(u64, u64)>;
 
 impl BlkIpcDevice {
@@ -417,9 +604,28 @@ impl BlkIpcDevice {
             dev_idx,
             shm_cap,
             shm_va,
+            ram_va: 0,
             part_start_sector,
             total_blocks: eff_sectors / SECTORS_PER_BLOCK,
             supports_write_batch: true,
+        })
+    }
+
+    /// Construct an in-memory block device backed by a pre-mapped Live ISO ext2 RAM disk.
+    pub fn from_ramdisk(ram_va: u64, ram_bytes: usize) -> Option<Self> {
+        let total_blocks = (ram_bytes / BLOCK_SIZE) as u64;
+        if ram_va == 0 || total_blocks < 16 {
+            return None;
+        }
+        Some(Self {
+            blk_ep: 0,
+            dev_idx: 0,
+            shm_cap: 0,
+            shm_va: 0,
+            ram_va,
+            part_start_sector: 0,
+            total_blocks,
+            supports_write_batch: false,
         })
     }
 
@@ -433,6 +639,18 @@ impl BlkIpcDevice {
 
     pub fn connect_ntfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
         Self::connect_with_range(blk_ep, dev_idx, probe_ntfs_partition, false)
+    }
+
+    pub fn connect_hfsplus_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_hfsplus_partition, false)
+    }
+
+    pub fn connect_apfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_apfs_partition, false)
+    }
+
+    pub fn connect_hpfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
+        Self::connect_with_range(blk_ep, dev_idx, probe_hpfs_partition, false)
     }
 
     pub fn connect_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<Self> {
@@ -454,6 +672,20 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        if self.ram_va != 0 {
+            let start = start_blk as u64;
+            let end = start.checked_add(dst.len() as u64).ok_or(-EIO)?;
+            if end > self.total_blocks {
+                return Err(-EIO);
+            }
+            let base = (self.ram_va + start * (BLOCK_SIZE as u64)) as *const u8;
+            // SAFETY: `init` mapped `self.total_blocks * BLOCK_SIZE` bytes RW at `self.ram_va` exclusively for `vfsd`, and `end <= self.total_blocks`.
+            let src = unsafe { core::slice::from_raw_parts(base, dst.len() * BLOCK_SIZE) };
+            for (i, blk) in dst.iter_mut().enumerate() {
+                blk.copy_from_slice(&src[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
+            }
+            return Ok(());
+        }
         let mut done = 0usize;
         while done < dst.len() {
             let batch = (dst.len() - done).min(MAX_BATCH_BLOCKS);
@@ -486,6 +718,20 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        if self.ram_va != 0 {
+            let start = start_blk as u64;
+            let end = start.checked_add(blocks.len() as u64).ok_or(-EIO)?;
+            if end > self.total_blocks {
+                return Err(-EIO);
+            }
+            let base = (self.ram_va + start * (BLOCK_SIZE as u64)) as *mut u8;
+            // SAFETY: `init` mapped `self.total_blocks * BLOCK_SIZE` bytes RW at `self.ram_va` exclusively for `vfsd`, and `end <= self.total_blocks`.
+            let dst = unsafe { core::slice::from_raw_parts_mut(base, blocks.len() * BLOCK_SIZE) };
+            for (i, blk) in blocks.iter().enumerate() {
+                dst[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk);
+            }
+            return Ok(());
+        }
         let mut done = 0usize;
         while done < blocks.len() {
             let batch = (blocks.len() - done).min(MAX_BATCH_BLOCKS);
@@ -584,6 +830,9 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn flush(&mut self) -> Result<(), i32> {
+        if self.ram_va != 0 {
+            return Ok(());
+        }
         let mut req = IpcMsg {
             tag: PosixOp::BlkFlush as u64,
             ..IpcMsg::default()
@@ -606,6 +855,9 @@ impl BlockDevice for BlkIpcDevice {
 pub type Ext2Fs = ExtFs<CachedBlockDev<BlkIpcDevice>>;
 pub type FatFs = Fat32Fs<CachedBlockDev<BlkIpcDevice>>;
 pub type NtfsVolume = NtfsFs<CachedBlockDev<BlkIpcDevice>>;
+pub type HfsPlusVolume = HfsPlusFs<CachedBlockDev<BlkIpcDevice>>;
+pub type ApfsVolume = ApfsFs<CachedBlockDev<BlkIpcDevice>>;
+pub type HpfsVolume = HpfsFs<CachedBlockDev<BlkIpcDevice>>;
 
 fn choose_cache_blocks() -> usize {
     let ram_mib = sys::sysinfo().map_or(256, |i| i.total_ram_bytes / (1024 * 1024));
@@ -624,6 +876,12 @@ pub fn mount_ipc_ext(blk_ep: CapId) -> Option<Ext2Fs> {
     mount_ipc_ext_dev(blk_ep, 0)
 }
 
+pub fn mount_ramdisk_ext(ram_va: u64, ram_bytes: usize) -> Option<Ext2Fs> {
+    let dev = BlkIpcDevice::from_ramdisk(ram_va, ram_bytes)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks().min(2048));
+    ExtFs::mount(cached).ok()
+}
+
 pub fn mount_ipc_ext_dev(blk_ep: CapId, dev_idx: u64) -> Option<Ext2Fs> {
     let dev = BlkIpcDevice::connect_dev(blk_ep, dev_idx)?;
     let cached = CachedBlockDev::new(dev, choose_cache_blocks());
@@ -640,6 +898,24 @@ pub fn mount_ipc_ntfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<NtfsVolume> {
     let dev = BlkIpcDevice::connect_ntfs_dev(blk_ep, dev_idx)?;
     let cached = CachedBlockDev::new(dev, choose_cache_blocks());
     NtfsFs::mount(cached).ok()
+}
+
+pub fn mount_ipc_hfsplus_dev(blk_ep: CapId, dev_idx: u64) -> Option<HfsPlusVolume> {
+    let dev = BlkIpcDevice::connect_hfsplus_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
+    HfsPlusFs::mount(cached).ok()
+}
+
+pub fn mount_ipc_apfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<ApfsVolume> {
+    let dev = BlkIpcDevice::connect_apfs_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
+    ApfsFs::mount(cached).ok()
+}
+
+pub fn mount_ipc_hpfs_dev(blk_ep: CapId, dev_idx: u64) -> Option<HpfsVolume> {
+    let dev = BlkIpcDevice::connect_hpfs_dev(blk_ep, dev_idx)?;
+    let cached = CachedBlockDev::new(dev, choose_cache_blocks());
+    HpfsFs::mount(cached).ok()
 }
 
 pub fn open_ipc_cached_raw_dev(blk_ep: CapId, dev_idx: u64) -> Option<CachedBlockDev<BlkIpcDevice>> {

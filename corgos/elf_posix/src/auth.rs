@@ -9,7 +9,9 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::perm::{validate_gecos, validate_passwd_path, validate_username};
+use corgos_abi::perm::{
+    validate_gecos, validate_passwd_path, validate_username, UserResourceLimits,
+};
 
 pub const DEFAULT_PBKDF2_ITERS: u32 = 4096;
 pub const MIN_PBKDF2_ITERS: u32 = 1000;
@@ -515,6 +517,89 @@ pub fn find_group_by_name<'a>(entries: &'a [GroupEntry], name: &str) -> Option<&
 
 pub fn find_group_by_gid(entries: &[GroupEntry], gid: u32) -> Option<&GroupEntry> {
     entries.iter().find(|e| e.gid == gid)
+}
+
+/// Target selector for a `/etc/limits.conf` rule (`*` = default for non-root users).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitSubject {
+    Wildcard,
+    Uid(u32),
+    User(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserLimitsEntry {
+    pub subject: LimitSubject,
+    pub limits: UserResourceLimits,
+}
+
+pub fn default_limits_conf_text() -> String {
+    String::from(
+        "# CorgOS per-user resource limits\n\
+         # <user|uid|*> <max_procs> <max_open_files> <max_mem_mib> <max_file_mib> <max_cpu_ms>\n\
+         * 64 128 256 64 0\n",
+    )
+}
+
+/// Parse `/etc/limits.conf` lines (`<user|uid|*> <procs> <fds> <mem_mib> <fsize_mib> [cpu_ms]`).
+pub fn parse_user_limits(text: &str) -> Vec<UserLimitsEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let subject = if cols[0] == "*" {
+            LimitSubject::Wildcard
+        } else if let Ok(uid) = cols[0].parse::<u32>() {
+            LimitSubject::Uid(uid)
+        } else if validate_username(cols[0]) {
+            LimitSubject::User(String::from(cols[0]))
+        } else {
+            continue;
+        };
+        let Ok(max_procs) = cols[1].parse::<u32>() else { continue };
+        let Ok(max_open_files) = cols[2].parse::<u32>() else { continue };
+        let Ok(mem_mib) = cols[3].parse::<u64>() else { continue };
+        let Ok(file_mib) = cols[4].parse::<u64>() else { continue };
+        let max_cpu_ms = cols.get(5).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        out.push(UserLimitsEntry {
+            subject,
+            limits: UserResourceLimits {
+                max_procs,
+                max_open_files,
+                max_mem_bytes: mem_mib.saturating_mul(1024 * 1024),
+                max_file_bytes: file_mib.saturating_mul(1024 * 1024),
+                max_cpu_ms,
+            },
+        });
+    }
+    out
+}
+
+pub fn format_user_limits(entries: &[UserLimitsEntry]) -> String {
+    let mut out = String::from(
+        "# CorgOS per-user resource limits\n\
+         # <user|uid|*> <max_procs> <max_open_files> <max_mem_mib> <max_file_mib> <max_cpu_ms>\n",
+    );
+    for e in entries {
+        let subj = match &e.subject {
+            LimitSubject::Wildcard => String::from("*"),
+            LimitSubject::Uid(u) => format!("{u}"),
+            LimitSubject::User(name) => name.clone(),
+        };
+        let mem_mib = e.limits.max_mem_bytes / (1024 * 1024);
+        let file_mib = e.limits.max_file_bytes / (1024 * 1024);
+        out.push_str(&format!(
+            "{subj} {} {} {mem_mib} {file_mib} {}\n",
+            e.limits.max_procs, e.limits.max_open_files, e.limits.max_cpu_ms
+        ));
+    }
+    out
 }
 
 /// Allocate the lowest unused UID starting at 1000.

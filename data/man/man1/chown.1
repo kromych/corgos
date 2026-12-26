@@ -1,0 +1,17 @@
+CHOWN(1)                   CorgOS Manual                   CHOWN(1)
+
+NAME
+    chown - change file owner and group
+
+SYNOPSIS
+    chown [-h] <user|uid>[:<group|gid>] <path>...
+
+DESCRIPTION
+    Updates file ownership in ext2/ext4 metadata and clears SUID/SGID on regular files. Changing UID requires root.
+
+OPTIONS
+    -h
+        Operate on symlinks without dereferencing
+
+SEE ALSO
+    chmod(1), stat(1), useradd(8)

@@ -13,19 +13,23 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapRights, CAP_PERF_READER};
+use corgos_abi::jail::JailRlimits;
 use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
-    validate_passwd_path, validate_username, Credentials, AUTH_OP_LOGIN, AUTH_OP_PASSWD,
-    AUTH_OP_USERADD, AUTH_OP_VERIFY, CHOWN_NO_CHANGE, R_OK, S_ISGID, S_ISUID, W_OK, X_OK,
+    detect_jail_root_for_home, validate_passwd_path, validate_username, Credentials,
+    UserResourceLimits, AUTH_OP_LOGIN, AUTH_OP_PASSWD, AUTH_OP_USERADD, AUTH_OP_VERIFY,
+    CHOWN_NO_CHANGE, R_OK, S_ISGID, S_ISUID, USER_LIMIT_OP_GET, USER_LIMIT_OP_SET, W_OK, X_OK,
 };
 use corgos_abi::posix::*;
 use corgos_elf_posix::auth::{
-    default_group_text, default_passwd_text, default_shadow_text, dummy_verify_work,
-    find_group_by_name, find_user_by_name, find_user_by_uid, format_group, format_passwd,
-    format_shadow, hash_password, next_free_gid, next_free_uid, parse_group, parse_passwd,
-    parse_shadow, sha256, verify_password, GroupEntry, PasswdEntry, ShadowEntry,
-    DEFAULT_PBKDF2_ITERS, MAX_PASSWORD_LEN, PBKDF2_SALT_LEN,
+    default_group_text, default_limits_conf_text, default_passwd_text, default_shadow_text,
+    dummy_verify_work, find_group_by_name, find_user_by_name, find_user_by_uid, format_group,
+    format_passwd, format_shadow, format_user_limits, hash_password, next_free_gid, next_free_uid,
+    parse_group, parse_passwd, parse_shadow, parse_user_limits, sha256, verify_password,
+    GroupEntry, LimitSubject, PasswdEntry, ShadowEntry, UserLimitsEntry, DEFAULT_PBKDF2_ITERS,
+    MAX_PASSWORD_LEN, PBKDF2_SALT_LEN,
 };
+use corgos_elf_posix::jail::{is_confined_to_jail, resolve_in_jail};
 use libcorgo::sys;
 
 /// Pack `(uid, gid)` into one 64-bit IPC word for `vfsd` creator metadata.
@@ -166,14 +170,21 @@ impl PosixState {
         Ok(())
     }
 
-    /// Initialize `/etc/passwd`, `/etc/group`, `/etc/shadow`, and enforce strict permissions
-    /// on sensitive host files and directories at `posixd` boot.
+    /// Initialize `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/limits.conf`, PKI directories,
+    /// and enforce strict permissions on sensitive host files and directories at `posixd` boot.
     pub fn init_security_layout(&mut self) {
         for (dir, mode) in [
             ("/etc", 0o755u32),
             ("/root", 0o700),
             ("/home", 0o755),
             ("/etc/ssh", 0o700),
+            ("/etc/ssl", 0o755),
+            ("/etc/ssl/certs", 0o755),
+            ("/etc/ssl/private", 0o700),
+            ("/etc/pki", 0o755),
+            ("/etc/pki/tls", 0o755),
+            ("/etc/pki/tls/certs", 0o755),
+            ("/etc/pki/tls/private", 0o700),
             ("/var", 0o755),
             ("/var/cores", 0o700),
         ] {
@@ -209,6 +220,14 @@ impl PosixState {
             let text = default_shadow_text(&legacy_pw, &salt);
             let _ = self.vfs_write_file_internal("/etc/shadow", 0o600, text.as_bytes());
         }
+        if self
+            .vfs_call(PosixOp::Stat, "/etc/limits.conf", 0, 0)
+            .map_or(true, |r| (r.words[0] as i64) < 0)
+        {
+            let text = default_limits_conf_text();
+            let _ = self.vfs_write_file_internal("/etc/limits.conf", 0o644, text.as_bytes());
+        }
+        self.reload_user_limits();
 
         for (path, mode) in [
             ("/", 0o755u32),
@@ -217,10 +236,22 @@ impl PosixState {
             ("/etc/passwd", 0o644),
             ("/etc/group", 0o644),
             ("/etc/shadow", 0o600),
+            ("/etc/limits.conf", 0o644),
             ("/etc/ssh", 0o700),
             ("/etc/ssh/password", 0o600),
             ("/etc/ssh/authorized_keys", 0o600),
             ("/etc/ssh/id_ecdsa", 0o600),
+            ("/etc/ssh/ssh_host_ecdsa_key", 0o600),
+            ("/etc/ssh/ssh_host_ecdsa_key.pub", 0o644),
+            ("/etc/ssl", 0o755),
+            ("/etc/ssl/certs", 0o755),
+            ("/etc/ssl/certs/ca-certificates.crt", 0o644),
+            ("/etc/ssl/local-roots.pem", 0o644),
+            ("/etc/ssl/private", 0o700),
+            ("/etc/pki", 0o755),
+            ("/etc/pki/tls", 0o755),
+            ("/etc/pki/tls/certs", 0o755),
+            ("/etc/pki/tls/private", 0o700),
             ("/etc/wifi.conf", 0o600),
             ("/etc/wifi.ini", 0o600),
             ("/etc/ddns.conf", 0o600),
@@ -243,12 +274,181 @@ impl PosixState {
         let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
     }
 
+    pub fn reload_user_limits(&mut self) {
+        self.user_limits.clear();
+        self.default_user_limits = UserResourceLimits::default_non_root();
+        let Some(lim_text) = self.vfs_read_text_internal("/etc/limits.conf", 32768) else {
+            return;
+        };
+        let pw_text = self
+            .vfs_read_text_internal("/etc/passwd", 65536)
+            .unwrap_or_else(default_passwd_text);
+        let users = parse_passwd(&pw_text);
+        for ent in parse_user_limits(&lim_text) {
+            match ent.subject {
+                LimitSubject::Wildcard => self.default_user_limits = ent.limits,
+                LimitSubject::Uid(u) => {
+                    self.user_limits.insert(u, ent.limits);
+                }
+                LimitSubject::User(name) => {
+                    if let Some(u) = find_user_by_name(&users, &name) {
+                        self.user_limits.insert(u.uid, ent.limits);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn effective_user_limits(&self, uid: u32) -> UserResourceLimits {
+        if let Some(&lim) = self.user_limits.get(&uid) {
+            return lim;
+        }
+        if uid == 0 {
+            UserResourceLimits::unlimited()
+        } else {
+            self.default_user_limits
+        }
+    }
+
+    pub fn check_user_proc_limit(&self, uid: u32) -> Result<(), i32> {
+        let lim = self.effective_user_limits(uid);
+        if lim.max_procs == 0 {
+            return Ok(());
+        }
+        let count = self
+            .procs
+            .values()
+            .filter(|p| !p.exited && p.uid == uid)
+            .count() as u32;
+        if count >= lim.max_procs {
+            Err(-EAGAIN)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_user_fd_limit(&self, uid: u32, add_fds: u32) -> Result<(), i32> {
+        let lim = self.effective_user_limits(uid);
+        if lim.max_open_files == 0 {
+            return Ok(());
+        }
+        let open_count: u32 = self
+            .procs
+            .values()
+            .filter(|p| !p.exited && p.uid == uid)
+            .map(|p| p.fds.iter().filter(|s| s.is_some()).count() as u32)
+            .sum();
+        if open_count.saturating_add(add_fds) > lim.max_open_files {
+            Err(-EMFILE)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_user_file_size_limit(&self, pid: u32, new_end: u64) -> Result<(), i32> {
+        let uid = self.proc_creds(pid).euid;
+        let lim = self.effective_user_limits(uid);
+        if lim.max_file_bytes > 0 && new_end > lim.max_file_bytes {
+            return Err(-EDQUOT);
+        }
+        Ok(())
+    }
+
+    pub fn handle_user_limits_op(
+        &mut self,
+        pid: u32,
+        subop: u64,
+        target_uid: u32,
+        lim: UserResourceLimits,
+    ) -> Result<UserResourceLimits, i32> {
+        let caller = self.proc_creds(pid);
+        match subop {
+            USER_LIMIT_OP_GET => {
+                if !self.is_host_root(pid) && caller.euid != target_uid && caller.uid != target_uid {
+                    return Err(-EPERM);
+                }
+                Ok(self.effective_user_limits(target_uid))
+            }
+            USER_LIMIT_OP_SET => {
+                if !self.is_host_root(pid) {
+                    return Err(-EPERM);
+                }
+                self.user_limits.insert(target_uid, lim);
+                let existing_text = self
+                    .vfs_read_text_internal("/etc/limits.conf", 32768)
+                    .unwrap_or_else(default_limits_conf_text);
+                let mut entries = parse_user_limits(&existing_text);
+                entries.retain(|e| !matches!(e.subject, LimitSubject::Uid(u) if u == target_uid));
+                entries.push(UserLimitsEntry {
+                    subject: LimitSubject::Uid(target_uid),
+                    limits: lim,
+                });
+                let serialized = format_user_limits(&entries);
+                self.vfs_write_file_internal("/etc/limits.conf", 0o644, serialized.as_bytes())?;
+                let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+                Ok(lim)
+            }
+            _ => Err(-EINVAL),
+        }
+    }
+
+    /// Confine `pid` into a jail if `home` lies inside a registered jail root, `/linux`, or `/jails/<name>`.
+    /// Once confined, `pid` and its descendants can never access paths outside `jroot`.
+    pub fn maybe_confine_proc_for_home(&mut self, pid: u32, home: &str) {
+        let registered = self.jails.registered_roots();
+        let reg_refs: Vec<&str> = registered.iter().map(|(_, r)| r.as_str()).collect();
+        let Some(jroot_slice) = detect_jail_root_for_home(home, &reg_refs) else {
+            return;
+        };
+        let jroot = String::from(jroot_slice);
+        let jid = if let Some((existing_id, _)) = registered.iter().find(|(_, r)| r == &jroot) {
+            *existing_id
+        } else {
+            let jname = jroot
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ujail");
+            let now = sys::clock_ns();
+            self.jails
+                .create(jname, &jroot, JailRlimits::default(), 0, now)
+                .unwrap_or(1)
+        };
+        let virt_home = home
+            .trim_end_matches('/')
+            .strip_prefix(&jroot)
+            .map(|s| if s.is_empty() { String::from("/") } else { String::from(s) })
+            .unwrap_or_else(|| String::from("/"));
+        let mut attach_aspace = None;
+        if let Some(p) = self.procs.get_mut(&pid) {
+            let prev_jid = p.jail_id;
+            p.jail_id = jid;
+            p.jail_root = Some(jroot);
+            p.cwd = virt_home.clone();
+            p.envp.retain(|e| !e.starts_with("HOME="));
+            p.envp.push(format!("HOME={virt_home}"));
+            if prev_jid == 0 {
+                attach_aspace = p.aspace_cap;
+            }
+        }
+        if let Some(aspace) = attach_aspace {
+            let _ = sys::aspace_set_jail(aspace, crate::SLOT_JAIL_CTRL, jid);
+            let _ = self.jails.inc_proc(jid);
+        }
+    }
+
+    fn proc_jail_root(&self, pid: u32) -> Option<String> {
+        self.procs.get(&pid).and_then(|p| p.jail_root.clone())
+    }
+
     /// Resolve a path component-by-component while verifying directory search (`X_OK`)
     /// on every traversed ancestor and following symlinks up to 16 hops so symlinks cannot
-    /// bypass `0o700` parent directories.
+    /// bypass `0o700` parent directories or escape a process's jail root.
     fn resolve_and_check_parents(
         &self,
         creds: Credentials,
+        jail_root: Option<&str>,
         norm_path: &str,
         follow_final: bool,
         depth: usize,
@@ -256,18 +456,29 @@ impl PosixState {
         if depth > 16 {
             return Err(-ELOOP);
         }
-        if creds.is_root() {
+        if let Some(jr) = jail_root {
+            if !is_confined_to_jail(jr, norm_path) {
+                return Err(-EACCES);
+            }
+        }
+        if creds.is_root() && jail_root.is_none() {
             return Ok(String::from(norm_path));
         }
-        let comps: Vec<&str> = norm_path
+        let (start_cur, rel_slice) = if let Some(jr) = jail_root {
+            let suffix = norm_path.strip_prefix(jr).unwrap_or("");
+            (String::from(jr), suffix)
+        } else {
+            (String::from("/"), norm_path)
+        };
+        let comps: Vec<&str> = rel_slice
             .split('/')
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
         if comps.is_empty() {
-            return Ok(String::from("/"));
+            return Ok(start_cur);
         }
 
-        let mut cur = String::from("/");
+        let mut cur = start_cur;
         for (idx, &comp) in comps.iter().enumerate() {
             // Require search (`X_OK`) on current directory before looking up `comp`.
             let dir_rep = self.vfs_call(PosixOp::Stat, &cur, 0, 0)?;
@@ -318,7 +529,16 @@ impl PosixState {
                     core::str::from_utf8(self.read_shm_data((rlen as usize).min(4096)))
                         .unwrap_or(""),
                 );
-                let resolved = normalize_absolute(&cur, &target);
+                let resolved = if let Some(jr) = jail_root {
+                    let virt_cur = cur
+                        .strip_prefix(jr)
+                        .map(|s| if s.is_empty() { "/" } else { s })
+                        .unwrap_or("/");
+                    let (host_res, _) = resolve_in_jail(jr, virt_cur, &target);
+                    host_res
+                } else {
+                    normalize_absolute(&cur, &target)
+                };
                 let mut rebuilt = resolved;
                 for rem in &comps[idx + 1..] {
                     if rebuilt == "/" {
@@ -328,16 +548,28 @@ impl PosixState {
                         rebuilt.push_str(rem);
                     }
                 }
-                return self.resolve_and_check_parents(creds, &rebuilt, follow_final, depth + 1);
+                return self.resolve_and_check_parents(
+                    creds,
+                    jail_root,
+                    &rebuilt,
+                    follow_final,
+                    depth + 1,
+                );
             }
             cur = next;
+        }
+        if let Some(jr) = jail_root {
+            if !is_confined_to_jail(jr, &cur) {
+                return Err(-EACCES);
+            }
         }
         Ok(cur)
     }
 
     pub fn check_stat_perm(&self, pid: u32, norm_path: &str, follow_final: bool) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        self.resolve_and_check_parents(creds, norm_path, follow_final, 0)?;
+        let jr = self.proc_jail_root(pid);
+        self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, follow_final, 0)?;
         Ok(())
     }
 
@@ -345,7 +577,8 @@ impl PosixState {
     /// they own (`st_uid == euid`), blocking hardlink-to-`/etc/shadow` privilege attacks.
     pub fn check_hardlink_perm(&self, pid: u32, old_path: &str, new_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff_old = self.resolve_and_check_parents(creds, old_path, false, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff_old = self.resolve_and_check_parents(creds, jr.as_deref(), old_path, false, 0)?;
         let rep = self.vfs_call(PosixOp::Lstat, &eff_old, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -360,11 +593,12 @@ impl PosixState {
 
     pub fn check_open_perm(&self, pid: u32, norm_path: &str, flags: u32) -> Result<String, i32> {
         let creds = self.proc_creds(pid);
+        let jr = self.proc_jail_root(pid);
         let acc = flags & 3;
         let want_r = acc == O_RDONLY || acc == O_RDWR;
         let want_w = acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC) != 0;
 
-        let eff_path = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let eff_path = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let st_rep = self.vfs_call(PosixOp::Stat, &eff_path, 0, 0)?;
         let rc = st_rep.words[0] as i64 as i32;
         if rc >= 0 {
@@ -398,7 +632,8 @@ impl PosixState {
 
     pub fn check_dir_read_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -416,7 +651,8 @@ impl PosixState {
 
     pub fn check_chdir_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -434,7 +670,8 @@ impl PosixState {
 
     pub fn check_exec_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -452,7 +689,8 @@ impl PosixState {
 
     pub fn check_create_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, false, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, false, 0)?;
         let (parent, _) = split_parent_dir(&eff);
         let rep = self.vfs_call(PosixOp::Stat, parent, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
@@ -471,7 +709,8 @@ impl PosixState {
 
     pub fn check_delete_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, false, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, false, 0)?;
         let (parent, name) = split_parent_dir(&eff);
         if name.is_empty() {
             return Err(-EBUSY);
@@ -502,7 +741,8 @@ impl PosixState {
         self.check_create_perm(pid, new_path)?;
         // If destination already exists in a sticky directory, also enforce sticky ownership.
         let creds = self.proc_creds(pid);
-        let eff_new = self.resolve_and_check_parents(creds, new_path, false, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff_new = self.resolve_and_check_parents(creds, jr.as_deref(), new_path, false, 0)?;
         if let Ok(trep) = self.vfs_call(PosixOp::Lstat, &eff_new, 0, 0) {
             if (trep.words[0] as i64) >= 0 {
                 let tst = self.read_shm_stat();
@@ -522,7 +762,8 @@ impl PosixState {
 
     pub fn check_chmod_perm(&self, pid: u32, norm_path: &str, req_mode: u32) -> Result<u32, i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -550,7 +791,8 @@ impl PosixState {
         nofollow: bool,
     ) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, !nofollow, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !nofollow, 0)?;
         let op = if nofollow { PosixOp::Lstat } else { PosixOp::Stat };
         let rep = self.vfs_call(op, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
@@ -576,7 +818,8 @@ impl PosixState {
 
     pub fn check_truncate_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -594,7 +837,8 @@ impl PosixState {
 
     pub fn check_utimens_perm(&self, pid: u32, norm_path: &str, nofollow: bool, both_now: bool) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, !nofollow, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !nofollow, 0)?;
         let op = if nofollow { PosixOp::Lstat } else { PosixOp::Stat };
         let rep = self.vfs_call(op, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
@@ -613,7 +857,8 @@ impl PosixState {
 
     pub fn check_access_perm(&self, pid: u32, norm_path: &str, amode: u32) -> Result<(), i32> {
         let creds = self.proc_creds(pid);
-        let eff = self.resolve_and_check_parents(creds, norm_path, true, 0)?;
+        let jr = self.proc_jail_root(pid);
+        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
         let rep = self.vfs_call(PosixOp::Stat, &eff, 0, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -641,8 +886,21 @@ impl PosixState {
         } else {
             return -EPERM;
         }
-        let (aspace, creds, jid) = (p.aspace_cap.unwrap_or(0), p.creds(), p.jail_id);
-        self.sync_aspace_perf_cap(aspace, creds, jid);
+        // Automatically confine the process if the target user's home directory lies inside a jail.
+        if target_uid != 0 {
+            let pw_text = self
+                .vfs_read_text_internal("/etc/passwd", 65536)
+                .unwrap_or_else(default_passwd_text);
+            let users = parse_passwd(&pw_text);
+            if let Some(u) = find_user_by_uid(&users, target_uid) {
+                let home = u.home.clone();
+                self.maybe_confine_proc_for_home(pid, &home);
+            }
+        }
+        if let Some(p) = self.procs.get(&pid) {
+            let (aspace, creds, jid) = (p.aspace_cap.unwrap_or(0), p.creds(), p.jail_id);
+            self.sync_aspace_perf_cap(aspace, creds, jid);
+        }
         0
     }
 
@@ -775,12 +1033,15 @@ impl PosixState {
                     p.egid = gid;
                     p.envp.retain(|e| !e.starts_with("HOME="));
                     p.envp.push(format!("HOME={home}"));
+                } else {
+                    return Err(-ESRCH);
+                }
+                self.maybe_confine_proc_for_home(pid, &home);
+                if let Some(p) = self.procs.get(&pid) {
                     let (aspace, creds, jid) = (p.aspace_cap.unwrap_or(0), p.creds(), p.jail_id);
                     self.sync_aspace_perf_cap(aspace, creds, jid);
-                    Ok((uid, gid))
-                } else {
-                    Err(-ESRCH)
                 }
+                Ok((uid, gid))
             }
             AUTH_OP_PASSWD => {
                 if fields.len() < 3 {
@@ -933,8 +1194,14 @@ impl PosixState {
                 self.vfs_write_file_internal("/etc/group", 0o644, gr_out.as_bytes())?;
                 self.vfs_write_file_internal("/etc/shadow", 0o600, sh_out.as_bytes())?;
 
-                // Ensure `/home` and the new user's private home directory exist with `0o700 uid:gid`.
-                let _ = self.vfs_call_owned(PosixOp::Mkdir, "/home", 0o755, 0, 0);
+                // Ensure ancestor directories and the new user's private home exist (`0o700 uid:gid`).
+                let mut cur = String::new();
+                let comps: Vec<&str> = home.split('/').filter(|s| !s.is_empty()).collect();
+                for &comp in comps.iter().take(comps.len().saturating_sub(1)) {
+                    cur.push('/');
+                    cur.push_str(comp);
+                    let _ = self.vfs_call_owned(PosixOp::Mkdir, &cur, 0o755, 0, 0);
+                }
                 let owner_word = pack_owner(Credentials::user(uid, gid));
                 let _ = self.vfs_call_owned(PosixOp::Mkdir, &home, 0o700, 0, owner_word);
                 let _ = self.vfs_call(PosixOp::Chmod, &home, 0o700, 0);

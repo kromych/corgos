@@ -1,0 +1,17 @@
+BUILDGIT(1)                   CorgOS Manual                   BUILDGIT(1)
+
+NAME
+    buildgit - topological dependency builder for self-hosted Git
+
+SYNOPSIS
+    buildgit [--plan | --build]
+
+DESCRIPTION
+    Topologically sorts and builds expat, zlib, openssl, curl, pcre2, and git inside the confined Linux ELF64 jail.
+
+OPTIONS
+    --plan
+        Print topological dependency order without building
+
+SEE ALSO
+    pkgget(1), jail(8)

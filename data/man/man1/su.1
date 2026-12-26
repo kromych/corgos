@@ -1,0 +1,17 @@
+SU(1)                   CorgOS Manual                   SU(1)
+
+NAME
+    su - switch user identity
+
+SYNOPSIS
+    su [username] [-c cmd]
+
+DESCRIPTION
+    Authenticates through posixd, switches UID/GID, confines the session automatically if the target home lies inside a jail, and starts the target shell.
+
+OPTIONS
+    -c cmd
+        Execute single command as target user
+
+SEE ALSO
+    id(1), passwd(1), ulimit(1)

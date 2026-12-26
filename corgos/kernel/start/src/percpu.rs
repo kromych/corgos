@@ -257,6 +257,8 @@ pub struct CpuLocal {
     pub tlb_ack_seq: AtomicU64,
     /// Wait-free 256-bit cross-CPU thread wakeup bitmap (one bit per TID, cannot overflow).
     pub wake_bitmap: [AtomicU64; WAKE_BITMAP_WORDS],
+    /// Monitored word for x86_64 bare-metal `MONITOR`/`MWAIT` deep C-state sleep.
+    pub mwait_wake: AtomicU64,
     pub page_mag: UnsafeCell<PageMagazine>,
     pub inbox: MpscInbox,
     pub perf: PerfCpuState,
@@ -297,6 +299,7 @@ impl CpuLocal {
             active_user_root_phys: AtomicU64::new(0),
             tlb_ack_seq: AtomicU64::new(0),
             wake_bitmap: [const { AtomicU64::new(0) }; WAKE_BITMAP_WORDS],
+            mwait_wake: AtomicU64::new(0),
             page_mag: UnsafeCell::new(PageMagazine::new()),
             inbox: MpscInbox::new(),
             perf: PerfCpuState::new(),

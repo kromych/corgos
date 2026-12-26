@@ -11,7 +11,6 @@
 
 use crate::posix_state::{FdKind, Pipe, PosixState, SocketMeta, IPC_SHM_MAX, MAX_PIPES};
 use crate::SLOT_NET_EP;
-use alloc::collections::VecDeque;
 use alloc::vec;
 use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
@@ -101,15 +100,7 @@ pub fn handle_linux_net(
             let cloexec = (a1 as i32 & SOCK_CLOEXEC) != 0;
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
-            st.pipes.insert(
-                pipe_id,
-                Pipe {
-                    buf: VecDeque::new(),
-                    readers: 1,
-                    writers: 1,
-                    waiting_reads: VecDeque::new(),
-                },
-            );
+            st.pipes.insert(pipe_id, Pipe::new(1, 1));
             let Some(proc) = st.procs.get_mut(&pid) else {
                 return Some(-ESRCH as i64);
             };

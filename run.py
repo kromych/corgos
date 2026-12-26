@@ -127,6 +127,16 @@ APPS = [
     "useradd",
     "passwd",
     "su",
+    "ulimit",
+    "geoip",
+    "find",
+    "grep",
+    "xxd",
+    "man",
+    "minesweeper",
+    "tetris",
+    "loderunner",
+    "install",
 ]
 
 ARCH_CONFIG = {
@@ -346,6 +356,16 @@ def stage_hwdata(rootfs: Path) -> None:
     (dst_dir / "pci.ids.gz").write_bytes(blob)
 
 
+def stage_manpages(rootfs: Path) -> None:
+    """Copy manual pages from `data/man/` into `/usr/share/man/`."""
+    man_src = ROOT / "data" / "man"
+    if not man_src.exists():
+        return
+    man_dst = rootfs / "usr" / "share" / "man"
+    man_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(man_src, man_dst, dirs_exist_ok=True)
+
+
 def assemble_images(
     arch: str,
     release: bool,
@@ -440,6 +460,7 @@ def assemble_images(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
     stage_hwdata(rootfs)
+    stage_manpages(rootfs)
     music_src = ROOT / "assets" / "music"
     has_music = music_src.exists() and any(music_src.glob("*.mp3"))
     if has_music:

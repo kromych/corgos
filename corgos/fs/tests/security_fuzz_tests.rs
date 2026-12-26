@@ -168,3 +168,38 @@ fn test_round2_ext4_unlink_dir_and_rename_overwrite_nonempty_rejected() {
     // Verify `/dir/keep.txt` survived intact.
     assert_eq!(fs.read_file("/dir/keep.txt", 0, 9).unwrap(), b"important");
 }
+
+#[test]
+fn test_hfsplus_apfs_hpfs_fuzz_500_hostile_images() {
+    use corgos_fs::apfs::ApfsContainerHeader;
+    use corgos_fs::hfsplus::HfsPlusHeader;
+    use corgos_fs::hpfs::HpfsSuperblock;
+    use corgos_fs::{ApfsFs, HfsPlusFs, HpfsFs};
+
+    let mut rng = XorShift64(0xA9F5_482B_F995_0007);
+    for _ in 0..500 {
+        let mut sec = [0u8; 512];
+        rng.fill(&mut sec);
+        // Inject HFS+, HFSX, and HPFS signatures to exercise validation & bounds paths.
+        sec[0..2].copy_from_slice(&0x482Bu16.to_be_bytes());
+        sec[2..4].copy_from_slice(&4u16.to_be_bytes());
+        let _ = HfsPlusHeader::parse(&sec);
+        sec[0..4].copy_from_slice(&0xF995_E849u32.to_le_bytes());
+        sec[4..8].copy_from_slice(&0xFA53_E9C5u32.to_le_bytes());
+        let _ = HpfsSuperblock::parse(&sec);
+
+        let mut blk = [0u8; BLOCK_SIZE];
+        rng.fill(&mut blk);
+        blk[32..36].copy_from_slice(b"NXSB");
+        let _ = ApfsContainerHeader::parse(&blk);
+    }
+
+    // Random disk images must never panic on mount or traversal.
+    let mut disk = MemDisk::new(32);
+    for b in &mut disk.0 {
+        rng.fill(b);
+    }
+    assert!(HfsPlusFs::mount(MemDisk(disk.0.clone())).is_err());
+    assert!(ApfsFs::mount(MemDisk(disk.0.clone())).is_err());
+    assert!(HpfsFs::mount(disk).is_err());
+}

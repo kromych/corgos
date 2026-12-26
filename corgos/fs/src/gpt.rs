@@ -1,10 +1,18 @@
-//! Safe GPT (GUID Partition Table) parser scoped exclusively to the CorgOS scratch partition.
+//! Safe GPT (GUID Partition Table) parser and UEFI installer planner.
 //!
-//! Validates the primary GPT header signature (`"EFI PART"`), header CRC32, and partition
-//! entries, and only exposes a partition matching both the dedicated CorgOS scratch
-//! `PartitionTypeGUID` (`434F5247-4F53-5343-5241-544348000001`) and UTF-16LE label
-//! `"CorgOS-Scratch"`. All block translations are checked against the discovered inclusive
-//! LBA range so storage drivers cannot read or overwrite host OS partitions.
+//! Validates primary GPT header signatures (`"EFI PART"`), header CRC32, and partition
+//! entry array CRC32. Provides two capabilities:
+//! 1. Strict `CorgOS-Scratch` partition isolation (`find_corgos_scratch_partition`) used
+//!    by AHCI/NVMe drivers so host OS partitions remain unreachable.
+//! 2. UEFI installer table inspection and no-shrink partition planning (`parse_gpt_table`,
+//!    `plan_uefi_install`, `encode_updated_gpt`) that verifies a pre-existing EFI System
+//!    Partition and either a pre-created Linux/CorgOS partition or existing unallocated
+//!    free space without ever shrinking or moving existing partitions.
+
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Mixed-endian on-disk GPT `PartitionTypeGUID` for `434F5247-4F53-5343-5241-544348000001`
 /// (ASCII `"CORGOS-SCRATCH"` + version `0x0001`).
@@ -16,10 +24,34 @@ pub const CORGOS_SCRATCH_TYPE_GUID: [u8; 16] = [
     0x54, 0x43, 0x48, 0x00, 0x00, 0x01, // 544348000001 big-endian
 ];
 
+/// UEFI EFI System Partition `PartitionTypeGUID` (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+pub const EFI_SYSTEM_PART_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1,
+    0x1F, 0xF8,
+    0xD2, 0x11,
+    0xBA, 0x4B,
+    0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Linux / CorgOS filesystem data `PartitionTypeGUID` (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
+pub const LINUX_FS_TYPE_GUID: [u8; 16] = [
+    0xAF, 0x3D, 0xC6, 0x0F,
+    0x83, 0x84,
+    0x72, 0x47,
+    0x8E, 0x79,
+    0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
+];
+
 /// Expected GPT UTF-16LE partition name (`"CorgOS-Scratch"`).
 pub const CORGOS_SCRATCH_LABEL: &str = "CorgOS-Scratch";
 
-/// Inclusive physical 512-byte LBA bounds of the validated scratch partition.
+/// Default GPT UTF-16LE partition label written by the installer.
+pub const CORGOS_ROOT_LABEL: &str = "CorgOS-Root";
+
+/// Minimum required root partition size in bytes (64 MiB).
+pub const MIN_INSTALL_ROOT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Inclusive physical 512-byte LBA bounds of a validated GPT partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GptPartitionBounds {
     pub first_lba: u64,
@@ -81,6 +113,7 @@ fn read_u64_le(b: &[u8], off: usize) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GptHeader {
     pub my_lba: u64,
+    pub alternate_lba: u64,
     pub first_usable_lba: u64,
     pub last_usable_lba: u64,
     pub part_entry_lba: u64,
@@ -107,6 +140,7 @@ pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
     }
 
     let my_lba = read_u64_le(sector, 24);
+    let alternate_lba = read_u64_le(sector, 32);
     let first_usable_lba = read_u64_le(sector, 40);
     let last_usable_lba = read_u64_le(sector, 48);
     let part_entry_lba = read_u64_le(sector, 72);
@@ -125,6 +159,7 @@ pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
 
     Some(GptHeader {
         my_lba,
+        alternate_lba,
         first_usable_lba,
         last_usable_lba,
         part_entry_lba,
@@ -145,7 +180,6 @@ fn utf16le_label_matches(name_bytes: &[u8], expected_ascii: &str) -> bool {
             return false;
         }
     }
-    // Ensure the UTF-16LE name terminates at field end or NUL.
     let next_off = exp.len() * 2;
     if next_off + 2 <= name_bytes.len() {
         let term = u16::from_le_bytes([name_bytes[next_off], name_bytes[next_off + 1]]);
@@ -154,6 +188,20 @@ fn utf16le_label_matches(name_bytes: &[u8], expected_ascii: &str) -> bool {
         }
     }
     true
+}
+
+fn decode_utf16le_name(name_bytes: &[u8]) -> String {
+    let mut u16s = Vec::with_capacity(36);
+    for pair in name_bytes.as_chunks::<2>().0 {
+        let cu = u16::from_le_bytes(*pair);
+        if cu == 0 {
+            break;
+        }
+        u16s.push(cu);
+    }
+    core::char::decode_utf16(u16s)
+        .map(|r| r.unwrap_or('?'))
+        .collect()
 }
 
 /// Locate the dedicated `CorgOS-Scratch` partition from a validated GPT header sector (LBA 1)
@@ -197,9 +245,440 @@ pub fn find_corgos_scratch_partition(
     None
 }
 
+/// Decoded active GPT partition entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptPartInfo {
+    /// 1-based GPT partition slot number (1..=num_part_entries).
+    pub part_num: usize,
+    pub type_guid: [u8; 16],
+    pub part_guid: [u8; 16],
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub attributes: u64,
+    pub name: String,
+}
+
+impl GptPartInfo {
+    pub fn sector_count(&self) -> u64 {
+        self.last_lba.saturating_sub(self.first_lba).saturating_add(1)
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.sector_count().saturating_mul(512)
+    }
+
+    pub fn bounds(&self) -> GptPartitionBounds {
+        GptPartitionBounds {
+            first_lba: self.first_lba,
+            last_lba: self.last_lba,
+            sector_count: self.sector_count(),
+        }
+    }
+
+    pub fn is_esp(&self) -> bool {
+        self.type_guid == EFI_SYSTEM_PART_GUID
+    }
+
+    pub fn is_linux_or_corgos(&self) -> bool {
+        self.type_guid == LINUX_FS_TYPE_GUID || self.type_guid == CORGOS_SCRATCH_TYPE_GUID
+    }
+
+    pub fn type_label(&self) -> &'static str {
+        if self.type_guid == EFI_SYSTEM_PART_GUID {
+            "EFI System"
+        } else if self.type_guid == LINUX_FS_TYPE_GUID {
+            "Linux/CorgOS FS"
+        } else if self.type_guid == CORGOS_SCRATCH_TYPE_GUID {
+            "CorgOS-Scratch"
+        } else {
+            "Other"
+        }
+    }
+}
+
+/// Unallocated contiguous LBA interval inside the GPT usable region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeGap {
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+impl FreeGap {
+    pub fn sector_count(&self) -> u64 {
+        self.last_lba.saturating_sub(self.first_lba).saturating_add(1)
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.sector_count().saturating_mul(512)
+    }
+}
+
+/// Full validated GPT table parsed from LBA 1 and its entry array.
+#[derive(Debug, Clone)]
+pub struct GptTable {
+    pub header: GptHeader,
+    pub disk_guid: [u8; 16],
+    pub partitions: Vec<GptPartInfo>,
+    pub raw_entries: Vec<u8>,
+}
+
+/// Parse and verify both header CRC32 and partition entry array CRC32 for a GPT disk.
+pub fn parse_gpt_table(header_sector: &[u8], entries_bytes: &[u8]) -> Result<GptTable, &'static str> {
+    let hdr = parse_gpt_header(header_sector).ok_or("invalid or missing GPT header at LBA 1")?;
+    let stride = hdr.part_entry_size as usize;
+    let array_len = (hdr.num_part_entries as usize)
+        .checked_mul(stride)
+        .ok_or("GPT partition array size overflow")?;
+    if entries_bytes.len() < array_len {
+        return Err("truncated GPT partition entry array");
+    }
+    let array_slice = &entries_bytes[..array_len];
+    if crc32_ieee(array_slice) != hdr.part_array_crc32 {
+        return Err("GPT partition entry array CRC32 mismatch");
+    }
+
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&header_sector[56..72]);
+
+    let mut partitions = Vec::new();
+    for idx in 0..(hdr.num_part_entries as usize) {
+        let off = idx * stride;
+        let ent = &array_slice[off..off + 128];
+        if ent[0..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let first_lba = read_u64_le(ent, 32);
+        let last_lba = read_u64_le(ent, 40);
+        if first_lba < hdr.first_usable_lba
+            || last_lba > hdr.last_usable_lba
+            || first_lba > last_lba
+        {
+            return Err("GPT partition entry LBA outside usable range");
+        }
+        let mut type_guid = [0u8; 16];
+        let mut part_guid = [0u8; 16];
+        type_guid.copy_from_slice(&ent[0..16]);
+        part_guid.copy_from_slice(&ent[16..32]);
+        partitions.push(GptPartInfo {
+            part_num: idx + 1,
+            type_guid,
+            part_guid,
+            first_lba,
+            last_lba,
+            attributes: read_u64_le(ent, 48),
+            name: decode_utf16le_name(&ent[56..128]),
+        });
+    }
+
+    Ok(GptTable {
+        header: hdr,
+        disk_guid,
+        partitions,
+        raw_entries: array_slice.to_vec(),
+    })
+}
+
+impl GptTable {
+    /// Return all unallocated LBA intervals aligned up to `align_lbas` (e.g., 2048 for 1 MiB)
+    /// that do not overlap any existing GPT partition.
+    pub fn find_free_gaps(&self, align_lbas: u64) -> Vec<FreeGap> {
+        let align = align_lbas.max(1);
+        let align_up = |v: u64| -> Option<u64> {
+            let rem = v % align;
+            if rem == 0 {
+                Some(v)
+            } else {
+                v.checked_add(align - rem)
+            }
+        };
+
+        let mut spans: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .map(|p| (p.first_lba, p.last_lba))
+            .collect();
+        spans.sort_unstable();
+
+        let mut gaps = Vec::new();
+        let mut cursor = self.header.first_usable_lba;
+        for (start, end) in spans {
+            if start > cursor {
+                if let Some(aligned_start) = align_up(cursor) {
+                    if aligned_start < start {
+                        gaps.push(FreeGap {
+                            first_lba: aligned_start,
+                            last_lba: start - 1,
+                        });
+                    }
+                }
+            }
+            cursor = cursor.max(end.saturating_add(1));
+        }
+        if cursor <= self.header.last_usable_lba {
+            if let Some(aligned_start) = align_up(cursor) {
+                if aligned_start <= self.header.last_usable_lba {
+                    gaps.push(FreeGap {
+                        first_lba: aligned_start,
+                        last_lba: self.header.last_usable_lba,
+                    });
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Return the first free 1-based GPT partition slot index, if any.
+    pub fn first_free_slot(&self) -> Option<usize> {
+        (1..=(self.header.num_part_entries as usize))
+            .find(|&num| !self.partitions.iter().any(|p| p.part_num == num))
+    }
+}
+
+/// How the installer will place the CorgOS root filesystem on the target GPT disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootInstallTarget {
+    /// Format an existing pre-created Linux/CorgOS GPT partition without altering partition bounds.
+    UseExistingPartition {
+        part_num: usize,
+        bounds: GptPartitionBounds,
+    },
+    /// Allocate one new GPT entry strictly inside existing unallocated space (no shrinking).
+    CreateInUnallocatedSpace {
+        part_num: usize,
+        bounds: GptPartitionBounds,
+    },
+}
+
+/// Validated UEFI installation plan guaranteeing zero partition shrinking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UefiInstallPlan {
+    pub esp_part_num: usize,
+    pub esp_bounds: GptPartitionBounds,
+    pub root: RootInstallTarget,
+}
+
+/// Reason a UEFI disk failed pre-install validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallPlanError {
+    NoEfiSystemPartition,
+    InvalidEspPartition(usize),
+    InvalidRootPartition(usize),
+    RootPartitionWrongType(usize),
+    RootPartitionTooSmall {
+        part_num: usize,
+        size_bytes: u64,
+        required_bytes: u64,
+    },
+    InsufficientUnallocatedSpace {
+        largest_gap_bytes: u64,
+        required_bytes: u64,
+    },
+    NoFreeGptSlot,
+}
+
+/// Plan a UEFI-only installation on a GPT disk without shrinking or resizing any partition.
+///
+/// - Locates the specified (or first) FAT32 EFI System Partition (`EFI_SYSTEM_PART_GUID`).
+/// - If `root_part_num` is specified, validates it is an existing Linux/CorgOS partition
+///   distinct from the ESP with size `>= min_root_bytes`.
+/// - Otherwise selects the largest unallocated GPT free gap `>= min_root_bytes` (1 MiB aligned)
+///   and reserves a new unused GPT slot. If insufficient free space exists, returns
+///   `Err(InstallPlanError::InsufficientUnallocatedSpace)` instead of shrinking existing partitions.
+pub fn plan_uefi_install(
+    table: &GptTable,
+    esp_part_num: Option<usize>,
+    root_part_num: Option<usize>,
+    min_root_bytes: u64,
+) -> Result<UefiInstallPlan, InstallPlanError> {
+    let esp = match esp_part_num {
+        Some(n) => table
+            .partitions
+            .iter()
+            .find(|p| p.part_num == n && p.is_esp())
+            .ok_or(InstallPlanError::InvalidEspPartition(n))?,
+        None => table
+            .partitions
+            .iter()
+            .find(|p| p.is_esp())
+            .ok_or(InstallPlanError::NoEfiSystemPartition)?,
+    };
+
+    let root = if let Some(n) = root_part_num {
+        if n == esp.part_num {
+            return Err(InstallPlanError::InvalidRootPartition(n));
+        }
+        let part = table
+            .partitions
+            .iter()
+            .find(|p| p.part_num == n)
+            .ok_or(InstallPlanError::InvalidRootPartition(n))?;
+        if !part.is_linux_or_corgos() {
+            return Err(InstallPlanError::RootPartitionWrongType(n));
+        }
+        if part.size_bytes() < min_root_bytes {
+            return Err(InstallPlanError::RootPartitionTooSmall {
+                part_num: n,
+                size_bytes: part.size_bytes(),
+                required_bytes: min_root_bytes,
+            });
+        }
+        RootInstallTarget::UseExistingPartition {
+            part_num: n,
+            bounds: part.bounds(),
+        }
+    } else {
+        let gaps = table.find_free_gaps(2048);
+        let best = gaps
+            .iter()
+            .copied()
+            .max_by_key(|g| g.size_bytes());
+        let largest = best.map_or(0, |g| g.size_bytes());
+        let Some(gap) = best.filter(|g| g.size_bytes() >= min_root_bytes) else {
+            return Err(InstallPlanError::InsufficientUnallocatedSpace {
+                largest_gap_bytes: largest,
+                required_bytes: min_root_bytes,
+            });
+        };
+        let slot = table
+            .first_free_slot()
+            .ok_or(InstallPlanError::NoFreeGptSlot)?;
+        // Align ending LBA down to a whole 4 KiB ext2 block boundary (8 sectors) so mkfs uses clean blocks.
+        let sectors = gap.sector_count() & !7u64;
+        if sectors.saturating_mul(512) < min_root_bytes {
+            return Err(InstallPlanError::InsufficientUnallocatedSpace {
+                largest_gap_bytes: sectors.saturating_mul(512),
+                required_bytes: min_root_bytes,
+            });
+        }
+        RootInstallTarget::CreateInUnallocatedSpace {
+            part_num: slot,
+            bounds: GptPartitionBounds {
+                first_lba: gap.first_lba,
+                last_lba: gap.first_lba + sectors - 1,
+                sector_count: sectors,
+            },
+        }
+    };
+
+    Ok(UefiInstallPlan {
+        esp_part_num: esp.part_num,
+        esp_bounds: esp.bounds(),
+        root,
+    })
+}
+
+/// Encoded primary + backup GPT headers and partition entry array ready to write to disk.
+#[derive(Debug, Clone)]
+pub struct EncodedGptUpdate {
+    pub primary_hdr: [u8; 512],
+    pub backup_hdr: [u8; 512],
+    pub entries: Vec<u8>,
+    pub primary_entries_lba: u64,
+    pub backup_entries_lba: u64,
+    pub backup_hdr_lba: u64,
+}
+
+/// Add a new GPT partition entry into a previously unused slot inside unallocated space,
+/// re-computing primary and backup GPT header CRC32 and entry array CRC32 without touching
+/// any existing partition entry.
+pub fn encode_add_gpt_partition(
+    table: &GptTable,
+    slot_part_num: usize,
+    type_guid: [u8; 16],
+    part_guid: [u8; 16],
+    bounds: GptPartitionBounds,
+    label: &str,
+    disk_total_sectors: u64,
+) -> Result<EncodedGptUpdate, &'static str> {
+    let stride = table.header.part_entry_size as usize;
+    if slot_part_num == 0 || slot_part_num > table.header.num_part_entries as usize {
+        return Err("GPT slot out of range");
+    }
+    if bounds.first_lba < table.header.first_usable_lba
+        || bounds.last_lba > table.header.last_usable_lba
+        || bounds.first_lba > bounds.last_lba
+    {
+        return Err("new GPT partition bounds outside usable LBA range");
+    }
+    for existing in &table.partitions {
+        if existing.part_num == slot_part_num {
+            return Err("GPT slot already occupied");
+        }
+        if bounds.first_lba <= existing.last_lba && bounds.last_lba >= existing.first_lba {
+            return Err("new GPT partition overlaps an existing partition");
+        }
+    }
+
+    let mut entries = table.raw_entries.clone();
+    let off = (slot_part_num - 1) * stride;
+    if off + 128 > entries.len() {
+        return Err("GPT entries array too short");
+    }
+    let ent = &mut entries[off..off + 128];
+    ent.fill(0);
+    ent[0..16].copy_from_slice(&type_guid);
+    ent[16..32].copy_from_slice(&part_guid);
+    ent[32..40].copy_from_slice(&bounds.first_lba.to_le_bytes());
+    ent[40..48].copy_from_slice(&bounds.last_lba.to_le_bytes());
+    ent[48..56].copy_from_slice(&0u64.to_le_bytes());
+    for (i, ch) in label.encode_utf16().take(35).enumerate() {
+        ent[56 + i * 2..56 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+
+    let entries_crc = crc32_ieee(&entries);
+    let entry_sectors = entries.len().div_ceil(512) as u64;
+    let backup_hdr_lba = if table.header.alternate_lba > table.header.last_usable_lba
+        && table.header.alternate_lba < disk_total_sectors
+    {
+        table.header.alternate_lba
+    } else if disk_total_sectors > entry_sectors + 2 {
+        disk_total_sectors - 1
+    } else {
+        return Err("disk too small for backup GPT header");
+    };
+    let backup_entries_lba = backup_hdr_lba
+        .checked_sub(entry_sectors)
+        .ok_or("backup GPT entry LBA underflow")?;
+    if backup_entries_lba <= table.header.last_usable_lba {
+        return Err("backup GPT entries overlap usable LBA range");
+    }
+
+    let build_hdr = |my_lba: u64, alt_lba: u64, ent_lba: u64| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&table.header.first_usable_lba.to_le_bytes());
+        h[48..56].copy_from_slice(&table.header.last_usable_lba.to_le_bytes());
+        h[56..72].copy_from_slice(&table.disk_guid);
+        h[72..80].copy_from_slice(&ent_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&table.header.num_part_entries.to_le_bytes());
+        h[84..88].copy_from_slice(&table.header.part_entry_size.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = crc32_ieee(&h[0..92]);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        h
+    };
+
+    let primary_hdr = build_hdr(1, backup_hdr_lba, table.header.part_entry_lba);
+    let backup_hdr = build_hdr(backup_hdr_lba, 1, backup_entries_lba);
+
+    Ok(EncodedGptUpdate {
+        primary_hdr,
+        backup_hdr,
+        entries,
+        primary_entries_lba: table.header.part_entry_lba,
+        backup_entries_lba,
+        backup_hdr_lba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn decode_hex(s: &str, out: &mut [u8]) {
         let b = s.as_bytes();
@@ -214,9 +693,42 @@ mod tests {
         }
     }
 
+    fn make_synthetic_gpt(
+        disk_sectors: u64,
+        parts: &[(usize, [u8; 16], u64, u64, &str)],
+    ) -> ([u8; 512], Vec<u8>) {
+        let mut entries = vec![0u8; 128 * 128];
+        for &(slot, type_guid, first, last, label) in parts {
+            let off = (slot - 1) * 128;
+            entries[off..off + 16].copy_from_slice(&type_guid);
+            entries[off + 16..off + 32].copy_from_slice(&[slot as u8; 16]);
+            entries[off + 32..off + 40].copy_from_slice(&first.to_le_bytes());
+            entries[off + 40..off + 48].copy_from_slice(&last.to_le_bytes());
+            for (i, ch) in label.encode_utf16().take(35).enumerate() {
+                entries[off + 56 + i * 2..off + 56 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+        }
+        let entries_crc = crc32_ieee(&entries);
+        let mut hdr = [0u8; 512];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        hdr[32..40].copy_from_slice(&(disk_sectors - 1).to_le_bytes());
+        hdr[40..48].copy_from_slice(&34u64.to_le_bytes());
+        hdr[48..56].copy_from_slice(&(disk_sectors - 34).to_le_bytes());
+        hdr[56..72].copy_from_slice(&[0xC0u8; 16]);
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = crc32_ieee(&hdr[0..92]);
+        hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        (hdr, entries)
+    }
+
     #[test]
     fn test_real_gpd_micropc_gpt_scratch_partition_and_clamping() {
-        // Real GPT header (LBA 1) and first 4 partition entries captured from GPD MicroPC /dev/sda.
         const HDR92: &str = "4546492050415254000001005c00000056a1b587000000000100000000000000\
 afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74\
 02000000000000008000000080000000874b0323";
@@ -250,16 +762,13 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
         decode_hex(PART2, &mut ents[256..384]);
         decode_hex(PART3, &mut ents[384..512]);
 
-        // Only partitions 0..3 present (no scratch) must return None.
         assert!(find_corgos_scratch_partition(&hdr, &ents[0..384]).is_none());
 
-        // Full entry array matches /dev/sda4 (CorgOS-Scratch) exactly.
         let b = find_corgos_scratch_partition(&hdr, &ents).expect("found CorgOS-Scratch");
         assert_eq!(b.first_lba, 245_874_688);
         assert_eq!(b.last_lba, 250_068_991);
         assert_eq!(b.sector_count, 4_194_304);
 
-        // Verified LBA boundary clamping protects Fedora partitions 1..3.
         assert_eq!(b.checked_phys_lba(0, 8), Some(245_874_688));
         assert_eq!(b.checked_phys_lba(4_194_296, 8), Some(250_068_984));
         assert_eq!(b.checked_phys_lba(4_194_304, 1), None);
@@ -267,8 +776,92 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
         assert_eq!(b.checked_phys_lba(u64::MAX, 1), None);
         assert_eq!(b.checked_phys_lba(0, 0), None);
 
-        // Corrupting header CRC32 must reject the table completely.
         hdr[0] ^= 0xFF;
         assert!(find_corgos_scratch_partition(&hdr, &ents).is_none());
+    }
+
+    #[test]
+    fn test_uefi_install_planner_never_shrinks_full_disk() {
+        let disk_sectors = 512 * 2048; // 512 MiB
+        let ms_data = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
+        let (hdr, ents) = make_synthetic_gpt(
+            disk_sectors,
+            &[
+                (1, EFI_SYSTEM_PART_GUID, 2048, 2048 + 48 * 2048 - 1, "EFI System"),
+                (2, ms_data, 2048 + 48 * 2048, disk_sectors - 2048, "Windows"),
+            ],
+        );
+        let tbl = parse_gpt_table(&hdr, &ents).expect("valid GPT");
+        // No free space exists -> must fail without shrinking Partition 2.
+        let err = plan_uefi_install(&tbl, None, None, MIN_INSTALL_ROOT_BYTES).unwrap_err();
+        assert!(matches!(err, InstallPlanError::InsufficientUnallocatedSpace { .. }));
+        // Refuses targeting the non-Linux Windows partition even if specified explicitly.
+        assert_eq!(
+            plan_uefi_install(&tbl, None, Some(2), MIN_INSTALL_ROOT_BYTES),
+            Err(InstallPlanError::RootPartitionWrongType(2))
+        );
+    }
+
+    #[test]
+    fn test_uefi_install_planner_uses_unallocated_space_and_updates_gpt() {
+        let disk_sectors = 256 * 2048; // 256 MiB
+        let (hdr, ents) = make_synthetic_gpt(
+            disk_sectors,
+            &[(1, EFI_SYSTEM_PART_GUID, 2048, 2048 + 48 * 2048 - 1, "EFI System")],
+        );
+        let tbl = parse_gpt_table(&hdr, &ents).expect("valid GPT");
+        let plan = plan_uefi_install(&tbl, None, None, MIN_INSTALL_ROOT_BYTES).expect("plan ok");
+        assert_eq!(plan.esp_part_num, 1);
+        let (slot, bounds) = match plan.root {
+            RootInstallTarget::CreateInUnallocatedSpace { part_num, bounds } => (part_num, bounds),
+            other => panic!("unexpected root plan: {other:?}"),
+        };
+        assert_eq!(slot, 2);
+        assert!(bounds.first_lba > plan.esp_bounds.last_lba);
+        assert!(bounds.sector_count * 512 >= MIN_INSTALL_ROOT_BYTES);
+
+        let upd = encode_add_gpt_partition(
+            &tbl,
+            slot,
+            LINUX_FS_TYPE_GUID,
+            [0x55u8; 16],
+            bounds,
+            CORGOS_ROOT_LABEL,
+            disk_sectors,
+        )
+        .expect("encode GPT update");
+
+        // Re-parse primary GPT and confirm both partitions exist with valid CRCs.
+        let reparsed = parse_gpt_table(&upd.primary_hdr, &upd.entries).expect("reparsed valid");
+        assert_eq!(reparsed.partitions.len(), 2);
+        assert_eq!(reparsed.partitions[0].name, "EFI System");
+        assert_eq!(reparsed.partitions[1].name, CORGOS_ROOT_LABEL);
+        assert_eq!(reparsed.partitions[1].bounds(), bounds);
+
+        // Verify backup header CRC32 is also valid.
+        let mut bh = upd.backup_hdr;
+        let stored = read_u32_le(&bh, 16);
+        bh[16..20].fill(0);
+        assert_eq!(crc32_ieee(&bh[0..92]), stored);
+    }
+
+    #[test]
+    fn test_uefi_install_planner_accepts_precreated_linux_partition() {
+        let disk_sectors = 256 * 2048;
+        let (hdr, ents) = make_synthetic_gpt(
+            disk_sectors,
+            &[
+                (1, EFI_SYSTEM_PART_GUID, 2048, 2048 + 48 * 2048 - 1, "EFI System"),
+                (2, LINUX_FS_TYPE_GUID, 2048 + 48 * 2048, 2048 + 160 * 2048 - 1, "CorgOS"),
+            ],
+        );
+        let tbl = parse_gpt_table(&hdr, &ents).expect("valid GPT");
+        let plan = plan_uefi_install(&tbl, Some(1), Some(2), MIN_INSTALL_ROOT_BYTES)
+            .expect("precreated partition ok");
+        assert_eq!(plan.esp_part_num, 1);
+        assert!(matches!(
+            plan.root,
+            RootInstallTarget::UseExistingPartition { part_num: 2, .. }
+        ));
     }
 }

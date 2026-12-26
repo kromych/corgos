@@ -293,7 +293,9 @@ pub fn render_frame(state: &mut BtopState, screen: &mut ScreenBuf) {
 
     let has_bottom = state.show_mem || state.show_net || state.show_proc;
     let cpu_h = if state.show_cpu && has_bottom {
-        (body_h * 38 / 100).clamp(6, 22).min(body_h.saturating_sub(6))
+        let cap_h = body_h.saturating_sub(6);
+        let min_h = 6usize.min(cap_h);
+        (body_h * 38 / 100).clamp(min_h, 22usize.max(min_h)).min(cap_h)
     } else if state.show_cpu {
         body_h
     } else {
@@ -316,7 +318,9 @@ pub fn render_frame(state: &mut BtopState, screen: &mut ScreenBuf) {
         let has_left = state.show_mem || state.show_net;
         let has_right = state.show_proc;
         let left_w = if has_left && has_right {
-            (cols * 46 / 100).clamp(32, cols.saturating_sub(32))
+            let min_w = (cols / 3).min(32);
+            let max_w = cols.saturating_sub(min_w).max(min_w);
+            (cols * 46 / 100).clamp(min_w, max_w)
         } else if has_left {
             cols
         } else {
@@ -325,7 +329,9 @@ pub fn render_frame(state: &mut BtopState, screen: &mut ScreenBuf) {
 
         if has_left {
             let mem_h = if state.show_mem && state.show_net {
-                (bot_h * 52 / 100).clamp(4, bot_h.saturating_sub(4))
+                let min_h = (bot_h / 2).min(4);
+                let max_h = bot_h.saturating_sub(min_h).max(min_h);
+                (bot_h * 52 / 100).clamp(min_h, max_h)
             } else if state.show_mem {
                 bot_h
             } else {
@@ -1089,5 +1095,13 @@ mod tests {
         assert_eq!(kd.feed(b'['), None);
         assert_eq!(kd.feed(b'5'), None);
         assert_eq!(kd.feed(b'~'), Some(BtopKey::PageUp));
+
+        // Verify narrow SSH PTY geometries never panic during layout clamping.
+        st.show_help = false;
+        for &(w, h) in &[(40, 12), (50, 16), (60, 20)] {
+            let mut narrow = ScreenBuf::new(w, h);
+            render_frame(&mut st, &mut narrow);
+            assert!(!diff_to_ansi(None, &narrow).is_empty());
+        }
     }
 }

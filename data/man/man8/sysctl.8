@@ -1,0 +1,19 @@
+SYSCTL(8)                   CorgOS Manual                   SYSCTL(8)
+
+NAME
+    sysctl - view or modify non-security runtime policies
+
+SYNOPSIS
+    sysctl [-a | key | -w key=value]
+
+DESCRIPTION
+    Reads or updates runtime policies in posixd. Immutable security.* keys reject writes with EPERM even as root.
+
+OPTIONS
+    -a
+        List all keys and current values
+    -w key=value
+        Update a writable non-security key (host root only)
+
+SEE ALSO
+    ulimit(1), hostname(1)

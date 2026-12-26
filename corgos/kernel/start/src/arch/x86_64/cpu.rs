@@ -318,4 +318,68 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     wrmsr(MSR_STAR, (0x0018u64 << 48) | (0x0008u64 << 32));
     wrmsr(MSR_LSTAR, x64_syscall_entry as *const () as usize as u64);
     wrmsr(MSR_FMASK, (1 << 9) | (1 << 10)); // Mask `IF` and `DF` on SYSCALL entry
+
+    // Configure bare-metal Intel power management (MONITOR/MWAIT deep C-states + HWP / EPB).
+    // Never enable MWAIT or HWP under a hypervisor (`CPUID.01H:ECX[31] == 1`) so KVM/QEMU vCPUs
+    // keep yielding via `HLT`.
+    let is_hypervisor = (ecx1 & (1 << 31)) != 0;
+    if !is_hypervisor {
+        let (max_leaf, _, _, _) = cpuid(0, 0);
+        let has_monitor = (ecx1 & (1 << 3)) != 0;
+        let mut arat = false;
+        if max_leaf >= 6 {
+            let (eax6, _, ecx6, _) = cpuid(6, 0);
+            arat = (eax6 & (1 << 2)) != 0;
+            // Intel Hardware P-States (`IA32_PM_ENABLE` / `IA32_HWP_REQUEST`): autonomous
+            // frequency scaling from lowest to highest with balanced-power EPP (`0x90`).
+            if (eax6 & (1 << 7)) != 0 {
+                const MSR_IA32_PM_ENABLE: u32 = 0x770;
+                const MSR_IA32_HWP_CAPABILITIES: u32 = 0x771;
+                const MSR_IA32_HWP_REQUEST: u32 = 0x774;
+                wrmsr(MSR_IA32_PM_ENABLE, 1);
+                let cap = rdmsr(MSR_IA32_HWP_CAPABILITIES);
+                let highest = (cap & 0xFF) as u8;
+                let lowest = ((cap >> 24) & 0xFF) as u8;
+                if highest > 0 && lowest > 0 && lowest <= highest {
+                    let epp: u64 = if (eax6 & (1 << 10)) != 0 { 0x90 } else { 0 };
+                    let req = (lowest as u64) | ((highest as u64) << 8) | (epp << 24);
+                    wrmsr(MSR_IA32_HWP_REQUEST, req);
+                    if cpu_id == 0 {
+                        crate::arch::x86_64::record_hwp_info(lowest, highest, epp as u8);
+                    }
+                }
+            }
+            // Energy-Performance Bias (`IA32_ENERGY_PERF_BIAS` 0..=15; 9 = balance-power).
+            if (ecx6 & (1 << 3)) != 0 {
+                const MSR_IA32_ENERGY_PERF_BIAS: u32 = 0x1B0;
+                wrmsr(MSR_IA32_ENERGY_PERF_BIAS, 9);
+            }
+        }
+        // Discover deepest safe MWAIT hardware C-state hint up to C8 (`0x40`) when ARAT keeps
+        // the Local APIC timer ticking across deep package C-states.
+        if has_monitor && arat && max_leaf >= 5 {
+            let (_, _, ecx5, edx5) = cpuid(5, 0);
+            let mwait_ext_irq = (ecx5 & 0x3) == 0x3;
+            if mwait_ext_irq {
+                // CPUID.05H:EDX nibbles: [7:4]=C1(0x00), [11:8]=C2/C3(0x10), [15:12]=C6(0x20),
+                // [19:16]=C7(0x30), [23:20]=C8(0x40). Cap at C8 to avoid BIOS-specific C9/C10
+                // wake latencies while still achieving sub-watt Package C8 idle on Kaby Lake-R.
+                let mut best_hint = 0u32;
+                for (nibble, hint) in [
+                    ((edx5 >> 20) & 0xF, 0x40u32),
+                    ((edx5 >> 16) & 0xF, 0x30u32),
+                    ((edx5 >> 12) & 0xF, 0x20u32),
+                    ((edx5 >> 8) & 0xF, 0x10u32),
+                ] {
+                    if nibble > 0 {
+                        best_hint = hint;
+                        break;
+                    }
+                }
+                if best_hint > 0 && cpu_id == 0 {
+                    crate::arch::x86_64::configure_mwait_idle(true, best_hint);
+                }
+            }
+        }
+    }
 }

@@ -210,6 +210,22 @@ impl<D: BlockDevice> Fat32Fs<D> {
         self.bpb
     }
 
+    /// Return the approximate or exact free byte count on the FAT32 volume.
+    pub fn free_bytes(&mut self) -> Result<u64, i32> {
+        let clus_bytes = (self.bpb.sectors_per_cluster as u64) * (SECTOR_SIZE as u64);
+        if self.free_clusters != 0xFFFF_FFFF && self.free_clusters <= self.bpb.total_clusters {
+            return Ok((self.free_clusters as u64) * clus_bytes);
+        }
+        let mut free_cnt = 0u32;
+        for c in 2..(self.bpb.total_clusters + 2) {
+            if self.read_fat_entry(c)? == 0 {
+                free_cnt = free_cnt.saturating_add(1);
+            }
+        }
+        self.free_clusters = free_cnt;
+        Ok((free_cnt as u64) * clus_bytes)
+    }
+
     fn read_sector(&self, sec: u64, dst: &mut [u8; SECTOR_SIZE]) -> Result<(), i32> {
         let blk_num = u32::try_from(sec / SECTORS_PER_BLOCK).map_err(|_| -EINVAL)?;
         let off = ((sec % SECTORS_PER_BLOCK) as usize) * SECTOR_SIZE;

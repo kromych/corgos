@@ -166,3 +166,80 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+/// RFC 4648 standard Base64 encoder (`no_std`).
+pub fn encode_base64(input: &[u8]) -> alloc::string::String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = alloc::string::String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Verify that a private key file's stat metadata enforces strict owner-only permissions
+/// (`S_IFREG`, owned by `caller_euid` or root, and zero group/other permission bits `0o077`).
+pub const fn is_private_key_mode_safe(st_mode: u32, st_uid: u32, caller_euid: u32) -> bool {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    (st_mode & S_IFMT) == S_IFREG
+        && (st_uid == caller_euid || st_uid == 0)
+        && (st_mode & 0o077) == 0
+}
+
+/// Verify that a system CA trust bundle's stat metadata is root-owned, a regular file
+/// (never a symlink), and not group- or world-writable (`0o022`).
+pub const fn is_ca_bundle_mode_safe(st_mode: u32, st_uid: u32) -> bool {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    (st_mode & S_IFMT) == S_IFREG && st_uid == 0 && (st_mode & 0o022) == 0
+}
+
+/// Format an uncompressed 65-byte SEC1 P-256 public key as an OpenSSH `ecdsa-sha2-nistp256` line.
+pub fn format_openssh_p256_pubkey(sec1_uncompressed: &[u8], comment: &str) -> alloc::string::String {
+    let mut blob = Vec::with_capacity(4 + 19 + 4 + 8 + 4 + sec1_uncompressed.len());
+    for part in [
+        b"ecdsa-sha2-nistp256".as_slice(),
+        b"nistp256".as_slice(),
+        sec1_uncompressed,
+    ] {
+        blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    let b64 = encode_base64(&blob);
+    alloc::format!("ecdsa-sha2-nistp256 {b64} {comment}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pki_base64_and_mode_checks() {
+        let enc = encode_base64(b"corgos-pki");
+        assert_eq!(decode_base64(&enc).as_deref(), Some(b"corgos-pki".as_slice()));
+        assert!(is_private_key_mode_safe(0o100600, 0, 0));
+        assert!(is_private_key_mode_safe(0o100400, 1000, 1000));
+        assert!(!is_private_key_mode_safe(0o100644, 1000, 1000));
+        assert!(!is_private_key_mode_safe(0o100640, 0, 0));
+        assert!(!is_private_key_mode_safe(0o120600, 0, 0)); // symlink rejected
+        assert!(is_ca_bundle_mode_safe(0o100644, 0));
+        assert!(!is_ca_bundle_mode_safe(0o100664, 0));
+        assert!(!is_ca_bundle_mode_safe(0o100644, 1000));
+        assert!(!is_ca_bundle_mode_safe(0o120644, 0));
+    }
+}

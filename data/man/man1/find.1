@@ -1,0 +1,31 @@
+FIND(1)                   CorgOS Manual                   FIND(1)
+
+NAME
+    find - search directory hierarchies
+
+SYNOPSIS
+    find [path...] [-name glob] [-iname glob] [-type f|d|l] [-maxdepth N] [-mindepth N] [-size [+-]N[c|k|M]] [-user u] [-perm mode]
+
+DESCRIPTION
+    Recursively walks each root path without following symlinks and prints matching paths.
+
+OPTIONS
+    -name glob
+        Match basename against POSIX glob (*, ?, [...])
+    -iname glob
+        Case-insensitive glob match
+    -type f|d|l
+        Filter regular files, directories, or symlinks
+    -maxdepth N
+        Descend at most N levels
+    -mindepth N
+        Skip matches shallower than N levels
+    -size [+-]N[c|k|M]
+        Compare file size in bytes (c), KiB (k), MiB (M), or 512B blocks
+    -user u
+        Match owner UID or username
+    -perm mode
+        Match exact octal permission bits
+
+SEE ALSO
+    grep(1), ls(1), tree(1)

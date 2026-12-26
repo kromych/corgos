@@ -1,0 +1,13 @@
+PASSWD(1)                   CorgOS Manual                   PASSWD(1)
+
+NAME
+    passwd - update user password
+
+SYNOPSIS
+    passwd [username]
+
+DESCRIPTION
+    Updates a PBKDF2-HMAC-SHA256 entry in /etc/shadow via posixd. Non-root users must supply their current password and may only update their own account.
+
+SEE ALSO
+    useradd(8), su(1), passwd(5)

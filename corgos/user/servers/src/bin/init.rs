@@ -927,11 +927,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let wake_wait =
         sys::cap_derive(wake_notif, CapRights::WAIT | CapRights::GRANT, 0).expect("wake wait");
 
-    let live_ramdisk: Option<&[u8]> = if hw.blk_dev.is_none() {
-        TarIter::find(initrd, "live_rootfs.img").map(|e| e.data)
-    } else {
-        None
-    };
+    let live_ramdisk: Option<&[u8]> = TarIter::find(initrd, "live_rootfs.img").map(|e| e.data);
 
     let mut sup = SupervisorRuntime::new(
         initrd,
@@ -1110,8 +1106,10 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     // 2. Register `PrimaryBlk` (`blkdevd` or `ahcid`) — root storage daemon (`deps_mask = 0`,
     //    `cascade_on_restart = true` so `vfsd` stops and remounts if storage restarts).
+    //    When booted from the Live ISO, `live_rootfs.img` is mapped directly into `vfsd` so
+    //    `PrimaryBlk` remains free to drive real VirtIO-Blk / AHCI installation target disks.
     let blk_cpu = 1 % n_cpus;
-    let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap, is_ramdisk) =
+    let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap) =
         if let Some(d) = hw.blk_dev {
             let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
             let use_msix =
@@ -1131,17 +1129,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             .expect("mint blk mmio");
             let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
                 .expect("mint blk irq");
-            ("blkdevd", c, mmio, ic, false)
-        } else if let Some(rd) = live_ramdisk {
-            let c = ServerBootConfig {
-                magic: SERVER_CFG_MAGIC,
-                target_cpu: blk_cpu,
-                hw_present: 2,
-                bar_phys: LIVE_RAMDISK_VA,
-                bar_size: rd.len() as u64,
-                ..Default::default()
-            };
-            ("blkdevd", c, 0, 0, true)
+            ("blkdevd", c, mmio, ic)
         } else if let Some(ad) = hw.ahci_dev {
             let msi_ok = setup_x64_msi(hw.bus_va(ad.bus), &ad, MSI_IRQ_BLK, hw.hw_lapic(blk_cpu));
             let irq = if msi_ok { MSI_IRQ_BLK } else { ad.irq_line as u32 };
@@ -1165,7 +1153,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             .expect("mint ahci bar5 mmio");
             let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
                 .expect("mint ahci irq");
-            ("ahcid", c, mmio, ic, false)
+            ("ahcid", c, mmio, ic)
         } else {
             (
                 "blkdevd",
@@ -1176,7 +1164,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 },
                 0,
                 0,
-                false,
             )
         };
     sup.register(
@@ -1184,11 +1171,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             id: DaemonId::PrimaryBlk,
             name: blk_driver_name,
             deps_mask: 0,
-            policy: if is_ramdisk {
-                DaemonPolicy::PanicReboot
-            } else {
-                RESTART_POLICY
-            },
+            policy: RESTART_POLICY,
             cascade_on_restart: true,
         },
         DaemonRuntime {
@@ -1200,7 +1183,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (blk_mmio, SLOT_HW_REG),
                 (blk_irq_cap, SLOT_HW_IRQ),
             ],
-            has_ramdisk: is_ramdisk,
+            has_ramdisk: false,
             aspace_cap: 0,
             tid: 0,
         },
@@ -1840,13 +1823,17 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
     let vfs_cpu = 3 % n_cpus;
+    let has_live_rd = live_ramdisk.is_some();
     let vfs_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: vfs_cpu,
         hw_present: (if usb_blk_ep != 0 { 1 } else { 0 })
             | (if nvme_blk_ep != 0 { 2 } else { 0 })
             | 4
-            | 8,
+            | 8
+            | (if has_live_rd { 16 } else { 0 }),
+        bar_phys: if has_live_rd { LIVE_RAMDISK_VA } else { 0 },
+        bar_size: live_ramdisk.map_or(0, |rd| rd.len() as u64),
         ..Default::default()
     };
     let gfx_send_vfs =
@@ -1877,7 +1864,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             id: DaemonId::Vfs,
             name: "vfsd",
             deps_mask: vfs_deps,
-            policy: RESTART_POLICY,
+            policy: if has_live_rd {
+                DaemonPolicy::PanicReboot
+            } else {
+                RESTART_POLICY
+            },
             cascade_on_restart: false,
         },
         DaemonRuntime {
@@ -1893,7 +1884,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (audio_send_vfs, SLOT_AUDIO_EP),
                 (perf_srv_cap, CAP_PERF_READER),
             ],
-            has_ramdisk: false,
+            has_ramdisk: has_live_rd,
             aspace_cap: 0,
             tid: 0,
         },

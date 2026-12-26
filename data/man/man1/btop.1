@@ -1,0 +1,23 @@
+BTOP(1)                   CorgOS Manual                   BTOP(1)
+
+NAME
+    btop - interactive terminal system monitor
+
+SYNOPSIS
+    btop [-u ms] [-p 0..3] [--theme name] [--size WxH] [--ascii] [--once]
+
+DESCRIPTION
+    Displays live per-CPU PMU graphs, memory, disk/NVMe I/O, network throughput, and interactive process table over local TTY or SSH PTY. Press q, Esc, or Ctrl+C to exit.
+
+OPTIONS
+    -u ms
+        Refresh interval in milliseconds (200..5000)
+    -p 0..3
+        Select layout preset
+    --theme name
+        Select default, nord, gruvbox, or mono palette
+    --once
+        Render one frame and exit
+
+SEE ALSO
+    perf(1), ps(1), iostat(1)

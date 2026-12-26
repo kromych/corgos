@@ -1,0 +1,19 @@
+USERADD(8)                   CorgOS Manual                   USERADD(8)
+
+NAME
+    useradd - create a local user account
+
+SYNOPSIS
+    useradd [-u uid] [-g gid] [-d home] [-s shell] [-p password] <username>
+
+DESCRIPTION
+    Atomically updates /etc/passwd, /etc/group, and /etc/shadow (PBKDF2-HMAC-SHA256) and creates a 0700 home directory. Users whose home lies inside a jail root are automatically confined to that jail on login.
+
+OPTIONS
+    -d home
+        Home directory path (paths inside /linux or /jails/<name> auto-confine user)
+    -p password
+        Initial password
+
+SEE ALSO
+    passwd(1), su(1), ulimit(1), jail(8)

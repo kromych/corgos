@@ -1,0 +1,21 @@
+SH(1)                   CorgOS Manual                   SH(1)
+
+NAME
+    sh - interactive POSIX command shell
+
+SYNOPSIS
+    sh [--no-rc] [--pty] [--tty1] [--vt N] [-c cmd]
+
+DESCRIPTION
+    Reads commands from the active TTY, SSH PTY, or a script string. Supports pipelines, redirection (<, >, >>), background execution (&), job control (jobs, fg, bg, Ctrl+Z), command history, and builtins (cd, pwd, clear, history, umask, screensaver, sync, shutdown, exit).
+
+OPTIONS
+    -c cmd
+        Execute command string and exit
+    --no-rc
+        Skip executing /etc/rc.sh on startup
+    --pty
+        Run with SSH pseudo-terminal line discipline
+
+SEE ALSO
+    jobs(1), ps(1), kill(1), man(1)

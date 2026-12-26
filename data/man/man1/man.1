@@ -1,0 +1,19 @@
+MAN(1)                   CorgOS Manual                   MAN(1)
+
+NAME
+    man - display manual pages
+
+SYNOPSIS
+    man [section] <name> | man -k <keyword> | man --list
+
+DESCRIPTION
+    Displays documentation pages from /usr/share/man/man{1,5,8}/. Uses an interactive pager on TTY output and writes plain text when piped.
+
+OPTIONS
+    -k keyword
+        Search page names and summaries
+    --list
+        List all installed manual pages
+
+SEE ALSO
+    sh(1), find(1)

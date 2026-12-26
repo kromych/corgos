@@ -1,0 +1,17 @@
+PING(1)                   CorgOS Manual                   PING(1)
+
+NAME
+    ping - send ICMPv4 echo requests
+
+SYNOPSIS
+    ping [-c count] <host|ip>
+
+DESCRIPTION
+    Resolves host via DNS/mDNS and sends ICMP echo probes through netd, reporting round-trip latency.
+
+OPTIONS
+    -c count
+        Number of echo requests to send
+
+SEE ALSO
+    ip(8), netstat(1)

@@ -1,0 +1,13 @@
+CHMOD(1)                   CorgOS Manual                   CHMOD(1)
+
+NAME
+    chmod - change file mode bits
+
+SYNOPSIS
+    chmod <octal> <path>...
+
+DESCRIPTION
+    Sets file permission bits on each path. Non-root callers may only change files they own and cannot set SUID/SGID.
+
+SEE ALSO
+    chown(1), stat(1), ls(1)

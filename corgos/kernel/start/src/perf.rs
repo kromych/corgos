@@ -21,6 +21,9 @@ use corgos_abi::perf::{
 };
 
 pub const PERF_PERIOD_NS: u64 = PERF_DEFAULT_PERIOD_MS * 1_000_000;
+/// Reduced periodic perf sampling cadence (1 Hz) while a CPU is idle so deep hardware
+/// C-states remain uninterrupted while still kicking CPU 0's hardware watchdog well within 30s.
+pub const IDLE_PERF_PERIOD_NS: u64 = 1_000_000_000;
 
 static PROFILE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_HZ: AtomicU32 = AtomicU32::new(PERF_DEFAULT_PROFILE_HZ);
@@ -359,7 +362,12 @@ pub fn sample_if_due(now_ns: u64) -> u64 {
         if cpu.cpu_id == 0 {
             crate::wdat::ping();
         }
-        let next = now_ns + PERF_PERIOD_NS;
+        let period = if cpu.is_idle.load(Ordering::Relaxed) {
+            IDLE_PERF_PERIOD_NS
+        } else {
+            PERF_PERIOD_NS
+        };
+        let next = now_ns + period;
         cpu.perf.next_sample_ns.store(next, Ordering::Release);
         next
     } else {

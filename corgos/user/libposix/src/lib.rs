@@ -662,6 +662,38 @@ pub fn set_tty_mode(fd: i32, canonical: bool, echo: bool) -> i32 {
     }
 }
 
+/// Mark a pipe FD as a pseudo-terminal and set its window dimensions (`cols x rows`).
+pub fn pty_set_size(fd: i32, cols: u16, rows: u16) -> i32 {
+    let mut req = posix_msg(PosixOp::PtyCtl);
+    req.words[0] = fd as u64;
+    req.words[1] = PTY_CTL_SET_SIZE;
+    req.words[2] = cols as u64;
+    req.words[3] = rows as u64;
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => r.words[0] as i64 as i32,
+        Err(_) => -EIO,
+    }
+}
+
+/// Query terminal window dimensions `(cols, rows)` for a serial/framebuffer TTY or SSH PTY FD.
+pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
+    let mut req = posix_msg(PosixOp::PtyCtl);
+    req.words[0] = fd as u64;
+    req.words[1] = PTY_CTL_GET_SIZE;
+    let r = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).ok()?;
+    let val = r.words[0] as i64;
+    if val <= 0 {
+        return None;
+    }
+    let cols = ((r.words[0] >> 16) & 0xFFFF) as usize;
+    let rows = (r.words[0] & 0xFFFF) as usize;
+    if cols > 0 && rows > 0 {
+        Some((cols, rows))
+    } else {
+        None
+    }
+}
+
 /// Fork the calling process via `posixd` and `SYS_THREAD_FORK`:
 /// 1. Registers a child PID and cloned FD table in `posixd`, receiving a badged endpoint cap.
 /// 2. Tears down the local `SHM` mapping so parent and child do not share a scratch buffer.
@@ -1177,6 +1209,43 @@ pub fn sysctl_set(key: &str, value: &str) -> Result<String, i32> {
     expr.push('=');
     expr.push_str(value);
     sysctl_ipc(corgos_abi::sysctl::SYSCTL_OP_SET, &expr)
+}
+
+/// Query effective per-user resource limits for `uid` (non-root may only query own UID).
+pub fn get_user_limits(uid: u32) -> Result<corgos_abi::perm::UserResourceLimits, i32> {
+    use corgos_abi::perm::{UserResourceLimits, USER_LIMIT_OP_GET};
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::UserLimits);
+        req.words[0] = USER_LIMIT_OP_GET;
+        req.words[1] = uid as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 {
+            return Err(rc);
+        }
+        Ok(shm.read_pod::<UserResourceLimits>())
+    })
+}
+
+/// Update persistent per-user resource limits for `uid` (host root only).
+pub fn set_user_limits(
+    uid: u32,
+    limits: &corgos_abi::perm::UserResourceLimits,
+) -> Result<(), i32> {
+    use corgos_abi::perm::USER_LIMIT_OP_SET;
+    with_shm(|shm| {
+        shm.write_pod_slice(core::slice::from_ref(limits));
+        let mut req = posix_msg(PosixOp::UserLimits);
+        req.words[0] = USER_LIMIT_OP_SET;
+        req.words[1] = uid as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64 as i32;
+        if rc < 0 { Err(rc) } else { Ok(()) }
+    })
 }
 
 pub fn net_cap_open(

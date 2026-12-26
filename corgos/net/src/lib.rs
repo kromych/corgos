@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod ddns;
+pub mod geoip;
 pub mod mdns;
 pub mod ntp;
 pub mod pcap;

@@ -3,16 +3,16 @@
 //! Uses `corgos_net::ssh` (`ecdh-sha2-nistp256`, `ecdsa-sha2-nistp256`, and
 //! `chacha20-poly1305@openssh.com`) over `libposix` TCP sockets without `unsafe`
 //! code:
-//! - Authenticates via `publickey` (`/etc/ssh/authorized_keys`, ECDSA-P256) or
-//!   constant-time `password` (`/etc/ssh/password`, default `"corgos"` for `root`).
-//! - Supports `exec` remote commands, interactive `shell` channels, legacy
-//!   `scp -O` (direct `/bin/scp` exec without an intermediate shell), and the
-//!   SFTP v3 `sftp` subsystem (`/bin/sftp_server`), bridged over a full-duplex
-//!   non-blocking `poll_timeout()` event loop.
+//! - Generates and persists a per-host ECDSA P-256 private key at
+//!   `/etc/ssh/ssh_host_ecdsa_key` (`0600 root:root`) and public key at
+//!   `/etc/ssh/ssh_host_ecdsa_key.pub` (`0644 root:root`).
+//! - Authenticates any local account via `publickey` (`StrictModes`-checked
+//!   `~/.ssh/authorized_keys`) or constant-time PBKDF2 password verification.
+//! - Supports `exec`, interactive PTY `shell` (`pty-req` / `window-change`),
+//!   direct `/bin/scp`, and the SFTP v3 subsystem (`/bin/sftp_server`).
 //!
-//! Known limitations:
-//! - Uses a fixed development host key seed (`[0xC0; 32]`); port forwarding and
-//!   pseudo-terminal allocation are not implemented.
+//! Known limitations: port forwarding and Ed25519/RSA host keys are not
+//! implemented.
 
 #![no_std]
 #![no_main]
@@ -25,13 +25,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
-    AF_INET, EAGAIN, IPPROTO_TCP, POLLHUP, POLLIN, POLLOUT, PollFd, SOCK_STREAM,
+    AF_INET, EAGAIN, IPPROTO_TCP, O_CREAT, O_TRUNC, O_WRONLY, POLLHUP, POLLIN, POLLOUT, PollFd,
+    SOCK_STREAM,
 };
 use corgos_elf_posix::auth::{find_user_by_name, parse_passwd, PasswdEntry};
+use corgos_net::pki::{format_openssh_p256_pubkey, is_private_key_mode_safe};
 use corgos_net::ssh::{
     parse_openssh_authorized_p256_line, SshEvent, SshServerConfig, SshServerSession, SshUserAccount,
 };
-use corgos_net::tls;
+use corgos_net::tls::{self, P256TlsSigningKey};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
@@ -46,8 +48,13 @@ fn drop_privileges_or_exit(user: &PasswdEntry) {
     if posix::geteuid() != user.uid || posix::getegid() != user.gid {
         posix::exit(126);
     }
+    // If `setuid` automatically confined a jailed-home user, `cwd` is already set to their
+    // virtual home inside the jail; avoid overriding it unless chdir succeeds.
     if posix::chdir(&user.home) < 0 {
-        let _ = posix::chdir("/");
+        let cur = posix::getcwd();
+        if cur.is_empty() {
+            let _ = posix::chdir("/");
+        }
     }
 }
 
@@ -128,10 +135,16 @@ fn spawn_remote_cmd(
     cmd: Option<&str>,
     client_sock: i32,
     pty_allocated: bool,
+    pty_cols: u16,
+    pty_rows: u16,
     user: &PasswdEntry,
 ) -> Option<(u32, i32, i32)> {
     let (in_r, in_w) = posix::pipe().ok()?;
     let (out_r, out_w) = posix::pipe().ok()?;
+    if pty_allocated {
+        let _ = posix::pty_set_size(in_w, pty_cols, pty_rows);
+        let _ = posix::pty_set_size(out_r, pty_cols, pty_rows);
+    }
     let pid = posix::fork();
     if pid == 0 {
         // Close the parent's TCP socket in the child so it never leaks an open socket ref.
@@ -258,6 +271,8 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     let mut child: Option<(u32, i32, i32)> = None; // (pid, stdin_w, stdout_r)
     let mut authed_user: Option<PasswdEntry> = None;
     let mut pty_allocated = false;
+    let mut pty_cols: u16 = 80;
+    let mut pty_rows: u16 = 24;
     let mut prev_out_cr = false;
     let mut onlcr_buf: Vec<u8> = Vec::new();
     let mut in_queue: VecDeque<u8> = VecDeque::with_capacity(262_144);
@@ -370,17 +385,34 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                             pprintln!("[sshd] Authenticated user '{username}' via SSH-2");
                         }
                     }
-                    SshEvent::PtyReq { .. } => {
+                    SshEvent::PtyReq { cols, rows, .. } => {
                         pty_allocated = true;
+                        pty_cols = if cols == 0 { 80 } else { (cols as u16).clamp(20, 320) };
+                        pty_rows = if rows == 0 { 24 } else { (rows as u16).clamp(6, 120) };
+                    }
+                    SshEvent::WindowChange { cols, rows, .. } => {
+                        pty_cols = if cols == 0 { 80 } else { (cols as u16).clamp(20, 320) };
+                        pty_rows = if rows == 0 { 24 } else { (rows as u16).clamp(6, 120) };
+                        if let Some((_, in_w, out_r)) = child {
+                            if in_w >= 0 {
+                                let _ = posix::pty_set_size(in_w, pty_cols, pty_rows);
+                            }
+                            let _ = posix::pty_set_size(out_r, pty_cols, pty_rows);
+                        }
                     }
                     SshEvent::Exec { command, .. } => {
                         if verbose {
                             pprintln!("[sshd] exec: {command}");
                         }
                         if let Some(ref user) = authed_user {
-                            if let Some(c) =
-                                spawn_remote_cmd(Some(&command), sock, pty_allocated, user)
-                            {
+                            if let Some(c) = spawn_remote_cmd(
+                                Some(&command),
+                                sock,
+                                pty_allocated,
+                                pty_cols,
+                                pty_rows,
+                                user,
+                            ) {
                                 child = Some(c);
                             } else {
                                 sess.send_channel_data(b"sshd: failed to spawn command\n");
@@ -395,7 +427,9 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                             pprintln!("[sshd] interactive shell started");
                         }
                         if let Some(ref user) = authed_user {
-                            if let Some(c) = spawn_remote_cmd(None, sock, pty_allocated, user) {
+                            if let Some(c) =
+                                spawn_remote_cmd(None, sock, pty_allocated, pty_cols, pty_rows, user)
+                            {
                                 child = Some(c);
                             } else {
                                 sess.send_channel_data(b"sshd: failed to spawn shell\n");
@@ -532,8 +566,78 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     }
 }
 
+fn parse_hex_key32(text: &str) -> Option<[u8; 32]> {
+    let hex = text.trim().as_bytes();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn load_or_generate_host_key() -> P256TlsSigningKey {
+    const PRIV_PATH: &str = "/etc/ssh/ssh_host_ecdsa_key";
+    const PUB_PATH: &str = "/etc/ssh/ssh_host_ecdsa_key.pub";
+
+    if let Ok(st) = posix::lstat(PRIV_PATH) {
+        if is_private_key_mode_safe(st.st_mode, st.st_uid, 0) {
+            if let Ok(text) = posix::read_file_to_string(PRIV_PATH) {
+                if let Some(seed) = parse_hex_key32(&text) {
+                    if let Ok(key) = P256TlsSigningKey::from_raw_bytes(&seed) {
+                        return key;
+                    }
+                }
+            }
+        }
+    }
+
+    // Generate a fresh host-unique ECDSA P-256 key using CSPRNG mixed with system telemetry.
+    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+    tls::mix_entropy(&sys::clock_realtime_ns().to_le_bytes());
+    tls::mix_entropy(&posix::getpid().to_le_bytes());
+    let host = posix::gethostname();
+    tls::mix_entropy(host.as_bytes());
+    let mut seed = [0u8; 32];
+    let key = loop {
+        tls::fill_random(&mut seed);
+        if let Ok(k) = P256TlsSigningKey::from_raw_bytes(&seed) {
+            break k;
+        }
+    };
+
+    let _ = posix::mkdir("/etc/ssh", 0o700);
+    let _ = posix::chmod("/etc/ssh", 0o700);
+    let mut hex = alloc::string::String::with_capacity(65);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in &seed {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0xF) as usize] as char);
+    }
+    hex.push('\n');
+    let fd = posix::open(PRIV_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+    if fd >= 0 {
+        let _ = posix::write(fd, hex.as_bytes());
+        posix::close(fd);
+        let _ = posix::chmod(PRIV_PATH, 0o600);
+    }
+    let pub_line = format_openssh_p256_pubkey(&key.verifying_key_sec1(), &alloc::format!("root@{host}"));
+    let pfd = posix::open(PUB_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if pfd >= 0 {
+        let _ = posix::write(pfd, pub_line.as_bytes());
+        posix::close(pfd);
+        let _ = posix::chmod(PUB_PATH, 0o644);
+    }
+    key
+}
+
 fn load_server_config() -> (SshServerConfig, usize) {
     let mut cfg = SshServerConfig::default_dev([0xC0u8; 32]);
+    cfg.host_key = load_or_generate_host_key();
     cfg.password_verifier = Some(verify_password_via_posix);
     let mut auth_keys = 0usize;
     let root_global_ak = posix::read_file_to_string("/etc/ssh/authorized_keys").ok();

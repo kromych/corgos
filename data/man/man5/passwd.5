@@ -1,0 +1,13 @@
+PASSWD(5)                   CorgOS Manual                   PASSWD(5)
+
+NAME
+    passwd - local user account database
+
+SYNOPSIS
+    /etc/passwd
+
+DESCRIPTION
+    Colon-separated user records (name:x:uid:gid:gecos:home:shell) readable by all users (0644 root:root). Password hashes reside separately in /etc/shadow (0600 root:root). Any user whose home lies inside /linux, /jails/<name>, or a registered jail root is automatically confined to that jail on login.
+
+SEE ALSO
+    useradd(8), passwd(1), limits.conf(5)

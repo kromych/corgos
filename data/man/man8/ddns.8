@@ -1,0 +1,13 @@
+DDNS(8)                   CorgOS Manual                   DDNS(8)
+
+NAME
+    ddns - perform RFC 2136 dynamic DNS updates
+
+SYNOPSIS
+    ddns [status|update]
+
+DESCRIPTION
+    Reads TSIG credentials from /etc/ddns.conf (0600 root:root) and publishes A records for active interfaces.
+
+SEE ALSO
+    hostname(1), ip(8)

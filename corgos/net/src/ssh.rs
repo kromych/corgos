@@ -73,6 +73,11 @@ pub enum SshEvent {
         cols: u32,
         rows: u32,
     },
+    WindowChange {
+        channel_id: u32,
+        cols: u32,
+        rows: u32,
+    },
     Exec { channel_id: u32, command: String },
     Shell { channel_id: u32 },
     Subsystem { channel_id: u32, name: String },
@@ -1284,7 +1289,17 @@ impl SshServerSession {
                 });
                 true
             }
-            "env" | "window-change" => true,
+            "window-change" => {
+                let cols = r.read_u32().unwrap_or(80);
+                let rows = r.read_u32().unwrap_or(24);
+                self.events.push(SshEvent::WindowChange {
+                    channel_id: ch,
+                    cols,
+                    rows,
+                });
+                true
+            }
+            "env" => true,
             "exec" => {
                 if let Some(cmd) = r.read_str() {
                     self.events.push(SshEvent::Exec {

@@ -12,7 +12,7 @@ extern crate alloc;
 use alloc::string::String;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
-use corgos_abi::posix::{PollFd, POLLIN};
+use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
 use corgos_elf_posix::screensaver::{diff_canvas_to_ansi, SaverCanvas, Screensaver};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -37,7 +37,7 @@ fn parse_size_arg(s: &str) -> Option<(usize, usize)> {
 fn parse_cli(args: &[String]) -> CliOpts {
     let mut opts = CliOpts {
         corgis: None,
-        fps: 15,
+        fps: 12,
         size_override: None,
         ascii_only: false,
         max_frames: None,
@@ -94,6 +94,9 @@ fn detect_screen_size(size_override: Option<(usize, usize)>) -> (usize, usize) {
     if let Some(sz) = size_override {
         return sz;
     }
+    if let Some((c, r)) = posix::tty_size(1) {
+        return (c.clamp(32, MAX_FB_COLS), r.clamp(12, MAX_FB_ROWS));
+    }
     if posix::isatty(1) {
         if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
             return (c.clamp(32, MAX_FB_COLS), r.clamp(12, MAX_FB_ROWS));
@@ -127,7 +130,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     let (mut cols, mut rows) = detect_screen_size(opts.size_override);
-    let interactive = opts.max_frames.is_none() && posix::isatty(0);
+    let is_tty = posix::isatty(0);
+    let interactive = opts.max_frames.is_none();
     let frame_ms = (1000 / opts.fps).max(33);
     let seed = sys::clock_ns() ^ ((posix::getpid() as u64) << 32) ^ 0xC061_2026_1337;
 
@@ -136,15 +140,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut curr_canvas = SaverCanvas::new(cols, rows);
     let mut key_buf = [0u8; 32];
 
-    if interactive {
+    if interactive && is_tty {
         let _ = posix::set_tty_mode(0, false, false);
     }
     write_all(b"\x1b[?25l\x1b[2J\x1b[H");
 
     let mut frames_rendered: u32 = 0;
     loop {
-        if opts.size_override.is_none() && posix::isatty(1) {
-            if let Some((nc, nr)) = sys::fb_console_size(CAP_PERF_READER) {
+        if opts.size_override.is_none() {
+            let live_sz = posix::tty_size(1)
+                .or_else(|| if posix::isatty(1) { sys::fb_console_size(CAP_PERF_READER) } else { None });
+            if let Some((nc, nr)) = live_sz {
                 let nc = nc.clamp(32, MAX_FB_COLS);
                 let nr = nr.clamp(12, MAX_FB_ROWS);
                 if nc != cols || nr != rows {
@@ -183,8 +189,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 revents: 0,
             }];
             let rc = posix::poll_timeout(&mut pfds, frame_ms as i32);
-            if rc > 0 && (pfds[0].revents & POLLIN) != 0 {
-                // Consume the waking keypress so it is not echoed to the shell prompt.
+            if rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
+                // Consume the waking keypress (or EOF) so it is not echoed to the shell prompt.
                 let _ = posix::read(0, &mut key_buf);
                 break;
             }
@@ -198,7 +204,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     } else {
         write_all(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
     }
-    if interactive {
+    if interactive && is_tty {
         let _ = posix::set_tty_mode(0, true, true);
     }
     posix::exit(0);

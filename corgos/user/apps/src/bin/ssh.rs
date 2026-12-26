@@ -21,6 +21,7 @@ use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::posix::{
     AF_INET, EAGAIN, IPPROTO_TCP, O_RDONLY, POLLERR, POLLHUP, POLLIN, POLLOUT, PollFd, SOCK_STREAM,
 };
+use corgos_net::pki::is_private_key_mode_safe;
 use corgos_net::ssh_client::{
     parse_openssh_p256_private_key, SshClientAuth, SshClientConfig, SshClientEvent,
     SshClientSession,
@@ -204,7 +205,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     seed[20..28].copy_from_slice(&sys::clock_ns().wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
     tls::mix_entropy(&seed);
 
+    let euid = posix::geteuid();
     let key_opt = if let Some(ref kp) = key_path {
+        match posix::lstat(kp) {
+            Ok(st) if is_private_key_mode_safe(st.st_mode, st.st_uid, euid) => {}
+            Ok(_) => {
+                pprintln!("ssh: UNPROTECTED PRIVATE KEY FILE '{kp}' (must be regular file, mode 0600)");
+                posix::exit(1);
+            }
+            Err(_) => {
+                pprintln!("ssh: cannot stat identity file '{kp}'");
+                posix::exit(1);
+            }
+        }
         let Some(pem) = read_file_to_string(kp) else {
             pprintln!("ssh: cannot read identity file '{kp}'");
             posix::exit(1);
@@ -215,7 +228,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         Some(k)
     } else {
-        read_file_to_string("/etc/ssh/id_ecdsa")
+        posix::lstat("/etc/ssh/id_ecdsa")
+            .ok()
+            .filter(|st| is_private_key_mode_safe(st.st_mode, st.st_uid, euid))
+            .and_then(|_| read_file_to_string("/etc/ssh/id_ecdsa"))
             .and_then(|pem| parse_openssh_p256_private_key(&pem))
     };
 

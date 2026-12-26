@@ -11,17 +11,23 @@
 
 extern crate alloc;
 
+pub mod apfs;
 pub mod cache;
 pub mod ext4;
 pub mod fat32;
 pub mod gpt;
+pub mod hfsplus;
+pub mod hpfs;
 pub mod iso9660;
 pub mod mkfs;
 pub mod ntfs;
 
+pub use apfs::ApfsFs;
 pub use cache::CachedBlockDev;
 pub use ext4::{ExtFeatures, ExtFs, ExtInode, BLOCK_SIZE};
 pub use fat32::Fat32Fs;
+pub use hfsplus::HfsPlusFs;
+pub use hpfs::HpfsFs;
 pub use ntfs::NtfsFs;
 
 /// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (512 KiB).

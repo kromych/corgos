@@ -256,6 +256,46 @@ path = "src/bin/passwd.rs"
 name = "su"
 path = "src/bin/su.rs"
 
+[[bin]]
+name = "ulimit"
+path = "src/bin/ulimit.rs"
+
+[[bin]]
+name = "geoip"
+path = "src/bin/geoip.rs"
+
+[[bin]]
+name = "find"
+path = "src/bin/find.rs"
+
+[[bin]]
+name = "grep"
+path = "src/bin/grep.rs"
+
+[[bin]]
+name = "xxd"
+path = "src/bin/xxd.rs"
+
+[[bin]]
+name = "man"
+path = "src/bin/man.rs"
+
+[[bin]]
+name = "minesweeper"
+path = "src/bin/minesweeper.rs"
+
+[[bin]]
+name = "tetris"
+path = "src/bin/tetris.rs"
+
+[[bin]]
+name = "loderunner"
+path = "src/bin/loderunner.rs"
+
+[[bin]]
+name = "install"
+path = "src/bin/install.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

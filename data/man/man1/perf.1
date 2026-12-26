@@ -1,0 +1,17 @@
+PERF(1)                   CorgOS Manual                   PERF(1)
+
+NAME
+    perf - read hardware PMU counters and sampling stack profiles
+
+SYNOPSIS
+    perf [stacks [ms] [hz]]
+
+DESCRIPTION
+    Prints per-CPU cycle, instruction, syscall, IPC, IRQ, context-switch, busy/idle counters, or captures non-idle stack backtraces.
+
+OPTIONS
+    stacks
+        Collect timer-driven frame-pointer stack samples across online CPUs
+
+SEE ALSO
+    btop(1), iostat(1), ps(1)

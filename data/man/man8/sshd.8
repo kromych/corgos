@@ -1,0 +1,21 @@
+SSHD(8)                   CorgOS Manual                   SSHD(8)
+
+NAME
+    sshd - OpenSSH-compatible SSH-2 server daemon
+
+SYNOPSIS
+    sshd [-p port] [--daemon] [--once] [-v]
+
+DESCRIPTION
+    Generates a persistent 0600 ECDSA P-256 host key at /etc/ssh/ssh_host_ecdsa_key, authenticates users via /etc/shadow or StrictModes authorized_keys, drops privileges, and allocates SSH PTYs.
+
+OPTIONS
+    -p port
+        Listening TCP port (default 22)
+    --daemon
+        Log to kernel dmesg ring
+    --once
+        Exit after one connection
+
+SEE ALSO
+    ssh(1), scp(1), sftp_server(8)

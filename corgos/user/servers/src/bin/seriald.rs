@@ -805,10 +805,9 @@ impl SerialHw {
 
     fn rearm_edge_irq(&self, tx_q: &VecDeque<u8>) {
         if self.kind == SERIAL_UART16550_IO {
-            // Drain pending 16550A IIR interrupt latches (bounded) and pulse `IER` low -> active.
-            // On bare-metal x86_64 edge-triggered ISA IRQs (such as COM2 IRQ 3), toggling `IER`
-            // forces the UART's `INTR` pin low and generates a fresh rising edge if any
-            // RX byte or TX-empty condition became pending while the IOAPIC pin was masked.
+            // Drain pending 16550A IIR interrupt latches (bounded) and only pulse `IER` low -> active
+            // if an RX byte or TX-empty edge is actually pending in `LSR`, avoiding spurious
+            // double-IRQ storms while the 16-byte TX FIFO is still draining.
             for _ in 0..16 {
                 let iir = sys::ioport_in(SLOT_HW_REG, 2, 1);
                 if (iir & 0x01) != 0 {
@@ -824,9 +823,14 @@ impl SerialHw {
                     _ => break,
                 }
             }
-            let ier = if !tx_q.is_empty() { 0x03 } else { 0x01 };
-            sys::ioport_out(SLOT_HW_REG, 1, 1, 0x00);
-            sys::ioport_out(SLOT_HW_REG, 1, 1, ier);
+            let lsr = sys::ioport_in(SLOT_HW_REG, 5, 1);
+            let rx_ready = (lsr & 0x01) != 0;
+            let tx_ready = !tx_q.is_empty() && (lsr & 0x20) != 0;
+            if rx_ready || tx_ready {
+                let ier = if !tx_q.is_empty() { 0x03 } else { 0x01 };
+                sys::ioport_out(SLOT_HW_REG, 1, 1, 0x00);
+                sys::ioport_out(SLOT_HW_REG, 1, 1, ier);
+            }
         }
     }
 
@@ -1046,16 +1050,22 @@ impl SerialHw {
             return;
         }
         if self.kind == SERIAL_UART16550_IO {
-            // Write up to 256 bytes while THR is empty, then enable `ETBEI` if queued bytes remain.
-            for _ in 0..256 {
-                let Some(&b) = tx_q.front() else {
+            // 16550A `THRE` (`LSR & 0x20`) indicates the entire 16-byte TX FIFO is empty.
+            // Burst up to 16 bytes per `THRE` check so real 115200-baud UART hardware runs at
+            // ~720 IRQs/s instead of ~11,520 IRQs/s (and ~16x fewer `ioport` syscalls).
+            for _ in 0..16 {
+                if tx_q.is_empty() {
                     break;
-                };
+                }
                 if (sys::ioport_in(SLOT_HW_REG, 5, 1) & 0x20) == 0 {
                     break;
                 }
-                tx_q.pop_front();
-                sys::ioport_out(SLOT_HW_REG, 0, 1, b as u32);
+                for _ in 0..16 {
+                    let Some(b) = tx_q.pop_front() else {
+                        break;
+                    };
+                    sys::ioport_out(SLOT_HW_REG, 0, 1, b as u32);
+                }
             }
             self.set_tx_irq(!tx_q.is_empty());
         } else if self.kind == SERIAL_PL011_MMIO && self.mmio_va != 0 {
@@ -1212,15 +1222,21 @@ impl VtChannel {
     }
 }
 
-fn enqueue_tx_buf(tx_q: &mut VecDeque<u8>, bytes: &[u8]) {
+const UART_MIRROR_TX_BUF_CAP: usize = 4096;
+
+fn enqueue_tx_buf_capped(tx_q: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
     for &b in bytes {
-        if b == b'\n' && tx_q.len() + 2 <= UART_TX_BUF_CAP {
+        if b == b'\n' && tx_q.len() + 2 <= cap {
             tx_q.push_back(b'\r');
         }
-        if tx_q.len() < UART_TX_BUF_CAP {
+        if tx_q.len() < cap {
             tx_q.push_back(b);
         }
     }
+}
+
+fn enqueue_tx_buf(tx_q: &mut VecDeque<u8>, bytes: &[u8]) {
+    enqueue_tx_buf_capped(tx_q, bytes, UART_TX_BUF_CAP);
 }
 
 struct TtyMux {
@@ -1318,7 +1334,12 @@ impl TtyMux {
             } else {
                 self.vts[idx].record_replay(src);
                 if idx == self.active_vt {
-                    enqueue_tx_buf(&mut self.tx_q, src);
+                    let cap = if self.mirror_fb {
+                        UART_MIRROR_TX_BUF_CAP
+                    } else {
+                        UART_TX_BUF_CAP
+                    };
+                    enqueue_tx_buf_capped(&mut self.tx_q, src, cap);
                 }
             }
         }
@@ -1482,9 +1503,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
-        // 2. Service IPC requests (`SerialWrite`, `SerialRead`, `SerialSetMode`, `Poll`):
+        // 2. Drain up to 16 queued service IPC requests (`SerialWrite`, `SerialRead`, `SerialSetMode`, `Poll`):
         if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
+            let mut tx_dirty = false;
+            for _ in 0..16 {
+                let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
+                    break;
+                };
                 let op = msg.tag;
                 if op == PosixOp::SerialWrite as u64 {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
@@ -1510,7 +1535,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         }
                         mux.write_vt(vt, &inline[..len], mirror_debug);
                     }
-                    hw.pump_tx(mux.active_vt, &mut mux.tx_q);
+                    tx_dirty = true;
                     let mut reply = IpcMsg::default();
                     reply.words[0] = len as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);
@@ -1536,8 +1561,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                 } else if op == PosixOp::SerialSetMode as u64 {
                     let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
-                    mux.vts[vt].canonical = msg.words[0] != 0;
+                    let new_canon = msg.words[0] != 0;
+                    mux.vts[vt].canonical = new_canon;
                     mux.vts[vt].echo = msg.words[1] != 0;
+                    if !new_canon {
+                        while let Some(c) = mux.vts[vt].line_edit.pop_front() {
+                            if mux.vts[vt].ready_rx.len() < UART_RX_BUF_CAP {
+                                mux.vts[vt].ready_rx.push_back(c);
+                            }
+                        }
+                        mux.vts[vt].satisfy_readers(scratch_va);
+                    }
                     let mut reply = IpcMsg::default();
                     reply.words[0] = 0;
                     let _ = sys::ipc_reply(reply_cap, &reply);
@@ -1555,6 +1589,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     reply.words[0] = (-corgos_abi::posix::ENOSYS as i64) as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 }
+            }
+            if tx_dirty {
+                hw.pump_tx(mux.active_vt, &mut mux.tx_q);
             }
         }
     }

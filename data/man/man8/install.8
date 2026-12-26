@@ -1,0 +1,29 @@
+INSTALL(8)                   CorgOS Manual                   INSTALL(8)
+
+NAME
+    install - install CorgOS from Live UEFI media onto a target disk
+
+SYNOPSIS
+    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--hostname name] [--default-boot] [--yes]
+
+DESCRIPTION
+    UEFI-only installer for GPT disks. Never shrinks or moves existing partitions. Verifies a pre-existing FAT32 EFI System Partition and either a pre-created Linux/CorgOS partition or at least 64 MiB of unallocated GPT free space, formats the root partition as ext2, copies the system rootfs preserving permissions, and writes UEFI loader, kernel, and boot INI to the ESP.
+
+OPTIONS
+    --list
+        List detected disks, GPT partitions, and unallocated free space
+    --disk dev
+        Target GPT block device (e.g. /dev/vda, /dev/usb1)
+    --esp-part N
+        1-based GPT partition number of existing FAT32 ESP
+    --root-part N
+        1-based GPT partition number of pre-created Linux/CorgOS partition
+    --hostname name
+        Hostname for installed system
+    --default-boot
+        Also overwrite /EFI/BOOT/BOOTX64.EFI if already present
+    --yes
+        Skip interactive confirmation prompt
+
+SEE ALSO
+    lsblk(8), mkfs(8), mount(8)

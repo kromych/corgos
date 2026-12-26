@@ -1,0 +1,13 @@
+LIMITS.CONF(5)                   CorgOS Manual                   LIMITS.CONF(5)
+
+NAME
+    limits.conf - per-user resource limit configuration
+
+SYNOPSIS
+    /etc/limits.conf
+
+DESCRIPTION
+    Whitespace-separated rules (<user|uid|*> <max_procs> <max_open_files> <max_mem_mib> <max_file_mib> <max_cpu_ms>) loaded by posixd at boot and updated by ulimit(1). Value 0 means unlimited. Default non-root policy is * 64 128 256 64 0.
+
+SEE ALSO
+    ulimit(1), useradd(8), jail(8)

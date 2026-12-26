@@ -1,0 +1,23 @@
+SSH(1)                   CorgOS Manual                   SSH(1)
+
+NAME
+    ssh - OpenSSH-compatible SSH-2 client
+
+SYNOPSIS
+    ssh [-p port] [-l user] [-i keyfile] [-w password] [-t|-T] [user@]host [cmd...]
+
+DESCRIPTION
+    Connects over ECDH P-256 and chacha20-poly1305@openssh.com. Enforces 0600 ownership checks on private identity keys.
+
+OPTIONS
+    -p port
+        Remote TCP port (default 22)
+    -l user
+        Login username
+    -i keyfile
+        Unencrypted OpenSSH ECDSA P-256 private key (must be 0600)
+    -t, -T
+        Force or disable PTY allocation
+
+SEE ALSO
+    sshd(8), scp(1)

@@ -26,8 +26,9 @@ use alloc::vec::Vec;
 use corgos_abi::boot::is_x86_64_arch;
 use corgos_abi::posix::*;
 use corgos_net::http::{
-    http_get_stream, http_get_stream_with_range, HttpConnector, HttpError, HttpStream,
+    http_get_stream_with_store, HttpConnector, HttpError, HttpStream,
 };
+use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 use corgos_net::tls;
 use corgos_pkg::archive::{extract_deb_to_jail, extract_rpm_to_jail, extract_tar_stream};
 use corgos_pkg::debian::{DebIndex, DEBIAN_BOOKWORM_MIRROR, TOOLCHAIN_SEED_PACKAGES};
@@ -182,15 +183,42 @@ fn current_unix_secs() -> u64 {
     sys::clock_realtime_ns() / 1_000_000_000
 }
 
+fn load_system_trust_store() -> TrustStore {
+    let mut store = TrustStore::with_mozilla_roots();
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/local-roots.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
+        if let Ok(st) = posix::lstat(path) {
+            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
+                if let Ok(pem) = posix::read_file_to_string(path) {
+                    let _ = store.add_pem_bundle(&pem);
+                }
+            }
+        }
+    }
+    store
+}
+
 fn download_to_vec(url: &str) -> Result<Vec<u8>, HttpError> {
+    let store = load_system_trust_store();
     let mut last_err = HttpError::IoError;
     for attempt in 1..=5u32 {
         let mut conn = PosixConnector;
         let mut buf = Vec::new();
-        match http_get_stream(&mut conn, url, current_unix_secs(), |chunk| {
-            buf.extend_from_slice(chunk);
-            Ok(())
-        }) {
+        match http_get_stream_with_store(
+            &mut conn,
+            url,
+            current_unix_secs(),
+            Some(&store),
+            0,
+            |_, _, _| Ok(()),
+            |chunk| {
+                buf.extend_from_slice(chunk);
+                Ok(())
+            },
+        ) {
             Ok(_) => return Ok(buf),
             Err(e) => {
                 pprintln!(
@@ -314,11 +342,13 @@ fn download_to_file(url: &str, dst_path: &str) -> Result<u64, HttpError> {
         });
         state.borrow_mut().wbuf.clear();
 
+        let store = load_system_trust_store();
         let mut conn = PosixConnector;
-        let res = http_get_stream_with_range(
+        let res = http_get_stream_with_store(
             &mut conn,
             url,
             current_unix_secs(),
+            Some(&store),
             resume_from,
             |status, full_len, resumed| {
                 let mut st = state.borrow_mut();

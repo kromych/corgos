@@ -202,6 +202,89 @@ pub fn validate_gecos(gecos: &str) -> bool {
             .all(|b| (0x20..=0x7E).contains(&b) && b != b':')
 }
 
+/// Sub-operations for `PosixOp::UserLimits`.
+pub const USER_LIMIT_OP_GET: u64 = 0;
+pub const USER_LIMIT_OP_SET: u64 = 1;
+
+/// Per-user resource limits (`0` = unlimited).
+///
+/// Enforced across all processes owned by a UID in `posixd` (`Fork`, `Open`/`Pipe`/`Socket`,
+/// `Write`/`Truncate`, `Mmap`). Root (`uid == 0`) defaults to unlimited unless explicitly
+/// configured in `/etc/limits.conf`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UserResourceLimits {
+    pub max_procs: u32,
+    pub max_open_files: u32,
+    pub max_mem_bytes: u64,
+    pub max_file_bytes: u64,
+    pub max_cpu_ms: u64,
+}
+
+impl UserResourceLimits {
+    pub const fn unlimited() -> Self {
+        Self {
+            max_procs: 0,
+            max_open_files: 0,
+            max_mem_bytes: 0,
+            max_file_bytes: 0,
+            max_cpu_ms: 0,
+        }
+    }
+
+    pub const fn default_non_root() -> Self {
+        Self {
+            max_procs: 64,
+            max_open_files: 128,
+            max_mem_bytes: 256 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            max_cpu_ms: 0,
+        }
+    }
+}
+
+/// Detect whether a user's `home` directory lies inside a jail root.
+///
+/// Checks `registered_roots` (selecting the longest matching non-`/` prefix) as well as the
+/// built-in `/linux` and `/jails/<name>` jail hierarchies. Returns the matching jail root
+/// slice (never `"/"`), or `None` if `home` is on the host filesystem.
+pub fn detect_jail_root_for_home<'a>(
+    home: &'a str,
+    registered_roots: &[&'a str],
+) -> Option<&'a str> {
+    let trimmed = home.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    let mut best: Option<&'a str> = None;
+    for &raw_root in registered_roots {
+        let root = raw_root.trim_end_matches('/');
+        if root.is_empty() || root == "/" {
+            continue;
+        }
+        let matches = trimmed == root
+            || (trimmed.starts_with(root)
+                && trimmed.as_bytes().get(root.len()) == Some(&b'/'));
+        if matches && best.is_none_or(|b| root.len() > b.len()) {
+            best = Some(root);
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    if trimmed == "/linux" || trimmed.starts_with("/linux/") {
+        return Some("/linux");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/jails/") {
+        let seg_len = rest.find('/').unwrap_or(rest.len());
+        if seg_len > 0 {
+            let root_len = "/jails/".len() + seg_len;
+            return Some(&trimmed[..root_len]);
+        }
+    }
+    None
+}
+
 /// Validate an absolute home or shell path stored in `/etc/passwd`.
 pub fn validate_passwd_path(path: &str) -> bool {
     let b = path.as_bytes();
@@ -305,6 +388,28 @@ mod tests {
         assert!(check_chown_allowed(1000, None, Some(1000), alice));
         assert!(!check_chown_allowed(1000, None, Some(0), alice));
         assert!(check_chown_allowed(1000, Some(2000), Some(2000), root));
+    }
+
+    #[test]
+    fn jail_home_detection() {
+        assert_eq!(detect_jail_root_for_home("/home/alice", &[]), None);
+        assert_eq!(detect_jail_root_for_home("/root", &[]), None);
+        assert_eq!(detect_jail_root_for_home("/linux/home/bob", &[]), Some("/linux"));
+        assert_eq!(detect_jail_root_for_home("/linux", &[]), Some("/linux"));
+        assert_eq!(detect_jail_root_for_home("/linux2/home/bob", &[]), None);
+        assert_eq!(
+            detect_jail_root_for_home("/jails/web/home/eve", &[]),
+            Some("/jails/web")
+        );
+        assert_eq!(detect_jail_root_for_home("/jails", &[]), None);
+        assert_eq!(
+            detect_jail_root_for_home("/srv/box/users/u1", &["/srv/box"]),
+            Some("/srv/box")
+        );
+        assert_eq!(
+            detect_jail_root_for_home("/srv/box2/users/u1", &["/srv/box"]),
+            None
+        );
     }
 
     #[test]

@@ -14,7 +14,6 @@ use crate::posix_state::{
     FdKind, PendingPipeRead, Pipe, PosixState, IPC_SHM_MAX, MAX_FDS, MAX_PIPES, PIPE_BUF_CAP,
 };
 use crate::{serial_ep_for_tty, serial_vt_for_tty, SLOT_NET_EP};
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -636,15 +635,7 @@ pub fn handle_linux_io_and_fds(
             }
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
-            st.pipes.insert(
-                pipe_id,
-                Pipe {
-                    buf: VecDeque::new(),
-                    readers: 1,
-                    writers: 1,
-                    waiting_reads: VecDeque::new(),
-                },
-            );
+            st.pipes.insert(pipe_id, Pipe::new(1, 1));
             let Some(proc) = st.procs.get_mut(&pid) else {
                 return Some(-ESRCH as i64);
             };

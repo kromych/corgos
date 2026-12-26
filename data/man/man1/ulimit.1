@@ -1,0 +1,27 @@
+ULIMIT(1)                   CorgOS Manual                   ULIMIT(1)
+
+NAME
+    ulimit - view or set per-user resource limits
+
+SYNOPSIS
+    ulimit [-U user|uid] [-a] [-u procs] [-n fds] [-m mem_mib] [-f file_mib] [-t cpu_ms]
+
+DESCRIPTION
+    Queries or updates per-UID process, open-file, memory, file-size, and CPU limits persisted in /etc/limits.conf. Updates require host root.
+
+OPTIONS
+    -U user|uid
+        Inspect or modify target user (root only for other users)
+    -u procs
+        Max concurrent processes
+    -n fds
+        Max open file descriptors
+    -m mem_mib
+        Max memory in MiB
+    -f file_mib
+        Max single file size in MiB
+    -t cpu_ms
+        Max CPU time in ms
+
+SEE ALSO
+    limits.conf(5), jail(8), sysctl(8)

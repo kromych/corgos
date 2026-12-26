@@ -1,0 +1,21 @@
+RM(1)                   CorgOS Manual                   RM(1)
+
+NAME
+    rm - remove files or directories
+
+SYNOPSIS
+    rm [-f] [-d] [-r|-R] [--] <path>...
+
+DESCRIPTION
+    Unlinks regular files and symlinks. Removes empty directories with -d or recursively removes directory trees with -r/-R (depth capped at 64).
+
+OPTIONS
+    -f
+        Ignore missing files
+    -d
+        Remove empty directories via rmdir
+    -r, -R
+        Remove directories and contents recursively
+
+SEE ALSO
+    mkdir(1), ls(1), find(1)

@@ -487,7 +487,7 @@ def build_media(
     out_dir: Path,
     x86_v2: bool = False,
     skip_build: bool = False,
-    rootfs_mib: int = 24,
+    rootfs_mib: int = 44,
     esp_mib: int = 48,
     rc_cmd: str | None = None,
 ) -> tuple[Path, Path]:
@@ -529,6 +529,25 @@ def build_media(
             f"CorgOS Live ({arch} / {isa})\n", encoding="utf-8"
         )
         corgos_run.stage_hwdata(rootfs_dir)
+        corgos_run.stage_manpages(rootfs_dir)
+
+        boot_ini_bytes = (
+            f'log_device = {cfg["log_device"]}\n'
+            f"log_level = info\n"
+            f'revision = "{corgos_run.get_git_rev()}"\n'
+        ).encode("utf-8")
+        kernel_bytes = kernel_path.read_bytes()
+        boot_efi_bytes = boot_efi_path.read_bytes()
+        efi_name = cfg["boot_efi"].upper()
+        efi_dst = f"EFI/BOOT/{efi_name}"
+
+        # Stage UEFI boot payload on Live rootfs so `/bin/install` can install onto target ESPs.
+        boot_payload_dir = rootfs_dir / "usr" / "share" / "corgos-boot"
+        boot_payload_dir.mkdir(parents=True, exist_ok=True)
+        (boot_payload_dir / efi_name).write_bytes(boot_efi_bytes)
+        (boot_payload_dir / "corgos").write_bytes(kernel_bytes)
+        (boot_payload_dir / cfg["boot_ini"]).write_bytes(boot_ini_bytes)
+
         if rc_cmd is not None:
             (rootfs_dir / "etc" / "rc.sh").write_text(rc_cmd + "\n", encoding="utf-8")
 
@@ -546,15 +565,6 @@ def build_media(
                 tf.add(user_dir / srv, arcname=srv)
             tf.add(rootfs_img, arcname="live_rootfs.img")
         iso_initrd_gz = gzip.compress(iso_initrd.read_bytes(), compresslevel=9, mtime=0)
-
-        boot_ini_bytes = (
-            f'log_device = {cfg["log_device"]}\n'
-            f"log_level = info\n"
-            f'revision = "{corgos_run.get_git_rev()}"\n'
-        ).encode("utf-8")
-        kernel_bytes = kernel_path.read_bytes()
-        boot_efi_bytes = boot_efi_path.read_bytes()
-        efi_dst = f"EFI/BOOT/{cfg['boot_efi'].upper()}"
 
         # Ensure FAT32 ESP has headroom for kernel + optional external initrd + metadata.
         usb_esp_mib = max(esp_mib, len(kernel_bytes) // (1024 * 1024) + 12)
@@ -608,7 +618,7 @@ def main() -> int:
     ap.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], default="x86_64")
     ap.add_argument("--x86-v2", action="store_true", help="Build x86-64-v2 variant (no AVX/AVX2)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "target" / "media")
-    ap.add_argument("--rootfs-mib", type=int, default=24, help="Root ext2 filesystem size in MiB")
+    ap.add_argument("--rootfs-mib", type=int, default=44, help="Root ext2 filesystem size in MiB")
     ap.add_argument("--esp-mib", type=int, default=48, help="Minimum FAT32 ESP size in MiB")
     ap.add_argument("--rc-cmd", type=str, default=None, help="Optional /etc/rc.sh command for automated boot testing")
     ap.add_argument("--skip-build", action="store_true", help="Skip cargo builds and reuse existing target binaries")

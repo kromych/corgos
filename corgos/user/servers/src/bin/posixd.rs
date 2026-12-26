@@ -18,7 +18,6 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -87,9 +86,39 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 Err(e) => reply.words[0] = (e as i64) as u64,
             }
         }
+        x if x == PosixOp::UserLimits as u64 => {
+            let subop = msg.words[0];
+            let target_uid = msg.words[1] as u32;
+            let raw = st.read_client_bytes(shm0, core::mem::size_of::<corgos_abi::perm::UserResourceLimits>());
+            let req_lim = if raw.len() == core::mem::size_of::<corgos_abi::perm::UserResourceLimits>() {
+                // SAFETY: `UserResourceLimits` is `#[repr(C)]` POD and `raw.len()` equals its exact size.
+                unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const corgos_abi::perm::UserResourceLimits) }
+            } else {
+                corgos_abi::perm::UserResourceLimits::default()
+            };
+            match st.handle_user_limits_op(pid, subop, target_uid, req_lim) {
+                Ok(out_lim) => {
+                    // SAFETY: `UserResourceLimits` is `#[repr(C)]` POD with no padding-dependent invariants.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            &out_lim as *const corgos_abi::perm::UserResourceLimits as *const u8,
+                            core::mem::size_of::<corgos_abi::perm::UserResourceLimits>(),
+                        )
+                    };
+                    st.write_client_bytes(shm0, bytes);
+                    reply.words[0] = 0;
+                }
+                Err(e) => reply.words[0] = (e as i64) as u64,
+            }
+        }
         x if x == PosixOp::Fork as u64 => {
             if st.procs.len() >= MAX_PROCS {
                 reply.words[0] = (-EAGAIN as i64) as u64;
+                return Some((reply, false, false));
+            }
+            let caller_uid = st.proc_creds(pid).uid;
+            if let Err(e) = st.check_user_proc_limit(caller_uid) {
+                reply.words[0] = (e as i64) as u64;
                 return Some((reply, false, false));
             }
             let (creds, cwd, exe_path, envp, umask, jail_id, jail_root, fds, fd_cloexec, fd_nonblock) = st
@@ -420,7 +449,15 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             match st.check_chdir_perm(pid, &norm) {
                 Ok(()) => {
                     if let Some(p) = st.procs.get_mut(&pid) {
-                        p.cwd = norm;
+                        if let Some(ref jr) = p.jail_root {
+                            let virt = norm
+                                .strip_prefix(jr.as_str())
+                                .map(|r| if r.is_empty() { String::from("/") } else { String::from(r) })
+                                .unwrap_or_else(|| String::from("/"));
+                            p.cwd = virt;
+                        } else {
+                            p.cwd = norm;
+                        }
                     }
                     reply.words[0] = 0;
                 }
@@ -439,6 +476,11 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
 
     match msg.tag {
         x if x == PosixOp::Open as u64 => {
+            let caller_uid = st.proc_creds(pid).uid;
+            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
+                reply.words[0] = (e as i64) as u64;
+                return Some((reply, false, false));
+            }
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
             let s = core::str::from_utf8(&raw).unwrap_or("");
             let flags = msg.words[1] as u32;
@@ -534,13 +576,14 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             }
         }
         x if x == PosixOp::Pipe as u64 => {
-            if st.pipes.len() >= MAX_PIPES {
+            let caller_uid = st.proc_creds(pid).uid;
+            if st.pipes.len() >= MAX_PIPES || st.check_user_fd_limit(caller_uid, 2).is_err() {
                 reply.words[0] = (-EMFILE as i64) as u64;
                 return Some((reply, false, false));
             }
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
-            st.pipes.insert(pipe_id, Pipe { buf: VecDeque::new(), readers: 1, writers: 1, waiting_reads: VecDeque::new() });
+            st.pipes.insert(pipe_id, Pipe::new(1, 1));
             let proc = st.procs.get_mut(&pid).unwrap();
             match (proc.alloc_fd(FdKind::PipeRead(pipe_id)), proc.alloc_fd(FdKind::PipeWrite(pipe_id))) {
                 (Ok(rfd), Ok(wfd)) => {
@@ -694,7 +737,12 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     }
                 }
                 Some(FdKind::VfsFile(fid)) => {
-                    reply.words[0] = st.vfs_file_write_from_shm(fid, shm0, len) as u64;
+                    let cur_off = st.open_files.get(&fid).map_or(0, |f| f.offset as u64);
+                    if let Err(e) = st.check_user_file_size_limit(pid, cur_off.saturating_add(len as u64)) {
+                        reply.words[0] = (e as i64) as u64;
+                    } else {
+                        reply.words[0] = st.vfs_file_write_from_shm(fid, shm0, len) as u64;
+                    }
                 }
                 Some(FdKind::PipeWrite(pipe_id)) => {
                     reply.words[0] = st.pipe_write_from_shm(pipe_id, shm0, len) as u64;
@@ -898,24 +946,77 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::Isatty as u64 => {
-            let is_tty = matches!(
-                st.procs.get(&pid).and_then(|p| p.fds.get(msg.words[0] as usize)).and_then(|s| s.as_ref()),
-                Some(FdKind::SerialTty(_))
-            );
+            let fd_kind = st
+                .procs
+                .get(&pid)
+                .and_then(|p| p.fds.get(msg.words[0] as usize))
+                .and_then(|s| s.as_ref())
+                .cloned();
+            let is_tty = match fd_kind {
+                Some(FdKind::SerialTty(_)) => true,
+                Some(FdKind::PipeRead(pipe_id)) | Some(FdKind::PipeWrite(pipe_id)) => {
+                    st.pipes.get(&pipe_id).is_some_and(|p| p.is_pty)
+                }
+                _ => false,
+            };
             reply.words[0] = if is_tty { 1 } else { 0 };
         }
-        x if x == PosixOp::SerialSetMode as u64 => {
+        x if x == PosixOp::PtyCtl as u64 => {
             let fd = msg.words[0] as usize;
-            let tty_opt = match st
+            let subop = msg.words[1];
+            let fd_kind = st
                 .procs
                 .get(&pid)
                 .and_then(|p| p.fds.get(fd))
                 .and_then(|s| s.as_ref())
-            {
-                Some(FdKind::SerialTty(tty)) => Some(*tty),
-                _ => None,
-            };
-            if let Some(tty) = tty_opt {
+                .cloned();
+            match (subop, fd_kind) {
+                (
+                    PTY_CTL_SET_SIZE,
+                    Some(FdKind::PipeRead(pipe_id)) | Some(FdKind::PipeWrite(pipe_id)),
+                ) => {
+                    let cols = (msg.words[2] as u16).clamp(20, 320);
+                    let rows = (msg.words[3] as u16).clamp(6, 120);
+                    if let Some(p) = st.pipes.get_mut(&pipe_id) {
+                        p.is_pty = true;
+                        p.pty_cols = cols;
+                        p.pty_rows = rows;
+                        reply.words[0] = 0;
+                    } else {
+                        reply.words[0] = (-EBADF as i64) as u64;
+                    }
+                }
+                (
+                    PTY_CTL_GET_SIZE,
+                    Some(FdKind::PipeRead(pipe_id)) | Some(FdKind::PipeWrite(pipe_id)),
+                ) => {
+                    if let Some(p) = st.pipes.get(&pipe_id).filter(|p| p.is_pty) {
+                        reply.words[0] = ((p.pty_cols as u64) << 16) | (p.pty_rows as u64);
+                    } else {
+                        reply.words[0] = (-ENOTTY as i64) as u64;
+                    }
+                }
+                (PTY_CTL_GET_SIZE, Some(FdKind::SerialTty(_))) => {
+                    if let Some((c, r)) = sys::fb_console_size(corgos_abi::cap::CAP_PERF_READER) {
+                        reply.words[0] = (((c as u64) & 0xFFFF) << 16) | ((r as u64) & 0xFFFF);
+                    } else {
+                        reply.words[0] = (80u64 << 16) | 24u64;
+                    }
+                }
+                _ => {
+                    reply.words[0] = (-ENOTTY as i64) as u64;
+                }
+            }
+        }
+        x if x == PosixOp::SerialSetMode as u64 => {
+            let fd = msg.words[0] as usize;
+            let fd_kind = st
+                .procs
+                .get(&pid)
+                .and_then(|p| p.fds.get(fd))
+                .and_then(|s| s.as_ref())
+                .cloned();
+            if let Some(FdKind::SerialTty(tty)) = fd_kind {
                 let mut req = IpcMsg {
                     tag: PosixOp::SerialSetMode as u64,
                     ..IpcMsg::default()
@@ -927,11 +1028,24 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     Ok(r) => r.words[0],
                     Err(_) => (-EIO as i64) as u64,
                 };
+            } else if let Some(FdKind::PipeRead(pipe_id) | FdKind::PipeWrite(pipe_id)) = fd_kind {
+                if let Some(p) = st.pipes.get_mut(&pipe_id).filter(|p| p.is_pty) {
+                    p.pty_canonical = msg.words[1] != 0;
+                    p.pty_echo = msg.words[2] != 0;
+                    reply.words[0] = 0;
+                } else {
+                    reply.words[0] = (-corgos_abi::posix::ENOTTY as i64) as u64;
+                }
             } else {
                 reply.words[0] = (-corgos_abi::posix::ENOTTY as i64) as u64;
             }
         }
         x if x == PosixOp::Socket as u64 => {
+            let caller_uid = st.proc_creds(pid).uid;
+            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
+                reply.words[0] = (e as i64) as u64;
+                return (reply, false, false);
+            }
             let sock_type = msg.words[1] as i32;
             let proto = if sock_type == SOCK_DGRAM {
                 FILTER_PROTO_UDP

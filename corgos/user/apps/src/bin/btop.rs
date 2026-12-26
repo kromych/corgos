@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::boot::SERIAL_GOP_FB;
 use corgos_abi::cap::CAP_PERF_READER;
-use corgos_abi::posix::{PollFd, POLLIN};
+use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
 use corgos_elf_posix::btop::render::{diff_to_ansi, render_frame, ScreenBuf};
 use corgos_elf_posix::btop::{
     parse_disks, parse_net_ifaces, parse_net_socket_counts, parse_proc_list, BtopAction,
@@ -108,6 +108,9 @@ fn detect_screen_size(size_override: Option<(usize, usize)>, serial_kind: u32) -
     if let Some(sz) = size_override {
         return sz;
     }
+    if let Some((c, r)) = posix::tty_size(1) {
+        return (c.clamp(40, 240), r.clamp(12, 72));
+    }
     if serial_kind == SERIAL_GOP_FB && posix::isatty(1) {
         if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
             return (c.clamp(40, 240), r.clamp(12, 72));
@@ -119,11 +122,12 @@ fn detect_screen_size(size_override: Option<(usize, usize)>, serial_kind: u32) -
 fn format_wall_hms() -> String {
     let snap = sys::clock_realtime_snapshot();
     if snap.unix_sec > 0 {
-        let secs_day = (snap.unix_sec as u64) % 86400;
-        let h = secs_day / 3600;
-        let m = (secs_day % 3600) / 60;
-        let s = secs_day % 60;
-        format!("{h:02}:{m:02}:{s:02}Z")
+        let tz_name = posix::read_file_to_string("/etc/timezone").unwrap_or_default();
+        let (off, abbr) = corgos_abi::tz::resolve_timezone(tz_name.trim(), snap.unix_sec)
+            .map(|r| (r.offset_secs, r.abbr))
+            .unwrap_or((0, "UTC"));
+        let local = corgos_abi::tz::local_civil_time(snap.unix_sec, snap.unix_nsec, off);
+        format!("{:02}:{:02}:{:02} {abbr}", local.hour, local.minute, local.second)
     } else {
         let up = sys::clock_ns() / 1_000_000_000;
         let h = (up % 86400) / 3600;
@@ -221,8 +225,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     let info = sys::sysinfo().unwrap_or_default();
-    let (cols, rows) = detect_screen_size(opts.size_override, info.serial_kind);
-    let interactive = opts.max_frames.is_none() && posix::isatty(0);
+    let (mut cols, mut rows) = detect_screen_size(opts.size_override, info.serial_kind);
+    let is_tty = posix::isatty(0);
+    let interactive = opts.max_frames.is_none();
 
     let mut state = BtopState::new(posix::getpid());
     state.update_ms = opts.update_ms;
@@ -242,7 +247,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         state.ingest(s1);
     }
 
-    if interactive {
+    if interactive && is_tty {
         let _ = posix::set_tty_mode(0, false, false);
     }
     write_all(b"\x1b[?25l\x1b[2J\x1b[H");
@@ -256,6 +261,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut key_buf = [0u8; 32];
 
     'main_loop: loop {
+        if opts.size_override.is_none() {
+            if let Some((nc, nr)) = posix::tty_size(1) {
+                let nc = nc.clamp(40, 240);
+                let nr = nr.clamp(12, 72);
+                if nc != cols || nr != rows {
+                    cols = nc;
+                    rows = nr;
+                    curr_screen = ScreenBuf::new(cols, rows);
+                    prev_screen = None;
+                    write_all(b"\x1b[2J\x1b[H");
+                    need_redraw = true;
+                }
+            }
+        }
         if need_redraw {
             render_frame(&mut state, &mut curr_screen);
             let ansi = diff_to_ansi(prev_screen.as_ref(), &curr_screen);
@@ -288,12 +307,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             } else {
                 posix::poll(&mut pfds)
             };
-            if rc > 0 && (pfds[0].revents & POLLIN) != 0 {
+            if rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
                 let n = posix::read(0, &mut key_buf);
                 if n <= 0 {
                     break 'main_loop;
                 }
                 for &b in &key_buf[..n as usize] {
+                    if b == 0x04 {
+                        break 'main_loop;
+                    }
                     if let Some(k) = decoder.feed(b) {
                         match state.handle_key(k) {
                             BtopAction::Quit => break 'main_loop,
@@ -339,7 +361,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     } else {
         write_all(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
     }
-    if interactive {
+    if interactive && is_tty {
         let _ = posix::set_tty_mode(0, true, true);
     }
     posix::exit(0);

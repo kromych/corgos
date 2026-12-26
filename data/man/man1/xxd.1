@@ -1,0 +1,29 @@
+XXD(1)                   CorgOS Manual                   XXD(1)
+
+NAME
+    xxd - make a hex dump or reverse hex into binary
+
+SYNOPSIS
+    xxd [-c cols] [-g group] [-l len] [-s offset] [-p] [-r] [-u] [file]
+
+DESCRIPTION
+    Formats binary input into canonical hexadecimal and ASCII columns or reconstructs binary output with -r.
+
+OPTIONS
+    -c cols
+        Bytes per line (default 16)
+    -g group
+        Bytes per hex group (default 2)
+    -l len
+        Stop after len bytes
+    -s offset
+        Start at byte offset
+    -p
+        Plain continuous hex dump
+    -r
+        Reverse hex dump back to binary
+    -u
+        Use uppercase hex digits
+
+SEE ALSO
+    cat(1), dd(1), grep(1)

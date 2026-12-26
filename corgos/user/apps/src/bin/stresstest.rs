@@ -277,18 +277,26 @@ fn phase3_concurrent_network_stress() {
 
 fn phase4_stability_and_perf_audit(seq_before: &[u64], pf_before: u64) {
     let info = sys::sysinfo().expect("sysinfo audit");
-    // Ensure at least one new 250 ms periodic PMU sample completes after stress.
-    posix::nanosleep(280_000_000);
-
+    // Wait up to 1.25 s so both busy CPUs (250 ms period) and idle CPUs (1 Hz deep-idle period)
+    // complete at least one periodic PMU sample after the stress waves.
     let mut total_pf = 0u64;
     let mut total_ctx = 0u64;
     let mut advanced = 0u32;
-    for c in 0..info.cpu_count {
-        let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read audit");
-        total_pf += ro.latest.page_faults;
-        total_ctx += ro.latest.ctx_switches;
-        if ro.latest.sample_seq > seq_before[c as usize] {
-            advanced += 1;
+    for _ in 0..13 {
+        posix::nanosleep(100_000_000);
+        total_pf = 0;
+        total_ctx = 0;
+        advanced = 0;
+        for c in 0..info.cpu_count {
+            let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read audit");
+            total_pf += ro.latest.page_faults;
+            total_ctx += ro.latest.ctx_switches;
+            if ro.latest.sample_seq > seq_before[c as usize] {
+                advanced += 1;
+            }
+        }
+        if advanced == info.cpu_count {
+            break;
         }
     }
     let delta_pf = total_pf.saturating_sub(pf_before);

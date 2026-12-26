@@ -19,6 +19,19 @@ static XCR0_ACTIVE_MASK: AtomicU32 = AtomicU32::new(3);
 /// Active x86-64 FPU/SIMD save engine: `0` = `FXSAVE64`, `1` = `XSAVE64`, `2` = `XSAVEOPT64`.
 static FP_SAVE_MODE: AtomicU8 = AtomicU8::new(1);
 static XSAVE_AREA_BYTES: AtomicU32 = AtomicU32::new(512);
+static MWAIT_IDLE_ENABLED: AtomicBool = AtomicBool::new(false);
+static MWAIT_IDLE_HINT: AtomicU32 = AtomicU32::new(0);
+static HWP_INFO_PACKED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn configure_mwait_idle(enabled: bool, hint: u32) {
+    MWAIT_IDLE_HINT.store(hint, Ordering::Release);
+    MWAIT_IDLE_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub(crate) fn record_hwp_info(lowest: u8, highest: u8, epp: u8) {
+    let packed = (1u32 << 24) | ((epp as u32) << 16) | ((highest as u32) << 8) | (lowest as u32);
+    HWP_INFO_PACKED.store(packed, Ordering::Release);
+}
 
 pub const FP_MODE_FXSAVE: u8 = 0;
 pub const FP_MODE_XSAVE: u8 = 1;
@@ -251,6 +264,19 @@ pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
         fp_xcr0,
         fp_bytes
     );
+    let hwp = HWP_INFO_PACKED.load(Ordering::Acquire);
+    let mwait_on = MWAIT_IDLE_ENABLED.load(Ordering::Acquire);
+    if hwp != 0 || mwait_on {
+        crate::kprintln!(
+            "[cpu0] Power mgmt: mwait_cstate={} (hint={:#x}), hwp={} (min={}, max={}, epp={:#x})",
+            mwait_on,
+            MWAIT_IDLE_HINT.load(Ordering::Acquire),
+            hwp != 0,
+            hwp & 0xFF,
+            (hwp >> 8) & 0xFF,
+            (hwp >> 16) & 0xFF
+        );
+    }
 
     // On headless systems without a physical 16550A COM1 port (or when DbC is explicitly requested),
     // activate the xHCI USB3 Debug Capability console. When UEFI GOP framebuffer console is active
@@ -346,9 +372,45 @@ pub fn cpu_idle_halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) }
 }
 
-/// Atomically enable interrupts and halt until next IRQ/IPI (`sti` shadow guarantees no lost IRQ).
+/// Atomically enable interrupts and sleep in the deepest safe CPU idle state until the next
+/// IRQ/IPI (`MONITOR`/`MWAIT` C-state on bare-metal ARAT CPUs, or `sti; hlt` on hypervisors).
 #[inline]
 pub fn cpu_enable_irqs_and_halt() {
+    if MWAIT_IDLE_ENABLED.load(Ordering::Relaxed) {
+        let cpu = current_cpu();
+        let addr = &cpu.mwait_wake as *const core::sync::atomic::AtomicU64 as u64;
+        let hint = MWAIT_IDLE_HINT.load(Ordering::Relaxed);
+        // SAFETY: `cpu::init_cpu` verified `CPUID.01H:ECX[3]` (MONITOR/MWAIT),
+        // `CPUID.05H:ECX[1:0] == 0b11` (break-on-interrupt even while `IF=0`), `ARAT`,
+        // and `!hypervisor`. Arming `monitor` with `IF=0`, re-checking pending work, and
+        // executing `mwait` (`ecx=1`) followed by `sti` eliminates any lost-wakeup window.
+        unsafe {
+            asm!(
+                "monitor",
+                in("rax") addr,
+                in("ecx") 0u32,
+                in("edx") 0u32,
+                options(nostack, preserves_flags),
+            );
+        }
+        if !cpu.inbox.is_empty() || cpu.has_pending_wakes() {
+            // SAFETY: Re-enable interrupts before returning to idle loop to service pending work.
+            unsafe { asm!("sti", options(nomem, nostack)) };
+            return;
+        }
+        // SAFETY: `monitor` was just armed above with `IF=0`; `ecx=1` guarantees `mwait` breaks
+        // on any masked pending interrupt, and `sti` immediately delivers it.
+        unsafe {
+            asm!(
+                "mwait",
+                "sti",
+                in("eax") hint,
+                in("ecx") 1u32,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
     // SAFETY: `sti; hlt` executes in Ring 0; the `sti` interrupt shadow prevents a lost wakeup before `hlt`.
     unsafe { asm!("sti; hlt", options(nomem, nostack)) }
 }

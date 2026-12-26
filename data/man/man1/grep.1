@@ -1,0 +1,35 @@
+GREP(1)                   CorgOS Manual                   GREP(1)
+
+NAME
+    grep - search text using regular expressions or fixed strings
+
+SYNOPSIS
+    grep [-E|-F] [-i] [-v] [-n] [-c] [-l] [-r|-R] [-o] [-H|-h] [-q] <pattern> [file...]
+
+DESCRIPTION
+    Searches files or standard input for lines matching pattern. Exits 0 on match, 1 on no match, 2 on error.
+
+OPTIONS
+    -E
+        Extended regex (+, ?, | without backslashes)
+    -F
+        Treat pattern as a literal fixed string
+    -i
+        Case-insensitive matching
+    -v
+        Invert match
+    -n
+        Prefix output with 1-based line numbers
+    -c
+        Print only count of matching lines
+    -l
+        Print only names of files with matches
+    -r, -R
+        Search directories recursively
+    -o
+        Print only the matched substring
+    -q
+        Quiet mode (exit status only)
+
+SEE ALSO
+    find(1), cat(1), xxd(1)

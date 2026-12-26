@@ -687,6 +687,12 @@ fn test_users_permissions_and_sysctl() {
     assert_eq!(tmp_st.st_mode & 0o7777, 0o1777, "/tmp must be sticky 1777");
     let root_st = posix::stat("/root").expect("stat /root");
     assert_eq!(root_st.st_mode & 0o7777, 0o700, "/root must be 0700");
+    let ssl_priv = posix::stat("/etc/ssl/private").expect("stat /etc/ssl/private");
+    assert_eq!(ssl_priv.st_mode & 0o7777, 0o700, "/etc/ssl/private must be 0700");
+    let pki_priv = posix::stat("/etc/pki/tls/private").expect("stat /etc/pki/tls/private");
+    assert_eq!(pki_priv.st_mode & 0o7777, 0o700, "/etc/pki/tls/private must be 0700");
+    let ssl_certs = posix::stat("/etc/ssl/certs").expect("stat /etc/ssl/certs");
+    assert_eq!(ssl_certs.st_mode & 0o7777, 0o755, "/etc/ssl/certs must be 0755");
 
     // 2. Verify `sysctl`: non-security policy writable by root, `security.*` immutable even for root.
     assert_eq!(
@@ -798,13 +804,103 @@ fn test_users_permissions_and_sysctl() {
         assert!(posix::auth_passwd("sec_alice", "alice_pw_1", "alice_pw_2").is_ok());
         assert!(posix::auth_verify("sec_alice", "alice_pw_2").is_ok());
         assert!(posix::auth_passwd("sec_alice", "alice_pw_2", "alice_pw_1").is_ok());
+
+        // PKI private dirs must deny non-root, and CA cert dirs must deny writes.
+        assert_eq!(posix::chdir("/etc/ssl/private"), -EACCES);
+        assert_eq!(posix::chdir("/etc/pki/tls/private"), -EACCES);
+        assert_eq!(
+            posix::open("/etc/ssl/certs/rogue.pem", O_WRONLY | O_CREAT | O_TRUNC, 0o644),
+            -EACCES
+        );
+
+        // Per-user limits: non-root can read own limits, cannot raise limits, and cannot query root.
+        let my_lim = posix::get_user_limits(alice_uid).expect("get own user limits");
+        assert!(my_lim.max_procs > 0);
+        assert_eq!(posix::get_user_limits(0), Err(-EPERM));
+        assert_eq!(
+            posix::set_user_limits(alice_uid, &corgos_abi::perm::UserResourceLimits::unlimited()),
+            Err(-EPERM)
+        );
         posix::exit(0);
     }
 
     let (_, st) = posix::waitpid(child, 0).expect("waitpid sec_alice");
     assert_eq!(st, 0, "sec_alice security isolation child failed (status={st})");
+
+    // 4. Verify per-user resource limit enforcement (file size limit `-EDQUOT`).
+    let tight = corgos_abi::perm::UserResourceLimits {
+        max_procs: 16,
+        max_open_files: 32,
+        max_mem_bytes: 64 * 1024 * 1024,
+        max_file_bytes: 16,
+        max_cpu_ms: 0,
+    };
+    posix::set_user_limits(alice_uid, &tight).expect("set tight user limits");
+    let lim_child = posix::fork();
+    assert!(lim_child >= 0);
+    if lim_child == 0 {
+        assert_eq!(posix::setgid(alice_gid), 0);
+        assert_eq!(posix::setuid(alice_uid), 0);
+        let fd = posix::open("/home/sec_alice/lim.bin", O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        assert!(fd >= 0);
+        assert_eq!(posix::write(fd, b"12345678"), 8);
+        assert_eq!(posix::write(fd, b"0123456789ABCDEF"), -EDQUOT as isize);
+        posix::close(fd);
+        let _ = posix::unlink("/home/sec_alice/lim.bin");
+        posix::exit(0);
+    }
+    let (_, lst) = posix::waitpid(lim_child, 0).expect("waitpid lim_child");
+    assert_eq!(lst, 0, "per-user limit enforcement child failed (status={lst})");
+    posix::set_user_limits(alice_uid, &corgos_abi::perm::UserResourceLimits::default_non_root())
+        .expect("restore default user limits");
+
+    // 5. Verify user whose home directory is inside `/linux` jail cannot access external host FS.
+    let (jail_uid, jail_gid) = match posix::auth_useradd(
+        "jail_bob",
+        None,
+        None,
+        "/linux/home/jail_bob",
+        "/bin/sh",
+        "bob_pw_1",
+    ) {
+        Ok(ids) => ids,
+        Err(e) if e == -EEXIST => posix::auth_verify("jail_bob", "bob_pw_1")
+            .expect("existing jail_bob verify"),
+        Err(e) => panic!("auth_useradd jail_bob failed: {e}"),
+    };
+    let jchild = posix::fork();
+    assert!(jchild >= 0);
+    if jchild == 0 {
+        assert_eq!(posix::setgid(jail_gid), 0);
+        assert_eq!(posix::setuid(jail_uid), 0);
+        // CWD is confined to virtual `/home/jail_bob`; external host files must be invisible.
+        assert_eq!(posix::getcwd(), "/home/jail_bob");
+        assert!(posix::open("/etc/host_secret", O_RDONLY, 0) < 0);
+        assert!(posix::open("/etc/shadow", O_RDONLY, 0) < 0);
+        assert!(posix::open("../../../../etc/host_secret", O_RDONLY, 0) < 0);
+        assert!(posix::open("../../../../etc/passwd", O_RDONLY, 0) < 0);
+        // Symlink inside jail pointing to `/etc/host_secret` stays trapped inside `/linux`.
+        let _ = posix::unlink("/home/jail_bob/esc");
+        assert_eq!(posix::symlink("/etc/host_secret", "/home/jail_bob/esc"), 0);
+        assert!(posix::open("/home/jail_bob/esc", O_RDONLY, 0) < 0);
+        let _ = posix::unlink("/home/jail_bob/esc");
+        // Files inside the jail remain accessible.
+        let mfd = posix::open("/etc/motd", O_RDONLY, 0);
+        assert!(mfd >= 0, "jailed user should see /linux/etc/motd as /etc/motd");
+        let mut mbuf = [0u8; 64];
+        let mn = posix::read(mfd, &mut mbuf);
+        posix::close(mfd);
+        assert!(mn > 0);
+        assert!(core::str::from_utf8(&mbuf[..mn as usize])
+            .unwrap_or("")
+            .contains("CorgOS-Linux-Jail"));
+        posix::exit(0);
+    }
+    let (_, jst) = posix::waitpid(jchild, 0).expect("waitpid jail_bob");
+    assert_eq!(jst, 0, "jail-home confinement child failed (status={jst})");
+
     let _ = posix::unlink("/tmp/root_sticky_test");
-    pprintln!("[TEST 9/9 PASS] Multi-user DAC permissions, sticky /tmp, PBKDF2 auth, capability downgrade, and sysctl verified");
+    pprintln!("[TEST 9/9 PASS] Multi-user DAC permissions, sticky /tmp, PBKDF2 auth, capability downgrade, per-user limits, jail-home confinement, PKI, and sysctl verified");
 }
 
 #[no_mangle]

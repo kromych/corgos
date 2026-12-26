@@ -129,9 +129,27 @@ pub struct Pipe {
     pub readers: usize,
     pub writers: usize,
     pub waiting_reads: VecDeque<PendingPipeRead>,
+    pub is_pty: bool,
+    pub pty_cols: u16,
+    pub pty_rows: u16,
+    pub pty_canonical: bool,
+    pub pty_echo: bool,
 }
 
 impl Pipe {
+    pub fn new(readers: usize, writers: usize) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            readers,
+            writers,
+            waiting_reads: VecDeque::new(),
+            is_pty: false,
+            pty_cols: 80,
+            pty_rows: 24,
+            pty_canonical: true,
+            pty_echo: true,
+        }
+    }
     /// Bulk-append as many bytes of `src` as fit within `PIPE_BUF_CAP` using slice copies.
     pub fn push_slice(&mut self, src: &[u8]) -> usize {
         let avail = PIPE_BUF_CAP.saturating_sub(self.buf.len());
@@ -495,6 +513,10 @@ pub struct PosixState {
     pub auth_salt_ctr: u64,
     /// Per-PID failed auth rate-limit state: `pid -> (window_start_ns, fail_count)`.
     pub auth_fails: BTreeMap<u32, (u64, u32)>,
+    /// Per-UID resource limits loaded from `/etc/limits.conf` and updated via `PosixOp::UserLimits`.
+    pub user_limits: BTreeMap<u32, corgos_abi::perm::UserResourceLimits>,
+    /// Default resource limits applied to non-root UIDs without an explicit per-UID rule.
+    pub default_user_limits: corgos_abi::perm::UserResourceLimits,
 }
 
 impl PosixState {
@@ -555,6 +577,8 @@ impl PosixState {
             sysctl: SysctlStore::new("corgos"),
             auth_salt_ctr: 0,
             auth_fails: BTreeMap::new(),
+            user_limits: BTreeMap::new(),
+            default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
         }
     }
 
@@ -931,6 +955,12 @@ impl PosixState {
     }
 
     pub fn normalize_path(&self, pid: u32, raw: &str) -> String {
+        if let Some(p) = self.procs.get(&pid) {
+            if let Some(ref jroot) = p.jail_root {
+                let (host, _) = corgos_elf_posix::jail::resolve_in_jail(jroot, &p.cwd, raw);
+                return host;
+            }
+        }
         let full = if raw.starts_with('/') {
             String::from(raw)
         } else {
