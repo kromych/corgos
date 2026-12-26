@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import logging
 import os
@@ -256,6 +257,7 @@ def build_arch(
     debug_pt_protect: bool = False,
     x86_v2: bool = False,
 ) -> None:
+    revision = get_git_rev()
     ensure_sysroot()
     profile = ["--release"] if release else []
     use_v2 = arch == "x86_64" and x86_v2
@@ -346,6 +348,25 @@ def build_arch(
         kflags,
         extra_env={"CORGOS_EMBEDDED_INITRD": str(initrd_gz)},
     )
+    if release:
+        manifest, content = release_manifest(arch, use_v2, revision)
+        manifest.write_text(content, encoding="ascii")
+
+
+def release_manifest(arch: str, v2: bool, rev: str) -> tuple[Path, str]:
+    """Bind the reusable Live inputs to one completed build and CPU target."""
+    cfg = ARCH_CONFIG[arch]
+    kernel = ROOT / "target" / cfg["kernel_target"] / "release" / "kernel_start"
+    loader = ROOT / "target" / f"{arch}-unknown-uefi" / "release" / "boot_loader.efi"
+    users = ROOT / "target" / cfg["user_target"] / "release"
+    cpu = ("x-v2" if v2 else "x-v3") if arch == "x86_64" else "av84"
+    header = _kernel_symbols(kernel, rev, [])[0]
+    if not header.split()[-1].startswith(cpu + "-"):
+        raise ValueError(f"kernel target does not match {cpu}, rebuild the requested architecture")
+    rows = [header]
+    for path in [kernel, loader, *(users / name for name in (*SERVERS, *APPS))]:
+        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+    return kernel.with_name("live-inputs.sha256"), "\n".join(rows) + "\n"
 
 
 def get_git_rev() -> str:
@@ -493,17 +514,21 @@ def stage_manpages(rootfs: Path) -> None:
 
 def set_rootfs_modes(rootfs: Path) -> None:
     """Make generated system paths independent of the host umask. Leave imported jail modes alone."""
-    for name in (".", "bin", "etc", "var", "usr", "usr/share", "usr/share/corgos-boot"):
+    for name in (".", "bin", "etc", "var", "usr", "usr/share"):
         path = rootfs / name
         if path.is_dir():
             path.chmod(0o755)
     syms = rootfs / "etc/syms"
     syms.mkdir(exist_ok=True)
     syms.chmod(0o700)
-    for path in (rootfs / "etc/kernel.syms", *syms.glob("*.syms")):
+    # Live media retain the unstripped kernel ELF for the root-only installer.
+    payload = rootfs / "usr/share/corgos-boot"
+    if payload.is_dir():
+        payload.chmod(0o700)
+    for path in (rootfs / "etc/kernel.syms", *syms.glob("*.syms"), *payload.glob("*")):
         if path.is_file():
             path.chmod(0o600)
-    for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd", *(rootfs / "usr/share/corgos-boot").glob("*")):
+    for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd"):
         if path.is_file():
             path.chmod(0o644)
 

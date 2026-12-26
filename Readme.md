@@ -371,6 +371,8 @@ python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
 
+The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
+
 Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
 ```sh

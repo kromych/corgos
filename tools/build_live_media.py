@@ -495,6 +495,12 @@ def write_sha256(path: Path) -> str:
     return digest
 
 
+def check_release(arch: str, x86_v2: bool, rev: str) -> None:
+    manifest, content = corgos_run.release_manifest(arch, x86_v2, rev)
+    if not manifest.is_file() or manifest.read_text(encoding="ascii") != content:
+        raise ValueError("Live inputs are stale or mixed. Rebuild without --skip-build.")
+
+
 def build_media(
     arch: str,
     out_dir: Path,
@@ -507,6 +513,9 @@ def build_media(
     if not skip_build:
         corgos_run.build_arch(arch, release=True, debug_pt_protect=False, x86_v2=x86_v2)
 
+    rev = corgos_run.get_git_rev()
+    check_release(arch, x86_v2, rev)
+
     cfg = corgos_run.ARCH_CONFIG[arch]
     user_dir = ROOT / "target" / cfg["user_target"] / "release"
     kernel_path = ROOT / "target" / cfg["kernel_target"] / "release" / "kernel_start"
@@ -516,7 +525,6 @@ def build_media(
         tmp = Path(td)
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
-        rev = corgos_run.get_git_rev()
         corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
         linux_jail = rootfs_dir / "linux"
         for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
