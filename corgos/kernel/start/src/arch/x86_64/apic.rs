@@ -10,6 +10,7 @@ use crate::arch::x86_64::cpu::{rdmsr, wrmsr};
 use crate::arch::x86_64::idt::{VEC_LAPIC_SPURIOUS, VEC_LAPIC_TIMER};
 use crate::sync::CheckedIrqMutex;
 use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use corgos_abi::acpi::{AcpiIoApic, AcpiIrqOverride, AcpiPlatformInfo, MAX_ACPI_IOAPICS, MAX_ACPI_ISOS};
 use corgos_abi::vm::KERNEL_MMIO_BASE;
@@ -70,20 +71,7 @@ pub fn rdtsc() -> u64 {
 }
 
 fn cpu_supports_x2apic() -> bool {
-    let ecx: u32;
-    // SAFETY: `cpuid` leaf 1 is architectural on all x86-64 CPUs; `rbx` is preserved around `cpuid`.
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "pop rbx",
-            out("ecx") ecx,
-            out("eax") _,
-            out("edx") _,
-        );
-    }
-    (ecx & (1 << 21)) != 0
+    (__cpuid(1).ecx & (1 << 21)) != 0
 }
 
 #[inline]
@@ -108,22 +96,7 @@ fn lapic_write(reg: u64, val: u32) {
 }
 
 pub fn read_initial_lapic_id() -> u8 {
-    let ebx: u32;
-    // SAFETY: `cpuid` leaf 1 is architectural on all x86-64 CPUs; `rbx` is preserved around `cpuid`.
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            ebx_out = out(reg) ebx,
-            out("eax") _,
-            out("ecx") _,
-            out("edx") _,
-        );
-    }
-    (ebx >> 24) as u8
+    (__cpuid(1).ebx >> 24) as u8
 }
 
 fn disable_legacy_pic() {

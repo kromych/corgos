@@ -116,19 +116,7 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
                 let bar_phys = ((bar0_lo & !0xF) as u64) | (bar0_hi << 32);
                 // Match bootloader's `KERNEL_MMIO_BASE` map: up to 512 GiB when 1 GiB pages are active, else 4 GiB.
                 let max_mmio = {
-                    let mut ext_edx: u32;
-                    // SAFETY: `cpuid` leaf `0x8000_0001` is read-only; `rbx` is preserved around the instruction.
-                    unsafe {
-                        core::arch::asm!(
-                            "push rbx",
-                            "cpuid",
-                            "pop rbx",
-                            inout("eax") 0x8000_0001u32 => _,
-                            inout("ecx") 0u32 => _,
-                            lateout("edx") ext_edx,
-                            options(preserves_flags),
-                        );
-                    }
+                    let ext_edx = core::arch::x86_64::__cpuid(0x8000_0001).edx;
                     if (ext_edx & (1 << 26)) != 0 {
                         512u64 << 30
                     } else {

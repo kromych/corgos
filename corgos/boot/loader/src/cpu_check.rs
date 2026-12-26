@@ -14,50 +14,32 @@ pub struct VerifiedCpuFeatures {
 #[cfg(target_arch = "x86_64")]
 mod x64 {
     use super::VerifiedCpuFeatures;
-    use core::arch::asm;
-
-    fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-        let eax: u32;
-        let ebx: u32;
-        let ecx: u32;
-        let edx: u32;
-        // SAFETY: `cpuid` is side-effect free; `rbx` is preserved around the instruction.
-        unsafe {
-            asm!(
-                "push rbx",
-                "cpuid",
-                "mov {ebx_out:e}, ebx",
-                "pop rbx",
-                inout("eax") leaf => eax,
-                inout("ecx") subleaf => ecx,
-                ebx_out = out(reg) ebx,
-                lateout("edx") edx,
-                options(preserves_flags),
-            );
-        }
-        (eax, ebx, ecx, edx)
-    }
+    use core::arch::x86_64::__cpuid;
 
     pub fn verify_isa() -> VerifiedCpuFeatures {
-        let (max_leaf, b0, c0, d0) = cpuid(0, 0);
+        let basic = __cpuid(0);
+        let max_leaf = basic.eax;
         let mut vendor = [0u8; 12];
-        vendor[0..4].copy_from_slice(&b0.to_le_bytes());
-        vendor[4..8].copy_from_slice(&d0.to_le_bytes());
-        vendor[8..12].copy_from_slice(&c0.to_le_bytes());
+        vendor[0..4].copy_from_slice(&basic.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&basic.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&basic.ecx.to_le_bytes());
         let vendor_str = core::str::from_utf8(&vendor).unwrap_or("Unknown");
         log::info!("Boot CPU vendor: {vendor_str}, max CPUID leaf={max_leaf:#x}");
 
-        let (_, _, ecx1, edx1) = cpuid(1, 0);
-        let (_, ebx7, ecx7, _) = if max_leaf >= 7 {
-            cpuid(7, 0)
+        let features = __cpuid(1);
+        let (ecx1, edx1) = (features.ecx, features.edx);
+        let (ebx7, ecx7) = if max_leaf >= 7 {
+            let structured = __cpuid(7);
+            (structured.ebx, structured.ecx)
         } else {
-            (0, 0, 0, 0)
+            (0, 0)
         };
-        let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
-        let (_, _, ext_ecx1, ext_edx1) = if max_ext >= 0x8000_0001 {
-            cpuid(0x8000_0001, 0)
+        let max_ext = __cpuid(0x8000_0000).eax;
+        let (ext_ecx1, ext_edx1) = if max_ext >= 0x8000_0001 {
+            let ext = __cpuid(0x8000_0001);
+            (ext.ecx, ext.edx)
         } else {
-            (0, 0, 0, 0)
+            (0, 0)
         };
 
         // Required x86-64 baseline feature bits (`x86-64-v2` when `feature = "x86_64_v2"` is set,
@@ -119,7 +101,7 @@ mod x64 {
 
         let has_1gib_pages = (ext_edx1 & (1 << 26)) != 0;
         let pa_bits = if max_ext >= 0x8000_0008 {
-            (cpuid(0x8000_0008, 0).0 & 0xFF) as u8
+            (__cpuid(0x8000_0008).eax & 0xFF) as u8
         } else {
             39
         };
