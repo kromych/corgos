@@ -7,6 +7,7 @@
 pub mod acpi;
 pub mod boot;
 pub mod build_info;
+pub mod calendar;
 pub mod cap;
 pub mod crash;
 pub mod daemon;

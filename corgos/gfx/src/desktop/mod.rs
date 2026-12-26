@@ -81,6 +81,7 @@ pub enum StartItemKind {
     OpenSysMon,
     OpenBark,
     OpenDevices,
+    OpenCalendar,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -129,6 +130,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         badge: "DEV",
     },
     StartMenuItem {
+        kind: StartItemKind::OpenCalendar,
+        label: "Calendar",
+        badge: "CAL",
+    },
+    StartMenuItem {
         kind: StartItemKind::CycleTheme,
         label: "Next Color Theme",
         badge: "THM",
@@ -173,6 +179,8 @@ pub enum WindowKind {
     SystemMonitor,
     BarkPlayer,
     Devices,
+    Calendar,
+    Picture,
 }
 
 impl WindowKind {
@@ -185,6 +193,8 @@ impl WindowKind {
             Self::SystemMonitor => (240, 160),
             Self::BarkPlayer => (320, 240),
             Self::Devices => (300, 200),
+            Self::Calendar => (300, 278),
+            Self::Picture => (200, 160),
         }
     }
 }
@@ -370,6 +380,7 @@ impl ClipboardView {
 pub enum DesktopAction {
     ListDir(String),
     OpenFile(String),
+    OpenPicture(String),
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),
@@ -554,6 +565,9 @@ pub struct DesktopShell {
     pub start_hover: usize,
     pub explorer: ExplorerState,
     pub textpad: TextPadState,
+    pub picture: Option<crate::picture::Picture>,
+    pub picture_name: String,
+    calendar_offset: i32,
     pub terminal: TerminalState,
     pub bark: BarkUiState,
     pub metrics: DesktopMetrics,
@@ -573,7 +587,40 @@ pub const fn window_shadow_rect(r: Rect) -> Rect {
     Rect::new(r.x, r.y, r.w + 6, r.h + 6)
 }
 
+fn calendar_rect(w: i32, h: i32, pad: i32) -> Rect {
+    Rect::new(w - pad - 344, TOP_BAR_H + pad, 344, h.min(334))
+}
+
+fn picture_rect(w: i32, h: i32, pad: i32) -> Rect {
+    Rect::new(pad, TOP_BAR_H + pad, (w - 2 * pad).min(880), h.min(650))
+}
+
 impl DesktopShell {
+    pub fn calendar_date(&self) -> Option<(i32, u8, u8)> {
+        let mut parts = self.metrics.utc_date.split('-');
+        let year = parts.next()?.parse::<i32>().ok()?;
+        let month = parts.next()?.parse::<i32>().ok()?;
+        let day = parts.next()?.parse::<u8>().ok()?;
+        if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+            return None;
+        }
+        let index = (year - 1) * 12 + month - 1 + self.calendar_offset;
+        if !(0..9999 * 12).contains(&index) {
+            return None;
+        }
+        let today = if self.calendar_offset == 0 { day } else { 0 };
+        Some((index / 12 + 1, (index % 12 + 1) as u8, today))
+    }
+
+    fn change_month(&mut self, delta: i32) {
+        let old = self.calendar_offset;
+        self.calendar_offset = if delta == 0 { 0 } else { old + delta };
+        if self.calendar_date().is_none() {
+            self.calendar_offset = old;
+        }
+        self.mark_window_dirty(WindowKind::Calendar);
+    }
+
     pub fn new(width: i32, height: i32) -> Self {
         let w = width.max(640);
         let h = height.max(360);
@@ -592,6 +639,18 @@ impl DesktopShell {
         let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Calendar,
+                title: String::from("Calendar - UTC"),
+                rect: calendar_rect(w, avail_h, pad),
+                open: false,
+            },
+            WindowFrame {
+                kind: WindowKind::Picture,
+                title: String::from("Picture Viewer"),
+                rect: picture_rect(w, avail_h, pad),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::Devices,
                 title: String::from("Connected Devices"),
@@ -680,6 +739,9 @@ impl DesktopShell {
             start_hover: 0,
             explorer: ExplorerState::new(),
             textpad: TextPadState::new(),
+            picture: None,
+            picture_name: String::new(),
+            calendar_offset: 0,
             terminal: TerminalState::new(),
             bark: BarkUiState::new(),
             metrics,
@@ -762,7 +824,7 @@ impl DesktopShell {
     /// Mark only the top telemetry strip (and System Monitor / Devices windows if visible) dirty.
     pub fn mark_telemetry_dirty(&mut self) {
         self.mark_top_bar_dirty();
-        for kind in [WindowKind::SystemMonitor, WindowKind::Devices] {
+        for kind in [WindowKind::SystemMonitor, WindowKind::Devices, WindowKind::Calendar] {
             if let Some(r) = self
                 .windows
                 .iter()
@@ -834,6 +896,8 @@ impl DesktopShell {
 
         for win in &mut self.windows {
             win.rect = match win.kind {
+                WindowKind::Calendar => calendar_rect(w, avail_h, pad),
+                WindowKind::Picture => picture_rect(w, avail_h, pad),
                 WindowKind::Devices => Rect::new(
                     (w - dev_w - pad).max(pad),
                     TOP_BAR_H + pad + 24,
@@ -973,6 +1037,9 @@ impl DesktopShell {
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Picture {
+            self.picture = None;
+        }
         let mut closed_r = Rect::default();
         if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
             w.open = false;
@@ -1194,6 +1261,12 @@ impl DesktopShell {
                 self.start_menu_open = false;
                 self.mark_start_menu_dirty();
             }
+            let clock_width = if self.width >= 1500 { 174 } else { 86 };
+            if x >= self.width - 8 - clock_width {
+                self.calendar_offset = 0;
+                self.focus_or_open(WindowKind::Calendar);
+                return;
+            }
             for &(kind, _, px, pw) in TASKBAR_PILLS {
                 if x >= px && x < px + pw {
                     self.focus_or_open(kind);
@@ -1286,7 +1359,13 @@ impl DesktopShell {
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
-            WindowKind::SystemMonitor | WindowKind::Devices => {}
+            WindowKind::Calendar => {
+                let dy = y - rect.y - TITLE_BAR_H;
+                if (6..34).contains(&dy) {
+                    self.change_month(if x < rect.x + 42 { -1 } else if x >= rect.x2() - 42 { 1 } else { 0 });
+                }
+            }
+            WindowKind::SystemMonitor | WindowKind::Devices | WindowKind::Picture => {}
         }
     }
 
@@ -1591,6 +1670,14 @@ impl DesktopShell {
         }
 
         match self.focused_window() {
+            Some(WindowKind::Calendar) => match ev.code {
+                KEY_LEFT | KEY_PGUP => self.change_month(-1),
+                KEY_RIGHT | KEY_PGDN => self.change_month(1),
+                KEY_HOME => self.change_month(0),
+                KEY_ESC => self.close_window(WindowKind::Calendar),
+                _ => {}
+            },
+            Some(WindowKind::Picture) if ev.code == KEY_ESC => self.close_window(WindowKind::Picture),
             Some(WindowKind::FileExplorer) => self.key_explorer(ev, actions),
             Some(WindowKind::TextPad) => self.key_textpad(ev, actions),
             Some(WindowKind::Terminal) => self.key_terminal(ev, actions),
@@ -1962,6 +2049,10 @@ impl DesktopShell {
         let path = join_path(&self.explorer.cwd, &entry.name);
         if entry.is_dir {
             actions.push(DesktopAction::ListDir(path));
+        } else if entry.name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["png", "jpg", "jpeg"].iter().any(|s| ext.eq_ignore_ascii_case(s))
+        }) {
+            actions.push(DesktopAction::OpenPicture(path));
         } else if entry.name.to_ascii_lowercase().ends_with(".mp3") {
             self.focus_or_open(WindowKind::BarkPlayer);
             actions.push(DesktopAction::BarkPlayPath(path));
@@ -1999,6 +2090,7 @@ impl DesktopShell {
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
+            StartItemKind::OpenCalendar => self.focus_or_open(WindowKind::Calendar),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();
                 self.explorer.status_msg = format!("Theme: {}", next.label());
@@ -2058,6 +2150,38 @@ mod tests {
     use super::*;
     use crate::blit::Canvas;
     use corgos_abi::input::KEY_MOD_CTRL;
+
+    #[test]
+    fn calendar_clock_keyboard_and_year_boundaries() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.metrics.utc_date = String::from("2024-12-31");
+        sh.handle_input(InputEvent::mouse_move(1250, 14, MOUSE_BTN_LEFT), 100);
+        assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.handle_input(InputEvent::mouse_move(1250, 14, 0), 120);
+        let rect = sh.windows.last().unwrap().rect;
+        let x = (rect.x2() - 20) as i16;
+        let y = (rect.y + TITLE_BAR_H + 18) as i16;
+        sh.handle_input(InputEvent::mouse_move(x, y, MOUSE_BTN_LEFT), 140);
+        assert_eq!(sh.calendar_date(), Some((2025, 1, 0)));
+        sh.handle_input(InputEvent::mouse_move(x, y, 0), 160);
+        sh.handle_input(InputEvent::key(KEY_LEFT, 0, 0, true), 180);
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.handle_input(InputEvent::key(KEY_RIGHT, 0, 0, true), 200);
+        sh.handle_input(InputEvent::key(KEY_HOME, 0, 0, true), 220);
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.metrics.utc_date = String::from("0001-01-01");
+        sh.change_month(-1);
+        assert_eq!(sh.calendar_date(), Some((1, 1, 1)));
+        sh.metrics.utc_date = String::from("9999-12-31");
+        sh.change_month(1);
+        assert_eq!(sh.calendar_date(), Some((9999, 12, 31)));
+        sh.metrics.utc_date = String::from("UPTIME");
+        sh.change_month(1);
+        assert_eq!(sh.calendar_date(), None);
+        sh.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 240);
+        assert_ne!(sh.focused_window(), Some(WindowKind::Calendar));
+    }
 
     #[test]
     fn test_desktop_explorer_copy_paste_and_start_menu() {

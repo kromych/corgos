@@ -398,6 +398,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenTerminal
             | StartItemKind::OpenSysMon
             | StartItemKind::OpenBark
+            | StartItemKind::OpenCalendar
             | StartItemKind::OpenDevices => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
             StartItemKind::LaunchScreensaver | StartItemKind::LaunchBtop => pal.green,
@@ -476,6 +477,8 @@ fn render_window(
             WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
             WindowKind::Devices => render_devices(shell, pal, r, canvas),
+            WindowKind::Picture => render_picture(shell, pal, r, canvas),
+            WindowKind::Calendar => render_calendar(shell, pal, r, canvas),
         }
         // Bottom-right diagonal resize grip indicator.
         let grip_col = if shell.is_resizing(win.kind) {
@@ -1172,5 +1175,139 @@ fn trim_str(s: &str, max_chars: usize) -> &str {
             end -= 1;
         }
         &s[..end]
+    }
+}
+
+fn render_picture(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    let Some(pic) = &shell.picture else { return };
+    let inner = Rect::new(r.x + 1, r.y + TITLE_BAR_H, r.w - 2, r.h - TITLE_BAR_H - 25);
+    if inner.is_empty() {
+        return;
+    }
+    canvas.fill_rect(inner, pal.win_term_bg);
+    let (w, h) = pic.fit(inner.w as usize, inner.h as usize);
+    let dst = Rect::new(
+        inner.x + (inner.w - w as i32) / 2,
+        inner.y + (inner.h - h as i32) / 2,
+        w as i32,
+        h as i32,
+    );
+    let paint = dst.intersect(canvas.clip());
+    for y in paint.y..paint.y2() {
+        for x in paint.x..paint.x2() {
+            let color = pic.sample((x - dst.x) as usize, (y - dst.y) as usize, w, h);
+            canvas.put_pixel(x, y, color);
+        }
+    }
+    if canvas.clip().y2() <= inner.y2() {
+        return;
+    }
+    let size = format!("{} x {}", pic.width, pic.height);
+    let right = r.x2() - 18 - size.len() as i32 * 8;
+    let name = trim_str(
+        &shell.picture_name,
+        ((right - r.x - 18).max(0) / 8) as usize,
+    );
+    canvas.draw_text(r.x + 9, r.y2() - 20, name, pal.text);
+    canvas.draw_text(right, r.y2() - 20, &size, pal.muted);
+}
+
+fn render_calendar(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    use corgos_abi::calendar::{month_grid, MONTH_NAMES};
+    let top = r.y + TITLE_BAR_H;
+    let Some((year, month, today)) = shell.calendar_date() else {
+        canvas.draw_text(r.x + 12, top + 16, "UTC date unavailable", pal.muted);
+        return;
+    };
+    let Some(grid) = month_grid(year, month) else {
+        return;
+    };
+    let title = format!("{} {year}", MONTH_NAMES[month as usize - 1]);
+    canvas.draw_text(
+        r.x + r.w / 2 - title.len() as i32 * 4,
+        top + 12,
+        &title,
+        pal.text,
+    );
+    for (x, label) in [(r.x + 10, "<"), (r.x2() - 38, ">")] {
+        canvas.fill_rounded_rect(Rect::new(x, top + 7, 28, 25), 4, pal.btn_bg);
+        canvas.draw_text(x + 10, top + 12, label, pal.accent);
+    }
+    let col_w = (r.w - 18) / 7;
+    let cell_h = (r.h - TITLE_BAR_H - 83) / 6;
+    let left = r.x + (r.w - 7 * col_w) / 2;
+    for (col, day) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+        .iter()
+        .enumerate()
+    {
+        let x = left + (col as i32) * col_w;
+        canvas.draw_text(x + col_w / 2 - 8, top + 42, day, pal.muted);
+        for (i, week) in grid.iter().enumerate() {
+            let d = week[col];
+            if d == 0 {
+                continue;
+            }
+            let y = top + 61 + (i as i32) * cell_h;
+            let fg = if d == today {
+                canvas.fill_rounded_rect(
+                    Rect::new(x + 2, y + 1, col_w - 4, cell_h - 2),
+                    5,
+                    pal.accent,
+                );
+                pal.accent_text
+            } else if col == 0 || col == 6 {
+                pal.cyan
+            } else {
+                pal.text
+            };
+            let text = format!("{d}");
+            canvas.draw_text(
+                x + col_w / 2 - text.len() as i32 * 4,
+                y + cell_h / 2 - 8,
+                &text,
+                fg,
+            );
+        }
+    }
+    canvas.draw_text(
+        r.x + 12,
+        r.y2() - 20,
+        "Left / Right   Home for today",
+        pal.muted,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_repaint_is_clipped_and_close_releases_pixels() {
+        let mut shell = DesktopShell::new(640, 480);
+        shell.picture = Some(crate::picture::Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![0xff123456, 0x00000000, 0xff222222, 0x804080ff],
+        });
+        shell.picture_name = "photo.png".into();
+        shell.focus_or_open(WindowKind::Picture);
+        let mut full = vec![0; 640 * 480];
+        render_desktop(&shell, &mut Canvas::new(&mut full, 640, 480));
+        let mut partial = vec![0; full.len()];
+        let mut cache = DesktopWallpaperCache::new();
+        let dirty = Rect::new(250, 170, 140, 180);
+        render_desktop_dirty(
+            &shell,
+            &mut Canvas::new(&mut partial, 640, 480),
+            &mut cache,
+            dirty,
+        );
+        assert!(partial.contains(&0xff123456));
+        for (i, &px) in partial.iter().enumerate() {
+            let inside = dirty.contains((i % 640) as i32, (i / 640) as i32);
+            assert_eq!(px, if inside { full[i] } else { 0 });
+        }
+        shell.close_window(WindowKind::Picture);
+        assert!(shell.picture.is_none());
     }
 }

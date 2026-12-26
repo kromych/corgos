@@ -356,12 +356,20 @@ name = "mail"
 path = "src/bin/mail.rs"
 
 [[bin]]
+name = "cal"
+path = "src/bin/cal.rs"
+
+[[bin]]
 name = "feeds"
 path = "src/bin/feeds.rs"
 
 [[bin]]
 name = "irc"
 path = "src/bin/irc.rs"
+
+[[bin]]
+name = "view"
+path = "src/bin/view.rs"
 
 [[bin]]
 name = "matrix"

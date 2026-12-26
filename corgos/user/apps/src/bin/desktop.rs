@@ -1324,6 +1324,22 @@ impl Drop for BarkAudioPlayer {
     }
 }
 
+fn open_picture(shell: &mut DesktopShell, path: &str) {
+    shell.picture = None;
+    match corgos_apps::load_picture(path) {
+        Ok(pic) => {
+            shell.picture_name = String::from(path.rsplit('/').next().unwrap_or(path));
+            shell.picture = Some(pic);
+            shell.focus_or_open(WindowKind::Picture);
+        }
+        Err(e) => {
+            shell.close_window(WindowKind::Picture);
+            shell.focus_or_open(WindowKind::FileExplorer);
+            shell.explorer.status_msg = format!("Picture Viewer: {e}");
+        }
+    }
+}
+
 fn execute_action(
     act: DesktopAction,
     wl: &WlClient,
@@ -1339,6 +1355,7 @@ fn execute_action(
             shell.explorer.set_entries(path, entries);
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
+        DesktopAction::OpenPicture(path) => open_picture(shell, &path),
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
                 Ok(mut txt) => {
@@ -1547,6 +1564,17 @@ struct SmokeOpts {
     shot_path: Option<String>,
     vram_shot_path: Option<String>,
     bark_demo: bool,
+    view: Option<String>,
+    calendar: bool,
+}
+
+fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
+    if let Some(path) = &opts.view {
+        open_picture(shell, path);
+    }
+    if opts.calendar {
+        shell.focus_or_open(WindowKind::Calendar);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1660,6 +1688,11 @@ fn run_smoke_test(
             );
         }
     }
+    open_requested_windows(shell, opts);
+    if opts.view.is_some() && shell.picture.is_none() {
+        pprintln!("[desktop-smoke] FAIL viewer: {}", shell.explorer.status_msg);
+        return 1;
+    }
     shell.mark_full_dirty();
     let mut last_seq = 0u64;
     let total_frames = opts.frames.max(1);
@@ -1668,7 +1701,7 @@ fn run_smoke_test(
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
@@ -1753,53 +1786,59 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         shot_path: None,
         vram_shot_path: None,
         bark_demo: false,
+        view: None,
+        calendar: false,
     };
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut options = args.iter().skip(1);
+    while let Some(option) = options.next() {
+        let mut value = || options.next().unwrap_or_else(|| {
+            pprintln!("desktop: missing value for {option}");
+            posix::exit(1)
+        });
+        match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--bark-demo] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--bark-demo] [--view FILE] [--calendar] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
             }
-            "--theme" if i + 1 < args.len() => {
-                cli_theme = ThemeId::from_name(&args[i + 1]);
+            "--theme" => {
+                let name = value();
+                cli_theme = ThemeId::from_name(name);
                 if cli_theme.is_none() {
-                    pprintln!("desktop: unknown theme '{}' (options: slate, amber, nord, forest, paper)", args[i + 1]);
+                    pprintln!("desktop: unknown theme '{}' (options: slate, amber, nord, forest, paper)", name);
                     posix::exit(1);
                 }
-                i += 2;
             }
-            "--scale" if i + 1 < args.len() => {
-                cli_scale = args[i + 1].parse::<u32>().ok().map(|s| s.clamp(1, 4));
-                i += 2;
+            "--scale" => {
+                cli_scale = value().parse::<u32>().ok().map(|s| s.clamp(1, 4));
             }
             "--bark-demo" => {
                 smoke_opts.bark_demo = true;
-                i += 1;
             }
+            "--view" => {
+                smoke_opts.view = Some(value().clone());
+            }
+            "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
                 smoke = true;
-                i += 1;
             }
-            "--frames" if i + 1 < args.len() => {
-                smoke_opts.frames = args[i + 1].parse::<u32>().unwrap_or(3).clamp(1, 30);
-                i += 2;
+            "--frames" => {
+                smoke_opts.frames = value().parse::<u32>().unwrap_or(3).clamp(1, 30);
             }
-            "--hold-ms" if i + 1 < args.len() => {
-                smoke_opts.hold_ms = args[i + 1].parse::<u64>().unwrap_or(0).min(15_000);
-                i += 2;
+            "--hold-ms" => {
+                smoke_opts.hold_ms = value().parse::<u64>().unwrap_or(0).min(15_000);
             }
-            "--screenshot" if i + 1 < args.len() => {
-                smoke_opts.shot_path = Some(args[i + 1].clone());
-                i += 2;
+            "--screenshot" => {
+                smoke_opts.shot_path = Some(value().clone());
             }
-            "--vram-shot" if i + 1 < args.len() => {
-                smoke_opts.vram_shot_path = Some(args[i + 1].clone());
-                i += 2;
+            "--vram-shot" => {
+                smoke_opts.vram_shot_path = Some(value().clone());
             }
-            _ => i += 1,
+            _ => {
+                pprintln!("desktop: unknown option '{option}' (try --help)");
+                posix::exit(1);
+            }
         }
     }
 
@@ -1847,6 +1886,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     shell.clipboard.seq = init_cs;
     shell.clipboard.data = init_cd;
 
+    if !smoke {
+        open_requested_windows(&mut shell, &smoke_opts);
+    }
     if smoke {
         let o_uname = run_command_capture("uname -a", &wl);
         let o_bad = run_command_capture("demsg", &wl);

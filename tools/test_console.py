@@ -138,6 +138,9 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert all(arg not in executions for arg in (b"sample123", b"alice", b"--logins"))
     print("Root execution history, sudo caller and argument exclusion passed")
 
+    send(b"cal 2 2024\n")
+    feb = expect(root)
+    assert b"February 2024" in feb and b"29" in feb, feb
     send(b"tmux new -s demo\n")
     expect(rb"\[demo:0 sh\]")
     expect(root)
@@ -169,7 +172,7 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     expect(root)
     send(b"tmux ls\n")
     assert b"no sessions" in expect(root)
-    print("Terminal windows, detach, reattach, replay and cleanup passed")
+    print("Calendar, terminal windows, detach, reattach, replay and cleanup passed")
 
 
 def main() -> None:

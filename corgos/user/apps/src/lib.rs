@@ -34,3 +34,37 @@ pub fn load_system_trust_store() -> TrustStore {
     }
     store
 }
+
+/// Shared bounded file reader for the Files window and /bin/view.
+pub fn load_picture(path: &str) -> Result<corgos_gfx::picture::Picture, &'static str> {
+    use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+    use corgos_gfx::picture::{Picture, FILE_LIMIT};
+    let st = libposix::stat(path).map_err(|_| "cannot stat file")?;
+    if st.st_mode & S_IFMT != S_IFREG || !(1..=FILE_LIMIT as i64).contains(&st.st_size) {
+        return Err("expected a regular image file up to 16 MiB");
+    }
+    let mut bytes = alloc::vec::Vec::new();
+    bytes
+        .try_reserve_exact(st.st_size as usize)
+        .map_err(|_| "not enough memory for image")?;
+    bytes.resize(st.st_size as usize, 0);
+    let fd = libposix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return Err("cannot open file");
+    }
+    let mut off = 0;
+    while off < bytes.len() {
+        let n = libposix::read(fd, &mut bytes[off..]);
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    // Reject a file that grew between stat and read, including an oversized
+    // replacement with a valid image prefix.
+    let complete = off == bytes.len() && libposix::read(fd, &mut [0]) == 0;
+    if libposix::close(fd) != 0 || !complete {
+        return Err("incomplete image read");
+    }
+    Picture::decode(&bytes)
+}
