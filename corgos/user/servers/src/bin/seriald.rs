@@ -43,7 +43,8 @@ use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
-    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS,
+    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig,
+    CON_INPUT_KEYS, CON_INPUT_REBOOT, NUM_VTS,
     SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG,
     SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
     WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT,
@@ -960,12 +961,7 @@ impl SerialHw {
             }
             if gfx_mode {
                 if let Some(ev) = self.ps2.decode_input(sc) {
-                    if ev.kind == INPUT_KEY
-                        && ev.is_pressed()
-                        && ev.code == KEY_DELETE
-                        && ev.ctrl()
-                        && ev.alt()
-                    {
+                    if ev.is_ctrl_alt_delete() {
                         emergency_sync_and_reboot(self.has_vfs);
                     }
                     if let Some(ring) = self.input_ring {
@@ -1020,9 +1016,6 @@ impl SerialHw {
         while let Some(ev) = ring.pop_console() {
             if ev.kind != INPUT_KEY || !ev.is_pressed() || ev.is_modifier() {
                 continue;
-            }
-            if ev.code == KEY_DELETE && ev.ctrl() && ev.alt() {
-                emergency_sync_and_reboot(self.has_vfs);
             }
             let ascii = ev.ascii();
             if ev.alt() && !ev.ctrl() {
@@ -1513,11 +1506,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             triggered_badge: 0,
         },
     ];
-    let wait_len = if hw.has_con_input && hw.input_ring.is_some() {
-        3
-    } else {
-        2
-    };
+    let wait_len = if hw.has_con_input { 3 } else { 2 };
 
     signal_daemon_ready();
 
@@ -1529,8 +1518,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             continue;
         }
 
-        // 0. USB HID keyboard events forwarded by `xhcid` while text console is active:
-        if wait_len == 3 && wait_items[2].triggered_badge != 0 {
+        // USB reboot requests bypass the ring in both text and graphics modes.
+        if wait_items[2].triggered_badge & CON_INPUT_REBOOT != 0 {
+            emergency_sync_and_reboot(hw.has_vfs);
+        }
+        if wait_items[2].triggered_badge & CON_INPUT_KEYS != 0 {
             let mut vt_sw = None;
             if hw.drain_usb_console_keys(&mut raw_rx, &mut vt_sw) {
                 mux.process_raw_rx(&mut raw_rx);

@@ -186,6 +186,11 @@ impl InputEvent {
         (self.flags & KEY_MOD_ALT) != 0
     }
 
+    pub const fn is_ctrl_alt_delete(self) -> bool {
+        self.kind == INPUT_KEY && self.code == KEY_DELETE
+            && self.is_pressed() && self.ctrl() && self.alt()
+    }
+
     #[inline]
     pub const fn shift(self) -> bool {
         (self.flags & KEY_MOD_SHIFT) != 0
@@ -279,6 +284,17 @@ impl Ps2MouseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_alt_delete_requires_the_delete_press() {
+        let mods = KEY_MOD_CTRL | KEY_MOD_ALT;
+        assert!(InputEvent::key(KEY_DELETE, 0, mods, true).is_ctrl_alt_delete());
+        assert!(!InputEvent::key(KEY_DELETE, 0, mods, false).is_ctrl_alt_delete());
+        assert!(!InputEvent::key(KEY_BS, 0, mods, true).is_ctrl_alt_delete());
+        for partial in [0, KEY_MOD_CTRL, KEY_MOD_ALT] {
+            assert!(!InputEvent::key(KEY_DELETE, 0, partial, true).is_ctrl_alt_delete());
+        }
+    }
 
     #[test]
     fn test_input_event_pack_roundtrip() {

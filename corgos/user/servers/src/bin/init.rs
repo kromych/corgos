@@ -2047,9 +2047,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
     //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
     let gfx_cpu = 2 % n_cpus;
-    let mut gfx_hw_present = 8u32 | 16u32 | 32u32; // InputShmRing + VFS sync + Audio hotkeys
-    let vfs_gfx =
-        sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs gfx send");
+    let mut gfx_hw_present = 8u32 | 32u32; // InputShmRing + Audio hotkeys
     let audio_gfx =
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio gfx send");
     let mut gfx_caps = vec![
@@ -2057,7 +2055,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         (perf_gfx_cap, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_wait, SLOT_INPUT_NOTIF),
-        (vfs_gfx, SLOT_VFS_EP),
         (audio_gfx, SLOT_AUDIO_EP),
     ];
     let mut gfx_cfg = ServerBootConfig {

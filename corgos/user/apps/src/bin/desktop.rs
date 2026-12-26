@@ -69,6 +69,7 @@ struct WlSurface {
 }
 
 struct WlClient {
+    surface_id: core::cell::Cell<u32>,
     clip_shm_cap: CapId,
     clip_shm_va: u64,
     wake_notif: CapId,
@@ -107,6 +108,7 @@ impl WlClient {
 
         Ok((
             Self {
+                surface_id: core::cell::Cell::new(0),
                 clip_shm_cap,
                 clip_shm_va,
                 wake_notif,
@@ -118,6 +120,9 @@ impl WlClient {
     /// Register `wake_notif` with `gfxd` after display acquisition so stale console input
     /// never pre-latches a wakeup before the initial desktop frame is presented.
     fn register_wake(&self) {
+        if self.surface_id.get() == 0 {
+            return;
+        }
         if let Ok(wake_sig) =
             sys::cap_derive(self.wake_notif, CapRights::SIGNAL | CapRights::GRANT, 0)
         {
@@ -125,6 +130,7 @@ impl WlClient {
                 tag: WL_OP_REGISTER_WAKE,
                 ..IpcMsg::default()
             };
+            wreq.words[0] = self.surface_id.get() as u64;
             wreq.caps[0] = wake_sig;
             wreq.cap_count = 1;
             let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &wreq);
@@ -216,6 +222,7 @@ impl WlClient {
             let _ = sys::cap_delete(shm_cap);
             return Err("gfxd rejected create_surface");
         }
+        self.surface_id.set(rv as u32);
         Ok(WlSurface {
             id: rv as u32,
             shm_cap,
@@ -239,6 +246,9 @@ impl WlClient {
     }
 
     fn destroy_surface(&self, surf: WlSurface) {
+        if self.surface_id.get() == surf.id {
+            self.surface_id.set(0);
+        }
         let mut req = IpcMsg {
             tag: WL_OP_DESTROY_SURFACE,
             ..IpcMsg::default()
@@ -251,12 +261,20 @@ impl WlClient {
     }
 
     fn poll_event(&self) -> Option<InputEvent> {
-        let req = IpcMsg {
+        if self.surface_id.get() == 0 {
+            return None;
+        }
+        let mut req = IpcMsg {
             tag: WL_OP_POLL_EVENT,
             ..IpcMsg::default()
         };
+        req.words[0] = self.surface_id.get() as u64;
         let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
-        if rep.words[0] == 0 {
+        if (rep.words[0] as i64) < 0 {
+            // Emergency release revoked the surface. Never poll the next owner's seat.
+            self.surface_id.set(0);
+            None
+        } else if rep.words[0] == 0 {
             None
         } else {
             Some(InputEvent::from_u64s(rep.words[1], rep.words[2]))
@@ -871,6 +889,7 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
                 break;
             }
         }
+        cancelled |= wl.surface_id.get() == 0;
         if cancelled {
             break;
         }
@@ -1979,7 +1998,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 break;
             }
         }
-        if exit_requested {
+        if exit_requested || wl.surface_id.get() == 0 {
             break;
         }
 

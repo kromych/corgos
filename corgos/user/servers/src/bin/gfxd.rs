@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_DELETE, KEY_KP_ADD, KEY_KP_SUBTRACT};
+use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_KP_ADD, KEY_KP_SUBTRACT};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{EBUSY, EINVAL, ENOMEM, ENOSYS};
 use corgos_abi::vm::VmPerms;
@@ -63,7 +63,7 @@ use corgos_gfx::wayland::{
 };
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
-    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_FB_MMIO,
+    read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_FB_MMIO,
     SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
 };
 use libcorgo::{heap, sys, uprintln};
@@ -733,7 +733,6 @@ struct ServerState {
     internal_fb_va: u64,
     force_internal: bool,
     user_scale: Option<u32>,
-    has_vfs: bool,
     has_audio: bool,
     input_ring: Option<InputShmRing>,
     intel: Option<IntelBackend>,
@@ -810,6 +809,34 @@ impl ServerState {
             ring.set_gfx_active(false);
         }
         let _ = sys::fb_console_set_suspended(CAP_PERF_READER, false);
+    }
+
+    /// Remove one surface, all surfaces of an exiting process, or everything on emergency release.
+    fn remove_surfaces(&mut self, id: Option<u32>, pid: u32) -> usize {
+        let before = self.surfaces.len();
+        self.surfaces.retain(|&sid, ms| {
+            if id.is_some_and(|id| id != sid) || (pid != 0 && pid != ms.owner_pid) {
+                return true;
+            }
+            let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
+            heap::release_va_range(ms.va, ms.pages * 4096);
+            let _ = sys::cap_delete(ms.shm_cap);
+            self.comp.destroy_surface(sid);
+            false
+        });
+        let removed = before - self.surfaces.len();
+        if removed > 0 {
+            if self.surfaces.is_empty() {
+                if let Some(wn) = self.client_wake_notif.take() {
+                    let _ = sys::notify_signal(wn, 1);
+                    let _ = sys::cap_delete(wn);
+                }
+                self.release_display();
+            } else if self.display_acquired {
+                self.composite_and_present();
+            }
+        }
+        removed
     }
 
     fn composite_and_present(&mut self) {
@@ -1567,21 +1594,7 @@ impl ServerState {
                 }
             }
             WL_OP_DESTROY_SURFACE => {
-                let sid = msg.words[0] as u32;
-                if let Some(ms) = self.surfaces.remove(&sid) {
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
-                    heap::release_va_range(ms.va, ms.pages * 4096);
-                    let _ = sys::cap_delete(ms.shm_cap);
-                }
-                let _ = self.comp.destroy_surface(sid);
-                if self.surfaces.is_empty() {
-                    if let Some(wn) = self.client_wake_notif.take() {
-                        let _ = sys::cap_delete(wn);
-                    }
-                    self.release_display();
-                } else if self.display_acquired {
-                    self.composite_and_present();
-                }
+                self.remove_surfaces(Some(msg.words[0] as u32), 0);
                 reply.words[0] = 0;
             }
             WL_OP_SET_SURFACE_POS => {
@@ -1595,6 +1608,11 @@ impl ServerState {
                 } else {
                     reply.words[0] = (-EINVAL as i64) as u64;
                 }
+            }
+            WL_OP_POLL_EVENT | WL_OP_REGISTER_WAKE
+                if !self.comp.accepts_seat_request(msg.words[0] as u32) =>
+            {
+                reply.words[0] = (-EINVAL as i64) as u64;
             }
             WL_OP_POLL_EVENT => {
                 if let Some(ev) = self.comp.pop_seat_event() {
@@ -1813,33 +1831,7 @@ impl ServerState {
                 reply.words[1] = n as u64;
             }
             WL_OP_CLIENT_EXIT => {
-                let target_pid = msg.words[0] as u32;
-                let doomed: Vec<u32> = self
-                    .surfaces
-                    .iter()
-                    .filter(|(_, ms)| target_pid == 0 || (ms.owner_pid != 0 && ms.owner_pid == target_pid))
-                    .map(|(&sid, _)| sid)
-                    .collect();
-                let removed = doomed.len();
-                for sid in doomed {
-                    if let Some(ms) = self.surfaces.remove(&sid) {
-                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
-                        heap::release_va_range(ms.va, ms.pages * 4096);
-                        let _ = sys::cap_delete(ms.shm_cap);
-                    }
-                    let _ = self.comp.destroy_surface(sid);
-                }
-                if removed > 0 {
-                    if self.surfaces.is_empty() {
-                        if let Some(wn) = self.client_wake_notif.take() {
-                            let _ = sys::cap_delete(wn);
-                        }
-                        self.release_display();
-                    } else if self.display_acquired {
-                        self.composite_and_present();
-                    }
-                }
-                reply.words[0] = removed as u64;
+                reply.words[0] = self.remove_surfaces(None, msg.words[0] as u32) as u64;
             }
             _ => {
                 reply.words[0] = (-ENOSYS as i64) as u64;
@@ -1983,7 +1975,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         internal_fb_va: fb_va,
         force_internal: false,
         user_scale: None,
-        has_vfs: (cfg.hw_present & 16) != 0,
         has_audio: (cfg.hw_present & 32) != 0,
         input_ring,
         intel,
@@ -2006,7 +1997,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     signal_daemon_ready();
 
+    let mut hotplug = corgos_gfx::intel_ext::HotplugRetry::default();
     loop {
+        // Run due work on timeout and during sustained IPC or input traffic.
+        let Some(timeout) = hotplug.wait_timeout(sys::clock_ns) else {
+            let was_ext = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
+            if !state.force_internal {
+                let _ = state.rescan_outputs(false);
+            }
+            let ext_on = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
+            hotplug.after_probe(sys::clock_ns(), was_ext || ext_on || state.force_internal);
+            continue;
+        };
         let mut wait_items = [EventWaitItem::default(); 3];
         let mut wait_count = 0usize;
         wait_items[wait_count] = EventWaitItem {
@@ -2041,7 +2043,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             idx
         });
 
-        if sys::event_wait(&mut wait_items[..wait_count], 0).is_err() {
+        if sys::event_wait(&mut wait_items[..wait_count], timeout).is_err() {
             continue;
         }
 
@@ -2067,29 +2069,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         state.composite_and_present();
                     }
                 }
-                if hpd_mask != 0 {
-                    // Debounce cable plug/unplug, USB-C PD Alt Mode negotiation, and DP-to-HDMI
-                    // dock bridge EDID bringup (bridges can take 1.0-2.5 s after HDMI insertion
-                    // before updating DPCD SINK_COUNT and answering I2C-over-AUX DDC).
-                    let was_ext = state
-                        .intel
-                        .as_ref()
-                        .is_some_and(|ig| ig.ext_active.is_some());
-                    sys::thread_sleep_ns(300_000_000);
-                    uprintln!("[gfxd] Hotplug interrupt mask={:#x}; rescanning outputs", hpd_mask);
-                    for attempt in 0..6u32 {
-                        let _ = state.rescan_outputs(false);
-                        let ext_on = state
-                            .intel
-                            .as_ref()
-                            .is_some_and(|ig| ig.ext_active.is_some());
-                        // Stop once external output is active, or once a previously active
-                        // external display disconnected back to the integrated panel.
-                        if ext_on || (was_ext && !ext_on) || state.force_internal || attempt == 5 {
-                            break;
-                        }
-                        sys::thread_sleep_ns(400_000_000);
-                    }
+                if hpd_mask != 0 && !state.force_internal {
+                    hotplug.arm(sys::clock_ns());
                 }
             }
         }
@@ -2102,16 +2083,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let mut moved = false;
                     let mut emergency_release = false;
                     while let Some(ev) = ring.pop() {
-                        if ev.kind == INPUT_KEY && ev.is_pressed() && ev.ctrl() && ev.alt() {
-                            if ev.code == KEY_DELETE {
-                                if state.display_acquired {
-                                    state.release_display();
-                                }
-                                emergency_sync_and_reboot(state.has_vfs);
-                            }
-                            if ev.code == KEY_BS {
-                                emergency_release = true;
-                            }
+                        if ev.kind == INPUT_KEY && ev.code == KEY_BS && ev.is_pressed()
+                            && ev.ctrl() && ev.alt()
+                        {
+                            emergency_release = true;
+                            continue;
                         }
                         // Global audio hotkeys in graphics mode: `Alt+-` (-5%), `Alt++` (+5%), `Alt+=` (mute).
                         if state.has_audio
@@ -2182,7 +2158,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         got_any = true;
                     }
                     if emergency_release && state.display_acquired {
-                        state.release_display();
+                        state.remove_surfaces(None, 0);
                     }
                     if moved && state.display_acquired {
                         if state.comp.hw_cursor {

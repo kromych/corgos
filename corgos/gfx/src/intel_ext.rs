@@ -2376,11 +2376,62 @@ pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     resume_internal_panel(mmio, saved_internal, delay_us);
 }
 
+/// Debounce HPD and retry slow dock EDID negotiation without sleeping on the IPC thread.
+#[derive(Default)]
+pub struct HotplugRetry {
+    next_ns: u64,
+    remaining: u8,
+}
+
+impl HotplugRetry {
+    pub fn arm(&mut self, now: u64) {
+        // Coalesce duplicate interrupts without postponing the next probe indefinitely.
+        if self.remaining == 0 {
+            self.next_ns = now.saturating_add(300_000_000);
+            self.remaining = 6;
+        }
+    }
+
+    /// None means probe now. Otherwise return the event_wait timeout, where zero
+    /// means wait indefinitely. Avoid a clock syscall when no hotplug is pending.
+    pub fn wait_timeout(&self, clock_ns: impl FnOnce() -> u64) -> Option<u64> {
+        if self.remaining == 0 {
+            return Some(0);
+        }
+        self.next_ns.checked_sub(clock_ns()).filter(|&ns| ns != 0)
+    }
+
+    pub fn after_probe(&mut self, now: u64, done: bool) {
+        self.remaining = if done { 0 } else { self.remaining.saturating_sub(1) };
+        self.next_ns = now.saturating_add(400_000_000);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::edid::build_test_edid;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn hotplug_debounce_and_retry_are_bounded() {
+        let mut retry = HotplugRetry::default();
+        assert_eq!(retry.wait_timeout(|| panic!("idle clock read")), Some(0));
+        retry.arm(0);
+        retry.arm(200_000_000);
+        assert_eq!(retry.wait_timeout(|| 200_000_000), Some(100_000_000));
+        for i in 0..6 {
+            let now = 300_000_000 + i * 400_000_000;
+            assert_eq!(retry.wait_timeout(|| now - 1), Some(1));
+            assert_eq!(retry.wait_timeout(|| now), None);
+            assert_eq!(retry.wait_timeout(|| now + 1), None);
+            retry.after_probe(now, false);
+        }
+        assert_eq!(retry.wait_timeout(|| u64::MAX), Some(0));
+        retry.arm(3_000_000_000);
+        retry.after_probe(3_300_000_000, true);
+        assert_eq!(retry.wait_timeout(|| 3_300_000_000), Some(0));
+    }
 
     struct MockExtHw {
         regs32: BTreeMap<usize, u32>,

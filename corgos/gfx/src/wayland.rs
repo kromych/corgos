@@ -352,6 +352,11 @@ impl Compositor {
         cursor_moved
     }
 
+    /// POLL_EVENT and REGISTER_WAKE carry the surface ID in word 0 (zero for legacy clients).
+    pub fn accepts_seat_request(&self, id: u32) -> bool {
+        id == 0 || self.surfaces.iter().any(|s| s.id == id)
+    }
+
     pub fn pop_seat_event(&mut self) -> Option<InputEvent> {
         self.seat_events.pop_front()
     }
@@ -451,6 +456,19 @@ mod tests {
     use super::*;
     use crate::blit::{rgb, rgba, PixelOrder, Rotation};
     use corgos_abi::input::MOUSE_BTN_LEFT;
+
+    #[test]
+    fn released_client_cannot_poll_or_register_wake_on_new_display() {
+        let geom = DisplayGeometry::new(160, 100, 160, Rotation::Deg0, PixelOrder::Bgrx);
+        let mut comp = Compositor::new(geom, true);
+        let old = comp.create_surface(0, 0, 160, 100, 0).unwrap();
+        assert!(comp.accepts_seat_request(old));
+        assert!(comp.destroy_surface(old));
+        let new = comp.create_surface(0, 0, 160, 100, 0).unwrap();
+        assert!(!comp.accepts_seat_request(old));
+        assert!(comp.accepts_seat_request(new));
+        assert!(comp.accepts_seat_request(0));
+    }
 
     #[test]
     fn test_compositor_stacking_alpha_and_clipboard() {

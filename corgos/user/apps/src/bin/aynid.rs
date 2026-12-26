@@ -992,13 +992,19 @@ fn poll_host_input(h: &mut HostState) {
     // 1. Drain Wayland `wl_seat` events from `gfxd`.
     if h.surface.is_some() {
         for _ in 0..32 {
-            let req = IpcMsg {
+            let Some(surface) = h.surface.as_ref() else { break };
+            let mut req = IpcMsg {
                 tag: WL_OP_POLL_EVENT,
                 ..IpcMsg::default()
             };
+            req.words[0] = surface.id as u64;
             let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
                 break;
             };
+            if (rep.words[0] as i64) < 0 {
+                h.should_quit = true;
+                return;
+            }
             if rep.words[0] == 0 {
                 break;
             }

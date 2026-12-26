@@ -73,6 +73,9 @@ pub const SLOT_AUX_IRQ: CapId = 39;
 pub const SLOT_FB_MMIO: CapId = 40;
 /// Notification capability signaling console USB HID keyboard input (`xhcid` -> `seriald`).
 pub const SLOT_CON_INPUT_NOTIF: CapId = 41;
+pub const CON_INPUT_KEYS: u64 = 1;
+/// Deliver Ctrl+Alt+Delete even when the input rings are full or the compositor is busy.
+pub const CON_INPUT_REBOOT: u64 = 2;
 /// Audio playback & mixer IPC endpoint (`audiod`).
 pub const SLOT_AUDIO_EP: CapId = 42;
 /// Additional hardware MMIO and IRQ slots for multi-NIC VirtIO-Net (`eth2`, `eth3` in `netd`).
@@ -90,8 +93,8 @@ pub const SLOT_EC_DATA_IO: CapId = 50;
 pub const SLOT_EC_CMD_IO: CapId = 51;
 
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
-/// platform reset via `SYS_SHUTDOWN(2)`. Invoked by `seriald`, `xhcid`, and `gfxd` on
-/// `Ctrl+Alt+Delete` so the machine can sync and reboot even if `desktop` or `posixd` is hung.
+/// platform reset via `SYS_SHUTDOWN(2)`. Only `seriald` handles Ctrl+Alt+Delete since
+/// `vfsd` can itself be waiting for a response from `xhcid` or `gfxd`.
 pub fn emergency_sync_and_reboot(has_vfs: bool) -> ! {
     let _ = libcorgo::sys::fb_console_set_suspended(corgos_abi::cap::CAP_PERF_READER, false);
     libcorgo::uprintln!("[ctrl+alt+del] Syncing filesystems and rebooting...");
