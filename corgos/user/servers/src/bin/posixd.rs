@@ -42,6 +42,15 @@ use corgos_servers::{
 };
 use libcorgo::{sys, uprintln};
 
+fn abort_fork(st: &mut PosixState, pid: u32, child_pid: u32) {
+    if st.procs.get(&child_pid).is_some_and(|p| {
+        p.ppid == pid && !p.exited && p.aspace_cap.is_none()
+    }) {
+        st.cleanup_proc_resources(child_pid, false);
+        st.procs.remove(&child_pid);
+    }
+}
+
 fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> Option<(IpcMsg, bool, bool)> {
     let mut reply = IpcMsg::default();
     let mut deferred = false;
@@ -231,7 +240,11 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             reply.words[1] = pick_user_cpu(child_pid, st.cpu_count) as u64;
             reply.caps[0] = badged;
             reply.cap_count = 1;
-            let _ = sys::ipc_reply(reply_cap, &reply);
+            // If endpoint delivery fails, the caller never learns the child
+            // PID and cannot issue ForkAbort to release the inherited FDs.
+            if sys::ipc_reply(reply_cap, &reply).is_err() {
+                abort_fork(st, pid, child_pid);
+            }
             let _ = sys::cap_delete(badged);
             return Some((reply, true, false));
         }
@@ -275,15 +288,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             return Some((reply, false, true));
         }
         x if x == PosixOp::ForkAbort as u64 => {
-            let child_pid = msg.words[0] as u32;
-            if st
-                .procs
-                .get(&child_pid)
-                .is_some_and(|p| p.ppid == pid && !p.exited)
-            {
-                st.cleanup_proc_resources(child_pid, false);
-                st.procs.remove(&child_pid);
-            }
+            abort_fork(st, pid, msg.words[0] as u32);
             reply.words[0] = 0;
         }
         x if x == PosixOp::ExecVe as u64 => {

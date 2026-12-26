@@ -921,6 +921,16 @@ pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
     }
 }
 
+/// Drop the IPC window before cloning an address space with a raw fork.
+/// Otherwise a later copy-on-write can separate the caller's mapping from
+/// the frame the server receives. Normal POSIX fork does this internally.
+pub fn discard_fork_scratch() {
+    if let Some(s) = SHM.lock().take() {
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64);
+        let _ = sys::cap_delete(s.cap);
+    }
+}
+
 /// Fork the calling process via `posixd` and `SYS_THREAD_FORK`:
 /// 1. Registers a child PID and cloned FD table in `posixd`, receiving a badged endpoint cap.
 /// 2. Tears down the local `SHM` mapping so parent and child do not share a scratch buffer.
@@ -939,14 +949,7 @@ pub fn fork() -> i32 {
     let target_cpu = rep.words[1] as u32;
     let child_ep = rep.caps[0];
 
-    // Unmap the local SHM cache before forking so the child allocates its own buffer.
-    {
-        let mut g = SHM.lock();
-        if let Some(s) = g.take() {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64);
-            let _ = sys::cap_delete(s.cap);
-        }
-    }
+    discard_fork_scratch();
 
     // Clone address space, CSpace, and trap frame, replacing `CAP_POSIX_ENDPOINT` with `child_ep` in the child,
     // and receiving a parent-side child `AddressSpace` capability so `posixd` can enforce `kill()`.

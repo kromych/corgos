@@ -533,14 +533,24 @@ fn test_ipc_reclamation() {
         posix::exit(0);
     }
 
+    let (read, write) = posix::pipe().expect("fork rollback pipe");
     let mut slots = alloc::vec::Vec::new();
     while let Ok(id) = sys::cap_derive(ep, CapRights::SEND, 0) {
         slots.push(id);
     }
     assert!(matches!(sys::ipc_recv(ep), Err(SysError::Revoked | SysError::OutOfMemory)));
+    // The full capability table cannot accept the child endpoint. The
+    // provisional fork must release its copy of the pipe writer.
+    let fork_result = posix::fork();
     for id in slots {
         sys::cap_delete(id).unwrap();
     }
+    assert_eq!(fork_result, -ENOMEM);
+    assert_eq!(posix::close(write), 0);
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::close(read), 0);
     let (_, reply) = sys::ipc_recv(ep).unwrap();
     // A failed transfer after consuming the reply must still release the caller.
     let invalid = IpcMsg { cap_count: 1, ..empty };
@@ -550,6 +560,7 @@ fn test_ipc_reclamation() {
     assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
     // A server exits with a request still in its endpoint, then another
     // call races an already-dead server. Neither may survive to the restart.
+    posix::discard_fork_scratch();
     let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
     if tid == 0 {
         let mut items = [corgos_abi::ipc::EventWaitItem { cap: ep, ..Default::default() }];
@@ -569,6 +580,7 @@ fn test_ipc_reclamation() {
     // An accepted request can block on another daemon. Interrupt on the
     // dependency's badge and reject the eventual reply without losing events.
     let proceed = sys::cap_create(CapKind::Notification, 0, 0, 0).unwrap();
+    posix::discard_fork_scratch();
     let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
     if tid == 0 {
         let (_, reply) = sys::ipc_recv(ep).unwrap();
