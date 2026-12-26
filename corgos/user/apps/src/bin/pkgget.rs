@@ -28,7 +28,8 @@ use corgos_abi::posix::*;
 use corgos_net::http::{
     http_get_stream_with_options, HttpConnector, HttpError, HttpStream,
 };
-use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
+use corgos_apps::load_system_trust_store;
+use corgos_net::pki::{TlsVerifyMode, TrustStore};
 use corgos_net::tls;
 use corgos_pkg::archive::{extract_deb_to_jail, extract_rpm_to_jail, extract_tar_stream};
 use corgos_pkg::debian::{DebIndex, DEBIAN_BOOKWORM_MIRROR, TOOLCHAIN_SEED_PACKAGES};
@@ -183,56 +184,50 @@ fn current_unix_secs() -> u64 {
     sys::clock_realtime_ns() / 1_000_000_000
 }
 
-#[derive(Clone, Default)]
 struct TlsClientOpts {
     verify_mode: TlsVerifyMode,
-    extra_ca: Option<String>,
-    extra_crl: Option<String>,
+    store: TrustStore,
 }
 
-fn load_system_trust_store(opts: &TlsClientOpts) -> TrustStore {
-    let mut store = TrustStore::with_mozilla_roots();
-    for path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/ssl/local-roots.pem",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-    ] {
-        if let Ok(st) = posix::lstat(path) {
-            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
-                if let Ok(pem) = posix::read_file_to_string(path) {
-                    let _ = store.add_pem_bundle(&pem);
+/// Read every explicit bundle before starting a download or changing the destination.
+/// All downloads and retries in this invocation use the same validated trust store.
+fn tls_options(args: &[String]) -> Result<TlsClientOpts, String> {
+    let mut verify_mode = TlsVerifyMode::Strict;
+    let mut store = match args[1].as_str() {
+        "--fetch" | "--deb-profile" | "--deb-pkgs" | "--rpm-url" => load_system_trust_store(),
+        _ => TrustStore::default(),
+    };
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        match arg.as_str() {
+            "-k" | "--insecure" => verify_mode = TlsVerifyMode::InsecureNoVerify,
+            "--ca" | "--crl" => {
+                let path = args.get(i + 1)
+                    .filter(|p| !p.trim().is_empty() && !p.starts_with('-'))
+                    .ok_or_else(|| format!("{arg} requires a PEM file path"))?;
+                let bytes = posix::read_file_bytes(path)
+                    .map_err(|e| format!("cannot read {arg} file {path} (error {e})"))?;
+                let pem = core::str::from_utf8(&bytes)
+                    .map_err(|_| format!("{arg} file {path} is not UTF-8 PEM text"))?;
+                let added = if arg == "--ca" {
+                    store.add_pem_bundle(pem)
+                } else {
+                    store.add_crl_pem_bundle(pem)
+                };
+                // The general bundle loader skips malformed blocks. Explicit bundles
+                // must supply at least one entry and cannot silently lose any blocks.
+                if added == 0 || added != pem.matches("-----BEGIN ").count()
+                    || added != pem.matches("-----END ").count()
+                {
+                    return Err(format!("empty or invalid {arg} PEM bundle {path}"));
                 }
             }
+            _ => {}
         }
     }
-    for path in [
-        "/etc/ssl/crl.pem",
-        "/etc/ssl/crls.pem",
-        "/etc/pki/tls/crl.pem",
-    ] {
-        if let Ok(st) = posix::lstat(path) {
-            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
-                if let Ok(pem) = posix::read_file_to_string(path) {
-                    let _ = store.add_crl_pem_bundle(&pem);
-                }
-            }
-        }
-    }
-    if let Some(ref ca_path) = opts.extra_ca {
-        if let Ok(pem) = posix::read_file_to_string(ca_path) {
-            let _ = store.add_pem_bundle(&pem);
-        }
-    }
-    if let Some(ref crl_path) = opts.extra_crl {
-        if let Ok(pem) = posix::read_file_to_string(crl_path) {
-            let _ = store.add_crl_pem_bundle(&pem);
-        }
-    }
-    store
+    Ok(TlsClientOpts { verify_mode, store })
 }
 
 fn download_to_vec(url: &str, tls_opts: &TlsClientOpts) -> Result<Vec<u8>, HttpError> {
-    let store = load_system_trust_store(tls_opts);
     let mut last_err = HttpError::IoError;
     for attempt in 1..=5u32 {
         let mut conn = PosixConnector;
@@ -241,7 +236,7 @@ fn download_to_vec(url: &str, tls_opts: &TlsClientOpts) -> Result<Vec<u8>, HttpE
             &mut conn,
             url,
             current_unix_secs(),
-            Some(&store),
+            Some(&tls_opts.store),
             tls_opts.verify_mode,
             0,
             &[],
@@ -380,13 +375,12 @@ fn download_to_file(url: &str, dst_path: &str, tls_opts: &TlsClientOpts) -> Resu
         });
         state.borrow_mut().wbuf.clear();
 
-        let store = load_system_trust_store(tls_opts);
         let mut conn = PosixConnector;
         let res = http_get_stream_with_options(
             &mut conn,
             url,
             current_unix_secs(),
-            Some(&store),
+            Some(&tls_opts.store),
             tls_opts.verify_mode,
             resume_from,
             &[],
@@ -795,7 +789,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut jail_root = String::from("/linux");
     let mut mirror = String::from(DEBIAN_BOOKWORM_MIRROR);
-    let mut tls_opts = TlsClientOpts::default();
+    let tls_opts = tls_options(&args).unwrap_or_else(|error| {
+        pprintln!("[pkgget] {error}");
+        posix::exit(1);
+    });
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--jail" && i + 1 < args.len() {
@@ -804,15 +801,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else if args[i] == "--mirror" && i + 1 < args.len() {
             mirror = args[i + 1].clone();
             i += 2;
-        } else if args[i] == "--ca" && i + 1 < args.len() {
-            tls_opts.extra_ca = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--crl" && i + 1 < args.len() {
-            tls_opts.extra_crl = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "-k" || args[i] == "--insecure" {
-            tls_opts.verify_mode = TlsVerifyMode::InsecureNoVerify;
-            i += 1;
         } else {
             i += 1;
         }

@@ -24,7 +24,8 @@ use corgos_net::ddns::{
 };
 use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
 use corgos_net::mdns::canonical_mdns_fqdn;
-use corgos_net::pki::{is_ca_bundle_mode_safe, TlsVerifyMode, TrustStore};
+use corgos_apps::load_system_trust_store;
+use corgos_net::pki::TlsVerifyMode;
 use corgos_net::stack::parse_ipv4_literal;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -190,37 +191,6 @@ fn run_rfc2136(
             1
         }
     }
-}
-
-fn load_system_trust_store() -> TrustStore {
-    let mut store = TrustStore::with_mozilla_roots();
-    for path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/ssl/local-roots.pem",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-    ] {
-        if let Ok(st) = posix::lstat(path) {
-            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
-                if let Ok(pem) = posix::read_file_to_string(path) {
-                    let _ = store.add_pem_bundle(&pem);
-                }
-            }
-        }
-    }
-    for path in [
-        "/etc/ssl/crl.pem",
-        "/etc/ssl/crls.pem",
-        "/etc/pki/tls/crl.pem",
-    ] {
-        if let Ok(st) = posix::lstat(path) {
-            if is_ca_bundle_mode_safe(st.st_mode, st.st_uid) {
-                if let Ok(pem) = posix::read_file_to_string(path) {
-                    let _ = store.add_crl_pem_bundle(&pem);
-                }
-            }
-        }
-    }
-    store
 }
 
 fn run_http_update(

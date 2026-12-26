@@ -1309,7 +1309,11 @@ pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, i32> {
     let mut buf = vec![0u8; 32768];
     loop {
         let n = read(fd, &mut buf);
-        if n <= 0 {
+        if n < 0 {
+            close(fd);
+            return Err(n as i32);
+        }
+        if n == 0 {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);

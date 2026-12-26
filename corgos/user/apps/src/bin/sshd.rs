@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
-    AF_INET, EAGAIN, IPPROTO_TCP, O_CREAT, O_TRUNC, O_WRONLY, POLLHUP, POLLIN, POLLOUT, PollFd,
+    AF_INET, EADDRINUSE, EAGAIN, IPPROTO_TCP, O_CREAT, O_TRUNC, O_WRONLY, POLLHUP, POLLIN, POLLOUT, PollFd,
     SOCK_STREAM,
 };
 use corgos_elf_posix::auth::{find_user_by_name, parse_passwd, PasswdEntry};
@@ -706,16 +706,6 @@ fn pidfile_path(port: u16) -> String {
     }
 }
 
-fn check_existing_instance(pid_path: &str, my_pid: u32) -> Option<u32> {
-    let text = posix::read_file_to_string(pid_path).ok()?;
-    let pid = text.trim().parse::<u32>().ok()?;
-    if pid > 1 && pid != my_pid && posix::kill(pid, 0) == 0 {
-        Some(pid)
-    } else {
-        None
-    }
-}
-
 fn write_pidfile(pid_path: &str, pid: u32) {
     let _ = posix::mkdir("/var", 0o755);
     let _ = posix::mkdir("/var/run", 0o755);
@@ -763,23 +753,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(126);
     }
 
-    let my_pid = posix::getpid();
-    let pid_path = pidfile_path(port);
-    if let Some(existing_pid) = check_existing_instance(&pid_path, my_pid) {
-        if daemon {
-            libcorgo::uprintln!(
-                "[sshd] already running on port {port} (pid {existing_pid})"
-            );
-        } else {
-            pprintln!("[sshd] already running on port {port} (pid {existing_pid})");
-        }
-        posix::exit(2);
-    }
-
-    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-
-    let (_cfg, auth_keys) = load_server_config();
-
+    // Only a successful bind establishes ownership. PID files can outlive a process.
     let lfd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if lfd < 0 {
         if daemon {
@@ -789,17 +763,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         posix::exit(1);
     }
-    if posix::bind(lfd, 0, port) != 0 {
-        if daemon {
-            libcorgo::uprintln!(
-                "[sshd] bind(0.0.0.0:{port}) failed: port already in use"
-            );
+    let bind_result = posix::bind(lfd, 0, port);
+    if bind_result != 0 {
+        let reason = if bind_result == -EADDRINUSE {
+            "port already in use"
         } else {
-            pprintln!("[sshd] bind(0.0.0.0:{port}) failed: port already in use");
+            "socket error"
+        };
+        if daemon {
+            libcorgo::uprintln!("[sshd] bind(0.0.0.0:{port}) failed: {reason} ({bind_result})");
+        } else {
+            pprintln!("[sshd] bind(0.0.0.0:{port}) failed: {reason} ({bind_result})");
         }
         posix::close(lfd);
         posix::exit(2);
     }
+    tls::mix_entropy(&sys::clock_ns().to_le_bytes());
+    let (_cfg, auth_keys) = load_server_config();
     if posix::listen(lfd, 32) != 0 {
         if daemon {
             libcorgo::uprintln!("[sshd] listen() failed");
@@ -809,6 +789,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::close(lfd);
         posix::exit(3);
     }
+    let my_pid = posix::getpid();
+    let pid_path = pidfile_path(port);
     write_pidfile(&pid_path, my_pid);
     if daemon {
         libcorgo::uprintln!(

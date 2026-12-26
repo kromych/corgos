@@ -7,7 +7,7 @@ SYNOPSIS
     pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--ca PEM] [--crl PEM] [-k|--insecure] [--untar FILE -C DIR]
 
 DESCRIPTION
-    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and /etc/ssl/crl.pem revocation lists, rejecting untrusted, expired, mismatched, or revoked certificates unless -k/--insecure is passed.
+    Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and /etc/ssl/crl.pem revocation lists, rejecting untrusted, expired, mismatched, or revoked certificates unless -k/--insecure is passed. Missing, unreadable, empty or invalid --ca and --crl files stop the command before it downloads or writes files.
 
 OPTIONS
     --fetch URL -o OUT
