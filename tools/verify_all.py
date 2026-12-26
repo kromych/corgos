@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -194,6 +195,9 @@ reboot"""
     reports = [line for line in history.splitlines() if "[previous] reason=reboot uptime_ms=" in line]
     if len(reports) != 2 or "source=uefi" not in reports[0] or "source=disk" not in reports[1]:
         raise SystemExit(f"[FAIL] Unexpected previous-boot records: {reports}")
+    build = re.search(r"CorgOS \([^)]+\) v([\w.\-]+), git (\w+)", history)
+    if not build or any(f"version={build[1]} git={build[2]}" not in line for line in reports):
+        raise SystemExit(f"[FAIL] Missing or incorrect previous build: {reports}")
     for marker in ("memory total_bytes=", "interrupts irq=", "io devices=", "network rx_packets="):
         if history.count("[previous] " + marker) != 2:
             raise SystemExit(f"[FAIL] Missing or repeated previous-boot counters: {marker}")

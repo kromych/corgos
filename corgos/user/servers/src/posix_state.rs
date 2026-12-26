@@ -1980,15 +1980,19 @@ impl PosixState {
         net_req.cap_count = 1;
         let net = crate::ipc_call_resilient(SLOT_NET_EP, &net_req).ok();
 
-        if !nosync {
-            if let Some(stats) = self.pending_shutdown.as_mut().and_then(|ps| ps.snapshot.take()) {
-                self.finish_boot_stats(stats, net);
-            } else {
-                let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
-            }
-        }
+        let synced = if nosync {
+            false
+        } else if let Some(stats) = self.pending_shutdown.as_mut().and_then(|ps| ps.snapshot.take()) {
+            self.finish_boot_stats(stats, net)
+        } else {
+            self.vfs_call(PosixOp::Sync, "/", 0, 0).is_ok_and(|r| r.words[0] == 0)
+        };
         let act = if mode == 0 { "poweroff" } else { "reboot" };
-        libcorgo::uprintln!("[posixd] Orderly {act} complete");
+        if synced {
+            libcorgo::uprintln!("[posixd] Orderly {act} complete");
+        } else {
+            libcorgo::uprintln!("[posixd] Proceeding with {act} without confirmed sync");
+        }
         sys::shutdown(mode);
     }
 

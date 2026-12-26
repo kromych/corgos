@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import shutil
 import struct
 import subprocess
@@ -160,10 +161,10 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
     # a real command after a guest write on the emulated bus.
     commands = trace.read_bytes().lower()
     if backend == "ahci":
-        write = commands.find(b"cmd 0x35")
+        write = commands.rfind(b"cmd 0x35")
         flush = max(commands.rfind(b"cmd 0xe7"), commands.rfind(b"cmd 0xea"))
     else:
-        write = commands.find(b"pci_nvme_write")
+        write = commands.rfind(b"pci_nvme_write")
         flush = commands.rfind(b"pci_nvme_flush_ns")
     if write < 0 or flush <= write:
         raise SystemExit(f"[storage] FAIL: {case} no cache flush after write")
@@ -173,6 +174,21 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
             or MARKER + b"\n" not in written):
         sys.stderr.write(log)
         raise SystemExit(f"[storage] FAIL: {case} wrong root or write missing (exit {proc.returncode})")
+
+    # Re-open the disk with a cold block cache and the same UEFI boot counter. The first
+    # line in rc.sh only powers down if /probe can actually be read back.
+    if mode == "pinned":
+        later = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=45).stdout.decode(errors="replace")
+        build = re.search(r"CorgOS \([^)]+\) v([\w.\-]+), git (\w+)", log)
+        if (not build or f"version={build[1]} git={build[2]}" not in later
+                or "[previous] reason=poweroff_requested" not in later
+                or not re.search(r"\[e2fsck\] status=(clean|warnings) errors=0 ", later)
+                or MARKER.decode() not in later.splitlines() or "[DISK16" in later
+                or "System is going down for poweroff" not in later
+                or outside_root(disk, offset, len(root)) != before):
+            sys.stderr.write(later)
+            raise SystemExit(f"[storage] FAIL: {case} integrity check on remount")
     print(f"[storage] PASS: {case} persisted a write and preserved every other sector.", flush=True)
 
 
@@ -185,7 +201,7 @@ def main() -> None:
         work = Path(tmp)
         esp, ovmf, image = run.assemble_images(
             "x86_64", True, False, output_dir=work, console_log=True, disk_mib=64,
-            rc_cmd="cat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nstresstest --disk16 768\nsync\npoweroff",
+            rc_cmd="cat /probe && poweroff && sleep 10\ncat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nstresstest --disk16 768\nsync\npoweroff",
         )
         root = image.read_bytes()
         if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):

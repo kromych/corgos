@@ -114,9 +114,26 @@ fn phase1_process_churn_and_reclamation() -> usize {
     total_spawned
 }
 
+fn reap_disk_workers(pids: Vec<i32>, test: &str) {
+    // Reap the entire batch before reporting the first failure. A signal or
+    // core dump sets the low byte even when the exit code byte is zero.
+    let mut failed = None;
+    for pid in pids {
+        let result = posix::waitpid(pid, 0);
+        if result != Ok((pid as u32, 0)) && failed.is_none() {
+            failed = Some((pid, result));
+        }
+    }
+    if let Some((pid, result)) = failed {
+        let (wpid, st) = result.expect("disk worker waitpid");
+        assert_eq!(wpid, pid as u32, "{test} waitpid");
+        assert_eq!(st, 0, "{test} worker pid={pid} failed status={st:#x}");
+    }
+}
+
 fn phase2_concurrent_file_io() -> usize {
     let dir = "/stress_io";
-    let _ = posix::mkdir(dir, 0o755);
+    assert_eq!(posix::mkdir(dir, 0o700), 0, "stress mkdir {dir}");
 
     let mut pids: Vec<i32> = Vec::new();
     let workers = 4u32;
@@ -128,7 +145,7 @@ fn phase2_concurrent_file_io() -> usize {
         if pid == 0 {
             for f in 0..files_per_worker {
                 let path = format!("{dir}/w{w}_f{f}.dat");
-                let fd = posix::open(&path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+                let fd = posix::open(&path, O_CREAT | O_RDWR | O_EXCL, 0o600);
                 assert!(fd >= 0, "stress open {path} failed: {fd}");
                 let mut payload = [0u8; 1536];
                 for (i, slot) in payload.iter_mut().enumerate() {
@@ -152,10 +169,7 @@ fn phase2_concurrent_file_io() -> usize {
         pids.push(pid);
     }
 
-    for pid in pids {
-        let (_, st) = posix::waitpid(pid, 0).expect("file stress waitpid");
-        assert_eq!((st >> 8) & 0xFF, 0, "file worker failed");
-    }
+    reap_disk_workers(pids, "file stress");
 
     let ents = posix::getdents(dir).expect("stress getdents");
     let mut found = 0usize;
@@ -912,8 +926,9 @@ fn fork_retry_eagain() -> i32 {
 }
 
 fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, u64, u64) {
-    let _ = posix::mkdir(dir, 0o755);
-    let total_bytes = size_kib * 1024;
+    let total_bytes = size_kib.checked_mul(1024).expect("disk16 size overflow");
+    assert!(total_bytes > 0, "disk16 needs a nonempty workload");
+    assert_eq!(posix::mkdir(dir, 0o700), 0, "disk16 mkdir {dir}");
     let chunk_sz = 262_144usize;
     let mut buf = vec![0u8; chunk_sz];
 
@@ -921,7 +936,7 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
     let mut expected_r_hash = vec![0u32; workers_per_dir];
     for (i, slot) in expected_r_hash.iter_mut().enumerate().take(workers_per_dir) {
         let path = format!("{dir}/r{i:02}.bin");
-        let fd = posix::open(&path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        let fd = posix::open(&path, O_CREAT | O_RDWR | O_EXCL, 0o600);
         assert!(fd >= 0, "disk duplex seed open {path} failed: {fd}");
         let mut h = 2166136261u32;
         let mut off = 0usize;
@@ -939,10 +954,10 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
             off += take;
             blk += 1;
         }
-        posix::close(fd);
+        assert_eq!(posix::close(fd), 0, "disk16 seed close {path}");
         *slot = h;
     }
-    posix::sync();
+    assert_eq!(posix::sync(), 0, "disk16 seed sync");
 
     let t0 = sys::clock_ns();
     let mut pids = Vec::with_capacity(workers_per_dir * 2);
@@ -953,7 +968,7 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
         assert!(pid >= 0, "disk16 writer fork {i} failed: {pid}");
         if pid == 0 {
             let path = format!("{dir}/w{i:02}.bin");
-            let fd = posix::open(&path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            let fd = posix::open(&path, O_CREAT | O_RDWR | O_EXCL, 0o600);
             if fd < 0 {
                 posix::exit(10);
             }
@@ -990,7 +1005,9 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
                 h_got = update_fnv(h_got, &wbuf[..n as usize]);
                 roff += n as usize;
             }
-            posix::close(fd);
+            if posix::close(fd) != 0 {
+                posix::exit(15);
+            }
             if h_got != h_exp {
                 posix::exit(14);
             }
@@ -1029,26 +1046,27 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
                     posix::exit(23);
                 }
             }
-            posix::close(fd);
+            if posix::close(fd) != 0 {
+                posix::exit(24);
+            }
             posix::exit(0);
         }
         pids.push(pid);
     }
 
-    for pid in pids {
-        let (_, st) = posix::waitpid(pid, 0).expect("disk16 waitpid");
-        assert_eq!((st >> 8) & 0xFF, 0, "disk16 worker pid={pid} failed status={st:#x}");
-    }
-    posix::sync();
+    reap_disk_workers(pids, "disk16");
+    assert_eq!(posix::sync(), 0, "disk16 workload sync");
     let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
 
     // Clean up files and directory.
     for i in 0..workers_per_dir {
-        let _ = posix::unlink(&format!("{dir}/w{i:02}.bin"));
-        let _ = posix::unlink(&format!("{dir}/r{i:02}.bin"));
+        for kind in ['w', 'r'] {
+            let path = format!("{dir}/{kind}{i:02}.bin");
+            assert_eq!(posix::unlink(&path), 0, "disk16 unlink {path}");
+        }
     }
-    let _ = posix::rmdir(dir);
-    posix::sync();
+    assert_eq!(posix::rmdir(dir), 0, "disk16 rmdir {dir}");
+    assert_eq!(posix::sync(), 0, "disk16 cleanup sync");
 
     let wr_bytes = (workers_per_dir * total_bytes) as u64;
     // Writers also read back 1 pass, and readers read 2 passes -> 3 * workers * total_bytes read.
@@ -1305,7 +1323,7 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
     // Signal background throughput coordinators to finish their current round and reap them.
     posix::close(stop_w);
     let (_, dst) = posix::waitpid(disk_coord, 0).expect("combo wait disk_coord");
-    assert_eq!((dst >> 8) & 0xFF, 0, "combo disk_coord failed status={dst:#x}");
+    assert_eq!(dst, 0, "combo disk_coord failed status={dst:#x}");
     let (_, nst) = posix::waitpid(net_coord, 0).expect("combo wait net_coord");
     assert_eq!((nst >> 8) & 0xFF, 0, "combo net_coord failed status={nst:#x}");
 

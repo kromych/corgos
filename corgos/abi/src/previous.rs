@@ -68,6 +68,7 @@ pub enum BootReason {
     FatalDaemon,
     RestartStorm,
     AutoReboot,
+    SyncFailed,
 }
 
 impl BootReason {
@@ -85,6 +86,7 @@ impl BootReason {
             9 => "fatal_daemon_exit",
             10 => "daemon_restart_storm",
             11 => "auto_reboot",
+            12 => "shutdown_sync_failed",
             _ => return None,
         })
     }

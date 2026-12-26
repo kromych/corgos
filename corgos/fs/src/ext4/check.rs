@@ -26,6 +26,7 @@ pub struct Report {
     pub reads: u32,
     pub complete: bool,
     pub details: String,
+    permission_errors: u32,
     omitted: u32,
     deadline: Option<(fn() -> u64, u64)>,
 }
@@ -34,6 +35,11 @@ impl Report {
     fn error(&mut self, message: fmt::Arguments<'_>) {
         self.errors = self.errors.saturating_add(1);
         self.log("error", message);
+    }
+
+    fn permission_error(&mut self, message: fmt::Arguments<'_>) {
+        self.permission_errors = self.permission_errors.saturating_add(1);
+        self.error(message);
     }
 
     fn warn(&mut self, message: fmt::Arguments<'_>) {
@@ -324,6 +330,19 @@ impl Tree {
     }
 }
 
+impl<D: BlockDevice> ExtFs<crate::CachedBlockDev<D>> {
+    /// Before exposing the root, fence writes on corrupt or unreadable
+    /// metadata even if the scan later exceeded its budget. Permission
+    /// findings alone must leave the administrator able to correct them.
+    pub fn check_and_protect_root(&self, deadline: Option<(fn() -> u64, u64)>) -> Report {
+        let report = self.check_root_until(deadline);
+        if report.errors > report.permission_errors {
+            self.device().make_read_only();
+        }
+        report
+    }
+}
+
 impl<D: BlockDevice> ExtFs<D> {
     /// Audit an idle CorgOS root without writing to it. Budget expiry and
     /// unsupported layouts are explicitly incomplete, never reported clean.
@@ -435,6 +454,48 @@ mod tests {
     }
 
     #[test]
+    fn mount_fences_invalid_indirect_references_but_keeps_diagnostics_readable() {
+        let mut disk = root();
+        let rc = disk.resolve_path("/etc/rc.sh").unwrap();
+        let occupied = disk.read_inode(rc).unwrap().direct(0);
+        let ino = disk.create_file("/broken", 0o644).unwrap();
+        disk.write_file("/broken", DIRECT_LIMIT * BLOCK_SIZE, b"tail")
+            .unwrap();
+        let table = disk.read_inode(ino).unwrap().indirect();
+        let mut raw = [0; BLOCK_SIZE];
+        w32(&mut raw, 0, occupied);
+        w32(&mut raw, 4, u32::MAX);
+        disk.dev.write_block(table, &raw).unwrap();
+
+        let mut fs = ExtFs::mount(crate::CachedBlockDev::new(disk.into_device(), 16)).unwrap();
+        let report = fs.check_and_protect_root(None);
+        assert!(report.details.contains("duplicate block"), "{report}");
+        assert!(report.details.contains("out of range"), "{report}");
+        assert!(fs.device().is_read_only());
+        assert_eq!(fs.truncate_file("/broken"), Err(-EROFS));
+        assert_eq!(fs.create_file("/new", 0o600), Err(-EROFS));
+        assert_eq!(fs.write_file("/etc/rc.sh", 0, b"x"), Err(-EROFS));
+        assert!(fs.resolve_path("/bin/sh").is_ok());
+        assert_eq!(fs.read_file("/etc/rc.sh", 0, 32).unwrap(), b"echo ready\n");
+        assert!(!fs.device().needs_device_flush());
+    }
+
+    #[test]
+    fn budget_and_permission_findings_do_not_fence_root() {
+        let mut disk = root();
+        disk.chmod("/etc/rc.sh", 0o666).unwrap();
+        let mut fs = ExtFs::mount(crate::CachedBlockDev::new(disk.into_device(), 16)).unwrap();
+        let limited = fs.check_and_protect_root(Some((|| 7, 7)));
+        assert_eq!(limited.status(), "incomplete");
+        assert!(!fs.device().is_read_only());
+        let report = fs.check_and_protect_root(None);
+        assert_eq!(report.status(), "errors", "{report}");
+        assert!(!fs.device().is_read_only());
+        fs.chmod("/etc/rc.sh", 0o644).unwrap();
+        assert_eq!(fs.check_root().status(), "clean");
+    }
+
+    #[test]
     fn freshly_provisioned_root_and_data_volume_use_distinct_policies() {
         let fs = fixture();
         assert_eq!(fs.check_volume().status(), "clean");
@@ -498,14 +559,14 @@ mod tests {
         assert_eq!(fs.check_root().paths, 0);
     }
 
-    struct FaultDisk {
+    struct FaultDisk<'a> {
         disk: TestDev,
-        reads: Cell<u32>,
-        fail: Cell<u32>,
+        reads: &'a Cell<u32>,
+        fail: &'a Cell<u32>,
         errno: i32,
     }
 
-    impl BlockDevice for FaultDisk {
+    impl BlockDevice for FaultDisk<'_> {
         fn block_count(&self) -> u64 {
             self.disk.block_count()
         }
@@ -524,14 +585,35 @@ mod tests {
     }
 
     #[test]
+    fn metadata_io_failure_fences_root_even_if_the_next_scan_succeeds() {
+        let reads = Cell::new(0);
+        let fail = Cell::new(0);
+        let disk = FaultDisk {
+            disk: root().into_device(),
+            reads: &reads,
+            fail: &fail,
+            errno: EIO,
+        };
+        let fs = ExtFs::mount(crate::CachedBlockDev::new(disk, 16)).unwrap();
+        fail.set(reads.get() + 1);
+        let report = fs.check_and_protect_root(None);
+        assert_eq!(report.status(), "incomplete");
+        assert!(report.details.contains("read failed"), "{report}");
+        assert_eq!(fs.check_and_protect_root(None).status(), "clean");
+        assert!(fs.device().is_read_only());
+    }
+
+    #[test]
     fn chaos_each_metadata_read_can_fail_and_retry_cleanly() {
         let mut fs = root();
         fs.write_file("/bin/sh", DOUBLE_IND_LIMIT * BLOCK_SIZE, b"tail")
             .unwrap();
+        let reads = Cell::new(0);
+        let fail_at = Cell::new(0);
         let mut audit = ExtFs::mount(FaultDisk {
             disk: fs.into_device(),
-            reads: Cell::new(0),
-            fail: Cell::new(0),
+            reads: &reads,
+            fail: &fail_at,
             errno: EIO,
         })
         .unwrap();
@@ -541,8 +623,8 @@ mod tests {
         for errno in [EIO, ETIMEDOUT, ENOMEM, EOPNOTSUPP] {
             audit.dev.errno = errno;
             for fail in 1..=clean.reads {
-                audit.dev.reads.set(0);
-                audit.dev.fail.set(fail);
+                reads.set(0);
+                fail_at.set(fail);
                 let r = audit.check_root();
                 assert_eq!(r.status(), "incomplete", "read {fail}: {r}");
                 assert_eq!((r.errors, r.warnings), (1, 0), "{r}");

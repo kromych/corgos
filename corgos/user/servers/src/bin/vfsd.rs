@@ -194,6 +194,9 @@ fn open_on_ext(
     uid: u32,
     gid: u32,
 ) -> Result<u64, i32> {
+    if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 && fs.device().is_read_only() {
+        return Err(-EROFS);
+    }
     let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let lookup = if exclusive { fs.resolve_path_nofollow(path) } else { fs.resolve_path(path) };
     match lookup {
@@ -885,9 +888,9 @@ impl VfsState {
     }
 
     fn is_blk_dev_mounted(&self, dev: &str) -> bool {
-        let root_on_primary =
-            matches!(self.root, Some(RootSource::Primary(_)));
-        let is_root_primary = root_on_primary && self.is_primary_raw_blk_dev(dev).is_some();
+        // A failed device-info query must never unlock raw writes to the root.
+        let is_root_primary = matches!(self.root, Some(RootSource::Primary(_)))
+            && matches!(dev, "/dev/sda" | "/dev/vda");
         is_root_primary
             || parse_usb_dev_idx(dev).is_some_and(|idx| matches!(self.root, Some(RootSource::Usb(slot, _)) if slot == idx))
             || (dev == "/dev/nvme0n1" && self.root == Some(RootSource::Nvme))
@@ -1291,7 +1294,8 @@ impl VfsState {
                             _ => "/dev/vda",
                         }),
                     };
-                    out.push_str(&format!("{dev} / {fstype} rw 0 0\n"));
+                    let access = if fs.device().is_read_only() { "ro" } else { "rw" };
+                    out.push_str(&format!("{dev} / {fstype} {access} 0 0\n"));
                 }
                 out.push_str("proc /proc procfs ro 0 0\n");
                 out.push_str("devfs /dev devfs rw 0 0\n");
@@ -2125,6 +2129,12 @@ impl VfsState {
         let mut reply = IpcMsg::default();
         match op {
             x if x == PosixOp::RootBootBlock as u64 => {
+                // Do not give init a raw crash-write target or request durable
+                // crash archival on a quarantined filesystem.
+                if self.ext2.as_ref().is_some_and(|fs| fs.device().is_read_only()) {
+                    reply.words[0] = (-EROFS as i64) as u64;
+                    return Some(reply);
+                }
                 reply.words[0] = match self.root {
                     Some(RootSource::Primary(lba)) => lba,
                     _ => (-ENODEV as i64) as u64,
@@ -2156,6 +2166,9 @@ impl VfsState {
                     }
                     let stats = BootStats::decode(&raw).ok_or(-EINVAL)?;
                     let fs = self.ext2.as_mut().ok_or(-ENODEV)?;
+                    if fs.device().is_read_only() {
+                        return Err(-EROFS);
+                    }
                     let previous = fs.save_boot_stats(&stats)?;
                     // Busy readers can indefinitely defer the idle flush. Commit
                     // even a running checkpoint now. Final saves use shutdown sync.
@@ -3310,7 +3323,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             RootSource::Primary(_) => "primary",
         };
         uprintln!(
-            "[vfsd] Mounted persistent read/write ext2/3/4 root filesystem ({src_label}) on CPU {} (journal={}, extents={})",
+            "[vfsd] Mounted ext2/3/4 root filesystem ({src_label}) on CPU {} (journal={}, extents={})",
             cfg.target_cpu,
             feat.has_journal(),
             feat.has_extents()
@@ -3327,9 +3340,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut proc_tables = BTreeMap::new();
     let audit = if let Some(fs) = ext2.as_ref() {
         let start = sys::clock_ns();
-        let report = fs.check_root_until(Some((sys::clock_ns, start.saturating_add(3_000_000_000))));
+        let report = fs.check_and_protect_root(Some((sys::clock_ns, start.saturating_add(3_000_000_000))));
         let ms = sys::clock_ns().saturating_sub(start) / 1_000_000;
-        format!("{report}elapsed_ms={ms} mode=read-only\n")
+        let mut audit = format!("{report}elapsed_ms={ms} mode=read-only\n");
+        if fs.device().is_read_only() {
+            audit.push_str("root quarantined read-only due to filesystem errors, repair offline\n");
+        }
+        audit
     } else {
         String::from("status=unavailable errors=0 warnings=1\nwarning no mounted ext root\n")
     };
@@ -3386,6 +3403,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     signal_daemon_ready();
 
+    let mut next_flush_warning = 0;
     loop {
         let needs_flush = st
             .ext2
@@ -3403,14 +3421,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let timeout_ns = if needs_flush { 500_000_000 } else { 0 };
         let wait_res = sys::event_wait(&mut wait_items, timeout_ns);
         if wait_res.is_err() || wait_items[0].triggered_badge == 0 {
+            let mut report_flush = |mount: &str, result: Result<(), i32>| {
+                if let Err(e) = result {
+                    let now = sys::clock_ns();
+                    if now >= next_flush_warning {
+                        uprintln!("[vfsd] Idle flush failed on {mount:?} (err={e}), will retry");
+                        next_flush_warning = now.saturating_add(30_000_000_000);
+                    }
+                }
+            };
             if let Some(ref fs) = st.ext2 {
-                let _ = fs.device().flush_all();
+                report_flush("/", fs.device().flush_all());
             }
             for m in &mut st.ext_mounts {
-                let _ = m.fs.device().flush_all();
+                report_flush(&m.mountpoint, m.fs.device().flush_all());
             }
             for m in &mut st.fat_mounts {
-                let _ = m.fs.device().flush_all();
+                report_flush(&m.mountpoint, m.fs.device().flush_all());
             }
             continue;
         }

@@ -52,11 +52,17 @@ impl PosixState {
             .is_ok_and(|reply| reply.words[0] == 0)
     }
 
-    pub(crate) fn sync_shutdown(&self, stats: &BootStats) {
+    pub(crate) fn sync_shutdown(&self, stats: &BootStats) -> bool {
         use corgos_abi::efi::{CORGOS_VENDOR_GUID, EFI_SUCCESS, EFI_VARIABLE_DEFAULT_NV_BS_RT};
-        let saved = self.publish_boot_stats(stats);
-        let synced = self.vfs_call(PosixOp::Sync, "/", 0, 0).is_ok_and(|r| r.words[0] == 0);
+        // Leave the previous running checkpoint intact if data writeback
+        // fails. An orderly marker must never overtake pending user writes.
+        let sync = || self.vfs_call(PosixOp::Sync, "/", 0, 0).is_ok_and(|r| r.words[0] == 0);
+        let drained = sync();
+        let saved = drained && self.publish_boot_stats(stats);
+        let synced = drained && sync();
+        let mut summary = *stats;
         if !synced {
+            summary.reason = BootReason::SyncFailed as u64;
             libcorgo::uprintln!("[posixd] Warning: shutdown sync failed");
         }
         // Only fall back to firmware on a failed final save or barrier.
@@ -64,17 +70,18 @@ impl PosixState {
         if !(saved && synced) {
             let fallback = stats.generation != 0 && sys::efi_var_set(
                 CAP_PERF_READER, corgos_abi::previous::FIRMWARE_NAME, &CORGOS_VENDOR_GUID,
-                EFI_VARIABLE_DEFAULT_NV_BS_RT, &stats.encode(),
+                EFI_VARIABLE_DEFAULT_NV_BS_RT, &summary.encode(),
             ) == Ok(EFI_SUCCESS);
             libcorgo::uprintln!("[posixd] Shutdown summary disk save failed, UEFI fallback={fallback}");
         }
+        synced
     }
 
     pub fn checkpoint_boot_stats(&self) {
         self.publish_boot_stats(&self.boot_stats(BootReason::Running));
     }
 
-    pub(crate) fn finish_boot_stats(&self, mut stats: BootStats, net: Option<IpcMsg>) {
+    pub(crate) fn finish_boot_stats(&self, mut stats: BootStats, net: Option<IpcMsg>) -> bool {
         // netd includes the counters in its existing NetCtl shutdown reply.
         if let Some(reply) = net.filter(|r| r.words[5] == 1 && (r.words[0] as i64) >= 0) {
             stats.net_valid = 1;
@@ -97,6 +104,6 @@ impl PosixState {
                 }
             }
         }
-        self.sync_shutdown(&stats);
+        self.sync_shutdown(&stats)
     }
 }

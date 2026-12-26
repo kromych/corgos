@@ -93,7 +93,7 @@ fn inspect(
 ) {
     report.paths += 1;
     let Some(node) = tree.inode(ino) else {
-        report.error(format_args!("permissions {path} missing inode {ino}"));
+        report.permission_error(format_args!("permissions {path} missing inode {ino}"));
         return;
     };
     let mode = node.mode as u32;
@@ -103,7 +103,7 @@ fn inspect(
     let wrong_type = mode & S_IFMT != expected & S_IFMT;
     let alias = file && node.links_count != 1;
     if wrong_type || alias || node.uid != 0 || extra != 0 || mode & required != required {
-        report.error(format_args!(
+        report.permission_error(format_args!(
             "permissions {path} inode {ino} uid={} gid={} mode={:06o} links={} expected root:root {:06o}{}",
             node.uid, node.gid, mode, node.links_count, expected, if file { " single link" } else { "" }
         ));
@@ -120,7 +120,7 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
     for &(path, expected) in PATHS {
         let Some(ino) = lookup(tree, path) else {
             if matches!(path, "/bin" | "/bin/sh" | "/etc") || (provisioned && accounts.contains(&path)) {
-                report.error(format_args!("permissions missing required path {path}"));
+                report.permission_error(format_args!("permissions missing required path {path}"));
             }
             continue;
         };

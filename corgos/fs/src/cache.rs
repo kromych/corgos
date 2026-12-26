@@ -11,6 +11,7 @@ use crate::{BlockDevice, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use corgos_abi::posix::EROFS;
 use spin::Mutex;
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -114,6 +115,7 @@ struct CacheSlot {
 
 struct CacheInner<D: BlockDevice> {
     dev: D,
+    read_only: bool,
     capacity: usize,
     slots: Vec<CacheSlot>,
     index: BlockIndex,
@@ -125,8 +127,17 @@ struct CacheInner<D: BlockDevice> {
 }
 
 impl<D: BlockDevice> CacheInner<D> {
+    fn require_writable(&self) -> Result<(), i32> {
+        if self.read_only {
+            Err(-EROFS)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Coalesce and flush up to `MAX_BATCH_BLOCKS` contiguous dirty blocks starting at `start_blk`.
     fn flush_dirty_run(&mut self, start_blk: u32) -> Result<usize, i32> {
+        self.require_writable()?;
         self.batch_buf.clear();
         let mut run_slots = [0usize; MAX_BATCH_BLOCKS];
         let mut count = 0usize;
@@ -213,6 +224,7 @@ impl<D: BlockDevice> CacheInner<D> {
             }
             return Ok(0);
         }
+        self.require_writable()?;
         const MAX_RUNS: usize = 16;
         let mut pending = core::mem::take(&mut self.dirty_blks);
         pending.sort_unstable();
@@ -315,6 +327,7 @@ impl<D: BlockDevice> CacheInner<D> {
     fn flush_all(&mut self) -> Result<(), i32> {
         self.flush_dirty_blocks()?;
         if self.flush_pending {
+            self.require_writable()?;
             self.dev.flush()?;
             self.flush_pending = false;
         }
@@ -337,6 +350,7 @@ impl<D: BlockDevice> CachedBlockDev<D> {
             total_blocks,
             inner: Mutex::new(CacheInner {
                 dev,
+                read_only: false,
                 capacity: cap,
                 slots: Vec::with_capacity(cap.min(2048)),
                 index: BlockIndex::new(cap),
@@ -347,6 +361,16 @@ impl<D: BlockDevice> CachedBlockDev<D> {
                 batch_buf: Vec::with_capacity(MAX_BATCH_BLOCKS),
             }),
         }
+    }
+
+    /// One-way fence for a damaged mount. Reject writes at cache admission
+    /// and writeback, including eviction caused by a reader.
+    pub(crate) fn make_read_only(&self) {
+        self.inner.lock().read_only = true;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.inner.lock().read_only
     }
 
     /// Write all dirty cached blocks through to the underlying `BlockDevice` without issuing a
@@ -470,6 +494,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
         let mut g = self.inner.lock();
+        g.require_writable()?;
         if let Some(idx) = g.index.get(blk_num) {
             let was_dirty = g.slots[idx].dirty;
             let slot = &mut g.slots[idx];
@@ -503,6 +528,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
             return self.write_block(start_blk, &blocks[0]);
         }
         let mut g = self.inner.lock();
+        g.require_writable()?;
         for (i, src) in blocks.iter().enumerate() {
             let blk_num = start_blk.wrapping_add(i as u32);
             if let Some(idx) = g.index.get(blk_num) {
@@ -536,6 +562,23 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn read_only_fence_blocks_batched_writes_flush_and_dirty_eviction() {
+        let dev = crate::mkfs::tests::SparseBlockDev::new(32);
+        let mut cache = CachedBlockDev::new(dev, 16);
+        cache.write_blocks(0, &[[7; BLOCK_SIZE]; 16]).unwrap();
+        cache.make_read_only();
+        assert_eq!(cache.write_blocks(0, &[[1; BLOCK_SIZE]; 2]), Err(-EROFS));
+        assert_eq!(cache.flush_all(), Err(-EROFS));
+        let mut buf = [0; BLOCK_SIZE];
+        assert_eq!(cache.read_block(16, &mut buf), Err(-EROFS));
+        assert_eq!(cache.dirty_count(), 16);
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(buf, [7; BLOCK_SIZE]);
+        cache.inner.lock().dev.read_block(0, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+    }
 
     #[test]
     fn volume_check_does_not_populate_cache_on_misses() {
