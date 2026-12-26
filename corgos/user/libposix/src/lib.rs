@@ -119,7 +119,7 @@ fn with_shm<R>(f: impl FnOnce(&mut ShmBuf<'_>) -> R) -> R {
         *g = Some(ShmScratch { cap, va });
     }
     let s = g.as_ref().unwrap();
-    // SAFETY: `s.va` points to a mapped `SHM_BYTES` (64 KiB) read/write zero-initialized buffer
+    // SAFETY: `s.va` points to a mapped `SHM_BYTES` (256 KiB) read/write zero-initialized buffer
     // owned by `SHM`, and holding `SHM.lock()` guarantees exclusive access for the duration of `f`.
     let bytes = unsafe { &mut *(s.va as *mut [u8; SHM_BYTES]) };
     let mut shm = ShmBuf { cap: s.cap, bytes };
@@ -926,7 +926,9 @@ pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
 /// the frame the server receives. Normal POSIX fork does this internally.
 pub fn discard_fork_scratch() {
     if let Some(s) = SHM.lock().take() {
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64);
+        if sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64).is_ok() {
+            heap::release_va_range(s.va, SHM_BYTES as u64);
+        }
         let _ = sys::cap_delete(s.cap);
     }
 }
@@ -1174,18 +1176,45 @@ pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
 }
 
+// Keep the extent of each reservation, including across a partial unmap.
+// The allocator appends a guard page. Returning an arbitrary subrange to
+// it could put a still-mapped neighbour or the same guard on the free list.
+static ANON_MAPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
 pub fn mmap_anon(pages: usize, perms: VmPerms) -> Result<u64, i32> {
     if pages == 0 {
         return Err(-EINVAL);
     }
-    let va = heap::reserve_va_range((pages * 4096) as u64);
-    sys::vm_map(CAP_SELF_ASPACE, corgos_abi::cap::CAP_NULL, va, perms, pages as u64)
-        .map(|()| va)
-        .map_err(|_| -ENOMEM)
+    if pages > 65536 {
+        return Err(-ENOMEM);
+    }
+    let mut maps = ANON_MAPS.lock();
+    maps.try_reserve(1).map_err(|_| -ENOMEM)?;
+    let len = (pages * 4096) as u64;
+    let va = heap::reserve_va_range(len);
+    if sys::vm_map(CAP_SELF_ASPACE, corgos_abi::cap::CAP_NULL, va, perms, pages as u64).is_err() {
+        heap::release_va_range(va, len);
+        return Err(-ENOMEM);
+    }
+    maps.push((va, len));
+    Ok(va)
 }
 
 pub fn munmap(va: u64, pages: usize) -> i32 {
-    sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64).map_or(-EINVAL, |()| 0)
+    let mut maps = ANON_MAPS.lock();
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64).is_err() {
+        return -EINVAL;
+    }
+    let end = va + pages as u64 * 4096;
+    maps.retain(|&(start, len)| {
+        if start >= va && start + len <= end {
+            heap::release_va_range(start, len);
+            false
+        } else {
+            true
+        }
+    });
+    0
 }
 
 pub fn clock_gettime(clk_id: i32) -> Timespec {

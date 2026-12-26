@@ -649,6 +649,33 @@ fn probe_layout(init_sp: u64, stage: u8) -> ! {
     posix::exit(127);
 }
 
+fn test_va_reuse() {
+    // The first-fit allocator should return the same scratch window even
+    // after enough iterations to cross several page tables without reuse.
+    posix::discard_fork_scratch();
+    let anchor = libcorgo::heap::reserve_va_range(256 * 1024);
+    libcorgo::heap::release_va_range(anchor, 256 * 1024);
+    for _ in 0..24 {
+        posix::stat("/bin/sh").expect("scratch IPC");
+        posix::discard_fork_scratch();
+        let probe = libcorgo::heap::reserve_va_range(256 * 1024);
+        assert_eq!(probe, anchor);
+        libcorgo::heap::release_va_range(probe, 256 * 1024);
+    }
+    let rw = VmPerms::READ | VmPerms::WRITE;
+    let original = posix::mmap_anon(2, rw).unwrap();
+    assert_eq!(posix::munmap(original, 2), 0);
+    assert_eq!(posix::munmap(original, 2), 0);
+    assert_eq!(posix::mmap_anon(usize::MAX, rw), Err(-ENOMEM));
+    assert!(posix::mmap_anon(2, rw | VmPerms::EXEC).is_err());
+    let first = posix::mmap_anon(2, rw).unwrap();
+    assert_eq!(first, original);
+    let second = posix::mmap_anon(2, rw).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(posix::munmap(second, 2), 0);
+    assert_eq!(posix::munmap(first, 2), 0);
+}
+
 fn test_mmap_and_wx_enforcement(init_sp: u64) {
     use corgos_abi::vm::{align_up, PAGE_SIZE, STACK_STRIDE, USER_STACK_PAGES};
 
@@ -656,6 +683,7 @@ fn test_mmap_and_wx_enforcement(init_sp: u64) {
     assert_eq!(fixed, 0, "exec ASLR failed (text=1, stack=2, heap=4, mmap=8)");
     pprintln!("[ASLR] Text, stack, heap and mmap varied across repeated exec");
     test_ipc_reclamation();
+    test_va_reuse();
     let va = posix::mmap_anon(2, VmPerms::READ | VmPerms::WRITE).expect("mmap RW");
     // SAFETY: `mmap_anon(2, READ | WRITE)` just mapped 2 page-aligned RW pages at `va` owned by this test.
     unsafe {
