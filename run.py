@@ -191,10 +191,11 @@ ARCH_CONFIG = {
 
 def ensure_sysroot() -> None:
     if (
-        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
         or not (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
-        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
+        or not (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
+        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
+        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
     ):
         subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 

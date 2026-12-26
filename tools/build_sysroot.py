@@ -197,6 +197,18 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
 
 
 def main() -> int:
+    # Both architectures populate the same offline sysroots. Concurrent rustc
+    # invocations for one output also share (and remove) intermediate objects.
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    with (target / "sysroot.lock").open("a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return build_sysroots()
+
+
+def build_sysroots() -> int:
     tc_root = find_toolchain_root()
     for sr in (SYSROOT, USER_ARM_SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
         link_host_rustlib(sr, tc_root)

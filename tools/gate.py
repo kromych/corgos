@@ -99,9 +99,9 @@ def ensure_sysroots(members: set[str]) -> None:
     if not needs_cross:
         return
     if not (
-        (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
         and (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
+        and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
     ):
         run_step("Build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
 
