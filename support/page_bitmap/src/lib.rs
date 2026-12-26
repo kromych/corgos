@@ -39,7 +39,6 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::num::NonZero;
-use zerocopy::IntoBytes;
 
 mod tests;
 
@@ -557,11 +556,12 @@ impl<const N: usize> PageBitmap<N> {
             let level_map = self.level_map_mut(level);
             let bitmap_index = block_index / 64;
             let bit_offset = block_index % 64;
-            let bytes = &mut level_map[bitmap_index].as_mut_bytes();
-            let byte_index = bit_offset / 8;
-            bytes[byte_index] = compressed;
+            let word = &mut level_map[bitmap_index];
+            let mut bytes = word.to_le_bytes();
+            bytes[bit_offset / 8] = compressed;
+            *word = u64::from_le_bytes(bytes);
 
-            compressed = collapse_8bit_and(level_map[bitmap_index]);
+            compressed = collapse_8bit_and(*word);
         }
     }
 

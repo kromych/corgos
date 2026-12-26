@@ -28,12 +28,11 @@ members = [
 ]
 
 [workspace.dependencies]
-bitfield-struct = { version = "0.11", default-features = false }
 bitflags = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }
 sori-mp3-dec = { version = "0.1.2", default-features = false, features = ["alloc", "huffman-lut"] }
-spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "rwlock"] }
-uefi = { version = "0.41", default-features = false }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once", "rwlock"] }
+uefi = { version = "0.42", default-features = false }
 
 corgos_abi = { path = "corgos/abi" }
 corgos_audio = { path = "corgos/audio" }
@@ -51,9 +50,6 @@ page_bitmap = { path = "support/page_bitmap" }
 poll_uart = { path = "support/poll_uart" }
 semihosting = { path = "support/semihosting" }
 uefi_guids = { path = "support/uefi_guids" }
-
-[patch.crates-io]
-ecdsa = { path = "vendor/ecdsa" }
 
 [profile.release]
 panic = "abort"
