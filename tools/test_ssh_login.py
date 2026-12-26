@@ -262,6 +262,56 @@ def exercise_session(ssh: list[str]) -> None:
                 expect(b"corgos:/root# ", timeout=5)
                 print(f"SSH {command.split()[0].decode()} updated in place, resized and restored the shell")
 
+            def check_btop() -> None:
+                send(b"btop --ascii -u 5000\n")
+                title = b"1 cpu [CorgOS"
+                expect(title)
+                idle_tail(b"btop")
+                send(b"h")
+                help_update = expect(b"btop help", 5)
+                if b"\x1b[2J" in help_update or b"\n" in help_update or title in help_update:
+                    raise RuntimeError("btop repainted the whole screen on help")
+                resize(8, 32)
+                expect(b"Resize", 3)
+                expect(b"40x12", 3)
+                resize(24, 80)
+                expect(title, 3)
+                send(b"hq")
+                expect(b"corgos:/root# ", 5)
+                print("SSH btop updated in place and followed a small PTY before its next tick")
+
+            def check_screensaver() -> None:
+                resize(8, 32)
+                send(b"screensaver --ascii --fps 5 --size 80x24\n")
+                expect(b"\x1b[?25l")
+                initial = expect(b"\x1b[0m", 5)
+                frame = expect(b"\x1b[0m", 5)
+                if b"\x1b[8;1H" not in initial or b"\x1b[2J" in frame or b"\n" in frame:
+                    raise RuntimeError("screensaver missed the last row or cleared a running frame")
+                for row, col in re.findall(rb"\x1b\[(\d+);(\d+)H", initial + frame):
+                    if int(row) > 8 or int(col) > 32:
+                        raise RuntimeError("screensaver drew outside the PTY")
+                send(b"q")
+                expect(b"corgos:/root# ", 5)
+                resize(24, 80)
+                print("SSH screensaver respected a small PTY and updated in place")
+
+            def check_manual() -> None:
+                send(b"man nano\n")
+                expect(b"Manual page nano(1) lines 1-23/")
+                expect(b"\x1b[0m")
+                send(b"j")
+                update = expect(b"lines 2-24/", 5) + expect(b"\x1b[0m")
+                if b"\x1b[2J" in update or b"\n" in update:
+                    raise RuntimeError("man cleared or scrolled on a line change")
+                resize(16, 72)
+                expect(b"lines 2-16/", 5)
+                idle_tail(b"man")
+                send(b"q")
+                expect(b"corgos:/root# ", 5)
+                resize(24, 80)
+                print("SSH manual page updated in place, resized and returned to the shell")
+
             def check_pager(program: bytes, status: bytes, prompt: bytes) -> None:
                 send(b"dmesg | " + program + b"\n")
                 # Drain the first screen through the status line's ANSI reset,
@@ -274,6 +324,10 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"\x1b[0m")
                 if pending or receive(1.25):
                     raise RuntimeError(f"{program!r} redrew while idle: {pending[:80]!r}")
+                send(b"j")
+                update = expect(b"lines 2-16/" if program == b"less" else status, 5)
+                if b"\x1b[2J" in update or b"\n" in update:
+                    raise RuntimeError(f"{program!r} cleared or scrolled on a line change")
                 send(b"q")  # No newline. The pager must read a single raw key.
                 expect(prompt, timeout=5)
                 send(b"echo pager-shell-ok\n")
@@ -294,16 +348,30 @@ def exercise_session(ssh: list[str]) -> None:
                                  b"[q] Quit", [(b"r", b"REPEAT"), (b" ", b"PAUSED")])
                     check_redraw(b"tetris --seed 7", b"CorgOS Tetris", b"HOLD",
                                  b"Quit: Q", [(b"d", b"[]"), (b"p", b"PAUSED")])
-                    check_redraw(b"minesweeper --easy --seed 7", b"CorgOS Minesweeper", b"+----------",
+                    # The large board spans several 4 KiB terminal writes.
+                    check_redraw(b"minesweeper --hard --seed 7", b"CorgOS Minesweeper", b"+----------",
                                  b"Quit: Q", [(b"f", b"F")])
                     check_redraw(b"loderunner --level 1", b"CorgOS Lode Runner", b"+----------",
                                  b"Quit: Q", [(b"d", b"@>"), (b"p", b"PAUSED")])
+                    check_btop()
+                    check_screensaver()
+                    check_manual()
                     check_pager(b"more", b"--More--", b"corgos:/root# ")
                     check_pager(b"less", b"(stdin) lines 1-", b"corgos:/root# ")
                     print("SSH more and less stayed idle, accepted q and restored the shell")
+                    resize(24, 80)
                     send(b"tmux new -s travel\n")
                     expect(b"[travel:0 sh]")
                     expect(b"# ")
+                    send(b"less /usr/share/man/man1/nano.1\n")
+                    expect(b"lines 1-23/", 5)
+                    resize(16, 72)
+                    expect(b"lines 1-15/", 5)
+                    resize(24, 80)
+                    expect(b"lines 1-23/", 5)
+                    send(b"q")
+                    expect(b"corgos:/root# ", 5)
+                    print("SSH tmux propagated two window changes to a running pager")
                     send(b"cd /tmp\n")
                     expect(b"corgos:/tmp# ")
                     # Disconnect the client without sending Ctrl-B d or a shell exit.

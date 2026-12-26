@@ -147,7 +147,7 @@ tmux attach -t build
 tmux kill-session -t build
 ```
 
-Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
+Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
 
 ### Desktop, Audio, and Games
 
@@ -187,7 +187,7 @@ date --set-tz Europe/Berlin
 geoip --set-tz
 ```
 
-As root, use `dmesg | more` or `dmesg | less` on the console, over interactive SSH, or in a `tmux` window. Space advances a page and `q` returns to the shell. Without a terminal, both pagers pass the text through.
+As root, use `dmesg | more` or `dmesg | less` on the console, over interactive SSH, or in a `tmux` window. Space advances a page and `q` returns to the shell. Use `Ctrl+L` to repaint the display in either pager, `man` or `btop`. Without a terminal, both pagers pass the text through.
 
 Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
 
@@ -376,7 +376,7 @@ python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_userland.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also checks piped pagers and reattaches to a running `tmux` shell after a disconnect. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 

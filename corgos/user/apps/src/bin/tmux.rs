@@ -6,7 +6,10 @@ extern crate alloc;
 
 use alloc::string::String;
 use corgos_abi::posix::*;
+use libcorgo::sys;
 use libposix::{self as posix, pprintln};
+
+const RESIZE_NS: u64 = 250_000_000;
 
 fn start(name: &str) -> Result<(), i32> {
     if !valid_tmux_name(name) {
@@ -43,7 +46,16 @@ fn start(name: &str) -> Result<(), i32> {
 }
 
 fn relay(output: i32, input: i32) -> Result<(), i32> {
-    let (cols, rows) = posix::tty_size(0).unwrap_or((80, 24));
+    let mut size = posix::tty_size(0);
+    let (cols, rows) = size.unwrap_or((80, 24));
+    // Share subsequent sizes through the pipe's PTY metadata. Keep the
+    // entire byte stream raw, including any Ctrl-C or Ctrl-Z in the hello.
+    if size.is_some()
+        && (posix::pty_set_size(input, cols as u16, rows as u16) < 0
+            || posix::set_tty_mode(input, false, false) < 0)
+    {
+        return Err(-EIO);
+    }
     let hello = ((cols as u32) << 16 | rows as u32).to_le_bytes();
     if posix::write(input, &hello) != 4 {
         return Err(-EIO);
@@ -54,8 +66,25 @@ fn relay(output: i32, input: i32) -> Result<(), i32> {
         revents: 0,
     });
     let mut buf = [0; 8192];
+    let mut next_resize = sys::clock_ns().saturating_add(RESIZE_NS);
     loop {
-        if posix::poll_timeout(&mut poll, -1) < 0 {
+        let timeout = if let Some(previous) = size {
+            let now = sys::clock_ns();
+            if now >= next_resize {
+                next_resize = now.saturating_add(RESIZE_NS);
+                let current = posix::tty_size(0).unwrap_or(previous);
+                if current != previous {
+                    if posix::pty_set_size(input, current.0 as u16, current.1 as u16) < 0 {
+                        return Err(-EIO);
+                    }
+                    size = Some(current);
+                }
+            }
+            (next_resize - now).div_ceil(1_000_000) as i32
+        } else {
+            -1
+        };
+        if posix::poll_timeout(&mut poll, timeout) < 0 {
             return Err(-EIO);
         }
         for (i, p) in poll.iter().enumerate().rev() {
