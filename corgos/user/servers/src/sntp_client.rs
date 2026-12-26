@@ -134,8 +134,10 @@ impl SntpClient {
     }
 
     fn abort_current(&mut self, stack: &mut CorgosNetStack, now_ns: u64) {
-        if let Phase::WaitingReply { sock_id, .. } = self.phase {
-            stack.close_socket(sock_id, now_ns);
+        match self.phase {
+            Phase::WaitingReply { sock_id, .. } => stack.close_socket(sock_id, now_ns),
+            Phase::Resolving { qh, .. } => stack.dns_cancel(qh),
+            Phase::Idle => {}
         }
         self.phase = Phase::Idle;
     }
@@ -253,7 +255,10 @@ impl SntpClient {
                     self.phase = Phase::Resolving { host, qh, started_ns };
                     false
                 }
-                _ => {
+                failed => {
+                    if let Ok(None) = failed {
+                        stack.dns_cancel(qh);
+                    }
                     self.begin_next_candidate(stack, now_ns);
                     true
                 }

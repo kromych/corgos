@@ -695,6 +695,12 @@ impl CorgosNetStack {
         Ok(qh)
     }
 
+    /// Release an outstanding query on timeout or cancellation. A completed
+    /// dns_poll has already released its handle.
+    pub fn dns_cancel(&mut self, qh: dns::QueryHandle) {
+        self.sockets.get_mut::<dns::Socket>(self.dns_handle).cancel_query(qh);
+    }
+
     /// Poll an in-flight `smoltcp` DNS query: `Ok(Some(ipv4_be))` when resolved, `Ok(None)` while
     /// still waiting for UDP reply, or `Err(-ENOENT)` on `NXDOMAIN` or failure.
     pub fn dns_poll(&mut self, qh: dns::QueryHandle, now_ns: u64) -> Result<Option<u32>, i32> {
@@ -849,18 +855,14 @@ impl CorgosNetStack {
             activity = true;
         }
         // Reclaim closed or time-wait TCP sockets so their 256 KiB buffers are released.
-        if !self.closing_tcp.is_empty() {
-            let mut still_closing = Vec::new();
-            for h in core::mem::take(&mut self.closing_tcp) {
-                let st = self.sockets.get::<tcp::Socket>(h).state();
-                if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
-                    self.sockets.remove(h);
-                } else {
-                    still_closing.push(h);
-                }
+        self.closing_tcp.retain(|&h| {
+            let st = self.sockets.get::<tcp::Socket>(h).state();
+            if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
+                self.sockets.remove(h);
+                return false;
             }
-            self.closing_tcp = still_closing;
-        }
+            true
+        });
 
         // Drain any received ICMPv4 Echo Replies.
         {
@@ -989,7 +991,12 @@ impl CorgosNetStack {
         if sock_type != SOCK_DGRAM && sock_type != SOCK_STREAM {
             return Err(-EINVAL);
         }
-        let id = self.managed.len() as u32 + 1;
+        // Reuse closed slots so memory and poll work track peak concurrency.
+        let idx = self.managed.iter().position(Option::is_none).unwrap_or_else(|| {
+            self.managed.push(None);
+            self.managed.len() - 1
+        });
+        let id = idx as u32 + 1;
         let backend = if sock_type == SOCK_STREAM {
             SockBackend::LoopTcp {
                 listening: false,
@@ -1004,7 +1011,7 @@ impl CorgosNetStack {
                 rx_dgrams: VecDeque::new(),
             }
         };
-        self.managed.push(Some(ManagedSocket {
+        self.managed[idx] = Some(ManagedSocket {
             id,
             sock_type,
             local_ip: 0,
@@ -1012,7 +1019,7 @@ impl CorgosNetStack {
             peer_ip: 0,
             peer_port: 0,
             backend,
-        }));
+        });
         Ok(id)
     }
 
@@ -1037,6 +1044,9 @@ impl CorgosNetStack {
     }
 
     pub fn bind(&mut self, sid: u32, ip: u32, port: u16) -> Result<(), i32> {
+        if self.sock_ref(sid)?.local_port != 0 {
+            return Err(-EINVAL);
+        }
         let port = if port == 0 { self.alloc_port() } else { port };
         for s in self.managed.iter().flatten() {
             if s.id != sid && s.local_port == port && s.local_port != 0 && s.sock_type == self.sock_ref(sid)?.sock_type {
@@ -1083,7 +1093,9 @@ impl CorgosNetStack {
             let s = self.sock_ref(sid)?;
             (s.sock_type, s.local_ip, s.local_port)
         };
-        if stype != SOCK_STREAM {
+        if stype != SOCK_STREAM || matches!(self.sock_ref(sid)?.backend,
+            SockBackend::LoopTcp { connected: true, .. }
+        ) {
             return Err(-EINVAL);
         }
         let existing_cnt = match self.sock_ref(sid)?.backend {
@@ -1128,7 +1140,9 @@ impl CorgosNetStack {
     pub fn connect(&mut self, sid: u32, dst_ip: u32, dst_port: u16, now_ns: u64) -> Result<(), i32> {
         let lp = {
             let s = self.sock_ref(sid)?;
-            if s.sock_type != SOCK_STREAM {
+            if s.sock_type != SOCK_STREAM || matches!(s.backend,
+                SockBackend::LoopTcp { listening: true, .. } | SockBackend::LoopTcp { connected: true, .. }
+            ) {
                 return Err(-EINVAL);
             }
             s.local_port
@@ -1153,6 +1167,12 @@ impl CorgosNetStack {
                 })
                 .map(|s| s.id);
             if let Some(lid) = listener_id {
+                if let SockBackend::SmolTcp(h) = self.sock_ref(sid)?.backend {
+                    if self.sockets.get::<tcp::Socket>(h).is_open() {
+                        return Err(-EINVAL);
+                    }
+                    self.sockets.remove(h);
+                }
                 let server_peer_id = self.create_socket(SOCK_STREAM)?;
                 {
                     let sp = self.sock_mut(server_peer_id)?;
@@ -1368,7 +1388,7 @@ impl CorgosNetStack {
                 if dst_port != 0 { dst_port } else { s.peer_port },
             )
         };
-        if src_port == 0 {
+        if src_port == 0 && stype == SOCK_DGRAM {
             src_port = self.alloc_port();
             self.sock_mut(sid)?.local_port = src_port;
         }
@@ -1505,13 +1525,16 @@ impl CorgosNetStack {
                 }
                 return Ok(None);
             }
-            SockBackend::LoopTcp { ref mut rx_stream, .. } => {
+            SockBackend::LoopTcp { ref mut rx_stream, connected, peer_sid, .. } => {
                 if !rx_stream.is_empty() {
                     let n = rx_stream.len().min(max_len);
                     for slot in dst.iter_mut().take(n) {
                         *slot = rx_stream.pop_front().unwrap();
                     }
                     return Ok(Some((n, peer_ip, peer_port)));
+                }
+                if connected && peer_sid.is_none() {
+                    return Ok(Some((0, peer_ip, peer_port)));
                 }
                 return Ok(None);
             }
@@ -1557,7 +1580,20 @@ impl CorgosNetStack {
         }
         if let Some(Some(s)) = self.managed.get_mut((sid - 1) as usize).map(|x| x.take()) {
             match s.backend {
-                SockBackend::LoopTcp { ext_listeners, .. } => {
+                SockBackend::LoopTcp { peer_sid, accept_queue, ext_listeners, .. } => {
+                    // Sever the reverse link before this slot can be reused. Keep
+                    // buffered bytes readable and then report EOF to the peer.
+                    if let Some(peer) = peer_sid.and_then(|id| self.sock_mut(id).ok()) {
+                        if let SockBackend::LoopTcp { peer_sid, .. } = &mut peer.backend {
+                            if *peer_sid == Some(sid) {
+                                *peer_sid = None;
+                            }
+                        }
+                    }
+                    // The listener owns these sockets until accept hands them out.
+                    for unaccepted in accept_queue {
+                        self.close_socket(unaccepted, now_ns);
+                    }
                     for h in ext_listeners {
                         self.sockets.get_mut::<tcp::Socket>(h).abort();
                         self.sockets.remove(h);
@@ -1618,8 +1654,13 @@ impl CorgosNetStack {
                 ref rx_stream,
                 ref accept_queue,
                 ref ext_listeners,
+                connected,
+                peer_sid,
                 ..
             } => {
+                if connected && peer_sid.is_none() {
+                    ev = POLLIN | POLLHUP;
+                }
                 if !rx_stream.is_empty() || !accept_queue.is_empty() {
                     ev |= POLLIN;
                 }
@@ -1750,6 +1791,57 @@ impl CorgosNetStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_drains_to_eof_and_never_reconnects_to_reused_slots() {
+        let mut stack = CorgosNetStack::new([2; 6], DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP);
+        let ip = u32::from_be_bytes(LOOPBACK_IP);
+        for accepted in [true, false] {
+            for _ in 0..512 {
+                let listener = stack.create_socket(SOCK_STREAM).unwrap();
+                assert_eq!(stack.send_data(listener, 0, 0, b"x", 0), Err(-ENOTCONN));
+                stack.bind(listener, ip, 1234).unwrap();
+                stack.listen(listener).unwrap();
+                let client = stack.create_socket(SOCK_STREAM).unwrap();
+                assert_eq!(stack.bind(client, ip, 1234), Err(-EADDRINUSE));
+                stack.connect(client, ip, 1234, 0).unwrap();
+                if accepted {
+                    let peer = stack.accept_try(listener).unwrap().unwrap();
+                    stack.send_data(peer, 0, 0, b"x", 0).unwrap();
+                    stack.close_socket(peer, 0);
+                }
+                stack.close_socket(listener, 0);
+                let next = stack.create_socket(SOCK_STREAM).unwrap();
+                assert_eq!(stack.send_data(client, 0, 0, b"y", 0), Err(-ENOTCONN));
+                let mut buf = [0; 1];
+                if accepted {
+                    assert_eq!(stack.try_recv_into(client, &mut buf, 0).unwrap().unwrap().0, 1);
+                    assert_eq!(&buf, b"x");
+                }
+                assert_ne!(stack.poll_revents(client) & POLLHUP, 0);
+                assert_eq!(stack.try_recv_into(client, &mut buf, 0).unwrap().unwrap().0, 0);
+                stack.close_socket(next, 0);
+                stack.close_socket(client, 0);
+                assert!(stack.managed.iter().all(Option::is_none));
+                assert_eq!(stack.managed.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn canceled_dns_query_releases_the_slot() {
+        let mut stack = CorgosNetStack::new([2; 6], DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP);
+        // The socket set takes 'static backing storage. A single fixed query
+        // slot makes reuse observable without relying on opaque handle values.
+        let slots = alloc::boxed::Box::leak(alloc::boxed::Box::new([None]));
+        let dns = dns::Socket::new(&[IpAddress::Ipv4(Ipv4Address::from_octets(DEFAULT_DNS_IP))], &mut slots[..]);
+        stack.dns_handle = stack.sockets.add(dns);
+        let qh = stack.dns_start("corgos.example", 0).unwrap();
+        assert!(stack.dns_start("other.example", 0).is_err());
+        stack.dns_cancel(qh);
+        let next = stack.dns_start("other.example", 1).unwrap();
+        stack.dns_cancel(next);
+    }
 
     #[test]
     fn dhcp_emits_option_12_hostname() {

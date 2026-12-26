@@ -213,7 +213,7 @@ struct NetServer {
     socks: Vec<Option<GlobalSock>>,
     hostname: String,
     sent_pings: Vec<(u16, u64, usize)>,
-    pending_dns: BTreeMap<String, (usize, DnsQueryHandle)>,
+    pending_dns: BTreeMap<String, (usize, DnsQueryHandle, u64)>,
     pending_mdns: BTreeMap<String, (u64, u64)>,
     sntp: SntpClient,
     sntp_nic: Option<usize>,
@@ -230,6 +230,21 @@ struct NetServer {
 }
 
 impl NetServer {
+    // DNS query handles and UDP socket IDs belong to one NIC's stack.
+    // Finish or cancel the active request on its owner before switching.
+    fn sntp_owner(&self) -> usize {
+        self.sntp_nic.filter(|_| self.sntp.is_active()).unwrap_or_else(|| self.primary_nic_idx())
+    }
+
+    fn step_sntp(&mut self, now: u64) -> bool {
+        let Some(p) = self.sntp_nic else { return false };
+        if self.sntp.step(&mut self.nics[p].stack, now) {
+            self.flush_nic_tx(p, now);
+            return true;
+        }
+        false
+    }
+
     fn primary_nic_idx(&self) -> usize {
         if let Some(i) = self
             .nics
@@ -350,15 +365,17 @@ impl NetServer {
         if ip == 0 && stype == SOCK_STREAM {
             let mut inner_sids: Vec<(usize, u32)> = Vec::with_capacity(self.nics.len());
             for nic_idx in 0..self.nics.len() {
-                let inner = self.nics[nic_idx].stack.create_socket(SOCK_STREAM)?;
-                if let Err(e) = self.nics[nic_idx].stack.bind(inner, 0, port) {
-                    self.nics[nic_idx].stack.close_socket(inner, 0);
+                let stack = &mut self.nics[nic_idx].stack;
+                let result = stack.create_socket(SOCK_STREAM).and_then(|inner| {
+                    inner_sids.push((nic_idx, inner));
+                    stack.bind(inner, 0, port)
+                });
+                if let Err(e) = result {
                     for (prev_ni, prev_sid) in inner_sids {
                         self.nics[prev_ni].stack.close_socket(prev_sid, 0);
                     }
                     return Err(e);
                 }
-                inner_sids.push((nic_idx, inner));
             }
             if let Some(slot) = self.socks.get_mut((gsid - 1) as usize) {
                 *slot = Some(GlobalSock::Wildcard {
@@ -407,6 +424,7 @@ impl NetServer {
                             inner_sid: peer_inner,
                         }) else {
                             self.nics[ni].stack.close_socket(peer_inner, 0);
+                            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                             return Err(-EMFILE);
                         };
                         Ok(Some((new_gsid, pip, pport)))
@@ -440,6 +458,7 @@ impl NetServer {
                             inner_sid: peer_inner,
                         }) else {
                             self.nics[ni].stack.close_socket(peer_inner, 0);
+                            let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                             return Err(-EMFILE);
                         };
                         return Ok(Some((new_gsid, pip, pport)));
@@ -650,12 +669,13 @@ impl NetServer {
         }
 
         let p = self.primary_nic_idx();
-        let qh_res = if let Some(&(ni, existing)) = self.pending_dns.get(host) {
-            Ok((ni, existing))
+        let qh_res = if let Some((ni, existing, last)) = self.pending_dns.get_mut(host) {
+            *last = now;
+            Ok((*ni, *existing))
         } else {
             match self.nics[p].stack.dns_start(host, now) {
                 Ok(qh) => {
-                    self.pending_dns.insert(String::from(host), (p, qh));
+                    self.pending_dns.insert(String::from(host), (p, qh, now));
                     self.flush_nic_tx(p, now);
                     Ok((p, qh))
                 }
@@ -837,7 +857,7 @@ impl NetServer {
                 if !self.any_hw_link() {
                     reply.words[0] = (-ENOENT as i64) as u64;
                 } else if req_gen == 0 {
-                    let p = self.primary_nic_idx();
+                    let p = self.sntp_owner();
                     self.sntp_nic = Some(p);
                     let gen = self.sntp.start_sync(&mut self.nics[p].stack, &host, now);
                     self.flush_nic_tx(p, now);
@@ -1015,6 +1035,8 @@ impl NetServer {
             }
             x if x == PosixOp::Close as u64 => {
                 self.close_socket(msg.words[0] as u32, now);
+                // Closing one end of a loopback connection can unblock a read or poll.
+                let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
                 reply.words[0] = 0;
             }
             x if x == PosixOp::Poll as u64 => {
@@ -1835,6 +1857,16 @@ impl NetServer {
 
     fn post_poll_housekeeping(&mut self, now: u64) {
         self.captures.reap_inactive();
+        // A killed resolver no longer polls for its answer. Drop abandoned
+        // queries so they cannot keep the 100 ms housekeeping timer armed.
+        self.pending_dns.retain(|_, (ni, qh, last)| {
+            if now.saturating_sub(*last) < 30_000_000_000 {
+                return true;
+            }
+            self.nics[*ni].stack.dns_cancel(*qh);
+            false
+        });
+        self.pending_mdns.retain(|_, (start, _)| now.saturating_sub(*start) < 30_000_000_000);
         let mut new_dhcp = false;
         let mut sync_mask = 0u8;
         for (ni, nic) in self.nics.iter_mut().enumerate() {
@@ -1878,7 +1910,7 @@ impl NetServer {
             self.recompute_mdns_responders(now, true);
         }
         if new_dhcp || self.sntp.is_active() {
-            let p = self.sntp_nic.unwrap_or_else(|| self.primary_nic_idx());
+            let p = self.sntp_owner();
             if p < self.nics.len() && self.nics[p].stack.dhcp_configured() {
                 self.sntp_nic = Some(p);
                 self.sntp.maybe_start_auto(&mut self.nics[p].stack, now);
@@ -1890,15 +1922,10 @@ impl NetServer {
                 }
             }
         }
-        if self.netconsole.is_some() {
-            let p = self.primary_nic_idx();
-            if self.nics[p].has_hw_link() && self.nics[p].stack.dhcp_configured() {
-                if let Some(mut nc) = self.netconsole.take() {
-                    if new_dhcp || (nc.arp_ready_ns != 0 && now >= nc.arp_ready_ns) {
-                        nc.flush(&mut self.nics[p], p as u8, &mut self.captures, now);
-                    }
-                    self.netconsole = Some(nc);
-                }
+        if let Some(nc) = self.netconsole.as_mut() {
+            if new_dhcp || (nc.arp_ready_ns != 0 && now >= nc.arp_ready_ns) {
+                // Socket IDs are local to the NIC that opened them, even after a route change.
+                nc.flush(&mut self.nics[nc.nic_idx], nc.nic_idx as u8, &mut self.captures, now);
             }
         }
     }
@@ -2482,12 +2509,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     srv.flush_nic_tx(ni, after_now);
                 }
             }
-            if let Some(p) = srv.sntp_nic {
-                if p < srv.nics.len() && srv.sntp.step(&mut srv.nics[p].stack, after_now) {
-                    srv.flush_nic_tx(p, after_now);
-                    changed = true;
-                }
-            }
+            changed |= srv.step_sntp(after_now);
             if changed
                 || !srv.sent_pings.is_empty()
                 || !srv.pending_dns.is_empty()
@@ -2520,8 +2542,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if srv.drain_virtio_napi(virtio_count, after_now, true) {
                 next_housekeeping_ns = 0;
             }
-            if srv.sntp.is_active() && srv.sntp.step(&mut srv.nics[0].stack, after_now) {
-                srv.flush_nic_tx(0, after_now);
+            if srv.step_sntp(after_now) {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
             }
         }
@@ -2539,18 +2560,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         if shm_activity {
             next_housekeeping_ns = 0;
             let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-            if let Some(p) = srv.sntp_nic {
-                if p < srv.nics.len() && srv.sntp.step(&mut srv.nics[p].stack, after_now) {
-                    srv.flush_nic_tx(p, after_now);
-                    let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-                }
-            }
+            srv.step_sntp(after_now);
         }
         if nc_wait_idx.is_some_and(|i| wait_items[i].triggered_badge != 0) {
-            if let Some(mut nc) = srv.netconsole.take() {
-                let ni = nc.nic_idx.min(srv.nics.len().saturating_sub(1));
-                nc.flush(&mut srv.nics[ni], ni as u8, &mut srv.captures, after_now);
-                srv.netconsole = Some(nc);
+            if let Some(nc) = srv.netconsole.as_mut() {
+                nc.flush(&mut srv.nics[nc.nic_idx], nc.nic_idx as u8, &mut srv.captures, after_now);
             }
         }
 
