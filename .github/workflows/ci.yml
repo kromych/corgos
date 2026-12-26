@@ -3,6 +3,7 @@ name: CorgOS Formal Quality Gate and Live Media
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
     branches: ["main"]
 
@@ -48,6 +49,9 @@ jobs:
       - name: Build CorgOS x86_64-v2 Live ISO and GPT USB Flash Image
         run: python3 tools/build_live_media.py -a x86_64 --x86-v2
 
+      - name: Build CorgOS aarch64 Live ISO and GPT USB Flash Image
+        run: python3 tools/build_live_media.py -a aarch64
+
       - name: Verify image checksums
         run: (cd target/media && sha256sum -c *.sha256)
 
@@ -57,3 +61,27 @@ jobs:
           name: corgos-live-media
           path: target/media/corgos-live-*
           retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release with Live Installation Media
+    needs: build-live-media
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built Live media artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: corgos-live-media
+          path: release-media
+
+      - name: Verify release checksums
+        run: (cd release-media && sha256sum -c *.sha256)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-media/corgos-live-*
