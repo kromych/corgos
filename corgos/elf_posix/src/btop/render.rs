@@ -824,7 +824,7 @@ fn render_proc_box(state: &mut BtopState, screen: &mut ScreenBuf, rect: Rect, pa
         let p = &r.entry;
         let is_sel = Some(p.pid) == state.selected_pid;
         let line = if show_cwd {
-            let cwd_short = if p.cwd.len() > 14 { &p.cwd[..14] } else { p.cwd.as_str() };
+            let cwd_short: String = p.cwd.chars().take(14).collect();
             format!(
                 "{:<5} {:<5} {:<2} {:<2} {:<3} {:<14} {}{}",
                 p.pid, p.ppid, p.state, p.jail_id, p.fds, cwd_short, r.prefix, p.command
@@ -879,6 +879,9 @@ fn render_proc_box(state: &mut BtopState, screen: &mut ScreenBuf, rect: Rect, pa
 }
 
 fn render_status_bar(state: &BtopState, screen: &mut ScreenBuf, pal: ThemePalette) {
+    if screen.rows == 0 || screen.cols == 0 {
+        return;
+    }
     let y = screen.rows - 1;
     let legend = "q:quit h:help 1-4:boxes p:preset e:tree f:filter s:sort r:rev Enter:info t/K:sig +/-:rate n:nic c:theme";
     if let Some((ref msg, _)) = state.toast {
@@ -1096,12 +1099,25 @@ mod tests {
         assert_eq!(kd.feed(b'5'), None);
         assert_eq!(kd.feed(b'~'), Some(BtopKey::PageUp));
 
-        // Verify narrow SSH PTY geometries never panic during layout clamping.
+        // Verify narrow SSH PTY geometries and all panel presets never panic during layout clamping.
         st.show_help = false;
-        for &(w, h) in &[(40, 12), (50, 16), (60, 20)] {
-            let mut narrow = ScreenBuf::new(w, h);
-            render_frame(&mut st, &mut narrow);
-            assert!(!diff_to_ansi(None, &narrow).is_empty());
+        for preset in 0..4u8 {
+            st.apply_preset(preset);
+            for &(w, h) in &[(40, 12), (41, 13), (50, 16), (60, 20), (80, 24), (240, 72)] {
+                let mut narrow = ScreenBuf::new(w, h);
+                render_frame(&mut st, &mut narrow);
+                assert!(!diff_to_ansi(None, &narrow).is_empty());
+            }
+        }
+        // Verify even degenerate synthetic ScreenBuf dimensions never panic.
+        st.apply_preset(0);
+        for &(w, h) in &[(1, 1), (8, 4), (20, 8), (39, 11)] {
+            let mut tiny = ScreenBuf {
+                cols: w,
+                rows: h,
+                cells: vec![Cell::default(); w * h],
+            };
+            render_frame(&mut st, &mut tiny);
         }
     }
 }

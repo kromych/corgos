@@ -243,8 +243,9 @@ pub fn textpad_scrollbar_geom(
     let thumb_h = if max_scroll == 0 {
         inner_h
     } else {
+        let min_thumb = 20u64.min(inner_h as u64);
         (((inner_h as u64) * (vis as u64)) / (total as u64))
-            .clamp(20, inner_h as u64) as i32
+            .clamp(min_thumb, inner_h as u64) as i32
     };
     let travel = (inner_h - thumb_h).max(0);
     let thumb_y = if max_scroll == 0 || travel == 0 {
@@ -921,16 +922,20 @@ impl DesktopShell {
                         let mut nx2 = sr.x2();
                         let mut ny2 = sr.y2();
                         if (rd.edges & RESIZE_LEFT) != 0 {
-                            nx = (sr.x + dx).clamp(0, sr.x2() - min_w);
+                            let max_x = (sr.x2() - min_w).max(0);
+                            nx = (sr.x + dx).clamp(0, max_x);
                         }
                         if (rd.edges & RESIZE_RIGHT) != 0 {
-                            nx2 = (sr.x2() + dx).clamp(nx + min_w, self.width);
+                            let min_x2 = (nx + min_w).min(self.width);
+                            nx2 = (sr.x2() + dx).clamp(min_x2, self.width.max(min_x2));
                         }
                         if (rd.edges & RESIZE_TOP) != 0 {
-                            ny = (sr.y + dy).clamp(TOP_BAR_H, sr.y2() - min_h);
+                            let max_y = (sr.y2() - min_h).max(TOP_BAR_H);
+                            ny = (sr.y + dy).clamp(TOP_BAR_H, max_y);
                         }
                         if (rd.edges & RESIZE_BOTTOM) != 0 {
-                            ny2 = (sr.y2() + dy).clamp(ny + min_h, self.height);
+                            let min_y2 = (ny + min_h).min(self.height);
+                            ny2 = (sr.y2() + dy).clamp(min_y2, self.height.max(min_y2));
                         }
                         let new_rect = Rect::new(nx, ny, (nx2 - nx).max(min_w), (ny2 - ny).max(min_h));
                         let mut dirty_union = Rect::default();

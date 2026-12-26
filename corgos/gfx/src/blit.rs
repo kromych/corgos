@@ -494,7 +494,8 @@ impl<'a> Canvas<'a> {
         if rect.is_empty() {
             return;
         }
-        let rad = radius.clamp(0, (rect.w / 2).min(rect.h / 2));
+        let max_r = (rect.w / 2).min(rect.h / 2).max(0);
+        let rad = radius.clamp(0, max_r);
         if rad <= 1 {
             self.fill_rect(rect, color);
             return;

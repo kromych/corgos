@@ -1133,7 +1133,7 @@ impl BtopState {
 }
 
 // ---------------------------------------------------------------------------
-// Telemetry parsers (pure, host-testable)
+// Telemetry parsers (host-testable)
 // ---------------------------------------------------------------------------
 
 pub fn parse_proc_list(raw: &str) -> Vec<ProcEntry> {
