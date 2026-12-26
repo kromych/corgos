@@ -1,11 +1,13 @@
 //! Loom weak-memory-model concurrency checks (C11/Rust Acquire/Release/SeqCst).
 //!
-//! Explores legal atomic interleavings of simplified models of CorgOS's lock-free SMP primitives:
+//! Explores legal atomic interleavings of simplified models of CorgOS's SMP primitives:
 //! 1. Vyukov bounded MPSC cross-CPU inbox (2 concurrent remote producers + 1 local consumer)
 //! 2. Wait-free writer seqlock used by the periodic per-CPU PMU perf collector
 //! 3. Cross-CPU idle/IPI handshake (`is_idle` + `SeqCst` fence + inbox)
 //! 4. Event Notification badge `fetch_or`/`swap` + waiter registration handshake
 //! 5. `commit_block()` / `schedule_locked()` vs cross-CPU `wake_thread()` race
+//! 6. Watched call cancellation vs dependency exit and reply
+//! 7. Watchdog heartbeat vs clean reboot and fatal crash recording
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -387,5 +389,47 @@ fn formal_loom_watched_call_vs_dependency_exit() {
         assert!(interrupted || call.wake.load(Ordering::Acquire));
         assert_ne!(canceled, reply.join().unwrap());
         assert_eq!(call.badge.load(Ordering::Acquire), 6);
+    });
+}
+
+/// A terminal writer that succeeds in draining the transient writer owns the
+/// store even after it releases the lock. The watchdog can still tick between
+/// clearing the magic and resetting the hardware.
+#[test]
+fn formal_loom_crash_store_shutdown_vs_heartbeat() {
+    loom::model(|| {
+        struct Store {
+            sealed: AtomicBool,
+            writer: loom::sync::Mutex<()>,
+            magic: loom::cell::Cell<usize>,
+        }
+        impl Store {
+            fn finish(&self, value: usize) -> bool {
+                if self.sealed.swap(true, Ordering::AcqRel) {
+                    return false;
+                }
+                drop(self.writer.lock().unwrap());
+                self.magic.set(value);
+                true
+            }
+        }
+        let store = Arc::new(Store {
+            sealed: AtomicBool::new(false),
+            writer: loom::sync::Mutex::new(()),
+            magic: loom::cell::Cell::new(1),
+        });
+        let tick = store.clone();
+        let heartbeat = thread::spawn(move || {
+            let _guard = tick.writer.lock().unwrap();
+            if !tick.sealed.load(Ordering::Acquire) {
+                tick.magic.set(1);
+            }
+        });
+        let crash = store.clone();
+        let fatal = thread::spawn(move || crash.finish(2));
+        let clean = store.finish(0);
+        heartbeat.join().unwrap();
+        assert_ne!(clean, fatal.join().unwrap());
+        assert_eq!(store.magic.get(), if clean { 0 } else { 2 });
     });
 }

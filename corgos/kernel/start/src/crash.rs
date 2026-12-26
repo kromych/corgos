@@ -9,6 +9,7 @@ use crate::arch;
 use crate::console;
 use crate::mm::virt;
 use crate::percpu;
+use crate::sync::CheckedIrqMutex;
 use crate::time;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -23,7 +24,8 @@ static PREV_CRASH_PHYS: AtomicU64 = AtomicU64::new(0);
 static CRASH_ARCH: AtomicU32 = AtomicU32::new(0);
 static CRASH_BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
 static CRASH_SEQ: AtomicU64 = AtomicU64::new(1);
-static CRASH_RECORDED: AtomicBool = AtomicBool::new(false);
+static STORE_SEALED: AtomicBool = AtomicBool::new(false);
+static TRANSIENT_WRITER: CheckedIrqMutex<()> = CheckedIrqMutex::new("crash writer", ());
 static LAST_WATCHDOG_HB_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Initialize `CrashStore` physical pointers from `BootInfo`.
@@ -176,6 +178,23 @@ fn persist_report_to_efi_nvram(rec: &CrashRecord) {
     }
 }
 
+/// Close the store to new heartbeats and supervisor events, then drain a writer
+/// that passed the check before us. Only the first terminal action may proceed.
+/// A panic can interrupt the writer itself, so never wait indefinitely or panic
+/// on recursive lock acquisition. A stalled writer costs us the final report.
+fn try_seal_for_report() -> bool {
+    if CRASH_STORE_PHYS.load(Ordering::Acquire) == 0 || STORE_SEALED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    for _ in 0..100_000 {
+        if TRANSIENT_WRITER.try_lock().is_some() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 fn write_record_to_store(p: CrashParams<'_>) {
     let pa = CRASH_STORE_PHYS.load(Ordering::Acquire);
     if pa == 0 {
@@ -183,7 +202,7 @@ fn write_record_to_store(p: CrashParams<'_>) {
     }
     let va = phys_to_hhdm(pa);
     // SAFETY: `CRASH_STORE_PHYS` is a dedicated 16 KiB UEFI-reserved RAM buffer mapped RW via HHDM.
-    // All fatal callers either hold `CRASH_RECORDED` exclusively or run on CPU 0 timer tick.
+    // The caller holds TRANSIENT_WRITER and checked STORE_SEALED or won try_seal_for_report().
     let dst = unsafe { &mut *(va as *mut CrashRecord) };
     dst.clear_in_place();
     dst.kind = p.kind as u32;
@@ -223,7 +242,7 @@ pub fn record_crash(
     fault_sp: u64,
     msg: &[u8],
 ) {
-    if CRASH_RECORDED.swap(true, Ordering::AcqRel) {
+    if !try_seal_for_report() {
         return;
     }
     write_record_to_store(CrashParams {
@@ -258,7 +277,7 @@ impl Write for StackFmt<'_> {
 
 /// Record a Rust kernel panic into `CrashStore` (no-op if a more specific fatal record was already stored).
 pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
-    if CRASH_RECORDED.load(Ordering::Acquire) {
+    if STORE_SEALED.load(Ordering::Acquire) {
         return;
     }
     let mut msg_buf = [0u8; CRASH_MSG_CAP];
@@ -283,7 +302,8 @@ pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
 
 /// Record a non-fatal supervisor crash event in `CrashStore` without locking out subsequent fatal crashes.
 pub fn record_user_event(kind: CrashKind, daemon_name: &[u8], exit_code: i32, msg: &[u8]) {
-    if CRASH_RECORDED.load(Ordering::Acquire) {
+    let _writer = TRANSIENT_WRITER.lock();
+    if STORE_SEALED.load(Ordering::Acquire) {
         return;
     }
     write_record_to_store(CrashParams {
@@ -303,26 +323,24 @@ pub fn record_user_event(kind: CrashKind, daemon_name: &[u8], exit_code: i32, ms
 /// Periodically refresh a `WatchdogReset` sentinel in `CrashStore` when a hardware watchdog
 /// is armed, so an unrecovered kernel hang/reset leaves a durable watchdog crash record.
 pub fn heartbeat_watchdog(now_ns: u64) {
-    if CRASH_RECORDED.load(Ordering::Acquire) {
-        return;
-    }
     let last = LAST_WATCHDOG_HB_NS.load(Ordering::Relaxed);
     if now_ns.saturating_sub(last) < 2_000_000_000 {
         return;
     }
-    if LAST_WATCHDOG_HB_NS
-        .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
+    let Some(_writer) = TRANSIENT_WRITER.try_lock() else {
+        return;
+    };
+    if STORE_SEALED.load(Ordering::Acquire) {
         return;
     }
+    LAST_WATCHDOG_HB_NS.store(now_ns, Ordering::Relaxed);
     let pa = CRASH_STORE_PHYS.load(Ordering::Acquire);
     if pa == 0 {
         return;
     }
     let va = phys_to_hhdm(pa);
-    // SAFETY: `CRASH_STORE_PHYS` is a dedicated 16 KiB HHDM RAM buffer; `heartbeat_watchdog`
-    // executes only on CPU 0 timer tick when `!CRASH_RECORDED`.
+    // SAFETY: The dedicated 16 KiB HHDM buffer is exclusively ours until
+    // TRANSIENT_WRITER is released. We checked STORE_SEALED under that lock.
     let dst = unsafe { &mut *(va as *mut CrashRecord) };
     let seq = if dst.magic == corgos_abi::crash::CRASH_STORE_MAGIC
         && dst.kind == CrashKind::WatchdogReset as u32
@@ -351,7 +369,7 @@ pub fn heartbeat_watchdog(now_ns: u64) {
 /// Persist the trailing 14 KiB of `CONSOLE_RING` into `CrashStore` as `CrashKind::BootLog`
 /// before an intentional bare-metal auto-reboot so `boot_loader` can archive `\EFI\CORGOS\boot.log`.
 pub fn record_boot_log(reason: &[u8]) {
-    if CRASH_RECORDED.swap(true, Ordering::AcqRel) {
+    if !try_seal_for_report() {
         return;
     }
     write_record_to_store(CrashParams {
@@ -370,7 +388,7 @@ pub fn record_boot_log(reason: &[u8]) {
 
 /// Clear any tentative non-fatal/watchdog sentinel during an intentional `SYS_SHUTDOWN` or reboot.
 pub fn mark_clean_shutdown() {
-    if CRASH_RECORDED.load(Ordering::Acquire) {
+    if STORE_SEALED.swap(true, Ordering::AcqRel) {
         return;
     }
     let pa = CRASH_STORE_PHYS.load(Ordering::Acquire);
@@ -378,7 +396,10 @@ pub fn mark_clean_shutdown() {
         return;
     }
     let va = phys_to_hhdm(pa);
-    // SAFETY: Clearing `magic` in the dedicated 16 KiB `CrashStore` buffer during shutdown.
+    // This syscall cannot interrupt a writer. Drain it before clearing the
+    // sentinel and keep the store sealed through the serial flush and reset.
+    let _writer = TRANSIENT_WRITER.lock();
+    // SAFETY: We exclusively own the dedicated buffer until reset.
     unsafe {
         core::ptr::write_volatile(va as *mut u64, 0);
     }
