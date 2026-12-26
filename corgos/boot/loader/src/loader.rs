@@ -3,8 +3,9 @@
 //! Enforces upper-half kernel addresses, W^X segment permissions, and a fixed
 //! cap of `MAX_KERNEL_SEGMENTS` `PT_LOAD` segments.
 
-use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
-use corgos_abi::vm::{align_down, align_up, is_kernel_va, VmPerms, PAGE_SIZE};
+use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
+use corgos_abi::kernel_image::{KernelImage, MAX_KERNEL_SEGMENTS};
+use corgos_abi::vm::{checked_align_up, VmPerms, PAGE_SIZE};
 use uefi::boot::{self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode};
@@ -17,8 +18,6 @@ pub const CORGOS_PAGE_BITMAP_MEMORY_TYPE: u32 = 0x8000_0002;
 pub const CORGOS_INITRD_MEMORY_TYPE: u32 = 0x8000_0003;
 pub const CORGOS_PAGETABLE_MEMORY_TYPE: u32 = 0x8000_0004;
 pub const CORGOS_BOOTINFO_MEMORY_TYPE: u32 = 0x8000_0005;
-
-pub const MAX_KERNEL_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedSegment {
@@ -117,23 +116,24 @@ fn read_esp_file(paths: &[&CStr16], mem_type: MemoryType) -> Option<(&'static mu
     let mut info_buf = [0u8; 512];
     let info = regular.get_info::<FileInfo>(&mut info_buf).ok()?;
     let exact_size = info.file_size() as usize;
-    let alloc_size = align_up(exact_size.max(PAGE_SIZE) as u64, PAGE_SIZE as u64) as usize;
+    let alloc_size = checked_align_up(exact_size.max(PAGE_SIZE) as u64, PAGE_SIZE as u64)? as usize;
     let pages = alloc_size / PAGE_SIZE;
 
-    let ptr = boot::allocate_pages(AllocateType::AnyPages, mem_type, pages)
-        .ok()?
-        .as_ptr();
+    let ptr = boot::allocate_pages(AllocateType::AnyPages, mem_type, pages).ok()?;
     // SAFETY: `boot::allocate_pages` succeeded for `pages` 4 KiB pages (`alloc_size` bytes) owned exclusively by us.
-    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, alloc_size) };
+    let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), alloc_size) };
     slice.fill(0);
 
     let mut read_total = 0usize;
     while read_total < exact_size {
-        let n = regular.read(&mut slice[read_total..exact_size]).ok()?;
-        if n == 0 {
-            break;
+        match regular.read(&mut slice[read_total..exact_size]) {
+            Ok(n) if n > 0 => read_total += n,
+            _ => {
+                // SAFETY: No reference to these partially read pages escapes on failure.
+                let _ = unsafe { boot::free_pages(ptr, pages) };
+                return None;
+            }
         }
-        read_total += n;
     }
     Some((slice, exact_size))
 }
@@ -148,31 +148,11 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
     } else {
         EM_AARCH64
     };
-    let elf = Elf64::parse(&elf_buf[..exact_size], expected_machine)
+    let image = KernelImage::parse(&elf_buf[..exact_size], expected_machine)
         .expect("Invalid kernel ELF64 image");
-    let entry_va = elf.header().e_entry;
-    assert!(
-        is_kernel_va(entry_va),
-        "Kernel entry {entry_va:#x} must reside in upper half"
-    );
-
-    let mut min_va = u64::MAX;
-    let mut max_va = 0u64;
-    let mut seg_count = 0usize;
-    for i in 0..elf.phdr_count() {
-        let ph = elf.phdr(i).expect("Invalid program header");
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
-            continue;
-        }
-        let seg_start = align_down(ph.p_vaddr, PAGE_SIZE as u64);
-        let seg_end = align_up(ph.p_vaddr + ph.p_memsz, PAGE_SIZE as u64);
-        assert!(is_kernel_va(seg_start), "Kernel segment {seg_start:#x} not in upper half");
-        min_va = min_va.min(seg_start);
-        max_va = max_va.max(seg_end);
-        seg_count += 1;
-    }
-    assert!(seg_count > 0 && seg_count <= MAX_KERNEL_SEGMENTS);
-    let total_size = max_va - min_va;
+    let entry_va = image.entry;
+    let min_va = image.start;
+    let total_size = image.end - min_va;
     let total_pages = (total_size as usize) / PAGE_SIZE;
 
     let phys_ptr = boot::allocate_pages(
@@ -188,26 +168,13 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
     image_mem.fill(0);
 
     let mut segments = [LoadedSegment::ZERO; MAX_KERNEL_SEGMENTS];
-    let mut out_idx = 0usize;
-    for i in 0..elf.phdr_count() {
-        let ph = elf.phdr(i).expect("Invalid program header");
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
-            continue;
-        }
-        let perms = ph
-            .vm_perms(false)
-            .expect("Kernel ELF segment violates strict W^X invariant");
-        let seg_va_aligned = align_down(ph.p_vaddr, PAGE_SIZE as u64);
-        let seg_va_end = align_up(ph.p_vaddr + ph.p_memsz, PAGE_SIZE as u64);
-        let offset_in_image = (ph.p_vaddr - min_va) as usize;
-
-        if ph.p_filesz > 0 {
-            let src = elf.segment_bytes(&ph).expect("Segment bytes out of bounds");
-            image_mem[offset_in_image..offset_in_image + src.len()].copy_from_slice(src);
-        }
-
+    for (out_idx, seg) in image.segments().iter().enumerate() {
+        let offset = (seg.vaddr - min_va) as usize;
+        image_mem[offset..offset + seg.data.len()].copy_from_slice(seg.data);
+        let perms = seg.perms;
+        let seg_va_aligned = seg.page_start;
         let seg_phys = phys_base + (seg_va_aligned - min_va);
-        let page_count = (seg_va_end - seg_va_aligned) / PAGE_SIZE as u64;
+        let page_count = (seg.page_end - seg_va_aligned) / PAGE_SIZE as u64;
         log::info!(
             "Kernel PT_LOAD[{out_idx}]: VA={seg_va_aligned:#018x} PA={seg_phys:#012x} pages={page_count} perms={perms:?}"
         );
@@ -217,7 +184,6 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
             page_count,
             perms,
         };
-        out_idx += 1;
     }
 
     log::info!(
@@ -229,7 +195,7 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
         phys_base,
         virt_base: min_va,
         total_size,
-        segment_count: out_idx,
+        segment_count: image.segments().len(),
         segments,
     }
 }

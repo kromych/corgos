@@ -17,6 +17,7 @@ pub mod fbcon_unicode;
 pub mod input;
 pub mod ipc;
 pub mod jail;
+pub mod kernel_image;
 pub mod perf;
 pub mod perm;
 pub mod posix;

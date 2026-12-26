@@ -21,12 +21,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
+use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
+use corgos_abi::kernel_image::KernelImage;
 use corgos_abi::posix::{
     validate_hostname, EEXIST, EIO, ENOENT, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
     S_IFMT, S_IFREG,
 };
-use corgos_abi::vm::{checked_align_up, is_kernel_va, VmPerms, PAGE_SIZE};
 use corgos_fs::gpt::{
     encode_add_gpt_partition, plan_uefi_install, read_disk_table, GptPartitionBounds, GptTable,
     InstallPlanError, RootInstallTarget, CORGOS_ROOT_LABEL, LINUX_FS_TYPE_GUID,
@@ -449,29 +449,6 @@ fn check_efi_loader(data: &[u8], machine: u16) -> Option<()> {
     executable.then_some(())
 }
 
-/// Match the UEFI loader's upper-half, segment count and W^X requirements.
-fn check_kernel(data: &[u8], machine: u16) -> Option<()> {
-    let elf = Elf64::parse(data, machine).ok()?;
-    let entry = elf.header().e_entry;
-    let mut executable = false;
-    let mut count = 0;
-    for i in 0..elf.phdr_count() {
-        let ph = elf.phdr(i).ok()?;
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
-            continue;
-        }
-        count += 1;
-        if count > 16 || !is_kernel_va(ph.p_vaddr) {
-            return None;
-        }
-        let perms = ph.vm_perms(false).ok()?;
-        checked_align_up(ph.p_vaddr.checked_add(ph.p_memsz)?, PAGE_SIZE as u64)?;
-        executable |= perms.contains(VmPerms::EXEC)
-            && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&entry);
-    }
-    executable.then_some(())
-}
-
 /// Validate and retain the exact files and FAT volume before changing GPT or formatting.
 fn prepare_esp(
     fd: i32,
@@ -487,7 +464,7 @@ fn prepare_esp(
     let efi_bytes = boot_payload(&efi_src)?;
     check_efi_loader(&efi_bytes, target.pe_machine).ok_or("invalid EFI loader image")?;
     let kern_bytes = boot_payload(kern_src)?;
-    check_kernel(&kern_bytes, target.elf_machine).ok_or("invalid kernel ELF image")?;
+    KernelImage::parse(&kern_bytes, target.elf_machine).map_err(|_| "invalid kernel ELF image")?;
     let config = boot_payload(&ini_src)?;
     let guid = corgos_abi::efi::format_guid(&root_guid);
     let guid = core::str::from_utf8(&guid).unwrap();
