@@ -328,7 +328,98 @@ fn test_fork_pipe_poll_exec_waitpid() {
     );
 }
 
+fn test_ipc_reclamation() {
+    use corgos_abi::cap::{CapKind, CapRights};
+    use corgos_abi::ipc::IpcMsg;
+    use corgos_abi::syscall::SysError;
+
+    // Exceed both kernel pool sizes, keeping a derived handle past each deletion.
+    for kind in [CapKind::Endpoint, CapKind::Notification] {
+        for _ in 0..300 {
+            let cap = sys::cap_create(kind, 0, 0, 0).expect("recycled IPC slot");
+            let copy = sys::cap_derive(cap, CapRights::all(), 0).expect("copy IPC cap");
+            sys::cap_delete(cap).unwrap();
+            if kind == CapKind::Notification {
+                sys::notify_signal(copy, 42).unwrap();
+                assert_eq!(sys::notify_wait_timeout(copy, 1_000_000), Ok(42));
+            } else {
+                assert!(matches!(sys::ipc_try_recv(copy), Err(SysError::WouldBlock)));
+            }
+            sys::cap_delete(copy).unwrap();
+        }
+    }
+
+    let ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).unwrap();
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    let empty = IpcMsg::default();
+    if pid == 0 {
+        // Queued and direct handoffs report failure on different sides.
+        assert!(matches!(sys::ipc_call(ep, &empty), Err(SysError::Revoked | SysError::OutOfMemory)));
+        assert!(matches!(sys::ipc_call(ep, &empty), Err(SysError::Revoked)));
+        assert_eq!(sys::ipc_call(ep, &empty).unwrap().tag, 42);
+        posix::exit(0);
+    }
+
+    let mut slots = alloc::vec::Vec::new();
+    while let Ok(id) = sys::cap_derive(ep, CapRights::SEND, 0) {
+        slots.push(id);
+    }
+    assert!(matches!(sys::ipc_recv(ep), Err(SysError::Revoked | SysError::OutOfMemory)));
+    for id in slots {
+        sys::cap_delete(id).unwrap();
+    }
+    let (_, reply) = sys::ipc_recv(ep).unwrap();
+    // A failed transfer after consuming the reply must still release the caller.
+    let invalid = IpcMsg { cap_count: 1, ..empty };
+    assert_eq!(sys::ipc_reply(reply, &invalid), Err(SysError::InvalidCap));
+    let (_, reply) = sys::ipc_recv(ep).unwrap();
+    sys::ipc_reply(reply, &IpcMsg { tag: 42, ..empty }).unwrap();
+    assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
+    // A server exits with a request still in its endpoint, then another
+    // call races an already-dead server. Neither may survive to the restart.
+    let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
+    if tid == 0 {
+        let mut items = [corgos_abi::ipc::EventWaitItem { cap: ep, ..Default::default() }];
+        let ready = sys::event_wait(&mut items, 2_000_000_000);
+        sys::thread_exit(if ready == Ok(1) { 0 } else { 1 });
+    }
+    let watch = sys::cap_create(CapKind::Notification, 0, 0, 0).unwrap();
+    sys::aspace_watch(server, watch, 1).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(sys::ipc_call_watched(ep, &empty, watch, 1), Err(SysError::Revoked)));
+    }
+    assert_eq!(sys::notify_wait_timeout(watch, 1_000_000), Ok(1));
+    assert_eq!(sys::aspace_exit_status(server), Ok((true, 0)));
+    assert!(matches!(sys::ipc_try_recv(ep), Err(SysError::WouldBlock)));
+    sys::cap_delete(server).unwrap();
+
+    // An accepted request can block on another daemon. Interrupt on the
+    // dependency's badge and reject the eventual reply without losing events.
+    let proceed = sys::cap_create(CapKind::Notification, 0, 0, 0).unwrap();
+    let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
+    if tid == 0 {
+        let (_, reply) = sys::ipc_recv(ep).unwrap();
+        sys::notify_signal(watch, 2).unwrap();
+        let ack = sys::notify_wait_timeout(proceed, 2_000_000_000);
+        let late = sys::ipc_reply(reply, &empty);
+        sys::thread_exit(if ack == Ok(1) && late == Err(SysError::Revoked) { 0 } else { 1 });
+    }
+    sys::aspace_watch(server, watch, 1).unwrap();
+    sys::notify_signal(watch, 4).unwrap();
+    assert!(matches!(sys::ipc_call_watched(ep, &empty, watch, 3), Err(SysError::Revoked)));
+    assert_eq!(sys::notify_wait_timeout(watch, 1_000_000), Ok(6));
+    sys::notify_signal(proceed, 1).unwrap();
+    assert_eq!(sys::notify_wait_timeout(watch, 2_000_000_000), Ok(1));
+    assert_eq!(sys::aspace_exit_status(server), Ok((true, 0)));
+    for cap in [proceed, server, watch, ep] {
+        sys::cap_delete(cap).unwrap();
+    }
+    pprintln!("[IPC] Pool reuse, full CSpace and failed reply recovery passed");
+}
+
 fn test_mmap_and_wx_enforcement() {
+    test_ipc_reclamation();
     let va = posix::mmap_anon(2, VmPerms::READ | VmPerms::WRITE).expect("mmap RW");
     // SAFETY: `mmap_anon(2, READ | WRITE)` just mapped 2 page-aligned RW pages at `va` owned by this test.
     unsafe {

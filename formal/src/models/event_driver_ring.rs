@@ -148,11 +148,11 @@ impl FormalModel for EventDriverRingModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_event_driver_ring_no_missed_irq() {
-        let stats = check_model(&EventDriverRingModel, 50_000)
+        let stats = check_progress(&EventDriverRingModel, 50_000)
             .expect("EventDriverRing formal model check failed");
         assert!(stats.states_explored >= 15);
     }

@@ -3,7 +3,7 @@
 //! Native processes invoke CorgOS microkernel syscalls directly; address spaces bound to
 //! a personality endpoint (such as `posixd`) have all syscalls reflected over synchronous IPC.
 
-use crate::cap::CapEntry;
+use crate::cap::{CapEntry, Delivery};
 use crate::console;
 use crate::ipc;
 use crate::irq;
@@ -47,22 +47,48 @@ fn copy_struct_to_user<T: Copy>(aspace_id: u64, va: u64, val: &T) -> Result<(), 
 fn extract_transfer_caps(
     aspace_id: u64,
     msg: &IpcMsg,
-) -> Result<([CapEntry; IPC_MAX_CAPS], usize), SysError> {
-    let count = (msg.cap_count as usize).min(IPC_MAX_CAPS);
-    let mut out = [CapEntry::EMPTY; IPC_MAX_CAPS];
+) -> Result<ipc::Transfer, SysError> {
+    let count = msg.cap_count as usize;
+    if count > IPC_MAX_CAPS {
+        return Err(SysError::InvalidArg);
+    }
+    let mut out = ipc::Transfer::EMPTY;
     if count == 0 {
-        return Ok((out, 0));
+        return Ok(out);
     }
     sched::with_aspace(aspace_id, |pa| {
         let cs = pa.cspace.read();
-        for i in 0..count {
-            let entry = cs.get_any(msg.caps[i])?;
+        for &id in &msg.caps[..count] {
+            let entry = cs.get_any(id)?;
             if !entry.rights.contains(CapRights::GRANT) {
                 return Err(SysError::AccessDenied);
             }
-            out[i] = entry;
+            out.push(entry)?;
         }
-        Ok((out, count))
+        Ok(out)
+    })
+}
+
+fn discard_delivery(aspace_id: u64, delivery: &Delivery) {
+    if delivery.reply == CAP_NULL && delivery.msg.cap_count == 0 {
+        return;
+    }
+    let mut removed = [CapEntry::EMPTY; IPC_MAX_CAPS + 1];
+    let mut n = 0;
+    sched::with_aspace(aspace_id, |pa| {
+        pa.cspace.write().undo_ipc(delivery, |cap| {
+            removed[n] = cap;
+            n += 1;
+        });
+    });
+    for cap in &removed[..n] {
+        sched::on_cap_removed(aspace_id, cap);
+    }
+}
+
+fn copy_delivery(aspace_id: u64, dst: u64, delivery: &Delivery) -> Result<(), SysError> {
+    copy_struct_to_user(aspace_id, dst, &delivery.msg).inspect_err(|_| {
+        discard_delivery(aspace_id, delivery);
     })
 }
 
@@ -72,20 +98,22 @@ fn sys_ipc_send_or_call(
     msg_va: u64,
     reply_va: u64,
     is_call: bool,
+    watch: (CapId, u64),
 ) -> Result<u64, SysError> {
     let entry = sched::get_current_cap(ep_cap, CapKind::Endpoint, CapRights::SEND)?;
     let msg: IpcMsg = copy_struct_from_user(aspace_id, msg_va)?;
-    let (caps, cap_count) = extract_transfer_caps(aspace_id, &msg)?;
-    let reply = ipc::endpoint_send_or_call(
-        entry.object_id,
-        entry.badge,
-        msg,
-        caps,
-        cap_count,
-        is_call,
-    )?;
+    let caps = extract_transfer_caps(aspace_id, &msg)?;
+    let cancel = if watch.0 == CAP_NULL {
+        None
+    } else {
+        let notif = sched::get_current_cap(watch.0, CapKind::Notification, CapRights::WAIT)?;
+        Some((notif.object_id, watch.1))
+    };
+    let reply = ipc::endpoint_send_or_call(entry.object_id, entry.badge, msg, caps, is_call, cancel)?;
     if is_call && reply_va != 0 {
-        copy_struct_to_user(aspace_id, reply_va, &reply)?;
+        copy_delivery(aspace_id, reply_va, &reply)?;
+    } else {
+        discard_delivery(aspace_id, &reply);
     }
     Ok(0)
 }
@@ -97,9 +125,9 @@ fn sys_ipc_recv(
     nonblocking: bool,
 ) -> Result<u64, SysError> {
     let entry = sched::get_current_cap(ep_cap, CapKind::Endpoint, CapRights::RECV)?;
-    let (msg, reply_cap) = ipc::endpoint_recv(entry.object_id, nonblocking)?;
-    copy_struct_to_user(aspace_id, out_msg_va, &msg)?;
-    Ok(reply_cap.unwrap_or(0))
+    let delivery = ipc::endpoint_recv(entry.object_id, nonblocking)?;
+    copy_delivery(aspace_id, out_msg_va, &delivery)?;
+    Ok(delivery.reply as u64)
 }
 
 fn sys_ipc_reply(aspace_id: u64, reply_cap: CapId, msg_va: u64) -> Result<u64, SysError> {
@@ -109,9 +137,13 @@ fn sys_ipc_reply(aspace_id: u64, reply_cap: CapId, msg_va: u64) -> Result<u64, S
         let _ = cs.delete(reply_cap);
         Ok::<_, SysError>(e)
     })?;
-    let msg: IpcMsg = copy_struct_from_user(aspace_id, msg_va)?;
-    let (caps, cap_count) = extract_transfer_caps(aspace_id, &msg)?;
-    ipc::endpoint_reply(entry.object_id, msg, caps, cap_count)?;
+    // Consuming the one-shot capability commits us to replying or aborting.
+    let result = (|| {
+        let msg: IpcMsg = copy_struct_from_user(aspace_id, msg_va)?;
+        let caps = extract_transfer_caps(aspace_id, &msg)?;
+        ipc::endpoint_reply(entry.object_id, msg, caps)
+    })();
+    result.inspect_err(|_| ipc::abort_reply_token(entry.object_id))?;
     Ok(0)
 }
 
@@ -167,25 +199,22 @@ fn sys_cap_create(
     arg3: u64,
 ) -> Result<u64, SysError> {
     let kind = CapKind::from_u8(kind_raw as u8).ok_or(SysError::InvalidArg)?;
+    // Keep the creator's reference through publication or allocation failure.
+    let object;
     let entry = match kind {
-        CapKind::Endpoint => CapEntry {
-            kind: CapKind::Endpoint,
-            rights: CapRights::all(),
-            object_id: ipc::create_endpoint()?,
-            badge: 0,
-            extra: 0,
-            generation: 0,
-            parent_gen: 0,
-        },
-        CapKind::Notification => CapEntry {
-            kind: CapKind::Notification,
-            rights: CapRights::all(),
-            object_id: ipc::create_notification()?,
-            badge: 0,
-            extra: 0,
-            generation: 0,
-            parent_gen: 0,
-        },
+        CapKind::Endpoint | CapKind::Notification => {
+            object = if kind == CapKind::Endpoint {
+                ipc::create_endpoint()?
+            } else {
+                ipc::create_notification()?
+            };
+            CapEntry {
+                kind,
+                rights: CapRights::all(),
+                object_id: object.id,
+                ..CapEntry::EMPTY
+            }
+        }
         CapKind::AddressSpace => CapEntry {
             kind: CapKind::AddressSpace,
             rights: CapRights::all(),
@@ -271,11 +300,8 @@ fn sys_cap_create(
         Ok(slot) => Ok(slot as u64),
         Err(e) => {
             // Roll back kernel object allocation so a full CSpace does not leak objects.
-            match entry.kind {
-                CapKind::Endpoint => ipc::free_endpoint(entry.object_id),
-                CapKind::Notification => ipc::free_notification(entry.object_id),
-                CapKind::AddressSpace => sched::dec_aspace_external_ref(entry.object_id),
-                _ => {}
+            if entry.kind == CapKind::AddressSpace {
+                sched::dec_aspace_external_ref(entry.object_id);
             }
             Err(e)
         }
@@ -1251,10 +1277,10 @@ pub fn dispatch(
             cap_count: 0,
             _pad: [0; 7],
         };
-        let empty_caps = [CapEntry::EMPTY; IPC_MAX_CAPS];
-        match ipc::endpoint_send_or_call(p_ep, full_badge, req, empty_caps, 0, true) {
+        match ipc::endpoint_send_or_call(p_ep, full_badge, req, ipc::Transfer::EMPTY, true, None) {
             Ok(rep) => {
-                if rep.tag == 0xDEAD_E001 || sched::is_current_killed() {
+                discard_delivery(aspace_id, &rep);
+                if rep.msg.tag == 0xDEAD_E001 || sched::is_current_killed() {
                     sched::exit_current_thread();
                 }
                 sched::block_while_stopped();
@@ -1267,22 +1293,24 @@ pub fn dispatch(
                 if tls != 0 {
                     crate::arch::set_user_tls(tls);
                 }
-                return rep.words[0];
+                return rep.msg.words[0];
             }
             Err(_) => sched::exit_current_thread(),
         }
     }
 
     let res: Result<u64, SysError> = match num {
-        SYS_IPC_CALL => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, a2, true),
-        SYS_IPC_SEND => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, 0, false),
+        SYS_IPC_CALL => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, a2, true, (a3 as CapId, a4)),
+        SYS_IPC_SEND => sys_ipc_send_or_call(aspace_id, a0 as CapId, a1, 0, false, (CAP_NULL, 0)),
         SYS_IPC_RECV => sys_ipc_recv(aspace_id, a0 as CapId, a1, a2 != 0),
         SYS_IPC_REPLY => sys_ipc_reply(aspace_id, a0 as CapId, a1),
         SYS_IPC_REPLY_RECV => {
-            if a0 as CapId != CAP_NULL {
-                let _ = sys_ipc_reply(aspace_id, a0 as CapId, a1);
-            }
-            sys_ipc_recv(aspace_id, a2 as CapId, a3, false)
+            let replied = if a0 as CapId != CAP_NULL {
+                sys_ipc_reply(aspace_id, a0 as CapId, a1)
+            } else {
+                Ok(0)
+            };
+            replied.and_then(|_| sys_ipc_recv(aspace_id, a2 as CapId, a3, false))
         }
         SYS_NOTIFY_SIGNAL => {
             let entry = sched::get_current_cap(a0 as CapId, CapKind::Notification, CapRights::SIGNAL);

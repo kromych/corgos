@@ -4,7 +4,7 @@
 //! Checks all reachable interleavings of 2 concurrent clients and 1 server:
 //! - `ReplyCapUniqueness`: Each active Reply token binds uniquely to 1 caller and is consumed once.
 //! - `NoDoubleWakeup`: No client receives two replies for one Call.
-//! - `NoLostMessage`: Every Call receives the reply tag produced for that client.
+//! - `NoLostMessage`: Each call gets its own reply or an explicit failure on transfer errors.
 //! - `DeadlockFreedom`: All calls complete without deadlock.
 
 use crate::model_checker::FormalModel;
@@ -14,6 +14,7 @@ pub enum ClientPc {
     Ready,
     BlockedOnCall,
     GotReply(u8),
+    Aborted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,7 +35,19 @@ pub struct IpcState {
     pub completed: u8,
 }
 
-pub struct MicrokernelIpcModel;
+pub struct MicrokernelIpcModel {
+    transfer_failures: bool,
+}
+
+impl IpcState {
+    fn abort(mut self, client: usize) -> Self {
+        self.reply_active[client] = false;
+        self.clients[client] = ClientPc::Aborted;
+        self.completed += 1;
+        self.server = ServerPc::Idle;
+        self
+    }
+}
 
 impl FormalModel for MicrokernelIpcModel {
     type State = IpcState;
@@ -71,6 +84,9 @@ impl FormalModel for MicrokernelIpcModel {
                         client_id: cid as u8,
                         reply_token: tok,
                     };
+                    if self.transfer_failures {
+                        out.push(("kernel:reject_full_cspace", n.clone().abort(cid)));
+                    }
                     out.push(("client:call_direct_handoff", n));
                 } else {
                     n.sender_q.push((cid as u8, tok));
@@ -93,6 +109,9 @@ impl FormalModel for MicrokernelIpcModel {
                         client_id: cid,
                         reply_token: tok,
                     };
+                    if self.transfer_failures {
+                        out.push(("kernel:reject_full_cspace", n.clone().abort(cid as usize)));
+                    }
                     out.push(("server:recv_dequeue", n));
                 } else {
                     let mut n = s.clone();
@@ -110,6 +129,9 @@ impl FormalModel for MicrokernelIpcModel {
                 assert!(n.reply_active[tidx], "double consume of one-shot reply cap");
                 n.reply_active[tidx] = false;
                 let owner = n.reply_owner[tidx] as usize;
+                if self.transfer_failures {
+                    out.push(("kernel:reject_bad_reply", n.clone().abort(owner)));
+                }
                 n.clients[owner] = ClientPc::GotReply(client_id + 10);
                 n.completed += 1;
                 n.server = ServerPc::Idle;
@@ -122,28 +144,32 @@ impl FormalModel for MicrokernelIpcModel {
     }
 
     fn check_invariants(&self, s: &Self::State) -> Result<(), String> {
-        // Invariant 1: Every client that received a reply got its own response tag (`cid + 10`).
+        let mut completed = 0;
         for cid in 0..2usize {
+            let waiting = s.clients[cid] == ClientPc::BlockedOnCall;
+            let queued = s.sender_q.iter().filter(|&&(id, _)| id as usize == cid).count();
+            let processing = matches!(s.server, ServerPc::Processing { client_id, .. } if client_id as usize == cid);
+            if s.reply_active[cid] != waiting || queued + usize::from(processing) != usize::from(waiting) {
+                return Err(format!("Unbalanced token or handoff for client {cid}"));
+            }
+            if matches!(s.clients[cid], ClientPc::GotReply(_) | ClientPc::Aborted) {
+                completed += 1;
+            }
             if let ClientPc::GotReply(tag) = s.clients[cid] {
                 if tag != (cid as u8 + 10) {
                     return Err(format!("Client {cid} received wrong reply tag {tag}"));
                 }
-                if s.reply_active[cid] {
-                    return Err(format!("Reply token still active after client {cid} unblocked"));
-                }
             }
         }
-        // Invariant 2: No sender appears twice in sender_q.
-        if s.sender_q.len() == 2 && s.sender_q[0].0 == s.sender_q[1].0 {
-            return Err("Duplicate sender in endpoint queue".into());
+        if completed != s.completed {
+            return Err("Incorrect completion count".into());
         }
         Ok(())
     }
 
     fn is_valid_terminal(&self, s: &Self::State) -> bool {
-        s.server == ServerPc::Done
-            && s.clients[0] == ClientPc::GotReply(10)
-            && s.clients[1] == ClientPc::GotReply(11)
+        s.server == ServerPc::Done && s.completed == 2
+            && (self.transfer_failures || !s.clients.contains(&ClientPc::Aborted))
     }
 }
 
@@ -454,25 +480,28 @@ impl FormalModel for ReplyAbortOnServerDeathModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_microkernel_ipc_safety_and_liveness() {
-        let stats = check_model(&MicrokernelIpcModel, 50_000)
+        let stats = check_progress(&MicrokernelIpcModel { transfer_failures: false }, 50_000)
             .expect("MicrokernelIpc formal model check failed");
         assert!(stats.states_explored >= 15);
+        let with_failures = check_progress(&MicrokernelIpcModel { transfer_failures: true }, 50_000)
+            .expect("A failed transfer stranded a client");
+        assert!(with_failures.states_explored > stats.states_explored);
     }
 
     #[test]
     fn formal_model_reply_token_aba_immunity() {
-        let stats = check_model(&ReplyTokenAbaModel, 50_000)
+        let stats = check_progress(&ReplyTokenAbaModel, 50_000)
             .expect("ReplyTokenAbaModel formal model check failed");
         assert!(stats.states_explored >= 20);
     }
 
     #[test]
     fn formal_model_reply_abort_on_server_death_no_deadlock() {
-        let stats = check_model(&ReplyAbortOnServerDeathModel, 50_000)
+        let stats = check_progress(&ReplyAbortOnServerDeathModel, 50_000)
             .expect("ReplyAbortOnServerDeathModel formal model check failed");
         assert!(stats.states_explored >= 40);
     }

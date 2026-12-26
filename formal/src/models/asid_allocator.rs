@@ -148,11 +148,11 @@ impl FormalModel for AsidAllocatorModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_asid_wraparound_zero_stale_tlb() {
-        let stats = check_model(&AsidAllocatorModel, 50_000)
+        let stats = check_progress(&AsidAllocatorModel, 50_000)
             .expect("AsidAllocator formal model check failed");
         assert!(stats.states_explored >= 100);
     }

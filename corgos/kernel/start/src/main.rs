@@ -13,6 +13,7 @@ mod efi_rt;
 mod fbcon;
 mod gdb;
 mod ipc;
+mod ipc_refs;
 mod irq;
 mod jail;
 mod mm;

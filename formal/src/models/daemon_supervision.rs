@@ -206,12 +206,12 @@ impl FormalModel for DaemonSupervisionModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
     use corgos_abi::crash::CrashKind;
 
     #[test]
     fn formal_model_daemon_supervision_dag_and_escalation() {
-        let stats = check_model(&DaemonSupervisionModel, 100_000)
+        let stats = check_progress(&DaemonSupervisionModel, 100_000)
             .expect("DaemonSupervisionModel formal check failed");
         assert!(stats.states_explored >= 200);
         // Verify `mark_starting` rejects premature startup before dependencies reach Ready.

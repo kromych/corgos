@@ -181,11 +181,11 @@ impl FormalModel for CapabilitySystemModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_capability_monotonicity_badge_and_revocation() {
-        let stats = check_model(&CapabilitySystemModel, 50_000)
+        let stats = check_progress(&CapabilitySystemModel, 50_000)
             .expect("CapabilitySystem formal model check failed");
         assert!(stats.states_explored >= 12);
     }

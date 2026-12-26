@@ -10,26 +10,70 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
-use crate::cap::CapEntry;
+use alloc::sync::Arc;
+use crate::cap::{CapEntry, Delivery};
+use crate::ipc_refs::{self, index, Pin};
 use crate::percpu::current_cpu;
 use crate::sched;
 use crate::sync::CheckedIrqMutex;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use corgos_abi::cap::{CapKind, CapRights};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
 use corgos_abi::syscall::SysError;
 
-pub const MAX_ENDPOINTS: usize = 256;
-pub const MAX_NOTIFICATIONS: usize = 256;
+const MAX_ENDPOINTS: usize = ipc_refs::SLOTS;
+const MAX_NOTIFICATIONS: usize = ipc_refs::SLOTS;
 pub const MAX_REPLIES: usize = 512;
 const WAIT_Q_CAP: usize = sched::MAX_THREADS;
 
-#[derive(Clone, Copy)]
+/// The source task may delete a cap or exit before a queued message is
+/// received. Hold independent references until installation or cancellation.
+pub struct Transfer {
+    entries: [CapEntry; IPC_MAX_CAPS],
+    len: usize,
+}
+
+impl Transfer {
+    pub const EMPTY: Self = Self { entries: [CapEntry::EMPTY; IPC_MAX_CAPS], len: 0 };
+
+    pub fn push(&mut self, entry: CapEntry) -> Result<(), SysError> {
+        ipc_refs::retain_cap(entry.kind, entry.object_id)?;
+        sched::on_cap_inserted(0, &entry);
+        self.entries[self.len] = entry;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn entries(&self) -> &[CapEntry] {
+        &self.entries[..self.len]
+    }
+
+    // Move the in-flight frame and address-space references to the receiver.
+    // CSpace acquired its own IPC references. A self cap needs no external ref.
+    pub fn commit(mut self, receiver: u64) {
+        for cap in self.entries() {
+            ipc_refs::release_cap(cap.kind, cap.object_id);
+            if cap.kind == CapKind::AddressSpace && cap.object_id == receiver {
+                sched::dec_aspace_external_ref(receiver);
+            }
+        }
+        self.len = 0;
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        for cap in self.entries() {
+            ipc_refs::release_cap(cap.kind, cap.object_id);
+            sched::on_cap_removed(0, cap);
+        }
+    }
+}
+
 struct PendingSend {
     sender_tid: u32,
     msg: IpcMsg,
-    caps: [CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
+    caps: Transfer,
     needs_reply: bool,
     reply_id: u64,
 }
@@ -37,11 +81,10 @@ struct PendingSend {
 #[derive(Clone, Copy)]
 struct WaitingReceiver {
     tid: u32,
-    event_item_idx: Option<usize>,
+    event_wait: bool,
 }
 
 struct EndpointInner {
-    allocated: bool,
     senders: VecDeque<PendingSend>,
     receivers: VecDeque<WaitingReceiver>,
 }
@@ -49,18 +92,27 @@ struct EndpointInner {
 impl EndpointInner {
     const fn new() -> Self {
         Self {
-            allocated: false,
             senders: VecDeque::new(),
             receivers: VecDeque::new(),
         }
     }
 
-    fn push_sender(&mut self, item: PendingSend) -> bool {
+    /// A failed direct handoff must wake the receiver too.
+    fn dispatch(&mut self, item: PendingSend) -> (Option<Arc<sched::Thread>>, bool, Result<(), SysError>) {
+        let rx = self.pop_receiver();
+        let peer = rx.and_then(|r| sched::get_thread(r.tid));
+        if let (Some(t), Some(WaitingReceiver { event_wait: false, .. })) = (&peer, rx) {
+            let result = sched::deliver_ipc_to_thread(
+                t, item.msg, item.caps, item.needs_reply.then_some(item.reply_id),
+            );
+            return (peer, true, result);
+        }
+        // An event waiter only observes readiness. Leave the message queued for recv.
         if self.senders.len() >= WAIT_Q_CAP {
-            return false;
+            return (peer, false, Err(SysError::QueueFull));
         }
         self.senders.push_back(item);
-        true
+        (peer, false, Ok(()))
     }
 
     fn pop_sender(&mut self) -> Option<PendingSend> {
@@ -68,6 +120,11 @@ impl EndpointInner {
     }
 
     fn push_receiver(&mut self, item: WaitingReceiver) -> bool {
+        // A wait set may contain multiple handles to this endpoint. Reserve
+        // at most one waiter per thread so every live thread can register.
+        if item.event_wait && self.receivers.iter().any(|r| r.tid == item.tid) {
+            return true;
+        }
         if self.receivers.len() >= WAIT_Q_CAP {
             return false;
         }
@@ -77,12 +134,6 @@ impl EndpointInner {
 
     fn pop_receiver(&mut self) -> Option<WaitingReceiver> {
         self.receivers.pop_front()
-    }
-
-    fn reset_in_place(&mut self, allocated: bool) {
-        self.allocated = allocated;
-        self.senders.clear();
-        self.receivers.clear();
     }
 
     fn remove_receiver(&mut self, tid: u32) {
@@ -116,7 +167,6 @@ const REPLY_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 static NEXT_REPLY_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct NotificationSlot {
-    allocated: AtomicBool,
     badge: AtomicU64,
     waiters: CheckedIrqMutex<[u32; WAIT_Q_CAP]>,
     waiter_count: AtomicU64,
@@ -125,7 +175,6 @@ struct NotificationSlot {
 impl NotificationSlot {
     const fn new() -> Self {
         Self {
-            allocated: AtomicBool::new(false),
             badge: AtomicU64::new(0),
             waiters: CheckedIrqMutex::new("NOTIF_WAITERS", [0; WAIT_Q_CAP]),
             waiter_count: AtomicU64::new(0),
@@ -140,54 +189,31 @@ static NOTIFICATIONS: [NotificationSlot; MAX_NOTIFICATIONS] =
 static REPLIES: CheckedIrqMutex<[ReplySlot; MAX_REPLIES]> =
     CheckedIrqMutex::new("REPLIES", [const { ReplySlot::new() }; MAX_REPLIES]);
 
-pub fn create_endpoint() -> Result<u64, SysError> {
-    // Pre-allocate wait queues outside the `ENDPOINT` lock so `push_sender`/`push_receiver`
-    // never invoke the heap allocator with IRQs disabled.
-    let mut pre_senders = VecDeque::with_capacity(WAIT_Q_CAP);
-    let mut pre_receivers = VecDeque::with_capacity(WAIT_Q_CAP);
-    for (idx, ep_lock) in ENDPOINTS.iter().enumerate().skip(1) {
-        let mut ep = ep_lock.lock();
-        if !ep.allocated {
-            ep.reset_in_place(true);
-            if ep.senders.capacity() < WAIT_Q_CAP {
-                core::mem::swap(&mut ep.senders, &mut pre_senders);
-            }
-            if ep.receivers.capacity() < WAIT_Q_CAP {
-                core::mem::swap(&mut ep.receivers, &mut pre_receivers);
-            }
-            return Ok(idx as u64);
+pub fn create_endpoint() -> Result<Pin, SysError> {
+    let pin = ipc_refs::claim(CapKind::Endpoint)?;
+    let lock = &ENDPOINTS[index(pin.id)];
+    // Only the creator knows this generation. Reuse the bounded backing arrays,
+    // discarding any queued fault records. Allocate outside the IRQ lock.
+    {
+        let mut ep = lock.lock();
+        ep.senders.clear();
+        ep.receivers.clear();
+        if ep.senders.capacity() >= WAIT_Q_CAP {
+            return Ok(pin);
         }
     }
-    Err(SysError::OutOfMemory)
+    let senders = VecDeque::with_capacity(WAIT_Q_CAP);
+    let receivers = VecDeque::with_capacity(WAIT_Q_CAP);
+    *lock.lock() = EndpointInner { senders, receivers };
+    Ok(pin)
 }
 
-pub fn free_endpoint(ep_id: u64) {
-    let idx = ep_id as usize;
-    if idx > 0 && idx < MAX_ENDPOINTS {
-        let mut ep = ENDPOINTS[idx].lock();
-        ep.reset_in_place(false);
-    }
-}
-
-pub fn create_notification() -> Result<u64, SysError> {
-    for (idx, slot) in NOTIFICATIONS.iter().enumerate().skip(1) {
-        if !slot.allocated.swap(true, Ordering::AcqRel) {
-            slot.badge.store(0, Ordering::Release);
-            slot.waiter_count.store(0, Ordering::Release);
-            return Ok(idx as u64);
-        }
-    }
-    Err(SysError::OutOfMemory)
-}
-
-pub fn free_notification(notif_id: u64) {
-    let idx = notif_id as usize;
-    if idx > 0 && idx < MAX_NOTIFICATIONS {
-        let slot = &NOTIFICATIONS[idx];
-        slot.badge.store(0, Ordering::Release);
-        slot.waiter_count.store(0, Ordering::Release);
-        slot.allocated.store(false, Ordering::Release);
-    }
+pub fn create_notification() -> Result<Pin, SysError> {
+    let pin = ipc_refs::claim(CapKind::Notification)?;
+    let slot = &NOTIFICATIONS[index(pin.id)];
+    slot.badge.store(0, Ordering::Release);
+    slot.waiter_count.store(0, Ordering::Release);
+    Ok(pin)
 }
 
 fn free_reply_token(reply_token: u64) {
@@ -238,14 +264,8 @@ fn alloc_reply_token(caller_tid: u32) -> Result<u64, SysError> {
 
 /// Signal a `Notification` with bitmask `bits`. Safe from both syscalls and ISRs.
 pub fn notification_signal(notif_id: u64, bits: u64) {
-    let idx = notif_id as usize;
-    if idx == 0 || idx >= MAX_NOTIFICATIONS {
-        return;
-    }
-    let slot = &NOTIFICATIONS[idx];
-    if !slot.allocated.load(Ordering::Acquire) {
-        return;
-    }
+    let Ok(_pin) = ipc_refs::pin(CapKind::Notification, notif_id) else { return };
+    let slot = &NOTIFICATIONS[index(notif_id)];
     let mask = if bits == 0 { 1 } else { bits };
     slot.badge.fetch_or(mask, Ordering::AcqRel);
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -270,7 +290,7 @@ pub fn notification_signal(notif_id: u64, bits: u64) {
 }
 
 fn notif_register_waiter(notif_id: u64, tid: u32) {
-    let idx = notif_id as usize;
+    let idx = index(notif_id);
     if idx == 0 || idx >= MAX_NOTIFICATIONS {
         return;
     }
@@ -287,7 +307,7 @@ fn notif_register_waiter(notif_id: u64, tid: u32) {
 }
 
 fn notif_unregister_waiter(notif_id: u64, tid: u32) {
-    let idx = notif_id as usize;
+    let idx = index(notif_id);
     if idx == 0 || idx >= MAX_NOTIFICATIONS {
         return;
     }
@@ -309,15 +329,8 @@ fn notif_unregister_waiter(notif_id: u64, tid: u32) {
 
 /// Block until `notif_id` has a non-zero badge or optional `timeout_ns` expires.
 pub fn notification_wait(notif_id: u64, timeout_ns: u64) -> Result<u64, SysError> {
-    let idx = notif_id as usize;
-    if idx == 0 || idx >= MAX_NOTIFICATIONS {
-        return Err(SysError::InvalidCap);
-    }
-    let slot = &NOTIFICATIONS[idx];
-    if !slot.allocated.load(Ordering::Acquire) {
-        return Err(SysError::InvalidCap);
-    }
-
+    let _pin = ipc_refs::pin(CapKind::Notification, notif_id)?;
+    let slot = &NOTIFICATIONS[index(notif_id)];
     let deadline = if timeout_ns > 0 {
         Some(crate::arch::monotonic_ns().saturating_add(timeout_ns))
     } else {
@@ -360,6 +373,11 @@ pub fn event_wait(
     timeout_ns: u64,
 ) -> Result<usize, SysError> {
     let n = items.len().min(EVENT_SET_MAX);
+    let mut pins = [const { None }; EVENT_SET_MAX];
+    for (pin, &(id, kind)) in pins.iter_mut().zip(resolved).take(n) {
+        let kind = if kind == 0 { CapKind::Notification } else { CapKind::Endpoint };
+        *pin = Some(ipc_refs::pin(kind, id)?);
+    }
     let deadline = if timeout_ns > 0 {
         Some(crate::arch::monotonic_ns().saturating_add(timeout_ns))
     } else {
@@ -374,7 +392,7 @@ pub fn event_wait(
         for i in 0..n {
             let (obj_id, kind) = resolved[i];
             if kind == 0 {
-                let b = NOTIFICATIONS[obj_id as usize]
+                let b = NOTIFICATIONS[index(obj_id)]
                     .badge
                     .swap(0, Ordering::AcqRel);
                 if b != 0 {
@@ -382,7 +400,7 @@ pub fn event_wait(
                     ready += 1;
                 }
             } else if kind == 1 {
-                let ep = ENDPOINTS[obj_id as usize].lock();
+                let ep = ENDPOINTS[index(obj_id)].lock();
                 if !ep.senders.is_empty() {
                     items[i].triggered_badge = ep.senders.len() as u64;
                     ready += 1;
@@ -400,14 +418,14 @@ pub fn event_wait(
 
         let tid = sched::current_tid();
         sched::prepare_block(tid);
-        for (i, &(obj_id, kind)) in resolved.iter().enumerate().take(n) {
+        for &(obj_id, kind) in resolved.iter().take(n) {
             if kind == 0 {
                 notif_register_waiter(obj_id, tid);
             } else if kind == 1 {
-                let mut ep = ENDPOINTS[obj_id as usize].lock();
+                let mut ep = ENDPOINTS[index(obj_id)].lock();
                 let _ = ep.push_receiver(WaitingReceiver {
                     tid,
-                    event_item_idx: Some(i),
+                    event_wait: true,
                 });
             }
         }
@@ -418,11 +436,11 @@ pub fn event_wait(
         // Lost-wakeup re-check after registration.
         let mut immediate = false;
         for &(obj_id, kind) in resolved.iter().take(n) {
-            if kind == 0 && NOTIFICATIONS[obj_id as usize].badge.load(Ordering::Acquire) != 0 {
+            if kind == 0 && NOTIFICATIONS[index(obj_id)].badge.load(Ordering::Acquire) != 0 {
                 immediate = true;
                 break;
             }
-            if kind == 1 && !ENDPOINTS[obj_id as usize].lock().senders.is_empty() {
+            if kind == 1 && !ENDPOINTS[index(obj_id)].lock().senders.is_empty() {
                 immediate = true;
                 break;
             }
@@ -438,10 +456,16 @@ pub fn event_wait(
             if kind == 0 {
                 notif_unregister_waiter(obj_id, tid);
             } else if kind == 1 {
-                ENDPOINTS[obj_id as usize].lock().remove_receiver(tid);
+                ENDPOINTS[index(obj_id)].lock().remove_receiver(tid);
             }
         }
     }
+}
+
+// Observe without consuming the badge. The supervisor drains the exit events
+// after the call returns, including any unrelated bits set at the same time.
+fn cancel_pending((id, mask): (u64, u64)) -> bool {
+    NOTIFICATIONS[index(id)].badge.load(Ordering::Acquire) & mask != 0
 }
 
 /// Synchronous Endpoint Send or Call (with optional capability transfer and one-shot Reply).
@@ -449,14 +473,13 @@ pub fn endpoint_send_or_call(
     ep_id: u64,
     badge: u64,
     mut msg: IpcMsg,
-    transferred_caps: [CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
+    transferred_caps: Transfer,
     expect_reply: bool,
-) -> Result<IpcMsg, SysError> {
-    let idx = ep_id as usize;
-    if idx == 0 || idx >= MAX_ENDPOINTS {
-        return Err(SysError::InvalidCap);
-    }
+    mut cancel: Option<(u64, u64)>,
+) -> Result<Delivery, SysError> {
+    let _pin = ipc_refs::pin(CapKind::Endpoint, ep_id)?;
+    let idx = index(ep_id);
+    let _cancel_pin = cancel.map(|(id, _)| ipc_refs::pin(CapKind::Notification, id)).transpose()?;
     current_cpu().perf.ipc_calls.fetch_add(1, Ordering::Relaxed);
     msg.badge = badge;
     let tid = sched::current_tid();
@@ -471,7 +494,6 @@ pub fn endpoint_send_or_call(
         sender_tid: tid,
         msg,
         caps: transferred_caps,
-        cap_count,
         needs_reply: expect_reply,
         reply_id,
     };
@@ -480,58 +502,21 @@ pub fn endpoint_send_or_call(
 
     let irq = crate::arch::irq_save_disable();
     let mut ep = ENDPOINTS[idx].lock();
-    if !ep.allocated {
+
+    if sched::is_current_killed() || cancel.is_some_and(cancel_pending) {
         drop(ep);
         crate::arch::irq_restore(irq);
-        return Err(SysError::InvalidCap);
+        return Err(SysError::Revoked);
     }
-
-    // Check for an already-waiting receiver.
-    let mut wake_tid = None;
-    let mut direct_delivered = false;
-    if let Some(rx) = ep.pop_receiver() {
-        if rx.event_item_idx.is_some() {
-            // Event-waiter: keep message in sender queue and wake the muxer.
-            if !ep.push_sender(item) {
-                drop(ep);
-                crate::arch::irq_restore(irq);
-                return Err(SysError::QueueFull);
-            }
-            wake_tid = Some(rx.tid);
-            direct_delivered = false;
-        } else {
-            // Direct rendezvous handoff to the waiting `endpoint_recv` thread.
-            sched::deliver_ipc_to_thread(
-                rx.tid,
-                item.msg,
-                item.caps,
-                item.cap_count,
-                if item.needs_reply { Some(item.reply_id) } else { None },
-            );
-            wake_tid = Some(rx.tid);
-            direct_delivered = true;
-        }
-    }
-
-    if !direct_delivered && wake_tid.is_none() && !ep.push_sender(item) {
-        drop(ep);
-        crate::arch::irq_restore(irq);
-        return Err(SysError::QueueFull);
-    }
-
-    // Message is now queued or directly delivered; commit ownership of the reply token.
-    let _ = reply_guard.defuse();
-
-    let need_wait = expect_reply || !direct_delivered;
-    if need_wait {
-        sched::prepare_block(tid);
-    }
+    let (peer, direct, result) = ep.dispatch(item);
+    let need_wait = expect_reply || !direct;
     drop(ep);
     crate::arch::irq_restore(irq);
-
-    if let Some(wt) = wake_tid {
-        sched::wake_thread(wt);
+    if let Some(peer) = peer {
+        sched::wake_thread(peer.tid);
     }
+    result?;
+    reply_guard.defuse();
 
     if need_wait {
         while !sched::is_ipc_done(tid) {
@@ -539,12 +524,29 @@ pub fn endpoint_send_or_call(
                 return Err(SysError::Revoked);
             }
             sched::prepare_block(tid);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            if sched::is_ipc_done(tid) || sched::is_current_killed() {
-                sched::cancel_block(tid);
-                break;
+            if let Some((id, _)) = cancel {
+                notif_register_waiter(id, tid);
             }
-            sched::commit_block(None);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let interrupted = cancel.is_some_and(cancel_pending);
+            if interrupted || sched::is_ipc_done(tid) || sched::is_current_killed() {
+                sched::cancel_block(tid);
+            } else {
+                sched::commit_block(None);
+            }
+            if let Some((id, _)) = cancel {
+                notif_unregister_waiter(id, tid);
+            }
+            if interrupted {
+                // A queued request must not reach the replacement daemon. For
+                // an accepted request, winning the token race rejects late replies.
+                // If a reply already won, wait for its delivery to finish.
+                ENDPOINTS[idx].lock().remove_sender(tid);
+                if take_reply_caller(reply_id).is_ok() {
+                    return Err(SysError::Revoked);
+                }
+                cancel = None;
+            }
         }
         if sched::is_current_killed() || sched::is_ipc_aborted(tid) {
             return Err(SysError::Revoked);
@@ -552,9 +554,9 @@ pub fn endpoint_send_or_call(
     }
 
     if expect_reply {
-        Ok(sched::take_thread_ipc_reply(tid))
+        Ok(sched::take_thread_ipc(tid))
     } else {
-        Ok(IpcMsg::default())
+        Ok(Delivery::default())
     }
 }
 
@@ -567,10 +569,8 @@ pub fn endpoint_notify_fault(
     fault_addr: u64,
     flags: u32,
 ) {
-    let idx = ep_id as usize;
-    if idx == 0 || idx >= MAX_ENDPOINTS {
-        return;
-    }
+    let Ok(_pin) = ipc_refs::pin(CapKind::Endpoint, ep_id) else { return };
+    let idx = index(ep_id);
     let msg = IpcMsg {
         tag: u64::MAX,
         badge,
@@ -580,81 +580,55 @@ pub fn endpoint_notify_fault(
     let item = PendingSend {
         sender_tid: 0,
         msg,
-        caps: [CapEntry::EMPTY; IPC_MAX_CAPS],
-        cap_count: 0,
+        caps: Transfer::EMPTY,
         needs_reply: false,
         reply_id: 0,
     };
     let irq = crate::arch::irq_save_disable();
     let mut ep = ENDPOINTS[idx].lock();
-    if !ep.allocated {
-        drop(ep);
-        crate::arch::irq_restore(irq);
-        return;
-    }
-    let mut wake_tid = None;
-    let mut direct = false;
-    if let Some(rx) = ep.pop_receiver() {
-        if rx.event_item_idx.is_some() {
-            if ep.push_sender(item) {
-                wake_tid = Some(rx.tid);
-            }
-        } else {
-            sched::deliver_ipc_to_thread(rx.tid, item.msg, item.caps, 0, None);
-            wake_tid = Some(rx.tid);
-            direct = true;
-        }
-    }
-    if !direct && wake_tid.is_none() {
-        let _ = ep.push_sender(item);
-    }
+    let (peer, _, _) = ep.dispatch(item);
     drop(ep);
     crate::arch::irq_restore(irq);
-    if let Some(rx_tid) = wake_tid {
-        sched::wake_thread(rx_tid);
+    if let Some(peer) = peer {
+        sched::wake_thread(peer.tid);
     }
 }
 
 /// Receive a message from `ep_id`, installing transferred capabilities and optional one-shot Reply cap.
 /// When `nonblocking` is true, returns `Err(SysError::WouldBlock)` immediately if no sender is queued.
-pub fn endpoint_recv(ep_id: u64, nonblocking: bool) -> Result<(IpcMsg, Option<u64>), SysError> {
-    let idx = ep_id as usize;
-    if idx == 0 || idx >= MAX_ENDPOINTS {
-        return Err(SysError::InvalidCap);
-    }
+pub fn endpoint_recv(ep_id: u64, nonblocking: bool) -> Result<Delivery, SysError> {
+    let _pin = ipc_refs::pin(CapKind::Endpoint, ep_id)?;
+    let idx = index(ep_id);
     let tid = sched::current_tid();
 
     let irq = crate::arch::irq_save_disable();
     let mut ep = ENDPOINTS[idx].lock();
-    if !ep.allocated {
-        drop(ep);
-        crate::arch::irq_restore(irq);
-        return Err(SysError::InvalidCap);
-    }
 
     if let Some(pending) = ep.pop_sender() {
         let sender_tid = pending.sender_tid;
-        let wake_sender = !pending.needs_reply;
+        let sender = sched::get_thread(sender_tid);
         drop(ep);
         crate::arch::irq_restore(irq);
 
-        let mut msg = pending.msg;
-        let reply_cap = sched::install_received_caps(
-            tid,
-            &mut msg,
-            &pending.caps,
-            pending.cap_count,
-            if pending.needs_reply {
-                Some(pending.reply_id)
-            } else {
-                None
-            },
+        let delivery = sched::install_received_caps(
+            &sched::require_thread(tid),
+            pending.msg,
+            pending.caps,
+            pending.needs_reply.then_some(pending.reply_id),
         );
-        if wake_sender && sender_tid != 0 {
-            sched::mark_ipc_done(sender_tid);
+        if pending.needs_reply {
+            if delivery.is_err() {
+                abort_reply_token(pending.reply_id);
+            }
+        } else if sender_tid != 0 && sender.is_some() {
+            if delivery.is_err() {
+                sched::deliver_ipc_abort(sender_tid);
+            } else {
+                sched::mark_ipc_done(sender_tid);
+            }
             sched::wake_thread(sender_tid);
         }
-        return Ok((msg, reply_cap));
+        return delivery;
     }
 
     if nonblocking {
@@ -667,7 +641,7 @@ pub fn endpoint_recv(ep_id: u64, nonblocking: bool) -> Result<(IpcMsg, Option<u6
     sched::prepare_block(tid);
     if !ep.push_receiver(WaitingReceiver {
         tid,
-        event_item_idx: None,
+        event_wait: false,
     }) {
         sched::cancel_block(tid);
         drop(ep);
@@ -698,66 +672,49 @@ pub fn endpoint_recv(ep_id: u64, nonblocking: bool) -> Result<(IpcMsg, Option<u6
         crate::arch::irq_restore(irq);
         return Err(SysError::Revoked);
     }
-    Ok(sched::take_thread_ipc_recv(tid))
+    if sched::is_ipc_aborted(tid) {
+        return Err(SysError::Revoked);
+    }
+    Ok(sched::take_thread_ipc(tid))
 }
 
 /// Consume a one-shot generation-tagged `Reply` token and wake the blocked `Call`er with `reply_msg`.
 pub fn endpoint_reply(
     reply_token: u64,
     reply_msg: IpcMsg,
-    caps: [CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
+    caps: Transfer,
 ) -> Result<(), SysError> {
+    let caller = take_reply_caller(reply_token)?;
+    let result = sched::deliver_ipc_to_thread(&caller, reply_msg, caps, None);
+    sched::wake_thread(caller.tid);
+    result
+}
+
+// Hold a thread reference across delivery and wake so its TID cannot be
+// recycled after the token has been removed from the cancellation table.
+fn take_reply_caller(reply_token: u64) -> Result<Arc<sched::Thread>, SysError> {
     let idx = (reply_token & REPLY_IDX_MASK) as usize;
     let gen = reply_token >> REPLY_GEN_SHIFT;
     if idx == 0 || idx >= MAX_REPLIES || gen == 0 {
         return Err(SysError::InvalidCap);
     }
-    let caller_tid = {
-        let mut table = REPLIES.lock();
-        let slot = &mut table[idx];
-        if !slot.active || slot.gen != gen {
-            return Err(SysError::Revoked);
-        }
-        slot.active = false;
-        let tid = slot.caller_tid;
-        slot.caller_tid = 0;
-        tid
-    };
-
-    sched::deliver_ipc_reply(caller_tid, reply_msg, caps, cap_count);
-    sched::wake_thread(caller_tid);
-    Ok(())
+    let mut table = REPLIES.lock();
+    let slot = &mut table[idx];
+    if !slot.active || slot.gen != gen {
+        return Err(SysError::Revoked);
+    }
+    slot.active = false;
+    let tid = core::mem::take(&mut slot.caller_tid);
+    sched::get_thread(tid).ok_or(SysError::Revoked)
 }
 
 /// Abort a pending one-shot generation-tagged `Reply` token (for example when the server holding
 /// the `CapKind::Reply` capability deletes it or exits unexpectedly), immediately waking the
 /// blocked `Call`er with `Err(SysError::Revoked)` so clients cannot deadlock on dead daemons.
 pub fn abort_reply_token(reply_token: u64) {
-    let idx = (reply_token & REPLY_IDX_MASK) as usize;
-    let gen = reply_token >> REPLY_GEN_SHIFT;
-    if idx == 0 || idx >= MAX_REPLIES || gen == 0 {
-        return;
-    }
-    let caller_tid = {
-        let irq = crate::arch::irq_save_disable();
-        let mut table = REPLIES.lock();
-        let slot = &mut table[idx];
-        let tid = if slot.active && slot.gen == gen {
-            slot.active = false;
-            let t = slot.caller_tid;
-            slot.caller_tid = 0;
-            t
-        } else {
-            0
-        };
-        drop(table);
-        crate::arch::irq_restore(irq);
-        tid
-    };
-    if caller_tid != 0 {
-        sched::deliver_ipc_abort(caller_tid);
-        sched::wake_thread(caller_tid);
+    if let Ok(caller) = take_reply_caller(reply_token) {
+        sched::deliver_ipc_abort(caller.tid);
+        sched::wake_thread(caller.tid);
     }
 }
 
@@ -782,15 +739,13 @@ pub fn cancel_thread_waiters(tid: u32) {
     for ep_lock in ENDPOINTS.iter().skip(1) {
         let irq = crate::arch::irq_save_disable();
         let mut ep = ep_lock.lock();
-        if ep.allocated {
-            ep.remove_sender(tid);
-            ep.remove_receiver(tid);
-        }
+        ep.remove_sender(tid);
+        ep.remove_receiver(tid);
         drop(ep);
         crate::arch::irq_restore(irq);
     }
     for (idx, slot) in NOTIFICATIONS.iter().enumerate().skip(1) {
-        if slot.allocated.load(Ordering::Acquire) && slot.waiter_count.load(Ordering::Acquire) > 0 {
+        if slot.waiter_count.load(Ordering::Acquire) > 0 {
             notif_unregister_waiter(idx as u64, tid);
         }
     }

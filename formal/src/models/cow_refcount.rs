@@ -368,18 +368,18 @@ impl FormalModel for DmaCapReclaimModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_cow_refcount_isolation_and_zero_leak() {
-        let stats = check_model(&CowRefcountModel, 50_000)
+        let stats = check_progress(&CowRefcountModel, 50_000)
             .expect("CowRefcount formal model check failed");
         assert!(stats.states_explored >= 15);
     }
 
     #[test]
     fn formal_model_dma_cap_reclaim_and_interval_split() {
-        let stats = check_model(&DmaCapReclaimModel, 50_000)
+        let stats = check_progress(&DmaCapReclaimModel, 50_000)
             .expect("DmaCapReclaim formal model check failed");
         assert!(stats.states_explored >= 100);
     }

@@ -316,13 +316,13 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
             },
         )?;
         // Also allocate root init registry endpoint at CAP_INIT_ENDPOINT.
-        let ep_id = crate::ipc::create_endpoint()?;
+        let endpoint = crate::ipc::create_endpoint()?;
         let _ = cs.insert_at(
             CAP_INIT_ENDPOINT,
             CapEntry {
                 kind: CapKind::Endpoint,
                 rights: CapRights::all(),
-                object_id: ep_id,
+                object_id: endpoint.id,
                 badge: 0,
                 extra: 0,
                 generation: 0,

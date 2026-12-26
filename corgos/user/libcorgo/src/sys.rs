@@ -118,14 +118,21 @@ pub fn raw_syscall6(_n: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _
 }
 
 pub fn ipc_call(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
+    ipc_call_watched(ep, msg, 0, 0)
+}
+
+/// Return Revoked if a matching notification interrupts the call. The
+/// caller must be the sole consumer of the notification. Its bits remain
+/// pending. An accepted request may still have had side effects.
+pub fn ipc_call_watched(ep: CapId, msg: &IpcMsg, notif: CapId, mask: u64) -> Result<IpcMsg, SysError> {
     let mut reply = IpcMsg::default();
     SysError::from_raw(raw_syscall(
         SYS_IPC_CALL,
         ep as u64,
         msg as *const IpcMsg as u64,
         &mut reply as *mut IpcMsg as u64,
-        0,
-        0,
+        notif as u64,
+        mask,
     ))?;
     Ok(reply)
 }

@@ -12,7 +12,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::arch::{FpState, KernelContext, TrapFrame};
-use crate::cap::{CSpace, CapEntry};
+use crate::cap::{CSpace, CapEntry, Delivery};
 use crate::ipc;
 use crate::mm::virt::{self, AddressSpace};
 use crate::perf;
@@ -22,7 +22,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE, CAP_SELF_THREAD};
 use corgos_abi::crash::{CrashKind, FaultCoreSnapshot, FAULT_FLAG_HAS_REGS, FAULT_FLAG_OOM};
-use corgos_abi::ipc::{IpcMsg, IPC_MAX_CAPS};
+use corgos_abi::ipc::IpcMsg;
 use corgos_abi::syscall::SysError;
 use spin::{Mutex, RwLock};
 
@@ -366,8 +366,7 @@ pub struct Thread {
     pub parked_stopped: AtomicBool,
     pub ipc_done: AtomicBool,
     pub ipc_aborted: AtomicBool,
-    pub ipc_msg: Mutex<IpcMsg>,
-    pub ipc_reply_cap: AtomicU64,
+    ipc_msg: Mutex<Delivery>,
     /// Cached copy of `ProcessAspace::jail_id` for lock-free IRQ-time CPU accounting.
     pub jail_id: AtomicU32,
     /// Monotonic timestamp (ns) when this thread last began/accounted execution on a CPU.
@@ -403,8 +402,7 @@ impl Thread {
             parked_stopped: AtomicBool::new(false),
             ipc_done: AtomicBool::new(false),
             ipc_aborted: AtomicBool::new(false),
-            ipc_msg: Mutex::new(IpcMsg::default()),
-            ipc_reply_cap: AtomicU64::new(0),
+            ipc_msg: Mutex::new(Delivery::default()),
             jail_id: AtomicU32::new(0),
             last_run_ns: AtomicU64::new(0),
             pending_cpu_action: AtomicU64::new(0),
@@ -442,7 +440,7 @@ fn release_tid(tid: u32) {
     }
 }
 
-fn get_thread(tid: u32) -> Option<Arc<Thread>> {
+pub(crate) fn get_thread(tid: u32) -> Option<Arc<Thread>> {
     let idx = tid as usize;
     if idx == 0 || idx >= MAX_THREADS {
         return None;
@@ -451,7 +449,7 @@ fn get_thread(tid: u32) -> Option<Arc<Thread>> {
     slot.as_ref().map(Arc::clone)
 }
 
-fn require_thread(tid: u32) -> Arc<Thread> {
+pub(crate) fn require_thread(tid: u32) -> Arc<Thread> {
     get_thread(tid).expect("invalid tid")
 }
 
@@ -1226,9 +1224,11 @@ pub fn commit_block(deadline_ns: Option<u64>) {
 
     t.state.store(STATE_BLOCKED, Ordering::Release);
     core::sync::atomic::fence(Ordering::SeqCst);
-    if t.wake_pending
-        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    // Cancellation can race prepare_block clearing a previous wake.
+    if t.killed.load(Ordering::Acquire)
+        || t.wake_pending
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     {
         t.state.store(STATE_RUNNING, Ordering::Release);
         drop(t);
@@ -1412,7 +1412,7 @@ pub fn kill_aspace(target_aspace_id: u64) -> u32 {
             Ordering::Acquire,
         );
     });
-    let mut victims: Vec<(u32, u32)> = Vec::new();
+    let mut victims = Vec::new();
     for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
         let slot = slot_lock.0.lock();
         if let Some(t) = slot.as_ref() {
@@ -1424,12 +1424,12 @@ pub fn kill_aspace(target_aspace_id: u64) -> u32 {
                 t.killed.store(true, Ordering::Release);
                 t.ipc_done.store(true, Ordering::Release);
                 let run_cpu = t.running_on_cpu.load(Ordering::Acquire);
-                victims.push((tid as u32, run_cpu));
+                victims.push((tid as u32, run_cpu, Arc::clone(t)));
             }
         }
     }
     let my_cpu = current_cpu_id();
-    for &(tid, run_cpu) in &victims {
+    for &(tid, run_cpu, _) in &victims {
         ipc::cancel_thread_waiters(tid);
         wake_thread(tid);
         if run_cpu != NO_CPU && run_cpu < total_cpus() {
@@ -2165,32 +2165,27 @@ pub fn enter_idle_loop() -> ! {
 // --- IPC handoff helpers ---
 
 pub fn install_received_caps(
-    dst_tid: u32,
-    msg: &mut IpcMsg,
-    caps: &[CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
+    t: &Thread,
+    msg: IpcMsg,
+    caps: ipc::Transfer,
     reply_id: Option<u64>,
-) -> Option<u64> {
-    let t = require_thread(dst_tid);
-    let dst_aspace = t.aspace_id;
-    let mut installed_caps: Vec<CapEntry> = Vec::new();
-    let reply_slot = with_aspace(dst_aspace, |pa| {
-        let mut cs = pa.cspace.write();
-        let mut installed = 0u8;
-        for cap in caps.iter().take(cap_count.min(IPC_MAX_CAPS)) {
-            if let Ok(slot) = cs.alloc_slot(*cap) {
-                msg.caps[installed as usize] = slot;
-                installed += 1;
-                installed_caps.push(*cap);
-            }
-        }
-        msg.cap_count = installed;
-        reply_id.and_then(|rid| cs.alloc_slot(ipc::make_reply_cap(rid)).ok().map(|c| c as u64))
-    });
-    for cap in &installed_caps {
-        on_cap_inserted(dst_aspace, cap);
+) -> Result<Delivery, SysError> {
+    if t.killed.load(Ordering::Acquire) {
+        return Err(SysError::Revoked);
     }
-    reply_slot
+    if caps.entries().is_empty() && reply_id.is_none() {
+        return Ok(Delivery { msg, ..Delivery::default() });
+    }
+    with_aspace(t.aspace_id, |pa| {
+        let mut cs = pa.cspace.write();
+        // Serialize with the final reply drain on process exit.
+        if pa.exited.load(Ordering::Acquire) || t.killed.load(Ordering::Acquire) {
+            return Err(SysError::Revoked);
+        }
+        let delivery = cs.install_ipc(msg, caps.entries(), reply_id.map(ipc::make_reply_cap))?;
+        caps.commit(t.aspace_id);
+        Ok(delivery)
+    })
 }
 
 pub fn reset_ipc_done(tid: u32) {
@@ -2218,41 +2213,23 @@ pub fn is_ipc_aborted(tid: u32) -> bool {
     get_thread(tid).is_some_and(|t| t.ipc_aborted.load(Ordering::Acquire))
 }
 
+/// Publish one complete message or an abort before the peer is woken.
 pub fn deliver_ipc_to_thread(
-    dst_tid: u32,
-    mut msg: IpcMsg,
-    caps: [CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
+    t: &Thread,
+    msg: IpcMsg,
+    caps: ipc::Transfer,
     reply_id: Option<u64>,
-) {
-    let reply_cap = install_received_caps(dst_tid, &mut msg, &caps, cap_count, reply_id);
-    let t = require_thread(dst_tid);
-    *t.ipc_msg.lock() = msg;
-    t.ipc_reply_cap
-        .store(reply_cap.unwrap_or(0), Ordering::Release);
+) -> Result<(), SysError> {
+    let result = install_received_caps(t, msg, caps, reply_id);
+    match result {
+        Ok(delivery) => *t.ipc_msg.lock() = delivery,
+        Err(_) => t.ipc_aborted.store(true, Ordering::Release),
+    }
     t.ipc_done.store(true, Ordering::Release);
+    result.map(|_| ())
 }
 
-pub fn deliver_ipc_reply(
-    caller_tid: u32,
-    mut msg: IpcMsg,
-    caps: [CapEntry; IPC_MAX_CAPS],
-    cap_count: usize,
-) {
-    let _ = install_received_caps(caller_tid, &mut msg, &caps, cap_count, None);
-    let t = require_thread(caller_tid);
-    *t.ipc_msg.lock() = msg;
-    t.ipc_done.store(true, Ordering::Release);
-}
-
-pub fn take_thread_ipc_recv(tid: u32) -> (IpcMsg, Option<u64>) {
-    let t = require_thread(tid);
-    let msg = *t.ipc_msg.lock();
-    let rc = t.ipc_reply_cap.swap(0, Ordering::AcqRel);
-    (msg, if rc == 0 { None } else { Some(rc) })
-}
-
-pub fn take_thread_ipc_reply(tid: u32) -> IpcMsg {
+pub fn take_thread_ipc(tid: u32) -> Delivery {
     *require_thread(tid).ipc_msg.lock()
 }
 

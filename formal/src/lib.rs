@@ -10,3 +10,13 @@ pub mod sat_solver;
 
 #[cfg(test)]
 mod loom_concurrency;
+
+// Exercise production kernel code in the hosted test harness.
+#[cfg(test)]
+#[path = "../../corgos/kernel/start/src/ipc_refs.rs"]
+mod ipc_refs;
+#[cfg(test)]
+#[path = "../../corgos/kernel/start/src/cap.rs"]
+mod cap;
+#[cfg(test)]
+mod ipc_tests;

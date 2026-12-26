@@ -1,5 +1,7 @@
 //! Microkernel syscall numbers and canonical return status codes.
 
+/// a3/a4 optionally name a notification and cancellation mask. Cancellation
+/// leaves the notification pending for the caller's event loop.
 pub const SYS_IPC_CALL: u64 = 1;
 pub const SYS_IPC_SEND: u64 = 2;
 pub const SYS_IPC_RECV: u64 = 3;

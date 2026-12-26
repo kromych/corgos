@@ -350,3 +350,42 @@ fn formal_loom_commit_block_vs_cross_cpu_wake_no_lost_wakeup() {
         );
     });
 }
+
+/// A dependency exit racing a watched call must wake the supervisor or
+/// be observed before sleeping. Unlike notify_wait, cancellation preserves
+/// all pending exit badges. Exactly one of cancel and reply owns the token.
+#[test]
+fn formal_loom_watched_call_vs_dependency_exit() {
+    loom::model(|| {
+        #[derive(Default)]
+        struct Call {
+            waiter: AtomicBool,
+            badge: AtomicU64,
+            wake: AtomicBool,
+            token: AtomicBool,
+        }
+
+        let call = Arc::new(Call::default());
+        call.badge.store(4, Ordering::Relaxed);
+        call.token.store(true, Ordering::Relaxed);
+        let caller = call.clone();
+        let send = thread::spawn(move || {
+            caller.waiter.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
+            let interrupted = caller.badge.load(Ordering::Acquire) & 3 != 0;
+            let canceled = interrupted && caller.token.swap(false, Ordering::AcqRel);
+            (interrupted, canceled)
+        });
+        let receiver = call.clone();
+        let reply = thread::spawn(move || receiver.token.swap(false, Ordering::AcqRel));
+        call.badge.fetch_or(2, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if call.waiter.load(Ordering::Acquire) {
+            call.wake.store(true, Ordering::Release);
+        }
+        let (interrupted, canceled) = send.join().unwrap();
+        assert!(interrupted || call.wake.load(Ordering::Acquire));
+        assert_ne!(canceled, reply.join().unwrap());
+        assert_eq!(call.badge.load(Ordering::Acquire), 6);
+    });
+}

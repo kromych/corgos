@@ -194,11 +194,11 @@ impl FormalModel for ThreadReclaimAndPtModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_thread_reclaim_and_pt_ro_guard_model() {
-        let stats = check_model(&ThreadReclaimAndPtModel, 100_000)
+        let stats = check_progress(&ThreadReclaimAndPtModel, 100_000)
             .expect("Thread reclamation & PtWriteGuard formal verification FAILED");
         assert!(stats.states_explored >= 40);
     }

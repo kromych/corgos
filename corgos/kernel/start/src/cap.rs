@@ -6,7 +6,9 @@
 
 extern crate alloc;
 
+use crate::ipc_refs;
 use alloc::boxed::Box;
+use corgos_abi::ipc::{IpcMsg, IPC_MAX_CAPS};
 use core::sync::atomic::{AtomicU32, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_FIRST_FREE, CAP_NULL, MAX_CSPACE_SLOTS};
 use corgos_abi::syscall::SysError;
@@ -41,14 +43,25 @@ impl CapEntry {
     }
 }
 
+/// Keep slot identities until the message has been copied to the receiving task.
+#[derive(Default, Clone, Copy)]
+pub struct Delivery {
+    pub msg: IpcMsg,
+    pub reply: CapId,
+    pub(crate) generations: [u32; IPC_MAX_CAPS + 1],
+}
+
 pub struct CSpace {
     slots: Box<[CapEntry]>,
+    // Copies share revocation ancestry but each installation has its own identity.
+    installs: Box<[u32]>,
 }
 
 impl CSpace {
     pub fn new() -> Self {
         Self {
             slots: alloc::vec![CapEntry::EMPTY; MAX_CSPACE_SLOTS].into_boxed_slice(),
+            installs: alloc::vec![0; MAX_CSPACE_SLOTS].into_boxed_slice(),
         }
     }
 
@@ -57,25 +70,76 @@ impl CSpace {
         if slot == CAP_NULL || idx >= MAX_CSPACE_SLOTS {
             return Err(SysError::InvalidCap);
         }
+        ipc_refs::retain_cap(entry.kind, entry.object_id)?;
         if entry.generation == 0 {
             entry.generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
         }
         let prev = self.slots[idx];
         self.slots[idx] = entry;
+        self.installs[idx] = self.installs[idx].wrapping_add(1);
+        ipc_refs::release_cap(prev.kind, prev.object_id);
         Ok(if prev.is_empty() { None } else { Some(prev) })
     }
 
-    pub fn alloc_slot(&mut self, mut entry: CapEntry) -> Result<CapId, SysError> {
-        for idx in (CAP_FIRST_FREE as usize)..MAX_CSPACE_SLOTS {
-            if self.slots[idx].is_empty() {
-                if entry.generation == 0 {
-                    entry.generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    pub fn alloc_slot(&mut self, entry: CapEntry) -> Result<CapId, SysError> {
+        let idx = self.next_free(CAP_FIRST_FREE as usize)?;
+        self.insert_at(idx as CapId, entry)?;
+        Ok(idx as CapId)
+    }
+
+    fn next_free(&self, start: usize) -> Result<usize, SysError> {
+        (start..self.slots.len())
+            .find(|&i| self.slots[i].is_empty())
+            .ok_or(SysError::OutOfMemory)
+    }
+
+    /// Reserve the entire handoff, including the one-shot reply. One forward scan,
+    /// no heap allocation. The caller holds the CSpace write lock throughout.
+    pub fn install_ipc(
+        &mut self,
+        msg: IpcMsg,
+        caps: &[CapEntry],
+        reply: Option<CapEntry>,
+    ) -> Result<Delivery, SysError> {
+        if caps.len() > IPC_MAX_CAPS {
+            return Err(SysError::InvalidArg);
+        }
+        let mut delivery = Delivery { msg, ..Delivery::default() };
+        delivery.msg.cap_count = 0;
+        let mut next = CAP_FIRST_FREE as usize;
+        for (i, &entry) in caps.iter().chain(reply.iter()).enumerate() {
+            let result = self.next_free(next).and_then(|idx| {
+                self.insert_at(idx as CapId, entry)?;
+                Ok(idx)
+            });
+            let idx = match result {
+                Ok(idx) => idx,
+                Err(err) => {
+                    self.undo_ipc(&delivery, |_| {});
+                    return Err(err);
                 }
-                self.slots[idx] = entry;
-                return Ok(idx as CapId);
+            };
+            delivery.generations[i] = self.installs[idx];
+            if i == caps.len() {
+                delivery.reply = idx as CapId;
+            } else {
+                delivery.msg.caps[i] = idx as CapId;
+                delivery.msg.cap_count += 1;
+            }
+            next = idx + 1;
+        }
+        Ok(delivery)
+    }
+
+    pub fn undo_ipc(&mut self, delivery: &Delivery, mut removed: impl FnMut(CapEntry)) {
+        let slots = &delivery.msg.caps[..delivery.msg.cap_count as usize];
+        for (i, &id) in slots.iter().chain([delivery.reply].iter()).enumerate() {
+            if id != CAP_NULL && self.installs[id as usize] == delivery.generations[i] {
+                if let Ok(entry) = self.delete(id) {
+                    removed(entry);
+                }
             }
         }
-        Err(SysError::OutOfMemory)
     }
 
     pub fn get(
@@ -154,6 +218,7 @@ impl CSpace {
             return Err(SysError::InvalidCap);
         }
         self.slots[idx] = CapEntry::EMPTY;
+        ipc_refs::release_cap(old.kind, old.object_id);
         Ok(old)
     }
 
@@ -185,6 +250,7 @@ impl CSpace {
                     }
                     let old = *slot;
                     *slot = CapEntry::EMPTY;
+                    ipc_refs::release_cap(old.kind, old.object_id);
                     on_remove(old);
                     revoked += 1;
                 }
@@ -198,6 +264,7 @@ impl CSpace {
             if !slot.is_empty() {
                 let old = *slot;
                 *slot = CapEntry::EMPTY;
+                ipc_refs::release_cap(old.kind, old.object_id);
                 f(old);
             }
         }
@@ -218,6 +285,8 @@ impl CSpace {
         for i in 1..MAX_CSPACE_SLOTS {
             let e = self.slots[i];
             if !e.is_empty() && e.kind != CapKind::Reply {
+                // The source CSpace still owns this slot while its read lock is held.
+                ipc_refs::retain_cap(e.kind, e.object_id).expect("live fork capability");
                 dst.slots[i] = e;
                 on_copy(i, &e);
             }

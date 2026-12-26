@@ -177,11 +177,11 @@ impl FormalModel for PerCpuSchedulerModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_checker::check_model;
+    use crate::model_checker::check_progress;
 
     #[test]
     fn formal_model_percpu_scheduler_no_lost_wakeup() {
-        let stats = check_model(&PerCpuSchedulerModel, 50_000)
+        let stats = check_progress(&PerCpuSchedulerModel, 50_000)
             .expect("PerCpuScheduler formal model check failed");
         assert!(stats.states_explored >= 15);
     }
