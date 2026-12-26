@@ -39,6 +39,8 @@ use smoltcp::wire::{
 pub const TCP_BUF_SIZE: usize = 524_288;
 /// Outbound TCP handshake only. Established connections have no idle deadline.
 pub const TCP_CONNECT_TIMEOUT_NS: u64 = 15_000_000_000;
+/// Allow pending data and FINs to drain after the last descriptor closes.
+pub const TCP_CLOSE_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
 /// bursts of concurrent inbound connections never hit RST while keeping `Interface::poll` fast.
 pub const TCP_LISTEN_BACKLOG: usize = 24;
@@ -296,7 +298,7 @@ pub struct CorgosNetStack {
     pending_pings: VecDeque<([u8; 4], u16)>,
     managed: Vec<Option<ManagedSocket>>,
     connecting: Vec<(u32, u64)>, // outbound socket ID and monotonic deadline
-    closing_tcp: Vec<SocketHandle>,
+    closing_tcp: Vec<(SocketHandle, u64)>, // descriptor gone, bounded FIN drain
     next_ephemeral_port: u16,
 }
 
@@ -615,6 +617,11 @@ impl CorgosNetStack {
 
     /// Clear interface IP configuration and pending frames when the active external NIC drops carrier.
     pub fn deactivate_external_link(&mut self) {
+        // netd stops polling a disconnected NIC. These sockets no longer
+        // have an owner and cannot finish the FIN exchange without a link.
+        for (handle, _) in self.closing_tcp.drain(..) {
+            self.sockets.remove(handle);
+        }
         self.iface.update_ip_addrs(|addrs| addrs.clear());
         self.iface.routes_mut().remove_default_ipv4_route();
         self.local_ip = [0, 0, 0, 0];
@@ -881,10 +888,10 @@ impl CorgosNetStack {
             false
         });
 
-        // Reclaim closed or time-wait TCP sockets so their buffers are released.
-        self.closing_tcp.retain(|&h| {
+        // A missing ACK or peer FIN must not keep orphaned buffers forever.
+        self.closing_tcp.retain(|&(h, deadline)| {
             let st = self.sockets.get::<tcp::Socket>(h).state();
-            if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
+            if now_ns >= deadline || matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
                 self.sockets.remove(h);
                 return false;
             }
@@ -992,7 +999,7 @@ impl CorgosNetStack {
         changed
     }
 
-    /// Time until the next transport timer or outbound handshake deadline.
+    /// Time until the next transport, handshake or FIN deadline.
     pub fn poll_delay_ns(&mut self, now_ns: u64) -> Option<u64> {
         let ts = Self::now_instant(now_ns);
         self.iface
@@ -1000,6 +1007,7 @@ impl CorgosNetStack {
             .map(|d| d.total_micros().saturating_mul(1000))
             .into_iter()
             .chain(self.connecting.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
+            .chain(self.closing_tcp.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
             .min()
     }
 
@@ -1635,9 +1643,16 @@ impl CorgosNetStack {
                 }
                 SockBackend::SmolTcp(h) => {
                     self.connecting.retain(|&(id, _)| id != sid);
-                    self.sockets.get_mut::<tcp::Socket>(h).close();
-                    self.closing_tcp.push(h);
-                    self.poll(now_ns);
+                    let state = self.sockets.get::<tcp::Socket>(h).state();
+                    if !self.has_ipv4() || matches!(state, tcp::State::SynSent | tcp::State::SynReceived) {
+                        // In particular, close() on a simultaneous open would
+                        // enter FIN-WAIT-1 without a completed handshake.
+                        self.sockets.remove(h);
+                    } else {
+                        self.sockets.get_mut::<tcp::Socket>(h).close();
+                        self.closing_tcp.push((h, now_ns.saturating_add(TCP_CLOSE_TIMEOUT_NS)));
+                        self.poll(now_ns);
+                    }
                 }
                 SockBackend::SmolUdp(h) => {
                     self.sockets.remove(h);
