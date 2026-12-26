@@ -653,6 +653,15 @@ impl<'a> SupervisorRuntime<'a> {
                 proc_str.contains("kind=kernel_panic"),
                 "[RESILIENCE-TEST] FAIL: /proc/last_crash missing kernel_panic"
             );
+            let id = proc_str.lines().find_map(|line| line.strip_prefix("kernel_id="));
+            let frames = proc_str.lines().find_map(|line| line.strip_prefix("return_rvas: "));
+            assert!(
+                id.is_some_and(|s| s.len() == 45 && s.as_bytes()[5..].iter().all(u8::is_ascii_hexdigit))
+                    && frames.is_some_and(|s| s.starts_with("0x") && s.split_ascii_whitespace().all(|pc| {
+                        pc == "out-of-image" || pc.strip_prefix("0x").is_some_and(|hex| u32::from_str_radix(hex, 16).is_ok())
+                    })),
+                "[RESILIENCE-TEST] FAIL: missing kernel identity or malformed return RVAs"
+            );
             uprintln!(
                 "[RESILIENCE-TEST] Verified: 6 daemon crashes + kernel panic durably archived in {CRASH_LOG_PATH} ({} bytes) and /proc/last_crash; persisted 16 KiB file 100% intact across reboot",
                 crash_log.len()

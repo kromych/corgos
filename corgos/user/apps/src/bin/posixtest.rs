@@ -135,6 +135,8 @@ fn test_periodic_perf_reads() {
         "Unprivileged SYS_PERF_PROFILE without PerfReader cap MUST fail!"
     );
     // 2. Start 200 Hz sampling, burn ~160 ms in a 3-deep frame-pointer call chain, stop, and drain.
+    let kernel_id = sys::perf_kernel_id(CAP_PERF_READER).expect("perf_kernel_id");
+    assert!(kernel_id.machine().is_some(), "kernel symbol identity unavailable");
     let _ = sys::perf_profile_reset(CAP_PERF_READER);
     sys::perf_profile_start(CAP_PERF_READER, 200).expect("perf_profile_start");
     let burn = prof_outer(sys::clock_ns().saturating_add(160_000_000));
@@ -156,6 +158,14 @@ fn test_periodic_perf_reads() {
             total_prof_samples += got;
             for s in &sbuf[..got] {
                 let d = s.depth as usize;
+                for &frame in &s.frames[..d] {
+                    if s.flags & corgos_abi::perf::PERF_FLAG_KERNEL != 0 {
+                        assert!(corgos_abi::perf::kernel_rva(frame).is_some()
+                            || frame == corgos_abi::perf::kernel_frame(None));
+                    } else {
+                        assert!(frame <= corgos_abi::vm::USER_SPACE_MAX);
+                    }
+                }
                 if d > max_depth {
                     max_depth = d;
                 }
@@ -1286,7 +1296,7 @@ fn assert_unprivileged_diagnostics() {
     assert_ne!(posix::getuid(), 0);
     assert_ne!(posix::geteuid(), 0);
     for path in [
-        "/proc/dmesg", "/proc/stacks", "/proc/previous_boot", "/proc/e2fsck",
+        "/proc/dmesg", "/proc/stacks", "/proc/previous_boot", "/proc/last_crash", "/proc/e2fsck",
         "/proc/perf", "/proc/profile", "/proc/uefi", "/proc/efi", "/proc/acpi", "/proc/nvme",
     ] {
         assert_eq!(posix::open(path, O_RDONLY, 0), -EACCES, "{path}");
@@ -1298,6 +1308,8 @@ fn assert_unprivileged_diagnostics() {
     let mut cursor = 0u64;
     let mut buf = [0u8; 64];
     denied(sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut buf));
+    denied(sys::crash_read_prev(CAP_PERF_READER, &mut buf));
+    denied(sys::perf_kernel_id(CAP_PERF_READER));
     denied(sys::perf_read(CAP_PERF_READER, 0));
     denied(sys::perf_profile_status(CAP_PERF_READER));
     denied(sys::perf_snapshot(CAP_PERF_READER));
