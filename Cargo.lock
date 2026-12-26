@@ -196,6 +196,7 @@ dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
  "loom",
+ "miniz_oxide",
  "page_bitmap",
 ]
 

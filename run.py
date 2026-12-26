@@ -256,7 +256,10 @@ def build_arch(
     release: bool,
     debug_pt_protect: bool = False,
     x86_v2: bool = False,
+    kernel_lto: bool = False,
 ) -> None:
+    if kernel_lto and not release:
+        raise ValueError("Kernel LTO requires a release build")
     revision = get_git_rev()
     ensure_sysroot()
     profile = ["--release"] if release else []
@@ -335,6 +338,12 @@ def build_arch(
     if use_v2:
         kfeat_list.append("x86_64_v2")
     kfeatures = ",".join(kfeat_list)
+    kernel_env = {"CORGOS_EMBEDDED_INITRD": str(initrd_gz)}
+    if kernel_lto:
+        # Scope Cargo's profile overrides to this invocation. The loader and
+        # the programs in the initrd keep their normal release settings.
+        logger.info("Kernel link: fat LTO, one codegen unit")
+        kernel_env.update(CARGO_PROFILE_RELEASE_LTO="fat", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     run_cargo(
         profile
         + [
@@ -346,7 +355,7 @@ def build_arch(
             kfeatures,
         ],
         kflags,
-        extra_env={"CORGOS_EMBEDDED_INITRD": str(initrd_gz)},
+        extra_env=kernel_env,
     )
     if release:
         manifest, content = release_manifest(arch, use_v2, revision)
@@ -998,6 +1007,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build and run CorgOS on QEMU")
     parser.add_argument("-r", "--release", action="store_true", default=True, help="Build in release mode (default)")
     parser.add_argument("--debug", action="store_true", help="Build in debug mode")
+    parser.add_argument("--kernel-lto", action="store_true", help="Enable fat LTO and one codegen unit for the release kernel")
     parser.add_argument("--debug-pt-protect", action="store_true", help="Enable hardware R/O page-table enforcement")
     parser.add_argument("--accel", action="store_true", help="Enable hardware acceleration")
     parser.add_argument("--build-only", action="store_true", help="Only build, do not launch QEMU")
@@ -1037,14 +1047,19 @@ def main() -> int:
     if args.cpu_model and (args.accel or args.kvm_host):
         parser.error("--cpu-model requires local software emulation without --accel or --kvm-host")
 
+    if args.kernel_lto and args.debug:
+        parser.error("--kernel-lto requires a release build")
     release = not args.debug
     if args.build_all:
         for a in ("x86_64", "aarch64"):
-            build_arch(a, release, args.debug_pt_protect, x86_v2=(args.x86_v2 and a == "x86_64"))
+            build_arch(
+                a, release, args.debug_pt_protect,
+                x86_v2=(args.x86_v2 and a == "x86_64"), kernel_lto=args.kernel_lto,
+            )
         return 0
     if not args.arch:
         parser.error("Specify -a x86_64 | aarch64 or -b")
-    build_arch(args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2)
+    build_arch(args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2, kernel_lto=args.kernel_lto)
     if args.build_only:
         return 0
     eff_timeout = args.timeout if (args.test or args.test_resilience or args.rc_cmd is not None or args.stdin_cmd is not None) else None

@@ -359,10 +359,12 @@ Use `run.py -a` to build and boot one target under QEMU. The `-b` option builds 
 ./run.py -b -r
 ```
 
+Add `--kernel-lto` to link the release kernel with fat LTO and one codegen unit. The loader and userspace keep their usual build settings. Inlining can change which functions appear as separate stack frames. Keep the matching kernel ELF and symbol map for each build.
+
 Run `python3 tools/verify_all.py --amd-only` to check the CPU vendor, page protections, POSIX and SMP stress results on four emulated AMD EPYC Rome CPUs. QEMU reports optional features it cannot emulate, including hardware performance counters. To see the guest console, run the same test directly.
 
 ```sh
-./run.py -a x86_64 --cpu-model EPYC-Rome-v2 --smp 4 --debug-pt-protect --test --timeout 120 --disk-img target/amd.img
+./run.py -a x86_64 --cpu-model EPYC-Rome-v2 --smp 4 --debug-pt-protect --kernel-lto --test --timeout 120 --disk-img target/amd.img
 ```
 
 Build UEFI Live ISO and GPT USB flash images with SHA-256 manifests under `target/media/`:
