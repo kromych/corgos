@@ -151,7 +151,7 @@ pub fn parse_data_runs(raw: &[u8], start_vcn: u64) -> Vec<DataRun> {
     let mut cur_vcn = start_vcn;
     let mut cur_lcn: i64 = 0;
 
-    while pos < raw.len() {
+    while pos < raw.len() && runs.len() < 16384 {
         let hdr = raw[pos];
         pos += 1;
         if hdr == 0 {
@@ -373,11 +373,17 @@ impl<D: BlockDevice> NtfsFs<D> {
             match run {
                 Some(r) => {
                     let clus_in_run = vcn - r.vcn_start;
-                    let rem_in_run = ((r.cluster_count - clus_in_run) * bpc) - clus_off;
+                    let rem_clus = r.cluster_count.saturating_sub(clus_in_run);
+                    let rem_bytes = rem_clus.saturating_mul(bpc);
+                    if rem_bytes <= clus_off {
+                        return Err(-EIO);
+                    }
+                    let rem_in_run = rem_bytes - clus_off;
                     let take = ((dst.len() - done) as u64).min(rem_in_run) as usize;
                     if let Some(lcn) = r.lcn {
-                        let phys_off = (lcn + clus_in_run)
-                            .checked_mul(bpc)
+                        let phys_off = lcn
+                            .checked_add(clus_in_run)
+                            .and_then(|c| c.checked_mul(bpc))
                             .and_then(|v| v.checked_add(clus_off))
                             .ok_or(-EIO)?;
                         self.read_volume_bytes(phys_off, &mut dst[done..done + take])?;
@@ -414,6 +420,9 @@ impl<D: BlockDevice> NtfsFs<D> {
         let mut out = vec![base_rec.to_vec()];
         let mut ext_ids: Vec<u64> = Vec::new();
         let mut off = r16(base_rec, 20) as usize;
+        if off < 48 {
+            return out;
+        }
         while off + 16 <= base_rec.len() {
             let atype = r32(base_rec, off);
             if atype == ATTR_END {
@@ -461,7 +470,7 @@ impl<D: BlockDevice> NtfsFs<D> {
                         }
                         if etype == wanted_type {
                             let mft_ref = r64(&lb, p + 16) & 0x0000_FFFF_FFFF_FFFF;
-                            if !ext_ids.contains(&mft_ref) {
+                            if !ext_ids.contains(&mft_ref) && ext_ids.len() < 64 {
                                 ext_ids.push(mft_ref);
                             }
                         }
@@ -611,10 +620,10 @@ impl<D: BlockDevice> NtfsFs<D> {
             self.extract_stream(dir_rec, ATTR_INDEX_ROOT, Some("$I30"))
         {
             if root_data.len() >= 32 {
-                let entries_off = 16 + r32(&root_data, 16) as usize;
-                let total_sz = 16 + r32(&root_data, 20) as usize;
-                if entries_off < root_data.len() {
-                    let end = total_sz.min(root_data.len());
+                let entries_off = 16usize.saturating_add(r32(&root_data, 16) as usize);
+                let total_sz = 16usize.saturating_add(r32(&root_data, 20) as usize);
+                let end = total_sz.min(root_data.len());
+                if entries_off < end {
                     Self::parse_index_entries(&root_data[entries_off..end], &mut raw_children);
                 }
             }
@@ -659,10 +668,10 @@ impl<D: BlockDevice> NtfsFs<D> {
                 if apply_usa_fixup(&mut blk, b"INDX").is_err() || blk.len() < 40 {
                     continue;
                 }
-                let entries_off = 24 + r32(&blk, 24) as usize;
-                let total_sz = 24 + r32(&blk, 28) as usize;
-                if entries_off < blk.len() {
-                    let end = total_sz.min(blk.len());
+                let entries_off = 24usize.saturating_add(r32(&blk, 24) as usize);
+                let total_sz = 24usize.saturating_add(r32(&blk, 28) as usize);
+                let end = total_sz.min(blk.len());
+                if entries_off < end {
                     Self::parse_index_entries(&blk[entries_off..end], &mut raw_children);
                 }
             }

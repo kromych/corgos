@@ -13,7 +13,9 @@ use crate::perf;
 use crate::percpu::{current_cpu, current_cpu_id, online_cpus, total_cpus};
 use crate::sched;
 use core::sync::atomic::Ordering;
-use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_NULL};
+use corgos_abi::cap::{
+    CapId, CapKind, CapRights, CAP_NULL, CAP_PERF_READER, CAP_ROOT_CPU_CONTROL,
+};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
 use corgos_abi::perf::{
     PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_RESET,
@@ -356,6 +358,9 @@ fn sys_vm_map(
             return Err(SysError::WxViolation);
         }
         let count = page_count.max(1);
+        if count > 65536 {
+            return Err(SysError::InvalidArg);
+        }
         let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(SysError::OutOfMemory)?;
         let jid = sched::with_aspace(target_aspace.object_id, |pa| pa.jail_id.load(Ordering::Acquire));
         if jid != 0 && !crate::jail::try_charge_mem(jid, bytes) {
@@ -546,17 +551,26 @@ fn sys_perf_profile(
 ) -> Result<u64, SysError> {
     match op {
         PERF_PROF_START => {
-            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)
+                .or_else(|_| {
+                    sched::get_current_cap(a1 as CapId, CapKind::CpuControl, CapRights::CONTROL)
+                })?;
             perf::profile_start(a2 as u32);
             Ok(0)
         }
         PERF_PROF_STOP => {
-            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)
+                .or_else(|_| {
+                    sched::get_current_cap(a1 as CapId, CapKind::CpuControl, CapRights::CONTROL)
+                })?;
             perf::profile_stop();
             Ok(0)
         }
         PERF_PROF_RESET => {
-            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::READ)?;
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)
+                .or_else(|_| {
+                    sched::get_current_cap(a1 as CapId, CapKind::CpuControl, CapRights::CONTROL)
+                })?;
             perf::profile_reset();
             Ok(0)
         }
@@ -609,7 +623,12 @@ fn sys_console_log(
     a3: u64,
     a4: u64,
 ) -> Result<u64, SysError> {
-    let authorized = sched::get_current_cap(auth_cap, CapKind::PerfReader, CapRights::READ)
+    let required_rights = match op {
+        5 => CapRights::READ,
+        7 => CapRights::WRITE | CapRights::CONTROL,
+        _ => CapRights::CONTROL,
+    };
+    let authorized = sched::get_current_cap(auth_cap, CapKind::PerfReader, required_rights)
         .or_else(|_| sched::get_current_cap(auth_cap, CapKind::CpuControl, CapRights::CONTROL));
     authorized?;
     match op {
@@ -677,6 +696,17 @@ fn sys_console_log(
             let phys_h = (a3 >> 32) as u32;
             let stride = (a4 & 0xFFFF_FFFF) as u32;
             let rot = (a4 >> 32) as u32;
+            if a2 == 0
+                || !a2.is_multiple_of(PAGE_SIZE as u64)
+                || phys_w == 0
+                || phys_h == 0
+                || phys_w > 7680
+                || phys_h > 4320
+                || stride < phys_w
+                || stride > 8192
+            {
+                return Err(SysError::InvalidArg);
+            }
             if console::reconfigure_tty_fb(a2, phys_w, phys_h, stride, rot) {
                 Ok(0)
             } else {
@@ -923,6 +953,66 @@ fn sys_thread_fork(
 }
 
 /// Primary syscall entry point invoked from `SYSCALL` (x86_64) or `SVC #0` (aarch64).
+fn sys_aspace_inspect(aspace_id: u64, cap: CapId, op: u64, out_va: u64, max_items: u64) -> Result<u64, SysError> {
+    let target = sched::get_current_cap(cap, CapKind::AddressSpace, CapRights::READ)?;
+    match op {
+        INSPECT_OP_FAULT_REGS => {
+            let snap = sched::inspect_aspace_regs(target.object_id)?;
+            copy_struct_to_user(aspace_id, out_va, &snap)?;
+            Ok(0)
+        }
+        INSPECT_OP_VM_REGIONS => {
+            let max_cnt = (max_items as usize).clamp(1, 256);
+            let regions = sched::with_aspace(target.object_id, |pa| {
+                pa.aspace.collect_user_regions(max_cnt)
+            });
+            if !regions.is_empty() {
+                let byte_len =
+                    regions.len() * core::mem::size_of::<corgos_abi::crash::VmMapRegion>();
+                // SAFETY: `VmMapRegion` is `#[repr(C)]` POD (3x `u64`, zero padding).
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(regions.as_ptr() as *const u8, byte_len)
+                };
+                sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, out_va, bytes))?;
+            }
+            Ok(regions.len() as u64)
+        }
+        _ => Err(SysError::InvalidArg),
+    }
+}
+
+fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
+    let can_shutdown =
+        sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL)
+            .or_else(|_| {
+                sched::get_current_cap(
+                    CAP_ROOT_CPU_CONTROL,
+                    CapKind::CpuControl,
+                    CapRights::CONTROL,
+                )
+            })
+            .is_ok();
+    if !can_shutdown {
+        return Err(SysError::AccessDenied);
+    }
+    if mode == 3 {
+        crate::crash::record_boot_log(b"userspace reboot --save-log");
+        crate::wdat::hardware_reset();
+    }
+    crate::crash::mark_clean_shutdown();
+    if mode == 2 {
+        crate::wdat::hardware_reset();
+    }
+    let smh = semihosting::Semihosting;
+    if mode == 0 {
+        smh.exit_host_success();
+    } else {
+        smh.exit_host_failure();
+    }
+    // On bare metal where QEMU semihosting / isa-debug-exit is absent, trigger hardware reset.
+    crate::wdat::hardware_reset();
+}
+
 pub fn dispatch(
     num: u64,
     a0: u64,
@@ -1352,34 +1442,7 @@ pub fn dispatch(
         SYS_CONSOLE_LOG => sys_console_log(aspace_id, a0 as CapId, a1, a2, a3, a4),
         SYS_ASPACE_WATCH => sys_aspace_watch(a0 as CapId, a1 as CapId, a2),
         SYS_CRASH_LOG => sys_crash_log(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
-        SYS_ASPACE_INSPECT => {
-            let target =
-                sched::get_current_cap(a0 as CapId, CapKind::AddressSpace, CapRights::READ);
-            target.and_then(|t| match a1 {
-                INSPECT_OP_FAULT_REGS => {
-                    let snap = sched::inspect_aspace_regs(t.object_id)?;
-                    copy_struct_to_user(aspace_id, a2, &snap)?;
-                    Ok(0)
-                }
-                INSPECT_OP_VM_REGIONS => {
-                    let max_cnt = (a3 as usize).clamp(1, 256);
-                    let regions = sched::with_aspace(t.object_id, |pa| {
-                        pa.aspace.collect_user_regions(max_cnt)
-                    });
-                    if !regions.is_empty() {
-                        let byte_len =
-                            regions.len() * core::mem::size_of::<corgos_abi::crash::VmMapRegion>();
-                        // SAFETY: `VmMapRegion` is `#[repr(C)]` POD (3x `u64`, zero padding).
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(regions.as_ptr() as *const u8, byte_len)
-                        };
-                        sched::with_aspace(aspace_id, |pa| copy_to_user(&pa.aspace, a2, bytes))?;
-                    }
-                    Ok(regions.len() as u64)
-                }
-                _ => Err(SysError::InvalidArg),
-            })
-        }
+        SYS_ASPACE_INSPECT => sys_aspace_inspect(aspace_id, a0 as CapId, a1, a2, a3),
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
@@ -1392,24 +1455,7 @@ pub fn dispatch(
             })
         }
         SYS_BOOT_INFO_MAP => sys_boot_info_map(a0 as CapId, a1 as CapId, a2, a3, a4),
-        SYS_SHUTDOWN => {
-            if a0 == 3 {
-                crate::crash::record_boot_log(b"userspace reboot --save-log");
-                crate::wdat::hardware_reset();
-            }
-            crate::crash::mark_clean_shutdown();
-            if a0 == 2 {
-                crate::wdat::hardware_reset();
-            }
-            let smh = semihosting::Semihosting;
-            if a0 == 0 {
-                smh.exit_host_success();
-            } else {
-                smh.exit_host_failure();
-            }
-            // On bare metal where QEMU semihosting / isa-debug-exit is absent, trigger hardware reset.
-            crate::wdat::hardware_reset();
-        }
+        SYS_SHUTDOWN => sys_shutdown_op(a0),
         _ => Err(SysError::InvalidSyscall),
     };
 

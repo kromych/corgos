@@ -436,6 +436,12 @@ pub fn try_forward_ipv4_in_place(
     if version != 4 || ihl < IPV4_MIN_HDR_LEN || ETH_HDR_LEN + ihl > frame.len() {
         return ForwardDecision::DropMalformed;
     }
+    let src_ip = [
+        frame[ETH_HDR_LEN + 12],
+        frame[ETH_HDR_LEN + 13],
+        frame[ETH_HDR_LEN + 14],
+        frame[ETH_HDR_LEN + 15],
+    ];
     let dst_ip = [
         frame[ETH_HDR_LEN + 16],
         frame[ETH_HDR_LEN + 17],
@@ -444,6 +450,10 @@ pub fn try_forward_ipv4_in_place(
     ];
     if is_non_routable_dst(dst_ip, local_ips) {
         return ForwardDecision::Local;
+    }
+    // RFC 1812 §5.3.7: drop packets with invalid/bogon source addresses (loopback, multicast, broadcast).
+    if src_ip[0] == 127 || src_ip[0] >= 224 || src_ip == [255, 255, 255, 255] {
+        return ForwardDecision::DropMalformed;
     }
     let total_len = u16::from_be_bytes([frame[ETH_HDR_LEN + 2], frame[ETH_HDR_LEN + 3]]) as usize;
     if total_len < ihl || ETH_HDR_LEN + total_len > frame.len() {

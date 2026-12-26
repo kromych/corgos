@@ -27,8 +27,8 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, ENOENT, ENOSYS, POLLNVAL, SOCK_DGRAM,
-    SOCK_STREAM,
+    validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENOENT, ENOSYS, POLLNVAL,
+    SOCK_DGRAM, SOCK_STREAM,
 };
 use corgos_abi::vm::VmPerms;
 use corgos_net::mdns::{canonical_mdns_fqdn, is_local_domain};
@@ -221,6 +221,7 @@ struct NetServer {
     routes: RouteTable,
     neighbors: NeighborTable,
     forwarding: bool,
+    mdns_global_enabled: bool,
     pending_arp: VecDeque<(usize, [u8; 4], Vec<u8>)>,
     last_icmp_te_ns: u64,
     captures: CaptureTap,
@@ -288,15 +289,19 @@ impl NetServer {
         self.primary_nic_idx()
     }
 
-    fn alloc_global_sock(&mut self, gs: GlobalSock) -> u32 {
+    fn alloc_global_sock(&mut self, gs: GlobalSock) -> Option<u32> {
+        const MAX_GLOBAL_SOCKETS: usize = 512;
         for (idx, slot) in self.socks.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(gs);
-                return (idx + 1) as u32;
+                return Some((idx + 1) as u32);
             }
         }
+        if self.socks.len() >= MAX_GLOBAL_SOCKETS {
+            return None;
+        }
         self.socks.push(Some(gs));
-        self.socks.len() as u32
+        Some(self.socks.len() as u32)
     }
 
     fn get_sock(&self, gsid: u32) -> Option<&GlobalSock> {
@@ -397,10 +402,13 @@ impl NetServer {
                 match self.nics[ni].stack.accept_try(is)? {
                     Some(peer_inner) => {
                         let (pip, pport) = self.nics[ni].stack.socket_peer(peer_inner);
-                        let new_gsid = self.alloc_global_sock(GlobalSock::Single {
+                        let Some(new_gsid) = self.alloc_global_sock(GlobalSock::Single {
                             nic_idx: ni,
                             inner_sid: peer_inner,
-                        });
+                        }) else {
+                            self.nics[ni].stack.close_socket(peer_inner, 0);
+                            return Err(-EMFILE);
+                        };
                         Ok(Some((new_gsid, pip, pport)))
                     }
                     None => Ok(None),
@@ -427,10 +435,13 @@ impl NetServer {
                         {
                             *c = (idx + 1) % n;
                         }
-                        let new_gsid = self.alloc_global_sock(GlobalSock::Single {
+                        let Some(new_gsid) = self.alloc_global_sock(GlobalSock::Single {
                             nic_idx: ni,
                             inner_sid: peer_inner,
-                        });
+                        }) else {
+                            self.nics[ni].stack.close_socket(peer_inner, 0);
+                            return Err(-EMFILE);
+                        };
                         return Ok(Some((new_gsid, pip, pport)));
                     }
                 }
@@ -718,6 +729,7 @@ impl NetServer {
                 let host = self.read_ipc_str(shm, msg.words[0] as usize);
                 if validate_hostname(&host) {
                     self.hostname = host.clone();
+                    self.recompute_mdns_responders(now, false);
                     for ni in 0..self.nics.len() {
                         self.nics[ni].stack.set_hostname(&host, now);
                         self.flush_nic_tx(ni, now);
@@ -728,19 +740,13 @@ impl NetServer {
                 }
             }
             x if x == PosixOp::NetDdnsAnnounce as u64 => {
-                let ips: Vec<[u8; 4]> = self
-                    .nics
-                    .iter()
-                    .filter(|n| n.has_hw_link() && n.stack.has_ipv4())
-                    .map(|n| n.stack.local_ip())
-                    .collect();
+                self.recompute_mdns_responders(now, false);
                 for ni in 0..self.nics.len() {
-                    if self.nics[ni].has_hw_link() && self.nics[ni].stack.has_ipv4() {
-                        if !ips.is_empty() {
-                            self.nics[ni].stack.mdns_announce_ips(&ips, now);
-                        } else {
-                            self.nics[ni].stack.mdns_announce(now);
-                        }
+                    if self.nics[ni].has_hw_link()
+                        && self.nics[ni].stack.has_ipv4()
+                        && self.nics[ni].stack.mdns_responder_enabled()
+                    {
+                        self.nics[ni].stack.mdns_announce(now);
                         self.flush_nic_tx(ni, now);
                     }
                 }
@@ -779,8 +785,10 @@ impl NetServer {
                 let stype = msg.words[0] as i32;
                 if stype != SOCK_STREAM && stype != SOCK_DGRAM {
                     reply.words[0] = (-EINVAL as i64) as u64;
+                } else if let Some(gsid) = self.alloc_global_sock(GlobalSock::Unbound { sock_type: stype }) {
+                    reply.words[0] = gsid as u64;
                 } else {
-                    reply.words[0] = self.alloc_global_sock(GlobalSock::Unbound { sock_type: stype }) as u64;
+                    reply.words[0] = (-EMFILE as i64) as u64;
                 }
             }
             x if x == PosixOp::Bind as u64 => {
@@ -1124,6 +1132,88 @@ impl NetServer {
         self.routes.sync_interface(ni, ip, plen, gw_opt, ni as u16);
     }
 
+    /// Priority rank for mDNS responder election within a shared IPv4 broadcast subnet
+    /// (lower wins: wired PCI Ethernet > USB Ethernet > VirtIO > Wi-Fi).
+    fn nic_mdns_priority(name: &str) -> u8 {
+        if name.starts_with("rtl8168") || name.starts_with("e1000") || name.starts_with("eth") {
+            0
+        } else if name.starts_with("usb") {
+            1
+        } else if name.starts_with("wlan") || name.starts_with("wifi") {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// Elect exactly one authoritative mDNS responder per IPv4 subnet so multiple NICs on
+    /// the same LAN never race with RFC 6762 §10.2 `cache_flush=true` replies.
+    /// When `announce_changes` is `true`, newly elected responders immediately broadcast an
+    /// unsolicited mDNS `A` announcement so LAN peers converge or fail over immediately.
+    fn recompute_mdns_responders(&mut self, now: u64, announce_changes: bool) {
+        let n = self.nics.len();
+        let mut desired = vec![false; n];
+        if self.mdns_global_enabled {
+            for i in 0..n {
+                if !self.nics[i].has_hw_link() || !self.nics[i].stack.has_ipv4() {
+                    continue;
+                }
+                let ip_i = u32::from_be_bytes(self.nics[i].stack.local_ip());
+                let plen_i = self.nics[i].stack.prefix_len();
+                let mask_i = if plen_i == 0 {
+                    0u32
+                } else {
+                    u32::MAX.checked_shl(32 - (plen_i.min(32) as u32)).unwrap_or(0)
+                };
+                let net_i = ip_i & mask_i;
+                let prio_i = Self::nic_mdns_priority(self.nics[i].name);
+
+                let mut beaten = false;
+                for (j, nic_j) in self.nics.iter().enumerate().take(n) {
+                    if i == j || !nic_j.has_hw_link() || !nic_j.stack.has_ipv4() {
+                        continue;
+                    }
+                    let ip_j = u32::from_be_bytes(nic_j.stack.local_ip());
+                    let plen_j = nic_j.stack.prefix_len();
+                    let mask_j = if plen_j == 0 {
+                        0u32
+                    } else {
+                        u32::MAX.checked_shl(32 - (plen_j.min(32) as u32)).unwrap_or(0)
+                    };
+                    if plen_i == plen_j && (ip_j & mask_j) == net_i {
+                        let prio_j = Self::nic_mdns_priority(nic_j.name);
+                        if prio_j < prio_i || (prio_j == prio_i && j < i) {
+                            beaten = true;
+                            break;
+                        }
+                    }
+                }
+                if !beaten {
+                    desired[i] = true;
+                }
+            }
+        }
+
+        for (ni, want) in desired.into_iter().enumerate() {
+            let was = self.nics[ni].stack.mdns_responder_enabled();
+            self.nics[ni].stack.set_mdns_responder_enabled(want);
+            if announce_changes && want && !was && self.nics[ni].stack.has_ipv4() {
+                let ip = self.nics[ni].stack.local_ip();
+                uprintln!(
+                    "[netd] mDNS responder elected on {} ({}.{}.{}.{} -> {})",
+                    self.nics[ni].name,
+                    ip[0],
+                    ip[1],
+                    ip[2],
+                    ip[3],
+                    canonical_mdns_fqdn(&self.hostname)
+                );
+                self.nics[ni].stack.mdns_announce(now);
+                self.flush_nic_tx(ni, now);
+            }
+        }
+    }
+
     fn snapshot_routing_meta(&self) -> RoutingMeta {
         let mut meta = RoutingMeta {
             ips: [([0u8; 4], 0u8); 8],
@@ -1372,10 +1462,12 @@ impl NetServer {
         let mut activity = false;
         if self.nics[nic_idx].link_up && !is_up {
             uprintln!("[netd] NIC {} link down", self.nics[nic_idx].name);
+            self.nics[nic_idx].stack.set_mdns_responder_enabled(false);
             self.nics[nic_idx].stack.deactivate_external_link();
             self.nics[nic_idx].link_up = false;
             self.nics[nic_idx].dhcp_logged = false;
             self.sync_nic_route(nic_idx);
+            self.recompute_mdns_responders(now, true);
             activity = true;
         } else if !self.nics[nic_idx].link_up && is_up {
             if let Some(mac) = mac_opt {
@@ -1388,6 +1480,9 @@ impl NetServer {
                 self.nics[nic_idx].mac = mac;
                 self.nics[nic_idx].link_up = true;
                 self.nics[nic_idx].dhcp_logged = false;
+                // Keep mDNS responder suppressed until DHCP configures an IP and
+                // `recompute_mdns_responders` elects the subnet's sole responder.
+                self.nics[nic_idx].stack.set_mdns_responder_enabled(false);
                 self.nics[nic_idx].stack.activate_external_link(mac);
                 self.nics[nic_idx].stack.set_hostname(&host, now);
                 self.nics[nic_idx].stack.poll(now);
@@ -1476,6 +1571,7 @@ impl NetServer {
                 self.nics[ni].is_static_cfg = true;
                 self.nics[ni].link_up = true;
                 self.sync_nic_route(ni);
+                self.recompute_mdns_responders(now, true);
                 self.nics[ni].stack.poll(now);
                 self.flush_nic_tx(ni, now);
                 Ok(format!(
@@ -1651,6 +1747,26 @@ impl NetServer {
                     _ => Err(-EINVAL),
                 }
             }
+            "mdns" => {
+                let act = toks.get(1).copied().unwrap_or("status");
+                match act {
+                    "on" | "1" | "enable" => {
+                        self.mdns_global_enabled = true;
+                        self.recompute_mdns_responders(now, true);
+                        Ok(String::from("mdns_enabled=1\n"))
+                    }
+                    "off" | "0" | "disable" => {
+                        self.mdns_global_enabled = false;
+                        self.recompute_mdns_responders(now, false);
+                        Ok(String::from("mdns_enabled=0\n"))
+                    }
+                    "status" => Ok(format!(
+                        "mdns_enabled={}\n",
+                        if self.mdns_global_enabled { 1 } else { 0 }
+                    )),
+                    _ => Err(-EINVAL),
+                }
+            }
             _ => Err(-EINVAL),
         }
     }
@@ -1708,6 +1824,9 @@ impl NetServer {
             if (sync_mask & (1u8 << ni)) != 0 {
                 self.sync_nic_route(ni);
             }
+        }
+        if sync_mask != 0 {
+            self.recompute_mdns_responders(now, true);
         }
         if new_dhcp || self.sntp.is_active() {
             let p = self.sntp_nic.unwrap_or_else(|| self.primary_nic_idx());
@@ -2182,6 +2301,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         routes: RouteTable::new(),
         neighbors: NeighborTable::new(),
         forwarding: false,
+        mdns_global_enabled: true,
         pending_arp: VecDeque::new(),
         last_icmp_te_ns: 0,
         captures: CaptureTap::new(),

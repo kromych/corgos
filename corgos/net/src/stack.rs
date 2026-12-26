@@ -12,8 +12,9 @@
 //! up to 256 entries with a fixed 5-minute TTL and clears all entries when full.
 
 use crate::mdns::{
-    build_mdns_a_query, build_mdns_a_response, canonical_mdns_fqdn, parse_mdns_a_answers,
-    parse_mdns_queries, DNS_TYPE_A, DNS_TYPE_ANY, MDNS_DEFAULT_TTL, MDNS_MULTICAST_IPV4, MDNS_PORT,
+    build_mdns_a_query, build_mdns_a_response, canonical_mdns_fqdn, is_local_domain,
+    parse_mdns_a_answers, parse_mdns_queries, DNS_TYPE_A, DNS_TYPE_ANY, MDNS_DEFAULT_TTL,
+    MDNS_MULTICAST_IPV4, MDNS_PORT,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -278,6 +279,7 @@ pub struct CorgosNetStack {
     dhcp_handle: Option<SocketHandle>,
     hostname: String,
     dhcp_opt_hostname: String,
+    mdns_responder_enabled: bool,
     local_ip: [u8; 4],
     gateway_ip: [u8; 4],
     fallback_ip: [u8; 4],
@@ -390,6 +392,7 @@ impl CorgosNetStack {
             dhcp_handle,
             hostname: String::from("corgos"),
             dhcp_opt_hostname: String::from("corgos"),
+            mdns_responder_enabled: true,
             local_ip: if enable_dhcp { [0, 0, 0, 0] } else { local_ip },
             gateway_ip: if enable_dhcp { [0, 0, 0, 0] } else { gateway_ip },
             fallback_ip: local_ip,
@@ -473,6 +476,20 @@ impl CorgosNetStack {
         &self.hostname
     }
 
+    /// Enable or disable authoritative mDNS query replies and announcements on this interface.
+    ///
+    /// When multiple NICs attach to the same broadcast subnet, only one NIC should answer
+    /// `<hostname>.local` queries with `cache_flush=true` (RFC 6762 §10.2) to avoid flushing
+    /// the preferred interface's IP out of LAN peers' caches. Passive `.local` answer caching
+    /// remains active regardless of this flag.
+    pub fn set_mdns_responder_enabled(&mut self, enabled: bool) {
+        self.mdns_responder_enabled = enabled;
+    }
+
+    pub fn mdns_responder_enabled(&self) -> bool {
+        self.mdns_responder_enabled
+    }
+
     /// Apply RFC 2132 DHCPv4 Option 12 (Host Name) on the interface's DHCPv4 socket.
     fn apply_dhcp_hostname_option(&mut self) {
         let Some(dh) = self.dhcp_handle else {
@@ -504,7 +521,7 @@ impl CorgosNetStack {
         }
         self.hostname = String::from(name);
         self.apply_dhcp_hostname_option();
-        if self.has_ipv4() {
+        if self.mdns_responder_enabled && self.has_ipv4() {
             self.mdns_announce(now_ns);
         }
         true
@@ -804,7 +821,7 @@ impl CorgosNetStack {
                 }
             }
         }
-        if just_configured_dhcp {
+        if just_configured_dhcp && self.mdns_responder_enabled {
             let fqdn = canonical_mdns_fqdn(&self.hostname);
             if let Ok(pkt) = build_mdns_a_response(&fqdn, &[self.local_ip], MDNS_DEFAULT_TTL, true)
             {
@@ -869,13 +886,20 @@ impl CorgosNetStack {
     /// Drain incoming mDNS datagrams on UDP 5353, replying to `<hostname>.local` queries
     /// and caching `*.local` IPv4 `A` answers from LAN peers.
     fn service_mdns(&mut self, now_ns: u64) -> bool {
+        const MAX_MDNS_PKTS_PER_POLL: usize = 32;
         let mut received: Vec<(Vec<u8>, IpEndpoint)> = Vec::new();
         {
             let sock = self.sockets.get_mut::<udp::Socket>(self.mdns_handle);
-            while sock.can_recv() {
+            while sock.can_recv() && received.len() < MAX_MDNS_PKTS_PER_POLL {
                 if let Ok((data, meta)) = sock.recv() {
                     received.push((data.to_vec(), meta.endpoint));
                 } else {
+                    break;
+                }
+            }
+            // Drop any excess burst packets beyond the per-poll cap so floods cannot starve TCP.
+            while sock.can_recv() {
+                if sock.recv().is_err() {
                     break;
                 }
             }
@@ -889,7 +913,7 @@ impl CorgosNetStack {
         let mut changed = false;
 
         for (pkt, peer_ep) in received {
-            if have_ip {
+            if have_ip && self.mdns_responder_enabled {
                 let mut reply_multicast = false;
                 let mut reply_unicast = false;
                 for q in parse_mdns_queries(&pkt) {
@@ -926,7 +950,9 @@ impl CorgosNetStack {
                 }
             }
             for ans in parse_mdns_a_answers(&pkt) {
-                if ans.ttl > 0 && !ans.name.is_empty() {
+                // Strictly confine mDNS caching to `.local` names (RFC 6762 §3) so LAN multicast
+                // responses cannot poison public DNS entries in `self.dns_cache`.
+                if ans.ttl > 0 && is_local_domain(&ans.name) {
                     let ttl_ns = (ans.ttl.clamp(10, 300) as u64) * 1_000_000_000;
                     let ip_be = u32::from_be_bytes(ans.ip);
                     self.dns_cache_insert_ttl(&ans.name, ip_be, now_ns, ttl_ns);

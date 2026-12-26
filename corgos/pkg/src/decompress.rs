@@ -250,8 +250,11 @@ impl ByteSource for AutoDecompressor<'_> {
     }
 }
 
-/// Convenience helper for small/medium buffers (e.g. `Packages.gz` tests).
-pub fn decompress_all(input: &[u8]) -> Result<Vec<u8>, PkgError> {
+/// Default upper bound (128 MiB) for [`decompress_all`] to block decompression bombs.
+pub const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+
+/// Decompress `input` into memory, aborting if uncompressed output exceeds `max_bytes`.
+pub fn decompress_all_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, PkgError> {
     let mut reader = AutoDecompressor::new(input)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 16384];
@@ -260,7 +263,18 @@ pub fn decompress_all(input: &[u8]) -> Result<Vec<u8>, PkgError> {
         if n == 0 {
             break;
         }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(PkgError::DecompressError(String::from(
+                "decompression output limit exceeded",
+            )));
+        }
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+/// Convenience helper for small/medium buffers (e.g. `Packages.gz` tests), bounded to
+/// [`MAX_DECOMPRESS_BYTES`].
+pub fn decompress_all(input: &[u8]) -> Result<Vec<u8>, PkgError> {
+    decompress_all_bounded(input, MAX_DECOMPRESS_BYTES)
 }

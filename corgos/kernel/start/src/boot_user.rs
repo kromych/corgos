@@ -10,7 +10,7 @@ use crate::kprintln;
 use crate::mm::phys;
 use crate::sched;
 use corgos_abi::boot::BootInfo;
-use corgos_abi::cap::{CapKind, CapRights, CAP_INIT_ENDPOINT};
+use corgos_abi::cap::{CapKind, CapRights, CAP_INIT_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::crash::{crc32_finalize, crc32_update};
 use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
 use corgos_abi::tar::TarIter;
@@ -283,13 +283,29 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
             initrd_pages,
             VmPerms::READ | VmPerms::USER,
         )?;
-        // Grant root CpuControl capability exclusively to /init.
+        // Grant root CpuControl and full PerfReader capability exclusively to /init.
         let mut cs = asp.cspace.write();
         let _ = cs.insert_at(
             CAP_ROOT_CPU_CONTROL,
             CapEntry {
                 kind: CapKind::CpuControl,
                 rights: CapRights::all(),
+                object_id: 0,
+                badge: 0,
+                extra: 0,
+                generation: 0,
+                parent_gen: 0,
+            },
+        )?;
+        let _ = cs.insert_at(
+            CAP_PERF_READER,
+            CapEntry {
+                kind: CapKind::PerfReader,
+                rights: CapRights::READ
+                    | CapRights::WRITE
+                    | CapRights::CONTROL
+                    | CapRights::GRANT
+                    | CapRights::DERIVE,
                 object_id: 0,
                 badge: 0,
                 extra: 0,

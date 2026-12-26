@@ -292,10 +292,11 @@ impl<D: BlockDevice> Fat32Fs<D> {
         let mut out = Vec::new();
         let mut cur = first_cluster;
         let max_cl = self.bpb.total_clusters + 2;
-        while (2..max_cl).contains(&cur) && out.len() <= (self.bpb.total_clusters as usize) {
+        let chain_cap = (self.bpb.total_clusters as usize).min(262_144);
+        while (2..max_cl).contains(&cur) && out.len() < chain_cap {
             out.push(cur);
             let next = self.read_fat_entry(cur)?;
-            if !(2..FAT_EOC_MIN).contains(&next) || next == FAT_BAD {
+            if !(2..FAT_EOC_MIN).contains(&next) || next == FAT_BAD || next == cur {
                 break;
             }
             cur = next;

@@ -1013,12 +1013,25 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs serial send");
     let audio_serial =
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio serial send");
+    let perf_srv_cap = sys::cap_derive(
+        CAP_PERF_READER,
+        CapRights::READ | CapRights::CONTROL | CapRights::GRANT | CapRights::DERIVE,
+        0,
+    )
+    .expect("derive perf_srv_cap");
+    let perf_gfx_cap = sys::cap_derive(
+        CAP_PERF_READER,
+        CapRights::READ | CapRights::WRITE | CapRights::CONTROL | CapRights::GRANT,
+        0,
+    )
+    .expect("derive perf_gfx_cap");
+
     let mut serial0_caps = vec![
         (serial_ep, SLOT_SVC_EP),
         (serial_hw, SLOT_HW_REG),
         (serial_irq, SLOT_HW_IRQ),
         (wake_sig, SLOT_WAKE_NOTIF),
-        (CAP_PERF_READER, CAP_PERF_READER),
+        (perf_srv_cap, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_sig, SLOT_INPUT_NOTIF),
         (con_input_wait, SLOT_CON_INPUT_NOTIF),
@@ -1086,7 +1099,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                     (mmio1, SLOT_HW_REG),
                     (ic1, SLOT_HW_IRQ),
                     (wake_sig, SLOT_WAKE_NOTIF),
-                    (CAP_PERF_READER, CAP_PERF_READER),
+                    (perf_srv_cap, CAP_PERF_READER),
                 ],
                 has_ramdisk: false,
                 aspace_cap: 0,
@@ -1619,6 +1632,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (input_shm, SLOT_INPUT_SHM),
             (input_sig, SLOT_INPUT_NOTIF),
             (con_input_sig, SLOT_CON_INPUT_NOTIF),
+            (perf_srv_cap, CAP_PERF_READER),
         ];
         if let Some(xd1) = hw.xhci_devs[1] {
             let (irq1, msi1_used) = setup_xhci_irq(&xd1, MSI_IRQ_XHCI1);
@@ -1676,7 +1690,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio gfx send");
     let mut gfx_caps = vec![
         (gfx_ep, SLOT_SVC_EP),
-        (CAP_PERF_READER, CAP_PERF_READER),
+        (perf_gfx_cap, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_wait, SLOT_INPUT_NOTIF),
         (vfs_gfx, SLOT_VFS_EP),
@@ -1877,7 +1891,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (nvme_blk_send, SLOT_NVME_EP),
                 (gfx_send_vfs, SLOT_GFX_EP),
                 (audio_send_vfs, SLOT_AUDIO_EP),
-                (CAP_PERF_READER, CAP_PERF_READER),
+                (perf_srv_cap, CAP_PERF_READER),
             ],
             has_ramdisk: false,
             aspace_cap: 0,
@@ -1896,7 +1910,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         (net_irq_cap, SLOT_HW_IRQ),
         (wake_sig, SLOT_WAKE_NOTIF),
         (clock_ctrl, SLOT_CLOCK_CTRL),
-        (CAP_PERF_READER, CAP_PERF_READER),
+        (perf_srv_cap, CAP_PERF_READER),
         (nic0_caps.0, SLOT_NIC0_SHM),
         (nic0_caps.1, SLOT_NIC0_RX_NOTIF),
         (nic0_caps.2, SLOT_NIC0_TX_NOTIF),
@@ -1980,7 +1994,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (net_send, SLOT_NET_EP),
                 (gfx_send, SLOT_GFX_EP),
                 (audio_send, SLOT_AUDIO_EP),
-                (CAP_PERF_READER, CAP_PERF_READER),
+                (perf_srv_cap, CAP_PERF_READER),
                 (wake_wait, SLOT_WAKE_NOTIF),
                 (jail_ctrl, SLOT_JAIL_CTRL),
             ],

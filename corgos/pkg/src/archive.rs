@@ -16,6 +16,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_elf_posix::jail::{is_confined_to_jail, resolve_in_jail};
 
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CPIO_NAME_BYTES: usize = 4096;
+
 /// Parse a Unix `ar` archive (used by Debian `.deb` files) into `(member_name, payload_bytes)`.
 pub fn parse_ar(data: &[u8]) -> Result<Vec<(&str, &[u8])>, PkgError> {
     if data.len() < 8 || &data[..8] != b"!<arch>\n" {
@@ -23,7 +27,7 @@ pub fn parse_ar(data: &[u8]) -> Result<Vec<(&str, &[u8])>, PkgError> {
     }
     let mut pos = 8usize;
     let mut out = Vec::new();
-    while pos + 60 <= data.len() {
+    while pos + 60 <= data.len() && out.len() < 1024 {
         let hdr = &data[pos..pos + 60];
         pos += 60;
         if &hdr[58..60] != b"`\n" {
@@ -39,13 +43,13 @@ pub fn parse_ar(data: &[u8]) -> Result<Vec<(&str, &[u8])>, PkgError> {
         let size = size_str
             .parse::<usize>()
             .map_err(|_| PkgError::InvalidFormat(String::from("invalid ar member size")))?;
-        if pos + size > data.len() {
+        if size > data.len().saturating_sub(pos) {
             return Err(PkgError::InvalidFormat(String::from("truncated ar member")));
         }
         out.push((raw_name, &data[pos..pos + size]));
         pos += size;
         if pos % 2 == 1 {
-            pos += 1;
+            pos = pos.saturating_add(1);
         }
     }
     Ok(out)
@@ -120,7 +124,7 @@ fn parse_pax_records(data: &[u8]) -> (Option<String>, Option<String>, Option<u64
         let Ok(rec_len) = len_str.parse::<usize>() else {
             break;
         };
-        if rec_len == 0 || pos + rec_len > data.len() {
+        if rec_len <= sp + 1 || rec_len > data.len().saturating_sub(pos) {
             break;
         }
         let kv = &data[pos + sp + 1..pos + rec_len];
@@ -148,6 +152,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
     let mut hdr = [0u8; 512];
     let mut copy_buf = vec![0u8; 32768];
     let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
     let mut next_long_name: Option<String> = None;
     let mut next_long_link: Option<String> = None;
     let mut next_pax_size: Option<u64> = None;
@@ -163,11 +168,20 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
+        if extracted >= MAX_ARCHIVE_ENTRIES {
+            return Err(PkgError::InvalidFormat(String::from("tar entry limit exceeded")));
+        }
 
         let typeflag = hdr[156];
         let size = next_pax_size.take().unwrap_or_else(|| parse_tar_octal(&hdr[124..136]));
         let mode = (parse_tar_octal(&hdr[100..108]) as u32) & 0o7777;
         let pad = (512 - (size % 512)) % 512;
+        let size_with_pad = size
+            .checked_add(pad)
+            .ok_or_else(|| PkgError::InvalidFormat(String::from("tar size overflow")))?;
+        if total_bytes.saturating_add(size) > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(PkgError::InvalidFormat(String::from("tar output byte limit exceeded")));
+        }
 
         // GNU LongName ('L'), GNU LongLink ('K'), or PAX extended header ('x')
         if typeflag == b'L' || typeflag == b'K' || typeflag == b'x' {
@@ -202,7 +216,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
 
         // Ignore PAX global header ('g') metadata blocks.
         if typeflag == b'g' {
-            reader.skip_exact(size + pad)?;
+            reader.skip_exact(size_with_pad)?;
             continue;
         }
 
@@ -222,7 +236,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
             .unwrap_or_else(|| String::from(cstr_trim(&hdr[157..257])));
 
         let Some(virt_rel) = strip_path_components(&raw_name, strip_components) else {
-            reader.skip_exact(size + pad)?;
+            reader.skip_exact(size_with_pad)?;
             continue;
         };
         let (host_path, _) = resolve_in_jail(jail_root, "/", &virt_rel);
@@ -233,7 +247,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
         match typeflag {
             b'5' => {
                 sink.mkdir_p(&host_path, if mode == 0 { 0o755 } else { mode })?;
-                reader.skip_exact(size + pad)?;
+                reader.skip_exact(size_with_pad)?;
             }
             b'0' | 0 => {
                 if let Some(pdir) = parent_dir(&host_path) {
@@ -251,6 +265,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
                     }
                     sink.write_file(&mut fh, &copy_buf[..n])?;
                     rem -= n as u64;
+                    total_bytes = total_bytes.saturating_add(n as u64);
                 }
                 sink.finish_file(fh)?;
                 reader.skip_exact(pad)?;
@@ -263,7 +278,7 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
                     }
                 }
                 sink.create_symlink(&host_path, &raw_link)?;
-                reader.skip_exact(size + pad)?;
+                reader.skip_exact(size_with_pad)?;
                 extracted += 1;
             }
             b'1' => {
@@ -279,10 +294,10 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
                         extracted += 1;
                     }
                 }
-                reader.skip_exact(size + pad)?;
+                reader.skip_exact(size_with_pad)?;
             }
             _ => {
-                reader.skip_exact(size + pad)?;
+                reader.skip_exact(size_with_pad)?;
             }
         }
     }
@@ -353,6 +368,7 @@ pub fn extract_cpio_stream<R: ByteSource, S: FsSink>(
     let mut hdr = [0u8; 110];
     let mut copy_buf = vec![0u8; 32768];
     let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
 
     loop {
         let got = reader.read_exact_or_eof(&mut hdr)?;
@@ -362,9 +378,18 @@ pub fn extract_cpio_stream<R: ByteSource, S: FsSink>(
         if got < 110 || (&hdr[0..6] != b"070701" && &hdr[0..6] != b"070702") {
             return Err(PkgError::InvalidFormat(String::from("bad cpio newc magic")));
         }
+        if extracted >= MAX_ARCHIVE_ENTRIES {
+            return Err(PkgError::InvalidFormat(String::from("cpio entry limit exceeded")));
+        }
         let mode = parse_cpio_hex(&hdr[14..22])?;
         let filesize = parse_cpio_hex(&hdr[54..62])? as u64;
         let namesize = parse_cpio_hex(&hdr[94..102])? as usize;
+        if namesize == 0 || namesize > MAX_CPIO_NAME_BYTES {
+            return Err(PkgError::InvalidFormat(String::from("invalid cpio name length")));
+        }
+        if total_bytes.saturating_add(filesize) > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(PkgError::InvalidFormat(String::from("cpio output byte limit exceeded")));
+        }
 
         let mut name_buf = vec![0u8; namesize];
         if reader.read_exact_or_eof(&mut name_buf)? != namesize {
@@ -427,6 +452,7 @@ pub fn extract_cpio_stream<R: ByteSource, S: FsSink>(
                 }
                 sink.write_file(&mut fh, &copy_buf[..n])?;
                 rem -= n as u64;
+                total_bytes = total_bytes.saturating_add(n as u64);
             }
             sink.finish_file(fh)?;
             reader.skip_exact(data_pad as u64)?;

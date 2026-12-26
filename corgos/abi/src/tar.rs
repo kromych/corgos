@@ -76,7 +76,8 @@ impl<'a> Iterator for TarIter<'a> {
             if data_end > self.buf.len() {
                 return None;
             }
-            let next_off = data_start + ((size + 511) & !511);
+            let padded = size.checked_add(511)? & !511;
+            let next_off = data_start.checked_add(padded)?;
             self.offset = next_off;
 
             if name.is_empty() {

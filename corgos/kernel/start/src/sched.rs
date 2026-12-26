@@ -793,7 +793,7 @@ pub fn spawn_user_thread(
                 CAP_PERF_READER,
                 CapEntry {
                     kind: CapKind::PerfReader,
-                    rights: CapRights::READ | CapRights::GRANT,
+                    rights: CapRights::READ,
                     object_id: 0,
                     badge: 0,
                     extra: 0,

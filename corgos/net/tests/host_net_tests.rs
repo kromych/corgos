@@ -1314,3 +1314,175 @@ fn test_activate_external_link_preserves_prebound_listeners() {
         "pre-bound 0.0.0.0:22 listener must accept external connections after activate_external_link"
     );
 }
+
+#[test]
+fn test_mdns_responder_disable_prevents_dual_nic_conflict() {
+    let mut now = 1_000_000_000u64;
+    // Simulate a dual-NIC host on the same /24 subnet (`eth0` = 192.168.1.24, `wlan0` = 192.168.1.22).
+    // Disabling mDNS responder on `wlan0` must prevent it from answering queries with its own IP
+    // while `eth0` remains authoritative.
+    let mut eth0 = CorgosNetStack::new(
+        [0x02, 0x00, 0x00, 0x00, 0x01, 0x24],
+        [192, 168, 1, 24],
+        [192, 168, 1, 1],
+    );
+    let mut wlan0 = CorgosNetStack::new(
+        [0x02, 0x00, 0x00, 0x00, 0x01, 0x22],
+        [192, 168, 1, 22],
+        [192, 168, 1, 1],
+    );
+    let mut peer = CorgosNetStack::new(
+        [0x02, 0x00, 0x00, 0x00, 0x01, 0x99],
+        [192, 168, 1, 99],
+        [192, 168, 1, 1],
+    );
+    wlan0.set_mdns_responder_enabled(false);
+    assert!(!wlan0.mdns_responder_enabled());
+    assert!(eth0.mdns_responder_enabled());
+    eth0.set_hostname("gpd-corgos", now);
+    wlan0.set_hostname("gpd-corgos", now);
+
+    // Drain any initial IGMP joins / announcements; verify wlan0 emits zero UDP:5353 mDNS packets.
+    eth0.poll(now);
+    wlan0.poll(now);
+    let is_mdns_udp = |f: &[u8]| {
+        f.len() >= 42
+            && f[12] == 0x08
+            && f[13] == 0x00
+            && f[23] == 17
+            && u16::from_be_bytes([f[36], f[37]]) == 5353
+    };
+    assert!(
+        !wlan0.dev.tx_queue.iter().any(|f| is_mdns_udp(f)),
+        "suppressed secondary NIC must not broadcast mDNS announcements"
+    );
+    eth0.dev.tx_queue.clear();
+    wlan0.dev.tx_queue.clear();
+
+    // Peer queries `gpd-corgos.local`; deliver query to BOTH eth0 and wlan0.
+    peer.mdns_start_query("gpd-corgos.local", now).unwrap();
+    peer.poll(now);
+    while let Some(frame) = peer.dev.tx_queue.pop_front() {
+        eth0.ingest_rx_slice(&frame);
+        wlan0.ingest_rx_slice(&frame);
+    }
+    now += 10_000_000;
+    eth0.poll(now);
+    wlan0.poll(now);
+
+    assert!(
+        !wlan0.dev.tx_queue.iter().any(|f| is_mdns_udp(f)),
+        "suppressed secondary NIC must not reply to mDNS queries"
+    );
+    assert!(
+        eth0.dev.tx_queue.iter().any(|f| is_mdns_udp(f)),
+        "elected primary NIC must reply to mDNS queries"
+    );
+    while let Some(frame) = eth0.dev.tx_queue.pop_front() {
+        peer.ingest_rx_slice(&frame);
+    }
+    now += 10_000_000;
+    peer.poll(now);
+    assert_eq!(
+        peer.dns_lookup_cached("gpd-corgos.local", now),
+        Some(u32::from_be_bytes([192, 168, 1, 24])),
+        "peer must resolve gpd-corgos.local strictly to elected eth0 IP"
+    );
+}
+
+#[test]
+fn test_ssh_pty_req_emitted_for_openssh_tt_client() {
+    use corgos_net::ssh::{SshEvent, SshServerConfig, SshServerSession};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    if Command::new("ssh").arg("-V").output().is_err()
+        || Command::new("ssh-keygen").arg("-?").output().is_err()
+    {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("corgos_ssh_pty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_path = tmp_dir.join("id_ecdsa");
+    let kg = Command::new("ssh-keygen")
+        .args(["-t", "ecdsa", "-b", "256", "-N", "", "-f", key_path.to_str().unwrap()])
+        .output()
+        .expect("ssh-keygen");
+    assert!(kg.status.success());
+    let pub_text = std::fs::read_to_string(tmp_dir.join("id_ecdsa.pub")).unwrap();
+
+    let mut cfg = SshServerConfig::default_dev([0x5B; 32]);
+    assert_eq!(cfg.load_authorized_keys(&pub_text), 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut sess = SshServerSession::new(cfg);
+        stream.write_all(&sess.take_tx()).unwrap();
+        let mut buf = [0u8; 4096];
+        let mut saw_pty: Option<(String, u32, u32)> = None;
+        let mut saw_shell = false;
+        while !sess.is_closed() {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    sess.feed_rx(&buf[..n]);
+                    for ev in sess.take_events() {
+                        match ev {
+                            SshEvent::PtyReq { term, cols, rows, .. } => {
+                                saw_pty = Some((term, cols, rows));
+                            }
+                            SshEvent::Shell { .. } => {
+                                saw_shell = true;
+                                sess.send_channel_data(b"PTY_OK\r\n");
+                                sess.send_exit_and_close(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let tx = sess.take_tx();
+                    if !tx.is_empty() {
+                        let _ = stream.write_all(&tx);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (saw_pty, saw_shell)
+    });
+
+    let out = Command::new("ssh")
+        .args([
+            "-tt",
+            "-i",
+            key_path.to_str().unwrap(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-p",
+            &port.to_string(),
+            "root@127.0.0.1",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ssh -tt");
+    let (saw_pty, saw_shell) = srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(saw_pty.is_some(), "server must emit SshEvent::PtyReq for ssh -tt");
+    assert!(saw_shell, "server must emit SshEvent::ShellRequest");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PTY_OK"),
+        "client stdout must receive PTY response"
+    );
+}
