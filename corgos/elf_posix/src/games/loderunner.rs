@@ -481,11 +481,8 @@ impl LodeRunner {
     }
 
     /// Render the full 28x16 level, actors, and HUD as ANSI truecolor text.
-    pub fn render_ansi(&self, clear_screen: bool) -> String {
+    pub fn render_ansi(&self) -> String {
         let mut out = String::with_capacity(8192);
-        if clear_screen {
-            out.push_str("\x1b[H\x1b[2J");
-        }
         let status = match self.status {
             RunnerStatus::Playing if self.paused => "\x1b[1;38;2;245;215;95mPAUSED\x1b[0m",
             RunnerStatus::Playing => "\x1b[38;2;120;210;255mRUNNING\x1b[0m",
@@ -555,7 +552,7 @@ impl LodeRunner {
         out.push_str(&format!("\x1b[38;2;90;115;145m+{border_s}+\x1b[0m\r\n"));
         out.push_str(&format!("\x1b[38;2;200;215;230m{}\x1b[0m\r\n", self.message));
         out.push_str(
-            "\x1b[38;2;160;175;195mMove: Arrows/WASD  Dig Left: Z  Dig Right: X  Next Level: N  Pause: P  Restart: R  Quit: Q/Esc\x1b[0m\r\n",
+            "\x1b[38;2;160;175;195mMove: WASD  Dig Left: Z  Dig Right: X  Next: N  Pause: P  Restart: R  Quit: Q\x1b[0m\r\n",
         );
         out
     }
@@ -619,7 +616,7 @@ mod tests {
     fn demo_render_displays_hud_and_tiles() {
         let mut g = LodeRunner::new();
         g.prepare_demo_state();
-        let frame = g.render_ansi(false);
+        let frame = g.render_ansi();
         assert!(frame.contains("CorgOS Lode Runner"));
         assert!(frame.contains("Dig Left: Z"));
     }

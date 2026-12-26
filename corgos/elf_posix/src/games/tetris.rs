@@ -408,11 +408,8 @@ impl Tetris {
     }
 
     /// Render the playfield, ghost piece, Hold box, Next queue, and HUD as ANSI text.
-    pub fn render_ansi(&self, clear_screen: bool) -> String {
+    pub fn render_ansi(&self) -> String {
         let mut out = String::with_capacity(6144);
-        if clear_screen {
-            out.push_str("\x1b[H\x1b[2J");
-        }
         let ghost = self.ghost_piece();
         let active_cells = self.active.kind.cells(self.active.rot);
         let ghost_cells = ghost.kind.cells(ghost.rot);
@@ -480,7 +477,7 @@ impl Tetris {
         }
         out.push_str("              \x1b[38;2;90;115;145m+--------------------+\x1b[0m\r\n");
         out.push_str(
-            "\x1b[38;2;160;175;195mMove: Left/Right  Rotate: Up/Z  Drop: Down/Space  Hold: C  Pause: P  Restart: R  Quit: Q/Esc\x1b[0m\r\n",
+            "\x1b[38;2;160;175;195mMove: A/D Rotate: Up/Z Drop: Down/Space  Hold: C  Pause: P  Restart: R  Quit: Q\x1b[0m\r\n",
         );
         out
     }
@@ -520,7 +517,7 @@ mod tests {
         let mut g = Tetris::new(2026);
         g.prepare_demo_state();
         assert!(g.score > 0);
-        let frame = g.render_ansi(false);
+        let frame = g.render_ansi();
         assert!(frame.contains("CorgOS Tetris"));
         assert!(frame.contains("HOLD"));
         assert!(frame.contains("NEXT"));

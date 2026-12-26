@@ -23,15 +23,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::{O_RDONLY, PollFd, POLLIN, S_IFDIR, S_IFMT};
+use corgos_abi::posix::{O_RDONLY, S_IFDIR, S_IFMT};
 use corgos_abi::vm::VmPerms;
+use corgos_apps::terminal::Terminal;
 use corgos_audio::mp3::{parse_mp3_metadata, Mp3Metadata, Mp3StreamDecoder};
 use corgos_audio::protocol::{
     AudioInfo, AUDIO_MAX_IPC_BYTES, AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_CLEAR_QUEUE,
     AUDIO_OP_GET_INFO, AUDIO_OP_GET_QUEUED, AUDIO_OP_TOGGLE_MUTE, AUDIO_OP_WRITE_PCM,
 };
+use corgos_elf_posix::terminal::KeyEvent::*;
 use libcorgo::{heap, sys};
-use libposix::{self as posix, pprint, pprintln};
+use libposix::{self as posix, pprintln};
 
 const DEFAULT_MUSIC_DIR: &str = "/usr/share/music";
 /// Target ~300 ms buffered in `audiod` @ 48 kHz stereo (`14,400` frames) for zero underruns.
@@ -243,6 +245,9 @@ fn collect_tracks(inputs: &[String]) -> Vec<TrackEntry> {
             if meta.artist.is_empty() {
                 meta.artist = String::from("Unknown Artist");
             }
+            // Metadata and filenames are text, never terminal commands.
+            meta.title = meta.title.replace(char::is_control, " ");
+            meta.artist = meta.artist.replace(char::is_control, " ");
             tracks.push(TrackEntry { path, meta });
         }
     }
@@ -256,15 +261,14 @@ fn fmt_mmss(ms: u32) -> String {
 
 fn render_tui(
     tracks: &[TrackEntry],
-    cur_idx: usize,
-    sel_idx: usize,
+    (cur_idx, sel_idx): (usize, usize),
+    rows: usize,
     dec: Option<&Mp3StreamDecoder>,
     playing: bool,
     repeat: bool,
     info: AudioInfo,
-) {
+) -> String {
     let mut s = String::with_capacity(2048);
-    s.push_str("\x1b[H\x1b[2J");
     s.push_str("\x1b[1;36m+----------------------------------------------------------------------+\x1b[0m\n");
     s.push_str("\x1b[1;36m|\x1b[0m \x1b[1;33m/^ ^\\ BARK\x1b[0m  CorgOS Console MP3 Player   \x1b[90mAlt+- / Alt++ / Alt+= Mute\x1b[0m \x1b[1;36m|\x1b[0m\n");
     s.push_str("\x1b[1;36m+----------------------------------------------------------------------+\x1b[0m\n");
@@ -280,7 +284,7 @@ fn render_tui(
     let rpt_badge = if repeat { " [REPEAT]" } else { "" };
 
     s.push_str(&format!(
-        "  {}  \x1b[1;37m{}\x1b[0m - {}{}\n",
+        "  {}  \x1b[1;37m{:.28}\x1b[0m - {:.16}{}\n",
         state_badge, cur.meta.title, cur.meta.artist, rpt_badge
     ));
     s.push_str(&format!(
@@ -372,16 +376,18 @@ fn render_tui(
         ));
     }
 
-    // Track playlist.
+    // Leave room for the header, meters and key legend.
+    let visible = rows.saturating_sub(16).max(1);
+    let first = (sel_idx + 1).saturating_sub(visible);
     s.push_str("  \x1b[1;37mPlaylist:\x1b[0m\n");
-    for (i, t) in tracks.iter().enumerate() {
+    for (i, t) in tracks.iter().enumerate().skip(first).take(visible) {
         let cur_mk = if i == cur_idx { ">" } else { " " };
         let line = format!(
-            "  {} {:>2}. {:<28} {:<16} {}",
+            "  {} {:>2}. {:<28.28} {:<16.16} {}",
             cur_mk,
             i + 1,
-            &t.meta.title[..t.meta.title.len().min(28)],
-            &t.meta.artist[..t.meta.artist.len().min(16)],
+            t.meta.title,
+            t.meta.artist,
             fmt_mmss(t.meta.duration_ms)
         );
         if i == sel_idx {
@@ -394,7 +400,7 @@ fn render_tui(
     }
     s.push_str("\n  \x1b[90m[Space] Play/Pause  [n/p] Next/Prev  [Left/Right] Seek +-5s  [Up/Down] Select\x1b[0m\n");
     s.push_str("  \x1b[90m[Enter] Play Track  [+/-] Volume     [m] Mute  [r] Repeat   [q] Quit\x1b[0m\n");
-    pprint!("{s}");
+    s
 }
 
 fn load_decoder(path: &str) -> Option<Mp3StreamDecoder> {
@@ -536,11 +542,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     // Interactive TUI mode.
-    let is_tty = posix::isatty(0);
-    if is_tty {
-        let _ = posix::set_tty_mode(0, false, false);
-    }
-
+    let mut term = Terminal::open();
     let mut cur_idx = 0usize;
     let mut sel_idx = 0usize;
     let mut playing = true;
@@ -548,9 +550,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut dec = load_decoder(&tracks[cur_idx].path);
     let mut pcm = Vec::with_capacity(AUDIO_MAX_IPC_BYTES);
     let mut last_draw_ns = 0u64;
+    let mut last_audio = None;
     let mut dirty = true;
 
-    loop {
+    'session: loop {
         if playing {
             if let Some(ref mut d) = dec {
                 if sink.queued_frames() < TARGET_QUEUED_FRAMES {
@@ -573,143 +576,104 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let now = sys::clock_ns();
         if dirty || now.saturating_sub(last_draw_ns) >= 150_000_000 {
             let info = sink.query_info();
-            render_tui(&tracks, cur_idx, sel_idx, dec.as_ref(), playing, repeat, info);
+            let audio = (info.volume_pct, info.muted, info.hw_present, info.sample_rate);
+            if !term.draw(dirty || playing || last_audio != Some(audio), |rows| {
+                render_tui(&tracks, (cur_idx, sel_idx), rows, dec.as_ref(), playing, repeat, info)
+            }) {
+                break;
+            }
+            last_audio = Some(audio);
             last_draw_ns = now;
             dirty = false;
         }
 
-        let mut pfds = [PollFd {
-            fd: 0,
-            events: POLLIN,
-            revents: 0,
-        }];
-        let wait_ms = if playing { 30 } else { 150 };
-        if posix::poll_timeout(&mut pfds, wait_ms) > 0 && (pfds[0].revents & POLLIN) != 0 {
-            let mut keybuf = [0u8; 16];
-            let n = posix::read(0, &mut keybuf);
-            if n <= 0 {
-                continue;
-            }
-            let bytes = &keybuf[..n as usize];
-            let mut ki = 0usize;
-            while ki < bytes.len() {
-                let b = bytes[ki];
-                if b == 0x1B && ki + 2 < bytes.len() && bytes[ki + 1] == b'[' {
-                    match bytes[ki + 2] {
-                        b'A' => {
-                            // Up
-                            sel_idx = sel_idx.saturating_sub(1);
-                            dirty = true;
-                        }
-                        b'B' => {
-                            // Down
-                            if sel_idx + 1 < tracks.len() {
-                                sel_idx += 1;
-                                dirty = true;
-                            }
-                        }
-                        b'C' => {
-                            // Right: seek +5s
-                            if let Some(ref mut d) = dec {
-                                let tgt = d.position_ms().saturating_add(5_000);
-                                sink.clear_queue();
-                                d.seek_ms(tgt);
-                                dirty = true;
-                            }
-                        }
-                        b'D' => {
-                            // Left: seek -5s
-                            if let Some(ref mut d) = dec {
-                                let tgt = d.position_ms().saturating_sub(5_000);
-                                sink.clear_queue();
-                                d.seek_ms(tgt);
-                                dirty = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    ki += 3;
-                    continue;
+        let Some(events) = term.read(if playing { 30 } else { 250 }) else {
+            break;
+        };
+        for event in events {
+            match event {
+                Up => {
+                    sel_idx = sel_idx.saturating_sub(1);
+                    dirty = true;
                 }
-                match b {
-                    b'q' | b'Q' | 0x03 => {
-                        sink.clear_queue();
-                        if is_tty {
-                            let _ = posix::set_tty_mode(0, true, true);
-                        }
-                        pprint!("\x1b[2J\x1b[H");
-                        posix::exit(0);
-                    }
-                    b' ' => {
-                        playing = !playing;
-                        if !playing {
-                            sink.clear_queue();
-                        }
+                Down => {
+                    if sel_idx + 1 < tracks.len() {
+                        sel_idx += 1;
                         dirty = true;
                     }
-                    b'\n' | b'\r' => {
-                        cur_idx = sel_idx;
-                        sink.clear_queue();
-                        dec = load_decoder(&tracks[cur_idx].path);
-                        playing = true;
-                        dirty = true;
-                    }
-                    b'n' | b'N' => {
-                        cur_idx = (cur_idx + 1) % tracks.len();
-                        sel_idx = cur_idx;
-                        sink.clear_queue();
-                        dec = load_decoder(&tracks[cur_idx].path);
-                        playing = true;
-                        dirty = true;
-                    }
-                    b'p' | b'P' => {
-                        cur_idx = if cur_idx == 0 {
-                            tracks.len() - 1
-                        } else {
-                            cur_idx - 1
-                        };
-                        sel_idx = cur_idx;
-                        sink.clear_queue();
-                        dec = load_decoder(&tracks[cur_idx].path);
-                        playing = true;
-                        dirty = true;
-                    }
-                    b'f' | b'F' => {
-                        if let Some(ref mut d) = dec {
-                            let tgt = d.position_ms().saturating_add(5_000);
-                            sink.clear_queue();
-                            d.seek_ms(tgt);
-                            dirty = true;
-                        }
-                    }
-                    b'b' | b'B' => {
-                        if let Some(ref mut d) = dec {
-                            let tgt = d.position_ms().saturating_sub(5_000);
-                            sink.clear_queue();
-                            d.seek_ms(tgt);
-                            dirty = true;
-                        }
-                    }
-                    b'+' | b'=' => {
-                        sink.adjust_volume(5);
-                        dirty = true;
-                    }
-                    b'-' | b'_' => {
-                        sink.adjust_volume(-5);
-                        dirty = true;
-                    }
-                    b'm' | b'M' => {
-                        sink.toggle_mute();
-                        dirty = true;
-                    }
-                    b'r' | b'R' => {
-                        repeat = !repeat;
-                        dirty = true;
-                    }
-                    _ => {}
                 }
-                ki += 1;
+                Char(b'q' | b'Q') | CtrlC | CtrlD => break 'session,
+                Space => {
+                    playing = !playing;
+                    if !playing {
+                        sink.clear_queue();
+                    }
+                    dirty = true;
+                }
+                Enter => {
+                    cur_idx = sel_idx;
+                    sink.clear_queue();
+                    dec = load_decoder(&tracks[cur_idx].path);
+                    playing = true;
+                    dirty = true;
+                }
+                Char(b'n' | b'N') => {
+                    cur_idx = (cur_idx + 1) % tracks.len();
+                    sel_idx = cur_idx;
+                    sink.clear_queue();
+                    dec = load_decoder(&tracks[cur_idx].path);
+                    playing = true;
+                    dirty = true;
+                }
+                Char(b'p' | b'P') => {
+                    cur_idx = if cur_idx == 0 {
+                        tracks.len() - 1
+                    } else {
+                        cur_idx - 1
+                    };
+                    sel_idx = cur_idx;
+                    sink.clear_queue();
+                    dec = load_decoder(&tracks[cur_idx].path);
+                    playing = true;
+                    dirty = true;
+                }
+                Right | Char(b'f' | b'F') => {
+                    if let Some(ref mut d) = dec {
+                        let tgt = d.position_ms().saturating_add(5_000);
+                        sink.clear_queue();
+                        d.seek_ms(tgt);
+                        dirty = true;
+                    }
+                }
+                Left | Char(b'b' | b'B') => {
+                    if let Some(ref mut d) = dec {
+                        let tgt = d.position_ms().saturating_sub(5_000);
+                        sink.clear_queue();
+                        d.seek_ms(tgt);
+                        dirty = true;
+                    }
+                }
+                Char(b'+' | b'=') => {
+                    sink.adjust_volume(5);
+                    dirty = true;
+                }
+                Char(b'-' | b'_') => {
+                    sink.adjust_volume(-5);
+                    dirty = true;
+                }
+                Char(b'm' | b'M') => {
+                    sink.toggle_mute();
+                    dirty = true;
+                }
+                Char(b'r' | b'R') => {
+                    repeat = !repeat;
+                    dirty = true;
+                }
+                _ => {}
             }
         }
     }
+    sink.clear_queue();
+    term.close();
+    posix::exit(0);
 }

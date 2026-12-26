@@ -9,18 +9,11 @@
 
 extern crate alloc;
 
-use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
+use corgos_apps::terminal::Terminal;
 use corgos_elf_posix::games::minesweeper::{Difficulty, MineStatus, Minesweeper};
-use corgos_elf_posix::games::{parse_key, KeyEvent};
+use corgos_elf_posix::terminal::KeyEvent;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
-
-fn write_all(s: &str) {
-    let b = s.as_bytes();
-    if !b.is_empty() {
-        let _ = posix::write(1, b);
-    }
-}
 
 #[no_mangle]
 #[link_section = ".text.entry"]
@@ -54,17 +47,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut game = Minesweeper::new(difficulty, seed);
     if once {
         game.prepare_demo_state();
-        write_all(&game.render_ansi(false));
+        let _ = posix::write(1, game.render_ansi().as_bytes());
         posix::exit(0);
     }
 
-    let _ = posix::set_tty_mode(0, false, false);
-    write_all("\x1b[?25l");
+    let mut term = Terminal::open();
     let mut start_ns: Option<u64> = None;
     let mut dirty = true;
-    let mut buf = [0u8; 64];
 
-    loop {
+    'session: loop {
         if let Some(t0) = start_ns {
             if game.status == MineStatus::Playing {
                 let sec = (sys::clock_ns().saturating_sub(t0) / 1_000_000_000) as u32;
@@ -74,35 +65,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
             }
         }
-        if dirty {
-            write_all(&game.render_ansi(true));
-            dirty = false;
+        if !term.draw(dirty, |_| game.render_ansi()) {
+            break;
         }
+        dirty = false;
 
-        let mut pfd = [PollFd {
-            fd: 0,
-            events: POLLIN | POLLHUP,
-            revents: 0,
-        }];
-        let ready = posix::poll_timeout(&mut pfd, 250);
-        if ready < 0 || (pfd[0].revents & POLLHUP) != 0 {
+        let Some(events) = term.read(250) else {
             break;
-        }
-        if ready == 0 || (pfd[0].revents & POLLIN) == 0 {
-            continue;
-        }
-        let n = posix::read(0, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        let mut pos = 0usize;
-        let len = n as usize;
-        let mut quit = false;
-        while pos < len {
-            let Some((ev, used)) = parse_key(&buf[pos..len]) else {
-                break;
-            };
-            pos += used;
+        };
+        for ev in events {
             match ev {
                 KeyEvent::Up | KeyEvent::Char(b'k') | KeyEvent::Char(b'w') => {
                     game.move_cursor(0, -1);
@@ -131,20 +102,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 | KeyEvent::Char(b'Q')
                 | KeyEvent::Escape
                 | KeyEvent::CtrlC
-                | KeyEvent::CtrlD => {
-                    quit = true;
-                    break;
-                }
+                | KeyEvent::CtrlD => break 'session,
                 _ => {}
             }
             dirty = true;
         }
-        if quit {
-            break;
-        }
     }
 
-    write_all("\x1b[?25h\x1b[0m\r\n");
-    let _ = posix::set_tty_mode(0, true, true);
+    term.close();
     posix::exit(0);
 }
