@@ -457,6 +457,12 @@ UEFI RNG or x86 RDRAND seeds the kernel ChaCha20 generator before userspace star
 
 Per-address-space capability tables assign explicit rights to kernel resources (`READ`, `WRITE`, `EXEC`, `SEND`, `RECV`, `SIGNAL`, `WAIT`, `MAP`, `GRANT`, `DERIVE`, `REVOKE`, `CONTROL`). `SYS_CAP_DERIVE` can restrict the rights of a derived capability. `SYS_CAP_REVOKE` requires `REVOKE` and removes descendants only in the caller's capability table. Copies transferred to other address spaces remain valid.
 
+Native syscall numbers are stable. The kernel assigns each address space a role before starting it. Only `init` can launch a daemon with a designated role. Native forks and Linux clones receive the ordinary client role. Linux syscall numbers go to `posixd` through the personality endpoint.
+
+Clients use IPC, memory, thread and time services directly. `init` and `posixd` load programs, `netd` sets the clock, and only the assigned drivers can use device operations. Ordinary frame allocation returns a capability and hides the physical address from clients. Direct DMA allocation by a client requires the host diagnostic grant.
+
+A native syscall outside the role's allowed set terminates the caller with `SIGSYS`, even for a root process. The fault record identifies the syscall and the instruction address. For POSIX processes `posixd` attempts a private ELF core within the existing storage limits. Supervised services report to `init`. Allowed calls still check object rights and can return ordinary errors for bad handles, arguments or permissions.
+
 | Range | Syscalls | Function |
 | :--- | :--- | :--- |
 | `1..=5` | `IPC_CALL`, `SEND`, `RECV`, `REPLY_RECV`, `REPLY` | Synchronous endpoint IPC with capability transfer |

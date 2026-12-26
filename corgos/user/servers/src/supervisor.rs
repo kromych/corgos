@@ -181,7 +181,7 @@ impl<'a> SupervisorRuntime<'a> {
                 ramdisk,
                 ready_cap,
                 self.watch_notif,
-                id.badge(),
+                id,
             );
             let _ = sys::cap_delete(ready_cap);
             rt.aspace_cap = aspace;
@@ -729,7 +729,7 @@ fn spawn_daemon_instance(
     ramdisk: Option<&[u8]>,
     ready_cap: CapId,
     watch_notif: CapId,
-    watch_badge: u64,
+    id: DaemonId,
 ) -> (CapId, u32) {
     let entry = TarIter::find(initrd, name).expect("Missing server binary in initrd.tar");
     let expected_machine = if cfg!(target_arch = "x86_64") {
@@ -740,7 +740,8 @@ fn spawn_daemon_instance(
     let layout = Layout::random(sys::random_word);
     let plan = native_image(entry.data, expected_machine, layout).expect("Invalid server PIE");
     let layout = layout.aligned(plan.alignment);
-    let aspace = sys::cap_create(CapKind::AddressSpace, 0, 0, 0).expect("alloc server aspace");
+    let aspace = sys::cap_create(CapKind::AddressSpace, id as u64 + 1, 0, 0)
+        .expect("alloc server aspace");
     let scratch_va = heap::reserve_va_range(PAGE_SIZE as u64);
     let images = PerfImages::main(layout.image, layout.image, plan.image_end());
     sys::aspace_set_images(aspace, &images).expect("record server image");
@@ -806,7 +807,7 @@ fn spawn_daemon_instance(
     }
     sys::cap_copy(ready_cap, aspace, SLOT_READY_NOTIF).expect("grant ready notif");
     // Register exit watch BEFORE spawning thread so early exits cannot race watch registration.
-    sys::aspace_watch(aspace, watch_notif, watch_badge).expect("watch server aspace");
+    sys::aspace_watch(aspace, watch_notif, id.badge()).expect("watch server aspace");
 
     let srv_sp = if cfg!(target_arch = "x86_64") {
         layout.stack - 24

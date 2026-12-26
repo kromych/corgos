@@ -53,6 +53,14 @@ impl CoreArch {
         }
     }
 
+    /// Linux gregset index of orig_rax or x8 on a syscall trap.
+    pub const fn syscall_reg(self) -> usize {
+        match self {
+            Self::X86_64 => 15,
+            Self::Aarch64 => 8,
+        }
+    }
+
     pub const fn greg_count(self) -> usize {
         match self {
             Self::X86_64 => 27,
@@ -203,11 +211,18 @@ fn encode_siginfo(meta: &CoreDumpMeta<'_>) -> [u8; 128] {
     let sig = meta.signal.max(0) as u32;
     b[0..4].copy_from_slice(&sig.to_le_bytes()); // si_signo
     b[4..8].copy_from_slice(&0u32.to_le_bytes()); // si_errno
-    // si_code = SEGV_MAPERR (1) / SI_KERNEL (0x80)
+    // Code 1 carries a fault address or, for SIGSYS, the trapped call.
+    // Explicit signals without a hardware or syscall PC use SI_KERNEL.
     let si_code: u32 = if meta.fault_addr != 0 { 1 } else { 0x80 };
     b[8..12].copy_from_slice(&si_code.to_le_bytes());
-    // Linux 64-bit siginfo_t `_sigfault._addr` starts at byte offset 16.
     b[16..24].copy_from_slice(&meta.fault_addr.to_le_bytes());
+    if sig == corgos_abi::posix::SIGSYS as u32 && meta.fault_addr != 0 {
+        // Linux ELF64 _sigsys layout. The full 64-bit register remains in PRSTATUS.
+        let nr = meta.gprs.get(meta.arch.syscall_reg()).copied().unwrap_or(0);
+        let arch = 0xc000_0000 | u32::from(meta.arch.e_machine()); // little endian, 64-bit
+        b[24..28].copy_from_slice(&(nr as u32).to_le_bytes());
+        b[28..32].copy_from_slice(&arch.to_le_bytes());
+    }
     b
 }
 

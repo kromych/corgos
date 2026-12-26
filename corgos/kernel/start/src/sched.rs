@@ -23,6 +23,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE, CAP_SELF_THREAD};
 use corgos_abi::crash::{CrashKind, FaultCoreSnapshot, FAULT_FLAG_HAS_REGS, FAULT_FLAG_OOM};
+use corgos_abi::daemon::{DaemonId, SyscallRole, MAX_DAEMONS};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::syscall::SysError;
 use spin::{Mutex, RwLock};
@@ -77,15 +78,39 @@ pub struct ProcessAspace {
     pub comm_hi: AtomicU64,
 }
 
-#[repr(align(64))]
-struct AspaceSlot(CheckedIrqMutex<Option<Arc<ProcessAspace>>>);
+// Internal slot encoding. Zero is the restricted default and the init tag
+// is never accepted from a userspace address-space creation request.
+const INIT_ROLE: u8 = u8::MAX;
+const _: () = assert!(MAX_DAEMONS < INIT_ROLE as usize);
 
-static ASPACES: [AspaceSlot; MAX_ASPACES] =
-    [const { AspaceSlot(CheckedIrqMutex::new("ASPACE_SLOT", None)) }; MAX_ASPACES];
+#[repr(align(64))]
+struct AspaceSlot {
+    process: CheckedIrqMutex<Option<Arc<ProcessAspace>>>,
+    role: AtomicU8,
+}
+
+impl AspaceSlot {
+    fn publish(&self, role: SyscallRole, process: ProcessAspace) {
+        let tag = match role {
+            SyscallRole::Client => 0,
+            SyscallRole::Daemon(id) => id as u8 + 1,
+            SyscallRole::Init => INIT_ROLE,
+        };
+        let process = Arc::new(process);
+        self.role.store(tag, Ordering::Release);
+        *self.process.lock() = Some(process);
+    }
+}
+
+static ASPACES: [AspaceSlot; MAX_ASPACES] = [const {
+    AspaceSlot {
+        process: CheckedIrqMutex::new("ASPACE_SLOT", None),
+        role: AtomicU8::new(0),
+    }
+}; MAX_ASPACES];
 static ASPACE_RESERVED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Non-zero whenever at least one dead thread or unreferenced address space awaits reaping.
 static DEAD_RESOURCES_PENDING: AtomicU32 = AtomicU32::new(0);
-static ROOT_INIT_ASPACE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn reserve_aspace_id() -> Option<u64> {
     for id in 1..MAX_ASPACES {
@@ -103,12 +128,29 @@ fn release_aspace_id(id: u64) {
     if idx > 0 && idx < MAX_ASPACES {
         let w = idx / 64;
         let bit = 1u64 << (idx % 64);
+        ASPACES[idx].role.store(0, Ordering::Release);
         ASPACE_RESERVED[w].fetch_and(!bit, Ordering::Release);
     }
 }
 
-pub fn set_root_init_aspace(aspace_id: u64) {
-    ROOT_INIT_ASPACE_ID.store(aspace_id, Ordering::Release);
+// The running thread pins its address space until after the context switch.
+// The role is immutable over this lifetime, including migration and lazy reuse.
+#[inline]
+fn aspace_role(id: u64) -> SyscallRole {
+    let Some(slot) = ASPACES.get(id as usize) else {
+        return SyscallRole::Client;
+    };
+    match slot.role.load(Ordering::Acquire) {
+        0 => SyscallRole::Client,
+        INIT_ROLE => SyscallRole::Init,
+        tag => DaemonId::from_index(usize::from(tag - 1))
+            .map_or(SyscallRole::Client, SyscallRole::Daemon),
+    }
+}
+
+#[inline]
+pub fn current_syscall_role() -> SyscallRole {
+    aspace_role(current_cpu().current_aspace_id.load(Ordering::Relaxed))
 }
 
 /// Bind a `Notification` object + badge to receive an asynchronous wakeup when `aspace_id` exits.
@@ -200,7 +242,7 @@ pub fn on_cap_removed(owner_aspace_id: u64, entry: &CapEntry) {
     }
 }
 
-pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
+pub fn create_aspace(initial_external_refs: u32, role: SyscallRole) -> Result<u64, SysError> {
     reap_dead_resources();
     let Some(id) = reserve_aspace_id() else {
         return Err(SysError::OutOfMemory);
@@ -213,7 +255,7 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
         }
     };
     perf::set_images(id, Default::default());
-    *ASPACES[id as usize].0.lock() = Some(Arc::new(ProcessAspace {
+    ASPACES[id as usize].publish(role, ProcessAspace {
         aspace,
         cspace: RwLock::new(CSpace::new()),
         debug_limit: CheckedIrqMutex::new("debug log budget", DebugLimit::default()),
@@ -235,7 +277,7 @@ pub fn create_aspace(initial_external_refs: u32) -> Result<u64, SysError> {
         jail_charged_bytes: AtomicU64::new(0),
         comm_lo: AtomicU64::new(0),
         comm_hi: AtomicU64::new(0),
-    }));
+    });
     Ok(id)
 }
 
@@ -288,7 +330,8 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
         }
     };
     perf::clone_images(src_id, new_id);
-    *ASPACES[new_id as usize].0.lock() = Some(Arc::new(ProcessAspace {
+    // Neither native fork nor VM_CLONE inherits the source's daemon authority.
+    ASPACES[new_id as usize].publish(SyscallRole::Client, ProcessAspace {
         aspace: cloned_vm,
         cspace: RwLock::new(cloned_cs),
         debug_limit: CheckedIrqMutex::new("debug log budget", DebugLimit::default()),
@@ -310,7 +353,7 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
         jail_charged_bytes: AtomicU64::new(0),
         comm_lo: AtomicU64::new(comm_lo),
         comm_hi: AtomicU64::new(comm_hi),
-    }));
+    });
     for target_id in copied_ext_as {
         if target_id != new_id {
             inc_aspace_external_ref(target_id);
@@ -324,7 +367,7 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
 
 pub fn with_aspace<R>(aspace_id: u64, f: impl FnOnce(&ProcessAspace) -> R) -> R {
     let pa = {
-        let slot = ASPACES[aspace_id as usize].0.lock();
+        let slot = ASPACES[aspace_id as usize].process.lock();
         Arc::clone(slot.as_ref().expect("invalid aspace_id"))
     };
     f(&pa)
@@ -336,7 +379,7 @@ pub fn try_with_aspace<R>(aspace_id: u64, f: impl FnOnce(&ProcessAspace) -> R) -
         return None;
     }
     let pa = {
-        let slot = ASPACES[idx].0.lock();
+        let slot = ASPACES[idx].process.lock();
         Arc::clone(slot.as_ref()?)
     };
     Some(f(&pa))
@@ -523,7 +566,7 @@ pub fn reap_dead_resources() {
             if (ASPACE_RESERVED[w].load(Ordering::Acquire) & (1u64 << (id % 64))) == 0 {
                 continue;
             }
-            let mut slot = aspace_slot.0.lock();
+            let mut slot = aspace_slot.process.lock();
             let (ready_no_refs, active_mask, can_reap) = match slot.as_ref() {
                 Some(pa) => {
                     let no_refs = pa.active_threads.load(Ordering::Acquire) == 0
@@ -1407,6 +1450,10 @@ pub fn continue_aspace(target_aspace_id: u64) -> u32 {
 /// blocked IPC/notification wait registrations, wake blocked threads so they unwind on
 /// their own stacks, and send reschedule IPIs to any CPU actively executing them.
 pub fn kill_aspace(target_aspace_id: u64) -> u32 {
+    kill_aspace_except(target_aspace_id, None)
+}
+
+fn kill_aspace_except(target_aspace_id: u64, except: Option<u32>) -> u32 {
     if target_aspace_id == 0 {
         return 0;
     }
@@ -1420,6 +1467,9 @@ pub fn kill_aspace(target_aspace_id: u64) -> u32 {
     });
     let mut victims = Vec::new();
     for (tid, slot_lock) in THREADS.iter().enumerate().skip(1) {
+        if Some(tid as u32) == except {
+            continue;
+        }
         let slot = slot_lock.0.lock();
         if let Some(t) = slot.as_ref() {
             if !t.is_idle
@@ -1497,6 +1547,12 @@ pub fn exit_faulted_user_thread(
 ) -> ! {
     let aspace_id = current_aspace_id();
     let tid = current_tid();
+    if signal == corgos_abi::posix::SIGSYS
+        && with_aspace(aspace_id, |pa| pa.live_threads.load(Ordering::Acquire) > 1)
+    {
+        // Leave this thread alive to publish the fault before its normal exit.
+        kill_aspace_except(aspace_id, Some(tid));
+    }
     let t_tls = get_thread_tls(tid);
     let (ep, badge) = with_aspace(aspace_id, |pa| {
         let eff_tls = if t_tls != 0 {
@@ -1560,7 +1616,7 @@ pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
             for rid in replies {
                 ipc::abort_reply_token(rid);
             }
-            if aspace_id == ROOT_INIT_ASPACE_ID.load(Ordering::Acquire) {
+            if aspace_role(aspace_id) == SyscallRole::Init {
                 crate::crash::record_crash(
                     CrashKind::InitExited,
                     b"init",

@@ -11,6 +11,8 @@ pub mod jail_path;
 pub mod microkernel_ipc;
 pub mod page_allocator;
 pub mod percpu_scheduler;
+#[cfg(test)]
+mod syscall_roles;
 pub mod thread_reclaim;
 pub mod tmux;
 pub mod topo_deps;

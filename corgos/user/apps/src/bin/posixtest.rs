@@ -432,6 +432,95 @@ fn test_controlling_pty() {
     posix::exit(0);
 }
 
+// Inspect just the ELF headers and notes, plus the instruction at the saved
+// syscall PC. A failed or skipped dump must never remove an older file.
+fn expect_child_core(signal: i32, operation: fn()) -> i64 {
+    use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD, PT_NOTE};
+    use corgos_elf_posix::coredump::{ET_CORE, NT_CORGOS_RVA, NT_PRPSINFO, NT_PRSTATUS, NT_SIGINFO, PF_X};
+
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        operation();
+        posix::exit(127);
+    }
+    assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, signal | 0x80)));
+    let path = alloc::format!("/var/cores/core.posixtest.{pid}");
+    let st = posix::lstat(&path).expect("missing child core");
+    assert!(st.st_size >= 4096);
+    assert_eq!((st.st_uid, st.st_gid, st.st_nlink), (0, 0, 1));
+    assert_eq!(st.st_mode, S_IFREG | 0o600);
+    let fd = posix::open(&path, O_RDONLY, 0);
+    assert!(fd >= 0);
+    let mut prefix = vec![0; 32768];
+    let n = posix::read(fd, &mut prefix);
+    assert!(n > 0);
+    let prefix = &prefix[..n as usize];
+    let x86 = cfg!(target_arch = "x86_64");
+    let elf = Elf64::parse(prefix, if x86 { EM_X86_64 } else { EM_AARCH64 }).unwrap();
+    assert_eq!(elf.header().e_type, ET_CORE);
+    let ph = elf.phdr(0).unwrap();
+    assert_eq!(ph.p_type, PT_NOTE);
+    let notes = elf.segment_bytes(&ph).unwrap();
+    let le32 = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let le64 = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let note = |kind| {
+        let mut rest = notes;
+        loop {
+            assert!(rest.len() >= 12, "missing core note {kind:#x}");
+            let start = 12 + (le32(rest, 0) as usize).next_multiple_of(4);
+            let end = start + le32(rest, 4) as usize;
+            if le32(rest, 8) == kind {
+                break &rest[start..end];
+            }
+            rest = &rest[end.next_multiple_of(4)..];
+        }
+    };
+    assert_eq!(le32(note(NT_PRPSINFO), 24), pid as u32);
+    assert_eq!(le32(note(NT_SIGINFO), 0), signal as u32);
+    let status = note(NT_PRSTATUS);
+    assert_eq!(le32(status, 0), signal as u32);
+    // elf_gregset_t starts at byte 112. RIP is register 16, AArch64 PC is 32.
+    let pc = le64(status, 112 + 8 * if x86 { 16 } else { 32 });
+    let desc = note(NT_CORGOS_RVA);
+    let word = |i: usize| le64(desc, i * 8);
+    assert_eq!((word(0), word(1), word(2)), (1, 1, pc));
+    assert_eq!(pc.checked_sub(word(4)), Some(word(3)), "bad core RVA");
+    assert!((word(5)..word(6)).contains(&pc));
+
+    if signal == SIGSYS {
+        let info = note(NT_SIGINFO);
+        let number = le64(status, 112 + 8 * if x86 { 15 } else { 8 });
+        assert_eq!(le64(info, 16), pc);
+        assert_eq!(le32(info, 24) as u64, number);
+        assert_eq!(le32(info, 28), if x86 { 0xc000003e } else { 0xc00000b7 });
+        // Only the prefix is resident. Locate the executable PT_LOAD and
+        // seek directly to the saved syscall (x86-64) or svc #0 (AArch64).
+        let insn: &[u8] = if x86 { &[0x0f, 0x05] } else { &[0x01, 0, 0, 0xd4] };
+        let offset = prefix[elf.header().e_phoff as usize..]
+            .chunks_exact(elf.header().e_phentsize as usize)
+            .take(elf.phdr_count())
+            .find_map(|ph| {
+                if le32(ph, 0) != PT_LOAD || le32(ph, 4) & PF_X == 0 {
+                    return None;
+                }
+                let delta = pc.checked_sub(le64(ph, 16))?;
+                if delta.checked_add(insn.len() as u64)? > le64(ph, 32) {
+                    return None;
+                }
+                le64(ph, 8).checked_add(delta)
+            })
+            .expect("missing syscall instruction in child core") as i64;
+        assert_eq!(posix::lseek(fd, offset, SEEK_SET), offset);
+        let mut bytes = [0; 4];
+        assert_eq!(posix::read(fd, &mut bytes[..insn.len()]), insn.len() as isize);
+        assert_eq!(&bytes[..insn.len()], insn);
+    }
+    assert_eq!(posix::close(fd), 0);
+    assert_eq!(posix::unlink(&path), 0);
+    st.st_size
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
     // Exercise the real debug syscall with a burst crossing at most one
     // normal budget boundary. The parent must retain its own allowance.
@@ -512,60 +601,11 @@ fn test_fork_pipe_poll_exec_waitpid() {
     assert!(log.contains("path=/exec-echo-link image=/bin/echo\n"));
     assert!(!log.contains("execve-elf-ok"));
 
-    // Verify abnormal process termination logging + ELF64 core dump generation on SIGSEGV.
-    let segv_pid = posix::fork();
-    assert!(segv_pid >= 0, "fork() for SIGSEGV core test failed");
-    if segv_pid == 0 {
+    let core_size = expect_child_core(SIGSEGV, || {
         let bad_ptr = core::hint::black_box(0x0000_0000_0000_1000usize as *const u64);
-        // SAFETY: Deliberate unmapped-page read in forked child to exercise kernel SIGSEGV
-        // fault notification, register capture, and ELF64 `ET_CORE` generation.
+        // SAFETY: Deliberate unmapped-page read in the isolated test child.
         let _ = core::hint::black_box(unsafe { core::ptr::read_volatile(bad_ptr) });
-        posix::exit(0);
-    }
-    let (wpid_s, wst_s) = posix::waitpid(segv_pid, 0).expect("waitpid segv");
-    assert_eq!(wpid_s, segv_pid as u32);
-    assert_eq!(
-        wst_s & 0x7F,
-        SIGSEGV,
-        "expected SIGSEGV termination status, got {wst_s:#x}"
-    );
-    assert_ne!(
-        wst_s & 0x80,
-        0,
-        "expected WCOREDUMP bit (0x80) set for SIGSEGV, got {wst_s:#x}"
-    );
-    let core_path = alloc::format!("/var/cores/core.posixtest.{segv_pid}");
-    let core_st = posix::stat(&core_path).expect("core dump file missing in /var/cores/");
-    assert!(
-        core_st.st_size >= 4096,
-        "expected ELF64 core dump >= 4096 B, got {}",
-        core_st.st_size
-    );
-    assert_eq!(core_st.st_uid, 0);
-    assert_eq!(core_st.st_mode & 0o7777, 0o600);
-    let cfd = posix::open(&core_path, O_RDONLY, 0);
-    assert!(cfd >= 0, "open core dump failed: {cfd}");
-    let mut ehdr = [0u8; 64];
-    assert_eq!(posix::read(cfd, &mut ehdr), 64);
-    let mut prefix = vec![0; 32768];
-    let n = posix::read(cfd, &mut prefix);
-    posix::close(cfd);
-    assert!(n > 0);
-    let prefix = &prefix[..n as usize];
-    let at = prefix.windows(8).position(|w| w == b"CORGOS\0\0").expect("missing core RVA note");
-    let desc = &prefix[at+8..at+88];
-    let word = |i: usize| u64::from_le_bytes(desc[i*8..i*8+8].try_into().unwrap());
-    assert_eq!(word(0), 1);
-    assert_eq!(word(1), 1);
-    assert_eq!(word(2), word(3) + word(4), "core PC != RVA + image base");
-    assert!((word(5)..word(6)).contains(&word(2)));
-    assert_eq!(&ehdr[0..4], &[0x7F, b'E', b'L', b'F'], "bad ELF magic in core");
-    assert_eq!(
-        u16::from_le_bytes([ehdr[16], ehdr[17]]),
-        corgos_elf_posix::coredump::ET_CORE,
-        "core dump e_type != ET_CORE"
-    );
-    let _ = posix::unlink(&core_path);
+    });
 
     // Verify `SIGKILL` delivery terminates child and is logged.
     let kpid = posix::fork();
@@ -583,7 +623,7 @@ fn test_fork_pipe_poll_exec_waitpid() {
 
     pprintln!(
         "[TEST 4/8 PASS] POSIX fork + pipe + poll + execve + waitpid + SIGSEGV ELF64 core dump ({} B) + SIGKILL",
-        core_st.st_size
+        core_size
     );
 }
 
@@ -954,29 +994,20 @@ fn test_mmap_and_wx_enforcement(init_sp: u64) {
     let _ = sys::cap_delete(badged);
     let _ = sys::cap_delete(spoof_ep);
 
-    // 3. Least-privilege clock & jail control: an unprivileged process without `ClockControl`
-    //    or `JailControl` should not be able to step the clock or modify jail rlimits.
-    let clk_tamper = sys::clock_step(
-        CAP_SELF_ASPACE,
-        1_000_000_000,
-        0,
-        corgos_abi::time::ClockSource::Manual,
-        0,
-        0,
-    );
-    assert!(
-        clk_tamper.is_err(),
-        "Unprivileged SYS_CLOCK_SET without ClockControl cap MUST fail!"
-    );
-    let jail_tamper = sys::jail_set_config(
-        CAP_SELF_ASPACE,
-        1,
-        &corgos_abi::jail::JailKernelConfig::default(),
-    );
-    assert!(
-        jail_tamper.is_err(),
-        "Unprivileged SYS_JAIL_CONFIG without JailControl cap MUST fail!"
-    );
+    // Native applications cannot call daemon-only operations, even as root.
+    expect_child_core(SIGSYS, || {
+        let _ = sys::clock_step(
+            CAP_SELF_ASPACE, 1_000_000_000, 0, corgos_abi::time::ClockSource::Manual, 0, 0,
+        );
+    });
+    expect_child_core(SIGSYS, || {
+        let _ = sys::jail_set_config(CAP_SELF_ASPACE, 1, &corgos_abi::jail::JailKernelConfig::default());
+    });
+    expect_child_core(SIGSYS, || {
+        let role = corgos_abi::daemon::DaemonId::Posix as u64 + 1;
+        let _ = sys::cap_create(corgos_abi::cap::CapKind::AddressSpace, role, 0, 0);
+    });
+    pprintln!("[SIGSYS] Daemon-only syscalls stopped with private cores and exact instruction PCs");
 
     pprintln!("[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified");
 }

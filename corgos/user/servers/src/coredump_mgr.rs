@@ -299,13 +299,17 @@ pub fn handle_process_fault(
         Default::default()
     };
     let pc = snap.fault_pc;
-    let location = if let Some(rva) = images.image.rva(pc) {
+    let mut location = if let Some(rva) = images.image.rva(pc) {
         format!("rva={rva:#x}")
     } else if let Some(rva) = images.interp.rva(pc) {
         format!("interp_rva={rva:#x}")
     } else {
         String::from("rva=unknown")
     };
+    if sig == SIGSYS && snap.signal == SIGSYS {
+        let arch = if is_x86_64_arch(snap.arch) { CoreArch::X86_64 } else { CoreArch::Aarch64 };
+        location.push_str(&format!(" syscall={}", snap.gprs[arch.syscall_reg()]));
+    }
     let sp = snap.fault_sp;
     let addr = if snap.fault_addr != 0 {
         snap.fault_addr

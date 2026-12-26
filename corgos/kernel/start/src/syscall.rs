@@ -16,6 +16,7 @@ use core::sync::atomic::Ordering;
 use corgos_abi::cap::{
     CapId, CapKind, CapRights, CAP_NULL, CAP_PERF_READER, CAP_ROOT_CPU_CONTROL,
 };
+use corgos_abi::daemon::SyscallRole;
 use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
 use corgos_abi::perf::{
     PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_READ_RVA,
@@ -200,7 +201,7 @@ fn sys_cap_create(
     arg2: u64,
     arg3: u64,
 ) -> Result<u64, SysError> {
-    let kind = CapKind::from_u8(kind_raw as u8).ok_or(SysError::InvalidArg)?;
+    let kind = u8::try_from(kind_raw).ok().and_then(CapKind::from_u8).ok_or(SysError::InvalidArg)?;
     // Keep the creator's reference through publication or allocation failure.
     let object;
     let entry = match kind {
@@ -220,7 +221,10 @@ fn sys_cap_create(
         CapKind::AddressSpace => CapEntry {
             kind: CapKind::AddressSpace,
             rights: CapRights::all(),
-            object_id: sched::create_aspace(1)?,
+            object_id: sched::create_aspace(
+                1,
+                sched::current_syscall_role().child_role(arg1).ok_or(SysError::AccessDenied)?,
+            )?,
             badge: 0,
             extra: 0,
             generation: 0,
@@ -349,7 +353,13 @@ fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64)
         tag,
     };
     if out_phys_va != 0 {
-        copy_struct_to_user(aspace_id, out_phys_va, &frame_guard.pa)?;
+        // Clients address ordinary shared memory through capabilities.
+        let pa = if !is_dma && sched::current_syscall_role() == SyscallRole::Client {
+            0
+        } else {
+            frame_guard.pa
+        };
+        copy_struct_to_user(aspace_id, out_phys_va, &pa)?;
     }
     let entry = CapEntry {
         kind: if is_dma {
@@ -1306,6 +1316,27 @@ fn sys_aspace_inspect(aspace_id: u64, cap: CapId, op: u64, out_va: u64, max_item
     }
 }
 
+fn forbidden_syscall(role: SyscallRole, num: u64) -> ! {
+    // Both ABIs save the next instruction. Preserve the original number
+    // and arguments and point the ELF core at the offending instruction.
+    let mut tf = sched::current_trap_frame();
+    #[cfg(target_arch = "x86_64")]
+    let pc = {
+        tf.rip = tf.rip.saturating_sub(2); // syscall
+        tf.rip
+    };
+    #[cfg(target_arch = "aarch64")]
+    let pc = {
+        tf.elr_el1 = tf.elr_el1.saturating_sub(4); // svc
+        tf.elr_el1
+    };
+    if role != SyscallRole::Client {
+        // Supervised services report exit status to init outside the POSIX core path.
+        crate::kprintln!("[kernel] SIGSYS role={role:?} syscall={num} pc={pc:#018x}");
+    }
+    sched::exit_faulted_user_thread(&tf, corgos_abi::posix::SIGSYS, pc, false)
+}
+
 fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
     let can_shutdown =
         sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL)
@@ -1399,6 +1430,16 @@ pub fn dispatch(
             }
             Err(_) => sched::exit_current_thread(),
         }
+    }
+
+    // Linux numbers belong to the personality above. All native entry
+    // instructions converge here, before dispatch or any user pointer access.
+    let role = sched::current_syscall_role();
+    if !role.permits_native(num, a0, a1)
+        || (num == SYS_DMA_ALLOC && role == SyscallRole::Client
+            && sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL).is_err())
+    {
+        forbidden_syscall(role, num);
     }
 
     let res: Result<u64, SysError> = match num {

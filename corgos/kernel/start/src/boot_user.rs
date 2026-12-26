@@ -12,6 +12,7 @@ use crate::sched;
 use corgos_abi::boot::BootInfo;
 use corgos_abi::cap::{CapKind, CapRights, CAP_INIT_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::crash::{crc32_finalize, crc32_update};
+use corgos_abi::daemon::SyscallRole;
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::perf::PerfImages;
 use corgos_elf_posix::elf_loader::{native_image, Layout};
@@ -226,8 +227,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     let plan = native_image(init_entry.data, expected_machine, layout).expect("Invalid /init PIE");
     let layout = layout.aligned(plan.alignment);
     let entry_va = plan.entry_va;
-    let aspace_id = sched::create_aspace(1).expect("Failed to create /init AddressSpace");
-    sched::set_root_init_aspace(aspace_id);
+    let aspace_id = sched::create_aspace(1, SyscallRole::Init).expect("Failed to create /init AddressSpace");
     crate::perf::set_images(aspace_id, PerfImages::main(layout.image, layout.image, plan.image_end()));
 
     for seg in plan.segments {
