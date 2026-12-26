@@ -1,6 +1,8 @@
 //! Host integration & real-image verification tests for read-only HFS+, APFS, and HPFS drivers.
 
-use corgos_abi::posix::{EISDIR, ENOENT, ENOTDIR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use corgos_abi::posix::{EISDIR, ENOENT, ENOTDIR, S_IFMT, S_IFREG};
+#[cfg(target_os = "macos")]
+use corgos_abi::posix::{S_IFDIR, S_IFLNK};
 use corgos_fs::apfs::fletcher64;
 use corgos_fs::{ApfsFs, BlockDevice, HfsPlusFs, HpfsFs, BLOCK_SIZE};
 
@@ -11,6 +13,7 @@ impl MemDisk {
         Self(vec![[0u8; BLOCK_SIZE]; blocks])
     }
 
+    #[cfg(target_os = "macos")]
     fn from_bytes(raw: &[u8]) -> Self {
         let blocks = raw.len().div_ceil(BLOCK_SIZE);
         let mut d = Self::new(blocks);
