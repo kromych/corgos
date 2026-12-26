@@ -55,6 +55,16 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
 
 ### Booting Live Media
 
+Download a [CorgOS release](https://github.com/kromych/corgos/releases/latest) and its matching `.sha256` file. The links below follow the latest release.
+
+| CPU | Live ISO | USB image |
+|---|---|---|
+| x86-64-v3 | [ISO](https://github.com/kromych/corgos/releases/latest/download/corgos-live-x86_64.iso) | [IMG](https://github.com/kromych/corgos/releases/latest/download/corgos-live-x86_64.img) |
+| x86-64-v2 | [ISO](https://github.com/kromych/corgos/releases/latest/download/corgos-live-x86_64-v2.iso) | [IMG](https://github.com/kromych/corgos/releases/latest/download/corgos-live-x86_64-v2.img) |
+| ARMv8.4-A | [ISO](https://github.com/kromych/corgos/releases/latest/download/corgos-live-aarch64.iso) | [IMG](https://github.com/kromych/corgos/releases/latest/download/corgos-live-aarch64.img) |
+
+Verify the download in the directory containing both files. For the x86-64-v3 ISO, run `sha256sum -c corgos-live-x86_64.iso.sha256`.
+
 Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
 
 ### Installing to Disk
@@ -373,7 +383,10 @@ Build UEFI Live ISO and GPT USB flash images with SHA-256 manifests under `targe
 python3 tools/build_live_media.py -a x86_64
 python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
+python3 tools/check_live_media.py target/media
 ```
+
+CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
