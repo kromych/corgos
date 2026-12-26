@@ -218,6 +218,19 @@ pub struct NvmeCqe {
 const _CHECK_CQE_SIZE: () = assert!(core::mem::size_of::<NvmeCqe>() == 16);
 
 impl NvmeCqe {
+    /// Retire exactly one of this driver's outstanding, nonzero command IDs.
+    /// Completion order is arbitrary within a submission queue.
+    pub fn retire(&self, queue: u16, pending: &mut [u16]) -> bool {
+        if self.sq_id != queue || self.cid == 0 {
+            return false;
+        }
+        let Some(id) = pending.iter_mut().find(|id| **id == self.cid) else {
+            return false;
+        };
+        *id = 0;
+        true
+    }
+
     #[inline]
     pub const fn phase(&self) -> bool {
         (self.status & 1) != 0
@@ -402,6 +415,25 @@ impl SmartHealthLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retire_each_command_once_even_across_cid_wrap() {
+        let mut pending = [u16::MAX, 1, 2];
+        let mut cqe = NvmeCqe { sq_id: 1, cid: 1, ..NvmeCqe::default() };
+        assert!(!cqe.retire(0, &mut pending));
+        assert!(cqe.retire(1, &mut pending));
+        assert!(!cqe.retire(1, &mut pending));
+        for cid in [0, 3] {
+            cqe.cid = cid;
+            assert!(!cqe.retire(1, &mut pending));
+        }
+        assert_eq!(pending, [u16::MAX, 0, 2]);
+        for cid in [2, u16::MAX] {
+            cqe.cid = cid;
+            assert!(cqe.retire(1, &mut pending));
+        }
+        assert_eq!(pending, [0; 3]);
+    }
 
     #[test]
     fn test_caps_doorbell_stride_and_sqe_encoding() {

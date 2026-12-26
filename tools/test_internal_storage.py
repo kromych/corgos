@@ -138,8 +138,9 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         check_missing(cmd, disk, live.sha256_file(disk), backend)
         return
     trace = work / f"{backend}-{mode}.trace"
-    if backend == "ahci":
-        cmd += ["-trace", f"enable=ide_bus_exec_cmd,file={trace}"]
+    events = work / "events"
+    events.write_text("ide_bus_exec_cmd\n" if backend == "ahci" else "pci_nvme_write\npci_nvme_flush_ns\n")
+    cmd += ["-trace", f"events={events},file={trace}"]
     before = outside_root(disk, offset, len(root))
     try:
         proc = subprocess.run(
@@ -155,14 +156,17 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         written = f.read(len(root))
     if outside_root(disk, offset, len(root)) != before:
         raise SystemExit(f"[storage] FAIL: {case} modified data outside the selected partition")
+    # An orderly emulator exit can hide a missing media flush. Require
+    # a real command after a guest write on the emulated bus.
+    commands = trace.read_bytes().lower()
     if backend == "ahci":
-        # An orderly emulator exit can hide a missing FLUSH CACHE command.
-        # Require a real barrier following WRITE DMA EXT on the emulated bus.
-        commands = trace.read_bytes().lower()
         write = commands.find(b"cmd 0x35")
         flush = max(commands.rfind(b"cmd 0xe7"), commands.rfind(b"cmd 0xea"))
-        if write < 0 or flush <= write:
-            raise SystemExit(f"[storage] FAIL: {case} no ATA cache flush after write")
+    else:
+        write = commands.find(b"pci_nvme_write")
+        flush = commands.rfind(b"pci_nvme_flush_ns")
+    if write < 0 or flush <= write:
+        raise SystemExit(f"[storage] FAIL: {case} no cache flush after write")
     if (f"/dev/{dev} / ext2 rw" not in log or DECOY.decode() in log
             or MARKER.decode() not in log.splitlines() or "System is going down for poweroff" not in log
             or MARKER + b"\n" not in written):

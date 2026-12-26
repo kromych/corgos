@@ -102,6 +102,7 @@ struct NvmeController {
     irq_notif: CapId,
     lba_size: u32,
     max_cmd_bytes: usize,
+    offline: bool,
 }
 
 impl NvmeController {
@@ -143,7 +144,17 @@ impl NvmeController {
         }
     }
 
+    /// A timeout or unexpected completion leaves DMA ownership uncertain.
+    /// Retain the mappings and never lend the controller another buffer.
+    fn take_offline(&mut self, reason: &str) {
+        self.offline = true;
+        uprintln!("[nvmed] Controller offline: {reason}");
+    }
+
     fn submit_and_wait(&mut self, use_io: bool, mut sqe: NvmeSqe) -> Option<NvmeCqe> {
+        if self.offline {
+            return None;
+        }
         let q = if use_io { &mut self.io } else { &mut self.admin };
         let cid = q.alloc_cid();
         sqe.cdw0 = (sqe.cdw0 & 0xFFFF) | ((cid as u32) << 16);
@@ -151,46 +162,65 @@ impl NvmeController {
         let sq_ptr = (q.sq.va as *mut NvmeSqe).wrapping_add(sq_idx);
         // SAFETY: `sq_idx < QUEUE_ENTRIES (32)` fits inside the 1-page (64-entry) DMA SQ.
         unsafe { write_volatile(sq_ptr, sqe) };
-        fence(Ordering::SeqCst);
         q.sq_tail = (sq_idx + 1) % QUEUE_ENTRIES;
-        let tail_val = q.sq_tail as u32;
-        let sq_db = self.caps.sq_tail_doorbell(q.qid);
-        let cq_db = self.caps.cq_head_doorbell(q.qid);
-        let cq_va = q.cq.va;
-        let mut cq_head = q.cq_head;
-        let mut cq_phase = q.cq_phase;
+        self.ring_and_wait(use_io, &mut [cid], 2_000_000_000)
+    }
 
-        self.w32(sq_db, tail_val);
+    /// Submit one command or a wave of I/O commands. Drain the whole wave
+    /// even on command errors so no DMA can outlive a successful wait.
+    fn ring_and_wait(&mut self, use_io: bool, pending: &mut [u16], timeout_ns: u64) -> Option<NvmeCqe> {
+        let q = if use_io { &self.io } else { &self.admin };
+        let qid = q.qid;
+        let cq_db = self.caps.cq_head_doorbell(qid);
+        fence(Ordering::SeqCst);
+        self.w32(self.caps.sq_tail_doorbell(qid), q.sq_tail as u32);
 
-        let deadline = sys::clock_ns().saturating_add(2_000_000_000);
+        let deadline = sys::clock_ns().saturating_add(timeout_ns);
         let mut wi = [EventWaitItem {
             cap: self.irq_notif,
             kind: 0,
             user_data: 1,
             triggered_badge: 0,
         }];
+        let mut remaining = pending.len();
+        let mut first_error = None;
         loop {
-            fence(Ordering::SeqCst);
-            let cqe_ptr = (cq_va as *const NvmeCqe).wrapping_add(cq_head);
-            // SAFETY: `cq_head < QUEUE_ENTRIES (32)` fits inside the 1-page DMA CQ.
-            let cqe = unsafe { read_volatile(cqe_ptr) };
-            if cqe.phase() == cq_phase {
-                cq_head = (cq_head + 1) % QUEUE_ENTRIES;
-                if cq_head == 0 {
-                    cq_phase = !cq_phase;
+            let q = if use_io { &mut self.io } else { &mut self.admin };
+            let mut last = None;
+            while remaining > 0 {
+                fence(Ordering::SeqCst);
+                let ptr = (q.cq.va as *const NvmeCqe).wrapping_add(q.cq_head);
+                // SAFETY: the completion head wraps within the allocated DMA queue page.
+                let cqe = unsafe { read_volatile(ptr) };
+                if cqe.phase() != q.cq_phase {
+                    break;
                 }
-                self.w32(cq_db, cq_head as u32);
+                if !cqe.retire(qid, pending) {
+                    self.take_offline("unexpected command completion");
+                    return None;
+                }
+                q.cq_head = (q.cq_head + 1) % QUEUE_ENTRIES;
+                if q.cq_head == 0 {
+                    q.cq_phase = !q.cq_phase;
+                }
+                remaining -= 1;
+                if !cqe.is_ok() && first_error.is_none() {
+                    first_error = Some(cqe);
+                }
+                last = Some(cqe);
+            }
+            if last.is_some() {
+                let head = q.cq_head as u32;
+                self.w32(cq_db, head);
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                let q = if use_io { &mut self.io } else { &mut self.admin };
-                q.cq_head = cq_head;
-                q.cq_phase = cq_phase;
-                if cqe.cid == cid {
-                    return Some(cqe);
+                if remaining == 0 {
+                    return first_error.or(last);
                 }
                 continue;
             }
             let now = sys::clock_ns();
             if now >= deadline {
+                self.take_offline("command timeout");
                 return None;
             }
             wi[0].triggered_badge = 0;
@@ -216,6 +246,7 @@ impl NvmeController {
             irq_notif,
             lba_size: 512,
             max_cmd_bytes: MAX_TRANSFER_BYTES,
+            offline: false,
         };
         let cap_raw = ctrl.r64(REG_CAP);
         let vs_raw = ctrl.r32(REG_VS);
@@ -377,71 +408,9 @@ impl NvmeController {
         let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
         // Flatten into NVMe commands respecting `max_cmd_bytes`, submitting waves of up to `MAX_BATCH_RUNS`.
         let mut wave_cids = [0u16; MAX_BATCH_RUNS];
-        let mut wave_seen = [false; MAX_BATCH_RUNS];
         let mut wave_len = 0usize;
-
-        let flush_wave = |ctrl: &mut Self,
-                          cids: &[u16; MAX_BATCH_RUNS],
-                          seen: &mut [bool; MAX_BATCH_RUNS],
-                          count: usize|
-         -> bool {
-            if count == 0 {
-                return true;
-            }
-            fence(Ordering::SeqCst);
-            let sq_db = ctrl.caps.sq_tail_doorbell(ctrl.io.qid);
-            let cq_db = ctrl.caps.cq_head_doorbell(ctrl.io.qid);
-            ctrl.w32(sq_db, ctrl.io.sq_tail as u32);
-
-            let deadline = sys::clock_ns().saturating_add(4_000_000_000);
-            let mut wi = [EventWaitItem {
-                cap: ctrl.irq_notif,
-                kind: 0,
-                user_data: 1,
-                triggered_badge: 0,
-            }];
-            let mut remaining = count;
-            let mut all_ok = true;
-            while remaining > 0 {
-                fence(Ordering::SeqCst);
-                let mut drained = 0usize;
-                loop {
-                    let cqe_ptr = (ctrl.io.cq.va as *const NvmeCqe).wrapping_add(ctrl.io.cq_head);
-                    // SAFETY: `ctrl.io.cq_head < QUEUE_ENTRIES (32)` fits inside the 1-page DMA CQ.
-                    let cqe = unsafe { read_volatile(cqe_ptr) };
-                    if cqe.phase() != ctrl.io.cq_phase {
-                        break;
-                    }
-                    ctrl.io.cq_head = (ctrl.io.cq_head + 1) % QUEUE_ENTRIES;
-                    if ctrl.io.cq_head == 0 {
-                        ctrl.io.cq_phase = !ctrl.io.cq_phase;
-                    }
-                    drained += 1;
-                    for i in 0..count {
-                        if !seen[i] && cids[i] == cqe.cid {
-                            seen[i] = true;
-                            remaining -= 1;
-                            if !cqe.is_ok() {
-                                all_ok = false;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if drained > 0 {
-                    ctrl.w32(cq_db, ctrl.io.cq_head as u32);
-                    let _ = sys::irq_ack(SLOT_HW_IRQ);
-                    continue;
-                }
-                let now = sys::clock_ns();
-                if now >= deadline {
-                    return false;
-                }
-                wi[0].triggered_badge = 0;
-                let _ = sys::event_wait(&mut wi, (deadline - now).min(10_000_000));
-                let _ = sys::irq_ack(SLOT_HW_IRQ);
-            }
-            all_ok
+        let flush_wave = |ctrl: &mut Self, cids: &mut [u16]| {
+            ctrl.ring_and_wait(true, cids, 4_000_000_000).is_some_and(|c| c.is_ok())
         };
 
         for &(slba, total_lbas, base_off) in runs {
@@ -452,11 +421,10 @@ impl NvmeController {
             let mut done = 0usize;
             while done < total_lbas as usize {
                 if wave_len == MAX_BATCH_RUNS {
-                    if !flush_wave(self, &wave_cids, &mut wave_seen, wave_len) {
+                    if !flush_wave(self, &mut wave_cids[..wave_len]) {
                         return false;
                     }
                     wave_len = 0;
-                    wave_seen = [false; MAX_BATCH_RUNS];
                 }
                 let step_lbas = (total_lbas as usize - done).min(max_lbas);
                 let step_bytes = step_lbas * lba_sz;
@@ -482,7 +450,7 @@ impl NvmeController {
                 done += step_lbas;
             }
         }
-        flush_wave(self, &wave_cids, &mut wave_seen, wave_len)
+        flush_wave(self, &mut wave_cids[..wave_len])
     }
 
     fn flush_media(&mut self) -> bool {
@@ -618,7 +586,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
             }
 
-            if ni.lba_size == 512 {
+            if !ctrl.offline && ni.lba_size == 512 {
                 let mut read = |lba: u64, dst: &mut [u8]| {
                     let count = dst.len() / 512;
                     if !dst.len().is_multiple_of(512) || dst.len() > MAX_TRANSFER_BYTES
@@ -648,7 +616,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     b.last_lba,
                     (b.sector_count * 512) >> 20
                 );
-            } else {
+            } else if !ctrl.offline {
                 uprintln!(
                     "[nvmed] No matching root partition, namespace read-only"
                 );
@@ -673,32 +641,24 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     signal_daemon_ready();
 
-    let mut wait_items = [EventWaitItem {
-        cap: SLOT_SVC_EP,
-        kind: 1,
-        user_data: 1,
-        triggered_badge: 0,
-    }];
-
     loop {
-        wait_items[0].triggered_badge = 0;
-        let res = sys::event_wait(&mut wait_items, 0);
-        if res.is_err() || wait_items[0].triggered_badge == 0 {
-            continue;
-        }
-        let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
+        let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else {
             continue;
         };
         let mut reply = IpcMsg::default();
         let op = msg.tag;
         let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+        let online = ctrl_opt.as_ref().is_some_and(|ctrl| !ctrl.offline);
         if op == PosixOp::BlkInfo as u64 {
-            reply.words[0] = capacity_sectors;
-            reply.words[1] = lba_bytes | (3u64 << 32) | writable_flag;
+            reply.words[0] = if online { capacity_sectors } else { 0 };
+            reply.words[1] = lba_bytes | (3u64 << 32) | if online { writable_flag } else { 0 };
             reply.words[2] = cnt.r_ops;
             reply.words[3] = cnt.w_ops;
             reply.words[4] = cnt.r_sec;
             reply.words[5] = cnt.w_sec;
+        } else if !online {
+            // Reject before mapping or copying client data into controller DMA.
+            reply.words[0] = (-ENODEV as i64) as u64;
         } else if op == PosixOp::BlkFlush as u64 {
             if let (Some(ctrl), Some(_)) = (ctrl_opt.as_mut(), bounds_opt) {
                 if ctrl.flush_media() {
@@ -896,8 +856,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else {
             reply.words[0] = (-ENOSYS as i64) as u64;
         }
-        if client_shm != 0 {
-            let _ = sys::cap_delete(client_shm);
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
         }
         let _ = sys::ipc_reply(reply_cap, &reply);
     }
