@@ -39,6 +39,8 @@ pub const PERF_PROF_SNAPSHOT: u64 = 6;
 pub const PERF_PROF_SNAPSHOT_READ: u64 = 7;
 pub const PERF_PROF_SET_LAYOUT: u64 = 8;
 pub const PERF_PROF_READ_RVA: u64 = 9;
+/// Read the same generation as SNAPSHOT_READ, including the sampled ELF layout.
+pub const PERF_PROF_SNAPSHOT_READ_WITH_IMAGES: u64 = 10;
 /// Coalesce rapid requests to bound cross-CPU interrupt traffic.
 pub const PERF_SNAPSHOT_INTERVAL_NS: u64 = 100_000_000;
 
@@ -154,9 +156,28 @@ pub struct PerfStackSample {
     pub frames: [u64; PERF_MAX_STACK_DEPTH],
 }
 
-/// Format a root-only stack trace with bounded frame depth and printable names.
+/// Raw PCs and the ELF layout captured together, before an address space
+/// can be reused. Non-user samples and unavailable layouts have zero images.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerfStackSnapshot {
+    pub sample: PerfStackSample,
+    pub images: PerfImages,
+}
+
 impl core::fmt::Display for PerfStackSample {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.write_trace(f, |_, _, _| Ok(()))
+    }
+}
+
+impl PerfStackSample {
+    /// Keep raw PCs and optional annotations on the same bounded frame lines.
+    pub fn write_trace<W: core::fmt::Write>(
+        &self,
+        f: &mut W,
+        mut annotate: impl FnMut(&mut W, usize, u64) -> core::fmt::Result,
+    ) -> core::fmt::Result {
         write!(f, "cpu={} ", self.cpu_id)?;
         if self.flags & PERF_FLAG_OFFLINE != 0 {
             return f.write_str("state=offline");
@@ -177,6 +198,7 @@ impl core::fmt::Display for PerfStackSample {
         }
         for (idx, pc) in self.frames[..depth].iter().enumerate() {
             write!(f, "\n  #{idx:02} {pc:#018x}")?;
+            annotate(f, idx, *pc)?;
         }
         Ok(())
     }
@@ -273,6 +295,9 @@ mod tests {
     #[test]
     fn rva_aggregation_preserves_object_and_checks_image_bounds() {
         assert_eq!(core::mem::size_of::<PerfStackSample>(), 184);
+        assert_eq!(core::mem::offset_of!(PerfStackSnapshot, sample), 0);
+        assert_eq!(core::mem::offset_of!(PerfStackSnapshot, images), 184);
+        assert_eq!(core::mem::size_of::<PerfStackSnapshot>(), 232);
         let mut images = PerfImages::main(0x400000, 0x401000, 0x403000);
         images.interp = PerfImage { bias: 0x800000, start: 0x801000, end: 0x805000 };
         assert!(images.valid());

@@ -36,6 +36,7 @@ use corgos_abi::perf::PERF_SNAPSHOT_INTERVAL_NS;
 use corgos_abi::perm::CHOWN_NO_CHANGE;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
+use corgos_elf_posix::stack_symbols::StackSymbols;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_fs::{BlockDevice, CachedBlockDev, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use corgos_servers::ext2::{
@@ -360,6 +361,29 @@ enum RootSource {
     Live,
 }
 
+/// Read only the installed root's private maps. Never enter POSIX IPC from
+/// vfsd or follow a mount or symbolic link supplied by a sampled process.
+fn read_stack_map(root: &Ext2Fs, path: &str, buf: &mut [u8]) -> Option<usize> {
+    for dir in ["/etc", "/etc/syms"] {
+        if dir == "/etc/syms" && path == "/etc/kernel.syms" {
+            continue;
+        }
+        let st = root.lstat_path(dir).ok()?;
+        if st.st_uid != 0 || st.st_mode & S_IFMT != S_IFDIR || st.st_mode & 0o022 != 0 {
+            return None;
+        }
+    }
+    let st = root.lstat_path(path).ok()?;
+    if st.st_uid != 0 || st.st_mode & S_IFMT != S_IFREG || st.st_nlink != 1
+        || !matches!(st.st_mode & 0o7777, 0o400 | 0o600)
+    {
+        return None;
+    }
+    let n = usize::try_from(st.st_size).ok()?;
+    let got = root.read_file_into(path, 0, buf.get_mut(..n)?).ok()?;
+    (n == got).then_some(n)
+}
+
 struct VfsState {
     ext2: Option<Ext2Fs>,
     ext_mounts: Vec<ExtMount>,
@@ -369,6 +393,7 @@ struct VfsState {
     tmpfs_bytes: usize,
     proc_tables: BTreeMap<String, Vec<u8>>,
     stack_snapshot: String,
+    stack_symbols: StackSymbols,
     next_stack_snapshot_ns: u64,
     iso_mounts: Vec<IsoMount>,
     io_buf: Vec<u8>,
@@ -1070,6 +1095,7 @@ impl VfsState {
 
     /// Refresh on a read from offset zero only. Small reads and EOF probes
     /// consume the cached text without sending another round of IPIs.
+    #[inline(never)]
     fn read_stacks(&mut self, offset: usize, max_len: usize) -> usize {
         if max_len == 0 {
             return 0;
@@ -1079,23 +1105,24 @@ impl VfsState {
             self.next_stack_snapshot_ns = sys::clock_ns().saturating_add(PERF_SNAPSHOT_INTERVAL_NS);
             if let (Ok(info), Ok(seq)) = (sys::sysinfo(), sys::perf_snapshot(CAP_PERF_READER)) {
                 let _ = writeln!(self.stack_snapshot, "snapshot_ns={seq} cpus={}", info.cpu_count);
-                let samples: Vec<_> = (0..info.cpu_count)
-                    .map(|cpu| sys::perf_snapshot_read(CAP_PERF_READER, cpu, seq).ok())
-                    .collect();
-                // One shared grace period for late IPIs, never a wait per CPU.
+                let capture = |cpu| sys::perf_snapshot_read_with_images(CAP_PERF_READER, cpu, seq).ok();
+                let mut samples: Vec<_> = (0..info.cpu_count).map(capture).collect();
+                // Finish collecting late IPIs before doing any symbol I/O.
                 if samples.iter().any(Option::is_none) {
                     sys::thread_sleep_ns(250_000);
-                }
-                for (cpu, sample) in samples.into_iter().enumerate() {
-                    let sample = sample.or_else(|| {
-                        sys::perf_snapshot_read(CAP_PERF_READER, cpu as u32, seq).ok()
-                    });
-                    if let Some(sample) = sample {
-                        let _ = writeln!(self.stack_snapshot, "{sample}");
-                    } else {
-                        let _ = writeln!(self.stack_snapshot, "cpu={cpu} state=unavailable");
+                    for (cpu, sample) in samples.iter_mut().enumerate() {
+                        if sample.is_none() {
+                            *sample = capture(cpu as u32);
+                        }
                     }
                 }
+                let root = self.ext2.as_ref();
+                let _ = self.stack_symbols.write(
+                    &mut self.stack_snapshot,
+                    &samples,
+                    &mut self.io_buf,
+                    |path, buf| read_stack_map(root?, path, buf),
+                );
             } else {
                 self.stack_snapshot.push_str("stack snapshot unavailable\n");
             }
@@ -3416,6 +3443,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         tmpfs_bytes: 0,
         proc_tables,
         stack_snapshot: String::new(),
+        stack_symbols: StackSymbols::default(),
         next_stack_snapshot_ns: 0,
         iso_mounts: Vec::new(),
         io_buf: alloc::vec![0u8; VFS_SHM_MAX],

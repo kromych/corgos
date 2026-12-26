@@ -22,4 +22,5 @@ pub mod linux_abi;
 pub mod login_log;
 pub mod pager;
 pub mod screensaver;
+pub mod stack_symbols;
 pub mod symtab;

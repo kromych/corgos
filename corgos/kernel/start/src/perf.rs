@@ -14,7 +14,7 @@ use crate::percpu::{cpu_by_id, current_cpu, total_cpus, MAX_CPUS};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use corgos_abi::perf::{
     comm_from_u64s, ring_slot_index, validate_initial_fp, validate_next_fp, PerfImages, PerfProfileHeader,
-    PerfReadout, PerfSample, PerfStackSample, PERF_DEFAULT_PERIOD_MS, PERF_DEFAULT_PROFILE_HZ,
+    PerfReadout, PerfSample, PerfStackSample, PerfStackSnapshot, PERF_DEFAULT_PERIOD_MS, PERF_DEFAULT_PROFILE_HZ,
     PERF_FLAG_IDLE, PERF_FLAG_KERNEL, PERF_FLAG_OFFLINE, PERF_FLAG_USER, PERF_HISTORY_LEN,
     PERF_MAX_STACK_DEPTH, PERF_RING_CAP, PERF_SNAPSHOT_INTERVAL_NS,
 };
@@ -46,12 +46,23 @@ pub fn clone_images(src: u64, dst: u64) {
     *IMAGES[dst as usize].write() = images;
 }
 
+// Timer and IPI handlers must never wait on the loader. Copy the layout now
+// because the address space ID may be reused before the sample is read.
+fn stack_snapshot(mut sample: PerfStackSample, seq: u64) -> PerfStackSnapshot {
+    sample.seq = seq;
+    let mut images = PerfImages::default();
+    if sample.flags & PERF_FLAG_USER != 0 {
+        if let Some(entry) = IMAGES.get(sample.aspace_id as usize).and_then(|s| s.try_read()) {
+            images = entry.unwrap_or_default();
+        }
+    }
+    PerfStackSnapshot { sample, images }
+}
+
 struct PerCpuProfileRing {
     write_seq: AtomicU64,
     reset_at: AtomicU64,
-    // The sample and its layout must be copied together. An ASID may be
-    // reused long before the consumer drains a short-lived process's stack.
-    slots: [spin::RwLock<Option<(PerfStackSample, PerfImages)>>; PERF_RING_CAP],
+    slots: [spin::RwLock<Option<PerfStackSnapshot>>; PERF_RING_CAP],
 }
 
 impl PerCpuProfileRing {
@@ -63,22 +74,16 @@ impl PerCpuProfileRing {
         }
     }
 
-    fn push(&self, mut sample: PerfStackSample) {
-        let mut images = PerfImages::default();
-        if sample.flags & PERF_FLAG_USER != 0 {
-            if let Some(entry) = IMAGES.get(sample.aspace_id as usize).and_then(|s| s.try_read()) {
-                images = entry.unwrap_or_default();
-            }
-        }
+    fn push(&self, sample: PerfStackSample) {
         // Only the owning CPU writes. Publish the sequence after the payload
         // is visible. Never spin on a reader in interrupt context.
         let seq = self.write_seq.load(Ordering::Relaxed).wrapping_add(1);
+        let snapshot = stack_snapshot(sample, seq);
         let Some(mut slot) = self.slots[ring_slot_index(seq)].try_write() else {
             PROFILE_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        sample.seq = seq;
-        *slot = Some((sample, images));
+        *slot = Some(snapshot);
         drop(slot);
         self.write_seq.store(seq, Ordering::Release);
         PROFILE_TOTAL_SAMPLES.fetch_add(1, Ordering::Relaxed);
@@ -106,7 +111,7 @@ impl PerCpuProfileRing {
             };
             let entry = *slot;
             drop(slot);
-            if let Some((mut sample, images)) = entry.filter(|(s, _)| s.seq == cursor) {
+            if let Some(PerfStackSnapshot { mut sample, images }) = entry.filter(|s| s.sample.seq == cursor) {
                 if rva && sample.flags & PERF_FLAG_USER != 0 {
                     for pc in sample.frames.iter_mut().take(sample.depth as usize) {
                         *pc = images.profile_pc(*pc);
@@ -131,13 +136,13 @@ static PROFILE_RINGS: [PerCpuProfileRing; MAX_CPUS] = [const { PerCpuProfileRing
 #[repr(align(64))]
 struct SnapshotSlot {
     pending: AtomicU64,
-    sample: spin::Mutex<Option<PerfStackSample>>,
+    snapshot: spin::Mutex<Option<PerfStackSnapshot>>,
 }
 
 static SNAPSHOTS: [SnapshotSlot; MAX_CPUS] = [const {
     SnapshotSlot {
         pending: AtomicU64::new(0),
-        sample: spin::Mutex::new(None),
+        snapshot: spin::Mutex::new(None),
     }
 }; MAX_CPUS];
 static LAST_SNAPSHOT: spin::Mutex<u64> = spin::Mutex::new(0);
@@ -173,8 +178,8 @@ pub fn request_snapshot() -> Option<u64> {
                 ..PerfStackSample::default()
             }
         };
-        if let Some(mut dst) = slot.sample.try_lock() {
-            *dst = Some(PerfStackSample { seq: now, ..sample });
+        if let Some(mut dst) = slot.snapshot.try_lock() {
+            *dst = Some(stack_snapshot(sample, now));
         }
     }
     Some(now)
@@ -189,7 +194,7 @@ pub fn snapshot_ipi(tf: &TrapFrame, from_user: bool) {
     if seq == 0 {
         return;
     }
-    let Some(mut dst) = slot.sample.try_lock() else {
+    let Some(mut dst) = slot.snapshot.try_lock() else {
         return;
     };
     if slot.pending.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
@@ -197,20 +202,17 @@ pub fn snapshot_ipi(tf: &TrapFrame, from_user: bool) {
     }
     let now = crate::arch::monotonic_ns();
     if now.saturating_sub(seq) < PERF_SNAPSHOT_INTERVAL_NS {
-        *dst = Some(PerfStackSample {
-            seq,
-            ..capture_stack(now, tf, from_user)
-        });
+        *dst = Some(stack_snapshot(capture_stack(now, tf, from_user), seq));
     }
 }
 
-pub fn read_snapshot(cpu_id: u32, seq: u64) -> Option<PerfStackSample> {
+pub fn read_snapshot(cpu_id: u32, seq: u64) -> Option<PerfStackSnapshot> {
     let slot = SNAPSHOTS.get(cpu_id as usize)?;
     if slot.pending.load(Ordering::Acquire) != 0 {
         return None;
     }
-    let sample = (*slot.sample.try_lock()?)?;
-    (sample.seq == seq).then_some(sample)
+    let snapshot = (*slot.snapshot.try_lock()?)?;
+    (snapshot.sample.seq == seq).then_some(snapshot)
 }
 
 #[derive(Debug, Clone, Copy, Default)]

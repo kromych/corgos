@@ -60,7 +60,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     snapshot = expect(root)
     for cpu in range(cpus):
         assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
-    print("Login and per-CPU snapshots passed")
+    # vfsd takes the calling CPU's snapshot while servicing this read.
+    frame = re.search(rb"#00 0x[0-9a-f]{16} rva=0x[0-9a-f]+ vfsd![^\r\n]+\+0x[0-9a-f]+", snapshot)
+    assert frame, snapshot[-1500:]
+    print("Login and per-CPU snapshots passed", frame[0].decode())
 
     def check_list(command: bytes, wanted: bytes) -> None:
         send(command + b"\n")

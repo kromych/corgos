@@ -10,10 +10,10 @@ use corgos_abi::efi::{
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{JailKernelConfig, JailKernelUsage, JAIL_OP_SET, JAIL_OP_STAT};
 use corgos_abi::perf::{
-    comm_to_u64s, PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ,
-    PERF_PROF_READ_RVA, PERF_PROF_RESET, PERF_PROF_SET_LAYOUT,
-    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ, PERF_PROF_START,
-    PERF_PROF_STATUS, PERF_PROF_STOP,
+    comm_to_u64s, PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PerfStackSnapshot,
+    PERF_PROF_READ, PERF_PROF_READ_RVA, PERF_PROF_RESET, PERF_PROF_SET_LAYOUT,
+    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ,
+    PERF_PROF_SNAPSHOT_READ_WITH_IMAGES, PERF_PROF_START, PERF_PROF_STATUS, PERF_PROF_STOP,
 };
 use corgos_abi::syscall::*;
 use corgos_abi::time::{ClockSource, RealtimeClockSnapshot, CLOCK_OP_ADJ_OFFSET, CLOCK_OP_STEP};
@@ -962,6 +962,24 @@ pub fn perf_snapshot_read(
         &mut sample as *mut PerfStackSample as u64,
     ))?;
     Ok(sample)
+}
+
+/// Read raw PCs with the executable and interpreter layout at capture time.
+pub fn perf_snapshot_read_with_images(
+    perf_cap: CapId,
+    cpu_id: u32,
+    generation: u64,
+) -> Result<PerfStackSnapshot, SysError> {
+    let mut snapshot = PerfStackSnapshot::default();
+    SysError::from_raw(raw_syscall(
+        SYS_PERF_PROFILE,
+        PERF_PROF_SNAPSHOT_READ_WITH_IMAGES,
+        perf_cap as u64,
+        cpu_id as u64,
+        generation,
+        &mut snapshot as *mut PerfStackSnapshot as u64,
+    ))?;
+    Ok(snapshot)
 }
 
 pub fn aspace_set_images(aspace: CapId, images: &PerfImages) -> Result<(), SysError> {

@@ -511,14 +511,11 @@ def build_media(
         tmp = Path(td)
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
-        (rootfs_dir / "etc" / "syms").mkdir(parents=True)
+        rev = corgos_run.get_git_rev()
+        corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
         linux_jail = rootfs_dir / "linux"
         for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
             (linux_jail / sub).mkdir(parents=True, exist_ok=True)
-
-        corgos_run.extract_nm_syms(kernel_path, rootfs_dir / "etc" / "kernel.syms")
-        for srv in corgos_run.SERVERS:
-            corgos_run.extract_nm_syms(user_dir / srv, rootfs_dir / "etc" / "syms" / f"{srv}.syms")
 
         for app in corgos_run.APPS:
             raw = bytearray((user_dir / app).read_bytes())
@@ -529,8 +526,6 @@ def build_media(
                 dst = rootfs_dir / "bin" / app
             dst.write_bytes(raw)
             os.chmod(dst, 0o700 if app in corgos_run.ROOT_ONLY_APPS else 0o755)
-            if app in ("sshd", "scp"):
-                corgos_run.extract_nm_syms(user_dir / app, rootfs_dir / "etc" / "syms" / f"{app}.syms")
 
         for priv_dir in (rootfs_dir / "root", rootfs_dir / "etc" / "ssh", rootfs_dir / "var" / "cores"):
             priv_dir.mkdir(parents=True, exist_ok=True)
@@ -549,7 +544,7 @@ def build_media(
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
             f"log_level = info\n"
-            f'revision = "{corgos_run.get_git_rev()}"\n'
+            f'revision = "{rev}"\n'
         ).encode("utf-8")
         kernel_bytes = kernel_path.read_bytes()
         boot_efi_bytes = boot_efi_path.read_bytes()

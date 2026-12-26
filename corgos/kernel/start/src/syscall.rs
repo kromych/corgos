@@ -20,8 +20,8 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg, EVENT_SET_MAX, IPC_MAX_CAPS};
 use corgos_abi::perf::{
     PerfImages, PerfProfileHeader, PerfReadout, PerfStackSample, PERF_PROF_READ, PERF_PROF_READ_RVA,
     PERF_PROF_RESET, PERF_PROF_SET_LAYOUT,
-    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ, PERF_PROF_START,
-    PERF_PROF_STATUS, PERF_PROF_STOP, PERF_RING_CAP,
+    PERF_PROF_SET_NAME, PERF_PROF_SNAPSHOT, PERF_PROF_SNAPSHOT_READ,
+    PERF_PROF_SNAPSHOT_READ_WITH_IMAGES, PERF_PROF_START, PERF_PROF_STATUS, PERF_PROF_STOP, PERF_RING_CAP,
 };
 use corgos_abi::syscall::*;
 use corgos_abi::vm::{align_down, checked_align_up, VmPerms, PAGE_SIZE};
@@ -646,13 +646,17 @@ fn sys_perf_profile(
             let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
             perf::request_snapshot().ok_or(SysError::WouldBlock)
         }
-        PERF_PROF_SNAPSHOT_READ => {
+        PERF_PROF_SNAPSHOT_READ | PERF_PROF_SNAPSHOT_READ_WITH_IMAGES => {
             let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
             if a2 >= u64::from(crate::percpu::total_cpus()) || a3 == 0 {
                 return Err(SysError::InvalidArg);
             }
-            let sample = perf::read_snapshot(a2 as u32, a3).ok_or(SysError::WouldBlock)?;
-            copy_struct_to_user(aspace_id, a4, &sample)?;
+            let snapshot = perf::read_snapshot(a2 as u32, a3).ok_or(SysError::WouldBlock)?;
+            if op == PERF_PROF_SNAPSHOT_READ {
+                copy_struct_to_user(aspace_id, a4, &snapshot.sample)?;
+            } else {
+                copy_struct_to_user(aspace_id, a4, &snapshot)?;
+            }
             Ok(0)
         }
         PERF_PROF_SET_LAYOUT => {
