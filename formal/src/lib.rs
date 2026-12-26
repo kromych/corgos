@@ -33,3 +33,7 @@ mod tmpfs;
 #[cfg(test)]
 #[path = "../../corgos/user/servers/src/affinity.rs"]
 mod affinity;
+
+#[cfg(test)]
+#[path = "../../corgos/user/servers/src/ahci_wait.rs"]
+mod ahci_wait;

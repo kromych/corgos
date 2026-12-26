@@ -8,17 +8,17 @@
 //! partition. Every service request uses checked partition-relative LBAs. Without
 //! a unique root selection the driver refuses disk I/O with `-ENODEV`.
 //!
-//! Limitations: issues one active AHCI command slot at a time (queuing additional IPC
-//! requests in a FIFO until completion IRQ) and caps transfers at 512 sectors (256 KiB) per
-//! IPC message.
+//! One non-NCQ command is active at a time. Additional clients wait on the IPC
+//! endpoint. The driver sleeps for interrupts with a deadline while a command
+//! is outstanding. Transfers are limited to 512 sectors (256 KiB).
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-extern crate alloc;
+#[path = "../ahci_wait.rs"]
+mod ahci_wait;
 
-use alloc::collections::VecDeque;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
@@ -71,9 +71,12 @@ const PX_CMD_FR: u32 = 1 << 14;
 const PX_CMD_CR: u32 = 1 << 15;
 
 // Enable D2H Reg, PIO Setup, DMA Setup, Set Device Bits, and Task File Error interrupts.
-const PX_IE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 30);
+const PX_IS_ERROR: u32 = 0x7d00_0000; // TFES, HBFS, HBDS, IFS, OFS
+const PX_IE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | PX_IS_ERROR;
 
 const SATA_SIG_ATA: u32 = 0x0000_0101;
+const ATA_CMD_FLUSH_CACHE: u8 = 0xE7;
+const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
@@ -107,15 +110,6 @@ struct AhciPrdtEntry {
     dbc_i: u32, // Byte count minus 1 [21:0] | Interrupt on completion [31]
 }
 
-struct PendingIpcReq {
-    is_write: bool,
-    phys_lba: u64,
-    sector_count: usize,
-    bytes: usize,
-    reply_cap: CapId,
-    client_shm: CapId,
-}
-
 struct AhciPort {
     hba_va: u64,
     port: u32,
@@ -123,6 +117,9 @@ struct AhciPort {
     dma_va: u64,
     dma_pa: u64,
     dma_cap: CapId,
+    irq: CapId,
+    flush_opcode: u8,
+    offline: bool,
 }
 
 impl Drop for AhciPort {
@@ -169,25 +166,21 @@ impl AhciPort {
     }
 
     fn stop_engine(&self) {
-        let mut cmd = self.port_r32(PX_CMD);
-        cmd &= !(PX_CMD_ST | PX_CMD_FRE);
-        self.port_w32(PX_CMD, cmd);
-        // Bounded one-time init wait for `CR` and `FR` to clear per AHCI 1.3.1 §10.1.2.
-        for _ in 0..500_000u32 {
-            if (self.port_r32(PX_CMD) & (PX_CMD_CR | PX_CMD_FR)) == 0 {
-                break;
+        // Stop command processing before stopping FIS reception. A
+        // controller that does not quiesce retains ownership of the buffer.
+        for (enable, running) in [(PX_CMD_ST, PX_CMD_CR), (PX_CMD_FRE, PX_CMD_FR)] {
+            self.port_w32(PX_CMD, self.port_r32(PX_CMD) & !enable);
+            let deadline = sys::clock_ns().saturating_add(500_000_000);
+            while self.port_r32(PX_CMD) & running != 0 {
+                if sys::clock_ns() >= deadline {
+                    return;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
         }
     }
 
     fn start_engine(&self) {
-        for _ in 0..500_000u32 {
-            if (self.port_r32(PX_CMD) & PX_CMD_CR) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
         let mut cmd = self.port_r32(PX_CMD);
         cmd |= PX_CMD_SUD | PX_CMD_POD | PX_CMD_FRE;
         self.port_w32(PX_CMD, cmd);
@@ -257,9 +250,15 @@ impl AhciPort {
             dma_va,
             dma_pa,
             dma_cap,
+            irq: irq_notif,
+            flush_opcode: ATA_CMD_FLUSH_CACHE,
+            offline: false,
         };
 
         dev.stop_engine();
+        if dev.port_r32(PX_CMD) & (PX_CMD_CR | PX_CMD_FR) != 0 {
+            return None;
+        }
 
         let clb_pa = dma_pa + OFF_CMD_LIST;
         let fb_pa = dma_pa + OFF_RX_FIS;
@@ -293,9 +292,10 @@ impl AhciPort {
         Some(dev)
     }
 
-    /// Submit IDENTIFY DEVICE or one 48-bit LBA DMA transfer on command slot 0.
+    /// Submit IDENTIFY DEVICE, a cache flush or one 48-bit LBA DMA transfer on command slot 0.
     fn submit_slot0(&self, opcode: u8, phys_lba: u64, sector_count: usize) -> bool {
-        if sector_count == 0 || sector_count > MAX_SECTORS_PER_REQ
+        let flush = matches!(opcode, ATA_CMD_FLUSH_CACHE | ATA_CMD_FLUSH_CACHE_EXT);
+        if (sector_count == 0) != flush || sector_count > MAX_SECTORS_PER_REQ
             || phys_lba.checked_add(sector_count as u64).is_none_or(|end| end > 1u64 << 48)
         {
             return false;
@@ -321,7 +321,7 @@ impl AhciPort {
             let hdr = (self.dma_va + OFF_CMD_LIST) as *mut AhciCmdHeader;
             let dw0 = 5u32 // 5 dwords = 20-byte Register H2D FIS
                 | if opcode == ATA_CMD_WRITE_DMA_EXT { 1 << 6 } else { 0 }
-                | (1u32 << 16); // PRDTL = 1
+                | (u32::from(!flush) << 16); // PRDTL = 0 for non-data commands
             write_volatile(
                 hdr,
                 AhciCmdHeader {
@@ -338,7 +338,7 @@ impl AhciPort {
             *cfis.add(0) = 0x27; // FIS Type: Register Host-to-Device
             *cfis.add(1) = 0x80; // Command flag (`C=1`)
             *cfis.add(2) = opcode;
-            if opcode != ATA_CMD_IDENTIFY {
+            if !flush && opcode != ATA_CMD_IDENTIFY {
                 *cfis.add(4) = (phys_lba & 0xFF) as u8;
                 *cfis.add(5) = ((phys_lba >> 8) & 0xFF) as u8;
                 *cfis.add(6) = ((phys_lba >> 16) & 0xFF) as u8;
@@ -350,16 +350,18 @@ impl AhciPort {
                 *cfis.add(13) = ((sector_count >> 8) & 0xFF) as u8;
             }
 
-            let prdt = (self.dma_va + OFF_CMD_TBL + 0x80) as *mut AhciPrdtEntry;
-            write_volatile(
-                prdt,
-                AhciPrdtEntry {
-                    dba: data_pa as u32,
-                    dbau: (data_pa >> 32) as u32,
-                    _res: 0,
-                    dbc_i: (bytes - 1) | (1 << 31), // Interrupt on completion
-                },
-            );
+            if !flush {
+                let prdt = (self.dma_va + OFF_CMD_TBL + 0x80) as *mut AhciPrdtEntry;
+                write_volatile(
+                    prdt,
+                    AhciPrdtEntry {
+                        dba: data_pa as u32,
+                        dbau: (data_pa >> 32) as u32,
+                        _res: 0,
+                        dbc_i: (bytes - 1) | (1 << 31), // Interrupt on completion
+                    },
+                );
+            }
         }
 
         fence(Ordering::SeqCst);
@@ -370,8 +372,11 @@ impl AhciPort {
     }
 
     /// Acknowledge port and HBA interrupt status latches and check whether slot 0 finished.
-    fn check_completion(&self, expected_bytes: usize) -> Option<bool> {
+    fn check_completion(&self, expected_bytes: usize, failed: &mut bool) -> Option<bool> {
+        // Remember errors from intermediate interrupts. Recheck ownership
+        // after clearing the latches so we cannot sleep past completion.
         let pis = self.port_r32(PX_IS);
+        *failed |= pis & PX_IS_ERROR != 0;
         if pis != 0 {
             self.port_w32(PX_IS, pis);
         }
@@ -379,13 +384,13 @@ impl AhciPort {
         if (his & (1u32 << self.port)) != 0 {
             self.hba_w32(HBA_IS, 1u32 << self.port);
         }
-        let ci = self.port_r32(PX_CI);
-        if (ci & 1) != 0 {
+        if self.port_r32(PX_CI) & 1 != 0 {
             return None; // Still in flight
         }
         fence(Ordering::SeqCst);
         let tfd = self.port_r32(PX_TFD);
-        let err = (pis & (1 << 30)) != 0 || (tfd & 0x01) != 0;
+        // Check host bus, interface, transfer and task file errors, including DF.
+        let err = *failed || self.port_r32(PX_IS) & PX_IS_ERROR != 0 || (tfd & 0x21) != 0;
         // SAFETY: Slot 0 has completed. The command header contains the
         // controller-written byte count for this non-NCQ DMA command.
         let transferred = unsafe {
@@ -395,46 +400,59 @@ impl AhciPort {
         Some(!err && transferred as usize == expected_bytes)
     }
 
-    /// Synchronous discovery read. IDENTIFY DEVICE returns a single 512-byte page.
-    fn boot_read(&self, irq_notif: CapId, lba: Option<u64>, dst: &mut [u8]) -> bool {
+    /// Use one completion path for discovery and runtime I/O. A missing MSI
+    /// must not leave the caller asleep or cause an uncertain write to be retried.
+    fn command(&mut self, opcode: u8, lba: u64, sectors: usize, timeout_ns: u64) -> bool {
+        if self.offline || !self.submit_slot0(opcode, lba, sectors) {
+            return false;
+        }
+        let mut failed = false;
+        let mut item = [EventWaitItem {
+            cap: self.irq,
+            kind: 0,
+            user_data: 1,
+            triggered_badge: 0,
+        }];
+        if let Some(ok) = ahci_wait::wait_for_slot(
+            timeout_ns,
+            || {
+                let done = self.check_completion(sectors * SECTOR_SIZE, &mut failed);
+                let _ = sys::irq_ack(SLOT_HW_IRQ);
+                done
+            },
+            sys::clock_ns,
+            |ns| {
+                let _ = sys::event_wait(&mut item, ns);
+            },
+        ) {
+            return ok;
+        }
+        // The HBA may still own the DMA buffer. Keep it allocated and
+        // reject further work on this port, even if a late IRQ arrives.
+        self.offline = true;
+        self.port_w32(PX_IE, 0);
+        self.stop_engine();
+        uprintln!("[ahcid] Port {} offline after command {:#x} timed out", self.port, opcode);
+        false
+    }
+
+    fn boot_read(&mut self, lba: Option<u64>, dst: &mut [u8]) -> bool {
         let sectors = dst.len() / SECTOR_SIZE;
         let opcode = if lba.is_some() { ATA_CMD_READ_DMA_EXT } else { ATA_CMD_IDENTIFY };
         if !dst.len().is_multiple_of(SECTOR_SIZE) || (lba.is_none() && sectors != 1)
-            || !self.submit_slot0(opcode, lba.unwrap_or(0), sectors)
+            || !self.command(opcode, lba.unwrap_or(0), sectors, 2_000_000_000)
         {
             return false;
         }
-        let deadline = sys::clock_ns().saturating_add(2_000_000_000);
-        loop {
-            if let Some(ok) = self.check_completion(sectors * SECTOR_SIZE) {
-                let _ = sys::irq_ack(SLOT_HW_IRQ);
-                if ok {
-                    // SAFETY: the completed transfer filled dst.len() DMA bytes.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(self.data_va(), dst.as_mut_ptr(), dst.len());
-                    }
-                }
-                return ok;
-            }
-            let now = sys::clock_ns();
-            if now >= deadline {
-                return false;
-            }
-            let mut item = [EventWaitItem {
-                cap: irq_notif,
-                kind: 0,
-                user_data: 1,
-                triggered_badge: 0,
-            }];
-            let _ = sys::event_wait(&mut item, (deadline - now).min(500_000_000));
-            let _ = sys::irq_ack(SLOT_HW_IRQ);
-        }
+        // SAFETY: the completed transfer filled dst.len() DMA bytes.
+        unsafe { core::ptr::copy_nonoverlapping(self.data_va(), dst.as_mut_ptr(), dst.len()) };
+        true
     }
 }
 
-fn discover_root(port: &AhciPort, irq_notif: CapId, guid: [u8; 16]) -> Option<GptPartitionBounds> {
+fn discover_root(port: &mut AhciPort, guid: [u8; 16]) -> Option<GptPartitionBounds> {
     let mut id = [0u8; SECTOR_SIZE];
-    if !port.boot_read(irq_notif, None, &mut id) {
+    if !port.boot_read(None, &mut id) {
         uprintln!("[ahcid] IDENTIFY DEVICE failed on port {}", port.port);
         return None;
     }
@@ -448,59 +466,20 @@ fn discover_root(port: &AhciPort, irq_notif: CapId, guid: [u8; 16]) -> Option<Gp
         uprintln!("[ahcid] Unsupported geometry on port {}", port.port);
         return None;
     }
-    let read = |lba: u64, dst: &mut [u8]| {
+    // Prefer FLUSH CACHE EXT when advertised. The non-extended command
+    // also flushes the entire cache. Propagate any command rejection as EIO.
+    if word(83) & (1 << 13) != 0 {
+        port.flush_opcode = ATA_CMD_FLUSH_CACHE_EXT;
+    }
+    let mut read = |lba: u64, dst: &mut [u8]| {
         lba.checked_add((dst.len() / SECTOR_SIZE) as u64).is_some_and(|end| end <= sectors)
-            && port.boot_read(irq_notif, Some(lba), dst)
+            && port.boot_read(Some(lba), dst)
     };
-    let table = read_disk_table(sectors, read).ok()?;
+    let table = read_disk_table(sectors, &mut read).ok()?;
     table.internal_root_partition(InternalDrive::Ahci, guid, read)
 }
 
-fn start_next_request(
-    port: &AhciPort,
-    queue: &mut VecDeque<PendingIpcReq>,
-    active: &mut Option<PendingIpcReq>,
-    scratch_va: u64,
-) {
-    while active.is_none() {
-        let Some(req) = queue.pop_front() else {
-            return;
-        };
-        if req.is_write {
-            let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
-            if req.client_shm != 0
-                && sys::vm_map(CAP_SELF_ASPACE, req.client_shm, scratch_va, VmPerms::READ, pages)
-                    .is_ok()
-            {
-                let n = req.bytes.min(MAX_TRANSFER_BYTES);
-                // SAFETY: `scratch_va` maps `client_shm` RO for `pages * 4096 >= n` bytes and `port.data_va()` is our 256 KiB DMA buffer.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(scratch_va as *const u8, port.data_va(), n);
-                }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-            } else {
-                finish_req_err(req, -EIO);
-                continue;
-            }
-        }
-        let opcode = if req.is_write { ATA_CMD_WRITE_DMA_EXT } else { ATA_CMD_READ_DMA_EXT };
-        if port.submit_slot0(opcode, req.phys_lba, req.sector_count) {
-            *active = Some(req);
-            return;
-        }
-        finish_req_err(req, -EIO);
-    }
-}
-
-fn finish_req_err(req: PendingIpcReq, err: i32) {
-    if req.client_shm != 0 {
-        let _ = sys::cap_delete(req.client_shm);
-    }
-    let mut reply = IpcMsg::default();
-    reply.words[0] = (err as i64) as u64;
-    let _ = sys::ipc_reply(req.reply_cap, &reply);
-}
-
+#[derive(Default)]
 struct BlkStats {
     read_ops: u64,
     write_ops: u64,
@@ -508,50 +487,56 @@ struct BlkStats {
     sectors_written: u64,
 }
 
-fn complete_active_req(
-    port: &AhciPort,
-    req: PendingIpcReq,
-    ok: bool,
+fn serve_request(
+    port: &mut AhciPort,
+    bounds: GptPartitionBounds,
+    msg: &IpcMsg,
     scratch_va: u64,
     stats: &mut BlkStats,
-) {
-    let mut reply = IpcMsg::default();
-    if ok {
-        if req.is_write {
-            stats.write_ops += 1;
-            stats.sectors_written += req.sector_count as u64;
-        } else {
-            let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
-            if sys::vm_map(
-                CAP_SELF_ASPACE,
-                req.client_shm,
-                scratch_va,
-                VmPerms::READ | VmPerms::WRITE,
-                pages,
-            )
-            .is_ok()
-            {
-                let n = req.bytes.min(MAX_TRANSFER_BYTES);
-                // SAFETY: `port.data_va()` (256 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are disjoint mapped buffers.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(port.data_va(), scratch_va as *mut u8, n);
-                }
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-                stats.read_ops += 1;
-                stats.sectors_read += req.sector_count as u64;
-            } else {
-                finish_req_err(req, -EIO);
-                return;
-            }
+) -> Result<u64, i32> {
+    if msg.tag == PosixOp::BlkFlush as u64 {
+        if msg.cap_count != 0 || !port.command(port.flush_opcode, 0, 0, 10_000_000_000) {
+            return Err(-EIO);
         }
-        reply.words[0] = req.bytes as u64;
+        return Ok(0);
+    }
+    let write = msg.tag == PosixOp::BlkWrite as u64;
+    if !write && msg.tag != PosixOp::BlkRead as u64 {
+        return Err(-ENOSYS);
+    }
+    let sectors = msg.words[1] as usize;
+    if msg.cap_count != 1 || msg.caps[0] == 0 || sectors == 0 || sectors > MAX_SECTORS_PER_REQ {
+        return Err(-EIO);
+    }
+    let lba = bounds.checked_phys_lba(msg.words[0], sectors as u64).ok_or(-EIO)?;
+    let bytes = sectors * SECTOR_SIZE;
+    let pages = bytes.div_ceil(4096) as u64;
+    let perms = if write { VmPerms::READ } else { VmPerms::READ | VmPerms::WRITE };
+    sys::vm_map(CAP_SELF_ASPACE, msg.caps[0], scratch_va, perms, pages).map_err(|_| -EIO)?;
+    if write {
+        // SAFETY: the client's read-only mapping covers bytes. No previous
+        // command owns the separate DMA buffer while this port is online.
+        unsafe { core::ptr::copy_nonoverlapping(scratch_va as *const u8, port.data_va(), bytes) };
+    }
+    let opcode = if write { ATA_CMD_WRITE_DMA_EXT } else { ATA_CMD_READ_DMA_EXT };
+    let ok = port.command(opcode, lba, sectors, 10_000_000_000);
+    if ok && !write {
+        // SAFETY: the HBA completed the full transfer. The client's separate
+        // mapping is writable for the full transfer.
+        unsafe { core::ptr::copy_nonoverlapping(port.data_va(), scratch_va as *mut u8, bytes) };
+    }
+    sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages).map_err(|_| -EIO)?;
+    if !ok {
+        return Err(-EIO);
+    }
+    if write {
+        stats.write_ops += 1;
+        stats.sectors_written += sectors as u64;
     } else {
-        reply.words[0] = (-EIO as i64) as u64;
+        stats.read_ops += 1;
+        stats.sectors_read += sectors as u64;
     }
-    if req.client_shm != 0 {
-        let _ = sys::cap_delete(req.client_shm);
-    }
-    let _ = sys::ipc_reply(req.reply_cap, &reply);
+    Ok(bytes as u64)
 }
 
 #[no_mangle]
@@ -574,10 +559,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         if let Ok(guid) = sys::root_partition_guid() {
             for port_idx in 0..8u32 {
-                let Some(p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) else {
+                let Some(mut p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) else {
                     continue;
                 };
-                let Some(b) = discover_root(&p, irq_notif, guid) else { continue };
+                let Some(b) = discover_root(&mut p, guid) else { continue };
                 if bounds_opt.is_some() {
                     uprintln!("[ahcid] Ambiguous root selection across SATA ports");
                     bounds_opt = None;
@@ -606,118 +591,30 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    let capacity_sectors = bounds_opt.map_or(0, |b| b.sector_count);
-    let mut active: Option<PendingIpcReq> = None;
-    let mut queue: VecDeque<PendingIpcReq> = VecDeque::with_capacity(16);
-    let mut stats = BlkStats {
-        read_ops: 0,
-        write_ops: 0,
-        sectors_read: 0,
-        sectors_written: 0,
-    };
-
-    let mut wait_items = [
-        EventWaitItem {
-            cap: irq_notif,
-            kind: 0,
-            user_data: 1,
-            triggered_badge: 0,
-        },
-        EventWaitItem {
-            cap: SLOT_SVC_EP,
-            kind: 1,
-            user_data: 2,
-            triggered_badge: 0,
-        },
-    ];
-
+    let mut stats = BlkStats::default();
     signal_daemon_ready();
 
     loop {
-        if sys::event_wait(&mut wait_items, 0).is_err() {
-            continue;
+        let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else { continue };
+        let mut reply = IpcMsg::default();
+        let selected = port_opt.as_mut().filter(|p| !p.offline).zip(bounds_opt);
+        if msg.tag == PosixOp::BlkInfo as u64 {
+            reply.words[0] = selected.as_ref().map_or(0, |(_, b)| b.sector_count);
+            reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32)
+                | if selected.is_some() { BLK_INFO_PARTITION } else { 0 };
+            reply.words[2] = stats.read_ops;
+            reply.words[3] = stats.write_ops;
+            reply.words[4] = stats.sectors_read;
+            reply.words[5] = stats.sectors_written;
+        } else {
+            reply.words[0] = selected.ok_or(-ENODEV)
+                .and_then(|(port, bounds)| serve_request(port, bounds, &msg, scratch_va, &mut stats))
+                .unwrap_or_else(|e| (e as i64) as u64);
         }
-
-        // 1. AHCI MSI completion wakeup.
-        if wait_items[0].triggered_badge != 0 {
-            if let Some(port) = port_opt.as_ref() {
-                let expected = active.as_ref().map_or(0, |req| req.bytes);
-                if let Some(ok) = port.check_completion(expected) {
-                    if let Some(req) = active.take() {
-                        complete_active_req(port, req, ok, scratch_va, &mut stats);
-                    }
-                    start_next_request(port, &mut queue, &mut active, scratch_va);
-                }
-                let _ = sys::irq_ack(SLOT_HW_IRQ);
-            }
+        // Even an unsupported batch request can carry a frame.
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
         }
-
-        // 2. Storage IPC requests (`BlkInfo`, `BlkRead`, `BlkWrite`).
-        if wait_items[1].triggered_badge != 0 {
-            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
-                let op = msg.tag;
-                if op == PosixOp::BlkInfo as u64 {
-                    let mut reply = IpcMsg::default();
-                    reply.words[0] = capacity_sectors;
-                    reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32)
-                        | if bounds_opt.is_some() { BLK_INFO_PARTITION } else { 0 };
-                    reply.words[2] = stats.read_ops;
-                    reply.words[3] = stats.write_ops;
-                    reply.words[4] = stats.sectors_read;
-                    reply.words[5] = stats.sectors_written;
-                    let _ = sys::ipc_reply(reply_cap, &reply);
-                } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
-                    let is_write = op == PosixOp::BlkWrite as u64;
-                    let rel_lba = msg.words[0];
-                    let sector_count = msg.words[1] as usize;
-                    let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                    if client_shm == 0 || sector_count > MAX_SECTORS_PER_REQ {
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
-                        let mut reply = IpcMsg::default();
-                        reply.words[0] = (-EIO as i64) as u64;
-                        let _ = sys::ipc_reply(reply_cap, &reply);
-                        continue;
-                    }
-
-                    let (Some(port), Some(bounds)) = (port_opt.as_ref(), bounds_opt) else {
-                        let _ = sys::cap_delete(client_shm);
-                        let mut reply = IpcMsg::default();
-                        reply.words[0] = (-ENODEV as i64) as u64;
-                        let _ = sys::ipc_reply(reply_cap, &reply);
-                        continue;
-                    };
-
-                    // Validate the complete transfer before translating the first LBA.
-                    let Some(phys_lba) = bounds.checked_phys_lba(rel_lba, sector_count as u64) else {
-                        let _ = sys::cap_delete(client_shm);
-                        let mut reply = IpcMsg::default();
-                        reply.words[0] = (-EIO as i64) as u64;
-                        let _ = sys::ipc_reply(reply_cap, &reply);
-                        continue;
-                    };
-
-                    queue.push_back(PendingIpcReq {
-                        is_write,
-                        phys_lba,
-                        sector_count,
-                        bytes: sector_count * SECTOR_SIZE,
-                        reply_cap,
-                        client_shm,
-                    });
-                    start_next_request(port, &mut queue, &mut active, scratch_va);
-                } else {
-                    // The first BlkWriteBatch probe passes a frame even on backends
-                    // that only implement single-run I/O.
-                    for &cap in msg.caps.iter().take(msg.cap_count as usize) {
-                        let _ = sys::cap_delete(cap);
-                    }
-                    let mut reply = IpcMsg::default();
-                    reply.words[0] = (-ENOSYS as i64) as u64;
-                    let _ = sys::ipc_reply(reply_cap, &reply);
-                }
-            }
-        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
     }
 }
