@@ -13,7 +13,7 @@ use alloc::string::String;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
 use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
-use corgos_elf_posix::screensaver::{diff_canvas_to_ansi, SaverCanvas, Screensaver};
+use corgos_elf_posix::screensaver::{diff_canvas_into_ansi, SaverCanvas, Screensaver};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
@@ -138,6 +138,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut saver = Screensaver::new(cols, rows, opts.corgis, opts.ascii_only, seed);
     let mut prev_canvas: Option<SaverCanvas> = None;
     let mut curr_canvas = SaverCanvas::new(cols, rows);
+    let mut ansi = String::new();
     let mut key_buf = [0u8; 32];
 
     if interactive && is_tty {
@@ -171,9 +172,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         saver.step();
         saver.render(&mut curr_canvas);
-        let ansi = diff_canvas_to_ansi(prev_canvas.as_ref(), &curr_canvas);
+        diff_canvas_into_ansi(prev_canvas.as_ref(), &curr_canvas, &mut ansi);
         write_all(ansi.as_bytes());
-        prev_canvas = Some(curr_canvas.clone());
+        let prev = prev_canvas.get_or_insert_with(|| SaverCanvas::new(cols, rows));
+        core::mem::swap(prev, &mut curr_canvas);
 
         frames_rendered = frames_rendered.saturating_add(1);
         if let Some(limit) = opts.max_frames {

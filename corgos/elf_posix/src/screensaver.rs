@@ -606,8 +606,16 @@ fn emit_rgb_sgr(out: &mut String, prev: Option<SaverStyle>, next: SaverStyle) {
 
 /// Emit minimal differential ANSI sequence transforming `prev` into `curr`.
 pub fn diff_canvas_to_ansi(prev: Option<&SaverCanvas>, curr: &SaverCanvas) -> String {
+    let mut out = String::new();
+    diff_canvas_into_ansi(prev, curr, &mut out);
+    out
+}
+
+/// Reuse the caller's buffer across frames so mapped pages stay resident.
+pub fn diff_canvas_into_ansi(prev: Option<&SaverCanvas>, curr: &SaverCanvas, out: &mut String) {
+    out.clear();
     let full = prev.is_none_or(|p| p.cols != curr.cols || p.rows != curr.rows);
-    let mut out = String::with_capacity(if full { curr.cols * curr.rows * 4 } else { 4096 });
+    out.reserve(if full { curr.cols * curr.rows * 4 } else { 4096 });
     let mut cur_style: Option<SaverStyle> = None;
     let mut cur_pos: Option<(usize, usize)> = None;
 
@@ -624,14 +632,13 @@ pub fn diff_canvas_to_ansi(prev: Option<&SaverCanvas>, curr: &SaverCanvas) -> St
             if cur_pos != Some((x, y)) {
                 let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
             }
-            emit_rgb_sgr(&mut out, cur_style, c.style);
+            emit_rgb_sgr(out, cur_style, c.style);
             cur_style = Some(c.style);
             out.push(c.ch);
             cur_pos = Some((x + 1, y));
         }
     }
     out.push_str("\x1b[0m");
-    out
 }
 
 #[cfg(test)]
@@ -729,6 +736,13 @@ mod tests {
             saver.step();
             saver.render(&mut c2);
             let delta = diff_canvas_to_ansi(Some(&c1), &c2);
+            let mut reused = String::from("previous output");
+            diff_canvas_into_ansi(Some(&c1), &c2, &mut reused);
+            assert_eq!(reused, delta);
+            let capacity = reused.capacity();
+            diff_canvas_into_ansi(Some(&c2), &c2, &mut reused);
+            assert_eq!(reused, "\x1b[0m");
+            assert_eq!(reused.capacity(), capacity);
             assert!(!delta.is_empty() && delta.len() < full.len());
         }
 

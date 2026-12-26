@@ -13,6 +13,11 @@ pub const MAX_FB_COLS: usize = 320;
 pub const MAX_FB_ROWS: usize = 120;
 pub const MAX_FB_VTS: usize = 9;
 
+/// Formatting and combining characters that occupy no framebuffer cell.
+pub const fn is_zero_width(cp: u32) -> bool {
+    matches!(cp, 0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F | 0xFEFF)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscMode {
     Normal,
@@ -187,11 +192,7 @@ impl FbVtBuf {
     }
 
     fn put_codepoint(&mut self, cols: usize, rows: usize, cp: u32, panic_color: bool) {
-        // Ignore zero-width formatting / combining codepoints (BOM, ZWJ, variation selectors, combining diacritics).
-        if matches!(
-            cp,
-            0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F | 0xFEFF
-        ) {
+        if is_zero_width(cp) {
             return;
         }
         if self.col >= cols {

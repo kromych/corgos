@@ -120,32 +120,45 @@ pub enum CompletionOutcome {
     Ambiguous(Vec<String>),
 }
 
-/// Extract the token ending at `cursor` (byte offset) and whether it sits in command position.
+/// Match the unquoted prefix at the cursor, replacing the whole token (including its tail).
 pub fn extract_completion_context(line: &str, cursor: usize) -> CompletionContext {
-    let mut end = cursor.min(line.len());
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    let before = &line[..end];
-    let mut start = end;
-    for (idx, ch) in before.char_indices().rev() {
-        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>') {
-            break;
+    let cursor = line.floor_char_boundary(cursor.min(line.len()));
+    let mut start = 0;
+    let mut end = line.len();
+    let mut token = String::new();
+    let mut quote = None;
+    for (idx, ch) in line.char_indices() {
+        match (quote, ch) {
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some(q), c) if q == c => quote = None,
+            (None, ' ' | '\t' | ';' | '|' | '&' | '<' | '>') => {
+                if idx >= cursor {
+                    end = idx;
+                    break;
+                }
+                start = idx + ch.len_utf8();
+                token.clear();
+            }
+            _ if idx < cursor => token.push(ch),
+            _ => {}
         }
-        start = idx;
     }
-    let token = String::from(&line[start..end]);
-    let prefix_before = line[..start].trim_end();
+    let before = line[..start].trim_end();
     let is_command_pos = !token.contains('/')
-        && (prefix_before.is_empty()
-            || prefix_before.ends_with(';')
-            || prefix_before.ends_with('|')
-            || prefix_before.ends_with('&'));
-    CompletionContext {
-        token_start: start,
-        token_end: end,
-        token,
-        is_command_pos,
+        && (before.is_empty() || before.ends_with([';', '|', '&']));
+    CompletionContext { token_start: start, token_end: end, token, is_command_pos }
+}
+
+/// Quote a completed filename using the shell's single/double quote concatenation rules.
+pub fn quote_completion(word: &str) -> String {
+    // The parser recognizes standalone operator tokens even after stripping quotes.
+    if matches!(word, "|" | ">" | ">>" | "<" | ";" | "&") {
+        return format!("'./{word}'");
+    }
+    if word.contains([' ', '\t', '\'', '"', ';', '|', '&', '<', '>']) {
+        format!("'{}'", word.replace('\'', "'\"'\"'"))
+    } else {
+        String::from(word)
     }
 }
 
@@ -192,7 +205,7 @@ pub fn format_completion_columns(matches: &[String], term_cols: usize) -> String
     }
     let max_w = matches
         .iter()
-        .map(|s| s.chars().count())
+        .map(|s| display_cols(s.as_bytes()))
         .max()
         .unwrap_or(1);
     let col_w = (max_w + 2).max(4);
@@ -204,7 +217,7 @@ pub fn format_completion_columns(matches: &[String], term_cols: usize) -> String
         if is_row_end {
             out.push('\n');
         } else {
-            let pad = col_w.saturating_sub(item.chars().count());
+            let pad = col_w.saturating_sub(display_cols(item.as_bytes()));
             for _ in 0..pad {
                 out.push(' ');
             }
@@ -223,7 +236,9 @@ enum EscParse {
 /// Count terminal display columns for a valid UTF-8 byte slice.
 #[inline]
 fn display_cols(bytes: &[u8]) -> usize {
-    core::str::from_utf8(bytes).map_or(bytes.len(), |s| s.chars().count())
+    core::str::from_utf8(bytes).map_or(bytes.len(), |s| {
+        s.chars().filter(|&c| !corgos_abi::fbcon::is_zero_width(c as u32)).count()
+    })
 }
 
 /// Stateful UTF-8 raw-mode VT100 line editor that emits minimal ANSI terminal updates.
@@ -410,7 +425,7 @@ impl LineEditor {
             return;
         }
         let prev = self.prev_char_boundary(self.cursor);
-        if self.cursor == self.buf.len() {
+        if self.cursor == self.buf.len() && display_cols(&self.buf[prev..]) != 0 {
             self.buf.truncate(prev);
             self.cursor = prev;
             out.extend_from_slice(b"\x08 \x08");
@@ -757,6 +772,33 @@ mod tests {
 
         let (evs_eof, _) = feed_slice(&mut ed, b"\x04", prompt, &h);
         assert_eq!(evs_eof, alloc::vec![LineEvent::Eof]);
+    }
+
+    #[test]
+    fn completion_respects_quoted_paths_and_suffixes() {
+        use crate::job_control::tokenize_shell_line;
+        let line = "cat '/tmp/a b.txt' next";
+        let ctx = extract_completion_context(line, line.find(".txt").unwrap());
+        assert_eq!(ctx.token, "/tmp/a b");
+        assert_eq!(&line[ctx.token_start..ctx.token_end], "'/tmp/a b.txt'");
+        assert!(!ctx.is_command_pos);
+        for word in ["a b.txt", "it's mine", "café|a", "a\";b", "plain"] {
+            let cmd = format!("cat {}", quote_completion(word));
+            assert_eq!(tokenize_shell_line(&cmd), ["cat", word]);
+            assert_eq!(extract_completion_context(&cmd, cmd.len()).token, word);
+        }
+        assert_eq!(tokenize_shell_line(&quote_completion(";")), ["./;"]);
+    }
+
+    #[test]
+    fn zero_width_marks_do_not_erase_the_preceding_cell() {
+        let mut ed = LineEditor::new();
+        let h = CommandHistory::new(4);
+        let _ = feed_slice(&mut ed, "e\u{301}".as_bytes(), "$ ", &h);
+        let (_, out) = feed_slice(&mut ed, b"\x7f", "$ ", &h);
+        assert_eq!(ed.buffer_str(), "e");
+        assert_eq!(out, b"\r$ e\x1b[K");
+        assert_eq!(display_cols("e\u{301}x\u{fe0f}".as_bytes()), 2);
     }
 
     #[test]

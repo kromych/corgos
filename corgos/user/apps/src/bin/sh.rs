@@ -30,7 +30,8 @@ use corgos_elf_posix::job_control::{
     JobTable,
 };
 use corgos_elf_posix::line_edit::{
-    compute_completion, extract_completion_context, format_completion_columns, CommandHistory,
+    compute_completion, extract_completion_context, format_completion_columns, quote_completion,
+    CommandHistory,
     CompletionOutcome, LineEditor, LineEvent,
 };
 use libposix::{self as posix, pprint, pprintln};
@@ -567,14 +568,14 @@ const SHELL_BUILTINS: &[&str] = &[
     "wait",
 ];
 
-fn list_dir_names(dir: &str) -> Vec<String> {
+fn list_dir_names(dir: &str) -> Vec<(String, u8)> {
     let mut names = Vec::new();
     if let Ok(ents) = posix::getdents(dir) {
         for ent in ents {
             let nlen = (ent.d_namlen as usize).min(ent.d_name.len());
             if let Ok(name) = core::str::from_utf8(&ent.d_name[..nlen]) {
-                if !name.is_empty() && name != "." && name != ".." {
-                    names.push(String::from(name));
+                if !matches!(name, "" | "." | "..") && !name.chars().any(char::is_control) {
+                    names.push((String::from(name), ent.d_type));
                 }
             }
         }
@@ -589,7 +590,7 @@ fn handle_tab_completion(prompt: &str, editor: &mut LineEditor, out_buf: &mut Ve
         for &b in SHELL_BUILTINS {
             candidates.push(String::from(b));
         }
-        for name in list_dir_names("/bin") {
+        for (name, _) in list_dir_names("/bin") {
             candidates.push(name);
         }
         (String::new(), ctx.token.clone(), false)
@@ -603,17 +604,19 @@ fn handle_tab_completion(prompt: &str, editor: &mut LineEditor, out_buf: &mut Ve
             None => (String::new(), posix::getcwd(), ctx.token.clone()),
         };
         let show_hidden = base_prefix.starts_with('.');
-        for name in list_dir_names(&search_dir) {
-            if !show_hidden && name.starts_with('.') {
+        for (name, dtype) in list_dir_names(&search_dir) {
+            if !name.starts_with(&base_prefix) || (!show_hidden && name.starts_with('.')) {
                 continue;
             }
-            let full_check = if search_dir == "/" {
-                format!("/{name}")
-            } else {
-                format!("{}/{name}", search_dir.trim_end_matches('/'))
+            // Trust known dirent types. Follow symlinks and resolve unknown types only on matches.
+            let is_dir = match dtype {
+                2 => true,
+                1 | 3..=6 => false,
+                _ => {
+                    let path = format!("{}/{name}", search_dir.trim_end_matches('/'));
+                    posix::stat(&path).is_ok_and(|st| (st.st_mode & S_IFMT) == S_IFDIR)
+                }
             };
-            let is_dir = posix::stat(&full_check)
-                .is_ok_and(|st| (st.st_mode & S_IFMT) == S_IFDIR);
             if is_dir {
                 candidates.push(format!("{name}/"));
             } else {
@@ -626,8 +629,10 @@ fn handle_tab_completion(prompt: &str, editor: &mut LineEditor, out_buf: &mut Ve
     match compute_completion(&match_prefix, &candidates) {
         CompletionOutcome::None => {}
         CompletionOutcome::Unique(chosen) => {
-            let mut repl = format!("{dir_prefix}{chosen}");
-            if !is_path_mode || !chosen.ends_with('/') {
+            let mut repl = quote_completion(&format!("{dir_prefix}{chosen}"));
+            if (!is_path_mode || !chosen.ends_with('/'))
+                && !editor.buffer_str()[ctx.token_end..].starts_with([' ', '\t'])
+            {
                 repl.push(' ');
             }
             out_buf.clear();
@@ -637,7 +642,7 @@ fn handle_tab_completion(prompt: &str, editor: &mut LineEditor, out_buf: &mut Ve
             }
         }
         CompletionOutcome::CommonPrefix { prefix, .. } => {
-            let repl = format!("{dir_prefix}{prefix}");
+            let repl = quote_completion(&format!("{dir_prefix}{prefix}"));
             out_buf.clear();
             editor.replace_range(ctx.token_start, ctx.token_end, &repl, prompt, out_buf);
             if !out_buf.is_empty() {
