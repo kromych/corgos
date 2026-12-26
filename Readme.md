@@ -89,7 +89,7 @@ For a disk shared with Windows or GRUB, add `--shared-esp` to leave the fallback
 install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
 ```
 
-`install --list` and the confirmation screen report common Windows Boot Manager and GRUB filenames on the ESP. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
+`install --list` and the confirmation screen look for common EFI filenames and report Windows Boot Manager or GRUB when found. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
 
 After installation, remove the Live medium. For the default installation, select the target disk in UEFI firmware. With `--shared-esp`, select `/EFI/CORGOS/BOOTX64.EFI` or `/EFI/CORGOS/BOOTAA64.EFI` in the firmware file browser or chainload it from GRUB. For example, with GRUB's root set to the target ESP on x86-64, run `chainloader /EFI/CORGOS/BOOTX64.EFI` followed by `boot`.
 

@@ -553,13 +553,22 @@ def main() -> int:
             arch="x86_64",
             out_dir=tmp / "media_shared",
             skip_build=True,
-            rc_cmd="install --disk /dev/vda --shared-esp --yes\npoweroff\n",
+            rc_cmd=(
+                "install --list\n"
+                "install --disk /dev/vda --shared-esp --default-boot --yes\n"
+                "install --disk /dev/vda --shared-esp --yes\npoweroff\n"
+            ),
         )
         shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, shared_iso, target_disk, use_kvm=args.kvm)
-        for message in ("Windows Boot Manager found", "GRUB found", "CorgOS UEFI installation complete"):
-            if message not in shared_log:
+        before, separator, after = shared_log.partition("--shared-esp and --default-boot cannot be used together")
+        if not separator or "CorgOS UEFI installation complete" in before:
+            raise SystemExit("[e2e-install] FAIL: conflicting boot modes were not rejected")
+        for message in ("Windows Boot Manager found", "GRUB found"):
+            if message not in before or message not in after:
                 sys.stderr.write(shared_log)
-                raise SystemExit(f"[e2e-install] FAIL: shared ESP install missing {message!r}")
+                raise SystemExit(f"[e2e-install] FAIL: shared ESP list or install missing {message!r}")
+        if "CorgOS UEFI installation complete" not in after:
+            raise SystemExit("[e2e-install] FAIL: shared ESP installation did not complete")
         check_esp_loaders(target_disk, {**shared, "EFI/CORGOS/BOOTX64.EFI": loader})
         print("[e2e-install] Step 4b PASS: preserved fallback, Windows and GRUB loaders.", flush=True)
 
