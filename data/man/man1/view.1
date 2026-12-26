@@ -1,0 +1,19 @@
+VIEW(1)                   CorgOS Manual                   VIEW(1)
+
+NAME
+    view - display a PNG or JPEG in the terminal
+
+SYNOPSIS
+    view [--sixel | --info] FILE
+
+DESCRIPTION
+    Scales a picture to fit the terminal using 256 colors and half-block characters. Accepts JPEG and non-interlaced 8-bit PNG. Limit 16 MiB, 8192 pixels on either side and 8388608 pixels in total.
+
+OPTIONS
+    --info
+        Print decoded width and height
+    --sixel
+        Emit SIXEL graphics for a compatible terminal, typically over SSH. The native console uses the default block mode
+
+SEE ALSO
+    desktop(1), screenshot(1)

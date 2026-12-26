@@ -1,0 +1,6 @@
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><title>Atom post</title><author><name>Sam</name></author>
+    <link rel="self" href="https://news.example/self"/>
+    <link rel="alternate" href="https://news.example/3"/>
+  </entry>
+</feed>

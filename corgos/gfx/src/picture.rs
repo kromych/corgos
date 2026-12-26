@@ -1,0 +1,144 @@
+//! Image decoding shared by the console and desktop viewers. All sizes
+//! are checked before expanding compressed data or allocating the surface.
+use alloc::vec::Vec;
+use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+use zune_jpeg::JpegDecoder;
+
+pub const FILE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const DIM_LIMIT: usize = 8192;
+pub(crate) const INVALID: &str = "invalid or unsupported image";
+pub(crate) type Result<T> = core::result::Result<T, &'static str>;
+
+#[derive(Debug)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+pub(crate) fn dimensions(w: usize, h: usize) -> Result<()> {
+    if w == 0 || h == 0 || w > DIM_LIMIT || h > DIM_LIMIT || w * h > 8_388_608 {
+        return Err("image exceeds dimension or pixel limit");
+    }
+    Ok(())
+}
+
+/// Fail a large image allocation without aborting the desktop process.
+pub(crate) fn buffer<T>(len: usize) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| "not enough memory for image")?;
+    Ok(out)
+}
+
+impl Picture {
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        if data.len() > FILE_LIMIT {
+            return Err("image exceeds 16 MiB");
+        }
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return crate::png::decode_png(&data[8..]);
+        }
+        if !data.starts_with(&[255, 216]) {
+            return Err(INVALID);
+        }
+        let options = DecoderOptions::default()
+            .set_max_width(DIM_LIMIT)
+            .set_max_height(DIM_LIMIT)
+            .set_strict_mode(true)
+            .jpeg_set_max_scans(64)
+            .jpeg_set_out_colorspace(ColorSpace::RGB);
+        let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(data), options);
+        jpeg.decode_headers().map_err(|_| INVALID)?;
+        let (width, height) = jpeg.dimensions().ok_or(INVALID)?;
+        dimensions(width, height)?;
+        let size = jpeg.output_buffer_size().ok_or(INVALID)?;
+        let mut decoded = buffer(size)?;
+        decoded.resize(size, 0);
+        jpeg.decode_into(&mut decoded).map_err(|_| INVALID)?;
+        let color = jpeg.output_colorspace();
+        drop(jpeg);
+        let mut pixels = buffer(width * height)?;
+        match color {
+            Some(ColorSpace::Luma) => {
+                pixels.extend(
+                    decoded
+                        .iter()
+                        .map(|&l| 0xff00_0000 | (u32::from(l) * 0x010101)),
+                );
+            }
+            Some(ColorSpace::RGB) => {
+                for &[r, g, b] in decoded.as_chunks::<3>().0 {
+                    pixels.push(u32::from_be_bytes([255, r, g, b]));
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        if pixels.len() != width * height {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Aspect-preserving destination size, rounded down within the viewport.
+    pub fn fit(&self, w: usize, h: usize) -> (usize, usize) {
+        let w = w.clamp(1, DIM_LIMIT);
+        let h = h.clamp(1, DIM_LIMIT);
+        if w * self.height < h * self.width {
+            (w, (w * self.height / self.width).max(1))
+        } else {
+            ((h * self.width / self.height).max(1), h)
+        }
+    }
+
+    /// Nearest sample over a neutral checkerboard. Use a common matte for
+    /// alpha in the terminal and the compositor.
+    pub fn sample(&self, x: usize, y: usize, w: usize, h: usize) -> u32 {
+        let ix = x * self.width / w;
+        let iy = y * self.height / h;
+        let px = self.pixels[iy * self.width + ix];
+        let a = px >> 24;
+        if a == 255 {
+            return px;
+        }
+        let bg = if (x / 8 + y / 8).is_multiple_of(2) {
+            180
+        } else {
+            220
+        };
+        let channel = |shift: u32| (((px >> shift) & 255) * a + bg * (255 - a) + 127) / 255;
+        0xff00_0000 | channel(16) << 16 | channel(8) << 8 | channel(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_gray_jpeg_and_dimension_limits() {
+        // Minimal one-block grayscale image. Both Huffman alphabets have
+        // only a zero symbol, yielding a flat middle-gray block.
+        let mut jpeg = alloc::vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend_from_slice(&[1; 64]);
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        for table in [0, 0x10] {
+            jpeg.extend_from_slice(&[0xff, 0xc4, 0, 20, table, 1]);
+            jpeg.extend_from_slice(&[0; 16]);
+        }
+        jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
+        let img = Picture::decode(&jpeg).unwrap();
+        assert_eq!(img.pixels, [0xff808080]);
+        assert_eq!(img.fit(0, 0), (1, 1));
+        assert_eq!(img.fit(usize::MAX, usize::MAX), (DIM_LIMIT, DIM_LIMIT));
+        assert!(Picture::decode(&jpeg[..jpeg.len() / 2]).is_err());
+        assert!(dimensions(0, 1).is_err());
+        assert!(dimensions(usize::MAX, usize::MAX).is_err());
+        assert!(dimensions(8192, 1024).is_ok());
+        assert!(dimensions(8192, 1025).is_err());
+    }
+}

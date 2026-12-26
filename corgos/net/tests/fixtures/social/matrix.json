@@ -1,0 +1,5 @@
+{"chunk":[
+ {"type":"m.room.message","sender":"@sam:example.org","content":{"msgtype":"m.text","body":"Matrix sample"}},
+ {"type":"m.room.encrypted","sender":"@pat:example.org","content":{"body":"hidden"}},
+ {"type":"m.room.member","sender":"@eve:example.org","content":{"body":"hidden"}}
+]}

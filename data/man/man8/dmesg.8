@@ -13,7 +13,7 @@ OPTIONS
     --exec
         Show total and latest 256 successful UID 0 program starts from posixd. Includes login UID, jail and executable, without arguments or environment. Both histories disappear on posixd restart.
     --logins
-        Show per-boot totals and up to 128 successes and 128 failures for console, SSH, su and sudo. Separate from the kernel ring and unaffected by -c and -C.
+        Show per-boot totals and up to 128 successes and 128 failures for console, SSH, su and sudo. The last 32 declined unsigned SSH key offers are counted separately from failed authentications. Separate from the kernel ring and unaffected by -c and -C.
     -n LINES
         Print only the trailing LINES lines
     -c

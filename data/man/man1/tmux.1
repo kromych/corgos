@@ -1,0 +1,21 @@
+TMUX(1)                   CorgOS Manual                   TMUX(1)
+
+NAME
+    tmux - keep a set of shell windows across disconnects
+
+SYNOPSIS
+    tmux [new [-d] [-s NAME] | ls | attach [-t NAME] | kill-session [-t NAME]]
+
+DESCRIPTION
+    Creates a private session with one active client. Use Ctrl-B followed by c to open a shell, p or n to switch, 0..7 to select a window, & to close it, d to detach or ? for help. Press Ctrl-B twice to pass it through. The default session name is 0.
+
+OPTIONS
+    -d
+        Start detached. Use tmux attach -t NAME to reconnect
+    ls
+        List sessions for your user and jail
+    kill-session -t NAME
+        Stop a session and its shell windows
+
+SEE ALSO
+    tmuxd(8), sh(1)

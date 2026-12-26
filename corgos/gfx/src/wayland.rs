@@ -35,6 +35,8 @@ pub const WL_OP_QUERY_STATUS: u64 = 10;
 pub const WL_OP_CAPTURE_SCREENSHOT: u64 = 11;
 pub const WL_OP_DISPLAY_CTRL: u64 = 12;
 pub const WL_OP_CLIENT_EXIT: u64 = 13;
+/// Only posixd can authorize a PID-badged endpoint to control the seat.
+pub const WL_OP_CLIENT_ENTER: u64 = 14;
 
 /// Sub-commands for `WL_OP_DISPLAY_CTRL`.
 pub const WL_DISP_AUTO: u64 = 0;
@@ -90,6 +92,18 @@ impl WlDisplayInfo {
             | ((self.hw_flags as u64) << 16)
             | ((self.pci_device_id as u64) << 32);
         [w0, w1, w2, 0]
+    }
+
+    /// The first word carries either packed dimensions or a negative IPC error.
+    pub fn from_reply(words: [u64; 4]) -> Option<Self> {
+        if (words[0] as i64) < 0 {
+            return None;
+        }
+        let info = Self::unpack_words(words);
+        let dimensions = [info.logical_w, info.logical_h, info.phys_w, info.phys_h];
+        (dimensions.into_iter().all(|n| (1..=u16::MAX as u32).contains(&n))
+            && (1..=4).contains(&info.scale))
+            .then_some(info)
     }
 
     pub const fn unpack_words(w: [u64; 4]) -> Self {
@@ -518,6 +532,11 @@ mod tests {
             pci_device_id: 0x3185,
         };
         let words = info.pack_words();
-        assert_eq!(WlDisplayInfo::unpack_words(words), info);
+        assert_eq!(WlDisplayInfo::from_reply(words), Some(info));
+        let mut denied = words;
+        denied[0] = (-i64::from(corgos_abi::posix::EPERM)) as u64;
+        assert_eq!(WlDisplayInfo::from_reply(denied), None);
+        assert_eq!(WlDisplayInfo::from_reply([0; 4]), None);
+        assert_eq!(WlDisplayInfo::from_reply(WlDisplayInfo { scale: 0, ..info }.pack_words()), None);
     }
 }

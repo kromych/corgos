@@ -183,6 +183,20 @@ fn test_periodic_perf_reads() {
     );
 }
 
+// Exercise the native checked read on each storage fixture before its
+// ordinary unlink. No credentials or external services are involved.
+fn test_private_read(path: &str, expected: &[u8]) {
+    let original = posix::lstat(path).unwrap().st_mode & 0o7777;
+    for mode in [0o400, 0o600] {
+        assert_eq!(posix::chmod(path, mode), 0);
+        assert_eq!(posix::read_private_text(path).unwrap().as_bytes(), expected);
+    }
+    assert_eq!(posix::chmod(path, 0o640), 0);
+    let denied = posix::read_private_text(path);
+    assert_eq!(posix::chmod(path, original), 0);
+    assert_eq!(denied, Err(-EACCES));
+}
+
 fn test_tmpfs_tree_and_open_files() {
     let dir = "/tmp/posixtest-tree";
     let moved = "/tmp/posixtest-moved";
@@ -196,6 +210,7 @@ fn test_tmpfs_tree_and_open_files() {
     assert_eq!(posix::write(fd, b"abc"), 3);
     assert_eq!(posix::open(file, O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 0o600), -EEXIST);
     assert_eq!(posix::read_file_bytes(file).unwrap(), b"abc");
+    test_private_read(file, b"abc");
     assert_eq!(posix::rmdir(file), -ENOTDIR);
     assert_eq!(posix::unlink(dir), -EISDIR);
     assert_eq!(posix::rmdir(dir), -ENOTEMPTY);
@@ -249,6 +264,7 @@ fn test_ext2_storage_driver() {
     assert_eq!(posix::fsync(fd), -EBADF);
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
+    test_private_read("/testdir/file.txt", payload);
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 
@@ -298,6 +314,213 @@ fn test_fd_failure_cleanup() {
     assert_eq!(posix::unlink(path), 0);
 }
 
+// Both directions of this handshake rely on dup2 replacing the last
+// endpoint. No read, write, explicit close or exit should be needed to
+// wake a poller once the other side has gone away.
+fn test_poll_implicit_close() {
+    let (read, write) = posix::pipe().expect("poll pipe");
+    let (ack_read, ack_write) = posix::pipe().expect("ack pipe");
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        posix::close(read);
+        posix::close(ack_read);
+        posix::nanosleep(20_000_000);
+        assert_eq!(posix::dup2(ack_write, write), write);
+        // POLLERR is unconditional. Requesting POLLOUT would return
+        // immediately because this pipe is empty.
+        let mut ack = [PollFd { fd: ack_write, events: 0, revents: 0 }];
+        assert_eq!(posix::poll_timeout(&mut ack, 4000), 1);
+        assert_eq!(ack[0].revents, POLLERR);
+        posix::exit(0);
+    }
+    posix::close(write);
+    posix::close(ack_write);
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    let n = posix::poll_timeout(&mut poll, 2000);
+    assert_eq!(posix::dup2(read, ack_read), ack_read);
+    let (_, status) = posix::waitpid(pid, 0).expect("wait for poll acknowledgement");
+    posix::close(read);
+    posix::close(ack_read);
+    assert_eq!(n, 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(status, 0);
+}
+
+// Simulate a parent disappearing after the Fork reply, before it calls
+// SYS_THREAD_FORK or sends ForkAbort. No thread can close the extra writer.
+fn test_abandoned_fork() {
+    use corgos_abi::cap::CAP_POSIX_ENDPOINT;
+    use corgos_abi::ipc::IpcMsg;
+
+    let (read, write) = posix::pipe().expect("abandoned fork pipe");
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        let req = IpcMsg { tag: PosixOp::Fork as u64, ..IpcMsg::default() };
+        let reservation = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).unwrap();
+        assert!(reservation.words[0] as i64 > 0 && reservation.cap_count == 1);
+        posix::exit(0);
+    }
+    assert_eq!(posix::close(write), 0);
+    assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::close(read), 0);
+}
+
+fn test_controlling_pty() {
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid != 0 {
+        assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
+        return;
+    }
+
+    let (input, keyboard) = posix::pipe().unwrap();
+    let (display, output) = posix::pipe().unwrap();
+    assert_eq!(posix::dup2(input, 0), 0);
+    assert_eq!(posix::dup2(output, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), -ENOTTY);
+    assert_eq!(posix::pty_set_size(input, 80, 24), 0);
+    assert_eq!(posix::pty_set_size(output, 80, 24), 0);
+    assert_eq!(posix::dup2(keyboard, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), -ENOTTY); // same pipe
+    assert_eq!(posix::dup2(output, 1), 1);
+    assert_eq!(posix::set_controlling_pty(true), 0);
+    posix::close(input);
+    posix::close(output);
+
+    // Like a piped pager, reopen the controlling terminal after losing stdin.
+    let null = posix::open("/dev/null", O_RDONLY, 0);
+    assert_eq!(posix::dup2(null, 0), 0);
+    let reader = posix::open("/dev/tty", O_RDONLY | O_NONBLOCK, 0);
+    let writer = posix::open("/dev/tty", O_WRONLY, 0);
+    assert!(reader >= 0 && writer >= 0);
+    assert_eq!(posix::read(reader, &mut [0]), -(EAGAIN as isize));
+    for (src, dst, byte) in [(keyboard, reader, b'q'), (writer, display, b'x')] {
+        assert_eq!(posix::write(src, &[byte]), 1);
+        let mut poll = [PollFd { fd: dst, events: POLLIN, revents: 0 }];
+        assert_eq!(posix::poll(&mut poll), 1);
+        assert_eq!(poll[0].revents, POLLIN);
+        let mut buf = [0];
+        assert_eq!(posix::read(dst, &mut buf), 1);
+        assert_eq!(buf[0], byte);
+    }
+
+    while posix::dup(null) >= 0 {}
+    for mode in [O_RDONLY, O_WRONLY] {
+        assert_eq!(posix::open("/dev/tty", mode, 0), -EMFILE);
+    }
+    for fd in [reader, writer, 1] {
+        assert_eq!(posix::close(fd), 0);
+    }
+    assert_eq!(posix::write(keyboard, b"q"), -(EPIPE as isize));
+    let mut poll = [PollFd { fd: display, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::read(display, &mut [0]), 0);
+    posix::close(keyboard);
+    posix::close(display);
+    assert_eq!(posix::open("/dev/tty", O_RDONLY, 0), -ENODEV);
+    assert_eq!(posix::open("/dev/tty", O_WRONLY, 0), -ENODEV);
+    assert_eq!(posix::set_controlling_pty(false), 0);
+    for mode in [O_RDONLY, O_WRONLY] {
+        assert_eq!(posix::open("/dev/tty", mode, 0), -ENODEV);
+    }
+    posix::exit(0);
+}
+
+// Inspect just the ELF headers and notes, plus the instruction at the saved
+// syscall PC. A failed or skipped dump must never remove an older file.
+fn expect_child_core(signal: i32, operation: fn()) -> i64 {
+    use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD, PT_NOTE};
+    use corgos_elf_posix::coredump::{ET_CORE, NT_CORGOS_RVA, NT_PRPSINFO, NT_PRSTATUS, NT_SIGINFO, PF_X};
+
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        operation();
+        posix::exit(127);
+    }
+    assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, signal | 0x80)));
+    let path = alloc::format!("/var/cores/core.posixtest.{pid}");
+    let st = posix::lstat(&path).expect("missing child core");
+    assert!(st.st_size >= 4096);
+    assert_eq!((st.st_uid, st.st_gid, st.st_nlink), (0, 0, 1));
+    assert_eq!(st.st_mode, S_IFREG | 0o600);
+    let fd = posix::open(&path, O_RDONLY, 0);
+    assert!(fd >= 0);
+    let mut prefix = vec![0; 32768];
+    let n = posix::read(fd, &mut prefix);
+    assert!(n > 0);
+    let prefix = &prefix[..n as usize];
+    let x86 = cfg!(target_arch = "x86_64");
+    let elf = Elf64::parse(prefix, if x86 { EM_X86_64 } else { EM_AARCH64 }).unwrap();
+    assert_eq!(elf.header().e_type, ET_CORE);
+    let ph = elf.phdr(0).unwrap();
+    assert_eq!(ph.p_type, PT_NOTE);
+    let notes = elf.segment_bytes(&ph).unwrap();
+    let le32 = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let le64 = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let note = |kind| {
+        let mut rest = notes;
+        loop {
+            assert!(rest.len() >= 12, "missing core note {kind:#x}");
+            let start = 12 + (le32(rest, 0) as usize).next_multiple_of(4);
+            let end = start + le32(rest, 4) as usize;
+            if le32(rest, 8) == kind {
+                break &rest[start..end];
+            }
+            rest = &rest[end.next_multiple_of(4)..];
+        }
+    };
+    assert_eq!(le32(note(NT_PRPSINFO), 24), pid as u32);
+    assert_eq!(le32(note(NT_SIGINFO), 0), signal as u32);
+    let status = note(NT_PRSTATUS);
+    assert_eq!(le32(status, 0), signal as u32);
+    // elf_gregset_t starts at byte 112. RIP is register 16, AArch64 PC is 32.
+    let pc = le64(status, 112 + 8 * if x86 { 16 } else { 32 });
+    let desc = note(NT_CORGOS_RVA);
+    let word = |i: usize| le64(desc, i * 8);
+    assert_eq!((word(0), word(1), word(2)), (1, 1, pc));
+    assert_eq!(pc.checked_sub(word(4)), Some(word(3)), "bad core RVA");
+    assert!((word(5)..word(6)).contains(&pc));
+
+    if signal == SIGSYS {
+        let info = note(NT_SIGINFO);
+        let number = le64(status, 112 + 8 * if x86 { 15 } else { 8 });
+        assert_eq!(le64(info, 16), pc);
+        assert_eq!(le32(info, 24) as u64, number);
+        assert_eq!(le32(info, 28), if x86 { 0xc000003e } else { 0xc00000b7 });
+        // Only the prefix is resident. Locate the executable PT_LOAD and
+        // seek directly to the saved syscall (x86-64) or svc #0 (AArch64).
+        let insn: &[u8] = if x86 { &[0x0f, 0x05] } else { &[0x01, 0, 0, 0xd4] };
+        let offset = prefix[elf.header().e_phoff as usize..]
+            .chunks_exact(elf.header().e_phentsize as usize)
+            .take(elf.phdr_count())
+            .find_map(|ph| {
+                if le32(ph, 0) != PT_LOAD || le32(ph, 4) & PF_X == 0 {
+                    return None;
+                }
+                let delta = pc.checked_sub(le64(ph, 16))?;
+                if delta.checked_add(insn.len() as u64)? > le64(ph, 32) {
+                    return None;
+                }
+                le64(ph, 8).checked_add(delta)
+            })
+            .expect("missing syscall instruction in child core") as i64;
+        assert_eq!(posix::lseek(fd, offset, SEEK_SET), offset);
+        let mut bytes = [0; 4];
+        assert_eq!(posix::read(fd, &mut bytes[..insn.len()]), insn.len() as isize);
+        assert_eq!(&bytes[..insn.len()], insn);
+    }
+    assert_eq!(posix::close(fd), 0);
+    assert_eq!(posix::unlink(&path), 0);
+    st.st_size
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
     // Exercise the real debug syscall with a burst crossing at most one
     // normal budget boundary. The parent must retain its own allowance.
@@ -315,6 +538,9 @@ fn test_fork_pipe_poll_exec_waitpid() {
     assert_eq!(posix::waitpid(writer, 0).unwrap().1, 0);
 
     test_fd_failure_cleanup();
+    test_poll_implicit_close();
+    test_abandoned_fork();
+    test_controlling_pty();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();
     assert!(pid >= 0, "fork() failed: {pid}");
@@ -375,60 +601,11 @@ fn test_fork_pipe_poll_exec_waitpid() {
     assert!(log.contains("path=/exec-echo-link image=/bin/echo\n"));
     assert!(!log.contains("execve-elf-ok"));
 
-    // Verify abnormal process termination logging + ELF64 core dump generation on SIGSEGV.
-    let segv_pid = posix::fork();
-    assert!(segv_pid >= 0, "fork() for SIGSEGV core test failed");
-    if segv_pid == 0 {
+    let core_size = expect_child_core(SIGSEGV, || {
         let bad_ptr = core::hint::black_box(0x0000_0000_0000_1000usize as *const u64);
-        // SAFETY: Deliberate unmapped-page read in forked child to exercise kernel SIGSEGV
-        // fault notification, register capture, and ELF64 `ET_CORE` generation.
+        // SAFETY: Deliberate unmapped-page read in the isolated test child.
         let _ = core::hint::black_box(unsafe { core::ptr::read_volatile(bad_ptr) });
-        posix::exit(0);
-    }
-    let (wpid_s, wst_s) = posix::waitpid(segv_pid, 0).expect("waitpid segv");
-    assert_eq!(wpid_s, segv_pid as u32);
-    assert_eq!(
-        wst_s & 0x7F,
-        SIGSEGV,
-        "expected SIGSEGV termination status, got {wst_s:#x}"
-    );
-    assert_ne!(
-        wst_s & 0x80,
-        0,
-        "expected WCOREDUMP bit (0x80) set for SIGSEGV, got {wst_s:#x}"
-    );
-    let core_path = alloc::format!("/var/cores/core.posixtest.{segv_pid}");
-    let core_st = posix::stat(&core_path).expect("core dump file missing in /var/cores/");
-    assert!(
-        core_st.st_size >= 4096,
-        "expected ELF64 core dump >= 4096 B, got {}",
-        core_st.st_size
-    );
-    assert_eq!(core_st.st_uid, 0);
-    assert_eq!(core_st.st_mode & 0o7777, 0o600);
-    let cfd = posix::open(&core_path, O_RDONLY, 0);
-    assert!(cfd >= 0, "open core dump failed: {cfd}");
-    let mut ehdr = [0u8; 64];
-    assert_eq!(posix::read(cfd, &mut ehdr), 64);
-    let mut prefix = vec![0; 32768];
-    let n = posix::read(cfd, &mut prefix);
-    posix::close(cfd);
-    assert!(n > 0);
-    let prefix = &prefix[..n as usize];
-    let at = prefix.windows(8).position(|w| w == b"CORGOS\0\0").expect("missing core RVA note");
-    let desc = &prefix[at+8..at+88];
-    let word = |i: usize| u64::from_le_bytes(desc[i*8..i*8+8].try_into().unwrap());
-    assert_eq!(word(0), 1);
-    assert_eq!(word(1), 1);
-    assert_eq!(word(2), word(3) + word(4), "core PC != RVA + image base");
-    assert!((word(5)..word(6)).contains(&word(2)));
-    assert_eq!(&ehdr[0..4], &[0x7F, b'E', b'L', b'F'], "bad ELF magic in core");
-    assert_eq!(
-        u16::from_le_bytes([ehdr[16], ehdr[17]]),
-        corgos_elf_posix::coredump::ET_CORE,
-        "core dump e_type != ET_CORE"
-    );
-    let _ = posix::unlink(&core_path);
+    });
 
     // Verify `SIGKILL` delivery terminates child and is logged.
     let kpid = posix::fork();
@@ -446,7 +623,7 @@ fn test_fork_pipe_poll_exec_waitpid() {
 
     pprintln!(
         "[TEST 4/8 PASS] POSIX fork + pipe + poll + execve + waitpid + SIGSEGV ELF64 core dump ({} B) + SIGKILL",
-        core_st.st_size
+        core_size
     );
 }
 
@@ -483,14 +660,24 @@ fn test_ipc_reclamation() {
         posix::exit(0);
     }
 
+    let (read, write) = posix::pipe().expect("fork rollback pipe");
     let mut slots = alloc::vec::Vec::new();
     while let Ok(id) = sys::cap_derive(ep, CapRights::SEND, 0) {
         slots.push(id);
     }
     assert!(matches!(sys::ipc_recv(ep), Err(SysError::Revoked | SysError::OutOfMemory)));
+    // The full capability table cannot accept the child endpoint. The
+    // provisional fork must release its copy of the pipe writer.
+    let fork_result = posix::fork();
     for id in slots {
         sys::cap_delete(id).unwrap();
     }
+    assert_eq!(fork_result, -ENOMEM);
+    assert_eq!(posix::close(write), 0);
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(posix::close(read), 0);
     let (_, reply) = sys::ipc_recv(ep).unwrap();
     // A failed transfer after consuming the reply must still release the caller.
     let invalid = IpcMsg { cap_count: 1, ..empty };
@@ -500,6 +687,7 @@ fn test_ipc_reclamation() {
     assert_eq!(posix::waitpid(pid, 0), Ok((pid as u32, 0)));
     // A server exits with a request still in its endpoint, then another
     // call races an already-dead server. Neither may survive to the restart.
+    posix::discard_fork_scratch();
     let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
     if tid == 0 {
         let mut items = [corgos_abi::ipc::EventWaitItem { cap: ep, ..Default::default() }];
@@ -519,6 +707,7 @@ fn test_ipc_reclamation() {
     // An accepted request can block on another daemon. Interrupt on the
     // dependency's badge and reject the eventual reply without losing events.
     let proceed = sys::cap_create(CapKind::Notification, 0, 0, 0).unwrap();
+    posix::discard_fork_scratch();
     let (tid, server) = sys::thread_fork_with_aspace(0, 0, 0).unwrap();
     if tid == 0 {
         let (_, reply) = sys::ipc_recv(ep).unwrap();
@@ -587,6 +776,33 @@ fn probe_layout(init_sp: u64, stage: u8) -> ! {
     posix::exit(127);
 }
 
+fn test_va_reuse() {
+    // The first-fit allocator should return the same scratch window even
+    // after enough iterations to cross several page tables without reuse.
+    posix::discard_fork_scratch();
+    let anchor = libcorgo::heap::reserve_va_range(256 * 1024);
+    libcorgo::heap::release_va_range(anchor, 256 * 1024);
+    for _ in 0..24 {
+        posix::stat("/bin/sh").expect("scratch IPC");
+        posix::discard_fork_scratch();
+        let probe = libcorgo::heap::reserve_va_range(256 * 1024);
+        assert_eq!(probe, anchor);
+        libcorgo::heap::release_va_range(probe, 256 * 1024);
+    }
+    let rw = VmPerms::READ | VmPerms::WRITE;
+    let original = posix::mmap_anon(2, rw).unwrap();
+    assert_eq!(posix::munmap(original, 2), 0);
+    assert_eq!(posix::munmap(original, 2), 0);
+    assert_eq!(posix::mmap_anon(usize::MAX, rw), Err(-ENOMEM));
+    assert!(posix::mmap_anon(2, rw | VmPerms::EXEC).is_err());
+    let first = posix::mmap_anon(2, rw).unwrap();
+    assert_eq!(first, original);
+    let second = posix::mmap_anon(2, rw).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(posix::munmap(second, 2), 0);
+    assert_eq!(posix::munmap(first, 2), 0);
+}
+
 fn test_mmap_and_wx_enforcement(init_sp: u64) {
     use corgos_abi::vm::{align_up, PAGE_SIZE, STACK_STRIDE, USER_STACK_PAGES};
 
@@ -594,6 +810,7 @@ fn test_mmap_and_wx_enforcement(init_sp: u64) {
     assert_eq!(fixed, 0, "exec ASLR failed (text=1, stack=2, heap=4, mmap=8)");
     pprintln!("[ASLR] Text, stack, heap and mmap varied across repeated exec");
     test_ipc_reclamation();
+    test_va_reuse();
     let va = posix::mmap_anon(2, VmPerms::READ | VmPerms::WRITE).expect("mmap RW");
     // SAFETY: `mmap_anon(2, READ | WRITE)` just mapped 2 page-aligned RW pages at `va` owned by this test.
     unsafe {
@@ -777,29 +994,20 @@ fn test_mmap_and_wx_enforcement(init_sp: u64) {
     let _ = sys::cap_delete(badged);
     let _ = sys::cap_delete(spoof_ep);
 
-    // 3. Least-privilege clock & jail control: an unprivileged process without `ClockControl`
-    //    or `JailControl` should not be able to step the clock or modify jail rlimits.
-    let clk_tamper = sys::clock_step(
-        CAP_SELF_ASPACE,
-        1_000_000_000,
-        0,
-        corgos_abi::time::ClockSource::Manual,
-        0,
-        0,
-    );
-    assert!(
-        clk_tamper.is_err(),
-        "Unprivileged SYS_CLOCK_SET without ClockControl cap MUST fail!"
-    );
-    let jail_tamper = sys::jail_set_config(
-        CAP_SELF_ASPACE,
-        1,
-        &corgos_abi::jail::JailKernelConfig::default(),
-    );
-    assert!(
-        jail_tamper.is_err(),
-        "Unprivileged SYS_JAIL_CONFIG without JailControl cap MUST fail!"
-    );
+    // Native applications cannot call daemon-only operations, even as root.
+    expect_child_core(SIGSYS, || {
+        let _ = sys::clock_step(
+            CAP_SELF_ASPACE, 1_000_000_000, 0, corgos_abi::time::ClockSource::Manual, 0, 0,
+        );
+    });
+    expect_child_core(SIGSYS, || {
+        let _ = sys::jail_set_config(CAP_SELF_ASPACE, 1, &corgos_abi::jail::JailKernelConfig::default());
+    });
+    expect_child_core(SIGSYS, || {
+        let role = corgos_abi::daemon::DaemonId::Posix as u64 + 1;
+        let _ = sys::cap_create(corgos_abi::cap::CapKind::AddressSpace, role, 0, 0);
+    });
+    pprintln!("[SIGSYS] Daemon-only syscalls stopped with private cores and exact instruction PCs");
 
     pprintln!("[TEST 5/8 PASS] POSIX mmap/munmap + W^X + stack guards + RO copy_to_user + badge immutability verified");
 }

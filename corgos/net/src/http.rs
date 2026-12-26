@@ -64,6 +64,9 @@ pub trait HttpConnector {
 
 /// Parse an `http://` or `https://` URL into `(https, host, port, path_and_query)`.
 pub fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
+    if url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(HttpError::InvalidUrl);
+    }
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -88,7 +91,7 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
         }
         None => (authority, default_port),
     };
-    if host.is_empty() {
+    if host.is_empty() || port == 0 || host.contains('@') {
         return Err(HttpError::InvalidUrl);
     }
     Ok(ParsedUrl {
@@ -125,7 +128,7 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, HttpErro
 
 /// `no_std` wrapper driving a `rustls::client::UnbufferedClientConnection` over an [`HttpStream`].
 /// Reuses fixed-capacity buffers across reads to avoid per-record heap churn during multi-GiB transfers.
-struct TlsHttpStream<S: HttpStream> {
+pub struct TlsHttpStream<S: HttpStream> {
     inner: S,
     tls: UnbufferedClientConnection,
     net_in: Vec<u8>,
@@ -133,14 +136,32 @@ struct TlsHttpStream<S: HttpStream> {
     net_out: Vec<u8>,
     plain_in: Vec<u8>,
     plain_pos: usize,
-    plain_out: Vec<u8>,
-    plain_out_pos: usize,
     out_scratch: Vec<u8>,
     net_tmp: Vec<u8>,
     closed: bool,
 }
 
 impl<S: HttpStream> TlsHttpStream<S> {
+    /// Implicit TLS for line protocols. Require an authenticated server and
+    /// complete the handshake before the caller can send credentials.
+    pub fn connect_strict(
+        inner: S,
+        host: &str,
+        unix_secs: u64,
+        store: &TrustStore,
+    ) -> Result<Self, HttpError> {
+        Self::connect_with_options(inner, host, unix_secs, Some(store), TlsVerifyMode::Strict)
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Poll users must also drain data already read off the transport.
+    pub fn has_buffered_data(&self) -> bool {
+        self.plain_pos < self.plain_in.len() || self.net_in_pos < self.net_in.len()
+    }
+
     fn connect_with_options(
         inner: S,
         host: &str,
@@ -171,13 +192,14 @@ impl<S: HttpStream> TlsHttpStream<S> {
             net_out: Vec::with_capacity(65536),
             plain_in: Vec::with_capacity(65536),
             plain_pos: 0,
-            plain_out: Vec::with_capacity(65536),
-            plain_out_pos: 0,
             out_scratch: vec![0u8; 20480],
             net_tmp: vec![0u8; 65536],
             closed: false,
         };
-        s.drive(true)?;
+        s.drive(true, &[])?;
+        if s.closed {
+            return Err(HttpError::TlsError(String::from("peer closed during handshake")));
+        }
         Ok(s)
     }
 
@@ -197,9 +219,11 @@ impl<S: HttpStream> TlsHttpStream<S> {
         }
     }
 
-    fn drive(&mut self, handshake_only: bool) -> Result<(), HttpError> {
+    // Borrow outgoing plaintext only for this synchronous write. In particular
+    // passwords and bearer tokens never enter a reusable staging allocation.
+    fn drive(&mut self, handshake_only: bool, mut pending: &[u8]) -> Result<(), HttpError> {
         loop {
-            let UnbufferedStatus { discard, state } =
+            let UnbufferedStatus { mut discard, state } =
                 self.tls.process_tls_records(&mut self.net_in[self.net_in_pos..]);
             let mut need_read = false;
             let mut done_step = false;
@@ -216,23 +240,7 @@ impl<S: HttpStream> TlsHttpStream<S> {
                     }
                     Err(e) => return Err(HttpError::TlsError(format!("{e:?}"))),
                 },
-                ConnectionState::TransmitTlsData(mut st) => {
-                    if self.plain_out_pos < self.plain_out.len() {
-                        if let Some(mut enc) = st.may_encrypt_app_data() {
-                            let avail = self.plain_out.len() - self.plain_out_pos;
-                            let take = avail.min(16384);
-                            let slice = &self.plain_out[self.plain_out_pos..self.plain_out_pos + take];
-                            let n = enc
-                                .encrypt(slice, &mut self.out_scratch)
-                                .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
-                            self.plain_out_pos += take;
-                            if self.plain_out_pos >= self.plain_out.len() {
-                                self.plain_out.clear();
-                                self.plain_out_pos = 0;
-                            }
-                            self.net_out.extend_from_slice(&self.out_scratch[..n]);
-                        }
-                    }
+                ConnectionState::TransmitTlsData(st) => {
                     if !self.net_out.is_empty() {
                         self.inner.write_all(&self.net_out)?;
                         self.net_out.clear();
@@ -245,31 +253,20 @@ impl<S: HttpStream> TlsHttpStream<S> {
                 ConnectionState::WriteTraffic(mut wt) => {
                     if handshake_only {
                         done_step = true;
-                    } else if self.plain_out_pos < self.plain_out.len() {
-                        // Batch up to 4 TLS records (~64 KiB) per underlying TCP write call.
+                    } else if !pending.is_empty() {
+                        // Batch up to four TLS records per underlying write.
                         self.net_out.clear();
-                        while self.plain_out_pos < self.plain_out.len()
-                            && self.net_out.len() < 65536
-                        {
-                            let avail = self.plain_out.len() - self.plain_out_pos;
-                            let take = avail.min(16384);
-                            let slice =
-                                &self.plain_out[self.plain_out_pos..self.plain_out_pos + take];
+                        while !pending.is_empty() && self.net_out.len() < 65536 {
+                            let (record, rest) = pending.split_at(pending.len().min(16384));
                             let n = wt
-                                .encrypt(slice, &mut self.out_scratch)
+                                .encrypt(record, &mut self.out_scratch)
                                 .map_err(|e| HttpError::TlsError(format!("{e:?}")))?;
                             self.net_out.extend_from_slice(&self.out_scratch[..n]);
-                            self.plain_out_pos += take;
+                            pending = rest;
                         }
-                        if !self.net_out.is_empty() {
-                            self.inner.write_all(&self.net_out)?;
-                            self.net_out.clear();
-                        }
-                        if self.plain_out_pos >= self.plain_out.len() {
-                            self.plain_out.clear();
-                            self.plain_out_pos = 0;
-                            done_step = true;
-                        }
+                        self.inner.write_all(&self.net_out)?;
+                        self.net_out.clear();
+                        done_step = pending.is_empty();
                     } else if self.plain_pos < self.plain_in.len() {
                         done_step = true;
                     } else {
@@ -283,13 +280,14 @@ impl<S: HttpStream> TlsHttpStream<S> {
                     }
                     while let Some(rec) = rt.next_record() {
                         let r = rec.map_err(|e| HttpError::TlsError(format!("{e}")))?;
+                        discard += r.discard;
                         self.plain_in.extend_from_slice(r.payload);
                     }
-                    if !handshake_only && self.plain_pos < self.plain_in.len() {
+                    if !handshake_only && pending.is_empty() && self.plain_pos < self.plain_in.len() {
                         done_step = true;
                     }
                 }
-                ConnectionState::Closed => {
+                ConnectionState::PeerClosed | ConnectionState::Closed => {
                     self.closed = true;
                     done_step = true;
                 }
@@ -325,10 +323,13 @@ impl<S: HttpStream> TlsHttpStream<S> {
 
 impl<S: HttpStream> HttpStream for TlsHttpStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         while self.plain_pos >= self.plain_in.len() && !self.closed {
             self.plain_in.clear();
             self.plain_pos = 0;
-            self.drive(false)?;
+            self.drive(false, &[])?;
         }
         let avail = self.plain_in.len().saturating_sub(self.plain_pos);
         let n = buf.len().min(avail);
@@ -344,12 +345,18 @@ impl<S: HttpStream> HttpStream for TlsHttpStream<S> {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        self.plain_out.extend_from_slice(buf);
-        while self.plain_out_pos < self.plain_out.len() {
-            if self.closed {
-                return Err(HttpError::IoError);
-            }
-            self.drive(false)?;
+        if self.closed {
+            return Err(HttpError::IoError);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.drive(false, buf) {
+            self.closed = true;
+            return Err(e);
+        }
+        if self.closed {
+            return Err(HttpError::IoError);
         }
         Ok(())
     }
@@ -455,8 +462,15 @@ where
     loop {
         // Ensure we have the chunk-size line ending in `\r\n`.
         let crlf = loop {
+            const MAX_CHUNK_LINE: usize = 8192;
             if let Some(pos) = leftover.windows(2).position(|w| w == b"\r\n") {
+                if pos > MAX_CHUNK_LINE {
+                    return Err(HttpError::BadResponse);
+                }
                 break pos;
+            }
+            if leftover.len() > MAX_CHUNK_LINE + 1 {
+                return Err(HttpError::BadResponse);
             }
             let n = stream.read(&mut tmp)?;
             if n == 0 {
@@ -613,7 +627,8 @@ where
 }
 
 /// Streaming HTTP/HTTPS `GET` with optional custom [`TrustStore`], explicit [`TlsVerifyMode`],
-/// extra request headers, and byte-range resume.
+/// extra request headers, and byte-range resume. Redirects cannot downgrade
+/// HTTPS or send caller-supplied headers to a different origin.
 #[allow(clippy::too_many_arguments)]
 pub fn http_get_stream_with_options<C, H, F>(
     connector: &mut C,
@@ -631,6 +646,14 @@ where
     H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
     F: FnMut(&[u8]) -> Result<(), HttpError>,
 {
+    for &(key, value) in extra_headers {
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(HttpError::BadResponse);
+        }
+    }
     let mut current_url = String::from(initial_url);
 
     for _hop in 0..=MAX_REDIRECTS {
@@ -661,11 +684,23 @@ where
         if resume_offset > 0 {
             req.push_str(&format!("Range: bytes={resume_offset}-\r\n"));
         }
+        // Reserve before appending any credentials to avoid intermediate
+        // allocations containing their values, and clear on failed sends too.
+        const END: &str = "Connection: close\r\n\r\n";
+        let extra: usize = extra_headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+        req.reserve(extra + END.len());
         for &(k, v) in extra_headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
         }
-        req.push_str("Connection: close\r\n\r\n");
-        stream.write_all(req.as_bytes())?;
+        req.push_str(END);
+        let mut bytes = req.into_bytes();
+        let result = stream.write_all(&bytes);
+        bytes.fill(0);
+        core::hint::black_box(&bytes);
+        result?;
 
         // Read until end of HTTP response headers (`\r\n\r\n`).
         let mut hdr_buf = Vec::with_capacity(4096);
@@ -690,6 +725,15 @@ where
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
             let loc = headers.location.ok_or(HttpError::BadResponse)?;
             current_url = resolve_redirect(&parsed, &loc)?;
+            let next = parse_url(&current_url)?;
+            if (parsed.https && !next.https)
+                || (!extra_headers.is_empty()
+                    && (parsed.https != next.https
+                        || parsed.port != next.port
+                        || !parsed.host.eq_ignore_ascii_case(&next.host)))
+            {
+                return Err(HttpError::InvalidUrl);
+            }
             continue;
         }
         let resumed = if resume_offset > 0 && headers.status == 206 {

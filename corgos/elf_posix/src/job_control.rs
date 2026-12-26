@@ -11,6 +11,51 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::posix::{signal_name, wifcontinued, wifstopped, wstopsig};
 
+/// Session and terminal facts supplied by posixd, never by the calling program.
+#[derive(Clone, Copy)]
+pub struct ConsoleJob {
+    pub parent: u32,
+    pub foreground: u32,
+    pub session: u32,
+    pub controlling_tty: Option<u8>,
+    pub stdin: Option<u8>,
+    pub running: bool,
+    pub jailed: bool,
+    pub root: bool,
+}
+
+/// Follow the active login's foreground choices, checking both ends of
+/// each parent-child edge. A background subshell cannot promote itself.
+/// A user login may run an authorized command through sudo.
+pub fn foreground_console_job(
+    leader: u32,
+    tty: u8,
+    requester: u32,
+    limit: usize,
+    mut lookup: impl FnMut(u32) -> Option<ConsoleJob>,
+) -> bool {
+    if leader == 0 || requester == 0 {
+        return false;
+    }
+    let mut current = leader;
+    let mut parent = None;
+    for _ in 0..limit {
+        let Some(job) = lookup(current) else { return false };
+        if !job.running || job.jailed || job.session != leader
+            || job.controlling_tty != Some(tty) || job.stdin != Some(tty)
+            || parent.is_some_and(|pid| job.parent != pid)
+        {
+            return false;
+        }
+        if job.foreground == 0 {
+            return current == requester && job.root;
+        }
+        parent = Some(current);
+        current = job.foreground;
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Running,

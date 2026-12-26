@@ -7,6 +7,7 @@
 pub mod render;
 pub mod theme;
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -54,6 +55,7 @@ pub const THEME_PILL_X: i32 = 404;
 pub const THEME_PILL_W: i32 = 58;
 pub const AUDIO_PILL_X: i32 = 466;
 pub const AUDIO_PILL_W: i32 = 102;
+const TELEMETRY_LEFT: i32 = AUDIO_PILL_X + AUDIO_PILL_W + 6;
 
 pub const TASKBAR_PILLS: &[(WindowKind, &str, i32, i32)] = &[
     (WindowKind::FileExplorer, "Files", 100, 54),
@@ -81,6 +83,7 @@ pub enum StartItemKind {
     OpenSysMon,
     OpenBark,
     OpenDevices,
+    OpenCalendar,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -129,6 +132,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         badge: "DEV",
     },
     StartMenuItem {
+        kind: StartItemKind::OpenCalendar,
+        label: "Calendar",
+        badge: "CAL",
+    },
+    StartMenuItem {
         kind: StartItemKind::CycleTheme,
         label: "Next Color Theme",
         badge: "THM",
@@ -173,6 +181,8 @@ pub enum WindowKind {
     SystemMonitor,
     BarkPlayer,
     Devices,
+    Calendar,
+    Picture,
 }
 
 impl WindowKind {
@@ -185,6 +195,8 @@ impl WindowKind {
             Self::SystemMonitor => (240, 160),
             Self::BarkPlayer => (320, 240),
             Self::Devices => (300, 200),
+            Self::Calendar => (300, 278),
+            Self::Picture => (200, 160),
         }
     }
 }
@@ -292,8 +304,8 @@ pub struct HotplugToast {
 
 #[derive(Debug, Clone, Default)]
 pub struct DesktopMetrics {
-    pub utc_time: String,
-    pub utc_date: String,
+    pub clock_time: String,
+    pub clock_date: String,
     pub cpu_pct: u8,
     pub cpu_history: Vec<u8>,
     pub per_cpu: Vec<u8>,
@@ -329,6 +341,12 @@ pub struct DesktopMetrics {
 }
 
 impl DesktopMetrics {
+    pub fn set_clock(&mut self, unix_sec: i64, unix_nsec: u32, offset: i32, abbr: &str) {
+        let c = corgos_abi::tz::local_civil_time(unix_sec, unix_nsec, offset);
+        self.clock_date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
+        self.clock_time = format!("{:02}:{:02}:{:02} {abbr}", c.hour, c.minute, c.second);
+    }
+
     pub fn push_history(&mut self, cpu: u8, io_pct: u8, net_pct: u8) {
         push_ring_u8(&mut self.cpu_history, cpu.min(100), 32);
         push_ring_u8(&mut self.io_history, io_pct.min(100), 32);
@@ -370,6 +388,7 @@ impl ClipboardView {
 pub enum DesktopAction {
     ListDir(String),
     OpenFile(String),
+    OpenPicture(String),
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),
@@ -554,6 +573,9 @@ pub struct DesktopShell {
     pub start_hover: usize,
     pub explorer: ExplorerState,
     pub textpad: TextPadState,
+    pub picture: Option<crate::picture::Picture>,
+    pub picture_name: String,
+    calendar_offset: i32,
     pub terminal: TerminalState,
     pub bark: BarkUiState,
     pub metrics: DesktopMetrics,
@@ -573,7 +595,55 @@ pub const fn window_shadow_rect(r: Rect) -> Rect {
     Rect::new(r.x, r.y, r.w + 6, r.h + 6)
 }
 
+fn calendar_rect(w: i32, h: i32, pad: i32) -> Rect {
+    Rect::new(w - pad - 344, TOP_BAR_H + pad, 344, h.min(334))
+}
+
+fn picture_rect(w: i32, h: i32, pad: i32) -> Rect {
+    Rect::new(pad, TOP_BAR_H + pad, (w - 2 * pad).min(880), h.min(650))
+}
+
 impl DesktopShell {
+    fn clock_pill(&self) -> (Cow<'_, str>, Rect) {
+        let time = self.metrics.clock_time.as_str();
+        let right = self.width - 8;
+        let pill_width = |s: &str| s.len() as i32 * 8 + 14;
+        let text = if self.width >= 1500 {
+            Cow::Owned(format!("{} {time}", self.metrics.clock_date))
+        } else if right - pill_width(time) < TELEMETRY_LEFT {
+            Cow::Borrowed(time.get(..5).unwrap_or("--:--"))
+        } else {
+            Cow::Borrowed(time)
+        };
+        let width = pill_width(&text);
+        (text, Rect::new(right - width, 5, width, 24))
+    }
+
+    pub fn calendar_date(&self) -> Option<(i32, u8, u8)> {
+        let mut parts = self.metrics.clock_date.split('-');
+        let year = parts.next()?.parse::<i32>().ok()?;
+        let month = parts.next()?.parse::<i32>().ok()?;
+        let day = parts.next()?.parse::<u8>().ok()?;
+        if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+            return None;
+        }
+        let index = (year - 1) * 12 + month - 1 + self.calendar_offset;
+        if !(0..9999 * 12).contains(&index) {
+            return None;
+        }
+        let today = if self.calendar_offset == 0 { day } else { 0 };
+        Some((index / 12 + 1, (index % 12 + 1) as u8, today))
+    }
+
+    fn change_month(&mut self, delta: i32) {
+        let old = self.calendar_offset;
+        self.calendar_offset = if delta == 0 { 0 } else { old + delta };
+        if self.calendar_date().is_none() {
+            self.calendar_offset = old;
+        }
+        self.mark_window_dirty(WindowKind::Calendar);
+    }
+
     pub fn new(width: i32, height: i32) -> Self {
         let w = width.max(640);
         let h = height.max(360);
@@ -592,6 +662,18 @@ impl DesktopShell {
         let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Calendar,
+                title: String::from("Calendar"),
+                rect: calendar_rect(w, avail_h, pad),
+                open: false,
+            },
+            WindowFrame {
+                kind: WindowKind::Picture,
+                title: String::from("Picture Viewer"),
+                rect: picture_rect(w, avail_h, pad),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::Devices,
                 title: String::from("Connected Devices"),
@@ -656,8 +738,8 @@ impl DesktopShell {
         ];
 
         let mut metrics = DesktopMetrics {
-            utc_time: String::from("--:--:--"),
-            utc_date: String::from("----/--/--"),
+            clock_time: String::from("--:--:--"),
+            clock_date: String::from("----/--/--"),
             blk_label: String::from("blk0"),
             net_iface: String::from("net0"),
             net_ip: String::from("offline"),
@@ -680,6 +762,9 @@ impl DesktopShell {
             start_hover: 0,
             explorer: ExplorerState::new(),
             textpad: TextPadState::new(),
+            picture: None,
+            picture_name: String::new(),
+            calendar_offset: 0,
             terminal: TerminalState::new(),
             bark: BarkUiState::new(),
             metrics,
@@ -759,10 +844,10 @@ impl DesktopShell {
         }
     }
 
-    /// Mark only the top telemetry strip (and System Monitor / Devices windows if visible) dirty.
+    /// Refresh the top bar and visible windows that display live telemetry or the date.
     pub fn mark_telemetry_dirty(&mut self) {
         self.mark_top_bar_dirty();
-        for kind in [WindowKind::SystemMonitor, WindowKind::Devices] {
+        for kind in [WindowKind::SystemMonitor, WindowKind::Devices, WindowKind::Calendar] {
             if let Some(r) = self
                 .windows
                 .iter()
@@ -834,6 +919,8 @@ impl DesktopShell {
 
         for win in &mut self.windows {
             win.rect = match win.kind {
+                WindowKind::Calendar => calendar_rect(w, avail_h, pad),
+                WindowKind::Picture => picture_rect(w, avail_h, pad),
                 WindowKind::Devices => Rect::new(
                     (w - dev_w - pad).max(pad),
                     TOP_BAR_H + pad + 24,
@@ -973,6 +1060,9 @@ impl DesktopShell {
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Picture {
+            self.picture = None;
+        }
         let mut closed_r = Rect::default();
         if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
             w.open = false;
@@ -1194,6 +1284,11 @@ impl DesktopShell {
                 self.start_menu_open = false;
                 self.mark_start_menu_dirty();
             }
+            if self.clock_pill().1.contains(x, y) {
+                self.calendar_offset = 0;
+                self.focus_or_open(WindowKind::Calendar);
+                return;
+            }
             for &(kind, _, px, pw) in TASKBAR_PILLS {
                 if x >= px && x < px + pw {
                     self.focus_or_open(kind);
@@ -1286,7 +1381,13 @@ impl DesktopShell {
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
-            WindowKind::SystemMonitor | WindowKind::Devices => {}
+            WindowKind::Calendar => {
+                let dy = y - rect.y - TITLE_BAR_H;
+                if (6..34).contains(&dy) {
+                    self.change_month(if x < rect.x + 42 { -1 } else if x >= rect.x2() - 42 { 1 } else { 0 });
+                }
+            }
+            WindowKind::SystemMonitor | WindowKind::Devices | WindowKind::Picture => {}
         }
     }
 
@@ -1591,6 +1692,14 @@ impl DesktopShell {
         }
 
         match self.focused_window() {
+            Some(WindowKind::Calendar) => match ev.code {
+                KEY_LEFT | KEY_PGUP => self.change_month(-1),
+                KEY_RIGHT | KEY_PGDN => self.change_month(1),
+                KEY_HOME => self.change_month(0),
+                KEY_ESC => self.close_window(WindowKind::Calendar),
+                _ => {}
+            },
+            Some(WindowKind::Picture) if ev.code == KEY_ESC => self.close_window(WindowKind::Picture),
             Some(WindowKind::FileExplorer) => self.key_explorer(ev, actions),
             Some(WindowKind::TextPad) => self.key_textpad(ev, actions),
             Some(WindowKind::Terminal) => self.key_terminal(ev, actions),
@@ -1962,6 +2071,10 @@ impl DesktopShell {
         let path = join_path(&self.explorer.cwd, &entry.name);
         if entry.is_dir {
             actions.push(DesktopAction::ListDir(path));
+        } else if entry.name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["png", "jpg", "jpeg"].iter().any(|s| ext.eq_ignore_ascii_case(s))
+        }) {
+            actions.push(DesktopAction::OpenPicture(path));
         } else if entry.name.to_ascii_lowercase().ends_with(".mp3") {
             self.focus_or_open(WindowKind::BarkPlayer);
             actions.push(DesktopAction::BarkPlayPath(path));
@@ -1999,6 +2112,7 @@ impl DesktopShell {
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
+            StartItemKind::OpenCalendar => self.focus_or_open(WindowKind::Calendar),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();
                 self.explorer.status_msg = format!("Theme: {}", next.label());
@@ -2058,6 +2172,114 @@ mod tests {
     use super::*;
     use crate::blit::Canvas;
     use corgos_abi::input::KEY_MOD_CTRL;
+
+    #[test]
+    fn clock_and_calendar_follow_zone_changes_across_midnight() {
+        use corgos_abi::time::civil_to_unix_secs;
+        use corgos_abi::tz::resolve_timezone;
+
+        let now = civil_to_unix_secs(2026, 1, 1, 1, 15, 0).unwrap();
+        for width in [1280, 1920] {
+            let mut sh = DesktopShell::new(width, 720);
+            sh.metrics.set_clock(now, 0, 0, "UTC");
+            assert_eq!(sh.calendar_date(), Some((2026, 1, 1)));
+            let tz = resolve_timezone("America/Los_Angeles", now).unwrap();
+            sh.metrics.set_clock(now, 0, tz.offset_secs, tz.abbr);
+            assert_eq!(sh.calendar_date(), Some((2025, 12, 31)));
+            let (text, pill) = sh.clock_pill();
+            let expected = if width >= 1500 { "2025-12-31 17:15:00 PST" } else { "17:15:00 PST" };
+            assert_eq!(text, expected);
+            assert_eq!(pill.x, width - 8 - (expected.len() as i32 * 8 + 14));
+            sh.handle_left_click(pill.x, 14, 100, &mut Vec::new());
+            assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        }
+    }
+
+    #[test]
+    fn narrow_top_bar_keeps_volume_visible_and_clickable() {
+        let mut reference = Vec::new();
+        for width in [1280, 640, 699, 700, 800, 896] {
+            let mut sh = DesktopShell::new(width, 360);
+            sh.metrics.clock_time = String::from("12:34:56 CEST");
+            sh.metrics.gpu_badge = String::from("GOP 1280x720");
+            sh.metrics.battery_present = true;
+            sh.clipboard.mime = CLIP_MIME_TEXT;
+            sh.clipboard.data.push(b'x');
+
+            let (text, clock) = sh.clock_pill();
+            assert_eq!(text, if width < 700 { "12:34" } else { "12:34:56 CEST" });
+            let end = AUDIO_PILL_X + AUDIO_PILL_W;
+            assert!(clock.x >= end + 6);
+            let mut pixels = vec![0; width as usize * 360];
+            render::render_desktop(&sh, &mut Canvas::new(&mut pixels, width as usize, 360));
+            let mut audio = Vec::new();
+            for row in pixels.chunks_exact(width as usize).take(TOP_BAR_H as usize) {
+                audio.extend_from_slice(&row[AUDIO_PILL_X as usize..end as usize]);
+            }
+            if reference.is_empty() {
+                reference = audio;
+            } else {
+                assert!(audio == reference, "volume control obscured at width {width}");
+            }
+
+            let mut actions = Vec::new();
+            sh.handle_left_click(end - 8, 14, 0, &mut actions);
+            assert_eq!(actions, [DesktopAction::AudioVolumeDelta(5)]);
+            sh.handle_left_click(clock.x, 14, 10, &mut actions);
+            assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        }
+    }
+
+    #[test]
+    fn clock_recomputes_dst_and_handles_half_hour_offsets() {
+        use corgos_abi::time::civil_to_unix_secs;
+        use corgos_abi::tz::resolve_timezone;
+
+        let mut sh = DesktopShell::new(1280, 720);
+        let spring = civil_to_unix_secs(2026, 3, 8, 10, 0, 0).unwrap();
+        for (now, name, time) in [
+            (spring - 1, "America/Los_Angeles", "01:59:59 PST"),
+            (spring, "America/Los_Angeles", "03:00:00 PDT"),
+            (spring, "Asia/Kolkata", "15:30:00 IST"),
+        ] {
+            let tz = resolve_timezone(name, now).unwrap();
+            sh.metrics.set_clock(now, 0, tz.offset_secs, tz.abbr);
+            assert_eq!(sh.clock_pill().0, time);
+            assert_eq!(sh.calendar_date(), Some((2026, 3, 8)));
+        }
+    }
+
+    #[test]
+    fn calendar_clock_keyboard_and_year_boundaries() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.metrics.clock_date = String::from("2024-12-31");
+        sh.handle_input(InputEvent::mouse_move(1250, 14, MOUSE_BTN_LEFT), 100);
+        assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.handle_input(InputEvent::mouse_move(1250, 14, 0), 120);
+        let rect = sh.windows.last().unwrap().rect;
+        let x = (rect.x2() - 20) as i16;
+        let y = (rect.y + TITLE_BAR_H + 18) as i16;
+        sh.handle_input(InputEvent::mouse_move(x, y, MOUSE_BTN_LEFT), 140);
+        assert_eq!(sh.calendar_date(), Some((2025, 1, 0)));
+        sh.handle_input(InputEvent::mouse_move(x, y, 0), 160);
+        sh.handle_input(InputEvent::key(KEY_LEFT, 0, 0, true), 180);
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.handle_input(InputEvent::key(KEY_RIGHT, 0, 0, true), 200);
+        sh.handle_input(InputEvent::key(KEY_HOME, 0, 0, true), 220);
+        assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
+        sh.metrics.clock_date = String::from("0001-01-01");
+        sh.change_month(-1);
+        assert_eq!(sh.calendar_date(), Some((1, 1, 1)));
+        sh.metrics.clock_date = String::from("9999-12-31");
+        sh.change_month(1);
+        assert_eq!(sh.calendar_date(), Some((9999, 12, 31)));
+        sh.metrics.clock_date = String::from("UPTIME");
+        sh.change_month(1);
+        assert_eq!(sh.calendar_date(), None);
+        sh.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 240);
+        assert_ne!(sh.focused_window(), Some(WindowKind::Calendar));
+    }
 
     #[test]
     fn test_desktop_explorer_copy_paste_and_start_menu() {
@@ -2179,7 +2401,7 @@ mod tests {
 
         // 1 Hz telemetry update -> dirty only top bar + SysMon.
         sh.metrics.cpu_pct = 62;
-        sh.metrics.utc_time = String::from("12:34:56");
+        sh.metrics.clock_time = String::from("12:34:56");
         sh.mark_telemetry_dirty();
         let tel_dirty = sh.take_dirty();
         {
@@ -2205,8 +2427,8 @@ mod tests {
         for &thm in ALL_THEMES {
             let mut sh = DesktopShell::new(w as i32, h as i32);
             sh.set_theme(thm);
-            sh.metrics.utc_time = String::from("23:15:00");
-            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.clock_time = String::from("23:15:00");
+            sh.metrics.clock_date = String::from("2026-12-24");
             sh.metrics.cpu_pct = 24;
             sh.metrics.cpus_online = 4;
             sh.metrics.mem_used_mib = 512;
@@ -2274,8 +2496,8 @@ mod tests {
             sh.clipboard.mime = CLIP_MIME_FILE_COPY;
             sh.clipboard.data = b"/etc/hosts".to_vec();
             sh.start_menu_open = tag == "xps9370_1080p";
-            sh.metrics.utc_time = String::from("22:45:10");
-            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.clock_time = String::from("22:45:10");
+            sh.metrics.clock_date = String::from("2026-12-24");
             sh.metrics.cpu_pct = 27;
             sh.metrics.cpus_online = if w == 1920 { 8 } else { 4 };
             sh.metrics.mem_used_mib = 412;

@@ -95,8 +95,8 @@ pub enum FdKind {
     VirtualFile { content: Vec<u8>, offset: usize },
     /// Handle into `PosixState::open_files` (shared across `fork`/`dup`/`dup2` per POSIX).
     VfsFile(u32),
-    PipeRead(u32),
-    PipeWrite(u32),
+    PipeRead(u64),
+    PipeWrite(u64),
     Socket(u32),
 }
 
@@ -212,7 +212,7 @@ pub struct PendingWaitPid {
 pub enum DeferredIo {
     SerialRead { pid: u32, tty: u8, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetAccept { pid: u32, sid: u32, reply_cap: CapId },
-    NetConnect { pid: u32, sid: u32, reply_cap: CapId },
+    NetConnect { pid: u32, sid: u32, reply_cap: CapId, deadline_ns: u64 },
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
@@ -268,12 +268,30 @@ impl DeferredIo {
     }
 }
 
+#[path = "tmux.rs"]
+mod tmux;
+#[path = "display.rs"]
+mod display;
+
+/// Weak identities only. A controlling terminal must never hold a pipe open
+/// or delay EOF on disconnect. Pipe IDs are monotonic for the server lifetime.
+#[derive(Clone, Copy)]
+pub enum ControllingTty {
+    Serial(u8),
+    Pty { input: u64, output: u64 },
+}
+
 pub struct PosixProc {
     pub pid: u32,
     pub ppid: u32,
     /// Authenticated console leader PID, inherited across fork/exec. Zero for
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
+    pub controlling_tty: Option<ControllingTty>,
+    /// Only the daemon owns a listener. Each shell and its descendants
+    /// share a window ID, even after a background job is orphaned.
+    mux: Option<tmux::Listener>,
+    pub mux_window: u32,
     /// Login UID inherited across fork, su, sudo and exec.
     pub origin_uid: u32,
     pub uid: u32,
@@ -303,6 +321,8 @@ pub struct PosixProc {
     pub fd_nonblock: Vec<bool>,
     pub waiters: Vec<PendingWaitPid>,
     pub aspace_cap: Option<CapId>,
+    /// Native fork reservation until either side supplies the child's address space.
+    pub fork_pending: bool,
     /// Deferred fault notification `(tid, raw_code, fault_addr, flags)` if a forked child
     /// faulted before the parent's `PosixOp::ForkBind` delivered `aspace_cap`.
     pub pending_fault: Option<(u32, i32, u64, u32)>,
@@ -314,10 +334,6 @@ pub struct PosixProc {
 }
 
 impl PosixProc {
-    pub fn new(pid: u32, ppid: u32, cwd: String) -> Self {
-        Self::new_on_tty(pid, ppid, cwd, 0)
-    }
-
     pub fn new_on_tty(pid: u32, ppid: u32, cwd: String, tty: u8) -> Self {
         Self::new_with_stdio(pid, ppid, cwd, FdKind::SerialTty(tty))
     }
@@ -327,6 +343,10 @@ impl PosixProc {
     }
 
     fn new_with_stdio(pid: u32, ppid: u32, cwd: String, stdio: FdKind) -> Self {
+        let controlling_tty = match stdio {
+            FdKind::SerialTty(tty) => Some(ControllingTty::Serial(tty)),
+            _ => None,
+        };
         let mut fds = vec![None; MAX_FDS];
         fds[0] = Some(stdio.clone());
         fds[1] = Some(stdio.clone());
@@ -335,6 +355,9 @@ impl PosixProc {
             pid,
             ppid,
             console_session: 0,
+            controlling_tty,
+            mux: None,
+            mux_window: 0,
             origin_uid: 0,
             uid: 0,
             gid: 0,
@@ -369,6 +392,7 @@ impl PosixProc {
             fd_nonblock: vec![false; MAX_FDS],
             waiters: Vec::new(),
             aspace_cap: None,
+            fork_pending: false,
             pending_fault: None,
             cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
@@ -544,14 +568,16 @@ pub struct PosixState {
     pub threads: BTreeMap<u32, ThreadMeta>,
     pub futex_waiters: BTreeMap<(CapId, u64), VecDeque<PendingFutex>>,
     pub open_files: BTreeMap<u32, OpenFileDesc>,
-    pub pipes: BTreeMap<u32, Pipe>,
+    pub pipes: BTreeMap<u64, Pipe>,
+    /// Coalesce readiness changes from native requests, Linux and fault cleanup.
+    pub pipe_poll_pending: bool,
     pub socket_refs: BTreeMap<u32, usize>,
     pub socket_meta: BTreeMap<u32, SocketMeta>,
     pub deferred_io: Vec<DeferredIo>,
     pub warned_syscalls: BTreeSet<u64>,
     pub next_pid: u32,
     pub next_file_id: u32,
-    pub next_pipe: u32,
+    pub next_pipe: u64,
     pub cpu_count: u32,
     pub linux_ep: CapId,
     pub scratch_va: u64,
@@ -573,6 +599,8 @@ pub struct PosixState {
     pub pending_bw_delay_ns: u64,
     /// Currently displayed primary virtual console (`0..NUM_VTS`, `Alt+1`..`Alt+9`).
     pub active_vt: u8,
+    /// One foreground process may control scanout and physical input.
+    display_pid: Option<u32>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
@@ -626,6 +654,7 @@ impl PosixState {
             futex_waiters: BTreeMap::new(),
             open_files: BTreeMap::new(),
             pipes: BTreeMap::new(),
+            pipe_poll_pending: false,
             socket_refs: BTreeMap::new(),
             socket_meta: BTreeMap::new(),
             deferred_io: Vec::new(),
@@ -648,6 +677,7 @@ impl PosixState {
             jails: JailManager::new(),
             pending_bw_delay_ns: 0,
             active_vt: 0,
+            display_pid: None,
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
             init_sshd_pid: 0,
@@ -754,7 +784,15 @@ impl PosixState {
                 if !self.is_host_root(caller_pid) {
                     return Err(-EPERM);
                 }
-                let (key, action) = self.sysctl.set_assignment(arg)?;
+                let mut updated = self.sysctl;
+                let (key, action) = updated.set_assignment(arg)?;
+                if matches!(action, SysctlAction::SetDisplayAutoSwitch(_) | SysctlAction::SetConsoleScale(_)) {
+                    self.refresh_active_vt()?;
+                    if !self.foreground_console(caller_pid) {
+                        return Err(-EPERM);
+                    }
+                }
+                self.sysctl = updated;
                 match action {
                     SysctlAction::None => {}
                     SysctlAction::SetHostname(h) => {
@@ -920,6 +958,7 @@ impl PosixState {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetConnect { deadline_ns, .. }
                     if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
                 {
                     return true;
@@ -930,7 +969,7 @@ impl PosixState {
         false
     }
 
-    /// Next wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
+    /// Next wakeup timeout (ns) across timed futexes, deferred I/O and shutdown.
     pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
         let mut best: Option<u64> = None;
         if let Some(ref ps) = self.pending_shutdown {
@@ -950,7 +989,8 @@ impl PosixState {
                     let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
-                DeferredIo::PollWait { deadline_ns, .. } if *deadline_ns != u64::MAX => {
+                DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
                     let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
@@ -1635,6 +1675,7 @@ impl PosixState {
         if plan.is_foreign_linux {
             self.close_private_fds(pid);
         }
+        self.release_display(pid);
         // Close `O_CLOEXEC` file descriptors across `execve` and adopt the new address space.
         let mut to_close = Vec::new();
         let mut adopted = false;
@@ -1649,11 +1690,14 @@ impl PosixState {
                     }
                 }
             }
+            proc.fg_pid = 0;
             proc.exe_path = cur_virt;
             proc.images = images;
             proc.core_files = core_files;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
+            // A legacy child can exec before the parent's ForkBind arrives.
+            proc.fork_pending = false;
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
                 let _ = sys::cap_delete(old_as);
             }
@@ -1679,6 +1723,7 @@ impl PosixState {
                 self.exec_log.record(launch, path, &cur_host);
             }
         }
+        self.check_display_owner();
         if !adopted {
             let _ = sys::cap_delete(aspace);
         }
@@ -1700,7 +1745,7 @@ impl PosixState {
     }
 
     /// Zero-allocation pipe read directly from `Pipe::buf` into `client_shm`.
-    pub fn pipe_read_to_shm(&mut self, pipe_id: u32, max_len: usize, client_shm: CapId) -> usize {
+    pub fn pipe_read_to_shm(&mut self, pipe_id: u64, max_len: usize, client_shm: CapId) -> usize {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
             return 0;
         };
@@ -1720,6 +1765,8 @@ impl PosixState {
         {
             // SAFETY: `self.scratch_va` maps `client_shm` RW for `pages * 4096 >= take` bytes.
             let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take) };
+            // Even a partial read makes a previously full pipe writable.
+            self.pipe_poll_pending |= pipe.buf.len() == PIPE_BUF_CAP;
             let got = pipe.pop_into_slice(dst);
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
             return got;
@@ -1728,7 +1775,7 @@ impl PosixState {
     }
 
     /// Zero-allocation pipe write directly from `client_shm` into `Pipe::buf`, then wakes readers.
-    pub fn pipe_write_from_shm(&mut self, pipe_id: u32, client_shm: CapId, len: usize) -> i64 {
+    pub fn pipe_write_from_shm(&mut self, pipe_id: u64, client_shm: CapId, len: usize) -> i64 {
         let n = len.min(IPC_SHM_MAX);
         let mut pty_sig: Option<i32> = None;
         let res = match self.pipes.get_mut(&pipe_id) {
@@ -1798,7 +1845,7 @@ impl PosixState {
 
     /// Deliver `SIGINT` (`Ctrl+C`) or `SIGTSTP` (`Ctrl+Z`) generated by canonical PTY input
     /// on `pipe_id` (e.g., an SSH session) to the foreground job tree without killing the shell.
-    pub fn signal_pty_foreground(&mut self, pipe_id: u32, sig: i32) -> usize {
+    pub fn signal_pty_foreground(&mut self, pipe_id: u64, sig: i32) -> usize {
         let mut shell_candidate: Option<u32> = None;
         let mut direct_candidates: Vec<u32> = Vec::new();
         for p in self.procs.values() {
@@ -1820,7 +1867,7 @@ impl PosixState {
             direct_candidates.push(p.pid);
         }
 
-        let mut out_pipe_id: Option<u32> = None;
+        let mut out_pipe_id: Option<u64> = None;
         let killed = if let Some(sh_pid) = shell_candidate {
             if let Some(sh) = self.procs.get(&sh_pid) {
                 if let Some(Some(FdKind::PipeWrite(oid))) = sh.fds.get(1) {
@@ -2016,10 +2063,13 @@ impl PosixState {
         sys::shutdown(mode);
     }
 
-    pub fn flush_pipe_readers(&mut self, pipe_id: u32) {
+    pub fn flush_pipe_readers(&mut self, pipe_id: u64) {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
             return;
         };
+        // Every write and final writer close comes through here. Direct
+        // readers may also free buffer space for a blocked POLLOUT waiter.
+        self.pipe_poll_pending = true;
         while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
             let pr = pipe.waiting_reads.pop_front().unwrap();
             let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
@@ -2086,6 +2136,49 @@ impl PosixState {
         }
     }
 
+    /// Only the calling process's own pair of live PTY descriptors can
+    /// establish a session. No pipe ID is accepted from userspace.
+    pub fn set_controlling_pty(&mut self, pid: u32, attached: bool) -> Result<(), i32> {
+        let proc = self.procs.get_mut(&pid).ok_or(-ESRCH)?;
+        proc.controlling_tty = if attached {
+            let (Some(FdKind::PipeRead(input)), Some(FdKind::PipeWrite(output))) =
+                (&proc.fds[0], &proc.fds[1])
+            else {
+                return Err(-ENOTTY);
+            };
+            let is_pty = |id| self.pipes.get(id).is_some_and(|p| p.is_pty);
+            if input == output || !is_pty(input) || !is_pty(output) {
+                return Err(-ENOTTY);
+            }
+            Some(ControllingTty::Pty { input: *input, output: *output })
+        } else {
+            None
+        };
+        self.check_display_owner();
+        Ok(())
+    }
+
+    pub fn open_controlling_tty(&mut self, pid: u32, flags: u32) -> Result<i32, i32> {
+        let proc = self.procs.get(&pid).ok_or(-ESRCH)?;
+        self.check_user_fd_limit(proc.uid, 1)?;
+        let kind = match proc.controlling_tty.ok_or(-ENODEV)? {
+            ControllingTty::Serial(tty) => FdKind::SerialTty(tty),
+            ControllingTty::Pty { input, output } => match flags & 3 {
+                O_RDONLY if self.pipes.get(&input).is_some_and(|p| p.writers > 0) => FdKind::PipeRead(input),
+                O_WRONLY if self.pipes.get(&output).is_some_and(|p| p.readers > 0) => FdKind::PipeWrite(output),
+                O_RDONLY | O_WRONLY => return Err(-ENODEV),
+                // A pipe descriptor represents one direction only.
+                _ => return Err(-EINVAL),
+            },
+        };
+        // Claim a reference only after allocation succeeds.
+        let proc = self.procs.get_mut(&pid).ok_or(-ESRCH)?;
+        let fd = proc.alloc_fd_with_cloexec(kind.clone(), flags & O_CLOEXEC != 0)?;
+        proc.fd_nonblock[fd as usize] = flags & O_NONBLOCK != 0;
+        self.dup_fd_kind(&kind);
+        Ok(fd)
+    }
+
     /// Select both slots before publishing a pipe. Linux also needs a successful
     /// copy to userspace before committing either descriptor.
     pub fn create_pipe(
@@ -2148,6 +2241,9 @@ impl PosixState {
         proc.fd_nonblock[new] = nonblock;
         if let Some(prev) = proc.fds[new].replace(kind) {
             self.close_fd_kind(prev);
+        }
+        if new == 0 {
+            self.check_display_owner();
         }
         Ok(new as i32)
     }
@@ -2636,6 +2732,7 @@ impl PosixState {
             FdKind::PipeRead(id) => {
                 let remove = if let Some(p) = self.pipes.get_mut(&id) {
                     p.readers = p.readers.saturating_sub(1);
+                    self.pipe_poll_pending |= p.readers == 0 && p.writers != 0;
                     p.readers == 0 && p.writers == 0
                 } else {
                     false
@@ -2645,12 +2742,14 @@ impl PosixState {
                 }
             }
             FdKind::PipeWrite(id) => {
-                let remove = if let Some(p) = self.pipes.get_mut(&id) {
-                    p.writers = p.writers.saturating_sub(1);
-                    p.readers == 0 && p.writers == 0
-                } else {
-                    false
+                let Some(p) = self.pipes.get_mut(&id) else {
+                    return;
                 };
+                p.writers = p.writers.saturating_sub(1);
+                if p.writers != 0 {
+                    return;
+                }
+                let remove = p.readers == 0;
                 self.flush_pipe_readers(id);
                 if remove {
                     self.pipes.remove(&id);
@@ -2717,10 +2816,24 @@ impl PosixState {
         0
     }
 
+    pub fn abort_fork(&mut self, parent: u32, child: u32) {
+        if self.procs.get(&child).is_some_and(|p| {
+            p.ppid == parent && !p.exited && p.fork_pending
+        }) {
+            if let Some(p) = self.procs.get_mut(&parent).filter(|p| p.fg_pid == child) {
+                p.fg_pid = 0;
+            }
+            self.cleanup_proc_resources(child, false);
+            self.procs.remove(&child);
+        }
+    }
+
     /// Tear down all server-side and kernel resources owned by `target_pid` (address space,
     /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
     /// and any already-exited orphan children).
     pub fn cleanup_proc_resources(&mut self, target_pid: u32, kill_aspace: bool) {
+        self.release_display(target_pid);
+        self.cleanup_mux(target_pid);
         let (aspace_cap, old_fds, old_waiters, old_cap_ids, was_alive, jail_id) =
             match self.procs.get_mut(&target_pid) {
                 Some(p) => {
@@ -2798,27 +2911,23 @@ impl PosixState {
             self.close_fd_kind(fd);
         }
         Self::stop_captures(old_cap_ids);
-        if kill_aspace {
-            let mut req = IpcMsg {
-                tag: WL_OP_CLIENT_EXIT,
-                ..IpcMsg::default()
-            };
-            req.words[0] = target_pid as u64;
-            let _ = crate::ipc_call_resilient(SLOT_GFX_EP, &req);
-        }
+        self.check_display_owner();
         if was_alive && jail_id != 0 {
             self.jails.dec_proc(jail_id);
         }
 
-        // Reap any already-exited zombie children of `target_pid` so they cannot leak in `procs`.
-        let orphan_zombies: Vec<u32> = self
+        // An interrupted fork may never have created a thread. Either the
+        // parent's ForkBind or the child's ForkReady protects a live child.
+        let orphans: Vec<_> = self
             .procs
             .values()
-            .filter(|p| p.ppid == target_pid && p.exited)
-            .map(|p| p.pid)
+            .filter(|p| p.ppid == target_pid && (p.exited || p.fork_pending))
+            .map(|p| (p.pid, p.exited))
             .collect();
-        for zpid in orphan_zombies {
-            if let Some(old_proc) = self.procs.remove(&zpid) {
+        for (child, exited) in orphans {
+            if !exited {
+                self.abort_fork(target_pid, child);
+            } else if let Some(old_proc) = self.procs.remove(&child) {
                 if let Some(as_cap) = old_proc.aspace_cap {
                     let _ = sys::cap_delete(as_cap);
                 }
@@ -2927,6 +3036,7 @@ impl PosixState {
             if let Some(as_cap) = as_cap_opt {
                 let _ = sys::aspace_stop(as_cap);
             }
+            self.check_display_owner();
             if !was_stopped {
                 self.notify_parent_state_change(target_pid, make_stopped_status(sig), false);
             }
@@ -3452,9 +3562,10 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetConnect { pid, sid, reply_cap } => {
-                    if !do_net {
-                        self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
+                item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
+                    let expired = do_timer && now_ns >= deadline_ns;
+                    if !do_net && !expired {
+                        self.deferred_io.push(item);
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -3464,8 +3575,13 @@ impl PosixState {
                     req.words[0] = sid as u64;
                     req.words[3] = 1; // poll handshake progress
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
-                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
+                        Ok(mut r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            if expired {
+                                r.words[0] = (-ETIMEDOUT as i64) as u64;
+                                let _ = sys::ipc_reply(reply_cap, &r);
+                            } else {
+                                self.deferred_io.push(item);
+                            }
                         }
                         Ok(r) => {
                             let _ = sys::ipc_reply(reply_cap, &r);

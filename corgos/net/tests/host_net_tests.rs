@@ -2011,3 +2011,206 @@ fn test_https_strict_verification_rejects_untrusted_expired_mismatch_revoked_and
     );
     assert_eq!(ok_revoked_k.as_deref(), Ok("TLS-OK!"), "insecure override must allow revoked cert");
 }
+
+#[test]
+fn implicit_tls_verifies_the_peer_before_server_first_mail() {
+    use corgos_net::http::{HttpError, HttpStream, TlsHttpStream};
+    use corgos_net::pki::TrustStore;
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+
+    // A server-first protocol, unlike HTTP: no client application bytes
+    // may be sent until the certificate and server greeting have arrived.
+    struct MailServer {
+        tls: UnbufferedServerConnection,
+        incoming: Vec<u8>,
+        outgoing: Vec<u8>,
+        greeting: bool,
+        request: Vec<u8>,
+    }
+    impl HttpStream for MailServer {
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), HttpError> {
+            self.incoming.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> Result<usize, HttpError> {
+            let mut buf = [0; 32768];
+            for _ in 0..64 {
+                let UnbufferedStatus { discard, state } = self.tls.process_tls_records(&mut self.incoming);
+                let mut ready = false;
+                match state.unwrap() {
+                    ConnectionState::EncodeTlsData(mut enc) => {
+                        let n = enc.encode(&mut buf).unwrap();
+                        self.outgoing.extend_from_slice(&buf[..n]);
+                    }
+                    ConnectionState::TransmitTlsData(sent) => {
+                        sent.done();
+                        ready = true;
+                    }
+                    ConnectionState::ReadTraffic(mut data) => {
+                        while let Some(record) = data.next_record() {
+                            self.request.extend_from_slice(record.unwrap().payload);
+                        }
+                    }
+                    ConnectionState::WriteTraffic(mut channel) => {
+                        let reply = if !self.greeting {
+                            assert!(self.request.is_empty());
+                            self.greeting = true;
+                            b"* OK ready\r\n".as_slice()
+                        } else {
+                            assert!(self.request == b"A1 NOOP\r\n" || self.request == vec![42; 100_000]);
+                            b"A1 OK\r\n".as_slice()
+                        };
+                        let n = channel.encrypt(reply, &mut buf).unwrap();
+                        self.outgoing.extend_from_slice(&buf[..n]);
+                        if !self.request.is_empty() {
+                            let n = channel.queue_close_notify(&mut buf).unwrap();
+                            self.outgoing.extend_from_slice(&buf[..n]);
+                        }
+                        ready = true;
+                    }
+                    _ => return Err(HttpError::IoError),
+                }
+                self.incoming.drain(..discard);
+                if ready {
+                    let n = self.outgoing.len();
+                    out[..n].copy_from_slice(&self.outgoing);
+                    self.outgoing.clear();
+                    return Ok(n);
+                }
+            }
+            Err(HttpError::IoError)
+        }
+    }
+
+    let now = 1_781_481_600;
+    let ca = P256TlsSigningKey::from_raw_bytes(&[0x19; 32]).unwrap();
+    let leaf = Arc::new(P256TlsSigningKey::from_raw_bytes(&[0x29; 32]).unwrap());
+    let root = build_x509_cert(
+        1, "Mail CA", "Mail CA", "250101000000Z", "300101000000Z",
+        &ca.verifying_key_sec1(), true, None, &ca,
+    );
+    let cert = build_x509_cert(
+        2, "Mail CA", "mail.test", "260101000000Z", "270101000000Z",
+        &leaf.verifying_key_sec1(), false, Some("mail.test"), &ca,
+    );
+    let key = SingleCertAndKey::from(CertifiedKey::new(vec![cert], leaf));
+    let cfg = ServerConfig::builder_with_details(Arc::new(crypto_provider()), Arc::new(CorgosTimeProvider(now)))
+        .with_safe_default_protocol_versions().unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(key));
+    let cfg = Arc::new(cfg);
+    let server = || MailServer {
+        tls: UnbufferedServerConnection::new(cfg.clone()).unwrap(),
+        incoming: Vec::new(),
+        outgoing: Vec::new(),
+        greeting: false,
+        request: Vec::new(),
+    };
+    let mut store = TrustStore::empty();
+    store.add_der_cert(root.as_ref()).unwrap();
+    assert!(TlsHttpStream::connect_strict(server(), "other.test", now, &store).is_err());
+    let mut stream = TlsHttpStream::connect_strict(server(), "mail.test", now, &store).unwrap();
+    let mut buf = [0; 32];
+    let n = stream.read(&mut buf[..4]).unwrap();
+    assert_eq!(&buf[..n], b"* OK");
+    assert!(stream.has_buffered_data());
+    let n = stream.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b" ready\r\n");
+    stream.write_all(b"A1 NOOP\r\n").unwrap();
+    let n = stream.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"A1 OK\r\n");
+    assert_eq!(stream.read(&mut buf).unwrap(), 0); // close_notify, no further TCP read
+    assert!(stream.write_all(b"A2 NOOP\r\n").is_err());
+
+    // A large submission spans multiple batches. Finish the buffered greeting
+    // after writing, so the pending outbound message cannot mask unread data.
+    let mut stream = TlsHttpStream::connect_strict(server(), "mail.test", now, &store).unwrap();
+    assert_eq!(stream.read(&mut []).unwrap(), 0);
+    assert_eq!(stream.read(&mut buf[..4]).unwrap(), 4);
+    stream.write_all(&[42; 100_000]).unwrap();
+    let n = stream.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b" ready\r\n");
+    let n = stream.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"A1 OK\r\n");
+}
+
+#[test]
+fn http_chunk_size_line_is_bounded_before_waiting_for_the_next_fragment() {
+    use corgos_net::http::{http_get_stream, HttpConnector, HttpError, HttpStream};
+
+    struct OversizedChunk(bool);
+    impl HttpConnector for OversizedChunk {
+        type Stream = Self;
+        fn connect(&mut self, _: &str, _: u16) -> Result<Self, HttpError> {
+            Ok(Self(true))
+        }
+    }
+    impl HttpStream for OversizedChunk {
+        fn write_all(&mut self, _: &[u8]) -> Result<(), HttpError> {
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+            assert!(self.0, "waited for more input after exhausting line budget");
+            self.0 = false;
+            let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;";
+            buf[..start.len()].copy_from_slice(start);
+            buf[start.len()..].fill(b'x');
+            Ok(buf.len())
+        }
+    }
+    let result = http_get_stream(&mut OversizedChunk(false), "http://example.test/", 0, |_| Ok(()));
+    assert!(matches!(result, Err(HttpError::BadResponse)));
+}
+
+#[test]
+fn http_request_headers_stay_on_origin() {
+    use corgos_net::http::{http_get_stream_with_headers, HttpConnector, HttpError, HttpStream};
+    struct Hop {
+        next: &'static str,
+        calls: usize,
+    }
+    impl HttpConnector for Hop {
+        type Stream = Self;
+
+        fn connect(&mut self, host: &str, port: u16) -> Result<Self, HttpError> {
+            assert!(host.eq_ignore_ascii_case("service.test") && port == 80);
+            self.calls += 1;
+            Ok(Hop { next: self.next, calls: self.calls })
+        }
+    }
+
+    impl HttpStream for Hop {
+        fn write_all(&mut self, data: &[u8]) -> Result<(), HttpError> {
+            let request = std::str::from_utf8(data).unwrap();
+            assert!(request.contains("\r\nAuthorization: test\r\n"));
+            Ok(())
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+            let reply = if self.calls == 1 {
+                format!("HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n", self.next)
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string()
+            };
+            buf[..reply.len()].copy_from_slice(reply.as_bytes());
+            Ok(reply.len())
+        }
+    }
+
+    for (location, token, calls) in [
+        ("/continue", "test", 2),
+        ("http://SERVICE.test:80/same", "test", 2),
+        ("http://other.test/", "test", 1),
+        ("//service.test:8080/", "test", 1),
+        ("/continue", "bad\r\nExtra: header", 0),
+    ] {
+        let mut conn = Hop { next: location, calls: 0 };
+        let result = http_get_stream_with_headers(
+            &mut conn, "http://service.test/", 0, None, 0, &[("Authorization", token)],
+            |_, _, _| Ok(()), |_| Ok(()),
+        );
+        assert_eq!(conn.calls, calls);
+        assert_eq!(result.is_ok(), calls == 2);
+    }
+}

@@ -1,0 +1,13 @@
+TMUXD(8)                   CorgOS Manual                   TMUXD(8)
+
+NAME
+    tmuxd - own shell windows for one terminal session
+
+SYNOPSIS
+    tmuxd --serve NAME
+
+DESCRIPTION
+    Started on demand by tmux. Keeps up to eight shell windows, drains their output while detached and replays recent output on attach. posixd checks the client's UID and jail and hands off private pipes. Sessions end on shutdown.
+
+SEE ALSO
+    tmux(1)

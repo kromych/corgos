@@ -2,7 +2,7 @@
 //!
 //! Renders the themed Cardigan Welsh Corgi wallpaper, top telemetry bar
 //! (Program Start menu, window pills, color theme switcher, CPU load, Disk I/O,
-//! Network indicator, Wayland clipboard badge, GPU/display badge, UTC clock),
+//! Network indicator, Wayland clipboard badge, GPU/display badge, local clock),
 //! and framed application windows (File Explorer, Text Pad, Terminal Runner,
 //! System Monitor).
 
@@ -20,7 +20,7 @@ use super::{
     WindowFrame, WindowKind, AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W,
     EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
     START_MENU_ITEMS, TASKBAR_PILLS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
-    TOP_BAR_H,
+    TELEMETRY_LEFT, TOP_BAR_H,
 };
 
 /// Pre-rendered gradient + grid + Cardigan Welsh Corgi wallpaper buffer.
@@ -240,23 +240,21 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     );
     canvas.draw_text(aud_r.x2() - 14, 9, "+", pal.text);
 
-    // Right-aligned live telemetry strip (lays out right-to-left to fit 960px+ displays).
-    let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 6;
-    let mut rx = w - 8;
-
-    // 1. Live UTC Clock.
-    let clock_str = if w >= 1500 {
-        format!("{} {}Z", shell.metrics.utc_date, shell.metrics.utc_time)
-    } else {
-        format!("{}Z", shell.metrics.utc_time)
+    // Lay out telemetry from the right, keeping the clock and volume controls visible.
+    let (clock_str, clock) = shell.clock_pill();
+    draw_pill(canvas, clock, pal.btn_bg, pal.bar_border);
+    canvas.draw_text(clock.x + 7, 9, &clock_str, pal.text);
+    let mut right = clock.x - 6;
+    let mut reserve = |width: i32| {
+        let x = right - width;
+        if x < TELEMETRY_LEFT {
+            return None;
+        }
+        right = x - 6;
+        Some(x)
     };
-    let clock_w = (clock_str.len() as i32) * 8 + 14;
-    rx -= clock_w;
-    draw_pill(canvas, Rect::new(rx, 5, clock_w, 24), pal.btn_bg, pal.bar_border);
-    canvas.draw_text(rx + 7, 9, &clock_str, pal.text);
-    rx -= 6;
 
-    // 1b. Battery percentage pill (shown ONLY when an ACPI battery is present).
+    // 1. Battery percentage when an ACPI battery is present.
     if shell.metrics.battery_present {
         let pct = shell.metrics.battery_pct.min(100);
         let prefix = if shell.metrics.battery_charging {
@@ -268,8 +266,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         };
         let bat_txt = format!("{prefix}{pct}%");
         let bat_w = (bat_txt.len() as i32) * 8 + 32;
-        if rx - bat_w > left_limit {
-            rx -= bat_w;
+        if let Some(rx) = reserve(bat_w) {
             let bat_col = if shell.metrics.battery_charging {
                 pal.cyan
             } else if pct < 20 {
@@ -290,25 +287,24 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
                 canvas.fill_rect(Rect::new(bx + 2, by + 2, fill.min(12), 6), bat_col);
             }
             canvas.draw_text(rx + 26, 9, &bat_txt, bat_col);
-            rx -= 6;
         }
     }
 
     // 2. GPU / display badge.
     let gpu_s = trim_str(&shell.metrics.gpu_badge, 14);
     let gpu_w = (gpu_s.len() as i32) * 8 + 14;
-    rx -= gpu_w;
-    draw_pill(canvas, Rect::new(rx, 5, gpu_w, 24), pal.badge_bg, pal.bar_border);
-    canvas.draw_text(rx + 7, 9, gpu_s, pal.cyan);
-    rx -= 6;
+    if let Some(rx) = reserve(gpu_w) {
+        draw_pill(canvas, Rect::new(rx, 5, gpu_w, 24), pal.badge_bg, pal.bar_border);
+        canvas.draw_text(rx + 7, 9, gpu_s, pal.cyan);
+    }
 
-    // 3. Clipboard badge (shown whenever Wayland clipboard holds text or a file).
+    // 3. Clipboard badge for text or a file.
     if let Some(clip_lbl) = shell.clipboard.badge_label() {
         let cw = (clip_lbl.len() as i32) * 8 + 14;
-        rx -= cw;
-        draw_pill(canvas, Rect::new(rx, 5, cw, 24), pal.clip_bg, pal.amber);
-        canvas.draw_text(rx + 7, 9, clip_lbl, pal.amber);
-        rx -= 6;
+        if let Some(rx) = reserve(cw) {
+            draw_pill(canvas, Rect::new(rx, 5, cw, 24), pal.clip_bg, pal.amber);
+            canvas.draw_text(rx + 7, 9, clip_lbl, pal.amber);
+        }
     }
 
     // 4. Network status indicator.
@@ -331,13 +327,11 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         String::from("NET off")
     };
     let net_w = (net_txt.len() as i32) * 8 + 26;
-    if rx - net_w > left_limit {
-        rx -= net_w;
+    if let Some(rx) = reserve(net_w) {
         draw_pill(canvas, Rect::new(rx, 5, net_w, 24), pal.btn_bg, pal.bar_border);
         let dot_col = if shell.metrics.net_up { pal.green } else { pal.red };
         canvas.fill_rounded_rect(Rect::new(rx + 7, 13, 8, 8), 3, dot_col);
         canvas.draw_text(rx + 20, 9, &net_txt, pal.text);
-        rx -= 6;
     }
 
     // 5. Disk I/O load widget.
@@ -348,8 +342,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         format!("IO {}K/s", io_total)
     };
     let io_w = (io_txt.len() as i32) * 8 + 46;
-    if rx - io_w > left_limit {
-        rx -= io_w;
+    if let Some(rx) = reserve(io_w) {
         draw_pill(canvas, Rect::new(rx, 5, io_w, 24), pal.btn_bg, pal.bar_border);
         canvas.draw_text(rx + 7, 9, &io_txt, pal.amber);
         canvas.draw_sparkline(
@@ -358,14 +351,12 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
             pal.amber,
             pal.win_input,
         );
-        rx -= 6;
     }
 
     // 6. CPU load widget.
     let cpu_txt = format!("CPU {:>2}%", shell.metrics.cpu_pct);
     let cpu_w = (cpu_txt.len() as i32) * 8 + 46;
-    if rx - cpu_w > left_limit {
-        rx -= cpu_w;
+    if let Some(rx) = reserve(cpu_w) {
         draw_pill(canvas, Rect::new(rx, 5, cpu_w, 24), pal.btn_bg, pal.bar_border);
         let cpu_col = load_color(pal, shell.metrics.cpu_pct);
         canvas.draw_text(rx + 7, 9, &cpu_txt, cpu_col);
@@ -398,6 +389,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenTerminal
             | StartItemKind::OpenSysMon
             | StartItemKind::OpenBark
+            | StartItemKind::OpenCalendar
             | StartItemKind::OpenDevices => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
             StartItemKind::LaunchScreensaver | StartItemKind::LaunchBtop => pal.green,
@@ -476,6 +468,8 @@ fn render_window(
             WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
             WindowKind::Devices => render_devices(shell, pal, r, canvas),
+            WindowKind::Picture => render_picture(shell, pal, r, canvas),
+            WindowKind::Calendar => render_calendar(shell, pal, r, canvas),
         }
         // Bottom-right diagonal resize grip indicator.
         let grip_col = if shell.is_resizing(win.kind) {
@@ -1172,5 +1166,139 @@ fn trim_str(s: &str, max_chars: usize) -> &str {
             end -= 1;
         }
         &s[..end]
+    }
+}
+
+fn render_picture(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    let Some(pic) = &shell.picture else { return };
+    let inner = Rect::new(r.x + 1, r.y + TITLE_BAR_H, r.w - 2, r.h - TITLE_BAR_H - 25);
+    if inner.is_empty() {
+        return;
+    }
+    canvas.fill_rect(inner, pal.win_term_bg);
+    let (w, h) = pic.fit(inner.w as usize, inner.h as usize);
+    let dst = Rect::new(
+        inner.x + (inner.w - w as i32) / 2,
+        inner.y + (inner.h - h as i32) / 2,
+        w as i32,
+        h as i32,
+    );
+    let paint = dst.intersect(canvas.clip());
+    for y in paint.y..paint.y2() {
+        for x in paint.x..paint.x2() {
+            let color = pic.sample((x - dst.x) as usize, (y - dst.y) as usize, w, h);
+            canvas.put_pixel(x, y, color);
+        }
+    }
+    if canvas.clip().y2() <= inner.y2() {
+        return;
+    }
+    let size = format!("{} x {}", pic.width, pic.height);
+    let right = r.x2() - 18 - size.len() as i32 * 8;
+    let name = trim_str(
+        &shell.picture_name,
+        ((right - r.x - 18).max(0) / 8) as usize,
+    );
+    canvas.draw_text(r.x + 9, r.y2() - 20, name, pal.text);
+    canvas.draw_text(right, r.y2() - 20, &size, pal.muted);
+}
+
+fn render_calendar(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    use corgos_abi::calendar::{month_grid, MONTH_NAMES};
+    let top = r.y + TITLE_BAR_H;
+    let Some((year, month, today)) = shell.calendar_date() else {
+        canvas.draw_text(r.x + 12, top + 16, "Date unavailable", pal.muted);
+        return;
+    };
+    let Some(grid) = month_grid(year, month) else {
+        return;
+    };
+    let title = format!("{} {year}", MONTH_NAMES[month as usize - 1]);
+    canvas.draw_text(
+        r.x + r.w / 2 - title.len() as i32 * 4,
+        top + 12,
+        &title,
+        pal.text,
+    );
+    for (x, label) in [(r.x + 10, "<"), (r.x2() - 38, ">")] {
+        canvas.fill_rounded_rect(Rect::new(x, top + 7, 28, 25), 4, pal.btn_bg);
+        canvas.draw_text(x + 10, top + 12, label, pal.accent);
+    }
+    let col_w = (r.w - 18) / 7;
+    let cell_h = (r.h - TITLE_BAR_H - 83) / 6;
+    let left = r.x + (r.w - 7 * col_w) / 2;
+    for (col, day) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+        .iter()
+        .enumerate()
+    {
+        let x = left + (col as i32) * col_w;
+        canvas.draw_text(x + col_w / 2 - 8, top + 42, day, pal.muted);
+        for (i, week) in grid.iter().enumerate() {
+            let d = week[col];
+            if d == 0 {
+                continue;
+            }
+            let y = top + 61 + (i as i32) * cell_h;
+            let fg = if d == today {
+                canvas.fill_rounded_rect(
+                    Rect::new(x + 2, y + 1, col_w - 4, cell_h - 2),
+                    5,
+                    pal.accent,
+                );
+                pal.accent_text
+            } else if col == 0 || col == 6 {
+                pal.cyan
+            } else {
+                pal.text
+            };
+            let text = format!("{d}");
+            canvas.draw_text(
+                x + col_w / 2 - text.len() as i32 * 4,
+                y + cell_h / 2 - 8,
+                &text,
+                fg,
+            );
+        }
+    }
+    canvas.draw_text(
+        r.x + 12,
+        r.y2() - 20,
+        "Left / Right   Home for today",
+        pal.muted,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_repaint_is_clipped_and_close_releases_pixels() {
+        let mut shell = DesktopShell::new(640, 480);
+        shell.picture = Some(crate::picture::Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![0xff123456, 0x00000000, 0xff222222, 0x804080ff],
+        });
+        shell.picture_name = "photo.png".into();
+        shell.focus_or_open(WindowKind::Picture);
+        let mut full = vec![0; 640 * 480];
+        render_desktop(&shell, &mut Canvas::new(&mut full, 640, 480));
+        let mut partial = vec![0; full.len()];
+        let mut cache = DesktopWallpaperCache::new();
+        let dirty = Rect::new(250, 170, 140, 180);
+        render_desktop_dirty(
+            &shell,
+            &mut Canvas::new(&mut partial, 640, 480),
+            &mut cache,
+            dirty,
+        );
+        assert!(partial.contains(&0xff123456));
+        for (i, &px) in partial.iter().enumerate() {
+            let inside = dirty.contains((i % 640) as i32, (i / 640) as i32);
+            assert_eq!(px, if inside { full[i] } else { 0 });
+        }
+        shell.close_window(WindowKind::Picture);
+        assert!(shell.picture.is_none());
     }
 }

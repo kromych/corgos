@@ -1,7 +1,8 @@
 //! Lock-free single-page shared-memory ring (`InputShmRing`) carrying hardware
 //! keyboard and pointer `InputEvent`s from `seriald` (i8042 PS/2) and `xhcid`
 //! (USB HID) to the `gfxd` Wayland compositor, plus a dedicated console keyboard
-//! queue routing USB HID keys from `xhcid` to `seriald` when text console is active.
+//! queue routing USB HID keys from `xhcid` to `seriald` in text mode and VT
+//! hotkeys in graphics mode.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use corgos_abi::input::InputEvent;
@@ -9,6 +10,59 @@ use corgos_abi::input::InputEvent;
 pub const INPUT_RING_CAP: usize = 192;
 pub const CONSOLE_RING_CAP: usize = 48;
 pub const INPUT_RING_MAGIC: u32 = 0x494E_5052; // "INPR"
+
+/// Per keyboard, outside the SHM page. A VT shortcut owns the digit until
+/// key-up, even if Alt is released or the display changes hands first.
+#[derive(Default)]
+pub struct VtKeys {
+    down: u16,
+    captured: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VtKey {
+    Forward,
+    Switch(usize),
+    Consume,
+}
+
+impl VtKeys {
+    /// The top row is indexed from 0 (1) to 8 (9). Typematic make codes
+    /// must neither start a shortcut mid-press nor repeat a switch.
+    pub fn digit(&mut self, index: usize, pressed: bool, shortcut: bool) -> VtKey {
+        if index >= 9 {
+            return VtKey::Forward;
+        }
+        let bit = 1 << index;
+        let captured = self.captured & bit != 0;
+        if !pressed {
+            self.down &= !bit;
+            self.captured &= !bit;
+        } else if self.down & bit == 0 {
+            self.down |= bit;
+            if shortcut {
+                self.captured |= bit;
+                return VtKey::Switch(index);
+            }
+        }
+        if captured { VtKey::Consume } else { VtKey::Forward }
+    }
+
+    pub fn usb(&mut self, ev: InputEvent) -> VtKey {
+        if ev.kind != corgos_abi::input::INPUT_KEY || ev.code > 0x7f {
+            return VtKey::Forward;
+        }
+        let ascii = ev.ascii();
+        if (b'1'..=b'9').contains(&ascii) {
+            self.digit((ascii - b'1') as usize, ev.is_pressed(), ev.alt() && !ev.ctrl())
+        } else if let Some(index) = b"!@#$%^&*(".iter().position(|&c| c == ascii) {
+            // Shift can change between a HID make and break report.
+            self.digit(index, ev.is_pressed(), false)
+        } else {
+            VtKey::Forward
+        }
+    }
+}
 
 #[repr(C)]
 struct InputRingHeader {

@@ -12,7 +12,7 @@ use crate::posix_state::{FdKind, PosixState};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_PERF_READER};
+use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::jail::JailRlimits;
 use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
@@ -121,7 +121,6 @@ impl PosixState {
     pub fn sync_client_caps(&self, aspace: CapId, enabled: bool) -> Result<(), i32> {
         for (src, dst) in [
             (CAP_PERF_READER, CAP_PERF_READER),
-            (crate::SLOT_GFX_EP, CAP_GFX_ENDPOINT),
             (crate::SLOT_AUDIO_EP, CAP_AUDIO_ENDPOINT),
         ] {
             let source = if enabled { src } else { CAP_PERF_READER };
@@ -134,6 +133,7 @@ impl PosixState {
     }
 
     pub fn close_private_fds(&mut self, pid: u32) {
+        self.release_display(pid);
         let mut closed = Vec::new();
         if let Some(p) = self.procs.get_mut(&pid) {
             Self::stop_captures(core::mem::take(&mut p.cap_ids));
@@ -659,6 +659,48 @@ impl PosixState {
             }
         }
         Ok(cur)
+    }
+
+    /// Search each parent using the caller's namespace, leaving the final
+    /// entry for vfsd to check and read atomically. Its exact owner and mode
+    /// checks also require read permission, even for root.
+    pub fn read_private(&self, pid: u32, path_len: usize, shm: CapId) -> Result<usize, i32> {
+        let caller = self.procs.get(&pid).filter(|p| !p.exited).ok_or(-ESRCH)?;
+        if !(1..=4095).contains(&path_len) {
+            return Err(-EINVAL);
+        }
+        let raw = self.read_client_bytes(shm, path_len);
+        let path = core::str::from_utf8(&raw).map_err(|_| -EINVAL)?;
+        if path.contains('\0') || path.ends_with('/') {
+            return Err(-EINVAL);
+        }
+        let norm = self.normalize_path(pid, path);
+        if norm.len() > 4095 {
+            return Err(-ENAMETOOLONG);
+        }
+        let eff = self.walk_checked_path(caller.creds(), caller.jail_root.as_deref(), &norm, false, 0)?;
+        if eff.len() > 4095 || eff.contains('\0') {
+            return Err(-EINVAL);
+        }
+        if !self.is_host_root(pid) && host_private(&eff) {
+            return Err(-EACCES);
+        }
+        let result = self.vfs_call(PosixOp::ReadPrivate, &eff, caller.euid as u64, 0)
+            .and_then(|reply| {
+                let n = reply.words[0] as i64;
+                if n < 0 {
+                    return Err(n as i32);
+                }
+                let n = n as usize;
+                if !(1..=PRIVATE_FILE_MAX).contains(&n)
+                    || self.write_client_bytes(shm, self.read_shm_data(n)) != n
+                {
+                    return Err(-EIO);
+                }
+                Ok(n)
+            });
+        self.write_shm_data(&[0; PRIVATE_FILE_MAX]);
+        result
     }
 
     pub fn check_stat_perm(&self, pid: u32, norm_path: &str, follow_final: bool) -> Result<(), i32> {
@@ -1251,6 +1293,7 @@ impl PosixState {
                 let peer = self.socket_meta.get(sid).ok_or(-EINVAL)?;
                 let method = match *method {
                     "publickey" => "publickey",
+                    "key-offer" if *status == "failure" => "key-offer",
                     "password" => "password",
                     _ => "other",
                 };

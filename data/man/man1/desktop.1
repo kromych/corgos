@@ -4,16 +4,20 @@ NAME
     desktop - hardware-accelerated 2D graphical desktop environment
 
 SYNOPSIS
-    desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--bark-demo] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]
+    desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]
 
 DESCRIPTION
-    Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, terminal, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
+    Run as host root in the foreground of the active local console after login. Switching consoles releases the desktop. Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, non-interactive command runner, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
 
 OPTIONS
     --theme name
         Select palette: slate, amber, nord, forest, or paper
     --scale 1..4
         Set initial desktop UI scaling factor (1x..4x)
+    --view FILE
+        Open a JPEG or PNG picture. You can also open one in File Explorer
+    --calendar
+        Show the calendar. Use Left, Right and Home to browse months or return to today
     --bark-demo
         Open Bark Music Player in playback demo layout during --smoke
     --smoke

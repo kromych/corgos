@@ -80,6 +80,76 @@ pub const CRASH_OP_PANIC_REBOOT: u64 = 2;
 pub const CRASH_OP_CONSUME_PREV: u64 = 3;
 pub const CRASH_OP_TEST_PANIC: u64 = 4;
 
+use crate::cap::CapKind;
+use crate::daemon::{DaemonId, SyscallRole};
+
+impl SyscallRole {
+    /// Only init assigns a daemon ID. Zero always means an ordinary process.
+    /// Decode the entire syscall word before narrowing to a slot index.
+    pub fn child_role(self, tag: u64) -> Option<Self> {
+        match (self, tag) {
+            (Self::Init | Self::Daemon(DaemonId::Posix), 0) => Some(Self::Client),
+            (Self::Init, n) => DaemonId::from_index(usize::try_from(n.checked_sub(1)?).ok()?).map(Self::Daemon),
+            _ => None,
+        }
+    }
+
+    /// First gate for native calls. Passing this gate never grants object
+    /// rights. The kernel must still validate capabilities and arguments.
+    #[inline]
+    pub fn permits_native(self, num: u64, a0: u64, a1: u64) -> bool {
+        use crate::perf::{PERF_PROF_SET_LAYOUT, PERF_PROF_SET_NAME};
+        use DaemonId::*;
+        use SyscallRole::{Client, Daemon, Init};
+
+        match num {
+            SYS_IPC_CALL | SYS_IPC_SEND | SYS_IPC_RECV | SYS_IPC_REPLY_RECV | SYS_IPC_REPLY
+            | SYS_NOTIFY_SIGNAL | SYS_NOTIFY_WAIT | SYS_NOTIFY_WAIT_TIMEOUT | SYS_EVENT_WAIT
+            | SYS_CAP_DERIVE | SYS_CAP_DELETE | SYS_CAP_REVOKE | SYS_VM_MAP | SYS_VM_UNMAP
+            | SYS_FRAME_ALLOC | SYS_THREAD_EXIT | SYS_THREAD_YIELD | SYS_THREAD_SLEEP_NS
+            | SYS_THREAD_SET_AFFINITY | SYS_THREAD_SELF | SYS_THREAD_SET_TLS | SYS_ASPACE_WATCH
+            | SYS_SYSINFO | SYS_CLOCK_NS | SYS_CLOCK_REALTIME | SYS_DEBUG_WRITE | SYS_RANDOM
+            | SYS_MEM_STATS | SYS_PERF_READ | SYS_ACPI_TABLE | SYS_EFI_VAR
+            | SYS_SHUTDOWN => true,
+            SYS_THREAD_FORK => self == Client,
+            SYS_CAP_CREATE => match u8::try_from(a0).ok().and_then(CapKind::from_u8) {
+                Some(CapKind::Endpoint | CapKind::Notification) => true,
+                Some(CapKind::AddressSpace) => self.child_role(a1).is_some(),
+                Some(CapKind::Irq | CapKind::MmioRegion | CapKind::IoPort
+                    | CapKind::ClockControl | CapKind::JailControl) => self == Init,
+                _ => false,
+            },
+            SYS_CRASH_LOG => a1 == CRASH_OP_READ_PREV || self == Init,
+            SYS_CONSOLE_LOG => match a1 {
+                0 | 2 | 5 => true, // read, clear and geometry require the console capability
+                1 => self == Daemon(Net),
+                3 | 4 => matches!(self, Daemon(Serial0 | Serial1)),
+                6 => matches!(self, Daemon(Gfx | Serial0 | Serial1)),
+                7 => self == Daemon(Gfx),
+                8 => matches!(self, Daemon(Posix | Serial0 | Serial1)),
+                _ => false,
+            },
+            SYS_BOOT_INFO_MAP => self == Init,
+            SYS_CAP_COPY | SYS_VM_WRITE | SYS_VM_PROTECT | SYS_THREAD_SPAWN | SYS_ASPACE_KILL => {
+                matches!(self, Init | Daemon(Posix))
+            }
+            SYS_PERF_PROFILE => !matches!(a0, PERF_PROF_SET_NAME | PERF_PROF_SET_LAYOUT)
+                || matches!(self, Init | Daemon(Posix)),
+            SYS_VM_CLONE | SYS_VM_READ | SYS_PERSONALITY_BIND | SYS_ASPACE_SET_TLS
+            | SYS_JAIL_CONFIG | SYS_ASPACE_SET_JAIL | SYS_ASPACE_INSPECT => self == Daemon(Posix),
+            SYS_CLOCK_SET => self == Daemon(Net),
+            SYS_IOPORT_IN | SYS_IOPORT_OUT => matches!(self, Init | Daemon(Serial0 | Serial1 | Vfs)),
+            SYS_DMA_ALLOC if self == Client => true, // Requires the host diagnostic grant in dispatch.
+            SYS_IRQ_BIND | SYS_IRQ_ACK | SYS_MMIO_MAP | SYS_FRAME_PHYS | SYS_DMA_ALLOC => matches!(
+                self, Init | Daemon(Serial0 | Serial1 | PrimaryBlk | Xhci | Rtl8168 | IwlWifi
+                    | Net | Nvme | Ath10k | Gfx | Audio)
+            ),
+            // New operations need an explicit policy before they are callable.
+            _ => false,
+        }
+    }
+}
+
 /// Kernel syscall error codes (returned as negative `isize` / `i64`).
 #[repr(i64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

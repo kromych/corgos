@@ -453,7 +453,7 @@ fn run_pipeline(
         } else {
             break;
         };
-        let pid = posix::fork();
+        let pid = posix::fork_job(!background && idx == 0);
         if pid == 0 {
             if let Some(rfd) = prev_read_fd {
                 redirect_fd(rfd, 0);
@@ -483,6 +483,9 @@ fn run_pipeline(
         for pid in child_pids {
             let _ = posix::kill(pid, SIGKILL);
             let _ = posix::waitpid(pid as i32, 0);
+        }
+        if !background {
+            let _ = posix::set_fg_pid(0);
         }
         pprintln!("sh: cannot start pipeline");
         return Outcome::exit(1);

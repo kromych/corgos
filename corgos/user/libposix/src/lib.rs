@@ -119,7 +119,7 @@ fn with_shm<R>(f: impl FnOnce(&mut ShmBuf<'_>) -> R) -> R {
         *g = Some(ShmScratch { cap, va });
     }
     let s = g.as_ref().unwrap();
-    // SAFETY: `s.va` points to a mapped `SHM_BYTES` (64 KiB) read/write zero-initialized buffer
+    // SAFETY: `s.va` points to a mapped `SHM_BYTES` (256 KiB) read/write zero-initialized buffer
     // owned by `SHM`, and holding `SHM.lock()` guarantees exclusive access for the duration of `f`.
     let bytes = unsafe { &mut *(s.va as *mut [u8; SHM_BYTES]) };
     let mut shm = ShmBuf { cap: s.cap, bytes };
@@ -494,6 +494,19 @@ pub fn sethostname(name: &str) -> i32 {
     })
 }
 
+/// Request exclusive access before using the physical screen, input or clipboard.
+pub fn require_console_display(program: &str) {
+    let req = posix_msg(PosixOp::AcquireDisplay);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map(|r| r.words[0] as i32) {
+        Ok(0) => return,
+        Ok(code) if code == -EPERM => {
+            crate::pprintln!("{program}: requires the active local console in the foreground as root");
+        }
+        _ => crate::pprintln!("{program}: display unavailable or busy"),
+    }
+    exit(1);
+}
+
 pub fn set_fg_pid(fg_pid: u32) -> i32 {
     let mut req = posix_msg(PosixOp::SetFgPid);
     req.words[0] = fg_pid as u64;
@@ -614,6 +627,55 @@ pub fn pipe() -> Result<(i32, i32), i32> {
     } else {
         Ok((rep.words[1] as i32, rep.words[2] as i32))
     }
+}
+
+/// Rendezvous only. Listen and attach return (read, write), list returns
+/// a newline-delimited snapshot. No descriptors cross a uid or jail.
+pub fn tmux(op: u64, name: &str) -> Result<(i32, i32, String), i32> {
+    if op != TMUX_LIST && !valid_tmux_name(name) {
+        return Err(-EINVAL);
+    }
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::Tmux);
+        req.words[0] = op;
+        req.words[1] = shm.write_path(name) as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64;
+        if rc < 0 {
+            return Err(rc as i32);
+        }
+        let bytes = shm.bytes.get(..rc as usize).ok_or(-EIO)?;
+        Ok((rep.words[1] as i32, rep.words[2] as i32, String::from_utf8_lossy(bytes).into_owned()))
+    })
+}
+
+/// Read an owner-only, single-link UTF-8 file of at most 4096 bytes.
+/// The returned text belongs to the caller. Clear the shared IPC copy here.
+pub fn read_private_text(path: &str) -> Result<String, i32> {
+    if path.len() > 4095 {
+        return Err(-ENAMETOOLONG);
+    }
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::ReadPrivate);
+        req.words[0] = shm.write_path(path) as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let result = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO).and_then(|r| {
+            let n = r.words[0] as i64;
+            if n < 0 {
+                return Err(n as i32);
+            }
+            if !(1..=PRIVATE_FILE_MAX as i64).contains(&n) {
+                return Err(-EIO);
+            }
+            core::str::from_utf8(&shm.bytes[..n as usize]).map(String::from).map_err(|_| -EINVAL)
+        });
+        shm.bytes[..PRIVATE_FILE_MAX].fill(0);
+        core::hint::black_box(&shm.bytes[..PRIVATE_FILE_MAX]);
+        result
+    })
 }
 
 pub fn lstat(path: &str) -> Result<PosixStat, i32> {
@@ -853,6 +915,18 @@ pub fn pty_set_size(fd: i32, cols: u16, rows: u16) -> i32 {
     }
 }
 
+/// Attach to the PTY on stdin/stdout, or drop the inherited controlling terminal.
+/// Children inherit this association through fork, exec and stdio redirection.
+pub fn set_controlling_pty(attached: bool) -> i32 {
+    let mut req = posix_msg(PosixOp::PtyCtl);
+    req.words[1] = PTY_CTL_SET_CTTY;
+    req.words[2] = u64::from(attached);
+    match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
+        Ok(r) => r.words[0] as i64 as i32,
+        Err(_) => -EIO,
+    }
+}
+
 /// Query terminal window dimensions `(cols, rows)` for a serial/framebuffer TTY or SSH PTY FD.
 pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
     let mut req = posix_msg(PosixOp::PtyCtl);
@@ -872,6 +946,18 @@ pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
     }
 }
 
+/// Drop the IPC window before cloning an address space with a raw fork.
+/// Otherwise a later copy-on-write can separate the caller's mapping from
+/// the frame the server receives. Normal POSIX fork does this internally.
+pub fn discard_fork_scratch() {
+    if let Some(s) = SHM.lock().take() {
+        if sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64).is_ok() {
+            heap::release_va_range(s.va, SHM_BYTES as u64);
+        }
+        let _ = sys::cap_delete(s.cap);
+    }
+}
+
 /// Fork the calling process via `posixd` and `SYS_THREAD_FORK`:
 /// 1. Registers a child PID and cloned FD table in `posixd`, receiving a badged endpoint cap.
 /// 2. Tears down the local `SHM` mapping so parent and child do not share a scratch buffer.
@@ -879,7 +965,14 @@ pub fn tty_size(fd: i32) -> Option<(usize, usize)> {
 ///    installs `child_ep` at `CAP_POSIX_ENDPOINT`, and schedules the child on `target_cpu`
 ///    (returning `0` in the child and the child PID in the parent).
 pub fn fork() -> i32 {
-    let req = posix_msg(PosixOp::Fork);
+    fork_job(false)
+}
+
+/// Register a foreground job before its first instruction. The child may
+/// run and request the display before the parent returns from fork.
+pub fn fork_job(foreground: bool) -> i32 {
+    let mut req = posix_msg(PosixOp::Fork);
+    req.words[0] = u64::from(foreground);
     let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
         return -ENOMEM;
     };
@@ -890,20 +983,26 @@ pub fn fork() -> i32 {
     let target_cpu = rep.words[1] as u32;
     let child_ep = rep.caps[0];
 
-    // Unmap the local SHM cache before forking so the child allocates its own buffer.
-    {
-        let mut g = SHM.lock();
-        if let Some(s) = g.take() {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, s.va, SHM_PAGES as u64);
-            let _ = sys::cap_delete(s.cap);
-        }
-    }
+    discard_fork_scratch();
 
     // Clone address space, CSpace, and trap frame, replacing `CAP_POSIX_ENDPOINT` with `child_ep` in the child,
     // and receiving a parent-side child `AddressSpace` capability so `posixd` can enforce `kill()`.
     let res = sys::thread_fork_with_aspace(child_ep, CAP_POSIX_ENDPOINT, target_cpu);
     match res {
-        Ok((0, _)) => 0, // Child path: kernel already replaced `CAP_POSIX_ENDPOINT` and removed the source slot.
+        Ok((0, _)) => {
+            // The child may run first. Register through its PID-badged
+            // endpoint before application code can use inherited FDs.
+            let mut ready = posix_msg(PosixOp::ForkReady);
+            ready.caps[0] = CAP_SELF_ASPACE;
+            ready.cap_count = 1;
+            match sys::ipc_call(CAP_POSIX_ENDPOINT, &ready) {
+                Ok(reply) if reply.words[0] == 0 => 0,
+                // Parent cleanup already discarded this reservation.
+                Ok(reply) if reply.words[0] as i64 == -i64::from(ESRCH) => sys::thread_exit(127),
+                // An IPC failure may leave a bound record to clean up.
+                _ => exit(127),
+            }
+        }
         Ok((_, child_aspace)) => {
             if child_aspace != 0 {
                 let mut bind = posix_msg(PosixOp::ForkBind);
@@ -1122,18 +1221,45 @@ pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
 }
 
+// Keep the extent of each reservation, including across a partial unmap.
+// The allocator appends a guard page. Returning an arbitrary subrange to
+// it could put a still-mapped neighbour or the same guard on the free list.
+static ANON_MAPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
 pub fn mmap_anon(pages: usize, perms: VmPerms) -> Result<u64, i32> {
     if pages == 0 {
         return Err(-EINVAL);
     }
-    let va = heap::reserve_va_range((pages * 4096) as u64);
-    sys::vm_map(CAP_SELF_ASPACE, corgos_abi::cap::CAP_NULL, va, perms, pages as u64)
-        .map(|()| va)
-        .map_err(|_| -ENOMEM)
+    if pages > 65536 {
+        return Err(-ENOMEM);
+    }
+    let mut maps = ANON_MAPS.lock();
+    maps.try_reserve(1).map_err(|_| -ENOMEM)?;
+    let len = (pages * 4096) as u64;
+    let va = heap::reserve_va_range(len);
+    if sys::vm_map(CAP_SELF_ASPACE, corgos_abi::cap::CAP_NULL, va, perms, pages as u64).is_err() {
+        heap::release_va_range(va, len);
+        return Err(-ENOMEM);
+    }
+    maps.push((va, len));
+    Ok(va)
 }
 
 pub fn munmap(va: u64, pages: usize) -> i32 {
-    sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64).map_or(-EINVAL, |()| 0)
+    let mut maps = ANON_MAPS.lock();
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64).is_err() {
+        return -EINVAL;
+    }
+    let end = va + pages as u64 * 4096;
+    maps.retain(|&(start, len)| {
+        if start >= va && start + len <= end {
+            heap::release_va_range(start, len);
+            false
+        } else {
+            true
+        }
+    });
+    0
 }
 
 pub fn clock_gettime(clk_id: i32) -> Timespec {

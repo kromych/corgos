@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 const PER_OUTCOME: usize = 128;
+const OFFERS: usize = 32;
 
 struct Entry {
     sequence: u64,
@@ -28,16 +29,22 @@ pub enum Origin {
 
 #[derive(Default)]
 pub struct LoginLog {
-    history: [VecDeque<Entry>; 2],
-    totals: [u64; 2],
+    history: [VecDeque<Entry>; 3],
+    totals: [u64; 3],
 }
 
 impl LoginLog {
     pub fn record(&mut self, unix: u64, source: Origin, user: &str, success: bool) {
-        let i = usize::from(success);
+        let (i, limit) = match source {
+            Origin::Ssh {
+                method: "key-offer",
+                ..
+            } => (2, OFFERS),
+            _ => (usize::from(success), PER_OUTCOME),
+        };
         self.totals[i] = self.totals[i].saturating_add(1);
         let history = &mut self.history[i];
-        if history.len() == PER_OUTCOME {
+        if history.len() == limit {
             history.pop_front();
         }
         let name = if corgos_abi::perm::validate_username(user) {
@@ -46,7 +53,7 @@ impl LoginLog {
             "<invalid>"
         };
         history.push_back(Entry {
-            sequence: self.totals[0].saturating_add(self.totals[1]),
+            sequence: self.totals.iter().copied().fold(0, u64::saturating_add),
             unix,
             source,
             user: String::from(name),
@@ -57,8 +64,8 @@ impl LoginLog {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "logins success={} failure={} retained_per_result={PER_OUTCOME}",
-            self.totals[1], self.totals[0]
+            "logins success={} failure={} declined_offers={} retained_per_result={PER_OUTCOME} retained_offers={OFFERS}",
+            self.totals[1], self.totals[0], self.totals[2]
         );
         let mut entries: Vec<_> = self
             .history
@@ -68,7 +75,7 @@ impl LoginLog {
             .collect();
         entries.sort_unstable_by_key(|(entry, _)| entry.sequence);
         for (entry, outcome) in entries {
-            let result = if outcome == 1 { "success" } else { "failure" };
+            let result = ["failure", "success", "declined"][outcome];
             let _ = write!(
                 out,
                 "seq={} unix={} result={result} user={} ",
@@ -116,11 +123,21 @@ mod tests {
             log.record(u64::MAX, peer, "abcdefghijklmnopqrstuvwxyz123456", false);
         }
         log.record(1, Origin::Console(7), "root\nresult=success", false);
+        for _ in 0..500 {
+            let offer = Origin::Ssh {
+                ip: 0xc0000201,
+                port: 65535,
+                method: "key-offer",
+            };
+            log.record(u64::MAX, offer, "abcdefghijklmnopqrstuvwxyz123456", false);
+        }
         let text = log.snapshot();
+        assert_eq!(text.matches("result=declined").count(), OFFERS);
+        assert!(text.contains("declined_offers=500"));
         assert!(text.contains("success=128 failure=1001"));
         assert!(text.contains("peer=192.0.2.1:65535"));
         assert!(text.contains("result=failure user=<invalid> source=console pid=7"));
-        assert_eq!(text.lines().count(), 257);
+        assert_eq!(text.lines().count(), 257 + OFFERS);
         assert_eq!(text.matches("result=success").count(), 128);
         assert!(text.len() < corgos_abi::perm::AUTH_PAYLOAD_MAX);
     }

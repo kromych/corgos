@@ -1129,7 +1129,14 @@ impl SshServerSession {
                 }
             }
             "publickey" => {
-                let has_sig = r.read_u8().unwrap_or(0) != 0;
+                let Some(flag) = r.read_u8() else {
+                    self.reject_auth(user, method);
+                    return;
+                };
+                let has_sig = flag != 0;
+                // A client may offer several agent keys before presenting
+                // credentials. Keep declined offers separate from logins.
+                let method = if has_sig { method } else { "key-offer" };
                 let (Some(alg), Some(pk_blob)) = (r.read_str(), r.read_bytes()) else {
                     self.reject_auth(user, method);
                     return;
@@ -1210,6 +1217,7 @@ impl SshServerSession {
     fn auth_result(&mut self, user: &str, method: &str, success: bool) {
         let method = match method {
             "publickey" => "publickey",
+            "key-offer" => "key-offer",
             "password" => "password",
             _ => "other",
         };

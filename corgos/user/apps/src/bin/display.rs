@@ -9,7 +9,8 @@
 extern crate alloc;
 
 use alloc::string::String;
-use corgos_abi::cap::{CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
+use corgos_abi::cap::{CAP_GFX_ENDPOINT, CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE};
+use corgos_abi::posix::PosixOp;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::vm::VmPerms;
 use corgos_gfx::wayland::{
@@ -42,7 +43,12 @@ fn call_display_ctrl(op: u64, arg1: u64) -> Result<(u64, String), &'static str> 
     req.words[1] = arg1;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
-    let res = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
+    let res = if op == WL_DISP_STATUS_TEXT {
+        req.tag = PosixOp::DisplayStatus as u64;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req)
+    } else {
+        sys::ipc_call(CAP_GFX_ENDPOINT, &req)
+    };
     let mut text = String::new();
     let mut status_code = 0u64;
     if let Ok(rep) = res {
@@ -106,6 +112,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
 
+    if op != WL_DISP_STATUS_TEXT {
+        posix::require_console_display("display");
+    }
     match call_display_ctrl(op, arg1) {
         Ok((rc, text)) => {
             if !text.is_empty() {

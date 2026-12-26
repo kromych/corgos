@@ -60,7 +60,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     snapshot = expect(root)
     for cpu in range(cpus):
         assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
-    print("Login and per-CPU snapshots passed")
+    # vfsd takes the calling CPU's snapshot while servicing this read.
+    frame = re.search(rb"#00 0x[0-9a-f]{16} rva=0x[0-9a-f]+ vfsd![^\r\n]+\+0x[0-9a-f]+", snapshot)
+    assert frame, snapshot[-1500:]
+    print("Login and per-CPU snapshots passed", frame[0].decode())
 
     def check_list(command: bytes, wanted: bytes) -> None:
         send(command + b"\n")
@@ -74,6 +77,11 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     send(b"dmesg | grep 'CorgOS ('\n")
     assert b" v" + release + b", git " + revision in expect(root)
     print("Console banner, uname and kernel build identity passed")
+    send(b"dmesg | more\n")
+    expect(b"--More--")
+    send(b"q")
+    expect(root)
+    print("Piped pager accepted q on the console")
     check_list(b"false&&echo WRONG||echo OK", b"OK")
     check_list(b"true || echo WRONG && echo '&&' '||' '&'", b"&& || &")
     check_list(b"sh -c 'exit 7' && echo WRONG || echo EXIT", b"EXIT")
@@ -102,6 +110,8 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     expect(login_prompt)
     login(b"alice", b"sample123")
     expect(user)
+    send(b"desktop --smoke --frames 1\n")
+    assert b"requires the active local console" in expect(user)
     send(b"sudo whoami\n")
     expect(b"Password: ")
     send(b"invalid\n")
@@ -137,6 +147,44 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert re.search(rb"(?m) uid=0 origin_uid=0 jail=0 path=/bin/useradd\r?$", executions)
     assert all(arg not in executions for arg in (b"sample123", b"alice", b"--logins"))
     print("Root execution history, sudo caller and argument exclusion passed")
+
+    send(b"cal 2 2024\n")
+    feb = expect(root)
+    assert b"February 2024" in feb and b"29" in feb, feb
+    send(b"tmux new -s demo\n")
+    expect(rb"\[demo:0 sh\]")
+    expect(root)
+    send(b"desktop --smoke --frames 1\n")
+    assert b"requires the active local console" in expect(root)
+    send(b"echo WINDOW_ZERO\n")
+    assert b"WINDOW_ZERO" in expect(root).splitlines()
+    send(b"\x02c")
+    expect(rb"\[demo:1 sh\]")
+    expect(root)
+    send(b"\x02p")
+    expect(rb"\[demo:0 sh\]")
+    expect(b"WINDOW_ZERO")
+    send(b"\x02d")
+    expect(rb"\[detached from demo\]")
+    expect(root)
+    send(b"tmux ls\n")
+    assert b"demo: detached" in expect(root)
+    send(b"su alice -c 'tmux ls'\n")
+    listing = expect(root)
+    assert b"no sessions" in listing and b"demo:" not in listing
+    send(b"su alice -c 'tmux attach -t demo'\n")
+    assert b"tmux: no such session" in expect(root)
+    send(b"tmux attach -t demo\n")
+    expect(rb"\[demo:0 sh\]")
+    expect(b"WINDOW_ZERO")
+    send(b"\x02d")
+    expect(rb"\[detached from demo\]")
+    expect(root)
+    send(b"tmux kill-session -t demo\n")
+    expect(root)
+    send(b"tmux ls\n")
+    assert b"no sessions" in expect(root)
+    print("Calendar, terminal windows, detach, reattach, replay and cleanup passed")
 
 
 def main() -> None:

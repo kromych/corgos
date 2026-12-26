@@ -3,7 +3,56 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod net_client;
+pub mod pager;
+
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
+
+// The desktop does this every second. Keep reads bounded even if a
+// configuration path resolves to a large file or a device.
+fn zone_file(path: &str, limit: usize) -> Option<alloc::vec::Vec<u8>> {
+    use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+
+    let stat = libposix::stat(path).ok()?;
+    let len = usize::try_from(stat.st_size).ok()?;
+    if stat.st_mode & S_IFMT != S_IFREG || !(1..=limit).contains(&len) {
+        return None;
+    }
+    let fd = libposix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut bytes = alloc::vec![0; len];
+    let count = libposix::read(fd, &mut bytes);
+    libposix::close(fd);
+    (count == len as isize).then_some(bytes)
+}
+
+/// Resolve the system zone at this instant, including daylight saving time.
+/// Re-read the configuration so running applications pick up geoip and date changes.
+pub fn system_timezone(unix_sec: i64) -> (alloc::string::String, i32, &'static str) {
+    use alloc::string::String;
+    use corgos_abi::tz::{parse_tzif_offset, resolve_timezone};
+
+    if let Some(bytes) = zone_file("/etc/timezone", 256) {
+        let name = core::str::from_utf8(&bytes).unwrap_or_default().trim();
+        if let Some(res) = resolve_timezone(name, unix_sec) {
+            return (String::from(name), res.offset_secs, res.abbr);
+        }
+    }
+    if let Some(bytes) = zone_file("/etc/localtime", 256 * 1024) {
+        if let Some((off, is_dst)) = parse_tzif_offset(&bytes, unix_sec) {
+            return (
+                String::from("/etc/localtime"),
+                off,
+                if is_dst { "DST" } else { "STD" },
+            );
+        }
+    }
+    (String::from("UTC"), 0, "UTC")
+}
 
 /// Start with Mozilla roots and supplement them with optional, root-owned system files.
 pub fn load_system_trust_store() -> TrustStore {
@@ -29,4 +78,38 @@ pub fn load_system_trust_store() -> TrustStore {
         }
     }
     store
+}
+
+/// Shared bounded file reader for the Files window and /bin/view.
+pub fn load_picture(path: &str) -> Result<corgos_gfx::picture::Picture, &'static str> {
+    use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+    use corgos_gfx::picture::{Picture, FILE_LIMIT};
+    let st = libposix::stat(path).map_err(|_| "cannot stat file")?;
+    if st.st_mode & S_IFMT != S_IFREG || !(1..=FILE_LIMIT as i64).contains(&st.st_size) {
+        return Err("expected a regular image file up to 16 MiB");
+    }
+    let mut bytes = alloc::vec::Vec::new();
+    bytes
+        .try_reserve_exact(st.st_size as usize)
+        .map_err(|_| "not enough memory for image")?;
+    bytes.resize(st.st_size as usize, 0);
+    let fd = libposix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return Err("cannot open file");
+    }
+    let mut off = 0;
+    while off < bytes.len() {
+        let n = libposix::read(fd, &mut bytes[off..]);
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    // Reject a file that grew between stat and read, including an oversized
+    // replacement with a valid image prefix.
+    let complete = off == bytes.len() && libposix::read(fd, &mut [0]) == 0;
+    if libposix::close(fd) != 0 || !complete {
+        return Err("incomplete image read");
+    }
+    Picture::decode(&bytes)
 }

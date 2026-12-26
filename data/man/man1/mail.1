@@ -1,0 +1,21 @@
+MAIL(1)                   CorgOS Manual                   MAIL(1)
+
+NAME
+    mail - read and send plain text mail over TLS
+
+SYNOPSIS
+    mail list HOST[:PORT] USER [COUNT] | mail read HOST[:PORT] USER UID | mail send HOST[:PORT] USER FROM TO SUBJECT FILE
+
+DESCRIPTION
+    Prompts for the password on a terminal. Requires a valid clock and trusted certificate. Uses IMAP LOGIN (993) and SMTP AUTH PLAIN (465) over implicit TLS with printable ASCII credentials. Raw IMAP messages including headers are limited to 256 KiB.
+
+OPTIONS
+    list
+        Show the newest 1..50 messages in INBOX, default 10
+    read
+        Fetch text by IMAP UID without marking it as seen
+    send
+        Submit a UTF-8 file up to 256 KiB to one recipient. Quote multi-word subjects
+
+SEE ALSO
+    date(1), nano(1)

@@ -16,7 +16,7 @@ Outputs into `target/media/` (or `--out-dir`):
 No external host tools (`xorriso`, `mtools`, `mkfs.vfat`, `parted`) are required.
 
 Limitations: generates UEFI-only media (no legacy BIOS MBR/isohybrid boot code);
-FAT32 builder supports up to one level of nested directories (`/EFI/BOOT/...`) and
+FAT32 builder supports two directory levels below `/EFI` (`/EFI/Microsoft/Boot/...`) and
 filenames up to 39 UTF-16 characters.
 """
 
@@ -174,15 +174,20 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
     efi_dir = bytearray()
     efi_dir.extend(_dot_entry(b".", efi_clus))
     efi_dir.extend(_dot_entry(b"..", 0))
-    subdirs: dict[str, tuple[int, bytearray]] = {}
+    subdirs: dict[tuple[int, str], tuple[int, bytearray]] = {}
 
-    def efi_subdir(name: str) -> bytearray:
-        if name not in subdirs:
-            cluster = alloc_chain(SECTOR)[0]
-            efi_dir.extend(_make_dir_entries(name, 0x10, cluster, 0, len(subdirs) + 1))
-            entries = bytearray(_dot_entry(b".", cluster) + _dot_entry(b"..", efi_clus))
-            subdirs[name] = cluster, entries
-        return subdirs[name][1]
+    def efi_subdir(*parts: str) -> bytearray:
+        parent, entries = efi_clus, efi_dir
+        for part in parts:
+            name = part.upper()
+            key = (parent, name)
+            if key not in subdirs:
+                cluster = alloc_chain(SECTOR)[0]
+                entries.extend(_make_dir_entries(name, 0x10, cluster, 0, len(subdirs) + 1))
+                child = bytearray(_dot_entry(b".", cluster) + _dot_entry(b"..", parent))
+                subdirs[key] = cluster, child
+            parent, entries = subdirs[key]
+        return entries
 
     efi_subdir("BOOT")
     seq = 1
@@ -193,9 +198,9 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
         first = chain[0]
         if len(parts) == 1:
             root_dir.extend(_make_dir_entries(parts[0], 0x20, first, len(content), seq))
-        elif len(parts) == 3 and parts[0].upper() == "EFI":
-            directory = efi_subdir(parts[1].upper())
-            directory.extend(_make_dir_entries(parts[2], 0x20, first, len(content), seq))
+        elif len(parts) in (3, 4) and parts[0].upper() == "EFI":
+            directory = efi_subdir(*parts[1:-1])
+            directory.extend(_make_dir_entries(parts[-1], 0x20, first, len(content), seq))
         else:
             raise ValueError(f"Unsupported ESP directory depth: {rel_path}")
         seq += 1
@@ -511,14 +516,11 @@ def build_media(
         tmp = Path(td)
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
-        (rootfs_dir / "etc" / "syms").mkdir(parents=True)
+        rev = corgos_run.get_git_rev()
+        corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
         linux_jail = rootfs_dir / "linux"
         for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
             (linux_jail / sub).mkdir(parents=True, exist_ok=True)
-
-        corgos_run.extract_nm_syms(kernel_path, rootfs_dir / "etc" / "kernel.syms")
-        for srv in corgos_run.SERVERS:
-            corgos_run.extract_nm_syms(user_dir / srv, rootfs_dir / "etc" / "syms" / f"{srv}.syms")
 
         for app in corgos_run.APPS:
             raw = bytearray((user_dir / app).read_bytes())
@@ -529,8 +531,6 @@ def build_media(
                 dst = rootfs_dir / "bin" / app
             dst.write_bytes(raw)
             os.chmod(dst, 0o700 if app in corgos_run.ROOT_ONLY_APPS else 0o755)
-            if app in ("sshd", "scp"):
-                corgos_run.extract_nm_syms(user_dir / app, rootfs_dir / "etc" / "syms" / f"{app}.syms")
 
         for priv_dir in (rootfs_dir / "root", rootfs_dir / "etc" / "ssh", rootfs_dir / "var" / "cores"):
             priv_dir.mkdir(parents=True, exist_ok=True)
@@ -549,7 +549,7 @@ def build_media(
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
             f"log_level = info\n"
-            f'revision = "{corgos_run.get_git_rev()}"\n'
+            f'revision = "{rev}"\n'
         ).encode("utf-8")
         kernel_bytes = kernel_path.read_bytes()
         boot_efi_bytes = boot_efi_path.read_bytes()

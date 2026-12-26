@@ -1,0 +1,6 @@
+<opml version="2.0"><body>
+  <outline text="News">
+    <outline text="Local news" type="rss" xmlUrl="https://news.example/rss"/>
+    <outline title="Science" xmlUrl="https://science.example/atom"/>
+  </outline>
+</body></opml>

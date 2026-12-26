@@ -240,6 +240,8 @@ pub const UTIME_OMIT_IPC: u32 = u32::MAX - 1;
 /// Sub-operations for `PosixOp::PtyCtl`.
 pub const PTY_CTL_SET_SIZE: u64 = 0;
 pub const PTY_CTL_GET_SIZE: u64 = 1;
+/// Bind this process to the two PTY pipes on stdin and stdout, or detach.
+pub const PTY_CTL_SET_CTTY: u64 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -286,6 +288,22 @@ impl Default for PosixDirent {
             d_name: [0; 64],
         }
     }
+}
+
+pub const PRIVATE_FILE_MAX: usize = 4096;
+
+/// Only a nonempty, single-link regular file readable solely by its owner.
+/// Privileged callers must also own the file. Reject special permission bits.
+pub fn private_file_len(st: &PosixStat, euid: u32) -> Result<usize, i32> {
+    if st.st_uid != euid || st.st_nlink != 1
+        || (st.st_mode != S_IFREG | 0o400 && st.st_mode != S_IFREG | 0o600)
+    {
+        return Err(-EACCES);
+    }
+    if !(1..=PRIVATE_FILE_MAX as i64).contains(&st.st_size) {
+        return Err(-EINVAL);
+    }
+    Ok(st.st_size as usize)
 }
 
 pub const MAX_CORE_FILES: usize = 32;
@@ -449,6 +467,16 @@ pub enum PosixOp {
     SystemShutdown = 68,
     /// POSIX fd in words[0]. vfsd accepts a path and its Open identity in words[3].
     Fsync = 69,
+    /// Per-user terminal session rendezvous. Bulk traffic uses pipes.
+    Tmux = 70,
+    /// Atomic owner-only file read. Only posixd supplies the euid to vfsd.
+    ReadPrivate = 71,
+    /// Child confirms its badged endpoint with its own address space.
+    ForkReady = 72,
+    /// Request the compositor endpoint for the active console's foreground job.
+    AcquireDisplay = 73,
+    /// Ask for read-only display information without granting screen access.
+    DisplayStatus = 74,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -475,6 +503,8 @@ pub enum PosixOp {
     SerialRead = 100,
     SerialWrite = 101,
     SerialSetMode = 102,
+    /// Primary terminal multiplexer returns a one-based active VT.
+    SerialActiveVt = 103,
     NetCapOpen = 105,
     NetCapClose = 106,
     JailCreate = 110,
@@ -490,9 +520,53 @@ pub enum PosixOp {
     ProcPublish = 122,
 }
 
+pub const TMUX_LISTEN: u64 = 1;
+pub const TMUX_ATTACH: u64 = 2;
+pub const TMUX_LIST: u64 = 3;
+pub const TMUX_KILL: u64 = 4;
+
+pub fn valid_tmux_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// A terminal session is private even from another jail's UID 0.
+pub const fn same_tmux_owner(
+    daemon: crate::perm::Credentials,
+    daemon_jail: u32,
+    client: crate::perm::Credentials,
+    client_jail: u32,
+) -> bool {
+    daemon_jail == client_jail
+        && daemon.uid == daemon.euid
+        && daemon.uid == client.uid
+        && client.uid == client.euid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_files_require_exact_permissions_owner_links_and_length() {
+        let mut st = PosixStat {
+            st_mode: S_IFREG | 0o400, st_uid: 27, st_nlink: 1,
+            st_size: PRIVATE_FILE_MAX as i64, ..Default::default()
+        };
+        assert_eq!(private_file_len(&st, 27), Ok(PRIVATE_FILE_MAX));
+        assert_eq!(private_file_len(&st, 0), Err(-EACCES));
+        for n in [0, 2, u32::MAX] {
+            assert_eq!(private_file_len(&PosixStat { st_nlink: n, ..st }, 27), Err(-EACCES));
+        }
+        for n in [-1, 0, PRIVATE_FILE_MAX as i64 + 1, i64::MAX] {
+            assert_eq!(private_file_len(&PosixStat { st_size: n, ..st }, 27), Err(-EINVAL));
+        }
+        st.st_size = 1;
+        for mode in 0..=0o177777 {
+            st.st_mode = mode;
+            assert_eq!(private_file_len(&st, 27).is_ok(), matches!(mode, 0o100400 | 0o100600));
+        }
+    }
 
     fn dirent(name: &str) -> PosixDirent {
         let mut entry = PosixDirent {

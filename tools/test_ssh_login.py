@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Verify SSH login history in a disposable, loopback-only guest using existing release artifacts."""
+"""Verify SSH login history and PTYs in a disposable loopback guest using release artifacts."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -126,6 +130,147 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if b"--logins" in history or b"--exec" in history or b"ecdsa-sha2-nistp256" in history:
         raise RuntimeError("arguments leaked into the private histories")
     print("SSH root executions and argument exclusion passed")
+    plain = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "dmesg | more"],
+        stdin=subprocess.DEVNULL, timeout=30,
+    )
+    if b"CorgOS (" not in plain or b"--More--" in plain or b"\x1b[2J" in plain:
+        raise RuntimeError(f"unexpected non-interactive pager output: {plain[:120]!r}")
+    display = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "desktop --smoke --frames 1 < /dev/console || display status"],
+        stdin=subprocess.DEVNULL, timeout=30,
+    )
+    if b"requires the active local console" not in display or b"GPU: UEFI GOP" not in display:
+        raise RuntimeError(f"unexpected remote display permissions: {display[-300:]!r}")
+    print("SSH display status remained available without screen access, even with console stdin")
+    policies = subprocess.check_output(
+        [*ssh, "-T", "root@127.0.0.1", "sysctl -w hw.display.auto_switch=0 || echo denied"],
+        stdin=subprocess.DEVNULL, timeout=30,
+    )
+    if b"permission denied" not in policies or b"denied" not in policies.splitlines():
+        raise RuntimeError(f"unexpected remote display control: {policies[-300:]!r}")
+    raw = bytes(range(256)) * 37
+    if subprocess.check_output([*ssh, "-T", "root@127.0.0.1", "less"], input=raw, timeout=30) != raw:
+        raise RuntimeError("non-interactive pager changed input bytes")
+    print("SSH without a PTY streamed the boot log and passed binary input unchanged")
+    # The SFTP subsystem shares channel setup, but its streams must stay binary.
+    version = subprocess.check_output(
+        [*ssh, "-T", "-s", "root@127.0.0.1", "sftp"],
+        input=struct.pack(">IBI", 5, 1, 3), timeout=30,
+    )
+    if version != struct.pack(">IBI", 5, 2, 3):
+        raise RuntimeError(f"unexpected SFTP version reply: {version[:80]!r}")
+    print("SFTP returned a clean binary version reply")
+    exercise_session(ssh)
+
+
+@contextlib.contextmanager
+def local_terminal():
+    # OpenSSH gets the window size from its local stdin on SIGWINCH.
+    master, slave = os.openpty()
+    try:
+        termios.tcsetwinsize(slave, (24, 80))
+        yield master, slave
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def exercise_session(ssh: list[str]) -> None:
+    """Exercise piped pagers, then recover a live tmux shell after transport loss."""
+    for resume in (False, True):
+        with local_terminal() as (master, slave), subprocess.Popen(
+            [*ssh, "-tt", "root@127.0.0.1"], stdin=slave, stdout=subprocess.PIPE,
+        ) as client:
+            assert client.stdout
+            pending = bytearray()
+
+            def expect(marker: bytes, timeout: float = 30) -> None:
+                deadline = time.monotonic() + timeout
+                while marker not in pending:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not select.select([client.stdout], [], [], left)[0]:
+                        raise TimeoutError(f"waiting for {marker!r}: {pending[-300:]!r}")
+                    chunk = os.read(client.stdout.fileno(), 4096)
+                    if not chunk:
+                        raise RuntimeError(f"SSH EOF waiting for {marker!r}: {pending[-300:]!r}")
+                    pending.extend(chunk)
+                    if len(pending) > 256 * 1024:
+                        raise RuntimeError(f"excessive PTY output waiting for {marker!r}: {pending[-300:]!r}")
+                del pending[:pending.index(marker) + len(marker)]
+
+            def send(data: bytes) -> None:
+                if os.write(master, data) != len(data):
+                    raise RuntimeError("short write to local PTY")
+
+            def check_pager(program: bytes, status: bytes, prompt: bytes) -> None:
+                send(b"dmesg | " + program + b"\n")
+                # Drain the first screen through the status line's ANSI reset,
+                # even when SSH splits the frame across several reads.
+                expect(status)
+                expect(b"\x1b[0m")
+                if program == b"less":
+                    termios.tcsetwinsize(slave, (16, 72))
+                    client.send_signal(signal.SIGWINCH)
+                    expect(b"(stdin) lines 1-15/", timeout=5)
+                    expect(b"\x1b[0m")
+                if pending or select.select([client.stdout], [], [], 1.25)[0]:
+                    extra = bytes(pending) or os.read(client.stdout.fileno(), 4096)
+                    if not extra:
+                        raise RuntimeError(f"SSH EOF while {program!r} was idle")
+                    raise RuntimeError(f"{program!r} redrew while idle: {extra[:80]!r}")
+                send(b"q")  # No newline. The pager must read a single raw key.
+                expect(prompt, timeout=5)
+                send(b"echo pager-shell-ok\n")
+                expect(b"\npager-shell-ok", timeout=5)
+                expect(prompt, timeout=5)
+
+            try:
+                expect(b"# ")
+                if not resume:
+                    # A root PTY may run terminal apps, but cannot take over the display.
+                    for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):
+                        send(program + b" || echo gfx-refused\n")
+                        expect(b"requires the active local console", timeout=5)
+                        expect(b"\ngfx-refused", timeout=5)
+                        expect(b"corgos:/root# ", timeout=5)
+                    print("SSH graphics commands refused screen access and returned to the shell")
+                    check_pager(b"more", b"--More--", b"corgos:/root# ")
+                    check_pager(b"less", b"(stdin) lines 1-", b"corgos:/root# ")
+                    print("SSH more and less stayed idle, accepted q and restored the shell")
+                    send(b"tmux new -s travel\n")
+                    expect(b"[travel:0 sh]")
+                    expect(b"# ")
+                    send(b"cd /tmp\n")
+                    expect(b"corgos:/tmp# ")
+                    # Disconnect the client without sending Ctrl-B d or a shell exit.
+                    client.terminate()
+                    client.wait(timeout=5)
+                else:
+                    send(b"tmux attach -t travel\n")
+                    expect(b"[travel:0 sh]")
+                    expect(b"corgos:/tmp# ")
+                    send(b"pwd\n")
+                    expect(b"\n/tmp")
+                    expect(b"corgos:/tmp# ")
+                    send(b"desktop --smoke --frames 1\n")
+                    expect(b"requires the active local console")
+                    expect(b"corgos:/tmp# ")
+                    check_pager(b"more", b"--More--", b"corgos:/tmp# ")
+                    send(b"\x02d")
+                    expect(b"[detached from travel]")
+                    expect(b"# ")
+                    send(b"tmux kill-session -t travel\n")
+                    expect(b"# ")
+                    send(b"tmux ls\n")
+                    expect(b"no sessions")
+                    send(b"exit\n")
+                    if client.wait(timeout=10):
+                        raise RuntimeError("reconnected shell failed")
+            finally:
+                if client.poll() is None:
+                    client.kill()
+    print("tmux survived a disconnected SSH client and restored the working directory")
 
 
 def main() -> None:

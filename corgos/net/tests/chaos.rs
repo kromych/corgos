@@ -201,3 +201,156 @@ fn chaos_canceled_dns_batches_stop_retransmitting() {
     client.poll(now + 2_100_000_000);
     assert_eq!(drop_queries(&mut client), 0);
 }
+
+#[test]
+fn tcp_handshake_deadline_frees_buffers_without_another_inbound_frame() {
+    use corgos_abi::posix::{ETIMEDOUT, POLLERR, POLLHUP};
+    use corgos_net::stack::TCP_CONNECT_TIMEOUT_NS;
+    let (mut client, _) = endpoints();
+    let baseline = client.sockets.iter().count();
+    let peer = u32::from_be_bytes(SERVER);
+    let id = client.create_socket(SOCK_STREAM).unwrap();
+    let mut now = 50_000;
+    for _ in 0..3 {
+        client.connect(id, peer, 8080, now).unwrap();
+        assert_eq!(client.sockets.iter().count(), baseline + 1);
+        now += TCP_CONNECT_TIMEOUT_NS;
+        client.poll(now - 1);
+        assert_eq!(client.connect_state(id), Ok(false));
+        assert_eq!(client.poll_delay_ns(now), Some(0));
+        assert!(client.poll(now));
+        assert_eq!(client.connect_state(id), Err(-ETIMEDOUT));
+        assert_eq!(client.poll_revents(id), POLLERR | POLLHUP);
+        assert_eq!(client.sockets.iter().count(), baseline);
+        assert_eq!(client.send_data(id, 0, 0, b"x", now), Err(-ETIMEDOUT));
+    }
+    client.close_socket(id, now);
+    assert_eq!(client.sockets.iter().count(), baseline);
+}
+
+#[test]
+fn tcp_deadlines_do_not_follow_reused_ids_or_expire_established_connections() {
+    use corgos_net::stack::{TCP_CLOSE_TIMEOUT_NS, TCP_CONNECT_TIMEOUT_NS};
+    let (mut client, mut server) = endpoints();
+    let baseline = (client.sockets.iter().count(), server.sockets.iter().count());
+    let peer = u32::from_be_bytes(SERVER);
+    let id = client.create_socket(SOCK_STREAM).unwrap();
+    client.connect(id, peer, 8080, 0).unwrap();
+    client.close_socket(id, 1);
+    assert_eq!(client.sockets.iter().count(), baseline.0);
+    let next = client.create_socket(SOCK_STREAM).unwrap();
+    assert_eq!(id, next);
+    client
+        .connect(next, peer, 8080, TCP_CONNECT_TIMEOUT_NS / 2)
+        .unwrap();
+    let mut now = TCP_CONNECT_TIMEOUT_NS;
+    client.poll(now);
+    assert_eq!(client.connect_state(next), Ok(false));
+
+    let listener = server.create_socket(SOCK_STREAM).unwrap();
+    server.bind(listener, peer, 8080).unwrap();
+    server.listen(listener).unwrap();
+    for _ in 0..20 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    assert_eq!(client.connect_state(next), Ok(true));
+    let receiver = server.accept_try(listener).unwrap().unwrap();
+    now += 3 * TCP_CONNECT_TIMEOUT_NS.max(TCP_CLOSE_TIMEOUT_NS);
+    tick(&mut client, &mut server, &mut now);
+    assert_eq!(client.connect_state(next), Ok(true));
+    client.send_data(next, 0, 0, b"still here", now).unwrap();
+    for _ in 0..8 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    let (data, _, _) = server.try_recv_now(receiver, 64, now).unwrap().unwrap();
+    assert_eq!(data, b"still here");
+
+    // Losing carrier stops timer polls. Reclaim both a pending close and
+    // a descriptor closed after carrier loss, keeping live sockets intact.
+    client.close_socket(next, now);
+    client.deactivate_external_link();
+    server.deactivate_external_link();
+    assert!(server.is_tcp_established(receiver));
+    server.close_socket(receiver, now);
+    server.close_socket(listener, now);
+    assert_eq!(
+        (client.sockets.iter().count(), server.sockets.iter().count()),
+        baseline
+    );
+}
+
+#[test]
+fn tcp_close_during_simultaneous_open_releases_both_handshakes() {
+    let (mut a, mut b) = endpoints();
+    let baseline = (a.sockets.iter().count(), b.sockets.iter().count());
+    let mut now = 0;
+    // Resolve ARP, then cross the initial SYNs without delivering the ACKs.
+    a.send_icmp_ping(SERVER, 1, now);
+    for _ in 0..20 {
+        tick(&mut a, &mut b, &mut now);
+    }
+    let client = u32::from_be_bytes(a.local_ip());
+    let server = u32::from_be_bytes(b.local_ip());
+    let left = a.create_socket(SOCK_STREAM).unwrap();
+    let right = b.create_socket(SOCK_STREAM).unwrap();
+    a.bind(left, client, 8081).unwrap();
+    b.bind(right, server, 8082).unwrap();
+    a.connect(left, server, 8082, now).unwrap();
+    b.connect(right, client, 8081, now).unwrap();
+    tick(&mut a, &mut b, &mut now);
+    assert_eq!(a.debug_tcp_info(left).0, 4); // SYN-RECEIVED
+    assert_eq!(b.debug_tcp_info(right).0, 4);
+    a.close_socket(left, now);
+    b.close_socket(right, now);
+    assert_eq!(
+        (a.sockets.iter().count(), b.sockets.iter().count()),
+        baseline
+    );
+}
+
+#[test]
+fn tcp_close_reclaims_buffers_if_the_peer_never_finishes() {
+    use corgos_net::stack::TCP_CLOSE_TIMEOUT_NS;
+    for acknowledge_fin in [false, true] {
+        let (mut client, mut server) = endpoints();
+        let baseline = client.sockets.iter().count();
+        let mut now = 0;
+        let peer = u32::from_be_bytes(SERVER);
+        let listener = server.create_socket(SOCK_STREAM).unwrap();
+        server.bind(listener, peer, 8080).unwrap();
+        server.listen(listener).unwrap();
+        let sender = client.create_socket(SOCK_STREAM).unwrap();
+        client.connect(sender, peer, 8080, now).unwrap();
+        for _ in 0..20 {
+            tick(&mut client, &mut server, &mut now);
+        }
+        let receiver = server.accept_try(listener).unwrap().unwrap();
+        let deadline = now + TCP_CLOSE_TIMEOUT_NS;
+        client.close_socket(sender, now);
+        if acknowledge_fin {
+            // The peer acknowledges our FIN but leaves its side open.
+            for _ in 0..20 {
+                tick(&mut client, &mut server, &mut now);
+            }
+            assert_eq!(
+                server
+                    .try_recv_now(receiver, 1, now)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .len(),
+                0
+            );
+        }
+        client.poll(deadline - 1);
+        assert_eq!(client.sockets.iter().count(), baseline + 1);
+        assert_eq!(client.poll_delay_ns(deadline), Some(0));
+        client.poll(deadline);
+        assert_eq!(client.sockets.iter().count(), baseline);
+        if !acknowledge_fin {
+            // No frame was delivered to this still-open descriptor.
+            server.poll(deadline * 2);
+            assert!(server.is_tcp_established(receiver));
+        }
+    }
+}

@@ -1264,6 +1264,27 @@ impl<D: BlockDevice> ExtFs<D> {
     pub fn read_file_into(&self, path: &str, offset: usize, dst: &mut [u8]) -> Result<usize, i32> {
         let ino = self.resolve_path(path)?;
         let inode = self.read_inode(ino)?;
+        self.read_inode_into(&inode, offset, dst)
+    }
+
+    /// Validate and read the same inode without following a final symlink or
+    /// reopening the pathname. The VFS serializes this call with mutations.
+    pub fn read_private_into(
+        &self,
+        path: &str,
+        euid: u32,
+        dst: &mut [u8; PRIVATE_FILE_MAX],
+    ) -> Result<usize, i32> {
+        let inode = self.read_inode(self.resolve_path_nofollow(path)?)?;
+        let size = private_file_len(&Self::inode_to_stat(&inode), euid)?;
+        let n = self.read_inode_into(&inode, 0, &mut dst[..size])?;
+        if n != size {
+            return Err(-EIO);
+        }
+        Ok(n)
+    }
+
+    fn read_inode_into(&self, inode: &ExtInode, offset: usize, dst: &mut [u8]) -> Result<usize, i32> {
         if (inode.mode as u32 & S_IFMT) == S_IFDIR {
             return Err(-EISDIR);
         }
@@ -1281,7 +1302,7 @@ impl<D: BlockDevice> ExtFs<D> {
             // Fast path: map and read up to `MAX_BATCH_BLOCKS` full, block-aligned contiguous blocks.
             if in_b == 0 && (to_read - done) >= BLOCK_SIZE {
                 let max_blks = ((to_read - done) / BLOCK_SIZE).min(crate::MAX_BATCH_BLOCKS);
-                let (first_pb, run) = self.map_contiguous_read_run(&inode, lb, max_blks)?;
+                let (first_pb, run) = self.map_contiguous_read_run(inode, lb, max_blks)?;
                 let run_bytes = run * BLOCK_SIZE;
                 if first_pb == 0 {
                     dst[done..done + run_bytes].fill(0);
@@ -1293,7 +1314,7 @@ impl<D: BlockDevice> ExtFs<D> {
                 continue;
             }
             let chunk = (BLOCK_SIZE - in_b).min(to_read - done);
-            let pb = self.get_inode_block(&inode, lb)?;
+            let pb = self.get_inode_block(inode, lb)?;
             if pb == 0 {
                 dst[done..done + chunk].fill(0);
             } else {

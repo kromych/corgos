@@ -263,7 +263,7 @@ fn test_round2_ssh_multiuser_auth_isolation() {
     );
 
     assert!(srv.take_events().iter().any(|ev| matches!(ev,
-        SshEvent::AuthResult { username, method: "publickey", success: false } if username == "root"
+        SshEvent::AuthResult { username, method: "key-offer", success: false } if username == "root"
     )));
 
     // 2. Alice's P-256 key MUST authenticate as `alice`.

@@ -2,15 +2,21 @@
 
 pub mod asid_allocator;
 pub mod capability_system;
+#[cfg(test)]
+mod console;
 pub mod cow_refcount;
 pub mod daemon_supervision;
 pub mod elf_layout;
 pub mod event_driver_ring;
+pub mod fork;
 pub mod jail_path;
 pub mod microkernel_ipc;
 pub mod page_allocator;
 pub mod percpu_scheduler;
+#[cfg(test)]
+mod syscall_roles;
 pub mod thread_reclaim;
+pub mod tmux;
 pub mod topo_deps;
 
 pub mod crash_archive;

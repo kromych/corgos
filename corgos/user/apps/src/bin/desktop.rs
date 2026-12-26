@@ -4,7 +4,7 @@
 //! `wl_surface` atomic damage+commit, `wl_seat` notification-driven input delivery,
 //! and `wl_data_device` global clipboard. Provides a top telemetry bar (Program Start
 //! launcher, CPU load, Disk I/O, Network indicator, Wayland clipboard badge, GPU/rotation
-//! readout, live UTC clock), File Explorer with real Copy/Cut/Paste, Text Pad,
+//! readout, live local clock), File Explorer with real Copy/Cut/Paste, Text Pad,
 //! Terminal / Program Runner, and System Monitor.
 
 #![no_std]
@@ -36,7 +36,6 @@ use corgos_audio::protocol::{
 };
 
 const WNOHANG: i32 = 1;
-use corgos_abi::time::CivilTime;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
 use corgos_gfx::blit::{Canvas, Rect, Rotation};
@@ -77,20 +76,7 @@ struct WlClient {
 
 impl WlClient {
     fn connect() -> Result<(Self, WlDisplayInfo), &'static str> {
-        let req = IpcMsg {
-            tag: WL_OP_GET_DISPLAY_INFO,
-            ..IpcMsg::default()
-        };
-        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "gfxd IPC unavailable")?;
-        let info = WlDisplayInfo::unpack_words([
-            rep.words[0],
-            rep.words[1],
-            rep.words[2],
-            rep.words[3],
-        ]);
-        if info.logical_w == 0 || info.logical_h == 0 {
-            return Err("invalid display geometry");
-        }
+        let info = Self::get_display_info().ok_or("display unavailable")?;
 
         let (clip_shm_cap, _) = sys::frame_alloc(1).map_err(|_| "clipboard shm alloc")?;
         let clip_shm_va = heap::reserve_va_range(4096);
@@ -138,23 +124,13 @@ impl WlClient {
         }
     }
 
-    fn get_display_info(&self) -> Option<WlDisplayInfo> {
+    fn get_display_info() -> Option<WlDisplayInfo> {
         let req = IpcMsg {
             tag: WL_OP_GET_DISPLAY_INFO,
             ..IpcMsg::default()
         };
         let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
-        let info = WlDisplayInfo::unpack_words([
-            rep.words[0],
-            rep.words[1],
-            rep.words[2],
-            rep.words[3],
-        ]);
-        if info.logical_w == 0 || info.logical_h == 0 {
-            None
-        } else {
-            Some(info)
-        }
+        WlDisplayInfo::from_reply([rep.words[0], rep.words[1], rep.words[2], rep.words[3]])
     }
 
     fn toggle_display(&self) {
@@ -174,7 +150,7 @@ impl WlClient {
         req.words[0] = WL_DISP_SET_SCALE;
         req.words[1] = scale as u64;
         let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
-        self.get_display_info()
+        Self::get_display_info()
     }
 
     fn create_surface(&self, w: u32, h: u32) -> Result<WlSurface, &'static str> {
@@ -203,7 +179,6 @@ impl WlClient {
         req.words[0] = (w as u64) | ((h as u64) << 32);
         req.words[1] = 0; // (x=0, y=0)
         req.words[2] = WL_SURFACE_FLAG_OPAQUE as u64;
-        req.words[3] = posix::getpid() as u64;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
         let rep = match sys::ipc_call(CAP_GFX_ENDPOINT, &req) {
@@ -269,7 +244,10 @@ impl WlClient {
             ..IpcMsg::default()
         };
         req.words[0] = self.surface_id.get() as u64;
-        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).ok()?;
+        let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
+            self.surface_id.set(0);
+            return None;
+        };
         if (rep.words[0] as i64) < 0 {
             // Emergency release revoked the surface. Never poll the next owner's seat.
             self.surface_id.set(0);
@@ -610,16 +588,15 @@ impl TelemetryTracker {
             1000
         };
 
-        // 1. Live UTC time.
+        // 1. Use the same local date and time as the shell.
         let snap = sys::clock_realtime_snapshot();
         if snap.unix_sec > 0 {
-            let c = CivilTime::from_unix(snap.unix_sec, snap.unix_nsec);
-            m.utc_date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
-            m.utc_time = format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
+            let (_, offset, abbr) = corgos_apps::system_timezone(snap.unix_sec);
+            m.set_clock(snap.unix_sec, snap.unix_nsec, offset, abbr);
         } else {
             let up = now_ns / 1_000_000_000;
-            m.utc_date = String::from("UPTIME");
-            m.utc_time = format!("{:02}:{:02}:{:02}", (up / 3600) % 100, (up / 60) % 60, up % 60);
+            m.clock_date = String::from("UPTIME");
+            m.clock_time = format!("{:02}:{:02}:{:02}", (up / 3600) % 100, (up / 60) % 60, up % 60);
         }
 
         // 2. CPU utilization + Memory from microkernel PMU and sysinfo.
@@ -1324,6 +1301,22 @@ impl Drop for BarkAudioPlayer {
     }
 }
 
+fn open_picture(shell: &mut DesktopShell, path: &str) {
+    shell.picture = None;
+    match corgos_apps::load_picture(path) {
+        Ok(pic) => {
+            shell.picture_name = String::from(path.rsplit('/').next().unwrap_or(path));
+            shell.picture = Some(pic);
+            shell.focus_or_open(WindowKind::Picture);
+        }
+        Err(e) => {
+            shell.close_window(WindowKind::Picture);
+            shell.focus_or_open(WindowKind::FileExplorer);
+            shell.explorer.status_msg = format!("Picture Viewer: {e}");
+        }
+    }
+}
+
 fn execute_action(
     act: DesktopAction,
     wl: &WlClient,
@@ -1339,6 +1332,7 @@ fn execute_action(
             shell.explorer.set_entries(path, entries);
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
+        DesktopAction::OpenPicture(path) => open_picture(shell, &path),
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
                 Ok(mut txt) => {
@@ -1547,6 +1541,17 @@ struct SmokeOpts {
     shot_path: Option<String>,
     vram_shot_path: Option<String>,
     bark_demo: bool,
+    view: Option<String>,
+    calendar: bool,
+}
+
+fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
+    if let Some(path) = &opts.view {
+        open_picture(shell, path);
+    }
+    if opts.calendar {
+        shell.focus_or_open(WindowKind::Calendar);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1660,6 +1665,11 @@ fn run_smoke_test(
             );
         }
     }
+    open_requested_windows(shell, opts);
+    if opts.view.is_some() && shell.picture.is_none() {
+        pprintln!("[desktop-smoke] FAIL viewer: {}", shell.explorer.status_msg);
+        return 1;
+    }
     shell.mark_full_dirty();
     let mut last_seq = 0u64;
     let total_frames = opts.frames.max(1);
@@ -1668,7 +1678,7 @@ fn run_smoke_test(
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
@@ -1724,7 +1734,7 @@ fn run_smoke_test(
 
     let rot = Rotation::from_abi(di.rotation).label();
     pprintln!(
-        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} theme={} frames={} clipboard=ok file_copy_paste=ok net={}:{}",
+        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} theme={} frames={} clipboard=ok file_copy_paste=ok net={}:{} clock={} {}",
         di.logical_w,
         di.logical_h,
         di.phys_w,
@@ -1735,7 +1745,9 @@ fn run_smoke_test(
         shell.theme.slug(),
         last_seq,
         shell.metrics.net_iface,
-        shell.metrics.net_ip
+        shell.metrics.net_ip,
+        shell.metrics.clock_date,
+        shell.metrics.clock_time
     );
     0
 }
@@ -1753,56 +1765,63 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         shot_path: None,
         vram_shot_path: None,
         bark_demo: false,
+        view: None,
+        calendar: false,
     };
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut options = args.iter().skip(1);
+    while let Some(option) = options.next() {
+        let mut value = || options.next().unwrap_or_else(|| {
+            pprintln!("desktop: missing value for {option}");
+            posix::exit(1)
+        });
+        match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--bark-demo] [--smoke] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
             }
-            "--theme" if i + 1 < args.len() => {
-                cli_theme = ThemeId::from_name(&args[i + 1]);
+            "--theme" => {
+                let name = value();
+                cli_theme = ThemeId::from_name(name);
                 if cli_theme.is_none() {
-                    pprintln!("desktop: unknown theme '{}' (options: slate, amber, nord, forest, paper)", args[i + 1]);
+                    pprintln!("desktop: unknown theme '{}' (options: slate, amber, nord, forest, paper)", name);
                     posix::exit(1);
                 }
-                i += 2;
             }
-            "--scale" if i + 1 < args.len() => {
-                cli_scale = args[i + 1].parse::<u32>().ok().map(|s| s.clamp(1, 4));
-                i += 2;
+            "--scale" => {
+                cli_scale = value().parse::<u32>().ok().map(|s| s.clamp(1, 4));
             }
             "--bark-demo" => {
                 smoke_opts.bark_demo = true;
-                i += 1;
             }
+            "--view" => {
+                smoke_opts.view = Some(value().clone());
+            }
+            "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
                 smoke = true;
-                i += 1;
             }
-            "--frames" if i + 1 < args.len() => {
-                smoke_opts.frames = args[i + 1].parse::<u32>().unwrap_or(3).clamp(1, 30);
-                i += 2;
+            "--frames" => {
+                smoke_opts.frames = value().parse::<u32>().unwrap_or(3).clamp(1, 30);
             }
-            "--hold-ms" if i + 1 < args.len() => {
-                smoke_opts.hold_ms = args[i + 1].parse::<u64>().unwrap_or(0).min(15_000);
-                i += 2;
+            "--hold-ms" => {
+                smoke_opts.hold_ms = value().parse::<u64>().unwrap_or(0).min(15_000);
             }
-            "--screenshot" if i + 1 < args.len() => {
-                smoke_opts.shot_path = Some(args[i + 1].clone());
-                i += 2;
+            "--screenshot" => {
+                smoke_opts.shot_path = Some(value().clone());
             }
-            "--vram-shot" if i + 1 < args.len() => {
-                smoke_opts.vram_shot_path = Some(args[i + 1].clone());
-                i += 2;
+            "--vram-shot" => {
+                smoke_opts.vram_shot_path = Some(value().clone());
             }
-            _ => i += 1,
+            _ => {
+                pprintln!("desktop: unknown option '{option}' (try --help)");
+                posix::exit(1);
+            }
         }
     }
 
+    posix::require_console_display("desktop");
     let (wl, mut di) = match WlClient::connect() {
         Ok(v) => v,
         Err(e) => {
@@ -1847,6 +1866,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     shell.clipboard.seq = init_cs;
     shell.clipboard.data = init_cd;
 
+    if !smoke {
+        open_requested_windows(&mut shell, &smoke_opts);
+    }
     if smoke {
         let o_uname = run_command_capture("uname -a", &wl);
         let o_bad = run_command_capture("demsg", &wl);
@@ -1908,7 +1930,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         let _ = sys::event_wait(&mut wi, wait_ns);
 
-        // Allow Ctrl+C / Ctrl+Q or SSH hangup on controlling stdin to exit desktop.
+        // Allow Ctrl+C / Ctrl+Q or a console hangup to exit desktop.
         {
             let mut pfd = [corgos_abi::posix::PollFd {
                 fd: 0,
@@ -1954,15 +1976,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             if ev.kind == INPUT_DISPLAY_CHANGED {
-                if let Some(new_di) = wl.get_display_info() {
-                    di = new_di;
-                    // Create replacement surface before destroying old one so `gfxd` keeps
-                    // display ownership and `wake_notif` registration uninterrupted.
-                    if let Ok(new_s) = wl.create_surface(di.logical_w, di.logical_h) {
-                        if let Some(old_s) = surf.replace(new_s) {
-                            wl.destroy_surface(old_s);
-                        }
+                if let Some(new_di) = WlClient::get_display_info() {
+                    // Keep the old surface and its geometry together until the replacement exists.
+                    let Ok(new_s) = wl.create_surface(new_di.logical_w, new_di.logical_h) else {
+                        exit_requested = true;
+                        break;
+                    };
+                    if let Some(old_s) = surf.replace(new_s) {
+                        wl.destroy_surface(old_s);
                     }
+                    di = new_di;
                     shell.resize(di.logical_w as i32, di.logical_h as i32);
                     telemetry.refresh_display_badge(&di);
                     let _ = telemetry.update(&mut shell.metrics);

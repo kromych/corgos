@@ -321,6 +321,8 @@ name = "efivar"
 path = "src/bin/efivar.rs"
 
 [dependencies]
+roxmltree = { version = "0.21.3", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true
 corgos_audio.workspace = true
@@ -340,3 +342,35 @@ path = "src/bin/nano.rs"
 [[bin]]
 name = "sudo"
 path = "src/bin/sudo.rs"
+
+[[bin]]
+name = "tmux"
+path = "src/bin/tmux.rs"
+
+[[bin]]
+name = "tmuxd"
+path = "src/bin/tmuxd.rs"
+
+[[bin]]
+name = "mail"
+path = "src/bin/mail.rs"
+
+[[bin]]
+name = "cal"
+path = "src/bin/cal.rs"
+
+[[bin]]
+name = "feeds"
+path = "src/bin/feeds.rs"
+
+[[bin]]
+name = "irc"
+path = "src/bin/irc.rs"
+
+[[bin]]
+name = "view"
+path = "src/bin/view.rs"
+
+[[bin]]
+name = "matrix"
+path = "src/bin/matrix.rs"

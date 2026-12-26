@@ -1,13 +1,13 @@
 SCREENSHOT(1)                   CorgOS Manual                   SCREENSHOT(1)
 
 NAME
-    screenshot - capture framebuffer to PNG or PPM image
+    screenshot - capture the framebuffer to a PNG image
 
 SYNOPSIS
     screenshot [--vram | --raw-vram] [output.png]
 
 DESCRIPTION
-    Requires host root. Reads the compositor backbuffer or live hardware scanout VRAM via gfxd and saves a lossless PNG or PPM screenshot.
+    Run as host root in the foreground of the active local console after login. Reads the compositor backbuffer or live hardware scanout VRAM via gfxd and saves a lossless PNG screenshot.
 
 OPTIONS
     --vram

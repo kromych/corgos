@@ -17,7 +17,8 @@ Tests on x86_64 UEFI (OVMF):
    and `/bin/loderunner`.
 4. Pre-created root: installs into slot 33 behind another CorgOS filesystem,
    replaces only the x64 fallback without a flag, boots the selected volume
-   and archives only its pending crash record.
+   and archives only its pending crash record. A separate shared ESP install
+   must preserve the existing fallback, Windows and GRUB loaders.
 5. Boot the generated USB image via xHCI with another possible root on VirtIO.
 """
 
@@ -161,7 +162,7 @@ def make_gpt_disk(
 
 
 def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
-    """Check live 8.3 entries and their FAT chains in the 512-byte-cluster test ESP."""
+    """Check directory entries and their FAT chains in the 512-byte-cluster test ESP."""
     with disk.open("rb") as f:
         f.seek(ESP_LBA * SECTOR)
         esp = f.read(ESP_MIB << 20)
@@ -184,11 +185,29 @@ def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
     def lookup(parent: int, name: str) -> tuple[int, int]:
         directory = chain(parent)
         short = blm._make_short_name(name, 1)
+        long_name = b""
+        checksum = None
         for i in range(0, len(directory), 32):
-            if directory[i] == 0:
+            entry = directory[i:i + 32]
+            if entry[0] == 0:
                 break
-            if directory[i:i + 11] == short and not directory[i + 11] & 0x08:
-                high, low, size = struct.unpack_from("<H4xHI", directory, i + 20)
+            if entry[0] == 0xE5:
+                long_name = b""
+                continue
+            if entry[11] == 0x0F:
+                # FAT stores long name fragments in reverse order before the short entry.
+                checksum = entry[13]
+                long_name = entry[1:11] + entry[14:26] + entry[28:32] + long_name
+                continue
+            matches = entry[:11] == short
+            if long_name:
+                matches = (
+                    checksum == blm._lfn_checksum(entry[:11])
+                    and long_name.decode("utf-16le").split("\0", 1)[0].upper() == name.upper()
+                )
+                long_name = b""
+            if matches and not entry[11] & 0x08:
+                high, low, size = struct.unpack_from("<H4xHI", entry, 20)
                 return (high << 16) | low, size
         raise SystemExit(f"[e2e-install] FAIL: missing ESP entry {name}")
 
@@ -521,6 +540,37 @@ def main() -> int:
             if struct.unpack_from("<I", f.read(1024), 24)[0] != 1:
                 raise SystemExit("[e2e-install] FAIL: selected crash record was not marked consumed")
         print("[e2e-install] Step 4 PASS: replaced x64 fallback, preserved other loaders and booted partition 33.", flush=True)
+
+        print("[e2e-install] Step 4b: Installing alongside Windows and GRUB on a shared ESP...", flush=True)
+        shared = {
+            **old,
+            "EFI/Microsoft/Boot/bootmgfw.efi": b"Windows Boot Manager" * 53,
+            "EFI/fedora/grubx64.efi": b"Fedora GRUB" * 67,
+        }
+        make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, esp_files=shared)
+        check_esp_loaders(target_disk, shared)
+        shared_iso, _ = blm.build_media(
+            arch="x86_64",
+            out_dir=tmp / "media_shared",
+            skip_build=True,
+            rc_cmd=(
+                "install --list\n"
+                "install --disk /dev/vda --shared-esp --default-boot --yes\n"
+                "install --disk /dev/vda --shared-esp --yes\npoweroff\n"
+            ),
+        )
+        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, shared_iso, target_disk, use_kvm=args.kvm)
+        before, separator, after = shared_log.partition("--shared-esp and --default-boot cannot be used together")
+        if not separator or "CorgOS UEFI installation complete" in before:
+            raise SystemExit("[e2e-install] FAIL: conflicting boot modes were not rejected")
+        for message in ("Windows Boot Manager found", "GRUB found"):
+            if message not in before or message not in after:
+                sys.stderr.write(shared_log)
+                raise SystemExit(f"[e2e-install] FAIL: shared ESP list or install missing {message!r}")
+        if "CorgOS UEFI installation complete" not in after:
+            raise SystemExit("[e2e-install] FAIL: shared ESP installation did not complete")
+        check_esp_loaders(target_disk, {**shared, "EFI/CORGOS/BOOTX64.EFI": loader})
+        print("[e2e-install] Step 4b PASS: preserved fallback, Windows and GRUB loaders.", flush=True)
 
         primary = tmp / "decoy.img"
         primary.write_bytes(decoy)

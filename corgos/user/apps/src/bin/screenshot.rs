@@ -151,6 +151,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
+    posix::require_console_display("screenshot");
     let label = match source {
         WL_CAPTURE_VRAM_LOGICAL => "vram",
         WL_CAPTURE_VRAM_RAW => "raw-vram",

@@ -21,6 +21,7 @@ import logging
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -143,6 +144,14 @@ APPS = [
     "install",
     "nano",
     "sudo",
+    "tmux",
+    "tmuxd",
+    "mail",
+    "cal",
+    "feeds",
+    "irc",
+    "matrix",
+    "view",
     "more",
     "less",
     "acpi",
@@ -182,10 +191,11 @@ ARCH_CONFIG = {
 
 def ensure_sysroot() -> None:
     if (
-        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "libcore.rlib").exists()
+        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
         or not (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "libcore.rlib").exists()
-        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "libcore.rlib").exists()
+        or not (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
+        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
+        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
     ):
         subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
 
@@ -335,32 +345,80 @@ def build_arch(
 def get_git_rev() -> str:
     try:
         rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
-        return rev
-    except Exception:
+        # Match the revision embedded by corgos/abi/build.rs.
+        return rev if 4 <= len(rev) <= 12 and all(c in "0123456789abcdefABCDEF" for c in rev) else "dev"
+    except (OSError, subprocess.CalledProcessError):
         return "dev"
 
 
-def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
-    """Extract a compact sorted `<hex_addr> <demangled_name>` text symbol table for `/bin/perf`."""
+def _symbol_header(elf_path: Path, name: str, rev: str) -> str:
+    """Identify a kernel or native PIE by the same loaded extent as the stack sampler."""
+    with elf_path.open("rb") as elf:
+        header = elf.read(64)
+        if header[:6] != b"\x7fELF\x02\x01":
+            raise ValueError(f"{elf_path}: expected little-endian ELF64")
+        machine = struct.unpack_from("<H", header, 18)[0]
+        end = 0
+        if name != "kernel":
+            phoff = struct.unpack_from("<Q", header, 32)[0]
+            stride, count = struct.unpack_from("<HH", header, 54)
+            elf.seek(phoff)
+            for _ in range(count):
+                kind, va, memsz = struct.unpack_from("<I12xQ16xQ", elf.read(stride))
+                if kind == 1:  # PT_LOAD
+                    end = max(end, va + memsz)
+    return f"# corgos {rev} {machine} {name} {(end + 4095) & ~4095}"
+
+
+def _extract_maps(files: dict[Path, Path], rev: str) -> None:
+    """Run nm once per image. Both LLVM and GNU nm prefix each file with a path heading."""
     try:
         nm_out = subprocess.check_output(
-            ["nm", "-n", "-C", "--defined-only", str(elf_path)],
-            text=True,
-            stderr=subprocess.DEVNULL,
+            ["nm", "-n", "-C", "--defined-only", *files], text=True, errors="replace",
         )
-        sym_lines = []
-        for ln in nm_out.splitlines():
-            parts = ln.split(None, 2)
-            if len(parts) == 3 and parts[1] in ("t", "T"):
-                sname = parts[2].split(" (.llvm.")[0][:64]
-                if not sname.startswith(("$x", "$d", ".L")):
-                    sym_lines.append(f"{parts[0]} {sname}")
-        if sym_lines:
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            dst_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
-            dst_path.chmod(0o600)
-    except Exception:
-        pass
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.warning("Skipping optional symbol maps: %s", exc)
+        return
+    maps = {str(path): [] for path in files}
+    lines = next(iter(maps.values())) if len(maps) == 1 else None
+    for line in nm_out.splitlines():
+        if line.endswith(":") and line[:-1] in maps:
+            lines = maps[line[:-1]]
+            continue
+        parts = line.split(None, 2)
+        if lines is None or len(parts) != 3 or parts[1] not in ("t", "T"):
+            continue
+        name = parts[2].split(" (.llvm.", 1)[0][:64]
+        if name and not name.startswith(("$x", "$d", ".L")):
+            if not (name.isascii() and name.isprintable()):
+                name = "".join(c if " " <= c <= "~" else "?" for c in name)
+            lines.append(f"{parts[0]} {name}")
+    for src, dst in files.items():
+        symbols = maps[str(src)]
+        if not symbols:
+            logger.warning("No text symbols for %s", src)
+            continue
+        header = _symbol_header(src, "kernel" if dst.name == "kernel.syms" else src.name, rev)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text("\n".join([header, *symbols, ""]), encoding="ascii")
+        dst.chmod(0o600)
+
+
+def extract_nm_syms(elf_path: Path, dst_path: Path) -> None:
+    """Export a single compact map for a custom root filesystem."""
+    _extract_maps({elf_path: dst_path}, get_git_rev())
+
+
+def stage_symbols(rootfs: Path, kernel_path: Path, user_dir: Path, rev: str) -> None:
+    """Install private maps for the kernel, initrd services and native /bin programs."""
+    directory = rootfs / "etc/syms"
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    files = {kernel_path: rootfs / "etc/kernel.syms"}
+    for name in [*SERVERS, *APPS]:
+        if name != "linux_elf_probe":
+            files[user_dir / name] = directory / f"{name}.syms"
+    _extract_maps(files, rev)
 
 
 def stage_hwdata(rootfs: Path) -> None:
@@ -452,16 +510,9 @@ def assemble_images(
         esp / "corgos",
     )
 
-    # Extract compact sorted kernel and server text symbol tables for `perf` backtraces.
-    extract_nm_syms(
-        ROOT / "target" / cfg["kernel_target"] / mode / "kernel_start",
-        rootfs / "etc" / "kernel.syms",
-    )
-
-    # Export `.syms` maps for userspace servers (the compressed initrd is linked into `esp/corgos`).
+    rev = get_git_rev()
     user_dir = ROOT / "target" / cfg["user_target"] / mode
-    for srv in SERVERS:
-        extract_nm_syms(user_dir / srv, rootfs / "etc" / "syms" / f"{srv}.syms")
+    stage_symbols(rootfs, esp / "corgos", user_dir, rev)
 
     # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
     # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
@@ -481,8 +532,6 @@ def assemble_images(
             dst = rootfs / "bin" / app
         dst.write_bytes(raw)
         os.chmod(dst, 0o700 if app in ROOT_ONLY_APPS else 0o755)
-        if app in ("sshd", "scp"):
-            extract_nm_syms(user_dir / app, rootfs / "etc" / "syms" / f"{app}.syms")
     (rootfs / "etc" / "motd").write_text(
         f"CorgOS 0.1.0 ({arch})\n", encoding="utf-8"
     )
@@ -521,7 +570,8 @@ def assemble_images(
         )
 
     set_rootfs_modes(rootfs)
-    default_mib = 24 if has_music else 16
+    # Allow room for the native symbol maps and temporary files during guest tests.
+    default_mib = 32
     if bootstrap_dir is not None and bootstrap_dir.exists():
         default_mib = max(default_mib, 128)
     if doom_wad is not None and doom_wad.exists():
@@ -531,7 +581,6 @@ def assemble_images(
         mkext2.build_ext2_image(rootfs, disk_img, size_mib=eff_disk_mib)
 
     # Write boot configuration INI
-    rev = get_git_rev()
     wait_line = "wait_for_start = true\n" if gdb_wait else ""
     nc_line = f'netconsole = "{netconsole}"\n' if netconsole else ""
     pr_line = "panic_reboot = true\n" if (panic_reboot or test_resilience) else ""

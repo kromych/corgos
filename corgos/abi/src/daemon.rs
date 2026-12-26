@@ -95,6 +95,16 @@ impl DaemonId {
     }
 }
 
+/// Native syscall policy selected at address-space creation. Only the kernel
+/// boots Init. The supervisor requests daemon roles by ID on each launch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyscallRole {
+    Init,
+    Daemon(DaemonId),
+    #[default]
+    Client,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DaemonPolicy {
     /// Restart automatically up to `max_restarts` times within `window_ns`; exceeding the
