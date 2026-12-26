@@ -7,6 +7,7 @@
 pub mod render;
 pub mod theme;
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -54,6 +55,7 @@ pub const THEME_PILL_X: i32 = 404;
 pub const THEME_PILL_W: i32 = 58;
 pub const AUDIO_PILL_X: i32 = 466;
 pub const AUDIO_PILL_W: i32 = 102;
+const TELEMETRY_LEFT: i32 = AUDIO_PILL_X + AUDIO_PILL_W + 6;
 
 pub const TASKBAR_PILLS: &[(WindowKind, &str, i32, i32)] = &[
     (WindowKind::FileExplorer, "Files", 100, 54),
@@ -602,14 +604,19 @@ fn picture_rect(w: i32, h: i32, pad: i32) -> Rect {
 }
 
 impl DesktopShell {
-    fn clock_pill(&self) -> (String, Rect) {
+    fn clock_pill(&self) -> (Cow<'_, str>, Rect) {
+        let time = self.metrics.clock_time.as_str();
+        let right = self.width - 8;
+        let pill_width = |s: &str| s.len() as i32 * 8 + 14;
         let text = if self.width >= 1500 {
-            format!("{} {}", self.metrics.clock_date, self.metrics.clock_time)
+            Cow::Owned(format!("{} {time}", self.metrics.clock_date))
+        } else if right - pill_width(time) < TELEMETRY_LEFT {
+            Cow::Borrowed(time.get(..5).unwrap_or("--:--"))
         } else {
-            self.metrics.clock_time.clone()
+            Cow::Borrowed(time)
         };
-        let width = text.len() as i32 * 8 + 14;
-        (text, Rect::new(self.width - 8 - width, 5, width, 24))
+        let width = pill_width(&text);
+        (text, Rect::new(right - width, 5, width, 24))
     }
 
     pub fn calendar_date(&self) -> Option<(i32, u8, u8)> {
@@ -2184,6 +2191,41 @@ mod tests {
             assert_eq!(text, expected);
             assert_eq!(pill.x, width - 8 - (expected.len() as i32 * 8 + 14));
             sh.handle_left_click(pill.x, 14, 100, &mut Vec::new());
+            assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        }
+    }
+
+    #[test]
+    fn narrow_top_bar_keeps_volume_visible_and_clickable() {
+        let mut reference = Vec::new();
+        for width in [1280, 640, 699, 700, 800, 896] {
+            let mut sh = DesktopShell::new(width, 360);
+            sh.metrics.clock_time = String::from("12:34:56 CEST");
+            sh.metrics.gpu_badge = String::from("GOP 1280x720");
+            sh.metrics.battery_present = true;
+            sh.clipboard.mime = CLIP_MIME_TEXT;
+            sh.clipboard.data.push(b'x');
+
+            let (text, clock) = sh.clock_pill();
+            assert_eq!(text, if width < 700 { "12:34" } else { "12:34:56 CEST" });
+            let end = AUDIO_PILL_X + AUDIO_PILL_W;
+            assert!(clock.x >= end + 6);
+            let mut pixels = vec![0; width as usize * 360];
+            render::render_desktop(&sh, &mut Canvas::new(&mut pixels, width as usize, 360));
+            let mut audio = Vec::new();
+            for row in pixels.chunks_exact(width as usize).take(TOP_BAR_H as usize) {
+                audio.extend_from_slice(&row[AUDIO_PILL_X as usize..end as usize]);
+            }
+            if reference.is_empty() {
+                reference = audio;
+            } else {
+                assert!(audio == reference, "volume control obscured at width {width}");
+            }
+
+            let mut actions = Vec::new();
+            sh.handle_left_click(end - 8, 14, 0, &mut actions);
+            assert_eq!(actions, [DesktopAction::AudioVolumeDelta(5)]);
+            sh.handle_left_click(clock.x, 14, 10, &mut actions);
             assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
         }
     }

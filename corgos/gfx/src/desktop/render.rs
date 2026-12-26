@@ -20,7 +20,7 @@ use super::{
     WindowFrame, WindowKind, AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W,
     EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
     START_MENU_ITEMS, TASKBAR_PILLS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
-    TOP_BAR_H,
+    TELEMETRY_LEFT, TOP_BAR_H,
 };
 
 /// Pre-rendered gradient + grid + Cardigan Welsh Corgi wallpaper buffer.
@@ -240,16 +240,21 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     );
     canvas.draw_text(aud_r.x2() - 14, 9, "+", pal.text);
 
-    // Right-aligned live telemetry strip (lays out right-to-left to fit 960px+ displays).
-    let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 6;
-
-    // 1. Live local clock.
+    // Lay out telemetry from the right, keeping the clock and volume controls visible.
     let (clock_str, clock) = shell.clock_pill();
     draw_pill(canvas, clock, pal.btn_bg, pal.bar_border);
     canvas.draw_text(clock.x + 7, 9, &clock_str, pal.text);
-    let mut rx = clock.x - 6;
+    let mut right = clock.x - 6;
+    let mut reserve = |width: i32| {
+        let x = right - width;
+        if x < TELEMETRY_LEFT {
+            return None;
+        }
+        right = x - 6;
+        Some(x)
+    };
 
-    // 1b. Battery percentage pill (shown ONLY when an ACPI battery is present).
+    // 1. Battery percentage when an ACPI battery is present.
     if shell.metrics.battery_present {
         let pct = shell.metrics.battery_pct.min(100);
         let prefix = if shell.metrics.battery_charging {
@@ -261,8 +266,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         };
         let bat_txt = format!("{prefix}{pct}%");
         let bat_w = (bat_txt.len() as i32) * 8 + 32;
-        if rx - bat_w > left_limit {
-            rx -= bat_w;
+        if let Some(rx) = reserve(bat_w) {
             let bat_col = if shell.metrics.battery_charging {
                 pal.cyan
             } else if pct < 20 {
@@ -283,25 +287,24 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
                 canvas.fill_rect(Rect::new(bx + 2, by + 2, fill.min(12), 6), bat_col);
             }
             canvas.draw_text(rx + 26, 9, &bat_txt, bat_col);
-            rx -= 6;
         }
     }
 
     // 2. GPU / display badge.
     let gpu_s = trim_str(&shell.metrics.gpu_badge, 14);
     let gpu_w = (gpu_s.len() as i32) * 8 + 14;
-    rx -= gpu_w;
-    draw_pill(canvas, Rect::new(rx, 5, gpu_w, 24), pal.badge_bg, pal.bar_border);
-    canvas.draw_text(rx + 7, 9, gpu_s, pal.cyan);
-    rx -= 6;
+    if let Some(rx) = reserve(gpu_w) {
+        draw_pill(canvas, Rect::new(rx, 5, gpu_w, 24), pal.badge_bg, pal.bar_border);
+        canvas.draw_text(rx + 7, 9, gpu_s, pal.cyan);
+    }
 
-    // 3. Clipboard badge (shown whenever Wayland clipboard holds text or a file).
+    // 3. Clipboard badge for text or a file.
     if let Some(clip_lbl) = shell.clipboard.badge_label() {
         let cw = (clip_lbl.len() as i32) * 8 + 14;
-        rx -= cw;
-        draw_pill(canvas, Rect::new(rx, 5, cw, 24), pal.clip_bg, pal.amber);
-        canvas.draw_text(rx + 7, 9, clip_lbl, pal.amber);
-        rx -= 6;
+        if let Some(rx) = reserve(cw) {
+            draw_pill(canvas, Rect::new(rx, 5, cw, 24), pal.clip_bg, pal.amber);
+            canvas.draw_text(rx + 7, 9, clip_lbl, pal.amber);
+        }
     }
 
     // 4. Network status indicator.
@@ -324,13 +327,11 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         String::from("NET off")
     };
     let net_w = (net_txt.len() as i32) * 8 + 26;
-    if rx - net_w > left_limit {
-        rx -= net_w;
+    if let Some(rx) = reserve(net_w) {
         draw_pill(canvas, Rect::new(rx, 5, net_w, 24), pal.btn_bg, pal.bar_border);
         let dot_col = if shell.metrics.net_up { pal.green } else { pal.red };
         canvas.fill_rounded_rect(Rect::new(rx + 7, 13, 8, 8), 3, dot_col);
         canvas.draw_text(rx + 20, 9, &net_txt, pal.text);
-        rx -= 6;
     }
 
     // 5. Disk I/O load widget.
@@ -341,8 +342,7 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
         format!("IO {}K/s", io_total)
     };
     let io_w = (io_txt.len() as i32) * 8 + 46;
-    if rx - io_w > left_limit {
-        rx -= io_w;
+    if let Some(rx) = reserve(io_w) {
         draw_pill(canvas, Rect::new(rx, 5, io_w, 24), pal.btn_bg, pal.bar_border);
         canvas.draw_text(rx + 7, 9, &io_txt, pal.amber);
         canvas.draw_sparkline(
@@ -351,14 +351,12 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
             pal.amber,
             pal.win_input,
         );
-        rx -= 6;
     }
 
     // 6. CPU load widget.
     let cpu_txt = format!("CPU {:>2}%", shell.metrics.cpu_pct);
     let cpu_w = (cpu_txt.len() as i32) * 8 + 46;
-    if rx - cpu_w > left_limit {
-        rx -= cpu_w;
+    if let Some(rx) = reserve(cpu_w) {
         draw_pill(canvas, Rect::new(rx, 5, cpu_w, 24), pal.btn_bg, pal.bar_border);
         let cpu_col = load_color(pal, shell.metrics.cpu_pct);
         canvas.draw_text(rx + 7, 9, &cpu_txt, cpu_col);
