@@ -44,9 +44,10 @@ use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig, NUM_VTS,
-    SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF,
-    SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
-    WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT, WAKE_VT_BASE_BIT,
+    SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG,
+    SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
+    WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT,
+    WAKE_VT_BASE_BIT,
 };
 use libcorgo::virtio::{self, VirtQueue};
 use libcorgo::{heap, sys, uprintln};
@@ -609,9 +610,9 @@ impl Ps2KbdState {
     }
 }
 
-fn i8042_wait_input_clear() -> bool {
+fn i8042_wait_input_clear_slot(io_slot: CapId) -> bool {
     for _ in 0..4096 {
-        if (sys::ioport_in(SLOT_HW_REG, 4, 1) & 0x02) == 0 {
+        if (sys::ioport_in(io_slot, 4, 1) & 0x02) == 0 {
             return true;
         }
         core::hint::spin_loop();
@@ -619,14 +620,63 @@ fn i8042_wait_input_clear() -> bool {
     false
 }
 
-fn i8042_wait_output_full() -> bool {
+fn i8042_wait_output_full_slot(io_slot: CapId) -> bool {
     for _ in 0..4096 {
-        if (sys::ioport_in(SLOT_HW_REG, 4, 1) & 0x01) != 0 {
+        if (sys::ioport_in(io_slot, 4, 1) & 0x01) != 0 {
             return true;
         }
         core::hint::spin_loop();
     }
     false
+}
+
+fn i8042_wait_input_clear() -> bool {
+    i8042_wait_input_clear_slot(SLOT_HW_REG)
+}
+
+fn i8042_wait_output_full() -> bool {
+    i8042_wait_output_full_slot(SLOT_HW_REG)
+}
+
+/// Probe and initialize the i8042 PS/2 keyboard channel (`0x60`/`0x64`, IRQ 1):
+/// flush stale bytes, enable port 1 (`0xAE`), set `KBDINT | XLATE` and clear `KBDDIS`,
+/// and send `0xF4` (Enable Keyboard Scanning). Returns `false` if no i8042 responds.
+fn init_i8042_keyboard(io_slot: CapId) -> bool {
+    if (sys::ioport_in(io_slot, 4, 1) as u8) == 0xFF {
+        return false;
+    }
+    for _ in 0..32 {
+        if (sys::ioport_in(io_slot, 4, 1) & 0x01) == 0 {
+            break;
+        }
+        let _ = sys::ioport_in(io_slot, 0, 1);
+    }
+    if !i8042_wait_input_clear_slot(io_slot) {
+        return false;
+    }
+    sys::ioport_out(io_slot, 4, 1, 0xAE); // Enable first PS/2 port
+    if !i8042_wait_input_clear_slot(io_slot) {
+        return false;
+    }
+    sys::ioport_out(io_slot, 4, 1, 0x20); // Read Controller Configuration Byte
+    if i8042_wait_output_full_slot(io_slot) {
+        let mut cfg_byte = sys::ioport_in(io_slot, 0, 1) as u8;
+        // Enable IRQ 1 (bit 0) and Set 2->1 translation (bit 6); clear KBD clock disable (bit 4).
+        cfg_byte = (cfg_byte | 0x41) & !0x10;
+        if i8042_wait_input_clear_slot(io_slot) {
+            sys::ioport_out(io_slot, 4, 1, 0x60);
+            if i8042_wait_input_clear_slot(io_slot) {
+                sys::ioport_out(io_slot, 0, 1, cfg_byte as u32);
+            }
+        }
+    }
+    if i8042_wait_input_clear_slot(io_slot) {
+        sys::ioport_out(io_slot, 0, 1, 0xF4); // Enable keyboard scanning
+        if i8042_wait_output_full_slot(io_slot) {
+            let _ = sys::ioport_in(io_slot, 0, 1); // Drain ACK (0xFA)
+        }
+    }
+    true
 }
 
 /// Enable i8042 PS/2 AUX mouse channel (IRQ 12) and turn on standard 3-byte packet reporting.
@@ -679,6 +729,7 @@ struct SerialHw {
     ps2: Ps2KbdState,
     ps2_mouse: Ps2MouseDecoder,
     aux_irq_enabled: bool,
+    sideband_ps2_irq: bool,
     has_vfs: bool,
     has_audio: bool,
     has_con_input: bool,
@@ -718,14 +769,16 @@ impl SerialHw {
             sys::ioport_out(SLOT_HW_REG, 1, 1, 0x01); // IER: ERBFI (RX IRQ on, TX IRQ on-demand)
             sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("seriald irq_bind");
         } else if cfg.serial_kind == SERIAL_GOP_FB && hw_present {
-            // Drain any stale i8042 output buffer bytes and bind PS/2 keyboard IRQ 1.
-            for _ in 0..32 {
-                if (sys::ioport_in(SLOT_HW_REG, 4, 1) & 0x01) == 0 {
-                    break;
-                }
-                let _ = sys::ioport_in(SLOT_HW_REG, 0, 1);
-            }
+            let _ = init_i8042_keyboard(SLOT_HW_REG);
             let _ = sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu);
+        }
+        let mut sideband_ps2_irq = false;
+        if cfg.serial_kind == SERIAL_UART16550_IO
+            && (cfg.hw_present & 128) != 0
+            && init_i8042_keyboard(SLOT_HW_REG1)
+            && sys::irq_bind(SLOT_HW_IRQ1, irq_notif, 4, cfg.target_cpu).is_ok()
+        {
+            sideband_ps2_irq = true;
         }
         let input_ring = if (cfg.hw_present & 4) != 0 {
             let va = heap::reserve_va_range(4096);
@@ -762,6 +815,7 @@ impl SerialHw {
             ps2: Ps2KbdState::new(),
             ps2_mouse: Ps2MouseDecoder::new(),
             aux_irq_enabled,
+            sideband_ps2_irq,
             has_vfs: (cfg.hw_present & 32) != 0,
             has_audio: (cfg.hw_present & 64) != 0,
             has_con_input: (cfg.hw_present & 16) != 0,
@@ -869,77 +923,90 @@ impl SerialHw {
                 write_volatile((self.mmio_va + 0x44) as *mut u32, (1 << 4) | (1 << 6));
             }
         } else if self.kind == SERIAL_GOP_FB {
-            let gfx_mode = self.input_ring.is_some_and(|r| r.is_gfx_active());
-            let mut pushed_gfx = false;
-            for _ in 0..64 {
-                let status = sys::ioport_in(SLOT_HW_REG, 4, 1);
-                if (status & 0x01) == 0 {
-                    break;
-                }
-                let sc = sys::ioport_in(SLOT_HW_REG, 0, 1) as u8;
-                // Bit 5 indicates AUX/mouse byte from IRQ 12.
-                if (status & 0x20) != 0 {
-                    if let Some(ev) = self.ps2_mouse.feed(sc) {
-                        if gfx_mode {
-                            if let Some(ring) = self.input_ring {
-                                if ring.push(ev) {
-                                    pushed_gfx = true;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if gfx_mode {
-                    if let Some(ev) = self.ps2.decode_input(sc) {
-                        if ev.kind == INPUT_KEY
-                            && ev.is_pressed()
-                            && ev.code == KEY_DELETE
-                            && ev.ctrl()
-                            && ev.alt()
-                        {
-                            emergency_sync_and_reboot(self.has_vfs);
-                        }
+            got_any |= self.drain_i8042_rx(SLOT_HW_REG, out, vt_switch);
+        }
+        got_any
+    }
+
+    /// Drain i8042 PS/2 keyboard (and optional AUX mouse) scancodes from `io_slot`,
+    /// routing to `InputShmRing` in graphics mode or active VT console in text mode.
+    fn drain_i8042_rx(
+        &mut self,
+        io_slot: CapId,
+        out: &mut VecDeque<u8>,
+        vt_switch: &mut Option<usize>,
+    ) -> bool {
+        let mut got_any = false;
+        let gfx_mode = self.input_ring.is_some_and(|r| r.is_gfx_active());
+        let mut pushed_gfx = false;
+        for _ in 0..64 {
+            let status = sys::ioport_in(io_slot, 4, 1);
+            if status == 0xFF || (status & 0x01) == 0 {
+                break;
+            }
+            let sc = sys::ioport_in(io_slot, 0, 1) as u8;
+            // Bit 5 indicates AUX/mouse byte from IRQ 12.
+            if (status & 0x20) != 0 {
+                if let Some(ev) = self.ps2_mouse.feed(sc) {
+                    if gfx_mode {
                         if let Some(ring) = self.input_ring {
                             if ring.push(ev) {
                                 pushed_gfx = true;
                             }
                         }
                     }
-                    continue;
                 }
-                let mut decoded = [0u8; 4];
-                match self.ps2.decode(sc, &mut decoded) {
-                    Ps2Event::None => {}
-                    Ps2Event::CtrlAltDel => {
+                continue;
+            }
+            if gfx_mode {
+                if let Some(ev) = self.ps2.decode_input(sc) {
+                    if ev.kind == INPUT_KEY
+                        && ev.is_pressed()
+                        && ev.code == KEY_DELETE
+                        && ev.ctrl()
+                        && ev.alt()
+                    {
                         emergency_sync_and_reboot(self.has_vfs);
                     }
-                    Ps2Event::SwitchVt(vt) => {
-                        *vt_switch = Some(vt);
-                        got_any = true;
-                    }
-                    Ps2Event::ScaleFb(op) => {
-                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, op);
-                    }
-                    Ps2Event::AudioVol(delta) => {
-                        self.adjust_audio(delta);
-                    }
-                    Ps2Event::AudioMute => {
-                        self.toggle_audio_mute();
-                    }
-                    Ps2Event::Bytes(dlen) => {
-                        for &ch in &decoded[..dlen] {
-                            if out.len() < UART_RX_BUF_CAP {
-                                out.push_back(ch);
-                            }
+                    if let Some(ring) = self.input_ring {
+                        if ring.push(ev) {
+                            pushed_gfx = true;
                         }
-                        got_any = true;
                     }
                 }
+                continue;
             }
-            if pushed_gfx {
-                let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
+            let mut decoded = [0u8; 4];
+            match self.ps2.decode(sc, &mut decoded) {
+                Ps2Event::None => {}
+                Ps2Event::CtrlAltDel => {
+                    emergency_sync_and_reboot(self.has_vfs);
+                }
+                Ps2Event::SwitchVt(vt) => {
+                    *vt_switch = Some(vt);
+                    got_any = true;
+                }
+                Ps2Event::ScaleFb(op) => {
+                    let _ = sys::fb_console_set_scale(CAP_PERF_READER, op);
+                }
+                Ps2Event::AudioVol(delta) => {
+                    self.adjust_audio(delta);
+                }
+                Ps2Event::AudioMute => {
+                    self.toggle_audio_mute();
+                }
+                Ps2Event::Bytes(dlen) => {
+                    for &ch in &decoded[..dlen] {
+                        if out.len() < UART_RX_BUF_CAP {
+                            out.push_back(ch);
+                        }
+                    }
+                    got_any = true;
+                }
             }
+        }
+        if pushed_gfx {
+            let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
         }
         got_any
     }
@@ -1407,14 +1474,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         _ => "none",
     };
     uprintln!(
-        "[seriald] {} TTY online on CPU {} (kind={}, irq={}, vts={}, fb_mirror={}, usb_kbd={})",
+        "[seriald] {} TTY online on CPU {} (kind={}, irq={}, vts={}, fb_mirror={}, usb_kbd={}, ps2_kbd={})",
         backend_name,
         cfg.target_cpu,
         cfg.serial_kind,
         cfg.irq_num,
         NUM_VTS,
         mirror_fb,
-        hw.has_con_input && hw.input_ring.is_some()
+        hw.has_con_input && hw.input_ring.is_some(),
+        hw.sideband_ps2_irq || (cfg.serial_kind == SERIAL_GOP_FB && hw_present)
     );
 
     let mut wait_items = [
@@ -1467,11 +1535,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
-        // 1. Hardware UART / PS2 IRQ event (RX bytes, AUX mouse, VT switch, or TX FIFO empty):
+        // 1. Hardware UART / PS2 IRQ event (RX bytes, AUX mouse, sideband i8042 kbd, VT switch, or TX FIFO empty):
         if wait_items[0].triggered_badge != 0 {
             let irq_badge = wait_items[0].triggered_badge;
             let mut vt_sw = None;
-            if hw.drain_rx(&mut raw_rx, &mut vt_sw) {
+            let mut got_rx = false;
+            if (irq_badge & 3) != 0 {
+                got_rx |= hw.drain_rx(&mut raw_rx, &mut vt_sw);
+            }
+            if hw.sideband_ps2_irq && (irq_badge & 4) != 0 {
+                got_rx |= hw.drain_i8042_rx(SLOT_HW_REG1, &mut raw_rx, &mut vt_sw);
+            }
+            if got_rx {
                 mux.process_raw_rx(&mut raw_rx);
                 if let Some(target_vt) = vt_sw {
                     hw.pump_tx(mux.active_vt, &mut mux.tx_q);
@@ -1487,10 +1562,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if hw.aux_irq_enabled && (irq_badge & 2) != 0 {
                     let _ = sys::irq_ack(SLOT_AUX_IRQ);
                 }
+                if hw.sideband_ps2_irq && (irq_badge & 4) != 0 {
+                    let _ = sys::irq_ack(SLOT_HW_IRQ1);
+                }
                 // Re-drain after IRQ unmask and pulse 16550A `IER` so edge-triggered ISA IRQs
                 // cannot stall if RX/TX activity occurred while the IOAPIC pin was masked.
                 let mut vt_sw2 = None;
-                if hw.drain_rx(&mut raw_rx, &mut vt_sw2) {
+                let mut got_rx2 = false;
+                if (irq_badge & 3) != 0 {
+                    got_rx2 |= hw.drain_rx(&mut raw_rx, &mut vt_sw2);
+                }
+                if hw.sideband_ps2_irq && (irq_badge & 4) != 0 {
+                    got_rx2 |= hw.drain_i8042_rx(SLOT_HW_REG1, &mut raw_rx, &mut vt_sw2);
+                }
+                if got_rx2 {
                     mux.process_raw_rx(&mut raw_rx);
                     if let Some(target_vt) = vt_sw2 {
                         hw.pump_tx(mux.active_vt, &mut mux.tx_q);
@@ -1499,7 +1584,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     mux.satisfy_and_signal(scratch_va);
                 }
                 hw.pump_tx(mux.active_vt, &mut mux.tx_q);
-                hw.rearm_edge_irq(&mux.tx_q);
+                if (irq_badge & 1) != 0 {
+                    hw.rearm_edge_irq(&mux.tx_q);
+                }
             }
         }
 

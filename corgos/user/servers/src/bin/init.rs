@@ -944,7 +944,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     );
 
     // 1. Register `Serial0` (and optional `Serial1`) — root daemons (`deps_mask = 0`).
-    let (mut serial_cfg, serial_hw, serial_irq, serial_aux_irq) = if let Some(d) = hw.console_dev {
+    let (mut serial_cfg, serial_hw, serial_irq, serial_aux_irq, serial_ps2_hw, serial_ps2_irq) = if let Some(d) = hw.console_dev {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
         let use_msix = if setup_x64_msix(hw.bus_va(0), &d, MSI_IRQ_CON0, hw.hw_lapic(0)) {
             irq = MSI_IRQ_CON0;
@@ -963,7 +963,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         .expect("mint virtio-console mmio");
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint virtio-console irq");
-        (c, mmio, ic, 0 as CapId)
+        (c, mmio, ic, 0 as CapId, 0 as CapId, 0 as CapId)
     } else {
         let h = if info.serial_kind == SERIAL_UART16550_IO {
             sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, info.serial_base, 8)
@@ -994,15 +994,41 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         } else {
             0
         };
+        // On x86 laptops booted with a UART debug console plus UEFI GOP framebuffer
+        // (e.g. GPD MicroPC COM2 + PNP0303 i8042), also grant i8042 (`0x60..0x67`, IRQ 1)
+        // so the integrated PS/2 keyboard works on both the console and desktop.
+        let has_sideband_ps2 = cfg!(target_arch = "x86_64")
+            && info.serial_kind == SERIAL_UART16550_IO
+            && info.fb_phys != 0
+            && info.fb_width > 0
+            && info.fb_height > 0;
+        let (ps2_h, ps2_ic) = if has_sideband_ps2 {
+            let ph = sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, 0x60, 8)
+                .unwrap_or(0);
+            let pi = if ph != 0 {
+                sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, 1, 0).unwrap_or(0)
+            } else {
+                0
+            };
+            if ph != 0 && pi != 0 {
+                (ph, pi)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
         let c = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             serial_kind: info.serial_kind,
             irq_num,
             target_cpu: 0,
-            hw_present: (if h != 0 { 1 } else { 0 }) | (if aux_ic != 0 { 8 } else { 0 }),
+            hw_present: (if h != 0 { 1 } else { 0 })
+                | (if aux_ic != 0 { 8 } else { 0 })
+                | (if ps2_h != 0 && ps2_ic != 0 { 128 } else { 0 }),
             ..Default::default()
         };
-        (c, h, ic, aux_ic)
+        (c, h, ic, aux_ic, ps2_h, ps2_ic)
     };
     serial_cfg.hw_present |= 4 | 16 | 32 | 64;
     let vfs_serial =
@@ -1036,6 +1062,10 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     ];
     if serial_aux_irq != 0 {
         serial0_caps.push((serial_aux_irq, SLOT_AUX_IRQ));
+    }
+    if serial_ps2_hw != 0 && serial_ps2_irq != 0 {
+        serial0_caps.push((serial_ps2_hw, SLOT_HW_REG1));
+        serial0_caps.push((serial_ps2_irq, SLOT_HW_IRQ1));
     }
     sup.register(
         DaemonSpec {
