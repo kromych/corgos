@@ -167,6 +167,8 @@ view /tmp/console.png
 
 Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards. Run `screensaver` for the Matrix rain and Cardigan Corgi animation or configure automatic idle activation in the shell with `screensaver -t 180`.
 
+Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
+
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs and sample MP3 files. For QEMU, `run.py` copies MP3 files from `assets/music/` and accepts `--doom-wad <path>` to include an IWAD.
 
 ### System Administration, Time, and Networking
@@ -374,7 +376,7 @@ python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_userland.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key, disconnects a client and reattaches to its running shell. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also checks piped pagers and reattaches to a running `tmux` shell after a disconnect. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 
