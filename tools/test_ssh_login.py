@@ -177,7 +177,7 @@ def local_terminal():
 
 
 def exercise_session(ssh: list[str]) -> None:
-    """Exercise piped pagers, then recover a live tmux shell after transport loss."""
+    """Exercise terminal apps and piped pagers, then recover tmux after transport loss."""
     for resume in (False, True):
         with local_terminal() as (master, slave), subprocess.Popen(
             [*ssh, "-tt", "root@127.0.0.1"], stdin=slave, stdout=subprocess.PIPE,
@@ -185,23 +185,132 @@ def exercise_session(ssh: list[str]) -> None:
             assert client.stdout
             pending = bytearray()
 
-            def expect(marker: bytes, timeout: float = 30) -> None:
+            def receive(timeout: float) -> bool:
+                if timeout <= 0 or not select.select([client.stdout], [], [], timeout)[0]:
+                    return False
+                chunk = os.read(client.stdout.fileno(), 4096)
+                if not chunk:
+                    raise RuntimeError(f"SSH EOF: {pending[-300:]!r}")
+                pending.extend(chunk)
+                if len(pending) > 256 * 1024:
+                    raise RuntimeError(f"excessive PTY output: {pending[-300:]!r}")
+                return True
+
+            def expect(marker: bytes, timeout: float = 30) -> bytes:
                 deadline = time.monotonic() + timeout
                 while marker not in pending:
-                    left = deadline - time.monotonic()
-                    if left <= 0 or not select.select([client.stdout], [], [], left)[0]:
+                    if not receive(deadline - time.monotonic()):
                         raise TimeoutError(f"waiting for {marker!r}: {pending[-300:]!r}")
-                    chunk = os.read(client.stdout.fileno(), 4096)
-                    if not chunk:
-                        raise RuntimeError(f"SSH EOF waiting for {marker!r}: {pending[-300:]!r}")
-                    pending.extend(chunk)
-                    if len(pending) > 256 * 1024:
-                        raise RuntimeError(f"excessive PTY output waiting for {marker!r}: {pending[-300:]!r}")
-                del pending[:pending.index(marker) + len(marker)]
+                end = pending.index(marker) + len(marker)
+                output = bytes(pending[:end])
+                del pending[:end]
+                return output
 
             def send(data: bytes) -> None:
                 if os.write(master, data) != len(data):
                     raise RuntimeError("short write to local PTY")
+
+            def resize(rows: int, cols: int) -> None:
+                termios.tcsetwinsize(slave, (rows, cols))
+                client.send_signal(signal.SIGWINCH)
+
+            def idle_tail(command: bytes) -> bytes:
+                # SSH can fragment a final row across packets. Drain through a
+                # short gap, then watch for periodic redraws while paused.
+                deadline = time.monotonic() + 3
+                while receive(0.15):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"{command!r} did not become idle")
+                tail = bytes(pending)
+                pending.clear()
+                if receive(0.9):
+                    raise RuntimeError(f"{command!r} redrew while idle: {pending[:80]!r}")
+                return tail
+
+            def check_redraw(command: bytes, title: bytes, fixed: bytes, footer: bytes,
+                             actions: list[tuple[bytes, bytes]]) -> None:
+                send(command + b"\n")
+                expect(b"\x1b[?25l", timeout=15)
+                first = expect(title, 5) + expect(footer, 5)
+                if fixed not in first or b"\n" in first:
+                    raise RuntimeError(f"{command!r} missing or scrolling first frame: {first[:120]!r}")
+                updates = b""
+                for key, marker in actions:
+                    send(key)
+                    updates += expect(marker, 5)
+                updates += idle_tail(command)
+                # A changed status may include the title again. The border or
+                # playlist and the help row must never be part of a small edit.
+                if (fixed in updates or footer in updates or b"\n" in updates
+                        or re.search(rb"\x1b\[[0-9;]*[JST]", updates)
+                        or not re.search(rb"\x1b\[\d+;\d+H", updates)):
+                    raise RuntimeError(f"{command!r} bad incremental update ({len(updates)} B): {updates[:120]!r}")
+                resize(26, 100)
+                resized = expect(title, 5) + expect(footer, 5) + idle_tail(command)
+                if fixed not in resized or resized.count(title) != 1 or b"\n" in resized:
+                    raise RuntimeError(f"{command!r} bad resize repaint: {resized[:120]!r}")
+                send(b"\x0c")  # Ctrl+L recovers a damaged display without a resize.
+                refreshed = expect(title, 5) + expect(footer, 5)
+                if fixed not in refreshed or b"\n" in refreshed:
+                    raise RuntimeError(f"{command!r} failed to refresh on Ctrl+L")
+                send(b"q")
+                expect(b"\x1b[?25h", timeout=5)
+                expect(b"corgos:/root# ", timeout=5)
+                resize(24, 80)
+                send(b"echo redraw-shell-ok\n")
+                expect(b"\nredraw-shell-ok", timeout=5)
+                expect(b"corgos:/root# ", timeout=5)
+                print(f"SSH {command.split()[0].decode()} updated in place, resized and restored the shell")
+
+            def check_btop() -> None:
+                send(b"btop --ascii -u 5000\n")
+                title = b"1 cpu [CorgOS"
+                expect(title)
+                idle_tail(b"btop")
+                send(b"h")
+                help_update = expect(b"btop help", 5)
+                if b"\x1b[2J" in help_update or b"\n" in help_update or title in help_update:
+                    raise RuntimeError("btop repainted the whole screen on help")
+                resize(8, 32)
+                expect(b"Resize", 3)
+                expect(b"40x12", 3)
+                resize(24, 80)
+                expect(title, 3)
+                send(b"hq")
+                expect(b"corgos:/root# ", 5)
+                print("SSH btop updated in place and followed a small PTY before its next tick")
+
+            def check_screensaver() -> None:
+                resize(8, 32)
+                send(b"screensaver --ascii --fps 5 --size 80x24\n")
+                expect(b"\x1b[?25l")
+                initial = expect(b"\x1b[0m", 5)
+                frame = expect(b"\x1b[0m", 5)
+                if b"\x1b[8;1H" not in initial or b"\x1b[2J" in frame or b"\n" in frame:
+                    raise RuntimeError("screensaver missed the last row or cleared a running frame")
+                for row, col in re.findall(rb"\x1b\[(\d+);(\d+)H", initial + frame):
+                    if int(row) > 8 or int(col) > 32:
+                        raise RuntimeError("screensaver drew outside the PTY")
+                send(b"q")
+                expect(b"corgos:/root# ", 5)
+                resize(24, 80)
+                print("SSH screensaver respected a small PTY and updated in place")
+
+            def check_manual() -> None:
+                send(b"man nano\n")
+                expect(b"Manual page nano(1) lines 1-23/")
+                expect(b"\x1b[0m")
+                send(b"j")
+                update = expect(b"lines 2-24/", 5) + expect(b"\x1b[0m")
+                if b"\x1b[2J" in update or b"\n" in update:
+                    raise RuntimeError("man cleared or scrolled on a line change")
+                resize(16, 72)
+                expect(b"lines 2-16/", 5)
+                idle_tail(b"man")
+                send(b"q")
+                expect(b"corgos:/root# ", 5)
+                resize(24, 80)
+                print("SSH manual page updated in place, resized and returned to the shell")
 
             def check_pager(program: bytes, status: bytes, prompt: bytes) -> None:
                 send(b"dmesg | " + program + b"\n")
@@ -210,15 +319,15 @@ def exercise_session(ssh: list[str]) -> None:
                 expect(status)
                 expect(b"\x1b[0m")
                 if program == b"less":
-                    termios.tcsetwinsize(slave, (16, 72))
-                    client.send_signal(signal.SIGWINCH)
+                    resize(16, 72)
                     expect(b"(stdin) lines 1-15/", timeout=5)
                     expect(b"\x1b[0m")
-                if pending or select.select([client.stdout], [], [], 1.25)[0]:
-                    extra = bytes(pending) or os.read(client.stdout.fileno(), 4096)
-                    if not extra:
-                        raise RuntimeError(f"SSH EOF while {program!r} was idle")
-                    raise RuntimeError(f"{program!r} redrew while idle: {extra[:80]!r}")
+                if pending or receive(1.25):
+                    raise RuntimeError(f"{program!r} redrew while idle: {pending[:80]!r}")
+                send(b"j")
+                update = expect(b"lines 2-16/" if program == b"less" else status, 5)
+                if b"\x1b[2J" in update or b"\n" in update:
+                    raise RuntimeError(f"{program!r} cleared or scrolled on a line change")
                 send(b"q")  # No newline. The pager must read a single raw key.
                 expect(prompt, timeout=5)
                 send(b"echo pager-shell-ok\n")
@@ -235,12 +344,34 @@ def exercise_session(ssh: list[str]) -> None:
                         expect(b"\ngfx-refused", timeout=5)
                         expect(b"corgos:/root# ", timeout=5)
                     print("SSH graphics commands refused screen access and returned to the shell")
+                    check_redraw(b"bark /usr/share/music/01_corgi_meadow.mp3", b"BARK", b"Playlist:",
+                                 b"[q] Quit", [(b"r", b"REPEAT"), (b" ", b"PAUSED")])
+                    check_redraw(b"tetris --seed 7", b"CorgOS Tetris", b"HOLD",
+                                 b"Quit: Q", [(b"d", b"[]"), (b"p", b"PAUSED")])
+                    # The large board spans several 4 KiB terminal writes.
+                    check_redraw(b"minesweeper --hard --seed 7", b"CorgOS Minesweeper", b"+----------",
+                                 b"Quit: Q", [(b"f", b"F")])
+                    check_redraw(b"loderunner --level 1", b"CorgOS Lode Runner", b"+----------",
+                                 b"Quit: Q", [(b"d", b"@>"), (b"p", b"PAUSED")])
+                    check_btop()
+                    check_screensaver()
+                    check_manual()
                     check_pager(b"more", b"--More--", b"corgos:/root# ")
                     check_pager(b"less", b"(stdin) lines 1-", b"corgos:/root# ")
                     print("SSH more and less stayed idle, accepted q and restored the shell")
+                    resize(24, 80)
                     send(b"tmux new -s travel\n")
                     expect(b"[travel:0 sh]")
                     expect(b"# ")
+                    send(b"less /usr/share/man/man1/nano.1\n")
+                    expect(b"lines 1-23/", 5)
+                    resize(16, 72)
+                    expect(b"lines 1-15/", 5)
+                    resize(24, 80)
+                    expect(b"lines 1-23/", 5)
+                    send(b"q")
+                    expect(b"corgos:/root# ", 5)
+                    print("SSH tmux propagated two window changes to a running pager")
                     send(b"cd /tmp\n")
                     expect(b"corgos:/tmp# ")
                     # Disconnect the client without sending Ctrl-B d or a shell exit.

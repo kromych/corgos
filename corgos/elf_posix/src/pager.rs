@@ -1,4 +1,4 @@
-//! Terminal text pager engine shared by `/bin/more` and `/bin/less` (`#![forbid(unsafe_code)]`).
+//! Terminal text pager engine shared by `more`, `less` and `man`.
 //!
 //! Supports line wrapping, `-S` horizontal chopping/panning, `-N` line numbers,
 //! forward (`/`) and backward (`?`) search with `n`/`N` navigation and match
@@ -10,11 +10,17 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagerMode {
     More,
     Less,
+    Man,
+}
+
+pub fn manual_heading(line: &str) -> bool {
+    !line.is_empty() && !line.starts_with(' ') && !line.chars().any(|c| c.is_ascii_lowercase())
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +186,7 @@ pub struct PagerState {
     pub show_help: bool,
     pub file_idx: usize,
     pub file_count: usize,
+    previous: String,
 }
 
 impl PagerState {
@@ -217,6 +224,7 @@ impl PagerState {
             show_help: false,
             file_idx,
             file_count: file_count.max(1),
+            previous: String::new(),
         };
         st.rebuild_rows();
         if st.config.start_line > 1 {
@@ -251,6 +259,7 @@ impl PagerState {
         let anchor_line = self.rows.get(self.top).map_or(1, |r| r.orig_line);
         self.cols = nc;
         self.term_rows = nr;
+        self.previous.clear();
         self.rebuild_rows();
         self.top = self
             .rows
@@ -348,6 +357,10 @@ impl PagerState {
 
     /// Handle one decoded key press, returning the next action for the binary loop.
     pub fn handle_key(&mut self, key: PagerKey) -> PagerOutcome {
+        if key == PagerKey::Char(0x0c) {
+            self.previous.clear(); // Ctrl+L
+            return PagerOutcome::Redraw;
+        }
         if self.show_help {
             if matches!(key, PagerKey::Char(b'q' | b'Q' | b'h' | b' ') | PagerKey::Esc | PagerKey::CtrlC) {
                 self.show_help = false;
@@ -366,6 +379,7 @@ impl PagerState {
 
         match key {
             PagerKey::Char(b'q' | b'Q') | PagerKey::Esc | PagerKey::CtrlC => PagerOutcome::Quit,
+            PagerKey::CtrlD if self.config.mode == PagerMode::Man => PagerOutcome::Quit,
             PagerKey::Char(b'h' | b'H') => {
                 self.show_help = true;
                 PagerOutcome::Redraw
@@ -605,10 +619,34 @@ impl PagerState {
         out
     }
 
-    /// Render the current pager screen into a single ANSI frame string.
-    pub fn render_screen(&self) -> String {
-        let mut out = String::with_capacity(self.cols * self.term_rows + 256);
-        out.push_str("\x1b[2J\x1b[H");
+    /// Pager rows already wrap at the full terminal width. Address each changed
+    /// row directly so the last column survives and the status never scrolls.
+    pub fn render_screen(&mut self) -> String {
+        let frame = self.render_rows();
+        let mut old = self.previous.lines();
+        let mut out = String::new();
+        if self.previous.is_empty() {
+            out.push_str("\x1b[2J");
+        }
+        for (i, row) in frame.lines().enumerate() {
+            let before = old.next();
+            // Leave the cursor on the prompt after editing the document.
+            if before == Some(row) && (i != self.page_height() || out.is_empty()) {
+                continue;
+            }
+            let _ = write!(out, "\x1b[{};1H", i + 1);
+            if before.is_some() {
+                // Erasing after a full-width write would clear its last cell.
+                out.push_str("\x1b[2K");
+            }
+            out.push_str(row);
+        }
+        self.previous = frame;
+        out
+    }
+
+    fn render_rows(&self) -> String {
+        let mut out = String::new();
         let page = self.page_height();
 
         if self.show_help {
@@ -631,11 +669,13 @@ impl PagerState {
             ];
             for r in 0..page {
                 if let Some(line) = help_lines.get(r) {
-                    out.push_str(line);
+                    out.extend(line.chars().take(self.cols));
                 }
                 out.push_str("\r\n");
             }
-            out.push_str("\x1b[7m HELP -- press q or h to return \x1b[0m");
+            out.push_str("\x1b[7m");
+            out.extend(" HELP -- press q or h to return ".chars().take(self.cols - 1));
+            out.push_str("\x1b[0m");
             return out;
         }
 
@@ -665,7 +705,15 @@ impl PagerState {
                 } else {
                     row.text.chars().take(text_w).collect()
                 };
+                let heading = self.config.mode == PagerMode::Man
+                    && manual_heading(&self.raw_lines[row.orig_line - 1]);
+                if heading {
+                    out.push_str("\x1b[1m");
+                }
                 out.push_str(&self.highlight_text(&visible));
+                if heading {
+                    out.push_str("\x1b[0m");
+                }
             } else {
                 out.push_str("\x1b[2m~\x1b[0m");
             }
@@ -700,11 +748,22 @@ impl PagerState {
                             end,
                             self.rows.len()
                         ),
+                        PagerMode::Man => format!(
+                            " Manual page {} lines {}-{}/{} (Space/j/k scroll, q quit) ",
+                            self.title,
+                            self.top + 1,
+                            end,
+                            self.rows.len()
+                        ),
                     }
                 }
             }
         };
-        let clipped: String = status.chars().take(self.cols.saturating_sub(1)).collect();
+        let clipped: String = status
+            .chars()
+            .take(self.cols.saturating_sub(1))
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         if self.prompt_mode == PromptMode::None {
             out.push_str("\x1b[7m");
             out.push_str(&clipped);
@@ -720,6 +779,58 @@ impl PagerState {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn scroll_keeps_the_last_column_and_leaves_the_cursor_on_the_status() {
+        use corgos_abi::fbcon::FbTextGrid;
+        static GRID: std::sync::Mutex<FbTextGrid> = std::sync::Mutex::new(FbTextGrid::const_empty());
+        let mut grid = GRID.lock().unwrap();
+        let text = "01234567890123456789\nx\nabcdefghijklmnopqrst\nlast";
+        for mode in [PagerMode::More, PagerMode::Less] {
+            grid.reset(20, 4);
+            let cfg = PagerConfig::for_mode(mode);
+            let mut st = PagerState::new(String::from("(stdin)"), text, cfg, 20, 4, 0, 1);
+            let first = st.render_screen();
+            assert!(first.ends_with("\x1b[0m"));
+            assert!(!first.contains('\n'));
+            grid.write_bytes(first.as_bytes(), false);
+            assert_eq!(grid.cell_at(19, 0), b'9');
+            st.handle_key(PagerKey::Up);
+            assert!(st.render_screen().is_empty());
+            st.handle_key(PagerKey::Down);
+            let delta = st.render_screen();
+            assert!(!delta.contains("\x1b[2J") && !delta.contains('\n'));
+            assert!(delta.ends_with("\x1b[0m"));
+            for chunk in delta.as_bytes().chunks(3) {
+                grid.write_bytes(chunk, false);
+            }
+            assert_eq!(grid.cell_at(0, 0), b'x');
+            assert_eq!(grid.cell_at(19, 0), b' ');
+            assert_eq!(grid.cell_at(19, 1), b't');
+            assert_eq!(grid.cursor().1, 3);
+            st.handle_key(PagerKey::Char(b'/'));
+            assert!(!st.render_screen().contains("abcdefghijklmnopqrst"));
+        }
+    }
+
+    #[test]
+    fn manual_headings_scroll_and_reflow_with_the_ssh_window() {
+        let cfg = PagerConfig::for_mode(PagerMode::Man);
+        let text = include_str!("../../../data/man/man1/nano.1");
+        let mut st = PagerState::new(String::from("nano(1)"), text, cfg, 80, 24, 0, 1);
+        let first = st.render_screen();
+        assert!(first.contains("\x1b[1mNAME\x1b[0m"));
+        assert!(first.contains("Manual page nano(1) lines 1-23/"));
+        st.handle_key(PagerKey::Char(b'j'));
+        let delta = st.render_screen();
+        assert!(delta.contains("lines 2-24/"));
+        assert!(!delta.contains("\x1b[2J") && !delta.contains('\n'));
+        assert!(st.resize(72, 16));
+        let resized = st.render_screen();
+        assert!(resized.contains("lines 2-16/") && resized.ends_with("\x1b[0m"));
+        assert!(st.render_screen().is_empty());
+        assert_eq!(st.handle_key(PagerKey::CtrlD), PagerOutcome::Quit);
+    }
 
     #[test]
     fn poll_distinguishes_idle_disconnect_and_errors() {

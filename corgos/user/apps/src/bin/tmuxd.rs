@@ -13,6 +13,8 @@ use libposix as posix;
 mod session;
 use session::{Action, History, Keys, WINDOWS};
 
+const RESIZE_NS: u64 = 250_000_000;
+
 struct Window {
     pid: i32,
     input: i32,
@@ -235,8 +237,18 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols;
+        self.rows = rows;
+        for w in self.windows.iter().flatten() {
+            posix::pty_set_size(w.input, cols, rows);
+            posix::pty_set_size(w.output, cols, rows);
+        }
+    }
+
     fn run(&mut self) -> Result<(), i32> {
         let mut buf = [0; 8192];
+        let mut next_resize: Option<u64> = None;
         loop {
             if self.input < 0 && sys::clock_ns() >= self.retry_ns {
                 self.detach()?;
@@ -252,7 +264,25 @@ impl<'a> Session<'a> {
                 }
             }
             fds[WINDOWS].fd = self.input;
-            let timeout = if self.input < 0 { 1000 } else { -1 };
+            // An idle window can still resize. Check on a deadline even
+            // under continuous output, without replaying window history.
+            let timeout = if self.input < 0 {
+                1000
+            } else if let Some(deadline) = next_resize.as_mut().filter(|_| self.attached) {
+                let now = sys::clock_ns();
+                if now >= *deadline {
+                    *deadline = now.saturating_add(RESIZE_NS);
+                    if let Some((cols, rows)) = posix::tty_size(self.input) {
+                        let size = (cols as u16, rows as u16);
+                        if size != (self.cols, self.rows) {
+                            self.resize(size.0, size.1);
+                        }
+                    }
+                }
+                (*deadline - now).div_ceil(1_000_000) as i32
+            } else {
+                -1
+            };
             if posix::poll_timeout(&mut fds, timeout) < 0 {
                 return Err(-EIO);
             }
@@ -285,12 +315,10 @@ impl<'a> Session<'a> {
                     continue;
                 }
                 let size = u32::from_le_bytes(hello);
-                self.cols = (size >> 16) as u16;
-                self.rows = size as u16;
-                for w in self.windows.iter().flatten() {
-                    posix::pty_set_size(w.input, self.cols, self.rows);
-                    posix::pty_set_size(w.output, self.cols, self.rows);
-                }
+                self.resize((size >> 16) as u16, size as u16);
+                // Clients with piped stdin or older clients send only the hello.
+                next_resize =
+                    posix::tty_size(self.input).map(|_| sys::clock_ns().saturating_add(RESIZE_NS));
                 self.attached = true;
                 if !self.show() {
                     self.detach()?;

@@ -294,11 +294,8 @@ impl Minesweeper {
     }
 
     /// Render the board and status HUD to an ANSI-escaped string.
-    pub fn render_ansi(&self, clear_screen: bool) -> String {
+    pub fn render_ansi(&self) -> String {
         let mut out = String::with_capacity(self.width * self.height * 24 + 512);
-        if clear_screen {
-            out.push_str("\x1b[H\x1b[2J");
-        }
         let (_, _, _, diff_name) = self.difficulty.params();
         let status_badge = match self.status {
             MineStatus::Playing => "\x1b[38;2;120;210;255mPLAYING\x1b[0m",
@@ -369,7 +366,7 @@ impl Minesweeper {
         }
         out.push_str("+\x1b[0m\r\n");
         out.push_str(
-            "\x1b[38;2;160;175;195mMove: Arrows/WASD/HJKL  Reveal/Chord: Space/Enter  Flag: F  Restart: R  Quit: Q/Esc\x1b[0m\r\n",
+            "\x1b[38;2;160;175;195mMove: Arrows/WASD  Reveal/Chord: Space/Enter  Flag: F  Restart: R  Quit: Q\x1b[0m\r\n",
         );
         out
     }
@@ -411,7 +408,7 @@ mod tests {
     fn demo_render_contains_header_and_controls() {
         let mut g = Minesweeper::new(Difficulty::Medium, 1234);
         g.prepare_demo_state();
-        let frame = g.render_ansi(false);
+        let frame = g.render_ansi();
         assert!(frame.contains("CorgOS Minesweeper"));
         assert!(frame.contains("Medium 16x16"));
         assert!(frame.contains("Flag: F"));

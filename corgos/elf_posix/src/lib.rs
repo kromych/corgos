@@ -24,3 +24,4 @@ pub mod pager;
 pub mod screensaver;
 pub mod stack_symbols;
 pub mod symtab;
+pub mod terminal;
