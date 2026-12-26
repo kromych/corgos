@@ -1,9 +1,7 @@
-//! `no_std` NVMe 1.4 protocol definitions, queue descriptors, Identify parsers,
-//! and strict GPT `CorgOS-Scratch` partition confinement.
+//! `no_std` NVMe 1.4 protocol definitions, queue descriptors and Identify parsers.
 //!
-//! Stateless protocol logic with zero `unsafe` code so every descriptor layout,
-//! doorbell stride calculation, PRP list builder, and partition boundary check is
-//! exhaustively unit-tested on the host before running on bare-metal hardware.
+//! Host tests cover descriptor layouts, doorbell strides and PRP lists.
+//! The block drivers share GPT validation and LBA translation in `corgos_fs`.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -319,7 +317,9 @@ pub struct IdentifyNamespaceInfo {
 }
 
 impl IdentifyNamespaceInfo {
-    pub fn parse(buf: &[u8; 4096]) -> Self {
+    /// Reject inactive namespaces and formats the driver cannot transfer.
+    /// Guessing a sector size would invalidate every subsequent LBA check.
+    pub fn parse(buf: &[u8; 4096]) -> Option<Self> {
         let nsze = u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
@@ -329,41 +329,16 @@ impl IdentifyNamespaceInfo {
         let flbas = (buf[26] & 0x0F) as usize;
         let lbaf_off = 128 + flbas * 4;
         let lbads = buf[lbaf_off + 2];
-        let lba_size = if (9..=16).contains(&lbads) {
-            1u32 << lbads
-        } else {
-            512
-        };
-        Self {
+        if ncap == 0 || ncap > nsze || buf[26] & 0xe0 != 0 || flbas > buf[25] as usize
+            || buf[lbaf_off..lbaf_off + 2] != [0, 0] || !(9..=16).contains(&lbads)
+        {
+            return None;
+        }
+        Some(Self {
             nsze,
             ncap,
-            lba_size,
-        }
-    }
-}
-
-/// Strict GPT partition confinement bounds for safe bare-metal writes (`CorgOS-Scratch`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GptPartitionBounds {
-    pub first_lba: u64,
-    pub last_lba: u64,
-    pub sector_count: u64,
-}
-
-impl GptPartitionBounds {
-    /// Translate partition-relative `(rel_lba, count)` to absolute disk LBA, rejecting any
-    /// out-of-range or wrapping request so other OS partitions cannot be touched.
-    pub const fn confine(&self, rel_lba: u64, count: u64) -> Option<u64> {
-        if count == 0 {
-            return None;
-        }
-        let Some(end) = rel_lba.checked_add(count) else {
-            return None;
-        };
-        if end > self.sector_count {
-            return None;
-        }
-        self.first_lba.checked_add(rel_lba)
+            lba_size: 1u32 << lbads,
+        })
     }
 }
 
@@ -424,125 +399,6 @@ impl SmartHealthLog {
     }
 }
 
-/// Summary of one valid GPT partition entry parsed read-only from LBA 2..10.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GptPartitionEntry {
-    pub part_num: u8,
-    pub first_lba: u64,
-    pub last_lba: u64,
-    pub sector_count: u64,
-    pub is_scratch: bool,
-    pub name: [u8; 36],
-    pub name_len: usize,
-}
-
-impl Default for GptPartitionEntry {
-    fn default() -> Self {
-        Self {
-            part_num: 0,
-            first_lba: 0,
-            last_lba: 0,
-            sector_count: 0,
-            is_scratch: false,
-            name: [0; 36],
-            name_len: 0,
-        }
-    }
-}
-
-impl GptPartitionEntry {
-    pub fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
-    }
-}
-
-/// Parse all valid GPT partition entries into `out` and identify the confined `"CorgOS-Scratch"`
-/// partition if present. Returns `(valid_count, scratch_bounds)`.
-pub fn parse_gpt_partitions(
-    lba1_hdr: &[u8],
-    part_entries: &[u8],
-    disk_sectors: u64,
-    out: &mut [GptPartitionEntry],
-) -> (usize, Option<GptPartitionBounds>) {
-    const TARGET: &[u8] = b"CorgOS-Scratch";
-    if lba1_hdr.len() < 92 || &lba1_hdr[0..8] != b"EFI PART" {
-        return (0, None);
-    }
-    let num_parts =
-        u32::from_le_bytes([lba1_hdr[80], lba1_hdr[81], lba1_hdr[82], lba1_hdr[83]]) as usize;
-    let entry_sz =
-        u32::from_le_bytes([lba1_hdr[84], lba1_hdr[85], lba1_hdr[86], lba1_hdr[87]]) as usize;
-    if !(128..=512).contains(&entry_sz) {
-        return (0, None);
-    }
-    let max_entries = (part_entries.len() / entry_sz).min(num_parts);
-    let mut valid_count = 0usize;
-    let mut scratch = None;
-    for i in 0..max_entries {
-        let ent = &part_entries[i * entry_sz..i * entry_sz + 128];
-        if ent[0..16].iter().all(|&b| b == 0) {
-            continue;
-        }
-        let first_lba = u64::from_le_bytes([
-            ent[32], ent[33], ent[34], ent[35], ent[36], ent[37], ent[38], ent[39],
-        ]);
-        let last_lba = u64::from_le_bytes([
-            ent[40], ent[41], ent[42], ent[43], ent[44], ent[45], ent[46], ent[47],
-        ]);
-        if first_lba < 34 || last_lba <= first_lba || last_lba >= disk_sectors {
-            continue;
-        }
-        let mut name = [0u8; 36];
-        let mut name_len = 0usize;
-        for k in 0..36 {
-            let ch = u16::from_le_bytes([ent[56 + k * 2], ent[56 + k * 2 + 1]]);
-            if ch == 0 {
-                break;
-            }
-            name[name_len] = if (0x20..=0x7E).contains(&ch) {
-                ch as u8
-            } else {
-                b'?'
-            };
-            name_len += 1;
-        }
-        let is_scratch = &name[..name_len] == TARGET;
-        let sector_count = last_lba - first_lba + 1;
-        if is_scratch && scratch.is_none() {
-            scratch = Some(GptPartitionBounds {
-                first_lba,
-                last_lba,
-                sector_count,
-            });
-        }
-        if valid_count < out.len() {
-            out[valid_count] = GptPartitionEntry {
-                part_num: (i + 1).min(255) as u8,
-                first_lba,
-                last_lba,
-                sector_count,
-                is_scratch,
-                name,
-                name_len,
-            };
-        }
-        valid_count += 1;
-    }
-    (valid_count, scratch)
-}
-
-/// Scan GPT header (512 bytes from LBA 1) and partition entries (`entry_bytes`) for a
-/// partition whose UTF-16LE name is `"CorgOS-Scratch"`. Returns `(bounds, total_valid_parts)`.
-pub fn find_gpt_scratch_partition(
-    lba1_hdr: &[u8],
-    part_entries: &[u8],
-    disk_sectors: u64,
-) -> (Option<GptPartitionBounds>, usize) {
-    let mut tmp = [GptPartitionEntry::default(); 16];
-    let (count, scratch) = parse_gpt_partitions(lba1_hdr, part_entries, disk_sectors, &mut tmp);
-    (scratch, count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn test_identify_and_gpt_scratch_confinement() {
+    fn test_identify_controller_and_namespace() {
         let mut ctrl = [b' '; 4096];
         ctrl[4..12].copy_from_slice(b"WD123456");
         ctrl[24..38].copy_from_slice(b"PC SN730 NVMe ");
@@ -598,52 +454,22 @@ mod tests {
 
         let mut ns = [0u8; 4096];
         ns[0..8].copy_from_slice(&1_000_000u64.to_le_bytes());
+        ns[8..16].copy_from_slice(&1_000_000u64.to_le_bytes());
         ns[26] = 0;
         ns[128 + 2] = 9; // 2^9 = 512B LBA
-        let ni = IdentifyNamespaceInfo::parse(&ns);
+        let ni = IdentifyNamespaceInfo::parse(&ns).unwrap();
         assert_eq!(ni.nsze, 1_000_000);
         assert_eq!(ni.lba_size, 512);
-
-        let mut hdr = [0u8; 512];
-        hdr[0..8].copy_from_slice(b"EFI PART");
-        hdr[80..84].copy_from_slice(&4u32.to_le_bytes());
-        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
-
-        let mut entries = [0u8; 512];
-        // Partition 0: EFI System Partition (must NOT match)
-        entries[0] = 0x28;
-        entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
-        entries[40..48].copy_from_slice(&100_000u64.to_le_bytes());
-        for (k, &b) in b"EFI System".iter().enumerate() {
-            entries[56 + k * 2] = b;
-        }
-        // Partition 1: CorgOS-Scratch
-        entries[128] = 0xAF;
-        entries[128 + 32..128 + 40].copy_from_slice(&200_000u64.to_le_bytes());
-        entries[128 + 40..128 + 48].copy_from_slice(&299_999u64.to_le_bytes());
-        for (k, &b) in b"CorgOS-Scratch".iter().enumerate() {
-            entries[128 + 56 + k * 2] = b;
-        }
-        let (bounds, count) = find_gpt_scratch_partition(&hdr, &entries, 1_000_000);
-        assert_eq!(count, 2);
-        let b = bounds.expect("CorgOS-Scratch must be detected");
-        assert_eq!(b.first_lba, 200_000);
-        assert_eq!(b.sector_count, 100_000);
-        assert_eq!(b.confine(0, 8), Some(200_000));
-        assert_eq!(b.confine(99_992, 8), Some(299_992));
-        assert_eq!(b.confine(99_993, 8), None);
-        assert_eq!(b.confine(u64::MAX, 1), None);
-
-        let mut parts = [GptPartitionEntry::default(); 8];
-        let (pcnt, sb) = parse_gpt_partitions(&hdr, &entries, 1_000_000, &mut parts);
-        assert_eq!(pcnt, 2);
-        assert_eq!(parts[0].part_num, 1);
-        assert_eq!(parts[0].name_str(), "EFI System");
-        assert!(!parts[0].is_scratch);
-        assert_eq!(parts[1].part_num, 2);
-        assert_eq!(parts[1].name_str(), "CorgOS-Scratch");
-        assert!(parts[1].is_scratch);
-        assert_eq!(sb, Some(b));
+        ns[130] = 12;
+        assert_eq!(IdentifyNamespaceInfo::parse(&ns).unwrap().lba_size, 4096);
+        ns[130] = 0;
+        assert!(IdentifyNamespaceInfo::parse(&ns).is_none());
+        ns[130] = 9;
+        ns[128] = 8;
+        assert!(IdentifyNamespaceInfo::parse(&ns).is_none());
+        ns[128] = 0;
+        ns[8..16].fill(0);
+        assert!(IdentifyNamespaceInfo::parse(&ns).is_none());
     }
 
     #[test]

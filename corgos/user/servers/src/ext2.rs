@@ -525,7 +525,7 @@ pub fn mount_root(
     index: usize,
     sectors: u64,
     guid: [u8; 16],
-    confined: bool,
+    partition: bool,
 ) -> Option<(Ext2Fs, u64)> {
     let mut dev = BlkIpcDevice::connect_raw_dev(ep, index as u64)?;
     let read = |lba, dst: &mut [u8]| {
@@ -533,15 +533,18 @@ pub fn mount_root(
     };
     let mut prefix = [0u8; 3 * 512];
     // Raw disks made by tools/mkext2.py carry a fixed UUID. AHCI and writable
-    // NVMe already present only the bounds of a verified CorgOS-Scratch partition.
+    // NVMe already checked the configured GUID and export partition-relative sectors.
     // A stale superblock must never make a partition table look like raw ext2.
-    let raw = guid == [0; 16]
+    let raw = (partition || guid == [0; 16])
         && read(0, &mut prefix)
         && &prefix[512..520] != b"EFI PART"
         && prefix[510..512] != [0x55, 0xaa]
         && prefix[1024 + 56..1024 + 58] == [0x53, 0xef]
-        && (confined || &prefix[1024 + 104..1024 + 120] == b"CORGOS-EXT2-ROOT");
+        && (partition || &prefix[1024 + 104..1024 + 120] == b"CORGOS-EXT2-ROOT");
     if !raw {
+        if partition {
+            return None; // Never recurse into a nested disk inside the selected root.
+        }
         let table = corgos_fs::gpt::read_disk_table(sectors, read).ok()?;
         let bounds = table.root_partition(guid, read)?;
         dev.part_start_sector = bounds.first_lba;

@@ -2,10 +2,9 @@
 //!
 //! Brings up an NVMe controller over mapped BAR0 MMIO + MSI-X/MSI interrupts, executes
 //! `Identify Controller` (CNS=1), `Identify Namespace 1` (CNS=0), `Get Log Page` (SMART /
-//! Health LID=0x02), creates I/O queues, parses GPT partition entries read-only, and strictly
-//! confines any write/flush service to a GPT partition labeled `"CorgOS-Scratch"`. If no
-//! `"CorgOS-Scratch"` partition exists, serves bounded read-only `/dev/nvme0n1` reads and
-//! refuses all writes with `-EROFS`.
+//! Health LID=0x02) and creates I/O queues. Reads and writes use partition-relative
+//! LBAs when a validated root is selected. Otherwise the namespace is available
+//! for bounded read-only inspection and all writes fail with `-EROFS`.
 
 #![no_std]
 #![no_main]
@@ -15,14 +14,16 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENODEV, ENOSYS, EROFS};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS, EROFS};
 use corgos_abi::vm::VmPerms;
+use corgos_fs::gpt::{read_disk_table, GptPartInfo, GptPartitionBounds, InternalDrive};
 use corgos_nvme::{
-    build_prp_contig, parse_gpt_partitions, GptPartitionBounds, GptPartitionEntry,
+    build_prp_contig,
     IdentifyControllerInfo, IdentifyNamespaceInfo, NvmeCaps, NvmeCqe, NvmeSqe, SmartHealthLog,
     CC_ENABLE_DEFAULT, CSTS_CFS, CSTS_RDY, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
     REG_INTMC, REG_INTMS, REG_VS,
@@ -35,7 +36,7 @@ const MAX_TRANSFER_BYTES: usize = 524_288;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
 const MAX_BATCH_RUNS: usize = 16;
 const SCRATCH_SHM_PAGES: usize = MAX_TRANSFER_PAGES + 1; // 1 header page + payload pages
-const MAX_GPT_PARTS: usize = 16;
+const MAX_DISPLAY_PARTS: usize = 16;
 
 struct DmaBuf {
     va: u64,
@@ -288,7 +289,7 @@ impl NvmeController {
         unsafe {
             core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, id_raw.as_mut_ptr(), 4096);
         }
-        let ns_info = IdentifyNamespaceInfo::parse(&id_raw);
+        let ns_info = IdentifyNamespaceInfo::parse(&id_raw)?;
         ctrl.lba_size = ns_info.lba_size;
 
         let cq_cqe = ctrl.submit_and_wait(
@@ -502,7 +503,7 @@ fn format_proc_nvme(
     ctrl: &mut NvmeController,
     ci: &IdentifyControllerInfo,
     ni: &IdentifyNamespaceInfo,
-    parts: &[GptPartitionEntry],
+    parts: &[GptPartInfo],
     bounds_opt: Option<GptPartitionBounds>,
     cnt: &NvmeCounters,
 ) -> String {
@@ -541,28 +542,32 @@ fn format_proc_nvme(
         cnt.w_sec,
         parts.len(),
     ));
-    for p in parts {
-        let mib = p.sector_count.saturating_mul(ni.lba_size as u64) >> 20;
-        let mode = if p.is_scratch { "rw-confined" } else { "ro" };
+    for (index, p) in parts.iter().enumerate() {
+        let selected = Some(p.bounds()) == bounds_opt;
+        if index >= MAX_DISPLAY_PARTS && !selected {
+            continue;
+        }
+        let mib = p.size_bytes() >> 20;
+        let mode = if selected { "rw" } else if bounds_opt.is_some() { "unavailable" } else { "ro" };
         s.push_str(&format!(
-            "nvme0n1p{}: lba={}..={} size_mib={} mode={} label=\"{}\"\n",
+            "nvme0n1p{}: lba={}..={} size_mib={} mode={} label={:?}\n",
             p.part_num,
             p.first_lba,
             p.last_lba,
             mib,
             mode,
-            p.name_str()
+            p.name
         ));
     }
     if let Some(b) = bounds_opt {
         s.push_str(&format!(
-            "scratch_partition: present (lba={}..={}, {} MiB, writes confined)\n",
+            "root_partition: lba={}..={} ({} MiB, read/write)\n",
             b.first_lba,
             b.last_lba,
             b.sector_count.saturating_mul(ni.lba_size as u64) >> 20
         ));
     } else {
-        s.push_str("scratch_partition: absent (writes refused)\n");
+        s.push_str("root_partition: none (namespace read-only)\n");
     }
     s
 }
@@ -580,8 +585,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut ctrl_info_opt: Option<IdentifyControllerInfo> = None;
     let mut ns_info_opt: Option<IdentifyNamespaceInfo> = None;
     let mut bounds_opt: Option<GptPartitionBounds> = None;
-    let mut gpt_parts = [GptPartitionEntry::default(); MAX_GPT_PARTS];
-    let mut gpt_count = 0usize;
+    let mut gpt_parts = Vec::new();
 
     if cfg.hw_present != 0 && cfg.bar_phys != 0 {
         let bar_pages = cfg.bar_size.max(16384).div_ceil(4096);
@@ -614,41 +618,39 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
             }
 
-            if ni.lba_size == 512 && ctrl.read_lbas(1, 1) {
-                let mut hdr = [0u8; 512];
-                // SAFETY: `ctrl.data_buf.va` holds the 512-byte LBA 1 GPT header.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        ctrl.data_buf.va as *const u8,
-                        hdr.as_mut_ptr(),
-                        512,
-                    );
-                }
-                if &hdr[0..8] == b"EFI PART" && ctrl.read_lbas(2, 16) {
-                    let mut ents = [0u8; 8192];
-                    // SAFETY: `ctrl.data_buf.va` holds 16 sectors (8192 bytes) of GPT entries.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            ctrl.data_buf.va as *const u8,
-                            ents.as_mut_ptr(),
-                            8192,
-                        );
+            if ni.lba_size == 512 {
+                let mut read = |lba: u64, dst: &mut [u8]| {
+                    let count = dst.len() / 512;
+                    if !dst.len().is_multiple_of(512) || dst.len() > MAX_TRANSFER_BYTES
+                        || lba.checked_add(count as u64).is_none_or(|end| end > ni.nsze)
+                        || !ctrl.read_lbas(lba, count as u16)
+                    {
+                        return false;
                     }
-                    let (cnt, b) = parse_gpt_partitions(&hdr, &ents, ni.nsze, &mut gpt_parts);
-                    gpt_count = cnt.min(MAX_GPT_PARTS);
-                    bounds_opt = b;
+                    // SAFETY: a completed read filled exactly dst.len() bytes
+                    // of the separate controller-owned DMA buffer.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, dst.as_mut_ptr(), dst.len());
+                    }
+                    true
+                };
+                if let Ok(table) = read_disk_table(ni.nsze, &mut read) {
+                    if let Ok(guid) = sys::root_partition_guid() {
+                        bounds_opt = table.internal_root_partition(InternalDrive::Nvme, guid, read);
+                    }
+                    gpt_parts = table.partitions;
                 }
             }
             if let Some(b) = bounds_opt {
                 uprintln!(
-                    "[nvmed] Confined read/write access to GPT CorgOS-Scratch (LBA {}..={}, {} MiB)",
+                    "[nvmed] Root partition (LBA {}..={}, {} MiB, read/write)",
                     b.first_lba,
                     b.last_lba,
                     (b.sector_count * 512) >> 20
                 );
             } else {
                 uprintln!(
-                    "[nvmed] Found {gpt_count} GPT partitions (no CorgOS-Scratch); operating in read-only probe mode (writes refused)"
+                    "[nvmed] No matching root partition, namespace read-only"
                 );
             }
             ctrl_opt = Some(ctrl);
@@ -660,7 +662,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let ns_sectors = ns_info_opt.map_or(0, |n| n.nsze);
     let capacity_sectors = bounds_opt.map_or(ns_sectors, |b| b.sector_count);
     let lba_bytes = ns_info_opt.map_or(512, |n| n.lba_size) as u64;
-    let writable_flag = if bounds_opt.is_some() { 1u64 << 40 } else { 0 };
+    let writable_flag = if bounds_opt.is_some() { (1u64 << 40) | BLK_INFO_PARTITION } else { 0 };
     let mut cnt = NvmeCounters {
         r_ops: 0,
         w_ops: 0,
@@ -716,7 +718,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     ctrl,
                     ci,
                     ni,
-                    &gpt_parts[..gpt_count],
+                    &gpt_parts,
                     bounds_opt,
                     &cnt,
                 );
@@ -750,12 +752,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
             let is_write = op == PosixOp::BlkWrite as u64;
             let rel_lba = msg.words[0];
-            let sec_cnt = (msg.words[1] as usize).min(MAX_TRANSFER_BYTES / lba_bytes as usize);
-            let bytes = sec_cnt * lba_bytes as usize;
-            let abs_lba_opt = if sec_cnt == 0 {
+            let sec_cnt = msg.words[1] as usize;
+            let abs_lba_opt = if sec_cnt == 0 || sec_cnt > MAX_TRANSFER_BYTES / lba_bytes as usize {
                 None
             } else if let Some(bounds) = bounds_opt {
-                bounds.confine(rel_lba, sec_cnt as u64)
+                bounds.checked_phys_lba(rel_lba, sec_cnt as u64)
             } else if !is_write {
                 rel_lba
                     .checked_add(sec_cnt as u64)
@@ -766,6 +767,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             };
             if let (Some(ctrl), Some(abs_lba)) = (ctrl_opt.as_mut(), abs_lba_opt) {
                 if client_shm != 0 {
+                    let bytes = sec_cnt * lba_bytes as usize;
                     let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
                     let perms = if is_write {
                         VmPerms::READ
@@ -848,7 +850,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 valid_all = false;
                                 break;
                             }
-                            if let Some(abs_lba) = bounds.confine(r.rel_lba, sc as u64) {
+                            if let Some(abs_lba) = bounds.checked_phys_lba(r.rel_lba, sc as u64) {
                                 *dst = (abs_lba, sc as u16, bo);
                                 tot_secs += sc as u64;
                             } else {

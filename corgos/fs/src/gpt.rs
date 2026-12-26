@@ -2,10 +2,10 @@
 //!
 //! Validates primary GPT header signatures (`"EFI PART"`), header CRC32, and partition
 //! entry array CRC32. Provides two capabilities:
-//! 1. Strict `CorgOS-Scratch` partition isolation (`find_corgos_scratch_partition`) used
-//!    by AHCI/NVMe drivers so host OS partitions remain unreachable.
+//! 1. Selection of a single writable partition for AHCI and NVMe, with checked
+//!    translation from partition-relative sectors to physical LBAs.
 //! 2. UEFI installer table inspection and no-shrink partition planning (`parse_gpt_table`,
-//!    `plan_uefi_install`, `encode_updated_gpt`) that verifies a pre-existing EFI System
+//!    `plan_uefi_install`, `encode_add_gpt_partition`) that verifies a pre-existing EFI System
 //!    Partition and either a pre-created Linux/CorgOS partition or existing unallocated
 //!    free space without ever shrinking or moving existing partitions.
 
@@ -124,7 +124,9 @@ pub struct GptHeader {
 
 /// Parse and CRC32-validate a 512-byte GPT header sector (LBA 1).
 pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
-    if sector.len() < 92 || &sector[0..8] != b"EFI PART" {
+    if sector.len() < 92 || &sector[0..8] != b"EFI PART"
+        || read_u32_le(sector, 8) != 0x0001_0000 || read_u32_le(sector, 20) != 0
+    {
         return None;
     }
     let header_size = read_u32_le(sector, 12) as usize;
@@ -152,6 +154,7 @@ pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
         || first_usable_lba > last_usable_lba
         || part_entry_lba < 2
         || part_entry_size < 128
+        || !part_entry_size.is_power_of_two()
         || num_part_entries == 0
     {
         return None;
@@ -169,27 +172,6 @@ pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
     })
 }
 
-fn utf16le_label_matches(name_bytes: &[u8], expected_ascii: &str) -> bool {
-    let exp = expected_ascii.as_bytes();
-    if name_bytes.len() < exp.len() * 2 {
-        return false;
-    }
-    for (i, &ch) in exp.iter().enumerate() {
-        let cu = u16::from_le_bytes([name_bytes[i * 2], name_bytes[i * 2 + 1]]);
-        if cu != ch as u16 {
-            return false;
-        }
-    }
-    let next_off = exp.len() * 2;
-    if next_off + 2 <= name_bytes.len() {
-        let term = u16::from_le_bytes([name_bytes[next_off], name_bytes[next_off + 1]]);
-        if term != 0 {
-            return false;
-        }
-    }
-    true
-}
-
 fn decode_utf16le_name(name_bytes: &[u8]) -> String {
     let mut u16s = Vec::with_capacity(36);
     for pair in name_bytes.as_chunks::<2>().0 {
@@ -202,47 +184,6 @@ fn decode_utf16le_name(name_bytes: &[u8]) -> String {
     core::char::decode_utf16(u16s)
         .map(|r| r.unwrap_or('?'))
         .collect()
-}
-
-/// Locate the dedicated `CorgOS-Scratch` partition from a validated GPT header sector (LBA 1)
-/// and partition entry array bytes starting at `header.part_entry_lba`.
-///
-/// Requires both `CORGOS_SCRATCH_TYPE_GUID` and `CORGOS_SCRATCH_LABEL` to match, and ensures
-/// the partition lies strictly within `[header.first_usable_lba, header.last_usable_lba]`.
-pub fn find_corgos_scratch_partition(
-    header_sector: &[u8],
-    entries_bytes: &[u8],
-) -> Option<GptPartitionBounds> {
-    let hdr = parse_gpt_header(header_sector)?;
-    let stride = hdr.part_entry_size as usize;
-    let max_in_buf = entries_bytes.len() / stride;
-    let count = (hdr.num_part_entries as usize).min(max_in_buf);
-
-    for idx in 0..count {
-        let off = idx * stride;
-        let entry = &entries_bytes[off..off + stride];
-        if entry[0..16] != CORGOS_SCRATCH_TYPE_GUID {
-            continue;
-        }
-        if !utf16le_label_matches(&entry[56..128], CORGOS_SCRATCH_LABEL) {
-            continue;
-        }
-        let first_lba = read_u64_le(entry, 32);
-        let last_lba = read_u64_le(entry, 40);
-        if first_lba < hdr.first_usable_lba
-            || last_lba > hdr.last_usable_lba
-            || first_lba > last_lba
-        {
-            return None;
-        }
-        let sector_count = last_lba.checked_sub(first_lba)?.checked_add(1)?;
-        return Some(GptPartitionBounds {
-            first_lba,
-            last_lba,
-            sector_count,
-        });
-    }
-    None
 }
 
 /// Decoded active GPT partition entry.
@@ -322,12 +263,23 @@ pub struct GptTable {
     pub raw_entries: Vec<u8>,
 }
 
+/// The first AHCI installations used a dedicated partition type. Earlier
+/// NVMe installations also used the regular Linux filesystem type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalDrive {
+    Ahci,
+    Nvme,
+}
+
 /// Read a complete primary table in bounded transfers. Validate its placement against
 /// the device before any installer writes or root partition selection.
 pub fn read_disk_table(
     sectors: u64,
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
 ) -> Result<GptTable, &'static str> {
+    if sectors < 3 {
+        return Err("device too small for GPT");
+    }
     let mut header = [0u8; 512];
     if !read(1, &mut header) {
         return Err("cannot read GPT header");
@@ -421,6 +373,30 @@ pub fn parse_gpt_table(header_sector: &[u8], entries_bytes: &[u8]) -> Result<Gpt
 }
 
 impl GptTable {
+    /// Select the only window an internal block driver may export writable.
+    /// An explicit boot PARTUUID always takes precedence, including on failure.
+    /// Without it, only the exact legacy GPT name on the expected type is
+    /// eligible. Do not automatically expose an arbitrary Linux partition.
+    pub fn internal_root_partition(
+        &self,
+        drive: InternalDrive,
+        guid: [u8; 16],
+        read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Option<GptPartitionBounds> {
+        if guid != [0; 16] {
+            return self.root_partition(guid, read);
+        }
+        let mut named = self.partitions.iter().filter(|p| p.name == CORGOS_SCRATCH_LABEL);
+        let part = named.next()?;
+        if named.next().is_some()
+            || !(part.type_guid == CORGOS_SCRATCH_TYPE_GUID
+                || (drive == InternalDrive::Nvme && part.type_guid == LINUX_FS_TYPE_GUID))
+        {
+            return None;
+        }
+        Some(part.bounds())
+    }
+
     /// A configured PARTUUID must match exactly. Older media have a CorgOS
     /// partition name or ext2 volume label. Never take an arbitrary Linux volume.
     pub fn root_partition(
@@ -831,15 +807,24 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
         assert_eq!(parsed.num_part_entries, 128);
         assert_eq!(parsed.part_entry_size, 128);
 
-        let mut ents = [0u8; 512];
+        // Original 2 GiB layout. The remaining 124 slots were empty and
+        // participate in the entry-array CRC just like the four used slots.
+        let mut ents = vec![0u8; 128 * 128];
         decode_hex(PART0, &mut ents[0..128]);
         decode_hex(PART1, &mut ents[128..256]);
         decode_hex(PART2, &mut ents[256..384]);
         decode_hex(PART3, &mut ents[384..512]);
 
-        assert!(find_corgos_scratch_partition(&hdr, &ents[0..384]).is_none());
-
-        let b = find_corgos_scratch_partition(&hdr, &ents).expect("found CorgOS-Scratch");
+        assert!(parse_gpt_table(&hdr, &ents[..4096]).is_err());
+        let table = read_disk_table(parsed.alternate_lba + 1, |lba, dst| {
+            dst.copy_from_slice(match lba {
+                1 => &hdr[..],
+                2 => &ents,
+                _ => panic!("unexpected disk read"),
+            });
+            true
+        }).unwrap();
+        let b = table.internal_root_partition(InternalDrive::Ahci, [0; 16], |_, _| false).unwrap();
         assert_eq!(b.first_lba, 245_874_688);
         assert_eq!(b.last_lba, 250_068_991);
         assert_eq!(b.sector_count, 4_194_304);
@@ -851,8 +836,87 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
         assert_eq!(b.checked_phys_lba(u64::MAX, 1), None);
         assert_eq!(b.checked_phys_lba(0, 0), None);
 
-        hdr[0] ^= 0xFF;
-        assert!(find_corgos_scratch_partition(&hdr, &ents).is_none());
+        // A corrupt unused entry outside both former probe windows must
+        // invalidate the selection, even when the old label is intact.
+        ents[16383] ^= 1;
+        assert!(parse_gpt_table(&hdr, &ents).is_err());
+        ents[16383] ^= 1;
+        hdr[16] ^= 1;
+        assert!(parse_gpt_table(&hdr, &ents).is_err());
+    }
+
+    #[test]
+    fn internal_root_requires_exact_selection_and_never_falls_back_from_guid() {
+        let disk = 1_000_215_216;
+        let (header, entries) = make_synthetic_gpt(disk, &[
+            (1, EFI_SYSTEM_PART_GUID, 2048, 1_230_847, "EFI System"),
+            (2, LINUX_FS_TYPE_GUID, 1_230_848, 3_327_999, "boot"),
+            (3, LINUX_FS_TYPE_GUID, 3_328_000, 996_020_223, "Fedora"),
+            (4, LINUX_FS_TYPE_GUID, 996_020_224, 1_000_214_527, CORGOS_SCRATCH_LABEL),
+        ]);
+        let table = parse_gpt_table(&header, &entries).unwrap();
+        let root = table.partitions[3].bounds();
+        let absent = |_: u64, _: &mut [u8]| false;
+        assert_eq!(table.internal_root_partition(InternalDrive::Nvme, [0; 16], absent), Some(root));
+        assert_eq!(table.internal_root_partition(InternalDrive::Ahci, [0; 16], absent), None);
+        assert_eq!(root.checked_phys_lba(0, 1), Some(996_020_224));
+        assert_eq!(root.checked_phys_lba(root.sector_count - 1, 1), Some(1_000_214_527));
+        assert_eq!(root.checked_phys_lba(root.sector_count - 1, 2), None);
+        assert_eq!(root.checked_phys_lba(u64::MAX, 8), None);
+        assert_eq!(root.checked_phys_lba(0, 0), None);
+        for drive in [InternalDrive::Ahci, InternalDrive::Nvme] {
+            assert_eq!(table.internal_root_partition(drive, [5; 16], absent), None);
+            assert_eq!(table.internal_root_partition(drive, [4; 16], absent), None);
+            assert_eq!(table.internal_root_partition(drive, [1; 16], |_, _| true), None);
+            assert_eq!(table.internal_root_partition(drive, [4; 16], |lba, sb| {
+                assert_eq!(lba, root.first_lba + 2);
+                sb[56..58].copy_from_slice(&[0x53, 0xef]);
+                true
+            }), Some(root));
+        }
+    }
+
+    #[test]
+    fn internal_root_checks_all_slots_and_rejects_duplicate_or_wrong_labels() {
+        let disk = 40960;
+        let legacy = (97, CORGOS_SCRATCH_TYPE_GUID, 8192, 16383, CORGOS_SCRATCH_LABEL);
+        let other = (1, LINUX_FS_TYPE_GUID, 2048, 8191, "Other");
+        let (mut header, entries) = make_synthetic_gpt(disk, &[other, legacy]);
+        // Do not assume the array begins at LBA 2.
+        header[72..80].copy_from_slice(&8u64.to_le_bytes());
+        header[40..48].copy_from_slice(&40u64.to_le_bytes());
+        header[16..20].fill(0);
+        let crc = crc32_ieee(&header[..92]);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        let table = read_disk_table(disk, |lba, dst| {
+            dst.copy_from_slice(match lba {
+                1 => &header[..],
+                8 => &entries,
+                _ => panic!("unexpected disk read"),
+            });
+            true
+        }).unwrap();
+        for drive in [InternalDrive::Ahci, InternalDrive::Nvme] {
+            let b = table.internal_root_partition(drive, [0; 16], |_, _| false).unwrap();
+            assert_eq!(b.first_lba, legacy.2);
+            // A pinned modern root may coexist with a historical scratch volume.
+            let modern = table.internal_root_partition(drive, [1; 16], |lba, sb| {
+                assert_eq!(lba, other.2 + 2);
+                sb[56..58].copy_from_slice(&[0x53, 0xef]);
+                true
+            });
+            assert_eq!(modern, Some(table.partitions[0].bounds()));
+        }
+        let duplicate = (1, CORGOS_SCRATCH_TYPE_GUID, 2048, 8191, CORGOS_SCRATCH_LABEL);
+        let wrong_type = (1, EFI_SYSTEM_PART_GUID, 2048, 8191, CORGOS_SCRATCH_LABEL);
+        let wrong_name = (1, CORGOS_SCRATCH_TYPE_GUID, 2048, 8191, "CorgOS-Scratch-old");
+        for parts in [&[legacy, duplicate][..], &[wrong_type], &[wrong_name], &[other]] {
+            let (header, entries) = make_synthetic_gpt(disk, parts);
+            let table = parse_gpt_table(&header, &entries).unwrap();
+            for drive in [InternalDrive::Ahci, InternalDrive::Nvme] {
+                assert_eq!(table.internal_root_partition(drive, [0; 16], |_, _| false), None);
+            }
+        }
     }
 
     #[test]

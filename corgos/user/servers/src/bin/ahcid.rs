@@ -4,12 +4,9 @@
 //! VirtIO-Blk device is present. Speaks the identical `BlkInfo`/`BlkRead`/`BlkWrite`
 //! IPC protocol on `SLOT_SVC_EP` so `vfsd` mounts Ext2/3/4 without driver-specific paths.
 //!
-//! Safety confinement: on startup, performs interrupt-driven reads of the GPT primary
-//! header (LBA 1) and partition entry array (LBA 2..9) to locate the dedicated
-//! `CorgOS-Scratch` partition (`PARTTYPE=434F5247-4F53-5343-5241-544348000001`). Every
-//! subsequent read/write LBA is strictly checked and translated within that partition;
-//! if the scratch partition is absent, `ahcid` refuses all I/O with `-ENODEV` so host
-//! OS partitions cannot be read or modified.
+//! Startup checks drive geometry, the complete primary GPT and the configured root
+//! partition. Every service request uses checked partition-relative LBAs. Without
+//! a unique root selection the driver refuses disk I/O with `-ENODEV`.
 //!
 //! Limitations: issues one active AHCI command slot at a time (queuing additional IPC
 //! requests in a FIFO until completion IRQ) and caps transfers at 512 sectors (256 KiB) per
@@ -26,9 +23,9 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{PosixOp, EIO, ENODEV, ENOSYS};
+use corgos_abi::posix::{PosixOp, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
-use corgos_fs::gpt::{find_corgos_scratch_partition, parse_gpt_header, GptPartitionBounds};
+use corgos_fs::gpt::{read_disk_table, GptPartitionBounds, InternalDrive};
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP,
 };
@@ -77,6 +74,7 @@ const PX_CMD_CR: u32 = 1 << 15;
 const PX_IE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 30);
 
 const SATA_SIG_ATA: u32 = 0x0000_0101;
+const ATA_CMD_IDENTIFY: u8 = 0xEC;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 
@@ -124,6 +122,21 @@ struct AhciPort {
     port_va: u64,
     dma_va: u64,
     dma_pa: u64,
+    dma_cap: CapId,
+}
+
+impl Drop for AhciPort {
+    fn drop(&mut self) {
+        self.port_w32(PX_IE, 0);
+        self.stop_engine();
+        // Never recycle DMA pages while an unresponsive HBA may still own them.
+        if self.port_r32(PX_CMD) & (PX_CMD_CR | PX_CMD_FR) == 0
+            && sys::vm_unmap(CAP_SELF_ASPACE, self.dma_va, AHCI_DMA_PAGES as u64).is_ok()
+        {
+            let _ = sys::cap_delete(self.dma_cap);
+            heap::release_va_range(self.dma_va, (AHCI_DMA_PAGES * 4096) as u64);
+        }
+    }
 }
 
 impl AhciPort {
@@ -223,15 +236,18 @@ impl AhciPort {
 
         let (dma_cap, dma_pa) = sys::dma_alloc(AHCI_DMA_PAGES).ok()?;
         let dma_va = heap::reserve_va_range((AHCI_DMA_PAGES * 4096) as u64);
-        sys::vm_map(
+        if sys::vm_map(
             CAP_SELF_ASPACE,
             dma_cap,
             dma_va,
             VmPerms::READ | VmPerms::WRITE,
             AHCI_DMA_PAGES as u64,
-        )
-        .ok()?;
-        // SAFETY: `dma_va` maps our freshly allocated 68 KiB DMA buffer RW.
+        ).is_err() {
+            let _ = sys::cap_delete(dma_cap);
+            heap::release_va_range(dma_va, (AHCI_DMA_PAGES * 4096) as u64);
+            return None;
+        }
+        // SAFETY: `dma_va` maps our freshly allocated DMA buffer RW.
         unsafe { core::ptr::write_bytes(dma_va as *mut u8, 0, AHCI_DMA_PAGES * 4096) };
 
         let dev = Self {
@@ -240,6 +256,7 @@ impl AhciPort {
             port_va: pva,
             dma_va,
             dma_pa,
+            dma_cap,
         };
 
         dev.stop_engine();
@@ -276,9 +293,11 @@ impl AhciPort {
         Some(dev)
     }
 
-    /// Submit one 48-bit LBA DMA read or write on command slot 0 (1..=512 sectors / up to 256 KiB).
-    fn submit_slot0(&self, is_write: bool, phys_lba: u64, sector_count: usize) -> bool {
-        if sector_count == 0 || sector_count > MAX_SECTORS_PER_REQ {
+    /// Submit IDENTIFY DEVICE or one 48-bit LBA DMA transfer on command slot 0.
+    fn submit_slot0(&self, opcode: u8, phys_lba: u64, sector_count: usize) -> bool {
+        if sector_count == 0 || sector_count > MAX_SECTORS_PER_REQ
+            || phys_lba.checked_add(sector_count as u64).is_none_or(|end| end > 1u64 << 48)
+        {
             return false;
         }
         // Bounded check that ATA drive is idle (`BSY=0`, `DRQ=0`) before issuing slot 0.
@@ -296,12 +315,12 @@ impl AhciPort {
         let cmd_tbl_pa = self.dma_pa + OFF_CMD_TBL;
         let data_pa = self.dma_pa + OFF_DATA_BUF;
 
-        // SAFETY: `self.dma_va` maps our exclusive 8 KiB DMA buffer with slot-0 header at
+        // SAFETY: `self.dma_va` maps our exclusive DMA buffer with slot-0 header at
         // `+OFF_CMD_LIST`, command table at `+OFF_CMD_TBL`, and PRDT[0] at `+OFF_CMD_TBL + 0x80`.
         unsafe {
             let hdr = (self.dma_va + OFF_CMD_LIST) as *mut AhciCmdHeader;
             let dw0 = 5u32 // 5 dwords = 20-byte Register H2D FIS
-                | if is_write { 1 << 6 } else { 0 }
+                | if opcode == ATA_CMD_WRITE_DMA_EXT { 1 << 6 } else { 0 }
                 | (1u32 << 16); // PRDTL = 1
             write_volatile(
                 hdr,
@@ -318,20 +337,18 @@ impl AhciPort {
             core::ptr::write_bytes(cfis, 0, 0x80);
             *cfis.add(0) = 0x27; // FIS Type: Register Host-to-Device
             *cfis.add(1) = 0x80; // Command flag (`C=1`)
-            *cfis.add(2) = if is_write {
-                ATA_CMD_WRITE_DMA_EXT
-            } else {
-                ATA_CMD_READ_DMA_EXT
-            };
-            *cfis.add(4) = (phys_lba & 0xFF) as u8;
-            *cfis.add(5) = ((phys_lba >> 8) & 0xFF) as u8;
-            *cfis.add(6) = ((phys_lba >> 16) & 0xFF) as u8;
-            *cfis.add(7) = 0x40; // Device register: LBA mode (bit 6)
-            *cfis.add(8) = ((phys_lba >> 24) & 0xFF) as u8;
-            *cfis.add(9) = ((phys_lba >> 32) & 0xFF) as u8;
-            *cfis.add(10) = ((phys_lba >> 40) & 0xFF) as u8;
-            *cfis.add(12) = (sector_count & 0xFF) as u8;
-            *cfis.add(13) = ((sector_count >> 8) & 0xFF) as u8;
+            *cfis.add(2) = opcode;
+            if opcode != ATA_CMD_IDENTIFY {
+                *cfis.add(4) = (phys_lba & 0xFF) as u8;
+                *cfis.add(5) = ((phys_lba >> 8) & 0xFF) as u8;
+                *cfis.add(6) = ((phys_lba >> 16) & 0xFF) as u8;
+                *cfis.add(7) = 0x40; // Device register: LBA mode (bit 6)
+                *cfis.add(8) = ((phys_lba >> 24) & 0xFF) as u8;
+                *cfis.add(9) = ((phys_lba >> 32) & 0xFF) as u8;
+                *cfis.add(10) = ((phys_lba >> 40) & 0xFF) as u8;
+                *cfis.add(12) = (sector_count & 0xFF) as u8;
+                *cfis.add(13) = ((sector_count >> 8) & 0xFF) as u8;
+            }
 
             let prdt = (self.dma_va + OFF_CMD_TBL + 0x80) as *mut AhciPrdtEntry;
             write_volatile(
@@ -378,15 +395,13 @@ impl AhciPort {
         Some(!err && transferred as usize == expected_bytes)
     }
 
-    /// Perform one synchronous interrupt-driven boot read (used strictly for GPT discovery).
-    fn read_sectors_irq_sync(
-        &self,
-        irq_notif: CapId,
-        phys_lba: u64,
-        sectors: usize,
-        dst: &mut [u8],
-    ) -> bool {
-        if !self.submit_slot0(false, phys_lba, sectors) {
+    /// Synchronous discovery read. IDENTIFY DEVICE returns a single 512-byte page.
+    fn boot_read(&self, irq_notif: CapId, lba: Option<u64>, dst: &mut [u8]) -> bool {
+        let sectors = dst.len() / SECTOR_SIZE;
+        let opcode = if lba.is_some() { ATA_CMD_READ_DMA_EXT } else { ATA_CMD_IDENTIFY };
+        if !dst.len().is_multiple_of(SECTOR_SIZE) || (lba.is_none() && sectors != 1)
+            || !self.submit_slot0(opcode, lba.unwrap_or(0), sectors)
+        {
             return false;
         }
         let deadline = sys::clock_ns().saturating_add(2_000_000_000);
@@ -394,10 +409,9 @@ impl AhciPort {
             if let Some(ok) = self.check_completion(sectors * SECTOR_SIZE) {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
                 if ok {
-                    let n = (sectors * SECTOR_SIZE).min(dst.len());
-                    // SAFETY: `self.data_va()` holds `sectors * 512` DMA bytes (`n <= 4096`).
+                    // SAFETY: the completed transfer filled dst.len() DMA bytes.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(self.data_va(), dst.as_mut_ptr(), n);
+                        core::ptr::copy_nonoverlapping(self.data_va(), dst.as_mut_ptr(), dst.len());
                     }
                 }
                 return ok;
@@ -418,19 +432,28 @@ impl AhciPort {
     }
 }
 
-fn discover_scratch_bounds(port: &AhciPort, irq_notif: CapId) -> Option<GptPartitionBounds> {
-    let mut hdr_sec = [0u8; 512];
-    if !port.read_sectors_irq_sync(irq_notif, 1, 1, &mut hdr_sec) {
-        uprintln!("[ahcid] GPT header read (LBA 1) failed");
+fn discover_root(port: &AhciPort, irq_notif: CapId, guid: [u8; 16]) -> Option<GptPartitionBounds> {
+    let mut id = [0u8; SECTOR_SIZE];
+    if !port.boot_read(irq_notif, None, &mut id) {
+        uprintln!("[ahcid] IDENTIFY DEVICE failed on port {}", port.port);
         return None;
     }
-    let hdr = parse_gpt_header(&hdr_sec)?;
-    let mut ent_buf = [0u8; 4096]; // 8 sectors = 32 x 128-byte GPT partition entries
-    if !port.read_sectors_irq_sync(irq_notif, hdr.part_entry_lba, 8, &mut ent_buf) {
-        uprintln!("[ahcid] GPT entries read (LBA {}) failed", hdr.part_entry_lba);
+    // ATA IDENTIFY words 83 and 100..103 report 48-bit address support and
+    // user addressable sectors. Word 106 bit 12 signals larger logical sectors.
+    let word = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);
+    let sectors = u64::from_le_bytes(id[200..208].try_into().unwrap());
+    if word(83) & (1 << 10) == 0 || word(106) & 0xd000 == 0x5000
+        || sectors == 0 || sectors > 1u64 << 48
+    {
+        uprintln!("[ahcid] Unsupported geometry on port {}", port.port);
         return None;
     }
-    find_corgos_scratch_partition(&hdr_sec, &ent_buf)
+    let read = |lba: u64, dst: &mut [u8]| {
+        lba.checked_add((dst.len() / SECTOR_SIZE) as u64).is_some_and(|end| end <= sectors)
+            && port.boot_read(irq_notif, Some(lba), dst)
+    };
+    let table = read_disk_table(sectors, read).ok()?;
+    table.internal_root_partition(InternalDrive::Ahci, guid, read)
 }
 
 fn start_next_request(
@@ -460,7 +483,8 @@ fn start_next_request(
                 continue;
             }
         }
-        if port.submit_slot0(req.is_write, req.phys_lba, req.sector_count) {
+        let opcode = if req.is_write { ATA_CMD_WRITE_DMA_EXT } else { ATA_CMD_READ_DMA_EXT };
+        if port.submit_slot0(opcode, req.phys_lba, req.sector_count) {
             *active = Some(req);
             return;
         }
@@ -548,30 +572,37 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, hba_va, bar_pages)
             .expect("ahcid: map AHCI BAR5");
 
-        for port_idx in 0..8u32 {
-            if let Some(p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) {
-                if let Some(b) = discover_scratch_bounds(&p, irq_notif) {
-                    uprintln!(
-                        "[ahcid] SATA AHCI port {} confined to GPT CorgOS-Scratch on CPU {} (irq={}, LBA {}..={}, {} MiB)",
-                        port_idx,
-                        cfg.target_cpu,
-                        cfg.irq_num,
-                        b.first_lba,
-                        b.last_lba,
-                        (b.sector_count * 512) >> 20
-                    );
-                    bounds_opt = Some(b);
-                    port_opt = Some(p);
+        if let Ok(guid) = sys::root_partition_guid() {
+            for port_idx in 0..8u32 {
+                let Some(p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) else {
+                    continue;
+                };
+                let Some(b) = discover_root(&p, irq_notif, guid) else { continue };
+                if bounds_opt.is_some() {
+                    uprintln!("[ahcid] Ambiguous root selection across SATA ports");
+                    bounds_opt = None;
+                    port_opt = None;
                     break;
                 }
-                p.stop_engine();
-                p.port_w32(PX_IE, 0);
+                bounds_opt = Some(b);
+                port_opt = Some(p);
             }
         }
-        if bounds_opt.is_none() {
+        if let (Some(port), Some(b)) = (&port_opt, bounds_opt) {
+            // Probing later ports temporarily masks HBA-wide interrupts.
+            port.hba_w32(HBA_GHC, port.hba_r32(HBA_GHC) | GHC_AE | GHC_IE);
+            let _ = sys::irq_ack(SLOT_HW_IRQ);
             uprintln!(
-                "[ahcid] CorgOS-Scratch GPT partition not found on any SATA port; refusing all disk I/O"
+                "[ahcid] SATA port {} root partition on CPU {} (irq={}, LBA {}..={}, {} MiB, read/write)",
+                port.port,
+                cfg.target_cpu,
+                cfg.irq_num,
+                b.first_lba,
+                b.last_lba,
+                (b.sector_count * 512) >> 20
             );
+        } else {
+            uprintln!("[ahcid] No unique root partition, refusing disk I/O");
         }
     }
 
@@ -628,7 +659,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if op == PosixOp::BlkInfo as u64 {
                     let mut reply = IpcMsg::default();
                     reply.words[0] = capacity_sectors;
-                    reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32); // backend 2 = ahci-sata
+                    reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32)
+                        | if bounds_opt.is_some() { BLK_INFO_PARTITION } else { 0 };
                     reply.words[2] = stats.read_ops;
                     reply.words[3] = stats.write_ops;
                     reply.words[4] = stats.sectors_read;
@@ -637,10 +669,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let rel_lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).min(MAX_SECTORS_PER_REQ);
-                    let bytes = sector_count * SECTOR_SIZE;
+                    let sector_count = msg.words[1] as usize;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                    if client_shm == 0 {
+                    if client_shm == 0 || sector_count > MAX_SECTORS_PER_REQ {
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-EIO as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
@@ -655,7 +689,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         continue;
                     };
 
-                    // Strictly clamp and translate every LBA within `CorgOS-Scratch`.
+                    // Validate the complete transfer before translating the first LBA.
                     let Some(phys_lba) = bounds.checked_phys_lba(rel_lba, sector_count as u64) else {
                         let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
@@ -668,7 +702,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         is_write,
                         phys_lba,
                         sector_count,
-                        bytes,
+                        bytes: sector_count * SECTOR_SIZE,
                         reply_cap,
                         client_shm,
                     });

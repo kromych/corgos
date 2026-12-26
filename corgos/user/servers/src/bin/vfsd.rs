@@ -397,6 +397,7 @@ struct BlkDevInfo {
     sectors: u64,
     sec_sz: u32,
     backend: u32,
+    partition: bool,
     writable: bool,
     r_ops: u64,
     w_ops: u64,
@@ -423,16 +424,18 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
         return None;
     }
     let backend = ((rep.words[1] >> 32) & 0xFF) as u32;
-    let writable = if backend == 3 {
-        ((rep.words[1] >> 40) & 1) != 0
-    } else {
-        true
+    let partition = matches!(backend, 2 | 3) && rep.words[1] & BLK_INFO_PARTITION != 0;
+    let writable = match backend {
+        2 => partition,
+        3 => partition && rep.words[1] & (1 << 40) != 0,
+        _ => true,
     };
     Some(BlkDevInfo {
         device_id: if ep == SLOT_USB_BLK_EP { rep.tag } else { dev_idx as u64 },
         sectors,
         sec_sz,
         backend,
+        partition,
         writable,
         r_ops: rep.words[2],
         w_ops: rep.words[3],
@@ -1433,7 +1436,7 @@ impl VfsState {
                     } else if let Some(m) = self.ext_mounts.iter().find(|m| m.source == "/dev/nvme0n1") {
                         (ext_fstype(&m.fs), m.mountpoint.as_str())
                     } else if b.writable {
-                        ("scratch", "/dev/nvme0n1")
+                        ("partition", "/dev/nvme0n1")
                     } else {
                         ("ro-raw", "/dev/nvme0n1")
                     };
@@ -1534,7 +1537,7 @@ impl VfsState {
                 self.cached_blk_info(SLOT_USB_BLK_EP, usb_idx, media_id)?
             };
             Ok(PosixStat {
-                st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                st_mode: S_IFBLK | if b.writable { 0o600 } else { 0o400 },
                 st_nlink: 1,
                 st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
                 st_blksize: b.sec_sz as i64,
@@ -1544,7 +1547,7 @@ impl VfsState {
         } else if path == "/dev/nvme0n1" {
             if let Some(b) = self.query_nvme_blk() {
                 Ok(PosixStat {
-                    st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                    st_mode: S_IFBLK | if b.writable { 0o600 } else { 0o400 },
                     st_nlink: 1,
                     st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
                     st_blksize: b.sec_sz as i64,
@@ -1556,7 +1559,7 @@ impl VfsState {
             }
         } else if let Some(b) = self.is_primary_raw_blk_dev(path) {
             Ok(PosixStat {
-                st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                st_mode: S_IFBLK | if b.writable { 0o600 } else { 0o400 },
                 st_nlink: 1,
                 st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
                 st_blksize: b.sec_sz as i64,
@@ -3215,14 +3218,19 @@ fn select_root(cfg: &corgos_servers::ServerBootConfig) -> Option<(Ext2Fs, RootSo
     let primary = query_primary_blk();
     let usable = |b: &BlkDevInfo| b.writable && b.sec_sz == 512;
     let mut selected = primary.filter(usable).filter(|b| b.backend != 4).and_then(|b| {
-        mount_root(SLOT_BLK_EP, 0, b.sectors, guid, b.backend == 2)
+        mount_root(SLOT_BLK_EP, 0, b.sectors, guid, b.partition)
             .map(|(fs, lba)| (fs, RootSource::Primary(lba)))
     });
-    if guid == [0; 16] && cfg.hw_present & 2 != 0 && primary.is_none_or(|b| b.backend == 4) {
-        selected = query_blk_ep(SLOT_NVME_EP).filter(usable).and_then(|b| {
-            mount_root(SLOT_NVME_EP, 0, b.sectors, guid, true)
-                .map(|(fs, _)| (fs, RootSource::Nvme))
-        });
+    if cfg.hw_present & 2 != 0 {
+        if let Some((fs, _)) = query_blk_ep(SLOT_NVME_EP).filter(usable)
+            .filter(|b| b.partition)
+            .and_then(|b| mount_root(SLOT_NVME_EP, 0, b.sectors, guid, true))
+        {
+            if selected.replace((fs, RootSource::Nvme)).is_some() {
+                uprintln!("[vfsd] Ambiguous CorgOS root partition");
+                return None;
+            }
+        }
     }
     if cfg.hw_present & 1 != 0 {
         for idx in 0..MAX_USB_BLK {
@@ -3259,7 +3267,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let feat = fs.features();
         let src_label = match source {
             RootSource::Live => "Live ISO RAM disk",
-            RootSource::Nvme => "NVMe CorgOS-Scratch",
+            RootSource::Nvme => "NVMe root partition",
             RootSource::Usb(..) => "USB SCSI",
             RootSource::Primary(_) => "primary",
         };

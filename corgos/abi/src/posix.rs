@@ -1,6 +1,9 @@
 //! POSIX wire protocol, errno values, stat/dirent/poll/socket types shared
 //! between `posixd`, `vfsd`, `seriald`, `blkdevd`, `netd`, and `libposix`.
 
+/// BlkInfo words[1] marks a verified GPT window with partition-relative LBAs.
+pub const BLK_INFO_PARTITION: u64 = 1 << 41;
+
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
