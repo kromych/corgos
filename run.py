@@ -143,6 +143,8 @@ APPS = [
     "install",
     "nano",
     "sudo",
+    "tmux",
+    "tmuxd",
     "more",
     "less",
     "acpi",

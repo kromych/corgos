@@ -126,6 +126,63 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if b"--logins" in history or b"--exec" in history or b"ecdsa-sha2-nistp256" in history:
         raise RuntimeError("arguments leaked into the private histories")
     print("SSH root executions and argument exclusion passed")
+    exercise_session(ssh)
+
+
+def exercise_session(ssh: list[str]) -> None:
+    """Lose an attached SSH transport, then recover the same live shell."""
+    for resume in (False, True):
+        with subprocess.Popen([*ssh, "-tt", "root@127.0.0.1"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+            assert client.stdin and client.stdout
+            pending = bytearray()
+
+            def expect(marker: bytes) -> None:
+                deadline = time.monotonic() + 30
+                while marker not in pending:
+                    if not select.select([client.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        raise TimeoutError(f"waiting for {marker!r}: {pending[-300:]!r}")
+                    chunk = os.read(client.stdout.fileno(), 4096)
+                    if not chunk:
+                        raise RuntimeError(f"SSH EOF waiting for {marker!r}: {pending[-300:]!r}")
+                    pending.extend(chunk)
+                del pending[:pending.index(marker) + len(marker)]
+
+            def send(data: bytes) -> None:
+                client.stdin.write(data)
+                client.stdin.flush()
+
+            try:
+                expect(b"# ")
+                if not resume:
+                    send(b"tmux new -s travel\n")
+                    expect(b"[travel:0 sh]")
+                    expect(b"# ")
+                    send(b"cd /tmp\n")
+                    expect(b"corgos:/tmp# ")
+                    # Disconnect the client without sending Ctrl-B d or a shell exit.
+                    client.terminate()
+                    client.wait(timeout=5)
+                else:
+                    send(b"tmux attach -t travel\n")
+                    expect(b"[travel:0 sh]")
+                    expect(b"corgos:/tmp# ")
+                    send(b"pwd\n")
+                    expect(b"\n/tmp")
+                    send(b"\x02d")
+                    expect(b"[detached from travel]")
+                    expect(b"# ")
+                    send(b"tmux kill-session -t travel\n")
+                    expect(b"# ")
+                    send(b"tmux ls\n")
+                    expect(b"no sessions")
+                    send(b"exit\n")
+                    if client.wait(timeout=10):
+                        raise RuntimeError("reconnected shell failed")
+            finally:
+                if client.poll() is None:
+                    client.kill()
+    print("tmux survived a disconnected SSH client and restored the working directory")
 
 
 def main() -> None:

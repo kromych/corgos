@@ -340,3 +340,11 @@ path = "src/bin/nano.rs"
 [[bin]]
 name = "sudo"
 path = "src/bin/sudo.rs"
+
+[[bin]]
+name = "tmux"
+path = "src/bin/tmux.rs"
+
+[[bin]]
+name = "tmuxd"
+path = "src/bin/tmuxd.rs"

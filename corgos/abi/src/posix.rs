@@ -449,6 +449,8 @@ pub enum PosixOp {
     SystemShutdown = 68,
     /// POSIX fd in words[0]. vfsd accepts a path and its Open identity in words[3].
     Fsync = 69,
+    /// Per-user terminal session rendezvous. Bulk traffic uses pipes.
+    Tmux = 70,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -488,6 +490,29 @@ pub enum PosixOp {
     RegisterService = 120,
     LookupService = 121,
     ProcPublish = 122,
+}
+
+pub const TMUX_LISTEN: u64 = 1;
+pub const TMUX_ATTACH: u64 = 2;
+pub const TMUX_LIST: u64 = 3;
+pub const TMUX_KILL: u64 = 4;
+
+pub fn valid_tmux_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// A terminal session is private even from another jail's UID 0.
+pub const fn same_tmux_owner(
+    daemon: crate::perm::Credentials,
+    daemon_jail: u32,
+    client: crate::perm::Credentials,
+    client_jail: u32,
+) -> bool {
+    daemon_jail == client_jail
+        && daemon.uid == daemon.euid
+        && daemon.uid == client.uid
+        && client.uid == client.euid
 }
 
 #[cfg(test)]

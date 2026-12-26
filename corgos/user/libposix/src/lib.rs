@@ -616,6 +616,28 @@ pub fn pipe() -> Result<(i32, i32), i32> {
     }
 }
 
+/// Rendezvous only. Listen and attach return (read, write), list returns
+/// a newline-delimited snapshot. No descriptors cross a uid or jail.
+pub fn tmux(op: u64, name: &str) -> Result<(i32, i32, String), i32> {
+    if op != TMUX_LIST && !valid_tmux_name(name) {
+        return Err(-EINVAL);
+    }
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::Tmux);
+        req.words[0] = op;
+        req.words[1] = shm.write_path(name) as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64;
+        if rc < 0 {
+            return Err(rc as i32);
+        }
+        let bytes = shm.bytes.get(..rc as usize).ok_or(-EIO)?;
+        Ok((rep.words[1] as i32, rep.words[2] as i32, String::from_utf8_lossy(bytes).into_owned()))
+    })
+}
+
 pub fn lstat(path: &str) -> Result<PosixStat, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);

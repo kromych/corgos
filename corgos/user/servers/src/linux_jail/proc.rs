@@ -170,6 +170,7 @@ pub fn handle_linux_clone(
     child.fds = fds;
     child.fd_cloexec = fd_cloexec;
     child.fd_nonblock = fd_nonblock;
+    child.mux_window = st.procs.get(&pid).map_or(0, |p| p.mux_window);
     child.aspace_cap = Some(child_aspace);
     child.brk_cur = brk_cur;
     child.mmap_next = mmap_next;

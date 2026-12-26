@@ -46,6 +46,11 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
     let mut reply = IpcMsg::default();
     let mut deferred = false;
     match msg.tag {
+        x if x == PosixOp::Tmux as u64 => {
+            if let Err(e) = st.tmux(pid, msg.words[0], msg.words[1], shm0, &mut reply) {
+                reply.words[0] = (e as i64) as u64;
+            }
+        }
         x if x == PosixOp::GetPid as u64 => reply.words[0] = pid as u64,
         x if x == PosixOp::GetPPid as u64 => {
             reply.words[0] = st.procs.get(&pid).map_or(0, |p| p.ppid as u64);
@@ -217,6 +222,9 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             child.fds = fds;
             child.fd_cloexec = fd_cloexec;
             child.fd_nonblock = fd_nonblock;
+            if let Some(parent) = st.procs.get(&pid) {
+                parent.inherit_mux(&mut child);
+            }
             st.procs.insert(child_pid, child);
 
             reply.words[0] = child_pid as u64;
@@ -1656,6 +1664,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     || tag == PosixOp::Close as u64
                     || tag == PosixOp::Exit as u64
                     || tag == PosixOp::Kill as u64
+                    || tag == PosixOp::Tmux as u64
                     || tag == PosixOp::JailKill as u64
                 {
                     pipe_touched = true;

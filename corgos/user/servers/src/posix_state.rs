@@ -268,12 +268,19 @@ impl DeferredIo {
     }
 }
 
+#[path = "tmux.rs"]
+mod tmux;
+
 pub struct PosixProc {
     pub pid: u32,
     pub ppid: u32,
     /// Authenticated console leader PID, inherited across fork/exec. Zero for
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
+    /// Only the daemon owns a listener. Each shell and its descendants
+    /// share a window ID, even after a background job is orphaned.
+    mux: Option<tmux::Listener>,
+    pub mux_window: u32,
     /// Login UID inherited across fork, su, sudo and exec.
     pub origin_uid: u32,
     pub uid: u32,
@@ -335,6 +342,8 @@ impl PosixProc {
             pid,
             ppid,
             console_session: 0,
+            mux: None,
+            mux_window: 0,
             origin_uid: 0,
             uid: 0,
             gid: 0,
@@ -2721,6 +2730,7 @@ impl PosixState {
     /// deferred I/O, pipe/futex/waitpid waiters, thread records, open FDs, jail proc count,
     /// and any already-exited orphan children).
     pub fn cleanup_proc_resources(&mut self, target_pid: u32, kill_aspace: bool) {
+        self.cleanup_mux(target_pid);
         let (aspace_cap, old_fds, old_waiters, old_cap_ids, was_alive, jail_id) =
             match self.procs.get_mut(&target_pid) {
                 Some(p) => {
