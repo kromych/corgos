@@ -327,6 +327,7 @@ mod tests {
     struct SparseBlockDev {
         blocks: Mutex<BTreeMap<u32, [u8; BLOCK_SIZE]>>,
         count: u64,
+        fail_after_write: Option<u32>,
     }
 
     impl SparseBlockDev {
@@ -334,6 +335,7 @@ mod tests {
             Self {
                 blocks: Mutex::new(BTreeMap::new()),
                 count,
+                fail_after_write: None,
             }
         }
     }
@@ -355,6 +357,10 @@ mod tests {
                 self.blocks.lock().remove(&blk_num);
             } else {
                 self.blocks.lock().insert(blk_num, *src);
+            }
+            if self.fail_after_write == Some(blk_num) {
+                self.fail_after_write = None;
+                return Err(-corgos_abi::posix::EIO);
             }
             Ok(())
         }
@@ -404,6 +410,46 @@ mod tests {
                 fs.unlink("/target").unwrap();
                 assert_eq!(fs.free_blocks(), stats.free_blocks);
             }
+        }
+    }
+
+    #[test]
+    fn failed_indirect_writes_reclaim_only_unpublished_branches() {
+        const PTRS: usize = BLOCK_SIZE / 4;
+        const TRIPLE: usize = 12 + PTRS + PTRS * PTRS;
+        const BLOCK_BITMAP: u32 = 2;
+        // Add a second branch under an existing triple-indirect root. Inject
+        // an error after storing either new table or the final parent link.
+        for level in 0..3 {
+            let mut dev = SparseBlockDev::new(128);
+            let stats = format_ext2(&mut dev, "IOERR", 1_798_170_000).unwrap();
+            let mut fs = ExtFs::mount(dev).unwrap();
+            let ino = fs.create_file("/target", 0o644).unwrap();
+            fs.write_file("/target", TRIPLE * BLOCK_SIZE, b"keep").unwrap();
+            let parent = fs.read_inode(ino).unwrap().triple_indirect();
+            let free = fs.free_blocks();
+            // This single-group fixture allocates from the first free block.
+            let first = stats.total_blocks - free;
+            let mut dev = fs.into_device();
+            let bitmap = dev.blocks.lock()[&BLOCK_BITMAP];
+            dev.fail_after_write = Some([parent, first, first + 1][level]);
+            let mut fs = ExtFs::mount(dev).unwrap();
+            let offset = (TRIPLE + PTRS * PTRS) * BLOCK_SIZE;
+            assert_eq!(
+                fs.write_file("/target", offset, &[1; 2 * BLOCK_SIZE]),
+                Err(-corgos_abi::posix::EIO)
+            );
+            let mut fs = ExtFs::mount(fs.into_device()).unwrap();
+            assert_eq!(fs.read_file("/target", TRIPLE * BLOCK_SIZE, 4).unwrap(), b"keep");
+            if level == 0 {
+                // The existing parent already references both new tables and data blocks.
+                assert_eq!(fs.free_blocks(), free - 4);
+            } else {
+                assert_eq!(fs.free_blocks(), free);
+                assert!(fs.device().blocks.lock()[&BLOCK_BITMAP] == bitmap);
+            }
+            fs.unlink("/target").unwrap();
+            assert_eq!(fs.free_blocks(), stats.free_blocks);
         }
     }
 

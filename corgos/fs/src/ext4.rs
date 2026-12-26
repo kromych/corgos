@@ -1229,7 +1229,19 @@ impl<D: BlockDevice> ExtFs<D> {
             } else {
                 w32(table, path[level] * 4, tables[level + 1]);
             }
-            self.dev.write_block(tables[level], table)?;
+            if let Err(e) = self.dev.write_block(tables[level], table) {
+                // Fresh tables are still unreachable. An existing parent's
+                // write may have reached the disk even if completion failed.
+                if level >= existing {
+                    for &block in &tables[existing..depth] {
+                        self.free_block_inner(block, true)?;
+                    }
+                    for k in 0..got {
+                        self.free_block_inner(first + k as u32, true)?;
+                    }
+                }
+                return Err(e);
+            }
         }
         if existing == 0 {
             match depth {
@@ -1459,8 +1471,13 @@ impl<D: BlockDevice> ExtFs<D> {
         if inode.uses_extents() {
             return Ok(());
         }
-        // The sectors of an external attribute block do not make an inline symlink block-backed.
-        if (inode.mode as u32 & S_IFMT) == S_IFLNK && inode.blocks_512 == inode.xattr_sectors() {
+        // Special files can encode a device number in i_block. Only regular
+        // files, directories and block-backed symlinks have pointers to free.
+        let kind = inode.mode as u32 & S_IFMT;
+        if !matches!(kind, S_IFREG | S_IFDIR | S_IFLNK) {
+            return Ok(());
+        }
+        if kind == S_IFLNK && inode.blocks_512 == inode.xattr_sectors() {
             inode.raw_block.fill(0);
             return Ok(());
         }
@@ -1910,7 +1927,7 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(ino)
     }
 
-    fn remove_dir_entry(&mut self, dir_ino: u32, target_name: &str) -> Result<(u32, u8), i32> {
+    fn remove_dir_entry(&mut self, dir_ino: u32, target_name: &str, expected_ino: u32) -> Result<u8, i32> {
         let dir = self.read_inode(dir_ino)?;
         let num_blks = (dir.size as usize).div_ceil(BLOCK_SIZE);
         let mut blk = [0u8; BLOCK_SIZE];
@@ -1930,9 +1947,15 @@ impl<D: BlockDevice> ExtFs<D> {
                 if rec_len < 8 || off + rec_len > BLOCK_SIZE {
                     break;
                 }
-                if ino != 0 && off + 8 + nlen <= BLOCK_SIZE {
+                if ino != 0 && 8 + nlen > rec_len {
+                    return Err(-EIO);
+                }
+                if ino != 0 && nlen > 0 {
                     if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + nlen]) {
                         if name == target_name {
+                            if ino != expected_ino {
+                                return Err(-EIO);
+                            }
                             if let Some(poff) = prev_off {
                                 let prev_len = r16(&blk, poff + 4) as usize;
                                 w16(&mut blk, poff + 4, (prev_len + rec_len) as u16);
@@ -1942,7 +1965,7 @@ impl<D: BlockDevice> ExtFs<D> {
                                 blk[off + 7] = 0;
                             }
                             self.dev.write_block(pb, &blk)?;
-                            return Ok((ino, ftype));
+                            return Ok(ftype);
                         }
                     }
                 }
@@ -2016,7 +2039,7 @@ impl<D: BlockDevice> ExtFs<D> {
             updated.file_acl = 0;
             updated.raw_block.fill(0);
         }
-        let (_, ftype) = self.remove_dir_entry(parent_ino, target_name)?;
+        let ftype = self.remove_dir_entry(parent_ino, target_name, ino)?;
         if let Err(e) = self.write_inode(&updated) {
             self.add_dir_entry(parent_ino, ino, ftype, target_name)?;
             return Err(e);
@@ -2084,13 +2107,13 @@ impl<D: BlockDevice> ExtFs<D> {
                 self.unlink(new_path)?;
             }
         }
-        let (ino, ftype) = self.remove_dir_entry(old_parent, old_name)?;
-        if let Err(e) = self.add_dir_entry(new_parent, ino, ftype, new_name) {
-            let _ = self.add_dir_entry(old_parent, ino, ftype, old_name);
+        let ftype = self.remove_dir_entry(old_parent, old_name, src_ino)?;
+        if let Err(e) = self.add_dir_entry(new_parent, src_ino, ftype, new_name) {
+            let _ = self.add_dir_entry(old_parent, src_ino, ftype, old_name);
             return Err(e);
         }
         if is_dir && old_parent != new_parent {
-            self.update_dotdot(ino, new_parent)?;
+            self.update_dotdot(src_ino, new_parent)?;
             let mut old_p = self.read_inode(old_parent)?;
             old_p.links_count = old_p.links_count.saturating_sub(1);
             old_p.mtime = self.now_unix;

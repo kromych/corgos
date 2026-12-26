@@ -773,3 +773,42 @@ fn linux_ext2_shared_xattr_survives_truncate_and_is_released_on_last_unlink() {
     fs.unlink("/shortcut").unwrap();
     assert_eq!(fs.free_blocks(), before);
 }
+
+#[test]
+fn unlink_rejects_name_overlapping_next_directory_record() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(128)).unwrap();
+    fs.create_file("/keep", 0o644).unwrap();
+    let target = "/keep\x0c";
+    assert_eq!(fs.create_file(target, 0o644).unwrap(), 12);
+    fs.write_file(target, 0, b"data").unwrap();
+    let mut dev = fs.into_device();
+    // The first name now extends into inode 12's low byte and mimics the target.
+    dev.blocks[36][24 + 6] = 5;
+    let before = dev.blocks.clone();
+    let mut fs = ExtFs::mount(dev).unwrap();
+    assert_eq!(fs.unlink(target), Err(-EIO));
+    assert!(fs.device().blocks == before);
+    assert_eq!(fs.read_file(target, 0, 4).unwrap(), b"data");
+}
+
+#[test]
+fn unlink_device_node_preserves_blocks_matching_device_number() {
+    for (kind, field) in [(S_IFCHR, 40), (S_IFBLK, 44)] {
+        let mut fs = ExtFs::mount(MemBlockDev::format_ext2(128)).unwrap();
+        let file = fs.create_file("/keep", 0o644).unwrap();
+        fs.write_file("/keep", 0, b"data").unwrap();
+        let data_block = fs.read_inode(file).unwrap().direct(0);
+        let node = fs.create_file("/node", 0o600).unwrap();
+        let mut dev = fs.into_device();
+        let off = (node as usize - 1) * 128;
+        let raw = &mut dev.blocks[4][off..off + 128];
+        raw[..2].copy_from_slice(&((kind | 0o600) as u16).to_le_bytes());
+        raw[field..field + 4].copy_from_slice(&data_block.to_le_bytes());
+        let bitmap = dev.blocks[2];
+        let mut fs = ExtFs::mount(dev).unwrap();
+        let free = fs.free_blocks();
+        fs.unlink("/node").unwrap();
+        assert_eq!(fs.free_blocks(), free);
+        assert!(fs.device().blocks[2] == bitmap);
+    }
+}
