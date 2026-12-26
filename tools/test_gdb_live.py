@@ -92,6 +92,7 @@ def verify_arch(arch: str, debug_pt_protect: bool = False) -> None:
         release=True,
         autorun_test=False,
         gdb_wait=True,
+        output_dir=ROOT / "target" / "gdb-test" / arch,
         disk_img_override=ROOT / "target" / f"gdb-disk-{arch}.img",
     )
 

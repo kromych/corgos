@@ -76,8 +76,6 @@ def workspace_members() -> set[str]:
 def run_step(name: str, cmd: list[str], rustflags: str | None = None) -> None:
     print(f"[gate] {name}", flush=True)
     env = os.environ.copy()
-    if "RUSTUP_TOOLCHAIN" not in env and sys.platform == "darwin":
-        env["RUSTUP_TOOLCHAIN"] = "stable-aarch64-apple-darwin"
     if rustflags is not None:
         env["RUSTFLAGS"] = rustflags
     else:

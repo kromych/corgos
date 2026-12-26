@@ -565,6 +565,10 @@ def run_qemu(
         max_mem_mib=max_mem_mib,
         console_log=console_log,
         doom_wad=doom_wad,
+        # Automated checks rebuild the ESP and variable store from scratch.
+        output_dir=ROOT / "target" / "qemu-test" / arch
+        if disk_img_override is not None and (autorun_test or test_resilience)
+        else None,
     )
 
     remote_kvm = kvm_host is not None
