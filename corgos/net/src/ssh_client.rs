@@ -1051,7 +1051,7 @@ mod tests {
         assert!(cevs.iter().any(|e| matches!(e, SshClientEvent::HostKey { algorithm, .. } if algorithm == "ecdsa-sha2-nistp256")));
         assert!(sevs.iter().any(|e| matches!(e, SshEvent::Exec { command, .. } if command == "uname -a")));
 
-        srv.send_channel_data(b"CorgOS 0.1.0\n");
+        srv.send_channel_data(b"CorgOS SSH test\n");
         srv.send_exit_and_close(0);
         let (cevs2, _) = pump(&mut cli, &mut srv);
         let mut stdout = Vec::new();
@@ -1063,7 +1063,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(stdout, b"CorgOS 0.1.0\n");
+        assert_eq!(stdout, b"CorgOS SSH test\n");
         assert_eq!(exit_code, Some(0));
     }
 

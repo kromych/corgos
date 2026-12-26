@@ -678,8 +678,8 @@ where
             format!("{}:{}", parsed.host, parsed.port)
         };
         let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/0.1\r\nAccept: */*\r\n",
-            parsed.path, host_hdr
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{}\r\nAccept: */*\r\n",
+            parsed.path, host_hdr, corgos_abi::build_info::VERSION
         );
         if resume_offset > 0 {
             req.push_str(&format!("Range: bytes={resume_offset}-\r\n"));
@@ -839,8 +839,8 @@ where
         format!("{}:{}", parsed.host, parsed.port)
     };
     let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-stress/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        parsed.path, host_hdr, content_length
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS-stress/{}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        parsed.path, host_hdr, corgos_abi::build_info::VERSION, content_length
     );
     stream.write_all(req.as_bytes())?;
 

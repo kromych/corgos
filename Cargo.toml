@@ -27,6 +27,9 @@ members = [
   "support/uefi_guids",
 ]
 
+[workspace.package]
+version = "0.2.0"
+
 [workspace.dependencies]
 bitflags = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }

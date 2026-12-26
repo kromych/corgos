@@ -167,7 +167,7 @@ impl SysctlStore {
         let k = key.trim();
         let res: fmt::Result = match k {
             "kernel.ostype" => out.write_str("CorgOS"),
-            "kernel.osrelease" => out.write_str("0.1.0"),
+            "kernel.osrelease" => out.write_str(crate::build_info::VERSION),
             "kernel.hostname" => out.write_str(self.hostname.as_str()),
             "kernel.dmesg_console_level" => write!(out, "{}", self.dmesg_console_level),
             "net.ipv4.ip_forward" => out.write_str(if self.ip_forward { "1" } else { "0" }),
@@ -359,6 +359,7 @@ mod tests {
     fn test_sysctl_read_write_bounds_and_security_immutability() {
         let mut st = SysctlStore::new("corgos");
         assert_eq!(read_val(&st, "kernel.ostype"), Ok("CorgOS".into()));
+        assert_eq!(read_val(&st, "kernel.osrelease"), Ok(crate::build_info::VERSION.into()));
         assert_eq!(read_val(&st, "net.ipv4.ip_forward"), Ok("0".into()));
         assert_eq!(read_val(&st, "security.wx_enforce"), Ok("1".into()));
 

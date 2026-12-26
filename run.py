@@ -19,6 +19,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 import logging
 import os
 import platform
@@ -378,6 +379,21 @@ def release_manifest(arch: str, v2: bool, rev: str) -> tuple[Path, str]:
     return kernel.with_name("live-inputs.sha256"), "\n".join(rows) + "\n"
 
 
+def get_version() -> str:
+    """Use the same workspace version as the kernel and userland."""
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--frozen", "--no-deps", "--format-version", "1"], cwd=ROOT
+    )
+    return next(p["version"] for p in json.loads(metadata)["packages"] if p["name"] == "corgos_abi")
+
+
+def stage_motds(rootfs: Path, arch: str, version: str) -> None:
+    (rootfs / "etc" / "motd").write_text(f"CorgOS {version} ({arch})\n", encoding="utf-8")
+    (rootfs / "linux" / "etc" / "motd").write_text(
+        f"CorgOS-Linux-Jail {version} ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
+    )
+
+
 def get_git_rev() -> str:
     try:
         rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
@@ -612,9 +628,7 @@ def assemble_images(
             dst = rootfs / "bin" / app
         dst.write_bytes(raw)
         os.chmod(dst, 0o700 if app in ROOT_ONLY_APPS else 0o755)
-    (rootfs / "etc" / "motd").write_text(
-        f"CorgOS 0.1.0 ({arch})\n", encoding="utf-8"
-    )
+    stage_motds(rootfs, arch, get_version())
     host_secret = rootfs / "etc" / "host_secret"
     host_secret.write_text(
         "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"
@@ -626,9 +640,6 @@ def assemble_images(
     for pub_dir in (rootfs / "home", rootfs / "var" / "run"):
         pub_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(pub_dir, 0o755)
-    (linux_jail / "etc" / "motd").write_text(
-        f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
-    )
     stage_hwdata(rootfs)
     stage_manpages(rootfs)
     music_src = ROOT / "assets" / "music"

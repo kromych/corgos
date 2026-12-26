@@ -1,6 +1,6 @@
 [package]
 name = "corgos_audio"
-version = "0.1.0"
+version.workspace = true
 authors = ["kromych"]
 edition = "2021"
 

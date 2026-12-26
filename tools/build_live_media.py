@@ -548,9 +548,8 @@ def build_media(
             os.chmod(pub_dir, 0o755)
 
         isa = "x86-64-v2" if (arch == "x86_64" and x86_v2) else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
-        (rootfs_dir / "etc" / "motd").write_text(
-            f"CorgOS Live ({arch} / {isa})\n", encoding="utf-8"
-        )
+        version = corgos_run.get_version()
+        corgos_run.stage_motds(rootfs_dir, arch, version)
         corgos_run.stage_hwdata(rootfs_dir)
         corgos_run.stage_manpages(rootfs_dir)
 
@@ -617,7 +616,7 @@ def build_media(
         out_usb = out_dir / f"corgos-live-{suffix}.img"
 
         readme = (
-            f"CorgOS Live Media ({arch}, {isa})\n"
+            f"CorgOS Live Media v{version} ({arch}, {isa})\n"
             f"Boot via UEFI (x86_64: EFI/BOOT/BOOTX64.EFI, aarch64: EFI/BOOT/BOOTAA64.EFI).\n"
             f"USB image layout: GPT Partition 1 = FAT32 ESP, Partition 2 = ext2 rootfs.\n"
         ).encode("utf-8")
