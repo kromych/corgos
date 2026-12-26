@@ -30,4 +30,5 @@ pub mod tar;
 pub mod time;
 pub mod toposort;
 pub mod tz;
+pub mod layout;
 pub mod vm;
