@@ -31,6 +31,8 @@ use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime, LIVE_RAMDISK_VA};
+#[cfg(target_arch = "x86_64")]
+use corgos_servers::TbtHotplugCfg;
 use corgos_servers::{
     ServerBootConfig, VirtioExtraNicCfg, SERVER_CFG_MAGIC, SLOT_AUDIO_EP, SLOT_AUX_IRQ,
     SLOT_BLK_EP, SLOT_CLOCK_CTRL, SLOT_CON_INPUT_NOTIF, SLOT_FB_MMIO, SLOT_GFX_EP, SLOT_HW_IRQ,
@@ -68,6 +70,8 @@ const MSI_IRQ_AUDIO: u32 = 137;
 const MSI_IRQ_NET1: u32 = 138;
 const MSI_IRQ_NET2: u32 = 139;
 const MSI_IRQ_NET3: u32 = 140;
+#[cfg(target_arch = "x86_64")]
+const MSI_IRQ_PCIE_HP: u32 = 141;
 
 const RESTART_WINDOW_NS: u64 = 30_000_000_000;
 const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
@@ -76,6 +80,7 @@ const RESTART_POLICY: DaemonPolicy = DaemonPolicy::Restart {
 };
 
 struct DiscoveredHardware {
+    ecam_phys: u64,
     ecam_bus_va: [u64; 256],
     lapic_ids: [u32; 64],
     blk_dev: Option<DiscoveredVirtioDev>,
@@ -90,6 +95,8 @@ struct DiscoveredHardware {
     intel_gfx_dev: Option<DiscoveredPciDev>,
     hda_dev: Option<DiscoveredPciDev>,
     xhci_devs: [Option<DiscoveredPciDev>; 2],
+    #[cfg(target_arch = "x86_64")]
+    tbt_hp_rp: Option<(DiscoveredPciDev, u16, u8, u8, u64, u64)>,
     pci_table: String,
 }
 
@@ -362,6 +369,7 @@ fn enumerate_unconfigured_bridge(
 fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware {
     let (ecam_opt, lapic_ids) = discover_acpi_platform(info.rsdp_phys);
     let mut hw = DiscoveredHardware {
+        ecam_phys: 0,
         ecam_bus_va: [0; 256],
         lapic_ids,
         blk_dev: None,
@@ -376,12 +384,15 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
         intel_gfx_dev: None,
         hda_dev: None,
         xhci_devs: [None; 2],
+        #[cfg(target_arch = "x86_64")]
+        tbt_hp_rp: None,
         pci_table: String::new(),
     };
 
     let Some((ecam_phys, end_bus)) = ecam_opt else {
         return hw;
     };
+    hw.ecam_phys = ecam_phys;
     let Some(bus0_va) = map_ecam_bus(ecam_phys, 0) else {
         return hw;
     };
@@ -742,6 +753,50 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             }
         }
     }
+
+    // Identify a Hot-Plug Capable bus-0 PCIe Root Port carrying either `xhci_devs[1]` or a
+    // Thunderbolt 3 bridge sleeping in RTD3 D3cold (Hot-Plug Surprise + >= 4 buses + >= 16 MiB).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut fallback_hp_rp = None;
+        for d in pci_devs.iter().take(pci_cnt).flatten() {
+            if d.bus != 0 || !d.is_bridge || d.sec_bus == 0 || d.sub_bus < d.sec_bus.saturating_add(3)
+            {
+                continue;
+            }
+            // SAFETY: `bus0_va` maps 1 MiB of bus-0 PCIe ECAM Device MMIO.
+            let Some((pcie_cap, sltcap)) =
+                (unsafe { pci::probe_pcie_hotplug_root_port(bus0_va, d.dev, d.func) })
+            else {
+                continue;
+            };
+            // SAFETY: `bus0_va` maps bus-0 PCIe ECAM.
+            let Some((mem_base, mem_limit)) =
+                (unsafe { pci::read_bridge_mem_window(bus0_va, d.dev, d.func) })
+            else {
+                continue;
+            };
+            if mem_limit.saturating_sub(mem_base) < 0x000F_FFFF {
+                continue;
+            }
+            let owns_xhci1 = hw
+                .xhci_devs[1]
+                .is_some_and(|x| x.bus >= d.sec_bus && x.bus <= d.sub_bus);
+            if owns_xhci1 {
+                hw.tbt_hp_rp = Some((*d, pcie_cap, d.sec_bus, d.sub_bus, mem_base, mem_limit));
+                break;
+            }
+            let is_surprise_tbt = (sltcap & (1 << 5)) != 0
+                && mem_limit.saturating_sub(mem_base) >= 0x00FF_FFFF;
+            if is_surprise_tbt && fallback_hp_rp.is_none() {
+                fallback_hp_rp = Some((*d, pcie_cap, d.sec_bus, d.sub_bus, mem_base, mem_limit));
+            }
+        }
+        if hw.tbt_hp_rp.is_none() && hw.xhci_devs[1].is_none() {
+            hw.tbt_hp_rp = fallback_hp_rp;
+        }
+    }
+
     hw
 }
 
@@ -961,15 +1016,16 @@ fn ec_write_byte(cmd_cap: CapId, data_cap: CapId, offset: u8, val: u8) -> bool {
     ec_wait_ibf_clear(cmd_cap)
 }
 
-/// Enable ACPI mode via FADT `SMI_CMD` (`SCI_EN`) and initialize any ACPI Embedded Controller
-/// (`ECDT` or DSDT `PNP0C09`) using scoped temporary `IoPort` capabilities.
+/// Initialize an ACPI Embedded Controller (`ECDT` or DSDT `PNP0C09`) using scoped temporary
+/// `IoPort` capabilities when firmware defines a keyboard-disable EC field (such as GPD
+/// MicroPC `ECF2.KBCD` cleared by ACPI `BAT0._BIF`).
 ///
-/// Clears firmware keyboard-disable EC fields (such as GPD MicroPC `ECF2.KBCD` cleared by
-/// ACPI `BAT0._BIF`) and drains queued `SCI_EVT` EC queries without busy-waiting.
+/// Leaves `FADT.SMI_CMD` / `SCI_EN` untouched on platforms without an AML/SCI interpreter
+/// so SMM-managed laptop hardware (e.g. Dell XPS OpRegion/audio/hotplug) is never disrupted.
 #[cfg(target_arch = "x86_64")]
 fn init_acpi_and_ec() {
     use corgos_abi::acpi::{
-        discover_dsdt_ec, parse_ecdt_table, parse_fadt_detail, AcpiTableSummary, MAX_ACPI_TABLES,
+        discover_dsdt_ec, parse_ecdt_table, AcpiTableSummary, MAX_ACPI_TABLES,
     };
 
     let mut tables = vec![AcpiTableSummary::default(); MAX_ACPI_TABLES];
@@ -978,47 +1034,6 @@ fn init_acpi_and_ec() {
     };
     tables.truncate(cnt.min(MAX_ACPI_TABLES));
 
-    // 1. Transition chipset from legacy/SMI mode into ACPI mode if `PM1a_CNT.SCI_EN == 0`.
-    if let Some(facp) = read_acpi_table_by_sig(&tables, b"FACP") {
-        if let Some(fadt) = parse_fadt_detail(&facp) {
-            if fadt.smi_cmd != 0
-                && fadt.smi_cmd <= u16::MAX as u32
-                && fadt.acpi_enable != 0
-                && fadt.pm1a_cnt_blk != 0
-                && fadt.pm1a_cnt_blk <= (u16::MAX as u32) - 2
-            {
-                if let (Ok(smi_cap), Ok(pm_cap)) = (
-                    sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, fadt.smi_cmd as u64, 1),
-                    sys::cap_create(CapKind::IoPort, CAP_ROOT_CPU_CONTROL as u64, fadt.pm1a_cnt_blk as u64, 2),
-                ) {
-                    let before = sys::ioport_in(pm_cap, 0, 2) as u16;
-                    if (before & 1) == 0 {
-                        sys::ioport_out(smi_cap, 0, 1, fadt.acpi_enable as u32);
-                        let mut after = before;
-                        for _ in 0..20 {
-                            sys::thread_sleep_ns(5_000_000);
-                            after = sys::ioport_in(pm_cap, 0, 2) as u16;
-                            if (after & 1) != 0 {
-                                break;
-                            }
-                        }
-                        uprintln!(
-                            "[init] ACPI mode transition: SMI_CMD={:#x}<-{:#x} PM1a_CNT({:#x}) {:#06x}->{:#06x}",
-                            fadt.smi_cmd,
-                            fadt.acpi_enable,
-                            fadt.pm1a_cnt_blk,
-                            before,
-                            after
-                        );
-                    }
-                    let _ = sys::cap_delete(smi_cap);
-                    let _ = sys::cap_delete(pm_cap);
-                }
-            }
-        }
-    }
-
-    // 2. Discover ACPI Embedded Controller (`ECDT` or DSDT `PNP0C09`).
     let mut ec_ports: Option<(u16, u16)> = None;
     let mut kbcd_off: Option<u8> = None;
     let mut ecwr_off: Option<u8> = None;
@@ -1044,7 +1059,7 @@ fn init_acpi_and_ec() {
         }
     }
 
-    let Some((data_port, cmd_port)) = ec_ports else {
+    let (Some((data_port, cmd_port)), Some(off)) = (ec_ports, kbcd_off) else {
         return;
     };
     let (Ok(data_cap), Ok(cmd_cap)) = (
@@ -1080,31 +1095,21 @@ fn init_acpi_and_ec() {
         }
 
         let ecwr_val = ecwr_off.and_then(|o| ec_read_byte(cmd_cap, data_cap, o));
-        if let Some(off) = kbcd_off {
-            let old_val = ec_read_byte(cmd_cap, data_cap, off);
-            let wrote = ec_write_byte(cmd_cap, data_cap, off, 0x00);
-            let new_val = ec_read_byte(cmd_cap, data_cap, off);
-            uprintln!(
-                "[init] ACPI EC ({:#x}/{:#x}) sts={:#04x} q_drained={} ECWR={:?} KBCD[{:#x}] {:?} -> {:?} (wr={})",
-                data_port,
-                cmd_port,
-                sts0,
-                drained_q,
-                ecwr_val,
-                off,
-                old_val,
-                new_val,
-                wrote
-            );
-        } else {
-            uprintln!(
-                "[init] ACPI EC ({:#x}/{:#x}) online (sts={:#04x}, q_drained={})",
-                data_port,
-                cmd_port,
-                sts0,
-                drained_q
-            );
-        }
+        let old_val = ec_read_byte(cmd_cap, data_cap, off);
+        let wrote = ec_write_byte(cmd_cap, data_cap, off, 0x00);
+        let new_val = ec_read_byte(cmd_cap, data_cap, off);
+        uprintln!(
+            "[init] ACPI EC ({:#x}/{:#x}) sts={:#04x} q_drained={} ECWR={:?} KBCD[{:#x}] {:?} -> {:?} (wr={})",
+            data_port,
+            cmd_port,
+            sts0,
+            drained_q,
+            ecwr_val,
+            off,
+            old_val,
+            new_val,
+            wrote
+        );
     }
 
     let _ = sys::cap_delete(data_cap);
@@ -1901,6 +1906,106 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             xhci_cfg.hw_present |= 4;
             xhci_caps.push((mmio1, SLOT_HW_REG1));
             xhci_caps.push((ic1, SLOT_HW_IRQ1));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some((rp_dev, rp_pcie_cap, sec_bus, sub_bus, mem_base, mem_limit)) = hw.tbt_hp_rp {
+            let bus0_va = hw.bus_va(0);
+            let lapic = hw.hw_lapic(xhci_cpu);
+            // SAFETY: `bus0_va` maps bus-0 PCIe ECAM where Root Port `rp_dev` resides.
+            let hp_msi_ok = unsafe {
+                pci::enable_pcie_native_hotplug_msi(
+                    bus0_va,
+                    rp_dev.dev,
+                    rp_dev.func,
+                    rp_pcie_cap,
+                    rp_dev.vendor_id,
+                    lapic,
+                    (0x20 + MSI_IRQ_PCIE_HP) as u8,
+                )
+            };
+            if hp_msi_ok && hw.ecam_phys != 0 {
+                // If Bus 2 started asleep in D3cold, pre-mint its BAR1 MMIO + MSI IRQ capabilities
+                // at `mem_base` so `xhcid` can initialize it on hotplug link-up.
+                let bar1 = if xhci_cfg.bar1_phys != 0 {
+                    xhci_cfg.bar1_phys
+                } else {
+                    let b1 = align_down(mem_base, PAGE_SIZE as u64);
+                    let mmio1 = sys::cap_create(
+                        CapKind::MmioRegion,
+                        CAP_ROOT_CPU_CONTROL as u64,
+                        b1,
+                        bar_size,
+                    )
+                    .expect("mint tbt xhci bar1");
+                    let ic1 = sys::cap_create(
+                        CapKind::Irq,
+                        CAP_ROOT_CPU_CONTROL as u64,
+                        MSI_IRQ_XHCI1 as u64,
+                        0,
+                    )
+                    .expect("mint tbt xhci irq1");
+                    xhci_cfg.bar1_phys = b1;
+                    xhci_cfg.bar1_size = bar_size;
+                    xhci_cfg.irq1_num = MSI_IRQ_XHCI1;
+                    xhci_cfg.use_msix1 = 1;
+                    xhci_caps.push((mmio1, SLOT_HW_REG1));
+                    xhci_caps.push((ic1, SLOT_HW_IRQ1));
+                    b1
+                };
+                let ecam_buses = sub_bus.saturating_sub(sec_bus).saturating_add(1).min(8);
+                let rp_page_phys = hw.ecam_phys
+                    + ((rp_dev.dev as u64) << 15)
+                    + ((rp_dev.func as u64) << 12);
+                let sub_ecam_phys = hw.ecam_phys + ((sec_bus as u64) << 20);
+                let sub_ecam_size = (ecam_buses as u64) * 0x0010_0000;
+                if let (Ok(rp_mmio), Ok(sub_mmio), Ok(hp_ic)) = (
+                    sys::cap_create(
+                        CapKind::MmioRegion,
+                        CAP_ROOT_CPU_CONTROL as u64,
+                        rp_page_phys,
+                        4096,
+                    ),
+                    sys::cap_create(
+                        CapKind::MmioRegion,
+                        CAP_ROOT_CPU_CONTROL as u64,
+                        sub_ecam_phys,
+                        sub_ecam_size,
+                    ),
+                    sys::cap_create(
+                        CapKind::Irq,
+                        CAP_ROOT_CPU_CONTROL as u64,
+                        MSI_IRQ_PCIE_HP as u64,
+                        0,
+                    ),
+                ) {
+                    xhci_cfg.tbt_hp = TbtHotplugCfg {
+                        enabled: 1,
+                        hp_irq_num: MSI_IRQ_PCIE_HP,
+                        rp_vendor_id: rp_dev.vendor_id,
+                        rp_pcie_cap,
+                        rp_bdf: ((rp_dev.dev as u16) << 3) | (rp_dev.func as u16),
+                        sec_bus,
+                        sub_bus,
+                        ecam_bus_count: ecam_buses,
+                        _pad: [0; 3],
+                        xhci_lapic_id: lapic,
+                        mem_base: bar1,
+                        mem_limit,
+                    };
+                    xhci_caps.push((rp_mmio, SLOT_HW_REG2));
+                    xhci_caps.push((hp_ic, SLOT_HW_IRQ2));
+                    xhci_caps.push((sub_mmio, SLOT_HW_REG3));
+                    uprintln!(
+                        "[init] PCIe Native Hotplug MSI armed on 00:{:02x}.{} (bus {:02x}..{:02x}, bar1={:#x}, hp_irq={})",
+                        rp_dev.dev,
+                        rp_dev.func,
+                        sec_bus,
+                        sub_bus,
+                        bar1,
+                        MSI_IRQ_PCIE_HP
+                    );
+                }
+            }
         }
         sup.register(
             DaemonSpec {

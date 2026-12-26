@@ -181,3 +181,25 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
 - **Emergency Watchdog Recovery (`test_hang = true`, `watchdog_sec = 15`)**: `intel_oc_wdt` expired (`OC_WDT_CTL` `0x0000203b -> 0x0080203b`) and returned control to Fedora (`Boot0003`).
 - **Durable Kernel Panic (`test_panic = true`, `panic_reboot = true`)**: Saved panic backtrace and console tail to UEFI NVRAM `CorgosLog0` across hardware reset.
 - **Resilience Suite (`--test-resilience`)**: All 4 daemon kills (`seriald`, `blkdevd`, `vfsd`, `netd`) + kernel panic reboot passed with 0 data loss.
+
+## USB-C, Thunderbolt 3 (Alpine Ridge), and External Hub Findings (2026-12-25)
+
+### Physical Port Topology
+
+- **Right-side USB-C port (`Bus 1`)**: Intel Sunrise Point-LP PCH xHCI `00:14.0` (`8086:9d2f`), root ports `HS01` (Port 1, USB 2.0) and `SS01` (Port 13, USB 3.0), behind TI TPS6598x PD / ACPI UCSI (`_SB.UBTC` / `USBC000`).
+- **Front-left and rear-left USB-C ports (`Bus 2`)**: Intel JHL6540 Alpine Ridge Thunderbolt 3 xHCI (`8086:15d4`, 4 ports, USB 2.0 + USB 3.1 10 Gbps) behind PCH PCIe Root Port `00:1c.4` (`RP05`, `8086:9d14`, `bus 03..6d`, `mem 0xac000000..0xda0fffff`) -> upstream switch `03:00.0` (`8086:15d3`) -> downstream switch `04:02.0` -> xHCI endpoint `07:00.0` (`8086:15d4`). Front-left maps to Bus 2 ports 1/3; rear-left maps to Bus 2 ports 2/4.
+
+### Fixes Implemented and Verified
+
+1. **SuperSpeed unplug `SS.Inactive` disconnect handling (`corgos/user/servers/src/bin/xhcid.rs`, `corgos/usb/src/hub.rs`)**: Required `CCS=1` / `PORT_STAT_CONNECTION=1` before issuing Warm Port Resets on root ports and external USB 3.x hubs so unplugged SuperSpeed ports transitioning through `PLS=6` (`SS.Inactive`, `psc=0x004202c0`) disconnect in `<1 ms` instead of stalling in warm resets.
+2. **SCSI empty card-reader fast-exit (`corgos/usb/src/msc_scsi.rs`)**: Exited `UsbScsiDisk::init()` with `sector_count = 0` after two consecutive SCSI `NOT READY / MEDIUM NOT PRESENT` (`SK=0x02, ASC=0x3A`) sense replies (~100 ms instead of ~4.5 s), avoiding stalls on docks with empty SD card slots (e.g. Norelsys `NS1081`, `2537:1081`).
+3. **Dell-safe ACPI EC initialization (`corgos/user/servers/src/bin/init.rs`)**: Left `FADT.SMI_CMD` (`SCI_EN`) untouched on platforms without a full AML/SCI/GPE dispatcher so Dell SMM/HDA audio (`audiod`) initialization never stalls at boot.
+4. **PCIe Native Hotplug MSI and Alpine Ridge RTD3 recovery (`corgos/user/libcorgo/src/pci.rs`, `init.rs`, `xhcid.rs`)**: Armed standard PCIe Native Hotplug MSI on `00:1c.4` (`hp_irq=141`, clearing Intel PCH `MPC.HPCE`/`HPME` to route hotplug via MSI), with scoped least-privilege ECAM capabilities (`SLOT_HW_REG2` 4 KiB Root Port page, `SLOT_HW_REG3` subordinate buses `03..0a`), zero-leak D3cold teardown (`force_offline_teardown`), and `PCIE2TBT_OS_UP` + switch/BAR0/MSI restore (`bringup_tbt_xhci_under_root_port`).
+
+### Working vs. Tabled Behavior
+
+- **Right-side USB-C port (`00:14.0`, Bus 1)**: Verified reliable across repeated unplug/replug cycles with a pre-assembled 2-tier VIA Labs USB-C dock (`2109:0817` + `2109:2817` + `0bda:8153` RTL8153 + `2537:1081` NS1081 + nested `1a40:0101` hub + `05ac:024f` BY Tech Air75 + `046d:c548` Logitech USB Receiver + `2109:8888` Billboard), reclaiming all slots and DMA pages (`179/768`).
+- **DisplayPort Alt Mode (`BenQ PD2705U`)**: Verified reliable across all USB-C ports (`DDI-B` and `DDI-C`).
+- **Sabrent `0bda:9210` USB 3.1 NVMe enclosure**: Verified at `10000M` (10 Gbps) on Bus 2 when Alpine Ridge is online.
+- **GenesysLogic `05e3:0626`/`0610` bus-powered hub (hardware quirk)**: Fails USB-C CC/VBUS negotiation on XPS 13 9370 when any downstream device (keyboard or mouse dongle) is already plugged into the hub at attach. Reproduced identically under Fedora 45 (Linux 7.3, zero xHCI connect events and `ucsi_acpi USBC000:00: GET_CONNECTOR_STATUS failed (-110)`). Works when plugged in empty first, then attaching peripherals.
+- **Alpine Ridge (`00:1c.4 -> 8086:15d4`) repeated D3cold cycles (tabled)**: Cold-wake from D3cold via PCIe Native Hotplug MSI recovers both front-left (`ports 1/3`) and rear-left (`ports 2/4`) ports for initial and several subsequent cycles, but after repeated D3cold sleep/wake cycles or rapid replugs Alpine Ridge firmware stops exposing `07:00.0` (`no xHCI endpoint found under bus 03`) despite `00:1c.4` reporting `DLLLA=1` (`lnk=0x7043`). Full deterministic control over Alpine Ridge RTD3 power state on this Dell BIOS requires ACPI `_OSC` hotplug handoff, Intel Thunderbolt Force Power WMI (`_SB.WTBT`, GUID `86CCFD48-205E-4A77-9C48-2021CBEDE341` -> `_SB.TBFP` PCH/I2C GPIO), and a full userspace ACPI/AML + SCI/GPE/UCSI daemon (`acpid`). Further investigation on left-side Alpine Ridge hotplug is tabled until/unless a userspace `acpid` AML subsystem is added; use the right-side PCH USB-C port (`00:14.0`) for frequent USB hub replugging on this laptop.

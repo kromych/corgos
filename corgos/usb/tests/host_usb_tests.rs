@@ -1203,3 +1203,125 @@ fn test_gpd_composite_hid_descriptor_report_len_and_setup_packets() {
     assert_eq!({ led_req.w_index }, 0);
     assert_eq!({ led_req.w_length }, 1);
 }
+
+#[test]
+fn test_ss_hub_unplug_inactive_does_not_request_warm_reset() {
+    use corgos_usb::hub::{HubPortStatus, PORT_STAT_CONNECTION};
+
+    // Unplugged SuperSpeed port (`CCS=0`) transitioning through `SS.Inactive` (`PLS=6`)
+    // must report disconnect rather than requesting warm port resets on an empty port.
+    let unplugged_inactive = HubPortStatus {
+        status: 6 << 5,
+        change: 1,
+    };
+    assert!(!unplugged_inactive.connected());
+    assert!(!unplugged_inactive.ss_needs_warm_reset());
+
+    // Connected SuperSpeed port (`CCS=1`) stuck in `SS.Inactive` (`PLS=6`) still requests recovery.
+    let connected_inactive = HubPortStatus {
+        status: PORT_STAT_CONNECTION | (6 << 5),
+        change: 0,
+    };
+    assert!(connected_inactive.connected());
+    assert!(connected_inactive.ss_needs_warm_reset());
+}
+
+#[test]
+fn test_scsi_empty_card_reader_medium_not_present_exits_fast() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct EmptyCardReader {
+        pending_in: Vec<u8>,
+        pending_csw: Option<Csw>,
+        tur_calls: Rc<Cell<usize>>,
+        read_cap_calls: Rc<Cell<usize>>,
+    }
+
+    impl UsbBulkTransport for EmptyCardReader {
+        fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32> {
+            let cbw = Cbw::from_bytes(data).expect("valid CBW");
+            self.pending_in.clear();
+            match cbw.cb[0] {
+                SCSI_INQUIRY => {
+                    let mut inq = vec![0u8; 36];
+                    inq[1] = 0x80; // Removable
+                    inq[8..16].copy_from_slice(b"NORELSYS");
+                    inq[16..32].copy_from_slice(b"1081CS0         ");
+                    inq[32..36].copy_from_slice(b"1.00");
+                    self.pending_in = inq;
+                    self.pending_csw = Some(Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status: CSW_STATUS_PASSED,
+                    });
+                }
+                SCSI_TEST_UNIT_READY => {
+                    self.tur_calls.set(self.tur_calls.get() + 1);
+                    self.pending_csw = Some(Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status: CSW_STATUS_FAILED,
+                    });
+                }
+                SCSI_REQUEST_SENS => {
+                    let mut sense = vec![0u8; 18];
+                    sense[0] = 0x70;
+                    sense[2] = 0x02; // NOT READY
+                    sense[12] = 0x3A; // MEDIUM NOT PRESENT
+                    self.pending_in = sense;
+                    self.pending_csw = Some(Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status: CSW_STATUS_PASSED,
+                    });
+                }
+                SCSI_READ_CAPACITY_10 => {
+                    self.read_cap_calls.set(self.read_cap_calls.get() + 1);
+                    self.pending_csw = Some(Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status: CSW_STATUS_FAILED,
+                    });
+                }
+                _ => {
+                    self.pending_csw = Some(Csw {
+                        tag: cbw.tag,
+                        data_residue: 0,
+                        status: CSW_STATUS_FAILED,
+                    });
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn bulk_in(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+            if !self.pending_in.is_empty() {
+                let n = buf.len().min(self.pending_in.len());
+                buf[..n].copy_from_slice(&self.pending_in[..n]);
+                self.pending_in.drain(..n);
+                return Ok(n);
+            }
+            if let Some(csw) = self.pending_csw.take() {
+                let b = csw.to_bytes();
+                buf[..b.len()].copy_from_slice(&b);
+                return Ok(b.len());
+            }
+            Err(-5)
+        }
+    }
+
+    let tur_calls = Rc::new(Cell::new(0usize));
+    let read_cap_calls = Rc::new(Cell::new(0usize));
+    let mut disk = UsbScsiDisk::new(EmptyCardReader {
+        pending_in: Vec::new(),
+        pending_csw: None,
+        tur_calls: Rc::clone(&tur_calls),
+        read_cap_calls: Rc::clone(&read_cap_calls),
+    });
+    disk.init().expect("empty card reader returns Ok with 0 sectors");
+    assert_eq!(disk.sector_count, 0);
+    assert_eq!(disk.vendor, "NORELSYS");
+    assert_eq!(tur_calls.get(), 2);
+    assert_eq!(read_cap_calls.get(), 0);
+}

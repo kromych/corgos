@@ -639,6 +639,363 @@ pub unsafe fn assign_endpoint_mmio_bars(
     unsafe { cfg_write16(bus_va, 0, dev.dev, dev.func, 0x04, (orig_cmd | 0x0006) & !(1 << 10)) };
 }
 
+/// Probe whether Type-1 bridge `(dev, func)` on `bus_va` is a PCIe Hot-Plug Capable Root Port.
+/// Returns `Some((pcie_cap_offset, sltcap))` when the PCIe capability (`0x10`) advertises
+/// Device/Port Type = Root Port (`4`), `Slot Implemented` (bit 8), and `SltCap.HPC` (bit 6).
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB PCIe ECAM window for the bridge's PCI bus.
+pub unsafe fn probe_pcie_hotplug_root_port(bus_va: u64, dev: u8, func: u8) -> Option<(u16, u32)> {
+    // SAFETY: PCI Status (`0x06`) and Capability Pointer (`0x34`) lie inside `bus_va`.
+    let status = unsafe { cfg_read16(bus_va, 0, dev, func, 0x06) };
+    if (status & (1 << 4)) == 0 {
+        return None;
+    }
+    // SAFETY: Valid PCI Capability Pointer offset.
+    let mut cap = (unsafe { cfg_read8(bus_va, 0, dev, func, 0x34) } & !0x3) as u16;
+    let mut steps = 0u8;
+    while cap >= 0x40 && steps < 48 {
+        // SAFETY: Valid capability header within 256-byte PCI config space.
+        let cap_id = unsafe { cfg_read8(bus_va, 0, dev, func, cap) };
+        let next = (unsafe { cfg_read8(bus_va, 0, dev, func, cap + 1) } & !0x3) as u16;
+        if cap_id == 0x10 {
+            // SAFETY: PCIe Capabilities (`+0x02`) and Slot Capabilities (`+0x14`) lie in config space.
+            let pcie_caps = unsafe { cfg_read16(bus_va, 0, dev, func, cap + 2) };
+            let port_type = (pcie_caps >> 4) & 0xF;
+            let slot_impl = (pcie_caps & (1 << 8)) != 0;
+            if port_type == 4 && slot_impl {
+                let sltcap = unsafe { cfg_read32(bus_va, 0, dev, func, cap + 0x14) };
+                if (sltcap & (1 << 6)) != 0 {
+                    return Some((cap, sltcap));
+                }
+            }
+            return None;
+        }
+        if next == cap {
+            break;
+        }
+        cap = next;
+        steps += 1;
+    }
+    None
+}
+
+/// Enable PCIe Native Hot-Plug interrupts routed via x86-64 MSI on Root Port `(dev, func)`.
+/// On Intel PCH Root Ports (`0x8086`), clears `MPC.HPCE` (bit 30, Hot-Plug SCI Enable) and
+/// `MPC.HPME` (bit 1, Hot-Plug SMI Enable) so hotplug transitions assert PCIe MSI rather than
+/// ACPI SCI/SMI, then enables `SltCtl` (`PDCE | HPIE | DLLSCE`).
+///
+/// # Safety
+/// `bus_va` must map the 1 MiB PCIe ECAM window for the Root Port's PCI bus, and `pcie_cap`
+/// must be the validated offset of its PCIe Capability structure (`0x10`).
+pub unsafe fn enable_pcie_native_hotplug_msi(
+    bus_va: u64,
+    dev: u8,
+    func: u8,
+    pcie_cap: u16,
+    vendor_id: u16,
+    dest_lapic_id: u32,
+    msi_vector: u8,
+) -> bool {
+    // Walk capability list to locate and program standard PCI MSI (`0x05`).
+    // SAFETY: Capability Pointer (`0x34`) lies within `bus_va`.
+    let mut cap = (unsafe { cfg_read8(bus_va, 0, dev, func, 0x34) } & !0x3) as u16;
+    let mut msi_off = 0u16;
+    let mut steps = 0u8;
+    while cap >= 0x40 && steps < 48 {
+        // SAFETY: Valid capability header within 256-byte PCI config space.
+        let cap_id = unsafe { cfg_read8(bus_va, 0, dev, func, cap) };
+        let next = (unsafe { cfg_read8(bus_va, 0, dev, func, cap + 1) } & !0x3) as u16;
+        if cap_id == 0x05 {
+            msi_off = cap;
+            break;
+        }
+        if next == cap {
+            break;
+        }
+        cap = next;
+        steps += 1;
+    }
+    if msi_off == 0 {
+        return false;
+    }
+    // SAFETY: Valid MSI capability registers at `msi_off` inside `bus_va`.
+    unsafe {
+        let ctrl = cfg_read16(bus_va, 0, dev, func, msi_off + 2);
+        let is_64 = (ctrl & (1 << 7)) != 0;
+        let maskable = (ctrl & (1 << 8)) != 0;
+        cfg_write16(bus_va, 0, dev, func, msi_off + 2, ctrl & !0x0001);
+        let msg_addr_lo = 0xFEE0_0000u32 | ((dest_lapic_id & 0xFF) << 12);
+        cfg_write32(bus_va, 0, dev, func, msi_off + 4, msg_addr_lo);
+        if is_64 {
+            cfg_write32(bus_va, 0, dev, func, msi_off + 8, 0);
+            cfg_write16(bus_va, 0, dev, func, msi_off + 12, msi_vector as u16);
+            if maskable {
+                cfg_write32(bus_va, 0, dev, func, msi_off + 16, 0);
+            }
+        } else {
+            cfg_write16(bus_va, 0, dev, func, msi_off + 8, msi_vector as u16);
+            if maskable {
+                cfg_write32(bus_va, 0, dev, func, msi_off + 12, 0);
+            }
+        }
+        cfg_write16(bus_va, 0, dev, func, msi_off + 2, (ctrl & !0x0070) | 0x0001);
+        // Disable legacy INTx while preserving Memory/IO/BusMaster routing on the Root Port.
+        let cmd = cfg_read16(bus_va, 0, dev, func, 0x04);
+        cfg_write16(bus_va, 0, dev, func, 0x04, cmd | 0x0407);
+    }
+
+    if vendor_id == PCI_VENDOR_INTEL {
+        // Intel PCH Root Port MPC (`0xD8`): clear HPCE (bit 30, SCI) and HPME (bit 1, SMI)
+        // so hotplug transitions assert native PCIe MSI instead of firmware SCI/SMI.
+        // SAFETY: Offset `0xD8`/`0xDC` are standard Intel PCH Root Port MPC/SMSCS registers.
+        unsafe {
+            let mpc = cfg_read32(bus_va, 0, dev, func, 0xD8);
+            cfg_write32(bus_va, 0, dev, func, 0xD8, mpc & !((1 << 30) | (1 << 1)));
+            cfg_write32(bus_va, 0, dev, func, 0xDC, 1 << 30); // RW1C SMSCS.HPCS
+        }
+    }
+
+    // Clear latched SltSta RW1C change bits (`ABP|PFD|MRLSC|PDC|CC|DLLSC`) and enable
+    // `PDCE (1<<3) | HPIE (1<<5) | DLLSCE (1<<12)` in SltCtl.
+    // SAFETY: `pcie_cap + 0x18` (`SltCtl`) and `pcie_cap + 0x1A` (`SltSta`) lie in `bus_va`.
+    unsafe {
+        cfg_write16(bus_va, 0, dev, func, pcie_cap + 0x1A, 0x011F);
+        let sctl = cfg_read16(bus_va, 0, dev, func, pcie_cap + 0x18);
+        cfg_write16(
+            bus_va,
+            0,
+            dev,
+            func,
+            pcie_cap + 0x18,
+            sctl | (1 << 3) | (1 << 5) | (1 << 12),
+        );
+    }
+    true
+}
+
+/// Read and acknowledge PCIe Native Hot-Plug status from a Root Port's single 4 KiB ECAM page.
+/// Returns `(dllla, pds, lnksta, sltsta)` where `dllla` is `LnkSta.DLLLA` (bit 13) and `pds` is
+/// `SltSta.PDS` (bit 6).
+///
+/// # Safety
+/// `rp_cfg_va` must map the 4 KiB PCIe ECAM page of the Root Port (`dev=0, func=0` relative to
+/// `rp_cfg_va`), and `pcie_cap` must be its validated PCIe Capability offset.
+pub unsafe fn ack_pcie_hotplug_status(
+    rp_cfg_va: u64,
+    pcie_cap: u16,
+    vendor_id: u16,
+) -> (bool, bool, u16, u16) {
+    // SAFETY: `rp_cfg_va` maps the Root Port's 4 KiB PCIe ECAM page.
+    unsafe {
+        let lnksta = cfg_read16(rp_cfg_va, 0, 0, 0, pcie_cap + 0x12);
+        let sltsta = cfg_read16(rp_cfg_va, 0, 0, 0, pcie_cap + 0x1A);
+        cfg_write16(rp_cfg_va, 0, 0, 0, pcie_cap + 0x1A, 0x011F);
+        if vendor_id == PCI_VENDOR_INTEL {
+            cfg_write32(rp_cfg_va, 0, 0, 0, 0xDC, 1 << 30);
+        }
+        ((lnksta & (1 << 13)) != 0, (sltsta & (1 << 6)) != 0, lnksta, sltsta)
+    }
+}
+
+/// Bring up a Thunderbolt 3 / Alpine Ridge PCIe switch and its downstream xHCI controller
+/// beneath a Hot-Plug Root Port after wake from RTD3 D3cold.
+///
+/// Assigns `target_bar0` (`[target_bar0, target_bar0 + 1 MiB)`) to the xHCI endpoint so it
+/// matches the pre-minted MMIO capability, programs x86-64 MSI to `(dest_lapic_id, msi_vector)`,
+/// and closes unused sibling downstream bridge windows.
+///
+/// # Safety
+/// `rp_cfg_va` must map the 4 KiB ECAM page of the Root Port, and `sub_ecam_va` must map
+/// `ecam_bus_count` contiguous 1 MiB ECAM bus windows starting at `sec_bus` (`ecam_bus_count >= 4`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn bringup_tbt_xhci_under_root_port(
+    rp_cfg_va: u64,
+    rp_pcie_cap: u16,
+    sub_ecam_va: u64,
+    sec_bus: u8,
+    ecam_bus_count: u8,
+    target_bar0: u64,
+    dest_lapic_id: u32,
+    msi_vector: u8,
+    sleep_ms: impl Fn(u64),
+) -> Option<DiscoveredPciDev> {
+    if rp_cfg_va == 0 || sub_ecam_va == 0 || ecam_bus_count < 4 || target_bar0 == 0 {
+        return None;
+    }
+    let bus_va = |b: u8| -> u64 { sub_ecam_va + ((b - sec_bus) as u64) * 0x0010_0000 };
+    let max_bus = sec_bus.saturating_add(ecam_bus_count - 1);
+
+    // 1. Ensure Root Port is in D0 with bridge routing active and DLLLA asserted.
+    // SAFETY: `rp_cfg_va` maps the Root Port's 4 KiB ECAM config page.
+    unsafe {
+        let (woke, _, _, _, _) = wake_device_d0(rp_cfg_va, 0, 0);
+        let _ = enable_bridge_routing(rp_cfg_va, 0, 0);
+        if woke {
+            sleep_ms(20);
+        }
+    }
+    let mut link_up = false;
+    for _ in 0..20 {
+        // SAFETY: `rp_pcie_cap + 0x12` is LnkSta inside `rp_cfg_va`.
+        let lnk = unsafe { cfg_read16(rp_cfg_va, 0, 0, 0, rp_pcie_cap + 0x12) };
+        if (lnk & (1 << 13)) != 0 {
+            link_up = true;
+            break;
+        }
+        sleep_ms(25);
+    }
+    if !link_up {
+        return None;
+    }
+
+    // 2. Wake/unmask the upstream Thunderbolt switch (`03:00.0`) and scan downstream ports
+    // (`04:xx.0`) for the xHCI endpoint (`07:00.0`). Alpine Ridge firmware takes up to ~5-6 s
+    // on RTD3 D3cold cold wake and may transiently reset `03:00.0`'s Secondary Bus register
+    // while unmasking its downstream switch ports, so re-verify `03:00.0` routing on every pass.
+    let b_up = bus_va(sec_bus);
+    let bus_mid = sec_bus.saturating_add(1);
+    let b_mid = bus_va(bus_mid);
+    let win = Some((target_bar0, target_bar0 + 0x000F_FFFF));
+    let mut link_down_streak = 0u32;
+
+    for _pass in 0..80u32 {
+        // Alpine Ridge briefly bounces `LnkSta.DLLLA` (1 -> 0 -> 1) while resetting its switch
+        // during cold power-on; only abort if the link stays down for 1.5 s consecutively.
+        // SAFETY: `rp_pcie_cap + 0x12` is LnkSta inside `rp_cfg_va`.
+        if (unsafe { cfg_read16(rp_cfg_va, 0, 0, 0, rp_pcie_cap + 0x12) } & (1 << 13)) == 0 {
+            link_down_streak += 1;
+            if link_down_streak >= 15 {
+                return None;
+            }
+            sleep_ms(100);
+            continue;
+        }
+        link_down_streak = 0;
+
+        // SAFETY: `b_up` maps the 1 MiB ECAM window for `sec_bus`.
+        let id0 = unsafe { cfg_read32(b_up, 0, 0, 0, 0x00) };
+        let vid = (id0 & 0xFFFF) as u16;
+        if id0 == 0xFFFF_FFFF {
+            // SAFETY: `b_up` maps `sec_bus` ECAM.
+            if unsafe { tbt_pcie_os_up(b_up, &sleep_ms) }.is_none() {
+                sleep_ms(100);
+                continue;
+            }
+        } else if vid == 0xFFFF || vid == 0x0000 {
+            sleep_ms(100);
+            continue;
+        }
+
+        // Ensure `03:00.0` is in D0 and routes `bus_mid..=max_bus` and `[target_bar0, +1 MiB)`.
+        // SAFETY: `b_up` maps `sec_bus` ECAM where upstream switch `00.0` resides.
+        let reconfigured_up = unsafe {
+            let cur_sec = cfg_read8(b_up, 0, 0, 0, 0x19);
+            let cur_sub = cfg_read8(b_up, 0, 0, 0, 0x1A);
+            let cur_cmd = cfg_read16(b_up, 0, 0, 0, 0x04);
+            let cur_win = read_bridge_mem_window(b_up, 0, 0);
+            let need = cur_sec != bus_mid
+                || cur_sub < max_bus
+                || (cur_cmd & 0x0006) != 0x0006
+                || cur_win != win;
+            if need {
+                let _ = wake_device_d0(b_up, 0, 0);
+                program_bridge_buses(b_up, 0, 0, sec_bus, bus_mid, max_bus);
+                program_bridge_mem_window(b_up, 0, 0, win);
+            }
+            need
+        };
+        if reconfigured_up {
+            sleep_ms(20);
+        }
+
+        let mut mid_devs = [None; 32];
+        let mut mid_cnt = 0usize;
+        let mut dummy_b = [0u8; 32];
+        let mut dummy_bc = 0usize;
+        // SAFETY: `b_mid` maps the 1 MiB ECAM window for `bus_mid`.
+        unsafe {
+            scan_single_ecam_bus(
+                b_mid,
+                bus_mid,
+                &mut mid_devs,
+                &mut mid_cnt,
+                &mut dummy_b,
+                &mut dummy_bc,
+            );
+        }
+
+        let mut next_bus = sec_bus.saturating_add(2);
+        for br in mid_devs.iter().take(mid_cnt).flatten() {
+            if !br.is_bridge || next_bus > max_bus {
+                continue;
+            }
+            let cur_bus = next_bus;
+            next_bus = next_bus.saturating_add(1);
+            // SAFETY: `b_mid` maps `bus_mid` ECAM where downstream bridge `(br.dev, br.func)` resides.
+            let need_br_settle = unsafe {
+                let prev_sec = cfg_read8(b_mid, 0, br.dev, br.func, 0x19);
+                let _ = wake_device_d0(b_mid, br.dev, br.func);
+                program_bridge_buses(b_mid, br.dev, br.func, bus_mid, cur_bus, cur_bus);
+                program_bridge_mem_window(b_mid, br.dev, br.func, win);
+                prev_sec != cur_bus
+            };
+            if need_br_settle {
+                sleep_ms(15);
+            }
+
+            let b_cur = bus_va(cur_bus);
+            let mut ep_devs = [None; 16];
+            let mut ep_cnt = 0usize;
+            let mut ep_b = [0u8; 8];
+            let mut ep_bc = 0usize;
+            // SAFETY: `b_cur` maps the 1 MiB ECAM window for `cur_bus`.
+            unsafe {
+                scan_single_ecam_bus(
+                    b_cur,
+                    cur_bus,
+                    &mut ep_devs,
+                    &mut ep_cnt,
+                    &mut ep_b,
+                    &mut ep_bc,
+                );
+            }
+            let found_xhci = ep_devs.iter().take(ep_cnt).flatten().find(|d| {
+                !d.is_bridge
+                    && d.class_code == PCI_CLASS_SERIAL_BUS
+                    && d.subclass == PCI_SUBCLASS_USB
+                    && d.prog_if == PCI_PROGIF_XHCI
+            });
+            if let Some(mut xd) = found_xhci.copied() {
+                // SAFETY: `b_cur` maps `cur_bus` ECAM where the xHCI endpoint resides.
+                unsafe {
+                    let (woke, _, _, _, _) = wake_device_d0(b_cur, xd.dev, xd.func);
+                    if woke {
+                        sleep_ms(15);
+                    }
+                    // Force assignment of BAR0 to `target_bar0` matching the pre-minted MMIO capability.
+                    xd.bar_phys[0] = 0;
+                    let mut cursor = target_bar0;
+                    assign_endpoint_mmio_bars(b_cur, &mut xd, &mut cursor, target_bar0 + 0x000F_FFFF);
+                    let mut rel = xd;
+                    rel.bus = 0;
+                    let _ = enable_msi_x64(b_cur, &rel, dest_lapic_id, msi_vector);
+                }
+                if xd.bar_phys[0] == target_bar0 {
+                    return Some(xd);
+                }
+            }
+            // Close non-xHCI bridge window so only the xHCI bridge claims `[target_bar0, +1 MiB)`.
+            // SAFETY: `b_mid` maps `bus_mid` ECAM.
+            unsafe {
+                program_bridge_mem_window(b_mid, br.dev, br.func, None);
+            }
+        }
+        sleep_ms(100);
+    }
+    None
+}
+
 /// Scan a single 1 MiB mapped ECAM bus window (`bus_va` = `ecam_phys + (bus << 20)`).
 /// Appends discovered Type-0 endpoints and Type-1 PCI-to-PCI bridges into `out_devs`
 /// and records downstream bridge `secondary_bus` numbers into `out_bridges`.

@@ -142,11 +142,13 @@ impl HubPortStatus {
         ((self.status >> 5) & 0x0F) as u8
     }
 
-    /// True if a SuperSpeed hub port is in `U3` (3), `SS.Inactive` (6), or `Compliance` (10)
-    /// and needs a Warm Port Reset (`HUB_PORT_FEAT_BH_RESET`) to recover to `U0`.
+    /// True if a connected SuperSpeed hub port is in `U3` (3), `SS.Inactive` (6), or
+    /// `Compliance` (10) and needs a Warm Port Reset (`HUB_PORT_FEAT_BH_RESET`) to recover to `U0`.
+    /// Requires `PORT_STAT_CONNECTION = 1` so an unplugged port transitioning through `SS.Inactive`
+    /// disconnects instead of triggering warm resets on an empty port.
     #[inline]
     pub const fn ss_needs_warm_reset(&self) -> bool {
-        matches!(self.ss_link_state(), 3 | 6 | 10)
+        self.connected() && matches!(self.ss_link_state(), 3 | 6 | 10)
     }
 
     /// True if a SuperSpeed hub port is actively training (`Polling=7`, `Recovery=8`, `HotReset=9`).

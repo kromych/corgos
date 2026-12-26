@@ -185,6 +185,26 @@ pub struct VirtioExtraNicCfg {
     pub target_cpu: u32,
 }
 
+/// PCIe Native Hotplug Root Port descriptor for an external/Thunderbolt secondary xHCI
+/// controller (e.g. Intel Alpine Ridge behind PCH Root Port `00:1c.4`) that enters D3cold
+/// when empty and powers back on when a USB-C/Thunderbolt device is plugged in.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TbtHotplugCfg {
+    pub enabled: u32,
+    pub hp_irq_num: u32,
+    pub rp_vendor_id: u16,
+    pub rp_pcie_cap: u16,
+    pub rp_bdf: u16,
+    pub sec_bus: u8,
+    pub sub_bus: u8,
+    pub ecam_bus_count: u8,
+    pub _pad: [u8; 3],
+    pub xhci_lapic_id: u32,
+    pub mem_base: u64,
+    pub mem_limit: u64,
+}
+
 /// Read-only configuration page mapped at `SERVER_CFG_VA` for each driver/server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -212,6 +232,7 @@ pub struct ServerBootConfig {
     pub extra_virtio_nics: u32,
     pub _extra_pad: u32,
     pub extra_nics: [VirtioExtraNicCfg; 3],
+    pub tbt_hp: TbtHotplugCfg,
 }
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;

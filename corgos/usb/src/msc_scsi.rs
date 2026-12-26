@@ -214,6 +214,12 @@ impl SenseData {
             ascq: raw[13],
         })
     }
+
+    /// True for SCSI `NOT READY` (`0x02`) + `MEDIUM NOT PRESENT` (`ASC = 0x3A`), e.g. empty SD card slots.
+    #[inline]
+    pub const fn is_medium_not_present(&self) -> bool {
+        self.sense_key == 0x02 && self.asc == 0x3A
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,17 +517,31 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             return Err(last_err);
         }
 
-        // USB-to-NVMe bridges (e.g. Realtek RTL9210) can report NOT READY (sense 0x02) for
-        // 500-2500 ms while their internal PCIe NVMe controller finishes link training.
+        // USB-to-NVMe bridges (e.g. Realtek RTL9210) can report NOT READY (sense 0x02 / ASC 0x04)
+        // for 500-2500 ms while their internal PCIe NVMe controller finishes link training.
+        // Empty removable card readers (e.g. Norelsys NS1081) report NOT READY / MEDIUM NOT PRESENT
+        // (sense 0x02 / ASC 0x3A): exit promptly with `sector_count = 0` so enumeration does not stall.
         let (tur_cb, tur_len) = build_cdb_test_unit_ready();
+        let mut no_media_streak = 0u8;
         for _ in 0..30 {
             match self.execute_bot(tur_cb, tur_len, true, None, None) {
                 Ok(csw) if csw.status == CSW_STATUS_PASSED => break,
                 Ok(_) => {
-                    let _ = self.request_sense();
+                    if let Ok(sense) = self.request_sense() {
+                        if sense.is_medium_not_present() {
+                            no_media_streak += 1;
+                            if no_media_streak >= 2 {
+                                self.sector_count = 0;
+                                return Ok(());
+                            }
+                        } else {
+                            no_media_streak = 0;
+                        }
+                    }
                     self.transport.delay_ms(100);
                 }
                 Err(_) => {
+                    no_media_streak = 0;
                     let _ = self.transport.bot_reset();
                     self.transport.delay_ms(100);
                 }
