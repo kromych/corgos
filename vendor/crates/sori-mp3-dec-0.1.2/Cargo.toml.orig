@@ -1,0 +1,49 @@
+[package]
+name = "sori-mp3-dec"
+description = "Pure-Rust MP3 (MPEG-1/2/2.5 Layer III) decoder: ISO/IEC 11172-4 full-accuracy output, gapless, seeking, push and pull streaming. no_std, optional heap-free build, no dependencies, no unsafe."
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/sori-mp3-dec"
+readme = "README.md"
+keywords = ["mp3", "audio", "decoder", "no_std", "wasm"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std", "no-std::no-alloc", "wasm"]
+# What crates.io gets: the library and its docs. Tests, their digests, the benchmark and
+# size-probe tools stay in the source repository.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**/*.rs",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["alloc", "huffman-lut"]
+# Heap-using API (D-13, D-0318): `Decoder::push`, `decode_all`, the info API that returns
+# `Vec`s. Off: the crate does not link `alloc`; `Decoder` keeps every buffer inside itself
+# (fixed arrays) and takes input through `Decoder::push_some`. Same PCM, bit for bit.
+alloc = ["sori-mp3-core/alloc"]
+std = ["alloc", "sori-mp3-core/std"]
+# Huffman decoding with two-level lookup tables (D-14, D-0385): faster, about 14 KB of
+# `const` tables. Off: bit-by-bit trees (smaller flash). Same output, same errors.
+huffman-lut = ["sori-mp3-core/huffman-lut"]
+# Slow reference implementations (D-0006, D-0013): O(N²) IMDCT and 64×32 matrixing
+# synthesis, kept to check the fast ones. Off by default; the unit tests always build them.
+reference = ["sori-mp3-core/reference"]
+# Spectrum inspection hook `Decoder::on_spectrum` (design 07 §7, change proposal 5). Off by
+# default: no effect on size (D-0013) or output (D-0012).
+inspect = ["alloc"]
+
+[dependencies]
+sori-mp3-core = { version = "0.1.1", path = "../sori-mp3-core", default-features = false }
+
+[lints]
+workspace = true

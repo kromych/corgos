@@ -11,7 +11,7 @@
 10. Three x86_64 boots with a failed disk snapshot followed by a normal shutdown save.
 
 Known limitations:
-- Cargo runs offline by default. Set CORGOS_ONLINE=1 to allow downloads.
+- Cargo uses the checked-in lockfile and vendored sources offline.
 - Steps 5–10 require local LLDB and both QEMU binaries. The AMD check always uses local TCG.
 - `--amd-only` runs just the x86-64-v3 AMD guest. TCG filters unsupported features such as
   topoext, perfctr-core and XSAVES. This tests guest behavior with the advertised subset.
