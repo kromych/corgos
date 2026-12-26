@@ -4,10 +4,18 @@ NAME
     uname - print system and architecture information
 
 SYNOPSIS
-    uname [-a]
+    uname [-asnrvm]
 
 DESCRIPTION
-    Displays the operating system name, release, CPU architecture (x86-64-v3, x86-64-v2, or ARMv8.4-A), and online CPU count.
+    With no options, prints the system name, release, Git revision, CPU architecture and online CPU count.
+
+OPTIONS
+    -a
+        Show system name, hostname, release, Git revision and architecture
+    -s, -n
+        Select the system name or hostname
+    -r, -v, -m
+        Select the release, Git revision or architecture
 
 SEE ALSO
     fetch(1), uptime(1), hostname(1)

@@ -7,11 +7,11 @@ SYNOPSIS
     sh [--no-rc] [--pty] [--tty1] [--vt N] [-l] [-t SEC] [-c cmd]
 
 DESCRIPTION
-    Reads UTF-8 commands from the active TTY, SSH PTY, or a script string. Supports Tab autocomplete for builtins, /bin commands, and paths, pipelines, redirection (<, >, >>), background execution (&), job control (jobs, fg, bg, Ctrl+Z), command history, and builtins (cd, pwd, clear, history, umask, screensaver, sync, wait, exit).
+    Reads UTF-8 commands from the active TTY, SSH PTY, or a script string. Supports Tab autocomplete for builtins, /bin commands, and paths, pipelines, redirection (<, >, >>), foreground conditionals (&&, ||), background execution (&), job control (jobs, fg, bg, Ctrl+Z), command history, and builtins (cd, pwd, clear, history, umask, screensaver, sync, wait, exit).
 
 OPTIONS
     -c cmd
-        Execute command string and exit
+        Execute the command list and return the last executed pipeline status
     --no-rc
         Skip executing /etc/rc.sh on startup
     --pty

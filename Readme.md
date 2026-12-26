@@ -62,6 +62,8 @@ CorgOS provides nine UTF-8 virtual text consoles switched with `Alt+1` through `
 
 Interactive consoles prompt for a login and password by default. On a fresh image, sign in as `root` with password `corgos` and change it with `passwd`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
 
+The console banner identifies the architecture, hostname, release, Git revision and terminal before each login. Run `uname -a` for the same build information from a shell. `uname -r` prints the release and `uname -v` prints the revision. The kernel records both in `dmesg` and the shutdown record. A previous build without these fields appears as `unknown`.
+
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `Alt+1` .. `Alt+9` | Console | Switch active virtual terminal (`tty1` through `tty9`) |
@@ -83,7 +85,7 @@ Interactive consoles prompt for a login and password by default. On a fresh imag
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Desktop | Copy, cut, or paste text and files via Wayland clipboard |
 | `Ctrl+Q` | Desktop | Exit desktop back to virtual console |
 
-The interactive UTF-8 shell `/bin/sh` supports Tab autocompletion, command pipelines (`|`), redirection (`<`, `>`, `>>`), sequencing (`;`), background jobs (`&`), job control (`jobs`, `fg`, `bg`, `Ctrl+Z`, `Ctrl+C`), command history (`history`, `Up`, `Down`, `!!`, `!<n>`), and startup execution of `/etc/rc.sh`. Manual pages for all included tools are installed under `/usr/share/man` and viewed with `man`.
+The interactive UTF-8 shell `/bin/sh` supports Tab autocompletion, command pipelines (`|`), redirection (`<`, `>`, `>>`), sequencing (`;`), conditional execution (`&&` and `||`), background jobs (`&`), job control (`jobs`, `fg`, `bg`, `Ctrl+Z`, `Ctrl+C`), command history (`history`, `Up`, `Down`, `!!`, `!<n>`), and startup execution of `/etc/rc.sh`. Manual pages for all included tools are installed under `/usr/share/man` and viewed with `man`.
 
 ```sh
 man ls
@@ -156,7 +158,8 @@ Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
 Use these commands as host root on a running system.
 
 ```sh
-dmesg | grep previous     # Reboot reason, previous uptime and last counters
+dmesg | grep previous     # Previous build, reboot reason, uptime and last counters
+dmesg --logins            # Successful and failed logins since boot
 e2fsck                    # Review the startup filesystem and permission checks
 free -v                   # Memory use by allocation class
 cat /proc/stacks          # Snapshot each processor now
@@ -167,6 +170,8 @@ iostat                    # Block I/O counters
 `/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
+
+Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
 A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 
@@ -185,7 +190,9 @@ e2fsck --root /tmp/os.img # Include the CorgOS root permission checks
 
 The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result. The startup budget is 16,384 metadata reads and three seconds, checked between batches of reads. A blocked device request can exceed that time.
 
-Startup continues after the check. CorgOS does not repair the filesystem or replay a journal. If it reports structural errors, stop writes and check a backup of the unmounted volume from Linux before attempting repairs.
+Startup continues after the check. If the checker finds structural damage or cannot read metadata, the root stays read-only until remount. Look for `ro` in `/proc/mounts` and the reason in `/proc/e2fsck`. Permission findings, warnings and an expired scan budget alone leave the root writable. CorgOS does not repair the filesystem or replay a journal. Check a backup of the unmounted volume from Linux before attempting repairs.
+
+Before reporting an orderly shutdown, CorgOS flushes user data, writes the shutdown summary and flushes again. If the first flush fails, the disk keeps its earlier checkpoint. A failed flush is reported as `shutdown_sync_failed` in the UEFI fallback when available. A reset during a write can still leave an ext2 volume inconsistent.
 
 CorgOS also mounts FAT32 volumes (read/write with LFN support), ISO 9660 images and discs with Rock Ridge extensions, and read-only NTFS, HFS+, APFS, and OS/2 HPFS volumes.
 
@@ -251,7 +258,7 @@ python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
 
-Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a cache flush after a write. With a missing GUID it checks that the whole disk stays unchanged.
+Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. With a missing GUID it checks that the whole disk stays unchanged.
 
 ```sh
 python3 tools/test_live_install.py
@@ -286,7 +293,7 @@ Project source and configuration files stay at or below 200,000 bytes and functi
 
 ### Bare-Metal Verification
 
-For a dual-boot test, keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
+Follow the [dual-boot update and recovery procedure](docs/bare_metal_update.md). Keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
 
 As host root on an idle system with a writable test root, check that `/stress_io` is unused before running `stresstest`. The file I/O phase creates and removes files there. Compare the frame and DMA page counts and memory accounting deltas before and after the run.
 

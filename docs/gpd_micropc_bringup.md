@@ -1,5 +1,7 @@
 # GPD MicroPC Bare-Metal Bringup Notes
 
+For current deployments, follow the [dual-boot update and recovery procedure](bare_metal_update.md). Measurements below describe the revisions tested at the time.
+
 This document records the bare-metal bringup of CorgOS (`x86-64-v2`) on a GPD MicroPC, including hardware discovery, dual-boot recovery via ACPI `WDAT`, partition isolation, optional storage and network drivers (SATA AHCI, Realtek RTL8168 GbE, Intel Wireless-AC 7265 Wi-Fi), firmware quirks encountered during bringup, and live verification results.
 
 ## 1. Hardware Profile

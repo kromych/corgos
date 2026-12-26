@@ -1,5 +1,7 @@
 # Dell XPS 13 9370 (`krom-9370`) Bare-Metal Bringup Notes
 
+For current deployments, follow the [dual-boot update and recovery procedure](bare_metal_update.md). Measurements below describe the revisions tested at the time.
+
 ## Target Hardware Summary
 
 - **Platform**: Dell XPS 13 9370 (`192.168.1.32` in Fedora, Dell BIOS 1.21.0, AMI Aptio V EFI v2.4, Secure Boot disabled).

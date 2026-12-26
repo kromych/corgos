@@ -7,7 +7,7 @@ SYNOPSIS
     sshd [-p port] [--daemon] [--once] [-v]
 
 DESCRIPTION
-    Root-only (mode 0700) SSH-2 server daemon. Binding the listening socket prevents duplicate instances on the same port. The PID file /var/run/sshd.pid (or /var/run/sshd-PORT.pid for other ports) is advisory. The daemon generates a persistent 0600 ECDSA P-256 host key at /etc/ssh/ssh_host_ecdsa_key, authenticates users via /etc/shadow or StrictModes authorized_keys, drops privileges, and allocates SSH PTYs.
+    Root-only (mode 0700) SSH-2 server daemon. Binding the listening socket prevents duplicate instances on the same port. The PID file /var/run/sshd.pid (or /var/run/sshd-PORT.pid for other ports) is advisory. Before listening, verifies the persistent 0600 ECDSA P-256 key at /etc/ssh/ssh_host_ecdsa_key and its public half. Generates a new identity only when both files are absent. An unreadable private key or mismatched pair stops startup. Authenticates via /etc/shadow or StrictModes authorized_keys, logs authentication results for dmesg --logins, drops privileges, and allocates SSH PTYs.
 
 OPTIONS
     -p, --port port
