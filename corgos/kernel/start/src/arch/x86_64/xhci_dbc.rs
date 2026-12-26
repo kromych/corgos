@@ -149,7 +149,7 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
                 };
 
                 let dma_pages = DMA_BYTES / 4096;
-                let arena_pa = phys::alloc_contiguous_zeroed(dma_pages)?;
+                let arena_pa = phys::alloc_contiguous_zeroed_tagged(dma_pages, phys::PageTag::KernelOther)?;
                 let arena_va = phys_to_hhdm(arena_pa) as usize;
                 // SAFETY: `arena_pa`/`arena_va` is a freshly allocated, zeroed, 4 KiB-aligned `DMA_BYTES`
                 // contiguous allocation owned exclusively by `DbcState` in `XHCI_DBC`.

@@ -102,7 +102,7 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
         let Ok(stack_top) = virt::map_guarded_stack_slot(AP_STACK_SLOT_BASE + cpu_id, AP_STACK_PAGES) else {
             break;
         };
-        let Some(param_phys) = phys::alloc_page_zeroed() else {
+        let Some(param_phys) = phys::alloc_page_zeroed_tagged(phys::PageTag::KernelOther) else {
             break;
         };
         let cpu_slot = init_cpu_slot(cpu_id, mpidr);

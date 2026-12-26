@@ -61,6 +61,7 @@ pub const SYS_CONSOLE_LOG: u64 = 72;
 pub const SYS_ASPACE_WATCH: u64 = 73;
 pub const SYS_CRASH_LOG: u64 = 74;
 pub const SYS_ASPACE_INSPECT: u64 = 75;
+pub const SYS_MEM_STATS: u64 = 76;
 
 pub const INSPECT_OP_FAULT_REGS: u64 = 0;
 pub const INSPECT_OP_VM_REGIONS: u64 = 1;
@@ -152,4 +153,62 @@ pub struct SysInfo {
     pub fb_height: u32,
     pub fb_stride: u32,
     pub fb_pixel_format: u32,
+}
+
+/// Detailed physical memory accounting and reclamation counters filled by `SYS_MEM_STATS`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelMemStats {
+    /// Total physical RAM reported by UEFI (includes UEFI Boot Services, Loader, and Kernel image).
+    pub phys_total_bytes: u64,
+    /// Usable physical RAM managed by the kernel page allocator at boot (`boot_usable_pages * 4096`).
+    pub usable_ram_bytes: u64,
+    /// Non-managed boot and firmware RAM (`phys_total_bytes - usable_ram_bytes`).
+    pub boot_reserved_bytes: u64,
+    /// Exact currently free RAM (`(bitmap_free_pages + magazine_free_pages) * 4096`).
+    pub free_ram_bytes: u64,
+    /// Decompressed initrd size in bytes (backed by `other_kernel_pages` when decompressed at boot).
+    pub initrd_bytes: u64,
+    /// Total 4 KiB pages originally available in `DefaultPageBitmap` at kernel entry.
+    pub boot_usable_pages: u64,
+    /// Current free 4 KiB pages in `DefaultPageBitmap`.
+    pub bitmap_free_pages: u64,
+    /// Current free 4 KiB pages cached across all CPUs' local magazines.
+    pub magazine_free_pages: u64,
+    /// Current live allocated 4 KiB pages (`alloc_pages_total - freed_pages_total`).
+    pub live_allocated_pages: u64,
+    /// Cumulative 4 KiB pages allocated since boot.
+    pub alloc_pages_total: u64,
+    /// Cumulative 4 KiB pages freed since boot.
+    pub freed_pages_total: u64,
+    /// Cumulative single and contiguous allocation calls.
+    pub alloc_calls: u64,
+    /// Cumulative single and contiguous free calls.
+    pub free_calls: u64,
+    /// Live 4 KiB pages backing `CapKind::Frame` allocations.
+    pub frame_cap_pages: u64,
+    /// Live 4 KiB pages backing `CapKind::DmaFrame` allocations.
+    pub dma_cap_pages: u64,
+    /// Live 4 KiB pages backing private and CoW user anonymous mappings.
+    pub user_anon_pages: u64,
+    /// Live 4 KiB pages backing kernel and user page tables.
+    pub page_table_pages: u64,
+    /// Live 4 KiB pages backing `KernelHeap` slabs and large kernel allocations.
+    pub kernel_heap_pages: u64,
+    /// Live 4 KiB pages backing guarded kernel, fault, and AP stacks.
+    pub kernel_stack_pages: u64,
+    /// Live 4 KiB pages backing other kernel allocations (decompressed initrd, zero page, DbC).
+    pub other_kernel_pages: u64,
+    /// Current number of shared-page entries (`refcount >= 2`) in `COW_REFS`.
+    pub cow_ref_entries: u64,
+    /// Current number of tracked `Frame` / `DmaFrame` physical intervals.
+    pub managed_frame_runs: u64,
+    /// Current number of live `ProcessAspace` instances.
+    pub active_aspaces: u64,
+    /// Current number of live `Thread` instances.
+    pub active_threads: u64,
+    /// Signed conservation delta: `boot_usable_pages - (bitmap_free + magazine_free + live_allocated)`.
+    pub conservation_delta_pages: i64,
+    /// Signed category delta: `live_allocated - sum(all 7 category page counts)`.
+    pub category_delta_pages: i64,
 }

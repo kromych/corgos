@@ -4,7 +4,7 @@
 //! into 32..=4096-byte size classes stay on freelists and are not returned to the physical
 //! frame allocator. Allocations larger than 4096 bytes fall back to contiguous physical pages.
 
-use crate::mm::phys;
+use crate::mm::phys::{self, PageTag};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use corgos_abi::vm::{phys_to_hhdm, PAGE_SIZE};
@@ -36,7 +36,7 @@ impl SlabAllocator {
     }
 
     fn refill(&mut self, class_idx: usize) -> bool {
-        let Some(pa) = phys::alloc_page() else {
+        let Some(pa) = phys::alloc_page_tagged(PageTag::KernelHeap) else {
             return false;
         };
         let va = phys_to_hhdm(pa) as usize;
@@ -57,7 +57,7 @@ impl SlabAllocator {
     fn alloc(&mut self, size: usize) -> *mut u8 {
         let Some(idx) = Self::class_for(size) else {
             let pages = size.div_ceil(PAGE_SIZE);
-            return phys::alloc_contiguous_zeroed(pages)
+            return phys::alloc_contiguous_zeroed_tagged(pages, PageTag::KernelHeap)
                 .map_or(null_mut(), |pa| phys_to_hhdm(pa) as *mut u8);
         };
         if self.heads[idx].is_null() && !self.refill(idx) {
@@ -75,7 +75,7 @@ impl SlabAllocator {
         let Some(idx) = Self::class_for(size) else {
             let pages = size.div_ceil(PAGE_SIZE);
             let pa = corgos_abi::vm::hhdm_to_phys(ptr as u64);
-            phys::free_contiguous(pa, pages);
+            phys::free_contiguous_tagged(pa, pages, PageTag::KernelHeap);
             return;
         };
         let node = ptr as *mut FreeNode;

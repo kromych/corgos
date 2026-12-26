@@ -163,12 +163,25 @@ pub fn dec_aspace_external_ref(aspace_id: u64) {
     }
 }
 
+/// Return `(active_aspaces, active_threads)` from the atomic slot-reservation bitmaps.
+pub fn live_object_counts() -> (u64, u64) {
+    let aspaces: u64 = ASPACE_RESERVED
+        .iter()
+        .map(|w| w.load(Ordering::Acquire).count_ones() as u64)
+        .sum();
+    let threads: u64 = TID_RESERVED
+        .iter()
+        .map(|w| w.load(Ordering::Acquire).count_ones() as u64)
+        .sum();
+    (aspaces, threads)
+}
+
 /// Helper: update kernel object reference counts whenever a capability is inserted into or
-/// removed from `owner_aspace_id` (`AddressSpace` external refs and `Frame` page refs).
+/// removed from `owner_aspace_id` (`AddressSpace` external refs and `Frame`/`DmaFrame` page refs).
 pub fn on_cap_inserted(owner_aspace_id: u64, entry: &CapEntry) {
     if entry.kind == CapKind::AddressSpace && entry.object_id != owner_aspace_id {
         inc_aspace_external_ref(entry.object_id);
-    } else if entry.kind == CapKind::Frame {
+    } else if matches!(entry.kind, CapKind::Frame | CapKind::DmaFrame) {
         let pages = (entry.extra as usize) / corgos_abi::vm::PAGE_SIZE;
         crate::mm::phys::cow_share_inc_range(entry.object_id, pages);
     }
@@ -177,7 +190,7 @@ pub fn on_cap_inserted(owner_aspace_id: u64, entry: &CapEntry) {
 pub fn on_cap_removed(owner_aspace_id: u64, entry: &CapEntry) {
     if entry.kind == CapKind::AddressSpace && entry.object_id != owner_aspace_id {
         dec_aspace_external_ref(entry.object_id);
-    } else if entry.kind == CapKind::Frame {
+    } else if matches!(entry.kind, CapKind::Frame | CapKind::DmaFrame) {
         let pages = (entry.extra as usize) / corgos_abi::vm::PAGE_SIZE;
         crate::mm::phys::release_owned_range(entry.object_id, pages);
     } else if entry.kind == CapKind::Reply {
@@ -232,10 +245,10 @@ pub fn clone_aspace_for_fork(src_id: u64, initial_external_refs: u32) -> Result<
         let mut ext_refs: Vec<u64> = Vec::new();
         let mut frame_refs: Vec<(u64, usize)> = Vec::new();
         let cs = pa.cspace.read().clone_for_fork(|slot, e| {
-            // CAP_SELF_ASPACE is immediately replaced with the child's own id; track other AddressSpace and Frame caps.
+            // CAP_SELF_ASPACE is immediately replaced with the child's own id; track other AddressSpace, Frame, and DmaFrame caps.
             if slot != CAP_SELF_ASPACE as usize && e.kind == CapKind::AddressSpace {
                 ext_refs.push(e.object_id);
-            } else if e.kind == CapKind::Frame {
+            } else if matches!(e.kind, CapKind::Frame | CapKind::DmaFrame) {
                 frame_refs.push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
             }
         });
@@ -556,7 +569,7 @@ pub fn reap_dead_resources() {
             dead_pa.cspace.write().drain_all(|e| {
                 if e.kind == CapKind::AddressSpace && e.object_id != dead_id {
                     ext_to_dec.push(e.object_id);
-                } else if e.kind == CapKind::Frame {
+                } else if matches!(e.kind, CapKind::Frame | CapKind::DmaFrame) {
                     frames_to_release
                         .push((e.object_id, (e.extra as usize) / corgos_abi::vm::PAGE_SIZE));
                 } else if e.kind == CapKind::Reply {

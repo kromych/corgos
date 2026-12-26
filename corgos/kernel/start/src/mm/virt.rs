@@ -15,7 +15,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use crate::mm::phys;
+use crate::mm::phys::{self, PageTag};
 #[cfg(target_arch = "x86_64")]
 use crate::mm::pt_protect::recursive_entry_for_mode;
 use crate::mm::pt_protect::{
@@ -365,13 +365,13 @@ pub fn set_temp_identity_2m(phys_2m_aligned: u64, enable: bool) {
             guard.target_l0_mut()[l4] = 0;
         } else {
             if !pte::is_valid(guard.target_l0_mut()[l4]) {
-                let pdpt = phys::alloc_page().expect("alloc temp id pdpt");
+                let pdpt = phys::alloc_page_tagged(PageTag::PageTable).expect("alloc temp id pdpt");
                 guard.zero_new_pt_frame(pdpt);
                 guard.target_l0_mut()[l4] = pte::branch_entry(pdpt, false);
                 flush_local_va(foreign_l1_va(l4));
             }
             if !pte::is_valid(guard.target_l1_mut(l4)[l3]) {
-                let pd = phys::alloc_page().expect("alloc temp id pd");
+                let pd = phys::alloc_page_tagged(PageTag::PageTable).expect("alloc temp id pd");
                 guard.zero_new_pt_frame(pd);
                 guard.target_l1_mut(l4)[l3] = pte::branch_entry(pd, false);
                 flush_local_va(foreign_l2_va(l4, l3));
@@ -389,8 +389,8 @@ pub fn set_temp_identity_2m(phys_2m_aligned: u64, enable: bool) {
 /// identity-mapped across the ARM64 AP `SCTLR_EL1.M` enable transition via recursive mapping.
 #[cfg(target_arch = "aarch64")]
 pub fn build_ap_identity_ttbr0(_kernel_phys: u64) -> Option<u64> {
-    let l0 = phys::alloc_page()?;
-    let l1 = phys::alloc_page()?;
+    let l0 = phys::alloc_page_tagged(PageTag::PageTable)?;
+    let l1 = phys::alloc_page_tagged(PageTag::PageTable)?;
 
     let mut guard = PtWriteGuard::for_target(l0);
     guard.zero_new_pt_frame(l0);
@@ -416,7 +416,7 @@ pub fn init_guarded_kstack_root() {
         for base in [KERNEL_HEAP_BASE, KERNEL_KSTACK_BASE, corgos_abi::vm::KERNEL_FB_WC_BASE] {
             let [i0, _, _, _] = page_indices_4level(base);
             if !pte::is_valid(guard.self_l0_mut()[i0]) {
-                let child = phys::alloc_page().expect("alloc upper-half L1 table");
+                let child = phys::alloc_page_tagged(PageTag::PageTable).expect("alloc upper-half L1 table");
                 guard.zero_new_pt_frame(child);
                 guard.self_l0_mut()[i0] = pte::branch_entry(child, false);
                 flush_local_va(recursive_l1_va(i0));
@@ -440,7 +440,7 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
         let mut guard = PtWriteGuard::kernel();
         (|| {
             if !pte::is_valid(guard.self_l0_mut()[i0]) {
-                let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+                let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
                 guard.zero_new_pt_frame(child);
                 let ent = pte::branch_entry(child, false);
                 guard.self_l0_mut()[i0] = ent;
@@ -448,13 +448,13 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
                 new_l0_entry = Some(ent);
             }
             if !pte::is_valid(guard.self_l1_mut(i0)[i1]) {
-                let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+                let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
                 guard.zero_new_pt_frame(child);
                 guard.self_l1_mut(i0)[i1] = pte::branch_entry(child, false);
                 flush_local_va(recursive_l2_va(i0, i1));
             }
             if !pte::is_valid(guard.self_l2_mut(i0, i1)[i2]) {
-                let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+                let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
                 guard.zero_new_pt_frame(child);
                 guard.self_l2_mut(i0, i1)[i2] = pte::branch_entry(child, false);
                 flush_local_va(recursive_l3_va(i0, i1, i2));
@@ -499,7 +499,7 @@ pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
                 break;
             }
             if !pte::is_valid(guard.self_l1_mut(i0)[i1]) {
-                let Some(child) = phys::alloc_page() else {
+                let Some(child) = phys::alloc_page_tagged(PageTag::PageTable) else {
                     mapped_ok = false;
                     break;
                 };
@@ -508,7 +508,7 @@ pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
                 flush_local_va(recursive_l2_va(i0, i1));
             }
             if !pte::is_valid(guard.self_l2_mut(i0, i1)[i2]) {
-                let Some(child) = phys::alloc_page() else {
+                let Some(child) = phys::alloc_page_tagged(PageTag::PageTable) else {
                     mapped_ok = false;
                     break;
                 };
@@ -764,14 +764,21 @@ pub fn map_guarded_stack_slot(slot: u32, pages: usize) -> Result<u64, SysError> 
     let _ = unmap_kernel_page(stack_top, false);
 
     for p in 0..pages {
-        let pa = phys::alloc_page_zeroed().ok_or(SysError::OutOfMemory)?;
+        let Some(pa) = phys::alloc_page_zeroed_tagged(PageTag::KernelStack) else {
+            unmap_guarded_stack_slot(slot, p);
+            return Err(SysError::OutOfMemory);
+        };
         let va = stack_base + (p * PAGE_SIZE) as u64;
-        map_kernel_page(va, pa, VmPerms::READ | VmPerms::WRITE)?;
+        if let Err(e) = map_kernel_page(va, pa, VmPerms::READ | VmPerms::WRITE) {
+            phys::free_page_tagged(pa, PageTag::KernelStack);
+            unmap_guarded_stack_slot(slot, p);
+            return Err(e);
+        }
     }
     Ok(stack_top)
 }
 
-/// Unmap and return all physical pages of a guarded stack slot to `phys::free_page`.
+/// Unmap and return all physical pages of a guarded stack slot to the physical allocator.
 /// Call `shootdown_kernel_tlb_all()` once after unmapping a batch of dead stacks.
 pub fn unmap_guarded_stack_slot(slot: u32, pages: usize) {
     let Some(slot_offset) = (slot as u64).checked_mul(KERNEL_KSTACK_STRIDE) else {
@@ -781,7 +788,7 @@ pub fn unmap_guarded_stack_slot(slot: u32, pages: usize) {
     for p in 0..pages {
         let va = stack_base + (p * PAGE_SIZE) as u64;
         if let Some(pa) = unmap_kernel_page(va, false) {
-            phys::free_page(pa);
+            phys::free_page_tagged(pa, PageTag::KernelStack);
         }
     }
 }
@@ -813,7 +820,7 @@ pub enum CowFaultResult {
 impl AddressSpace {
     pub fn create() -> Result<Self, SysError> {
         let asid = alloc_asid()?;
-        let Some(root_phys) = phys::alloc_page() else {
+        let Some(root_phys) = phys::alloc_page_tagged(PageTag::PageTable) else {
             free_asid(asid);
             return Err(SysError::OutOfMemory);
         };
@@ -866,6 +873,9 @@ impl AddressSpace {
         page_count: u64,
         perms: VmPerms,
     ) -> Result<(), SysError> {
+        if perms.contains(VmPerms::DEVICE) {
+            return Err(SysError::WxViolation);
+        }
         self.map_user_range_internal(va_base, pa_base, page_count, perms, true)
     }
 
@@ -965,19 +975,19 @@ impl AddressSpace {
     ) -> Result<(Option<u64>, bool), SysError> {
         let [i0, i1, i2, i3] = page_indices_4level(va);
         if !pte::is_valid(guard.target_l0_mut()[i0]) {
-            let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+            let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
             guard.zero_new_pt_frame(child);
             guard.target_l0_mut()[i0] = pte::branch_entry(child, true);
             flush_local_va(foreign_l1_va(i0));
         }
         if !pte::is_valid(guard.target_l1_mut(i0)[i1]) {
-            let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+            let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
             guard.zero_new_pt_frame(child);
             guard.target_l1_mut(i0)[i1] = pte::branch_entry(child, true);
             flush_local_va(foreign_l2_va(i0, i1));
         }
         if !pte::is_valid(guard.target_l2_mut(i0, i1)[i2]) {
-            let child = phys::alloc_page().ok_or(SysError::OutOfMemory)?;
+            let child = phys::alloc_page_tagged(PageTag::PageTable).ok_or(SysError::OutOfMemory)?;
             guard.zero_new_pt_frame(child);
             guard.target_l2_mut(i0, i1)[i2] = pte::branch_entry(child, true);
             flush_local_va(foreign_l3_va(i0, i1, i2));
@@ -985,10 +995,10 @@ impl AddressSpace {
         let l3 = guard.target_l3_mut(i0, i1, i2);
         let old = l3[i3];
         let was_valid = pte::is_valid(old);
-        let displaced = if was_valid
-            && pte::is_owned_exclusive(old)
-            && !pte::decode_perms(old).contains(VmPerms::DEVICE)
-        {
+        // `OWNED_EXCLUSIVE` is exclusively set on refcounted RAM frames (`Frame`, `DmaFrame`,
+        // private/CoW user pages) and never on MMIO BARs; `DmaFrame` mappings may carry
+        // `WRITE_COMBINE` or `UNCACHED` cache bits and must still release on overwrite.
+        let displaced = if was_valid && pte::is_owned_exclusive(old) {
             Some(old & pte::ADDR_MASK)
         } else {
             None
@@ -1123,8 +1133,7 @@ impl AddressSpace {
                 if unmapped_vas.len() <= 16 {
                     unmapped_vas.push(va);
                 }
-                if pte::is_owned_exclusive(old) && !pte::decode_perms(old).contains(VmPerms::DEVICE)
-                {
+                if pte::is_owned_exclusive(old) {
                     to_release.push(old & pte::ADDR_MASK);
                 }
             }
@@ -1139,9 +1148,7 @@ impl AddressSpace {
                 self.shootdown_aspace_all();
             }
         }
-        for pa in to_release {
-            phys::release_owned_page(pa);
-        }
+        phys::release_owned_pages_batch(&to_release);
         Ok(())
     }
 
@@ -1315,7 +1322,7 @@ impl AddressSpace {
             return CowFaultResult::Resolved;
         }
 
-        let Some(new_pa) = phys::alloc_page() else {
+        let Some(new_pa) = phys::alloc_page_tagged(PageTag::UserAnon) else {
             return CowFaultResult::Oom;
         };
         if old_pa == zero_pa && zero_pa != 0 {
@@ -1610,7 +1617,7 @@ impl AddressSpace {
                             }
                             child_batch.push((va, src_pa, shared_perms, true, make_cow));
                         } else {
-                            let Some(dst_pa) = phys::alloc_page() else {
+                            let Some(dst_pa) = phys::alloc_page_tagged(PageTag::UserAnon) else {
                                 for &(_, r_pa, _, r_owned, _) in &child_batch {
                                     if r_owned {
                                         phys::release_owned_page(r_pa);
@@ -1708,22 +1715,21 @@ impl AddressSpace {
                         let rg = PtForeignReadGuard::acquire(self.root_phys);
                         l3_snap.copy_from_slice(rg.target_l3(i0, i1, i2));
                     }
+                    let mut owned_batch: Vec<u64> = Vec::new();
                     for i3 in 0..512 {
                         let e3 = l3_snap[i3];
-                        if pte::is_valid(e3)
-                            && pte::is_owned_exclusive(e3)
-                            && !pte::decode_perms(e3).contains(VmPerms::DEVICE)
-                        {
-                            phys::release_owned_page(e3 & pte::ADDR_MASK);
+                        if pte::is_valid(e3) && pte::is_owned_exclusive(e3) {
+                            owned_batch.push(e3 & pte::ADDR_MASK);
                         }
                     }
-                    phys::free_page(l2_snap[i2] & pte::ADDR_MASK);
+                    phys::release_owned_pages_batch(&owned_batch);
+                    phys::free_page_tagged(l2_snap[i2] & pte::ADDR_MASK, PageTag::PageTable);
                 }
-                phys::free_page(l1_snap[i1] & pte::ADDR_MASK);
+                phys::free_page_tagged(l1_snap[i1] & pte::ADDR_MASK, PageTag::PageTable);
             }
-            phys::free_page(l0_snap[i0] & pte::ADDR_MASK);
+            phys::free_page_tagged(l0_snap[i0] & pte::ADDR_MASK, PageTag::PageTable);
         }
-        phys::free_page(self.root_phys);
+        phys::free_page_tagged(self.root_phys, PageTag::PageTable);
         // Broadcast a TLB flush for `self.asid` across all CPUs before releasing the ASID.
         shootdown_kernel_tlb_all();
         free_asid(self.asid);

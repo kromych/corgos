@@ -259,6 +259,8 @@ pub struct CpuLocal {
     pub wake_bitmap: [AtomicU64; WAKE_BITMAP_WORDS],
     /// Monitored word for x86_64 bare-metal `MONITOR`/`MWAIT` deep C-state sleep.
     pub mwait_wake: AtomicU64,
+    /// Atomic mirror of `page_mag.count` for lock-free cross-CPU free-memory accounting.
+    pub page_mag_count: AtomicU64,
     pub page_mag: UnsafeCell<PageMagazine>,
     pub inbox: MpscInbox,
     pub perf: PerfCpuState,
@@ -300,6 +302,7 @@ impl CpuLocal {
             tlb_ack_seq: AtomicU64::new(0),
             wake_bitmap: [const { AtomicU64::new(0) }; WAKE_BITMAP_WORDS],
             mwait_wake: AtomicU64::new(0),
+            page_mag_count: AtomicU64::new(0),
             page_mag: UnsafeCell::new(PageMagazine::new()),
             inbox: MpscInbox::new(),
             perf: PerfCpuState::new(),
@@ -363,6 +366,16 @@ pub fn mark_cpu_online(cpu_id: u32) {
 
 pub fn online_cpus() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
+}
+
+/// Sum of free 4 KiB frames cached in all configured CPUs' local page magazines.
+pub fn total_magazine_pages() -> u64 {
+    let n = total_cpus().min(MAX_CPUS as u32) as usize;
+    let mut sum = 0u64;
+    for cpu in &CPUS[..n] {
+        sum = sum.saturating_add(cpu.page_mag_count.load(Ordering::Acquire));
+    }
+    sum
 }
 
 pub fn cpu_by_id(cpu_id: u32) -> &'static CpuLocal {

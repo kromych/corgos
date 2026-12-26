@@ -276,8 +276,8 @@ pub fn init_recursive_roots(master_root_phys: u64) {
     // At this BSP boot point, `MASTER_ROOT` is active with slot 510 RW.
     // Build each CPU's private RO and RW L0 tables through recursive slot 509.
     for cpu in 0..n_cpus {
-        let ro_phys = phys::alloc_page().expect("OOM alloc CPU_ROOT_RO");
-        let rw_phys = phys::alloc_page().expect("OOM alloc CPU_ROOT_RW");
+        let ro_phys = phys::alloc_page_tagged(phys::PageTag::PageTable).expect("OOM alloc CPU_ROOT_RO");
+        let rw_phys = phys::alloc_page_tagged(phys::PageTag::PageTable).expect("OOM alloc CPU_ROOT_RW");
 
         for (target_phys, is_rw) in [(rw_phys, true), (ro_phys, false)] {
             // SAFETY: Early single-CPU BSP boot on R/W `MASTER_ROOT`.

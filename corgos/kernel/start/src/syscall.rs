@@ -7,7 +7,7 @@ use crate::cap::CapEntry;
 use crate::console;
 use crate::ipc;
 use crate::irq;
-use crate::mm::phys;
+use crate::mm::phys::{self, PageTag};
 use crate::mm::virt::{copy_from_user, copy_to_user};
 use crate::perf;
 use crate::percpu::{current_cpu, current_cpu_id, online_cpus, total_cpus};
@@ -287,6 +287,7 @@ fn sys_cap_create(
 struct ContigFrameGuard {
     pa: u64,
     pages: usize,
+    tag: PageTag,
 }
 
 impl ContigFrameGuard {
@@ -300,7 +301,7 @@ impl ContigFrameGuard {
 impl Drop for ContigFrameGuard {
     fn drop(&mut self) {
         if self.pa != 0 {
-            phys::free_contiguous(self.pa, self.pages);
+            phys::free_contiguous_tagged(self.pa, self.pages, self.tag);
         }
     }
 }
@@ -309,9 +310,15 @@ fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64)
     if pages == 0 || pages > 8192 {
         return Err(SysError::InvalidArg);
     }
+    let tag = if is_dma {
+        PageTag::DmaCap
+    } else {
+        PageTag::FrameCap
+    };
     let frame_guard = ContigFrameGuard {
-        pa: phys::alloc_contiguous_zeroed(pages).ok_or(SysError::OutOfMemory)?,
+        pa: phys::alloc_contiguous_zeroed_tagged(pages, tag).ok_or(SysError::OutOfMemory)?,
         pages,
+        tag,
     };
     if out_phys_va != 0 {
         copy_struct_to_user(aspace_id, out_phys_va, &frame_guard.pa)?;
@@ -336,7 +343,8 @@ fn sys_frame_alloc(aspace_id: u64, pages: usize, is_dma: bool, out_phys_va: u64)
         parent_gen: 0,
     };
     let slot = sched::with_aspace(aspace_id, |p| p.cspace.write().alloc_slot(entry))?;
-    let _ = frame_guard.defuse();
+    let pa = frame_guard.defuse();
+    phys::register_managed_run(pa, pages, is_dma);
     Ok(slot as u64)
 }
 
@@ -416,7 +424,8 @@ fn sys_vm_map(
         return Err(SysError::InvalidArg);
     }
     let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(SysError::OutOfMemory)?;
-    let jid = if matches!(frame.kind, CapKind::Frame) {
+    let is_refcounted_frame = matches!(frame.kind, CapKind::Frame | CapKind::DmaFrame);
+    let jid = if is_refcounted_frame {
         sched::with_aspace(target_aspace.object_id, |pa| pa.jail_id.load(Ordering::Acquire))
     } else {
         0
@@ -424,7 +433,6 @@ fn sys_vm_map(
     if jid != 0 && !crate::jail::try_charge_mem(jid, bytes) {
         return Err(SysError::OutOfMemory);
     }
-    let is_refcounted_frame = matches!(frame.kind, CapKind::Frame);
     if is_refcounted_frame {
         phys::cow_share_inc_range(frame.object_id, count as usize);
     }
@@ -829,8 +837,8 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
         cpu_count: total_cpus(),
         online_cpus: online_cpus(),
         current_cpu: current_cpu_id(),
-        total_ram_bytes: phys::total_ram_bytes(),
-        free_ram_bytes: phys::free_bytes_approx(),
+        total_ram_bytes: phys::usable_ram_bytes(),
+        free_ram_bytes: phys::free_bytes_exact(),
         uptime_ns: crate::arch::monotonic_ns(),
         rsdp_phys: bi.rsdp_phys,
         initrd_phys: bi.initrd_phys,
@@ -852,6 +860,13 @@ fn sys_sysinfo(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
         fb_pixel_format: bi.fb_pixel_format,
     };
     copy_struct_to_user(aspace_id, out_va, &info).map(|()| 0)
+}
+
+fn sys_mem_stats(aspace_id: u64, out_va: u64) -> Result<u64, SysError> {
+    let bi = crate::boot_info_snapshot();
+    let (active_aspaces, active_threads) = sched::live_object_counts();
+    let stats = phys::mem_stats(bi.initrd_size, active_aspaces, active_threads);
+    copy_struct_to_user(aspace_id, out_va, &stats).map(|()| 0)
 }
 
 /// Atomically clone the calling AddressSpace and CSpace at the current syscall TrapFrame,
@@ -1443,6 +1458,7 @@ pub fn dispatch(
         SYS_ASPACE_WATCH => sys_aspace_watch(a0 as CapId, a1 as CapId, a2),
         SYS_CRASH_LOG => sys_crash_log(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
         SYS_ASPACE_INSPECT => sys_aspace_inspect(aspace_id, a0 as CapId, a1, a2, a3),
+        SYS_MEM_STATS => sys_mem_stats(aspace_id, a0),
         SYS_DEBUG_WRITE => {
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];

@@ -94,7 +94,8 @@ fn decompress_gzip_to_phys(gz: &[u8]) -> (u64, usize) {
     );
 
     let pages = align_up(expected_isize as u64, PAGE_SIZE as u64) as usize / PAGE_SIZE;
-    let out_pa = phys::alloc_contiguous_zeroed(pages).unwrap_or_else(|| {
+    let out_pa = phys::alloc_contiguous_zeroed_tagged(pages, phys::PageTag::KernelOther)
+        .unwrap_or_else(|| {
         panic!(
             "OOM allocating {pages} contiguous pages ({} KiB) for decompressed initrd",
             expected_isize / 1024
@@ -151,7 +152,7 @@ fn decompress_gzip_to_phys(gz: &[u8]) -> (u64, usize) {
 
 fn copy_raw_to_phys(raw: &[u8]) -> (u64, usize) {
     let pages = align_up(raw.len() as u64, PAGE_SIZE as u64) as usize / PAGE_SIZE;
-    let out_pa = phys::alloc_contiguous_zeroed(pages)
+    let out_pa = phys::alloc_contiguous_zeroed_tagged(pages, phys::PageTag::KernelOther)
         .expect("OOM allocating physical pages for raw embedded initrd");
     // SAFETY: `out_pa..out_pa + pages * PAGE_SIZE` is an exclusively owned contiguous RAM
     // allocation mapped RW via HHDM and `raw.len() <= pages * PAGE_SIZE`.
@@ -241,7 +242,8 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
 
         let mut va = seg_start;
         while va < seg_end {
-            let pa = phys::alloc_page_zeroed().expect("OOM loading /init");
+            let pa = phys::alloc_page_zeroed_tagged(phys::PageTag::UserAnon)
+                .expect("OOM loading /init");
             // SAFETY: `pa` is a freshly allocated exclusive 4 KiB RAM page mapped RW via HHDM.
             let page_dst =
                 unsafe { core::slice::from_raw_parts_mut(phys_to_hhdm(pa) as *mut u8, PAGE_SIZE) };
