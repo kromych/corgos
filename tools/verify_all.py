@@ -82,7 +82,7 @@ def main() -> int:
         action="store_true",
         help="Skip static checks, clippy, and host tests (run only live GDB and QEMU gates)",
     )
-    parser.add_argument("--amd-only", action="store_true", help="Only run 4-vCPU EPYC-Rome-v2 under local TCG")
+    parser.add_argument("--amd-only", action="store_true", help="Only run 4-vCPU EPYC-Rome-v2 with kernel LTO under local TCG")
     args = parser.parse_args()
 
     if not args.skip_static and not args.amd_only:
@@ -128,11 +128,11 @@ def main() -> int:
         "6a. AMD EPYC-Rome-v2 (TCG), SMP + R/O PT + POSIX + stress",
         [
             sys.executable, str(ROOT / "run.py"), "-a", "x86_64",
-            "--cpu-model", "EPYC-Rome-v2", "--smp", "4", "--debug-pt-protect",
+            "--cpu-model", "EPYC-Rome-v2", "--smp", "4", "--debug-pt-protect", "--kernel-lto",
             "--test", "--timeout", "120", "--disk-img", str(ROOT / "target" / "verify-disk-amd.img"),
         ],
         required_substrings=[
-            *smp_markers, "Boot CPU vendor: AuthenticAMD", "x86-64-v3 verified:",
+            *smp_markers, "Kernel link: fat LTO, one codegen unit", "Boot CPU vendor: AuthenticAMD", "x86-64-v3 verified:",
             "[smp] Online CPUs: 4/4", "MULTI-CPU STRESS PHASES PASSED (cpus=4/4",
         ],
         ok_codes={0, 15},
