@@ -13,8 +13,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::input::{
     InputEvent, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS, KEY_DELETE, KEY_DOWN,
-    KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_LEFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_UP,
-    MOUSE_BTN_LEFT,
+    KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_HOME, KEY_LEFT, KEY_PGDN, KEY_PGUP,
+    KEY_RIGHT, KEY_UP, MOUSE_BTN_LEFT,
 };
 
 use crate::blit::Rect;
@@ -30,6 +30,15 @@ pub const EXPLORER_SIDEBAR_W: i32 = 128;
 pub const EXPLORER_TOOLBAR_H: i32 = 30;
 pub const EXPLORER_ROW_H: i32 = 22;
 pub const EXPLORER_STATUS_H: i32 = 24;
+pub const SCROLLBAR_W: i32 = 14;
+pub const SCROLLBAR_BTN_H: i32 = 14;
+pub const RESIZE_BORDER: i32 = 6;
+pub const RESIZE_CORNER: i32 = 16;
+pub const RESIZE_LEFT: u8 = 1 << 0;
+pub const RESIZE_RIGHT: u8 = 1 << 1;
+pub const RESIZE_TOP: u8 = 1 << 2;
+pub const RESIZE_BOTTOM: u8 = 1 << 3;
+pub const TEXTPAD_MAX_BYTES: usize = 65_536;
 
 pub const PLACES: &[(&str, &str)] = &[
     ("Root /", "/"),
@@ -156,6 +165,95 @@ pub enum WindowKind {
     Terminal,
     SystemMonitor,
     BarkPlayer,
+}
+
+impl WindowKind {
+    /// Minimum `(width, height)` allowed when interactively resizing this window.
+    pub const fn min_size(self) -> (i32, i32) {
+        match self {
+            Self::FileExplorer => (360, 240),
+            Self::TextPad => (300, 200),
+            Self::Terminal => (300, 180),
+            Self::SystemMonitor => (260, 180),
+            Self::BarkPlayer => (340, 260),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    kind: WindowKind,
+    edges: u8,
+    start_px: i32,
+    start_py: i32,
+    start_rect: Rect,
+}
+
+/// Return the active resize edge bitmask (`RESIZE_*`) for pointer `(x, y)` on `rect`,
+/// excluding the titlebar close button `[X]`.
+pub fn hit_resize_edges(rect: Rect, x: i32, y: i32) -> u8 {
+    let outer = Rect::new(rect.x - 3, rect.y - 3, rect.w + 6, rect.h + 6);
+    if !outer.contains(x, y) {
+        return 0;
+    }
+    let close_rect = Rect::new(rect.x2() - 28, rect.y + 4, 22, 20);
+    if close_rect.contains(x, y) {
+        return 0;
+    }
+    // Bottom-right corner grip has a generous 16x16 grab area.
+    if x >= rect.x2() - RESIZE_CORNER && y >= rect.y2() - RESIZE_CORNER {
+        return RESIZE_RIGHT | RESIZE_BOTTOM;
+    }
+    if x <= rect.x + RESIZE_CORNER && y >= rect.y2() - RESIZE_CORNER {
+        return RESIZE_LEFT | RESIZE_BOTTOM;
+    }
+    let mut edges = 0u8;
+    if x <= rect.x + RESIZE_BORDER {
+        edges |= RESIZE_LEFT;
+    } else if x >= rect.x2() - RESIZE_BORDER {
+        edges |= RESIZE_RIGHT;
+    }
+    if y <= rect.y + 4 {
+        edges |= RESIZE_TOP;
+    } else if y >= rect.y2() - RESIZE_BORDER {
+        edges |= RESIZE_BOTTOM;
+    }
+    edges
+}
+
+/// Compute `(track_rect, up_btn, down_btn, thumb_rect)` for the Text Pad vertical scrollbar.
+pub fn textpad_scrollbar_geom(
+    win_rect: Rect,
+    total_lines: usize,
+    visible_lines: usize,
+    scroll_y: usize,
+) -> (Rect, Rect, Rect, Rect) {
+    let edit_y = win_rect.y + TITLE_BAR_H + 30;
+    let edit_y2 = win_rect.y2() - 24;
+    let h = (edit_y2 - edit_y).max(SCROLLBAR_BTN_H * 2 + 12);
+    let sx = win_rect.x2() - SCROLLBAR_W - 2;
+    let track = Rect::new(sx, edit_y, SCROLLBAR_W, h);
+    let up_btn = Rect::new(sx, edit_y, SCROLLBAR_W, SCROLLBAR_BTN_H);
+    let down_btn = Rect::new(sx, edit_y + h - SCROLLBAR_BTN_H, SCROLLBAR_W, SCROLLBAR_BTN_H);
+    let inner_y = edit_y + SCROLLBAR_BTN_H;
+    let inner_h = (h - SCROLLBAR_BTN_H * 2).max(12);
+    let total = total_lines.max(1);
+    let vis = visible_lines.max(1);
+    let max_scroll = total.saturating_sub(vis);
+    let thumb_h = if max_scroll == 0 {
+        inner_h
+    } else {
+        (((inner_h as u64) * (vis as u64)) / (total as u64))
+            .clamp(20, inner_h as u64) as i32
+    };
+    let travel = (inner_h - thumb_h).max(0);
+    let thumb_y = if max_scroll == 0 || travel == 0 {
+        inner_y
+    } else {
+        inner_y + (((travel as u64) * (scroll_y.min(max_scroll) as u64)) / (max_scroll as u64)) as i32
+    };
+    let thumb = Rect::new(sx + 2, thumb_y, SCROLLBAR_W - 4, thumb_h);
+    (track, up_btn, down_btn, thumb)
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +409,7 @@ impl ExplorerState {
 pub struct TextPadState {
     pub path: String,
     pub text: String,
+    pub scroll_y: usize,
     pub dirty: bool,
     pub status_msg: String,
 }
@@ -322,15 +421,28 @@ impl TextPadState {
             text: String::from(
                 "CorgOS Wayland Text Pad\n\nUse Ctrl+C to copy to the Wayland clipboard\nand Ctrl+V to paste across windows.\n",
             ),
+            scroll_y: 0,
             dirty: false,
             status_msg: String::from("Ready (Ctrl+C Copy, Ctrl+V Paste, Ctrl+S Save)"),
         }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.text.split('\n').count().max(1)
+    }
+
+    pub fn set_text(&mut self, path: String, text: String) {
+        self.path = path;
+        self.text = text;
+        self.scroll_y = 0;
+        self.dirty = false;
     }
 }
 
 pub struct TerminalState {
     pub cmd_input: String,
     pub output_lines: Vec<String>,
+    pub scroll_back: usize,
     pub status_msg: String,
 }
 
@@ -342,6 +454,7 @@ impl TerminalState {
                 String::from("CorgOS Program Runner - type a command or click a preset."),
                 String::from("Example: uname -a, lsusb, lspci, cat /proc/gfx, ip addr"),
             ],
+            scroll_back: 0,
             status_msg: String::from("Enter to run, Ctrl+C to copy output"),
         }
     }
@@ -349,12 +462,13 @@ impl TerminalState {
     pub fn set_output(&mut self, cmd: &str, out: &str) {
         self.output_lines.clear();
         self.output_lines.push(format!("$ {cmd}"));
-        for line in out.lines().take(60) {
+        for line in out.lines().take(200) {
             self.output_lines.push(String::from(line));
         }
         if self.output_lines.len() == 1 {
             self.output_lines.push(String::from("(no output)"));
         }
+        self.scroll_back = 0;
         self.status_msg = format!("Ran: {cmd}");
     }
 }
@@ -420,6 +534,8 @@ pub struct DesktopShell {
     pub pointer_y: i32,
     pub prev_buttons: u8,
     drag_win: Option<(WindowKind, i32, i32)>,
+    resize_win: Option<ResizeDrag>,
+    textpad_sb_drag: bool,
     pub dirty_rect: Rect,
     pub needs_redraw: bool,
 }
@@ -514,6 +630,8 @@ impl DesktopShell {
             pointer_y: h / 2,
             prev_buttons: 0,
             drag_win: None,
+            resize_win: None,
+            textpad_sb_drag: false,
             dirty_rect: Rect::new(0, 0, w, h),
             needs_redraw: true,
         }
@@ -584,6 +702,7 @@ impl DesktopShell {
             self.font_scale = clamped;
             self.terminal.status_msg = format!("Font scale: {clamped}x");
             self.textpad.status_msg = format!("Font scale: {clamped}x");
+            self.textpad_clamp_scroll();
             self.mark_window_dirty(WindowKind::Terminal);
             self.mark_window_dirty(WindowKind::TextPad);
         }
@@ -640,7 +759,85 @@ impl DesktopShell {
         self.pointer_x = self.pointer_x.clamp(0, w - 1);
         self.pointer_y = self.pointer_y.clamp(0, h - 1);
         self.drag_win = None;
+        self.resize_win = None;
+        self.textpad_sb_drag = false;
+        self.textpad_clamp_scroll();
         self.mark_full_dirty();
+    }
+
+    pub fn textpad_visible_lines(&self) -> usize {
+        let h = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .map_or(360, |w| w.rect.h);
+        let fs = self.font_scale.clamp(1, 4) as i32;
+        let line_h = 16 * fs + 2;
+        let usable = (h - TITLE_BAR_H - 30 - 24).max(line_h);
+        (usable / line_h).max(1) as usize
+    }
+
+    pub fn textpad_max_scroll(&self) -> usize {
+        self.textpad
+            .line_count()
+            .saturating_sub(self.textpad_visible_lines())
+    }
+
+    pub fn textpad_clamp_scroll(&mut self) {
+        let max_s = self.textpad_max_scroll();
+        if self.textpad.scroll_y > max_s {
+            self.textpad.scroll_y = max_s;
+        }
+    }
+
+    pub fn textpad_scroll_to_bottom(&mut self) {
+        self.textpad.scroll_y = self.textpad_max_scroll();
+    }
+
+    fn terminal_visible_rows(&self) -> usize {
+        let h = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::Terminal)
+            .map_or(240, |w| w.rect.h);
+        let fs = self.font_scale.clamp(1, 4) as i32;
+        let line_h = 16 * fs + 2;
+        let bar_h = (16 * fs + 14).max(30);
+        let usable = (h - TITLE_BAR_H - 30 - bar_h - 4).max(line_h);
+        (usable / line_h).max(1) as usize
+    }
+
+    fn apply_textpad_scrollbar_drag(&mut self, py: i32) {
+        let Some(rect) = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad && w.open)
+            .map(|w| w.rect)
+        else {
+            return;
+        };
+        let total = self.textpad.line_count();
+        let vis = self.textpad_visible_lines();
+        let max_s = total.saturating_sub(vis);
+        if max_s == 0 {
+            self.textpad.scroll_y = 0;
+            return;
+        }
+        let (track, _, _, thumb) = textpad_scrollbar_geom(rect, total, vis, self.textpad.scroll_y);
+        let inner_y = track.y + SCROLLBAR_BTN_H;
+        let inner_h = (track.h - SCROLLBAR_BTN_H * 2).max(12);
+        let travel = (inner_h - thumb.h).max(1);
+        let rel = (py - inner_y - thumb.h / 2).clamp(0, travel);
+        let next = (((rel as u64) * (max_s as u64) + (travel as u64) / 2) / (travel as u64)) as usize;
+        let clamped = next.min(max_s);
+        if self.textpad.scroll_y != clamped {
+            self.textpad.scroll_y = clamped;
+            self.mark_window_dirty(WindowKind::TextPad);
+        }
+    }
+
+    pub fn is_resizing(&self, kind: WindowKind) -> bool {
+        self.resize_win.is_some_and(|r| r.kind == kind)
     }
 
     pub fn focused_window(&self) -> Option<WindowKind> {
@@ -703,7 +900,66 @@ impl DesktopShell {
                 self.prev_buttons = buttons;
 
                 if left_released {
+                    if let Some(rd) = self.resize_win.take() {
+                        self.mark_window_dirty(rd.kind);
+                    }
                     self.drag_win = None;
+                    self.textpad_sb_drag = false;
+                }
+                if self.textpad_sb_drag && left_down {
+                    self.apply_textpad_scrollbar_drag(self.pointer_y);
+                    return actions;
+                }
+                if let Some(rd) = self.resize_win {
+                    if left_down {
+                        let dx = self.pointer_x - rd.start_px;
+                        let dy = self.pointer_y - rd.start_py;
+                        let (min_w, min_h) = rd.kind.min_size();
+                        let sr = rd.start_rect;
+                        let mut nx = sr.x;
+                        let mut ny = sr.y;
+                        let mut nx2 = sr.x2();
+                        let mut ny2 = sr.y2();
+                        if (rd.edges & RESIZE_LEFT) != 0 {
+                            nx = (sr.x + dx).clamp(0, sr.x2() - min_w);
+                        }
+                        if (rd.edges & RESIZE_RIGHT) != 0 {
+                            nx2 = (sr.x2() + dx).clamp(nx + min_w, self.width);
+                        }
+                        if (rd.edges & RESIZE_TOP) != 0 {
+                            ny = (sr.y + dy).clamp(TOP_BAR_H, sr.y2() - min_h);
+                        }
+                        if (rd.edges & RESIZE_BOTTOM) != 0 {
+                            ny2 = (sr.y2() + dy).clamp(ny + min_h, self.height);
+                        }
+                        let new_rect = Rect::new(nx, ny, (nx2 - nx).max(min_w), (ny2 - ny).max(min_h));
+                        let mut dirty_union = Rect::default();
+                        if let Some(w) = self.windows.iter_mut().find(|w| w.kind == rd.kind) {
+                            if w.rect != new_rect {
+                                let old_r = window_shadow_rect(w.rect);
+                                w.rect = new_rect;
+                                dirty_union = old_r.union(window_shadow_rect(w.rect));
+                            }
+                        }
+                        if !dirty_union.is_empty() {
+                            match rd.kind {
+                                WindowKind::TextPad => self.textpad_clamp_scroll(),
+                                WindowKind::FileExplorer => {
+                                    let vis = self.explorer_visible_rows();
+                                    let max_s = self.explorer.entries.len().saturating_sub(vis);
+                                    self.explorer.scroll = self.explorer.scroll.min(max_s);
+                                }
+                                WindowKind::Terminal => {
+                                    let vis = self.terminal_visible_rows();
+                                    let max_s = self.terminal.output_lines.len().saturating_sub(vis);
+                                    self.terminal.scroll_back = self.terminal.scroll_back.min(max_s);
+                                }
+                                _ => {}
+                            }
+                            self.mark_dirty(dirty_union);
+                        }
+                        return actions;
+                    }
                 }
                 if let Some((kind, ox, oy)) = self.drag_win {
                     if left_down {
@@ -741,13 +997,60 @@ impl DesktopShell {
                 }
             }
             INPUT_MOUSE_SCROLL => {
-                if self.focused_window() == Some(WindowKind::FileExplorer) {
-                    if ev.dy > 0 {
-                        self.explorer.scroll = self.explorer.scroll.saturating_sub(2);
-                    } else if ev.dy < 0 && self.explorer.scroll + 2 < self.explorer.entries.len() {
-                        self.explorer.scroll += 2;
+                // Scroll the topmost open window under pointer, falling back to focused window.
+                let target_kind = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.open && w.rect.contains(self.pointer_x, self.pointer_y))
+                    .map(|w| w.kind)
+                    .or_else(|| self.focused_window());
+                match target_kind {
+                    Some(WindowKind::FileExplorer) => {
+                        let vis = self.explorer_visible_rows();
+                        let max_s = self.explorer.entries.len().saturating_sub(vis);
+                        let next = if ev.dy > 0 {
+                            self.explorer.scroll.saturating_sub(2)
+                        } else if ev.dy < 0 {
+                            (self.explorer.scroll + 2).min(max_s)
+                        } else {
+                            self.explorer.scroll
+                        };
+                        if next != self.explorer.scroll {
+                            self.explorer.scroll = next;
+                            self.mark_window_dirty(WindowKind::FileExplorer);
+                        }
                     }
-                    self.mark_window_dirty(WindowKind::FileExplorer);
+                    Some(WindowKind::TextPad) => {
+                        let max_s = self.textpad_max_scroll();
+                        let next = if ev.dy > 0 {
+                            self.textpad.scroll_y.saturating_sub(3)
+                        } else if ev.dy < 0 {
+                            (self.textpad.scroll_y + 3).min(max_s)
+                        } else {
+                            self.textpad.scroll_y
+                        };
+                        if next != self.textpad.scroll_y {
+                            self.textpad.scroll_y = next;
+                            self.mark_window_dirty(WindowKind::TextPad);
+                        }
+                    }
+                    Some(WindowKind::Terminal) => {
+                        let vis = self.terminal_visible_rows();
+                        let max_s = self.terminal.output_lines.len().saturating_sub(vis);
+                        let next = if ev.dy > 0 {
+                            (self.terminal.scroll_back + 3).min(max_s)
+                        } else if ev.dy < 0 {
+                            self.terminal.scroll_back.saturating_sub(3)
+                        } else {
+                            self.terminal.scroll_back
+                        };
+                        if next != self.terminal.scroll_back {
+                            self.terminal.scroll_back = next;
+                            self.mark_window_dirty(WindowKind::Terminal);
+                        }
+                    }
+                    _ => {}
                 }
             }
             INPUT_KEY if ev.is_pressed() && !ev.is_modifier() => {
@@ -817,11 +1120,10 @@ impl DesktopShell {
             self.mark_start_menu_dirty();
         }
 
-        // 3. Topmost open window under pointer.
-        let hit_pos = self
-            .windows
-            .iter()
-            .rposition(|w| w.open && w.rect.contains(x, y));
+        // 3. Topmost open window under pointer (with 3px outer border tolerance for resize).
+        let hit_pos = self.windows.iter().rposition(|w| {
+            w.open && (w.rect.contains(x, y) || hit_resize_edges(w.rect, x, y) != 0)
+        });
         let Some(pos) = hit_pos else {
             return;
         };
@@ -839,6 +1141,19 @@ impl DesktopShell {
             }
         }
         self.mark_dirty(window_shadow_rect(rect));
+
+        // Edge or corner resize takes priority over interior controls (excluding close `[X]`).
+        let resize_edges = hit_resize_edges(rect, x, y);
+        if resize_edges != 0 {
+            self.resize_win = Some(ResizeDrag {
+                kind,
+                edges: resize_edges,
+                start_px: x,
+                start_py: y,
+                start_rect: rect,
+            });
+            return;
+        }
 
         // Titlebar close button `[X]` or drag start.
         if y < rect.y + TITLE_BAR_H {
@@ -937,41 +1252,63 @@ impl DesktopShell {
 
     fn click_textpad(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
         let tb_y = rect.y + TITLE_BAR_H;
-        if y < tb_y || y >= tb_y + 28 {
+        if y >= tb_y && y < tb_y + 28 {
+            let btns = [("Copy", 56), ("Paste", 60), ("Save", 56), ("Clear", 60)];
+            let mut bx = rect.x + 8;
+            for (name, bw) in btns {
+                if x >= bx && x < bx + bw {
+                    match name {
+                        "Copy" => {
+                            let bytes = self.textpad.text.as_bytes().to_vec();
+                            self.textpad.status_msg = format!("Copied {} B to clipboard", bytes.len());
+                            actions.push(DesktopAction::ClipboardSet {
+                                mime: CLIP_MIME_TEXT,
+                                data: bytes,
+                            });
+                        }
+                        "Paste" => self.textpad_paste(),
+                        "Save" => {
+                            self.textpad.dirty = false;
+                            self.textpad.status_msg = format!("Saved {}", self.textpad.path);
+                            actions.push(DesktopAction::SaveFile {
+                                path: self.textpad.path.clone(),
+                                data: self.textpad.text.as_bytes().to_vec(),
+                            });
+                        }
+                        "Clear" => {
+                            self.textpad.text.clear();
+                            self.textpad.scroll_y = 0;
+                            self.textpad.dirty = true;
+                            self.textpad.status_msg = String::from("Cleared");
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                bx += bw + 6;
+            }
             return;
         }
-        let btns = [("Copy", 56), ("Paste", 60), ("Save", 56), ("Clear", 60)];
-        let mut bx = rect.x + 8;
-        for (name, bw) in btns {
-            if x >= bx && x < bx + bw {
-                match name {
-                    "Copy" => {
-                        let bytes = self.textpad.text.as_bytes().to_vec();
-                        self.textpad.status_msg = format!("Copied {} B to clipboard", bytes.len());
-                        actions.push(DesktopAction::ClipboardSet {
-                            mime: CLIP_MIME_TEXT,
-                            data: bytes,
-                        });
-                    }
-                    "Paste" => self.textpad_paste(),
-                    "Save" => {
-                        self.textpad.dirty = false;
-                        self.textpad.status_msg = format!("Saved {}", self.textpad.path);
-                        actions.push(DesktopAction::SaveFile {
-                            path: self.textpad.path.clone(),
-                            data: self.textpad.text.as_bytes().to_vec(),
-                        });
-                    }
-                    "Clear" => {
-                        self.textpad.text.clear();
-                        self.textpad.dirty = true;
-                        self.textpad.status_msg = String::from("Cleared");
-                    }
-                    _ => {}
-                }
-                return;
+
+        // Interactive vertical scrollbar in Text Pad body.
+        let total = self.textpad.line_count();
+        let vis = self.textpad_visible_lines();
+        let max_s = total.saturating_sub(vis);
+        let (track, up_btn, down_btn, thumb) =
+            textpad_scrollbar_geom(rect, total, vis, self.textpad.scroll_y);
+        if track.contains(x, y) {
+            if up_btn.contains(x, y) {
+                self.textpad.scroll_y = self.textpad.scroll_y.saturating_sub(1);
+            } else if down_btn.contains(x, y) {
+                self.textpad.scroll_y = (self.textpad.scroll_y + 1).min(max_s);
+            } else if thumb.contains(x, y) {
+                self.textpad_sb_drag = true;
+            } else if y < thumb.y {
+                self.textpad.scroll_y = self.textpad.scroll_y.saturating_sub(vis.max(1));
+            } else if y >= thumb.y2() {
+                self.textpad.scroll_y = (self.textpad.scroll_y + vis.max(1)).min(max_s);
             }
-            bx += bw + 6;
+            self.mark_window_dirty(WindowKind::TextPad);
         }
     }
 
@@ -1305,23 +1642,66 @@ impl DesktopShell {
             return;
         }
         let mut changed = false;
+        let vis = self.textpad_visible_lines();
+        let max_s = self.textpad_max_scroll();
         match ev.code {
+            KEY_UP => {
+                if self.textpad.scroll_y > 0 {
+                    self.textpad.scroll_y -= 1;
+                    changed = true;
+                }
+            }
+            KEY_DOWN => {
+                if self.textpad.scroll_y < max_s {
+                    self.textpad.scroll_y += 1;
+                    changed = true;
+                }
+            }
+            KEY_PGUP => {
+                let next = self.textpad.scroll_y.saturating_sub(vis);
+                if next != self.textpad.scroll_y {
+                    self.textpad.scroll_y = next;
+                    changed = true;
+                }
+            }
+            KEY_PGDN => {
+                let next = (self.textpad.scroll_y + vis).min(max_s);
+                if next != self.textpad.scroll_y {
+                    self.textpad.scroll_y = next;
+                    changed = true;
+                }
+            }
+            KEY_HOME => {
+                if self.textpad.scroll_y != 0 {
+                    self.textpad.scroll_y = 0;
+                    changed = true;
+                }
+            }
+            KEY_END => {
+                if self.textpad.scroll_y != max_s {
+                    self.textpad.scroll_y = max_s;
+                    changed = true;
+                }
+            }
             KEY_BS => {
                 if self.textpad.text.pop().is_some() {
                     self.textpad.dirty = true;
+                    self.textpad_scroll_to_bottom();
                     changed = true;
                 }
             }
             KEY_ENTER => {
                 self.textpad.text.push('\n');
                 self.textpad.dirty = true;
+                self.textpad_scroll_to_bottom();
                 changed = true;
             }
             _ => {
                 let ch = ev.ascii();
-                if (0x20..=0x7E).contains(&ch) && self.textpad.text.len() < 16384 {
+                if (0x20..=0x7E).contains(&ch) && self.textpad.text.len() < TEXTPAD_MAX_BYTES {
                     self.textpad.text.push(ch as char);
                     self.textpad.dirty = true;
+                    self.textpad_scroll_to_bottom();
                     changed = true;
                 }
             }
@@ -1484,10 +1864,12 @@ impl DesktopShell {
     fn textpad_paste(&mut self) {
         if self.clipboard.mime != CLIP_MIME_NONE && !self.clipboard.data.is_empty() {
             let s = self.clipboard.as_str();
-            if self.textpad.text.len() + s.len() <= 16384 {
+            let slen = s.len();
+            if self.textpad.text.len() + slen <= TEXTPAD_MAX_BYTES {
                 self.textpad.text.push_str(s);
                 self.textpad.dirty = true;
-                self.textpad.status_msg = format!("Pasted {} B from clipboard", s.len());
+                self.textpad.status_msg = format!("Pasted {slen} B from clipboard");
+                self.textpad_scroll_to_bottom();
             }
         } else {
             self.textpad.status_msg = String::from("Clipboard empty");
@@ -1901,5 +2283,209 @@ mod tests {
             render::render_desktop(&sh, &mut c);
         }
         assert_eq!(dirty_buf, full_buf, "BarkPlayer + audio pill dirty render mismatch");
+    }
+
+    #[test]
+    fn test_textpad_scrolling_wheel_keys_scrollbar_and_dirty_render() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.focus_or_open(WindowKind::TextPad);
+        let mut body = String::new();
+        for i in 1..=80 {
+            body.push_str(&format!("Line {i:02}: CorgOS Wayland TextPad scrolling check\n"));
+        }
+        sh.textpad.set_text(String::from("/tmp/long.txt"), body);
+        assert_eq!(sh.textpad.scroll_y, 0);
+        let vis = sh.textpad_visible_lines();
+        assert!(vis > 5 && vis < 40);
+        let max_s = sh.textpad_max_scroll();
+        assert!(max_s > 40);
+
+        let tp_rect = sh
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .unwrap()
+            .rect;
+
+        // 1. Mouse wheel scrolling down & up while pointer hovers Text Pad.
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((tp_rect.x + 80) as i16, (tp_rect.y + 100) as i16, 0),
+            10,
+        );
+        let _ = sh.handle_input(InputEvent::mouse_scroll(-1, 0), 20);
+        assert_eq!(sh.textpad.scroll_y, 3);
+        let _ = sh.handle_input(InputEvent::mouse_scroll(-1, 0), 30);
+        assert_eq!(sh.textpad.scroll_y, 6);
+        let _ = sh.handle_input(InputEvent::mouse_scroll(1, 0), 40);
+        assert_eq!(sh.textpad.scroll_y, 3);
+
+        // 2. Keyboard PgDn / End / Home / Up / Down scrolling + typing auto-scroll.
+        let _ = sh.handle_input(InputEvent::key(KEY_PGDN, 0, 0, true), 50);
+        assert_eq!(sh.textpad.scroll_y, 3 + vis);
+        let _ = sh.handle_input(InputEvent::key(KEY_HOME, 0, 0, true), 60);
+        assert_eq!(sh.textpad.scroll_y, 0);
+        let _ = sh.handle_input(InputEvent::key(KEY_END, 0, 0, true), 70);
+        assert_eq!(sh.textpad.scroll_y, max_s);
+        let _ = sh.handle_input(InputEvent::key(KEY_HOME, 0, 0, true), 80);
+        assert_eq!(sh.textpad.scroll_y, 0);
+        let _ = sh.handle_input(InputEvent::key(b'!' as u16, b'!', 0, true), 90);
+        assert_eq!(sh.textpad.scroll_y, sh.textpad_max_scroll());
+
+        // 3. Scrollbar up button click and thumb drag.
+        let (_, up_btn, _, thumb) =
+            textpad_scrollbar_geom(tp_rect, sh.textpad.line_count(), vis, sh.textpad.scroll_y);
+        let before = sh.textpad.scroll_y;
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((up_btn.x + 4) as i16, (up_btn.y + 4) as i16, MOUSE_BTN_LEFT),
+            100,
+        );
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((up_btn.x + 4) as i16, (up_btn.y + 4) as i16, 0),
+            110,
+        );
+        assert_eq!(sh.textpad.scroll_y, before - 1);
+
+        // Drag scrollbar thumb to top.
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((thumb.x + 2) as i16, (thumb.y + 4) as i16, MOUSE_BTN_LEFT),
+            120,
+        );
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((thumb.x + 2) as i16, (up_btn.y2() + 2) as i16, MOUSE_BTN_LEFT),
+            130,
+        );
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((thumb.x + 2) as i16, (up_btn.y2() + 2) as i16, 0),
+            140,
+        );
+        assert!(sh.textpad.scroll_y < 5);
+
+        // Verify dirty-rect render matches full render pixel-for-pixel after scroll.
+        let mut wp = render::DesktopWallpaperCache::new();
+        let mut dirty_buf = vec![0u32; 1280 * 720];
+        let mut full_buf = vec![0u32; 1280 * 720];
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, sh.bounds());
+        }
+        let _ = sh.take_dirty();
+        let _ = sh.handle_input(InputEvent::key(KEY_PGDN, 0, 0, true), 150);
+        let dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, dirty);
+        }
+        {
+            let mut c = Canvas::new(&mut full_buf, 1280, 720);
+            render::render_desktop(&sh, &mut c);
+        }
+        assert_eq!(dirty_buf, full_buf, "TextPad scroll dirty render diverged from full render");
+    }
+
+    #[test]
+    fn test_desktop_window_resizing_corners_edges_min_bounds_and_reflow() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.focus_or_open(WindowKind::TextPad);
+        let mut body = String::new();
+        for i in 1..=60 {
+            body.push_str(&format!("Row {i}\n"));
+        }
+        sh.textpad.set_text(String::from("/tmp/r.txt"), body);
+        sh.textpad_scroll_to_bottom();
+
+        let orig = sh
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .unwrap()
+            .rect;
+
+        let mut wp = render::DesktopWallpaperCache::new();
+        let mut dirty_buf = vec![0u32; 1280 * 720];
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, sh.bounds());
+        }
+        let _ = sh.take_dirty();
+
+        // 1. Grab bottom-right corner grip and grow window by (+140, +80).
+        let gx = orig.x2() - 4;
+        let gy = orig.y2() - 4;
+        let _ = sh.handle_input(InputEvent::mouse_move(gx as i16, gy as i16, MOUSE_BTN_LEFT), 10);
+        assert!(sh.is_resizing(WindowKind::TextPad));
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((gx + 140) as i16, (gy + 80) as i16, MOUSE_BTN_LEFT),
+            20,
+        );
+        let dirty = sh.take_dirty();
+        {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, dirty);
+        }
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((gx + 140) as i16, (gy + 80) as i16, 0),
+            30,
+        );
+        assert!(!sh.is_resizing(WindowKind::TextPad));
+
+        let grown = sh
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .unwrap()
+            .rect;
+        assert_eq!(grown.x, orig.x);
+        assert_eq!(grown.y, orig.y);
+        assert_eq!(grown.w, (orig.w + 140).min(1280 - orig.x));
+        assert_eq!(grown.h, (orig.h + 80).min(720 - orig.y));
+        assert!(sh.textpad.scroll_y <= sh.textpad_max_scroll());
+
+        // 2. Verify dirty-rect resize output matches full render pixel-for-pixel.
+        let mut full_buf = vec![0u32; 1280 * 720];
+        {
+            let mut c = Canvas::new(&mut full_buf, 1280, 720);
+            render::render_desktop(&sh, &mut c);
+        }
+        let finish_dirty = sh.take_dirty();
+        if !finish_dirty.is_empty() {
+            let mut c = Canvas::new(&mut dirty_buf, 1280, 720);
+            render::render_desktop_dirty(&sh, &mut c, &mut wp, finish_dirty);
+        }
+        assert_eq!(dirty_buf, full_buf, "Window resize dirty render diverged from full render");
+
+        // 3. Attempt to shrink past minimum size via bottom-right corner -> clamps to min_size.
+        let gx2 = grown.x2() - 3;
+        let gy2 = grown.y2() - 3;
+        let _ = sh.handle_input(InputEvent::mouse_move(gx2 as i16, gy2 as i16, MOUSE_BTN_LEFT), 40);
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((grown.x + 20) as i16, (grown.y + 20) as i16, MOUSE_BTN_LEFT),
+            50,
+        );
+        let _ = sh.handle_input(
+            InputEvent::mouse_move((grown.x + 20) as i16, (grown.y + 20) as i16, 0),
+            60,
+        );
+        let shrunk = sh
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .unwrap()
+            .rect;
+        assert_eq!((shrunk.w, shrunk.h), WindowKind::TextPad.min_size());
+
+        // 4. Resize left edge outward and ensure top-bar/screen clamp holds.
+        let lx = shrunk.x + 2;
+        let ly = shrunk.y + 60;
+        let _ = sh.handle_input(InputEvent::mouse_move(lx as i16, ly as i16, MOUSE_BTN_LEFT), 70);
+        let _ = sh.handle_input(InputEvent::mouse_move(0, ly as i16, MOUSE_BTN_LEFT), 80);
+        let _ = sh.handle_input(InputEvent::mouse_move(0, ly as i16, 0), 90);
+        let left_resized = sh
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::TextPad)
+            .unwrap()
+            .rect;
+        assert!(left_resized.x >= 0);
+        assert!(left_resized.w > shrunk.w);
     }
 }

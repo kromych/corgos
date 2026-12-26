@@ -16,10 +16,11 @@ use crate::blit::{Canvas, Rect};
 
 use super::theme::{ThemeId, ThemePalette};
 use super::{
-    format_size_short, window_shadow_rect, DesktopShell, StartItemKind, WindowFrame, WindowKind,
-    AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W, EXPLORER_STATUS_H,
-    EXPLORER_TOOLBAR_H, PLACES, START_BTN_W, START_ITEM_H, START_MENU_ITEMS, TASKBAR_PILLS,
-    TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H, TOP_BAR_H,
+    format_size_short, textpad_scrollbar_geom, window_shadow_rect, DesktopShell, StartItemKind,
+    WindowFrame, WindowKind, AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W,
+    EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
+    START_MENU_ITEMS, TASKBAR_PILLS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
+    TOP_BAR_H,
 };
 
 /// Pre-rendered gradient + grid + Cardigan Welsh Corgi wallpaper buffer.
@@ -398,18 +399,45 @@ fn render_window(
     );
 
     let title_color = if focused { pal.text } else { pal.muted };
-    canvas.draw_text(r.x + 10, r.y + 6, &win.title, title_color);
+    let max_title = ((r.w - 46) / 8).max(4) as usize;
+    canvas.draw_text(r.x + 10, r.y + 6, trim_str(&win.title, max_title), title_color);
     let close_r = Rect::new(r.x2() - 28, r.y + 4, 22, 20);
     canvas.fill_rounded_rect(close_r, 3, pal.close_bg);
     canvas.stroke_rect(close_r, pal.red);
     canvas.draw_text(close_r.x + 7, close_r.y + 2, "X", pal.close_fg);
 
-    match win.kind {
-        WindowKind::FileExplorer => render_explorer(shell, pal, r, canvas),
-        WindowKind::TextPad => render_textpad(shell, pal, r, canvas),
-        WindowKind::Terminal => render_terminal(shell, pal, r, canvas),
-        WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
-        WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
+    // Clip interior rendering to window bounds so resizing small never bleeds outside frame.
+    let prev_clip = canvas.clip();
+    let inner_clip = Rect::new(
+        r.x + 1,
+        r.y + TITLE_BAR_H,
+        (r.w - 2).max(0),
+        (r.h - TITLE_BAR_H - 1).max(0),
+    )
+    .intersect(prev_clip);
+    if !inner_clip.is_empty() {
+        canvas.set_clip(inner_clip);
+        match win.kind {
+            WindowKind::FileExplorer => render_explorer(shell, pal, r, canvas),
+            WindowKind::TextPad => render_textpad(shell, pal, r, canvas),
+            WindowKind::Terminal => render_terminal(shell, pal, r, canvas),
+            WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
+            WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
+        }
+        // Bottom-right diagonal resize grip indicator.
+        let grip_col = if shell.is_resizing(win.kind) {
+            pal.accent
+        } else if focused {
+            pal.muted
+        } else {
+            pal.win_border
+        };
+        for step in [3i32, 7, 11] {
+            for k in 0..=step {
+                canvas.fill_rect(Rect::new(r.x2() - 2 - k, r.y2() - 2 - (step - k), 1, 1), grip_col);
+            }
+        }
+        canvas.set_clip(prev_clip);
     }
 }
 
@@ -570,9 +598,23 @@ fn render_textpad(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mu
     let fs = shell.font_scale.clamp(1, 4) as i32;
     let char_w = 8 * fs;
     let line_h = 16 * fs + 2;
-    let max_cols = ((r.w - 20) / char_w).max(4) as usize;
+    let text_w = (r.w - 22 - SCROLLBAR_W).max(char_w * 4);
+    let max_cols = (text_w / char_w).max(4) as usize;
     let max_lines = ((edit_y2 - edit_y) / line_h).max(1) as usize;
-    for (i, line) in shell.textpad.text.split('\n').take(max_lines).enumerate() {
+    let total_lines = shell.textpad.line_count();
+    let scroll_y = shell
+        .textpad
+        .scroll_y
+        .min(total_lines.saturating_sub(max_lines));
+
+    for (i, line) in shell
+        .textpad
+        .text
+        .split('\n')
+        .skip(scroll_y)
+        .take(max_lines)
+        .enumerate()
+    {
         canvas.draw_text_scaled(
             r.x + 10,
             edit_y + (i as i32) * line_h,
@@ -583,13 +625,39 @@ fn render_textpad(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mu
         );
     }
 
+    // Vertical scrollbar on right edge of Text Pad editor.
+    let (track, up_btn, down_btn, thumb) =
+        textpad_scrollbar_geom(r, total_lines, max_lines, scroll_y);
+    canvas.fill_rect(track, pal.win_alt);
+    canvas.stroke_rect(track, pal.win_border);
+    canvas.fill_rect(up_btn, pal.btn_bg);
+    canvas.stroke_rect(up_btn, pal.win_border);
+    canvas.draw_text(up_btn.x + 3, up_btn.y - 1, "^", pal.muted);
+    canvas.fill_rect(down_btn, pal.btn_bg);
+    canvas.stroke_rect(down_btn, pal.win_border);
+    canvas.draw_text(down_btn.x + 3, down_btn.y - 1, "v", pal.muted);
+    let thumb_col = if total_lines > max_lines {
+        pal.accent
+    } else {
+        pal.win_border
+    };
+    canvas.fill_rounded_rect(thumb, 2, thumb_col);
+
     canvas.fill_rect(Rect::new(r.x + 1, edit_y2, r.w - 2, 23), pal.win_alt);
     canvas.fill_rect(Rect::new(r.x + 1, edit_y2, r.w - 2, 1), pal.win_border);
-    let st_chars = ((r.w - 20) / 8).max(10) as usize;
+    let vis_end = (scroll_y + max_lines).min(total_lines);
+    let st_line = format!(
+        "Ln {}-{}/{} | {}",
+        scroll_y + 1,
+        vis_end,
+        total_lines,
+        shell.textpad.status_msg
+    );
+    let st_chars = ((r.w - 28) / 8).max(10) as usize;
     canvas.draw_text(
         r.x + 10,
         edit_y2 + 4,
-        trim_str(&shell.textpad.status_msg, st_chars),
+        trim_str(&st_line, st_chars),
         pal.muted,
     );
 }
@@ -626,8 +694,12 @@ fn render_terminal(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &m
     );
     let max_cols = ((r.w - 18) / char_w).max(4) as usize;
     let max_rows = ((bar_y - out_y - 4) / line_h).max(1) as usize;
-    let start = shell.terminal.output_lines.len().saturating_sub(max_rows);
-    for (i, line) in shell.terminal.output_lines[start..].iter().enumerate() {
+    let total = shell.terminal.output_lines.len();
+    let max_back = total.saturating_sub(max_rows);
+    let back = shell.terminal.scroll_back.min(max_back);
+    let end = total.saturating_sub(back);
+    let start = end.saturating_sub(max_rows);
+    for (i, line) in shell.terminal.output_lines[start..end].iter().enumerate() {
         let col = if line.starts_with('$') { pal.green } else { pal.text };
         canvas.draw_text_scaled(
             r.x + 8,

@@ -1174,12 +1174,10 @@ fn execute_action(
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
                 Ok(mut txt) => {
-                    if txt.len() > 16384 {
-                        txt.truncate(16384);
+                    if txt.len() > 65536 {
+                        txt.truncate(65536);
                     }
-                    shell.textpad.path = path.clone();
-                    shell.textpad.text = txt;
-                    shell.textpad.dirty = false;
+                    shell.textpad.set_text(path.clone(), txt);
                     shell.textpad.status_msg = format!("Loaded {path}");
                 }
                 Err(_) => {
