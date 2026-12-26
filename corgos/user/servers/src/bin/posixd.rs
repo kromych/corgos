@@ -1144,7 +1144,11 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         m.peer_ip = msg.words[1] as u32;
                         m.peer_port = msg.words[2] as u16;
                     }
-                    st.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
+                    // netd owns the TCP state. Recheck at its deadline even
+                    // if a disconnected NIC never posts another event.
+                    let deadline_ns = sys::clock_ns()
+                        .saturating_add(corgos_net::stack::TCP_CONNECT_TIMEOUT_NS);
+                    st.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap, deadline_ns });
                     deferred = true;
                 }
                 Ok(r) if x == PosixOp::SendTo as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {

@@ -201,3 +201,63 @@ fn chaos_canceled_dns_batches_stop_retransmitting() {
     client.poll(now + 2_100_000_000);
     assert_eq!(drop_queries(&mut client), 0);
 }
+
+#[test]
+fn tcp_handshake_deadline_frees_buffers_without_another_inbound_frame() {
+    use corgos_abi::posix::{ETIMEDOUT, POLLERR, POLLHUP};
+    use corgos_net::stack::TCP_CONNECT_TIMEOUT_NS;
+    let (mut client, _) = endpoints();
+    let baseline = client.sockets.iter().count();
+    let peer = u32::from_be_bytes(SERVER);
+    let id = client.create_socket(SOCK_STREAM).unwrap();
+    let mut now = 50_000;
+    for _ in 0..3 {
+        client.connect(id, peer, 8080, now).unwrap();
+        assert_eq!(client.sockets.iter().count(), baseline + 1);
+        now += TCP_CONNECT_TIMEOUT_NS;
+        client.poll(now - 1);
+        assert_eq!(client.connect_state(id), Ok(false));
+        assert_eq!(client.poll_delay_ns(now), Some(0));
+        assert!(client.poll(now));
+        assert_eq!(client.connect_state(id), Err(-ETIMEDOUT));
+        assert_eq!(client.poll_revents(id), POLLERR | POLLHUP);
+        assert_eq!(client.sockets.iter().count(), baseline);
+        assert_eq!(client.send_data(id, 0, 0, b"x", now), Err(-ETIMEDOUT));
+    }
+    client.close_socket(id, now);
+    assert_eq!(client.sockets.iter().count(), baseline);
+}
+
+#[test]
+fn tcp_deadlines_do_not_follow_reused_ids_or_expire_established_connections() {
+    use corgos_net::stack::TCP_CONNECT_TIMEOUT_NS;
+    let (mut client, mut server) = endpoints();
+    let peer = u32::from_be_bytes(SERVER);
+    let id = client.create_socket(SOCK_STREAM).unwrap();
+    client.connect(id, peer, 8080, 0).unwrap();
+    client.close_socket(id, 1);
+    let next = client.create_socket(SOCK_STREAM).unwrap();
+    assert_eq!(id, next);
+    client.connect(next, peer, 8080, TCP_CONNECT_TIMEOUT_NS / 2).unwrap();
+    let mut now = TCP_CONNECT_TIMEOUT_NS;
+    client.poll(now);
+    assert_eq!(client.connect_state(next), Ok(false));
+
+    let listener = server.create_socket(SOCK_STREAM).unwrap();
+    server.bind(listener, peer, 8080).unwrap();
+    server.listen(listener).unwrap();
+    for _ in 0..20 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    assert_eq!(client.connect_state(next), Ok(true));
+    let receiver = server.accept_try(listener).unwrap().unwrap();
+    now += 3 * TCP_CONNECT_TIMEOUT_NS;
+    tick(&mut client, &mut server, &mut now);
+    assert_eq!(client.connect_state(next), Ok(true));
+    client.send_data(next, 0, 0, b"still here", now).unwrap();
+    for _ in 0..8 {
+        tick(&mut client, &mut server, &mut now);
+    }
+    let (data, _, _) = server.try_recv_now(receiver, 64, now).unwrap().unwrap();
+    assert_eq!(data, b"still here");
+}

@@ -8,7 +8,7 @@
 //! - External IPv4 TCP, UDP, ICMPv4 Echo, DHCPv4, and DNS queries are driven by `smoltcp::iface::Interface`
 //! - [`CorgosNetStack::poll_delay_ns`] exposes `smoltcp`'s next timer deadline for `SYS_EVENT_WAIT`
 //!
-//! Limitations: IPv4 only; fixed 256 KiB per-socket TCP buffers (`TCP_BUF_SIZE`); DNS cache holds
+//! Limitations: IPv4 only; fixed 512 KiB TCP buffers per direction (`TCP_BUF_SIZE`); DNS cache holds
 //! up to 256 entries with a fixed 5-minute TTL and clears all entries when full.
 
 use crate::mdns::{
@@ -23,7 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
     validate_hostname, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EINVAL, ENOENT, ENOTCONN, POLLHUP,
-    POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
+    ETIMEDOUT, POLLERR, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
 };
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken};
@@ -37,6 +37,8 @@ use smoltcp::wire::{
 };
 
 pub const TCP_BUF_SIZE: usize = 524_288;
+/// Outbound TCP handshake only. Established connections have no idle deadline.
+pub const TCP_CONNECT_TIMEOUT_NS: u64 = 15_000_000_000;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
 /// bursts of concurrent inbound connections never hit RST while keeping `Interface::poll` fast.
 pub const TCP_LISTEN_BACKLOG: usize = 24;
@@ -242,6 +244,8 @@ enum SockBackend {
         rx_dgrams: VecDeque<LoopDatagram>,
     },
     SmolTcp(SocketHandle),
+    /// Retain the descriptor and failure result without retaining TCP buffers.
+    ConnectTimedOut,
     SmolUdp(SocketHandle),
 }
 
@@ -291,6 +295,7 @@ pub struct CorgosNetStack {
     pub completed_pings: VecDeque<u16>,
     pending_pings: VecDeque<([u8; 4], u16)>,
     managed: Vec<Option<ManagedSocket>>,
+    connecting: Vec<(u32, u64)>, // outbound socket ID and monotonic deadline
     closing_tcp: Vec<SocketHandle>,
     next_ephemeral_port: u16,
 }
@@ -408,6 +413,7 @@ impl CorgosNetStack {
             completed_pings: VecDeque::new(),
             pending_pings: VecDeque::new(),
             managed: Vec::new(),
+            connecting: Vec::new(),
             closing_tcp: Vec::new(),
             next_ephemeral_port: 40000,
         }
@@ -854,7 +860,28 @@ impl CorgosNetStack {
         {
             activity = true;
         }
-        // Reclaim closed or time-wait TCP sockets so their 256 KiB buffers are released.
+        // Process inbound frames first: a handshake that completed on this
+        // poll wins over its deadline. Never arm smoltcp's idle timeout.
+        self.connecting.retain(|&(sid, deadline)| {
+            let Some(Some(entry)) = self.managed.get_mut((sid - 1) as usize) else {
+                return false;
+            };
+            let SockBackend::SmolTcp(handle) = entry.backend else { return false };
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            if !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                return false;
+            }
+            if now_ns < deadline {
+                return true;
+            }
+            sock.abort();
+            self.sockets.remove(handle);
+            entry.backend = SockBackend::ConnectTimedOut;
+            activity = true;
+            false
+        });
+
+        // Reclaim closed or time-wait TCP sockets so their buffers are released.
         self.closing_tcp.retain(|&h| {
             let st = self.sockets.get::<tcp::Socket>(h).state();
             if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
@@ -965,12 +992,15 @@ impl CorgosNetStack {
         changed
     }
 
-    /// Exact timeout in nanoseconds until `smoltcp` next needs a timer event (for `SYS_EVENT_WAIT`).
+    /// Time until the next transport timer or outbound handshake deadline.
     pub fn poll_delay_ns(&mut self, now_ns: u64) -> Option<u64> {
         let ts = Self::now_instant(now_ns);
         self.iface
             .poll_delay(ts, &self.sockets)
             .map(|d| d.total_micros().saturating_mul(1000))
+            .into_iter()
+            .chain(self.connecting.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
+            .min()
     }
 
     pub fn send_icmp_ping(&mut self, dst_ip: [u8; 4], seq: u16, now_ns: u64) {
@@ -1238,6 +1268,7 @@ impl CorgosNetStack {
             s.peer_ip = dst_ip;
             s.peer_port = dst_port;
         }
+        self.connecting.push((sid, now_ns.saturating_add(TCP_CONNECT_TIMEOUT_NS)));
         self.poll(now_ns);
         Ok(())
     }
@@ -1248,6 +1279,7 @@ impl CorgosNetStack {
         let s = self.sock_ref(sid)?;
         match s.backend {
             SockBackend::LoopTcp { connected, .. } => Ok(connected),
+            SockBackend::ConnectTimedOut => Err(-ETIMEDOUT),
             SockBackend::SmolTcp(h) => match self.sockets.get::<tcp::Socket>(h).state() {
                 tcp::State::Established | tcp::State::CloseWait => Ok(true),
                 tcp::State::SynSent | tcp::State::SynReceived => Ok(false),
@@ -1394,6 +1426,7 @@ impl CorgosNetStack {
         }
 
         match self.sock_ref(sid)?.backend {
+            SockBackend::ConnectTimedOut => Err(-ETIMEDOUT),
             SockBackend::LoopTcp { peer_sid, .. } => {
                 let Some(pid) = peer_sid else {
                     return Err(-ENOTCONN);
@@ -1539,6 +1572,7 @@ impl CorgosNetStack {
                 return Ok(None);
             }
             SockBackend::SmolTcp(h) => (true, h),
+            SockBackend::ConnectTimedOut => return Err(-ETIMEDOUT),
             SockBackend::SmolUdp(h) => (false, h),
         };
 
@@ -1600,6 +1634,7 @@ impl CorgosNetStack {
                     }
                 }
                 SockBackend::SmolTcp(h) => {
+                    self.connecting.retain(|&(id, _)| id != sid);
                     self.sockets.get_mut::<tcp::Socket>(h).close();
                     self.closing_tcp.push(h);
                     self.poll(now_ns);
@@ -1645,6 +1680,7 @@ impl CorgosNetStack {
         };
         let mut ev = POLLOUT;
         match s.backend {
+            SockBackend::ConnectTimedOut => return POLLERR | POLLHUP,
             SockBackend::LoopUdp { ref rx_dgrams } => {
                 if !rx_dgrams.is_empty() {
                     ev |= POLLIN;
@@ -1697,6 +1733,7 @@ impl CorgosNetStack {
         let mut out = Vec::new();
         for s in self.managed.iter().flatten() {
             match s.backend {
+                SockBackend::ConnectTimedOut => continue,
                 SockBackend::LoopTcp {
                     listening,
                     connected,

@@ -212,7 +212,7 @@ pub struct PendingWaitPid {
 pub enum DeferredIo {
     SerialRead { pid: u32, tty: u8, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetAccept { pid: u32, sid: u32, reply_cap: CapId },
-    NetConnect { pid: u32, sid: u32, reply_cap: CapId },
+    NetConnect { pid: u32, sid: u32, reply_cap: CapId, deadline_ns: u64 },
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
@@ -929,6 +929,7 @@ impl PosixState {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetConnect { deadline_ns, .. }
                     if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
                 {
                     return true;
@@ -939,7 +940,7 @@ impl PosixState {
         false
     }
 
-    /// Next wakeup timeout (ns) across timed futexes and bandwidth-shaped replies.
+    /// Next wakeup timeout (ns) across timed futexes, deferred I/O and shutdown.
     pub fn next_timer_timeout_ns(&self, now_ns: u64) -> u64 {
         let mut best: Option<u64> = None;
         if let Some(ref ps) = self.pending_shutdown {
@@ -959,7 +960,8 @@ impl PosixState {
                     let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
-                DeferredIo::PollWait { deadline_ns, .. } if *deadline_ns != u64::MAX => {
+                DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
                     let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
@@ -3462,9 +3464,10 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetConnect { pid, sid, reply_cap } => {
-                    if !do_net {
-                        self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
+                item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
+                    let expired = do_timer && now_ns >= deadline_ns;
+                    if !do_net && !expired {
+                        self.deferred_io.push(item);
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -3474,8 +3477,13 @@ impl PosixState {
                     req.words[0] = sid as u64;
                     req.words[3] = 1; // poll handshake progress
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
-                        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap });
+                        Ok(mut r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                            if expired {
+                                r.words[0] = (-ETIMEDOUT as i64) as u64;
+                                let _ = sys::ipc_reply(reply_cap, &r);
+                            } else {
+                                self.deferred_io.push(item);
+                            }
                         }
                         Ok(r) => {
                             let _ = sys::ipc_reply(reply_cap, &r);
