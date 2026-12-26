@@ -13,6 +13,9 @@
 //! - Ext3 journal feature bits are inspected, but journal replay/writes are not implemented
 //! - Writes to Ext4 extent-tree inodes return `-EACCES`
 
+pub mod check;
+mod previous;
+
 use crate::BlockDevice;
 use alloc::string::String;
 use alloc::vec;
@@ -389,7 +392,10 @@ impl<D: BlockDevice> ExtFs<D> {
 
         let mut blk = [0u8; BLOCK_SIZE];
         self.dev.read_block(blk_idx, &mut blk)?;
-        let raw = &blk[in_blk..in_blk + 128];
+        Ok(Self::decode_inode(ino, &blk[in_blk..in_blk + 128]))
+    }
+
+    fn decode_inode(ino: u32, raw: &[u8]) -> ExtInode {
         let mode = r16(raw, 0);
         let uid = (r16(raw, 2) as u32) | ((r16(raw, 120) as u32) << 16);
         let gid = (r16(raw, 24) as u32) | ((r16(raw, 122) as u32) << 16);
@@ -401,7 +407,7 @@ impl<D: BlockDevice> ExtFs<D> {
         };
         let mut raw_block = [0u8; 60];
         raw_block.copy_from_slice(&raw[40..100]);
-        Ok(ExtInode {
+        ExtInode {
             ino,
             mode,
             uid,
@@ -415,7 +421,7 @@ impl<D: BlockDevice> ExtFs<D> {
             file_acl: r32(raw, 104),
             flags: r32(raw, 32),
             raw_block,
-        })
+        }
     }
 
     fn write_inode(&mut self, inode: &ExtInode) -> Result<(), i32> {

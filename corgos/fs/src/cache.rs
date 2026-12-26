@@ -388,6 +388,16 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         self.total_blocks
     }
 
+    fn read_for_scan(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        let g = self.inner.lock();
+        if let Some(idx) = g.index.get(blk_num) {
+            dst.copy_from_slice(&g.slots[idx].data[..]);
+            return Ok(());
+        }
+        // A read-only scan must never evict a dirty block and trigger writeback.
+        g.dev.read_for_scan(blk_num, dst)
+    }
+
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
         let mut g = self.inner.lock();
         if let Some(idx) = g.index.get(blk_num) {
@@ -526,6 +536,34 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn volume_check_does_not_populate_cache_on_misses() {
+        let mut dev = crate::mkfs::tests::SparseBlockDev::new(4096);
+        crate::mkfs::format_ext2(&mut dev, "CORGOS", 1_798_010_000).unwrap();
+        let fs = crate::ExtFs::mount(CachedBlockDev::new(dev, 16)).unwrap();
+        let before = fs.device().inner.lock().slots.len();
+        let report = fs.check_volume();
+        assert_eq!(report.status(), "clean", "{report}");
+        assert!(report.reads as usize > before);
+        assert_eq!(fs.device().inner.lock().slots.len(), before);
+    }
+
+    #[test]
+    fn scan_observes_pending_writes_without_evicting_dirty_blocks() {
+        let mut dev = crate::mkfs::tests::SparseBlockDev::new(32);
+        dev.write_block(16, &[42; BLOCK_SIZE]).unwrap();
+        let mut cache = CachedBlockDev::new(dev, 16);
+        for block in 0..16 {
+            cache.write_block(block, &[7; BLOCK_SIZE]).unwrap();
+        }
+        let mut buf = [0; BLOCK_SIZE];
+        cache.read_for_scan(16, &mut buf).unwrap();
+        assert_eq!(buf, [42; BLOCK_SIZE]);
+        cache.read_for_scan(0, &mut buf).unwrap();
+        assert_eq!(buf, [7; BLOCK_SIZE]);
+        assert_eq!(cache.dirty_count(), 16);
+    }
 
     #[test]
     fn test_block_index_backward_shift_equivalence() {

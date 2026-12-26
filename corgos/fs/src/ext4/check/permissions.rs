@@ -1,0 +1,235 @@
+//! Audit the host root before posixd provisions accounts or changes permissions.
+//! Work only from the scanned directory entries and raw inode metadata.
+
+use super::*;
+
+const DIR: u32 = S_IFDIR | 0o755;
+const PRIVATE_DIR: u32 = S_IFDIR | 0o700;
+const FILE: u32 = S_IFREG | 0o644;
+const SECRET: u32 = S_IFREG | 0o600;
+const PROGRAM: u32 = S_IFREG | 0o755;
+
+// Keep the ancestors here too. A secure leaf under a writable parent can be
+// replaced. Modes are ceilings, so e.g. a read-only 0400 host key is fine.
+const PATHS: &[(&str, u32)] = &[
+    ("/", DIR),
+    ("/.sh_history", SECRET),
+    ("/.corgos-boot", SECRET),
+    ("/bin", DIR),
+    ("/bin/sh", PROGRAM),
+    ("/etc", DIR),
+    ("/etc/passwd", FILE),
+    ("/etc/group", FILE),
+    ("/etc/shadow", SECRET),
+    ("/etc/limits.conf", FILE),
+    ("/etc/rc.sh", FILE),
+    ("/etc/hostname", FILE),
+    ("/etc/ssh", PRIVATE_DIR),
+    ("/etc/ssh/password", SECRET),
+    ("/etc/ssh/authorized_keys", SECRET),
+    ("/etc/ssh/id_ecdsa", SECRET),
+    ("/etc/ssh/ssh_host_ecdsa_key", SECRET),
+    ("/etc/ssh/ssh_host_ecdsa_key.pub", FILE),
+    ("/etc/ssl", DIR),
+    ("/etc/ssl/certs", DIR),
+    ("/etc/ssl/certs/ca-certificates.crt", FILE),
+    ("/etc/ssl/local-roots.pem", FILE),
+    ("/etc/ssl/crl.pem", FILE),
+    ("/etc/ssl/crls.pem", FILE),
+    ("/etc/ssl/private", PRIVATE_DIR),
+    ("/etc/pki", DIR),
+    ("/etc/pki/tls", DIR),
+    ("/etc/pki/tls/certs", DIR),
+    ("/etc/pki/tls/certs/ca-bundle.crt", FILE),
+    ("/etc/pki/tls/crl.pem", FILE),
+    ("/etc/pki/tls/private", PRIVATE_DIR),
+    ("/etc/wifi.conf", SECRET),
+    ("/etc/wifi.ini", SECRET),
+    ("/etc/ddns.conf", SECRET),
+    ("/etc/host_secret", SECRET),
+    ("/etc/kernel.syms", SECRET),
+    ("/etc/syms", DIR),
+    ("/root", PRIVATE_DIR),
+    ("/root/.sh_history", SECRET),
+    ("/root/.ssh", PRIVATE_DIR),
+    ("/root/.ssh/authorized_keys", SECRET),
+    ("/root/.ssh/id_ecdsa", SECRET),
+    ("/home", DIR),
+    ("/var", DIR),
+    ("/var/log", DIR),
+    ("/var/log/corgos-crash.log", SECRET),
+    ("/var/log/corgos-crash.log.1", SECRET),
+    ("/var/run", DIR),
+    ("/var/cores", PRIVATE_DIR),
+    ("/usr", DIR),
+    ("/usr/share", DIR),
+    ("/usr/share/corgos-boot", DIR),
+    ("/lib", DIR),
+    ("/lib/firmware", DIR),
+    ("/lib/firmware/iwlwifi-7265D-29.ucode", FILE),
+    ("/lib/firmware/ath10k", DIR),
+    ("/lib/firmware/ath10k/QCA6174", DIR),
+    ("/lib/firmware/ath10k/QCA6174/hw3.0", DIR),
+];
+
+fn lookup(tree: &Tree, path: &str) -> Option<u32> {
+    let mut ino = EXT_ROOT_INO;
+    for name in path.split('/').filter(|s| !s.is_empty()) {
+        if tree.inode(ino)?.mode as u32 & S_IFMT != S_IFDIR {
+            return None;
+        }
+        ino = tree.entry(ino, name.as_bytes())?;
+    }
+    Some(ino)
+}
+
+fn inspect(
+    tree: &Tree,
+    report: &mut Report,
+    ino: u32,
+    path: core::fmt::Arguments<'_>,
+    expected: u32,
+) {
+    report.paths += 1;
+    let Some(node) = tree.inode(ino) else {
+        report.error(format_args!("permissions {path} missing inode {ino}"));
+        return;
+    };
+    let mode = node.mode as u32;
+    let file = expected & S_IFMT == S_IFREG;
+    let required = if expected & 0o100 != 0 { 0o500 } else { 0o400 };
+    let extra = mode & 0o7777 & !expected;
+    let wrong_type = mode & S_IFMT != expected & S_IFMT;
+    let alias = file && node.links_count != 1;
+    if wrong_type || alias || node.uid != 0 || extra != 0 || mode & required != required {
+        report.error(format_args!(
+            "permissions {path} inode {ino} uid={} gid={} mode={:06o} links={} expected root:root {:06o}{}",
+            node.uid, node.gid, mode, node.links_count, expected, if file { " single link" } else { "" }
+        ));
+    } else if node.gid != 0 {
+        report.warn(format_args!("permissions {path} inode {ino} gid={} expected 0", node.gid));
+    }
+}
+
+pub(super) fn check(tree: &Tree, report: &mut Report) {
+    // A fresh image contains no account database. A partially missing one
+    // must be reported before posixd creates any default files.
+    let accounts = ["/etc/passwd", "/etc/group", "/etc/shadow"];
+    let provisioned = accounts.iter().any(|path| lookup(tree, path).is_some());
+    for &(path, expected) in PATHS {
+        let Some(ino) = lookup(tree, path) else {
+            if matches!(path, "/bin" | "/bin/sh" | "/etc") || (provisioned && accounts.contains(&path)) {
+                report.error(format_args!("permissions missing required path {path}"));
+            }
+            continue;
+        };
+        // The shell reads rc.sh as text. An executable script is also valid.
+        let expected = if path == "/etc/rc.sh" && tree.inode(ino).is_some_and(|n| n.mode & 0o100 != 0) {
+            PROGRAM
+        } else {
+            expected
+        };
+        inspect(tree, report, ino, format_args!("{path}"), expected);
+        let child_mode = match path {
+            "/bin" => PROGRAM,
+            "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores" => SECRET,
+            "/usr/share/corgos-boot" | "/lib/firmware/ath10k/QCA6174/hw3.0" => FILE,
+            _ => continue,
+        };
+        let Some(entries) = tree.entries.get(&ino) else { continue };
+        for (name, &child) in entries {
+            if matches!(name.as_slice(), b"." | b"..") || (path == "/bin" && name == b"sh") {
+                continue;
+            }
+            let mode = if path == "/bin" && name == b"sshd" { S_IFREG | 0o700 } else { child_mode };
+            // Never put control sequences or non-UTF-8 bytes in dmesg or /proc.
+            let label = core::str::from_utf8(name)
+                .ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_graphic() && b != b'/'))
+                .unwrap_or("<entry>");
+            inspect(tree, report, child, format_args!("{path}/{label}"), mode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(tree: &mut Tree, parent: u32, name: &[u8], mode: u32) -> u32 {
+        let ino = EXT_ROOT_INO + tree.nodes.len() as u32;
+        tree.nodes.insert(ino, Node {
+            mode: mode as u16,
+            links_count: if mode & S_IFMT == S_IFDIR { 2 } else { 1 },
+            ..Node::default()
+        });
+        if parent != 0 {
+            tree.entries.entry(parent).or_default().insert(name.to_vec(), ino);
+        }
+        ino
+    }
+
+    fn fresh() -> (Tree, u32, u32) {
+        let mut tree = Tree::default();
+        let root = add(&mut tree, 0, b"", DIR);
+        let bin = add(&mut tree, root, b"bin", DIR);
+        add(&mut tree, bin, b"sh", PROGRAM);
+        add(&mut tree, bin, b"sshd", S_IFREG | 0o700);
+        let etc = add(&mut tree, root, b"etc", DIR);
+        (tree, bin, etc)
+    }
+
+    fn audit(tree: &Tree) -> Report {
+        let mut report = Report::default();
+        check(tree, &mut report);
+        report
+    }
+
+    #[test]
+    fn fresh_and_restrictive_layouts_are_clean() {
+        let (mut tree, _, etc) = fresh();
+        let report = audit(&tree);
+        assert_eq!((report.errors, report.warnings, report.paths), (0, 0, 5));
+        add(&mut tree, etc, b"passwd", FILE);
+        add(&mut tree, etc, b"group", FILE);
+        add(&mut tree, etc, b"shadow", S_IFREG | 0o400);
+        add(&mut tree, etc, b"rc.sh", PROGRAM);
+        let ssh = add(&mut tree, etc, b"ssh", PRIVATE_DIR);
+        add(&mut tree, ssh, b"ssh_host_ecdsa_key", SECRET);
+        let report = audit(&tree);
+        assert_eq!((report.errors, report.warnings, report.paths), (0, 0, 11));
+    }
+
+    #[test]
+    fn raw_metadata_flags_aliases_writable_parents_and_partial_accounts() {
+        let (mut tree, bin, etc) = fresh();
+        tree.nodes.get_mut(&bin).unwrap().mode |= 0o020;
+        let passwd = add(&mut tree, etc, b"passwd", FILE);
+        tree.nodes.get_mut(&passwd).unwrap().gid = 12;
+        let group = add(&mut tree, etc, b"group", FILE);
+        tree.nodes.get_mut(&group).unwrap().links_count = 2;
+        let rc = add(&mut tree, etc, b"rc.sh", FILE);
+        tree.nodes.get_mut(&rc).unwrap().uid = 65536;
+        let report = audit(&tree);
+        assert_eq!((report.errors, report.warnings), (4, 1));
+        for path in ["/bin", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/rc.sh"] {
+            assert!(report.details.contains(path), "missing {path}");
+        }
+    }
+
+    #[test]
+    fn never_follow_links_or_log_control_characters_in_names() {
+        let (mut tree, bin, etc) = fresh();
+        let ssh = add(&mut tree, etc, b"ssh", S_IFLNK | 0o777);
+        add(&mut tree, ssh, b"authorized_keys", FILE);
+        add(&mut tree, bin, b"bad\nname", PROGRAM | 0o4000);
+        add(&mut tree, etc, b"wifi.conf", FILE);
+        let report = audit(&tree);
+        assert_eq!(report.errors, 3);
+        assert!(report.details.contains("/etc/ssh"));
+        assert!(!report.details.contains("authorized_keys"));
+        assert!(report.details.contains("/etc/wifi.conf"));
+        assert!(report.details.contains("/bin/<entry>"));
+        assert!(!report.details.contains("bad\nname"));
+    }
+}

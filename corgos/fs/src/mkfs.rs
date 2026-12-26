@@ -318,20 +318,20 @@ pub fn format_ext2<D: BlockDevice>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ExtFs;
     use alloc::collections::BTreeMap;
     use spin::Mutex;
 
-    struct SparseBlockDev {
+    pub(crate) struct SparseBlockDev {
         blocks: Mutex<BTreeMap<u32, [u8; BLOCK_SIZE]>>,
         count: u64,
         fail_after_write: Option<u32>,
     }
 
     impl SparseBlockDev {
-        fn new(count: u64) -> Self {
+        pub(crate) fn new(count: u64) -> Self {
             Self {
                 blocks: Mutex::new(BTreeMap::new()),
                 count,

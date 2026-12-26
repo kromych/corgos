@@ -20,6 +20,7 @@ pub mod jail;
 pub mod perf;
 pub mod perm;
 pub mod posix;
+pub mod previous;
 pub mod syscall;
 pub mod sysctl;
 pub mod tar;

@@ -39,6 +39,12 @@ pub trait BlockDevice {
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32>;
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32>;
 
+    /// Read a block for a one-pass scan. Caches may skip insertion on a miss
+    /// but must still return any pending writes to the requested block.
+    fn read_for_scan(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.read_block(blk_num, dst)
+    }
+
     /// Write `blocks.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
         for (i, blk) in blocks.iter().enumerate() {
