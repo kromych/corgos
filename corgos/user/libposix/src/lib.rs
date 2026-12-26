@@ -165,6 +165,122 @@ pub fn getppid() -> u32 {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(0, |r| r.words[0] as u32)
 }
 
+pub fn getuid() -> u32 {
+    let req = posix_msg(PosixOp::GetUid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(65534, |r| r.words[0] as u32)
+}
+
+pub fn getgid() -> u32 {
+    let req = posix_msg(PosixOp::GetGid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(65534, |r| r.words[0] as u32)
+}
+
+pub fn geteuid() -> u32 {
+    let req = posix_msg(PosixOp::GetEuid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(65534, |r| r.words[0] as u32)
+}
+
+pub fn getegid() -> u32 {
+    let req = posix_msg(PosixOp::GetEgid);
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(65534, |r| r.words[0] as u32)
+}
+
+pub fn setuid(uid: u32) -> i32 {
+    let mut req = posix_msg(PosixOp::SetUid);
+    req.words[0] = uid as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn setgid(gid: u32) -> i32 {
+    let mut req = posix_msg(PosixOp::SetGid);
+    req.words[0] = gid as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+pub fn umask(mask: u32) -> u32 {
+    let mut req = posix_msg(PosixOp::Umask);
+    req.words[0] = (mask & 0o777) as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(0o022, |r| r.words[0] as u32)
+}
+
+pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>) -> i32 {
+    chown_inner(path, uid, gid, false)
+}
+
+pub fn lchown(path: &str, uid: Option<u32>, gid: Option<u32>) -> i32 {
+    chown_inner(path, uid, gid, true)
+}
+
+fn chown_inner(path: &str, uid: Option<u32>, gid: Option<u32>, nofollow: bool) -> i32 {
+    with_shm(|shm| {
+        let n = shm.write_path(path);
+        let mut req = posix_msg(PosixOp::Chown);
+        req.words[0] = n as u64;
+        req.words[1] = uid.unwrap_or(corgos_abi::perm::CHOWN_NO_CHANGE) as u64;
+        req.words[2] = gid.unwrap_or(corgos_abi::perm::CHOWN_NO_CHANGE) as u64;
+        req.words[3] = if nofollow { 1 } else { 0 };
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+    })
+}
+
+fn auth_ipc(subop: u64, fields: &[&str]) -> Result<(u32, u32), i32> {
+    with_shm(|shm| {
+        let mut buf = Vec::new();
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                buf.push(0);
+            }
+            buf.extend_from_slice(f.as_bytes());
+        }
+        let n = shm.write_bytes(&buf);
+        let mut req = posix_msg(PosixOp::Auth);
+        req.words[0] = subop;
+        req.words[1] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rc = rep.words[0] as i64;
+        if rc < 0 {
+            Err(rc as i32)
+        } else {
+            Ok((rep.words[0] as u32, rep.words[1] as u32))
+        }
+    })
+}
+
+pub fn auth_verify(username: &str, password: &str) -> Result<(u32, u32), i32> {
+    auth_ipc(corgos_abi::perm::AUTH_OP_VERIFY, &[username, password])
+}
+
+pub fn auth_login(username: &str, password: &str) -> Result<(u32, u32), i32> {
+    auth_ipc(corgos_abi::perm::AUTH_OP_LOGIN, &[username, password])
+}
+
+pub fn auth_passwd(username: &str, old_password: &str, new_password: &str) -> Result<(u32, u32), i32> {
+    auth_ipc(
+        corgos_abi::perm::AUTH_OP_PASSWD,
+        &[username, old_password, new_password],
+    )
+}
+
+pub fn auth_useradd(
+    username: &str,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    home: &str,
+    shell: &str,
+    password: &str,
+) -> Result<(u32, u32), i32> {
+    let uid_s = uid.map(|u| alloc::format!("{u}")).unwrap_or_default();
+    let gid_s = gid.map(|g| alloc::format!("{g}")).unwrap_or_default();
+    auth_ipc(
+        corgos_abi::perm::AUTH_OP_USERADD,
+        &[username, &uid_s, &gid_s, home, shell, password],
+    )
+}
+
 pub fn getcwd() -> String {
     with_shm(|shm| {
         let mut req = posix_msg(PosixOp::GetCwd);
@@ -1026,6 +1142,41 @@ pub fn net_ctl(cmd: &str) -> Result<String, i32> {
             Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
         }
     })
+}
+
+fn sysctl_ipc(subop: u64, payload: &str) -> Result<String, i32> {
+    with_shm(|shm| {
+        let n = shm.write_bytes(payload.as_bytes());
+        let mut req = posix_msg(PosixOp::Sysctl);
+        req.words[0] = subop;
+        req.words[1] = n as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let rv = rep.words[0] as i64;
+        if rv < 0 {
+            Err(rv as i32)
+        } else {
+            let len = (rv as usize).min(SHM_BYTES);
+            Ok(String::from(core::str::from_utf8(&shm.bytes[..len]).unwrap_or("")))
+        }
+    })
+}
+
+pub fn sysctl_list() -> Result<String, i32> {
+    sysctl_ipc(corgos_abi::sysctl::SYSCTL_OP_LIST, "")
+}
+
+pub fn sysctl_get(key: &str) -> Result<String, i32> {
+    sysctl_ipc(corgos_abi::sysctl::SYSCTL_OP_GET, key)
+}
+
+pub fn sysctl_set(key: &str, value: &str) -> Result<String, i32> {
+    let mut expr = String::with_capacity(key.len() + 1 + value.len());
+    expr.push_str(key);
+    expr.push('=');
+    expr.push_str(value);
+    sysctl_ipc(corgos_abi::sysctl::SYSCTL_OP_SET, &expr)
 }
 
 pub fn net_cap_open(

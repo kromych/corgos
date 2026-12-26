@@ -18,6 +18,7 @@ pub mod linux_jail;
 pub mod net_capture;
 pub mod net_fwd;
 pub mod nic_ring;
+pub mod posix_auth;
 pub mod posix_state;
 pub mod sntp_client;
 pub mod supervisor;

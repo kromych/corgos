@@ -27,10 +27,35 @@ use alloc::vec::Vec;
 use corgos_abi::posix::{
     AF_INET, EAGAIN, IPPROTO_TCP, POLLHUP, POLLIN, POLLOUT, PollFd, SOCK_STREAM,
 };
-use corgos_net::ssh::{SshEvent, SshServerConfig, SshServerSession};
+use corgos_elf_posix::auth::{find_user_by_name, parse_passwd, PasswdEntry};
+use corgos_net::ssh::{
+    parse_openssh_authorized_p256_line, SshEvent, SshServerConfig, SshServerSession, SshUserAccount,
+};
 use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
+
+fn verify_password_via_posix(username: &str, password: &str) -> bool {
+    posix::auth_verify(username, password).is_ok()
+}
+
+fn drop_privileges_or_exit(user: &PasswdEntry) {
+    if posix::setgid(user.gid) < 0 || posix::setuid(user.uid) < 0 {
+        posix::exit(126);
+    }
+    if posix::geteuid() != user.uid || posix::getegid() != user.gid {
+        posix::exit(126);
+    }
+    if posix::chdir(&user.home) < 0 {
+        let _ = posix::chdir("/");
+    }
+}
+
+fn lookup_user_account(username: &str) -> Option<PasswdEntry> {
+    let text = posix::read_file_to_string("/etc/passwd").ok()?;
+    let users = parse_passwd(&text);
+    find_user_by_name(&users, username).cloned()
+}
 
 fn send_all_sock(fd: i32, data: &[u8]) -> bool {
     let mut off = 0usize;
@@ -68,7 +93,7 @@ fn flush_sess_tx(sock: i32, sess: &mut SshServerSession) -> bool {
     true
 }
 
-fn spawn_subsystem(name: &str, client_sock: i32) -> Option<(u32, i32, i32)> {
+fn spawn_subsystem(name: &str, client_sock: i32, user: &PasswdEntry) -> Option<(u32, i32, i32)> {
     if name != "sftp" {
         return None;
     }
@@ -83,6 +108,7 @@ fn spawn_subsystem(name: &str, client_sock: i32) -> Option<(u32, i32, i32)> {
         posix::close(in_w);
         posix::close(out_r);
         posix::close(out_w);
+        drop_privileges_or_exit(user);
         posix::execve("/bin/sftp_server", &["sftp-server"]);
         posix::exit(127);
     } else if pid > 0 {
@@ -98,7 +124,12 @@ fn spawn_subsystem(name: &str, client_sock: i32) -> Option<(u32, i32, i32)> {
     }
 }
 
-fn spawn_remote_cmd(cmd: Option<&str>, client_sock: i32) -> Option<(u32, i32, i32)> {
+fn spawn_remote_cmd(
+    cmd: Option<&str>,
+    client_sock: i32,
+    pty_allocated: bool,
+    user: &PasswdEntry,
+) -> Option<(u32, i32, i32)> {
     let (in_r, in_w) = posix::pipe().ok()?;
     let (out_r, out_w) = posix::pipe().ok()?;
     let pid = posix::fork();
@@ -112,6 +143,7 @@ fn spawn_remote_cmd(cmd: Option<&str>, client_sock: i32) -> Option<(u32, i32, i3
         posix::close(in_w);
         posix::close(out_r);
         posix::close(out_w);
+        drop_privileges_or_exit(user);
         match cmd {
             Some(c) => {
                 // Fast path: invoke `/bin/scp` directly without spawning an intermediate shell
@@ -128,14 +160,24 @@ fn spawn_remote_cmd(cmd: Option<&str>, client_sock: i32) -> Option<(u32, i32, i3
                 let native_bin = alloc::format!("/bin/{first}");
                 let is_native = !first.is_empty()
                     && !first.contains('/')
+                    && !first.starts_with('.')
                     && posix::stat(&native_bin).is_ok();
-                if !is_native && posix::stat("/linux/bin/sh").is_ok() {
+                if !is_native && user.uid == 0 && posix::stat("/linux/bin/sh").is_ok() {
                     posix::execve("/linux/bin/sh", &["/bin/sh", "-c", c]);
                 }
                 posix::execve("/bin/sh", &["sh", "-c", c]);
             }
             None => {
-                posix::execve("/bin/sh", &["sh", "--no-rc"]);
+                let shell = if user.shell.is_empty() {
+                    "/bin/sh"
+                } else {
+                    user.shell.as_str()
+                };
+                if pty_allocated {
+                    posix::execve(shell, &["sh", "--no-rc", "--pty"]);
+                } else {
+                    posix::execve(shell, &["sh", "--no-rc"]);
+                }
             }
         }
         posix::exit(127);
@@ -183,7 +225,30 @@ fn flush_child_stdin(
     }
 }
 
+/// Translate bare `\n` (not preceded by `\r`) into `\r\n` (`ONLCR`) for PTY sessions
+/// so raw remote terminals render command output without stair-stepping.
+fn translate_onlcr(src: &[u8], prev_cr: &mut bool, dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(src.len() + 32);
+    for &b in src {
+        if b == b'\n' && !*prev_cr {
+            dst.push(b'\r');
+        }
+        dst.push(b);
+        *prev_cr = b == b'\r';
+    }
+}
+
+const MAX_CONCURRENT_SSH: usize = 16;
+const PRE_AUTH_TIMEOUT_NS: u64 = 15_000_000_000; // 15 seconds pre-auth Slowloris limit
+const MAX_IN_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+
 fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
+    // Re-seed per-connection CSPRNG after `fork()` so concurrent sessions never share KEX entropy.
+    let start_ns = sys::clock_ns();
+    tls::mix_entropy(&start_ns.to_le_bytes());
+    tls::mix_entropy(&posix::getpid().to_le_bytes());
+
     let mut sess = SshServerSession::new(cfg);
     let init_tx = sess.take_tx();
     if !send_all_sock(sock, &init_tx) {
@@ -191,12 +256,19 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     }
 
     let mut child: Option<(u32, i32, i32)> = None; // (pid, stdin_w, stdout_r)
+    let mut authed_user: Option<PasswdEntry> = None;
+    let mut pty_allocated = false;
+    let mut prev_out_cr = false;
+    let mut onlcr_buf: Vec<u8> = Vec::new();
     let mut in_queue: VecDeque<u8> = VecDeque::with_capacity(262_144);
     let mut in_eof_pending = false;
     let mut rx_buf = vec![0u8; 262_144];
     let mut pipe_buf = vec![0u8; 262_144];
 
     while !sess.is_closed() {
+        if !sess.is_authenticated() && sys::clock_ns().saturating_sub(start_ns) >= PRE_AUTH_TIMEOUT_NS {
+            break;
+        }
         // Flush any already-queued child stdin or SSH TX bytes before waiting in poll.
         if let Some((_, in_w, _)) = child {
             flush_child_stdin(in_w, &mut in_queue, in_eof_pending, &mut child);
@@ -276,11 +348,11 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                                     break;
                                 }
                             }
-                        } else {
+                        } else if in_queue.len().saturating_add(data.len()) <= MAX_IN_QUEUE_BYTES {
                             in_queue.extend(data);
                         }
                     }
-                } else {
+                } else if in_queue.len().saturating_add(data.len()) <= MAX_IN_QUEUE_BYTES {
                     // Pipelined data arrived before `SshEvent::Exec` spawned `child`.
                     in_queue.extend(data);
                 }
@@ -293,40 +365,58 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
             for ev in sess.take_events() {
                 match ev {
                     SshEvent::Authenticated { username } => {
+                        authed_user = lookup_user_account(&username);
                         if verbose {
                             pprintln!("[sshd] Authenticated user '{username}' via SSH-2");
                         }
+                    }
+                    SshEvent::PtyReq { .. } => {
+                        pty_allocated = true;
                     }
                     SshEvent::Exec { command, .. } => {
                         if verbose {
                             pprintln!("[sshd] exec: {command}");
                         }
-                        if let Some(c) = spawn_remote_cmd(Some(&command), sock) {
-                            child = Some(c);
+                        if let Some(ref user) = authed_user {
+                            if let Some(c) =
+                                spawn_remote_cmd(Some(&command), sock, pty_allocated, user)
+                            {
+                                child = Some(c);
+                            } else {
+                                sess.send_channel_data(b"sshd: failed to spawn command\n");
+                                sess.send_exit_and_close(127);
+                            }
                         } else {
-                            sess.send_channel_data(b"sshd: failed to spawn command\n");
-                            sess.send_exit_and_close(127);
+                            sess.send_exit_and_close(126);
                         }
                     }
                     SshEvent::Shell { .. } => {
                         if verbose {
                             pprintln!("[sshd] interactive shell started");
                         }
-                        if let Some(c) = spawn_remote_cmd(None, sock) {
-                            child = Some(c);
+                        if let Some(ref user) = authed_user {
+                            if let Some(c) = spawn_remote_cmd(None, sock, pty_allocated, user) {
+                                child = Some(c);
+                            } else {
+                                sess.send_channel_data(b"sshd: failed to spawn shell\n");
+                                sess.send_exit_and_close(127);
+                            }
                         } else {
-                            sess.send_channel_data(b"sshd: failed to spawn shell\n");
-                            sess.send_exit_and_close(127);
+                            sess.send_exit_and_close(126);
                         }
                     }
                     SshEvent::Subsystem { name, .. } => {
                         if verbose {
                             pprintln!("[sshd] subsystem: {name}");
                         }
-                        if let Some(c) = spawn_subsystem(&name, sock) {
-                            child = Some(c);
+                        if let Some(ref user) = authed_user {
+                            if let Some(c) = spawn_subsystem(&name, sock, user) {
+                                child = Some(c);
+                            } else {
+                                sess.send_exit_and_close(127);
+                            }
                         } else {
-                            sess.send_exit_and_close(127);
+                            sess.send_exit_and_close(126);
                         }
                     }
                     SshEvent::ChannelData { data, .. } => {
@@ -385,7 +475,13 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                     loop {
                         let n = posix::read(out_r, &mut pipe_buf);
                         if n > 0 {
-                            sess.send_channel_data(&pipe_buf[..n as usize]);
+                            let slice = &pipe_buf[..n as usize];
+                            if pty_allocated {
+                                translate_onlcr(slice, &mut prev_out_cr, &mut onlcr_buf);
+                                sess.send_channel_data(&onlcr_buf);
+                            } else {
+                                sess.send_channel_data(slice);
+                            }
                             burst_bytes += n as usize;
                             if burst_bytes >= 262_144 || !sess.can_send_channel_data() {
                                 break;
@@ -438,15 +534,53 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
 
 fn load_server_config() -> (SshServerConfig, usize) {
     let mut cfg = SshServerConfig::default_dev([0xC0u8; 32]);
-    if let Ok(pw) = posix::read_file_to_string("/etc/ssh/password") {
-        let trimmed = pw.trim();
-        if !trimmed.is_empty() {
-            cfg.password = String::from(trimmed);
-        }
-    }
+    cfg.password_verifier = Some(verify_password_via_posix);
     let mut auth_keys = 0usize;
-    if let Ok(ak) = posix::read_file_to_string("/etc/ssh/authorized_keys") {
-        auth_keys += cfg.load_authorized_keys(&ak);
+    let root_global_ak = posix::read_file_to_string("/etc/ssh/authorized_keys").ok();
+    let pw_text = posix::read_file_to_string("/etc/passwd")
+        .unwrap_or_else(|_| String::from("root:x:0:0:root:/root:/bin/sh\n"));
+    for user in parse_passwd(&pw_text) {
+        let mut keys = Vec::new();
+        if user.uid == 0 {
+            if let Some(ref ak) = root_global_ak {
+                for line in ak.lines() {
+                    if let Some(sec1) = parse_openssh_authorized_p256_line(line) {
+                        keys.push(sec1);
+                    }
+                }
+            }
+        }
+        let ssh_dir = alloc::format!("{}/.ssh", user.home);
+        let user_ak_path = alloc::format!("{ssh_dir}/authorized_keys");
+        let dir_safe = |p: &str| {
+            posix::lstat(p).is_ok_and(|st| {
+                (st.st_mode & corgos_abi::posix::S_IFMT) == corgos_abi::posix::S_IFDIR
+                    && (st.st_uid == user.uid || st.st_uid == 0)
+                    && (st.st_mode & 0o022) == 0
+            })
+        };
+        if dir_safe(&user.home) && dir_safe(&ssh_dir) {
+            if let Ok(st) = posix::lstat(&user_ak_path) {
+                // OpenSSH StrictModes: regular file (no symlink), owned by user or root, not group/world writable.
+                if (st.st_mode & corgos_abi::posix::S_IFMT) == corgos_abi::posix::S_IFREG
+                    && (st.st_uid == user.uid || st.st_uid == 0)
+                    && (st.st_mode & 0o022) == 0
+                {
+                    if let Ok(ak) = posix::read_file_to_string(&user_ak_path) {
+                        for line in ak.lines() {
+                            if let Some(sec1) = parse_openssh_authorized_p256_line(line) {
+                                keys.push(sec1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        auth_keys += keys.len();
+        cfg.users.push(SshUserAccount {
+            username: user.name,
+            authorized_p256_keys: keys,
+        });
     }
     (cfg, auth_keys)
 }
@@ -543,6 +677,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         while matches!(posix::waitpid(-1, 1), Ok((p, _)) if p > 0) {
             active_children = active_children.saturating_sub(1);
         }
+        if !once && active_children >= MAX_CONCURRENT_SSH {
+            // Bound concurrent sessions to defeat connection-flood / fork-bomb DoS.
+            posix::close(client_fd);
+            continue;
+        }
         // Reload `/etc/ssh/authorized_keys` and `/etc/ssh/password` on each connection so key updates apply immediately.
         let (conn_cfg, _) = load_server_config();
         if once {
@@ -560,7 +699,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             active_children = active_children.saturating_add(1);
             posix::close(client_fd);
         } else {
-            handle_client(client_fd, conn_cfg, verbose);
+            // Never block the main listener inline on fork failure; drop the excess socket.
             posix::close(client_fd);
         }
     }

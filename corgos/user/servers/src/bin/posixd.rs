@@ -28,10 +28,13 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{
     JailFilterPolicy, JailInfo, JailRlimits, FILTER_PROTO_ICMP, FILTER_PROTO_TCP, FILTER_PROTO_UDP,
 };
+use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed};
 use corgos_abi::posix::*;
+use corgos_servers::posix_auth::pack_owner;
 use corgos_servers::posix_state::{
     pick_user_cpu, DeferredIo, FdKind, Pipe, PendingPipeRead, PendingWaitPid, PosixProc,
-    PosixState, SocketMeta, IPC_SHM_MAX, MAX_FDS, WAKE_NET, WAKE_PIPE, WAKE_SERIAL, WAKE_TIMER,
+    PosixState, SocketMeta, IPC_SHM_MAX, MAX_FDS, MAX_PIPES, MAX_PROCS, WAKE_NET, WAKE_PIPE,
+    WAKE_SERIAL, WAKE_TIMER,
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_NET_EP,
@@ -48,12 +51,53 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::GetPPid as u64 => {
             reply.words[0] = st.procs.get(&pid).map_or(0, |p| p.ppid as u64);
         }
+        x if x == PosixOp::GetUid as u64 => {
+            reply.words[0] = st.proc_creds(pid).uid as u64;
+        }
+        x if x == PosixOp::GetGid as u64 => {
+            reply.words[0] = st.proc_creds(pid).gid as u64;
+        }
+        x if x == PosixOp::GetEuid as u64 => {
+            reply.words[0] = st.proc_creds(pid).euid as u64;
+        }
+        x if x == PosixOp::GetEgid as u64 => {
+            reply.words[0] = st.proc_creds(pid).egid as u64;
+        }
+        x if x == PosixOp::SetUid as u64 => {
+            reply.words[0] = (st.set_proc_uid(pid, msg.words[0] as u32) as i64) as u64;
+        }
+        x if x == PosixOp::SetGid as u64 => {
+            reply.words[0] = (st.set_proc_gid(pid, msg.words[0] as u32) as i64) as u64;
+        }
+        x if x == PosixOp::Umask as u64 => {
+            let prev = st.procs.get(&pid).map_or(0o022, |p| p.umask);
+            if let Some(p) = st.procs.get_mut(&pid) {
+                p.umask = (msg.words[0] as u32) & 0o777;
+            }
+            reply.words[0] = prev as u64;
+        }
+        x if x == PosixOp::Auth as u64 => {
+            let subop = msg.words[0];
+            let raw = st.read_client_bytes(shm0, msg.words[1] as usize);
+            match st.handle_auth_op(pid, subop, &raw) {
+                Ok((uid, gid)) => {
+                    reply.words[0] = uid as u64;
+                    reply.words[1] = gid as u64;
+                }
+                Err(e) => reply.words[0] = (e as i64) as u64,
+            }
+        }
         x if x == PosixOp::Fork as u64 => {
-            let (cwd, exe_path, envp, umask, jail_id, jail_root, fds, fd_cloexec, fd_nonblock) = st
+            if st.procs.len() >= MAX_PROCS {
+                reply.words[0] = (-EAGAIN as i64) as u64;
+                return Some((reply, false, false));
+            }
+            let (creds, cwd, exe_path, envp, umask, jail_id, jail_root, fds, fd_cloexec, fd_nonblock) = st
                 .procs
                 .get(&pid)
                 .map(|p| {
                     (
+                        p.creds(),
                         p.cwd.clone(),
                         p.exe_path.clone(),
                         p.envp.clone(),
@@ -67,6 +111,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 })
                 .unwrap_or_else(|| {
                     (
+                        st.proc_creds(pid),
                         String::from("/"),
                         String::from("/bin/sh"),
                         Vec::new(),
@@ -98,6 +143,10 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 st.dup_fd_kind(fd);
             }
             let mut child = PosixProc::new(child_pid, pid, cwd);
+            child.uid = creds.uid;
+            child.gid = creds.gid;
+            child.euid = creds.euid;
+            child.egid = creds.egid;
             child.exe_path = exe_path;
             if !envp.is_empty() {
                 child.envp = envp;
@@ -121,8 +170,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::ForkBind as u64 => {
             let child_pid = msg.words[0] as u32;
             let mut deferred_fault = None;
+            let mut rc = 0i32;
             if shm0 != 0 {
                 match st.procs.get_mut(&child_pid) {
+                    Some(p) if p.ppid != pid => {
+                        // Reject cross-process ForkBind hijack attempts without touching child.
+                        let _ = sys::cap_delete(shm0);
+                        rc = -EPERM;
+                    }
                     Some(p) if !p.exited => {
                         if p.aspace_cap.is_none() {
                             let _ = sys::fault_bind(shm0, st.linux_ep, child_pid as u64);
@@ -145,7 +200,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                     st, child_pid, ftid, fcode, faddr, fflags,
                 );
             }
-            reply.words[0] = 0;
+            reply.words[0] = (rc as i64) as u64;
             return Some((reply, false, true));
         }
         x if x == PosixOp::ForkAbort as u64 => {
@@ -290,7 +345,21 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         }
         x if x == PosixOp::SetFgPid as u64 => {
             let fg_pid = msg.words[0] as u32;
-            if let Some(p) = st.procs.get_mut(&pid) {
+            let caller_creds = st.proc_creds(pid);
+            let caller_jail = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            let allowed = if fg_pid == 0 {
+                true
+            } else if fg_pid <= 1 {
+                false
+            } else {
+                st.procs.get(&fg_pid).is_some_and(|t| {
+                    !t.exited
+                        && check_kill_allowed(caller_creds, caller_jail, t.uid, t.euid, t.jail_id)
+                })
+            };
+            if !allowed {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else if let Some(p) = st.procs.get_mut(&pid) {
                 p.fg_pid = fg_pid;
                 reply.words[0] = 0;
             } else {
@@ -316,8 +385,8 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 };
                 let open_fds = p.fds.iter().filter(|f| f.is_some()).count();
                 text.push_str(&format!(
-                    "{} {} {} {} {} {} {}\n",
-                    p.pid, p.ppid, state, p.jail_id, open_fds, p.cwd, p.exe_path
+                    "{} {} {} {} {} {} {} {}\n",
+                    p.pid, p.ppid, state, p.jail_id, open_fds, p.cwd, p.exe_path, p.euid
                 ));
             }
             reply.words[0] = st.write_client_bytes(shm0, text.as_bytes()) as u64;
@@ -335,21 +404,27 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             let name = core::str::from_utf8(&raw).unwrap_or("");
             reply.words[0] = (st.set_hostname(pid, name) as i64) as u64;
         }
+        x if x == PosixOp::Sysctl as u64 => {
+            let subop = msg.words[0];
+            let raw = st.read_client_bytes(shm0, msg.words[1] as usize);
+            let arg = core::str::from_utf8(&raw).unwrap_or("");
+            match st.handle_sysctl(pid, subop, arg) {
+                Ok(text) => reply.words[0] = st.write_client_bytes(shm0, text.as_bytes()) as u64,
+                Err(e) => reply.words[0] = (e as i64) as u64,
+            }
+        }
         x if x == PosixOp::Chdir as u64 => {
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
             let s = core::str::from_utf8(&raw).unwrap_or("");
             let norm = st.normalize_path(pid, s);
-            match st.vfs_call(PosixOp::Stat, &norm, 0, 0) {
-                Ok(rep) if (rep.words[0] as i64) >= 0 => {
-                    let stat = st.read_shm_stat();
-                    if (stat.st_mode & S_IFMT) == S_IFDIR {
-                        if let Some(p) = st.procs.get_mut(&pid) { p.cwd = norm; }
-                        reply.words[0] = 0;
-                    } else {
-                        reply.words[0] = (-ENOTDIR as i64) as u64;
+            match st.check_chdir_perm(pid, &norm) {
+                Ok(()) => {
+                    if let Some(p) = st.procs.get_mut(&pid) {
+                        p.cwd = norm;
                     }
+                    reply.words[0] = 0;
                 }
-                _ => reply.words[0] = (-ENOENT as i64) as u64,
+                Err(e) => reply.words[0] = (e as i64) as u64,
             }
         }
         _ => return None,
@@ -369,27 +444,49 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let flags = msg.words[1] as u32;
             let mode = msg.words[2] as u32;
             let norm = st.normalize_path(pid, s);
+            let creds = st.proc_creds(pid);
+            let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
+            let eff_mode = (if mode == 0 { 0o666 } else { mode & 0o777 }) & !umask;
             let kind_res: Result<FdKind, i32> = match norm.as_str() {
-                "/dev/ttyS0" | "/dev/console" | "/dev/tty1" => Ok(FdKind::SerialTty(0)),
-                "/dev/ttyS1" => Ok(FdKind::SerialTty(1)),
-                "/dev/tty2" => Ok(FdKind::SerialTty(2)),
-                "/dev/tty3" => Ok(FdKind::SerialTty(3)),
-                "/dev/tty4" => Ok(FdKind::SerialTty(4)),
-                "/dev/tty5" => Ok(FdKind::SerialTty(5)),
-                "/dev/tty6" => Ok(FdKind::SerialTty(6)),
-                "/dev/tty7" => Ok(FdKind::SerialTty(7)),
-                "/dev/tty8" => Ok(FdKind::SerialTty(8)),
-                "/dev/tty9" => Ok(FdKind::SerialTty(9)),
+                "/dev/ttyS0" | "/dev/console" | "/dev/tty1" => {
+                    if creds.is_root() { Ok(FdKind::SerialTty(0)) } else { Err(-EACCES) }
+                }
+                "/dev/ttyS1" => {
+                    if creds.is_root() { Ok(FdKind::SerialTty(1)) } else { Err(-EACCES) }
+                }
+                "/dev/tty2" => if creds.is_root() { Ok(FdKind::SerialTty(2)) } else { Err(-EACCES) },
+                "/dev/tty3" => if creds.is_root() { Ok(FdKind::SerialTty(3)) } else { Err(-EACCES) },
+                "/dev/tty4" => if creds.is_root() { Ok(FdKind::SerialTty(4)) } else { Err(-EACCES) },
+                "/dev/tty5" => if creds.is_root() { Ok(FdKind::SerialTty(5)) } else { Err(-EACCES) },
+                "/dev/tty6" => if creds.is_root() { Ok(FdKind::SerialTty(6)) } else { Err(-EACCES) },
+                "/dev/tty7" => if creds.is_root() { Ok(FdKind::SerialTty(7)) } else { Err(-EACCES) },
+                "/dev/tty8" => if creds.is_root() { Ok(FdKind::SerialTty(8)) } else { Err(-EACCES) },
+                "/dev/tty9" => if creds.is_root() { Ok(FdKind::SerialTty(9)) } else { Err(-EACCES) },
                 "/dev/null" => Ok(FdKind::NullDev),
                 "/dev/zero" => Ok(FdKind::ZeroDev),
-                "/proc/sys/kernel/hostname" => Ok(FdKind::VirtualFile {
-                    content: format!("{}\n", st.hostname).into_bytes(),
-                    offset: 0,
-                }),
-                _ => match st.vfs_call(PosixOp::Open, &norm, flags as u64, mode as u64) {
-                    Ok(r) if (r.words[0] as i64) >= 0 => Ok(st.alloc_vfs_file(norm, flags)),
-                    Ok(r) => Err(r.words[0] as i64 as i32),
+                "/proc/sys/kernel/hostname" => {
+                    if (flags & 3) != O_RDONLY {
+                        Err(-EACCES)
+                    } else {
+                        Ok(FdKind::VirtualFile {
+                            content: format!("{}\n", st.hostname).into_bytes(),
+                            offset: 0,
+                        })
+                    }
+                }
+                _ => match st.check_open_perm(pid, &norm, flags) {
                     Err(e) => Err(e),
+                    Ok(eff_path) => match st.vfs_call_owned(
+                        PosixOp::Open,
+                        &eff_path,
+                        flags as u64,
+                        eff_mode as u64,
+                        pack_owner(creds),
+                    ) {
+                        Ok(r) if (r.words[0] as i64) >= 0 => st.alloc_vfs_file(eff_path, flags),
+                        Ok(r) => Err(r.words[0] as i64 as i32),
+                        Err(e) => Err(e),
+                    },
                 },
             };
             reply.words[0] = match kind_res {
@@ -423,7 +520,12 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                         if newfd >= MAX_FDS {
                             reply.words[0] = (-EBADF as i64) as u64;
                         } else {
-                            let prev = st.procs.get_mut(&pid).unwrap().fds[newfd].replace(k);
+                            let proc = st.procs.get_mut(&pid).unwrap();
+                            let prev = proc.fds[newfd].replace(k);
+                            if newfd < proc.fd_cloexec.len() {
+                                proc.fd_cloexec[newfd] = false;
+                                proc.fd_nonblock[newfd] = false;
+                            }
                             if let Some(pk) = prev { st.close_fd_kind(pk); }
                             reply.words[0] = newfd as u64;
                         }
@@ -432,6 +534,10 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             }
         }
         x if x == PosixOp::Pipe as u64 => {
+            if st.pipes.len() >= MAX_PIPES {
+                reply.words[0] = (-EMFILE as i64) as u64;
+                return Some((reply, false, false));
+            }
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
             st.pipes.insert(pipe_id, Pipe { buf: VecDeque::new(), readers: 1, writers: 1, waiting_reads: VecDeque::new() });
@@ -442,7 +548,16 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     reply.words[1] = rfd as u64;
                     reply.words[2] = wfd as u64;
                 }
-                _ => reply.words[0] = (-EMFILE as i64) as u64,
+                (r1, r2) => {
+                    if let Ok(fd) = r1 {
+                        proc.fds[fd as usize] = None;
+                    }
+                    if let Ok(fd) = r2 {
+                        proc.fds[fd as usize] = None;
+                    }
+                    st.pipes.remove(&pipe_id);
+                    reply.words[0] = (-EMFILE as i64) as u64;
+                }
             }
         }
         x if x == PosixOp::Read as u64 => {
@@ -608,11 +723,8 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
     Some((reply, deferred, keep_shm0))
 }
 
-fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> (IpcMsg, bool, bool) {
+fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) -> Option<IpcMsg> {
     let mut reply = IpcMsg::default();
-    let mut deferred = false;
-    let mut keep_shm0 = false;
-
     match msg.tag {
         x if x == PosixOp::Stat as u64
             || x == PosixOp::Lstat as u64
@@ -622,7 +734,8 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             || x == PosixOp::GetDents as u64
             || x == PosixOp::ReadLink as u64
             || x == PosixOp::Truncate as u64
-            || x == PosixOp::Chmod as u64 =>
+            || x == PosixOp::Chmod as u64
+            || x == PosixOp::Chown as u64 =>
         {
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
             let norm = st.normalize_path(pid, core::str::from_utf8(&raw).unwrap_or(""));
@@ -635,15 +748,49 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 v if v == PosixOp::ReadLink as u64 => PosixOp::ReadLink,
                 v if v == PosixOp::Truncate as u64 => PosixOp::Truncate,
                 v if v == PosixOp::Chmod as u64 => PosixOp::Chmod,
+                v if v == PosixOp::Chown as u64 => PosixOp::Chown,
                 _ => PosixOp::GetDents,
             };
+            let creds = st.proc_creds(pid);
+            let mut w1 = msg.words[1];
+            let w2 = msg.words[2];
+            let mut w3 = msg.words[3];
+            let perm_res: Result<(), i32> = match op {
+                PosixOp::Stat => st.check_stat_perm(pid, &norm, true),
+                PosixOp::Lstat | PosixOp::ReadLink => st.check_stat_perm(pid, &norm, false),
+                PosixOp::GetDents => st.check_dir_read_perm(pid, &norm),
+                PosixOp::Mkdir => {
+                    let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
+                    let raw_m = if w1 == 0 { 0o777 } else { (w1 as u32) & 0o1777 };
+                    w1 = (raw_m & !umask) as u64;
+                    w3 = pack_owner(creds);
+                    st.check_create_perm(pid, &norm)
+                }
+                PosixOp::Unlink | PosixOp::Rmdir => st.check_delete_perm(pid, &norm),
+                PosixOp::Truncate => st.check_truncate_perm(pid, &norm),
+                PosixOp::Chmod => match st.check_chmod_perm(pid, &norm, w1 as u32) {
+                    Ok(sanitized) => {
+                        w1 = sanitized as u64;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+                PosixOp::Chown => {
+                    st.check_chown_perm(pid, &norm, w1 as u32, w2 as u32, w3 != 0)
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = perm_res {
+                reply.words[0] = (e as i64) as u64;
+                return Some(reply);
+            }
             if matches!(op, PosixOp::Unlink | PosixOp::Rmdir) {
                 if op == PosixOp::Unlink {
                     st.detach_unlinked_open_files(&norm);
                 }
                 st.invalidate_symlink_cache();
             }
-            match st.vfs_call(op, &norm, msg.words[1], msg.words[2]) {
+            match st.vfs_call_owned(op, &norm, w1, w2, w3) {
                 Ok(r) => {
                     if (r.words[0] as i64) >= 0
                         && matches!(
@@ -664,6 +811,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 }
                 Err(e) => reply.words[0] = (e as i64) as u64,
             }
+            Some(reply)
         }
         x if x == PosixOp::Symlink as u64
             || x == PosixOp::Link as u64
@@ -680,18 +828,41 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             } else {
                 st.normalize_path(pid, s2)
             };
-            let op = if x == PosixOp::Symlink as u64 {
-                PosixOp::Symlink
+            let creds = st.proc_creds(pid);
+            let (op, perm_res, w3) = if x == PosixOp::Symlink as u64 {
+                (PosixOp::Symlink, st.check_create_perm(pid, &p1), pack_owner(creds))
             } else if x == PosixOp::Link as u64 {
-                PosixOp::Link
+                let pr = st.check_hardlink_perm(pid, &p1, &p2);
+                (PosixOp::Link, pr, 0)
             } else {
-                st.detach_unlinked_open_files(&p2);
-                PosixOp::Rename
+                let pr = st.check_rename_perm(pid, &p1, &p2);
+                (PosixOp::Rename, pr, 0)
             };
+            if let Err(e) = perm_res {
+                reply.words[0] = (e as i64) as u64;
+                return Some(reply);
+            }
+            if op == PosixOp::Rename {
+                st.detach_unlinked_open_files(&p2);
+            }
             reply.words[0] = st
-                .vfs_call_two_paths(op, &p1, &p2)
+                .vfs_call_two_paths_owned(op, &p1, &p2, w3)
                 .map_or((-EIO as i64) as u64, |r| r.words[0]);
+            Some(reply)
         }
+        _ => None,
+    }
+}
+
+fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> (IpcMsg, bool, bool) {
+    if let Some(reply) = handle_vfs_path_ops(st, pid, msg, shm0) {
+        return (reply, false, false);
+    }
+    let mut reply = IpcMsg::default();
+    let mut deferred = false;
+    let mut keep_shm0 = false;
+
+    match msg.tag {
         x if x == PosixOp::Poll as u64 => {
             let nfds = (msg.words[0] as usize).min(32);
             let timeout_ms = msg.words[1];
@@ -813,6 +984,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 return (reply, false, false);
             };
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if x == PosixOp::Bind as u64
+                && !check_bind_port_allowed(msg.words[2] as u16, st.proc_creds(pid))
+            {
+                reply.words[0] = (-EACCES as i64) as u64;
+                return (reply, false, false);
+            }
             let meta = st.socket_meta.get(&sid).copied().unwrap_or(SocketMeta {
                 proto: FILTER_PROTO_TCP,
                 local_port: 0,
@@ -929,6 +1106,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         }
         x if x == PosixOp::DnsResolve as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if x == PosixOp::Bind as u64
+                && !check_bind_port_allowed(msg.words[2] as u16, st.proc_creds(pid))
+            {
+                reply.words[0] = (-EACCES as i64) as u64;
+                return (reply, false, false);
+            }
             if jid != 0 {
                 let info_req = IpcMsg {
                     tag: PosixOp::NetInfo as u64,
@@ -958,21 +1141,25 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::NtpSync as u64 => {
-            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
-                Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                    st.deferred_io.push(DeferredIo::NetNtpSync {
-                        pid,
-                        reply_cap,
-                        req_gen: r.words[1],
-                    });
-                    deferred = true;
+            if !st.is_host_root(pid) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
+                    Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+                        st.deferred_io.push(DeferredIo::NetNtpSync {
+                            pid,
+                            reply_cap,
+                            req_gen: r.words[1],
+                        });
+                        deferred = true;
+                    }
+                    Ok(r) => reply = r,
+                    Err(_) => reply.words[0] = (-EIO as i64) as u64,
                 }
-                Ok(r) => reply = r,
-                Err(_) => reply.words[0] = (-EIO as i64) as u64,
             }
         }
         x if x == PosixOp::Mount as u64 => {
-            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+            if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -987,7 +1174,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::Umount as u64 => {
-            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+            if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -1004,17 +1191,21 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
         }
         x if x == PosixOp::NetDdnsAnnounce as u64 => {
-            reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+            if !st.is_host_root(pid) {
+                reply.words[0] = (-EPERM as i64) as u64;
+            } else {
+                reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
+            }
         }
         x if x == PosixOp::NetCtl as u64 => {
-            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+            if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
             }
         }
         x if x == PosixOp::NetCapOpen as u64 => {
-            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+            if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
@@ -1024,7 +1215,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::NetCapClose as u64 => {
-            if st.procs.get(&pid).is_some_and(|p| p.jail_id != 0) {
+            if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
             } else {
                 reply = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg).unwrap_or_default();
@@ -1032,6 +1223,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         }
         x if x == PosixOp::NetPing as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if x == PosixOp::Bind as u64
+                && !check_bind_port_allowed(msg.words[2] as u16, st.proc_creds(pid))
+            {
+                reply.words[0] = (-EACCES as i64) as u64;
+                return (reply, false, false);
+            }
             if jid != 0 && !st.jails.check_net_egress(jid, FILTER_PROTO_ICMP, msg.words[0] as u32, 0) {
                 reply.words[0] = (-EACCES as i64) as u64;
                 return (reply, false, false);
@@ -1064,10 +1261,10 @@ fn handle_jail_ops(
     shm0: CapId,
 ) -> Option<IpcMsg> {
     let mut reply = IpcMsg::default();
-    let caller_jailed = st.procs.get(&pid).is_some_and(|p| p.jail_id != 0);
+    let caller_unpriv = !st.is_host_root(pid);
     match msg.tag {
         x if x == PosixOp::JailCreate as u64 => {
-            if caller_jailed {
+            if caller_unpriv {
                 reply.words[0] = (-EPERM as i64) as u64;
                 return Some(reply);
             }
@@ -1089,7 +1286,7 @@ fn handle_jail_ops(
             };
         }
         x if x == PosixOp::JailSetLimits as u64 => {
-            if caller_jailed {
+            if caller_unpriv {
                 reply.words[0] = (-EPERM as i64) as u64;
                 return Some(reply);
             }
@@ -1149,7 +1346,7 @@ fn handle_jail_ops(
             reply.words[0] = max_cnt as u64;
         }
         x if x == PosixOp::JailExec as u64 => {
-            if caller_jailed {
+            if caller_unpriv {
                 reply.words[0] = (-EPERM as i64) as u64;
                 return Some(reply);
             }
@@ -1180,7 +1377,7 @@ fn handle_jail_ops(
             }
         }
         x if x == PosixOp::JailSetFilter as u64 => {
-            if caller_jailed {
+            if caller_unpriv {
                 reply.words[0] = (-EPERM as i64) as u64;
                 return Some(reply);
             }
@@ -1260,6 +1457,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let linux_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("posixd linux_ep");
     let mut state = PosixState::new(info.cpu_count, linux_ep);
     state.init_hostname();
+    state.init_security_layout();
     uprintln!(
         "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs, host={})",
         cfg.target_cpu,

@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::elf64::{Elf64, ElfError, PT_INTERP, PT_LOAD, PT_PHDR};
+use corgos_abi::perm::Credentials;
 use corgos_abi::vm::{
     align_down, align_up, checked_align_up, is_user_mappable_va, VmPerms, PAGE_SIZE,
     USER_STACK_GUARD_LOWER,
@@ -20,8 +21,10 @@ pub const ELFOSABI_LINUX: u8 = 3;
 
 pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
 pub const INTERP_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
-/// Upper bound on any single `PT_LOAD` segment (256 MiB) to defend against OOM DoS from hostile ELFs.
+/// Upper bound on any single `PT_LOAD` segment and cumulative ELF image size (256 MiB)
+/// to defend against OOM DoS from hostile multi-segment ELF64 binaries.
 pub const MAX_ELF_SEG_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ELF_PHDRS: usize = 128;
 
 /// Standard Linux/SysV ELF Auxiliary Vector tags.
 pub const AT_NULL: u64 = 0;
@@ -109,7 +112,11 @@ fn collect_load_segments(
     elf: &Elf64<'_>,
     load_bias: u64,
     occupied_ranges: &mut Vec<(u64, u64)>,
+    total_allocated: &mut u64,
 ) -> Result<(Vec<MappedSegment>, u64, u64), ElfError> {
+    if elf.phdr_count() > MAX_ELF_PHDRS {
+        return Err(ElfError::BadProgramHeader);
+    }
     let mut segs = Vec::new();
     let mut max_end = 0u64;
     let mut phdr_va = 0u64;
@@ -146,6 +153,13 @@ fn collect_load_segments(
             || seg_end > USER_STACK_GUARD_LOWER
         {
             return Err(ElfError::InvalidAddress);
+        }
+        let seg_bytes = seg_end - seg_start;
+        *total_allocated = total_allocated
+            .checked_add(seg_bytes)
+            .ok_or(ElfError::SegmentOutOfBounds)?;
+        if *total_allocated > MAX_ELF_SEG_BYTES {
+            return Err(ElfError::SegmentOutOfBounds);
         }
         // Reject overlapping `PT_LOAD` page ranges to prevent W^X bypass and silent clobbering.
         for &(occ_s, occ_e) in occupied_ranges.iter() {
@@ -222,7 +236,9 @@ pub fn plan_elf64_load(
         0
     };
     let mut occupied: Vec<(u64, u64)> = Vec::new();
-    let (mut segments, phdr_va, max_end) = collect_load_segments(&elf, main_bias, &mut occupied)?;
+    let mut total_allocated = 0u64;
+    let (mut segments, phdr_va, max_end) =
+        collect_load_segments(&elf, main_bias, &mut occupied, &mut total_allocated)?;
     let program_entry_va = main_bias
         .checked_add(elf.header().e_entry)
         .ok_or(ElfError::InvalidAddress)?;
@@ -239,7 +255,8 @@ pub fn plan_elf64_load(
         } else {
             0
         };
-        let (isegs, _, _) = collect_load_segments(&interp, ibias, &mut occupied)?;
+        let (isegs, _, _) =
+            collect_load_segments(&interp, ibias, &mut occupied, &mut total_allocated)?;
         let ientry = ibias
             .checked_add(interp.header().e_entry)
             .ok_or(ElfError::InvalidAddress)?;
@@ -278,9 +295,29 @@ pub fn build_initial_stack_pages(
     plan: &LoadedElfPlan,
     random_seed: [u8; 16],
 ) -> (Vec<u8>, u64) {
+    build_initial_stack_pages_with_creds(
+        stack_top_va,
+        num_pages,
+        args,
+        envs,
+        plan,
+        random_seed,
+        Credentials::root(),
+    )
+}
+
+pub fn build_initial_stack_pages_with_creds(
+    stack_top_va: u64,
+    num_pages: usize,
+    args: &[String],
+    envs: &[String],
+    plan: &LoadedElfPlan,
+    random_seed: [u8; 16],
+    creds: Credentials,
+) -> (Vec<u8>, u64) {
     let total_size = num_pages.max(1) * PAGE_SIZE;
     let mut buf = vec![0u8; total_size];
-    let base_va = stack_top_va - total_size as u64;
+    let base_va = stack_top_va.saturating_sub(total_size as u64);
     let mut cursor = total_size;
 
     // 1. Place 16 bytes of AT_RANDOM entropy near top of stack.
@@ -288,34 +325,39 @@ pub fn build_initial_stack_pages(
     buf[cursor..cursor + 16].copy_from_slice(&random_seed);
     let at_random_va = base_va + cursor as u64;
 
-    // Reserve conservative headroom for pointers + auxv (17 auxv pairs + AT_NULL = 288 B + ptrs).
+    // Reserve exact space for `argc`, NULL terminators, 18 auxv pairs (including AT_NULL),
+    // and 16-byte alignment slack, then grow the reservation dynamically by 8 bytes per pushed
+    // `envp`/`argv` pointer so pointer writes can never overrun `buf`.
+    const BASE_TABLE_RESERVE: usize = (1 + 1 + 1 + 36) * 8 + 32;
     let max_args = args.len().min(4096);
     let max_envs = envs.len().min(512);
-    let table_reserve = (1 + max_args + 1 + max_envs + 1 + 40) * 8 + 64;
+    let mut reserve = BASE_TABLE_RESERVE;
 
     // 2. Place NUL-terminated envp strings.
     let mut env_ptrs = Vec::new();
     for e in envs.iter().take(max_envs) {
         let b = e.as_bytes();
-        let need = b.len() + 1;
-        if cursor < need + table_reserve {
+        let need = b.len().saturating_add(1);
+        if cursor < need.saturating_add(reserve).saturating_add(8) {
             break;
         }
         cursor -= need;
+        reserve += 8;
         buf[cursor..cursor + b.len()].copy_from_slice(b);
         buf[cursor + b.len()] = 0;
         env_ptrs.push(base_va + cursor as u64);
     }
 
-    // 3. Place NUL-terminated argv strings (pushed in reverse so argv[0] is lowest or preserves order).
+    // 3. Place NUL-terminated argv strings.
     let mut arg_ptrs = Vec::new();
     for a in args.iter().take(max_args) {
         let b = a.as_bytes();
-        let need = b.len() + 1;
-        if cursor < need + table_reserve {
+        let need = b.len().saturating_add(1);
+        if cursor < need.saturating_add(reserve).saturating_add(8) {
             break;
         }
         cursor -= need;
+        reserve += 8;
         buf[cursor..cursor + b.len()].copy_from_slice(b);
         buf[cursor + b.len()] = 0;
         arg_ptrs.push(base_va + cursor as u64);
@@ -335,10 +377,10 @@ pub fn build_initial_stack_pages(
         (AT_BASE, plan.interp_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, plan.program_entry_va),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
+        (AT_UID, creds.uid as u64),
+        (AT_EUID, creds.euid as u64),
+        (AT_GID, creds.gid as u64),
+        (AT_EGID, creds.egid as u64),
         (AT_HWCAP, hwcap),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),

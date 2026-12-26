@@ -67,6 +67,12 @@ pub(crate) const RX_COMPACT_THRESHOLD: usize = 65536;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshEvent {
     Authenticated { username: String },
+    PtyReq {
+        channel_id: u32,
+        term: String,
+        cols: u32,
+        rows: u32,
+    },
     Exec { channel_id: u32, command: String },
     Shell { channel_id: u32 },
     Subsystem { channel_id: u32, name: String },
@@ -74,6 +80,13 @@ pub enum SshEvent {
     ChannelEof { channel_id: u32 },
     ChannelClose { channel_id: u32 },
     Disconnected,
+}
+
+/// Per-user SSH account record for multi-user `publickey` authentication.
+#[derive(Clone)]
+pub struct SshUserAccount {
+    pub username: String,
+    pub authorized_p256_keys: Vec<Vec<u8>>,
 }
 
 /// Configuration for authenticating SSH users and identifying the server host key.
@@ -84,6 +97,10 @@ pub struct SshServerConfig {
     pub password: String,
     /// Optional list of authorized ECDSA P-256 uncompressed SEC1 public keys (65 bytes each).
     pub authorized_p256_keys: Vec<Vec<u8>>,
+    /// Multi-user account list (when non-empty, supersedes single-user `allowed_user`).
+    pub users: Vec<SshUserAccount>,
+    /// Optional external password verifier (e.g. `posix::auth_verify` against `/etc/shadow`).
+    pub password_verifier: Option<fn(&str, &str) -> bool>,
 }
 
 impl SshServerConfig {
@@ -95,6 +112,28 @@ impl SshServerConfig {
             allowed_user: String::from("root"),
             password: String::from("corgos"),
             authorized_p256_keys: Vec::new(),
+            users: Vec::new(),
+            password_verifier: None,
+        }
+    }
+
+    pub fn has_any_authorized_keys(&self) -> bool {
+        !self.authorized_p256_keys.is_empty()
+            || self.users.iter().any(|u| !u.authorized_p256_keys.is_empty())
+    }
+
+    fn key_authorized_for(&self, user: &str, q_bytes: &[u8]) -> bool {
+        if !self.users.is_empty() {
+            self.users
+                .iter()
+                .find(|u| u.username == user)
+                .is_some_and(|u| u.authorized_p256_keys.iter().any(|k| k.as_slice() == q_bytes))
+        } else {
+            user == self.allowed_user
+                && self
+                    .authorized_p256_keys
+                    .iter()
+                    .any(|k| k.as_slice() == q_bytes)
         }
     }
 
@@ -388,6 +427,11 @@ enum Phase {
     Closed,
 }
 
+const MAX_SSH_RX_BUF: usize = 512 * 1024;
+const MAX_SSH_EVENTS: usize = 256;
+const MAX_AUTH_ATTEMPTS: u32 = 5;
+const MAX_KEX_ROUNDS: u32 = 16;
+
 /// Sans-I/O SSH-2 server session state machine (`no_std`, `#![forbid(unsafe_code)]`).
 pub struct SshServerSession {
     cfg: SshServerConfig,
@@ -407,6 +451,8 @@ pub struct SshServerSession {
     rx_seq: u32,
     tx_seq: u32,
     authed: bool,
+    auth_failures: u32,
+    kex_rounds: u32,
     peer_channel_id: Option<u32>,
     local_win_consumed: u32,
     peer_window: u32,
@@ -441,6 +487,8 @@ impl SshServerSession {
             rx_seq: 0,
             tx_seq: 0,
             authed: false,
+            auth_failures: 0,
+            kex_rounds: 0,
             peer_channel_id: None,
             local_win_consumed: 0,
             peer_window: 0,
@@ -534,6 +582,11 @@ impl SshServerSession {
         if self.phase == Phase::Closed || data.is_empty() {
             return;
         }
+        let unread_len = self.rx_buf.len().saturating_sub(self.rx_off);
+        if unread_len.saturating_add(data.len()) > MAX_SSH_RX_BUF {
+            self.disconnect(2, "receive buffer limit exceeded");
+            return;
+        }
         self.rx_buf.extend_from_slice(data);
         if self.phase == Phase::AwaitBanner {
             let unread = &self.rx_buf[self.rx_off..];
@@ -568,12 +621,16 @@ impl SshServerSession {
             };
             // Fast path: handle `SSH_MSG_CHANNEL_DATA` directly from `self.rx_buf` without copying.
             if abs_start < abs_end && self.rx_buf[abs_start] == SSH_MSG_CHANNEL_DATA {
+                if !self.authed || self.peer_channel_id.is_none() {
+                    self.disconnect(2, "channel data before authentication");
+                    break;
+                }
                 let mut r = WireReader::new(&self.rx_buf[abs_start + 1..abs_end]);
                 if let (Some(ch), Some(payload_data)) = (r.read_u32(), r.read_bytes()) {
                     let len = payload_data.len() as u32;
                     if let Some(ref mut cb) = on_channel_data {
                         cb(ch, payload_data);
-                    } else {
+                    } else if self.events.len() < MAX_SSH_EVENTS {
                         self.events.push(SshEvent::ChannelData {
                             channel_id: ch,
                             data: payload_data.to_vec(),
@@ -593,6 +650,10 @@ impl SshServerSession {
                     }
                 }
                 continue;
+            }
+            if self.events.len() >= MAX_SSH_EVENTS {
+                self.disconnect(2, "event queue limit exceeded");
+                break;
             }
             // Control/handshake packets: copy small payload into reusable scratch buffer.
             let mut pkt_buf = core::mem::take(&mut self.rx_pkt_scratch);
@@ -855,6 +916,13 @@ impl SshServerSession {
             }
             SSH_MSG_CHANNEL_OPEN => self.handle_channel_open(&payload[1..]),
             SSH_MSG_CHANNEL_WINDOW_ADJUST => {
+                if !self.authed {
+                    self.disconnect(2, "channel window adjust before auth");
+                    return;
+                }
+                if self.peer_channel_id.is_none() {
+                    return;
+                }
                 let mut r = WireReader::new(&payload[1..]);
                 if let (Some(_ch), Some(add)) = (r.read_u32(), r.read_u32()) {
                     self.peer_window = self.peer_window.saturating_add(add);
@@ -863,6 +931,13 @@ impl SshServerSession {
             }
             SSH_MSG_CHANNEL_REQUEST => self.handle_channel_request(&payload[1..]),
             SSH_MSG_CHANNEL_DATA => {
+                if !self.authed {
+                    self.disconnect(2, "channel data before auth");
+                    return;
+                }
+                if self.peer_channel_id.is_none() {
+                    return;
+                }
                 let mut r = WireReader::new(&payload[1..]);
                 if let (Some(ch), Some(data)) = (r.read_u32(), r.read_bytes()) {
                     let len = data.len() as u32;
@@ -885,12 +960,26 @@ impl SshServerSession {
                 }
             }
             SSH_MSG_CHANNEL_EOF => {
+                if !self.authed {
+                    self.disconnect(2, "channel eof before auth");
+                    return;
+                }
+                if self.peer_channel_id.is_none() {
+                    return;
+                }
                 let mut r = WireReader::new(&payload[1..]);
                 if let Some(ch) = r.read_u32() {
                     self.events.push(SshEvent::ChannelEof { channel_id: ch });
                 }
             }
             SSH_MSG_CHANNEL_CLOSE => {
+                if !self.authed {
+                    self.disconnect(2, "channel close before auth");
+                    return;
+                }
+                if self.peer_channel_id.is_none() {
+                    return;
+                }
                 let mut r = WireReader::new(&payload[1..]);
                 if let Some(ch) = r.read_u32() {
                     self.events.push(SshEvent::ChannelClose { channel_id: ch });
@@ -912,6 +1001,11 @@ impl SshServerSession {
     }
 
     fn handle_kex_ecdh_init(&mut self, body: &[u8]) {
+        if self.client_kexinit.is_empty() || self.kex_rounds >= MAX_KEX_ROUNDS {
+            self.disconnect(2, "unexpected or excessive KEX_ECDH_INIT");
+            return;
+        }
+        self.kex_rounds = self.kex_rounds.saturating_add(1);
         let mut r = WireReader::new(body);
         let Some(q_c) = r.read_bytes() else {
             self.disconnect(2, "bad KEX_ECDH_INIT");
@@ -978,13 +1072,26 @@ impl SshServerSession {
     }
 
     fn handle_userauth(&mut self, body: &[u8]) {
+        // RFC 4252: reject plaintext authentication before encrypted key exchange completes.
+        if self.rx_cipher.is_none() || self.session_id.is_none() {
+            self.disconnect(2, "userauth requires completed KEX and NEWKEYS");
+            return;
+        }
+        if self.authed {
+            return;
+        }
         let mut r = WireReader::new(body);
         let (Some(user), Some(service), Some(method)) = (r.read_str(), r.read_str(), r.read_str())
         else {
             self.send_auth_failure();
             return;
         };
-        if service != "ssh-connection" || user != self.cfg.allowed_user {
+        if service != "ssh-connection" {
+            self.send_auth_failure();
+            return;
+        }
+        let multi_user = !self.cfg.users.is_empty() || self.cfg.password_verifier.is_some();
+        if !multi_user && user != self.cfg.allowed_user {
             self.send_auth_failure();
             return;
         }
@@ -995,8 +1102,14 @@ impl SshServerSession {
                     self.send_auth_failure();
                     return;
                 };
-                let expected = self.cfg.password.as_bytes();
-                let ok = pw.len() == expected.len() && bool::from(pw.ct_eq(expected));
+                let ok = if let Some(verifier) = self.cfg.password_verifier {
+                    core::str::from_utf8(pw).is_ok_and(|pw_s| verifier(user, pw_s))
+                } else {
+                    let expected = self.cfg.password.as_bytes();
+                    user == self.cfg.allowed_user
+                        && pw.len() == expected.len()
+                        && bool::from(pw.ct_eq(expected))
+                };
                 if ok {
                     self.accept_auth(user);
                 } else {
@@ -1022,7 +1135,7 @@ impl SshServerSession {
                 };
                 if kalg != "ecdsa-sha2-nistp256"
                     || curve != "nistp256"
-                    || !self.cfg.authorized_p256_keys.iter().any(|k| k.as_slice() == q_bytes)
+                    || !self.cfg.key_authorized_for(user, q_bytes)
                 {
                     self.send_auth_failure();
                     return;
@@ -1092,9 +1205,19 @@ impl SshServerSession {
     }
 
     fn send_auth_failure(&mut self) {
+        self.auth_failures = self.auth_failures.saturating_add(1);
+        if self.auth_failures >= MAX_AUTH_ATTEMPTS {
+            self.disconnect(14, "too many authentication failures");
+            return;
+        }
         let mut rep = Vec::with_capacity(32);
         rep.push(SSH_MSG_USERAUTH_FAILURE);
-        put_str(&mut rep, b"publickey,password");
+        let methods: &[u8] = if self.cfg.has_any_authorized_keys() {
+            b"publickey,password"
+        } else {
+            b"password"
+        };
+        put_str(&mut rep, methods);
         rep.push(0); // partial_success = false
         self.send_packet(&rep);
     }
@@ -1136,6 +1259,10 @@ impl SshServerSession {
     }
 
     fn handle_channel_request(&mut self, body: &[u8]) {
+        if !self.authed {
+            self.disconnect(2, "channel request before auth");
+            return;
+        }
         let mut r = WireReader::new(body);
         let (Some(ch), Some(req_type), Some(want_reply)) = (r.read_u32(), r.read_str(), r.read_u8())
         else {
@@ -1145,7 +1272,19 @@ impl SshServerSession {
             return;
         };
         let ok = match req_type {
-            "pty-req" | "env" | "window-change" => true,
+            "pty-req" => {
+                let term = r.read_str().unwrap_or("xterm");
+                let cols = r.read_u32().unwrap_or(80);
+                let rows = r.read_u32().unwrap_or(24);
+                self.events.push(SshEvent::PtyReq {
+                    channel_id: ch,
+                    term: String::from(term),
+                    cols,
+                    rows,
+                });
+                true
+            }
+            "env" | "window-change" => true,
             "exec" => {
                 if let Some(cmd) = r.read_str() {
                     self.events.push(SshEvent::Exec {

@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod auth;
 pub mod btop;
 pub mod coredump;
 pub mod elf_loader;

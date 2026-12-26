@@ -224,6 +224,38 @@ path = "src/bin/tcpdump.rs"
 name = "sleep"
 path = "src/bin/sleep.rs"
 
+[[bin]]
+name = "sysctl"
+path = "src/bin/sysctl.rs"
+
+[[bin]]
+name = "id"
+path = "src/bin/id.rs"
+
+[[bin]]
+name = "whoami"
+path = "src/bin/whoami.rs"
+
+[[bin]]
+name = "chmod"
+path = "src/bin/chmod.rs"
+
+[[bin]]
+name = "chown"
+path = "src/bin/chown.rs"
+
+[[bin]]
+name = "useradd"
+path = "src/bin/useradd.rs"
+
+[[bin]]
+name = "passwd"
+path = "src/bin/passwd.rs"
+
+[[bin]]
+name = "su"
+path = "src/bin/su.rs"
+
 [dependencies]
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true

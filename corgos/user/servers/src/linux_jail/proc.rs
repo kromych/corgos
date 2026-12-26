@@ -13,7 +13,7 @@
 //! `getrandom` uses a non-cryptographic xorshift64 PRNG seeded from the monotonic clock.
 
 use crate::posix_state::{
-    PendingFutex, PendingWaitPid, PosixProc, PosixState, ThreadMeta,
+    PendingFutex, PendingWaitPid, PosixProc, PosixState, ThreadMeta, MAX_PROCS,
 };
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -105,12 +105,16 @@ pub fn handle_linux_clone(
     }
 
     // Process creation (`fork`/`vfork`/`posix_spawn`) via copy-on-write `SYS_VM_CLONE`.
+    if st.procs.len() >= MAX_PROCS {
+        return -EAGAIN as i64;
+    }
     let child_pid = st.next_pid;
     st.next_pid += 1;
 
-    let (cwd, exe_path, envp, umask, sigchld_handled, jail_id, jail_root, fds, fd_cloexec, fd_nonblock, brk_cur, mmap_next) =
+    let (creds, cwd, exe_path, envp, umask, sigchld_handled, jail_id, jail_root, fds, fd_cloexec, fd_nonblock, brk_cur, mmap_next) =
         match st.procs.get(&pid) {
             Some(p) => (
+                p.creds(),
                 p.cwd.clone(),
                 p.exe_path.clone(),
                 p.envp.clone(),
@@ -147,6 +151,10 @@ pub fn handle_linux_clone(
     }
 
     let mut child = PosixProc::new(child_pid, pid, cwd);
+    child.uid = creds.uid;
+    child.gid = creds.gid;
+    child.euid = creds.euid;
+    child.egid = creds.egid;
     child.exe_path = exe_path;
     child.envp = envp;
     child.umask = umask;
@@ -474,26 +482,47 @@ pub fn handle_linux_proc_misc(
         LinuxSyscall::GetPPid => Some(st.procs.get(&pid).map_or(0, |p| p.ppid as i64)),
         LinuxSyscall::GetPgrp | LinuxSyscall::GetPgid | LinuxSyscall::GetSid => Some(pid as i64),
         LinuxSyscall::SetPgid | LinuxSyscall::SetSid => Some(0),
-        LinuxSyscall::GetUid
-        | LinuxSyscall::GetEuid
-        | LinuxSyscall::GetGid
-        | LinuxSyscall::GetEgid
-        | LinuxSyscall::SetUid
-        | LinuxSyscall::SetGid
-        | LinuxSyscall::SetReUid
-        | LinuxSyscall::SetReGid
-        | LinuxSyscall::SetResUid
-        | LinuxSyscall::SetResGid => Some(0),
-        LinuxSyscall::GetResUid | LinuxSyscall::GetResGid => {
-            let zero = 0u32.to_le_bytes();
+        LinuxSyscall::GetUid => Some(st.proc_creds(pid).uid as i64),
+        LinuxSyscall::GetEuid => Some(st.proc_creds(pid).euid as i64),
+        LinuxSyscall::GetGid => Some(st.proc_creds(pid).gid as i64),
+        LinuxSyscall::GetEgid => Some(st.proc_creds(pid).egid as i64),
+        LinuxSyscall::SetUid => Some(st.set_proc_uid(pid, a0 as u32) as i64),
+        LinuxSyscall::SetGid => Some(st.set_proc_gid(pid, a0 as u32) as i64),
+        LinuxSyscall::SetReUid | LinuxSyscall::SetResUid => {
+            let r = a0 as i32;
+            let e = a1 as i32;
+            let target = if e >= 0 { e as u32 } else if r >= 0 { r as u32 } else { return Some(0); };
+            Some(st.set_proc_uid(pid, target) as i64)
+        }
+        LinuxSyscall::SetReGid | LinuxSyscall::SetResGid => {
+            let r = a0 as i32;
+            let e = a1 as i32;
+            let target = if e >= 0 { e as u32 } else if r >= 0 { r as u32 } else { return Some(0); };
+            Some(st.set_proc_gid(pid, target) as i64)
+        }
+        LinuxSyscall::GetResUid => {
+            let c = st.proc_creds(pid);
             if a0 != 0 {
-                let _ = sys::vm_write(aspace, a0, &zero);
+                let _ = sys::vm_write(aspace, a0, &c.uid.to_le_bytes());
             }
             if a1 != 0 {
-                let _ = sys::vm_write(aspace, a1, &zero);
+                let _ = sys::vm_write(aspace, a1, &c.euid.to_le_bytes());
             }
             if a2 != 0 {
-                let _ = sys::vm_write(aspace, a2, &zero);
+                let _ = sys::vm_write(aspace, a2, &c.euid.to_le_bytes());
+            }
+            Some(0)
+        }
+        LinuxSyscall::GetResGid => {
+            let c = st.proc_creds(pid);
+            if a0 != 0 {
+                let _ = sys::vm_write(aspace, a0, &c.gid.to_le_bytes());
+            }
+            if a1 != 0 {
+                let _ = sys::vm_write(aspace, a1, &c.egid.to_le_bytes());
+            }
+            if a2 != 0 {
+                let _ = sys::vm_write(aspace, a2, &c.egid.to_le_bytes());
             }
             Some(0)
         }

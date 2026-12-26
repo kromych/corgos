@@ -174,7 +174,7 @@ fn phase2_concurrent_file_io() -> usize {
     }
     let total_files = (workers * files_per_worker) as usize;
     assert_eq!(found, total_files, "missing files in /stress_io getdents");
-    assert_eq!(posix::unlink(dir), 0, "stress rmdir /stress_io");
+    assert_eq!(posix::rmdir(dir), 0, "stress rmdir /stress_io");
     pprintln!(
         "[STRESS 2/4 PASS] Concurrent ext2/3/4 file I/O: {workers} parallel workers x {files_per_worker} files ({total_files} checksummed + unlinked)"
     );

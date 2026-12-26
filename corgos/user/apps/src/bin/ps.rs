@@ -20,14 +20,16 @@ use libposix::{self as posix, pprintln};
 pub extern "C" fn _start(_arg0: u64) -> ! {
     match posix::proc_list() {
         Ok(raw) => {
-            pprintln!("{:<6} {:<6} {:<5} {:<5} {:<4} {:<18} COMMAND", "PID", "PPID", "STAT", "JAIL", "FDS", "CWD");
+            pprintln!("{:<6} {:<6} {:<6} {:<5} {:<5} {:<4} {:<18} COMMAND", "PID", "PPID", "UID", "STAT", "JAIL", "FDS", "CWD");
             for line in raw.lines() {
                 let p: Vec<&str> = line.split_whitespace().collect();
                 if p.len() >= 7 {
+                    let uid = p.get(7).copied().unwrap_or("0");
                     pprintln!(
-                        "{:<6} {:<6} {:<5} {:<5} {:<4} {:<18} {}",
+                        "{:<6} {:<6} {:<6} {:<5} {:<5} {:<4} {:<18} {}",
                         p[0],
                         p[1],
+                        uid,
                         p[2],
                         p[3],
                         p[4],

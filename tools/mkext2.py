@@ -225,7 +225,13 @@ class Ext2Builder:
 
         return direct, indirect_bno, double_indirect_bno, total_alloc_blks * (BLOCK_SIZE // 512)
 
-    def write_dir_entries(self, ino: int, parent_ino: int, entries: list[tuple[int, int, str]]) -> None:
+    def write_dir_entries(
+        self,
+        ino: int,
+        parent_ino: int,
+        entries: list[tuple[int, int, str]],
+        dir_mode: int = 0o755,
+    ) -> None:
         all_entries = [(ino, 2, "."), (parent_ino, 2, "..")] + entries
         blocks: list[int] = []
         cur = bytearray(BLOCK_SIZE)
@@ -271,7 +277,7 @@ class Ext2Builder:
 
         self.write_inode(
             ino=ino,
-            mode=0o040755,
+            mode=0o040000 | (dir_mode & 0o7777),
             size=len(blocks) * BLOCK_SIZE,
             links=2 + sum(1 for _, ft, _ in entries if ft == 2),
             blocks_512=(len(blocks) + extra_blks) * (BLOCK_SIZE // 512),
@@ -299,10 +305,12 @@ class Ext2Builder:
                 c_ino = self.alloc_inode()
                 data = item.read_bytes()
                 direct, ind, dind, blks_512 = self.write_file_data(data)
-                mode = 0o100755 if os.access(item, os.X_OK) else 0o100644
+                perm = item.stat().st_mode & 0o7777
+                mode = 0o100000 | (perm if perm != 0 else 0o644)
                 self.write_inode(c_ino, mode, len(data), 1, blks_512, direct, ind, dind)
                 entries.append((c_ino, 1, item.name))
-        self.write_dir_entries(ino, parent_ino, entries)
+        dir_perm = host_dir.stat().st_mode & 0o7777
+        self.write_dir_entries(ino, parent_ino, entries, dir_mode=dir_perm or 0o755)
 
     def finalize(self, out_path: Path) -> None:
         for g in range(self.num_groups):

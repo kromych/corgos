@@ -275,6 +275,42 @@ fn test_links_symlinks_rmdir_truncate_chmod_and_reclamation() {
 }
 
 #[test]
+fn test_ext2_uid_gid_chown_and_sticky_bit_persist_across_remount() {
+    let dev = MemBlockDev::format_ext2(256);
+    let mut fs = ExtFs::mount(dev).expect("mount");
+
+    fs.mkdir_owned("/home", 0o755, 0, 0).unwrap();
+    fs.mkdir_owned("/home/alice", 0o700, 1000, 1000).unwrap();
+    fs.mkdir_owned("/shared", 0o1777, 0, 0).unwrap();
+    fs.create_file_owned("/home/alice/secret", 0o600, 1000, 1000).unwrap();
+    // Test 32-bit high uid/gid fields (exceeding u16::MAX) and SUID clearing on chown.
+    fs.create_file_owned("/home/alice/hi", 0o755, 70_000, 80_000).unwrap();
+    fs.chmod("/home/alice/hi", 0o4755).unwrap();
+    assert_eq!(fs.stat_path("/home/alice/hi").unwrap().st_mode & 0o7777, 0o4755);
+    fs.chown("/home/alice/hi", Some(2000), Some(2001), false).unwrap();
+    let st_hi = fs.stat_path("/home/alice/hi").unwrap();
+    assert_eq!(st_hi.st_uid, 2000);
+    assert_eq!(st_hi.st_gid, 2001);
+    assert_eq!(st_hi.st_mode & 0o7777, 0o0755);
+
+    let dev2 = fs.into_device();
+    let fs2 = ExtFs::mount(dev2).expect("remount");
+    let st_dir = fs2.stat_path("/home/alice").unwrap();
+    assert_eq!(st_dir.st_uid, 1000);
+    assert_eq!(st_dir.st_gid, 1000);
+    assert_eq!(st_dir.st_mode & 0o7777, 0o0700);
+    let st_shared = fs2.stat_path("/shared").unwrap();
+    assert_eq!(st_shared.st_mode & 0o7777, 0o1777);
+    let st_file = fs2.stat_path("/home/alice/secret").unwrap();
+    assert_eq!(st_file.st_uid, 1000);
+    assert_eq!(st_file.st_gid, 1000);
+    assert_eq!(st_file.st_mode & 0o7777, 0o0600);
+    let st_hi2 = fs2.stat_path("/home/alice/hi").unwrap();
+    assert_eq!(st_hi2.st_uid, 2000);
+    assert_eq!(st_hi2.st_gid, 2001);
+}
+
+#[test]
 fn test_adversarial_cyclic_extent_tree_rejected() {
     let mut dev = MemBlockDev::format_ext2(256);
     // Craft a self-referencing extent index block at block 100 with `eh_depth=1` pointing to itself.

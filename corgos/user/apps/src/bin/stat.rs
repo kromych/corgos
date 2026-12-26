@@ -16,9 +16,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     for p in args.iter().skip(1) {
         match posix::stat(p) {
             Ok(st) => pprintln!(
-                "path={p} ino={} mode={:#o} size={} links={} blksize={}",
+                "path={p} ino={} mode={:#o} uid={} gid={} size={} links={} blksize={}",
                 st.st_ino,
                 st.st_mode,
+                st.st_uid,
+                st.st_gid,
                 st.st_size,
                 st.st_nlink,
                 st.st_blksize

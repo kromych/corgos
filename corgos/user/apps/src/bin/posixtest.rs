@@ -1,4 +1,4 @@
-//! End-to-end verification suite (`/bin/posixtest`) covering 8 subsystems:
+//! End-to-end verification suite (`/bin/posixtest`) covering 9 subsystems:
 //! 1. Target ISA features and SMP CPU count.
 //! 2. Periodic per-CPU PMU reads, `CLOCK_REALTIME`, and the sampling stack profiler.
 //! 3. Persistent ext2/3/4 storage over VirtIO-Blk.
@@ -7,6 +7,7 @@
 //! 6. Networking (`smoltcp` UDP, TCP across `fork`, and VirtIO-Net ICMP echo).
 //! 7. Linux-ABI ELF64 jail confinement, resource limits, and packet filtering.
 //! 8. Topological build-order planning via `/bin/buildgit --plan`.
+//! 9. Multi-user UNIX permissions, secured filesystem, auth rate limiting, and `sysctl`.
 
 #![no_std]
 #![no_main]
@@ -178,7 +179,7 @@ fn test_periodic_perf_reads() {
 
 fn test_ext2_storage_driver() {
     let _ = posix::unlink("/testdir/file.txt");
-    let _ = posix::unlink("/testdir");
+    let _ = posix::rmdir("/testdir");
     assert_eq!(posix::mkdir("/testdir", 0o755), 0, "mkdir /testdir failed");
 
     let fd = posix::open("/testdir/file.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644);
@@ -200,7 +201,7 @@ fn test_ext2_storage_driver() {
 
     assert_eq!(posix::unlink("/testdir/file.txt"), 0);
     assert!(posix::stat("/testdir/file.txt").is_err());
-    assert_eq!(posix::unlink("/testdir"), 0);
+    assert_eq!(posix::rmdir("/testdir"), 0);
     pprintln!("[TEST 3/8 PASS] Persistent ext2/3/4 storage over VirtIO-Blk (mkdir/open/write/lseek/read/stat/getdents/unlink)");
 }
 
@@ -675,6 +676,137 @@ fn test_git_toposort_orchestrator() {
     pprintln!("[TEST 8/8 PASS] Self-hosting git topological DAG verified (/bin/buildgit --plan: expat -> zlib -> openssl -> curl -> pcre2 -> git)");
 }
 
+fn test_users_permissions_and_sysctl() {
+    // 1. Verify root filesystem security layout established by `posixd`.
+    let sh_st = posix::stat("/etc/shadow").expect("stat /etc/shadow");
+    assert_eq!(sh_st.st_mode & 0o7777, 0o600, "/etc/shadow must be 0600");
+    assert_eq!(sh_st.st_uid, 0, "/etc/shadow must be owned by root");
+    let ssh_st = posix::stat("/etc/ssh").expect("stat /etc/ssh");
+    assert_eq!(ssh_st.st_mode & 0o7777, 0o700, "/etc/ssh must be 0700");
+    let tmp_st = posix::stat("/tmp").expect("stat /tmp");
+    assert_eq!(tmp_st.st_mode & 0o7777, 0o1777, "/tmp must be sticky 1777");
+    let root_st = posix::stat("/root").expect("stat /root");
+    assert_eq!(root_st.st_mode & 0o7777, 0o700, "/root must be 0700");
+
+    // 2. Verify `sysctl`: non-security policy writable by root, `security.*` immutable even for root.
+    assert_eq!(
+        posix::sysctl_set("security.wx_enforce", "0"),
+        Err(-EPERM),
+        "security.wx_enforce must reject writes"
+    );
+    let set_out = posix::sysctl_set("hw.console.screensaver_sec", "240").expect("sysctl set");
+    assert!(set_out.contains("240"), "unexpected sysctl output: {set_out}");
+    let _ = posix::sysctl_set("hw.console.screensaver_sec", "180");
+
+    // 3. Create unprivileged test user `sec_alice` and root-owned sticky file in `/tmp`.
+    let (alice_uid, alice_gid) = match posix::auth_useradd(
+        "sec_alice",
+        None,
+        None,
+        "/home/sec_alice",
+        "/bin/sh",
+        "alice_pw_1",
+    ) {
+        Ok(ids) => ids,
+        Err(e) if e == -EEXIST => posix::auth_verify("sec_alice", "alice_pw_1")
+            .or_else(|_| {
+                let _ = posix::auth_passwd("sec_alice", "", "alice_pw_1");
+                posix::auth_verify("sec_alice", "alice_pw_1")
+            })
+            .expect("existing sec_alice verify"),
+        Err(e) => panic!("auth_useradd failed: {e}"),
+    };
+    assert!(alice_uid >= 1000 && alice_gid >= 1000);
+
+    let rfd = posix::open("/tmp/root_sticky_test", O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    assert!(rfd >= 0);
+    let _ = posix::write(rfd, b"root-only");
+    posix::close(rfd);
+    let _ = posix::chown("/tmp/root_sticky_test", Some(0), Some(0));
+
+    let parent_pid = posix::getpid();
+    let child = posix::fork();
+    assert!(child >= 0, "fork failed");
+    if child == 0 {
+        assert_eq!(posix::setgid(alice_gid), 0, "setgid failed");
+        assert_eq!(posix::setuid(alice_uid), 0, "setuid failed");
+        assert_eq!(posix::getuid(), alice_uid);
+        assert_eq!(posix::geteuid(), alice_uid);
+
+        // Privilege re-escalation must fail.
+        assert_eq!(posix::setuid(0), -EPERM);
+        assert_eq!(posix::setgid(0), -EPERM);
+
+        // Secret files, /proc/dmesg, and raw TTYs must deny non-root.
+        assert_eq!(posix::open("/etc/shadow", O_RDONLY, 0), -EACCES);
+        assert_eq!(posix::open("/etc/host_secret", O_RDONLY, 0), -EACCES);
+        assert_eq!(posix::open("/proc/dmesg", O_RDONLY, 0), -EACCES);
+        assert_eq!(posix::open("/dev/ttyS0", O_RDONLY, 0), -EACCES);
+        assert_eq!(posix::chdir("/root"), -EACCES);
+        assert_eq!(posix::chdir("/etc/ssh"), -EACCES);
+
+        // Kernel capability downgrade must block direct `SYS_CONSOLE_LOG` read.
+        let mut cursor = 0u64;
+        let mut kbuf = [0u8; 64];
+        assert!(sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut kbuf).is_err());
+
+        // Hardlink and symlink attacks targeting `/etc/shadow` must be blocked.
+        assert_eq!(posix::link("/etc/shadow", "/home/sec_alice/hl_shadow"), -EPERM);
+        let _ = posix::unlink("/home/sec_alice/sym_shadow");
+        assert_eq!(posix::symlink("/etc/shadow", "/home/sec_alice/sym_shadow"), 0);
+        assert_eq!(posix::open("/home/sec_alice/sym_shadow", O_RDONLY, 0), -EACCES);
+        let _ = posix::unlink("/home/sec_alice/sym_shadow");
+
+        // Sticky `/tmp` must block unlinking or rename-overwriting root's file.
+        assert_eq!(posix::unlink("/tmp/root_sticky_test"), -EPERM);
+        let afd = posix::open("/tmp/alice_sticky_test", O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        assert!(afd >= 0);
+        assert_eq!(posix::write(afd, b"alice"), 5);
+        posix::close(afd);
+        assert_eq!(posix::rename("/tmp/alice_sticky_test", "/tmp/root_sticky_test"), -EPERM);
+        assert_eq!(posix::unlink("/tmp/alice_sticky_test"), 0);
+
+        // Own file creation/read works, and writing through an O_RDONLY descriptor fails with -EBADF.
+        let own = posix::open("/home/sec_alice/note.txt", O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        assert!(own >= 0);
+        assert_eq!(posix::write(own, b"ok"), 2);
+        posix::close(own);
+        let ro = posix::open("/home/sec_alice/note.txt", O_RDONLY, 0);
+        assert!(ro >= 0);
+        assert_eq!(posix::write(ro, b"no"), -EBADF as isize);
+        posix::close(ro);
+
+        // Privileged ops (chmod/chown/sysctl/hostname/bind<1024/kill root/useradd/root passwd) must fail.
+        assert_eq!(posix::chmod("/etc/passwd", 0o777), -EPERM);
+        assert_eq!(posix::chown("/home/sec_alice/note.txt", Some(0), None), -EPERM);
+        assert_eq!(posix::sysctl_set("hw.console.scale", "2"), Err(-EPERM));
+        assert_eq!(posix::sethostname("pwned"), -EPERM);
+        let sock = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert!(sock >= 0);
+        assert_eq!(posix::bind(sock, 0, 22), -EACCES);
+        posix::close(sock);
+        assert_eq!(posix::kill(1, SIGTERM), -EPERM);
+        assert_eq!(posix::kill(parent_pid, SIGTERM), -EPERM);
+        assert_eq!(
+            posix::auth_useradd("mallory", None, None, "", "", "x"),
+            Err(-EPERM)
+        );
+        assert_eq!(posix::auth_passwd("root", "", "pwned"), Err(-EPERM));
+
+        // Self password update with valid old password succeeds; wrong old password fails.
+        assert_eq!(posix::auth_passwd("sec_alice", "wrong", "newpw"), Err(-EACCES));
+        assert!(posix::auth_passwd("sec_alice", "alice_pw_1", "alice_pw_2").is_ok());
+        assert!(posix::auth_verify("sec_alice", "alice_pw_2").is_ok());
+        assert!(posix::auth_passwd("sec_alice", "alice_pw_2", "alice_pw_1").is_ok());
+        posix::exit(0);
+    }
+
+    let (_, st) = posix::waitpid(child, 0).expect("waitpid sec_alice");
+    assert_eq!(st, 0, "sec_alice security isolation child failed (status={st})");
+    let _ = posix::unlink("/tmp/root_sticky_test");
+    pprintln!("[TEST 9/9 PASS] Multi-user DAC permissions, sticky /tmp, PBKDF2 auth, capability downgrade, and sysctl verified");
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(_arg0: u64) -> ! {
@@ -687,6 +819,7 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
     test_networking_sockets_and_virtio_net();
     test_foreign_linux_elf64_personality();
     test_git_toposort_orchestrator();
-    pprintln!("[POSIXTEST] ALL 8/8 SUITES PASSED");
+    test_users_permissions_and_sysctl();
+    pprintln!("[POSIXTEST] ALL 9/9 SUITES PASSED");
     posix::exit(0);
 }

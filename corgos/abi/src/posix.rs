@@ -325,6 +325,8 @@ pub enum PosixOp {
     GetHostname = 15,
     SetHostname = 16,
     SetFgPid = 17,
+    Sysctl = 18,
+    GetUid = 19,
 
     // File descriptors & VFS
     Open = 20,
@@ -367,6 +369,16 @@ pub enum PosixOp {
     SendTo = 55,
     RecvFrom = 56,
     Shutdown = 57,
+
+    // Credentials, authentication & ownership
+    GetGid = 58,
+    GetEuid = 59,
+    GetEgid = 60,
+    SetUid = 61,
+    SetGid = 62,
+    Umask = 63,
+    Auth = 64,
+    Chown = 65,
 
     // Driver-internal RPCs
     BlkInfo = 80,

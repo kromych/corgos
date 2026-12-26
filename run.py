@@ -119,6 +119,14 @@ APPS = [
     "ddns",
     "tcpdump",
     "sleep",
+    "sysctl",
+    "id",
+    "whoami",
+    "chmod",
+    "chown",
+    "useradd",
+    "passwd",
+    "su",
 ]
 
 ARCH_CONFIG = {
@@ -418,9 +426,16 @@ def assemble_images(
     (rootfs / "etc" / "motd").write_text(
         f"CorgOS 0.1.0 ({arch})\n", encoding="utf-8"
     )
-    (rootfs / "etc" / "host_secret").write_text(
+    host_secret = rootfs / "etc" / "host_secret"
+    host_secret.write_text(
         "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"
     )
+    os.chmod(host_secret, 0o600)
+    for priv_dir in (rootfs / "root", rootfs / "etc" / "ssh", rootfs / "var" / "cores"):
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(priv_dir, 0o700)
+    (rootfs / "home").mkdir(parents=True, exist_ok=True)
+    os.chmod(rootfs / "home", 0o755)
     (linux_jail / "etc" / "motd").write_text(
         f"CorgOS-Linux-Jail 0.1.0 ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
@@ -540,14 +555,15 @@ def run_qemu(
     if gdb_port is not None:
         console_args = ["-serial", f"tcp:127.0.0.1:{gdb_port},server=on,wait=off"]
     elif use_vcon:
-        # Route early UEFI/kernel UART logs write-only to stdout (`uart0`) while giving
+        # Route early UEFI/kernel UART logs write-only to stderr (`uart0`) while giving
         # VirtIO-Console exclusive, un-muxed ownership of `stdio` (`con0`) — avoids QEMU's
-        # 32-byte `mux=on` ring overflow on large single-line DMA bursts.
+        # 32-byte `mux=on` ring overflow and prevents mid-line stdout interleaving between
+        # OVMF VirtIO-Console and 16550A/PL011 UART output.
         console_args = [
             "-chardev",
             "stdio,id=con0",
             "-chardev",
-            "file,id=uart0,path=/dev/stdout,append=on",
+            "file,id=uart0,path=/dev/stderr,append=on",
             "-device",
             "virtio-serial-pci,disable-legacy=on",
             "-device",
@@ -730,7 +746,10 @@ def run_qemu(
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
                 buf = (buf + chunk)[-256:]
-                if sent_idx < len(lines) and b"corgos:" in buf and buf.rstrip().endswith(b"$"):
+                stripped = buf.rstrip()
+                if sent_idx < len(lines) and b"corgos:" in buf and (
+                    stripped.endswith(b"$") or stripped.endswith(b"#")
+                ):
                     line_bytes = (lines[sent_idx] + "\n").encode("utf-8")
                     if use_vcon:
                         # VirtIO-Console transfers full DMA buffers, so no 16-byte UART FIFO pacing is needed.
@@ -748,15 +767,28 @@ def run_qemu(
                 break
         return proc.wait()
 
-    proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
     try:
-        out, _ = proc.communicate(timeout=timeout_s)
+        out, err = proc.communicate(timeout=timeout_s)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, _ = proc.communicate()
+        out, err = proc.communicate()
         rc = 124
-    sys.stdout.write(out)
+    if err:
+        sys.stdout.write(err)
+        if not err.endswith("\n"):
+            sys.stdout.write("\n")
+    if out:
+        sys.stdout.write(out)
     sys.stdout.flush()
     return rc
 

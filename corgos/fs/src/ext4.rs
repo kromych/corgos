@@ -82,6 +82,8 @@ struct GroupDesc {
 pub struct ExtInode {
     pub ino: u32,
     pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u64,
     pub atime: u32,
     pub ctime: u32,
@@ -162,11 +164,18 @@ impl<D: BlockDevice> ExtFs<D> {
             return Err(-EINVAL);
         }
         let log_bs = r32(sb_raw, 24);
-        if (1024usize << log_bs) != BLOCK_SIZE {
+        // Reject any block size other than 4 KiB (`log_bs == 2`) without shifting by untrusted bits.
+        if log_bs != 2 {
             return Err(-EINVAL);
         }
         let rev = r32(sb_raw, 76);
-        let inode_size = if rev >= 1 { r16(sb_raw, 88).max(128) } else { 128 };
+        let inode_size = if rev >= 1 { r16(sb_raw, 88) } else { 128 };
+        if inode_size < 128
+            || (inode_size as usize) > BLOCK_SIZE
+            || !BLOCK_SIZE.is_multiple_of(inode_size as usize)
+        {
+            return Err(-EINVAL);
+        }
         let features = ExtFeatures {
             compat: r32(sb_raw, 92),
             incompat: r32(sb_raw, 96),
@@ -177,10 +186,26 @@ impl<D: BlockDevice> ExtFs<D> {
         } else {
             32
         };
+        if (desc_size as usize) < 32
+            || (desc_size as usize) > BLOCK_SIZE
+            || !BLOCK_SIZE.is_multiple_of(desc_size as usize)
+        {
+            return Err(-EINVAL);
+        }
         let blocks_count = r32(sb_raw, 4);
-        let blocks_per_group = r32(sb_raw, 32).max(1);
+        let blocks_per_group = r32(sb_raw, 32);
         let inodes_count = r32(sb_raw, 0);
-        let inodes_per_group = r32(sb_raw, 40).max(1);
+        let inodes_per_group = r32(sb_raw, 40);
+        if blocks_count < 4
+            || (blocks_count as u64) > dev.block_count()
+            || blocks_per_group < 8
+            || blocks_per_group > (BLOCK_SIZE as u32) * 8
+            || inodes_count < 11
+            || inodes_per_group < 8
+            || inodes_per_group > (BLOCK_SIZE as u32) * 8
+        {
+            return Err(-EINVAL);
+        }
 
         let sb = Superblock {
             inodes_count,
@@ -195,13 +220,19 @@ impl<D: BlockDevice> ExtFs<D> {
         };
 
         let num_groups = (blocks_count as usize).div_ceil(blocks_per_group as usize);
-        let mut groups = Vec::with_capacity(num_groups.max(1));
+        if num_groups == 0 || num_groups > 65536 {
+            return Err(-EINVAL);
+        }
+        let mut groups = Vec::with_capacity(num_groups);
         let mut bg_blk = [0u8; BLOCK_SIZE];
         let mut loaded_blk = u32::MAX;
-        for g in 0..num_groups.max(1) {
+        for g in 0..num_groups {
             let byte_off = g * (desc_size as usize);
             let blk_no = 1 + (byte_off / BLOCK_SIZE) as u32;
             let in_blk = byte_off % BLOCK_SIZE;
+            if blk_no >= blocks_count || in_blk + 32 > BLOCK_SIZE {
+                return Err(-EINVAL);
+            }
             if blk_no != loaded_blk {
                 dev.read_block(blk_no, &mut bg_blk)?;
                 loaded_blk = blk_no;
@@ -323,13 +354,21 @@ impl<D: BlockDevice> ExtFs<D> {
         let local_idx = idx % (self.sb.inodes_per_group as usize);
         let g = self.groups.get(group).ok_or(-ENOENT)?;
         let byte_off = local_idx * (self.sb.inode_size as usize);
-        let blk_idx = g.inode_table + (byte_off / BLOCK_SIZE) as u32;
+        let blk_idx = g
+            .inode_table
+            .checked_add((byte_off / BLOCK_SIZE) as u32)
+            .ok_or(-EIO)?;
         let in_blk = byte_off % BLOCK_SIZE;
+        if blk_idx >= self.sb.blocks_count || in_blk + 128 > BLOCK_SIZE {
+            return Err(-EIO);
+        }
 
         let mut blk = [0u8; BLOCK_SIZE];
         self.dev.read_block(blk_idx, &mut blk)?;
         let raw = &blk[in_blk..in_blk + 128];
         let mode = r16(raw, 0);
+        let uid = (r16(raw, 2) as u32) | ((r16(raw, 120) as u32) << 16);
+        let gid = (r16(raw, 24) as u32) | ((r16(raw, 122) as u32) << 16);
         let size_lo = r32(raw, 4) as u64;
         let size_hi = if (mode as u32 & S_IFMT) == S_IFREG {
             r32(raw, 108) as u64
@@ -341,6 +380,8 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(ExtInode {
             ino,
             mode,
+            uid,
+            gid,
             size: size_lo | (size_hi << 32),
             atime: r32(raw, 8),
             ctime: r32(raw, 12),
@@ -358,13 +399,20 @@ impl<D: BlockDevice> ExtFs<D> {
         let local_idx = idx % (self.sb.inodes_per_group as usize);
         let g = self.groups.get(group).ok_or(-ENOENT)?;
         let byte_off = local_idx * (self.sb.inode_size as usize);
-        let blk_idx = g.inode_table + (byte_off / BLOCK_SIZE) as u32;
+        let blk_idx = g
+            .inode_table
+            .checked_add((byte_off / BLOCK_SIZE) as u32)
+            .ok_or(-EIO)?;
         let in_blk = byte_off % BLOCK_SIZE;
+        if blk_idx >= self.sb.blocks_count || in_blk + 128 > BLOCK_SIZE {
+            return Err(-EIO);
+        }
 
         let mut blk = [0u8; BLOCK_SIZE];
         self.dev.read_block(blk_idx, &mut blk)?;
         let raw = &mut blk[in_blk..in_blk + 128];
         w16(raw, 0, inode.mode);
+        w16(raw, 2, (inode.uid & 0xFFFF) as u16);
         w32(raw, 4, inode.size as u32);
         w32(raw, 8, inode.atime);
         w32(raw, 12, inode.ctime);
@@ -375,10 +423,13 @@ impl<D: BlockDevice> ExtFs<D> {
             self.now_unix.max(1)
         };
         w32(raw, 20, dtime);
+        w16(raw, 24, (inode.gid & 0xFFFF) as u16);
         w16(raw, 26, inode.links_count);
         w32(raw, 28, inode.blocks_512);
         w32(raw, 32, inode.flags);
         raw[40..100].copy_from_slice(&inode.raw_block);
+        w16(raw, 120, (inode.uid >> 16) as u16);
+        w16(raw, 122, (inode.gid >> 16) as u16);
         if (inode.mode as u32 & S_IFMT) == S_IFREG {
             w32(raw, 108, (inode.size >> 32) as u32);
             if inode.size >= 0x8000_0000
@@ -799,11 +850,11 @@ impl<D: BlockDevice> ExtFs<D> {
             return Err(-ENOTDIR);
         }
         let mut out = Vec::new();
-        let num_blks = (inode.size as usize).div_ceil(BLOCK_SIZE);
+        let num_blks = ((inode.size as usize).div_ceil(BLOCK_SIZE)).min(1024);
         let mut blk = [0u8; BLOCK_SIZE];
         for b in 0..num_blks {
             let phys_b = self.get_inode_block(&inode, b)?;
-            if phys_b == 0 {
+            if phys_b == 0 || phys_b >= self.sb.blocks_count {
                 continue;
             }
             self.dev.read_block(phys_b, &mut blk)?;
@@ -816,7 +867,7 @@ impl<D: BlockDevice> ExtFs<D> {
                 if rec_len < 8 || off + rec_len > BLOCK_SIZE {
                     break;
                 }
-                if ino != 0 && name_len > 0 && off + 8 + name_len <= BLOCK_SIZE {
+                if ino != 0 && name_len > 0 && 8 + name_len <= rec_len && off + 8 + name_len <= BLOCK_SIZE {
                     if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len]) {
                         out.push((ino, file_type, String::from(name)));
                     }
@@ -881,8 +932,8 @@ impl<D: BlockDevice> ExtFs<D> {
             st_ino: inode.ino as u64,
             st_mode: inode.mode as u32,
             st_nlink: inode.links_count as u32,
-            st_uid: 0,
-            st_gid: 0,
+            st_uid: inode.uid,
+            st_gid: inode.gid,
             st_rdev: 0,
             st_size: inode.size as i64,
             st_blksize: BLOCK_SIZE as i64,
@@ -1507,6 +1558,40 @@ impl<D: BlockDevice> ExtFs<D> {
         self.write_inode(&inode)
     }
 
+    /// Update owner UID and/or GID on an inode (clearing SUID/SGID on regular files per POSIX).
+    pub fn chown(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        nofollow: bool,
+    ) -> Result<(), i32> {
+        let ino = if nofollow {
+            self.resolve_path_nofollow(path)?
+        } else {
+            self.resolve_path(path)?
+        };
+        let mut inode = self.read_inode(ino)?;
+        let mut changed = false;
+        if let Some(u) = uid {
+            if inode.uid != u {
+                inode.uid = u;
+                changed = true;
+            }
+        }
+        if let Some(g) = gid {
+            if inode.gid != g {
+                inode.gid = g;
+                changed = true;
+            }
+        }
+        if changed && (inode.mode as u32 & S_IFMT) == S_IFREG {
+            inode.mode &= !(0o6000u16);
+        }
+        inode.ctime = self.now_unix;
+        self.write_inode(&inode)
+    }
+
     pub fn set_times(&mut self, path: &str, atime: u32, mtime: u32, nofollow: bool) -> Result<(), i32> {
         let ino = if nofollow {
             self.resolve_path_nofollow(path)?
@@ -1615,6 +1700,16 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn create_file(&mut self, path: &str, mode: u32) -> Result<u32, i32> {
+        self.create_file_owned(path, mode, 0, 0)
+    }
+
+    pub fn create_file_owned(
+        &mut self,
+        path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32, i32> {
         if self.resolve_path_nofollow(path).is_ok() {
             return Err(-EEXIST);
         }
@@ -1625,6 +1720,8 @@ impl<D: BlockDevice> ExtFs<D> {
         let inode = ExtInode {
             ino,
             mode: ((S_IFREG | (mode & 0o777)) as u16),
+            uid,
+            gid,
             size: 0,
             atime: now,
             ctime: now,
@@ -1643,6 +1740,16 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn create_symlink(&mut self, link_path: &str, target: &str) -> Result<u32, i32> {
+        self.create_symlink_owned(link_path, target, 0, 0)
+    }
+
+    pub fn create_symlink_owned(
+        &mut self,
+        link_path: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32, i32> {
         if self.resolve_path_nofollow(link_path).is_ok() {
             return Err(-EEXIST);
         }
@@ -1654,6 +1761,8 @@ impl<D: BlockDevice> ExtFs<D> {
         let mut inode = ExtInode {
             ino,
             mode: (S_IFLNK | 0o777) as u16,
+            uid,
+            gid,
             size: tb.len() as u64,
             atime: now,
             ctime: now,
@@ -1696,6 +1805,16 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn mkdir(&mut self, path: &str, mode: u32) -> Result<u32, i32> {
+        self.mkdir_owned(path, mode, 0, 0)
+    }
+
+    pub fn mkdir_owned(
+        &mut self,
+        path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32, i32> {
         if self.resolve_path_nofollow(path).is_ok() {
             return Err(-EEXIST);
         }
@@ -1731,7 +1850,9 @@ impl<D: BlockDevice> ExtFs<D> {
         let now = self.now_unix;
         let mut inode = ExtInode {
             ino,
-            mode: ((S_IFDIR | (mode & 0o777)) as u16),
+            mode: ((S_IFDIR | (mode & 0o1777)) as u16),
+            uid,
+            gid,
             size: BLOCK_SIZE as u64,
             atime: now,
             ctime: now,
@@ -1835,8 +1956,17 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<(), i32> {
+        self.unlink_inner(path, false)
+    }
+
+    fn unlink_inner(&mut self, path: &str, allow_dir: bool) -> Result<(), i32> {
         let (parent_path, target_name) = Self::split_parent(path)?;
         let parent_ino = self.resolve_path(parent_path)?;
+        let target_ino = self.resolve_path_nofollow(path)?;
+        let target_inode = self.read_inode(target_ino)?;
+        if !allow_dir && (target_inode.mode as u32 & S_IFMT) == S_IFDIR {
+            return Err(-EISDIR);
+        }
         let (ino, _ftype) = self.remove_dir_entry(parent_ino, target_name)?;
         if let Ok(mut inode) = self.read_inode(ino) {
             if (inode.mode as u32 & S_IFMT) == S_IFDIR {
@@ -1883,7 +2013,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if ents.iter().any(|(_, _, n)| n != "." && n != "..") {
             return Err(-ENOTEMPTY);
         }
-        self.unlink(path)
+        self.unlink_inner(path, true)
     }
 
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
@@ -1901,7 +2031,19 @@ impl<D: BlockDevice> ExtFs<D> {
             if dst_ino == src_ino {
                 return Ok(());
             }
-            let _ = self.unlink(new_path);
+            let dst_inode = self.read_inode(dst_ino)?;
+            let dst_is_dir = (dst_inode.mode as u32 & S_IFMT) == S_IFDIR;
+            if is_dir && !dst_is_dir {
+                return Err(-ENOTDIR);
+            }
+            if !is_dir && dst_is_dir {
+                return Err(-EISDIR);
+            }
+            if dst_is_dir {
+                self.rmdir(new_path)?;
+            } else {
+                self.unlink(new_path)?;
+            }
         }
         let (ino, ftype) = self.remove_dir_entry(old_parent, old_name)?;
         if let Err(e) = self.add_dir_entry(new_parent, ino, ftype, new_name) {

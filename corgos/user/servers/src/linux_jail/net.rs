@@ -9,13 +9,14 @@
 //! full-duplex `AF_UNIX` socket; `sendmsg`/`recvmsg` only process the first `iovec` and
 //! ignore ancillary control data; and `setsockopt`/`getsockopt`/`shutdown` are no-op stubs.
 
-use crate::posix_state::{FdKind, Pipe, PosixState, SocketMeta, IPC_SHM_MAX};
+use crate::posix_state::{FdKind, Pipe, PosixState, SocketMeta, IPC_SHM_MAX, MAX_PIPES};
 use crate::SLOT_NET_EP;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::jail::{FILTER_PROTO_TCP, FILTER_PROTO_UDP};
+use corgos_abi::perm::check_bind_port_allowed;
 use corgos_abi::posix::*;
 use corgos_elf_posix::linux_abi::LinuxSyscall;
 use libcorgo::sys;
@@ -94,6 +95,9 @@ pub fn handle_linux_net(
         }
         LinuxSyscall::SocketPair => {
             // Approximate local `AF_UNIX` `socketpair()` with a pipe pair (sufficient for one-way IPC in `git`/`cargo`/`perl`).
+            if st.pipes.len() >= MAX_PIPES {
+                return Some(-EMFILE as i64);
+            }
             let cloexec = (a1 as i32 & SOCK_CLOEXEC) != 0;
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
@@ -140,6 +144,9 @@ pub fn handle_linux_net(
                 return Some(-EFAULT as i64);
             };
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+            if sc == LinuxSyscall::Bind && !check_bind_port_allowed(port, st.proc_creds(pid)) {
+                return Some(-EACCES as i64);
+            }
             let proto = st
                 .socket_meta
                 .get(&sid)

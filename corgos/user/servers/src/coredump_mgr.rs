@@ -128,15 +128,18 @@ pub fn write_core_dump_for_proc(
         gprs: &snap.gprs[..greg_n],
     };
 
-    // Ensure `/var` and `/var/cores` exist before creating the core file.
+    // Ensure `/var` and `/var/cores` (`0o700`) exist before creating the `0o600` core file.
     let _ = st.vfs_call(PosixOp::Mkdir, "/var", 0o755, 0);
-    let _ = st.vfs_call(PosixOp::Mkdir, "/var/cores", 0o755, 0);
+    let _ = st.vfs_call(PosixOp::Mkdir, "/var/cores", 0o700, 0);
+    let _ = st.vfs_call(PosixOp::Chmod, "/var/cores", 0o700, 0);
     let core_path = format!("/var/cores/core.{comm}.{pid}");
     let open_flags = (O_CREAT | O_TRUNC | O_WRONLY) as u64;
-    let open_rep = st.vfs_call(PosixOp::Open, &core_path, open_flags, 0o644).ok()?;
+    let open_rep = st.vfs_call(PosixOp::Open, &core_path, open_flags, 0o600).ok()?;
     if (open_rep.words[0] as i64) < 0 {
         return None;
     }
+    let _ = st.vfs_call(PosixOp::Chmod, &core_path, 0o600, 0);
+    let _ = st.vfs_call_owned(PosixOp::Chown, &core_path, 0, 0, 0);
 
     let mut file_off = 0u64;
     let write_res = write_elf64_coredump(

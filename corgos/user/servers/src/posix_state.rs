@@ -21,12 +21,16 @@ use corgos_abi::cap::{
 };
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::ipc::IpcMsg;
+use corgos_abi::perm::{check_kill_allowed, Credentials};
 use corgos_abi::posix::*;
+use corgos_abi::sysctl::{SysctlAction, SysctlStore, SYSCTL_OP_GET, SYSCTL_OP_LIST, SYSCTL_OP_SET};
+use corgos_audio::protocol::AUDIO_OP_SET_VOLUME;
+use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_DISPLAY_CTRL};
 use corgos_abi::vm::{
     VmPerms, PAGE_SIZE, USER_MMAP_BASE, USER_STACK_PAGES, USER_STACK_TOP,
 };
 use corgos_elf_posix::elf_loader::{
-    build_initial_stack_pages, extract_interp_path, plan_elf64_load, LoadedElfPlan,
+    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, LoadedElfPlan,
 };
 use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
@@ -40,6 +44,9 @@ use crate::{
 use libcorgo::{heap, sys};
 
 pub const MAX_FDS: usize = 256;
+pub const MAX_PROCS: usize = 256;
+pub const MAX_PIPES: usize = 512;
+pub const MAX_OPEN_FILES: usize = 4096;
 pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
 pub const IPC_SHM_MAX: usize = 262_144;
 pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
@@ -236,6 +243,10 @@ impl DeferredIo {
 pub struct PosixProc {
     pub pid: u32,
     pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub euid: u32,
+    pub egid: u32,
     pub cwd: String,
     pub exe_path: String,
     pub envp: Vec<String>,
@@ -285,6 +296,10 @@ impl PosixProc {
         Self {
             pid,
             ppid,
+            uid: 0,
+            gid: 0,
+            euid: 0,
+            egid: 0,
             cwd,
             exe_path: String::from("/bin/sh"),
             envp: vec![
@@ -315,6 +330,15 @@ impl PosixProc {
             pending_fault: None,
             brk_cur: 0x0000_0000_0080_0000,
             mmap_next: USER_MMAP_BASE + 0x1000_0000,
+        }
+    }
+
+    pub fn creds(&self) -> Credentials {
+        Credentials {
+            uid: self.uid,
+            gid: self.gid,
+            euid: self.euid,
+            egid: self.egid,
         }
     }
 
@@ -465,6 +489,12 @@ pub struct PosixState {
     pub secondary_shell_pid: u32,
     /// System hostname (`gethostname` / `sethostname` / `/etc/hostname` / mDNS / DHCP Option 12).
     pub hostname: String,
+    /// Non-security runtime policy registry (`sysctl`).
+    pub sysctl: SysctlStore,
+    /// Monotonic counter mixed into PBKDF2 password salts.
+    pub auth_salt_ctr: u64,
+    /// Per-PID failed auth rate-limit state: `pid -> (window_start_ns, fail_count)`.
+    pub auth_fails: BTreeMap<u32, (u64, u32)>,
 }
 
 impl PosixState {
@@ -522,6 +552,9 @@ impl PosixState {
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
             hostname: String::from("corgos"),
+            sysctl: SysctlStore::new("corgos"),
+            auth_salt_ctr: 0,
+            auth_fails: BTreeMap::new(),
         }
     }
 
@@ -535,7 +568,9 @@ impl PosixState {
                 if let Ok(s) = core::str::from_utf8(raw) {
                     let first = s.lines().next().unwrap_or("").trim();
                     if validate_hostname(first) {
-                        self.hostname = String::from(first);
+                        let h = String::from(first);
+                        self.sysctl.set_hostname_cached(&h);
+                        self.hostname = h;
                     }
                 }
             }
@@ -558,7 +593,7 @@ impl PosixState {
 
     /// Validate, apply, persist (`/etc/hostname`), and broadcast a new system hostname.
     pub fn set_hostname(&mut self, caller_pid: u32, raw_name: &str) -> i32 {
-        if caller_pid != 0 && self.procs.get(&caller_pid).is_some_and(|p| p.jail_id != 0) {
+        if !self.is_host_root(caller_pid) {
             return -EPERM;
         }
         let name = raw_name.trim();
@@ -566,6 +601,7 @@ impl PosixState {
             return -EINVAL;
         }
         self.hostname = String::from(name);
+        self.sysctl.set_hostname_cached(name);
         // Persist to `/etc/hostname` (best effort if rootfs is read-only).
         let _ = self.vfs_call(PosixOp::Mkdir, "/etc", 0o755, 0);
         let open_flags = (O_WRONLY | O_CREAT | O_TRUNC) as u64;
@@ -580,6 +616,81 @@ impl PosixState {
         }
         self.sync_hostname_to_netd();
         0
+    }
+
+    /// Forward an internal `NetCtl` command string from `posixd` to `netd`.
+    fn send_net_ctl_cmd(&self, cmd: &str) {
+        let len = self.write_shm_path(cmd.as_bytes());
+        let mut req = IpcMsg {
+            tag: PosixOp::NetCtl as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = len as u64;
+        req.caps[0] = self.shm_path;
+        req.cap_count = 1;
+        let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
+    }
+
+    /// Handle `PosixOp::Sysctl` (list, get, or set non-security policies) and propagate
+    /// runtime side effects to `netd`, `gfxd`, `audiod`, and framebuffer console.
+    pub fn handle_sysctl(&mut self, caller_pid: u32, subop: u64, arg: &str) -> Result<String, i32> {
+        self.sysctl.set_hostname_cached(&self.hostname);
+        match subop {
+            SYSCTL_OP_LIST => {
+                let mut out = String::new();
+                self.sysctl.write_all(&mut out);
+                Ok(out)
+            }
+            SYSCTL_OP_GET => {
+                let mut out = String::new();
+                self.sysctl.write_prefix(arg, &mut out)?;
+                Ok(out)
+            }
+            SYSCTL_OP_SET => {
+                if !self.is_host_root(caller_pid) {
+                    return Err(-EPERM);
+                }
+                let (key, action) = self.sysctl.set_assignment(arg)?;
+                match action {
+                    SysctlAction::None => {}
+                    SysctlAction::SetHostname(h) => {
+                        let rc = self.set_hostname(caller_pid, h.as_str());
+                        if rc < 0 {
+                            return Err(rc);
+                        }
+                    }
+                    SysctlAction::SetIpForward(on) => {
+                        self.send_net_ctl_cmd(if on { "fwd on" } else { "fwd off" });
+                    }
+                    SysctlAction::SetMdnsEnabled(on) => {
+                        self.send_net_ctl_cmd(if on { "mdns on" } else { "mdns off" });
+                    }
+                    SysctlAction::SetDisplayAutoSwitch(on) => {
+                        let mut req = IpcMsg {
+                            tag: WL_OP_DISPLAY_CTRL,
+                            ..IpcMsg::default()
+                        };
+                        req.words[0] = if on { WL_DISP_AUTO } else { WL_DISP_INTERNAL };
+                        let _ = sys::ipc_call(SLOT_GFX_EP, &req);
+                    }
+                    SysctlAction::SetConsoleScale(scale) => {
+                        let _ = sys::fb_console_set_scale(CAP_PERF_READER, scale as u64);
+                    }
+                    SysctlAction::SetAudioVolume(vol) => {
+                        let mut req = IpcMsg {
+                            tag: AUDIO_OP_SET_VOLUME,
+                            ..IpcMsg::default()
+                        };
+                        req.words[0] = vol as u64;
+                        let _ = sys::ipc_call(SLOT_AUDIO_EP, &req);
+                    }
+                }
+                let mut out = String::new();
+                self.sysctl.write_prefix(key, &mut out)?;
+                Ok(out)
+            }
+            _ => Err(-EINVAL),
+        }
     }
 
     /// Ensure an interactive `/bin/sh` is running on primary virtual console `vt` (`0..NUM_VTS`).
@@ -792,6 +903,17 @@ impl PosixState {
 
     /// Two-path VFS RPC (`Rename`, `Symlink`, `Link`) placing `path1` in `shm_path` and `path2` in `shm_data`.
     pub fn vfs_call_two_paths(&mut self, op: PosixOp, path1: &str, path2: &str) -> Result<IpcMsg, i32> {
+        self.vfs_call_two_paths_owned(op, path1, path2, 0)
+    }
+
+    /// Two-path VFS RPC carrying creator ownership in `words[3]`.
+    pub fn vfs_call_two_paths_owned(
+        &mut self,
+        op: PosixOp,
+        path1: &str,
+        path2: &str,
+        w3: u64,
+    ) -> Result<IpcMsg, i32> {
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
         let len2 = self.write_shm_data(path2.as_bytes());
@@ -801,6 +923,7 @@ impl PosixState {
         };
         req.words[0] = len1 as u64;
         req.words[1] = len2 as u64;
+        req.words[3] = w3;
         req.caps[0] = self.shm_path;
         req.caps[1] = self.shm_data;
         req.cap_count = 2;
@@ -869,7 +992,18 @@ impl PosixState {
     }
 
     pub fn vfs_call(&self, op: PosixOp, path: &str, w1: u64, w2: u64) -> Result<IpcMsg, i32> {
-        self.vfs_call_with_shm(op, path, w1, w2, self.shm_data)
+        self.vfs_call_with_shm_ex(op, path, w1, w2, 0, self.shm_data)
+    }
+
+    pub fn vfs_call_owned(
+        &self,
+        op: PosixOp,
+        path: &str,
+        w1: u64,
+        w2: u64,
+        w3: u64,
+    ) -> Result<IpcMsg, i32> {
+        self.vfs_call_with_shm_ex(op, path, w1, w2, w3, self.shm_data)
     }
 
     pub fn vfs_call_with_shm(
@@ -880,6 +1014,18 @@ impl PosixState {
         w2: u64,
         data_shm: CapId,
     ) -> Result<IpcMsg, i32> {
+        self.vfs_call_with_shm_ex(op, path, w1, w2, 0, data_shm)
+    }
+
+    fn vfs_call_with_shm_ex(
+        &self,
+        op: PosixOp,
+        path: &str,
+        w1: u64,
+        w2: u64,
+        w3: u64,
+        data_shm: CapId,
+    ) -> Result<IpcMsg, i32> {
         let plen = self.write_shm_path(path.as_bytes());
         let mut req = IpcMsg {
             tag: op as u64,
@@ -888,6 +1034,7 @@ impl PosixState {
         req.words[0] = plen as u64;
         req.words[1] = w1;
         req.words[2] = w2;
+        req.words[3] = w3;
         req.caps[0] = self.shm_path;
         req.caps[1] = data_shm;
         req.cap_count = 2;
@@ -1065,6 +1212,8 @@ impl PosixState {
             }
         }
         let mut cur_args: Vec<String> = args.to_vec();
+        // Enforce UNIX execute permission on the executable and any `#!` interpreter.
+        self.check_exec_perm(pid, &cur_host)?;
         // Check for a `#!` shebang using only the first 256 bytes so `plan_cache` hits avoid reading the whole ELF.
         for _hop in 0..4 {
             let hdr_rep = self.vfs_call(PosixOp::Read, &cur_host, 0, 256)?;
@@ -1097,6 +1246,7 @@ impl PosixState {
                 if !is_confined_to_jail(&jail_root, &next_host) {
                     return Err(-EACCES);
                 }
+                self.check_exec_perm(pid, &next_host)?;
                 let mut next_args = Vec::with_capacity(cur_args.len() + 2);
                 next_args.push(String::from(interp));
                 if let Some(oa) = opt_arg {
@@ -1204,13 +1354,15 @@ impl PosixState {
                 + (cur_args.len() + envs.len() + 48) * 8;
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
             let meta = plan.meta_plan();
-            let (top_pages, init_sp) = build_initial_stack_pages(
+            let proc_creds = self.proc_creds(pid);
+            let (top_pages, init_sp) = build_initial_stack_pages_with_creds(
                 USER_STACK_TOP,
                 init_stack_pages,
                 &cur_args,
                 envs,
                 &meta,
                 seed,
+                proc_creds,
             );
             let stack_bottom = USER_STACK_TOP - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
@@ -1260,9 +1412,12 @@ impl PosixState {
                 let cp_res = sys::cap_copy(badged_ep, aspace, CAP_POSIX_ENDPOINT);
                 let _ = sys::cap_delete(badged_ep);
                 cp_res.map_err(|_| -ENOMEM)?;
-                let _ = sys::cap_copy(CAP_PERF_READER, aspace, CAP_PERF_READER);
-                let _ = sys::cap_copy(SLOT_GFX_EP, aspace, CAP_GFX_ENDPOINT);
-                let _ = sys::cap_copy(SLOT_AUDIO_EP, aspace, CAP_AUDIO_ENDPOINT);
+                let proc_creds = self.proc_creds(pid);
+                self.sync_aspace_perf_cap(aspace, proc_creds, existing_jid);
+                if proc_creds.is_root() && existing_jid == 0 {
+                    let _ = sys::cap_copy(SLOT_GFX_EP, aspace, CAP_GFX_ENDPOINT);
+                    let _ = sys::cap_copy(SLOT_AUDIO_EP, aspace, CAP_AUDIO_ENDPOINT);
+                }
             }
 
             let target_cpu = pick_user_cpu(pid, self.cpu_count);
@@ -1450,7 +1605,10 @@ impl PosixState {
         }
     }
 
-    pub fn alloc_vfs_file(&mut self, path: String, flags: u32) -> FdKind {
+    pub fn alloc_vfs_file(&mut self, path: String, flags: u32) -> Result<FdKind, i32> {
+        if self.open_files.len() >= MAX_OPEN_FILES {
+            return Err(-EMFILE);
+        }
         let fid = self.next_file_id;
         self.next_file_id += 1;
         self.open_files.insert(
@@ -1463,7 +1621,7 @@ impl PosixState {
                 unlinked_data: None,
             },
         );
-        FdKind::VfsFile(fid)
+        Ok(FdKind::VfsFile(fid))
     }
 
     pub fn dup_fd_kind(&mut self, kind: &FdKind) {
@@ -1545,6 +1703,9 @@ impl PosixState {
         let (path, off) = match self.open_files.get_mut(&fid) {
             None => return Err(-EBADF),
             Some(f) => {
+                if (f.flags & 3) == O_WRONLY {
+                    return Err(-EBADF);
+                }
                 let off = explicit_off.unwrap_or(f.offset);
                 if let Some(ref data) = f.unlinked_data {
                     let take = data.len().saturating_sub(off).min(max_len);
@@ -1579,6 +1740,9 @@ impl PosixState {
         let (path, off) = match self.open_files.get_mut(&fid) {
             None => return -EBADF as i64,
             Some(f) => {
+                if (f.flags & 3) == O_WRONLY {
+                    return -EBADF as i64;
+                }
                 if let Some(ref data) = f.unlinked_data {
                     let take = data.len().saturating_sub(f.offset).min(max_len);
                     let start = f.offset;
@@ -1620,7 +1784,13 @@ impl PosixState {
         }
         let (path, mut off, flags) = match self.open_files.get(&fid) {
             None => return -EBADF as i64,
-            Some(f) => (f.path.clone(), f.offset, f.flags),
+            Some(f) => {
+                let acc = f.flags & 3;
+                if acc != O_WRONLY && acc != O_RDWR {
+                    return -EBADF as i64;
+                }
+                (f.path.clone(), f.offset, f.flags)
+            }
         };
         let mut old_size = 0u64;
         let check_stat = (flags & O_APPEND) != 0
@@ -1687,6 +1857,10 @@ impl PosixState {
         let (path, mut off, flags) = match self.open_files.get_mut(&fid) {
             None => return -EBADF as i64,
             Some(f) => {
+                let acc = f.flags & 3;
+                if acc != O_WRONLY && acc != O_RDWR {
+                    return -EBADF as i64;
+                }
                 if let Some(ref mut buf) = f.unlinked_data {
                     let pos = if let Some(eo) = explicit_off {
                         eo
@@ -1818,6 +1992,10 @@ impl PosixState {
         let path = match self.open_files.get_mut(&fid) {
             None => return -EBADF as i64,
             Some(f) => {
+                let acc = f.flags & 3;
+                if acc != O_WRONLY && acc != O_RDWR {
+                    return -EBADF as i64;
+                }
                 if let Some(ref mut data) = f.unlinked_data {
                     data.resize((new_size as usize).min(16 * 1024 * 1024), 0);
                     return 0;
@@ -1855,15 +2033,27 @@ impl PosixState {
                 }
             }
             FdKind::PipeRead(id) => {
-                if let Some(p) = self.pipes.get_mut(&id) {
+                let remove = if let Some(p) = self.pipes.get_mut(&id) {
                     p.readers = p.readers.saturating_sub(1);
+                    p.readers == 0 && p.writers == 0
+                } else {
+                    false
+                };
+                if remove {
+                    self.pipes.remove(&id);
                 }
             }
             FdKind::PipeWrite(id) => {
-                if let Some(p) = self.pipes.get_mut(&id) {
+                let remove = if let Some(p) = self.pipes.get_mut(&id) {
                     p.writers = p.writers.saturating_sub(1);
-                }
+                    p.readers == 0 && p.writers == 0
+                } else {
+                    false
+                };
                 self.flush_pipe_readers(id);
+                if remove {
+                    self.pipes.remove(&id);
+                }
             }
             FdKind::Socket(sid) => {
                 let rem = if let Some(c) = self.socket_refs.get_mut(&sid) {
@@ -2000,6 +2190,7 @@ impl PosixState {
         }
 
         self.threads.retain(|_, m| m.pid != target_pid);
+        self.auth_fails.remove(&target_pid);
         for fd in old_fds.into_iter().flatten() {
             self.close_fd_kind(fd);
         }
@@ -2062,19 +2253,21 @@ impl PosixState {
         if !(0..=64).contains(&sig) {
             return -EINVAL;
         }
+        let caller_creds = self.proc_creds(caller_pid);
         let caller_jail = if caller_pid == 0 {
             0
         } else {
             self.procs.get(&caller_pid).map_or(0, |p| p.jail_id)
         };
-        let (target_jail, target_exited, target_exe) = match self.procs.get(&target_pid) {
-            Some(p) => (p.jail_id, p.exited, p.exe_path.clone()),
-            None => return -ESRCH,
-        };
+        let (target_jail, target_exited, target_exe, target_uid, target_euid) =
+            match self.procs.get(&target_pid) {
+                Some(p) => (p.jail_id, p.exited, p.exe_path.clone(), p.uid, p.euid),
+                None => return -ESRCH,
+            };
         if target_exited {
             return -ESRCH;
         }
-        if caller_jail != 0 && target_jail != caller_jail {
+        if !check_kill_allowed(caller_creds, caller_jail, target_uid, target_euid, target_jail) {
             return -EPERM;
         }
         if sig == 0 {
@@ -2261,7 +2454,24 @@ impl PosixState {
             }
         }
 
-        let mut ordered: Vec<u32> = victims.into_iter().collect();
+        let shell_creds = if eff_shell != 0 {
+            self.proc_creds(eff_shell)
+        } else {
+            Credentials::root()
+        };
+        let shell_jail = if eff_shell != 0 {
+            self.procs.get(&eff_shell).map_or(0, |p| p.jail_id)
+        } else {
+            0
+        };
+        let mut ordered: Vec<u32> = victims
+            .into_iter()
+            .filter(|&vpid| {
+                self.procs.get(&vpid).is_some_and(|t| {
+                    check_kill_allowed(shell_creds, shell_jail, t.uid, t.euid, t.jail_id)
+                })
+            })
+            .collect();
         ordered.sort_unstable_by(|a, b| b.cmp(a));
         let reason = if sig == SIGTSTP { "Ctrl+Z" } else { "Ctrl+C" };
         let mut killed = 0usize;
@@ -2319,7 +2529,7 @@ impl PosixState {
     /// `jail_spec` (either jail name or numeric jail ID > 0). Returns signaled process count
     /// or negative errno.
     pub fn kill_jail(&mut self, caller_pid: u32, jail_spec: &str, sig: i32) -> i32 {
-        if caller_pid != 0 && self.procs.get(&caller_pid).is_some_and(|p| p.jail_id != 0) {
+        if !self.is_host_root(caller_pid) {
             return -EPERM;
         }
         if !(0..=64).contains(&sig) {

@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
 use corgos_abi::cap::{CapId, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
+use corgos_abi::perm::CHOWN_NO_CHANGE;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
@@ -105,7 +106,18 @@ fn ext_fstype(fs: &Ext2Fs) -> &'static str {
     }
 }
 
-fn open_on_ext(fs: &mut Ext2Fs, path: &str, flags: u32, mode: u32) -> Result<u64, i32> {
+fn unpack_owner(word: u64) -> (u32, u32) {
+    ((word & 0xFFFF_FFFF) as u32, (word >> 32) as u32)
+}
+
+fn open_on_ext(
+    fs: &mut Ext2Fs,
+    path: &str,
+    flags: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> Result<u64, i32> {
     let op_res = match fs.resolve_path(path) {
         Ok(_) => {
             if (flags & O_TRUNC) != 0 {
@@ -114,7 +126,9 @@ fn open_on_ext(fs: &mut Ext2Fs, path: &str, flags: u32, mode: u32) -> Result<u64
                 Ok(0)
             }
         }
-        Err(e) if e == -ENOENT && (flags & O_CREAT) != 0 => fs.create_file(path, mode).map(|_| 0),
+        Err(e) if e == -ENOENT && (flags & O_CREAT) != 0 => {
+            fs.create_file_owned(path, mode, uid, gid).map(|_| 0)
+        }
         Err(e) => Err(e),
     };
     if op_res.is_ok() && fs.device().has_dirty() {
@@ -266,14 +280,33 @@ fn read_on_fat(
 /// Fixed-size page-chunked in-memory file for `/tmp` so sequential appends never trigger
 /// multi-megabyte `Vec` reallocations and copies.
 const TMPFS_CHUNK_SIZE: usize = 65536;
+const MAX_TMPFS_FILES: usize = 1024;
+const MAX_TMPFS_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Default)]
 struct TmpFile {
     len: usize,
+    mode: u32,
+    uid: u32,
+    gid: u32,
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
+impl Default for TmpFile {
+    fn default() -> Self {
+        Self::new_with_meta(0o644, 0, 0)
+    }
+}
+
 impl TmpFile {
+    fn new_with_meta(mode: u32, uid: u32, gid: u32) -> Self {
+        Self {
+            len: 0,
+            mode: S_IFREG | (mode & 0o777),
+            uid,
+            gid,
+            chunks: Vec::new(),
+        }
+    }
     fn len(&self) -> usize {
         self.len
     }
@@ -352,6 +385,7 @@ struct VfsState {
     fat_mounts: Vec<FatMount>,
     ntfs_mounts: Vec<NtfsMount>,
     tmpfs: BTreeMap<String, TmpFile>,
+    tmpfs_bytes: usize,
     proc_tables: BTreeMap<String, Vec<u8>>,
     iso_mounts: Vec<IsoMount>,
     io_buf: Vec<u8>,
@@ -1139,6 +1173,153 @@ impl VfsState {
         }
     }
 
+    fn stat_path_entry(&mut self, path: &str, nofollow: bool) -> Result<PosixStat, i32> {
+        if path == "/tmp" {
+            Ok(PosixStat {
+                st_mode: S_IFDIR | 0o1777,
+                st_nlink: 2,
+                st_blksize: 4096,
+                ..Default::default()
+            })
+        } else if path == "/proc" {
+            Ok(PosixStat {
+                st_mode: S_IFDIR | 0o555,
+                st_nlink: 2,
+                st_blksize: 4096,
+                ..Default::default()
+            })
+        } else if path == "/dev" {
+            Ok(PosixStat {
+                st_mode: S_IFDIR | 0o755,
+                st_nlink: 2,
+                st_blksize: 4096,
+                ..Default::default()
+            })
+        } else if let Some(sub) = path.strip_prefix("/proc/") {
+            let mode = if sub == "dmesg" {
+                S_IFREG | 0o400
+            } else {
+                S_IFREG | 0o444
+            };
+            self.render_proc_file(sub)
+                .map(|s| PosixStat {
+                    st_mode: mode,
+                    st_nlink: 1,
+                    st_size: s.len() as i64,
+                    st_blksize: 4096,
+                    ..Default::default()
+                })
+                .ok_or(-ENOENT)
+        } else if let Some(usb_idx) = parse_usb_dev_idx(path) {
+            if let Some(b) = self.query_usb_blk_idx(usb_idx) {
+                Ok(PosixStat {
+                    st_mode: S_IFBLK | 0o660,
+                    st_nlink: 1,
+                    st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                    st_blksize: b.sec_sz as i64,
+                    st_blocks: b.sectors as i64,
+                    ..Default::default()
+                })
+            } else {
+                Err(-ENOENT)
+            }
+        } else if path == "/dev/nvme0n1" {
+            if let Some(b) = self.query_nvme_blk() {
+                Ok(PosixStat {
+                    st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                    st_nlink: 1,
+                    st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                    st_blksize: b.sec_sz as i64,
+                    st_blocks: b.sectors as i64,
+                    ..Default::default()
+                })
+            } else {
+                Err(-ENOENT)
+            }
+        } else if matches!(
+            path,
+            "/dev/ttyS0" | "/dev/ttyS1" | "/dev/console" | "/dev/null" | "/dev/zero"
+        ) {
+            Ok(PosixStat {
+                st_mode: S_IFCHR | 0o666,
+                st_nlink: 1,
+                ..Default::default()
+            })
+        } else if let Some(sub) = path.strip_prefix("/tmp/") {
+            self.tmpfs
+                .get(sub)
+                .map(|v| PosixStat {
+                    st_mode: v.mode,
+                    st_nlink: 1,
+                    st_uid: v.uid,
+                    st_gid: v.gid,
+                    st_size: v.len() as i64,
+                    st_blksize: 4096,
+                    ..Default::default()
+                })
+                .ok_or(-ENOENT)
+        } else if let Some((m, sub)) = self.find_iso_mount(path) {
+            let entry_res = match &m.backing {
+                IsoBacking::BlkDev(dev) => {
+                    let src = BlkIsoSource {
+                        dev,
+                        size: m.source_size,
+                    };
+                    iso9660::resolve_path(&src, &m.vol, sub)
+                }
+                IsoBacking::ExtFile => match self.ext2.as_ref() {
+                    Some(fs) => {
+                        let src = ExtIsoSource {
+                            fs,
+                            path: &m.source,
+                            size: m.source_size,
+                        };
+                        iso9660::resolve_path(&src, &m.vol, sub)
+                    }
+                    None => Err(-ENOENT),
+                },
+            };
+            entry_res.map(|e| PosixStat {
+                st_ino: e.extent_lba as u64,
+                st_mode: if e.is_dir { S_IFDIR | 0o555 } else { S_IFREG | 0o444 },
+                st_nlink: if e.is_dir { 2 } else { 1 },
+                st_size: e.size as i64,
+                st_blksize: 2048,
+                st_blocks: (e.size as u64).div_ceil(512) as i64,
+                ..Default::default()
+            })
+        } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
+            self.fat_mounts[idx].fs.stat_path(sub).map(|mut st| {
+                st.st_dev = (idx as u64) + 100;
+                st
+            })
+        } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
+            self.ntfs_mounts[idx].fs.stat_path(sub).map(|mut st| {
+                st.st_dev = (idx as u64) + 200;
+                st
+            })
+        } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
+            let fs = &self.ext_mounts[idx].fs;
+            let res = if nofollow {
+                fs.lstat_path(sub)
+            } else {
+                fs.stat_path(sub)
+            };
+            res.map(|mut st| {
+                st.st_dev = (idx as u64) + 2;
+                st
+            })
+        } else if let Some(fs) = self.ext2.as_ref() {
+            if nofollow {
+                fs.lstat_path(path)
+            } else {
+                fs.stat_path(path)
+            }
+        } else {
+            Err(-ENOENT)
+        }
+    }
+
     fn handle_stat_open_read(
         &mut self,
         op: u64,
@@ -1150,128 +1331,7 @@ impl VfsState {
         match op {
             x if x == PosixOp::Stat as u64 || x == PosixOp::Lstat as u64 => {
                 let nofollow = x == PosixOp::Lstat as u64;
-                let st_res: Result<PosixStat, i32> = if path == "/proc" || path == "/dev" || path == "/tmp" {
-                    Ok(PosixStat {
-                        st_mode: S_IFDIR | 0o755,
-                        st_nlink: 2,
-                        st_blksize: 4096,
-                        ..Default::default()
-                    })
-                } else if let Some(sub) = path.strip_prefix("/proc/") {
-                    self.render_proc_file(sub)
-                        .map(|s| PosixStat {
-                            st_mode: S_IFREG | 0o444,
-                            st_nlink: 1,
-                            st_size: s.len() as i64,
-                            st_blksize: 4096,
-                            ..Default::default()
-                        })
-                        .ok_or(-ENOENT)
-                } else if let Some(usb_idx) = parse_usb_dev_idx(path) {
-                    if let Some(b) = self.query_usb_blk_idx(usb_idx) {
-                        Ok(PosixStat {
-                            st_mode: S_IFBLK | 0o660,
-                            st_nlink: 1,
-                            st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
-                            st_blksize: b.sec_sz as i64,
-                            st_blocks: b.sectors as i64,
-                            ..Default::default()
-                        })
-                    } else {
-                        Err(-ENOENT)
-                    }
-                } else if path == "/dev/nvme0n1" {
-                    if let Some(b) = self.query_nvme_blk() {
-                        Ok(PosixStat {
-                            st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
-                            st_nlink: 1,
-                            st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
-                            st_blksize: b.sec_sz as i64,
-                            st_blocks: b.sectors as i64,
-                            ..Default::default()
-                        })
-                    } else {
-                        Err(-ENOENT)
-                    }
-                } else if matches!(path, "/dev/ttyS0" | "/dev/ttyS1" | "/dev/console" | "/dev/null" | "/dev/zero") {
-                    Ok(PosixStat {
-                        st_mode: S_IFCHR | 0o666,
-                        st_nlink: 1,
-                        ..Default::default()
-                    })
-                } else if let Some(sub) = path.strip_prefix("/tmp/") {
-                    self.tmpfs
-                        .get(sub)
-                        .map(|v| PosixStat {
-                            st_mode: S_IFREG | 0o644,
-                            st_nlink: 1,
-                            st_size: v.len() as i64,
-                            st_blksize: 4096,
-                            ..Default::default()
-                        })
-                        .ok_or(-ENOENT)
-                } else if let Some((m, sub)) = self.find_iso_mount(path) {
-                    let entry_res = match &m.backing {
-                        IsoBacking::BlkDev(dev) => {
-                            let src = BlkIsoSource {
-                                dev,
-                                size: m.source_size,
-                            };
-                            iso9660::resolve_path(&src, &m.vol, sub)
-                        }
-                        IsoBacking::ExtFile => match self.ext2.as_ref() {
-                            Some(fs) => {
-                                let src = ExtIsoSource {
-                                    fs,
-                                    path: &m.source,
-                                    size: m.source_size,
-                                };
-                                iso9660::resolve_path(&src, &m.vol, sub)
-                            }
-                            None => Err(-ENOENT),
-                        },
-                    };
-                    entry_res.map(|e| PosixStat {
-                        st_ino: e.extent_lba as u64,
-                        st_mode: if e.is_dir { S_IFDIR | 0o555 } else { S_IFREG | 0o444 },
-                        st_nlink: if e.is_dir { 2 } else { 1 },
-                        st_size: e.size as i64,
-                        st_blksize: 2048,
-                        st_blocks: (e.size as u64).div_ceil(512) as i64,
-                        ..Default::default()
-                    })
-                } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
-                    self.fat_mounts[idx].fs.stat_path(sub).map(|mut st| {
-                        st.st_dev = (idx as u64) + 100;
-                        st
-                    })
-                } else if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
-                    self.ntfs_mounts[idx].fs.stat_path(sub).map(|mut st| {
-                        st.st_dev = (idx as u64) + 200;
-                        st
-                    })
-                } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
-                    let fs = &self.ext_mounts[idx].fs;
-                    let res = if nofollow {
-                        fs.lstat_path(sub)
-                    } else {
-                        fs.stat_path(sub)
-                    };
-                    res.map(|mut st| {
-                        st.st_dev = (idx as u64) + 2;
-                        st
-                    })
-                } else if let Some(fs) = self.ext2.as_ref() {
-                    if nofollow {
-                        fs.lstat_path(path)
-                    } else {
-                        fs.stat_path(path)
-                    }
-                } else {
-                    Err(-ENOENT)
-                };
-
-                match st_res {
+                match self.stat_path_entry(path, nofollow) {
                     Ok(st) => {
                         // SAFETY: `PosixStat` is a `#[repr(C)]` plain-old-data ABI struct with no uninit padding.
                         let bytes = unsafe {
@@ -1290,17 +1350,27 @@ impl VfsState {
             x if x == PosixOp::Open as u64 => {
                 let flags = msg.words[1] as u32;
                 let mode = msg.words[2] as u32;
+                let (uid, gid) = unpack_owner(msg.words[3]);
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     if !self.tmpfs.contains_key(sub) {
                         if (flags & O_CREAT) != 0 {
-                            self.tmpfs.insert(String::from(sub), TmpFile::default());
-                            Ok(0)
+                            if self.tmpfs.len() >= MAX_TMPFS_FILES {
+                                Err(-ENOSPC)
+                            } else {
+                                let eff_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
+                                self.tmpfs.insert(
+                                    String::from(sub),
+                                    TmpFile::new_with_meta(eff_mode, uid, gid),
+                                );
+                                Ok(0)
+                            }
                         } else {
                             Err(-ENOENT)
                         }
                     } else {
                         if (flags & O_TRUNC) != 0 {
                             if let Some(v) = self.tmpfs.get_mut(sub) {
+                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(v.len());
                                 v.clear();
                             }
                         }
@@ -1379,9 +1449,9 @@ impl VfsState {
                         self.ntfs_mounts[idx].fs.stat_path(sub).map(|_| 0)
                     }
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
-                    open_on_ext(&mut self.ext_mounts[idx].fs, sub, flags, mode)
+                    open_on_ext(&mut self.ext_mounts[idx].fs, sub, flags, mode, uid, gid)
                 } else if let Some(fs) = self.ext2.as_mut() {
-                    open_on_ext(fs, path, flags, mode)
+                    open_on_ext(fs, path, flags, mode, uid, gid)
                 } else {
                     Err(-ENOENT)
                 };
@@ -2005,8 +2075,19 @@ impl VfsState {
             }
             self.write_raw_blk(SLOT_NVME_EP, 0, offset, payload)
         } else if let Some(sub) = path.strip_prefix("/tmp/") {
+            let new_entry = !self.tmpfs.contains_key(sub);
+            if new_entry && self.tmpfs.len() >= MAX_TMPFS_FILES {
+                return Err(-ENOSPC);
+            }
+            let cur_len = self.tmpfs.get(sub).map_or(0, |f| f.len());
+            let end = offset.checked_add(payload.len()).ok_or(-ENOSPC)?;
+            let growth = end.saturating_sub(cur_len);
+            if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
+                return Err(-ENOSPC);
+            }
             let v = self.tmpfs.entry(String::from(sub)).or_default();
             v.write_at(offset, payload);
+            self.tmpfs_bytes = self.tmpfs_bytes.saturating_add(growth);
             Ok(payload.len())
         } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
             let m = &mut self.fat_mounts[idx];
@@ -2051,6 +2132,7 @@ impl VfsState {
                     || v == PosixOp::Rename as u64
                     || v == PosixOp::Truncate as u64
                     || v == PosixOp::Chmod as u64
+                    || v == PosixOp::Chown as u64
                     || v == PosixOp::Utimens as u64
             )
         {
@@ -2095,15 +2177,19 @@ impl VfsState {
 
             x if x == PosixOp::Mkdir as u64 => {
                 let mode = msg.words[1] as u32;
+                let (uid, gid) = unpack_owner(msg.words[3]);
                 let res = if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.mkdir(sub).map(|()| 0u64)
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     ext_mount_meta_dirty = Some(idx);
-                    self.ext_mounts[idx].fs.mkdir(sub, mode).map(|_| 0u64)
+                    self.ext_mounts[idx]
+                        .fs
+                        .mkdir_owned(sub, mode, uid, gid)
+                        .map(|_| 0u64)
                 } else {
                     match self.ext2.as_mut() {
-                        Some(fs) => fs.mkdir(path, mode).map(|_| 0u64),
+                        Some(fs) => fs.mkdir_owned(path, mode, uid, gid).map(|_| 0u64),
                         None => Err(-ENODEV),
                     }
                 };
@@ -2115,7 +2201,13 @@ impl VfsState {
 
             x if x == PosixOp::Unlink as u64 => {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    self.tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
+                    self.tmpfs
+                        .remove(sub)
+                        .map(|f| {
+                            self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(f.len());
+                            0
+                        })
+                        .ok_or(-ENOENT)
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.unlink(sub).map(|()| 0)
@@ -2135,7 +2227,13 @@ impl VfsState {
 
             x if x == PosixOp::Rmdir as u64 => {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    self.tmpfs.remove(sub).map(|_| 0).ok_or(-ENOENT)
+                    self.tmpfs
+                        .remove(sub)
+                        .map(|f| {
+                            self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(f.len());
+                            0
+                        })
+                        .ok_or(-ENOENT)
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.rmdir(sub).map(|()| 0)
@@ -2173,15 +2271,16 @@ impl VfsState {
 
             x if x == PosixOp::Symlink as u64 => {
                 let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                let (uid, gid) = unpack_owner(msg.words[3]);
                 let res = if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     ext_mount_meta_dirty = Some(idx);
                     self.ext_mounts[idx]
                         .fs
-                        .create_symlink(sub, &target)
+                        .create_symlink_owned(sub, &target, uid, gid)
                         .map(|_| 0u64)
                 } else {
                     match self.ext2.as_mut() {
-                        Some(fs) => fs.create_symlink(path, &target).map(|_| 0u64),
+                        Some(fs) => fs.create_symlink_owned(path, &target, uid, gid).map(|_| 0u64),
                         None => Err(-ENODEV),
                     }
                 };
@@ -2223,7 +2322,9 @@ impl VfsState {
                 {
                     match self.tmpfs.remove(old_sub) {
                         Some(v) => {
-                            self.tmpfs.insert(String::from(new_sub), v);
+                            if let Some(prev) = self.tmpfs.insert(String::from(new_sub), v) {
+                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(prev.len());
+                            }
                             Ok(0)
                         }
                         None => Err(-ENOENT),
@@ -2265,8 +2366,22 @@ impl VfsState {
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get_mut(sub) {
                         Some(v) => {
-                            v.resize(new_size as usize);
-                            Ok(0)
+                            let target_len = new_size.min(MAX_TMPFS_BYTES as u64) as usize;
+                            if target_len > v.len() {
+                                let growth = target_len - v.len();
+                                if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
+                                    Err(-ENOSPC)
+                                } else {
+                                    v.resize(target_len);
+                                    self.tmpfs_bytes = self.tmpfs_bytes.saturating_add(growth);
+                                    Ok(0)
+                                }
+                            } else {
+                                let shrunk = v.len() - target_len;
+                                v.resize(target_len);
+                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(shrunk);
+                                Ok(0)
+                            }
                         }
                         None => Err(-ENOENT),
                     }
@@ -2293,7 +2408,15 @@ impl VfsState {
 
             x if x == PosixOp::Chmod as u64 => {
                 let mode = msg.words[1] as u32;
-                let res = if self.find_fat_mount_sub(path).is_some() {
+                let res = if let Some(sub) = path.strip_prefix("/tmp/") {
+                    match self.tmpfs.get_mut(sub) {
+                        Some(f) => {
+                            f.mode = S_IFREG | (mode & 0o7777);
+                            Ok(0u64)
+                        }
+                        None => Err(-ENOENT),
+                    }
+                } else if self.find_fat_mount_sub(path).is_some() {
                     Ok(0u64)
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     ext_mount_meta_dirty = Some(idx);
@@ -2301,6 +2424,53 @@ impl VfsState {
                 } else {
                     match self.ext2.as_mut() {
                         Some(fs) => fs.chmod(path, mode).map(|()| 0u64),
+                        None => Ok(0),
+                    }
+                };
+                reply.words[0] = match res {
+                    Ok(v) => v,
+                    Err(e) => (e as i64) as u64,
+                };
+            }
+
+            x if x == PosixOp::Chown as u64 => {
+                let raw_uid = msg.words[1] as u32;
+                let raw_gid = msg.words[2] as u32;
+                let nofollow = msg.words[3] != 0;
+                let uid_opt = if raw_uid == CHOWN_NO_CHANGE {
+                    None
+                } else {
+                    Some(raw_uid)
+                };
+                let gid_opt = if raw_gid == CHOWN_NO_CHANGE {
+                    None
+                } else {
+                    Some(raw_gid)
+                };
+                let res = if let Some(sub) = path.strip_prefix("/tmp/") {
+                    match self.tmpfs.get_mut(sub) {
+                        Some(f) => {
+                            if let Some(u) = uid_opt {
+                                f.uid = u;
+                            }
+                            if let Some(g) = gid_opt {
+                                f.gid = g;
+                            }
+                            Ok(0u64)
+                        }
+                        None => Err(-ENOENT),
+                    }
+                } else if self.find_fat_mount_sub(path).is_some() {
+                    Ok(0u64)
+                } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
+                    ext_mount_meta_dirty = Some(idx);
+                    self.ext_mounts[idx]
+                        .fs
+                        .chown(sub, uid_opt, gid_opt, nofollow)
+                        .map(|()| 0u64)
+                } else {
+                    match self.ext2.as_mut() {
+                        Some(fs) => fs.chown(path, uid_opt, gid_opt, nofollow).map(|()| 0u64),
                         None => Ok(0),
                     }
                 };
@@ -2502,6 +2672,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         fat_mounts: Vec::new(),
         ntfs_mounts: Vec::new(),
         tmpfs: BTreeMap::new(),
+        tmpfs_bytes: 0,
         proc_tables: BTreeMap::new(),
         iso_mounts: Vec::new(),
         io_buf: alloc::vec![0u8; VFS_SHM_MAX],

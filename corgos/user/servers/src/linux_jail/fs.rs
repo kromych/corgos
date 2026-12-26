@@ -9,8 +9,9 @@
 //! `chown`, `fallocate`, and `flock` are minimal stubs; extended attributes return
 //! `-EOPNOTSUPP`; and `sendfile`/`copy_file_range` return `-ENOSYS`.
 
+use crate::posix_auth::pack_owner;
 use crate::posix_state::{
-    FdKind, PendingPipeRead, Pipe, PosixState, IPC_SHM_MAX, MAX_FDS, PIPE_BUF_CAP,
+    FdKind, PendingPipeRead, Pipe, PosixState, IPC_SHM_MAX, MAX_FDS, MAX_PIPES, PIPE_BUF_CAP,
 };
 use crate::{serial_ep_for_tty, serial_vt_for_tty, SLOT_NET_EP};
 use alloc::collections::VecDeque;
@@ -481,6 +482,7 @@ fn stat_virt_or_host(
             ..PosixStat::default()
         });
     }
+    st.check_stat_perm(pid, &host_path, !nofollow)?;
     let op = if nofollow { PosixOp::Lstat } else { PosixOp::Stat };
     match st.vfs_call(op, &host_path, 0, 0) {
         Ok(r) if (r.words[0] as i64) >= 0 => Ok(st.read_shm_stat()),
@@ -629,6 +631,9 @@ pub fn handle_linux_io_and_fds(
         LinuxSyscall::Pipe | LinuxSyscall::Pipe2 => {
             let cloexec = sc == LinuxSyscall::Pipe2 && (a1 as u32 & O_CLOEXEC) != 0;
             let nonblock = sc == LinuxSyscall::Pipe2 && (a1 as u32 & O_NONBLOCK) != 0;
+            if st.pipes.len() >= MAX_PIPES {
+                return Some(-EMFILE as i64);
+            }
             let pipe_id = st.next_pipe;
             st.next_pipe += 1;
             st.pipes.insert(
@@ -1069,15 +1074,12 @@ pub fn handle_linux_path_ops(
                                 .unwrap_or(-EMFILE) as i64,
                         ),
                         _ => {
-                            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)
-                                && st
-                                    .vfs_call(PosixOp::Lstat, &host_path, 0, 0)
-                                    .is_ok_and(|r| (r.words[0] as i64) >= 0)
-                            {
-                                return Some(-EEXIST as i64);
-                            }
+                            let eff_host_path = match st.check_open_perm(pid, &host_path, flags) {
+                                Ok(p) => p,
+                                Err(e) => return Some(e as i64),
+                            };
                             if (flags & linux_o_directory(arch)) != 0 {
-                                match st.vfs_call(PosixOp::Stat, &host_path, 0, 0) {
+                                match st.vfs_call(PosixOp::Stat, &eff_host_path, 0, 0) {
                                     Ok(r) if (r.words[0] as i64) >= 0 => {
                                         if (st.read_shm_stat().st_mode & S_IFMT) != S_IFDIR {
                                             return Some(-ENOTDIR as i64);
@@ -1087,13 +1089,24 @@ pub fn handle_linux_path_ops(
                                     Err(e) => return Some(e as i64),
                                 }
                             }
-                            let eff_mode = mode & !st.procs.get(&pid).map_or(0o022, |p| p.umask);
+                            let eff_mode = (if mode == 0 { 0o666 } else { mode & 0o777 })
+                                & !st.procs.get(&pid).map_or(0o022, |p| p.umask);
                             if (flags & O_TRUNC) != 0 {
-                                let _ = st.account_jail_truncate(&host_path, 0);
+                                let _ = st.account_jail_truncate(&eff_host_path, 0);
                             }
-                            match st.vfs_call(PosixOp::Open, &host_path, flags as u64, eff_mode as u64) {
+                            let owner_word = pack_owner(st.proc_creds(pid));
+                            match st.vfs_call_owned(
+                                PosixOp::Open,
+                                &eff_host_path,
+                                flags as u64,
+                                eff_mode as u64,
+                                owner_word,
+                            ) {
                                 Ok(r) if (r.words[0] as i64) >= 0 => {
-                                    let kind = st.alloc_vfs_file(host_path, flags);
+                                    let kind = match st.alloc_vfs_file(eff_host_path, flags) {
+                                        Ok(k) => k,
+                                        Err(e) => return Some(e as i64),
+                                    };
                                     let proc = st.procs.get_mut(&pid).unwrap();
                                     let fd = proc
                                         .alloc_fd_with_cloexec(kind, cloexec)
@@ -1174,16 +1187,30 @@ pub fn handle_linux_path_ops(
             })
         }
         LinuxSyscall::Access | LinuxSyscall::FaccessAt | LinuxSyscall::FaccessAt2 => {
-            let (dirfd, path_va) = if sc == LinuxSyscall::Access {
-                (AT_FDCWD, a0)
+            let (dirfd, path_va, amode) = if sc == LinuxSyscall::Access {
+                (AT_FDCWD, a0, a1 as u32)
             } else {
-                (a0 as i32, a1)
+                (a0 as i32, a1, a2 as u32)
             };
             let raw = st.read_remote_cstr(aspace, path_va);
-            Some(match stat_virt_or_host(st, pid, dirfd, &raw, 0) {
-                Ok(_) => 0,
-                Err(e) => e as i64,
-            })
+            match st.resolve_linux_at(pid, dirfd, &raw, true) {
+                Err(e) => Some(e as i64),
+                Ok((host_path, virt_path)) => {
+                    if synthetic_proc_content(st, pid, &virt_path).is_some()
+                        || matches!(
+                            virt_path.as_str(),
+                            "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/dev/tty"
+                        )
+                    {
+                        Some(0)
+                    } else {
+                        Some(match st.check_access_perm(pid, &host_path, amode) {
+                            Ok(()) => 0,
+                            Err(e) => e as i64,
+                        })
+                    }
+                }
+            }
         }
         LinuxSyscall::ReadLink | LinuxSyscall::ReadLinkAt => {
             let (dirfd, path_va, buf_va, bufsiz) = if sc == LinuxSyscall::ReadLink {
@@ -1230,10 +1257,16 @@ pub fn handle_linux_path_ops(
             let link_raw = st.read_remote_cstr(aspace, link_va);
             match st.resolve_linux_at(pid, dirfd, &link_raw, false) {
                 Err(e) => Some(e as i64),
-                Ok((link_host, _)) => Some(
-                    st.vfs_call_two_paths(PosixOp::Symlink, &link_host, &target)
-                        .map_or(-EIO as i64, |r| r.words[0] as i64),
-                ),
+                Ok((link_host, _)) => {
+                    if let Err(e) = st.check_create_perm(pid, &link_host) {
+                        return Some(e as i64);
+                    }
+                    let owner = pack_owner(st.proc_creds(pid));
+                    Some(
+                        st.vfs_call_two_paths_owned(PosixOp::Symlink, &link_host, &target, owner)
+                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    )
+                }
             }
         }
         LinuxSyscall::Link | LinuxSyscall::LinkAt => {
@@ -1250,6 +1283,9 @@ pub fn handle_linux_path_ops(
             let Ok((new_host, _)) = st.resolve_linux_at(pid, new_dirfd, &new_raw, false) else {
                 return Some(-EACCES as i64);
             };
+            if let Err(e) = st.check_hardlink_perm(pid, &old_host, &new_host) {
+                return Some(e as i64);
+            }
             Some(
                 st.vfs_call_two_paths(PosixOp::Link, &old_host, &new_host)
                     .map_or(-EIO as i64, |r| r.words[0] as i64),
@@ -1274,19 +1310,14 @@ pub fn handle_linux_path_ops(
             let raw = st.read_remote_cstr(aspace, a0);
             match st.resolve_linux_path(pid, &raw) {
                 Err(e) => Some(e as i64),
-                Ok((host_path, virt_path)) => match st.vfs_call(PosixOp::Stat, &host_path, 0, 0) {
-                    Ok(r) if (r.words[0] as i64) >= 0 => {
-                        let stat = st.read_shm_stat();
-                        if (stat.st_mode & S_IFMT) == S_IFDIR {
-                            if let Some(p) = st.procs.get_mut(&pid) {
-                                p.cwd = virt_path;
-                            }
-                            Some(0)
-                        } else {
-                            Some(-ENOTDIR as i64)
+                Ok((host_path, virt_path)) => match st.check_chdir_perm(pid, &host_path) {
+                    Ok(()) => {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.cwd = virt_path;
                         }
+                        Some(0)
                     }
-                    _ => Some(-ENOENT as i64),
+                    Err(e) => Some(e as i64),
                 },
             }
         }
@@ -1325,10 +1356,18 @@ pub fn handle_linux_path_ops(
             let raw = st.read_remote_cstr(aspace, path_va);
             match st.resolve_linux_at(pid, dirfd, &raw, false) {
                 Err(e) => Some(e as i64),
-                Ok((host_path, _)) => Some(
-                    st.vfs_call(PosixOp::Mkdir, &host_path, mode, 0)
-                        .map_or(-EIO as i64, |r| r.words[0] as i64),
-                ),
+                Ok((host_path, _)) => {
+                    if let Err(e) = st.check_create_perm(pid, &host_path) {
+                        return Some(e as i64);
+                    }
+                    let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
+                    let eff_mode = ((mode as u32) & 0o1777) & !umask;
+                    let owner = pack_owner(st.proc_creds(pid));
+                    Some(
+                        st.vfs_call_owned(PosixOp::Mkdir, &host_path, eff_mode as u64, 0, owner)
+                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    )
+                }
             }
         }
         LinuxSyscall::Rmdir => {
@@ -1336,6 +1375,9 @@ pub fn handle_linux_path_ops(
             match st.resolve_linux_path_nofollow(pid, &raw) {
                 Err(e) => Some(e as i64),
                 Ok((host_path, _)) => {
+                    if let Err(e) = st.check_delete_perm(pid, &host_path) {
+                        return Some(e as i64);
+                    }
                     st.invalidate_symlink_cache();
                     Some(
                         st.vfs_call(PosixOp::Rmdir, &host_path, 0, 0)
@@ -1354,6 +1396,9 @@ pub fn handle_linux_path_ops(
             match st.resolve_linux_at(pid, dirfd, &raw, false) {
                 Err(e) => Some(e as i64),
                 Ok((host_path, _)) => {
+                    if let Err(e) = st.check_delete_perm(pid, &host_path) {
+                        return Some(e as i64);
+                    }
                     if !is_rmdir {
                         st.account_jail_unlink(&host_path);
                         st.detach_unlinked_open_files(&host_path);
@@ -1385,6 +1430,9 @@ pub fn handle_linux_path_ops(
             let Ok((new_host, _)) = st.resolve_linux_at(pid, new_dirfd, &new_raw, false) else {
                 return Some(-EACCES as i64);
             };
+            if let Err(e) = st.check_rename_perm(pid, &old_host, &new_host) {
+                return Some(e as i64);
+            }
             st.detach_unlinked_open_files(&new_host);
             Some(
                 st.vfs_call_two_paths(PosixOp::Rename, &old_host, &new_host)
@@ -1400,10 +1448,13 @@ pub fn handle_linux_path_ops(
             let raw = st.read_remote_cstr(aspace, path_va);
             match st.resolve_linux_at(pid, dirfd, &raw, true) {
                 Err(e) => Some(e as i64),
-                Ok((host_path, _)) => Some(
-                    st.vfs_call(PosixOp::Chmod, &host_path, mode, 0)
-                        .map_or(-EIO as i64, |r| r.words[0] as i64),
-                ),
+                Ok((host_path, _)) => match st.check_chmod_perm(pid, &host_path, mode as u32) {
+                    Ok(sanitized) => Some(
+                        st.vfs_call(PosixOp::Chmod, &host_path, sanitized as u64, 0)
+                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    ),
+                    Err(e) => Some(e as i64),
+                },
             }
         }
         LinuxSyscall::Fchmod => {
@@ -1418,10 +1469,13 @@ pub fn handle_linux_path_ops(
                 }
             });
             match path_opt {
-                Some(path) => Some(
-                    st.vfs_call(PosixOp::Chmod, &path, a1, 0)
-                        .map_or(-EIO as i64, |r| r.words[0] as i64),
-                ),
+                Some(path) => match st.check_chmod_perm(pid, &path, a1 as u32) {
+                    Ok(sanitized) => Some(
+                        st.vfs_call(PosixOp::Chmod, &path, sanitized as u64, 0)
+                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    ),
+                    Err(e) => Some(e as i64),
+                },
                 None => Some(0),
             }
         }
@@ -1430,6 +1484,9 @@ pub fn handle_linux_path_ops(
             match st.resolve_linux_path(pid, &raw) {
                 Err(e) => Some(e as i64),
                 Ok((host_path, _)) => {
+                    if let Err(e) = st.check_truncate_perm(pid, &host_path) {
+                        return Some(e as i64);
+                    }
                     if let Err(e) = st.account_jail_truncate(&host_path, a1) {
                         return Some(e as i64);
                     }
@@ -1474,6 +1531,9 @@ pub fn handle_linux_path_ops(
                     else {
                         return Some(-EBADF as i64);
                     };
+                    if let Err(e) = st.check_dir_read_perm(pid, &path) {
+                        return Some(e as i64);
+                    }
                     match st.vfs_call(PosixOp::GetDents, &path, offset as u64, 0) {
                         Ok(r) if (r.words[0] as i64) > 0 => {
                             let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirent>();
@@ -1565,6 +1625,10 @@ pub fn handle_linux_path_ops(
             };
             match target_host {
                 Ok(host_path) => {
+                    let both_now = atime == UTIME_NOW_IPC && mtime == UTIME_NOW_IPC;
+                    if let Err(e) = st.check_utimens_perm(pid, &host_path, nofollow, both_now) {
+                        return Some(e as i64);
+                    }
                     let w2 = (mtime as u64) | if nofollow { 1u64 << 32 } else { 0 };
                     Some(
                         st.vfs_call(PosixOp::Utimens, &host_path, atime as u64, w2)
@@ -1572,6 +1636,71 @@ pub fn handle_linux_path_ops(
                     )
                 }
                 Err(e) => Some(e as i64),
+            }
+        }
+        LinuxSyscall::Chown | LinuxSyscall::Lchown | LinuxSyscall::FchownAt => {
+            let (dirfd, path_va, uid_raw, gid_raw, nofollow) = match sc {
+                LinuxSyscall::Chown => (AT_FDCWD, a0, a1 as u32, a2 as u32, false),
+                LinuxSyscall::Lchown => (AT_FDCWD, a0, a1 as u32, a2 as u32, true),
+                _ => (
+                    a0 as i32,
+                    a1,
+                    a2 as u32,
+                    a3 as u32,
+                    (a4 as u32 & AT_SYMLINK_NOFOLLOW) != 0,
+                ),
+            };
+            let raw = st.read_remote_cstr(aspace, path_va);
+            match st.resolve_linux_at(pid, dirfd, &raw, !nofollow) {
+                Err(e) => Some(e as i64),
+                Ok((host_path, _)) => {
+                    if let Err(e) = st.check_chown_perm(pid, &host_path, uid_raw, gid_raw, nofollow)
+                    {
+                        return Some(e as i64);
+                    }
+                    Some(
+                        st.vfs_call_owned(
+                            PosixOp::Chown,
+                            &host_path,
+                            uid_raw as u64,
+                            gid_raw as u64,
+                            if nofollow { 1 } else { 0 },
+                        )
+                        .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    )
+                }
+            }
+        }
+        LinuxSyscall::Fchown => {
+            let path_opt = st.procs.get(&pid).and_then(|p| {
+                match p.fds.get(a0 as usize).and_then(|s| s.as_ref()) {
+                    Some(FdKind::VfsFile(fid)) => st
+                        .open_files
+                        .get(fid)
+                        .filter(|f| f.unlinked_data.is_none())
+                        .map(|f| f.path.clone()),
+                    _ => None,
+                }
+            });
+            match path_opt {
+                Some(path) => {
+                    let uid_raw = a1 as u32;
+                    let gid_raw = a2 as u32;
+                    if let Err(e) = st.check_chown_perm(pid, &path, uid_raw, gid_raw, false) {
+                        return Some(e as i64);
+                    }
+                    Some(
+                        st.vfs_call_owned(
+                            PosixOp::Chown,
+                            &path,
+                            uid_raw as u64,
+                            gid_raw as u64,
+                            0,
+                        )
+                        .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    )
+                }
+                None => Some(0),
             }
         }
         LinuxSyscall::SetXattr
@@ -1586,11 +1715,7 @@ pub fn handle_linux_path_ops(
         | LinuxSyscall::RemoveXattr
         | LinuxSyscall::LRemoveXattr
         | LinuxSyscall::FRemoveXattr => Some(-EOPNOTSUPP as i64),
-        LinuxSyscall::Chown
-        | LinuxSyscall::Fchown
-        | LinuxSyscall::Lchown
-        | LinuxSyscall::FchownAt
-        | LinuxSyscall::Fadvise64
+        LinuxSyscall::Fadvise64
         | LinuxSyscall::Fallocate
         | LinuxSyscall::Flock => Some(0),
         _ => None,

@@ -24,6 +24,7 @@ use corgos_abi::posix::{
     signal_name, wifstopped, wstopsig, PollFd, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     POLLIN, SIGCONT, SIGINT, WCONTINUED, WNOHANG, WUNTRACED,
 };
+use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};
 use corgos_elf_posix::job_control::{
     format_job_cmd, format_job_line, split_command_segments, tokenize_shell_line, JobState,
     JobTable,
@@ -32,9 +33,32 @@ use corgos_elf_posix::line_edit::{CommandHistory, LineEditor, LineEvent};
 use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
 
-const HISTORY_PATH: &str = "/.sh_history";
 const HISTORY_MAX_ENTRIES: usize = 256;
 const DEFAULT_SAVER_IDLE_SEC: u64 = 180;
+
+fn user_home_dir() -> String {
+    let euid = posix::geteuid();
+    if let Ok(text) = posix::read_file_to_string("/etc/passwd") {
+        let users = parse_passwd(&text);
+        if let Some(u) = find_user_by_uid(&users, euid) {
+            return u.home.clone();
+        }
+    }
+    if euid == 0 {
+        String::from("/root")
+    } else {
+        String::from("/tmp")
+    }
+}
+
+fn user_history_path() -> String {
+    let home = user_home_dir();
+    if home == "/" {
+        String::from("/.sh_history")
+    } else {
+        format!("{}/.sh_history", home.trim_end_matches('/'))
+    }
+}
 
 fn resolve_cmd_path(cmd: &str) -> String {
     if cmd.contains('/') {
@@ -87,7 +111,8 @@ fn parse_simple(tokens: &[String]) -> Option<SimpleCmd> {
 }
 
 fn save_history(history: &CommandHistory) {
-    let fd = posix::open(HISTORY_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+    let path = user_history_path();
+    let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     if fd < 0 {
         return;
     }
@@ -234,9 +259,28 @@ fn run_builtin(
             _ => false,
         },
         "cd" => {
-            let target = cmd.argv.get(1).map_or("/", |s| s.as_str());
+            let home = user_home_dir();
+            let target = cmd.argv.get(1).map_or(home.as_str(), |s| s.as_str());
             if posix::chdir(target) < 0 {
                 pprintln!("cd: cannot enter '{target}'");
+            }
+            true
+        }
+        "umask" => {
+            if let Some(arg) = cmd.argv.get(1) {
+                if let Ok(m) = u32::from_str_radix(arg, 8) {
+                    if m <= 0o777 {
+                        let _ = posix::umask(m);
+                    } else {
+                        pprintln!("umask: invalid octal mask '{arg}'");
+                    }
+                } else {
+                    pprintln!("umask: invalid octal mask '{arg}'");
+                }
+            } else {
+                let cur = posix::umask(0o022);
+                let _ = posix::umask(cur);
+                pprintln!("{cur:04o}");
             }
             true
         }
@@ -581,12 +625,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
     let is_tty1 = args.iter().any(|a| a == "--tty1");
+    let force_pty = args.iter().any(|a| a == "--pty");
     let vt_num: Option<u8> = args
         .windows(2)
         .find(|w| w[0] == "--vt")
         .and_then(|w| w[1].parse::<u8>().ok())
         .filter(|&n| (1..=9).contains(&n));
-    let no_rc = is_tty1 || vt_num.is_some() || args.iter().any(|a| a == "--no-rc");
+    let no_rc = is_tty1 || force_pty || vt_num.is_some() || args.iter().any(|a| a == "--no-rc");
+    if force_pty {
+        // Remote SSH sessions must never launch the local framebuffer screensaver.
+        saver_idle_sec = 0;
+    }
 
     if is_tty1 {
         pprintln!("\nCorgOS tty1");
@@ -613,11 +662,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    if let Ok(saved) = posix::read_file_to_string(HISTORY_PATH) {
+    let hist_path = user_history_path();
+    if let Ok(saved) = posix::read_file_to_string(&hist_path) {
         history.load_from_text(&saved);
     }
 
-    let interactive_tty = posix::isatty(0);
+    let interactive_tty = force_pty || posix::isatty(0);
     let mut editor = LineEditor::new();
     let mut pending_in: VecDeque<u8> = VecDeque::new();
     let mut raw_buf = [0u8; 256];
@@ -627,22 +677,32 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         reap_background_jobs(&mut jobs, interactive_tty);
         let cwd = posix::getcwd();
         let host = posix::gethostname();
+        let sigil = if posix::geteuid() == 0 { '#' } else { '$' };
         let prompt = if is_tty1 {
-            format!("{host}[tty1]:{cwd}$ ")
+            format!("{host}[tty1]:{cwd}{sigil} ")
         } else if let Some(n) = vt_num {
-            format!("{host}[tty{n}]:{cwd}$ ")
+            format!("{host}[tty{n}]:{cwd}{sigil} ")
         } else {
-            format!("{host}:{cwd}$ ")
+            format!("{host}:{cwd}{sigil} ")
         };
         pprint!("{prompt}");
 
         let submitted = if interactive_tty {
+            let eff_saver = if force_pty {
+                0
+            } else if let Ok(s) = posix::sysctl_get("hw.console.screensaver_sec") {
+                s.split_once(" = ")
+                    .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                    .unwrap_or(saver_idle_sec)
+            } else {
+                saver_idle_sec
+            };
             let Some(line) = read_line_interactive(
                 &prompt,
                 &mut editor,
                 &history,
                 &mut pending_in,
-                saver_idle_sec,
+                eff_saver,
             ) else {
                 pprintln!("");
                 posix::exit(0);
