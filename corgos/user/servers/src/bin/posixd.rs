@@ -254,33 +254,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             if parts.is_empty() {
                 reply.words[0] = (-EINVAL as i64) as u64;
             } else {
-                let target_pid = if pid == 0 {
-                    let np = st.next_pid;
-                    st.next_pid += 1;
-                    if msg.words[1] == 2 {
-                        // Detached background service (stdio bound to `/dev/null`, immune to VT `Ctrl+C`).
-                        st.procs
-                            .insert(np, PosixProc::new_detached(np, 0, String::from("/")));
-                    } else {
-                        let tty = if msg.words[1] == 1 { 1 } else { 0 };
-                        st.procs
-                            .insert(np, PosixProc::new_on_tty(np, 0, String::from("/"), tty));
-                        if tty == 1 {
-                            st.secondary_shell_pid = np;
-                        } else if st.vt_shell_pids[0] == 0 {
-                            st.vt_shell_pids[0] = np;
-                        }
-                    }
-                    np
-                } else {
-                    pid
-                };
-                let norm = st.normalize_path(target_pid, &parts[0]);
                 let args = if parts.len() > 1 { &parts[1..] } else { &parts[..1] };
-                match st.spawn_elf_process(target_pid, &norm, args) {
-                    Ok(_) => reply.words[0] = target_pid as u64,
-                    Err(e) => reply.words[0] = (e as i64) as u64,
-                }
+                let result = if pid == 0 {
+                    st.spawn_init_process(msg.words[1], &parts[0], args)
+                } else {
+                    let norm = st.normalize_path(pid, &parts[0]);
+                    st.spawn_elf_process(pid, &norm, args).map(|_| pid)
+                };
+                reply.words[0] = result.map_or_else(|e| (e as i64) as u64, u64::from);
             }
         }
         x if x == PosixOp::Exit as u64 => {
@@ -1626,10 +1607,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         state.flush_bw_delays(after);
         state.step_pending_shutdown(after);
+        // Preserve an early VT switch without letting a --no-rc shell claim PID 1.
+        let primary_pending = state.vt_shell_pids[0] == 0;
         for vt in 0..NUM_VTS {
             if (wait_items[0].triggered_badge & (1u64 << (WAKE_VT_BASE_BIT + vt as u32))) != 0 {
                 state.active_vt = vt as u8;
-                state.ensure_vt_shell(vt as u8);
+                if !primary_pending {
+                    state.ensure_vt_shell(vt as u8);
+                }
             }
         }
         let mut handled_sigint = false;
@@ -1695,6 +1680,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     pipe_touched = true;
                 }
                 handle_request(&mut state, msg, reply_cap);
+            }
+            // Start a deferred VT after replying to the primary launch request.
+            if primary_pending && state.vt_shell_pids[0] != 0 && state.active_vt != 0 {
+                state.ensure_vt_shell(state.active_vt);
             }
             if pipe_touched && !state.deferred_io.is_empty() {
                 state.retry_deferred_io(WAKE_PIPE);

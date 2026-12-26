@@ -519,6 +519,8 @@ pub struct PosixState {
     pub vt_shell_pids: [u32; NUM_VTS],
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
     pub secondary_shell_pid: u32,
+    /// PID of the detached sshd launched by init (`0` = none).
+    init_sshd_pid: u32,
     /// System hostname (`gethostname` / `sethostname` / `/etc/hostname` / mDNS / DHCP Option 12).
     pub hostname: String,
     /// Non-security runtime policy registry (`sysctl`).
@@ -589,6 +591,7 @@ impl PosixState {
             active_vt: 0,
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
+            init_sshd_pid: 0,
             hostname: String::from("corgos"),
             sysctl: SysctlStore::new("corgos"),
             auth_salt_ctr: 0,
@@ -734,6 +737,44 @@ impl PosixState {
         }
     }
 
+    /// Init may retry an accepted ExecVe after a dependency exit canceled
+    /// its reply. Each of its three startup roles owns at most one process.
+    pub fn spawn_init_process(&mut self, role: u64, path: &str, args: &[String]) -> Result<u32, i32> {
+        let existing = match role {
+            0 => self.vt_shell_pids[0],
+            1 => self.secondary_shell_pid,
+            2 => self.init_sshd_pid,
+            _ => return Err(-EINVAL),
+        };
+        if self.procs.get(&existing).is_some_and(|p| !p.exited) {
+            return Ok(existing);
+        }
+        if self.procs.len() >= MAX_PROCS {
+            return Err(-EAGAIN);
+        }
+        let pid = self.next_pid;
+        let proc = if role == 2 {
+            PosixProc::new_detached(pid, 0, String::from("/"))
+        } else {
+            PosixProc::new_on_tty(pid, 0, String::from("/"), role as u8)
+        };
+        self.procs.insert(pid, proc);
+        let norm = self.normalize_path(pid, path);
+        if let Err(e) = self.spawn_elf_process(pid, &norm, args) {
+            // The loader rolls back its own resources on failure. This
+            // provisional entry only owns the initial tty or null descriptors.
+            self.procs.remove(&pid);
+            return Err(e);
+        }
+        self.next_pid += 1;
+        match role {
+            0 => self.vt_shell_pids[0] = pid,
+            1 => self.secondary_shell_pid = pid,
+            _ => self.init_sshd_pid = pid,
+        }
+        Ok(pid)
+    }
+
     /// Ensure an interactive `/bin/sh` is running on primary virtual console `vt` (`0..NUM_VTS`).
     /// Spawns lazily on first `Alt+2`..`Alt+9` switch and respawns if the prior shell exited.
     pub fn ensure_vt_shell(&mut self, vt: u8) {
@@ -741,15 +782,7 @@ impl PosixState {
         if idx >= NUM_VTS {
             return;
         }
-        let existing = self.vt_shell_pids[idx];
-        let alive = if existing != 0 {
-            self.procs.get(&existing).is_some_and(|p| !p.exited)
-        } else if idx == 0 {
-            self.procs.get(&1).is_some_and(|p| !p.exited)
-        } else {
-            false
-        };
-        if alive {
+        if self.procs.get(&self.vt_shell_pids[idx]).is_some_and(|p| !p.exited) {
             return;
         }
         let np = self.next_pid;
