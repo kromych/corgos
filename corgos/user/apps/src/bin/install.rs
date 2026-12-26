@@ -1,13 +1,15 @@
 //! UEFI-only Live Media installer (`/bin/install`).
 //!
-//! Installs CorgOS onto a UEFI/GPT target disk without shrinking or modifying any
-//! existing partition. Requires a pre-existing FAT32 EFI System Partition with enough
-//! free space for the loader and kernel, plus either a pre-created Linux/CorgOS GPT
-//! partition (`--root-part N`) or at least 64 MiB of unallocated GPT free space.
+//! Installs CorgOS onto a UEFI/GPT target disk without shrinking partitions.
+//! An explicitly selected root partition is reformatted. Requires a pre-existing
+//! FAT32 EFI System Partition with enough space for the loader and kernel, plus
+//! either a pre-created Linux/CorgOS GPT partition (`--root-part N`) or at least
+//! 64 MiB of unallocated GPT free space. Replaces the UEFI fallback loader for
+//! the running architecture on the selected ESP.
 //!
 //! Usage:
 //!   `install --list`
-//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--hostname NAME] [--default-boot] [--yes]`
+//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--hostname NAME] [--yes]`
 //!   `install` (interactive mode)
 
 #![no_std]
@@ -19,11 +21,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
 use corgos_abi::posix::{
-    EEXIST, EIO, O_RDONLY, O_RDWR, SEEK_SET, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
+    validate_hostname, EEXIST, EIO, ENOENT, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
+    S_IFMT, S_IFREG,
 };
+use corgos_abi::vm::{checked_align_up, is_kernel_va, VmPerms, PAGE_SIZE};
 use corgos_fs::gpt::{
-    encode_add_gpt_partition, parse_gpt_table, plan_uefi_install, GptPartitionBounds, GptTable,
+    encode_add_gpt_partition, plan_uefi_install, read_disk_table, GptPartitionBounds, GptTable,
     InstallPlanError, RootInstallTarget, CORGOS_ROOT_LABEL, LINUX_FS_TYPE_GUID,
     MIN_INSTALL_ROOT_BYTES,
 };
@@ -33,6 +38,7 @@ use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
 
 const SECTOR_SIZE: usize = 512;
+const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 const CANDIDATE_DISKS: [&str; 11] = [
     "/dev/vda",
     "/dev/sda",
@@ -52,7 +58,6 @@ struct PartitionFdBlockDev {
     fd: i32,
     start_lba: u64,
     total_blocks: u64,
-    scratch: Vec<u8>,
 }
 
 impl PartitionFdBlockDev {
@@ -60,23 +65,20 @@ impl PartitionFdBlockDev {
         Self {
             fd,
             start_lba: bounds.first_lba,
-            total_blocks: bounds.sector_count / 8,
-            scratch: vec![0u8; 65536],
+            total_blocks: bounds.sector_count / SECTORS_PER_BLOCK,
         }
     }
 
-    fn byte_offset(&self, blk_num: u32, count: usize) -> Result<i64, i32> {
+    fn byte_offset(&self, blk_num: u32, count: usize) -> Result<u64, i32> {
         let start = blk_num as u64;
         let end = start.checked_add(count as u64).ok_or(-EIO)?;
         if end > self.total_blocks {
             return Err(-EIO);
         }
-        let byte_off = self
-            .start_lba
+        self.start_lba
             .checked_mul(SECTOR_SIZE as u64)
             .and_then(|b| b.checked_add(start.checked_mul(BLOCK_SIZE as u64)?))
-            .ok_or(-EIO)?;
-        i64::try_from(byte_off).map_err(|_| -EIO)
+            .ok_or(-EIO)
     }
 }
 
@@ -86,19 +88,7 @@ impl BlockDevice for PartitionFdBlockDev {
     }
 
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
-        let off = self.byte_offset(blk_num, 1)?;
-        if posix::lseek(self.fd, off, SEEK_SET) != off {
-            return Err(-EIO);
-        }
-        let mut got = 0usize;
-        while got < BLOCK_SIZE {
-            let n = posix::read(self.fd, &mut dst[got..]);
-            if n <= 0 {
-                return Err(-EIO);
-            }
-            got += n as usize;
-        }
-        Ok(())
+        read_exact_at(self.fd, self.byte_offset(blk_num, 1)?, dst)
     }
 
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
@@ -110,30 +100,14 @@ impl BlockDevice for PartitionFdBlockDev {
             return Ok(());
         }
         let off = self.byte_offset(start_blk, blocks.len())?;
-        if posix::lseek(self.fd, off, SEEK_SET) != off {
-            return Err(-EIO);
-        }
-        let total = blocks.len() * BLOCK_SIZE;
-        if self.scratch.len() < total {
-            self.scratch.resize(total, 0);
-        }
-        for (i, b) in blocks.iter().enumerate() {
-            self.scratch[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(b);
-        }
-        let mut written = 0usize;
-        while written < total {
-            let n = posix::write(self.fd, &self.scratch[written..total]);
-            if n <= 0 {
-                return Err(-EIO);
-            }
-            written += n as usize;
-        }
-        Ok(())
+        write_exact_at(self.fd, off, blocks.as_flattened())
     }
 
     fn flush(&mut self) -> Result<(), i32> {
-        let _ = posix::sync();
-        Ok(())
+        match posix::fsync(self.fd) {
+            0 => Ok(()),
+            err => Err(err),
+        }
     }
 }
 
@@ -193,44 +167,37 @@ fn check_uefi_boot() -> Option<String> {
             return Some(String::from(arch));
         }
     }
-    Some(String::from("x86_64"))
+    None
 }
 
-fn read_disk_gpt(dev: &str) -> Result<(u64, GptTable), String> {
+fn read_open_gpt(fd: i32, total_sectors: u64) -> Result<GptTable, &'static str> {
+    read_disk_table(total_sectors, |lba, dst| {
+        lba.checked_mul(SECTOR_SIZE as u64)
+            .is_some_and(|off| read_exact_at(fd, off, dst).is_ok())
+    })
+}
+
+fn open_disk_gpt(dev: &str, flags: u32) -> Result<(i32, u64, GptTable), String> {
     let st = posix::stat(dev).map_err(|e| format!("cannot stat {dev} (err={e})"))?;
+    if st.st_mode & S_IFMT != S_IFBLK || st.st_blksize != SECTOR_SIZE as i64 {
+        return Err(format!("{dev} must be a block device with 512-byte sectors"));
+    }
     let total_bytes = st.st_size.max(0) as u64;
     let total_sectors = total_bytes / (SECTOR_SIZE as u64);
     if total_sectors < 2048 {
         return Err(format!("{dev} is too small ({total_bytes} bytes)"));
     }
-    let fd = posix::open(dev, O_RDONLY, 0);
+    let fd = posix::open(dev, flags, 0);
     if fd < 0 {
-        return Err(format!("cannot open {dev} read-only (err={fd})"));
+        return Err(format!("cannot open {dev} (err={fd})"));
     }
-    let mut hdr_sec = [0u8; SECTOR_SIZE];
-    if let Err(e) = read_exact_at(fd, SECTOR_SIZE as u64, &mut hdr_sec) {
-        posix::close(fd);
-        return Err(format!("failed reading GPT header on {dev} (err={e})"));
+    match read_open_gpt(fd, total_sectors) {
+        Ok(table) => Ok((fd, total_sectors, table)),
+        Err(e) => {
+            posix::close(fd);
+            Err(format!("{dev}: {e}"))
+        }
     }
-    let Some(hdr) = corgos_fs::gpt::parse_gpt_header(&hdr_sec) else {
-        posix::close(fd);
-        return Err(format!(
-            "{dev} does not have a valid GPT partition table (UEFI/GPT required)"
-        ));
-    };
-    let array_bytes = (hdr.num_part_entries as usize).saturating_mul(hdr.part_entry_size as usize);
-    if array_bytes == 0 || array_bytes > 256 * 1024 {
-        posix::close(fd);
-        return Err(format!("{dev}: GPT entry array size invalid ({array_bytes})"));
-    }
-    let mut entries = vec![0u8; array_bytes];
-    if let Err(e) = read_exact_at(fd, hdr.part_entry_lba * (SECTOR_SIZE as u64), &mut entries) {
-        posix::close(fd);
-        return Err(format!("failed reading GPT entries on {dev} (err={e})"));
-    }
-    posix::close(fd);
-    let table = parse_gpt_table(&hdr_sec, &entries).map_err(String::from)?;
-    Ok((total_sectors, table))
 }
 
 fn list_disks() {
@@ -246,8 +213,9 @@ fn list_disks() {
         let in_use = mounts.iter().any(|m| m == dev);
         let status = if in_use { "MOUNTED" } else { "available" };
         pprintln!("  {dev}  ({mib} MiB, {status})");
-        match read_disk_gpt(dev) {
-            Ok((_, tbl)) => {
+        match open_disk_gpt(dev, O_RDONLY) {
+            Ok((fd, _, tbl)) => {
+                posix::close(fd);
                 for p in &tbl.partitions {
                     let pmib = p.size_bytes() >> 20;
                     pprintln!(
@@ -296,7 +264,7 @@ fn read_line_prompt(prompt: &str) -> String {
 }
 
 fn should_skip_path(path: &str) -> bool {
-    matches!(
+    path.starts_with("/var/run/") || matches!(
         path,
         "/etc/rc.sh"
             | "/etc/ssh/ssh_host_ecdsa_key"
@@ -313,29 +281,20 @@ fn copy_tree_to_ext(
     depth: usize,
 ) -> Result<(), String> {
     if depth > 24 {
-        return Ok(());
+        return Err(format!("source directory nesting exceeds limit: {src_dir}"));
     }
     let st = match posix::lstat(src_dir) {
         Ok(s) => s,
-        Err(_) => return Ok(()),
+        Err(e) if depth == 0 && e == -ENOENT && !matches!(src_dir, "/etc" | "/usr" | "/bin") => return Ok(()),
+        Err(e) => return Err(format!("stat {src_dir} failed (err={e})")),
     };
     if (st.st_mode & S_IFMT) != S_IFDIR {
-        return Ok(());
+        return Err(format!("{src_dir} is not a directory"));
     }
     let dir_mode = st.st_mode & 0o7777;
-    if src_dir != "/" {
-        match ext.mkdir_owned(src_dir, dir_mode, st.st_uid, st.st_gid) {
-            Ok(_) => {
-                let _ = ext.chmod(src_dir, dir_mode);
-                let _ = ext.chown(src_dir, Some(st.st_uid), Some(st.st_gid), true);
-            }
-            Err(e) if e == -EEXIST => {
-                let _ = ext.chmod(src_dir, dir_mode);
-                let _ = ext.chown(src_dir, Some(st.st_uid), Some(st.st_gid), true);
-            }
-            Err(e) => return Err(format!("mkdir {src_dir} failed (err={e})")),
-        }
-    }
+    ext.mkdir_owned(src_dir, dir_mode, st.st_uid, st.st_gid)
+        .and_then(|_| ext.chmod(src_dir, dir_mode))
+        .map_err(|e| format!("mkdir {src_dir} failed (err={e})"))?;
 
     let ents = posix::getdents(src_dir).map_err(|e| format!("getdents {src_dir} failed ({e})"))?;
     let mut buf = vec![0u8; 65536];
@@ -344,33 +303,27 @@ fn copy_tree_to_ext(
         if name.is_empty() || name == "." || name == ".." {
             continue;
         }
-        let child = if src_dir == "/" {
-            format!("/{name}")
-        } else {
-            format!("{src_dir}/{name}")
-        };
+        let child = format!("{src_dir}/{name}");
         if should_skip_path(&child) {
             continue;
         }
-        let Ok(cst) = posix::lstat(&child) else {
-            continue;
-        };
+        let cst = posix::lstat(&child).map_err(|e| format!("stat {child} failed (err={e})"))?;
         let ftype = cst.st_mode & S_IFMT;
         let perm = cst.st_mode & 0o7777;
         if ftype == S_IFDIR {
             copy_tree_to_ext(ext, &child, files_copied, bytes_copied, depth + 1)?;
         } else if ftype == S_IFLNK {
-            if let Ok(target) = posix::readlink(&child) {
-                let _ = ext.create_symlink_owned(&child, &target, cst.st_uid, cst.st_gid);
-                *files_copied += 1;
-            }
+            let target = posix::readlink(&child).map_err(|e| format!("readlink {child} failed (err={e})"))?;
+            ext.create_symlink_owned(&child, &target, cst.st_uid, cst.st_gid)
+                .map_err(|e| format!("symlink {child} failed (err={e})"))?;
+            *files_copied += 1;
         } else if ftype == S_IFREG {
+            ext.create_file_owned(&child, perm, cst.st_uid, cst.st_gid)
+                .map_err(|err| format!("create_file {child} failed (err={err})"))?;
             let sfd = posix::open(&child, O_RDONLY, 0);
             if sfd < 0 {
                 return Err(format!("cannot read source file {child} (err={sfd})"));
             }
-            ext.create_file_owned(&child, perm, cst.st_uid, cst.st_gid)
-                .map_err(|err| format!("create_file {child} failed (err={err})"))?;
             let mut off = 0usize;
             loop {
                 let n = posix::read(sfd, &mut buf);
@@ -382,14 +335,18 @@ fn copy_tree_to_ext(
                     break;
                 }
                 let chunk = &buf[..n as usize];
-                ext.write_file(&child, off, chunk)
-                    .map_err(|err| format!("write_file {child} failed (err={err})"))?;
+                if ext.write_file(&child, off, chunk) != Ok(chunk.len()) {
+                    posix::close(sfd);
+                    return Err(format!("incomplete write to {child}"));
+                }
                 off += chunk.len();
                 *bytes_copied += chunk.len() as u64;
             }
             posix::close(sfd);
-            let _ = ext.chmod(&child, perm);
-            let _ = ext.chown(&child, Some(cst.st_uid), Some(cst.st_gid), true);
+            if off as i64 != cst.st_size {
+                return Err(format!("incomplete copy of {child}"));
+            }
+            ext.chmod(&child, perm).map_err(|e| format!("chmod {child} failed (err={e})"))?;
             *files_copied += 1;
         }
     }
@@ -422,28 +379,134 @@ fn fat_write_whole(
     Ok(())
 }
 
-fn install_to_esp(
+type EspFs = Fat32Fs<CachedBlockDev<PartitionFdBlockDev>>;
+
+struct BootTarget {
+    efi_name: &'static str,
+    ini_name: &'static str,
+    pe_machine: u16,
+    elf_machine: u16,
+}
+
+impl BootTarget {
+    fn fallback_path(&self) -> String {
+        format!("/EFI/BOOT/{}", self.efi_name)
+    }
+}
+
+struct PreparedEsp {
+    fat: EspFs,
+    target: BootTarget,
+    efi_bytes: Vec<u8>,
+    kern_bytes: Vec<u8>,
+    ini_bytes: Vec<u8>,
+}
+
+fn boot_payload(path: &str) -> Result<Vec<u8>, String> {
+    let size = posix::stat(path)
+        .map_err(|e| format!("missing live boot payload {path} (err={e})"))?
+        .st_size;
+    let data = posix::read_file_bytes(path)
+        .map_err(|e| format!("cannot read live boot payload {path} (err={e})"))?;
+    if size <= 0 || data.len() as i64 != size {
+        return Err(format!("empty or incomplete live boot payload {path}"));
+    }
+    Ok(data)
+}
+
+/// Check the PE32+ EFI application header, section bounds and executable entry point.
+fn check_efi_loader(data: &[u8], machine: u16) -> Option<()> {
+    let word = |at: usize| Some(u16::from_le_bytes(*data.get(at..)?.first_chunk()?));
+    let dword = |at: usize| Some(u32::from_le_bytes(*data.get(at..)?.first_chunk()?) as usize);
+    let pe = dword(0x3c)?;
+    let opt = pe + 24; // PE signature and COFF header
+    let opt_size = word(pe + 20)? as usize;
+    if !data.starts_with(b"MZ")
+        || pe < 64
+        || data.get(pe..pe + 4)? != b"PE\0\0"
+        || word(pe + 4)? != machine
+        || word(pe + 22)? & 2 == 0 // IMAGE_FILE_EXECUTABLE_IMAGE
+        || opt_size < 112
+        || word(opt)? != 0x20b // PE32+
+        || word(opt + 68)? != 10 // EFI application
+    {
+        return None;
+    }
+    let entry = dword(opt + 16)?;
+    let mut executable = false;
+    for i in 0..word(pe + 6)? as usize {
+        let section = opt + opt_size + i * 40;
+        let start = dword(section + 12)?;
+        let size = dword(section + 16)?;
+        let offset = dword(section + 20)?;
+        if offset + size > data.len() {
+            return None;
+        }
+        let mapped = size.min(dword(section + 8)?);
+        executable |= dword(section + 36)? & 0x2000_0000 != 0
+            && (start..start + mapped).contains(&entry);
+    }
+    executable.then_some(())
+}
+
+/// Match the UEFI loader's upper-half, segment count and W^X requirements.
+fn check_kernel(data: &[u8], machine: u16) -> Option<()> {
+    let elf = Elf64::parse(data, machine).ok()?;
+    let entry = elf.header().e_entry;
+    let mut executable = false;
+    let mut count = 0;
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i).ok()?;
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        count += 1;
+        if count > 16 || !is_kernel_va(ph.p_vaddr) {
+            return None;
+        }
+        let perms = ph.vm_perms(false).ok()?;
+        checked_align_up(ph.p_vaddr.checked_add(ph.p_memsz)?, PAGE_SIZE as u64)?;
+        executable |= perms.contains(VmPerms::EXEC)
+            && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&entry);
+    }
+    executable.then_some(())
+}
+
+/// Validate and retain the exact files and FAT volume before changing GPT or formatting.
+fn prepare_esp(
     fd: i32,
     esp_bounds: GptPartitionBounds,
-    arch: &str,
-    default_boot: bool,
+    target: BootTarget,
     now_unix: u32,
-) -> Result<(), String> {
-    let (efi_name, ini_name) = if arch == "aarch64" {
-        ("BOOTAA64.EFI", "corgos-boot-aarch64.ini")
-    } else {
-        ("BOOTX64.EFI", "corgos-boot-x86_64.ini")
-    };
-    let efi_src = format!("/usr/share/corgos-boot/{efi_name}");
+    root_guid: [u8; 16],
+) -> Result<PreparedEsp, String> {
+    let efi_src = format!("/usr/share/corgos-boot/{}", target.efi_name);
     let kern_src = "/usr/share/corgos-boot/corgos";
-    let ini_src = format!("/usr/share/corgos-boot/{ini_name}");
+    let ini_src = format!("/usr/share/corgos-boot/{}", target.ini_name);
 
-    let efi_bytes = posix::read_file_bytes(&efi_src)
-        .map_err(|e| format!("missing live boot payload {efi_src} (err={e})"))?;
-    let kern_bytes = posix::read_file_bytes(kern_src)
-        .map_err(|e| format!("missing live boot payload {kern_src} (err={e})"))?;
-    let ini_bytes = posix::read_file_bytes(&ini_src)
-        .map_err(|e| format!("missing live boot payload {ini_src} (err={e})"))?;
+    let efi_bytes = boot_payload(&efi_src)?;
+    check_efi_loader(&efi_bytes, target.pe_machine).ok_or("invalid EFI loader image")?;
+    let kern_bytes = boot_payload(kern_src)?;
+    check_kernel(&kern_bytes, target.elf_machine).ok_or("invalid kernel ELF image")?;
+    let config = boot_payload(&ini_src)?;
+    let guid = corgos_abi::efi::format_guid(&root_guid);
+    let guid = core::str::from_utf8(&guid).unwrap();
+    let mut ini_bytes = format!("root_part_guid = {guid}\n").into_bytes();
+    ini_bytes.extend_from_slice(&config);
+    if ini_bytes.len() > 4096 || ini_bytes.contains(&0) || core::str::from_utf8(&config).is_err() {
+        return Err(String::from("invalid boot INI"));
+    }
+    // The loader rejects malformed trailing settings and duplicate root selectors.
+    let mut parser = ini_file::Parser::new(ini_bytes.as_slice());
+    let mut selector = None;
+    while let Some(entry) = parser.parse().map_err(|_| "invalid live boot INI template")? {
+        if entry.key == b"root_part_guid" && selector.replace(entry.value).is_some() {
+            return Err(String::from("duplicate root_part_guid in boot INI"));
+        }
+    }
+    if root_guid == [0; 16] || selector != Some(guid.as_bytes()) {
+        return Err(String::from("invalid boot INI root selector"));
+    }
 
     let esp_dev = PartitionFdBlockDev::new(fd, esp_bounds);
     let cached = CachedBlockDev::new(esp_dev, 512);
@@ -451,9 +514,32 @@ fn install_to_esp(
         .map_err(|e| format!("target ESP is not a valid FAT32 filesystem (err={e})"))?;
     fat.set_now(now_unix);
 
-    let need_bytes = (efi_bytes.len() * 2 + kern_bytes.len() + ini_bytes.len()) as u64 + 2 * 1024 * 1024;
+    if u64::from(fat.bpb().total_sectors) > fat.device().block_count() * SECTORS_PER_BLOCK {
+        return Err(String::from("FAT32 volume exceeds ESP bounds"));
+    }
+    for path in ["/EFI", "/EFI/CORGOS", "/EFI/BOOT"] {
+        match fat.stat_path(path) {
+            Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
+            Err(e) if e == -ENOENT => {}
+            _ => return Err(format!("invalid ESP directory {path}")),
+        }
+    }
+    for path in [
+        format!("/EFI/CORGOS/{}", target.efi_name),
+        format!("/EFI/CORGOS/{}", target.ini_name),
+        String::from("/EFI/CORGOS/corgos"),
+        target.fallback_path(),
+    ] {
+        match fat.stat_path(&path) {
+            Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o200 != 0 => {}
+            Err(e) if e == -ENOENT => {}
+            _ => return Err(format!("invalid or unwritable ESP path {path}")),
+        }
+    }
+    let need_bytes = (efi_bytes.len() * 2 + kern_bytes.len() + ini_bytes.len()) as u64
+        + 2 * 1024 * 1024;
     let free_bytes = fat
-        .free_bytes()
+        .count_free_bytes()
         .map_err(|e| format!("failed querying target ESP free space (err={e})"))?;
     if free_bytes < need_bytes {
         return Err(format!(
@@ -463,6 +549,11 @@ fn install_to_esp(
         ));
     }
 
+    Ok(PreparedEsp { fat, target, efi_bytes, kern_bytes, ini_bytes })
+}
+
+fn install_to_esp(esp: PreparedEsp) -> Result<(), String> {
+    let PreparedEsp { mut fat, target, efi_bytes, kern_bytes, ini_bytes } = esp;
     for dir in ["/EFI", "/EFI/CORGOS", "/EFI/BOOT"] {
         match fat.mkdir(dir) {
             Ok(()) => {}
@@ -471,25 +562,18 @@ fn install_to_esp(
         }
     }
 
-    let corgos_efi = format!("/EFI/CORGOS/{efi_name}");
-    let corgos_ini = format!("/EFI/CORGOS/{ini_name}");
+    let corgos_efi = format!("/EFI/CORGOS/{}", target.efi_name);
+    let corgos_ini = format!("/EFI/CORGOS/{}", target.ini_name);
     fat_write_whole(&mut fat, &corgos_efi, &efi_bytes)?;
     fat_write_whole(&mut fat, "/EFI/CORGOS/corgos", &kern_bytes)?;
     fat_write_whole(&mut fat, &corgos_ini, &ini_bytes)?;
 
-    let fallback_efi = format!("/EFI/BOOT/{efi_name}");
-    if default_boot || fat.stat_path(&fallback_efi).is_err() {
-        fat_write_whole(&mut fat, &fallback_efi, &efi_bytes)?;
-        pprintln!("  Installed default UEFI loader: {fallback_efi}");
-    } else {
-        pprintln!(
-            "  Preserved existing {fallback_efi} (pass --default-boot to replace); CorgOS loader placed at {corgos_efi}"
-        );
-    }
-
+    let fallback_efi = target.fallback_path();
+    fat_write_whole(&mut fat, &fallback_efi, &efi_bytes)?;
     fat.device_mut()
         .flush_all()
         .map_err(|e| format!("ESP flush failed (err={e})"))?;
+    pprintln!("  Installed default UEFI loader: {fallback_efi}");
     Ok(())
 }
 
@@ -530,6 +614,13 @@ fn format_plan_error(dev: &str, err: InstallPlanError) -> String {
     }
 }
 
+fn partition_number(value: &str) -> usize {
+    value.parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+        pprintln!("install: invalid partition number '{value}'");
+        posix::exit(1);
+    })
+}
+
 fn usage() {
     pprintln!("Usage: install [options]");
     pprintln!("  --list                 List block devices, GPT partitions, and unallocated space");
@@ -538,10 +629,10 @@ fn usage() {
     pprintln!("  --root-part <N>        1-based GPT partition number of pre-created Linux/CorgOS partition");
     pprintln!("                         (omit to allocate a new partition in existing unallocated GPT space)");
     pprintln!("  --hostname <name>      Hostname for the installed system (default: corgos)");
-    pprintln!("  --default-boot         Also overwrite /EFI/BOOT/BOOTX64.EFI if already present");
     pprintln!("  --yes                  Skip interactive confirmation prompt");
     pprintln!("");
     pprintln!("Requirements: UEFI/GPT systems only. Existing partitions are never shrunk or moved.");
+    pprintln!("Installation formats the selected root and replaces the UEFI fallback loader for this architecture.");
 }
 
 #[no_mangle]
@@ -553,7 +644,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut esp_part: Option<usize> = None;
     let mut root_part: Option<usize> = None;
     let mut hostname = String::from("corgos");
-    let mut default_boot = false;
     let mut assume_yes = false;
 
     let mut i = 1usize;
@@ -569,18 +659,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
             }
             "--esp-part" if i + 1 < args.len() => {
-                esp_part = args[i + 1].parse::<usize>().ok();
+                esp_part = Some(partition_number(&args[i + 1]));
                 i += 1;
             }
             "--root-part" if i + 1 < args.len() => {
-                root_part = args[i + 1].parse::<usize>().ok();
+                root_part = Some(partition_number(&args[i + 1]));
                 i += 1;
             }
             "--hostname" if i + 1 < args.len() => {
                 hostname = args[i + 1].clone();
                 i += 1;
             }
-            "--default-boot" => default_boot = true,
+            "--default-boot" => {} // Accepted for older installation scripts.
             "--yes" | "-y" => assume_yes = true,
             other => {
                 pprintln!("install: unknown option '{other}'");
@@ -606,6 +696,25 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
+    let target = match arch.as_str() {
+        "aarch64" => BootTarget {
+            efi_name: "BOOTAA64.EFI",
+            ini_name: "corgos-boot-aarch64.ini",
+            pe_machine: 0xaa64,
+            elf_machine: EM_AARCH64,
+        },
+        "x86_64" => BootTarget {
+            efi_name: "BOOTX64.EFI",
+            ini_name: "corgos-boot-x86_64.ini",
+            pe_machine: 0x8664,
+            elf_machine: EM_X86_64,
+        },
+        _ => {
+            pprintln!("install: unsupported UEFI architecture {arch}");
+            posix::exit(1);
+        }
+    };
+
     let target_disk = match disk {
         Some(d) => d,
         None => {
@@ -619,7 +728,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 "Pre-created Linux/CorgOS root partition number (empty to use unallocated GPT free space): ",
             );
             if !rp.is_empty() {
-                root_part = rp.parse::<usize>().ok();
+                root_part = Some(partition_number(&rp));
             }
             let hn = read_line_prompt("Hostname [corgos]: ");
             if !hn.is_empty() {
@@ -629,13 +738,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
 
+    if !validate_hostname(&hostname) {
+        pprintln!("install: invalid hostname");
+        posix::exit(1);
+    }
     let mounts = mounted_sources();
+    if mounts.is_empty() {
+        pprintln!("install: unable to verify mounted disks");
+        posix::exit(1);
+    }
     if mounts.iter().any(|m| m == &target_disk) {
         pprintln!("install: refusing to install onto currently mounted disk '{target_disk}'");
         posix::exit(1);
     }
 
-    let (total_sectors, gpt) = match read_disk_gpt(&target_disk) {
+    // Keep the original USB attachment pinned through the prompt, writes and final flush.
+    let (fd, total_sectors, gpt) = match open_disk_gpt(&target_disk, O_RDWR) {
         Ok(v) => v,
         Err(msg) => {
             pprintln!("install: {msg}");
@@ -646,6 +764,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let plan = match plan_uefi_install(&gpt, esp_part, root_part, MIN_INSTALL_ROOT_BYTES) {
         Ok(p) => p,
         Err(err) => {
+            posix::close(fd);
             pprintln!("install: {}", format_plan_error(&target_disk, err));
             posix::exit(1);
         }
@@ -683,33 +802,55 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
     pprintln!("  Hostname    : {hostname}");
+    pprintln!(
+        "  UEFI fallback loader: write {} and replace any existing loader there",
+        target.fallback_path()
+    );
 
     if !assume_yes {
         let confirm = read_line_prompt("Proceed with installation? Type YES to continue: ");
         if confirm != "YES" {
+            posix::close(fd);
             pprintln!("install: aborted without modifying disk");
             posix::exit(1);
         }
     }
 
-    let fd = posix::open(&target_disk, O_RDWR, 0);
-    if fd < 0 {
-        pprintln!("install: cannot open '{target_disk}' read/write (err={fd})");
-        posix::exit(1);
-    }
-
     let now_unix = (sys::clock_realtime_snapshot().unix_sec as u32).max(1_798_000_000);
 
-    // Step 1: If using unallocated space, write the new GPT partition entry without touching existing entries.
-    if let RootInstallTarget::CreateInUnallocatedSpace { part_num, bounds } = plan.root {
-        pprintln!("[1/4] Updating GPT table (adding partition {part_num} in unallocated space)...");
+    let part_guid = if let RootInstallTarget::UseExistingPartition { part_num, .. } = plan.root {
+        gpt.partitions.iter().find(|p| p.part_num == part_num).unwrap().part_guid
+    } else {
         let mut part_guid = [0u8; 16];
         let seed = sys::clock_ns() ^ ((now_unix as u64) << 32) ^ 0xC060_2026_1225;
         part_guid[0..8].copy_from_slice(&seed.to_le_bytes());
         part_guid[8..16].copy_from_slice(&seed.rotate_left(29).to_le_bytes());
-        part_guid[6] = (part_guid[6] & 0x0F) | 0x40;
+        part_guid[7] = (part_guid[7] & 0x0F) | 0x40;
         part_guid[8] = (part_guid[8] & 0x3F) | 0x80;
 
+        part_guid
+    };
+    let esp = match prepare_esp(fd, plan.esp_bounds, target, now_unix, part_guid) {
+        Ok(v) => v,
+        Err(msg) => {
+            posix::close(fd);
+            pprintln!("install: {msg}. Disk unchanged.");
+            posix::exit(1);
+        }
+    };
+
+    // Another writer could have changed the partition layout while the prompt was open.
+    if !read_open_gpt(fd, total_sectors).is_ok_and(|current| {
+        current.header == gpt.header && current.disk_guid == gpt.disk_guid && current.raw_entries == gpt.raw_entries
+    }) {
+        posix::close(fd);
+        pprintln!("install: target GPT changed since selection. Disk unchanged.");
+        posix::exit(1);
+    }
+
+    // Step 1: If using unallocated space, write the new GPT partition entry without touching existing entries.
+    if let RootInstallTarget::CreateInUnallocatedSpace { part_num, bounds } = plan.root {
+        pprintln!("[1/4] Updating GPT table (adding partition {part_num} in unallocated space)...");
         let upd = match encode_add_gpt_partition(
             &gpt,
             part_num,
@@ -779,7 +920,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         ("/dev", 0o755),
         ("/mnt", 0o755),
     ] {
-        let _ = ext.mkdir_owned(dir, mode, 0, 0);
+        if let Err(e) = ext.mkdir_owned(dir, mode, 0, 0) {
+            posix::close(fd);
+            pprintln!("install: cannot create {dir} (err={e})");
+            posix::exit(1);
+        }
     }
 
     let mut files_copied = 0usize;
@@ -794,13 +939,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     // Write configured hostname.
     let hn_data = format!("{hostname}\n");
-    if ext.stat_path("/etc/hostname").is_ok() {
-        let _ = ext.truncate_file("/etc/hostname");
-    } else {
-        let _ = ext.create_file_owned("/etc/hostname", 0o644, 0, 0);
+    let path = "/etc/hostname";
+    let create = match ext.stat_path(path) {
+        Ok(_) => ext.truncate_file(path),
+        Err(e) if e == -ENOENT => ext.create_file_owned(path, 0o644, 0, 0).map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if create.and_then(|_| ext.write_file(path, 0, hn_data.as_bytes())) != Ok(hn_data.len())
+        || ext.chmod(path, 0o644).is_err()
+    {
+        posix::close(fd);
+        pprintln!("install: cannot write {path}");
+        posix::exit(1);
     }
-    let _ = ext.write_file("/etc/hostname", 0, hn_data.as_bytes());
-    let _ = ext.chmod("/etc/hostname", 0o644);
 
     if let Err(e) = ext.into_device().flush_all() {
         posix::close(fd);
@@ -818,14 +969,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "[4/4] Installing UEFI bootloader and kernel onto ESP partition {}...",
         plan.esp_part_num
     );
-    if let Err(msg) = install_to_esp(fd, plan.esp_bounds, &arch, default_boot, now_unix) {
+    if let Err(msg) = install_to_esp(esp) {
         posix::close(fd);
         pprintln!("install: {msg}");
         posix::exit(1);
     }
 
+    let sync = posix::fsync(fd);
     posix::close(fd);
-    let _ = posix::sync();
+    if sync != 0 {
+        pprintln!("install: final sync failed");
+        posix::exit(1);
+    }
     pprintln!("CorgOS UEFI installation complete. Remove the Live media and reboot.");
     posix::exit(0);
 }

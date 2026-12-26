@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """End-to-end UEFI QEMU verification of the CorgOS Live ISO and `/bin/install`.
 
-Tests three scenarios on x86_64 UEFI (OVMF):
+Tests on x86_64 UEFI (OVMF):
 1. No-shrink safety guard: boots the Live ISO with a GPT disk whose existing partitions
    occupy the entire disk (0 MiB unallocated) and verifies `/bin/install` refuses to
-   shrink any partition, exits non-zero, and leaves the disk SHA-256 unchanged.
+   shrink any partition and leaves the disk SHA-256 unchanged. Repeats the check on
+   a disk with free unpartitioned space but a full ESP and a stale FSInfo hint.
+   Also rejects malformed boot settings and a duplicate root selector before writing.
 2. Live UEFI installation: boots the Live ISO with a 144 MiB GPT disk containing only
    a pre-existing 48 MiB FAT32 ESP and 95 MiB of unallocated space; runs
    `install --disk /dev/vda --hostname installed-corgos --default-boot --yes`.
 3. Installed disk boot: detaches the Live ISO completely, boots UEFI directly from the
    installed GPT disk, and verifies `/etc/hostname`, `/bin/man`, `/bin/find`, `/bin/grep`,
    `/bin/xxd`, `/bin/date`, `/bin/geoip`, `/bin/ulimit`, `/bin/minesweeper`, `/bin/tetris`,
-   `/bin/loderunner`, and SSH host key permissions.
+   and `/bin/loderunner`.
+4. Pre-created root: installs into slot 33 behind another CorgOS filesystem,
+   replaces only the x64 fallback without a flag, boots the selected volume
+   and archives only its pending crash record.
+5. Boot the generated USB image via xHCI with another possible root on VirtIO.
 """
 
 from __future__ import annotations
@@ -34,10 +40,23 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_live_media as blm  # noqa: E402
 
 SECTOR = 512
+ESP_LBA = 2048
+ESP_MIB = 48
 
 
 def _guid_le(u: str) -> bytes:
     return uuid.UUID(u).bytes_le
+
+
+def crash_record(message: bytes) -> bytes:
+    """Pending v1 DiskCrashRecord. The consumed flag and checksum are excluded from CRC32."""
+    record = bytearray(1024)
+    struct.pack_into("<QIIQ", record, 0, 0x43524744534B4352, 1, 4, 17)
+    struct.pack_into("<I", record, 64, len(message))
+    record[104:104 + len(message)] = message
+    crc = zlib.crc32(record[:24] + record[28:68] + record[72:104 + len(message)])
+    struct.pack_into("<I", record, 68, crc)
+    return bytes(record)
 
 
 def make_gpt_disk(
@@ -45,6 +64,9 @@ def make_gpt_disk(
     total_mib: int,
     esp_mib: int,
     fill_rest_with_ms_data: bool = False,
+    full_esp: bool = False,
+    decoy: bytes | None = None,
+    esp_files: dict[str, bytes] | None = None,
 ) -> None:
     """Create a UEFI/GPT disk image with a formatted FAT32 ESP and optional tail partition."""
     total_lbas = total_mib * 2048
@@ -53,8 +75,16 @@ def make_gpt_disk(
     first_usable = 34
     last_usable = backup_entries_lba - 1
 
-    esp_bytes = blm.build_fat32_esp({}, size_mib=esp_mib, volume_label="TARGET_ESP")
-    p1_lba = 2048
+    files = dict(esp_files or {})
+    if full_esp:
+        files["PAD.BIN"] = bytes((esp_mib - 2) << 20)
+    if decoy is not None:
+        files["initrd.tar.gz"] = b"stale override from old media"
+    esp_bytes = blm.build_fat32_esp(files, size_mib=esp_mib, volume_label="TARGET_ESP")
+    if full_esp:
+        for sector in (1, 7):
+            struct.pack_into("<I", esp_bytes, sector * SECTOR + 488, 90_000)
+    p1_lba = ESP_LBA
     p1_secs = len(esp_bytes) // SECTOR
     p1_end = p1_lba + p1_secs - 1
 
@@ -92,6 +122,11 @@ def make_gpt_disk(
             last_usable,
             "Existing Data",
         )
+    elif decoy is not None:
+        linux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+        root_lba = p1_end + 1 + len(decoy) // SECTOR
+        put_part(1, linux, "22222222-3333-4444-8555-666666660002", p1_end + 1, root_lba - 1, "CorgOS-Root")
+        put_part(32, linux, "22222222-3333-4444-8555-666666660033", root_lba, last_usable, "Existing")
 
     entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
     disk_guid = _guid_le("C0607000-2026-4000-8000-000000000099")
@@ -116,10 +151,52 @@ def make_gpt_disk(
         f.write(entries)
         f.seek(p1_lba * SECTOR)
         f.write(esp_bytes)
+        if decoy is not None:
+            f.write(decoy)
         f.seek(backup_entries_lba * SECTOR)
         f.write(entries)
         f.seek(last_lba * SECTOR)
         f.write(make_hdr(last_lba, 1, backup_entries_lba))
+
+
+def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
+    """Check live 8.3 entries and their FAT chains in the 512-byte-cluster test ESP."""
+    with disk.open("rb") as f:
+        f.seek(ESP_LBA * SECTOR)
+        esp = f.read(ESP_MIB << 20)
+    fat = struct.unpack_from("<H", esp, 14)[0] * SECTOR
+    data = fat + esp[16] * struct.unpack_from("<I", esp, 36)[0] * SECTOR
+    root = struct.unpack_from("<I", esp, 44)[0]
+
+    def chain(cluster: int) -> bytearray:
+        result = bytearray()
+        seen = set()
+        while cluster < 0x0FFFFFF8:
+            offset = data + (cluster - 2) * SECTOR
+            if cluster < 2 or offset + SECTOR > len(esp) or cluster in seen:
+                raise SystemExit(f"[e2e-install] FAIL: invalid ESP cluster {cluster}")
+            seen.add(cluster)
+            result.extend(esp[offset:offset + SECTOR])
+            cluster = struct.unpack_from("<I", esp, fat + 4 * cluster)[0] & 0x0FFFFFFF
+        return result
+
+    def lookup(parent: int, name: str) -> tuple[int, int]:
+        directory = chain(parent)
+        short = blm._make_short_name(name, 1)
+        for i in range(0, len(directory), 32):
+            if directory[i] == 0:
+                break
+            if directory[i:i + 11] == short and not directory[i + 11] & 0x08:
+                high, low, size = struct.unpack_from("<H4xHI", directory, i + 20)
+                return (high << 16) | low, size
+        raise SystemExit(f"[e2e-install] FAIL: missing ESP entry {name}")
+
+    for path, payload in expected.items():
+        cluster = root
+        for name in path.split("/"):
+            cluster, size = lookup(cluster, name)
+        if size != len(payload) or chain(cluster)[:size] != payload:
+            raise SystemExit(f"[e2e-install] FAIL: incorrect ESP loader {path}")
 
 
 def sha256_file(p: Path) -> str:
@@ -139,6 +216,7 @@ def run_qemu_uefi(
     serial_commands: list[str] | None = None,
     timeout_sec: int = 120,
     use_kvm: bool = False,
+    usb_boot: Path | None = None,
 ) -> str:
     vars_copy = work_dir / "ovmf_vars.fd"
     shutil.copy2(ovmf_vars_src, vars_copy)
@@ -159,6 +237,8 @@ def run_qemu_uefi(
         "stdio",
         "-monitor",
         "none",
+        "-nic",
+        "none",
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive",
@@ -176,6 +256,12 @@ def run_qemu_uefi(
             f"file={iso_path},media=cdrom,readonly=on,if=none,id=cd0",
             "-device",
             "ide-cd,drive=cd0,bootindex=1",
+        ])
+    if usb_boot is not None:
+        cmd.extend([
+            "-device", "qemu-xhci,id=xhci",
+            "-drive", f"file={usb_boot},format=raw,if=none,id=flash",
+            "-device", "usb-storage,drive=flash,bus=xhci.0,bootindex=1",
         ])
 
     if serial_commands is None:
@@ -249,16 +335,28 @@ def main() -> int:
         # 1. Negative test: full disk (0 MiB unallocated) must be rejected without shrinking.
         print("[e2e-install] Step 1: Testing no-shrink guard on full GPT disk...", flush=True)
         full_disk = tmp / "full_disk.img"
-        make_gpt_disk(full_disk, total_mib=144, esp_mib=48, fill_rest_with_ms_data=True)
+        make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=True)
         before_sha = sha256_file(full_disk)
 
         neg_rc = (
+            "cat /proc/mounts\n"
             "install --list\n"
+            "install --disk /dev/vda --root-part invalid --yes\n"
+            "install --disk /dev/vda --yes\n"
+            "echo broken >> /usr/share/corgos-boot/corgos-boot-x86_64.ini\n"
+            "install --disk /dev/vda --yes\n"
+            "echo log_level = info root_part_guid = 00000000-0000-0000-0000-000000000001 "
+            "> /usr/share/corgos-boot/corgos-boot-x86_64.ini\n"
+            "install --disk /dev/vda --yes\n"
+            "echo log_level = info > /usr/share/corgos-boot/corgos-boot-x86_64.ini\n"
+            "dd if=/bin/sh of=/usr/share/corgos-boot/corgos bs=4 count=1 status=none\n"
+            "install --disk /dev/vda --yes\n"
+            "echo MZ > /usr/share/corgos-boot/BOOTX64.EFI\n"
             "install --disk /dev/vda --yes\n"
             "echo NEG_DONE\n"
             "poweroff\n"
         )
-        neg_iso, _ = blm.build_media(
+        neg_iso, flash = blm.build_media(
             arch="x86_64",
             out_dir=tmp / "media_neg",
             skip_build=args.skip_build,
@@ -266,6 +364,9 @@ def main() -> int:
         )
         neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
         after_sha = sha256_file(full_disk)
+        if "invalid partition number" not in neg_log:
+            sys.stderr.write(neg_log)
+            raise SystemExit("[e2e-install] FAIL: malformed partition selection was ignored")
         if "Partition shrinking is not supported" not in neg_log or "NEG_DONE" not in neg_log:
             sys.stderr.write(neg_log)
             raise SystemExit("[e2e-install] FAIL: no-shrink guard did not trigger as expected")
@@ -273,10 +374,24 @@ def main() -> int:
             raise SystemExit("[e2e-install] FAIL: full disk was modified despite rejection")
         print("[e2e-install] Step 1 PASS: no-shrink guard rejected full disk and preserved SHA-256.", flush=True)
 
+        make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, full_esp=True)
+        before_sha = sha256_file(full_disk)
+        neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
+        if "target ESP has" not in neg_log or "NEG_DONE" not in neg_log or sha256_file(full_disk) != before_sha:
+            sys.stderr.write(neg_log)
+            raise SystemExit("[e2e-install] FAIL: insufficient ESP capacity must preserve the whole disk")
+        if "invalid live boot INI template" not in neg_log or "duplicate root_part_guid" not in neg_log:
+            sys.stderr.write(neg_log)
+            raise SystemExit("[e2e-install] FAIL: malformed or duplicate boot settings passed preflight")
+        if "invalid kernel ELF image" not in neg_log or "invalid EFI loader image" not in neg_log:
+            sys.stderr.write(neg_log)
+            raise SystemExit("[e2e-install] FAIL: truncated boot images passed preflight")
+        print("[e2e-install] Step 1b PASS: full ESP with stale FSInfo rejected before GPT update.", flush=True)
+
         # 2. Positive install test: 48 MiB FAT32 ESP + 95 MiB unallocated GPT space.
         print("[e2e-install] Step 2: Running Live ISO UEFI installer onto /dev/vda...", flush=True)
         target_disk = tmp / "target_disk.img"
-        make_gpt_disk(target_disk, total_mib=144, esp_mib=48, fill_rest_with_ms_data=False)
+        make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=False)
 
         inst_rc = (
             "install --list\n"
@@ -337,6 +452,65 @@ def main() -> int:
             sys.stderr.write(boot_log)
             raise SystemExit(f"[e2e-install] FAIL: installed boot missing outputs: {missing}")
         print("[e2e-install] Step 3 PASS: Installed GPT disk booted via UEFI and all tools verified!", flush=True)
+
+        print("[e2e-install] Step 4: Selecting pre-created partition 33 behind an ext2 disk...", flush=True)
+        decoy_dir = tmp / "decoy"
+        (decoy_dir / "bin").mkdir(parents=True)
+        (decoy_dir / "bin" / "sh").write_bytes(b"wrong root")
+        blm.mkext2.build_ext2_image(decoy_dir, tmp / "decoy.img", size_mib=8)
+        decoy = crash_record(b"wrong-volume") + (tmp / "decoy.img").read_bytes()[1024:]
+        loader = (ROOT / "target/x86_64-unknown-uefi/release/boot_loader.efi").read_bytes()
+        fallback = "EFI/BOOT/BOOTX64.EFI"
+        keep = {
+            "EFI/BOOT/BOOTAA64.EFI": b"alternate architecture" * 47,
+            "EFI/VENDOR/SHIMX64.EFI": b"vendor loader" * 61,
+        }
+        # The existing fallback is too long, so a write without truncation also fails.
+        old = {fallback: b"X" * (len(loader) + 513), **keep}
+        make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, decoy=decoy, esp_files=old)
+        check_esp_loaders(target_disk, old)
+        pinned_iso, _ = blm.build_media(
+            arch="x86_64",
+            out_dir=tmp / "media_pinned",
+            skip_build=True,
+            rc_cmd="install --disk /dev/vda --root-part 33 --hostname pinned-root --yes\npoweroff\n",
+        )
+        pinned_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, pinned_iso, target_disk, use_kvm=args.kvm)
+        if "CorgOS UEFI installation complete" not in pinned_log:
+            sys.stderr.write(pinned_log)
+            raise SystemExit("[e2e-install] FAIL: pre-created partition installation failed")
+        check_esp_loaders(target_disk, {fallback: loader, "EFI/CORGOS/BOOTX64.EFI": loader, **keep})
+        decoy_offset = ESP_LBA * SECTOR + (ESP_MIB << 20)
+        with target_disk.open("r+b") as f:
+            f.seek(decoy_offset + len(decoy))
+            f.write(crash_record(b"selected-volume"))
+        boot_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, None, target_disk,
+            serial_commands=[
+                "cat /etc/hostname", "cat /var/log/corgos-crash.log", "echo INSTALL_VERIFY_ALL_PASS", "poweroff",
+            ],
+            use_kvm=args.kvm,
+        )
+        if "wrong-volume" in boot_log or any(
+            text not in boot_log for text in ("pinned-root", "selected-volume", "INSTALL_VERIFY_ALL_PASS")
+        ):
+            sys.stderr.write(boot_log)
+            raise SystemExit("[e2e-install] FAIL: incorrect root or crash archive after boot")
+        with target_disk.open("rb") as f:
+            f.seek(decoy_offset)
+            if f.read(len(decoy)) != decoy:
+                raise SystemExit("[e2e-install] FAIL: earlier Linux partition changed")
+            if struct.unpack_from("<I", f.read(1024), 24)[0] != 1:
+                raise SystemExit("[e2e-install] FAIL: selected crash record was not marked consumed")
+        print("[e2e-install] Step 4 PASS: replaced x64 fallback, preserved other loaders and booted partition 33.", flush=True)
+
+        primary = tmp / "decoy.img"
+        primary.write_bytes(decoy)
+        usb_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash)
+        if "/dev/usb0 / ext2" not in usb_log or "NEG_DONE" not in usb_log or primary.read_bytes() != decoy:
+            sys.stderr.write(usb_log)
+            raise SystemExit("[e2e-install] FAIL: USB boot selected or modified the wrong disk")
+        print("[e2e-install] Step 5 PASS: booted the USB root and left the VirtIO disk unchanged.", flush=True)
     return 0
 
 

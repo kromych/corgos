@@ -179,6 +179,7 @@ dependencies = [
  "corgos_gfx",
  "corgos_net",
  "corgos_pkg",
+ "ini_file",
  "libcorgo",
  "libposix",
 ]

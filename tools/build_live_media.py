@@ -43,6 +43,7 @@ import run as corgos_run  # noqa: E402
 
 SECTOR = 512
 ISO_SECTOR = 2048
+USB_ROOT_GUID = "11111111-2222-4333-8444-555555550002"
 
 
 def _lfn_checksum(short11: bytes) -> int:
@@ -158,10 +159,9 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
             chunk = data[idx * csize : (idx + 1) * csize]
             img[off : off + len(chunk)] = chunk
 
-    # Reserve directory clusters: root=2, /EFI=3, /EFI/BOOT=4
+    # Reserve the root chain and /EFI. Keep /EFI/BOOT first for boot media.
     root_clus = alloc_chain(4096)[0]
     efi_clus = alloc_chain(512)[0]
-    boot_clus = alloc_chain(512)[0]
 
     root_dir = bytearray()
     # Volume label entry
@@ -174,12 +174,17 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
     efi_dir = bytearray()
     efi_dir.extend(_dot_entry(b".", efi_clus))
     efi_dir.extend(_dot_entry(b"..", 0))
-    efi_dir.extend(_make_dir_entries("BOOT", 0x10, boot_clus, 0, 1))
+    subdirs: dict[str, tuple[int, bytearray]] = {}
 
-    boot_dir = bytearray()
-    boot_dir.extend(_dot_entry(b".", boot_clus))
-    boot_dir.extend(_dot_entry(b"..", efi_clus))
+    def efi_subdir(name: str) -> bytearray:
+        if name not in subdirs:
+            cluster = alloc_chain(SECTOR)[0]
+            efi_dir.extend(_make_dir_entries(name, 0x10, cluster, 0, len(subdirs) + 1))
+            entries = bytearray(_dot_entry(b".", cluster) + _dot_entry(b"..", efi_clus))
+            subdirs[name] = cluster, entries
+        return subdirs[name][1]
 
+    efi_subdir("BOOT")
     seq = 1
     for rel_path, content in sorted(files.items()):
         parts = [p for p in rel_path.strip("/").split("/") if p]
@@ -188,8 +193,9 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
         first = chain[0]
         if len(parts) == 1:
             root_dir.extend(_make_dir_entries(parts[0], 0x20, first, len(content), seq))
-        elif len(parts) == 3 and parts[0].upper() == "EFI" and parts[1].upper() == "BOOT":
-            boot_dir.extend(_make_dir_entries(parts[2], 0x20, first, len(content), seq))
+        elif len(parts) == 3 and parts[0].upper() == "EFI":
+            directory = efi_subdir(parts[1].upper())
+            directory.extend(_make_dir_entries(parts[2], 0x20, first, len(content), seq))
         else:
             raise ValueError(f"Unsupported ESP directory depth: {rel_path}")
         seq += 1
@@ -201,8 +207,10 @@ def build_fat32_esp(files: dict[str, bytes], size_mib: int, volume_label: str = 
         cur = fat[cur]
         root_chain.append(cur)
     write_chain(root_chain, bytes(root_dir))
-    write_chain([efi_clus], bytes(efi_dir))
-    write_chain([boot_clus], bytes(boot_dir))
+    for cluster, entries in [(efi_clus, efi_dir), *subdirs.values()]:
+        if len(entries) > SECTOR:
+            raise ValueError("Too many entries in EFI directory")
+        write_chain([cluster], bytes(entries))
 
     # Write FAT32 Boot Sector (sector 0) and Backup Boot Sector (sector 6).
     bpb = bytearray(SECTOR)
@@ -432,7 +440,7 @@ def build_usb_flash_img(esp_bytes: bytes, rootfs_bytes: bytes, out_img: Path) ->
     put_part(
         1,
         "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
-        "11111111-2222-4333-8444-555555550002",
+        USB_ROOT_GUID,
         p2_lba,
         p2_end,
         "CorgOS-Root",
@@ -581,7 +589,7 @@ def build_media(
             {
                 efi_dst: boot_efi_bytes,
                 "corgos": kernel_bytes,
-                cfg["boot_ini"]: boot_ini_bytes,
+                cfg["boot_ini"]: f"root_part_guid = {USB_ROOT_GUID}\n".encode() + boot_ini_bytes,
             },
             size_mib=usb_esp_mib,
         )
