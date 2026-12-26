@@ -7,17 +7,13 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt::Write;
 use corgos_abi::fbcon_glyphs::rgb_to_xterm256;
+use corgos_apps::terminal::write_frame;
 use corgos_gfx::picture::Picture;
 use libposix::{self as posix, pprintln};
 
 fn emit(out: &str) {
-    let mut bytes = out.as_bytes();
-    while !bytes.is_empty() {
-        let n = posix::write(1, bytes);
-        if n <= 0 {
-            posix::exit(1);
-        }
-        bytes = &bytes[n as usize..];
+    if !write_frame(out.as_bytes()) {
+        posix::exit(1);
     }
 }
 

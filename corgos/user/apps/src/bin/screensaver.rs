@@ -12,7 +12,8 @@ extern crate alloc;
 use alloc::string::String;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
-use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
+use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use corgos_apps::terminal::write_frame;
 use corgos_elf_posix::screensaver::{diff_canvas_into_ansi, SaverCanvas, Screensaver};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -29,8 +30,8 @@ struct CliOpts {
 
 fn parse_size_arg(s: &str) -> Option<(usize, usize)> {
     let (w_s, h_s) = s.split_once('x').or_else(|| s.split_once('X'))?;
-    let w = w_s.parse::<usize>().ok()?.clamp(32, MAX_FB_COLS);
-    let h = h_s.parse::<usize>().ok()?.clamp(12, MAX_FB_ROWS);
+    let w = w_s.parse::<usize>().ok()?.clamp(1, MAX_FB_COLS);
+    let h = h_s.parse::<usize>().ok()?.clamp(1, MAX_FB_ROWS);
     Some((w, h))
 }
 
@@ -60,7 +61,7 @@ fn parse_cli(args: &[String]) -> CliOpts {
                 i += 2;
             }
             "--fps" if !next.is_empty() => {
-                opts.fps = next.parse::<u64>().unwrap_or(15).clamp(5, 30);
+                opts.fps = next.parse::<u64>().unwrap_or(12).clamp(5, 30);
                 i += 2;
             }
             "--size" if !next.is_empty() => {
@@ -95,20 +96,14 @@ fn detect_screen_size(size_override: Option<(usize, usize)>) -> (usize, usize) {
         return sz;
     }
     if let Some((c, r)) = posix::tty_size(1) {
-        return (c.clamp(32, MAX_FB_COLS), r.clamp(12, MAX_FB_ROWS));
+        return (c.clamp(1, MAX_FB_COLS), r.clamp(1, MAX_FB_ROWS));
     }
     if posix::isatty(1) {
         if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
-            return (c.clamp(32, MAX_FB_COLS), r.clamp(12, MAX_FB_ROWS));
+            return (c.clamp(1, MAX_FB_COLS), r.clamp(1, MAX_FB_ROWS));
         }
     }
     (80, 24)
-}
-
-fn write_all(bytes: &[u8]) {
-    if !bytes.is_empty() {
-        let _ = posix::write(1, bytes);
-    }
 }
 
 #[no_mangle]
@@ -119,7 +114,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if opts.show_help {
         pprintln!("Usage: screensaver [options]");
         pprintln!("  -c, --corgis N        Number of jumping corgis (1..6, default scales with screen)");
-        pprintln!("  --fps N               Animation frame rate (5..30, default 15)");
+        pprintln!("  --fps N               Animation frame rate (5..30, default 12)");
         pprintln!("  --size WxH            Override terminal columns x rows");
         pprintln!("  --ascii               Use 7-bit ASCII symbols instead of Katakana/half-blocks");
         pprintln!("  --once                Render one frame and exit");
@@ -144,7 +139,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if interactive && is_tty {
         let _ = posix::set_tty_mode(0, false, false);
     }
-    write_all(b"\x1b[?25l\x1b[2J\x1b[H");
+    let _ = write_frame(b"\x1b[?25l\x1b[2J\x1b[H");
 
     let mut frames_rendered: u32 = 0;
     loop {
@@ -152,8 +147,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let live_sz = posix::tty_size(1)
                 .or_else(|| if posix::isatty(1) { sys::fb_console_size(CAP_PERF_READER) } else { None });
             if let Some((nc, nr)) = live_sz {
-                let nc = nc.clamp(32, MAX_FB_COLS);
-                let nr = nr.clamp(12, MAX_FB_ROWS);
+                let nc = nc.clamp(1, MAX_FB_COLS);
+                let nr = nr.clamp(1, MAX_FB_ROWS);
                 if nc != cols || nr != rows {
                     cols = nc;
                     rows = nr;
@@ -166,14 +161,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     );
                     curr_canvas = SaverCanvas::new(cols, rows);
                     prev_canvas = None;
-                    write_all(b"\x1b[2J\x1b[H");
+                    let _ = write_frame(b"\x1b[2J\x1b[H");
                 }
             }
         }
         saver.step();
         saver.render(&mut curr_canvas);
         diff_canvas_into_ansi(prev_canvas.as_ref(), &curr_canvas, &mut ansi);
-        write_all(ansi.as_bytes());
+        if !write_frame(ansi.as_bytes()) {
+            break;
+        }
         let prev = prev_canvas.get_or_insert_with(|| SaverCanvas::new(cols, rows));
         core::mem::swap(prev, &mut curr_canvas);
 
@@ -191,7 +188,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 revents: 0,
             }];
             let rc = posix::poll_timeout(&mut pfds, frame_ms as i32);
-            if rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
+            if rc < 0 || pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL) != 0 {
+                break;
+            }
+            if rc > 0 && pfds[0].revents & POLLIN != 0 {
                 // Consume the waking keypress (or EOF) so it is not echoed to the shell prompt.
                 let _ = posix::read(0, &mut key_buf);
                 break;
@@ -202,9 +202,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     if opts.no_clear {
-        write_all(b"\x1b[0m\x1b[?25h\n");
+        let _ = write_frame(b"\x1b[0m\x1b[?25h\n");
     } else {
-        write_all(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
+        let _ = write_frame(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
     }
     if interactive && is_tty {
         let _ = posix::set_tty_mode(0, true, true);

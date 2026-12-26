@@ -264,8 +264,8 @@ pub struct SaverCanvas {
 
 impl SaverCanvas {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let c = cols.clamp(32, 240);
-        let r = rows.clamp(12, 72);
+        let c = cols.clamp(1, 240);
+        let r = rows.clamp(1, 72);
         Self {
             cols: c,
             rows: r,
@@ -307,8 +307,8 @@ pub struct Screensaver {
 
 impl Screensaver {
     pub fn new(cols: usize, rows: usize, corgi_count: Option<usize>, ascii_only: bool, seed: u64) -> Self {
-        let cols = cols.clamp(32, 240);
-        let rows = rows.clamp(12, 72);
+        let cols = cols.clamp(1, 240);
+        let rows = rows.clamp(1, 72);
         let mut rng = Rng64::new(seed);
         let sym_tbl = if ascii_only { MATRIX_ASCII_SYMBOLS } else { MATRIX_SYMBOLS };
         let drops_per_col = if rows >= 36 { 2 } else { 1 };
@@ -472,7 +472,7 @@ impl Screensaver {
             if x >= canvas.cols {
                 break;
             }
-            for y in 0..canvas.rows {
+            for y in 0..canvas.rows.min(self.rows) {
                 let yi = y as i32;
                 let mut best_dist: Option<(i32, i32)> = None;
                 for d in &col.drops {
@@ -592,7 +592,10 @@ fn emit_rgb_sgr(out: &mut String, prev: Option<SaverStyle>, next: SaverStyle) {
     if prev == Some(next) {
         return;
     }
-    out.push_str("\x1b[0");
+    // Most rain cells only change foreground. SGR 22 resets intensity
+    // without losing the background we already selected.
+    let same_bg = prev.is_some_and(|style| style.bg == next.bg);
+    out.push_str(if same_bg { "\x1b[22" } else { "\x1b[0" });
     if next.bold {
         out.push_str(";1");
     }
@@ -600,8 +603,12 @@ fn emit_rgb_sgr(out: &mut String, prev: Option<SaverStyle>, next: SaverStyle) {
         out.push_str(";2");
     }
     let (fr, fg, fb) = next.fg;
-    let (br, bg, bb) = next.bg;
-    let _ = write!(out, ";38;2;{fr};{fg};{fb};48;2;{br};{bg};{bb}m");
+    let _ = write!(out, ";38;2;{fr};{fg};{fb}");
+    if !same_bg {
+        let (br, bg, bb) = next.bg;
+        let _ = write!(out, ";48;2;{br};{bg};{bb}");
+    }
+    out.push('m');
 }
 
 /// Emit minimal differential ANSI sequence transforming `prev` into `curr`.
@@ -638,12 +645,34 @@ pub fn diff_canvas_into_ansi(prev: Option<&SaverCanvas>, curr: &SaverCanvas, out
             cur_pos = Some((x + 1, y));
         }
     }
-    out.push_str("\x1b[0m");
+    if !out.is_empty() {
+        out.push_str("\x1b[0m");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_terminal_stays_in_bounds_and_reuses_the_background() {
+        let mut saver = Screensaver::new(20, 6, None, true, 1);
+        let mut canvas = SaverCanvas::new(20, 6);
+        assert_eq!((canvas.cols, canvas.rows), (20, 6));
+        for _ in 0..40 {
+            saver.step();
+            saver.render(&mut canvas);
+            let frame = diff_canvas_to_ansi(None, &canvas);
+            let mut lines = frame.split("\x1b[").filter(|part| part.contains(";1H"));
+            for row in 1..=6 {
+                assert!(lines.next().unwrap().starts_with(&format!("{row};1H")));
+            }
+            assert!(lines.next().is_none());
+            let text = frame.split("\x1b[").map(|p| p.split_once(['H', 'm']).unwrap_or_default().1);
+            assert!(frame.matches(";48;2;").count() < 20 * 6);
+            assert_eq!(text.map(str::len).sum::<usize>(), 20 * 6 - 1);
+        }
+    }
 
     #[test]
     fn sprite_frames_use_valid_corgi_palette_and_mirror_cleanly() {
@@ -729,8 +758,7 @@ mod tests {
             assert!(has_corgi_eye, "missing blue merle eye pixels at {cols}x{rows}");
             assert!(has_matrix_rain, "missing falling Matrix glyphs at {cols}x{rows}");
 
-            // Unchanged frame emits minimal reset only.
-            assert!(diff_canvas_to_ansi(Some(&c1), &c1).len() <= 16);
+            assert!(diff_canvas_to_ansi(Some(&c1), &c1).is_empty());
 
             // Stepped frame produces valid smaller differential update.
             saver.step();
@@ -741,7 +769,7 @@ mod tests {
             assert_eq!(reused, delta);
             let capacity = reused.capacity();
             diff_canvas_into_ansi(Some(&c2), &c2, &mut reused);
-            assert_eq!(reused, "\x1b[0m");
+            assert!(reused.is_empty());
             assert_eq!(reused.capacity(), capacity);
             assert!(!delta.is_empty() && delta.len() < full.len());
         }

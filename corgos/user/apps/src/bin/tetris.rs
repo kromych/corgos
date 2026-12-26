@@ -8,7 +8,7 @@
 
 extern crate alloc;
 
-use corgos_apps::terminal::Terminal;
+use corgos_apps::terminal::{write_frame, Terminal};
 use corgos_elf_posix::games::tetris::Tetris;
 use corgos_elf_posix::terminal::KeyEvent;
 use libcorgo::sys;
@@ -42,8 +42,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut game = Tetris::new(seed);
     if once {
         game.prepare_demo_state();
-        let _ = posix::write(1, game.render_ansi().as_bytes());
-        posix::exit(0);
+        let ok = write_frame(game.render_ansi().as_bytes());
+        posix::exit(if ok { 0 } else { 1 });
     }
 
     let mut term = Terminal::open();

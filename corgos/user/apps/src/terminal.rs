@@ -2,8 +2,31 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use corgos_abi::posix::{PollFd, EAGAIN, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 use corgos_elf_posix::terminal::{keys, KeyEvent, Screen};
+
+/// Stay within one serial transfer. A single write of 16 KiB or more
+/// would also cause posixd to reserve a 2 MiB buffer for the whole PTY.
+pub fn write_frame(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let n = libposix::write(1, &bytes[..bytes.len().min(4096)]);
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+        } else if n == -EAGAIN as isize {
+            let mut fds = [PollFd {
+                fd: 1,
+                events: POLLOUT,
+                revents: 0,
+            }];
+            if libposix::poll_timeout(&mut fds, 1000) <= 0 || fds[0].revents & POLLOUT == 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
 
 pub struct Terminal {
     screen: Screen,
@@ -28,7 +51,7 @@ impl Terminal {
             return true;
         }
         let delta = self.screen.update(render(size.1), size);
-        delta.is_empty() || libposix::write(1, delta.as_bytes()) == delta.len() as isize
+        write_frame(delta.as_bytes())
     }
 
     /// A timeout still lets the caller advance timers and check for resize.
