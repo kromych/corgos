@@ -728,3 +728,48 @@ fn test_iso9660_rock_ridge_and_el_torito_roundtrip() {
     assert_eq!(n, big_payload.len());
     assert_eq!(readback, big_payload);
 }
+
+#[test]
+fn linux_ext2_shared_xattr_survives_truncate_and_is_released_on_last_unlink() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(2048)).unwrap();
+    let before = fs.free_blocks();
+    let file = fs.create_file("/app", 0o755).unwrap();
+    let link = fs.create_symlink("/shortcut", "/app").unwrap();
+    fs.write_file("/app", 0, b"x").unwrap();
+    let ea = fs.read_inode(file).unwrap().direct(0);
+    let mut dev = fs.into_device();
+    // Turn the allocated data block into a Linux-style shared xattr block.
+    dev.blocks[0][1024 + 92] |= 8;
+    let block = &mut dev.blocks[ea as usize];
+    block[0..4].copy_from_slice(&0xea02_0000u32.to_le_bytes());
+    block[4..8].copy_from_slice(&2u32.to_le_bytes());
+    block[8..12].copy_from_slice(&1u32.to_le_bytes());
+    for ino in [file, link] {
+        let off = (ino as usize - 1) * 128;
+        let raw = &mut dev.blocks[4][off..off + 128];
+        raw[28..32].copy_from_slice(&8u32.to_le_bytes());
+        raw[104..108].copy_from_slice(&ea.to_le_bytes());
+        if ino == file {
+            raw[40..44].fill(0);
+            raw[4..8].fill(0);
+        }
+    }
+    let mut fs = ExtFs::mount(dev).unwrap();
+    assert_eq!(fs.readlink_path("/shortcut").unwrap(), "/app");
+    fs.write_file("/app", 0, b"new").unwrap();
+    assert_eq!(fs.read_inode(file).unwrap().blocks_512, 16);
+    fs.truncate_file("/app").unwrap();
+    assert_eq!(fs.read_inode(file).unwrap().blocks_512, 8);
+    fs.unlink("/app").unwrap();
+    assert_eq!(fs.free_blocks(), before - 1);
+    let mut dev = fs.into_device();
+    assert_eq!(dev.blocks[ea as usize][4..8], 1u32.to_le_bytes());
+    // An old field in a free inode must not be inherited on allocation.
+    let off = (file as usize - 1) * 128;
+    dev.blocks[4][off + 104..off + 108].copy_from_slice(&ea.to_le_bytes());
+    let mut fs = ExtFs::mount(dev).unwrap();
+    assert_eq!(fs.create_file("/other", 0o644).unwrap(), file);
+    assert_eq!(fs.read_inode(file).unwrap().file_acl, 0);
+    fs.unlink("/shortcut").unwrap();
+    assert_eq!(fs.free_blocks(), before);
+}

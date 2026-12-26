@@ -361,6 +361,53 @@ mod tests {
     }
 
     #[test]
+    fn enospc_does_not_publish_or_leak_indirect_tables() {
+        const PTRS: usize = BLOCK_SIZE / 4;
+        const SINGLE: usize = 12;
+        const DOUBLE: usize = SINGLE + PTRS;
+        const TRIPLE: usize = DOUBLE + PTRS * PTRS;
+        for (target, sibling, missing) in [
+            (SINGLE, None, 1),
+            (DOUBLE, None, 2),
+            (TRIPLE, None, 3),
+            (DOUBLE + PTRS, Some(DOUBLE), 1),
+            (TRIPLE + PTRS, Some(TRIPLE), 1),
+            (TRIPLE + PTRS * PTRS, Some(TRIPLE), 2),
+        ] {
+            for available in 1..=missing {
+                let mut dev = SparseBlockDev::new(128);
+                let stats = format_ext2(&mut dev, "FULL", 1_798_170_000).unwrap();
+                let mut fs = ExtFs::mount(dev).unwrap();
+                fs.create_file("/target", 0o644).unwrap();
+                if let Some(lb) = sibling {
+                    fs.write_file("/target", lb * BLOCK_SIZE, b"keep").unwrap();
+                }
+                // The filler also uses one single-indirect table.
+                fs.create_file("/pad", 0o644).unwrap();
+                let pad = fs.free_blocks() as usize - available - 1;
+                fs.write_file("/pad", 0, &vec![0; pad * BLOCK_SIZE]).unwrap();
+                let before = fs.device().blocks.lock().clone();
+                let offset = target * BLOCK_SIZE;
+                for length in [1, BLOCK_SIZE] {
+                    assert_eq!(fs.write_file("/target", offset, &vec![1; length]), Err(-ENOSPC));
+                    assert_eq!(fs.free_blocks() as usize, available);
+                    // Include the on-disk bitmap, counters, inode and any existing parent.
+                    assert!(*fs.device().blocks.lock() == before);
+                }
+                let mut fs = ExtFs::mount(fs.into_device()).unwrap();
+                fs.unlink("/pad").unwrap();
+                fs.write_file("/target", offset, b"ok").unwrap();
+                if let Some(lb) = sibling {
+                    assert_eq!(fs.read_file("/target", lb * BLOCK_SIZE, 4).unwrap(), b"keep");
+                }
+                assert_eq!(fs.read_file("/target", offset, 2).unwrap(), b"ok");
+                fs.unlink("/target").unwrap();
+                assert_eq!(fs.free_blocks(), stats.free_blocks);
+            }
+        }
+    }
+
+    #[test]
     fn format_and_mount_30gib_multi_gdt_and_large_file_over_4gib() {
         // 30 GiB = 7,864,320 4 KiB blocks -> 240 block groups -> 2 GDT blocks!
         let mut dev = SparseBlockDev::new(7_864_320);
@@ -426,5 +473,76 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = fs.read_file_into("/isos/hello.txt", 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"hello usb");
+    }
+
+    #[test]
+    fn unlink_reports_metadata_errors_and_retires_inode_before_reuse() {
+        use corgos_abi::posix::EIO;
+
+        struct FailOnce {
+            disk: SparseBlockDev,
+            fail_block: Option<u32>,
+        }
+
+        impl BlockDevice for FailOnce {
+            fn block_count(&self) -> u64 {
+                self.disk.block_count()
+            }
+            fn read_block(&self, b: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+                self.disk.read_block(b, dst)
+            }
+            fn write_block(&mut self, b: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+                if self.fail_block == Some(b) {
+                    self.fail_block = None;
+                    return Err(-EIO);
+                }
+                self.disk.write_block(b, src)
+            }
+        }
+
+        // Group zero follows the superblock and the single descriptor block.
+        const BLOCK_BITMAP: u32 = 2;
+        const INODE_BITMAP: u32 = 3;
+        const INODE_TABLE: u32 = 4;
+        let mut disk = SparseBlockDev::new(4096);
+        let stats = format_ext2(&mut disk, "UNLINK", 1_798_170_000).unwrap();
+        let mut fs = ExtFs::mount(disk).unwrap();
+        let ino = fs.create_file("/app", 0o755).unwrap();
+        let off = (ino as usize - 1) * INODE_SIZE;
+        assert!(off + INODE_SIZE <= BLOCK_SIZE);
+        fs.write_file("/app", 0, b"old").unwrap();
+        fs.create_file("/new", 0o755).unwrap();
+        let free = fs.free_blocks();
+        let mut fs = ExtFs::mount(FailOnce {
+            disk: fs.into_device(),
+            fail_block: Some(INODE_TABLE),
+        })
+        .unwrap();
+        assert_eq!(fs.rename("/new", "/app"), Err(-EIO));
+        assert!(fs.stat_path("/new").is_ok());
+        assert_eq!(fs.read_file("/app", 0, 3).unwrap(), b"old");
+        assert_eq!(fs.free_blocks(), free);
+
+        fs.set_now(0);
+        fs.unlink("/app").unwrap();
+        assert_eq!(fs.free_blocks(), stats.free_blocks);
+        let mut block = [0; BLOCK_SIZE];
+        fs.device().read_block(INODE_TABLE, &mut block).unwrap();
+        assert_ne!(&block[off + 20..off + 24], &[0; 4]); // i_dtime
+        assert_eq!(&block[off + 26..off + 28], &[0; 2]); // i_links_count
+        assert_eq!(fs.create_file("/app", 0o755).unwrap(), ino);
+        fs.device().read_block(INODE_TABLE, &mut block).unwrap();
+        assert_eq!(&block[off + 20..off + 24], &[0; 4]);
+
+        for bitmap in [BLOCK_BITMAP, INODE_BITMAP] {
+            fs.write_file("/app", 0, b"data").unwrap();
+            let old_ino = fs.stat_path("/app").unwrap().st_ino;
+            let mut dev = fs.into_device();
+            dev.fail_block = Some(bitmap);
+            fs = ExtFs::mount(dev).unwrap();
+            assert_eq!(fs.unlink("/app"), Err(-EIO));
+            let replacement = fs.create_file("/app", 0o755).unwrap();
+            assert_ne!(u64::from(replacement), old_ino);
+        }
     }
 }
