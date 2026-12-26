@@ -1,8 +1,8 @@
 //! Memory usage reporting utility (`/bin/free`).
 //!
-//! Reads physical RAM totals from `SYS_SYSINFO` and reports total, used, and
-//! free memory in KiB (default), MiB (`-m`), bytes (`-b`), or human-readable
-//! units (`-h`).
+//! Reads physical RAM totals from `SYS_SYSINFO` and detailed category/reclamation
+//! counters from `SYS_MEM_STATS`, reporting in KiB (default), MiB (`-m`),
+//! bytes (`-b`), human-readable units (`-h`), or verbose breakdown (`-v`).
 //!
 //! Limitations: swap is not supported and is always reported as zero.
 
@@ -45,6 +45,54 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let used = total.saturating_sub(free);
 
     match mode {
+        "-v" | "--verbose" => {
+            let Ok(m) = sys::mem_stats() else {
+                pprintln!("free: SYS_MEM_STATS unavailable on this kernel");
+                posix::exit(1);
+            };
+            let os_used = m.usable_ram_bytes.saturating_sub(m.free_ram_bytes);
+            pprintln!("{:<18} {:>12} {:>12}", "Summary", "Bytes", "Human");
+            pprintln!("{:<18} {:>12} {:>12}", "PhysTotal:", m.phys_total_bytes, fmt_human(m.phys_total_bytes));
+            pprintln!("{:<18} {:>12} {:>12}", "BootReserved:", m.boot_reserved_bytes, fmt_human(m.boot_reserved_bytes));
+            pprintln!("{:<18} {:>12} {:>12}", "UsableTotal:", m.usable_ram_bytes, fmt_human(m.usable_ram_bytes));
+            pprintln!("{:<18} {:>12} {:>12}", "OsUsed:", os_used, fmt_human(os_used));
+            pprintln!("{:<18} {:>12} {:>12}", "FreeTotal:", m.free_ram_bytes, fmt_human(m.free_ram_bytes));
+            pprintln!("{:<18} {:>12} {:>12}", "  BitmapFree:", m.bitmap_free_pages * 4096, fmt_human(m.bitmap_free_pages * 4096));
+            pprintln!("{:<18} {:>12} {:>12}", "  MagazineFree:", m.magazine_free_pages * 4096, fmt_human(m.magazine_free_pages * 4096));
+            pprintln!();
+            pprintln!("{:<18} {:>10} {:>12}", "Category", "Pages(4K)", "Human");
+            pprintln!("{:<18} {:>10} {:>12}", "FrameCaps:", m.frame_cap_pages, fmt_human(m.frame_cap_pages * 4096));
+            pprintln!("{:<18} {:>10} {:>12}", "DmaCaps:", m.dma_cap_pages, fmt_human(m.dma_cap_pages * 4096));
+            pprintln!("{:<18} {:>10} {:>12}", "UserAnon:", m.user_anon_pages, fmt_human(m.user_anon_pages * 4096));
+            pprintln!("{:<18} {:>10} {:>12}", "PageTables:", m.page_table_pages, fmt_human(m.page_table_pages * 4096));
+            pprintln!("{:<18} {:>10} {:>12}", "KernelHeap:", m.kernel_heap_pages, fmt_human(m.kernel_heap_pages * 4096));
+            pprintln!("{:<18} {:>10} {:>12}", "KernelStacks:", m.kernel_stack_pages, fmt_human(m.kernel_stack_pages * 4096));
+            pprintln!(
+                "{:<18} {:>10} {:>12} (initrd {})",
+                "KernelOther:",
+                m.other_kernel_pages,
+                fmt_human(m.other_kernel_pages * 4096),
+                fmt_human(m.initrd_bytes)
+            );
+            pprintln!();
+            pprintln!(
+                "Reclamation: alloc={} freed={} live={} calls={}/{} cow_refs={} runs={}",
+                m.alloc_pages_total,
+                m.freed_pages_total,
+                m.live_allocated_pages,
+                m.alloc_calls,
+                m.free_calls,
+                m.cow_ref_entries,
+                m.managed_frame_runs,
+            );
+            pprintln!(
+                "Objects:     aspaces={} threads={} conservation_delta={} category_delta={}",
+                m.active_aspaces,
+                m.active_threads,
+                m.conservation_delta_pages,
+                m.category_delta_pages,
+            );
+        }
         "-h" => {
             pprintln!("{:<8} {:>12} {:>12} {:>12}", "", "total", "used", "free");
             pprintln!(

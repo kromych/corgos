@@ -90,14 +90,20 @@ fn test_periodic_perf_reads() {
         let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read before");
         seq_before[c as usize] = ro.latest.sample_seq;
     }
-    // Sleep longer than one 250 ms perf period so every CPU's local timer records a new PMU sample.
-    posix::nanosleep(350_000_000);
-
+    // Wait up to 1200 ms (checking every 200 ms) so both active CPUs (250 ms period) and
+    // idle CPUs (1000 ms `IDLE_PERF_PERIOD_NS`) record a fresh local-timer PMU sample.
     let mut advanced_cpus = 0u32;
-    for c in 0..info.cpu_count {
-        let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read after");
-        if ro.latest.sample_seq > seq_before[c as usize] {
-            advanced_cpus += 1;
+    for _ in 0..6 {
+        posix::nanosleep(200_000_000);
+        advanced_cpus = 0;
+        for c in 0..info.cpu_count {
+            let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read after");
+            if ro.latest.sample_seq > seq_before[c as usize] {
+                advanced_cpus += 1;
+            }
+        }
+        if advanced_cpus == info.cpu_count {
+            break;
         }
     }
     assert!(
@@ -370,7 +376,122 @@ fn test_mmap_and_wx_enforcement() {
         corgos_abi::syscall::SysError::Fault.as_raw(),
         "Kernel copy_to_user MUST reject writing to Read-Only user page!"
     );
+    let ro_mem_res = sys::raw_syscall(corgos_abi::syscall::SYS_MEM_STATS, ro_va, 0, 0, 0, 0);
+    assert_eq!(
+        ro_mem_res,
+        corgos_abi::syscall::SysError::Fault.as_raw(),
+        "SYS_MEM_STATS MUST reject writing to Read-Only user page!"
+    );
     assert_eq!(posix::munmap(ro_va, 1), 0);
+
+    // 1b. Exact physical memory conservation and `DmaFrame` / `Frame` reclamation check:
+    //     exercises repeated `WRITE_COMBINE` and reversed-order (`cap_delete` before `vm_unmap`)
+    //     `UNCACHED` DMA hotplug cycles and verifies zero leaked DMA/Frame/PT pages.
+    let m0 = sys::mem_stats().expect("SYS_MEM_STATS before");
+    assert!(m0.usable_ram_bytes > 0 && m0.free_ram_bytes > 0);
+    assert_eq!(
+        m0.conservation_delta_pages, 0,
+        "Pre-test physical conservation delta != 0: {m0:?}"
+    );
+    assert_eq!(
+        m0.category_delta_pages, 0,
+        "Pre-test category delta != 0: {m0:?}"
+    );
+    let mut pt_after_first = 0u64;
+    for cycle in 0..4usize {
+        let dma_pages = 512usize; // 2 MiB contiguous DMA buffer
+        let (dma_cap, dma_pa) = sys::dma_alloc(dma_pages).expect("dma_alloc");
+        assert!(dma_pa != 0 && (dma_pa & 0xFFF) == 0);
+        let m_alloc = sys::mem_stats().expect("mem_stats during dma");
+        assert!(
+            m_alloc.dma_cap_pages >= m0.dma_cap_pages + dma_pages as u64,
+            "dma_cap_pages did not account for allocated DmaFrame"
+        );
+        let va = libcorgo::heap::reserve_va_range((dma_pages * 4096) as u64);
+        let perms = if cycle == 3 {
+            VmPerms::READ | VmPerms::WRITE | VmPerms::UNCACHED
+        } else {
+            VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE
+        };
+        sys::vm_map(CAP_SELF_ASPACE, dma_cap, va, perms, dma_pages as u64).expect("vm_map dma");
+        // SAFETY: `va..va + dma_pages * 4096` is mapped RW to the freshly allocated DMA buffer.
+        unsafe {
+            core::ptr::write_volatile(va as *mut u64, 0xCAFE_BABE_0000_0000 | cycle as u64);
+            core::ptr::write_volatile(
+                (va + ((dma_pages - 1) * 4096) as u64) as *mut u64,
+                0xDEAD_BEEF_0000_0000 | cycle as u64,
+            );
+        }
+        if cycle == 3 {
+            // Reversed teardown: delete capability first, then unmap PTEs.
+            sys::cap_delete(dma_cap).expect("cap_delete dma before unmap");
+            let m_mid = sys::mem_stats().expect("mem_stats mid reversed dma");
+            assert!(
+                m_mid.dma_cap_pages >= m0.dma_cap_pages + dma_pages as u64,
+                "DmaFrame freed prematurely while still mapped!"
+            );
+            sys::vm_unmap(CAP_SELF_ASPACE, va, dma_pages as u64).expect("vm_unmap dma");
+        } else {
+            sys::vm_unmap(CAP_SELF_ASPACE, va, dma_pages as u64).expect("vm_unmap dma");
+            sys::cap_delete(dma_cap).expect("cap_delete dma");
+        }
+        libcorgo::heap::release_va_range(va, (dma_pages * 4096) as u64);
+        if cycle == 0 {
+            pt_after_first = sys::mem_stats().expect("mem_stats cycle 0").page_table_pages;
+        }
+    }
+    let (f_cap, _) = sys::frame_alloc(256).expect("frame_alloc");
+    let f_va = libcorgo::heap::reserve_va_range(256 * 4096);
+    sys::vm_map(CAP_SELF_ASPACE, f_cap, f_va, VmPerms::READ | VmPerms::WRITE, 256)
+        .expect("vm_map frame");
+    sys::vm_unmap(CAP_SELF_ASPACE, f_va, 256).expect("vm_unmap frame");
+    libcorgo::heap::release_va_range(f_va, 256 * 4096);
+    sys::cap_delete(f_cap).expect("cap_delete frame");
+
+    let m1 = sys::mem_stats().expect("SYS_MEM_STATS after");
+    assert_eq!(
+        m1.dma_cap_pages, m0.dma_cap_pages,
+        "DmaFrame pages leaked across hotplug cycles: before={} after={}",
+        m0.dma_cap_pages, m1.dma_cap_pages
+    );
+    assert_eq!(
+        m1.frame_cap_pages, m0.frame_cap_pages,
+        "Frame pages leaked: before={} after={}",
+        m0.frame_cap_pages, m1.frame_cap_pages
+    );
+    assert!(
+        m1.page_table_pages <= pt_after_first + 2,
+        "Page tables grew across recycled VA cycles: after_cycle0={pt_after_first} final={}",
+        m1.page_table_pages
+    );
+    assert_eq!(
+        m1.conservation_delta_pages, 0,
+        "Post-test physical conservation delta != 0: {m1:?}"
+    );
+    assert_eq!(
+        m1.category_delta_pages, 0,
+        "Post-test category delta != 0: {m1:?}"
+    );
+    let meminfo_txt = posix::read_file_to_string("/proc/meminfo").expect("read /proc/meminfo");
+    assert!(
+        meminfo_txt.contains("DmaCaps:") && meminfo_txt.contains("ConservationDelta:"),
+        "/proc/meminfo missing kernel memory counters: {meminfo_txt}"
+    );
+
+    // 1c. Demand-zero `alloc_zeroed` check: a 2 MiB `vec![0u8; ...]` must read as all zeroes
+    //     without eagerly faulting 512 physical pages into `user_anon_pages`.
+    let mz0 = sys::mem_stats().expect("mem_stats before lazy vec");
+    let lazy_buf = vec![0u8; 2 * 1024 * 1024];
+    assert_eq!(lazy_buf[0], 0);
+    assert_eq!(lazy_buf[1024 * 1024], 0);
+    assert_eq!(lazy_buf[2 * 1024 * 1024 - 1], 0);
+    let mz1 = sys::mem_stats().expect("mem_stats during lazy vec");
+    assert!(
+        mz1.user_anon_pages <= mz0.user_anon_pages + 32,
+        "2 MiB zeroed Vec eagerly faulted {} physical pages",
+        mz1.user_anon_pages.saturating_sub(mz0.user_anon_pages)
+    );
+    drop(lazy_buf);
 
     // 2. Capability badge immutability: attempting to forge another PID's badge via `SYS_CAP_DERIVE`
     //    on an already-badged endpoint capability should be rejected with `AccessDenied`.

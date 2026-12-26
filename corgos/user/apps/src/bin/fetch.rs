@@ -159,10 +159,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         _ => "unknown",
     };
 
+    let mem_stats = sys::mem_stats().ok();
     let total_mib = info.total_ram_bytes >> 20;
     let free_mib = info.free_ram_bytes >> 20;
     let used_mib = total_mib.saturating_sub(free_mib);
     let mem_pct = (used_mib * 100).checked_div(total_mib).unwrap_or(0);
+    let rsv_mib = mem_stats.map_or(0, |m| m.boot_reserved_bytes >> 20);
 
     let uptime = format_uptime(info.uptime_ns);
     let display = parse_display_summary();
@@ -189,9 +191,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         info.online_cpus, info.cpu_count
     ));
     rows.push(format!("{c_key}Display{c_rst}: {display}"));
-    rows.push(format!(
-        "{c_key}Memory{c_rst}:  {used_mib} MiB / {total_mib} MiB ({mem_pct}%)"
-    ));
+    if rsv_mib > 0 {
+        rows.push(format!(
+            "{c_key}Memory{c_rst}:  {used_mib} MiB / {total_mib} MiB ({mem_pct}%, +{rsv_mib} MiB fw/boot)"
+        ));
+    } else {
+        rows.push(format!(
+            "{c_key}Memory{c_rst}:  {used_mib} MiB / {total_mib} MiB ({mem_pct}%)"
+        ));
+    }
     rows.push(format!("{c_key}Storage{c_rst}: {disks}"));
     rows.push(format!("{c_key}Network{c_rst}: {net}"));
     rows.push(format!("{c_key}Shell{c_rst}:   /bin/sh  (theme: {theme_str})"));

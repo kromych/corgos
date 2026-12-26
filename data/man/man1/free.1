@@ -1,13 +1,25 @@
 FREE(1)                   CorgOS Manual                   FREE(1)
 
 NAME
-    free - display physical memory usage
+    free - display physical memory usage and kernel reclamation counters
 
 SYNOPSIS
-    free
+    free [-k | -m | -b | -h | -v]
 
 DESCRIPTION
-    Shows total, used, and free physical RAM reported by the microkernel.
+    Shows usable physical RAM managed by the microkernel allocator, how much
+    is currently allocated by the OS, and how much is free.
+
+OPTIONS
+    -k          Display sizes in KiB (default).
+    -m          Display sizes in MiB.
+    -b          Display sizes in bytes.
+    -h          Display human-readable units.
+    -v          Display full breakdown from SYS_MEM_STATS, including UEFI
+                boot/firmware reserved RAM, per-category live page counts
+                (FrameCaps, DmaCaps, UserAnon, PageTables, KernelHeap,
+                KernelStacks, KernelOther), cumulative alloc/free counts,
+                and conservation invariants.
 
 SEE ALSO
-    uptime(1), btop(1), ps(1)
+    uptime(1), btop(1), ps(1), fetch(1)

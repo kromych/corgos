@@ -1023,12 +1023,72 @@ impl VfsState {
                 ))
             }
             "meminfo" => {
-                let info = sys::sysinfo().ok()?;
-                Some(format!(
-                    "MemTotal: {} KiB\nMemFree:  {} KiB\n",
-                    info.total_ram_bytes / 1024,
-                    info.free_ram_bytes / 1024
-                ))
+                if let Ok(m) = sys::mem_stats() {
+                    let used_kib = m.usable_ram_bytes.saturating_sub(m.free_ram_bytes) / 1024;
+                    Some(format!(
+                        "MemTotal:         {:>10} kB\n\
+                         MemFree:          {:>10} kB\n\
+                         MemAvailable:     {:>10} kB\n\
+                         MemUsed:          {:>10} kB\n\
+                         PhysTotal:        {:>10} kB\n\
+                         BootReserved:     {:>10} kB\n\
+                         Initrd:           {:>10} kB\n\
+                         BitmapFree:       {:>10} kB\n\
+                         MagazineFree:     {:>10} kB\n\
+                         FrameCaps:        {:>10} kB\n\
+                         DmaCaps:          {:>10} kB\n\
+                         UserAnon:         {:>10} kB\n\
+                         PageTables:       {:>10} kB\n\
+                         KernelHeap:       {:>10} kB\n\
+                         KernelStacks:     {:>10} kB\n\
+                         KernelOther:      {:>10} kB\n\
+                         AllocPagesTotal:  {:>10}\n\
+                         FreedPagesTotal:  {:>10}\n\
+                         LiveAllocPages:   {:>10}\n\
+                         AllocCalls:       {:>10}\n\
+                         FreeCalls:        {:>10}\n\
+                         CowRefEntries:    {:>10}\n\
+                         ManagedFrameRuns: {:>10}\n\
+                         ActiveAspaces:    {:>10}\n\
+                         ActiveThreads:    {:>10}\n\
+                         ConservationDelta:{:>10}\n\
+                         CategoryDelta:    {:>10}\n",
+                        m.usable_ram_bytes / 1024,
+                        m.free_ram_bytes / 1024,
+                        m.free_ram_bytes / 1024,
+                        used_kib,
+                        m.phys_total_bytes / 1024,
+                        m.boot_reserved_bytes / 1024,
+                        m.initrd_bytes / 1024,
+                        m.bitmap_free_pages * 4,
+                        m.magazine_free_pages * 4,
+                        m.frame_cap_pages * 4,
+                        m.dma_cap_pages * 4,
+                        m.user_anon_pages * 4,
+                        m.page_table_pages * 4,
+                        m.kernel_heap_pages * 4,
+                        m.kernel_stack_pages * 4,
+                        m.other_kernel_pages * 4,
+                        m.alloc_pages_total,
+                        m.freed_pages_total,
+                        m.live_allocated_pages,
+                        m.alloc_calls,
+                        m.free_calls,
+                        m.cow_ref_entries,
+                        m.managed_frame_runs,
+                        m.active_aspaces,
+                        m.active_threads,
+                        m.conservation_delta_pages,
+                        m.category_delta_pages,
+                    ))
+                } else {
+                    let info = sys::sysinfo().ok()?;
+                    Some(format!(
+                        "MemTotal: {} KiB\nMemFree:  {} KiB\n",
+                        info.total_ram_bytes / 1024,
+                        info.free_ram_bytes / 1024
+                    ))
+                }
             }
             "uptime" => {
                 let ns = sys::clock_ns();
