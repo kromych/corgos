@@ -1,0 +1,37 @@
+NANO(1)                   CorgOS Manual                   NANO(1)
+
+NAME
+    nano - edit a text file in a terminal
+
+SYNOPSIS
+    nano [--] [file]
+
+DESCRIPTION
+    Opens a UTF-8 file of up to 1 MiB on a console or SSH terminal. Omit the name to start with an empty buffer. Highlights configuration files, C, shell scripts, Python and Lua. Saves through a temporary file in the same directory. New files use mode 0600. Existing files retain their owner, group and permissions. Choose a new name if the file changed on disk or has multiple hard links. Symbolic links are refused.
+
+OPTIONS
+    -h, --help
+        Print usage and exit
+    --
+        Treat the next argument as a file name even if it begins with a dash
+    Ctrl-G
+        Show editing keys. Press any key to return
+    Ctrl-O, Ctrl-S
+        Write out under a chosen name or save under the current name
+    Ctrl-X
+        Exit. If modified, choose Y to save or N to discard
+    Ctrl-W
+        Search forward with wraparound. An empty query repeats the last search
+    Ctrl-K, Ctrl-U
+        Cut a line or paste the cut text. Repeated cuts append lines
+    Ctrl-A, Ctrl-E
+        Move to the start or end of the line
+    Ctrl-Y, Ctrl-V
+        Move up or down one page
+    Ctrl-L
+        Redraw the screen
+    Enter, Ctrl-U, Esc
+        In a name or search prompt, accept, clear or cancel
+
+SEE ALSO
+    less(1), grep(1), chmod(1)

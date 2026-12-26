@@ -139,6 +139,7 @@ APPS = [
     "tetris",
     "loderunner",
     "install",
+    "nano",
     "more",
     "less",
     "acpi",

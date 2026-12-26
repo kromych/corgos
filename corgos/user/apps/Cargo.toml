@@ -332,3 +332,7 @@ corgos_pkg.workspace = true
 ini_file.workspace = true
 libcorgo = { path = "../libcorgo" }
 libposix = { path = "../libposix" }
+
+[[bin]]
+name = "nano"
+path = "src/bin/nano.rs"
