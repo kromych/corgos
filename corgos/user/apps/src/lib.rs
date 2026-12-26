@@ -3,6 +3,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod net_client;
+
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
 /// Start with Mozilla roots and supplement them with optional, root-owned system files.

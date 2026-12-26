@@ -348,3 +348,7 @@ path = "src/bin/tmux.rs"
 [[bin]]
 name = "tmuxd"
 path = "src/bin/tmuxd.rs"
+
+[[bin]]
+name = "mail"
+path = "src/bin/mail.rs"

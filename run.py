@@ -145,6 +145,7 @@ APPS = [
     "sudo",
     "tmux",
     "tmuxd",
+    "mail",
     "more",
     "less",
     "acpi",
@@ -523,7 +524,7 @@ def assemble_images(
         )
 
     set_rootfs_modes(rootfs)
-    default_mib = 24 if has_music else 16
+    default_mib = 32 if has_music else 24
     if bootstrap_dir is not None and bootstrap_dir.exists():
         default_mib = max(default_mib, 128)
     if doom_wad is not None and doom_wad.exists():
