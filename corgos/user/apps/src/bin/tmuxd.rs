@@ -27,6 +27,13 @@ impl Window {
             posix::close(r);
             posix::close(input);
         })?;
+        // The daemon's non-stdio descriptors close on shell exec. EOF on
+        // this pipe acknowledges exec before the client sees a new window.
+        let (status, failed) = posix::pipe().inspect_err(|_| {
+            for fd in [r, input, output, w] {
+                posix::close(fd);
+            }
+        })?;
         let pid = if posix::pty_set_size(input, cols, rows) < 0
             || posix::pty_set_size(output, cols, rows) < 0
             || posix::set_tty_mode(output, false, false) < 0
@@ -40,13 +47,22 @@ impl Window {
             if posix::dup2(r, 0) >= 0 && posix::dup2(w, 1) >= 0 && posix::dup2(w, 2) >= 0 {
                 posix::execve("/bin/sh", &["sh", "--no-rc", "--pty"]);
             }
+            posix::write(failed, &[1]);
             posix::exit(127);
         }
+        posix::close(failed);
         posix::close(r);
         posix::close(w);
-        if pid < 0 {
+        let launched = pid > 0 && posix::read(status, &mut [0]) == 0;
+        posix::close(status);
+        if !launched {
             posix::close(input);
             posix::close(output);
+            if pid > 0 {
+                posix::kill(pid as u32, SIGKILL);
+                let _ = posix::waitpid(pid, 0);
+                return Err(-EIO);
+            }
             return Err(pid);
         }
         Ok(Self {
