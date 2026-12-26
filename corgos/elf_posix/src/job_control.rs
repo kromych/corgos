@@ -51,78 +51,156 @@ impl JobEntry {
     }
 }
 
-/// Tokenize a shell command line, treating `|`, `>`, `>>`, `<`, `;`, and `&` as operators
-/// outside single/double quotes.
-pub fn tokenize_shell_line(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in line.chars() {
-        match (quote, ch) {
-            (None, '"' | '\'') => quote = Some(ch),
-            (Some(q), c) if q == c => quote = None,
-            (None, ' ' | '\t') => {
-                if !cur.is_empty() {
-                    out.push(core::mem::take(&mut cur));
-                }
-            }
-            (None, '|' | '>' | '<' | ';' | '&') => {
-                if !cur.is_empty() {
-                    out.push(core::mem::take(&mut cur));
-                }
-                let mut tok = String::new();
-                tok.push(ch);
-                out.push(tok);
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    // Merge adjacent `>` `>` into `>>`.
-    let mut merged = Vec::with_capacity(out.len());
-    let mut i = 0;
-    while i < out.len() {
-        if out[i] == ">" && i + 1 < out.len() && out[i + 1] == ">" {
-            merged.push(String::from(">>"));
-            i += 2;
-        } else {
-            merged.push(out[i].clone());
-            i += 1;
-        }
-    }
-    merged
+pub const SHELL_BUILTINS: &[&str] = &[
+    ":",
+    "bg",
+    "cd",
+    "clear",
+    "exit",
+    "false",
+    "fg",
+    "help",
+    "history",
+    "jobs",
+    "pwd",
+    "screensaver",
+    "sync",
+    "true",
+    "umask",
+    "wait",
+];
+
+#[derive(Default, Debug)]
+pub struct SimpleCmd {
+    pub argv: Vec<String>,
+    pub redir_in: Option<String>,
+    pub redir_out: Option<(String, bool)>, // (path, append)
 }
 
-/// Split a token sequence into `(command_tokens, run_in_background)` segments separated by `;` and `&`.
-pub fn split_command_segments(tokens: &[String]) -> Vec<(Vec<String>, bool)> {
-    let mut out = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    for tok in tokens {
-        match tok.as_str() {
-            ";" => {
-                if !cur.is_empty() {
-                    out.push((core::mem::take(&mut cur), false));
-                }
-            }
-            "&" => {
-                if !cur.is_empty() {
-                    out.push((core::mem::take(&mut cur), true));
-                }
-            }
-            _ => cur.push(tok.clone()),
-        }
-    }
-    if !cur.is_empty() {
-        out.push((cur, false));
-    }
-    out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunIf {
+    Always,
+    Success,
+    Failure,
 }
 
-/// Format tokens back into a concise display string for job table listings.
-pub fn format_job_cmd(tokens: &[String]) -> String {
-    tokens.join(" ")
+impl RunIf {
+    pub fn accepts(self, code: i32) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Success => code == 0,
+            Self::Failure => code != 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Pipeline {
+    pub stages: Vec<SimpleCmd>,
+    pub text: String,
+    pub background: bool,
+    pub run_if: RunIf,
+}
+
+/// Parse the entire command list before launching any jobs. Recognize operators
+/// directly in the unquoted input so a literal argument like '&&' stays a word.
+pub fn parse_shell_line(line: &str) -> Result<Vec<Pipeline>, &'static str> {
+    let mut pipelines = Vec::new();
+    let mut stages = Vec::new();
+    let mut cmd = SimpleCmd::default();
+    let mut start = 0;
+    let mut run_if = RunIf::Always;
+    let mut redirect = None;
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.char_indices().peekable();
+    loop {
+        let (idx, ch) = chars.next().unwrap_or((line.len(), '\0'));
+        if ch == '\0' {
+            if idx < line.len() || quote.is_some() {
+                return Err("invalid character or unclosed quote");
+            }
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                word.get_or_insert_default().push(ch);
+            }
+            continue;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            word.get_or_insert_default();
+            continue;
+        } else if !matches!(ch, ' ' | '\t' | '\n' | '\r' | '|' | '>' | '<' | ';' | '&') {
+            word.get_or_insert_default().push(ch);
+            continue;
+        }
+
+        if let Some(arg) = word.take() {
+            match redirect.take() {
+                Some("<") => cmd.redir_in = Some(arg),
+                Some(op) => cmd.redir_out = Some((arg, op == ">>")),
+                None => cmd.argv.push(arg),
+            }
+        }
+        if matches!(ch, ' ' | '\t' | '\r') {
+            continue;
+        }
+        if redirect.is_some() {
+            return Err("missing redirection target");
+        }
+        let mut end = (idx + 1).min(line.len());
+        if matches!(ch, '&' | '|' | '>') && chars.next_if(|&(_, c)| c == ch).is_some() {
+            end += 1;
+        }
+        let op = &line[idx..end];
+        if matches!(op, "<" | ">" | ">>") {
+            redirect = Some(op);
+            continue;
+        }
+        if cmd.argv.is_empty() {
+            if stages.is_empty() && run_if == RunIf::Always
+                && cmd.redir_in.is_none() && cmd.redir_out.is_none()
+            {
+                if op.is_empty() {
+                    break;
+                }
+                if ch == '\n' {
+                    start = end;
+                    continue;
+                }
+            }
+            return Err("missing command");
+        }
+        stages.push(core::mem::take(&mut cmd));
+        if op == "|" {
+            continue;
+        }
+        // A background conditional list needs a subshell owning the whole
+        // list. Never silently background just its final command.
+        if op == "&" && run_if != RunIf::Always {
+            return Err("background conditional lists are unsupported");
+        }
+        pipelines.push(Pipeline {
+            stages: core::mem::take(&mut stages),
+            text: String::from(line[start..idx].trim()),
+            background: op == "&",
+            run_if,
+        });
+        start = end;
+        run_if = match op {
+            "&&" => RunIf::Success,
+            "||" => RunIf::Failure,
+            "" => break,
+            _ => RunIf::Always,
+        };
+    }
+    Ok(pipelines)
+}
+
+pub fn shell_status(status: i32) -> i32 {
+    let sig = status & 0x7f;
+    if sig == 0 { (status >> 8) & 0xff } else { 128 + sig }
 }
 
 /// POSIX job table with `+` (current) and `-` (previous) job tracking.
@@ -351,14 +429,39 @@ mod tests {
     use corgos_abi::posix::{make_stopped_status, SIGTSTP, WCONTINUED_STATUS};
 
     #[test]
-    fn tokenize_and_split_background_commands() {
-        let toks = tokenize_shell_line("sleep 10& echo hi; ping 1.1.1.1 & ls -la");
-        let segs = split_command_segments(&toks);
-        assert_eq!(segs.len(), 4);
-        assert_eq!(segs[0], (alloc::vec![String::from("sleep"), String::from("10")], true));
-        assert_eq!(segs[1], (alloc::vec![String::from("echo"), String::from("hi")], false));
-        assert_eq!(segs[2], (alloc::vec![String::from("ping"), String::from("1.1.1.1")], true));
-        assert_eq!(segs[3], (alloc::vec![String::from("ls"), String::from("-la")], false));
+    fn conditional_lists_are_foreground_and_left_associative() {
+        let commands = parse_shell_line("stresstest&&stresstest --disk16 2048 || recovery; next").unwrap();
+        assert_eq!(commands.len(), 4);
+        assert!(commands.iter().all(|p| !p.background));
+        assert_eq!(commands[1].stages[0].argv, ["stresstest", "--disk16", "2048"]);
+        assert!(commands[1].run_if.accepts(0));
+        assert!(!commands[1].run_if.accepts(7));
+        assert!(!commands[2].run_if.accepts(0));
+        assert!(commands[2].run_if.accepts(7));
+        assert!(commands[3].run_if.accepts(7));
+        assert_eq!(shell_status(7 << 8), 7);
+        assert_eq!(shell_status(9), 137);
+        assert_eq!(shell_status(0x80 | 11), 139);
+    }
+
+    #[test]
+    fn preserve_jobs_pipes_redirects_and_quoted_operators() {
+        let jobs = parse_shell_line("sleep 10& echo '&&' \"||\" '&' ';' '|' '' | cat >> '>' && echo ok;").unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(jobs[0].background);
+        assert_eq!(jobs[0].text, "sleep 10");
+        assert!(!jobs[1].background);
+        assert_eq!(jobs[1].stages[0].argv, ["echo", "&&", "||", "&", ";", "|", ""]);
+        assert_eq!(jobs[1].stages[1].redir_out, Some((String::from(">"), true)));
+        assert_eq!(jobs[2].run_if, RunIf::Success);
+    }
+
+    #[test]
+    fn malformed_lists_are_rejected_before_execution() {
+        for line in ["&& a", "a ||", "a && ; b", "a & & b", "a && b &", "a | | b", "a |",
+                     "a &&& b", "a ||| b", "a > > b", "a && b <", "a > && b", "a; b 'c"] {
+            assert!(parse_shell_line(line).is_err(), "{line}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Interactive POSIX shell (`/bin/sh`).
 //!
 //! Supports pipelines (`|`), input/output redirection (`<`, `>`, `>>`),
-//! command chaining (`;`), background execution (`&`), POSIX job control
+//! command lists (`;`, `&&`, `||`), background execution (`&`), POSIX job control
 //! (`jobs [-l]`, `fg [%id]`, `bg [%id]`, `Ctrl-Z` `SIGTSTP`, `wait`),
 //! `-c <cmd>`, `--tty1`, `--vt <n>`, `--no-rc`, startup execution of `/etc/rc.sh`,
 //! interactive line editing and persistent command history (`Up`/`Down`,
@@ -22,12 +22,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
     signal_name, wifstopped, wstopsig, PollFd, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    POLLIN, SIGCONT, SIGINT, S_IFDIR, S_IFMT, S_IFREG, WCONTINUED, WNOHANG, WUNTRACED,
+    POLLIN, SIGCONT, SIGINT, SIGKILL, S_IFDIR, S_IFMT, S_IFREG, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};
 use corgos_elf_posix::job_control::{
-    format_job_cmd, format_job_line, split_command_segments, tokenize_shell_line, JobState,
-    JobTable,
+    format_job_line, parse_shell_line, shell_status, JobState, JobTable, Pipeline, SimpleCmd, SHELL_BUILTINS,
 };
 use corgos_elf_posix::line_edit::{
     compute_completion, extract_completion_context, format_completion_columns, quote_completion,
@@ -71,45 +70,14 @@ fn resolve_cmd_path(cmd: &str) -> String {
     }
 }
 
-struct SimpleCmd {
-    argv: Vec<String>,
-    redir_in: Option<String>,
-    redir_out: Option<(String, bool)>, // (path, append)
+struct Outcome {
+    code: i32,
+    stop: bool,
 }
 
-fn parse_simple(tokens: &[String]) -> Option<SimpleCmd> {
-    let mut argv = Vec::new();
-    let mut redir_in = None;
-    let mut redir_out = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "<" if i + 1 < tokens.len() => {
-                redir_in = Some(tokens[i + 1].clone());
-                i += 2;
-            }
-            ">" if i + 1 < tokens.len() => {
-                redir_out = Some((tokens[i + 1].clone(), false));
-                i += 2;
-            }
-            ">>" if i + 1 < tokens.len() => {
-                redir_out = Some((tokens[i + 1].clone(), true));
-                i += 2;
-            }
-            _ => {
-                argv.push(tokens[i].clone());
-                i += 1;
-            }
-        }
-    }
-    if argv.is_empty() {
-        None
-    } else {
-        Some(SimpleCmd {
-            argv,
-            redir_in,
-            redir_out,
-        })
+impl Outcome {
+    fn exit(code: i32) -> Self {
+        Self { code, stop: false }
     }
 }
 
@@ -152,19 +120,19 @@ fn reap_background_jobs(jobs: &mut JobTable, print_notes: bool) {
 }
 
 /// Wait for a foreground job (`pids`) until all stages exit or any stage is stopped by `Ctrl+Z`.
-/// Returns `true` if terminated by `SIGINT`.
+/// The final stage determines the pipeline status. Ctrl-C or Ctrl-Z ends the list.
 fn wait_foreground_job(
     pids: &[u32],
     cmd_text: &str,
     existing_job_id: Option<u32>,
     jobs: &mut JobTable,
-) -> bool {
+) -> Outcome {
     if pids.is_empty() {
-        return false;
+        return Outcome::exit(1);
     }
     let leader = pids[0];
     let _ = posix::set_fg_pid(leader);
-    let mut interrupted = false;
+    let mut result = Outcome::exit(1);
     let mut stopped_sig: Option<i32> = None;
 
     for &cpid in pids {
@@ -191,9 +159,10 @@ fn wait_foreground_job(
                 if existing_job_id.is_some() {
                     jobs.apply_wait_status(wpid, status);
                 }
+                result.code = shell_status(status);
                 let sig = status & 0x7F;
                 if sig == SIGINT {
-                    interrupted = true;
+                    result.stop = true;
                 } else if sig != 0 {
                     let sname = signal_name(sig).unwrap_or("?");
                     let dumped = if (status & 0x80) != 0 {
@@ -204,7 +173,7 @@ fn wait_foreground_job(
                     pprintln!("sh: pid {wpid} terminated by SIG{sname}({sig}){dumped}");
                 }
             }
-            Err(_) => break,
+            Err(_) => result.code = 1,
         }
     }
 
@@ -221,11 +190,15 @@ fn wait_foreground_job(
             let mark = jobs.marker(jid);
             pprintln!("{}", format_job_line(j, mark, false));
         }
-    } else if let Some(id) = existing_job_id {
+        return Outcome { code: 128 + sig, stop: true };
+    }
+    if let Some(id) = existing_job_id {
         jobs.remove_job(id);
     }
-
-    interrupted
+    if result.stop {
+        result.code = 128 + SIGINT;
+    }
+    result
 }
 
 fn run_builtin(
@@ -233,13 +206,17 @@ fn run_builtin(
     history: &mut CommandHistory,
     jobs: &mut JobTable,
     saver_idle_sec: &mut u64,
-) -> bool {
+) -> Option<Outcome> {
+    let ok = Some(Outcome::exit(0));
+    let failed = Some(Outcome::exit(1));
     match cmd.argv[0].as_str() {
+        "true" | ":" => ok,
+        "false" => failed,
         "screensaver" => match cmd.argv.get(1).map(String::as_str) {
             Some("off") => {
                 *saver_idle_sec = 0;
                 pprintln!("screensaver: idle auto-start disabled");
-                true
+                ok
             }
             Some("-t" | "--timeout") => {
                 if let Some(val) = cmd.argv.get(2) {
@@ -251,23 +228,25 @@ fn run_builtin(
                         pprintln!("screensaver: idle timeout set to {}s", *saver_idle_sec);
                     } else {
                         pprintln!("screensaver: invalid timeout '{val}'");
+                        return failed;
                     }
                 } else if *saver_idle_sec == 0 {
                     pprintln!("screensaver: idle timeout is disabled");
                 } else {
                     pprintln!("screensaver: idle timeout is {}s", *saver_idle_sec);
                 }
-                true
+                ok
             }
-            _ => false,
+            _ => None,
         },
         "cd" => {
             let home = user_home_dir();
             let target = cmd.argv.get(1).map_or(home.as_str(), |s| s.as_str());
             if posix::chdir(target) < 0 {
                 pprintln!("cd: cannot enter '{target}'");
+                return failed;
             }
-            true
+            ok
         }
         "umask" => {
             if let Some(arg) = cmd.argv.get(1) {
@@ -276,24 +255,25 @@ fn run_builtin(
                         let _ = posix::umask(m);
                     } else {
                         pprintln!("umask: invalid octal mask '{arg}'");
+                        return failed;
                     }
                 } else {
                     pprintln!("umask: invalid octal mask '{arg}'");
+                    return failed;
                 }
             } else {
                 let cur = posix::umask(0o022);
                 let _ = posix::umask(cur);
                 pprintln!("{cur:04o}");
             }
-            true
+            ok
         }
         "pwd" => {
             pprintln!("{}", posix::getcwd());
-            true
+            ok
         }
         "clear" => {
-            let _ = posix::write(1, b"\x1b[2J\x1b[H");
-            true
+            Some(Outcome::exit(i32::from(posix::write(1, b"\x1b[2J\x1b[H") < 0)))
         }
         "history" => {
             if cmd.argv.get(1).map(String::as_str) == Some("-c") {
@@ -304,7 +284,7 @@ fn run_builtin(
                     pprintln!("{:>4}  {}", idx + 1, entry);
                 }
             }
-            true
+            ok
         }
         "jobs" => {
             reap_background_jobs(jobs, true);
@@ -312,37 +292,36 @@ fn run_builtin(
             for line in jobs.format_listing(show_pids) {
                 pprintln!("{line}");
             }
-            true
+            ok
         }
         "fg" => {
             reap_background_jobs(jobs, true);
             let spec = cmd.argv.get(1).map(String::as_str);
             let Some(jid) = jobs.resolve_spec(spec) else {
                 pprintln!("fg: no such job");
-                return true;
+                return failed;
             };
             let (live_pids, all_pids, cmd_text) = match jobs.get(jid) {
                 Some(j) => (j.live_pids(), j.pids.clone(), j.cmd.clone()),
-                None => return true,
+                None => return failed,
             };
             pprintln!("{cmd_text}");
             jobs.set_state(jid, JobState::Running);
             for &pid in &live_pids {
                 let _ = posix::kill(pid, SIGCONT);
             }
-            wait_foreground_job(&all_pids, &cmd_text, Some(jid), jobs);
-            true
+            Some(wait_foreground_job(&all_pids, &cmd_text, Some(jid), jobs))
         }
         "bg" => {
             reap_background_jobs(jobs, true);
             let spec = cmd.argv.get(1).map(String::as_str);
             let Some(jid) = jobs.resolve_spec(spec) else {
                 pprintln!("bg: no such job");
-                return true;
+                return failed;
             };
             let (live_pids, cmd_text) = match jobs.get(jid) {
                 Some(j) => (j.live_pids(), j.cmd.clone()),
-                None => return true,
+                None => return failed,
             };
             jobs.set_state(jid, JobState::Running);
             for &pid in &live_pids {
@@ -350,18 +329,18 @@ fn run_builtin(
             }
             let mark = jobs.marker(jid);
             pprintln!("[{jid}]{mark} {cmd_text} &");
-            true
+            ok
         }
         "help" => {
             pprintln!("CorgOS shell");
-            pprintln!("Builtins: cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
+            pprintln!("Builtins: true, false, cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
             pprintln!("           nano, su, sudo, passwd, useradd,");
             pprintln!("           desktop, display, screenshot, screensaver, dmesg, ip, ping, ps, kill, free, du, tree, uptime,");
             pprintln!("           iostat, netstat, lspci, lsusb, lsblk, mkfs, e2fsck, iso, dd, mount, umount, reboot, poweroff, shutdown, sshd, ssh, scp, fetch, cowsay, volume, bark, aynid, pkgget");
             pprintln!("Keys: Tab autocomplete, Up/Down history, Left/Right/Home/End edit, Ctrl-C interrupt, Ctrl-Z suspend, Ctrl-L clear, Alt+1..9 consoles, Alt+-/+/= audio");
-            pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (;), background jobs (&)");
-            true
+            pprintln!("Supports: pipes (|), redirection (>, >>, <), chaining (; && ||), background jobs (&)");
+            ok
         }
         "exit" => {
             let code = cmd
@@ -372,31 +351,29 @@ fn run_builtin(
             posix::exit(code);
         }
         "sync" => {
-            let _ = posix::sync();
-            true
+            Some(Outcome::exit(i32::from(posix::sync() < 0)))
         }
         "wait" => {
             if let Some(arg) = cmd.argv.get(1) {
-                if arg.starts_with('%') {
-                    if let Some(jid) = jobs.resolve_spec(Some(arg.as_str())) {
-                        let pids = jobs.get(jid).map(|j| j.live_pids()).unwrap_or_default();
-                        for p in pids {
-                            if let Ok((wpid, st)) = posix::waitpid(p as i32, 0) {
-                                jobs.apply_wait_status(wpid, st);
-                            }
-                        }
-                        let _ = jobs.drain_completed_notifications();
-                    } else {
+                let pids = if arg.starts_with('%') {
+                    let Some(job) = jobs.resolve_spec(Some(arg)).and_then(|id| jobs.get(id)) else {
                         pprintln!("wait: no such job '{arg}'");
-                    }
-                    return true;
-                } else if let Ok(target) = arg.parse::<i32>() {
-                    if let Ok((wpid, st)) = posix::waitpid(target, 0) {
-                        jobs.apply_wait_status(wpid, st);
-                        let _ = jobs.drain_completed_notifications();
-                    }
-                    return true;
+                        return failed;
+                    };
+                    job.live_pids()
+                } else if let Ok(pid) = arg.parse::<u32>() {
+                    alloc::vec![pid]
+                } else {
+                    return failed;
+                };
+                let mut code = 0;
+                for pid in pids {
+                    let Ok((wpid, st)) = posix::waitpid(pid as i32, 0) else { return failed };
+                    jobs.apply_wait_status(wpid, st);
+                    code = shell_status(st);
                 }
+                let _ = jobs.drain_completed_notifications();
+                return Some(Outcome::exit(code));
             }
             while let Ok((wpid, status)) = posix::waitpid(-1, 0) {
                 jobs.apply_wait_status(wpid, status);
@@ -405,9 +382,18 @@ fn run_builtin(
                 }
             }
             let _ = jobs.drain_completed_notifications();
-            true
+            ok
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+fn redirect_fd(src: i32, dst: i32) {
+    if src != dst {
+        if posix::dup2(src, dst) < 0 {
+            posix::exit(1);
+        }
+        posix::close(src);
     }
 }
 
@@ -418,8 +404,7 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
             pprintln!("sh: cannot open '{in_path}'");
             posix::exit(1);
         }
-        posix::dup2(fd, 0);
-        posix::close(fd);
+        redirect_fd(fd, 0);
     }
     if let Some((ref out_path, append)) = cmd.redir_out {
         let flags = O_WRONLY | O_CREAT | if append { O_APPEND } else { O_TRUNC };
@@ -428,8 +413,12 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
             pprintln!("sh: cannot open '{out_path}' for write");
             posix::exit(1);
         }
-        posix::dup2(fd, 1);
-        posix::close(fd);
+        redirect_fd(fd, 1);
+    }
+    match cmd.argv[0].as_str() {
+        "true" | ":" => posix::exit(0),
+        "false" => posix::exit(1),
+        _ => {}
     }
     let path = resolve_cmd_path(&cmd.argv[0]);
     let refs: Vec<&str> = cmd.argv.iter().map(|s| s.as_str()).collect();
@@ -439,85 +428,72 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
 }
 
 fn run_pipeline(
-    tokens: &[String],
-    background: bool,
+    pipeline: Pipeline,
     history: &mut CommandHistory,
     jobs: &mut JobTable,
     saver_idle_sec: &mut u64,
-) -> bool {
-    let stages: Vec<&[String]> = tokens.split(|t| t == "|").filter(|s| !s.is_empty()).collect();
-    if stages.is_empty() {
-        return false;
-    }
-    let cmd_text = format_job_cmd(tokens);
-
-    if stages.len() == 1 {
-        let Some(cmd) = parse_simple(stages[0]) else {
-            return false;
-        };
-        if !background
-            && cmd.redir_in.is_none()
-            && cmd.redir_out.is_none()
-            && run_builtin(&cmd, history, jobs, saver_idle_sec)
-        {
-            return false;
-        }
-        let pid = posix::fork();
-        if pid == 0 {
-            exec_simple_in_child(&cmd);
-        } else if pid > 0 {
-            let pids = alloc::vec![pid as u32];
-            if background {
-                let jid = jobs.add_job(pids, cmd_text, JobState::Running);
-                pprintln!("[{jid}] {pid}");
-            } else {
-                return wait_foreground_job(&pids, &cmd_text, None, jobs);
+) -> Outcome {
+    let Pipeline { stages, background, text, .. } = pipeline;
+    if !background && stages.len() == 1 {
+        let cmd = &stages[0];
+        if cmd.redir_in.is_none() && cmd.redir_out.is_none() {
+            if let Some(result) = run_builtin(cmd, history, jobs, saver_idle_sec) {
+                return result;
             }
         }
-        return false;
     }
 
-    // Multi-stage pipeline using POSIX `pipe()` + `fork()` + `dup2()` + `execve()`.
-    let mut prev_read_fd: Option<i32> = None;
-    let mut child_pids: Vec<u32> = Vec::new();
-    for (idx, stage) in stages.iter().enumerate() {
-        let Some(cmd) = parse_simple(stage) else {
-            continue;
+    let mut prev_read_fd = None;
+    let mut child_pids = Vec::new();
+    for (idx, cmd) in stages.iter().enumerate() {
+        let next_pipe = if idx + 1 == stages.len() {
+            None
+        } else if let Ok(pair) = posix::pipe() {
+            Some(pair)
+        } else {
+            break;
         };
-        let is_last = idx + 1 == stages.len();
-        let next_pipe = if !is_last { posix::pipe().ok() } else { None };
         let pid = posix::fork();
         if pid == 0 {
             if let Some(rfd) = prev_read_fd {
-                posix::dup2(rfd, 0);
-                posix::close(rfd);
+                redirect_fd(rfd, 0);
             }
             if let Some((nr, nw)) = next_pipe {
                 posix::close(nr);
-                posix::dup2(nw, 1);
-                posix::close(nw);
+                redirect_fd(nw, 1);
             }
-            exec_simple_in_child(&cmd);
-        } else if pid > 0 {
-            child_pids.push(pid as u32);
+            exec_simple_in_child(cmd);
         }
-        if let Some(rfd) = prev_read_fd {
+        if let Some(rfd) = prev_read_fd.take() {
             posix::close(rfd);
         }
         if let Some((nr, nw)) = next_pipe {
             posix::close(nw);
             prev_read_fd = Some(nr);
-        } else {
-            prev_read_fd = None;
         }
+        if pid < 0 {
+            break;
+        }
+        child_pids.push(pid as u32);
+    }
+    if child_pids.len() != stages.len() {
+        if let Some(fd) = prev_read_fd {
+            posix::close(fd);
+        }
+        for pid in child_pids {
+            let _ = posix::kill(pid, SIGKILL);
+            let _ = posix::waitpid(pid as i32, 0);
+        }
+        pprintln!("sh: cannot start pipeline");
+        return Outcome::exit(1);
     }
     if background {
         let last = child_pids.last().copied().unwrap_or(0);
-        let jid = jobs.add_job(child_pids, cmd_text, JobState::Running);
+        let jid = jobs.add_job(child_pids, text, JobState::Running);
         pprintln!("[{jid}] {last}");
-        false
+        Outcome::exit(0)
     } else {
-        wait_foreground_job(&child_pids, &cmd_text, None, jobs)
+        wait_foreground_job(&child_pids, &text, None, jobs)
     }
 }
 
@@ -526,21 +502,30 @@ fn execute_line(
     history: &mut CommandHistory,
     jobs: &mut JobTable,
     saver_idle_sec: &mut u64,
-) -> bool {
+) -> Outcome {
+    let mut result = Outcome::exit(0);
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
+        return result;
     }
-    let tokens = tokenize_shell_line(trimmed);
-    for (segment, background) in split_command_segments(&tokens) {
-        if segment.is_empty() {
-            continue;
+    let pipelines = match parse_shell_line(trimmed) {
+        Ok(pipelines) => pipelines,
+        Err(reason) => {
+            pprintln!("sh: syntax error: {reason}");
+            return Outcome { code: 2, stop: true };
         }
-        if run_pipeline(&segment, background, history, jobs, saver_idle_sec) {
-            return true;
+    };
+    // Equal precedence, evaluated left-to-right. Skipping a command leaves
+    // the status of the last pipeline actually executed intact.
+    for pipeline in pipelines {
+        if pipeline.run_if.accepts(result.code) {
+            result = run_pipeline(pipeline, history, jobs, saver_idle_sec);
+            if result.stop {
+                break;
+            }
         }
     }
-    false
+    result
 }
 
 fn run_idle_screensaver() {
@@ -552,22 +537,6 @@ fn run_idle_screensaver() {
         let _ = posix::waitpid(pid, 0);
     }
 }
-
-const SHELL_BUILTINS: &[&str] = &[
-    "bg",
-    "cd",
-    "clear",
-    "exit",
-    "fg",
-    "help",
-    "history",
-    "jobs",
-    "pwd",
-    "screensaver",
-    "sync",
-    "umask",
-    "wait",
-];
 
 fn list_dir_names(dir: &str) -> Vec<(String, u8)> {
     let mut names = Vec::new();
@@ -765,9 +734,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut history = CommandHistory::new(HISTORY_MAX_ENTRIES);
     let mut jobs = JobTable::new();
     let mut saver_idle_sec = DEFAULT_SAVER_IDLE_SEC;
-    if !needs_login && args.len() >= 3 && args[1] == "-c" {
-        execute_line(&args[2], &mut history, &mut jobs, &mut saver_idle_sec);
-        posix::exit(0);
+    if !needs_login && args.get(1).is_some_and(|arg| arg == "-c") {
+        let Some(line) = args.get(2) else { posix::exit(2) };
+        let result = execute_line(line, &mut history, &mut jobs, &mut saver_idle_sec);
+        posix::exit(result.code);
+    }
+    if !needs_login {
+        if let Some(path) = args.get(1).filter(|arg| !arg.starts_with('-')) {
+            let Ok(script) = posix::read_file_to_string(path) else {
+                pprintln!("sh: cannot read '{path}'");
+                posix::exit(1);
+            };
+            let mut result = Outcome::exit(0);
+            for line in script.lines().map(str::trim) {
+                if !line.is_empty() && !line.starts_with('#') {
+                    result = execute_line(line, &mut history, &mut jobs, &mut saver_idle_sec);
+                    if result.stop {
+                        break;
+                    }
+                }
+            }
+            posix::exit(result.code);
+        }
     }
     let is_tty1 = args.iter().any(|a| a == "--tty1");
     let force_pty = args.iter().any(|a| a == "--pty");
@@ -789,7 +777,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     pprintln!("+ {trimmed}");
-                    if execute_line(trimmed, &mut history, &mut jobs, &mut saver_idle_sec) {
+                    if execute_line(trimmed, &mut history, &mut jobs, &mut saver_idle_sec).stop {
                         break;
                     }
                 }

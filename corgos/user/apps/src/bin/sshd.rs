@@ -29,6 +29,7 @@ use corgos_abi::posix::{
     SOCK_STREAM,
 };
 use corgos_elf_posix::auth::{find_user_by_name, parse_passwd, PasswdEntry};
+use corgos_elf_posix::job_control::{shell_status, SHELL_BUILTINS};
 use corgos_net::pki::{format_openssh_p256_pubkey, is_private_key_mode_safe};
 use corgos_net::ssh::{
     parse_openssh_authorized_p256_line, SshEvent, SshServerConfig, SshServerSession, SshUserAccount,
@@ -169,12 +170,13 @@ fn spawn_remote_cmd(
                         posix::execve("/bin/scp", &argv);
                     }
                 }
-                let first = trimmed.split_whitespace().next().unwrap_or("");
-                let native_bin = alloc::format!("/bin/{first}");
-                let is_native = !first.is_empty()
-                    && !first.contains('/')
-                    && !first.starts_with('.')
-                    && posix::stat(&native_bin).is_ok();
+                // Keep native builtins and adjacent list operators on the same
+                // shell as the interactive console, even when Linux is installed.
+                let first = trimmed.split([' ', '\t', '\n', '|', ';', '&', '>', '<']).next().unwrap_or("");
+                let name = first.strip_prefix("/bin/").unwrap_or(first);
+                let is_native = SHELL_BUILTINS.contains(&first)
+                    || (!name.is_empty() && !name.contains('/') && !name.starts_with('.')
+                        && posix::stat(&alloc::format!("/bin/{name}")).is_ok());
                 if !is_native && user.uid == 0 && posix::stat("/linux/bin/sh").is_ok() {
                     posix::execve("/linux/bin/sh", &["/bin/sh", "-c", c]);
                 }
@@ -543,8 +545,8 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                             }
                             posix::close(out_r);
                             let exit_code = match posix::waitpid(pid as i32, 0) {
-                                Ok((_, st)) => ((st >> 8) & 0xFF) as u32,
-                                Err(_) => 0,
+                                Ok((_, st)) => shell_status(st) as u32,
+                                Err(_) => 1,
                             };
                             child = None;
                             sess.send_exit_and_close(exit_code);

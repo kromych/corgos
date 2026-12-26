@@ -53,6 +53,20 @@ def exercise(proc: subprocess.Popen, cpus: int) -> None:
     for cpu in range(cpus):
         assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
     print("Login and per-CPU snapshots passed")
+    def check_list(command: bytes, wanted: bytes) -> None:
+        send(command + b"\n")
+        lines = expect(root).splitlines()
+        assert wanted in lines and b"WRONG" not in lines, lines[-8:]
+
+    check_list(b"false&&echo WRONG||echo OK", b"OK")
+    check_list(b"true || echo WRONG && echo '&&' '||' '&'", b"&& || &")
+    check_list(b"sh -c 'exit 7' && echo WRONG || echo EXIT", b"EXIT")
+    check_list(b"true | false && echo WRONG || echo PIPE", b"PIPE")
+    check_list(b"cd /no-such-dir && echo WRONG || echo CD", b"CD")
+    check_list(b"sh -c 'echo WRONG; true &&' || echo SYNTAX", b"SYNTAX")
+    check_list(b"echo 'false && echo WRONG' > /tmp/job.sh; sh /tmp/job.sh || echo SCRIPT", b"SCRIPT")
+    check_list(b"echo READY > /tmp/ok & wait; cat /tmp/ok", b"READY")
+    print("Shell conditionals, exit status, quoting and background jobs passed")
     send(b"nano /tmp/test.py\n")
     expect(rb"\^O Write Out")
     send(b"print(123)\x13")

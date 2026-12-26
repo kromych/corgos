@@ -151,10 +151,6 @@ pub fn extract_completion_context(line: &str, cursor: usize) -> CompletionContex
 
 /// Quote a completed filename using the shell's single/double quote concatenation rules.
 pub fn quote_completion(word: &str) -> String {
-    // The parser recognizes standalone operator tokens even after stripping quotes.
-    if matches!(word, "|" | ">" | ">>" | "<" | ";" | "&") {
-        return format!("'./{word}'");
-    }
     if word.contains([' ', '\t', '\'', '"', ';', '|', '&', '<', '>']) {
         format!("'{}'", word.replace('\'', "'\"'\"'"))
     } else {
@@ -776,7 +772,7 @@ mod tests {
 
     #[test]
     fn completion_respects_quoted_paths_and_suffixes() {
-        use crate::job_control::tokenize_shell_line;
+        use crate::job_control::parse_shell_line;
         let line = "cat '/tmp/a b.txt' next";
         let ctx = extract_completion_context(line, line.find(".txt").unwrap());
         assert_eq!(ctx.token, "/tmp/a b");
@@ -784,10 +780,10 @@ mod tests {
         assert!(!ctx.is_command_pos);
         for word in ["a b.txt", "it's mine", "café|a", "a\";b", "plain"] {
             let cmd = format!("cat {}", quote_completion(word));
-            assert_eq!(tokenize_shell_line(&cmd), ["cat", word]);
+            assert_eq!(parse_shell_line(&cmd).unwrap()[0].stages[0].argv, ["cat", word]);
             assert_eq!(extract_completion_context(&cmd, cmd.len()).token, word);
         }
-        assert_eq!(tokenize_shell_line(&quote_completion(";")), ["./;"]);
+        assert_eq!(parse_shell_line(&quote_completion(";")).unwrap()[0].stages[0].argv, [";"]);
     }
 
     #[test]
