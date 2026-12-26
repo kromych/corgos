@@ -282,6 +282,52 @@ impl Default for PosixDirent {
     }
 }
 
+pub const MAX_CORE_FILES: usize = 32;
+const MAX_CORE_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CORE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bound the work and storage used by automatic ELF core dumps. Charge all
+/// regular files in the private directory, including dumps from earlier boots.
+/// A short listing or a truncated name cannot establish a safe byte budget.
+pub fn core_dump_budget(
+    entries: &[PosixDirent],
+    mut lstat: impl FnMut(&str) -> Result<PosixStat, i32>,
+) -> Result<usize, i32> {
+    if entries.len() < 2 {
+        return Err(-EIO);
+    }
+    if entries.len() >= MAX_CORE_FILES + 2 {
+        return Err(-EDQUOT);
+    }
+    let mut left = MAX_CORE_DIRECTORY_BYTES;
+    for (i, entry) in entries.iter().enumerate() {
+        let len = entry.d_namlen as usize;
+        if len == 0 || len >= entry.d_name.len() - 1 {
+            return Err(-EIO);
+        }
+        let name = core::str::from_utf8(&entry.d_name[..len]).map_err(|_| -EIO)?;
+        if i < 2 {
+            if name != [".", ".."][i] {
+                return Err(-EIO);
+            }
+            continue;
+        }
+        if matches!(name, "." | "..") || name.contains(['/', '\0']) {
+            return Err(-EIO);
+        }
+        let st = lstat(name)?;
+        if st.st_ino != entry.d_ino || st.st_mode & S_IFMT != S_IFREG {
+            return Err(-EIO);
+        }
+        let bytes = usize::try_from(st.st_size).map_err(|_| -EIO)?;
+        left = left.checked_sub(bytes).ok_or(-EDQUOT)?;
+    }
+    if left < crate::vm::PAGE_SIZE {
+        return Err(-EDQUOT);
+    }
+    Ok(left.min(MAX_CORE_BYTES))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlkBatchRun {
@@ -404,6 +450,8 @@ pub enum PosixOp {
     RootBootBlock = 86,
     /// Acknowledge the archived boot-block record by sequence and CRC through vfsd's cache.
     ConsumeRootCrash = 87,
+    /// Exchange a fixed-size previous-boot record on the mounted CorgOS root.
+    BootSnapshot = 88,
     NetInfo = 90,
     NetPing = 91,
     DnsResolve = 92,
@@ -434,6 +482,45 @@ pub enum PosixOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dirent(name: &str) -> PosixDirent {
+        let mut entry = PosixDirent {
+            d_namlen: name.len() as u8,
+            d_ino: 11,
+            ..Default::default()
+        };
+        entry.d_name[..name.len()].copy_from_slice(name.as_bytes());
+        entry
+    }
+
+    #[test]
+    fn core_dump_budget_bounds_bytes_and_files_across_boots() {
+        let entries = [dirent("."), dirent(".."), dirent("core.sh.8")];
+        let mut st = PosixStat {
+            st_mode: S_IFREG | 0o600,
+            st_ino: 11,
+            ..Default::default()
+        };
+        assert_eq!(core_dump_budget(&entries, |_| Ok(st)), Ok(MAX_CORE_BYTES));
+        st.st_size = (MAX_CORE_DIRECTORY_BYTES - crate::vm::PAGE_SIZE) as i64;
+        assert_eq!(core_dump_budget(&entries, |_| Ok(st)), Ok(crate::vm::PAGE_SIZE));
+        st.st_size += 1;
+        assert_eq!(core_dump_budget(&entries, |_| Ok(st)), Err(-EDQUOT));
+        let full = [PosixDirent::default(); MAX_CORE_FILES + 2];
+        assert_eq!(core_dump_budget(&full, |_| unreachable!()), Err(-EDQUOT));
+    }
+
+    #[test]
+    fn core_dump_budget_requires_a_complete_listing_and_regular_files() {
+        let entries = [dirent("."), dirent(".."), dirent("core.sh.8")];
+        assert_eq!(core_dump_budget(&entries[..1], |_| unreachable!()), Err(-EIO));
+        assert_eq!(core_dump_budget(&entries, |_| Err(-EACCES)), Err(-EACCES));
+        let symlink = PosixStat { st_mode: S_IFLNK, st_ino: 11, ..Default::default() };
+        assert_eq!(core_dump_budget(&entries, |_| Ok(symlink)), Err(-EIO));
+        let mut bad = entries;
+        bad[2].d_namlen = 63;
+        assert_eq!(core_dump_budget(&bad, |_| unreachable!()), Err(-EIO));
+    }
 
     #[test]
     fn parse_signal_numeric_and_named() {

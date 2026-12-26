@@ -13,6 +13,9 @@ mod loom_concurrency;
 
 // Exercise production kernel code in the hosted test harness.
 #[cfg(test)]
+#[path = "../../corgos/kernel/start/src/debug_limit.rs"]
+mod debug_limit;
+#[cfg(test)]
 #[path = "../../corgos/kernel/start/src/ipc_refs.rs"]
 mod ipc_refs;
 #[cfg(test)]
@@ -20,3 +23,9 @@ mod ipc_refs;
 mod cap;
 #[cfg(test)]
 mod ipc_tests;
+
+#[cfg(test)]
+extern crate alloc;
+#[cfg(test)]
+#[path = "../../corgos/user/servers/src/tmpfs.rs"]
+mod tmpfs;

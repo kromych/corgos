@@ -100,6 +100,17 @@ impl NicSlot {
         self.link_up && !matches!(self.transport, NicTransport::LoopOnly)
     }
 
+    /// RX packets, TX packets, RX bytes, TX bytes, including forwarded frames.
+    fn traffic(&self) -> [u64; 4] {
+        let dev = &self.stack.dev;
+        [
+            dev.rx_packets.saturating_add(self.fwd_rx_pkts),
+            dev.tx_packets.saturating_add(self.fwd_tx_pkts),
+            dev.rx_bytes.saturating_add(self.fwd_rx_bytes),
+            dev.tx_bytes.saturating_add(self.fwd_bytes),
+        ]
+    }
+
     #[inline]
     fn tx_raw_slice_no_kick(&mut self, frame: &[u8]) -> bool {
         if !self.link_up {
@@ -539,6 +550,7 @@ impl NetServer {
                     } else {
                         "dhcp-wait"
                     };
+                    let [rx_packets, tx_packets, rx_bytes, tx_bytes] = nic.traffic();
                     text.push_str(&format!(
                         "IFACE {} UP {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}.{}.{}.{}/{} {}.{}.{}.{} {}.{}.{}.{} {} {} {} {} {} {}\n",
                         nic.name,
@@ -547,11 +559,11 @@ impl NetServer {
                         gw[0], gw[1], gw[2], gw[3],
                         dns[0], dns[1], dns[2], dns[3],
                         cfg_mode,
-                        nic.stack.dev.rx_packets + nic.fwd_rx_pkts,
-                        nic.stack.dev.tx_packets + nic.fwd_tx_pkts,
+                        rx_packets,
+                        tx_packets,
                         nic.stack.icmp_replies,
-                        nic.stack.dev.rx_bytes + nic.fwd_rx_bytes,
-                        nic.stack.dev.tx_bytes + nic.fwd_bytes,
+                        rx_bytes,
+                        tx_bytes,
                     ));
                 } else if let NicTransport::Shm(port) = &nic.transport {
                     if let Some(um) = port.ring.read_mac() {
@@ -1078,6 +1090,18 @@ impl NetServer {
                 }
                 match self.handle_net_ctl(&cmd_str, now) {
                     Ok(out) => {
+                        // Return final traffic after draining TX, including NICs that lost
+                        // carrier. Word 5 distinguishes valid zero totals from no sample.
+                        if cmd_str == "shutdown" {
+                            for nic in &self.nics {
+                                if !matches!(nic.transport, NicTransport::LoopOnly) {
+                                    for (total, n) in reply.words[1..5].iter_mut().zip(nic.traffic()) {
+                                        *total = total.saturating_add(n);
+                                    }
+                                }
+                            }
+                            reply.words[5] = 1;
+                        }
                         let bytes = out.as_bytes();
                         let copy_len = bytes.len().min(NET_SHM_MAX);
                         if shm != 0 && copy_len > 0 {

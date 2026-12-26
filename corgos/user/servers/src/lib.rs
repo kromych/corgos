@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod boot_stats;
 pub mod coredump_mgr;
 pub mod ext2;
 pub mod input_ring;

@@ -15,13 +15,18 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_SELF_ASPACE};
-use corgos_abi::crash::{CrashKind, CrashRecord, DiskCrashRecord, DISK_CRASH_BYTES};
+use corgos_abi::crash::{
+    crash_log_action, valid_crash_log, CrashKind, CrashLogAction, CrashRecord, DiskCrashRecord,
+    CRASH_STORE_BYTES, DISK_CRASH_BYTES,
+};
 use corgos_abi::daemon::{
     DaemonId, DaemonSpec, DaemonState, DaemonSupervisor, SupervisorAction, MAX_DAEMONS,
 };
 use corgos_abi::elf64::{Elf64, EM_AARCH64, EM_X86_64, PT_LOAD};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{PosixOp, PosixStat, O_CREAT, O_RDWR};
+use corgos_abi::posix::{
+    PosixOp, PosixStat, EACCES, EIO, ENOENT, O_CREAT, O_EXCL, O_RDWR, S_IFDIR, S_IFMT, S_IFREG,
+};
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{
     align_down, align_up, VmPerms, PAGE_SIZE, USER_STACK_BOTTOM, USER_STACK_PAGES, USER_STACK_TOP,
@@ -32,6 +37,8 @@ use crate::{ServerBootConfig, SERVER_CFG_VA, SLOT_READY_NOTIF};
 
 pub const LIVE_RAMDISK_VA: u64 = 0x0000_0004_0000_0000;
 const CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log";
+const OLD_CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log.1";
+const LOG_BATCH: usize = 4;
 
 pub struct DaemonRuntime {
     pub id: DaemonId,
@@ -61,6 +68,7 @@ pub struct SupervisorRuntime<'a> {
     pub last_crash_report: Vec<u8>,
     pending_crash_logs: VecDeque<Vec<u8>>,
     pub boot_recovery_done: bool,
+    previous_boot: Option<String>,
     vfs_setup_pending: bool,
     crash_lba: Option<u64>,
     pending_launches: [bool; 3],
@@ -102,6 +110,7 @@ impl<'a> SupervisorRuntime<'a> {
             last_crash_report: Vec::new(),
             pending_crash_logs: VecDeque::new(),
             boot_recovery_done: false,
+            previous_boot: None,
             vfs_setup_pending: false,
             crash_lba: None,
             pending_launches: [!test_mode, !test_mode && serial1_present, !test_mode],
@@ -244,77 +253,113 @@ impl<'a> SupervisorRuntime<'a> {
         let Some(root) = vfs.call(&req) else { return };
         let persistent = self.live_ramdisk.is_none() && root.words[1] == 1;
         self.crash_lba = (persistent && root.words[0] as i64 >= 0).then_some(root.words[0]);
-        ensure_var_log(vfs);
+        // A VFS restart is not a reboot. Exchange the record only once, then
+        // republish the original summary without consuming a newer checkpoint.
+        if persistent {
+            let summary = self.previous_boot.get_or_insert_with(|| {
+                let summary = match exchange_boot_stats(vfs) {
+                    Ok(Some(previous)) => format!("{previous}"),
+                    Ok(None) => String::from("[previous] no saved shutdown record on this root\n"),
+                    Err(e) => format!("[previous] disk record unavailable (err={e})\n"),
+                };
+                for line in summary.lines() {
+                    uprintln!("{line}");
+                }
+                summary
+            });
+            publish_proc(vfs, "previous_boot", summary.as_bytes());
+        }
+        let _ = ensure_var_log(vfs);
         publish_proc(vfs, "pci", self.pci_table.as_bytes());
         if !self.xhci_present {
             publish_proc(vfs, "usb", b"");
         }
         if !self.boot_recovery_done {
+            let mut buf = vec![0u8; CRASH_STORE_BYTES];
+            let Ok(klen) = sys::crash_read_prev(self.ctrl_cap, &mut buf) else { return };
             self.boot_recovery_done = true;
-            let mut buf = vec![0u8; 12288];
-            let klen = sys::crash_read_prev(self.ctrl_cap, &mut buf).unwrap_or(0);
             if klen > 0 {
                 let report = buf[..klen].to_vec();
                 uprintln!(
                     "[init] Recovered durable kernel/boot crash event ({klen} bytes); archiving to {CRASH_LOG_PATH}"
                 );
                 // A RAM-backed log may be displayed but cannot acknowledge durable recovery.
-                self.boot_recovery_done = append_vfs_crash_log(vfs, &report)
+                self.boot_recovery_done = append_vfs_crash_log(vfs, &report).is_ok()
                     && persistent && sys::crash_consume_prev(self.ctrl_cap).is_ok();
                 self.recovered_prev_kernel_crash = report.clone();
                 self.last_crash_report = report;
             }
-            if let Some(disk) = self.crash_lba.and_then(|lba| read_raw_disk_crash(self.block(), lba)) {
-                let disk_rec = disk.to_crash();
-                let mut rbuf = vec![0u8; 4096];
-                let n = disk_rec.format_report(&mut rbuf);
-                if n > 0 {
-                    uprintln!(
-                        "[init] Recovered raw disk boot-block crash event (seq={}, daemon={}); archiving to {CRASH_LOG_PATH}",
-                        disk_rec.seq,
-                        disk_rec.daemon_name_str()
-                    );
-                    let mut ack = IpcMsg { tag: PosixOp::ConsumeRootCrash as u64, ..IpcMsg::default() };
-                    ack.words[1] = disk.seq;
-                    ack.words[2] = u64::from(disk.crc32);
-                    self.boot_recovery_done &= append_vfs_crash_log(vfs, &rbuf[..n])
-                        && vfs.call(&ack).is_some_and(|r| r.words[0] == 0);
-                    self.last_crash_report = rbuf[..n].to_vec();
-                }
+            // Keep any unacknowledged record at EOF so its retry can deduplicate it.
+            if let Some(lba) = self.crash_lba.filter(|_| self.boot_recovery_done) {
+                self.boot_recovery_done = self.recover_disk_crash(vfs, lba);
             }
         }
         self.boot_recovery_done &= self.vfs().ep != 0;
         self.vfs_setup_pending = persistent && !self.boot_recovery_done;
     }
 
+    fn recover_disk_crash(&mut self, vfs: WatchedEndpoint, lba: u64) -> bool {
+        let Some(frame) = IpcFrame::new(1) else { return false };
+        if !crash_block_io(self.block(), lba, PosixOp::BlkRead, frame.cap) {
+            return false;
+        }
+        let mut raw = [0; DISK_CRASH_BYTES];
+        frame.read(&mut raw);
+        drop(frame);
+        let Some(disk) = DiskCrashRecord::decode(&raw).filter(|d| d.consumed == 0) else {
+            return true;
+        };
+        let rec = disk.to_crash();
+        let mut report = vec![0; 4096];
+        let n = rec.format_report(&mut report);
+        report.truncate(n);
+        uprintln!(
+            "[init] Recovered raw disk boot-block crash event (seq={}, daemon={}); archiving to {CRASH_LOG_PATH}",
+            rec.seq,
+            rec.daemon_name_str()
+        );
+        self.last_crash_report = report;
+        let mut ack = IpcMsg { tag: PosixOp::ConsumeRootCrash as u64, ..IpcMsg::default() };
+        ack.words[1] = disk.seq;
+        ack.words[2] = u64::from(disk.crc32);
+        append_vfs_crash_log(vfs, &self.last_crash_report).is_ok()
+            && vfs.call(&ack).is_some_and(|r| r.words[0] == 0)
+    }
+
     fn vfs_work_pending(&self) -> bool {
         self.vfs_setup_pending || !self.pending_crash_logs.is_empty()
     }
 
-    fn retry_vfs_work(&mut self) {
+    /// Yield to daemon events after one batch. Request an early wakeup only
+    /// if progress was made and more entries are queued.
+    fn retry_vfs_work(&mut self) -> bool {
         // A provider of a still-running VFS may have just restarted.
         if !self.vfs_work_pending() {
-            return;
+            return false;
         }
         let vfs = self.vfs();
         if vfs.ep == 0 {
-            return;
+            return false;
         }
         if self.vfs_setup_pending {
             self.on_vfs_ready(vfs);
         }
         // Preserve order and stop on the first failed barrier.
-        while let Some(entry) = self.pending_crash_logs.front() {
-            if !append_vfs_crash_log(vfs, entry) {
+        let mut archived = 0;
+        while archived < LOG_BATCH && !self.vfs_setup_pending {
+            let Some(entry) = self.pending_crash_logs.front() else { break };
+            if append_vfs_crash_log(vfs, entry).is_err() {
                 break;
             }
             self.pending_crash_logs.pop_front();
+            archived += 1;
         }
         if !self.last_crash_report.is_empty() {
             publish_proc(vfs, "last_crash", &self.last_crash_report);
         } else {
             publish_proc(vfs, "last_crash", b"none\n");
         }
+        archived == LOG_BATCH && !self.pending_crash_logs.is_empty()
     }
 
     fn publish_daemon_table(&self) {
@@ -370,9 +415,6 @@ impl<'a> SupervisorRuntime<'a> {
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
             uprintln!("[init] Daemon {name} signaled ready");
             self.vfs_setup_pending |= id == DaemonId::Vfs;
-            self.retry_vfs_work();
-            self.publish_daemon_table();
-            self.start_ready_daemons();
         }
     }
 
@@ -437,8 +479,6 @@ impl<'a> SupervisorRuntime<'a> {
                         self.pending_crash_logs.pop_front();
                     }
                     self.pending_crash_logs.push_back(line.into_bytes());
-                    self.retry_vfs_work();
-                    self.publish_daemon_table();
 
                     let _ = sys::crash_record(
                         self.ctrl_cap,
@@ -497,8 +537,9 @@ impl<'a> SupervisorRuntime<'a> {
         }
     }
 
-    /// Process one event-wait cycle across readiness and daemon-exit notifications.
-    pub fn step_once(&mut self, timeout_ns: u64) {
+    /// Process one event-wait cycle. Return true when an archive batch filled
+    /// and there are more pending records.
+    pub fn step_once(&mut self, timeout_ns: u64) -> bool {
         let mut wait_items = [
             EventWaitItem {
                 cap: self.watch_notif,
@@ -513,18 +554,27 @@ impl<'a> SupervisorRuntime<'a> {
                 triggered_badge: 0,
             },
         ];
-        if sys::event_wait(&mut wait_items, timeout_ns).is_err() {
-            return;
+        let notified = sys::event_wait(&mut wait_items, timeout_ns).is_ok();
+        if notified {
+            if wait_items[0].triggered_badge != 0 {
+                self.handle_exit_bits(wait_items[0].triggered_badge);
+            }
+            if wait_items[1].triggered_badge != 0 {
+                self.handle_ready_bits(wait_items[1].triggered_badge);
+            }
         }
-        if wait_items[0].triggered_badge != 0 {
-            self.handle_exit_bits(wait_items[0].triggered_badge);
+        // Publish boot state before starting newly unblocked dependents.
+        // Failed daemons were already restarted by handle_exit_bits.
+        let backlog = self.retry_vfs_work();
+        if notified {
+            self.publish_daemon_table();
+            self.start_ready_daemons();
         }
-        if wait_items[1].triggered_badge != 0 {
-            self.handle_ready_bits(wait_items[1].triggered_badge);
-        }
+        backlog
     }
 
     pub fn run_forever(&mut self) -> ! {
+        let mut retry_ns = 5_000_000_000;
         loop {
             // Keep processing exit and ready events between retries. Allocation
             // failures may have no corresponding event, so also arm a retry.
@@ -538,12 +588,9 @@ impl<'a> SupervisorRuntime<'a> {
             // A failed allocation or storage barrier may recover without
             // another daemon-ready event. Sleep between attempts.
             if timeout_ns == 0 && self.vfs_work_pending() && self.sup.all_ready() {
-                timeout_ns = 5_000_000_000;
+                timeout_ns = retry_ns;
             }
-            self.step_once(timeout_ns);
-            if timeout_ns != 0 && self.sup.all_ready() {
-                self.retry_vfs_work();
-            }
+            retry_ns = if self.step_once(timeout_ns) { 10_000_000 } else { 5_000_000_000 };
         }
     }
 
@@ -611,6 +658,7 @@ impl<'a> SupervisorRuntime<'a> {
 
         // Boot #1 path: write persistent payload (without explicit Sync), kill daemons one by one,
         // verify automatic recovery + zero data loss, then trigger deliberate kernel panic reboot.
+        verify_crash_log_rotation(self.vfs());
         uprintln!("[RESILIENCE-TEST] Boot #1: writing 16 KiB test payload to {TEST_PATH} (write-through durability)");
         vfs_write_new_file(self.vfs(), TEST_PATH, &expected_payload)
             .expect("[RESILIENCE-TEST] FAIL: write test payload");
@@ -869,58 +917,143 @@ fn vfs_path_call(vfs_ep: WatchedEndpoint, op: PosixOp, path: &str, w1: u64, w2: 
     vfs_ep.call(&req)
 }
 
+fn exchange_boot_stats(vfs: WatchedEndpoint) -> Result<Option<corgos_abi::previous::BootStats>, i32> {
+    use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
+    let frame = IpcFrame::new(1).ok_or(-EIO)?;
+    let now = BootStats {
+        uptime_ms: sys::clock_ns() / 1_000_000,
+        unix_secs: sys::clock_realtime_ns() / 1_000_000_000,
+        ..BootStats::default()
+    };
+    frame.write(&now.encode());
+    let reply = vfs_path_call(vfs, PosixOp::BootSnapshot, "/", BOOT_STATS_BYTES as u64, 1, frame.cap)
+        .ok_or(-EIO)?;
+    if reply.words[0] != 0 {
+        return Err(reply.words[0] as i32);
+    }
+    if reply.words[1] == 0 {
+        return Ok(None);
+    }
+    let mut raw = [0; BOOT_STATS_BYTES];
+    frame.read(&mut raw);
+    BootStats::decode(&raw).map(Some).ok_or(-EIO)
+}
+
 fn vfs_sync(vfs_ep: WatchedEndpoint) -> bool {
     vfs_path_call(vfs_ep, PosixOp::Sync, "/", 0, 0, 0).is_some_and(|r| (r.words[0] as i64) >= 0)
 }
 
-fn ensure_var_log(vfs_ep: WatchedEndpoint) {
-    let _ = vfs_path_call(vfs_ep, PosixOp::Mkdir, "/var", 0o755, 0, 0);
-    let _ = vfs_path_call(vfs_ep, PosixOp::Mkdir, "/var/log", 0o755, 0, 0);
+fn vfs_status(reply: Option<IpcMsg>) -> Result<(), i32> {
+    match reply.ok_or(-EIO)?.words[0] as i32 {
+        0 => Ok(()),
+        code => Err(code),
+    }
 }
 
-fn append_vfs_crash_log(vfs_ep: WatchedEndpoint, data: &[u8]) -> bool {
-    if data.is_empty() {
-        return true;
-    }
-    if vfs_ep.ep == 0 {
-        return false;
-    }
-    ensure_var_log(vfs_ep);
-    let Some(open_rep) = vfs_path_call(
-        vfs_ep,
-        PosixOp::Open,
-        CRASH_LOG_PATH,
-        (O_CREAT | O_RDWR) as u64,
-        0o644,
-        0,
-    ) else {
-        return false;
-    };
-    if (open_rep.words[0] as i64) < 0 {
-        return false;
-    }
+fn vfs_lstat(vfs: WatchedEndpoint, path: &str) -> Result<PosixStat, i32> {
+    let stat = IpcFrame::new(1).ok_or(-EIO)?;
+    vfs_status(vfs_path_call(vfs, PosixOp::Lstat, path, 0, 0, stat.cap))?;
+    // SAFETY: successful Lstat populated this owned readable page with a PosixStat.
+    Ok(unsafe { core::ptr::read_unaligned(stat.va as *const PosixStat) })
+}
 
-    let Some(stat) = IpcFrame::new(1) else { return false };
-    let Some(reply) = vfs_path_call(vfs_ep, PosixOp::Stat, CRASH_LOG_PATH, 0, 0, stat.cap) else {
-        return false;
-    };
-    if (reply.words[0] as i64) < 0 {
-        return false;
+fn ensure_var_log(vfs: WatchedEndpoint) -> Result<(), i32> {
+    // Check every path component before looking up a child. The archive must
+    // stay on the original ext2 root (st_dev 1), under root-owned directories.
+    for path in ["/", "/var", "/var/log"] {
+        let stat = match vfs_lstat(vfs, path) {
+            Err(e) if e == -ENOENT && path != "/" => {
+                vfs_status(vfs_path_call(vfs, PosixOp::Mkdir, path, 0o755, 0, 0))?;
+                vfs_lstat(vfs, path)?
+            }
+            result => result?,
+        };
+        if stat.st_dev != 1 || stat.st_uid != 0 || stat.st_mode & (S_IFMT | 0o022) != S_IFDIR {
+            return Err(-EACCES);
+        }
     }
-    // SAFETY: successful Stat populated this owned readable page with a PosixStat.
-    let st = unsafe { core::ptr::read_unaligned(stat.va as *const PosixStat) };
-    let Ok(offset) = usize::try_from(st.st_size) else { return false };
-    // A lost reply or failed barrier may leave the entire record in cache.
-    // Retry the barrier without growing the log on every failed attempt.
-    let present = if let Some(start) = offset.checked_sub(data.len()) {
-        let Some(tail) = vfs_read_at(vfs_ep, CRASH_LOG_PATH, start, data.len()) else { return false };
-        tail == data
-    } else {
-        false
+    Ok(())
+}
+
+fn log_size(vfs: WatchedEndpoint, path: &str) -> Result<Option<usize>, i32> {
+    let stat = match vfs_lstat(vfs, path) {
+        Err(e) if e == -ENOENT => return Ok(None),
+        result => result?,
     };
-    (present || vfs_write_at(vfs_ep, CRASH_LOG_PATH, offset, data))
-        && vfs_path_call(vfs_ep, PosixOp::Fsync, CRASH_LOG_PATH, 0, 0, 0)
-            .is_some_and(|r| r.words[0] == 0)
+    if stat.st_dev != 1 || stat.st_mode & S_IFMT != S_IFREG {
+        return Err(-EACCES);
+    }
+    let size = usize::try_from(stat.st_size).map_err(|_| -EIO)?;
+    let header = vfs_read_file(vfs, path, size.min(32)).ok_or(-EIO)?;
+    if !valid_crash_log(&stat, &header, path == OLD_CRASH_LOG_PATH) {
+        return Err(-EACCES);
+    }
+    if stat.st_mode & 0o777 != 0o600 {
+        vfs_status(vfs_path_call(vfs, PosixOp::Chmod, path, 0o600, 0, 0))?;
+    }
+    Ok(Some(size))
+}
+
+fn create_crash_log(vfs: WatchedEndpoint) -> Result<(), i32> {
+    let flags = O_CREAT | O_EXCL | O_RDWR;
+    vfs_status(vfs_path_call(vfs, PosixOp::Open, CRASH_LOG_PATH, flags as u64, 0o600, 0))
+}
+
+fn append_vfs_crash_log(vfs: WatchedEndpoint, data: &[u8]) -> Result<(), i32> {
+    ensure_var_log(vfs)?;
+    let mut size = log_size(vfs, CRASH_LOG_PATH)?;
+    let offset = size.unwrap_or(0);
+    let n = offset.min(data.len());
+    let tail = vfs_read_at(vfs, CRASH_LOG_PATH, offset - n, n).ok_or(-EIO)?;
+    let action = crash_log_action(offset, &tail, data).ok_or(-EIO)?;
+    if action == CrashLogAction::Rotate {
+        // Rename retains one prior generation. Refuse to replace an unrelated
+        // file or alias at the backup path. Never unlink a caller-supplied path.
+        log_size(vfs, OLD_CRASH_LOG_PATH)?;
+        let name = IpcFrame::new(1).ok_or(-EIO)?;
+        name.write(OLD_CRASH_LOG_PATH.as_bytes());
+        vfs_status(vfs_path_call(
+            vfs, PosixOp::Rename, CRASH_LOG_PATH, OLD_CRASH_LOG_PATH.len() as u64, 0, name.cap,
+        ))?;
+        size = None;
+    }
+    if size.is_none() {
+        create_crash_log(vfs)?;
+    }
+    if action != CrashLogAction::Sync && !vfs_write_at(vfs, CRASH_LOG_PATH, size.unwrap_or(0), data) {
+        return Err(-EIO);
+    }
+    vfs_status(vfs_path_call(vfs, PosixOp::Fsync, CRASH_LOG_PATH, 0, 0, 0))
+}
+
+/// Only run on a fresh resilience-test image. A sparse file exercises the
+/// rotation threshold without filling the test disk with dummy reports.
+fn verify_crash_log_rotation(vfs: WatchedEndpoint) {
+    use corgos_abi::crash::CRASH_LOG_BYTES;
+    if ensure_var_log(vfs).is_err()
+        || ![CRASH_LOG_PATH, OLD_CRASH_LOG_PATH]
+            .iter()
+            .all(|path| matches!(vfs_lstat(vfs, path), Err(e) if e == -ENOENT))
+    {
+        return;
+    }
+    let seed = b"=== CORGOS DAEMON CRASH unix=0 uptime_ms=0 daemon=test exit=1 action=restart attempt=1 ===\n";
+    let next = b"=== CORGOS CRASH EVENT seq=1 kind=boot_log unix=0 uptime_ms=1 cpu=0 arch=0 exit=0 ===\n";
+    create_crash_log(vfs).expect("exclusive crash log creation");
+    assert!(vfs_write_at(vfs, CRASH_LOG_PATH, 0, seed));
+    let tail = CRASH_LOG_BYTES - seed.len();
+    assert!(vfs_write_at(vfs, CRASH_LOG_PATH, tail, seed));
+    append_vfs_crash_log(vfs, seed).expect("retry at rotation threshold");
+    assert_eq!(log_size(vfs, CRASH_LOG_PATH), Ok(Some(CRASH_LOG_BYTES)));
+    assert_eq!(log_size(vfs, OLD_CRASH_LOG_PATH), Ok(None));
+
+    append_vfs_crash_log(vfs, next).expect("rotate full crash log");
+    append_vfs_crash_log(vfs, next).expect("retry after rotation");
+    assert_eq!(log_size(vfs, OLD_CRASH_LOG_PATH), Ok(Some(CRASH_LOG_BYTES)));
+    assert_eq!(log_size(vfs, CRASH_LOG_PATH), Ok(Some(next.len())));
+    assert_eq!(vfs_read_at(vfs, OLD_CRASH_LOG_PATH, tail, seed.len()).unwrap(), seed);
+    assert_eq!(vfs_read_file(vfs, CRASH_LOG_PATH, next.len()).unwrap(), next);
+    uprintln!("[RESILIENCE-TEST] PASS: crash log deduplication and rotation");
 }
 
 fn vfs_write_new_file(vfs_ep: WatchedEndpoint, path: &str, data: &[u8]) -> Result<(), i32> {
@@ -999,14 +1132,4 @@ fn write_raw_disk_crash(ep: WatchedEndpoint, lba: u64, rec: &DiskCrashRecord) ->
     let Some(frame) = IpcFrame::new(1) else { return false };
     frame.write(&rec.encode());
     crash_block_io(ep, lba, PosixOp::BlkWrite, frame.cap)
-}
-
-fn read_raw_disk_crash(ep: WatchedEndpoint, lba: u64) -> Option<DiskCrashRecord> {
-    let frame = IpcFrame::new(1)?;
-    if !crash_block_io(ep, lba, PosixOp::BlkRead, frame.cap) {
-        return None;
-    }
-    let mut raw = [0u8; DISK_CRASH_BYTES];
-    frame.read(&mut raw);
-    DiskCrashRecord::decode(&raw).filter(|disk| disk.consumed == 0)
 }

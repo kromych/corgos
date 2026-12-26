@@ -1540,6 +1540,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     ];
     corgos_servers::signal_daemon_ready();
 
+    let mut next_checkpoint = info.uptime_ns.saturating_add(60_000_000_000);
     loop {
         let now = sys::clock_ns();
         let timeout_ns = state.next_timer_timeout_ns(now);
@@ -1643,6 +1644,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 };
                 state.handle_linux_syscall(msg, reply_cap);
             }
+        }
+        // Piggyback on ordinary work after replying to clients. Idle systems
+        // need no extra wakeup, and missed checkpoints never cause a burst.
+        if after >= next_checkpoint && state.pending_shutdown.is_none() {
+            state.checkpoint_boot_stats();
+            next_checkpoint = sys::clock_ns().saturating_add(300_000_000_000);
         }
     }
 }

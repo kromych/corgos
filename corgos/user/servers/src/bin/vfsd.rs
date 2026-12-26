@@ -192,7 +192,10 @@ fn open_on_ext(
     uid: u32,
     gid: u32,
 ) -> Result<u64, i32> {
-    let op_res = match fs.resolve_path(path) {
+    let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let lookup = if exclusive { fs.resolve_path_nofollow(path) } else { fs.resolve_path(path) };
+    let op_res = match lookup {
+        Ok(_) if exclusive => Err(-EEXIST),
         Ok(_) => {
             if (flags & O_TRUNC) != 0 {
                 fs.truncate_file(path).map(|()| 0)
@@ -351,116 +354,9 @@ fn read_on_fat(
         .map(|n| (n, false))
 }
 
-/// Fixed-size page-chunked in-memory file for `/tmp` so sequential appends never trigger
-/// multi-megabyte `Vec` reallocations and copies.
-const TMPFS_CHUNK_SIZE: usize = 65536;
-const MAX_TMPFS_FILES: usize = 1024;
-const MAX_TMPFS_BYTES: usize = 32 * 1024 * 1024;
-
-struct TmpFile {
-    len: usize,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    chunks: Vec<alloc::boxed::Box<[u8]>>,
-}
-
-impl TmpFile {
-    fn new_with_meta(mode: u32, uid: u32, gid: u32) -> Self {
-        Self {
-            len: 0,
-            mode: S_IFREG | (mode & 0o777),
-            uid,
-            gid,
-            chunks: Vec::new(),
-        }
-    }
-
-    fn new_dir(mode: u32, uid: u32, gid: u32) -> Self {
-        Self {
-            len: 0,
-            mode: S_IFDIR | (mode & 0o7777),
-            uid,
-            gid,
-            chunks: Vec::new(),
-        }
-    }
-
-    fn is_dir(&self) -> bool {
-        (self.mode & S_IFMT) == S_IFDIR
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-        self.chunks.clear();
-    }
-
-    fn resize(&mut self, new_len: usize) {
-        if new_len < self.len {
-            let keep_chunks = new_len.div_ceil(TMPFS_CHUNK_SIZE);
-            self.chunks.truncate(keep_chunks);
-            let rem = new_len % TMPFS_CHUNK_SIZE;
-            if rem != 0 {
-                if let Some(last) = self.chunks.last_mut() {
-                    last[rem..].fill(0);
-                }
-            }
-            self.len = new_len;
-        } else if new_len > self.len {
-            let need_chunks = new_len.div_ceil(TMPFS_CHUNK_SIZE);
-            while self.chunks.len() < need_chunks {
-                self.chunks.push(alloc::vec![0u8; TMPFS_CHUNK_SIZE].into_boxed_slice());
-            }
-            self.len = new_len;
-        }
-    }
-
-    fn write_at(&mut self, offset: usize, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        let end = offset.saturating_add(data.len());
-        let need_chunks = end.div_ceil(TMPFS_CHUNK_SIZE);
-        while self.chunks.len() < need_chunks {
-            self.chunks.push(alloc::vec![0u8; TMPFS_CHUNK_SIZE].into_boxed_slice());
-        }
-        let mut cur = offset;
-        let mut src_off = 0usize;
-        while src_off < data.len() {
-            let ci = cur / TMPFS_CHUNK_SIZE;
-            let co = cur % TMPFS_CHUNK_SIZE;
-            let take = (TMPFS_CHUNK_SIZE - co).min(data.len() - src_off);
-            self.chunks[ci][co..co + take].copy_from_slice(&data[src_off..src_off + take]);
-            cur += take;
-            src_off += take;
-        }
-        if end > self.len {
-            self.len = end;
-        }
-    }
-
-    fn read_at(&self, offset: usize, dst: &mut [u8]) -> usize {
-        if offset >= self.len || dst.is_empty() {
-            return 0;
-        }
-        let total = dst.len().min(self.len - offset);
-        let mut cur = offset;
-        let mut dst_off = 0usize;
-        while dst_off < total {
-            let ci = cur / TMPFS_CHUNK_SIZE;
-            let co = cur % TMPFS_CHUNK_SIZE;
-            let take = (TMPFS_CHUNK_SIZE - co).min(total - dst_off);
-            dst[dst_off..dst_off + take].copy_from_slice(&self.chunks[ci][co..co + take]);
-            cur += take;
-            dst_off += take;
-        }
-        total
-    }
-}
+#[path = "../tmpfs.rs"]
+mod tmpfs;
+use tmpfs::{TmpFile, MAX_TMPFS_BYTES, MAX_TMPFS_FILES};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootSource {
@@ -1317,17 +1213,17 @@ impl VfsState {
             }
             "dmesg" => {
                 let mut cursor = 0u64;
-                let mut out = String::new();
+                let mut bytes = Vec::new();
                 let mut buf = [0u8; 4096];
-                while out.len() < 262_144 {
+                // Bound work by input bytes, even across invalid UTF-8 or a
+                // ring wrap in the middle of a character.
+                while bytes.len() < 262_144 {
                     match sys::console_log_read(CAP_PERF_READER, &mut cursor, &mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or(""));
-                        }
+                        Ok(n) => bytes.extend_from_slice(&buf[..n]),
                     }
                 }
-                Some(out)
+                Some(String::from_utf8_lossy(&bytes).into_owned())
             }
             "nvme" => self.query_nvme_proc(),
             "gfx" => self.query_gfx_proc(),
@@ -1612,7 +1508,7 @@ impl VfsState {
                 ..Default::default()
             })
         } else if let Some(sub) = path.strip_prefix("/proc/") {
-            let mode = if sub == "dmesg" {
+            let mode = if matches!(sub, "dmesg" | "previous_boot" | "e2fsck") {
                 S_IFREG | 0o400
             } else {
                 S_IFREG | 0o444
@@ -1818,8 +1714,11 @@ impl VfsState {
                                 core::mem::size_of::<PosixStat>(),
                             )
                         };
-                        write_shm_bytes(data_shm, bytes, self.scratch_va);
-                        reply.words[0] = 0;
+                        reply.words[0] = if write_shm_bytes(data_shm, bytes, self.scratch_va) == bytes.len() {
+                            0
+                        } else {
+                            (-EIO as i64) as u64
+                        };
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
                 }
@@ -1845,6 +1744,8 @@ impl VfsState {
                         } else {
                             Err(-ENOENT)
                         }
+                    } else if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+                        Err(-EEXIST)
                     } else if (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0
                         && self.tmpfs.get(sub).is_some_and(TmpFile::is_dir)
                     {
@@ -1852,7 +1753,7 @@ impl VfsState {
                     } else {
                         if (flags & O_TRUNC) != 0 {
                             if let Some(v) = self.tmpfs.get_mut(sub) {
-                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(v.len());
+                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(v.allocated());
                                 v.clear();
                             }
                         }
@@ -2162,7 +2063,7 @@ impl VfsState {
                 match res {
                     Ok(n) => {
                         let written = write_shm_bytes(data_shm, &self.io_buf[..n], self.scratch_va);
-                        reply.words[0] = written as u64;
+                        reply.words[0] = if written == n { written as u64 } else { (-EIO as i64) as u64 };
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
                 }
@@ -2173,7 +2074,7 @@ impl VfsState {
         Some(reply)
     }
 
-    fn handle_mount_and_dents(
+    fn handle_service_ops(
         &mut self,
         op: u64,
         path: &str,
@@ -2199,22 +2100,85 @@ impl VfsState {
                 };
                 reply.words[0] = result.err().unwrap_or(0) as u64;
             }
-            x if x == PosixOp::ProcPublish as u64 => {
-                let len = (msg.words[1] as usize).min(VFS_SHM_MAX);
-                let mut buf = alloc::vec![0u8; len];
-                let got = read_shm_bytes(data_shm, len, &mut buf, self.scratch_va);
-                buf.truncate(got);
-                let key = path.trim_start_matches("/proc/").trim_start_matches('/');
-                if !key.is_empty() {
-                    self.proc_tables.insert(String::from(key), buf);
-                    reply.words[0] = 0;
-                } else {
-                    reply.words[0] = (-EINVAL as i64) as u64;
-                }
+            x if x == PosixOp::BootSnapshot as u64 => {
+                use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
+                let mut raw = [0; BOOT_STATS_BYTES];
+                let exchange = msg.words[2] == 1;
+                let result = (|| {
+                    if !matches!(self.root, Some(RootSource::Primary(_) | RootSource::Nvme | RootSource::Usb(..))) {
+                        return Err(-ENODEV);
+                    }
+                    if path != "/" || msg.words[1] != raw.len() as u64
+                        || read_shm_bytes(data_shm, raw.len(), &mut raw, self.scratch_va) != raw.len()
+                    {
+                        return Err(-EIO);
+                    }
+                    let stats = BootStats::decode(&raw).ok_or(-EINVAL)?;
+                    let fs = self.ext2.as_mut().ok_or(-ENODEV)?;
+                    let previous = fs.save_boot_stats(&stats)?;
+                    if exchange {
+                        // Make the running marker durable before starting applications.
+                        fs.device().flush_all()?;
+                        if let Some(old) = previous {
+                            if write_shm_bytes(data_shm, &old.encode(), self.scratch_va) != raw.len() {
+                                return Err(-EIO);
+                            }
+                            reply.words[1] = 1;
+                        }
+                    }
+                    Ok(())
+                })();
+                reply.words[0] = result.err().unwrap_or(0) as u64;
             }
 
+            x if x == PosixOp::ProcPublish as u64 => {
+                let key = path.strip_prefix("/proc/").unwrap_or(path);
+                let len = msg.words[1] as usize;
+                // Leave existing snapshots intact on a failed or oversized publication.
+                // Reserve the startup audit for VFS itself.
+                let result = if key == "e2fsck" {
+                    Err(-EROFS)
+                } else if key.is_empty() || key.len() > 64 || key.contains('/') {
+                    Err(-EINVAL)
+                } else if len > 65536 || (self.proc_tables.len() >= 32 && !self.proc_tables.contains_key(key)) {
+                    Err(-ENOSPC)
+                } else {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(len).is_err() {
+                        Err(-ENOMEM)
+                    } else {
+                        buf.resize(len, 0);
+                        if read_shm_bytes(data_shm, len, &mut buf, self.scratch_va) != len {
+                            Err(-EIO)
+                        } else {
+                            self.proc_tables.insert(String::from(key), buf);
+                            Ok(())
+                        }
+                    }
+                };
+                reply.words[0] = result.err().unwrap_or(0) as u64;
+            }
+
+            _ => return None,
+        }
+        Some(reply)
+    }
+
+    fn handle_mount_and_dents(
+        &mut self,
+        op: u64,
+        path: &str,
+        msg: &IpcMsg,
+        data_shm: u32,
+    ) -> Option<IpcMsg> {
+        let mut reply = IpcMsg::default();
+        match op {
             x if x == PosixOp::Mount as u64 => {
                 let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                if target.is_empty() || target.len() as u64 != msg.words[1] {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    return Some(reply);
+                }
                 let target_clean = target.trim_end_matches('/');
                 let mut identity = MountIdentity { token: sys::clock_ns().max(1), usb: None };
                 if target_clean.is_empty()
@@ -2673,14 +2637,7 @@ impl VfsState {
             if payload.is_empty() {
                 return Ok(0);
             }
-            let cur_len = entry.len();
-            let end = offset.checked_add(payload.len()).ok_or(-ENOSPC)?;
-            let growth = end.saturating_sub(cur_len);
-            if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
-                return Err(-ENOSPC);
-            }
-            entry.write_at(offset, payload);
-            self.tmpfs_bytes = self.tmpfs_bytes.saturating_add(growth);
+            entry.write_at(offset, payload, &mut self.tmpfs_bytes)?;
             Ok(payload.len())
         } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
             let m = &mut self.fat_mounts[idx];
@@ -2723,7 +2680,7 @@ impl VfsState {
             }
         }
         let file = self.tmpfs.remove(sub).ok_or(-ENOENT)?;
-        self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(file.len());
+        self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(file.allocated());
         Ok(0)
     }
 
@@ -2812,6 +2769,10 @@ impl VfsState {
                     }
                 }
                 let got = read_shm_bytes(data_shm, len, &mut self.io_buf, self.scratch_va);
+                if got != len {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    return reply;
+                }
                 let copy = self.io_buf[..got].to_vec();
                 let res = self.write_payload(path, offset, &copy, msg.words[3]);
                 reply.words[0] = match res {
@@ -2918,7 +2879,7 @@ impl VfsState {
                 match res {
                     Ok(target) => {
                         let written = write_shm_bytes(data_shm, target.as_bytes(), self.scratch_va);
-                        reply.words[0] = written as u64;
+                        reply.words[0] = if written == target.len() { written as u64 } else { (-EIO as i64) as u64 };
                     }
                     Err(e) => reply.words[0] = (e as i64) as u64,
                 }
@@ -2926,6 +2887,10 @@ impl VfsState {
 
             x if x == PosixOp::Symlink as u64 => {
                 let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                if target.is_empty() || target.len() as u64 != msg.words[1] {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    return reply;
+                }
                 let (uid, gid) = unpack_owner(msg.words[3]);
                 let res = if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     ext_mount_meta_dirty = Some(idx);
@@ -2947,6 +2912,10 @@ impl VfsState {
 
             x if x == PosixOp::Link as u64 => {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                if new_path.is_empty() || new_path.len() as u64 != msg.words[1] {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    return reply;
+                }
                 let res = match (
                     self.find_ext_mount_sub(path),
                     self.find_ext_mount_sub(&new_path),
@@ -2972,6 +2941,10 @@ impl VfsState {
 
             x if x == PosixOp::Rename as u64 => {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
+                if new_path.is_empty() || new_path.len() as u64 != msg.words[1] {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    return reply;
+                }
                 let res: Result<u64, i32> = if path == "/tmp" || new_path == "/tmp" {
                     Err(-EBUSY)
                 } else if let (Some(old_sub), Some(new_sub)) =
@@ -3018,24 +2991,7 @@ impl VfsState {
                     match self.tmpfs.get_mut(sub) {
                         Some(v) if v.is_dir() => Err(-EISDIR),
                         Some(_) if new_size > MAX_TMPFS_BYTES as u64 => Err(-ENOSPC),
-                        Some(v) => {
-                            let target_len = new_size as usize;
-                            if target_len > v.len() {
-                                let growth = target_len - v.len();
-                                if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
-                                    Err(-ENOSPC)
-                                } else {
-                                    v.resize(target_len);
-                                    self.tmpfs_bytes = self.tmpfs_bytes.saturating_add(growth);
-                                    Ok(0)
-                                }
-                            } else {
-                                let shrunk = v.len() - target_len;
-                                v.resize(target_len);
-                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(shrunk);
-                                Ok(0)
-                            }
-                        }
+                        Some(v) => v.resize(new_size as usize, &mut self.tmpfs_bytes).map(|_| 0),
                         None => Err(-ENOENT),
                     }
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
@@ -3317,6 +3273,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         );
     }
 
+    // Take the snapshot before publishing the VFS endpoint or provisioning
+    // accounts. Keep it available even if the console ring later wraps.
+    let mut proc_tables = BTreeMap::new();
+    let audit = if let Some(fs) = ext2.as_ref() {
+        let start = sys::clock_ns();
+        let report = fs.check_root_until(Some((sys::clock_ns, start.saturating_add(3_000_000_000))));
+        let ms = sys::clock_ns().saturating_sub(start) / 1_000_000;
+        format!("{report}elapsed_ms={ms} mode=read-only\n")
+    } else {
+        String::from("status=unavailable errors=0 warnings=1\nwarning no mounted ext root\n")
+    };
+    for line in audit.lines() {
+        uprintln!("[e2fsck] {line}");
+    }
+    proc_tables.insert(String::from("e2fsck"), audit.into_bytes());
+
     let (usb_shm_cap, usb_shm_va) = {
         let (cap, _) = sys::frame_alloc(VFS_SHM_PAGES).expect("vfsd raw blk shm");
         let va = heap::reserve_va_range(VFS_SHM_MAX as u64);
@@ -3338,7 +3310,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         ntfs_mounts: Vec::new(),
         tmpfs: BTreeMap::new(),
         tmpfs_bytes: 0,
-        proc_tables: BTreeMap::new(),
+        proc_tables,
         iso_mounts: Vec::new(),
         io_buf: alloc::vec![0u8; VFS_SHM_MAX],
         scratch_va,
@@ -3410,10 +3382,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let data_shm = if msg.cap_count > 1 { msg.caps[1] } else { 0 };
             let path = read_shm_str(path_shm, msg.words[0] as usize, st.scratch_va);
 
-            let reply = st
-                .handle_stat_open_read(msg.tag, &path, &msg, data_shm)
-                .or_else(|| st.handle_mount_and_dents(msg.tag, &path, &msg, data_shm))
-                .unwrap_or_else(|| st.handle_mutate_ops(msg.tag, &path, &msg, data_shm));
+            // Mapping failure must not turn a path operation into a lookup of /.
+            let reply = if path.len() as u64 != msg.words[0] {
+                let mut error = IpcMsg::default();
+                error.words[0] = (-EIO as i64) as u64;
+                error
+            } else {
+                st.handle_stat_open_read(msg.tag, &path, &msg, data_shm)
+                    .or_else(|| st.handle_service_ops(msg.tag, &path, &msg, data_shm))
+                    .or_else(|| st.handle_mount_and_dents(msg.tag, &path, &msg, data_shm))
+                    .unwrap_or_else(|| st.handle_mutate_ops(msg.tag, &path, &msg, data_shm))
+            };
 
             if path_shm != 0 {
                 let _ = sys::cap_delete(path_shm);

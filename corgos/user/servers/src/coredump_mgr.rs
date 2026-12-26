@@ -20,8 +20,63 @@ use corgos_elf_posix::coredump::{
 };
 use libcorgo::{sys, uprintln};
 
-const MAX_CORE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CORE_REGIONS: usize = 256;
+const CORE_DIR: &str = "/var/cores";
+
+fn lstat(st: &PosixState, path: &str) -> Result<PosixStat, i32> {
+    // A missing stat payload must not reuse a previous file's metadata.
+    st.write_shm_data(&[0; core::mem::size_of::<PosixStat>()]);
+    let rc = st.vfs_call(PosixOp::Lstat, path, 0, 0)?.words[0] as i64;
+    if rc < 0 {
+        return Err(rc as i32);
+    }
+    Ok(st.read_shm_stat())
+}
+
+/// Inspect only the private core directory. A recursive DirUsage call can
+/// return a partial count on an I/O error and walk unrelated subdirectories.
+fn core_budget(st: &PosixState) -> Result<usize, i32> {
+    for (path, mode) in [("/var", 0o755), (CORE_DIR, 0o700)] {
+        let dir = match lstat(st, path) {
+            Err(e) if e == -ENOENT => {
+                let rc = st.vfs_call(PosixOp::Mkdir, path, mode, 0)?.words[0] as i64;
+                if rc < 0 {
+                    return Err(rc as i32);
+                }
+                lstat(st, path)?
+            }
+            other => other?,
+        };
+        if dir.st_uid != 0 || dir.st_mode & (S_IFMT | 0o022) != S_IFDIR {
+            return Err(-EACCES);
+        }
+        if path == CORE_DIR {
+            if dir.st_mode != S_IFDIR | 0o700 {
+                return Err(-EACCES);
+            }
+            // Bound directory scanning even when many old files have been removed.
+            if !(1..=16 * 1024).contains(&dir.st_size) {
+                return Err(-EDQUOT);
+            }
+        }
+    }
+    let count = st.vfs_call(PosixOp::GetDents, CORE_DIR, 0, 0)?.words[0] as i64;
+    if count < 0 {
+        return Err(count as i32);
+    }
+    let mut entries = [PosixDirent::default(); MAX_CORE_FILES + 2];
+    let entries = entries.get_mut(..count as usize).ok_or(-EDQUOT)?;
+    // SAFETY: The bounded array fits the page-aligned IPC_SHM_MAX mapping.
+    // Copy the returned repr(C) entries before Lstat reuses the same frame.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            st.shm_data_va as *const PosixDirent,
+            entries.as_mut_ptr(),
+            entries.len(),
+        );
+    }
+    core_dump_budget(entries, |name| lstat(st, &format!("{CORE_DIR}/{name}")))
+}
 
 fn sanitize_comm(exe_path: &str) -> String {
     let base = exe_path.rsplit('/').next().unwrap_or("proc");
@@ -75,10 +130,17 @@ pub fn write_core_dump_for_proc(
     if aspace == 0 {
         return None;
     }
+    let budget = match core_budget(st) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            uprintln!("[proc] pid={pid} core skipped, {CORE_DIR} unavailable or over quota ({e})");
+            return None;
+        }
+    };
     let snap = sys::aspace_inspect_regs(aspace).ok()?;
     let mut raw_regions = vec![VmMapRegion::default(); MAX_CORE_REGIONS];
     let n_reg = sys::aspace_inspect_regions(aspace, &mut raw_regions).ok()?;
-    let regions: Vec<CoreVmRegion> = raw_regions[..n_reg]
+    let regions: Vec<CoreVmRegion> = raw_regions.get(..n_reg)?
         .iter()
         .filter(|r| r.end > r.start)
         .map(|r| CoreVmRegion {
@@ -128,35 +190,33 @@ pub fn write_core_dump_for_proc(
         gprs: &snap.gprs[..greg_n],
     };
 
-    // Ensure `/var` and `/var/cores` (`0o700`) exist before creating the `0o600` core file.
-    let _ = st.vfs_call(PosixOp::Mkdir, "/var", 0o755, 0);
-    let _ = st.vfs_call(PosixOp::Mkdir, "/var/cores", 0o700, 0);
-    let _ = st.vfs_call(PosixOp::Chmod, "/var/cores", 0o700, 0);
-    let core_path = format!("/var/cores/core.{comm}.{pid}");
-    let open_flags = (O_CREAT | O_TRUNC | O_WRONLY) as u64;
+    // Never truncate a previous boot's dump when a PID is reused.
+    let core_path = format!("{CORE_DIR}/core.{comm}.{pid}");
+    let open_flags = (O_CREAT | O_EXCL | O_WRONLY) as u64;
     let open_rep = st.vfs_call(PosixOp::Open, &core_path, open_flags, 0o600).ok()?;
     if (open_rep.words[0] as i64) < 0 {
         return None;
     }
-    let _ = st.vfs_call(PosixOp::Chmod, &core_path, 0o600, 0);
-    let _ = st.vfs_call_owned(PosixOp::Chown, &core_path, 0, 0, 0);
-
     let mut file_off = 0u64;
     let write_res = write_elf64_coredump(
         &meta,
         &regions,
-        MAX_CORE_BYTES,
+        budget,
         |va, dst| read_guest_chunk(aspace, va, dst),
         |chunk| -> Result<(), ()> {
+            // Include the ELF header and notes even when very little quota remains.
+            if chunk.len() > budget.saturating_sub(file_off as usize) {
+                return Err(());
+            }
             let mut pos = 0usize;
             while pos < chunk.len() {
                 let take = (chunk.len() - pos).min(IPC_SHM_MAX);
                 let n = st.write_shm_data(&chunk[pos..pos + take]);
                 let rep = st
-                    .vfs_call(PosixOp::Write, &core_path, file_off, n as u64)
+                    .vfs_call_owned(PosixOp::Write, &core_path, file_off, n as u64, open_rep.words[1])
                     .map_err(|_| ())?;
                 let wrote = rep.words[0] as i64;
-                if wrote <= 0 {
+                if wrote <= 0 || wrote as usize > n {
                     return Err(());
                 }
                 file_off = file_off.saturating_add(wrote as u64);
@@ -176,17 +236,17 @@ pub fn write_core_dump_for_proc(
 }
 
 fn read_guest_chunk(aspace: CapId, va: u64, dst: &mut [u8]) -> usize {
-    if sys::vm_read(aspace, va, dst).is_ok() {
-        return dst.len();
+    if let Ok(n) = sys::vm_read(aspace, va, dst) {
+        return n;
     }
     // Page-by-page fallback if a region spans an unmapped or partially readable boundary.
     let mut done = 0usize;
     while done < dst.len() {
         let step = (dst.len() - done).min(4096);
         let cur_va = va.saturating_add(done as u64);
-        if sys::vm_read(aspace, cur_va, &mut dst[done..done + step]).is_err() {
-            dst[done..done + step].fill(0);
-        }
+        let page = &mut dst[done..done + step];
+        let n = sys::vm_read(aspace, cur_va, page).unwrap_or(0).min(step);
+        page[n..].fill(0);
         done += step;
     }
     dst.len()

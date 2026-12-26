@@ -6,7 +6,8 @@
 //! their jail root (default `/linux`).
 //!
 //! Limitations: implements the Linux syscall subset needed by common toolchains and CLI
-//! utilities; unsupported syscalls log once and return `-ENOSYS`.
+//! utilities. Unsupported syscalls return `-ENOSYS`. The first 128 distinct
+//! numbers are logged once each for the lifetime of the server.
 
 mod fs;
 mod mem;
@@ -19,6 +20,8 @@ use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::ENOSYS;
 use corgos_elf_posix::linux_abi::{decode_linux_syscall, LinuxArch, LinuxSyscall};
 use libcorgo::{sys, uprintln};
+
+const MAX_SYSCALL_WARNINGS: usize = 128;
 
 /// Primary Linux ELF64 syscall reflection dispatcher invoked by `posixd`.
 pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
@@ -129,8 +132,11 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
             proc::handle_linux_clone(st, arch, pid, caller_tid, aspace, msg.words)
         }
         LinuxSyscall::Unknown(nr) => {
-            if st.warned_syscalls.insert(nr) {
+            if st.warned_syscalls.len() < MAX_SYSCALL_WARNINGS && st.warned_syscalls.insert(nr) {
                 uprintln!("[linux-jail] unimplemented syscall nr={nr} (pid={pid}) -> -ENOSYS");
+                if st.warned_syscalls.len() == MAX_SYSCALL_WARNINGS {
+                    uprintln!("[linux-jail] further unimplemented syscall warnings suppressed");
+                }
             }
             -ENOSYS as i64
         }

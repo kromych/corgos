@@ -148,7 +148,11 @@ impl PosixState {
     }
 
     fn vfs_write_file_internal(&self, path: &str, mode: u32, data: &[u8]) -> Result<(), i32> {
-        let open_flags = (O_WRONLY | O_CREAT | O_TRUNC) as u64;
+        self.write_account_file(path, mode, data, O_TRUNC)
+    }
+
+    fn write_account_file(&self, path: &str, mode: u32, data: &[u8], flags: u32) -> Result<(), i32> {
+        let open_flags = (O_WRONLY | O_CREAT | flags) as u64;
         let rep = self.vfs_call_owned(PosixOp::Open, path, open_flags, mode as u64, 0)?;
         let rc = rep.words[0] as i64 as i32;
         if rc < 0 {
@@ -156,13 +160,22 @@ impl PosixState {
         }
         let _ = self.vfs_call(PosixOp::Chmod, path, mode as u64, 0);
         let _ = self.vfs_call_owned(PosixOp::Chown, path, 0, 0, 0);
+        let result = self.write_account_data(path, data);
+        if result.is_err() && flags & O_EXCL != 0 {
+            // Only remove a temporary file after our own successful exclusive open.
+            let _ = self.vfs_call(PosixOp::Unlink, path, 0, 0);
+        }
+        result
+    }
+
+    fn write_account_data(&self, path: &str, data: &[u8]) -> Result<(), i32> {
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(crate::posix_state::IPC_SHM_MAX);
             let n = self.write_shm_data(&data[off..off + chunk]);
             let wrep = self.vfs_call(PosixOp::Write, path, off as u64, n as u64)?;
             let w = wrep.words[0] as i64;
-            if w <= 0 {
+            if w <= 0 || w as usize > n {
                 return Err(if w < 0 { w as i32 } else { -EIO });
             }
             off += w as usize;
@@ -170,11 +183,66 @@ impl PosixState {
         Ok(())
     }
 
+    // Keep an interrupted first boot retryable. No default passwd/group
+    // entries are committed until the complete shadow file has been installed.
+    fn provision_shadow(&mut self, text: &str) -> Result<(), i32> {
+        let tmp = format!("/etc/.shadow-init-{}", sys::clock_ns());
+        self.write_account_file(&tmp, 0o600, text.as_bytes(), O_EXCL)?;
+        let rc = (|| {
+            if self.vfs_read_text_internal(&tmp, text.len() + 1).as_deref() != Some(text) {
+                return Err(-EIO);
+            }
+            let rep = self.vfs_call_two_paths(PosixOp::Rename, &tmp, "/etc/shadow")?;
+            let rc = rep.words[0] as i32;
+            if rc < 0 { Err(rc) } else { Ok(()) }
+        })();
+        if rc.is_err() {
+            let _ = self.vfs_call(PosixOp::Unlink, &tmp, 0, 0);
+        }
+        rc
+    }
+
+    // A startup adjustment must never follow a symlink into another file
+    // or chmod an unrelated alias. Check ancestors before using the child.
+    fn boot_stat(&self, path: &str) -> Result<PosixStat, i32> {
+        for end in path.match_indices('/').skip(1).map(|(i, _)| i).chain([path.len()]) {
+            let current = &path[..end];
+            let rc = self.vfs_call(PosixOp::Lstat, current, 0, 0)?.words[0] as i64;
+            if rc < 0 {
+                return Err(if current == path { rc as i32 } else { -EACCES });
+            }
+            let st = self.read_shm_stat();
+            let dir = st.st_mode & S_IFMT == S_IFDIR;
+            if st.st_dev != 1 || !(dir || current == path && st.st_mode & S_IFMT == S_IFREG && st.st_nlink == 1) {
+                return Err(-EACCES);
+            }
+            if current == path {
+                return Ok(st);
+            }
+        }
+        Err(-EINVAL)
+    }
+
+    fn set_boot_metadata(&self, path: &str, mode: u32, directory: bool) {
+        let Ok(st) = self.boot_stat(path) else { return };
+        if directory != (st.st_mode & S_IFMT == S_IFDIR) {
+            return;
+        }
+        if st.st_mode & 0o7777 != mode {
+            let _ = self.vfs_call(PosixOp::Chmod, path, mode as u64, 0);
+        }
+        if st.st_uid != 0 || st.st_gid != 0 {
+            let _ = self.vfs_call_owned(PosixOp::Chown, path, 0, 0, 0);
+        }
+    }
+
     /// Initialize `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/limits.conf`, PKI directories,
     /// and enforce strict permissions on sensitive host files and directories at `posixd` boot.
     pub fn init_security_layout(&mut self) {
         for (dir, mode) in [
-            ("/etc", 0o755u32),
+            ("/", 0o755u32),
+            ("/bin", 0o755),
+            ("/etc", 0o755),
             ("/root", 0o700),
             ("/home", 0o755),
             ("/etc/ssh", 0o700),
@@ -188,88 +256,74 @@ impl PosixState {
             ("/var", 0o755),
             ("/var/cores", 0o700),
         ] {
-            let _ = self.vfs_call_owned(PosixOp::Mkdir, dir, mode as u64, 0, 0);
-            let _ = self.vfs_call(PosixOp::Chmod, dir, mode as u64, 0);
-            let _ = self.vfs_call_owned(PosixOp::Chown, dir, 0, 0, 0);
+            if dir != "/" && self.boot_stat(dir).is_err_and(|e| e == -ENOENT) {
+                let _ = self.vfs_call_owned(PosixOp::Mkdir, dir, mode as u64, 0, 0);
+            }
+            self.set_boot_metadata(dir, mode, true);
         }
 
-        if self
-            .vfs_call(PosixOp::Stat, "/etc/passwd", 0, 0)
-            .map_or(true, |r| (r.words[0] as i64) < 0)
-        {
+        // Only a confirmed absent entry permits provisioning. Neither a
+        // transient VFS failure nor a dangling symlink means a new account.
+        let missing = |path| self.boot_stat(path).is_err_and(|e| e == -ENOENT);
+        let fresh = missing("/etc/passwd") && missing("/etc/group");
+        if missing("/etc/shadow") {
+            let legacy = "/etc/ssh/password";
+            let password = match self.boot_stat(legacy) {
+                Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_uid == 0 && st.st_size <= 256 => {
+                    self.vfs_read_text_internal(legacy, 256)
+                        .filter(|s| s.len() == st.st_size as usize && !s.trim().is_empty())
+                }
+                Err(e) if e == -ENOENT && fresh => Some(String::from("corgos")),
+                _ => None,
+            };
+            if let Some(password) = password {
+                let salt = self.next_auth_salt();
+                let text = default_shadow_text(password.trim(), &salt);
+                if let Err(e) = self.provision_shadow(&text) {
+                    libcorgo::uprintln!("[posixd] Could not provision shadow (err={e})");
+                }
+            } else {
+                libcorgo::uprintln!("[posixd] Missing shadow file on existing system, skipping default password setup");
+            }
+        }
+        let provision = self.boot_stat("/etc/shadow").is_ok_and(|st| {
+            st.st_mode & S_IFMT == S_IFREG && st.st_size > 0 && st.st_uid == 0
+        });
+        if provision && self.boot_stat("/etc/passwd").is_err_and(|e| e == -ENOENT) {
             let text = default_passwd_text();
             let _ = self.vfs_write_file_internal("/etc/passwd", 0o644, text.as_bytes());
         }
-        if self
-            .vfs_call(PosixOp::Stat, "/etc/group", 0, 0)
-            .map_or(true, |r| (r.words[0] as i64) < 0)
-        {
+        if provision && self.boot_stat("/etc/group").is_err_and(|e| e == -ENOENT) {
             let text = default_group_text();
             let _ = self.vfs_write_file_internal("/etc/group", 0o644, text.as_bytes());
         }
-        if self
-            .vfs_call(PosixOp::Stat, "/etc/shadow", 0, 0)
-            .map_or(true, |r| (r.words[0] as i64) < 0)
-        {
-            let legacy_pw = self
-                .vfs_read_text_internal("/etc/ssh/password", 256)
-                .map(|s| String::from(s.trim()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| String::from("corgos"));
-            let salt = self.next_auth_salt();
-            let text = default_shadow_text(&legacy_pw, &salt);
-            let _ = self.vfs_write_file_internal("/etc/shadow", 0o600, text.as_bytes());
-        }
-        if self
-            .vfs_call(PosixOp::Stat, "/etc/limits.conf", 0, 0)
-            .map_or(true, |r| (r.words[0] as i64) < 0)
-        {
+        if self.boot_stat("/etc/limits.conf").is_err_and(|e| e == -ENOENT) {
             let text = default_limits_conf_text();
             let _ = self.vfs_write_file_internal("/etc/limits.conf", 0o644, text.as_bytes());
         }
         self.reload_user_limits();
 
         for (path, mode) in [
-            ("/", 0o755u32),
-            ("/bin", 0o755),
-            ("/etc", 0o755),
             ("/etc/passwd", 0o644),
             ("/etc/group", 0o644),
             ("/etc/shadow", 0o600),
             ("/etc/limits.conf", 0o644),
-            ("/etc/ssh", 0o700),
             ("/etc/ssh/password", 0o600),
             ("/etc/ssh/authorized_keys", 0o600),
             ("/etc/ssh/id_ecdsa", 0o600),
             ("/etc/ssh/ssh_host_ecdsa_key", 0o600),
             ("/etc/ssh/ssh_host_ecdsa_key.pub", 0o644),
-            ("/etc/ssl", 0o755),
-            ("/etc/ssl/certs", 0o755),
             ("/etc/ssl/certs/ca-certificates.crt", 0o644),
             ("/etc/ssl/local-roots.pem", 0o644),
-            ("/etc/ssl/private", 0o700),
-            ("/etc/pki", 0o755),
-            ("/etc/pki/tls", 0o755),
-            ("/etc/pki/tls/certs", 0o755),
-            ("/etc/pki/tls/private", 0o700),
             ("/etc/wifi.conf", 0o600),
             ("/etc/wifi.ini", 0o600),
             ("/etc/ddns.conf", 0o600),
             ("/etc/host_secret", 0o600),
             ("/etc/kernel.syms", 0o600),
-            ("/root", 0o700),
-            ("/home", 0o755),
-            ("/var/cores", 0o700),
             ("/var/log/corgos-crash.log", 0o600),
             ("/.sh_history", 0o600),
         ] {
-            if self
-                .vfs_call(PosixOp::Stat, path, 0, 0)
-                .is_ok_and(|r| (r.words[0] as i64) >= 0)
-            {
-                let _ = self.vfs_call(PosixOp::Chmod, path, mode as u64, 0);
-                let _ = self.vfs_call_owned(PosixOp::Chown, path, 0, 0, 0);
-            }
+            self.set_boot_metadata(path, mode, false);
         }
         let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
     }
@@ -598,11 +652,13 @@ impl PosixState {
         let want_r = acc == O_RDONLY || acc == O_RDWR;
         let want_w = acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC) != 0;
 
-        let eff_path = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
-        let st_rep = self.vfs_call(PosixOp::Stat, &eff_path, 0, 0)?;
+        let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+        let eff_path = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !exclusive, 0)?;
+        let op = if exclusive { PosixOp::Lstat } else { PosixOp::Stat };
+        let st_rep = self.vfs_call(op, &eff_path, 0, 0)?;
         let rc = st_rep.words[0] as i64 as i32;
         if rc >= 0 {
-            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+            if exclusive {
                 return Err(-EEXIST);
             }
             let st = self.read_shm_stat();

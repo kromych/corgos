@@ -25,6 +25,7 @@ use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::perm::{check_kill_allowed, Credentials};
 use corgos_abi::posix::*;
+use corgos_abi::previous::{BootReason, BootStats};
 use corgos_abi::sysctl::{SysctlAction, SysctlStore, SYSCTL_OP_GET, SYSCTL_OP_LIST, SYSCTL_OP_SET};
 use corgos_audio::protocol::AUDIO_OP_SET_VOLUME;
 use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL};
@@ -485,6 +486,7 @@ pub struct PendingShutdown {
     pub phase: u8,
     pub phase_start_ns: u64,
     pub phase_deadline_ns: u64,
+    snapshot: Option<BootStats>,
 }
 
 pub struct PosixState {
@@ -1793,7 +1795,12 @@ impl PosixState {
                 "[posixd] Forced {act} requested by pid {caller_pid} (nosync={nosync})"
             );
             if !nosync {
-                let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+                let reason = if mode == 0 {
+                    BootReason::ForcedPoweroff
+                } else {
+                    BootReason::ForcedReboot
+                };
+                self.sync_shutdown(&self.boot_stats(reason));
             }
             sys::shutdown(mode);
         }
@@ -1811,6 +1818,7 @@ impl PosixState {
             phase: 0,
             phase_start_ns: now,
             phase_deadline_ns: now.saturating_add(wait_ms.saturating_mul(1_000_000)),
+            snapshot: None,
         });
         0
     }
@@ -1832,6 +1840,14 @@ impl PosixState {
             if now_ns < deadline_ns {
                 return;
             }
+            // Sample memory and live process count before terminating the workload.
+            let snapshot = (!nosync).then(|| {
+                self.boot_stats(match mode {
+                    0 => BootReason::Poweroff,
+                    3 => BootReason::SaveLog,
+                    _ => BootReason::Reboot,
+                })
+            });
             // Terminate all non-sshd user processes first (highest PID first) so SSH shells
             // close stdout and `sshd` workers send exit-status/EOF/CLOSE + TCP FIN.
             let mut victims: Vec<u32> = self
@@ -1846,6 +1862,7 @@ impl PosixState {
             }
             self.retry_deferred_io(WAKE_PIPE | WAKE_NET);
             if let Some(ref mut ps_mut) = self.pending_shutdown {
+                ps_mut.snapshot = snapshot;
                 ps_mut.phase = 1;
                 ps_mut.phase_start_ns = now_ns;
                 ps_mut.phase_deadline_ns = now_ns.saturating_add(800_000_000);
@@ -1890,15 +1907,17 @@ impl PosixState {
         net_req.words[0] = nlen as u64;
         net_req.caps[0] = self.shm_path;
         net_req.cap_count = 1;
-        let _ = crate::ipc_call_resilient(SLOT_NET_EP, &net_req);
+        let net = crate::ipc_call_resilient(SLOT_NET_EP, &net_req).ok();
 
         if !nosync {
-            let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+            if let Some(stats) = self.pending_shutdown.as_mut().and_then(|ps| ps.snapshot.take()) {
+                self.finish_boot_stats(stats, net);
+            } else {
+                let _ = self.vfs_call(PosixOp::Sync, "/", 0, 0);
+            }
         }
         let act = if mode == 0 { "poweroff" } else { "reboot" };
-        libcorgo::uprintln!(
-            "[posixd] Orderly {act} complete (sockets closed, filesystems synced)"
-        );
+        libcorgo::uprintln!("[posixd] Orderly {act} complete");
         sys::shutdown(mode);
     }
 
