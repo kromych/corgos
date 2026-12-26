@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Boot disposable GPT disks through QEMU's real AHCI and NVMe interfaces.
+
+Uses existing x86_64 release artifacts. No VirtIO block device, host disks or
+shared boot directories are attached. Each guest receives a fresh OVMF store.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+import zlib
+from pathlib import Path
+
+import test_live_install as live
+import run
+
+CFG = run.ARCH_CONFIG["x86_64"]
+ROOT_GUID = "22222222-3333-4444-8555-666666660097"
+MISSING_GUID = "22222222-3333-4444-8555-666666660098"
+MODES = ("legacy", "pinned", "missing")
+LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+SCRATCH = "434f5247-4f53-5343-5241-544348000001"
+MARKER = b"INTERNAL_WRITE_OK"
+DECOY = b"INTERNAL_WRONG_OK"
+SECTOR = live.SECTOR
+
+
+def make_image(disk: Path, esp: Path, root: bytes, backend: str, mode: str) -> int:
+    ini = (esp / CFG["boot_ini"]).read_bytes()
+    pinned = mode != "legacy"
+    if pinned:
+        selector = ROOT_GUID if mode == "pinned" else MISSING_GUID
+        ini = f"root_part_guid = {selector}\n".encode() + ini
+    files = {
+        "EFI/BOOT/BOOTX64.EFI": (esp / "efi/boot" / CFG["boot_efi"]).read_bytes(),
+        "corgos": (esp / "corgos").read_bytes(),
+        CFG["boot_ini"]: ini,
+    }
+    size_mib = live.ESP_MIB + 2 + (2 * len(root) >> 20)
+    live.make_gpt_disk(disk, size_mib, live.ESP_MIB, esp_files=files)
+    decoy_lba = live.ESP_LBA + live.ESP_MIB * 2048
+    root_lba = decoy_lba + len(root) // SECTOR
+
+    # Both ext2 volumes can boot. When a PARTUUID is configured, the first
+    # volume deliberately matches the old label and partition type instead.
+    legacy_type = SCRATCH if backend == "ahci" else LINUX
+    with disk.open("r+b") as f:
+        f.seek(decoy_lba * SECTOR)
+        f.write(root.replace(MARKER, DECOY))
+        f.write(root)
+        f.seek(2 * SECTOR)
+        entries = bytearray(f.read(128 * 128))
+        for slot, first, guid, legacy in (
+            (2, decoy_lba, "22222222-3333-4444-8555-666666660002", pinned),
+            (97, root_lba, ROOT_GUID, not pinned),
+        ):
+            # Slot 97 is beyond both old fixed-length GPT reads.
+            name = "CorgOS-Scratch" if legacy else "CorgOS-Root" if slot == 2 else "Existing"
+            struct.pack_into(
+                "<16s16sQQQ72s", entries, (slot - 1) * 128,
+                uuid.UUID(legacy_type if legacy else LINUX).bytes_le, uuid.UUID(guid).bytes_le,
+                first, first + len(root) // SECTOR - 1, 0, name.encode("utf-16le"),
+            )
+        for header_lba in (1, size_mib * 2048 - 1):
+            f.seek(header_lba * SECTOR)
+            header = bytearray(f.read(SECTOR))
+            struct.pack_into("<I", header, 88, zlib.crc32(entries))
+            struct.pack_into("<I", header, 16, 0)
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            f.seek(header_lba * SECTOR)
+            f.write(header)
+            f.seek(struct.unpack_from("<Q", header, 72)[0] * SECTOR)
+            f.write(entries)
+    return root_lba * SECTOR
+
+
+def outside_root(disk: Path, offset: int, length: int) -> bytes:
+    """Cover both GPT copies, the ESP, the decoy and every unallocated sector."""
+    with disk.open("rb") as f:
+        digest = hashlib.sha256(f.read(offset))
+        f.seek(offset + length)
+        digest.update(f.read())
+        return digest.digest()
+
+
+def check_missing(cmd: list[str], disk: Path, before: str, backend: str) -> None:
+    # No persistent root means no /etc/rc.sh to power off the guest.
+    refusal = (b"[ahcid] No unique root partition, refusing disk I/O" if backend == "ahci"
+               else b"[nvmed] No matching root partition, namespace read-only")
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        for _ in range(45):
+            try:
+                log, _ = proc.communicate(timeout=1)
+                break
+            except subprocess.TimeoutExpired as exc:
+                if b"[e2fsck] status=unavailable" in (exc.stdout or b""):
+                    break
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            log, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            log, _ = proc.communicate()
+    if (refusal not in log or b"[vfsd] Configured CorgOS root partition is unavailable" not in log
+            or b"[e2fsck] status=unavailable" not in log or live.sha256_file(disk) != before):
+        sys.stderr.write(log.decode(errors="replace"))
+        raise SystemExit(f"[storage] FAIL: {backend} missing GUID refusal or disk mismatch")
+    print(f"[storage] PASS: {backend} refused a missing GUID and preserved the whole disk.", flush=True)
+
+
+def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: str) -> None:
+    case = f"{backend} {mode}"
+    disk = work / "internal.img"
+    offset = make_image(disk, esp, root, backend, mode)
+    store = work / "vars.fd"
+    shutil.copyfile(ovmf / CFG["ovmf_vars"].name, store)
+    device = "ide-hd,bus=ide.0" if backend == "ahci" else "nvme,serial=corgos-test"
+    cmd = [
+        "qemu-system-x86_64", "-machine", "q35", "-cpu", CFG["cpu"], "-m", "512M",
+        "-smp", "2", "-display", "none", "-no-reboot", "-monitor", "none",
+        "-serial", "stdio", "-nic", "none", "-device", "virtio-rng-pci",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf / CFG['ovmf_code'].name}",
+        "-drive", f"if=pflash,format=raw,file={store}",
+        "-drive", f"if=none,format=raw,id=testdisk,file={disk}",
+        "-device", f"{device},drive=testdisk,bootindex=1", *CFG["semihosting"],
+    ]
+    print(f"[storage] Booting {case}...", flush=True)
+    if mode == "missing":
+        check_missing(cmd, disk, live.sha256_file(disk), backend)
+        return
+    before = outside_root(disk, offset, len(root))
+    try:
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45,
+        )
+    except subprocess.TimeoutExpired as exc:
+        sys.stderr.write((exc.stdout or b"").decode(errors="replace"))
+        raise SystemExit(f"[storage] FAIL: {case} timed out") from exc
+    log = proc.stdout.decode(errors="replace")
+    dev = "sda" if backend == "ahci" else "nvme0n1"
+    with disk.open("rb") as f:
+        f.seek(offset)
+        written = f.read(len(root))
+    if outside_root(disk, offset, len(root)) != before:
+        raise SystemExit(f"[storage] FAIL: {case} modified data outside the selected partition")
+    if (f"/dev/{dev} / ext2 rw" not in log or DECOY.decode() in log
+            or MARKER.decode() not in log.splitlines() or "System is going down for poweroff" not in log
+            or MARKER + b"\n" not in written):
+        sys.stderr.write(log)
+        raise SystemExit(f"[storage] FAIL: {case} wrong root or write missing (exit {proc.returncode})")
+    print(f"[storage] PASS: {case} persisted a write and preserved every other sector.", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("ahci", "nvme"))
+    parser.add_argument("--mode", choices=MODES)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="corgos-storage-") as tmp:
+        work = Path(tmp)
+        esp, ovmf, image = run.assemble_images(
+            "x86_64", True, False, output_dir=work, console_log=True,
+            rc_cmd="cat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nsync\npoweroff",
+        )
+        root = image.read_bytes()
+        if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):
+            raise SystemExit("[storage] Invalid test marker")
+        for backend in ([args.backend] if args.backend else ["ahci", "nvme"]):
+            for mode in ([args.mode] if args.mode else MODES):
+                check(work, esp, ovmf, root, backend, mode)
+
+
+if __name__ == "__main__":
+    main()
