@@ -3,7 +3,7 @@
 //! Each CPU maintains its own ready queue, local timer list, and wakeup bitmap, idling
 //! via `hlt` / `wfi` when no threads are runnable.
 //!
-//! Limitations: fixed capacity (`MAX_THREADS = 256`, `MAX_ASPACES = 256`, 64 local timers
+//! Limitations: fixed capacity (`MAX_THREADS = 256`, `MAX_ASPACES = 256`, one timer per TID
 //! per CPU), no priority classes or cross-CPU work stealing, and idle-time reclamation
 //! runs only on CPU 0 (plus opportunistically on thread/aspace creation).
 
@@ -502,10 +502,106 @@ pub(crate) fn require_thread(tid: u32) -> Arc<Thread> {
     get_thread(tid).expect("invalid tid")
 }
 
+// Reapers may run concurrently, with interrupts disabled. Never spin here
+// waiting for another CPU. An epoch covers all the preceding PTE removals,
+// even if the ordinary cross-CPU message queue is full.
+static STACK_EPOCH: AtomicU64 = AtomicU64::new(0);
+static STACK_ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+struct RetiredStack {
+    epoch: u64,
+    pages: [u64; KERNEL_STACK_PAGES],
+}
+static RETIRED: CheckedIrqMutex<[Option<RetiredStack>; MAX_THREADS]> =
+    CheckedIrqMutex::new("RETIRED", [const { None }; MAX_THREADS]);
+static RETIRED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn acknowledge_stacks() {
+    if cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let epoch = STACK_EPOCH.load(Ordering::Acquire);
+    if STACK_ACK[current_cpu_id() as usize].load(Ordering::Relaxed) < epoch {
+        let irq = crate::arch::irq_save_disable();
+        crate::arch::flush_tlb_all();
+        STACK_ACK[current_cpu_id() as usize].fetch_max(epoch, Ordering::Release);
+        crate::arch::irq_restore(irq);
+    }
+}
+
+fn free_detached(tid: u32, pages: [u64; KERNEL_STACK_PAGES]) {
+    for pa in pages {
+        crate::mm::phys::free_page_tagged(pa, crate::mm::phys::PageTag::KernelStack);
+    }
+    virt::release_stack_slot(tid);
+    release_tid(tid);
+}
+
+fn retire_stacks(dead: &[(u32, u64)]) {
+    // ARM kernel unmaps complete a hardware broadcast (TLBI VAAE1IS
+    // followed by DSB ISH) before returning from detach_stack.
+    if cfg!(target_arch = "aarch64") {
+        for &(tid, _) in dead {
+            free_detached(tid, virt::detach_stack(tid));
+        }
+        return;
+    }
+    // An epoch of zero denotes work still being detached by this reaper.
+    for &(tid, _) in dead {
+        let pages = virt::detach_stack(tid);
+        RETIRED.lock()[tid as usize] = Some(RetiredStack { epoch: 0, pages });
+    }
+    let epoch = STACK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut retired = RETIRED.lock();
+        for &(tid, _) in dead {
+            retired[tid as usize].as_mut().unwrap().epoch = epoch;
+        }
+        RETIRED_COUNT.fetch_add(dead.len() as u32, Ordering::Release);
+    }
+    acknowledge_stacks();
+    for id in 0..total_cpus() {
+        if id != current_cpu_id() && cpu_by_id(id).online.load(Ordering::Acquire) {
+            crate::arch::send_tlb_ipi(id);
+        }
+    }
+}
+
+fn reclaim_stacks() {
+    if cfg!(target_arch = "aarch64") || RETIRED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    acknowledge_stacks();
+    let mut completed = STACK_EPOCH.load(Ordering::Acquire);
+    for id in 0..total_cpus() {
+        if cpu_by_id(id).online.load(Ordering::Acquire) {
+            completed = completed.min(STACK_ACK[id as usize].load(Ordering::Acquire));
+        }
+    }
+    let mut cursor = 1;
+    while cursor < MAX_THREADS {
+        // Keep page allocator locks outside the retirement lock.
+        let next = {
+            let mut retired = RETIRED.lock();
+            retired[cursor..].iter_mut().enumerate().find_map(|(i, entry)| {
+                if entry.as_ref().is_some_and(|s| s.epoch > 0 && s.epoch <= completed) {
+                    entry.take().map(|stack| (cursor + i, stack.pages))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((tid, pages)) = next else { break };
+        RETIRED_COUNT.fetch_sub(1, Ordering::Release);
+        free_detached(tid as u32, pages);
+        cursor = tid + 1;
+    }
+}
+
 /// Reclaim `STATE_DEAD` threads that have left every CPU stack (`running_on_cpu == NO_CPU`
 /// and `Arc::strong_count == 1`), freeing their guarded kernel stacks, and reclaim any
 /// `ProcessAspace` with no active threads, external caps, active CPUs, or live `Arc` references.
 pub fn reap_dead_resources() {
+    reclaim_stacks();
     let pending = DEAD_RESOURCES_PENDING.load(Ordering::Acquire);
     if pending == 0 {
         return;
@@ -539,8 +635,8 @@ pub fn reap_dead_resources() {
     }
 
     if !dead_threads.is_empty() {
-        for &(tid, aspace_id) in &dead_threads {
-            virt::unmap_guarded_stack_slot(tid, KERNEL_STACK_PAGES);
+        retire_stacks(&dead_threads);
+        for &(_, aspace_id) in &dead_threads {
             if aspace_id != 0 {
                 let _ = try_with_aspace(aspace_id, |pa| {
                     let _ = pa
@@ -551,11 +647,7 @@ pub fn reap_dead_resources() {
                 });
             }
         }
-        // Single batched TLB shootdown across all remote CPUs before allowing `tid` stack slot reuse.
-        virt::shootdown_kernel_tlb_all();
-        for &(tid, _) in &dead_threads {
-            release_tid(tid);
-        }
+        reclaim_stacks();
     }
 
     // 2. Collect and reclaim any unreferenced `ProcessAspace` (cascading any external refs it held).
@@ -703,7 +795,7 @@ struct TimerEntry {
 
 struct PerCpuSched {
     ready: ReadyQueue,
-    timers: [TimerEntry; 64],
+    timers: [TimerEntry; MAX_THREADS],
     timer_count: usize,
     slice_deadline_ns: u64,
 }
@@ -717,7 +809,7 @@ impl PerCpuSched {
                     tid: 0,
                     deadline_ns: 0,
                 }
-            }; 64],
+            }; MAX_THREADS],
             timer_count: 0,
             slice_deadline_ns: 0,
         }
@@ -730,10 +822,9 @@ impl PerCpuSched {
                 return;
             }
         }
-        if self.timer_count < self.timers.len() {
-            self.timers[self.timer_count] = TimerEntry { tid, deadline_ns };
-            self.timer_count += 1;
-        }
+        // One entry per TID. Silently dropping a deadline strands the sleeper.
+        self.timers[self.timer_count] = TimerEntry { tid, deadline_ns };
+        self.timer_count += 1;
     }
 
     fn remove_timer(&mut self, tid: u32) {
@@ -803,7 +894,7 @@ pub fn spawn_user_thread(
     let mut t = Thread::new_empty(tid);
     t.state.store(STATE_RUNNABLE, Ordering::Release);
     t.home_cpu
-        .store(target_cpu % total_cpus().max(1), Ordering::Release);
+        .store(crate::percpu::online_target(target_cpu), Ordering::Release);
     t.aspace_id = aspace_id;
     t.is_user = true;
     t.kstack_top = kstack_top;
@@ -906,7 +997,7 @@ pub fn spawn_cloned_thread(
     let mut t = Thread::new_empty(tid);
     t.state.store(STATE_RUNNABLE, Ordering::Release);
     t.home_cpu
-        .store(target_cpu % total_cpus().max(1), Ordering::Release);
+        .store(crate::percpu::online_target(target_cpu), Ordering::Release);
     t.aspace_id = aspace_id;
     t.is_user = true;
     t.kstack_top = kstack_top;
@@ -1084,7 +1175,7 @@ pub fn spawn_forked_thread(
     let mut t = Thread::new_empty(tid);
     t.state.store(STATE_RUNNABLE, Ordering::Release);
     t.home_cpu
-        .store(target_cpu % total_cpus().max(1), Ordering::Release);
+        .store(crate::percpu::online_target(target_cpu), Ordering::Release);
     t.aspace_id = child_aspace_id;
     t.is_user = true;
     t.kstack_top = kstack_top;
@@ -1247,7 +1338,7 @@ pub fn save_current_trap_frame(tf: &TrapFrame) {
 }
 
 pub fn set_thread_affinity(tid: u32, cpu_id: u32) -> Result<(), SysError> {
-    if cpu_id >= total_cpus() {
+    if cpu_id >= total_cpus() || !cpu_by_id(cpu_id).online.load(Ordering::Acquire) {
         return Err(SysError::InvalidArg);
     }
     let t = get_thread(tid).ok_or(SysError::NotFound)?;
@@ -1622,8 +1713,6 @@ pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
                     b"init",
                     code,
                     0,
-                    0,
-                    0,
                     b"root /init supervisor exited unexpectedly",
                 );
                 panic!("root /init supervisor exited unexpectedly (code={code})");
@@ -1650,6 +1739,7 @@ pub fn exit_current_thread_with_code(exit_code: Option<i32>) -> ! {
 
 /// Drain current CPU's wait-free wake bitmap and lock-free MPSC control inbox.
 pub fn drain_local_inbox() {
+    acknowledge_stacks();
     let cpu = current_cpu();
     let my_cpu = cpu.cpu_id as usize;
     let cur = current_tid();
@@ -1795,7 +1885,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     drain_local_inbox();
 
     let cpu_id = current_cpu_id() as usize;
-    let mut expired = [0u32; 64];
+    let mut expired = [0u32; MAX_THREADS];
     let mut exp_cnt = 0usize;
     {
         let mut s = PER_CPU_SCHED[cpu_id].lock();
@@ -1805,10 +1895,8 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
                 let tid = s.timers[i].tid;
                 s.timer_count -= 1;
                 s.timers[i] = s.timers[s.timer_count];
-                if exp_cnt < expired.len() {
-                    expired[exp_cnt] = tid;
-                    exp_cnt += 1;
-                }
+                expired[exp_cnt] = tid;
+                exp_cnt += 1;
             } else {
                 i += 1;
             }
@@ -1816,13 +1904,14 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     }
 
     // Check and transition expired threads outside `PER_CPU_SCHED` lock to avoid lock nesting.
-    let mut runnable = [0u32; 64];
+    // Compact in place to bound IRQ stack space.
     let mut run_cnt = 0usize;
-    for &tid in &expired[..exp_cnt] {
+    for i in 0..exp_cnt {
+        let tid = expired[i];
         if let Some(t) = get_thread(tid) {
             if t.state.load(Ordering::Acquire) != STATE_DEAD {
                 t.state.store(STATE_RUNNABLE, Ordering::Release);
-                runnable[run_cnt] = tid;
+                expired[run_cnt] = tid;
                 run_cnt += 1;
             }
         }
@@ -1858,7 +1947,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     }
 
     let mut s = PER_CPU_SCHED[cpu_id].lock();
-    for &tid in &runnable[..run_cnt] {
+    for &tid in &expired[..run_cnt] {
         s.ready.push(tid);
         current_cpu().need_resched.store(true, Ordering::Release);
     }

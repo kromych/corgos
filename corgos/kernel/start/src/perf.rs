@@ -13,11 +13,40 @@ use crate::mm::{phys, virt};
 use crate::percpu::{cpu_by_id, current_cpu, total_cpus, MAX_CPUS};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use corgos_abi::perf::{
-    comm_from_u64s, ring_slot_index, validate_initial_fp, validate_next_fp, PerfImages, PerfProfileHeader,
+    comm_from_u64s, kernel_frame, ring_slot_index, validate_initial_fp, validate_next_fp, KernelId,
+    PerfImages, PerfProfileHeader,
     PerfReadout, PerfSample, PerfStackSample, PerfStackSnapshot, PERF_DEFAULT_PERIOD_MS, PERF_DEFAULT_PROFILE_HZ,
     PERF_FLAG_IDLE, PERF_FLAG_KERNEL, PERF_FLAG_OFFLINE, PERF_FLAG_USER, PERF_HISTORY_LEN,
     PERF_MAX_STACK_DEPTH, PERF_RING_CAP, PERF_SNAPSHOT_INTERVAL_NS,
 };
+
+// SAFETY: kernel.lds reserves this read-only section for the four-byte
+// target consumed by the symbol packager, including when reusing an ELF.
+// Keep a unique public symbol and KEEP in the linker script. #[used] would
+// set SHF_GNU_RETAIN and change LLDB's interpretation of this bare-metal ELF.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".corgos.target")]
+pub static CORGOS_KERNEL_TARGET: [u8; 4] = if cfg!(target_arch = "aarch64") {
+    *b"av84"
+} else if cfg!(feature = "x86_64_v2") {
+    *b"x-v2"
+} else {
+    *b"x-v3"
+};
+
+pub fn kernel_id() -> KernelId {
+    // SAFETY: the linker defines this symbol at the start of the GNU note
+    // and asserts the exact size of the section at link time.
+    unsafe extern "C" {
+        static __kernel_build_id: [u8; 36];
+    }
+    // SAFETY: kernel.lds retains one read-only, 36-byte GNU build ID note.
+    // Its ELF note header and padded owner name precede the 20-byte descriptor.
+    let note = unsafe { &__kernel_build_id };
+    let mut build_id = [0; 20];
+    build_id.copy_from_slice(&note[16..]);
+    KernelId { target: CORGOS_KERNEL_TARGET, build_id }
+}
 
 pub const PERF_PERIOD_NS: u64 = PERF_DEFAULT_PERIOD_MS * 1_000_000;
 /// Reduced periodic perf sampling cadence (1 Hz) while a CPU is idle so deep hardware
@@ -413,6 +442,15 @@ fn capture_stack(now_ns: u64, tf: &TrapFrame, from_user: bool) -> PerfStackSampl
         depth += 1;
     }
 
+    // Convert before publishing to either the rings or the snapshot slots.
+    // Never infer privilege from a saved return address under user control.
+    for frame in &mut sample.frames[..depth] {
+        if sample.flags & PERF_FLAG_KERNEL != 0 {
+            *frame = kernel_frame(crate::layout::image_rva(*frame));
+        } else if *frame > corgos_abi::vm::USER_SPACE_MAX {
+            *frame = 0;
+        }
+    }
     sample.depth = depth as u32;
     sample
 }

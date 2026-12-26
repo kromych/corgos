@@ -16,7 +16,7 @@ use corgos_abi::acpi::{
     WDAT_INST_WRITE_VALUE,
 };
 #[cfg(target_arch = "x86_64")]
-use corgos_abi::vm::KERNEL_MMIO_BASE;
+use crate::layout;
 use spin::Mutex;
 
 static WDAT_STATE: Mutex<AcpiWdatInfo> = Mutex::new(AcpiWdatInfo {
@@ -93,8 +93,8 @@ fn exec_action(wdat: &AcpiWdatInfo, action: u8, countdown: u32) {
                 }
             }
         } else if e.gas_space == ACPI_GAS_SYSTEM_MEM && e.addr != 0 && e.addr < (4u64 << 30) {
-            let ptr = (KERNEL_MMIO_BASE + e.addr) as *mut u32;
-            // SAFETY: `e.addr < 4 GiB` is mapped uncached under `KERNEL_MMIO_BASE`.
+            let ptr = (layout::get().mmio + e.addr) as *mut u32;
+            // SAFETY: `e.addr < 4 GiB` is mapped uncached under `layout::get().mmio`.
             unsafe {
                 let cur = if preserve { core::ptr::read_volatile(ptr) } else { 0 };
                 let next = (cur & !shifted_mask) | shifted_val;
@@ -251,7 +251,7 @@ pub fn hardware_reset() -> ! {
             if space == ACPI_GAS_SYSTEM_IO && addr != 0 && addr <= 0xFFFF {
                 asm!("out dx, al", in("dx") (addr as u16), in("al") val, options(nomem, nostack));
             } else if space == ACPI_GAS_SYSTEM_MEM && addr != 0 && addr < (4u64 << 30) {
-                core::ptr::write_volatile((KERNEL_MMIO_BASE + addr) as *mut u8, val);
+                core::ptr::write_volatile((layout::get().mmio + addr) as *mut u8, val);
             }
             // Fallback 1: Intel PCH full reset port `0xCF9` (0x02 then 0x06).
             asm!("out dx, al", in("dx") 0x0CF9u16, in("al") 0x02u8, options(nomem, nostack));

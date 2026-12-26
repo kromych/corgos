@@ -64,7 +64,7 @@ const PATHS: &[(&str, u32)] = &[
     ("/var/cores", PRIVATE_DIR),
     ("/usr", DIR),
     ("/usr/share", DIR),
-    ("/usr/share/corgos-boot", DIR),
+    ("/usr/share/corgos-boot", PRIVATE_DIR),
     ("/lib", DIR),
     ("/lib/firmware", DIR),
     ("/lib/firmware/iwlwifi-7265D-29.ucode", FILE),
@@ -133,8 +133,9 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
         inspect(tree, report, ino, format_args!("{path}"), expected);
         let child_mode = match path {
             "/bin" => PROGRAM,
-            "/etc/syms" | "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores" => SECRET,
-            "/usr/share/corgos-boot" | "/lib/firmware/ath10k/QCA6174/hw3.0" => FILE,
+            "/etc/syms" | "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores"
+                | "/usr/share/corgos-boot" => SECRET,
+            "/lib/firmware/ath10k/QCA6174/hw3.0" => FILE,
             _ => continue,
         };
         let Some(entries) = tree.entries.get(&ino) else { continue };
@@ -227,6 +228,22 @@ mod tests {
         assert_eq!(report.errors as usize, ROOT_ONLY_APPS.len() + 2);
         assert!(report.details.contains("/bin/perf"));
         assert!(report.details.contains("/etc/syms/posixd.syms"));
+    }
+
+    #[test]
+    fn installer_payload_must_be_private_when_present() {
+        let (mut tree, _, _) = fresh();
+        let usr = add(&mut tree, EXT_ROOT_INO, b"usr", DIR);
+        let share = add(&mut tree, usr, b"share", DIR);
+        let boot = add(&mut tree, share, b"corgos-boot", PRIVATE_DIR);
+        let kernel = add(&mut tree, boot, b"corgos", SECRET);
+        add(&mut tree, boot, b"BOOTAA64.EFI", S_IFREG | 0o400);
+        assert_eq!(audit(&tree).errors, 0);
+        tree.nodes.get_mut(&boot).unwrap().mode |= 0o055;
+        tree.nodes.get_mut(&kernel).unwrap().mode |= 0o044;
+        let report = audit(&tree);
+        assert_eq!(report.errors, 2);
+        assert!(report.details.contains("/usr/share/corgos-boot/corgos"));
     }
 
     #[test]

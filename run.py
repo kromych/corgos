@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import logging
 import os
@@ -42,11 +43,13 @@ TOOLCHAIN = os.environ.get(
 SYSROOT = ROOT / "target" / "sysroot"
 USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
-KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
+KERNEL_SYSROOT = ROOT / "target" / "sysroot-kernel-pic"
+KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-kernel-x64-v2-pic"
 USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 
 NUM_PROC = 4
 MEMORY = "512M"
+X86_V2_CPU = "Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid"
 
 SERVERS = [
     "init",
@@ -194,6 +197,8 @@ def ensure_sysroot() -> None:
         not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
         or not (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
         or not (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
+        or not (KERNEL_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
+        or not (KERNEL_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none-softfloat" / "lib" / "liballoc.rlib").exists()
         or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
         or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
     ):
@@ -252,6 +257,7 @@ def build_arch(
     debug_pt_protect: bool = False,
     x86_v2: bool = False,
 ) -> None:
+    revision = get_git_rev()
     ensure_sysroot()
     profile = ["--release"] if release else []
     use_v2 = arch == "x86_64" and x86_v2
@@ -305,22 +311,24 @@ def build_arch(
     # 4. Upper-half microkernel (preserve frame pointers + DWARF debuginfo + linked compressed `.initrd`)
     k_lds = ROOT / "build" / "kernel.lds"
     if arch == "x86_64":
-        k_sysroot = KERNEL_X64_V2_SYSROOT if use_v2 else SYSROOT
+        k_sysroot = KERNEL_X64_V2_SYSROOT if use_v2 else KERNEL_SYSROOT
         k_cpu = "x86-64-v2" if use_v2 else "x86-64-v3"
         kflags = (
             f"--sysroot {k_sysroot} -C target-cpu={k_cpu} "
             f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
             f"-C force-frame-pointers=yes -C debuginfo=2 "
             '--cfg chacha20_backend="soft" '
-            f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{k_lds}"
         )
     else:
         kflags = (
-            f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
+            f"--sysroot {KERNEL_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
             f"-C force-frame-pointers=yes -C debuginfo=2 "
             '--cfg chacha20_backend="soft" '
-            f"-C relocation-model=static -C link-arg=-T{k_lds}"
         )
+    kflags += (
+        "-C relocation-model=pic -C code-model=small -C link-arg=-pie "
+        f"-C link-arg=--no-dynamic-linker -C link-arg=--build-id=sha1 -C link-arg=-T{k_lds}"
+    )
     kfeat_list = ["kernel_build"]
     if debug_pt_protect:
         kfeat_list.append("debug_pt_protect")
@@ -340,6 +348,25 @@ def build_arch(
         kflags,
         extra_env={"CORGOS_EMBEDDED_INITRD": str(initrd_gz)},
     )
+    if release:
+        manifest, content = release_manifest(arch, use_v2, revision)
+        manifest.write_text(content, encoding="ascii")
+
+
+def release_manifest(arch: str, v2: bool, rev: str) -> tuple[Path, str]:
+    """Bind the reusable Live inputs to one completed build and CPU target."""
+    cfg = ARCH_CONFIG[arch]
+    kernel = ROOT / "target" / cfg["kernel_target"] / "release" / "kernel_start"
+    loader = ROOT / "target" / f"{arch}-unknown-uefi" / "release" / "boot_loader.efi"
+    users = ROOT / "target" / cfg["user_target"] / "release"
+    cpu = ("x-v2" if v2 else "x-v3") if arch == "x86_64" else "av84"
+    header = _kernel_symbols(kernel, rev, [])[0]
+    if not header.split()[-1].startswith(cpu + "-"):
+        raise ValueError(f"kernel target does not match {cpu}, rebuild the requested architecture")
+    rows = [header]
+    for path in [kernel, loader, *(users / name for name in (*SERVERS, *APPS))]:
+        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+    return kernel.with_name("live-inputs.sha256"), "\n".join(rows) + "\n"
 
 
 def get_git_rev() -> str:
@@ -351,22 +378,59 @@ def get_git_rev() -> str:
         return "dev"
 
 
+def _kernel_symbols(elf_path: Path, rev: str, symbols: list[str]) -> list[str]:
+    """Read identity and executable extent from this exact kernel, including its CPU target."""
+    elf = elf_path.read_bytes()
+    if elf[:6] != b"\x7fELF\x02\x01":
+        raise ValueError(f"{elf_path}: expected little-endian ELF64")
+    machine = struct.unpack_from("<H", elf, 18)[0]
+    phoff, shoff = struct.unpack_from("<QQ", elf, 32)
+    phsize, phnum, shsize, shnum, stridx = struct.unpack_from("<5H", elf, 54)
+    loads = []
+    for i in range(phnum):
+        kind, flags, _, va, _, size = struct.unpack_from("<II4Q", elf, phoff + i * phsize)
+        if kind == 1:  # PT_LOAD
+            loads.append((va, va + size, flags))
+    base = min(start for start, _, _ in loads)
+    strings = struct.unpack_from("<Q", elf, shoff + stridx * shsize + 24)[0]
+    sections = {}
+    for i in range(shnum):
+        name, off, size = struct.unpack_from("<I20xQQ", elf, shoff + i * shsize)
+        name = elf[strings + name:elf.index(b"\0", strings + name)]
+        if name in (b".note.gnu.build-id", b".corgos.target"):
+            sections[name] = elf[off:off + size]
+    note = sections.get(b".note.gnu.build-id", b"")
+    cpu = sections.get(b".corgos.target", b"")
+    if (len(note) != 36 or note[:16] != struct.pack("<III4s", 4, 20, 3, b"GNU\0")
+            or {b"x-v2": 62, b"x-v3": 62, b"av84": 183}.get(cpu) != machine):
+        raise ValueError(f"{elf_path}: missing or inconsistent kernel symbol identity")
+    kernel_id = f"{cpu.decode('ascii')}-{note[16:].hex()}"
+    lines = [f"# corgos {rev} {machine} kernel 0 {kernel_id}"]
+    for line in symbols:
+        addr, name = line.split(" ", 1)
+        pc = int(addr, 16)
+        if name in ("_kernel_start", "_text_start"):
+            continue
+        if any(start <= pc < end and flags & 1 for start, end, flags in loads):
+            lines.append(f"{pc - base:x} {name}")
+    return lines
+
+
 def _symbol_header(elf_path: Path, name: str, rev: str) -> str:
-    """Identify a kernel or native PIE by the same loaded extent as the stack sampler."""
+    """Identify a native PIE by the same loaded extent as the stack sampler."""
     with elf_path.open("rb") as elf:
         header = elf.read(64)
         if header[:6] != b"\x7fELF\x02\x01":
             raise ValueError(f"{elf_path}: expected little-endian ELF64")
         machine = struct.unpack_from("<H", header, 18)[0]
         end = 0
-        if name != "kernel":
-            phoff = struct.unpack_from("<Q", header, 32)[0]
-            stride, count = struct.unpack_from("<HH", header, 54)
-            elf.seek(phoff)
-            for _ in range(count):
-                kind, va, memsz = struct.unpack_from("<I12xQ16xQ", elf.read(stride))
-                if kind == 1:  # PT_LOAD
-                    end = max(end, va + memsz)
+        phoff = struct.unpack_from("<Q", header, 32)[0]
+        stride, count = struct.unpack_from("<HH", header, 54)
+        elf.seek(phoff)
+        for _ in range(count):
+            kind, va, memsz = struct.unpack_from("<I12xQ16xQ", elf.read(stride))
+            if kind == 1:  # PT_LOAD
+                end = max(end, va + memsz)
     return f"# corgos {rev} {machine} {name} {(end + 4095) & ~4095}"
 
 
@@ -398,9 +462,12 @@ def _extract_maps(files: dict[Path, Path], rev: str) -> None:
         if not symbols:
             logger.warning("No text symbols for %s", src)
             continue
-        header = _symbol_header(src, "kernel" if dst.name == "kernel.syms" else src.name, rev)
+        if dst.name == "kernel.syms":
+            symbols = _kernel_symbols(src, rev, symbols)
+        else:
+            symbols.insert(0, _symbol_header(src, src.name, rev))
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text("\n".join([header, *symbols, ""]), encoding="ascii")
+        dst.write_text("\n".join([*symbols, ""]), encoding="ascii")
         dst.chmod(0o600)
 
 
@@ -447,17 +514,21 @@ def stage_manpages(rootfs: Path) -> None:
 
 def set_rootfs_modes(rootfs: Path) -> None:
     """Make generated system paths independent of the host umask. Leave imported jail modes alone."""
-    for name in (".", "bin", "etc", "var", "usr", "usr/share", "usr/share/corgos-boot"):
+    for name in (".", "bin", "etc", "var", "usr", "usr/share"):
         path = rootfs / name
         if path.is_dir():
             path.chmod(0o755)
     syms = rootfs / "etc/syms"
     syms.mkdir(exist_ok=True)
     syms.chmod(0o700)
-    for path in (rootfs / "etc/kernel.syms", *syms.glob("*.syms")):
+    # Live media retain the unstripped kernel ELF for the root-only installer.
+    payload = rootfs / "usr/share/corgos-boot"
+    if payload.is_dir():
+        payload.chmod(0o700)
+    for path in (rootfs / "etc/kernel.syms", *syms.glob("*.syms"), *payload.glob("*")):
         if path.is_file():
             path.chmod(0o600)
-    for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd", *(rootfs / "usr/share/corgos-boot").glob("*")):
+    for path in (rootfs / "etc/rc.sh", rootfs / "etc/motd"):
         if path.is_file():
             path.chmod(0o644)
 
@@ -629,6 +700,7 @@ def run_qemu(
     console_log: bool = False,
     audio: bool = False,
     doom_wad: Path | None = None,
+    cpu_model: str | None = None,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -656,8 +728,10 @@ def run_qemu(
 
     remote_kvm = kvm_host is not None
     eff_accel = accel or remote_kvm
-    if arch == "x86_64" and x86_v2:
-        cpu = "Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid"
+    if cpu_model:
+        cpu = cpu_model
+    elif arch == "x86_64" and x86_v2:
+        cpu = X86_V2_CPU
     else:
         cpu = "host" if eff_accel else cfg["cpu"]
     accel_args: list[str] = []
@@ -935,6 +1009,7 @@ def main() -> int:
     parser.add_argument("--qemu-gdb", type=int, default=None, help="Expose QEMU's built-in GDB stub on TCP port")
     parser.add_argument("--mem", type=str, default=MEMORY, help="QEMU RAM size (e.g. 512M, 2048M, 4096M)")
     parser.add_argument("--smp", type=int, default=NUM_PROC, help="QEMU virtual CPU count (default: 4)")
+    parser.add_argument("--cpu-model", help="QEMU CPU for local software emulation (e.g. EPYC-Rome-v2)")
     parser.add_argument("--max-cpus", type=int, default=None, help="Write max_cpus=<N> into boot INI to cap active CPUs")
     parser.add_argument("--max-mem-mib", type=int, default=None, help="Write max_mem_mib=<M> into boot INI to cap usable RAM in MiB")
     parser.add_argument("--disk-mib", type=int, default=None, help="ext2 root disk image size in MiB (sparse)")
@@ -959,6 +1034,8 @@ def main() -> int:
     parser.add_argument("--doom-wad", type=Path, default=None, help="Stage an IWAD file into /usr/share/doom/ on the rootfs image")
     parser.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], help="Target architecture")
     args = parser.parse_args()
+    if args.cpu_model and (args.accel or args.kvm_host):
+        parser.error("--cpu-model requires local software emulation without --accel or --kvm-host")
 
     release = not args.debug
     if args.build_all:
@@ -1004,6 +1081,7 @@ def main() -> int:
         console_log=args.console_log,
         audio=args.audio,
         doom_wad=args.doom_wad,
+        cpu_model=args.cpu_model,
     )
 
 

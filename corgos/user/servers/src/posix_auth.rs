@@ -34,6 +34,8 @@ use corgos_elf_posix::jail::{is_confined_to_jail, resolve_in_jail};
 use corgos_elf_posix::login_log::Origin;
 use libcorgo::sys;
 
+const BOOT_PAYLOAD_DIR: &str = "/usr/share/corgos-boot";
+
 pub fn host_private(path: &str) -> bool {
     path.strip_prefix("/proc/").is_some_and(corgos_abi::perm::root_only_proc)
         || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | "/.corgos-boot" | "/.sh_history"
@@ -41,7 +43,8 @@ pub fn host_private(path: &str) -> bool {
         || path.starts_with("/dev/usb")
         || path.starts_with("/var/log/corgos-crash.log")
         || path.strip_prefix("/bin/").is_some_and(|name| corgos_abi::perm::ROOT_ONLY_APPS.contains(&name))
-        || ["/var/cores", "/etc/syms", "/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private"]
+        || ["/var/cores", "/etc/syms", "/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private",
+            BOOT_PAYLOAD_DIR]
             .iter().any(|base| path.strip_prefix(base).is_some_and(|s| s.is_empty() || s.starts_with('/')))
 }
 
@@ -283,6 +286,16 @@ impl PosixState {
                 let _ = self.vfs_call_owned(PosixOp::Mkdir, dir, mode as u64, 0, 0);
             }
             self.set_boot_metadata(dir, mode, true);
+        }
+
+        // Older installations copied the Live boot payload with public modes.
+        // The kernel file contains debug symbols. Leave absent payloads absent.
+        if self.boot_stat(BOOT_PAYLOAD_DIR).is_ok() {
+            self.set_boot_metadata(BOOT_PAYLOAD_DIR, 0o700, true);
+            for name in ["corgos", "BOOTX64.EFI", "BOOTAA64.EFI",
+                "corgos-boot-x86_64.ini", "corgos-boot-aarch64.ini"] {
+                self.set_boot_metadata(&format!("{BOOT_PAYLOAD_DIR}/{name}"), 0o600, false);
+            }
         }
 
         // Only a confirmed absent entry permits provisioning. Neither a

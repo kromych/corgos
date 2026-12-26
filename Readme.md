@@ -270,7 +270,9 @@ Use these commands as host root on a running system.
 
 `/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
 
-Each frame keeps its original PC. User frames include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. A matching map adds `module!function+offset`. The snapshot captures the load addresses before an address space can be reused. Fresh images include private maps for the kernel, services and native programs. A missing map or a mismatch in revision, architecture, module name or loaded size leaves the numeric trace available.
+User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private symbol map adds `module!function+offset`.
+
+Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
@@ -355,6 +357,12 @@ Use `run.py -a` to build and boot one target under QEMU. The `-b` option builds 
 ./run.py -b -r
 ```
 
+Run `python3 tools/verify_all.py --amd-only` to check the CPU vendor, page protections, POSIX and SMP stress results on four emulated AMD EPYC Rome CPUs. QEMU reports optional features it cannot emulate, including hardware performance counters. To see the guest console, run the same test directly.
+
+```sh
+./run.py -a x86_64 --cpu-model EPYC-Rome-v2 --smp 4 --debug-pt-protect --test --timeout 120 --disk-img target/amd.img
+```
+
 Build UEFI Live ISO and GPT USB flash images with SHA-256 manifests under `target/media/`:
 
 ```sh
@@ -362,6 +370,8 @@ python3 tools/build_live_media.py -a x86_64
 python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
+
+The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
 Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
@@ -418,7 +428,9 @@ iostat
 
 ### Debugging and Profiling
 
-Set `wait_for_start = true` in the boot INI to stop in the kernel's boot-time debugger over a serial UART or supported x86-64 USB xHCI Debug Capability (DbC). Under QEMU, run `./run.py -a x86_64 --gdb-port 1234` and connect from GDB with `target remote 127.0.0.1:1234`. Use `--qemu-gdb 1234` for QEMU's own debugger stub.
+The kernel debugger is off by default. Set `wait_for_start = true` in the boot INI for a trusted serial UART or supported x86-64 USB xHCI Debug Capability (DbC) connection. This gives the attached debugger full kernel access. It cannot be enabled after boot.
+
+Under QEMU, run `./run.py -a x86_64 --gdb-port 1234` and load the matching kernel ELF in GDB or LLDB. GDB applies the relocation from `qOffsets` on `target remote 127.0.0.1:1234`. In LLDB, use `gdb-remote 127.0.0.1:1234`, `command script import tools/lldb_corgos.py` and `corgos-relocate`. The separate `--qemu-gdb 1234` option starts QEMU's own debugger.
 
 As host root, inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
 
@@ -430,7 +442,9 @@ The `CORGOS` note (`0x52564101`) records ten little-endian 64-bit words. They ar
 
 ### Kernel Architecture
 
-The installer and UEFI loader share the kernel ELF64 validator. The loader maps the kernel above `0xFFFF_8000_0000_0000` with RX text, read-only non-executable constants, and writable non-executable data. The kernel's direct physical map remains writable and non-executable. The debugger uses this mapping to patch breakpoints. Page tables are accessed through recursive mapping and are mapped read-only outside explicit update scopes when debug page-table protection is active. Every kernel stack and user stack is bracketed by unmapped overflow and underflow guard pages. Hardware exceptions on x86_64 switch onto dedicated IST fault stacks.
+Upgrade the UEFI loader and kernel together. The installer and loader share the kernel ELF64 validator. The loader chooses a fresh address for the position-independent kernel, checks the relative relocations and applies them before mapping the image. Code is read-only and executable. Constants and relocated read-only data are non-executable. Writable data is non-executable. The kernel verifies these permissions, the read-only, non-executable direct alias and the absence of an MMIO alias at startup. The debugger patches instructions through a temporary CPU-local mapping.
+
+Page tables use recursive mapping. Debug page-table protection makes them read-only outside update scopes. Guard pages bracket kernel and user stacks. Hardware exceptions on x86-64 switch onto dedicated IST fault stacks. When a thread exits, the kernel holds its stack pages, slot and thread ID until all online CPUs have invalidated their cached translations.
 
 Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample ring. On bare-metal Intel processors supporting `MONITOR`/`MWAIT` and ARAT, the kernel selects an advertised idle hint up to C8 (`0x40`). It requests `EPP=0x90` and `IA32_ENERGY_PERF_BIAS=9` where supported. The idle perf timer runs at 1 Hz. Virtualized x86-64 CPUs use `sti; hlt`.
 
@@ -438,9 +452,11 @@ Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample r
 
 The kernel, `init` and `posixd` share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
 
-UEFI RNG or x86 RDRAND seeds the kernel ChaCha20 generator before userspace starts. Boot stops if entropy is unavailable. QEMU supplies a VirtIO RNG device. The seed is cleared from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
+The loader draws separate samples from UEFI RNG or x86 RDRAND for kernel placement and the kernel ChaCha20 generator. Boot stops on missing entropy or repeated samples. QEMU supplies a VirtIO RNG device. The kernel clears its random seed from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
 
-| Region | Start Address | End / Size | Purpose |
+Each boot chooses fresh random bases for the kernel image and six upper-half windows. There is no runtime switch to disable randomization. Each window has a separate 16 TiB band. The table gives the alignment of each randomized base and its reserved size. All processors share the image and mappings. Each processor has its own guarded state and interrupt stacks. Recursive page-table slots 508–510 stay fixed.
+
+| Region | Start or alignment | End / Size | Purpose |
 | :--- | :--- | :--- | :--- |
 | User null guard | `0x0000_0000_0000_0000` | `64 KiB` | Unmapped null dereference trap |
 | User heap | `1 GiB` | `32 GiB` limit | Allocator starts below 17 GiB |
@@ -451,13 +467,13 @@ UEFI RNG or x86 RDRAND seeds the kernel ChaCha20 generator before userspace star
 | Initial RAM disk | `3 TiB` | `3584 GiB` base limit | Randomized initrd |
 | Linux mappings | `4 TiB` | `12 TiB` base limit | Linux jail mmap base |
 | User stack slots | `0x0000_7000_0000_0000` | `16 TiB` | Randomized 2 MiB stack with guard pages, 256 KiB in Linux jails limited to less than 4 MiB |
-| Kernel HHDM | `0xFFFF_8000_0000_0000` | `1 TiB` | Direct physical memory map (64 GiB physical memory limit) |
-| Kernel MMIO | `0xFFFF_9000_0000_0000` | `1 TiB` | Uncached device register windows |
-| Kernel per-CPU | `0xFFFF_A000_0000_0000` | `1 TiB` | Per-CPU state and boot stacks |
-| Kernel heap | `0xFFFF_B000_0000_0000` | `1 TiB` | Kernel dynamic allocator |
-| Kernel stacks | `0xFFFF_C000_0000_0000` | `1 TiB` | Guarded 64 KiB slots for 32 KiB thread stacks and 16 KiB fault/IST stacks |
-| Kernel FB WC | `0xFFFF_D000_0000_0000` | `1 TiB` | Write-combining framebuffer window |
-| Kernel image | `0xFFFF_FFFF_8000_0000` | Top 2 GiB | Upper-half kernel ELF text, rodata, data, and `.initrd` |
+| Kernel HHDM | Random, 1 GiB aligned | 1 TiB | Direct physical map, up to 64 GiB of RAM |
+| Kernel MMIO | Random, 1 GiB aligned | 1 TiB | Uncached device registers |
+| Kernel per-CPU | Random, 2 MiB aligned | 1 TiB | Boot stack and independently placed CPU state |
+| Kernel heap | Random, 2 MiB aligned | 1 TiB | Slabs up to 4 KiB. Larger allocations use the randomized direct map |
+| Kernel stacks | Random, 2 MiB aligned | 1 TiB | 4,096 guarded 64 KiB slots drawn on allocation for thread, fault and AP stacks |
+| Kernel FB WC | Random, 2 MiB aligned | 1 TiB | Write-combining framebuffer |
+| Kernel image | Random, 2 MiB aligned | Up to 1 GiB | Kernel ELF in the last top-level page-table slot |
 
 ### Capability Model and System Calls
 

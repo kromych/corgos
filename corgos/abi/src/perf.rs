@@ -41,13 +41,67 @@ pub const PERF_PROF_SET_LAYOUT: u64 = 8;
 pub const PERF_PROF_READ_RVA: u64 = 9;
 /// Read the same generation as SNAPSHOT_READ, including the sampled ELF layout.
 pub const PERF_PROF_SNAPSHOT_READ_WITH_IMAGES: u64 = 10;
+/// Immutable identity for all kernel frames in this boot's snapshots and rings.
+pub const PERF_PROF_KERNEL_ID: u64 = 11;
 /// Coalesce rapid requests to bound cross-CPU interrupt traffic.
 pub const PERF_SNAPSHOT_INTERVAL_NS: u64 = 100_000_000;
 
-/// Tags in the noncanonical gap, used only by PERF_PROF_READ_RVA. Regular
-/// profiling, snapshots and ELF register notes retain the original PCs.
+/// Tags in the noncanonical gap. Kernel frames are always tagged RVAs.
+/// User frames are tagged only by PERF_PROF_READ_RVA.
+pub const PERF_PC_KERNEL: u64 = 1 << 60;
 pub const PERF_PC_INTERP: u64 = 1 << 61;
 pub const PERF_PC_OTHER: u64 = 1 << 62;
+
+/// The kernel text fits in the 32-bit PC-relative code model. Keep a
+/// distinct non-address for a frame outside text, including a corrupt FP.
+pub const fn kernel_frame(rva: Option<u64>) -> u64 {
+    match rva {
+        Some(v) if v <= u32::MAX as u64 => PERF_PC_KERNEL | v,
+        _ => PERF_PC_KERNEL | (1 << 32),
+    }
+}
+
+pub const fn kernel_rva(frame: u64) -> Option<u64> {
+    let rva = frame ^ PERF_PC_KERNEL;
+    if rva <= u32::MAX as u64 { Some(rva) } else { None }
+}
+
+/// CPU target (four ASCII bytes) and the linker's GNU build ID. No pointers
+/// or implicit padding. Kept separate from the hot per-interrupt wire format.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelId {
+    pub target: [u8; 4],
+    pub build_id: [u8; 20],
+}
+
+impl KernelId {
+    pub const BYTES: usize = 24;
+
+    pub fn machine(&self) -> Option<u16> {
+        if self.build_id == [0; 20] {
+            return None;
+        }
+        match &self.target {
+            b"x-v2" | b"x-v3" => Some(crate::elf64::EM_X86_64),
+            b"av84" => Some(crate::elf64::EM_AARCH64),
+            _ => None,
+        }
+    }
+}
+
+impl core::fmt::Display for KernelId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.machine().is_none() {
+            return f.write_str("unknown");
+        }
+        write!(f, "{}-", core::str::from_utf8(&self.target).unwrap_or("unknown"))?;
+        for byte in self.build_id {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
 
 /// Actual load bias and half-open virtual address range for an ELF object.
 #[repr(C)]
@@ -156,7 +210,7 @@ pub struct PerfStackSample {
     pub frames: [u64; PERF_MAX_STACK_DEPTH],
 }
 
-/// Raw PCs and the ELF layout captured together, before an address space
+/// User PCs and the ELF layout captured together, before an address space
 /// can be reused. Non-user samples and unavailable layouts have zero images.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,7 +226,7 @@ impl core::fmt::Display for PerfStackSample {
 }
 
 impl PerfStackSample {
-    /// Keep raw PCs and optional annotations on the same bounded frame lines.
+    /// Keep user PCs or kernel RVAs and annotations on the same bounded lines.
     pub fn write_trace<W: core::fmt::Write>(
         &self,
         f: &mut W,
@@ -197,8 +251,16 @@ impl PerfStackSample {
             write!(f, "{c}")?;
         }
         for (idx, pc) in self.frames[..depth].iter().enumerate() {
-            write!(f, "\n  #{idx:02} {pc:#018x}")?;
-            annotate(f, idx, *pc)?;
+            write!(f, "\n  #{idx:02} ")?;
+            if self.flags & PERF_FLAG_USER != 0 && *pc <= USER_SPACE_MAX {
+                write!(f, "{pc:#018x}")?;
+                annotate(f, idx, *pc)?;
+            } else if let Some(rva) = kernel_rva(*pc).filter(|_| self.flags & PERF_FLAG_KERNEL != 0) {
+                write!(f, "kernel_rva={rva:#x}")?;
+                annotate(f, idx, rva)?;
+            } else {
+                f.write_str("out-of-image")?;
+            }
         }
         Ok(())
     }
@@ -291,6 +353,21 @@ pub const fn comm_from_u64s(lo: u64, hi: u64) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_frames_do_not_alias_user_pcs_or_expose_bad_frames() {
+        let mut sample = PerfStackSample { flags: PERF_FLAG_KERNEL, depth: 4, ..Default::default() };
+        sample.frames[..4].copy_from_slice(&[
+            kernel_frame(Some(0)), kernel_frame(Some(0x1234)), kernel_frame(None), KERNEL_UPPER_MIN,
+        ]);
+        let text = format!("{sample}");
+        assert!(text.contains("#00 kernel_rva=0x0\n  #01 kernel_rva=0x1234"));
+        assert_eq!(text.matches("out-of-image").count(), 2);
+        assert!(!text.contains("ffff"));
+        assert_eq!(kernel_rva(kernel_frame(Some(u64::MAX))), None);
+        assert_eq!(kernel_rva(PERF_PC_OTHER | 0x1234), None);
+        assert_eq!(core::mem::size_of::<KernelId>(), KernelId::BYTES);
+    }
 
     #[test]
     fn rva_aggregation_preserves_object_and_checks_image_bounds() {

@@ -11,7 +11,8 @@ use crate::percpu::{cpu_by_id, init_cpu_slot, total_cpus, MAX_CPUS};
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
 use corgos_abi::acpi::AcpiPlatformInfo;
-use corgos_abi::vm::{phys_to_hhdm, AP_STACK_SLOT_BASE, PAGE_SIZE};
+use crate::layout::phys_to_hhdm;
+use corgos_abi::vm::{AP_STACK_SLOT_BASE, PAGE_SIZE};
 
 global_asm!(include_str!("ap_trampoline.S"));
 
@@ -39,7 +40,7 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
     let bsp_lapic = apic::lapic_id() as u64;
     let cr3_phys = virt::kernel_root_pt_phys();
     if cr3_phys >= (1u64 << 32) {
-        kprintln!("[smp] Skipping x86_64 AP boot: PML4 above 4 GiB ({cr3_phys:#x})");
+        kprintln!("[smp] Skipping x86_64 AP boot: PML4 at or above 4 GiB");
         return;
     }
 
@@ -105,9 +106,15 @@ pub fn boot_aps(platform: &AcpiPlatformInfo) {
             apic::send_startup_ipi(lapic_id, TRAMPOLINE_PAGE);
         }
 
-        let deadline = apic::monotonic_ns().saturating_add(150_000_000);
+        let deadline = apic::monotonic_ns().saturating_add(1_000_000_000);
         while !cpu_by_id(cpu_id).online.load(Ordering::Acquire) && apic::monotonic_ns() < deadline {
             core::hint::spin_loop();
+        }
+        // A late AP can still be reading the shared trampoline mailbox.
+        // Never recycle its stack and CPU number for a different processor.
+        if !cpu_by_id(cpu_id).online.load(Ordering::Acquire) {
+            kprintln!("[smp] CPU {cpu_id} startup timed out, stopping AP startup");
+            break;
         }
     }
 

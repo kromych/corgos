@@ -17,7 +17,8 @@ use crate::sync::CheckedIrqMutex;
 use core::sync::atomic::{AtomicU64, Ordering};
 use corgos_abi::boot::BootInfo;
 use corgos_abi::syscall::KernelMemStats;
-use corgos_abi::vm::{phys_to_hhdm, KERNEL_HHDM_BASE, PAGE_SIZE};
+use crate::layout::phys_to_hhdm;
+use corgos_abi::vm::{PAGE_SIZE};
 use page_bitmap::{DefaultPageBitmap, PageBitmapRelocation, PageFrameNumber};
 
 /// Ownership category for every physical 4 KiB page allocated from `DefaultPageBitmap`.
@@ -357,11 +358,11 @@ static GLOBAL_PHYS: CheckedIrqMutex<GlobalPhys> = CheckedIrqMutex::new(
 pub fn init(boot_info: &BootInfo) {
     let bm_va = phys_to_hhdm(boot_info.page_bitmap_phys) as *mut u64;
     // SAFETY: `boot_loader` wrote a valid `DefaultPageBitmap` at `page_bitmap_phys` with disjoint
-    // physical bitmap buffers; adding `KERNEL_HHDM_BASE` relocates both into mapped upper-half HHDM.
+    // physical bitmap buffers; adding `crate::layout::get().hhdm` relocates both into mapped upper-half HHDM.
     let bm = unsafe {
         DefaultPageBitmap::from_ptr(
             bm_va,
-            PageBitmapRelocation::Relocate(KERNEL_HHDM_BASE as usize),
+            PageBitmapRelocation::Relocate(crate::layout::get().hhdm as usize),
         )
     }
     .expect("Corrupt PageBitmap signature in BootInfo");

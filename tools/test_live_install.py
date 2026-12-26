@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import shutil
 import struct
 import subprocess
@@ -44,6 +45,22 @@ import build_live_media as blm  # noqa: E402
 SECTOR = 512
 ESP_LBA = 2048
 ESP_MIB = 48
+BOOT_DIR = "/usr/share/corgos-boot"
+PAYLOAD_MODES = {
+    BOOT_DIR: 0o40700,
+    f"{BOOT_DIR}/corgos": 0o100600,
+    f"{BOOT_DIR}/BOOTX64.EFI": 0o100600,
+    f"{BOOT_DIR}/corgos-boot-x86_64.ini": 0o100600,
+}
+
+
+def check_payload_permissions(log: str) -> None:
+    # Check the initial audit as well as the modes after posixd migration.
+    if not re.search(r"status=\w+ errors=\d+ warnings=\d+", log) or f"permissions {BOOT_DIR}" in log:
+        raise SystemExit("[e2e-install] FAIL: boot payload failed startup permission audit")
+    for path, mode in PAYLOAD_MODES.items():
+        if not re.search(rf"path={re.escape(path)} ino=\d+ mode={mode:#o} uid=0 gid=0 ", log):
+            raise SystemExit(f"[e2e-install] FAIL: missing or insecure boot payload {path}")
 
 
 def _guid_le(u: str) -> bytes:
@@ -395,6 +412,13 @@ def main() -> int:
             skip_build=args.skip_build,
             rc_cmd=neg_rc,
         )
+        for v2, revision in ((True, blm.corgos_run.get_git_rev()), (False, "stale")):
+            try:
+                blm.check_release("x86_64", v2, revision)
+            except ValueError:
+                continue
+            raise AssertionError("mixed revision or ISA accepted for Live media")
+        print("[e2e-install] PASS: rejected stale and wrong-ISA Live inputs")
         neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
         after_sha = sha256_file(full_disk)
         for dev in ("/dev/sda", "/dev/nvme0n1"):
@@ -430,7 +454,8 @@ def main() -> int:
         target_disk = tmp / "target_disk.img"
         make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=False)
 
-        inst_rc = (
+        inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES)]
+        inst_rc = "\n".join(inspect_payload) + "\n" + (
             "install --list\n"
             "install --disk /dev/vda --hostname installed-corgos --default-boot --yes\n"
             "poweroff\n"
@@ -442,6 +467,7 @@ def main() -> int:
             rc_cmd=inst_rc,
         )
         inst_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm)
+        check_payload_permissions(inst_log)
         if "CorgOS UEFI installation complete" not in inst_log:
             sys.stderr.write(inst_log)
             raise SystemExit("[e2e-install] FAIL: Live ISO installation did not succeed")
@@ -450,6 +476,7 @@ def main() -> int:
         # 3. Detach Live ISO and boot UEFI strictly from the newly installed GPT disk!
         print("[e2e-install] Step 3: Booting installed GPT disk (Live ISO detached)...", flush=True)
         verify_cmds = [
+            *inspect_payload,
             "cat /etc/hostname",
             "hostname",
             "find /etc -name hostname",
@@ -475,6 +502,7 @@ def main() -> int:
             timeout_sec=120,
             use_kvm=args.kvm,
         )
+        check_payload_permissions(boot_log)
         required = [
             "installed-corgos",
             "/etc/hostname",

@@ -8,11 +8,12 @@
 //! other CPUs while stopped.
 
 use crate::console;
+use crate::layout::phys_to_hhdm;
 use crate::mm::virt;
 use crate::sched;
 use core::arch::asm;
 use core::hint::black_box;
-use corgos_abi::vm::{is_canonical_48, is_kernel_va, is_user_va, phys_to_hhdm};
+use corgos_abi::vm::{is_canonical_48, is_kernel_va, is_user_va, KERNEL_IMAGE_BASE};
 use corgos_gdb::target::{DebugMemory, ResumeAction};
 use corgos_gdb::transport::{DebugByteTransport, TransportError};
 use corgos_gdb::{GdbSessionOutcome, PersistentGdbSession};
@@ -20,7 +21,8 @@ use gdbstub::common::Signal;
 use gdbstub::stub::SingleThreadStopReason;
 use spin::Mutex;
 
-static GDB_LOCK: Mutex<()> = Mutex::new(());
+// Only the explicit boot wait can arm the stub. Detach or an RSP error disarms it.
+static GDB_LOCK: Mutex<bool> = Mutex::new(false);
 static mut GDB_PKT_BUF: [u8; 4096] = [0u8; 4096];
 
 /// Buffered raw byte transport over active kernel console (Serial UART or xHCI USB3 DbC).
@@ -82,6 +84,10 @@ impl KernelDebugMem {
 }
 
 impl DebugMemory for KernelDebugMem {
+    fn image_slide(&self) -> u64 {
+        crate::layout::image_base().wrapping_sub(KERNEL_IMAGE_BASE)
+    }
+
     fn read_byte(&self, addr: u64) -> Option<u8> {
         if !is_canonical_48(addr) {
             return None;
@@ -143,9 +149,10 @@ mod x64_stub {
         PersistentGdbSession<'static, CorgosX64Target<KernelDebugMem>, KernelGdbTransport>,
     > = None;
 
-    pub fn handle_debug_trap(tf: &mut crate::arch::x86_64::TrapFrame, is_step: bool) {
-        let _guard = GDB_LOCK.lock();
-
+    pub(super) fn handle_debug_trap(
+        tf: &mut crate::arch::x86_64::TrapFrame,
+        is_step: bool,
+    ) -> GdbSessionOutcome {
         let mut regs = X86_64CoreRegs {
             regs: [
                 tf.rax, tf.rbx, tf.rcx, tf.rdx, tf.rsi, tf.rdi, tf.rbp, tf.rsp, tf.r8, tf.r9,
@@ -236,6 +243,7 @@ mod x64_stub {
         } else {
             tf.rflags &= !(1 << 8);
         }
+        outcome
     }
 }
 
@@ -265,9 +273,10 @@ mod arm64_stub {
         }
     }
 
-    pub fn handle_debug_trap(tf: &mut crate::arch::aarch64::TrapFrame, is_step: bool) {
-        let _guard = GDB_LOCK.lock();
-
+    pub(super) fn handle_debug_trap(
+        tf: &mut crate::arch::aarch64::TrapFrame,
+        is_step: bool,
+    ) -> GdbSessionOutcome {
         let orig_elr = tf.elr_el1;
         let regs = AArch64CoreRegs {
             x: tf.x,
@@ -341,19 +350,23 @@ mod arm64_stub {
             set_el1_single_step_hw(false);
             tf.spsr_el1 &= !(1 << 21);
         }
+        outcome
     }
 }
 
-/// Handle an x86-64-v3 `#BP` (vec 3) or `#DB` (vec 1) debug exception on dedicated `IST3` stack.
-#[cfg(target_arch = "x86_64")]
-pub fn handle_x64_debug_trap(tf: &mut crate::arch::x86_64::TrapFrame, is_step: bool) {
-    x64_stub::handle_debug_trap(tf, is_step);
-}
-
-/// Handle an ARMv8.4-A EL1 `BRK64` (`EC=0x3C`) or Software Step (`EC=0x33`) on dedicated fault stack.
-#[cfg(target_arch = "aarch64")]
-pub fn handle_arm64_debug_trap(tf: &mut crate::arch::aarch64::TrapFrame, is_step: bool) {
-    arm64_stub::handle_debug_trap(tf, is_step);
+/// An unarmed kernel breakpoint or single-step is a normal kernel exception.
+/// Keep the check and session teardown under the same lock on all CPUs.
+pub fn handle_debug_trap(tf: &mut crate::arch::TrapFrame, is_step: bool) -> bool {
+    let mut active = GDB_LOCK.lock();
+    if !*active {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let outcome = x64_stub::handle_debug_trap(tf, is_step);
+    #[cfg(target_arch = "aarch64")]
+    let outcome = arm64_stub::handle_debug_trap(tf, is_step);
+    *active = matches!(outcome, GdbSessionOutcome::Resume(_));
+    true
 }
 
 // ============================================================================
@@ -373,15 +386,18 @@ pub extern "C" fn gdb_demo_bp_target(x: u64) -> u64 {
 #[inline(never)]
 pub extern "C" fn gdb_demo_leaf(val: u64) -> u64 {
     let v = black_box(val.wrapping_add(1));
+    // Expose the published layout to the opt-in debugger at the initial stop
+    // only. The live test checks every window across boots without logging it.
+    let layout = crate::layout::get() as *const _;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: Deliberate debug trap entering our in-kernel `gdbstub 0.7` handler on IST3.
     unsafe {
-        asm!("int3", options(nomem, nostack));
+        asm!("int3", in("r10") layout, options(nostack));
     }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: Deliberate EL1 `brk #0` entering our in-kernel `gdbstub 0.7` handler on fault stack.
     unsafe {
-        asm!("brk #0", options(nomem, nostack));
+        asm!("brk #0", in("x10") layout, options(nostack));
     }
     black_box(gdb_demo_bp_target(v))
 }
@@ -400,12 +416,32 @@ pub extern "C" fn gdb_demo_outer(seed: u64) -> u64 {
     black_box(gdb_demo_inner(v))
 }
 
-pub fn run_boot_debug_demo() {
+pub fn init(boot_flags: u32) {
+    use corgos_abi::boot;
+
+    if boot_flags & boot::BOOT_FLAG_GDB_WAIT == 0 {
+        crate::kprintln!("[gdb] Disabled");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let supported = match console::active_kind() {
+        boot::SERIAL_UART16550_IO => {
+            crate::arch::xhci_dbc::probe_com1_present(console::active_base() as u16)
+        }
+        boot::SERIAL_XHCI_DBC => true,
+        _ => false,
+    };
+    #[cfg(target_arch = "aarch64")]
+    let supported = console::active_kind() == boot::SERIAL_PL011_MMIO;
+    if !supported || console::active_base() == 0 {
+        crate::kprintln!("[gdb] Disabled (no debug transport)");
+        return;
+    }
+    *GDB_LOCK.lock() = true;
     crate::kprintln!(
-        "[gdb] Waiting for GDB/LLDB connection over {} (bp_target={:#018x})...",
-        console::active_transport_name(),
-        gdb_demo_bp_target as *const () as usize as u64
+        "[gdb] Waiting for GDB/LLDB connection over {}...",
+        console::active_transport_name()
     );
-    let res = gdb_demo_outer(black_box(42));
-    crate::kprintln!("[gdb] Boot debug demo complete (res={:#x})", res);
+    black_box(gdb_demo_outer(black_box(42)));
+    crate::kprintln!("[gdb] Boot debug demo complete");
 }

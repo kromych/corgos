@@ -3,7 +3,7 @@
 //! Memory maps are bounded to `MAX_BOOT_MEM_REGIONS` entries.
 
 pub const BOOT_INFO_MAGIC: u64 = 0x434F_5247_424F_4F54; // ASCII `"CORGBOOT"`
-pub const BOOT_INFO_VERSION: u32 = 3;
+pub const BOOT_INFO_VERSION: u32 = 4;
 
 pub const ARCH_X86_64_V3: u32 = 1;
 pub const ARCH_AARCH64_V8_4: u32 = 2;
@@ -93,18 +93,17 @@ impl MemRegion {
 /// Physical and virtual metadata passed in `rdi` (x86_64) or `x0` (aarch64)
 /// as an HHDM virtual pointer when jumping to upper-half `kernel_start`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct BootInfo {
     pub magic: u64,
     pub version: u32,
     pub arch: u32,
 
-    pub hhdm_offset: u64,
+    pub layout: crate::layout::KernelLayout,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
 
     pub kernel_phys_base: u64,
-    pub kernel_virt_base: u64,
     pub kernel_size: u64,
 
     pub initrd_phys: u64,
@@ -116,7 +115,6 @@ pub struct BootInfo {
     pub page_bitmap_max_mem: u64,
 
     pub root_pt_phys: u64,
-    pub kernel_stack_top: u64,
 
     pub serial_kind: u32,
     pub serial_irq: u32,
@@ -179,7 +177,12 @@ impl BootInfo {
             && (self.arch == ARCH_X86_64_V3
                 || self.arch == ARCH_X86_64_V2
                 || self.arch == ARCH_AARCH64_V8_4)
-            && self.hhdm_offset == crate::vm::KERNEL_HHDM_BASE
+            && self.layout.valid()
+            && (1..=crate::layout::MAX_IMAGE_SIZE).contains(&self.kernel_size)
+            && self.kernel_size.is_multiple_of(crate::vm::PAGE_SIZE as u64)
+            && self.kernel_phys_base != 0
+            && self.kernel_phys_base.is_multiple_of(crate::vm::PAGE_SIZE as u64)
+            && self.kernel_phys_base.checked_add(self.kernel_size).is_some_and(|end| end <= crate::vm::MAX_PHYS_MEMORY)
             && (self.mem_region_count as usize) <= MAX_BOOT_MEM_REGIONS
     }
 }

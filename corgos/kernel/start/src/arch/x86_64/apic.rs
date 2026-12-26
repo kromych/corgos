@@ -10,9 +10,10 @@ use crate::arch::x86_64::cpu::{rdmsr, wrmsr};
 use crate::arch::x86_64::idt::{VEC_LAPIC_SPURIOUS, VEC_LAPIC_TIMER};
 use crate::sync::CheckedIrqMutex;
 use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use corgos_abi::acpi::{AcpiIoApic, AcpiIrqOverride, AcpiPlatformInfo, MAX_ACPI_IOAPICS, MAX_ACPI_ISOS};
-use corgos_abi::vm::KERNEL_MMIO_BASE;
+use crate::layout;
 
 const MSR_APIC_BASE: u32 = 0x1B;
 const MSR_X2APIC_BASE: u32 = 0x800;
@@ -31,7 +32,7 @@ const LAPIC_TIMER_CURR: u64 = 0x390;
 const LAPIC_TIMER_DIV: u64 = 0x3E0;
 
 static X2APIC_ENABLED: AtomicBool = AtomicBool::new(false);
-static LAPIC_VA: AtomicU64 = AtomicU64::new(KERNEL_MMIO_BASE + 0xFEE0_0000);
+static LAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static TSC_KHZ: AtomicU64 = AtomicU64::new(2_000_000); // fallback 2 GHz
 static LAPIC_TICKS_PER_MS: AtomicU64 = AtomicU64::new(100_000);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
@@ -70,20 +71,7 @@ pub fn rdtsc() -> u64 {
 }
 
 fn cpu_supports_x2apic() -> bool {
-    let ecx: u32;
-    // SAFETY: `cpuid` leaf 1 is architectural on all x86-64 CPUs; `rbx` is preserved around `cpuid`.
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "pop rbx",
-            out("ecx") ecx,
-            out("eax") _,
-            out("edx") _,
-        );
-    }
-    (ecx & (1 << 21)) != 0
+    (__cpuid(1).ecx & (1 << 21)) != 0
 }
 
 #[inline]
@@ -92,7 +80,7 @@ fn lapic_read(reg: u64) -> u32 {
         return rdmsr(MSR_X2APIC_BASE + (reg >> 4) as u32) as u32;
     }
     let base = LAPIC_VA.load(Ordering::Relaxed);
-    // SAFETY: `LAPIC_VA` maps the 4 KiB xAPIC uncached MMIO register page via `KERNEL_MMIO_BASE`.
+    // SAFETY: `LAPIC_VA` maps the 4 KiB xAPIC uncached MMIO register page via `layout::get().mmio`.
     unsafe { core::ptr::read_volatile((base + reg) as *const u32) }
 }
 
@@ -103,27 +91,12 @@ fn lapic_write(reg: u64, val: u32) {
         return;
     }
     let base = LAPIC_VA.load(Ordering::Relaxed);
-    // SAFETY: `LAPIC_VA` maps the 4 KiB xAPIC uncached MMIO register page via `KERNEL_MMIO_BASE`.
+    // SAFETY: `LAPIC_VA` maps the 4 KiB xAPIC uncached MMIO register page via `layout::get().mmio`.
     unsafe { core::ptr::write_volatile((base + reg) as *mut u32, val) }
 }
 
 pub fn read_initial_lapic_id() -> u8 {
-    let ebx: u32;
-    // SAFETY: `cpuid` leaf 1 is architectural on all x86-64 CPUs; `rbx` is preserved around `cpuid`.
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            ebx_out = out(reg) ebx,
-            out("eax") _,
-            out("ecx") _,
-            out("edx") _,
-        );
-    }
-    (ebx >> 24) as u8
+    (__cpuid(1).ebx >> 24) as u8
 }
 
 fn disable_legacy_pic() {
@@ -288,7 +261,7 @@ pub fn init_bsp(platform: &AcpiPlatformInfo) {
     } else {
         0xFEE0_0000
     };
-    LAPIC_VA.store(KERNEL_MMIO_BASE + lapic_phys, Ordering::Release);
+    LAPIC_VA.store(layout::get().mmio + lapic_phys, Ordering::Release);
 
     {
         let mut st = IOAPIC_STATE.lock();
@@ -389,8 +362,8 @@ pub fn send_startup_ipi(dest_lapic_id: u32, start_page: u8) {
 }
 
 fn ioapic_read(mmio_base: u32, reg: u32) -> u32 {
-    let va = (KERNEL_MMIO_BASE + mmio_base as u64) as *mut u32;
-    // SAFETY: `mmio_base` is an ACPI MADT I/O APIC MMIO address mapped uncached under `KERNEL_MMIO_BASE`
+    let va = (layout::get().mmio + mmio_base as u64) as *mut u32;
+    // SAFETY: `mmio_base` is an ACPI MADT I/O APIC MMIO address mapped uncached under `layout::get().mmio`
     // and serialized by `IOAPIC_STATE`.
     unsafe {
         core::ptr::write_volatile(va, reg);
@@ -399,8 +372,8 @@ fn ioapic_read(mmio_base: u32, reg: u32) -> u32 {
 }
 
 fn ioapic_write(mmio_base: u32, reg: u32, val: u32) {
-    let va = (KERNEL_MMIO_BASE + mmio_base as u64) as *mut u32;
-    // SAFETY: `mmio_base` is an ACPI MADT I/O APIC MMIO address mapped uncached under `KERNEL_MMIO_BASE`
+    let va = (layout::get().mmio + mmio_base as u64) as *mut u32;
+    // SAFETY: `mmio_base` is an ACPI MADT I/O APIC MMIO address mapped uncached under `layout::get().mmio`
     // and serialized by `IOAPIC_STATE`.
     unsafe {
         core::ptr::write_volatile(va, reg);

@@ -635,6 +635,38 @@ impl Drop for PtForeignReadGuard {
     }
 }
 
+/// Publish one never-before-used slab page. The IRQ-safe heap lock is the
+/// sole writer of this preallocated L0 subtree. A user mapping may allocate
+/// a Vec with a foreign root already mounted. In that case reuse the active
+/// write scope and never touch its foreign or scratch slots.
+pub(super) fn publish_slab(va: u64, leaf: u64) -> Option<()> {
+    let [i, j, k, n] = corgos_abi::vm::page_indices_4level(va);
+    let in_scope = RECURSIVE_ROOTS_READY.load(Ordering::Acquire)
+        && read_active_root() == CPU_ROOT_RW[current_cpu_id() as usize].load(Ordering::Acquire);
+    let _guard = (!in_scope).then(PtWriteGuard::kernel);
+    for (table, index, next) in [
+        (recursive_l1_va(i), j, recursive_l2_va(i, j)),
+        (recursive_l2_va(i, j), k, recursive_l3_va(i, j, k)),
+    ] {
+        // SAFETY: The heap owns this branch, and the parent is already
+        // installed. Fresh child tables are zeroed before publication.
+        let entry = unsafe { &mut table_mut_va(table)[index] };
+        if *entry == 0 {
+            let pa = phys::alloc_page_zeroed_tagged(phys::PageTag::PageTable)?;
+            *entry = recursive_entry_rw(pa);
+            publish_pt_store_barrier();
+            flush_local_va(next);
+        }
+    }
+    // SAFETY: Both levels now exist under the private heap branch.
+    let entry = unsafe { &mut table_mut_va(recursive_l3_va(i, j, k))[n] };
+    assert!(*entry == 0, "slab page already mapped");
+    *entry = leaf;
+    publish_pt_store_barrier();
+    flush_local_va(va);
+    Some(())
+}
+
 /// Fault-handler hook for the boot-time hardware R/O page-table verification probe.
 /// Returns `Some(resume_pc)` only when `fault_va` matches the armed probe address and `is_write` is true.
 pub fn try_handle_ro_probe_fault(fault_va: u64, is_write: bool) -> Option<u64> {
@@ -726,11 +758,9 @@ pub fn verify_boot_self_test() {
         );
 
         crate::kprintln!(
-            "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED"
+            "[mm] Recursive PT mapping active, debug hardware R/O write-fault probe PASSED"
         );
     } else {
-        crate::kprintln!(
-            "[mm] Recursive PT mapping active (slots 510/509; release mode)"
-        );
+        crate::kprintln!("[mm] Recursive PT mapping active (release mode)");
     }
 }

@@ -25,26 +25,48 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::perf::{
-    PerfStackSample, PERF_DEFAULT_PROFILE_HZ, PERF_FLAG_IDLE, PERF_FLAG_USER, PERF_MAX_STACK_DEPTH,
-    PERF_PC_INTERP, PERF_PC_OTHER, PERF_RING_CAP,
+    kernel_rva, KernelId, PerfStackSample, PERF_DEFAULT_PROFILE_HZ, PERF_FLAG_IDLE, PERF_FLAG_USER,
+    PERF_MAX_STACK_DEPTH, PERF_PC_INTERP, PERF_PC_KERNEL, PERF_PC_OTHER, PERF_RING_CAP,
 };
 use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
-use corgos_abi::vm::KERNEL_UPPER_MIN;
+use corgos_elf_posix::stack_symbols::{parse_kernel_map, private_map_size};
 use corgos_elf_posix::symtab::SymbolTable;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
+fn read_map(path: &str) -> Option<Vec<u8>> {
+    let len = private_map_size(&posix::lstat(path).ok()?)?;
+    let fd = posix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = vec![0; len];
+    let mut used = 0;
+    while used < len {
+        let n = posix::read(fd, &mut buf[used..]);
+        if n <= 0 {
+            break;
+        }
+        used += n as usize;
+    }
+    posix::close(fd);
+    (used == len).then_some(buf)
+}
+
 struct SymbolCache {
+    kernel_id: KernelId,
     kernel: SymbolTable,
     user: BTreeMap<String, SymbolTable>,
 }
 
 impl SymbolCache {
     fn new() -> Self {
-        let kernel = posix::read_file_to_string("/etc/kernel.syms")
-            .map(|s| SymbolTable::from_nm_text(&s))
-            .unwrap_or_else(|_| SymbolTable::new());
+        let kernel_id = sys::perf_kernel_id(CAP_PERF_READER).unwrap_or_default();
+        let kernel = read_map("/etc/kernel.syms")
+            .and_then(|s| parse_kernel_map(&s, kernel_id))
+            .unwrap_or_default();
         Self {
+            kernel_id,
             kernel,
             user: BTreeMap::new(),
         }
@@ -56,8 +78,8 @@ impl SymbolCache {
         }
         // 1. Fast path: compact pre-extracted text symbol map for initrd servers (`/etc/syms/<comm>.syms`).
         let sym_path = format!("/etc/syms/{comm}.syms");
-        if let Ok(sym_txt) = posix::read_file_to_string(&sym_path) {
-            let tbl = SymbolTable::from_nm_text(&sym_txt);
+        if let Some(map) = read_map(&sym_path) {
+            let tbl = SymbolTable::from_nm_text(core::str::from_utf8(&map).unwrap_or_default());
             if !tbl.is_empty() {
                 self.user.insert(String::from(comm), tbl);
                 return;
@@ -94,16 +116,21 @@ impl SymbolCache {
         self.user.insert(String::from(comm), SymbolTable::new());
     }
 
-    fn resolve(&mut self, comm: &str, addr: u64) -> String {
-        if addr >= KERNEL_UPPER_MIN {
-            if let Some((sym, off)) = self.kernel.lookup(addr) {
+    fn resolve(&mut self, comm: &str, addr: u64, caller: bool) -> String {
+        if addr & PERF_PC_KERNEL != 0 {
+            let Some(rva) = kernel_rva(addr) else {
+                return String::from("[k] out-of-image");
+            };
+            let back = u64::from(caller && rva != 0);
+            if let Some((sym, off)) = self.kernel.lookup(rva - back) {
+                let off = off + back;
                 if off == 0 {
                     format!("[k] {sym}")
                 } else {
                     format!("[k] {sym}+{off:#x}")
                 }
             } else {
-                format!("[k] {addr:#018x}")
+                format!("[k] kernel_rva={rva:#x} [unresolved]")
             }
         } else if addr & PERF_PC_INTERP != 0 {
             format!("[interp]+{:#x}", addr & !PERF_PC_INTERP)
@@ -224,6 +251,7 @@ impl ProfileAgg {
             "=== CorgOS Profiler Report ({} ms @ {} Hz, samples={}, busy={} ({}.{}%), user={}.{}%, kernel={}.{}%, dropped={}) ===",
             elapsed_ms, hz, self.total_samples, self.busy_samples, bp, bt, up, ut, kp, kt, self.dropped
         );
+        pprintln!("kernel_id={}", syms.kernel_id);
 
         // 1. Per-process breakdown
         if !self.by_comm.is_empty() {
@@ -248,7 +276,7 @@ impl ProfileAgg {
                 let incl = self.incl_pc.get(&(comm.clone(), *pc)).copied().unwrap_or(hits);
                 let (sp, st) = Self::pct(hits, denom);
                 let (ip, it) = Self::pct(incl, denom);
-                let label = syms.resolve(comm, *pc);
+                let label = syms.resolve(comm, *pc, false);
                 pprintln!(
                     "  self {:>3}.{}%  incl {:>3}.{}%  ({:>4})  {}",
                     sp, st, ip, it, hits, label
@@ -268,8 +296,14 @@ impl ProfileAgg {
                     rank + 1, p, t, hits, frames.len(), comm
                 );
                 for (fi, &pc) in frames.iter().enumerate() {
-                    let sym = syms.resolve(comm, pc);
-                    pprintln!("       #{:<2} {:#018x}  {}", fi, pc, sym);
+                    let sym = syms.resolve(comm, pc, fi != 0);
+                    if pc & PERF_PC_KERNEL == 0 {
+                        pprintln!("       #{:<2} {:#018x}  {}", fi, pc, sym);
+                    } else if let Some(rva) = kernel_rva(pc).filter(|_| !syms.kernel.is_empty()) {
+                        pprintln!("       #{:<2} kernel_rva={:#x}  {}", fi, rva, sym);
+                    } else {
+                        pprintln!("       #{:<2} {}", fi, sym);
+                    }
                 }
             }
         } else {
@@ -285,9 +319,12 @@ impl ProfileAgg {
         let mut lines = 0usize;
         for ((comm, frames), &hits) in &self.stacks {
             let mut row = String::from(comm);
-            for &pc in frames.iter().rev() {
+            if frames.first().is_some_and(|pc| pc & PERF_PC_KERNEL != 0) {
+                row.push_str(&format!(";kernel_id={}", syms.kernel_id));
+            }
+            for (index, &pc) in frames.iter().enumerate().rev() {
                 row.push(';');
-                row.push_str(&syms.resolve(comm, pc));
+                row.push_str(&syms.resolve(comm, pc, index != 0));
             }
             row.push_str(&format!(" {hits}\n"));
             let _ = posix::write(fd, row.as_bytes());

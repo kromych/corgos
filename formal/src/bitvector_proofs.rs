@@ -6,9 +6,14 @@
 //! where full-width arithmetic would exceed DPLL solver bounds).
 
 use crate::sat_solver::{CnfBuilder, Lit, SatResult};
+use corgos_abi::layout::{
+    cpu_va, KernelLayout, StackSlots, CPU_COUNT, CPU_SLOT, IMAGE_MIN, MAX_IMAGE_SIZE, STACK_OWNERS,
+    STACK_SLOTS,
+};
 use corgos_abi::vm::{
-    is_user_mappable_va, AP_STACK_SLOT_BASE, BOOT_STACK_GUARD_LOWER, BOOT_STACK_GUARD_UPPER,
-    BOOT_STACK_PAGES, BOOT_STACK_TOP_VA, BOOT_STACK_VA_BASE, CANONICAL_REGIONS,
+    is_user_mappable_va, VaRegion, AP_STACK_SLOT_BASE, BOOT_STACK_PAGES, CANONICAL_REGIONS,
+    KERNEL_FB_WC_BASE, KERNEL_HEAP_BASE, KERNEL_HHDM_BASE, KERNEL_IMAGE_BASE,
+    KERNEL_MMIO_BASE, KERNEL_PERCPU_BASE, MAX_PHYS_MEMORY,
     FAULT_STACK_SLOT_BASE, KERNEL_KSTACK_BASE, KERNEL_KSTACK_SIZE, KERNEL_KSTACK_STRIDE,
     KERNEL_RECURSIVE_FOREIGN_BASE, KERNEL_RECURSIVE_FOREIGN_SIZE, KERNEL_RECURSIVE_SELF_BASE,
     KERNEL_RECURSIVE_SELF_SIZE, KERNEL_UPPER_MIN, PAGE_SIZE, RECURSIVE_FOREIGN_SLOT,
@@ -99,14 +104,33 @@ pub fn prove_first_clear_bit_64bit() {
     }
 }
 
+const BAND: u64 = 16 << 40;
+const GIB: u64 = 1 << 30;
+const L0: u64 = 512 * GIB;
+
 /// Theorem 3: Prove over all 64-bit virtual addresses that CorgOS's canonical
 /// address space regions are:
 /// (a) pairwise disjoint,
 /// (b) canonical 48-bit addresses (no address inside the non-canonical hole),
 /// (c) partitioned between lower-half user space and upper-half kernel space.
 pub fn prove_vm_layout_64bit() {
-    // 3a. Pairwise disjointness across all CANONICAL_REGIONS.
-    for (i, &ri) in CANONICAL_REGIONS.iter().enumerate() {
+    // 3a. Enclose all possible placements, including the full scratch slot.
+    let mut regions = CANONICAL_REGIONS.to_vec();
+    for region in &mut regions {
+        match region.start {
+            KERNEL_HHDM_BASE | KERNEL_MMIO_BASE | KERNEL_PERCPU_BASE | KERNEL_HEAP_BASE
+            | KERNEL_KSTACK_BASE | KERNEL_FB_WC_BASE => region.end_inclusive = region.start + BAND - 1,
+            KERNEL_IMAGE_BASE => region.start = IMAGE_MIN,
+            _ => (),
+        }
+    }
+    regions.push(VaRegion {
+        name: "recursive_scratch",
+        start: KERNEL_RECURSIVE_FOREIGN_BASE - L0,
+        end_inclusive: KERNEL_RECURSIVE_FOREIGN_BASE - 1,
+        is_kernel: true,
+    });
+    for (i, &ri) in regions.iter().enumerate() {
         assert!(ri.start <= ri.end_inclusive, "Inverted region {}", ri.name);
 
         // Prove every `va` in `[ri.start, ri.end_inclusive]` is canonical 48-bit
@@ -142,7 +166,7 @@ pub fn prove_vm_layout_64bit() {
             ri.name
         );
 
-        for &rj in &CANONICAL_REGIONS[(i + 1)..] {
+        for &rj in &regions[(i + 1)..] {
             let mut b2 = CnfBuilder::new();
             let va2 = b2.bv_var(64);
             let i_lo = b2.bv_const(ri.start, 64);
@@ -276,26 +300,192 @@ pub fn prove_capability_rights_lattice() {
     }
 }
 
-/// Theorem 6: Prove over all 64-bit VAs and all stack slots `0..576` (thread kernel stacks `0..256`,
-/// per-CPU IST/fault/SError stacks `256..512`, and AP boot/idle stacks `512..576`) plus the BSP boot
-/// stack and user stack that every stack has both:
-/// (a) a disjoint unmapped lower overflow guard page (`[slot_base, +4K)`),
-/// (b) a disjoint unmapped upper underflow guard page (`[+4K + mapped, +64K)`),
-/// (c) no overlap with any other stack slot `s1 != s2`, and
-/// (d) rejection of both user stack guard pages by `is_user_mappable_va`.
-pub fn prove_guarded_kstack_layout_64bit() {
-    let kstack_bytes: u64 = 8 * PAGE_SIZE as u64; // 32 KiB mapped stack (max 14 pages = 56 KiB)
-    assert_eq!(KERNEL_KSTACK_STRIDE, 1 << 16);
-    assert_eq!(KERNEL_KSTACK_BASE & ((1u64 << 26) - 1), 0);
-    assert!(PAGE_SIZE as u64 + kstack_bytes + PAGE_SIZE as u64 <= KERNEL_KSTACK_STRIDE);
+// Multiply-high selection is monotone. These are the inclusive endpoints of
+// the preimage of bucket i amongst all 2^32 possible entropy words.
+fn word_bounds(i: u64, count: u64) -> (u32, u32) {
+    let first = (i << 32).div_ceil(count);
+    let last = ((i + 1) << 32).div_ceil(count) - 1;
+    assert!(first <= last && last <= u32::MAX as u64);
+    (first as u32, last as u32)
+}
+
+/// Check every possible output of each placement function against the
+/// disjoint bands in prove_vm_layout_64bit. Each field uses only its own
+/// entropy word, so Cartesian products of words preserve these bounds.
+pub fn prove_kernel_placement() {
+    const RESERVE: u64 = 1 << 40;
+    const STEP: u64 = 2 << 20;
+    const DIRECT: u64 = (BAND - RESERVE) / GIB;
+    const SPARSE: u64 = (BAND - RESERVE) / L0;
+    const LANES: u64 = (L0 / 2) / STEP;
+    const IMAGES: u64 = (KERNEL_IMAGE_BASE - IMAGE_MIN - MAX_IMAGE_SIZE) / STEP + 1;
     const {
-        assert!(FAULT_STACK_SLOT_BASE == 256 && AP_STACK_SLOT_BASE == 512);
+        assert!(IMAGE_MIN == KERNEL_RECURSIVE_SELF_BASE + KERNEL_RECURSIVE_SELF_SIZE);
+        assert!(IMAGE_MIN.is_multiple_of(L0));
+        assert!(MAX_PHYS_MEMORY <= RESERVE);
+        assert!(KERNEL_KSTACK_STRIDE * STACK_SLOTS as u64 <= L0 / 2);
+        assert!((CPU_COUNT as u64 + 1) * GIB <= L0 / 2);
+    }
+    for i in 0..DIRECT {
+        let (first, last) = word_bounds(i, DIRECT);
+        for word in [first, last] {
+            let layout = KernelLayout::from_words([word; 7]);
+            assert!(layout.valid());
+            let delta = (i + 1) * GIB;
+            assert_eq!(layout.hhdm, KERNEL_HHDM_BASE + delta);
+            assert_eq!(layout.mmio, KERNEL_MMIO_BASE + delta);
+            assert!(delta + RESERVE <= BAND);
+            let last_pa = MAX_PHYS_MEMORY - 1;
+            let va = layout.phys_to_hhdm(last_pa);
+            assert_eq!(va, layout.hhdm.checked_add(last_pa).unwrap());
+            assert_eq!(layout.hhdm_to_phys(va), last_pa);
+        }
+    }
+    for i in 0..IMAGES {
+        let (first, last) = word_bounds(i, IMAGES);
+        for word in [first, last] {
+            let layout = KernelLayout::from_words([word; 7]);
+            assert!(layout.valid());
+            assert_eq!(layout.image, IMAGE_MIN + i * STEP);
+            assert!(layout.image.checked_add(MAX_IMAGE_SIZE).unwrap() <= KERNEL_IMAGE_BASE);
+        }
+    }
+    for i in 0..SPARSE {
+        let (first, last) = word_bounds(i, SPARSE);
+        // Cover every low 17-bit residue within this multiply-high bucket.
+        let aligned = u64::from(first).next_multiple_of(LANES);
+        assert!(aligned + LANES <= u64::from(last) + 1);
+        for j in 0..LANES {
+            let layout = KernelLayout::from_words([(aligned + j) as u32; 7]);
+            assert!(layout.valid());
+            let delta = i * L0 + (j + 1) * STEP;
+            assert!(delta + RESERVE <= BAND);
+            assert_eq!(layout.percpu, KERNEL_PERCPU_BASE + delta);
+            assert_eq!(layout.heap, KERNEL_HEAP_BASE + delta);
+            assert_eq!(layout.kstack, KERNEL_KSTACK_BASE + delta);
+            assert_eq!(layout.fb_wc, KERNEL_FB_WC_BASE + delta);
+            // Every dynamic mapping up to 256 GiB stays in its initial L0 branch.
+            assert_eq!(delta / L0, (delta + L0 / 2 - 1) / L0);
+        }
     }
 
-    // Verify BSP boot stack has both lower overflow guard and upper underflow guard.
-    assert_eq!(BOOT_STACK_VA_BASE, BOOT_STACK_GUARD_LOWER + PAGE_SIZE as u64);
-    assert_eq!(BOOT_STACK_TOP_VA, BOOT_STACK_VA_BASE + (BOOT_STACK_PAGES * PAGE_SIZE) as u64);
-    assert_eq!(BOOT_STACK_GUARD_UPPER, BOOT_STACK_TOP_VA);
+    // Induction for (base + offset) - base == offset. The incoming carry
+    // equals the borrow at bit 0 (both zero). For any input bits the output
+    // recovers the offset bit and the next carry equals the next borrow.
+    let mut b = CnfBuilder::new();
+    let zero = b.const_false();
+    let base = [b.fresh_var(), zero];
+    let offset = [b.fresh_var(), zero];
+    let carry = [b.fresh_var(), zero];
+    let partial = b.bv_add(&base, &offset);
+    let sum = b.bv_add(&partial, &carry);
+    let sub = b.bv_sub(&[sum[0], zero], &base);
+    let result = b.bv_sub(&sub, &carry);
+    let wrong_bit = b.mk_xor(result[0], offset[0]);
+    let wrong_borrow = b.mk_xor(result[1], sum[1]);
+    b.add_clause(vec![wrong_bit, wrong_borrow]);
+    assert_eq!(b.solve(), SatResult::Unsat);
+}
+
+/// The BSP stack is in lane 0. For each CPU, check every slot choice within
+/// its own lane and reserve a page at both ends. Translation by the common
+/// per-CPU base is injective by prove_kernel_placement.
+pub fn prove_cpu_lanes() {
+    const PAGE: u64 = PAGE_SIZE as u64;
+    const CHOICES: u64 = GIB / CPU_SLOT;
+    const {
+        assert!(CPU_SLOT.is_multiple_of(PAGE) && CPU_SLOT >= 3 * PAGE);
+        assert!(GIB.is_multiple_of(CPU_SLOT));
+    }
+    for word in [0, u32::MAX] {
+        let layout = KernelLayout::from_words([word; 7]);
+        assert_eq!(layout.boot_stack_base(), layout.percpu + PAGE);
+        assert_eq!(layout.boot_stack_top(), layout.boot_stack_base() + BOOT_STACK_PAGES as u64 * PAGE);
+        assert!(layout.boot_stack_top() + PAGE <= layout.percpu + GIB);
+        for cpu in 0..CPU_COUNT {
+            let lane = layout.percpu + (1 + cpu as u64) * GIB;
+            for slot in 0..CHOICES {
+                let va = cpu_va(&layout, cpu, slot);
+                assert_eq!(va, lane + slot * CPU_SLOT + PAGE);
+                assert_eq!(va, cpu_va(&layout, cpu, slot | !(CHOICES - 1)));
+                assert!(va - PAGE >= lane && va + CPU_SLOT - PAGE <= lane + GIB);
+                assert_eq!(va / L0, layout.percpu / L0);
+            }
+        }
+    }
+}
+
+/// Project the stack bitmap onto an arbitrary slot. A transition changes
+/// one owner's entry. All other owners retain their entries. With an empty
+/// initial state, disjoint ownership and exact bitmap coverage are inductive.
+pub fn prove_stack_slot_ownership() {
+    const {
+        assert!(STACK_OWNERS <= STACK_SLOTS && STACK_SLOTS <= u16::MAX as usize);
+        assert!(STACK_SLOTS.is_power_of_two() && STACK_SLOTS.is_multiple_of(64));
+    }
+    let mut b = CnfBuilder::new();
+    let mine = b.fresh_var();
+    let other = b.fresh_var();
+    let elsewhere = b.fresh_var();
+    let selected = b.fresh_var();
+    let release = b.fresh_var();
+    b.add_clause(vec![-mine, -other]);
+    b.add_clause(vec![-mine, -elsewhere]);
+    let used = b.mk_or(mine, other);
+    let set = b.mk_all(&[-release, -elsewhere, selected, -used]);
+    let clear = b.mk_and(release, mine);
+    let after_set = b.mk_or(used, set);
+    let after_clear = b.mk_and(after_set, -clear);
+    let retained = b.mk_and(mine, -release);
+    let mine_next = b.mk_or(retained, set);
+    let owners_next = b.mk_or(mine_next, other);
+    let double_claim = b.mk_and(mine_next, other);
+    let stale_bit = b.mk_xor(after_clear, owners_next);
+    b.add_clause(vec![double_claim, stale_bit]);
+    assert_eq!(b.solve(), SatResult::Unsat);
+
+    // Check the implementation at every bitmap position, including the wrap
+    // across u64::MAX. A failed reservation must leave its owner unchanged.
+    let mut slots = StackSlots::EMPTY;
+    let offset = |s: u64| (s % STACK_SLOTS as u64) * KERNEL_KSTACK_STRIDE;
+    for i in 0..STACK_SLOTS as u64 {
+        let random = i | !(STACK_SLOTS as u64 - 1);
+        assert_eq!(slots.reserve(0, random), Some(offset(i)));
+        assert_eq!(slots.reserve(0, i + 1), None);
+        assert_eq!(slots.offset(0), Some(offset(i)));
+        assert_eq!(slots.reserve(1, random), Some(offset(i + 1)));
+        assert_eq!(slots.release(0), Some(()));
+        assert_eq!(slots.release(0), None);
+        assert_eq!(slots.reserve(2, i), Some(offset(i)));
+        assert_eq!(slots.offset(1), Some(offset(i + 1)));
+        slots.release(1).unwrap();
+        slots.release(2).unwrap();
+    }
+    // At most STACK_OWNERS - 1 other slots are live. Consecutive probes
+    // modulo STACK_SLOTS are distinct until wrap, so this worst case fits.
+    for owner in 0..STACK_OWNERS as u32 {
+        let pos = u64::MAX.wrapping_add(owner as u64);
+        assert_eq!(slots.reserve(owner, u64::MAX), Some(offset(pos)));
+    }
+    assert_eq!(slots.reserve(STACK_OWNERS as u32, 0), None);
+    assert_eq!(slots.release(u32::MAX), None);
+    for owner in 0..STACK_OWNERS as u32 {
+        let prior = slots.offset(owner).unwrap();
+        slots.release(owner).unwrap();
+        assert_eq!(slots.offset(owner), None);
+        assert_eq!(slots.reserve(owner, u64::MAX), Some(prior));
+    }
+}
+
+
+/// Theorem 6. Prove disjoint slot offsets and page guards for every allowed
+/// stack size. Translation by the common boot-selected base preserves these
+/// intervals by prove_kernel_placement. Logical owners remain independent.
+pub fn prove_guarded_kstack_layout_64bit() {
+    const {
+        assert!(FAULT_STACK_SLOT_BASE == 256 && AP_STACK_SLOT_BASE == 512);
+        assert!(KERNEL_KSTACK_STRIDE == 1 << 16 && STACK_SLOTS == 1 << 12);
+    }
     // Verify user stack has both lower overflow guard and upper underflow guard blocked by `is_user_mappable_va`.
     assert!(!is_user_mappable_va(USER_STACK_GUARD_LOWER));
     assert!(!is_user_mappable_va(USER_STACK_GUARD_UPPER));
@@ -303,94 +493,43 @@ pub fn prove_guarded_kstack_layout_64bit() {
     assert!(is_user_mappable_va(USER_STACK_BOTTOM));
     assert!(is_user_mappable_va(USER_STACK_TOP - PAGE_SIZE as u64));
 
-    // Helper: construct `KERNEL_KSTACK_BASE + (s << 16) + lo16` with zero carries (10-bit slot `0..1024`).
-    let make_addr = |b: &mut CnfBuilder, s: &[Lit], lo16: u64| -> Vec<Lit> {
-        let base_bits = b.bv_const(KERNEL_KSTACK_BASE | lo16, 64);
-        (0..64)
-            .map(|i| if (16..26).contains(&i) { s[i - 16] } else { base_bits[i] })
-            .collect()
-    };
-    let in_range = |b: &mut CnfBuilder, lo: &[Lit], hi: &[Lit], v: &[Lit]| -> Lit {
-        let ge = b.bv_ule(lo, v);
-        let le = b.bv_ule(v, hi);
-        b.mk_and(ge, le)
-    };
-
-    // Sub-proof 6a: For all slots s < 1024 and all 64-bit va:
-    // Every `va` in `[make_addr(s, lo16), make_addr(s, hi16)]` has `va[16..64] == prefix(s)`
-    // and `lo16 <= va[0..16] <= hi16`, and the three intra-slot regions (overflow guard, mapped stack,
-    // underflow guard) are pairwise disjoint across all 16-bit offsets (hence all 64-bit VAs).
-    let pairs = [
-        ((0u64, PAGE_SIZE as u64 - 1), (PAGE_SIZE as u64, PAGE_SIZE as u64 + kstack_bytes - 1)),
-        (
-            (PAGE_SIZE as u64 + kstack_bytes, KERNEL_KSTACK_STRIDE - 1),
-            (PAGE_SIZE as u64, PAGE_SIZE as u64 + kstack_bytes - 1),
-        ),
-        (
-            (0u64, PAGE_SIZE as u64 - 1),
-            (PAGE_SIZE as u64 + kstack_bytes, KERNEL_KSTACK_STRIDE - 1),
-        ),
-    ];
-    for ((a_lo_c, a_hi_c), (b_lo_c, b_hi_c)) in pairs {
+    // A slot has sixteen pages. The low twelve bits do not participate
+    // in any page-aligned bound, so quantify over the page index.
+    const { assert!(PAGE_SIZE == 4096); }
+    for pages in 1..=KERNEL_KSTACK_STRIDE / PAGE_SIZE as u64 - 2 {
         let mut b = CnfBuilder::new();
-        let off = b.bv_var(16);
-        let a_lo = b.bv_const(a_lo_c, 16);
-        let a_hi = b.bv_const(a_hi_c, 16);
-        let b_lo = b.bv_const(b_lo_c, 16);
-        let b_hi = b.bv_const(b_hi_c, 16);
-        let in_a = in_range(&mut b, &a_lo, &a_hi, &off);
-        let in_bb = in_range(&mut b, &b_lo, &b_hi, &off);
-        b.add_clause(vec![in_a]);
-        b.add_clause(vec![in_bb]);
+        let page = b.bv_var(4);
+        let first = b.bv_const(1, 4);
+        let last = b.bv_const(pages, 4);
+        let top_guard = b.bv_const(15, 4);
+        let mapped_start = b.bv_ule(&first, &page);
+        let mapped_end = b.bv_ule(&page, &last);
+        let overflow = b.bv_ult(&page, &first);
+        let underflow = b.bv_ule(&top_guard, &page);
+        b.add_clause(vec![mapped_start]);
+        b.add_clause(vec![mapped_end]);
+        b.add_clause(vec![overflow, underflow]);
         assert_eq!(b.solve(), SatResult::Unsat, "guard pages overlap stack in slot!");
     }
 
-    // Sub-proof 6b: For all slots s < 1024 and all 64-bit va in slot(s), va stays inside KERNEL_KSTACK region
-    // and bits `va[16..64]` uniquely equal `make_addr(s, 0)[16..64]` (prefix-uniqueness lemma).
-    {
-        let mut b = CnfBuilder::new();
-        let s = b.bv_var(10);
-        let va = b.bv_var(64);
-        let slot_lo = make_addr(&mut b, &s, 0);
-        let slot_hi = make_addr(&mut b, &s, KERNEL_KSTACK_STRIDE - 1);
-        let reg_lo = b.bv_const(KERNEL_KSTACK_BASE, 64);
-        let reg_hi = b.bv_const(KERNEL_KSTACK_BASE + KERNEL_KSTACK_SIZE - 1, 64);
-        let in_slot = in_range(&mut b, &slot_lo, &slot_hi, &va);
-        let in_reg = in_range(&mut b, &reg_lo, &reg_hi, &va);
-        b.add_clause(vec![in_slot]);
-        b.add_clause(vec![-in_reg]);
-        assert_eq!(b.solve(), SatResult::Unsat, "slot(s) escapes KERNEL_KSTACK region!");
-    }
-
-    // Sub-proof 6c: Prefix uniqueness (`slot_lo <= va <= slot_hi => va[16..64] == slot_lo[16..64]`),
-    // plus for all s1 != s2 < 1024, `prefix(s1) != prefix(s2)` => `slot(s1) ∩ slot(s2) = ∅` over all 2^64 VAs.
-    {
-        let mut b = CnfBuilder::new();
-        let s = b.bv_var(10);
-        let va = b.bv_var(64);
-        let slot_lo = make_addr(&mut b, &s, 0);
-        let slot_hi = make_addr(&mut b, &s, KERNEL_KSTACK_STRIDE - 1);
-        let in_slot = in_range(&mut b, &slot_lo, &slot_hi, &va);
-        let prefix_eq = b.bv_eq(&va[16..64], &slot_lo[16..64]);
-        b.add_clause(vec![in_slot]);
-        b.add_clause(vec![-prefix_eq]);
-        assert_eq!(b.solve(), SatResult::Unsat, "slot(s) prefix-uniqueness failed!");
-    }
-    {
-        let mut b = CnfBuilder::new();
-        let s1 = b.bv_var(10);
-        let s2 = b.bv_var(10);
-        let va_hi = b.bv_var(48);
-        let eq_s = b.bv_eq(&s1, &s2);
-        b.add_clause(vec![-eq_s]);
-        let p1 = make_addr(&mut b, &s1, 0)[16..64].to_vec();
-        let p2 = make_addr(&mut b, &s2, 0)[16..64].to_vec();
-        let eq1 = b.bv_eq(&va_hi, &p1);
-        let eq2 = b.bv_eq(&va_hi, &p2);
-        b.add_clause(vec![eq1]);
-        b.add_clause(vec![eq2]);
-        assert_eq!(b.solve(), SatResult::Unsat, "slot(s1) overlaps slot(s2)!");
-    }
+    // Construct each relative address from an arbitrary 12-bit index and
+    // 16-bit byte offset. All 2^28 such addresses must be in the reservation
+    // and decode to the requested index. This left inverse means distinct
+    // slots cannot overlap, even at different byte offsets.
+    let mut b = CnfBuilder::new();
+    let index = b.bv_var(12);
+    let mut slot = b.bv_const(0, 64);
+    slot[16..28].copy_from_slice(&index);
+    let mut byte = b.bv_const(0, 64);
+    byte[..16].copy_from_slice(&b.bv_var(16));
+    let rva = b.bv_add(&slot, &byte);
+    let limit = b.bv_const(KERNEL_KSTACK_SIZE, 64);
+    let in_region = b.bv_ult(&rva, &limit);
+    let mut decoded = b.bv_const(0, 48);
+    decoded[..12].copy_from_slice(&index);
+    let correct_slot = b.bv_eq(&rva[16..], &decoded);
+    b.add_clause(vec![-in_region, -correct_slot]);
+    assert_eq!(b.solve(), SatResult::Unsat, "invalid stack slot or alias");
 }
 
 /// Theorem 7: Prove over all 9-bit page-table indices `(i0, i1, i2)` (512^3 = 134M combinations)
@@ -1072,6 +1211,39 @@ pub fn prove_profile_ring_seqlock_and_index_bounds() {
     );
 }
 
+/// Kernel-frame decoding accepts exactly a 32-bit payload tagged with
+/// PERF_PC_KERNEL. Prove, for every 64-bit word, that no accepted frame is
+/// canonical or belongs to another profiler class and that encoding the
+/// decoded payload recovers the original word.
+pub fn prove_kernel_frame_tag_isolation() {
+    use corgos_abi::perf::{kernel_frame, kernel_rva, PERF_PC_INTERP, PERF_PC_KERNEL, PERF_PC_OTHER};
+    use corgos_abi::vm::{KERNEL_UPPER_MIN, USER_SPACE_MAX};
+
+    let mut b = CnfBuilder::new();
+    let word = b.bv_var(64);
+    let mut decoded = word.clone();
+    decoded[PERF_PC_KERNEL.trailing_zeros() as usize] *= -1;
+    let mask = b.bv_const(u64::from(u32::MAX), 64);
+    let accepted = b.bv_ule(&decoded, &mask);
+    let payload = b.bv_and(&decoded, &mask);
+    let tag = b.bv_const(kernel_frame(Some(0)), 64);
+    let encoded = b.bv_or(&payload, &tag);
+    let roundtrip = b.bv_eq(&word, &encoded);
+    let user = b.bv_const(USER_SPACE_MAX, 64);
+    let kernel = b.bv_const(KERNEL_UPPER_MIN, 64);
+    let above_user = b.bv_ult(&user, &word);
+    let below_kernel = b.bv_ult(&word, &kernel);
+    let valid = b.mk_all(&[
+        roundtrip, above_user, below_kernel,
+        -word[PERF_PC_INTERP.trailing_zeros() as usize],
+        -word[PERF_PC_OTHER.trailing_zeros() as usize],
+    ]);
+    b.add_clause(vec![accepted]);
+    b.add_clause(vec![-valid]);
+    assert_eq!(b.solve(), SatResult::Unsat);
+    assert!(kernel_rva(kernel_frame(None)).is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1275,21 @@ mod tests {
     #[test]
     fn formal_sat_capability_rights_lattice() {
         prove_capability_rights_lattice();
+    }
+
+    #[test]
+    fn formal_kernel_placement_and_roundtrip() {
+        prove_kernel_placement();
+    }
+
+    #[test]
+    fn formal_kernel_cpu_lanes() {
+        prove_cpu_lanes();
+    }
+
+    #[test]
+    fn formal_kernel_stack_slot_ownership() {
+        prove_stack_slot_ownership();
     }
 
     #[test]
@@ -1163,6 +1350,11 @@ mod tests {
     #[test]
     fn formal_sat_stack_unwind_fp_monotonic_and_confined() {
         prove_stack_unwind_fp_monotonic_and_confined();
+    }
+
+    #[test]
+    fn formal_sat_kernel_frame_tag_isolation() {
+        prove_kernel_frame_tag_isolation();
     }
 
     #[test]

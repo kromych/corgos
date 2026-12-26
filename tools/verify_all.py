@@ -5,14 +5,16 @@
 3. Offline `.deb`/`.rpm` bootstrap extractor self-test (`tools/bootstrap_pkgs.py --self-test`).
 4. Host unit/integration tests and formal verification.
 5. Live LLDB/GDB breakpoint (`Z0`), multi-frame backtrace (`bt`), single-step, and detach on `x86_64` and `aarch64`.
-6. Live 4-CPU SMP QEMU run on `x86-64-v3` with `--debug-pt-protect` (R/O PT probe, 9/9 POSIX suite, Linux jail, 4/4 stresstest).
+6. Live 4-CPU SMP QEMU runs on AMD EPYC-Rome-v2 and the default x86-64-v3 CPU with `--debug-pt-protect`.
 7. Live 4-CPU SMP QEMU run on `ARMv8.4-A` with `--debug-pt-protect` (R/O PT probe, 9/9 POSIX suite, Linux jail, 4/4 stresstest).
 8–9. Six daemon restarts and durable panic recovery on x86_64 and aarch64.
 10. Three x86_64 boots with a failed disk snapshot followed by a normal shutdown save.
 
 Known limitations:
 - Cargo runs offline by default. Set CORGOS_ONLINE=1 to allow downloads.
-- Steps 5–10 require `lldb`, `qemu-system-x86_64`, and `qemu-system-aarch64` (or `--kvm-host` for x86_64).
+- Steps 5–10 require local LLDB and both QEMU binaries. The AMD check always uses local TCG.
+- `--amd-only` runs just the x86-64-v3 AMD guest. TCG filters unsupported features such as
+  topoext, perfctr-core and XSAVES. This tests guest behavior with the advertised subset.
 """
 
 from __future__ import annotations
@@ -28,6 +30,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def check_kernel_log(log: str) -> None:
+    """Fail before echoing any guest output that exposes a high-half address."""
+    if re.search(r"(?i)(?<![0-9a-f])ffff[89a-f][0-9a-f]{11}(?![0-9a-f])", log):
+        raise SystemExit("[FAIL] Kernel address found in guest log (output suppressed)")
+
+
 def run_step(
     name: str,
     cmd: list[str],
@@ -39,6 +47,10 @@ def run_step(
     env.pop("RUSTFLAGS", None)
     proc = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
     combined = proc.stdout + proc.stderr
+    if cmd[1] == str(ROOT / "run.py"):
+        check_kernel_log(combined)
+        if "[gdb] Waiting" in combined or "[gdb] Boot debug demo" in combined:
+            raise SystemExit("[FAIL] Debugger started without boot opt-in")
     allowed = ok_codes or {0}
     if proc.returncode not in allowed:
         print(combined[-4000:])
@@ -70,25 +82,29 @@ def main() -> int:
         action="store_true",
         help="Skip static checks, clippy, and host tests (run only live GDB and QEMU gates)",
     )
+    parser.add_argument("--amd-only", action="store_true", help="Only run 4-vCPU EPYC-Rome-v2 under local TCG")
     args = parser.parse_args()
 
-    if not args.skip_static:
+    if not args.skip_static and not args.amd_only:
         # Keep host packages, sysroot targets and proof coverage in sync with the hooks.
         run_step(
             "1–4. Static checks, Clippy, host and formal tests",
             [sys.executable, str(ROOT / "tools" / "gate.py"), "--mode", "commit"],
         )
-    run_step(
-        "5. Live LLDB/GDB Breakpoint, Multi-Frame Backtrace & Step Test (x86_64 + aarch64)",
-        [sys.executable, str(ROOT / "tools" / "test_gdb_live.py"), "--arch", "all", "--debug-pt-protect"],
-        required_substrings=["ALL LIVE GDB/LLDB BREAKPOINT + BACKTRACE CHECKS PASSED!"],
-    )
+    if not args.amd_only:
+        run_step(
+            "5. Live LLDB/GDB Breakpoint, Multi-Frame Backtrace & Step Test (x86_64 + aarch64)",
+            [sys.executable, str(ROOT / "tools" / "test_gdb_live.py"), "--arch", "all", "--debug-pt-protect"],
+            required_substrings=["ALL LIVE GDB/LLDB BREAKPOINT + BACKTRACE CHECKS PASSED!"],
+        )
     # These are host wall-clock budgets for software emulation, not guest
     # timeouts. A busy host can take over 45 seconds for one four-CPU boot.
     smp_markers = [
+        "[gdb] Disabled",
+        "[mm] Verified kernel segment permissions, direct aliases and boot stack guards",
         "[e2fsck] status=clean errors=0 warnings=0",
         "e2fsck startup status=clean errors=0 warnings=0",
-        "[mm] Recursive PT mapping active (slots 510/509); debug hardware R/O write-fault probe PASSED",
+        "[mm] Recursive PT mapping active, debug hardware R/O write-fault probe PASSED",
         "[time] Realtime clock seeded from uefi-rtc:",
         "[seriald] VirtIO-Console DMA TTY online",
         "[netd] DHCPv4 lease acquired on ",
@@ -106,6 +122,28 @@ def main() -> int:
         "[POSIXTEST] ALL 9/9 SUITES PASSED",
         "[STRESSTEST] ALL 4/4 MULTI-CPU STRESS PHASES PASSED",
     ]
+    # Keep the versioned AMD model independent of the host vendor, even
+    # when --kvm-host accelerates the other x86 tests. Leave TCG warnings on.
+    amd = run_step(
+        "6a. AMD EPYC-Rome-v2 (TCG), SMP + R/O PT + POSIX + stress",
+        [
+            sys.executable, str(ROOT / "run.py"), "-a", "x86_64",
+            "--cpu-model", "EPYC-Rome-v2", "--smp", "4", "--debug-pt-protect",
+            "--test", "--timeout", "120", "--disk-img", str(ROOT / "target" / "verify-disk-amd.img"),
+        ],
+        required_substrings=[
+            *smp_markers, "Boot CPU vendor: AuthenticAMD", "x86-64-v3 verified:",
+            "[smp] Online CPUs: 4/4", "MULTI-CPU STRESS PHASES PASSED (cpus=4/4",
+        ],
+        ok_codes={0, 15},
+    )
+    filtered = set(re.findall(r"TCG doesn't support requested feature: (.+)", amd))
+    if filtered:
+        print(f"[TCG] Unavailable features ({len(filtered)} distinct, repeated per CPU):")
+        for feature in sorted(filtered):
+            print(f"  {feature}")
+    if args.amd_only:
+        return 0
     x64_cmd = [
         sys.executable, str(ROOT / "run.py"),
         "-a", "x86_64", "--debug-pt-protect", "--test", "--timeout", "120",
@@ -114,9 +152,9 @@ def main() -> int:
     if args.kvm_host:
         x64_cmd += ["--kvm-host", args.kvm_host]
     run_step(
-        "6. Live QEMU SMP + R/O PT + VirtIO-Console + DHCP + POSIX + Stress Test (x86-64-v3)",
+        "6b. Live QEMU SMP + R/O PT + VirtIO-Console + DHCP + POSIX + Stress Test (x86-64-v3)",
         x64_cmd,
-        required_substrings=[*smp_markers, "[gdb] gdbstub 0.7 ready over uart-16550a"],
+        required_substrings=smp_markers,
         ok_codes={0, 15},
     )
     arm64_cmd = [
@@ -129,7 +167,7 @@ def main() -> int:
     run_step(
         "7. Live QEMU SMP + R/O PT + VirtIO-Console + DHCP + POSIX + Stress Test (ARMv8.4-A)",
         arm64_cmd,
-        required_substrings=[*smp_markers, "[gdb] gdbstub 0.7 ready over uart-pl011"],
+        required_substrings=smp_markers,
         ok_codes={0},
     )
     recovery_markers = [

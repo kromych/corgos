@@ -33,7 +33,8 @@ pub const USER_STACK_GUARD_LOWER: u64 = USER_STACK_BOTTOM - PAGE_SIZE as u64;
 pub const USER_STACK_GUARD_UPPER: u64 = USER_STACK_TOP;
 pub const USER_SPACE_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
 
-// Upper half: Microkernel address space (Ring 0 / EL1)
+// Upper half: band origins for placement, never runtime mapping addresses.
+// Use KernelLayout for translation. KERNEL_IMAGE_BASE is the ELF link address.
 pub const KERNEL_UPPER_MIN: u64 = 0xFFFF_8000_0000_0000;
 pub const KERNEL_HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const KERNEL_HHDM_SIZE: u64 = 0x0000_0100_0000_0000; // 1 TiB
@@ -272,16 +273,6 @@ pub const fn checked_align_up(val: u64, align: u64) -> Option<u64> {
 #[inline]
 pub const fn align_down(val: u64, align: u64) -> u64 {
     val & !(align - 1)
-}
-
-#[inline]
-pub const fn phys_to_hhdm(phys: u64) -> u64 {
-    KERNEL_HHDM_BASE.wrapping_add(phys)
-}
-
-#[inline]
-pub const fn hhdm_to_phys(va: u64) -> u64 {
-    va.wrapping_sub(KERNEL_HHDM_BASE)
 }
 
 #[inline]

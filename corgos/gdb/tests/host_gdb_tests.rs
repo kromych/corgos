@@ -35,6 +35,11 @@ impl MockMem {
 }
 
 impl DebugMemory for MockMem {
+    fn image_slide(&self) -> u64 {
+        // A kernel linked near the top of the address space can move down.
+        0u64.wrapping_sub(0x20_0000)
+    }
+
     fn read_byte(&self, addr: u64) -> Option<u8> {
         self.bytes.get(&addr).copied()
     }
@@ -101,7 +106,18 @@ fn parse_rsp_replies(wire: &[u8]) -> Vec<String> {
             .unwrap();
             let exp_ck = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
             assert_eq!(got_ck, exp_ck, "bad RSP checksum on {:?}", String::from_utf8_lossy(body));
-            out.push(String::from_utf8_lossy(body).into_owned());
+            // gdbstub compresses repeated hex digits in register and offset replies.
+            let mut decoded = Vec::new();
+            let mut encoded = body.iter().copied();
+            while let Some(byte) = encoded.next() {
+                if byte == b'*' {
+                    let repeat = encoded.next().unwrap() - 29;
+                    decoded.resize(decoded.len() + repeat as usize, *decoded.last().unwrap());
+                } else {
+                    decoded.push(byte);
+                }
+            }
+            out.push(String::from_utf8_lossy(&decoded).into_owned());
             i = end + 3;
         } else {
             i += 1;
@@ -123,6 +139,7 @@ fn test_x86_64_gdbstub_full_rsp_session() {
     // Script a GDB client session up to the first `s` (single-step).
     let mut script = Vec::new();
     script.extend(rsp_packet("qSupported:swbreak+"));
+    script.extend(rsp_packet("qOffsets"));
     script.extend(rsp_packet("?"));
     script.extend(rsp_packet("g"));
     script.extend(rsp_packet("mffffffff80001000,5"));
@@ -156,6 +173,7 @@ fn test_x86_64_gdbstub_full_rsp_session() {
     let detach = rsp_packet("D");
     sess.borrow_transport_mut().unwrap().feed(&detach);
     let replies = parse_rsp_replies(&sess.borrow_transport_mut().unwrap().target_to_host);
+    assert!(replies.iter().any(|r| r == "Text=ffffffffffe00000;Data=ffffffffffe00000;Bss=ffffffffffe00000"));
     assert!(replies.iter().any(|r| r.contains("904889e5c3")), "memory read missing: {replies:?}");
     assert!(replies.iter().any(|r| r.contains("8877665544332211")), "RAX register hex missing: {replies:?}");
     assert!(replies.iter().any(|r| r == "T05swbreak:;" || r.starts_with("T05")));
@@ -178,6 +196,7 @@ fn test_aarch64_gdbstub_full_rsp_session() {
 
     let mut script = Vec::new();
     script.extend(rsp_packet("qSupported:swbreak+"));
+    script.extend(rsp_packet("qOffsets"));
     script.extend(rsp_packet("?"));
     script.extend(rsp_packet("g"));
     script.extend(rsp_packet("Z0,ffffffff80002000,4")); // ARM64 4-byte `brk #0` breakpoint.
@@ -188,6 +207,8 @@ fn test_aarch64_gdbstub_full_rsp_session() {
     let mut sess = PersistentGdbSession::start(&mut target, pipe, &mut pkt_buf).unwrap();
 
     assert_eq!(sess.handle_stop(&mut target, None), GdbSessionOutcome::Resume(ResumeAction::SingleStep));
+    let replies = parse_rsp_replies(&sess.borrow_transport_mut().unwrap().target_to_host);
+    assert!(replies.iter().any(|r| r == "Text=ffffffffffe00000;Data=ffffffffffe00000;Bss=ffffffffffe00000"));
     // Verify 4-byte `brk #0` (0xD420_0000) was written.
     for (i, &b) in ARM64_BRK0_INSN.iter().enumerate() {
         assert_eq!(target.mem.read_byte(0xFFFF_FFFF_8000_2000 + i as u64), Some(b));

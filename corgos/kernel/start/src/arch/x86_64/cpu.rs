@@ -2,6 +2,7 @@
 
 use crate::percpu::{CpuLocal, MAX_CPUS};
 use core::arch::asm;
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 
 pub const MSR_EFER: u32 = 0xC000_0080;
 pub const MSR_STAR: u32 = 0xC000_0081;
@@ -102,25 +103,6 @@ pub fn wrmsr(msr: u32, val: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack));
     }
-}
-
-fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    // SAFETY: `cpuid` is side-effect free; `rbx` is saved and restored across the instruction.
-    unsafe {
-        asm!(
-            "push rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            inout("eax") leaf => eax,
-            inout("ecx") subleaf => ecx,
-            ebx_out = out(reg) ebx,
-            lateout("edx") edx,
-            options(preserves_flags),
-        );
-    }
-    (eax, ebx, ecx, edx)
 }
 
 pub fn set_tss_rsp0(cpu_id: u32, rsp0: u64) {
@@ -229,16 +211,18 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     crate::arch::x86_64::GS_BASE_READY.store(true, core::sync::atomic::Ordering::Release);
 
     // Probe CPUID for XSAVE/XSAVEOPT, AVX, SMEP, and SMAP.
-    let (_, _, ecx1, _) = cpuid(1, 0);
-    let (_, ebx7, _, _) = cpuid(7, 0);
+    // Let the intrinsic preserve RBX. A separate inline-asm output can
+    // alias RBX and lose the feature word when the old register is restored.
+    let ecx1 = __cpuid(1).ecx;
+    let ebx7 = __cpuid(7).ebx;
     let has_xsave = (ecx1 & (1 << 26)) != 0;
     let has_avx = has_xsave && (ecx1 & (1 << 28)) != 0;
     let has_smep = (ebx7 & (1 << 7)) != 0;
     let has_smap = (ebx7 & (1 << 20)) != 0;
 
     let (xcr0_bits, fp_mode, area_bytes) = if has_xsave {
-        let (xcr0_hw, _, _, _) = cpuid(0x0D, 0);
-        let (xsave_ext, _, _, _) = cpuid(0x0D, 1);
+        let xcr0_hw = __cpuid(0x0D).eax;
+        let xsave_ext = __cpuid_count(0x0D, 1).eax;
         let desired = if has_avx { 7u32 } else { 3u32 }; // x87 | SSE [| AVX]
         let active = (desired & xcr0_hw) | 3;
         let mode = if (xsave_ext & 1) != 0 {
@@ -294,7 +278,7 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     // Read the architectural save-area byte size required for the now-active `XCR0` mask
     // (`CPUID.(EAX=0Dh,ECX=0):EBX`) and fall back to FXSAVE if it ever exceeds `FpState` (1024 B).
     let (final_mode, final_area) = if has_xsave {
-        let (_, req_bytes, _, _) = cpuid(0x0D, 0);
+        let req_bytes = __cpuid(0x0D).ebx;
         if req_bytes as usize <= core::mem::size_of::<crate::arch::x86_64::FpState>() {
             (fp_mode, req_bytes.max(area_bytes))
         } else {
@@ -324,15 +308,15 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     // keep yielding via `HLT`.
     let is_hypervisor = (ecx1 & (1 << 31)) != 0;
     if !is_hypervisor {
-        let (max_leaf, _, _, _) = cpuid(0, 0);
+        let max_leaf = __cpuid(0).eax;
         let has_monitor = (ecx1 & (1 << 3)) != 0;
         let mut arat = false;
         if max_leaf >= 6 {
-            let (eax6, _, ecx6, _) = cpuid(6, 0);
-            arat = (eax6 & (1 << 2)) != 0;
+            let thermal = __cpuid(6);
+            arat = (thermal.eax & (1 << 2)) != 0;
             // Intel Hardware P-States (`IA32_PM_ENABLE` / `IA32_HWP_REQUEST`): autonomous
             // frequency scaling from lowest to highest with balanced-power EPP (`0x90`).
-            if (eax6 & (1 << 7)) != 0 {
+            if (thermal.eax & (1 << 7)) != 0 {
                 const MSR_IA32_PM_ENABLE: u32 = 0x770;
                 const MSR_IA32_HWP_CAPABILITIES: u32 = 0x771;
                 const MSR_IA32_HWP_REQUEST: u32 = 0x774;
@@ -341,7 +325,7 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
                 let highest = (cap & 0xFF) as u8;
                 let lowest = ((cap >> 24) & 0xFF) as u8;
                 if highest > 0 && lowest > 0 && lowest <= highest {
-                    let epp: u64 = if (eax6 & (1 << 10)) != 0 { 0x90 } else { 0 };
+                    let epp: u64 = if (thermal.eax & (1 << 10)) != 0 { 0x90 } else { 0 };
                     let req = (lowest as u64) | ((highest as u64) << 8) | (epp << 24);
                     wrmsr(MSR_IA32_HWP_REQUEST, req);
                     if cpu_id == 0 {
@@ -350,7 +334,7 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
                 }
             }
             // Energy-Performance Bias (`IA32_ENERGY_PERF_BIAS` 0..=15; 9 = balance-power).
-            if (ecx6 & (1 << 3)) != 0 {
+            if (thermal.ecx & (1 << 3)) != 0 {
                 const MSR_IA32_ENERGY_PERF_BIAS: u32 = 0x1B0;
                 wrmsr(MSR_IA32_ENERGY_PERF_BIAS, 9);
             }
@@ -358,18 +342,18 @@ pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
         // Discover deepest safe MWAIT hardware C-state hint up to C8 (`0x40`) when ARAT keeps
         // the Local APIC timer ticking across deep package C-states.
         if has_monitor && arat && max_leaf >= 5 {
-            let (_, _, ecx5, edx5) = cpuid(5, 0);
-            let mwait_ext_irq = (ecx5 & 0x3) == 0x3;
+            let mwait = __cpuid(5);
+            let mwait_ext_irq = (mwait.ecx & 0x3) == 0x3;
             if mwait_ext_irq {
                 // CPUID.05H:EDX nibbles: [7:4]=C1(0x00), [11:8]=C2/C3(0x10), [15:12]=C6(0x20),
                 // [19:16]=C7(0x30), [23:20]=C8(0x40). Cap at C8 to avoid BIOS-specific C9/C10
                 // wake latencies while still achieving sub-watt Package C8 idle on Kaby Lake-R.
                 let mut best_hint = 0u32;
                 for (nibble, hint) in [
-                    ((edx5 >> 20) & 0xF, 0x40u32),
-                    ((edx5 >> 16) & 0xF, 0x30u32),
-                    ((edx5 >> 12) & 0xF, 0x20u32),
-                    ((edx5 >> 8) & 0xF, 0x10u32),
+                    ((mwait.edx >> 20) & 0xF, 0x40u32),
+                    ((mwait.edx >> 16) & 0xF, 0x30u32),
+                    ((mwait.edx >> 12) & 0xF, 0x20u32),
+                    ((mwait.edx >> 8) & 0xF, 0x10u32),
                 ] {
                     if nibble > 0 {
                         best_hint = hint;

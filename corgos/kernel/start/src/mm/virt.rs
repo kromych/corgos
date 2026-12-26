@@ -28,13 +28,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use corgos_abi::syscall::SysError;
 #[cfg(target_arch = "aarch64")]
 use corgos_abi::vm::foreign_l0_va;
-use corgos_abi::vm::{
-    foreign_l1_va, foreign_l2_va, foreign_l3_va, is_canonical_48, is_kernel_va,
-    is_user_mappable_va, is_user_va, page_indices_4level, phys_to_hhdm, recursive_l0_va,
-    recursive_l1_va, recursive_l2_va, recursive_l3_va, VmPerms, KERNEL_HEAP_BASE,
-    KERNEL_KSTACK_BASE, KERNEL_KSTACK_SIZE, KERNEL_KSTACK_STRIDE, PAGE_SIZE,
-    RECURSIVE_FOREIGN_SLOT, RECURSIVE_SCRATCH_SLOT, RECURSIVE_SELF_SLOT,
-};
+use crate::layout::phys_to_hhdm;
+use corgos_abi::vm::{foreign_l1_va, foreign_l2_va, foreign_l3_va, is_canonical_48, is_kernel_va, is_user_mappable_va, is_user_va, page_indices_4level, recursive_l0_va, recursive_l1_va, recursive_l2_va, recursive_l3_va, VmPerms, KERNEL_KSTACK_STRIDE, PAGE_SIZE, RECURSIVE_FOREIGN_SLOT, RECURSIVE_SCRATCH_SLOT, RECURSIVE_SELF_SLOT};
 
 static KERNEL_ROOT_PT_PHYS: AtomicU64 = AtomicU64::new(0);
 /// Bitmap-backed ASID allocator (`1..=255`, compatible with 8-bit and 16-bit ARMv8 ASID
@@ -357,7 +352,6 @@ pub fn unmap_boot_trampoline() {
 pub fn set_temp_identity_2m(phys_2m_aligned: u64, enable: bool) {
     let root = kernel_root_pt_phys();
     let [l4, l3, l2, _] = page_indices_4level(phys_2m_aligned);
-    let irq = crate::arch::irq_save_disable();
     let _lk = KERNEL_PT_LOCK.lock();
     {
         let mut guard = PtWriteGuard::for_target(root);
@@ -381,39 +375,49 @@ pub fn set_temp_identity_2m(phys_2m_aligned: u64, enable: bool) {
         }
     }
     crate::arch::flush_tlb_all();
-    crate::arch::irq_restore(irq);
 }
 
-/// Build a temporary identity `TTBR0_EL1` covering `0..64 GiB` (`MAX_PHYS_MEMORY`) so both
-/// `tramp_phys` (possibly near 4+ GiB) and `param_phys` (allocated near RAM base) remain
-/// identity-mapped across the ARM64 AP `SCTLR_EL1.M` enable transition via recursive mapping.
+/// The AP consumes its parameters with the MMU off. After SCTLR_EL1.M
+/// changes only its trampoline page needs an identity mapping, RX at EL1.
+/// Return all four table frames for reclamation once every AP has left TTBR0.
 #[cfg(target_arch = "aarch64")]
-pub fn build_ap_identity_ttbr0(_kernel_phys: u64) -> Option<u64> {
-    let l0 = phys::alloc_page_tagged(PageTag::PageTable)?;
-    let l1 = phys::alloc_page_tagged(PageTag::PageTable)?;
-
-    let mut guard = PtWriteGuard::for_target(l0);
-    guard.zero_new_pt_frame(l0);
-    guard.zero_new_pt_frame(l1);
-    guard.target_l0_mut()[0] = pte::branch_entry(l1, false);
-    flush_local_va(foreign_l1_va(0));
-    // 64 x 1 GiB Normal WB blocks (0..64 GiB), AF=1, SH=Inner, RWX EL1 (purged immediately in `ap_kernel_main`).
-    let l1_tbl = guard.target_l1_mut(0);
-    for gb in 0..64u64 {
-        l1_tbl[gb as usize] = (gb << 30) | 0b01 | (3 << 2) | (0b11 << 8) | (1 << 10);
+pub fn build_ap_identity_ttbr0(tramp_phys: u64) -> Option<[u64; 4]> {
+    assert!(tramp_phys.is_multiple_of(PAGE_SIZE as u64), "unaligned AP trampoline");
+    let mut tables = [0; 4];
+    for i in 0..tables.len() {
+        let Some(pa) = phys::alloc_page_tagged(PageTag::PageTable) else {
+            for &frame in &tables[..i] {
+                phys::free_page_tagged(frame, PageTag::PageTable);
+            }
+            return None;
+        };
+        tables[i] = pa;
     }
+
+    let [l0, l1, l2, l3] = tables;
+    let [i, j, k, n] = page_indices_4level(tramp_phys);
+    let mut guard = PtWriteGuard::for_target(l0);
+    for frame in tables {
+        guard.zero_new_pt_frame(frame);
+    }
+    guard.target_l0_mut()[i] = pte::branch_entry(l1, false);
+    flush_local_va(foreign_l1_va(i));
+    guard.target_l1_mut(i)[j] = pte::branch_entry(l2, false);
+    flush_local_va(foreign_l2_va(i, j));
+    guard.target_l2_mut(i, j)[k] = pte::branch_entry(l3, false);
+    flush_local_va(foreign_l3_va(i, j, k));
+    guard.target_l3_mut(i, j, k)[n] = pte::leaf_entry(tramp_phys, VmPerms::READ | VmPerms::EXEC, false);
     publish_pt_store_barrier();
-    Some(l0)
+    Some(tables)
 }
 
-/// Pre-allocate top-level kernel L0 branch entries covering `KERNEL_HEAP_BASE` and
-/// `KERNEL_KSTACK_BASE` before `init_recursive_roots()`, AP startup, or user `AddressSpace` creation.
+/// Pre-allocate top-level kernel L0 branch entries covering `crate::layout::get().heap` and
+/// `crate::layout::get().kstack` before `init_recursive_roots()`, AP startup, or user `AddressSpace` creation.
 pub fn init_guarded_kstack_root() {
-    let irq = crate::arch::irq_save_disable();
     let _g = KERNEL_PT_LOCK.lock();
     {
         let mut guard = PtWriteGuard::kernel();
-        for base in [KERNEL_HEAP_BASE, KERNEL_KSTACK_BASE, corgos_abi::vm::KERNEL_FB_WC_BASE] {
+        for base in [crate::layout::get().heap, crate::layout::get().kstack, crate::layout::get().fb_wc] {
             let [i0, _, _, _] = page_indices_4level(base);
             if !pte::is_valid(guard.self_l0_mut()[i0]) {
                 let child = phys::alloc_page_tagged(PageTag::PageTable).expect("alloc upper-half L1 table");
@@ -423,7 +427,16 @@ pub fn init_guarded_kstack_root() {
             }
         }
     }
-    crate::arch::irq_restore(irq);
+}
+
+/// Called only from the slab allocator with local IRQs off and the heap locked.
+pub(super) fn map_slab(offset: u64, pa: u64) -> Option<usize> {
+    if offset >= corgos_abi::vm::MAX_PHYS_MEMORY {
+        return None;
+    }
+    let va = crate::layout::get().heap + offset;
+    pt_protect::publish_slab(va, pte::leaf_entry(pa, VmPerms::READ | VmPerms::WRITE, false))?;
+    Some(va as usize)
 }
 
 /// Map a 4 KiB kernel virtual page in the shared upper-half page tables via recursive mapping.
@@ -432,7 +445,6 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
     {
         return Err(SysError::WxViolation);
     }
-    let irq = crate::arch::irq_save_disable();
     let _g = KERNEL_PT_LOCK.lock();
     let [i0, i1, i2, i3] = page_indices_4level(va);
     let mut new_l0_entry: Option<u64> = None;
@@ -468,7 +480,6 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
     if let Some(ent) = new_l0_entry {
         pt_protect::propagate_kernel_l0_entry(kernel_root_pt_phys(), i0, ent);
     }
-    crate::arch::irq_restore(irq);
     res
 }
 
@@ -485,13 +496,12 @@ pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
         return None;
     }
     let perms = VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE;
-    let irq = crate::arch::irq_save_disable();
     let _g = KERNEL_PT_LOCK.lock();
     let ok = {
         let mut guard = PtWriteGuard::kernel();
         let mut mapped_ok = true;
         for p in 0..total_pages {
-            let va = corgos_abi::vm::KERNEL_FB_WC_BASE + p * (PAGE_SIZE as u64);
+            let va = crate::layout::get().fb_wc + p * (PAGE_SIZE as u64);
             let pa = pa_base + p * (PAGE_SIZE as u64);
             let [i0, i1, i2, i3] = page_indices_4level(va);
             if !pte::is_valid(guard.self_l0_mut()[i0]) {
@@ -522,9 +532,8 @@ pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
         mapped_ok
     };
     crate::arch::flush_tlb_all();
-    crate::arch::irq_restore(irq);
     if ok {
-        Some(corgos_abi::vm::KERNEL_FB_WC_BASE + page_off)
+        Some(crate::layout::get().fb_wc + page_off)
     } else {
         None
     }
@@ -536,7 +545,6 @@ pub fn unmap_kernel_page(va: u64, broadcast_shootdown: bool) -> Option<u64> {
     if !is_canonical_48(va) || !is_kernel_va(va) {
         return None;
     }
-    let irq = crate::arch::irq_save_disable();
     let _g = KERNEL_PT_LOCK.lock();
     let [i0, i1, i2, i3] = page_indices_4level(va);
     let old_pa = {
@@ -579,7 +587,6 @@ pub fn unmap_kernel_page(va: u64, broadcast_shootdown: bool) -> Option<u64> {
             }
         }
     }
-    crate::arch::irq_restore(irq);
     old_pa
 }
 
@@ -707,95 +714,83 @@ pub fn read_u64_user_no_fault(root_phys: u64, user_va: u64) -> Option<u64> {
     Some(unsafe { core::ptr::read_volatile(phys_to_hhdm(pa) as *const u64) })
 }
 
-/// Patch a single byte of kernel text/memory via its physical HHDM alias (with I-cache coherency)
-/// strictly for `gdbstub` software breakpoint insertion/removal (`0xCC` / `brk #0`).
+/// The boot-enabled debugger may patch text through a temporary private
+/// writable NX mapping. The permanent direct alias stays read-only.
 pub fn gdb_write_kernel_byte(va: u64, byte: u8) -> bool {
-    let Some((pa, _perms)) = translate_kernel_va(va) else {
+    let Some((pa, perms)) = translate_kernel_va(va) else {
         return false;
     };
-    let hhdm_ptr = phys_to_hhdm(pa) as *mut u8;
-    // SAFETY: `translate_kernel_va` verified `va` maps to live RAM at `pa`; HHDM is writable for RAM.
+    if perms.intersects(VmPerms::DEVICE | VmPerms::UNCACHED) {
+        return false;
+    }
+    let mut guard = PtWriteGuard::kernel();
+    let scratch = corgos_abi::vm::recursive_scratch_va();
+    guard.self_l0_mut()[RECURSIVE_SCRATCH_SLOT] = pt_protect::recursive_entry_rw(pa);
+    flush_local_va(scratch);
+    let ptr = (scratch + (pa % PAGE_SIZE as u64)) as *mut u8;
+    // SAFETY: The guard owns the CPU-local scratch mapping until it is removed below.
     unsafe {
-        core::ptr::write_volatile(hhdm_ptr, byte);
+        core::ptr::write_volatile(ptr, byte);
     }
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: Clean D-cache line to PoU and invalidate I-cache for both HHDM & kernel VA so `brk #0` is fetched.
+    // SAFETY: Clean the scratch alias and invalidate the target instruction line before resuming.
     unsafe {
-        let aligned_hhdm = (hhdm_ptr as u64) & !63;
-        let aligned_va = va & !63;
         core::arch::asm!(
-            "dc cvau, {h}",
-            "dsb ish",
-            "ic ivau, {v}",
-            "dsb ish",
-            "isb",
-            h = in(reg) aligned_hhdm,
-            v = in(reg) aligned_va,
-            options(nostack),
+            "dc cvau, {h}", "dsb ish", "ic ivau, {v}", "dsb ish", "isb",
+            h = in(reg) ptr, v = in(reg) va, options(nostack),
         );
     }
+    guard.self_l0_mut()[RECURSIVE_SCRATCH_SLOT] = 0;
+    flush_local_va(scratch);
     true
 }
 
-/// Allocate a dedicated upper-half stack slot with:
-/// - an unmapped 4 KiB overflow guard page immediately below (`[slot_base, +4K)`), and
-/// - an unmapped underflow guard region immediately above (`[+4K + pages*4K, +64K)`).
-///
-/// Works uniformly for per-thread kernel stacks (`slot = tid`), per-CPU IST/fault/SError stacks
-/// (`slot = FAULT_STACK_SLOT_BASE + ...`), and per-CPU AP boot/idle stacks (`slot = AP_STACK_SLOT_BASE + ...`).
-pub fn map_guarded_stack_slot(slot: u32, pages: usize) -> Result<u64, SysError> {
-    let slot_offset = (slot as u64)
-        .checked_mul(KERNEL_KSTACK_STRIDE)
-        .ok_or(SysError::InvalidArg)?;
-    // Reserve >= 1 lower overflow guard page + >= 1 upper underflow guard page inside each 64 KiB slot.
-    let max_pages = (KERNEL_KSTACK_STRIDE as usize / PAGE_SIZE).saturating_sub(2);
-    if pages == 0
-        || pages > max_pages
-        || slot_offset.saturating_add(KERNEL_KSTACK_STRIDE) > KERNEL_KSTACK_SIZE
-    {
+static STACK_PLACEMENT: CheckedIrqMutex<corgos_abi::layout::StackSlots> = CheckedIrqMutex::new(
+    "STACK_PLACEMENT", corgos_abi::layout::StackSlots::EMPTY,
+);
+
+/// Owners are TIDs or reserved fault/AP identifiers. Both ends of each
+/// mapping stay unmapped. Never hold the placement lock while updating PTEs.
+pub fn map_guarded_stack_slot(owner: u32, pages: usize) -> Result<u64, SysError> {
+    if pages == 0 || pages > KERNEL_KSTACK_STRIDE as usize / PAGE_SIZE - 2 {
         return Err(SysError::InvalidArg);
     }
-    let slot_base = KERNEL_KSTACK_BASE + slot_offset;
-    let stack_base = slot_base + PAGE_SIZE as u64;
-    let stack_top = stack_base + (pages * PAGE_SIZE) as u64;
-
-    // Ensure the lower overflow guard page and upper underflow guard page remain unmapped.
-    let _ = unmap_kernel_page(slot_base, false);
-    let _ = unmap_kernel_page(stack_top, false);
-
+    let random = crate::random::word();
+    let offset = STACK_PLACEMENT.lock().reserve(owner, random).ok_or(SysError::InvalidArg)?;
+    let base = crate::layout::get().kstack + offset + PAGE_SIZE as u64;
     for p in 0..pages {
-        let Some(pa) = phys::alloc_page_zeroed_tagged(PageTag::KernelStack) else {
-            unmap_guarded_stack_slot(slot, p);
-            return Err(SysError::OutOfMemory);
-        };
-        let va = stack_base + (p * PAGE_SIZE) as u64;
-        if let Err(e) = map_kernel_page(va, pa, VmPerms::READ | VmPerms::WRITE) {
-            phys::free_page_tagged(pa, PageTag::KernelStack);
-            unmap_guarded_stack_slot(slot, p);
-            return Err(e);
+        let result = phys::alloc_page_zeroed_tagged(PageTag::KernelStack)
+            .ok_or(SysError::OutOfMemory)
+            .and_then(|pa| {
+                let va = base + (p * PAGE_SIZE) as u64;
+                map_kernel_page(va, pa, VmPerms::READ | VmPerms::WRITE)
+                    .inspect_err(|_| phys::free_page_tagged(pa, PageTag::KernelStack))
+            });
+        if let Err(err) = result {
+            // This stack was never published to another CPU.
+            for i in 0..p {
+                let pa = unmap_kernel_page(base + (i * PAGE_SIZE) as u64, false).expect("stack rollback");
+                phys::free_page_tagged(pa, PageTag::KernelStack);
+            }
+            release_stack_slot(owner);
+            return Err(err);
         }
     }
-    Ok(stack_top)
+    Ok(base + (pages * PAGE_SIZE) as u64)
 }
 
-/// Unmap and return all physical pages of a guarded stack slot to the physical allocator.
-/// Call `shootdown_kernel_tlb_all()` once after unmapping a batch of dead stacks.
-pub fn unmap_guarded_stack_slot(slot: u32, pages: usize) {
-    let Some(slot_offset) = (slot as u64).checked_mul(KERNEL_KSTACK_STRIDE) else {
-        return;
-    };
-    let stack_base = KERNEL_KSTACK_BASE + slot_offset + PAGE_SIZE as u64;
-    for p in 0..pages {
-        let va = stack_base + (p * PAGE_SIZE) as u64;
-        if let Some(pa) = unmap_kernel_page(va, false) {
-            phys::free_page_tagged(pa, PageTag::KernelStack);
-        }
-    }
-}
-
-/// Backwards-compatible helper mapping a per-thread kernel stack at `slot = tid`.
 pub fn map_guarded_kernel_stack(tid: u32, pages: usize) -> Result<u64, SysError> {
     map_guarded_stack_slot(tid, pages)
+}
+
+pub fn detach_stack<const N: usize>(owner: u32) -> [u64; N] {
+    let offset = STACK_PLACEMENT.lock().offset(owner).expect("missing stack");
+    let base = crate::layout::get().kstack + offset + PAGE_SIZE as u64;
+    core::array::from_fn(|i| unmap_kernel_page(base + (i * PAGE_SIZE) as u64, false).expect("missing stack page"))
+}
+
+pub fn release_stack_slot(owner: u32) {
+    STACK_PLACEMENT.lock().release(owner).expect("missing stack owner");
 }
 
 /// Per-process isolated lower-half virtual address space.

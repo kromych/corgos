@@ -9,7 +9,7 @@ use corgos_abi::boot::{
     SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
 };
 #[cfg(target_arch = "aarch64")]
-use corgos_abi::vm::KERNEL_MMIO_BASE;
+use crate::layout;
 use spin::Mutex;
 
 static SERIAL_KIND: AtomicU32 = AtomicU32::new(0);
@@ -316,8 +316,8 @@ fn write_byte_raw(byte: u8) {
     if base == 0 {
         return;
     }
-    let va = (KERNEL_MMIO_BASE + base) as *mut u32;
-    // SAFETY: `base` is the validated PL011 UART MMIO base from `BootInfo`, mapped Device_nGnRnE under `KERNEL_MMIO_BASE`.
+    let va = (layout::get().mmio + base) as *mut u32;
+    // SAFETY: `base` is the validated PL011 UART MMIO base from `BootInfo`, mapped Device_nGnRnE under `layout::get().mmio`.
     unsafe {
         let fr = va.byte_add(0x18) as *const u32;
         for _ in 0..100_000 {
@@ -401,8 +401,8 @@ pub fn try_read_raw_byte() -> Option<u8> {
             if base == 0 {
                 return None;
             }
-            let va = (KERNEL_MMIO_BASE + base) as *const u32;
-            // SAFETY: `base` is the validated PL011 UART MMIO base mapped Device_nGnRnE under `KERNEL_MMIO_BASE`.
+            let va = (layout::get().mmio + base) as *const u32;
+            // SAFETY: `base` is the validated PL011 UART MMIO base mapped Device_nGnRnE under `layout::get().mmio`.
             unsafe {
                 let fr = core::ptr::read_volatile(va.byte_add(0x18));
                 if (fr & (1 << 4)) == 0 {

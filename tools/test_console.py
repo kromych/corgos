@@ -58,6 +58,9 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert b"corgos\r\n" not in expect(root)
     send(b"cat /proc/stacks\n")
     snapshot = expect(root)
+    target = rb"x-v[23]" if guest_arch == "x86_64" else rb"av84"
+    assert re.search(rb"kernel_id=" + target + rb"-[0-9a-f]{40}\b", snapshot), snapshot[-350:]
+    assert not re.search(rb"#[0-9]+ 0xffff[0-9a-f]{12}", snapshot), "absolute kernel frame"
     for cpu in range(cpus):
         assert f"cpu={cpu} ".encode() in snapshot, snapshot[-350:]
     # vfsd takes the calling CPU's snapshot while servicing this read.

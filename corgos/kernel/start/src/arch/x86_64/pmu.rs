@@ -3,7 +3,7 @@
 use crate::arch::x86_64::apic::rdtsc;
 use crate::arch::x86_64::cpu::{rdmsr, wrmsr};
 use crate::perf::HwPmuCounters;
-use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const MSR_IA32_FIXED_CTR0: u32 = 0x309; // Instructions retired
@@ -14,24 +14,10 @@ const MSR_IA32_PERF_GLOBAL_CTRL: u32 = 0x38F;
 static HW_PMU_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 fn cpuid_pmu() -> (u8, u8, u8) {
-    let eax: u32;
-    let edx: u32;
-    // SAFETY: `cpuid` leaf `0x0A` is side-effect free; `rbx` is preserved around the instruction.
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 0x0A",
-            "xor ecx, ecx",
-            "cpuid",
-            "pop rbx",
-            out("eax") eax,
-            out("edx") edx,
-            out("ecx") _,
-        );
-    }
-    let version = (eax & 0xFF) as u8;
-    let gp_ctrs = ((eax >> 8) & 0xFF) as u8;
-    let fixed_ctrs = (edx & 0x1F) as u8;
+    let pmu = __cpuid(0x0A);
+    let version = (pmu.eax & 0xFF) as u8;
+    let gp_ctrs = ((pmu.eax >> 8) & 0xFF) as u8;
+    let fixed_ctrs = (pmu.edx & 0x1F) as u8;
     (version, gp_ctrs, fixed_ctrs)
 }
 

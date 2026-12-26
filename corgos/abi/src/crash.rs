@@ -12,12 +12,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::perf::{kernel_frame, kernel_rva, KernelId};
 use crate::previous::{BootBuild, BUILD_BYTES};
 use core::fmt::{self, Write};
 
 pub const CRASH_STORE_MAGIC: u64 = 0x4352_4743_5241_5348; // "CRGCRASH"
 const LEGACY_VERSION: u32 = 1;
-pub const CRASH_STORE_VERSION: u32 = 2;
+const BUILD_VERSION: u32 = 2;
+pub const CRASH_STORE_VERSION: u32 = 3;
 pub const CRASH_STORE_PAGES: usize = 4;
 pub const CRASH_STORE_BYTES: usize = CRASH_STORE_PAGES * 4096;
 
@@ -28,9 +30,82 @@ pub const CRASH_BACKTRACE_MAX: usize = 16;
 pub const CRASH_DAEMON_NAME_CAP: usize = 32;
 pub const CRASH_MSG_CAP: usize = 512;
 // Keep the v1 record size, counter offsets and all v1 console bytes intact.
-// In v2 the last 32 bytes of this region hold the writer's build identity.
+// v2 places BootBuild at the end, v3 adds the kernel ISA and GNU build ID
+// immediately before it. Earlier versions store absolute PCs, never RVAs.
 const TAIL_STORAGE_BYTES: usize = 14336;
-pub const CRASH_LOG_TAIL_CAP: usize = TAIL_STORAGE_BYTES - BUILD_BYTES;
+const BUILD_OFFSET: usize = TAIL_STORAGE_BYTES - BUILD_BYTES;
+pub const CRASH_LOG_TAIL_CAP: usize = BUILD_OFFSET - KernelId::BYTES;
+
+fn write_id(dest: &mut [u8], id: KernelId) {
+    dest[..4].copy_from_slice(&id.target);
+    dest[4..KernelId::BYTES].copy_from_slice(&id.build_id);
+}
+
+fn read_id(src: &[u8]) -> KernelId {
+    KernelId {
+        target: *src.first_chunk().unwrap(),
+        build_id: *src[4..].first_chunk().unwrap(),
+    }
+}
+
+fn checked_frame(frame: u64) -> u64 {
+    if frame == 0 { 0 } else { kernel_frame(kernel_rva(frame)) }
+}
+
+/// Additional protection for free-form diagnostic text. Structured frame
+/// and register fields must be converted or omitted at the source.
+fn address_len(text: &[u8]) -> Option<usize> {
+    if text.starts_with(b"18446") {
+        let digits = core::str::from_utf8(text.get(..20)?).ok()?;
+        let value: u64 = digits.parse().ok()?;
+        return (value >= crate::vm::KERNEL_UPPER_MIN).then_some(20);
+    }
+    if !text.get(..4)?.eq_ignore_ascii_case(b"ffff") {
+        return None;
+    }
+    let mut pos = 4;
+    for digit in 4..16 {
+        if digit % 4 == 0 && *text.get(pos)? == b'_' {
+            pos += 1;
+        }
+        let byte = *text.get(pos)?;
+        if !byte.is_ascii_hexdigit() || (digit == 4 && byte < b'8') {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
+}
+
+pub fn redact_kernel_addresses(mut bytes: &mut [u8]) {
+    while bytes.len() >= 16 {
+        if matches!(bytes[0], b'F' | b'f' | b'1') {
+            if let Some(n) = address_len(bytes) {
+                bytes[..n].fill(b'*');
+                bytes = &mut bytes[n..];
+                continue;
+            }
+        }
+        bytes = &mut bytes[1..];
+    }
+}
+
+fn prepare_text(mut bytes: &mut [u8]) {
+    redact_kernel_addresses(bytes);
+    for byte in bytes.iter_mut() {
+        if byte.is_ascii_control() && !matches!(*byte, b'\n' | b'\r' | b'\t') {
+            *byte = b'?';
+        }
+    }
+    // A ring boundary can split a UTF-8 code point. Preserve the remainder
+    // of the log even if a producer wrote arbitrary bytes.
+    while let Err(err) = core::str::from_utf8(bytes) {
+        let start = err.valid_up_to();
+        let end = start + err.error_len().unwrap_or(bytes.len() - start);
+        bytes[start..end].fill(b'?');
+        bytes = &mut bytes[end..];
+    }
+}
 
 /// Maximum size of each of init's two on-disk crash log generations.
 pub const CRASH_LOG_BYTES: usize = 256 * 1024;
@@ -214,6 +289,7 @@ pub struct CrashRecord {
     pub exit_code: i32,
     pub unix_secs: u64,
     pub uptime_ns: u64,
+    /// Tagged kernel text RVA or zero for no exception. v3 never retains raw registers.
     pub fault_pc: u64,
     pub fault_addr: u64,
     pub fault_sp: u64,
@@ -427,7 +503,13 @@ impl CrashRecord {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(self.daemon_name.len());
-        core::str::from_utf8(&self.daemon_name[..len]).unwrap_or("")
+        let name = &self.daemon_name[..len];
+        if !name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || (0..name.len()).any(|i| address_len(&name[i..]).is_some())
+        {
+            return "unknown";
+        }
+        core::str::from_utf8(name).unwrap_or("")
     }
 
     pub fn set_msg(&mut self, text: &[u8]) {
@@ -463,11 +545,27 @@ impl CrashRecord {
     }
 
     fn tail_capacity(&self) -> usize {
-        if self.version == LEGACY_VERSION { TAIL_STORAGE_BYTES } else { CRASH_LOG_TAIL_CAP }
+        match self.version {
+            LEGACY_VERSION => TAIL_STORAGE_BYTES,
+            BUILD_VERSION => BUILD_OFFSET,
+            _ => CRASH_LOG_TAIL_CAP,
+        }
+    }
+
+    pub fn set_kernel_id(&mut self, id: KernelId) {
+        write_id(&mut self.log_tail[CRASH_LOG_TAIL_CAP..BUILD_OFFSET], id);
+    }
+
+    pub fn kernel_id(&self) -> KernelId {
+        if self.version == CRASH_STORE_VERSION {
+            read_id(&self.log_tail[CRASH_LOG_TAIL_CAP..BUILD_OFFSET])
+        } else {
+            KernelId::default()
+        }
     }
 
     pub fn build(&self) -> BootBuild {
-        if self.version == CRASH_STORE_VERSION {
+        if self.version >= BUILD_VERSION {
             BootBuild(*self.log_tail.last_chunk().unwrap())
         } else {
             BootBuild::UNKNOWN
@@ -506,9 +604,7 @@ impl CrashRecord {
         c = crc32_update(c, &self.msg[..msg_n]);
         let tail_n = (self.log_tail_len as usize).min(self.tail_capacity());
         c = crc32_update(c, &self.log_tail[..tail_n]);
-        if self.version == CRASH_STORE_VERSION {
-            c = crc32_update(c, &self.log_tail[CRASH_LOG_TAIL_CAP..]);
-        }
+        c = crc32_update(c, &self.log_tail[self.tail_capacity()..]);
         crc32_finalize(c)
     }
 
@@ -521,17 +617,26 @@ impl CrashRecord {
     pub fn finalize_with_build(&mut self, build: BootBuild) {
         self.magic = CRASH_STORE_MAGIC;
         self.version = CRASH_STORE_VERSION;
-        self.log_tail[CRASH_LOG_TAIL_CAP..].copy_from_slice(&build.0);
+        self.log_tail[BUILD_OFFSET..].copy_from_slice(&build.0);
         self.consumed = 0;
         self.backtrace_len = self.backtrace_len.min(CRASH_BACKTRACE_MAX as u32);
+        self.fault_pc = checked_frame(self.fault_pc);
+        self.fault_addr = 0;
+        self.fault_sp = 0;
+        for frame in &mut self.backtrace {
+            *frame = checked_frame(*frame);
+        }
         self.msg_len = self.msg_len.min(CRASH_MSG_CAP as u32);
         self.log_tail_len = self.log_tail_len.min(CRASH_LOG_TAIL_CAP as u32);
+        redact_kernel_addresses(&mut self.daemon_name);
+        prepare_text(&mut self.msg[..self.msg_len as usize]);
+        prepare_text(&mut self.log_tail[..self.log_tail_len as usize]);
         self.crc32 = self.compute_crc32();
     }
 
     pub fn is_valid(&self) -> bool {
         self.magic == CRASH_STORE_MAGIC
-            && matches!(self.version, LEGACY_VERSION | CRASH_STORE_VERSION)
+            && matches!(self.version, LEGACY_VERSION | BUILD_VERSION | CRASH_STORE_VERSION)
             && self.kind != CrashKind::None as u32
             && (self.backtrace_len as usize) <= CRASH_BACKTRACE_MAX
             && (self.msg_len as usize) <= CRASH_MSG_CAP
@@ -563,31 +668,50 @@ impl CrashRecord {
         if !dname.is_empty() {
             let _ = writeln!(w, "daemon: {dname}");
         }
-        if self.fault_pc != 0 || self.fault_addr != 0 || self.fault_sp != 0 {
-            let _ = writeln!(
-                w,
-                "regs: pc={:#018x} addr={:#018x} sp={:#018x}",
-                self.fault_pc, self.fault_addr, self.fault_sp
-            );
+        if self.version != CRASH_STORE_VERSION {
+            // Legacy logs and panic text could contain absolute addresses.
+            let _ = writeln!(w, "legacy crash details withheld");
+            return w.pos;
+        }
+        if self.kernel_id().machine().is_some() || self.fault_pc != 0 || self.backtrace_len != 0 {
+            let _ = writeln!(w, "kernel_id={}", self.kernel_id());
+        }
+        if self.fault_pc != 0 {
+            if let Some(rva) = kernel_rva(self.fault_pc) {
+                let _ = writeln!(w, "fault_pc_rva={rva:#x}");
+            } else {
+                let _ = writeln!(w, "fault_pc_rva=out-of-image");
+            }
         }
         let bt_n = (self.backtrace_len as usize).min(CRASH_BACKTRACE_MAX);
         if bt_n > 0 {
-            let _ = write!(w, "backtrace:");
+            let _ = write!(w, "return_rvas:");
             for &pc in &self.backtrace[..bt_n] {
-                let _ = write!(w, " {pc:#018x}");
+                if let Some(rva) = kernel_rva(pc) {
+                    let _ = write!(w, " {rva:#x}");
+                } else {
+                    let _ = write!(w, " out-of-image");
+                }
             }
             let _ = writeln!(w);
         }
+        let text_start = w.pos;
         let msg = self.msg_str().trim_end_matches(['\r', '\n']);
         if !msg.is_empty() {
             let _ = writeln!(w, "reason: {msg}");
         }
         let tail = self.log_tail_str().trim_end_matches('\0');
+        // The four firmware chunks are smaller than the RAM store. Preserve
+        // the newest lines and leave room for both markers and the byte count.
+        let available = w.buf.len().saturating_sub(w.pos + 64);
+        let start = tail.ceil_char_boundary(tail.len().saturating_sub(available));
+        let tail = &tail[start..];
         if !tail.is_empty() {
             let _ = writeln!(w, "--- console tail ({} bytes) ---", tail.len());
             let _ = writeln!(w, "{tail}");
             let _ = writeln!(w, "--- end console tail ---");
         }
+        prepare_text(&mut w.buf[text_start..w.pos]);
         w.pos
     }
 }
@@ -612,9 +736,16 @@ pub struct DiskCrashRecord {
     pub daemon_name: [u8; CRASH_DAEMON_NAME_CAP],
     pub msg: [u8; CRASH_MSG_CAP],
     pub build: BootBuild,
+    pub kernel_id: KernelId,
+    pub backtrace_len: u32,
+    pub backtrace: [u64; CRASH_BACKTRACE_MAX],
 }
 
 impl DiskCrashRecord {
+    const ID_OFFSET: usize = 616 + BUILD_BYTES;
+    const DEPTH_OFFSET: usize = Self::ID_OFFSET + KernelId::BYTES;
+    const FRAMES_OFFSET: usize = Self::DEPTH_OFFSET + 4;
+
     pub fn from_crash(rec: &CrashRecord) -> Self {
         let mut out = Self {
             magic: DISK_CRASH_MAGIC,
@@ -627,13 +758,26 @@ impl DiskCrashRecord {
             exit_code: rec.exit_code,
             unix_secs: rec.unix_secs,
             uptime_ns: rec.uptime_ns,
-            fault_pc: rec.fault_pc,
+            fault_pc: checked_frame(rec.fault_pc),
             msg_len: rec.msg_len.min(CRASH_MSG_CAP as u32),
             crc32: 0,
             daemon_name: rec.daemon_name,
             msg: rec.msg,
             build: rec.build(),
+            kernel_id: rec.kernel_id(),
+            backtrace_len: rec.backtrace_len.min(CRASH_BACKTRACE_MAX as u32),
+            backtrace: rec.backtrace.map(checked_frame),
         };
+        if rec.version != CRASH_STORE_VERSION {
+            out.fault_pc = 0;
+            out.backtrace_len = 0;
+            out.backtrace.fill(0);
+            out.msg_len = 0;
+        }
+        let len = out.msg_len as usize;
+        out.msg[len..].fill(0);
+        prepare_text(&mut out.msg[..len]);
+        redact_kernel_addresses(&mut out.daemon_name);
         out.crc32 = out.compute_crc32();
         out
     }
@@ -647,10 +791,21 @@ impl DiskCrashRecord {
         r.exit_code = self.exit_code;
         r.unix_secs = self.unix_secs;
         r.uptime_ns = self.uptime_ns;
-        r.fault_pc = self.fault_pc;
         r.daemon_name = self.daemon_name;
-        r.msg = self.msg;
-        r.msg_len = self.msg_len.min(CRASH_MSG_CAP as u32);
+        if self.version == CRASH_STORE_VERSION {
+            r.fault_pc = self.fault_pc;
+            r.set_kernel_id(self.kernel_id);
+            r.backtrace_len = self.backtrace_len;
+            r.backtrace = self.backtrace;
+        }
+        if self.version < CRASH_STORE_VERSION && matches!(CrashKind::from_u32(self.kind),
+            CrashKind::KernelPanic | CrashKind::KernelException | CrashKind::BootLog)
+        {
+            r.set_msg(b"legacy crash details withheld");
+        } else {
+            r.msg = self.msg;
+            r.msg_len = self.msg_len.min(CRASH_MSG_CAP as u32);
+        }
         r.finalize_with_build(self.build);
         r.consumed = self.consumed;
         r
@@ -672,8 +827,16 @@ impl DiskCrashRecord {
         c = crc32_update(c, &self.daemon_name);
         let n = (self.msg_len as usize).min(CRASH_MSG_CAP);
         c = crc32_update(c, &self.msg[..n]);
-        if self.version == CRASH_STORE_VERSION {
+        if self.version >= BUILD_VERSION {
             c = crc32_update(c, &self.build.0);
+        }
+        if self.version == CRASH_STORE_VERSION {
+            c = crc32_update(c, &self.kernel_id.target);
+            c = crc32_update(c, &self.kernel_id.build_id);
+            c = crc32_update(c, &self.backtrace_len.to_le_bytes());
+            for pc in &self.backtrace {
+                c = crc32_update(c, &pc.to_le_bytes());
+            }
         }
         crc32_finalize(c)
     }
@@ -695,8 +858,15 @@ impl DiskCrashRecord {
         buf[68..72].copy_from_slice(&self.crc32.to_le_bytes());
         buf[72..104].copy_from_slice(&self.daemon_name);
         buf[104..616].copy_from_slice(&self.msg);
-        if self.version == CRASH_STORE_VERSION {
+        if self.version >= BUILD_VERSION {
             buf[616..616 + BUILD_BYTES].copy_from_slice(&self.build.0);
+        }
+        if self.version == CRASH_STORE_VERSION {
+            write_id(&mut buf[Self::ID_OFFSET..Self::DEPTH_OFFSET], self.kernel_id);
+            buf[Self::DEPTH_OFFSET..Self::FRAMES_OFFSET].copy_from_slice(&self.backtrace_len.to_le_bytes());
+            for (slot, pc) in buf[Self::FRAMES_OFFSET..].as_chunks_mut::<8>().0.iter_mut().zip(self.backtrace) {
+                *slot = pc.to_le_bytes();
+            }
         }
         buf
     }
@@ -705,7 +875,7 @@ impl DiskCrashRecord {
         let magic = u64::from_le_bytes(buf[0..8].try_into().ok()?);
         let version = u32::from_le_bytes(buf[8..12].try_into().ok()?);
         let kind = u32::from_le_bytes(buf[12..16].try_into().ok()?);
-        if magic != DISK_CRASH_MAGIC || !matches!(version, LEGACY_VERSION | CRASH_STORE_VERSION) || kind == 0 {
+        if magic != DISK_CRASH_MAGIC || !matches!(version, LEGACY_VERSION | BUILD_VERSION | CRASH_STORE_VERSION) || kind == 0 {
             return None;
         }
         let msg_len = u32::from_le_bytes(buf[64..68].try_into().ok()?);
@@ -716,6 +886,19 @@ impl DiskCrashRecord {
         daemon_name.copy_from_slice(&buf[72..104]);
         let mut msg = [0u8; CRASH_MSG_CAP];
         msg.copy_from_slice(&buf[104..616]);
+        let mut kernel_id = KernelId::default();
+        let mut backtrace_len = 0;
+        let mut backtrace = [0; CRASH_BACKTRACE_MAX];
+        if version == CRASH_STORE_VERSION {
+            kernel_id = read_id(&buf[Self::ID_OFFSET..Self::DEPTH_OFFSET]);
+            backtrace_len = u32::from_le_bytes(buf[Self::DEPTH_OFFSET..Self::FRAMES_OFFSET].try_into().ok()?);
+            if backtrace_len as usize > CRASH_BACKTRACE_MAX {
+                return None;
+            }
+            for (pc, &slot) in backtrace.iter_mut().zip(buf[Self::FRAMES_OFFSET..].as_chunks::<8>().0) {
+                *pc = u64::from_le_bytes(slot);
+            }
+        }
         let rec = Self {
             magic,
             version,
@@ -732,7 +915,10 @@ impl DiskCrashRecord {
             crc32: u32::from_le_bytes(buf[68..72].try_into().ok()?),
             daemon_name,
             msg,
-            build: if version == CRASH_STORE_VERSION {
+            kernel_id,
+            backtrace_len,
+            backtrace,
+            build: if version >= BUILD_VERSION {
                 BootBuild(buf[616..616 + BUILD_BYTES].try_into().ok()?)
             } else {
                 BootBuild::UNKNOWN
@@ -848,6 +1034,93 @@ mod tests {
     }
 
     #[test]
+    fn crash_text_filters_addresses_and_keeps_events_after_invalid_utf8() {
+        let mut rec = CrashRecord::zeroed();
+        rec.kind = CrashKind::KernelPanic as u32;
+        rec.set_daemon_name(b"unsafe\nname");
+        rec.set_msg(b"0xFFFF_8000_0000_BEEF, 18446603336221196288, 0x000000007fffffff");
+        rec.set_log_tail(b"\x80\x1b[2J before ffff800000000001\n\xffafter 0xffff7fffffffffff\n");
+        rec.finalize();
+        assert_eq!(rec.daemon_name_str(), "unknown");
+        assert_eq!(rec.msg_str(), "0x*******************, ********************, 0x000000007fffffff");
+        assert_eq!(rec.log_tail_str(), "??[2J before ****************\n?after 0xffff7fffffffffff\n");
+        let mut report = [0; 1024];
+        // An input record can be older than these in-memory filters.
+        rec.set_msg(b"pc=0xFFFF800000123456");
+        let len = rec.format_report(&mut report);
+        let text = core::str::from_utf8(&report[..len]).unwrap();
+        assert!(text.contains("pc=0x****************"));
+        assert!(!text.contains("FFFF"));
+    }
+
+    #[test]
+    fn v2_checksums_and_build_survive_without_reprinting_absolute_frames() {
+        let build = BootBuild::new("1.2.3", "abc1234");
+        let mut old = CrashRecord {
+            magic: CRASH_STORE_MAGIC, version: 2, kind: CrashKind::KernelPanic as u32,
+            seq: 17, arch: 1, cpu_id: 2, exit_code: -1, unix_secs: 100, uptime_ns: 200,
+            fault_pc: 0xffff_ffff_8000_0123, backtrace_len: 1, crc32: 0x9996_1f64,
+            ..CrashRecord::zeroed()
+        };
+        old.backtrace[0] = 0xffff_ffff_8000_0345;
+        old.set_msg(b"ffffffff");
+        old.set_log_tail(b"ffff");
+        old.log_tail[BUILD_OFFSET..].copy_from_slice(&build.0);
+        assert!(old.is_valid());
+        let mut disk = DiskCrashRecord::from_crash(&old);
+        assert_eq!((disk.fault_pc, disk.backtrace_len, disk.msg_len), (0, 0, 0));
+        disk.version = 2;
+        disk.msg = old.msg;
+        disk.msg_len = old.msg_len;
+        disk.fault_pc = old.fault_pc;
+        disk.crc32 = 0x4481_46fa;
+        let recovered = DiskCrashRecord::decode(&disk.encode()).unwrap().to_crash();
+        for record in [&old, &recovered] {
+            assert_eq!(record.build(), build);
+            assert_eq!(record.kernel_id(), KernelId::default());
+            let mut buf = [0; 1024];
+            let len = record.format_report(&mut buf);
+            let text = core::str::from_utf8(&buf[..len]).unwrap();
+            assert!(text.contains("legacy crash details withheld"));
+            assert!(!text.contains("ffff"));
+        }
+    }
+
+    #[test]
+    fn crash_offsets_and_exact_binary_identity_survive_disk_and_ram() {
+        let id = KernelId { target: *b"x-v2", build_id: [0xab; 20] };
+        let mut rec = CrashRecord {
+            kind: CrashKind::KernelException as u32,
+            arch: crate::boot::ARCH_X86_64_V2,
+            fault_pc: kernel_frame(Some(0)), fault_sp: u64::MAX, fault_addr: u64::MAX,
+            backtrace_len: 2, ..CrashRecord::zeroed()
+        };
+        rec.set_kernel_id(id);
+        rec.backtrace[0] = kernel_frame(Some(0x1234));
+        rec.backtrace[1] = 0xffff_ffff_8000_0345;
+        rec.finalize();
+        assert_eq!((rec.fault_sp, rec.fault_addr), (0, 0));
+        assert_eq!(rec.backtrace[1], kernel_frame(None));
+        let raw = DiskCrashRecord::from_crash(&rec).encode();
+        let recovered = DiskCrashRecord::decode(&raw).unwrap().to_crash();
+        for record in [&rec, &recovered] {
+            assert!(record.is_valid());
+            assert_eq!(record.kernel_id(), id);
+            let mut buf = [0; 1024];
+            let len = record.format_report(&mut buf);
+            let text = core::str::from_utf8(&buf[..len]).unwrap();
+            assert!(text.contains(&format!("kernel_id={id}")));
+            assert!(text.contains("fault_pc_rva=0x0\nreturn_rvas: 0x1234 out-of-image"));
+            assert!(!text.contains("ffff"));
+        }
+        for offset in [DiskCrashRecord::ID_OFFSET, DiskCrashRecord::DEPTH_OFFSET, DiskCrashRecord::FRAMES_OFFSET] {
+            let mut bad = raw;
+            bad[offset] ^= 1;
+            assert!(DiskCrashRecord::decode(&bad).is_none());
+        }
+    }
+
+    #[test]
     fn crash_build_survives_recovery_and_is_covered_by_both_checksums() {
         let mut rec = CrashRecord::zeroed();
         rec.kind = CrashKind::KernelPanic as u32;
@@ -926,6 +1199,8 @@ mod tests {
         let report = &buf[..n];
         assert!(report.ends_with(b"last\n--- end console tail ---\n"));
         assert_eq!(crash_log_action(0, &[], report), Some(CrashLogAction::Append));
+        let n = rec.format_report(&mut buf[..4 * 3800]);
+        assert!(buf[..n].ends_with(b"last\n--- end console tail ---\n"));
     }
 
     #[test]

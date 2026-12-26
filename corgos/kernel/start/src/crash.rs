@@ -7,6 +7,7 @@
 
 use crate::arch;
 use crate::console;
+use crate::layout::{image_rva, phys_to_hhdm};
 use crate::mm::{phys, virt};
 use crate::percpu;
 use crate::sync::CheckedIrqMutex;
@@ -18,7 +19,8 @@ use corgos_abi::crash::{
     CrashCounters, CrashKind, CrashRecord, CrashStore, CRASH_BACKTRACE_MAX, CRASH_MSG_CAP,
     CRASH_STORE_BYTES,
 };
-use corgos_abi::vm::{is_canonical_48, is_kernel_va, phys_to_hhdm};
+use corgos_abi::perf::kernel_frame;
+use corgos_abi::vm::{is_canonical_48, is_kernel_va};
 
 static CRASH_STORE_PHYS: AtomicU64 = AtomicU64::new(0);
 static PREV_CRASH_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -118,12 +120,13 @@ fn capture_kernel_backtrace(out: &mut [u64; CRASH_BACKTRACE_MAX]) -> u32 {
         let Some(ret_pc) = virt::read_u64_kernel_no_fault(fp.saturating_add(8)) else {
             break;
         };
-        if ret_pc == 0 || !is_canonical_48(ret_pc) || !is_kernel_va(ret_pc) {
+        if ret_pc == 0 {
             break;
         }
-        out[depth] = ret_pc;
+        let rva = image_rva(ret_pc);
+        out[depth] = kernel_frame(rva);
         depth += 1;
-        if next_fp <= fp || next_fp.saturating_sub(fp) > 65536 {
+        if rva.is_none() || next_fp <= fp || next_fp.saturating_sub(fp) > 65536 {
             break;
         }
         fp = next_fp;
@@ -136,8 +139,6 @@ struct CrashParams<'a> {
     daemon_name: &'a [u8],
     exit_code: i32,
     fault_pc: u64,
-    fault_addr: u64,
-    fault_sp: u64,
     msg: &'a [u8],
     capture_bt: bool,
     transient: bool,
@@ -234,7 +235,7 @@ fn persist_report_to_efi_nvram(rec: &CrashRecord) {
     let Some(mut report_buf) = EFI_NVRAM_REPORT_BUF.try_lock() else {
         return;
     };
-    let total_len = rec.format_report(&mut report_buf[..]);
+    let total_len = rec.format_report(&mut report_buf[..MAX_CHUNKS * CHUNK_BYTES]);
     if total_len == 0 {
         return;
     }
@@ -294,9 +295,10 @@ fn write_record_to_store(p: CrashParams<'_>) {
     let snap = time::snapshot();
     dst.unix_secs = snap.unix_sec.max(0) as u64;
     dst.uptime_ns = arch::monotonic_ns();
-    dst.fault_pc = p.fault_pc;
-    dst.fault_addr = p.fault_addr;
-    dst.fault_sp = p.fault_sp;
+    dst.set_kernel_id(crate::perf::kernel_id());
+    if p.fault_pc != 0 || p.kind == CrashKind::KernelException {
+        dst.fault_pc = kernel_frame(image_rva(p.fault_pc));
+    }
     if p.capture_bt {
         dst.backtrace_len = capture_kernel_backtrace(&mut dst.backtrace);
     }
@@ -320,8 +322,6 @@ pub fn record_crash(
     daemon_name: &[u8],
     exit_code: i32,
     fault_pc: u64,
-    fault_addr: u64,
-    fault_sp: u64,
     msg: &[u8],
 ) {
     if !try_seal_for_report() {
@@ -332,8 +332,6 @@ pub fn record_crash(
         daemon_name,
         exit_code,
         fault_pc,
-        fault_addr,
-        fault_sp,
         msg,
         capture_bt: true,
         transient: false,
@@ -356,6 +354,15 @@ impl Write for StackFmt<'_> {
     }
 }
 
+/// Dynamic panic arguments can include pointers or invoke arbitrary formatters.
+/// Use the same bounded information on the console and in the durable record.
+pub fn write_panic_message(out: &mut impl Write, info: &core::panic::PanicInfo<'_>) {
+    if let Some(location) = info.location() {
+        let _ = write!(out, "{location} ");
+    }
+    let _ = out.write_str(info.message().as_str().unwrap_or("dynamic panic details omitted"));
+}
+
 /// Record a Rust kernel panic into `CrashStore` (no-op if a more specific fatal record was already stored).
 pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
     if STORE_SEALED.load(Ordering::Acquire) {
@@ -367,15 +374,13 @@ pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
             buf: &mut msg_buf,
             len: 0,
         };
-        let _ = write!(w, "{info}");
+        write_panic_message(&mut w, info);
         w.len
     };
     record_crash(
         CrashKind::KernelPanic,
         b"kernel",
         -1,
-        0,
-        0,
         0,
         &msg_buf[..len],
     );
@@ -392,8 +397,6 @@ pub fn record_user_event(kind: CrashKind, daemon_name: &[u8], exit_code: i32, ms
         daemon_name,
         exit_code,
         fault_pc: 0,
-        fault_addr: 0,
-        fault_sp: 0,
         msg,
         capture_bt: false,
         transient: true,
@@ -439,6 +442,7 @@ pub fn heartbeat_watchdog(now_ns: u64) {
     let snap = time::snapshot();
     dst.unix_secs = snap.unix_sec.max(0) as u64;
     dst.uptime_ns = now_ns;
+    dst.set_kernel_id(crate::perf::kernel_id());
     dst.set_daemon_name(b"watchdog");
     dst.set_msg(b"last watchdog heartbeat before a possible unclean reset");
     let n = console::read_tail_nonblocking(dst.log_tail_buffer());
@@ -458,8 +462,6 @@ pub fn record_boot_log(reason: &[u8]) {
         daemon_name: b"boot_log",
         exit_code: 0,
         fault_pc: 0,
-        fault_addr: 0,
-        fault_sp: 0,
         msg: reason,
         capture_bt: false,
         transient: false,
@@ -493,7 +495,7 @@ pub fn read_prev_report(dst: &mut [u8]) -> usize {
         return 0;
     }
     let ptr = phys_to_hhdm(pa) as *const CrashRecord;
-    // SAFETY: `prev_crash_phys` is a valid 16 KiB `LOADER_DATA` buffer allocated by `boot_loader`.
+    // SAFETY: the loader's 16 KiB copy remains immutable even after consumption.
     let rec = unsafe { &*ptr };
     if !rec.is_valid_unconsumed() {
         return 0;
@@ -501,15 +503,8 @@ pub fn read_prev_report(dst: &mut [u8]) -> usize {
     rec.format_report(dst)
 }
 
-/// Mark the previous boot's recovered `CrashRecord` consumed after userspace has archived it.
+/// The loader already marked the original durable record consumed. Withdraw
+/// the copy without modifying memory concurrent readers may still be using.
 pub fn consume_prev() {
-    let pa = PREV_CRASH_PHYS.load(Ordering::Acquire);
-    if pa == 0 {
-        return;
-    }
-    let ptr = phys_to_hhdm(pa) as *mut CrashRecord;
-    // SAFETY: `prev_crash_phys` is a valid writable 16 KiB buffer mapped via HHDM.
-    unsafe {
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).consumed), 1);
-    }
+    PREV_CRASH_PHYS.store(0, Ordering::Release);
 }

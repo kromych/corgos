@@ -14,6 +14,8 @@ pub mod microkernel_ipc;
 pub mod page_allocator;
 pub mod percpu_scheduler;
 #[cfg(test)]
+mod stack_retirement;
+#[cfg(test)]
 mod syscall_roles;
 pub mod thread_reclaim;
 pub mod tmux;

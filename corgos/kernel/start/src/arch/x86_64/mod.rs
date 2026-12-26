@@ -253,7 +253,7 @@ pub fn init_bsp_early() {}
 pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     let bsp_hw_id = apic::read_initial_lapic_id();
     let cpu0 = init_cpu_slot(0, bsp_hw_id as u64);
-    cpu::init_cpu(0, cpu0, boot_info.kernel_stack_top);
+    cpu::init_cpu(0, cpu0, boot_info.layout.boot_stack_top());
     idt::init_global_idt();
     idt::load_idt();
     apic::init_bsp(platform);
@@ -291,20 +291,15 @@ pub fn init_bsp(boot_info: &BootInfo, platform: &AcpiPlatformInfo) {
     if need_dbc {
         if let Some((bar_phys, dbc_off)) = xhci_dbc::try_init_from_acpi(platform) {
             crate::console::enable_xhci_dbc(bar_phys + dbc_off as u64);
-            crate::kprintln!(
-                "[console] Legacy COM absent; activated xHCI USB3 DbC @ {:#012x}+{:#x}",
-                bar_phys,
-                dbc_off
-            );
+            crate::kprintln!("[console] Activated xHCI USB3 DbC");
         }
     } else if boot_info.fb_phys != 0 {
         crate::kprintln!(
-            "[console] UEFI GOP framebuffer active: {}x{} (stride={}, fmt={}, PA={:#012x})",
+            "[console] UEFI GOP framebuffer active: {}x{} (stride={}, fmt={})",
             boot_info.fb_width,
             boot_info.fb_height,
             boot_info.fb_stride,
-            boot_info.fb_pixel_format,
-            boot_info.fb_phys
+            boot_info.fb_pixel_format
         );
     }
 }
