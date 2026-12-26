@@ -298,6 +298,39 @@ fn test_fd_failure_cleanup() {
     assert_eq!(posix::unlink(path), 0);
 }
 
+// Both directions of this handshake rely on dup2 replacing the last
+// endpoint. No read, write, explicit close or exit should be needed to
+// wake a poller once the other side has gone away.
+fn test_poll_implicit_close() {
+    let (read, write) = posix::pipe().expect("poll pipe");
+    let (ack_read, ack_write) = posix::pipe().expect("ack pipe");
+    let pid = posix::fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        posix::close(read);
+        posix::close(ack_read);
+        posix::nanosleep(20_000_000);
+        assert_eq!(posix::dup2(ack_write, write), write);
+        // POLLERR is unconditional. Requesting POLLOUT would return
+        // immediately because this pipe is empty.
+        let mut ack = [PollFd { fd: ack_write, events: 0, revents: 0 }];
+        assert_eq!(posix::poll_timeout(&mut ack, 4000), 1);
+        assert_eq!(ack[0].revents, POLLERR);
+        posix::exit(0);
+    }
+    posix::close(write);
+    posix::close(ack_write);
+    let mut poll = [PollFd { fd: read, events: POLLIN, revents: 0 }];
+    let n = posix::poll_timeout(&mut poll, 2000);
+    assert_eq!(posix::dup2(read, ack_read), ack_read);
+    let (_, status) = posix::waitpid(pid, 0).expect("wait for poll acknowledgement");
+    posix::close(read);
+    posix::close(ack_read);
+    assert_eq!(n, 1);
+    assert_eq!(poll[0].revents, POLLHUP);
+    assert_eq!(status, 0);
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
     // Exercise the real debug syscall with a burst crossing at most one
     // normal budget boundary. The parent must retain its own allowance.
@@ -315,6 +348,7 @@ fn test_fork_pipe_poll_exec_waitpid() {
     assert_eq!(posix::waitpid(writer, 0).unwrap().1, 0);
 
     test_fd_failure_cleanup();
+    test_poll_implicit_close();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();
     assert!(pid >= 0, "fork() failed: {pid}");

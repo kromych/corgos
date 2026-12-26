@@ -554,6 +554,8 @@ pub struct PosixState {
     pub futex_waiters: BTreeMap<(CapId, u64), VecDeque<PendingFutex>>,
     pub open_files: BTreeMap<u32, OpenFileDesc>,
     pub pipes: BTreeMap<u32, Pipe>,
+    /// Coalesce readiness changes from native requests, Linux and fault cleanup.
+    pub pipe_poll_pending: bool,
     pub socket_refs: BTreeMap<u32, usize>,
     pub socket_meta: BTreeMap<u32, SocketMeta>,
     pub deferred_io: Vec<DeferredIo>,
@@ -635,6 +637,7 @@ impl PosixState {
             futex_waiters: BTreeMap::new(),
             open_files: BTreeMap::new(),
             pipes: BTreeMap::new(),
+            pipe_poll_pending: false,
             socket_refs: BTreeMap::new(),
             socket_meta: BTreeMap::new(),
             deferred_io: Vec::new(),
@@ -1731,6 +1734,8 @@ impl PosixState {
         {
             // SAFETY: `self.scratch_va` maps `client_shm` RW for `pages * 4096 >= take` bytes.
             let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take) };
+            // Even a partial read makes a previously full pipe writable.
+            self.pipe_poll_pending |= pipe.buf.len() == PIPE_BUF_CAP;
             let got = pipe.pop_into_slice(dst);
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
             return got;
@@ -2031,6 +2036,9 @@ impl PosixState {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
             return;
         };
+        // Every write and final writer close comes through here. Direct
+        // readers may also free buffer space for a blocked POLLOUT waiter.
+        self.pipe_poll_pending = true;
         while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
             let pr = pipe.waiting_reads.pop_front().unwrap();
             let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
@@ -2647,6 +2655,7 @@ impl PosixState {
             FdKind::PipeRead(id) => {
                 let remove = if let Some(p) = self.pipes.get_mut(&id) {
                     p.readers = p.readers.saturating_sub(1);
+                    self.pipe_poll_pending |= p.readers == 0 && p.writers != 0;
                     p.readers == 0 && p.writers == 0
                 } else {
                     false
@@ -2656,12 +2665,14 @@ impl PosixState {
                 }
             }
             FdKind::PipeWrite(id) => {
-                let remove = if let Some(p) = self.pipes.get_mut(&id) {
-                    p.writers = p.writers.saturating_sub(1);
-                    p.readers == 0 && p.writers == 0
-                } else {
-                    false
+                let Some(p) = self.pipes.get_mut(&id) else {
+                    return;
                 };
+                p.writers = p.writers.saturating_sub(1);
+                if p.writers != 0 {
+                    return;
+                }
+                let remove = p.readers == 0;
                 self.flush_pipe_readers(id);
                 if remove {
                     self.pipes.remove(&id);

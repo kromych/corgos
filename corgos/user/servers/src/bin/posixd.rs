@@ -1657,30 +1657,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         if wait_items[1].triggered_badge != 0 {
             let batch = (wait_items[1].triggered_badge as usize).clamp(1, 16);
-            let mut pipe_touched = false;
             for _ in 0..batch {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
-                let tag = msg.tag;
-                if tag == PosixOp::Write as u64
-                    || tag == PosixOp::Read as u64
-                    || tag == PosixOp::Close as u64
-                    || tag == PosixOp::Exit as u64
-                    || tag == PosixOp::Kill as u64
-                    || tag == PosixOp::Tmux as u64
-                    || tag == PosixOp::JailKill as u64
-                {
-                    pipe_touched = true;
-                }
                 handle_request(&mut state, msg, reply_cap);
             }
             // Start a deferred VT after replying to the primary launch request.
             if primary_pending && state.vt_shell_pids[0] != 0 && state.active_vt != 0 {
                 state.ensure_vt_shell(state.active_vt);
-            }
-            if pipe_touched && !state.deferred_io.is_empty() {
-                state.retry_deferred_io(WAKE_PIPE);
             }
         }
         if wait_items[2].triggered_badge != 0 {
@@ -1691,6 +1676,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 };
                 state.handle_linux_syscall(msg, reply_cap);
             }
+        }
+        // A final endpoint can disappear outside a close request, including
+        // during exec, dup2, signal delivery and faults on the Linux endpoint.
+        if core::mem::take(&mut state.pipe_poll_pending) {
+            state.retry_deferred_io(WAKE_PIPE);
         }
         // Piggyback on ordinary work after replying to clients. Idle systems
         // need no extra wakeup, and missed checkpoints never cause a burst.
