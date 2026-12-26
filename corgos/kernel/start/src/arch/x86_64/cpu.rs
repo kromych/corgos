@@ -44,6 +44,12 @@ const FAULT_STACK_SIZE: usize = 16384; // 16 KiB per dedicated IST fault stack
 struct PerCpuGdt {
     entries: [u64; 8], // 0:null, 1:kcode, 2:kdata, 3:u32code, 4:udata, 5:u64code, 6-7:TSS
     tss: Tss64,
+}
+
+// Keep the zero-filled bootstrap stacks in BSS, separate from the initialized
+// GDT and TSS descriptors. Each CPU switches to guarded stacks after paging setup.
+#[repr(C, align(16))]
+struct EarlyIstStacks {
     ist1_df_stack: [u8; FAULT_STACK_SIZE],    // IST1: #DF Double Fault
     ist2_nmi_stack: [u8; FAULT_STACK_SIZE],   // IST2: NMI
     ist3_mc_db_stack: [u8; FAULT_STACK_SIZE], // IST3: #MC Machine Check / #DB / #BP
@@ -64,10 +70,6 @@ impl PerCpuGdt {
                 0,                     // 0x38: TSS high
             ],
             tss: Tss64::new(),
-            ist1_df_stack: [0; FAULT_STACK_SIZE],
-            ist2_nmi_stack: [0; FAULT_STACK_SIZE],
-            ist3_mc_db_stack: [0; FAULT_STACK_SIZE],
-            ist4_fault_stack: [0; FAULT_STACK_SIZE],
         }
     }
 }
@@ -79,6 +81,14 @@ struct DescriptorTablePtr {
 }
 
 static mut CPU_GDTS: [PerCpuGdt; MAX_CPUS] = [const { PerCpuGdt::new() }; MAX_CPUS];
+static mut EARLY_IST_STACKS: [EarlyIstStacks; MAX_CPUS] = [const {
+    EarlyIstStacks {
+        ist1_df_stack: [0; FAULT_STACK_SIZE],
+        ist2_nmi_stack: [0; FAULT_STACK_SIZE],
+        ist3_mc_db_stack: [0; FAULT_STACK_SIZE],
+        ist4_fault_stack: [0; FAULT_STACK_SIZE],
+    }
+}; MAX_CPUS];
 
 extern "C" {
     fn x64_syscall_entry();
@@ -148,15 +158,16 @@ pub fn upgrade_fault_stacks_guarded(cpu_id: u32) {
 
 pub fn init_cpu(cpu_id: u32, cpu_local: &'static CpuLocal, kstack_top: u64) {
     let idx = cpu_id as usize;
-    // SAFETY: Called once per CPU `cpu_id` during boot; each CPU exclusively owns `CPU_GDTS[idx]`
-    // and loads its own static GDT + TSS (`lgdt`/`ltr`) with valid 64-bit Ring 0/3 descriptors.
+    // SAFETY: Called once per CPU. Each CPU exclusively initializes its own GDT,
+    // TSS and four disjoint, statically allocated IST stacks before lgdt/ltr.
     unsafe {
         let g = &mut CPU_GDTS[idx];
+        let stacks = &mut EARLY_IST_STACKS[idx];
         g.tss.rsp[0] = kstack_top;
-        let ist1_top = g.ist1_df_stack.as_ptr().add(FAULT_STACK_SIZE) as u64;
-        let ist2_top = g.ist2_nmi_stack.as_ptr().add(FAULT_STACK_SIZE) as u64;
-        let ist3_top = g.ist3_mc_db_stack.as_ptr().add(FAULT_STACK_SIZE) as u64;
-        let ist4_top = g.ist4_fault_stack.as_ptr().add(FAULT_STACK_SIZE) as u64;
+        let ist1_top = stacks.ist1_df_stack.as_mut_ptr_range().end as u64;
+        let ist2_top = stacks.ist2_nmi_stack.as_mut_ptr_range().end as u64;
+        let ist3_top = stacks.ist3_mc_db_stack.as_mut_ptr_range().end as u64;
+        let ist4_top = stacks.ist4_fault_stack.as_mut_ptr_range().end as u64;
         g.tss.ist[0] = ist1_top;
         g.tss.ist[1] = ist2_top;
         g.tss.ist[2] = ist3_top;

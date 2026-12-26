@@ -11,7 +11,6 @@ use crate::mm::phys;
 use crate::sched;
 use corgos_abi::boot::BootInfo;
 use corgos_abi::cap::{CapKind, CapRights, CAP_INIT_ENDPOINT, CAP_PERF_READER};
-use corgos_abi::crash::{crc32_finalize, crc32_update};
 use corgos_abi::daemon::SyscallRole;
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::perf::PerfImages;
@@ -19,8 +18,8 @@ use corgos_elf_posix::elf_loader::{native_image, Layout};
 use corgos_abi::tar::TarIter;
 use crate::layout::phys_to_hhdm;
 use corgos_abi::vm::{align_up, VmPerms, PAGE_SIZE, USER_STACK_PAGES};
-use miniz_oxide::inflate::stream::{inflate, InflateState};
-use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+
+mod initrd;
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_initrd.rs"));
@@ -107,47 +106,13 @@ fn decompress_gzip_to_phys(gz: &[u8]) -> (u64, usize) {
         core::slice::from_raw_parts_mut(phys_to_hhdm(out_pa) as *mut u8, pages * PAGE_SIZE)
     };
 
-    let mut state = InflateState::new_boxed(DataFormat::Raw);
-    let mut in_pos = deflate_start;
-    let mut out_pos = 0usize;
-    loop {
-        let res = inflate(&mut state, &gz[in_pos..], &mut out_buf[out_pos..], MZFlush::None);
-        in_pos += res.bytes_consumed;
-        out_pos += res.bytes_written;
-        assert!(
-            out_pos <= expected_isize,
-            "Decompressed initrd exceeded gzip ISIZE ({out_pos} > {expected_isize})"
-        );
-        match res.status {
-            Ok(MZStatus::Ok) => {
-                assert!(
-                    res.bytes_consumed > 0 || res.bytes_written > 0,
-                    "Truncated gzip initrd DEFLATE stream"
-                );
-            }
-            Ok(MZStatus::StreamEnd) => break,
-            Ok(MZStatus::NeedDict) => panic!("Unexpected preset dictionary in gzip initrd"),
-            Err(e) => panic!("Gzip initrd inflate error: {e:?}"),
-        }
-    }
-    drop(state);
-
-    assert_eq!(
-        in_pos + 8,
-        gz.len(),
-        "Unexpected trailing bytes after gzip initrd stream (in_pos={in_pos}, len={})",
-        gz.len()
-    );
-    assert_eq!(
-        out_pos, expected_isize,
-        "Gzip initrd ISIZE mismatch: got {out_pos}, expected {expected_isize}"
-    );
-    let actual_crc = crc32_finalize(crc32_update(0xFFFF_FFFF, &out_buf[..out_pos]));
-    assert_eq!(
-        actual_crc, expected_crc,
-        "Gzip initrd CRC32 mismatch: got {actual_crc:#010x}, expected {expected_crc:#010x}"
-    );
-    (out_pa, out_pos)
+    initrd::inflate_initrd(
+        &gz[deflate_start..trailer_off],
+        &mut out_buf[..expected_isize],
+        expected_crc,
+    )
+    .expect("Failed to decompress gzip initrd");
+    (out_pa, expected_isize)
 }
 
 fn copy_raw_to_phys(raw: &[u8]) -> (u64, usize) {
