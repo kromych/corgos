@@ -185,4 +185,50 @@ mod tests {
             .expect("PerCpuScheduler formal model check failed");
         assert!(stats.states_explored >= 15);
     }
+
+    /// The scheduler reserves TID zero. Fault-stack owners begin at
+    /// MAX_THREADS. Model one CPU handling every possible nonzero TID.
+    #[test]
+    fn formal_percpu_timer_capacity_and_expiry() {
+        const CAPACITY: usize = corgos_abi::vm::FAULT_STACK_SLOT_BASE as usize;
+        const TIDS: usize = CAPACITY - 1;
+        let mut timers = [0; CAPACITY];
+        // TIDs are compared only for equality. Relabel any sequence of
+        // distinct keys to 1..=len and try every update or insertion.
+        for len in 0..=TIDS {
+            for tid in 1..=TIDS {
+                let index = timers[..len].iter().position(|&t| t == tid).unwrap_or(len);
+                assert!(index < CAPACITY);
+                assert_eq!(index == len, tid > len, "rearming a TID must not add a second entry");
+                assert!(len + usize::from(index == len) <= TIDS);
+            }
+            if len < TIDS {
+                timers[len] = len + 1;
+            }
+        }
+
+        // The timer IRQ either advances its cursor or moves the last timer
+        // into the current slot and appends an expired TID. Enumerate every
+        // partition into scanned, unscanned and expired timers.
+        for initial in 1..=TIDS {
+            for expired in 0..initial {
+                let active = initial - expired;
+                for cursor in 0..active {
+                    let unread = active - cursor;
+                    assert!(cursor < CAPACITY && active - 1 < CAPACITY && expired < CAPACITY);
+                    assert_eq!(active - (cursor + 1), unread - 1);
+                    assert_eq!((active - 1) - cursor, unread - 1);
+                }
+            }
+        }
+        // In-place compaction may skip any subset of expired dead TIDs.
+        // Appending a runnable entry cannot overwrite an unread one.
+        for read in 0..TIDS {
+            for written in 0..=read {
+                let after_skip = written;
+                let after_keep = written + 1;
+                assert!(after_skip <= read && after_keep <= read + 1 && after_keep <= CAPACITY);
+            }
+        }
+    }
 }

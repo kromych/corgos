@@ -160,6 +160,5 @@ fn formal_deferred_stack_retirement() {
     // With finitely many retirements, each modeled transition advances a
     // phase or a watermark. Ignore idle polls and unfairly stalled CPUs.
     let stats = check_progress(&Retirement, 50_000).unwrap();
-    assert!(stats.states_explored >= 100);
-    eprintln!("{stats:?}");
+    assert!(stats.states_explored >= 1_000);
 }
