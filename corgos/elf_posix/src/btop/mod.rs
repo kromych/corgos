@@ -431,10 +431,30 @@ impl KeyDecoder {
         Self { state: 0, csi_num: 0 }
     }
 
+    pub fn waiting(&self) -> bool {
+        self.state != 0
+    }
+
+    /// An empty read here means the inter-byte timeout elapsed. A short
+    /// read alone does not distinguish Escape from part of an arrow key.
+    pub fn keys<'a>(&'a mut self, bytes: &'a [u8]) -> impl Iterator<Item = BtopKey> + 'a {
+        let escape = if bytes.is_empty() {
+            let bare = self.state == 1;
+            self.state = 0;
+            bare.then_some(BtopKey::Esc)
+        } else {
+            None
+        };
+        bytes.iter().filter_map(|&b| self.feed(b)).chain(escape)
+    }
+
     pub fn feed(&mut self, b: u8) -> Option<BtopKey> {
+        if b == 0x03 || b == 0x04 {
+            self.state = 0;
+            return Some(BtopKey::CtrlC);
+        }
         match self.state {
             0 => match b {
-                0x03 => Some(BtopKey::CtrlC),
                 0x1B => {
                     self.state = 1;
                     self.csi_num = 0;
@@ -455,9 +475,14 @@ impl KeyDecoder {
                     Some(BtopKey::Esc)
                 }
             }
-            2 => {
-                if b.is_ascii_digit() {
-                    self.csi_num = self.csi_num.saturating_mul(10).saturating_add((b - b'0') as u16);
+            2 | 3 => {
+                if b == b';' {
+                    self.state = 3; // Ignore modifiers after the first CSI parameter.
+                    None
+                } else if b.is_ascii_digit() {
+                    if self.state == 2 {
+                        self.csi_num = self.csi_num.saturating_mul(10).saturating_add((b - b'0') as u16);
+                    }
                     None
                 } else {
                     let num = self.csi_num;
@@ -485,16 +510,6 @@ impl KeyDecoder {
                 self.state = 0;
                 None
             }
-        }
-    }
-
-    /// Flush a lone pending ESC byte when no follow-up CSI byte arrives.
-    pub fn flush_pending_esc(&mut self) -> Option<BtopKey> {
-        if self.state == 1 {
-            self.state = 0;
-            Some(BtopKey::Esc)
-        } else {
-            None
         }
     }
 }

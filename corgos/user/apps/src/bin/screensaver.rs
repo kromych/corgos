@@ -10,10 +10,9 @@
 extern crate alloc;
 
 use alloc::string::String;
-use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
 use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
-use corgos_apps::terminal::write_frame;
+use corgos_apps::terminal::{frame_size, write_frame};
 use corgos_elf_posix::screensaver::{diff_canvas_into_ansi, SaverCanvas, Screensaver};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -91,21 +90,6 @@ fn parse_cli(args: &[String]) -> CliOpts {
     opts
 }
 
-fn detect_screen_size(size_override: Option<(usize, usize)>) -> (usize, usize) {
-    if let Some(sz) = size_override {
-        return sz;
-    }
-    if let Some((c, r)) = posix::tty_size(1) {
-        return (c.clamp(1, MAX_FB_COLS), r.clamp(1, MAX_FB_ROWS));
-    }
-    if posix::isatty(1) {
-        if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
-            return (c.clamp(1, MAX_FB_COLS), r.clamp(1, MAX_FB_ROWS));
-        }
-    }
-    (80, 24)
-}
-
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -124,7 +108,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
-    let (mut cols, mut rows) = detect_screen_size(opts.size_override);
+    let (mut cols, mut rows) = frame_size(opts.size_override);
     let is_tty = posix::isatty(0);
     let interactive = opts.max_frames.is_none();
     let frame_ms = (1000 / opts.fps).max(33);
@@ -143,26 +127,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut frames_rendered: u32 = 0;
     loop {
-        if opts.size_override.is_none() {
-            let live_sz = posix::tty_size(1)
-                .or_else(|| if posix::isatty(1) { sys::fb_console_size(CAP_PERF_READER) } else { None });
-            if let Some((nc, nr)) = live_sz {
-                let nc = nc.clamp(1, MAX_FB_COLS);
-                let nr = nr.clamp(1, MAX_FB_ROWS);
-                if nc != cols || nr != rows {
-                    cols = nc;
-                    rows = nr;
-                    saver = Screensaver::new(
-                        cols,
-                        rows,
-                        opts.corgis,
-                        opts.ascii_only,
-                        seed ^ (frames_rendered as u64),
-                    );
-                    curr_canvas = SaverCanvas::new(cols, rows);
-                    prev_canvas = None;
-                    let _ = write_frame(b"\x1b[2J\x1b[H");
-                }
+        let size = frame_size(opts.size_override);
+        if size != (cols, rows) {
+            (cols, rows) = size;
+            saver = Screensaver::new(
+                cols, rows, opts.corgis, opts.ascii_only, seed ^ (frames_rendered as u64),
+            );
+            curr_canvas = SaverCanvas::new(cols, rows);
+            prev_canvas = None;
+            if !write_frame(b"\x1b[2J\x1b[H") {
+                break;
             }
         }
         saver.step();

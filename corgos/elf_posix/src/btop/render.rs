@@ -113,13 +113,17 @@ pub struct ScreenBuf {
 
 impl ScreenBuf {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let c = cols.clamp(40, 240);
-        let r = rows.clamp(12, 72);
+        let c = cols.clamp(1, 240);
+        let r = rows.clamp(1, 72);
         Self {
             cols: c,
             rows: r,
             cells: vec![Cell::default(); c * r],
         }
+    }
+
+    pub fn too_small(&self) -> bool {
+        self.cols < 40 || self.rows < 12
     }
 
     pub fn clear(&mut self) {
@@ -249,21 +253,20 @@ fn emit_sgr(out: &mut String, prev: Style, next: Style) {
 
 /// Emit minimal ANSI escape sequences transforming `prev` (or an empty screen) into `curr`.
 pub fn diff_to_ansi(prev: Option<&ScreenBuf>, curr: &ScreenBuf) -> String {
-    let full = prev.is_none_or(|p| p.cols != curr.cols || p.rows != curr.rows);
-    let mut out = String::with_capacity(if full { curr.cols * curr.rows * 2 } else { 2048 });
+    let prev = prev.filter(|p| p.cols == curr.cols && p.rows == curr.rows);
+    let mut out = String::new();
     let mut cur_style = Style::plain();
-    out.push_str("\x1b[0m");
+    if prev.is_none() {
+        out.reserve(curr.cols * curr.rows * 2);
+        out.push_str("\x1b[0m\x1b[H\x1b[2J");
+    }
     let mut cur_pos: Option<(usize, usize)> = None;
 
     for y in 0..curr.rows {
         for x in 0..curr.cols {
             let c = curr.get(x, y);
-            let changed = if full {
-                true
-            } else {
-                prev.is_some_and(|p| p.get(x, y) != c)
-            };
-            if !changed {
+            let old = prev.map_or_else(Cell::default, |p| p.get(x, y));
+            if c == old {
                 continue;
             }
             // Avoid writing the bottom-right corner cell on terminals that auto-scroll on wrap.
@@ -279,7 +282,9 @@ pub fn diff_to_ansi(prev: Option<&ScreenBuf>, curr: &ScreenBuf) -> String {
             cur_pos = Some((x + 1, y));
         }
     }
-    out.push_str("\x1b[0m");
+    if cur_style != Style::plain() {
+        out.push_str("\x1b[0m");
+    }
     out
 }
 
@@ -289,6 +294,10 @@ pub fn render_frame(state: &mut BtopState, screen: &mut ScreenBuf) {
     let pal = state.theme.palette();
     let cols = screen.cols;
     let rows = screen.rows;
+    if screen.too_small() {
+        screen.put_str(0, 0, cols.saturating_sub(1), "Resize to 40x12 (q)", Style::fg(pal.title));
+        return;
+    }
     let body_h = rows.saturating_sub(1);
 
     let has_bottom = state.show_mem || state.show_net || state.show_proc;
@@ -1027,9 +1036,7 @@ mod tests {
             assert!(full.contains("4 proc"));
             assert!(full.contains("wlan0"));
             assert!(full.contains("nvme0n1"));
-            // Unchanged second frame emits only reset wrapper.
-            let noop = diff_to_ansi(Some(&s1), &s1);
-            assert!(noop.len() <= 16);
+            assert!(diff_to_ansi(Some(&s1), &s1).is_empty());
 
             // Single-tick update emits a much smaller diff than full redraw.
             st.ingest(make_sample(7, 7 * 250, 7 * 512_000, 7 * 128_000, 7 * 4096));
@@ -1037,7 +1044,56 @@ mod tests {
             render_frame(&mut st, &mut s2);
             let delta = diff_to_ansi(Some(&s1), &s2);
             assert!(delta.len() < full.len());
+            assert!(!delta.contains("\x1b[2J") && !delta.contains(['\n', '\r']));
         }
+    }
+
+    #[test]
+    fn btop_shrinks_to_fit_the_pty_and_repaints_on_restore() {
+        let mut st = BtopState::new(2);
+        st.ingest(make_sample(1, 200, 0, 0, 0));
+        st.ascii_only = true;
+        let mut normal = ScreenBuf::new(80, 24);
+        render_frame(&mut st, &mut normal);
+        let full = diff_to_ansi(None, &normal);
+        assert!(full.contains("1 cpu [CorgOS"));
+        let mut help = ScreenBuf::new(80, 24);
+        st.show_help = true;
+        render_frame(&mut st, &mut help);
+        let update = diff_to_ansi(Some(&normal), &help);
+        assert!(update.contains("btop help") && !update.contains("\x1b[2J"));
+        st.show_help = false;
+        for (w, h) in [(20, 6), (32, 8), (39, 24), (80, 11)] {
+            let mut small = ScreenBuf::new(w, h);
+            render_frame(&mut st, &mut small);
+            assert_eq!((small.cols, small.rows), (w, h));
+            let warning = diff_to_ansi(Some(&normal), &small);
+            assert!(warning.contains("\x1b[2J") && warning.contains("Resize to 40x12 (q)"));
+            assert!(diff_to_ansi(Some(&small), &small).is_empty());
+            assert_eq!(diff_to_ansi(Some(&small), &normal), full);
+        }
+        // A change only in the bottom-right cell must never force a scroll.
+        let mut changed = normal.clone();
+        changed.set(79, 23, 'x', Style::plain());
+        assert!(diff_to_ansi(Some(&normal), &changed).is_empty());
+    }
+
+    #[test]
+    fn btop_distinguishes_bare_escape_from_split_pty_keys() {
+        let mut kd = KeyDecoder::new();
+        for arrow in [b"\x1b[B".as_slice(), b"\x1bOB", b"\x1b[1;5B"] {
+            for split in 1..arrow.len() {
+                assert!(kd.keys(&arrow[..split]).next().is_none());
+                assert!(kd.waiting());
+                assert!(kd.keys(&arrow[split..]).eq([BtopKey::Down]));
+                assert!(!kd.waiting());
+            }
+        }
+        assert!(kd.keys(b"\x1b").next().is_none());
+        assert!(kd.keys(&[]).eq([BtopKey::Esc]));
+        assert!(kd.keys(b"\x1b[").next().is_none());
+        assert!(kd.keys(&[]).next().is_none());
+        assert!(kd.keys(b"q").eq([BtopKey::Char(b'q')]));
     }
 
     #[test]
@@ -1112,11 +1168,7 @@ mod tests {
         // Verify even degenerate synthetic ScreenBuf dimensions never panic.
         st.apply_preset(0);
         for &(w, h) in &[(1, 1), (8, 4), (20, 8), (39, 11)] {
-            let mut tiny = ScreenBuf {
-                cols: w,
-                rows: h,
-                cells: vec![Cell::default(); w * h],
-            };
+            let mut tiny = ScreenBuf::new(w, h);
             render_frame(&mut st, &mut tiny);
         }
     }

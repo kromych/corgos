@@ -28,6 +28,16 @@ pub fn write_frame(mut bytes: &[u8]) -> bool {
     true
 }
 
+pub fn frame_size(size_override: Option<(usize, usize)>) -> (usize, usize) {
+    // Both serial/framebuffer and SSH PTYs report their current viewport.
+    // Honor --size for snapshots, but never write past a real terminal.
+    let Some((cols, rows)) = libposix::tty_size(1) else {
+        return size_override.unwrap_or((80, 24));
+    };
+    let (w, h) = size_override.unwrap_or((240, 72));
+    (cols.min(w), rows.min(h))
+}
+
 pub struct Terminal {
     screen: Screen,
     raw: bool,

@@ -14,13 +14,13 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::boot::SERIAL_GOP_FB;
 use corgos_abi::cap::CAP_PERF_READER;
-use corgos_abi::posix::{PollFd, POLLHUP, POLLIN};
+use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use corgos_apps::terminal::{frame_size, write_frame};
 use corgos_elf_posix::btop::render::{diff_to_ansi, render_frame, ScreenBuf};
 use corgos_elf_posix::btop::{
     parse_disks, parse_net_ifaces, parse_net_socket_counts, parse_proc_list, BtopAction,
-    BtopState, CpuCoreSample, KeyDecoder, SystemSample, ThemeId,
+    BtopKey, BtopState, CpuCoreSample, KeyDecoder, SystemSample, ThemeId,
 };
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -104,21 +104,6 @@ fn parse_cli(args: &[String]) -> CliOpts {
     opts
 }
 
-fn detect_screen_size(size_override: Option<(usize, usize)>, serial_kind: u32) -> (usize, usize) {
-    if let Some(sz) = size_override {
-        return sz;
-    }
-    if let Some((c, r)) = posix::tty_size(1) {
-        return (c.clamp(40, 240), r.clamp(12, 72));
-    }
-    if serial_kind == SERIAL_GOP_FB && posix::isatty(1) {
-        if let Some((c, r)) = sys::fb_console_size(CAP_PERF_READER) {
-            return (c.clamp(40, 240), r.clamp(12, 72));
-        }
-    }
-    (80, 24)
-}
-
 fn format_wall_hms() -> String {
     let snap = sys::clock_realtime_snapshot();
     if snap.unix_sec > 0 {
@@ -200,12 +185,6 @@ fn collect_sample(nvme_cache: &mut Option<String>, refresh_nvme: bool) -> System
     }
 }
 
-fn write_all(bytes: &[u8]) {
-    if !bytes.is_empty() {
-        let _ = posix::write(1, bytes);
-    }
-}
-
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -224,9 +203,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
-    let info = sys::sysinfo().unwrap_or_default();
-    let (mut cols, mut rows) = detect_screen_size(opts.size_override, info.serial_kind);
-    let is_tty = posix::isatty(0);
     let interactive = opts.max_frames.is_none();
 
     let mut state = BtopState::new(posix::getpid());
@@ -247,11 +223,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         state.ingest(s1);
     }
 
-    if interactive && is_tty {
-        let _ = posix::set_tty_mode(0, false, false);
-    }
-    write_all(b"\x1b[?25l\x1b[2J\x1b[H");
+    let raw = interactive && posix::isatty(0) && posix::set_tty_mode(0, false, false) == 0;
+    let mut output_ok = write_frame(b"\x1b[?25l");
 
+    let (mut cols, mut rows) = frame_size(opts.size_override);
     let mut prev_screen: Option<ScreenBuf> = None;
     let mut curr_screen = ScreenBuf::new(cols, rows);
     let mut decoder = KeyDecoder::new();
@@ -260,26 +235,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut need_redraw = true;
     let mut key_buf = [0u8; 32];
 
-    'main_loop: loop {
-        if opts.size_override.is_none() {
-            if let Some((nc, nr)) = posix::tty_size(1) {
-                let nc = nc.clamp(40, 240);
-                let nr = nr.clamp(12, 72);
-                if nc != cols || nr != rows {
-                    cols = nc;
-                    rows = nr;
-                    curr_screen = ScreenBuf::new(cols, rows);
-                    prev_screen = None;
-                    write_all(b"\x1b[2J\x1b[H");
-                    need_redraw = true;
-                }
-            }
+    'main_loop: while output_ok {
+        let size = frame_size(opts.size_override);
+        if size != (cols, rows) {
+            (cols, rows) = size;
+            curr_screen = ScreenBuf::new(cols, rows);
+            prev_screen = None;
+            need_redraw = true;
         }
         if need_redraw {
             render_frame(&mut state, &mut curr_screen);
             let ansi = diff_to_ansi(prev_screen.as_ref(), &curr_screen);
-            write_all(ansi.as_bytes());
-            prev_screen = Some(curr_screen.clone());
+            output_ok = write_frame(ansi.as_bytes());
+            if !output_ok {
+                break;
+            }
+            let prev = prev_screen.get_or_insert_with(|| ScreenBuf::new(cols, rows));
+            core::mem::swap(prev, &mut curr_screen);
             need_redraw = false;
             frames_rendered = frames_rendered.saturating_add(1);
             if let Some(limit) = opts.max_frames {
@@ -302,44 +274,42 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 events: POLLIN,
                 revents: 0,
             }];
-            let rc = if wait_ms > 0 {
-                posix::poll_timeout(&mut pfds, wait_ms)
-            } else {
-                posix::poll(&mut pfds)
-            };
-            if rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
+            // Check for SSH window changes even with a long sampling interval.
+            let timeout = if decoder.waiting() { 80 } else { wait_ms.min(250) };
+            let rc = posix::poll_timeout(&mut pfds, timeout);
+            if rc < 0 || pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL) != 0 {
+                break;
+            }
+            let bytes = if rc > 0 && pfds[0].revents & POLLIN != 0 {
                 let n = posix::read(0, &mut key_buf);
                 if n <= 0 {
-                    break 'main_loop;
+                    break;
                 }
-                for &b in &key_buf[..n as usize] {
-                    if b == 0x04 {
+                &key_buf[..n as usize]
+            } else {
+                &[]
+            };
+            if bytes.contains(&0x0c) { // Ctrl+L
+                prev_screen = None;
+                need_redraw = true;
+            }
+            for k in decoder.keys(bytes) {
+                // Never signal a process while its selection is hidden.
+                if curr_screen.too_small() {
+                    if matches!(k, BtopKey::CtrlC | BtopKey::Esc | BtopKey::Char(b'q' | b'Q')) {
                         break 'main_loop;
                     }
-                    if let Some(k) = decoder.feed(b) {
-                        match state.handle_key(k) {
-                            BtopAction::Quit => break 'main_loop,
-                            BtopAction::Redraw => need_redraw = true,
-                            BtopAction::SendSignal { pid, sig } => {
-                                let _ = posix::kill(pid, sig);
-                                let s = collect_sample(&mut nvme_cache, false);
-                                state.ingest(s);
-                                need_redraw = true;
-                            }
-                            BtopAction::None => {}
-                        }
-                    }
+                    continue;
                 }
-                if let Some(esc_k) = decoder.flush_pending_esc() {
-                    match state.handle_key(esc_k) {
-                        BtopAction::Quit => break 'main_loop,
-                        BtopAction::Redraw => need_redraw = true,
-                        BtopAction::SendSignal { pid, sig } => {
-                            let _ = posix::kill(pid, sig);
-                            need_redraw = true;
-                        }
-                        BtopAction::None => {}
+                match state.handle_key(k) {
+                    BtopAction::Quit => break 'main_loop,
+                    BtopAction::Redraw => need_redraw = true,
+                    BtopAction::SendSignal { pid, sig } => {
+                        let _ = posix::kill(pid, sig);
+                        state.ingest(collect_sample(&mut nvme_cache, false));
+                        need_redraw = true;
                     }
+                    BtopAction::None => {}
                 }
             }
         } else if wait_ms > 0 {
@@ -357,12 +327,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     if opts.no_clear {
-        write_all(b"\x1b[0m\x1b[?25h\n");
+        write_frame(format!("\x1b[{rows};1H\x1b[0m\x1b[?25h\r\n").as_bytes());
     } else {
-        write_all(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
+        write_frame(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
     }
-    if interactive && is_tty {
+    if raw {
         let _ = posix::set_tty_mode(0, true, true);
     }
-    posix::exit(0);
+    posix::exit(if output_ok { 0 } else { 1 });
 }
