@@ -4,7 +4,7 @@
 //! `wl_surface` atomic damage+commit, `wl_seat` notification-driven input delivery,
 //! and `wl_data_device` global clipboard. Provides a top telemetry bar (Program Start
 //! launcher, CPU load, Disk I/O, Network indicator, Wayland clipboard badge, GPU/rotation
-//! readout, live UTC clock), File Explorer with real Copy/Cut/Paste, Text Pad,
+//! readout, live local clock), File Explorer with real Copy/Cut/Paste, Text Pad,
 //! Terminal / Program Runner, and System Monitor.
 
 #![no_std]
@@ -36,7 +36,6 @@ use corgos_audio::protocol::{
 };
 
 const WNOHANG: i32 = 1;
-use corgos_abi::time::CivilTime;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::btop::{parse_disks, parse_net_ifaces};
 use corgos_gfx::blit::{Canvas, Rect, Rotation};
@@ -589,16 +588,15 @@ impl TelemetryTracker {
             1000
         };
 
-        // 1. Live UTC time.
+        // 1. Use the same local date and time as the shell.
         let snap = sys::clock_realtime_snapshot();
         if snap.unix_sec > 0 {
-            let c = CivilTime::from_unix(snap.unix_sec, snap.unix_nsec);
-            m.utc_date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
-            m.utc_time = format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
+            let (_, offset, abbr) = corgos_apps::system_timezone(snap.unix_sec);
+            m.set_clock(snap.unix_sec, snap.unix_nsec, offset, abbr);
         } else {
             let up = now_ns / 1_000_000_000;
-            m.utc_date = String::from("UPTIME");
-            m.utc_time = format!("{:02}:{:02}:{:02}", (up / 3600) % 100, (up / 60) % 60, up % 60);
+            m.clock_date = String::from("UPTIME");
+            m.clock_time = format!("{:02}:{:02}:{:02}", (up / 3600) % 100, (up / 60) % 60, up % 60);
         }
 
         // 2. CPU utilization + Memory from microkernel PMU and sysinfo.
@@ -1736,7 +1734,7 @@ fn run_smoke_test(
 
     let rot = Rotation::from_abi(di.rotation).label();
     pprintln!(
-        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} theme={} frames={} clipboard=ok file_copy_paste=ok net={}:{}",
+        "[desktop-smoke] PASS logical={}x{} phys={}x{} scale={} rot={} gpu={} theme={} frames={} clipboard=ok file_copy_paste=ok net={}:{} clock={} {}",
         di.logical_w,
         di.logical_h,
         di.phys_w,
@@ -1747,7 +1745,9 @@ fn run_smoke_test(
         shell.theme.slug(),
         last_seq,
         shell.metrics.net_iface,
-        shell.metrics.net_ip
+        shell.metrics.net_ip,
+        shell.metrics.clock_date,
+        shell.metrics.clock_time
     );
     0
 }

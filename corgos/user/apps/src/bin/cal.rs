@@ -9,19 +9,12 @@ use alloc::string::String;
 use core::fmt::Write;
 use corgos_abi::calendar::{month_grid, MONTH_NAMES};
 use corgos_abi::time::CivilTime;
-use corgos_abi::tz::{local_civil_time, parse_tzif_offset, resolve_timezone};
+use corgos_abi::tz::local_civil_time;
 use libposix::{self as posix, pprintln};
 
 fn today() -> CivilTime {
     let now = posix::clock_snapshot().unix_sec;
-    let offset = posix::read_file_to_string("/etc/timezone")
-        .ok()
-        .and_then(|name| resolve_timezone(name.trim(), now).map(|tz| tz.offset_secs))
-        .or_else(|| {
-            let bytes = posix::read_file_bytes("/etc/localtime").ok()?;
-            parse_tzif_offset(&bytes, now).map(|(offset, _)| offset)
-        })
-        .unwrap_or(0);
+    let (_, offset, _) = corgos_apps::system_timezone(now);
     local_civil_time(now, 0, offset)
 }
 

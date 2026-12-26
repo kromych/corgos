@@ -20,9 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use corgos_abi::posix::{O_CREAT, O_TRUNC, O_WRONLY};
 use corgos_abi::time::{CivilTime, ClockSource};
-use corgos_abi::tz::{
-    local_civil_time, parse_tzif_offset, resolve_timezone, validate_timezone_name, TIMEZONES,
-};
+use corgos_abi::tz::{local_civil_time, resolve_timezone, validate_timezone_name, TIMEZONES};
 use libposix::{self as posix, pprintln};
 
 fn format_offset_rfc3339(off_secs: i32) -> String {
@@ -45,24 +43,7 @@ fn load_active_tz(unix_sec: i64, tz_override: Option<&str>, force_utc: bool) -> 
             return (String::from(ov), res.offset_secs, res.abbr);
         }
     }
-    if let Ok(text) = posix::read_file_to_string("/etc/timezone") {
-        let name = text.trim();
-        if !name.is_empty() {
-            if let Some(res) = resolve_timezone(name, unix_sec) {
-                return (String::from(name), res.offset_secs, res.abbr);
-            }
-        }
-    }
-    if let Ok(bytes) = posix::read_file_bytes("/etc/localtime") {
-        if let Some((off, is_dst)) = parse_tzif_offset(&bytes, unix_sec) {
-            return (
-                String::from("/etc/localtime"),
-                off,
-                if is_dst { "DST" } else { "STD" },
-            );
-        }
-    }
-    (String::from("UTC"), 0, "UTC")
+    corgos_apps::system_timezone(unix_sec)
 }
 
 #[no_mangle]

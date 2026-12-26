@@ -10,6 +10,50 @@ pub mod pager;
 
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
+// The desktop does this every second. Keep reads bounded even if a
+// configuration path resolves to a large file or a device.
+fn zone_file(path: &str, limit: usize) -> Option<alloc::vec::Vec<u8>> {
+    use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+
+    let stat = libposix::stat(path).ok()?;
+    let len = usize::try_from(stat.st_size).ok()?;
+    if stat.st_mode & S_IFMT != S_IFREG || !(1..=limit).contains(&len) {
+        return None;
+    }
+    let fd = libposix::open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut bytes = alloc::vec![0; len];
+    let count = libposix::read(fd, &mut bytes);
+    libposix::close(fd);
+    (count == len as isize).then_some(bytes)
+}
+
+/// Resolve the system zone at this instant, including daylight saving time.
+/// Re-read the configuration so running applications pick up geoip and date changes.
+pub fn system_timezone(unix_sec: i64) -> (alloc::string::String, i32, &'static str) {
+    use alloc::string::String;
+    use corgos_abi::tz::{parse_tzif_offset, resolve_timezone};
+
+    if let Some(bytes) = zone_file("/etc/timezone", 256) {
+        let name = core::str::from_utf8(&bytes).unwrap_or_default().trim();
+        if let Some(res) = resolve_timezone(name, unix_sec) {
+            return (String::from(name), res.offset_secs, res.abbr);
+        }
+    }
+    if let Some(bytes) = zone_file("/etc/localtime", 256 * 1024) {
+        if let Some((off, is_dst)) = parse_tzif_offset(&bytes, unix_sec) {
+            return (
+                String::from("/etc/localtime"),
+                off,
+                if is_dst { "DST" } else { "STD" },
+            );
+        }
+    }
+    (String::from("UTC"), 0, "UTC")
+}
+
 /// Start with Mozilla roots and supplement them with optional, root-owned system files.
 pub fn load_system_trust_store() -> TrustStore {
     let mut store = TrustStore::with_mozilla_roots();

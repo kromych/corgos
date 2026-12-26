@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -38,13 +39,16 @@ mail --help
 view --info /sample.png
 view /sample.png
 view --sixel /sample.png > /tmp/band.six && xxd -p -l 4 /tmp/band.six
+geoip --offline --set-tz 1.1.1.1
+date -I
 desktop --theme nord --calendar --view /sample.png --smoke --frames 1 --screenshot /desktop.png
+date -I
 view --info /desktop.png
 sync"""
 
 
-def run_console(cmd: list[str], log: Path) -> int:
-    """Drive tty1 over the primary virtconsole, saving its full transcript."""
+def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
+    """Drive tty1 over VirtIO or the UART, saving its full transcript."""
     control, guest = socket.socketpair()
     cmd.extend(["-chardev", f"socket,id=qmp,fd={guest.fileno()}", "-mon", "chardev=qmp,mode=control"])
     with control, guest, log.open("wb") as out, subprocess.Popen(
@@ -102,7 +106,7 @@ def run_console(cmd: list[str], log: Path) -> int:
                 {"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "2"},
             ]})
             if "error" in result:
-                raise RuntimeError(f"USB keyboard input failed: {result!r}")
+                raise RuntimeError(f"{keyboard} input failed: {result!r}")
             expect(b"tty2 login: ", 15)
             proc.stdin.write(b"\x1b1")
             proc.stdin.flush()
@@ -111,7 +115,7 @@ def run_console(cmd: list[str], log: Path) -> int:
             send("cat /proc/gfx")
             expect(b"acquired: no")
             expect(prompt)
-            print("USB Alt+2 released the desktop and the serial shortcut restored tty1")
+            print(f"{keyboard} Alt+2 released the desktop and the serial shortcut restored tty1")
             for command in COMMANDS.splitlines():
                 send(command)
                 expect(prompt)
@@ -124,7 +128,7 @@ def run_console(cmd: list[str], log: Path) -> int:
                 proc.kill()
 
 
-def exercise(work: Path) -> None:
+def exercise(work: Path, ps2: bool) -> None:
     cfg = run.ARCH_CONFIG["x86_64"]
     esp, ovmf, disk = run.assemble_images(
         "x86_64", True, False, output_dir=work, disk_mib=64,
@@ -138,17 +142,23 @@ def exercise(work: Path) -> None:
         "qemu-system-x86_64", "-nodefaults", "-machine", cfg["machine"],
         "-cpu", cfg["cpu"], "-m", "768M", "-smp", "4", *cfg["semihosting"],
         "-display", "none", "-device", "VGA,xres=1280,yres=800", "-nic", "none",
-        "-chardev", "stdio,id=con0", "-device", "virtio-serial-pci,disable-legacy=on",
-        "-device", "virtconsole,chardev=con0", "-serial", f"file:{work / 'uart.log'}",
         "-drive", f"format=raw,file=fat:rw:{esp}",
         "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_code'].name},readonly=on",
         "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_vars'].name}",
         "-drive", f"id=disk0,file={disk},format=raw,if=none",
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on", "-device", "virtio-rng-pci",
-        "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
         "-no-reboot",
     ]
-    returncode = run_console(cmd, work / "console.log")
+    if ps2:
+        # Match the sideband i8042 keyboard on systems with a debug UART and GOP.
+        cmd.extend(["-serial", "stdio"])
+    else:
+        cmd.extend([
+            "-chardev", "stdio,id=con0", "-device", "virtio-serial-pci,disable-legacy=on",
+            "-device", "virtconsole,chardev=con0", "-serial", f"file:{work / 'uart.log'}",
+            "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
+        ])
+    returncode = run_console(cmd, work / "console.log", "PS/2" if ps2 else "USB")
     text = (work / "console.log").read_text(errors="replace")
     checks = [
         "work: detached", "Saved /terminal.png", "February 2024", "CorgOS news", "Atom post", "Local news", "X sample", "Matrix sample",
@@ -157,10 +167,22 @@ def exercise(work: Path) -> None:
     missing = [tag for tag in checks if tag not in text]
     if "1b507122" not in text.splitlines():
         missing.append("SIXEL control sequence")
+    # geoip's offline fixture selects Los Angeles without making a network request.
+    _, updated, local = text.rpartition("updated /etc/timezone -> America/Los_Angeles")
+    dates = re.findall(r"(?m)^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d-0[78]:00)\r?$", local)
+    clock = re.search(r"\[desktop-smoke\] PASS .* clock=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (P[SD]T)", local)
+    if not updated or len(dates) != 2 or not clock:
+        missing.append("desktop and console timestamps after geoip --set-tz")
+    else:
+        stamp = datetime.fromisoformat(clock[1] + ("-07:00" if clock[2] == "PDT" else "-08:00"))
+        if not datetime.fromisoformat(dates[0]) <= stamp <= datetime.fromisoformat(dates[1]):
+            missing.append("desktop timestamp between console readings")
+        else:
+            print("Desktop clock matched the console after geoip --set-tz", stamp)
     shot = re.search(r"Captured compositor PNG /desktop.png \((\d+x\d+),", text)
     if not shot or shot[1] not in text.splitlines():
         missing.append("displayed size of saved desktop image")
-    uart = (work / "uart.log").read_text(errors="replace")
+    uart = "" if ps2 else (work / "uart.log").read_text(errors="replace")
     if returncode not in (0, 15) or missing or "PANIC" in text or "PANIC" in uart:
         print("\n".join(line[:160] for line in text.splitlines()[-60:]))
         print(uart[-850:])
@@ -171,13 +193,14 @@ def exercise(work: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="keep guest files in a new directory")
+    parser.add_argument("--ps2", action="store_true", help="test a PS/2 keyboard and sideband UART instead of USB and VirtIO")
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(mode=0o700, parents=True)
-        exercise(args.output.resolve())
+        exercise(args.output.resolve(), args.ps2)
     else:
         with tempfile.TemporaryDirectory(prefix="corgos-apps-") as tmp:
-            exercise(Path(tmp))
+            exercise(Path(tmp), args.ps2)
 
 
 if __name__ == "__main__":

@@ -302,8 +302,8 @@ pub struct HotplugToast {
 
 #[derive(Debug, Clone, Default)]
 pub struct DesktopMetrics {
-    pub utc_time: String,
-    pub utc_date: String,
+    pub clock_time: String,
+    pub clock_date: String,
     pub cpu_pct: u8,
     pub cpu_history: Vec<u8>,
     pub per_cpu: Vec<u8>,
@@ -339,6 +339,12 @@ pub struct DesktopMetrics {
 }
 
 impl DesktopMetrics {
+    pub fn set_clock(&mut self, unix_sec: i64, unix_nsec: u32, offset: i32, abbr: &str) {
+        let c = corgos_abi::tz::local_civil_time(unix_sec, unix_nsec, offset);
+        self.clock_date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
+        self.clock_time = format!("{:02}:{:02}:{:02} {abbr}", c.hour, c.minute, c.second);
+    }
+
     pub fn push_history(&mut self, cpu: u8, io_pct: u8, net_pct: u8) {
         push_ring_u8(&mut self.cpu_history, cpu.min(100), 32);
         push_ring_u8(&mut self.io_history, io_pct.min(100), 32);
@@ -596,8 +602,18 @@ fn picture_rect(w: i32, h: i32, pad: i32) -> Rect {
 }
 
 impl DesktopShell {
+    fn clock_pill(&self) -> (String, Rect) {
+        let text = if self.width >= 1500 {
+            format!("{} {}", self.metrics.clock_date, self.metrics.clock_time)
+        } else {
+            self.metrics.clock_time.clone()
+        };
+        let width = text.len() as i32 * 8 + 14;
+        (text, Rect::new(self.width - 8 - width, 5, width, 24))
+    }
+
     pub fn calendar_date(&self) -> Option<(i32, u8, u8)> {
-        let mut parts = self.metrics.utc_date.split('-');
+        let mut parts = self.metrics.clock_date.split('-');
         let year = parts.next()?.parse::<i32>().ok()?;
         let month = parts.next()?.parse::<i32>().ok()?;
         let day = parts.next()?.parse::<u8>().ok()?;
@@ -641,7 +657,7 @@ impl DesktopShell {
         let windows = vec![
             WindowFrame {
                 kind: WindowKind::Calendar,
-                title: String::from("Calendar - UTC"),
+                title: String::from("Calendar"),
                 rect: calendar_rect(w, avail_h, pad),
                 open: false,
             },
@@ -715,8 +731,8 @@ impl DesktopShell {
         ];
 
         let mut metrics = DesktopMetrics {
-            utc_time: String::from("--:--:--"),
-            utc_date: String::from("----/--/--"),
+            clock_time: String::from("--:--:--"),
+            clock_date: String::from("----/--/--"),
             blk_label: String::from("blk0"),
             net_iface: String::from("net0"),
             net_ip: String::from("offline"),
@@ -821,7 +837,7 @@ impl DesktopShell {
         }
     }
 
-    /// Mark only the top telemetry strip (and System Monitor / Devices windows if visible) dirty.
+    /// Refresh the top bar and visible windows that display live telemetry or the date.
     pub fn mark_telemetry_dirty(&mut self) {
         self.mark_top_bar_dirty();
         for kind in [WindowKind::SystemMonitor, WindowKind::Devices, WindowKind::Calendar] {
@@ -1261,8 +1277,7 @@ impl DesktopShell {
                 self.start_menu_open = false;
                 self.mark_start_menu_dirty();
             }
-            let clock_width = if self.width >= 1500 { 174 } else { 86 };
-            if x >= self.width - 8 - clock_width {
+            if self.clock_pill().1.contains(x, y) {
                 self.calendar_offset = 0;
                 self.focus_or_open(WindowKind::Calendar);
                 return;
@@ -2152,9 +2167,50 @@ mod tests {
     use corgos_abi::input::KEY_MOD_CTRL;
 
     #[test]
+    fn clock_and_calendar_follow_zone_changes_across_midnight() {
+        use corgos_abi::time::civil_to_unix_secs;
+        use corgos_abi::tz::resolve_timezone;
+
+        let now = civil_to_unix_secs(2026, 1, 1, 1, 15, 0).unwrap();
+        for width in [1280, 1920] {
+            let mut sh = DesktopShell::new(width, 720);
+            sh.metrics.set_clock(now, 0, 0, "UTC");
+            assert_eq!(sh.calendar_date(), Some((2026, 1, 1)));
+            let tz = resolve_timezone("America/Los_Angeles", now).unwrap();
+            sh.metrics.set_clock(now, 0, tz.offset_secs, tz.abbr);
+            assert_eq!(sh.calendar_date(), Some((2025, 12, 31)));
+            let (text, pill) = sh.clock_pill();
+            let expected = if width >= 1500 { "2025-12-31 17:15:00 PST" } else { "17:15:00 PST" };
+            assert_eq!(text, expected);
+            assert_eq!(pill.x, width - 8 - (expected.len() as i32 * 8 + 14));
+            sh.handle_left_click(pill.x, 14, 100, &mut Vec::new());
+            assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
+        }
+    }
+
+    #[test]
+    fn clock_recomputes_dst_and_handles_half_hour_offsets() {
+        use corgos_abi::time::civil_to_unix_secs;
+        use corgos_abi::tz::resolve_timezone;
+
+        let mut sh = DesktopShell::new(1280, 720);
+        let spring = civil_to_unix_secs(2026, 3, 8, 10, 0, 0).unwrap();
+        for (now, name, time) in [
+            (spring - 1, "America/Los_Angeles", "01:59:59 PST"),
+            (spring, "America/Los_Angeles", "03:00:00 PDT"),
+            (spring, "Asia/Kolkata", "15:30:00 IST"),
+        ] {
+            let tz = resolve_timezone(name, now).unwrap();
+            sh.metrics.set_clock(now, 0, tz.offset_secs, tz.abbr);
+            assert_eq!(sh.clock_pill().0, time);
+            assert_eq!(sh.calendar_date(), Some((2026, 3, 8)));
+        }
+    }
+
+    #[test]
     fn calendar_clock_keyboard_and_year_boundaries() {
         let mut sh = DesktopShell::new(1280, 720);
-        sh.metrics.utc_date = String::from("2024-12-31");
+        sh.metrics.clock_date = String::from("2024-12-31");
         sh.handle_input(InputEvent::mouse_move(1250, 14, MOUSE_BTN_LEFT), 100);
         assert_eq!(sh.focused_window(), Some(WindowKind::Calendar));
         assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
@@ -2170,13 +2226,13 @@ mod tests {
         sh.handle_input(InputEvent::key(KEY_RIGHT, 0, 0, true), 200);
         sh.handle_input(InputEvent::key(KEY_HOME, 0, 0, true), 220);
         assert_eq!(sh.calendar_date(), Some((2024, 12, 31)));
-        sh.metrics.utc_date = String::from("0001-01-01");
+        sh.metrics.clock_date = String::from("0001-01-01");
         sh.change_month(-1);
         assert_eq!(sh.calendar_date(), Some((1, 1, 1)));
-        sh.metrics.utc_date = String::from("9999-12-31");
+        sh.metrics.clock_date = String::from("9999-12-31");
         sh.change_month(1);
         assert_eq!(sh.calendar_date(), Some((9999, 12, 31)));
-        sh.metrics.utc_date = String::from("UPTIME");
+        sh.metrics.clock_date = String::from("UPTIME");
         sh.change_month(1);
         assert_eq!(sh.calendar_date(), None);
         sh.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 240);
@@ -2303,7 +2359,7 @@ mod tests {
 
         // 1 Hz telemetry update -> dirty only top bar + SysMon.
         sh.metrics.cpu_pct = 62;
-        sh.metrics.utc_time = String::from("12:34:56");
+        sh.metrics.clock_time = String::from("12:34:56");
         sh.mark_telemetry_dirty();
         let tel_dirty = sh.take_dirty();
         {
@@ -2329,8 +2385,8 @@ mod tests {
         for &thm in ALL_THEMES {
             let mut sh = DesktopShell::new(w as i32, h as i32);
             sh.set_theme(thm);
-            sh.metrics.utc_time = String::from("23:15:00");
-            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.clock_time = String::from("23:15:00");
+            sh.metrics.clock_date = String::from("2026-12-24");
             sh.metrics.cpu_pct = 24;
             sh.metrics.cpus_online = 4;
             sh.metrics.mem_used_mib = 512;
@@ -2398,8 +2454,8 @@ mod tests {
             sh.clipboard.mime = CLIP_MIME_FILE_COPY;
             sh.clipboard.data = b"/etc/hosts".to_vec();
             sh.start_menu_open = tag == "xps9370_1080p";
-            sh.metrics.utc_time = String::from("22:45:10");
-            sh.metrics.utc_date = String::from("2026-12-24");
+            sh.metrics.clock_time = String::from("22:45:10");
+            sh.metrics.clock_date = String::from("2026-12-24");
             sh.metrics.cpu_pct = 27;
             sh.metrics.cpus_online = if w == 1920 { 8 } else { 4 };
             sh.metrics.mem_used_mib = 412;

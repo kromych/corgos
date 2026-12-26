@@ -2,7 +2,7 @@
 //!
 //! Renders the themed Cardigan Welsh Corgi wallpaper, top telemetry bar
 //! (Program Start menu, window pills, color theme switcher, CPU load, Disk I/O,
-//! Network indicator, Wayland clipboard badge, GPU/display badge, UTC clock),
+//! Network indicator, Wayland clipboard badge, GPU/display badge, local clock),
 //! and framed application windows (File Explorer, Text Pad, Terminal Runner,
 //! System Monitor).
 
@@ -242,19 +242,12 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
 
     // Right-aligned live telemetry strip (lays out right-to-left to fit 960px+ displays).
     let left_limit = AUDIO_PILL_X + AUDIO_PILL_W + 6;
-    let mut rx = w - 8;
 
-    // 1. Live UTC Clock.
-    let clock_str = if w >= 1500 {
-        format!("{} {}Z", shell.metrics.utc_date, shell.metrics.utc_time)
-    } else {
-        format!("{}Z", shell.metrics.utc_time)
-    };
-    let clock_w = (clock_str.len() as i32) * 8 + 14;
-    rx -= clock_w;
-    draw_pill(canvas, Rect::new(rx, 5, clock_w, 24), pal.btn_bg, pal.bar_border);
-    canvas.draw_text(rx + 7, 9, &clock_str, pal.text);
-    rx -= 6;
+    // 1. Live local clock.
+    let (clock_str, clock) = shell.clock_pill();
+    draw_pill(canvas, clock, pal.btn_bg, pal.bar_border);
+    canvas.draw_text(clock.x + 7, 9, &clock_str, pal.text);
+    let mut rx = clock.x - 6;
 
     // 1b. Battery percentage pill (shown ONLY when an ACPI battery is present).
     if shell.metrics.battery_present {
@@ -1216,7 +1209,7 @@ fn render_calendar(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &m
     use corgos_abi::calendar::{month_grid, MONTH_NAMES};
     let top = r.y + TITLE_BAR_H;
     let Some((year, month, today)) = shell.calendar_date() else {
-        canvas.draw_text(r.x + 12, top + 16, "UTC date unavailable", pal.muted);
+        canvas.draw_text(r.x + 12, top + 16, "Date unavailable", pal.muted);
         return;
     };
     let Some(grid) = month_grid(year, month) else {
