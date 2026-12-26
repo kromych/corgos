@@ -1383,7 +1383,10 @@ impl PosixState {
         }
         let mut cur_args: Vec<String> = args.to_vec();
         // Enforce UNIX execute permission on the executable and any `#!` interpreter.
-        self.check_exec_perm(pid, &cur_host)?;
+        cur_host = self.check_exec_perm(pid, &cur_host)?;
+        if existing_jid == 0 && !is_confined_to_jail(&jail_root, &cur_host) {
+            cur_virt.clone_from(&cur_host);
+        }
         // Check for a `#!` shebang using only the first 256 bytes so `plan_cache` hits avoid reading the whole ELF.
         for _hop in 0..4 {
             let hdr_rep = self.vfs_call(PosixOp::Read, &cur_host, 0, 256)?;
@@ -1416,7 +1419,7 @@ impl PosixState {
                 if !is_confined_to_jail(&jail_root, &next_host) {
                     return Err(-EACCES);
                 }
-                self.check_exec_perm(pid, &next_host)?;
+                let next_host = self.check_exec_perm(pid, &next_host)?;
                 let mut next_args = Vec::with_capacity(cur_args.len() + 2);
                 next_args.push(String::from(interp));
                 if let Some(oa) = opt_arg {

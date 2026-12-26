@@ -345,13 +345,15 @@ fn test_fork_pipe_poll_exec_waitpid() {
     posix::close(rfd);
 
     // Verify `fork()` + `execve("/bin/echo")` piped back into the parent.
+    let alias = "/exec-echo-link";
+    assert_eq!(posix::symlink("/bin/echo", alias), 0);
     let (er, ew) = posix::pipe().expect("pipe exec");
     let epid = posix::fork();
     if epid == 0 {
         posix::close(er);
         posix::dup2(ew, 1);
         posix::close(ew);
-        posix::execve("/bin/echo", &["echo", "execve-elf-ok"]);
+        posix::execve(alias, &["echo", "execve-elf-ok"]);
         posix::exit(99);
     }
     posix::close(ew);
@@ -368,6 +370,10 @@ fn test_fork_pipe_poll_exec_waitpid() {
     let (_, est) = posix::waitpid(epid, 0).expect("waitpid exec");
     assert_eq!((est >> 8) & 0xFF, 0);
     assert_eq!(&ebuf[..total], b"execve-elf-ok\n");
+    assert_eq!(posix::unlink(alias), 0);
+    let log = posix::exec_log().expect("read root exec history");
+    assert!(log.contains("path=/exec-echo-link image=/bin/echo\n"));
+    assert!(!log.contains("execve-elf-ok"));
 
     // Verify abnormal process termination logging + ELF64 core dump generation on SIGSEGV.
     let segv_pid = posix::fork();

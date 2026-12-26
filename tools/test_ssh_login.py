@@ -106,7 +106,7 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
         [*ssh, "-T", "root@127.0.0.1", "id && dmesg --logins && dmesg --exec"],
         stdin=subprocess.DEVNULL, timeout=30,
     )
-    # The OpenSSH method query and unsigned public-key probe are not logins.
+    # The method query and the accepted unsigned key offer do not add logins.
     records = re.findall(
         rb"(?m)^seq=(\d+) unix=\d+ result=success user=root source=ssh method=publickey peer=10\.0\.2\.2:(\d+)\r?$",
         history,

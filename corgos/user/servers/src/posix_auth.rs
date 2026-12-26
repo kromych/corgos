@@ -535,6 +535,22 @@ impl PosixState {
         follow_final: bool,
         depth: usize,
     ) -> Result<String, i32> {
+        if creds.is_root() && jail_root.is_none() {
+            return Ok(String::from(norm_path));
+        }
+        self.walk_checked_path(creds, jail_root, norm_path, follow_final, depth)
+    }
+
+    // Exec also needs the resolved image name for the kernel-facing process
+    // identity and audit records, even when root can skip permission checks.
+    fn walk_checked_path(
+        &self,
+        creds: Credentials,
+        jail_root: Option<&str>,
+        norm_path: &str,
+        follow_final: bool,
+        depth: usize,
+    ) -> Result<String, i32> {
         if depth > 16 {
             return Err(-ELOOP);
         }
@@ -542,9 +558,6 @@ impl PosixState {
             if !is_confined_to_jail(jr, norm_path) {
                 return Err(-EACCES);
             }
-        }
-        if creds.is_root() && jail_root.is_none() {
-            return Ok(String::from(norm_path));
         }
         let (start_cur, rel_slice) = if let Some(jr) = jail_root {
             let suffix = norm_path.strip_prefix(jr).unwrap_or("");
@@ -630,7 +643,7 @@ impl PosixState {
                         rebuilt.push_str(rem);
                     }
                 }
-                return self.resolve_and_check_parents(
+                return self.walk_checked_path(
                     creds,
                     jail_root,
                     &rebuilt,
@@ -761,10 +774,10 @@ impl PosixState {
         Ok(())
     }
 
-    pub fn check_exec_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {
+    pub fn check_exec_perm(&self, pid: u32, norm_path: &str) -> Result<String, i32> {
         let creds = self.proc_creds(pid);
         let jr = self.proc_jail_root(pid);
-        let eff = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, true, 0)?;
+        let eff = self.walk_checked_path(creds, jr.as_deref(), norm_path, true, 0)?;
         if !self.is_host_root(pid) && host_private(&eff) {
             return Err(-EACCES);
         }
@@ -780,7 +793,7 @@ impl PosixState {
         if !check_inode_access(st.st_uid, st.st_gid, st.st_mode, creds, false, false, true) {
             return Err(-EACCES);
         }
-        Ok(())
+        Ok(eff)
     }
 
     pub fn check_create_perm(&self, pid: u32, norm_path: &str) -> Result<(), i32> {

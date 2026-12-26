@@ -83,6 +83,8 @@ def main() -> int:
         [sys.executable, str(ROOT / "tools" / "test_gdb_live.py"), "--arch", "all", "--debug-pt-protect"],
         required_substrings=["ALL LIVE GDB/LLDB BREAKPOINT + BACKTRACE CHECKS PASSED!"],
     )
+    # These are host wall-clock budgets for software emulation, not guest
+    # timeouts. A busy host can take over 45 seconds for one four-CPU boot.
     smp_markers = [
         "[e2fsck] status=clean errors=0 warnings=0",
         "e2fsck startup status=clean errors=0 warnings=0",
@@ -106,7 +108,7 @@ def main() -> int:
     ]
     x64_cmd = [
         sys.executable, str(ROOT / "run.py"),
-        "-a", "x86_64", "--debug-pt-protect", "--test", "--timeout", "45",
+        "-a", "x86_64", "--debug-pt-protect", "--test", "--timeout", "120",
         "--disk-img", str(ROOT / "target" / "verify-disk-x86_64.img"),
     ]
     if args.kvm_host:
@@ -119,7 +121,7 @@ def main() -> int:
     )
     arm64_cmd = [
         sys.executable, str(ROOT / "run.py"),
-        "-a", "aarch64", "--debug-pt-protect", "--test", "--timeout", "45",
+        "-a", "aarch64", "--debug-pt-protect", "--test", "--timeout", "120",
         "--disk-img", str(ROOT / "target" / "verify-disk-aarch64.img"),
     ]
     if not args.no_accel and platform.system() == "Darwin" and platform.machine() == "arm64":
@@ -148,7 +150,7 @@ def main() -> int:
     ]
     x64_res_cmd = [
         sys.executable, str(ROOT / "run.py"),
-        "-a", "x86_64", "--test-resilience", "--timeout", "45",
+        "-a", "x86_64", "--test-resilience", "--timeout", "120",
         "--disk-img", str(ROOT / "target" / "verify-resilience-x86_64.img"),
     ]
     if args.kvm_host:
@@ -161,7 +163,7 @@ def main() -> int:
     )
     arm64_res_cmd = [
         sys.executable, str(ROOT / "run.py"),
-        "-a", "aarch64", "--test-resilience", "--timeout", "45",
+        "-a", "aarch64", "--test-resilience", "--timeout", "120",
         "--disk-img", str(ROOT / "target" / "verify-resilience-aarch64.img"),
     ]
     run_step(

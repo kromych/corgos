@@ -380,7 +380,11 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
             let events = sess.take_events();
             for ev in &events {
                 if let SshEvent::AuthResult { username, method, success } = ev {
-                    let _ = posix::ssh_auth_audit(sock, method, username, *success);
+                    if posix::ssh_auth_audit(sock, method, username, *success).is_err() {
+                        // Never start a session whose admission could not be recorded.
+                        libcorgo::uprintln!("[sshd] Cannot record authentication, closing connection");
+                        return;
+                    }
                 }
             }
             // Flush protocol replies (`WINDOW_ADJUST`, `CHANNEL_SUCCESS`, etc.) right away
@@ -411,7 +415,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                     }
                     SshEvent::Exec { command, .. } => {
                         if verbose {
-                            pprintln!("[sshd] exec: {command}");
+                            pprintln!("[sshd] remote command requested");
                         }
                         if let Some(ref user) = authed_user {
                             if let Some(c) = spawn_remote_cmd(
@@ -450,7 +454,7 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                     }
                     SshEvent::Subsystem { name, .. } => {
                         if verbose {
-                            pprintln!("[sshd] subsystem: {name}");
+                            pprintln!("[sshd] subsystem requested");
                         }
                         if let Some(ref user) = authed_user {
                             if let Some(c) = spawn_subsystem(&name, sock, user) {

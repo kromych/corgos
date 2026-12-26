@@ -36,7 +36,7 @@ fn write_all_stdout(bytes: &[u8]) {
         let take = (bytes.len() - off).min(4096);
         let n = posix::write(1, &bytes[off..off + take]);
         if n <= 0 {
-            break;
+            posix::exit(1);
         }
         off += n as usize;
     }
@@ -106,7 +106,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let lines: Vec<&str> = text.lines().collect();
                 let start = lines.len().saturating_sub(limit);
                 for line in &lines[start..] {
-                    pprintln!("{line}");
+                    write_all_stdout(line.as_bytes());
+                    write_all_stdout(b"\n");
                 }
             } else if !text.is_empty() {
                 write_all_stdout(text.as_bytes());
@@ -114,8 +115,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     write_all_stdout(b"\n");
                 }
             }
-            if clear_after {
-                let _ = sys::console_log_clear(CAP_PERF_READER);
+            if clear_after && sys::console_log_clear(CAP_PERF_READER).is_err() {
+                posix::exit(1);
             }
             posix::exit(0);
         }
