@@ -73,6 +73,7 @@ impl CaptureTap {
         )
         .is_err()
         {
+            heap::release_va_range(ring_va, CAP_RING_BYTES as u64);
             let _ = sys::cap_delete(ring_cap);
             let _ = sys::cap_delete(notif_cap);
             return Err(-corgos_abi::posix::EIO);
@@ -101,6 +102,7 @@ impl CaptureTap {
         let sess = self.sessions.swap_remove(pos);
         let stats = sess.ring.stats();
         let _ = sys::vm_unmap(CAP_SELF_ASPACE, sess.ring_va, CAP_RING_PAGES as u64);
+        heap::release_va_range(sess.ring_va, CAP_RING_BYTES as u64);
         let _ = sys::cap_delete(sess.ring_cap);
         let _ = sys::cap_delete(sess.notif_cap);
         Ok(stats)
@@ -113,6 +115,7 @@ impl CaptureTap {
             if !self.sessions[i].ring.is_valid_and_active() {
                 let sess = self.sessions.swap_remove(i);
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, sess.ring_va, CAP_RING_PAGES as u64);
+                heap::release_va_range(sess.ring_va, CAP_RING_BYTES as u64);
                 let _ = sys::cap_delete(sess.ring_cap);
                 let _ = sys::cap_delete(sess.notif_cap);
             } else {

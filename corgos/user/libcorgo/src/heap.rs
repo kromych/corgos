@@ -7,19 +7,21 @@
 //! (`LARGE_FREE_CAP`).
 //!
 //! Limitations: slab pages are never returned to the kernel once allocated, and
-//! freed large VA intervals beyond `LARGE_FREE_CAP` are not recycled (their physical
-//! pages are still unmapped). `reserve_va_range` is a monotonic bump allocator over
-//! `USER_MMAP_BASE..` and does not reclaim VA ranges.
+//! freed VA intervals beyond `LARGE_FREE_CAP` / `MMAP_FREE_CAP` are not recycled
+//! (their physical pages are still unmapped).
 
 use crate::sys;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use corgos_abi::cap::CAP_SELF_ASPACE;
-use corgos_abi::vm::{VmPerms, PAGE_SIZE, USER_HEAP_BASE, USER_HEAP_LIMIT, USER_MMAP_BASE};
+use corgos_abi::vm::{
+    VmPerms, PAGE_SIZE, USER_HEAP_BASE, USER_HEAP_LIMIT, USER_MMAP_BASE, USER_MMAP_LIMIT,
+};
 use spin::Mutex;
 
 const SIZE_CLASSES: [usize; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
 const LARGE_FREE_CAP: usize = 512;
+const MMAP_FREE_CAP: usize = 128;
 
 #[repr(C)]
 struct FreeNode {
@@ -34,6 +36,10 @@ struct UserSlab {
     /// so long-running servers (`posixd`, `vfsd`) can reuse space below `USER_HEAP_LIMIT`.
     large_free: [(u64, u64); LARGE_FREE_CAP],
     large_free_len: usize,
+    /// Sorted, coalesced free VA intervals `(va, bytes)` recycled from `release_va_range`
+    /// so repeated `USER_MMAP_BASE` mappings reuse existing L3 page tables.
+    mmap_free: [(u64, u64); MMAP_FREE_CAP],
+    mmap_free_len: usize,
 }
 
 // SAFETY: `UserSlab` is only accessed through `USER_ALLOC: Mutex<UserSlab>`, serializing all
@@ -48,6 +54,72 @@ impl UserSlab {
             heads: [null_mut(); SIZE_CLASSES.len()],
             large_free: [(0, 0); LARGE_FREE_CAP],
             large_free_len: 0,
+            mmap_free: [(0, 0); MMAP_FREE_CAP],
+            mmap_free_len: 0,
+        }
+    }
+
+    fn alloc_mmap_va_range(&mut self, bytes: u64) -> u64 {
+        let aligned = (bytes + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+        let total = aligned + PAGE_SIZE as u64; // 1 trailing guard page between mappings
+        for i in 0..self.mmap_free_len {
+            let (va, len) = self.mmap_free[i];
+            if len >= total {
+                if len == total {
+                    for j in i..self.mmap_free_len - 1 {
+                        self.mmap_free[j] = self.mmap_free[j + 1];
+                    }
+                    self.mmap_free_len -= 1;
+                } else {
+                    self.mmap_free[i] = (va + total, len - total);
+                }
+                return va;
+            }
+        }
+        let va = self.next_mmap_va;
+        self.next_mmap_va = self.next_mmap_va.saturating_add(total);
+        va
+    }
+
+    fn free_mmap_va_range(&mut self, va: u64, bytes: u64) {
+        let aligned = (bytes + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+        let total = aligned + PAGE_SIZE as u64;
+        if aligned == 0 || !(USER_MMAP_BASE..USER_MMAP_LIMIT).contains(&va) || va >= self.next_mmap_va
+        {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < self.mmap_free_len && self.mmap_free[pos].0 < va {
+            pos += 1;
+        }
+        let merge_prev = pos > 0 && self.mmap_free[pos - 1].0 + self.mmap_free[pos - 1].1 == va;
+        let merge_next = pos < self.mmap_free_len && va + total == self.mmap_free[pos].0;
+        if merge_prev && merge_next {
+            self.mmap_free[pos - 1].1 += total + self.mmap_free[pos].1;
+            for j in pos..self.mmap_free_len - 1 {
+                self.mmap_free[j] = self.mmap_free[j + 1];
+            }
+            self.mmap_free_len -= 1;
+        } else if merge_prev {
+            self.mmap_free[pos - 1].1 += total;
+        } else if merge_next {
+            self.mmap_free[pos].0 = va;
+            self.mmap_free[pos].1 += total;
+        } else if self.mmap_free_len < MMAP_FREE_CAP {
+            for j in (pos..self.mmap_free_len).rev() {
+                self.mmap_free[j + 1] = self.mmap_free[j];
+            }
+            self.mmap_free[pos] = (va, total);
+            self.mmap_free_len += 1;
+        }
+        while self.mmap_free_len > 0 {
+            let (tail_va, tail_len) = self.mmap_free[self.mmap_free_len - 1];
+            if tail_va + tail_len == self.next_mmap_va {
+                self.next_mmap_va = tail_va;
+                self.mmap_free_len -= 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -217,16 +289,34 @@ unsafe impl GlobalAlloc for UserGlobalAlloc {
         let size = layout.size().max(layout.align()).max(32);
         USER_ALLOC.lock().dealloc(ptr, size);
     }
+
+    // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions (`layout.size() > 0`).
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size().max(layout.align()).max(32);
+        let ptr = USER_ALLOC.lock().alloc(size);
+        // Allocations > 4096 bytes are freshly mapped via `CAP_NULL` (kernel demand-zero pages),
+        // so skipping `write_bytes` preserves lazy physical-page materialization for large buffers.
+        // Slab allocations <= 4096 bytes may reuse previously freed slots and must be zeroed.
+        if !ptr.is_null() && size <= PAGE_SIZE {
+            // SAFETY: `ptr` is non-null and exclusively owned for at least `layout.size()` bytes.
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, layout.size());
+            }
+        }
+        ptr
+    }
 }
 
 /// Reserve a page-aligned virtual address range in `USER_MMAP_BASE..` (followed by one
 /// unmapped guard page) for MMIO, DMA, or shared-memory mappings.
 pub fn reserve_va_range(bytes: u64) -> u64 {
-    let aligned = (bytes + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
-    let mut g = USER_ALLOC.lock();
-    let va = g.next_mmap_va;
-    g.next_mmap_va += aligned + PAGE_SIZE as u64; // 1 guard page between mappings
-    va
+    USER_ALLOC.lock().alloc_mmap_va_range(bytes)
+}
+
+/// Return a previously unmapped `reserve_va_range(bytes)` interval for reuse so repeated
+/// mappings reuse existing user page tables instead of growing monotonically.
+pub fn release_va_range(va: u64, bytes: u64) {
+    USER_ALLOC.lock().free_mmap_va_range(va, bytes);
 }
 
 #[global_allocator]

@@ -164,14 +164,19 @@ impl WlClient {
         let pages = bytes.div_ceil(4096);
         let (shm_cap, _) = sys::frame_alloc(pages).map_err(|_| "wl_shm frame_alloc failed")?;
         let va = heap::reserve_va_range((pages * 4096) as u64);
-        sys::vm_map(
+        if sys::vm_map(
             CAP_SELF_ASPACE,
             shm_cap,
             va,
             VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
             pages as u64,
         )
-        .map_err(|_| "wl_shm vm_map failed")?;
+        .is_err()
+        {
+            heap::release_va_range(va, (pages * 4096) as u64);
+            let _ = sys::cap_delete(shm_cap);
+            return Err("wl_shm vm_map failed");
+        }
 
         let mut req = IpcMsg {
             tag: WL_OP_CREATE_SURFACE,
@@ -183,10 +188,19 @@ impl WlClient {
         req.words[3] = posix::getpid() as u64;
         req.caps[0] = shm_cap;
         req.cap_count = 1;
-        let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| "create_surface IPC failed")?;
+        let rep = match sys::ipc_call(CAP_GFX_ENDPOINT, &req) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
+                heap::release_va_range(va, (pages * 4096) as u64);
+                let _ = sys::cap_delete(shm_cap);
+                return Err("create_surface IPC failed");
+            }
+        };
         let rv = rep.words[0] as i64;
         if rv <= 0 {
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
+            heap::release_va_range(va, (pages * 4096) as u64);
             let _ = sys::cap_delete(shm_cap);
             return Err("gfxd rejected create_surface");
         }
@@ -220,6 +234,7 @@ impl WlClient {
         req.words[0] = surf.id as u64;
         let _ = sys::ipc_call(CAP_GFX_ENDPOINT, &req);
         let _ = sys::vm_unmap(CAP_SELF_ASPACE, surf.va, surf.pages);
+        heap::release_va_range(surf.va, surf.pages * 4096);
         let _ = sys::cap_delete(surf.shm_cap);
     }
 

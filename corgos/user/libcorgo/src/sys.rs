@@ -919,6 +919,19 @@ pub fn sysinfo() -> Result<SysInfo, SysError> {
     Ok(info)
 }
 
+pub fn mem_stats() -> Result<KernelMemStats, SysError> {
+    let mut stats = KernelMemStats::default();
+    SysError::from_raw(raw_syscall(
+        SYS_MEM_STATS,
+        &mut stats as *mut KernelMemStats as u64,
+        0,
+        0,
+        0,
+        0,
+    ))?;
+    Ok(stats)
+}
+
 pub fn clock_ns() -> u64 {
     raw_syscall(SYS_CLOCK_NS, 0, 0, 0, 0, 0)
 }

@@ -205,6 +205,9 @@ impl Compositor {
     pub fn resize(&mut self, geom: DisplayGeometry, hw_cursor: bool) {
         self.geom = geom;
         self.hw_cursor = hw_cursor;
+        // Release old buffers before allocating new ones so peak RAM does not temporarily double.
+        self.wallpaper = Vec::new();
+        self.backbuffer = Vec::new();
         let pixels = (geom.logical_w as usize).saturating_mul(geom.logical_h as usize);
         self.wallpaper = vec![0u32; pixels];
         {

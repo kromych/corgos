@@ -1061,6 +1061,7 @@ impl ServerState {
         )
         .is_err()
         {
+            heap::release_va_range(fb_va, (ext_pages * 4096) as u64);
             let _ = sys::cap_delete(fb_cap);
             return Err(String::from("external fb vm_map failed"));
         }
@@ -1088,6 +1089,7 @@ impl ServerState {
             Ok(a) => a,
             Err(reason) => {
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, fb_va, ext_pages as u64);
+                heap::release_va_range(fb_va, (ext_pages * 4096) as u64);
                 let _ = sys::cap_delete(fb_cap);
                 return Err(reason);
             }
@@ -1135,6 +1137,7 @@ impl ServerState {
         self.geom = new_geom;
         self.fb_phys = fb_phys;
         self.fb_va = fb_va;
+        self.prev_vram = Vec::new();
         self.prev_vram = vec![0u32; (new_geom.logical_w as usize) * (new_geom.logical_h as usize)];
         self.vram_valid = false;
         self.backbuffer_stale = false;
@@ -1202,13 +1205,28 @@ impl ServerState {
                 active.port.name()
             );
         }
+        // Retarget kernel `fbcon` back to the integrated framebuffer BEFORE unmapping and
+        // deleting the external `DmaFrame` cap so `KERNEL_FB_WC_BASE` never points into
+        // physical pages returned to `DefaultPageBitmap`.
+        if self.internal_fb_phys != 0 {
+            let _ = sys::fb_console_reconfigure(
+                CAP_PERF_READER,
+                self.internal_fb_phys,
+                self.internal_geom.phys_w,
+                self.internal_geom.phys_h,
+                self.internal_geom.phys_stride,
+                self.internal_geom.rotation.to_abi(),
+            );
+        }
         if let Some((cap, va, pages)) = old_fb {
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages);
+            heap::release_va_range(va, pages * 4096);
             let _ = sys::cap_delete(cap);
         }
         self.geom = self.internal_geom;
         self.fb_phys = self.internal_fb_phys;
         self.fb_va = self.internal_fb_va;
+        self.prev_vram = Vec::new();
         self.prev_vram = vec![
             0u32;
             (self.internal_geom.logical_w as usize) * (self.internal_geom.logical_h as usize)
@@ -1220,16 +1238,6 @@ impl ServerState {
             .as_ref()
             .is_some_and(|ig| ig.cursor_ggtt.is_some() && ig.cursor_phys != 0);
         self.comp.resize(self.internal_geom, hw_cur);
-        if self.internal_fb_phys != 0 {
-            let _ = sys::fb_console_reconfigure(
-                CAP_PERF_READER,
-                self.internal_fb_phys,
-                self.internal_geom.phys_w,
-                self.internal_geom.phys_h,
-                self.internal_geom.phys_stride,
-                self.internal_geom.rotation.to_abi(),
-            );
-        }
         self.apply_active_hw_cursor();
         self.notify_display_changed();
     }
@@ -1458,9 +1466,11 @@ impl ServerState {
                             reply.words[0] = sid as u64;
                         } else {
                             let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages);
+                            heap::release_va_range(va, pages * 4096);
                             reply.words[0] = (-ENOMEM as i64) as u64;
                         }
                     } else {
+                        heap::release_va_range(va, pages * 4096);
                         reply.words[0] = (-ENOMEM as i64) as u64;
                     }
                 }
@@ -1482,6 +1492,7 @@ impl ServerState {
                 let sid = msg.words[0] as u32;
                 if let Some(ms) = self.surfaces.remove(&sid) {
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
+                    heap::release_va_range(ms.va, ms.pages * 4096);
                     let _ = sys::cap_delete(ms.shm_cap);
                 }
                 let _ = self.comp.destroy_surface(sid);
@@ -1726,6 +1737,7 @@ impl ServerState {
                 for sid in doomed {
                     if let Some(ms) = self.surfaces.remove(&sid) {
                         let _ = sys::vm_unmap(CAP_SELF_ASPACE, ms.va, ms.pages);
+                        heap::release_va_range(ms.va, ms.pages * 4096);
                         let _ = sys::cap_delete(ms.shm_cap);
                     }
                     let _ = self.comp.destroy_surface(sid);
