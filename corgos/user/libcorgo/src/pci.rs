@@ -424,17 +424,17 @@ pub unsafe fn enable_bridge_routing(bus_va: u64, dev: u8, func: u8) -> u16 {
     cmd
 }
 
-/// Detect an Intel Thunderbolt 3 upstream switch port waiting for the BIOS-assist
-/// `OS_UP` handshake (masks `0x00` Vendor/Device ID to `0xFFFF_FFFF` while keeping
-/// Command/Status, Type-1 HeaderType, and `0x0548` `TBT2PCIE` responsive) and issue
-/// `PCIE2TBT_OS_UP` so the switch unmasks its PCIe topology.
-///
-/// Returns `Some((id0, ack_polls))` with the unmasked Vendor/Device ID dword and the number
-/// of 50 ms polls taken for `TBT2PCIE` acknowledgement if the handshake succeeded.
+/// The Intel Alpine Ridge and Titan Ridge switches supported by this wake sequence.
+pub fn is_tbt_bridge(vendor: u16, device: u16) -> bool {
+    vendor == PCI_VENDOR_INTEL
+        && matches!(device, 0x1576 | 0x1578 | 0x15c0 | 0x15d3 | 0x15da | 0x15e7 | 0x15ea | 0x15ef)
+}
+
+/// Start the BIOS-assist OS_UP handshake only for a masked, responsive Type-1 bridge.
 ///
 /// # Safety
-/// `bus_va` must map the 1 MiB PCIe ECAM Device MMIO window for the bridge's secondary bus.
-pub unsafe fn tbt_pcie_os_up(bus_va: u64, sleep_ms: impl Fn(u64)) -> Option<(u32, u32)> {
+/// `bus_va` must map the ECAM window for the bridge's secondary bus.
+pub unsafe fn start_tbt_os_up(bus_va: u64) -> bool {
     // SAFETY: `bus_va` maps at least 4 KiB of ECAM config space for device `00.0`.
     let id0 = unsafe { cfg_read32(bus_va, 0, 0, 0, 0x00) };
     // SAFETY: Offset `0x04` (Command/Status) lies within `bus_va`.
@@ -445,29 +445,55 @@ pub unsafe fn tbt_pcie_os_up(bus_va: u64, sleep_ms: impl Fn(u64)) -> Option<(u32
     let tb2p = unsafe { cfg_read32(bus_va, 0, 0, 0, TBT_REG_TBT2PCIE) };
     let hdr_type = ((hdr_dw >> 16) & 0x7F) as u8;
     if id0 != 0xFFFF_FFFF || cmd_sts == 0xFFFF_FFFF || hdr_type != 1 || tb2p == 0xFFFF_FFFF {
-        return None;
+        return false;
     }
     // SAFETY: Offset `0x054C` (`PCIE2TBT`) lies within the 4 KiB ECAM space for `00.0`.
     unsafe { cfg_write32(bus_va, 0, 0, 0, TBT_REG_PCIE2TBT, PCIE2TBT_OS_UP) };
-    let mut acked = false;
-    let mut ack_polls = 0u32;
-    for i in 0..140u32 {
-        // SAFETY: Reading `TBT2PCIE` status register in `bus_va`.
-        let st = unsafe { cfg_read32(bus_va, 0, 0, 0, TBT_REG_TBT2PCIE) };
-        if st == 0xFFFF_FFFF {
-            break;
+    true
+}
+
+/// Complete or cancel an outstanding OS_UP handshake. Returns None while awaiting ACK.
+///
+/// # Safety
+/// `bus_va` must be the secondary ECAM window passed to `start_tbt_os_up`.
+pub unsafe fn poll_tbt_os_up(bus_va: u64, cancel: bool) -> Option<bool> {
+    // SAFETY: The mapped ECAM page contains the status and command registers.
+    unsafe {
+        let st = cfg_read32(bus_va, 0, 0, 0, TBT_REG_TBT2PCIE);
+        let id = cfg_read32(bus_va, 0, 0, 0, 0);
+        if st == u32::MAX || cfg_read8(bus_va, 0, 0, 0, 0x0e) & 0x7f != 1
+            || (id != u32::MAX && !is_tbt_bridge(id as u16, (id >> 16) as u16))
+        {
+            return Some(false);
         }
-        if (st & 1) != 0 {
-            acked = true;
-            ack_polls = i;
-            break;
+        if st & 1 == 0 && !cancel {
+            return None;
         }
-        sleep_ms(50);
+        cfg_write32(bus_va, 0, 0, 0, TBT_REG_PCIE2TBT, 0);
+        Some(st & 1 != 0)
     }
-    // SAFETY: Clearing `PCIE2TBT` completes the mailbox handshake per Intel Thunderbolt ACPI `OSUP`.
-    unsafe { cfg_write32(bus_va, 0, 0, 0, TBT_REG_PCIE2TBT, 0) };
-    if !acked {
+}
+
+/// Boot-time blocking OS_UP handshake, returning the unmasked ID and 50 ms poll count.
+///
+/// # Safety
+/// `bus_va` must map the ECAM window for the bridge's secondary bus.
+pub unsafe fn tbt_pcie_os_up(bus_va: u64, sleep_ms: impl Fn(u64)) -> Option<(u32, u32)> {
+    // SAFETY: The caller supplies the secondary bus ECAM mapping.
+    if !unsafe { start_tbt_os_up(bus_va) } {
         return None;
+    }
+    let mut ack_polls = 0;
+    loop {
+        // SAFETY: The OS_UP command is outstanding in the same mapping.
+        match unsafe { poll_tbt_os_up(bus_va, ack_polls == 140) } {
+            Some(true) => break,
+            Some(false) => return None,
+            None => {
+                sleep_ms(50);
+                ack_polls += 1;
+            }
+        }
     }
     // Allow the Thunderbolt switch firmware to finish unmasking downstream ports (`bus 04..`).
     sleep_ms(100);
@@ -798,200 +824,107 @@ pub unsafe fn ack_pcie_hotplug_status(
     }
 }
 
-/// Bring up a Thunderbolt 3 / Alpine Ridge PCIe switch and its downstream xHCI controller
-/// beneath a Hot-Plug Root Port after wake from RTD3 D3cold.
-///
-/// Assigns `target_bar0` (`[target_bar0, target_bar0 + 1 MiB)`) to the xHCI endpoint so it
-/// matches the pre-minted MMIO capability, programs x86-64 MSI to `(dest_lapic_id, msi_vector)`,
-/// and closes unused sibling downstream bridge windows.
+/// Perform one non-blocking discovery pass under a Thunderbolt 3 Root Port.
+/// The caller handles link training, OS_UP and firmware settle delays between passes.
 ///
 /// # Safety
-/// `rp_cfg_va` must map the 4 KiB ECAM page of the Root Port, and `sub_ecam_va` must map
-/// `ecam_bus_count` contiguous 1 MiB ECAM bus windows starting at `sec_bus` (`ecam_bus_count >= 4`).
-#[allow(clippy::too_many_arguments)]
+/// `sub_ecam_va` must map `ecam_bus_count` consecutive 1 MiB ECAM bus windows
+/// starting at `sec_bus`. `target_bar0` must be reserved for this xHCI controller.
 pub unsafe fn bringup_tbt_xhci_under_root_port(
-    rp_cfg_va: u64,
-    rp_pcie_cap: u16,
     sub_ecam_va: u64,
     sec_bus: u8,
     ecam_bus_count: u8,
     target_bar0: u64,
     dest_lapic_id: u32,
     msi_vector: u8,
-    sleep_ms: impl Fn(u64),
 ) -> Option<DiscoveredPciDev> {
-    if rp_cfg_va == 0 || sub_ecam_va == 0 || ecam_bus_count < 4 || target_bar0 == 0 {
+    if sub_ecam_va == 0 || ecam_bus_count < 4 || target_bar0 == 0 || target_bar0 > u32::MAX as u64 {
         return None;
     }
-    let bus_va = |b: u8| -> u64 { sub_ecam_va + ((b - sec_bus) as u64) * 0x0010_0000 };
-    let max_bus = sec_bus.saturating_add(ecam_bus_count - 1);
+    let max_bus = sec_bus.checked_add(ecam_bus_count - 1)?;
+    let bus_mid = sec_bus + 1;
+    let b_up = sub_ecam_va;
+    let b_mid = b_up + 0x0010_0000;
+    let win = Some((target_bar0 & !0x000F_FFFF, target_bar0 | 0x000F_FFFF));
 
-    // 1. Ensure Root Port is in D0 with bridge routing active and DLLLA asserted.
-    // SAFETY: `rp_cfg_va` maps the Root Port's 4 KiB ECAM config page.
+    // SAFETY: The first mapped ECAM page covers device 00.0 on the secondary bus.
     unsafe {
-        let (woke, _, _, _, _) = wake_device_d0(rp_cfg_va, 0, 0);
-        let _ = enable_bridge_routing(rp_cfg_va, 0, 0);
-        if woke {
-            sleep_ms(20);
+        let id = cfg_read32(b_up, 0, 0, 0, 0);
+        // Type-0 headers use the bridge routing offsets for endpoint BARs.
+        if !is_tbt_bridge(id as u16, (id >> 16) as u16)
+            || cfg_read8(b_up, 0, 0, 0, 0x0e) & 0x7f != 1
+            || cfg_read16(b_up, 0, 0, 0, 0x0a) != 0x0604
+        {
+            return None;
+        }
+        if wake_device_d0(b_up, 0, 0).0 {
+            return None;
+        }
+        if cfg_read8(b_up, 0, 0, 0, 0x19) != bus_mid
+            || cfg_read8(b_up, 0, 0, 0, 0x1a) < max_bus
+            || cfg_read16(b_up, 0, 0, 0, 0x04) & 6 != 6
+            || read_bridge_mem_window(b_up, 0, 0) != win
+        {
+            program_bridge_buses(b_up, 0, 0, sec_bus, bus_mid, max_bus);
+            program_bridge_mem_window(b_up, 0, 0, win);
+            return None;
         }
     }
-    let mut link_up = false;
-    for _ in 0..20 {
-        // SAFETY: `rp_pcie_cap + 0x12` is LnkSta inside `rp_cfg_va`.
-        let lnk = unsafe { cfg_read16(rp_cfg_va, 0, 0, 0, rp_pcie_cap + 0x12) };
-        if (lnk & (1 << 13)) != 0 {
-            link_up = true;
-            break;
+
+    let mut bridges = [None; 32];
+    // SAFETY: The second mapped ECAM window covers the internal switch bus.
+    unsafe {
+        scan_single_ecam_bus(b_mid, bus_mid, &mut bridges, &mut 0, &mut [], &mut 0);
+    }
+    let mut downstream = (sec_bus + 2)..=max_bus;
+    for br in bridges.iter().flatten() {
+        if !br.is_bridge || !is_tbt_bridge(br.vendor_id, br.device_id) {
+            continue;
         }
-        sleep_ms(25);
-    }
-    if !link_up {
-        return None;
-    }
-
-    // 2. Wake/unmask the upstream Thunderbolt switch (`03:00.0`) and scan downstream ports
-    // (`04:xx.0`) for the xHCI endpoint (`07:00.0`). Alpine Ridge firmware takes up to ~5-6 s
-    // on RTD3 D3cold cold wake and may transiently reset `03:00.0`'s Secondary Bus register
-    // while unmasking its downstream switch ports, so re-verify `03:00.0` routing on every pass.
-    let b_up = bus_va(sec_bus);
-    let bus_mid = sec_bus.saturating_add(1);
-    let b_mid = bus_va(bus_mid);
-    let win = Some((target_bar0, target_bar0 + 0x000F_FFFF));
-    let mut link_down_streak = 0u32;
-
-    for _pass in 0..80u32 {
-        // Alpine Ridge briefly bounces `LnkSta.DLLLA` (1 -> 0 -> 1) while resetting its switch
-        // during cold power-on; only abort if the link stays down for 1.5 s consecutively.
-        // SAFETY: `rp_pcie_cap + 0x12` is LnkSta inside `rp_cfg_va`.
-        if (unsafe { cfg_read16(rp_cfg_va, 0, 0, 0, rp_pcie_cap + 0x12) } & (1 << 13)) == 0 {
-            link_down_streak += 1;
-            if link_down_streak >= 15 {
+        let cur_bus = downstream.next()?;
+        // SAFETY: This is a Type-1 Thunderbolt switch port on the mapped internal bus.
+        unsafe {
+            if wake_device_d0(b_mid, br.dev, br.func).0 {
                 return None;
             }
-            sleep_ms(100);
-            continue;
-        }
-        link_down_streak = 0;
-
-        // SAFETY: `b_up` maps the 1 MiB ECAM window for `sec_bus`.
-        let id0 = unsafe { cfg_read32(b_up, 0, 0, 0, 0x00) };
-        let vid = (id0 & 0xFFFF) as u16;
-        if id0 == 0xFFFF_FFFF {
-            // SAFETY: `b_up` maps `sec_bus` ECAM.
-            if unsafe { tbt_pcie_os_up(b_up, &sleep_ms) }.is_none() {
-                sleep_ms(100);
-                continue;
-            }
-        } else if vid == 0xFFFF || vid == 0x0000 {
-            sleep_ms(100);
-            continue;
-        }
-
-        // Ensure `03:00.0` is in D0 and routes `bus_mid..=max_bus` and `[target_bar0, +1 MiB)`.
-        // SAFETY: `b_up` maps `sec_bus` ECAM where upstream switch `00.0` resides.
-        let reconfigured_up = unsafe {
-            let cur_sec = cfg_read8(b_up, 0, 0, 0, 0x19);
-            let cur_sub = cfg_read8(b_up, 0, 0, 0, 0x1A);
-            let cur_cmd = cfg_read16(b_up, 0, 0, 0, 0x04);
-            let cur_win = read_bridge_mem_window(b_up, 0, 0);
-            let need = cur_sec != bus_mid
-                || cur_sub < max_bus
-                || (cur_cmd & 0x0006) != 0x0006
-                || cur_win != win;
-            if need {
-                let _ = wake_device_d0(b_up, 0, 0);
-                program_bridge_buses(b_up, 0, 0, sec_bus, bus_mid, max_bus);
-                program_bridge_mem_window(b_up, 0, 0, win);
-            }
-            need
-        };
-        if reconfigured_up {
-            sleep_ms(20);
-        }
-
-        let mut mid_devs = [None; 32];
-        let mut mid_cnt = 0usize;
-        let mut dummy_b = [0u8; 32];
-        let mut dummy_bc = 0usize;
-        // SAFETY: `b_mid` maps the 1 MiB ECAM window for `bus_mid`.
-        unsafe {
-            scan_single_ecam_bus(
-                b_mid,
-                bus_mid,
-                &mut mid_devs,
-                &mut mid_cnt,
-                &mut dummy_b,
-                &mut dummy_bc,
-            );
-        }
-
-        let mut next_bus = sec_bus.saturating_add(2);
-        for br in mid_devs.iter().take(mid_cnt).flatten() {
-            if !br.is_bridge || next_bus > max_bus {
-                continue;
-            }
-            let cur_bus = next_bus;
-            next_bus = next_bus.saturating_add(1);
-            // SAFETY: `b_mid` maps `bus_mid` ECAM where downstream bridge `(br.dev, br.func)` resides.
-            let need_br_settle = unsafe {
-                let prev_sec = cfg_read8(b_mid, 0, br.dev, br.func, 0x19);
-                let _ = wake_device_d0(b_mid, br.dev, br.func);
+            if br.sec_bus != cur_bus || br.sub_bus != cur_bus {
                 program_bridge_buses(b_mid, br.dev, br.func, bus_mid, cur_bus, cur_bus);
-                program_bridge_mem_window(b_mid, br.dev, br.func, win);
-                prev_sec != cur_bus
-            };
-            if need_br_settle {
-                sleep_ms(15);
-            }
-
-            let b_cur = bus_va(cur_bus);
-            let mut ep_devs = [None; 16];
-            let mut ep_cnt = 0usize;
-            let mut ep_b = [0u8; 8];
-            let mut ep_bc = 0usize;
-            // SAFETY: `b_cur` maps the 1 MiB ECAM window for `cur_bus`.
-            unsafe {
-                scan_single_ecam_bus(
-                    b_cur,
-                    cur_bus,
-                    &mut ep_devs,
-                    &mut ep_cnt,
-                    &mut ep_b,
-                    &mut ep_bc,
-                );
-            }
-            let found_xhci = ep_devs.iter().take(ep_cnt).flatten().find(|d| {
-                !d.is_bridge
-                    && d.class_code == PCI_CLASS_SERIAL_BUS
-                    && d.subclass == PCI_SUBCLASS_USB
-                    && d.prog_if == PCI_PROGIF_XHCI
-            });
-            if let Some(mut xd) = found_xhci.copied() {
-                // SAFETY: `b_cur` maps `cur_bus` ECAM where the xHCI endpoint resides.
-                unsafe {
-                    let (woke, _, _, _, _) = wake_device_d0(b_cur, xd.dev, xd.func);
-                    if woke {
-                        sleep_ms(15);
-                    }
-                    // Force assignment of BAR0 to `target_bar0` matching the pre-minted MMIO capability.
-                    xd.bar_phys[0] = 0;
-                    let mut cursor = target_bar0;
-                    assign_endpoint_mmio_bars(b_cur, &mut xd, &mut cursor, target_bar0 + 0x000F_FFFF);
-                    let mut rel = xd;
-                    rel.bus = 0;
-                    let _ = enable_msi_x64(b_cur, &rel, dest_lapic_id, msi_vector);
-                }
-                if xd.bar_phys[0] == target_bar0 {
-                    return Some(xd);
-                }
-            }
-            // Close non-xHCI bridge window so only the xHCI bridge claims `[target_bar0, +1 MiB)`.
-            // SAFETY: `b_mid` maps `bus_mid` ECAM.
-            unsafe {
-                program_bridge_mem_window(b_mid, br.dev, br.func, None);
+                return None;
             }
         }
-        sleep_ms(100);
+
+        let b_cur = sub_ecam_va + ((cur_bus - sec_bus) as u64) * 0x0010_0000;
+        let mut devices = [None; 16];
+        // SAFETY: `cur_bus` is within the supplied ECAM range.
+        unsafe {
+            scan_single_ecam_bus(b_cur, cur_bus, &mut devices, &mut 0, &mut [], &mut 0);
+        }
+        let Some(mut xd) = devices.into_iter().flatten().find(|d| {
+            !d.is_bridge
+                && d.vendor_id == PCI_VENDOR_INTEL
+                && d.class_code == PCI_CLASS_SERIAL_BUS
+                && d.subclass == PCI_SUBCLASS_USB
+                && d.prog_if == PCI_PROGIF_XHCI
+                && d.msi_cap_off != 0
+        }) else {
+            continue;
+        };
+        // SAFETY: The bridge and endpoint were discovered in these same ECAM windows.
+        unsafe {
+            if wake_device_d0(b_cur, xd.dev, xd.func).0 {
+                return None;
+            }
+            program_bridge_mem_window(b_mid, br.dev, br.func, win);
+            xd.bar_phys[0] = 0;
+            let mut cursor = target_bar0;
+            assign_endpoint_mmio_bars(b_cur, &mut xd, &mut cursor, target_bar0 | 0x000F_FFFF);
+            let mut rel = xd;
+            rel.bus = 0;
+            if xd.bar_phys[0] == target_bar0 && enable_msi_x64(b_cur, &rel, dest_lapic_id, msi_vector) {
+                return Some(xd);
+            }
+            return None;
+        }
     }
     None
 }

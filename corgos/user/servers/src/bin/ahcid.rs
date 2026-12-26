@@ -12,7 +12,7 @@
 //! OS partitions cannot be read or modified.
 //!
 //! Limitations: issues one active AHCI command slot at a time (queuing additional IPC
-//! requests in a FIFO until completion IRQ) and caps transfers at 128 sectors (64 KiB) per
+//! requests in a FIFO until completion IRQ) and caps transfers at 512 sectors (256 KiB) per
 //! IPC message.
 
 #![no_std]
@@ -80,11 +80,11 @@ const SATA_SIG_ATA: u32 = 0x0000_0101;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 
-// DMA memory layout inside a single 17-page (68 KiB) physically contiguous DMA allocation:
+// DMA memory layout inside a single 65-page (260 KiB) physically contiguous DMA allocation:
 // - `+0x0000` (1024 B): Command List (32 slots x 32 B; slot 0 used)
 // - `+0x0400` (256 B):  Received FIS buffer (256-byte aligned)
 // - `+0x0800` (256 B):  Command Table for slot 0 (128-byte aligned; CFIS + PRDT[0])
-// - `+0x1000` (64 KiB): 128-sector contiguous DMA transfer buffer
+// - `+0x1000` (256 KiB): 512-sector contiguous DMA transfer buffer
 const OFF_CMD_LIST: u64 = 0x0000;
 const OFF_RX_FIS: u64 = 0x0400;
 const OFF_CMD_TBL: u64 = 0x0800;
@@ -276,7 +276,7 @@ impl AhciPort {
         Some(dev)
     }
 
-    /// Submit one 48-bit LBA DMA read or write on command slot 0 (1..=128 sectors / up to 64 KiB).
+    /// Submit one 48-bit LBA DMA read or write on command slot 0 (1..=512 sectors / up to 256 KiB).
     fn submit_slot0(&self, is_write: bool, phys_lba: u64, sector_count: usize) -> bool {
         if sector_count == 0 || sector_count > MAX_SECTORS_PER_REQ {
             return false;
@@ -288,7 +288,7 @@ impl AhciPort {
             }
             core::hint::spin_loop();
         }
-        if (self.port_r32(PX_CI) & 1) != 0 {
+        if (self.port_r32(PX_CI) & 1) != 0 || (self.port_r32(PX_TFD) & 0x88) != 0 {
             return false;
         }
 
@@ -353,7 +353,7 @@ impl AhciPort {
     }
 
     /// Acknowledge port and HBA interrupt status latches and check whether slot 0 finished.
-    fn check_completion(&self) -> Option<bool> {
+    fn check_completion(&self, expected_bytes: usize) -> Option<bool> {
         let pis = self.port_r32(PX_IS);
         if pis != 0 {
             self.port_w32(PX_IS, pis);
@@ -369,7 +369,13 @@ impl AhciPort {
         fence(Ordering::SeqCst);
         let tfd = self.port_r32(PX_TFD);
         let err = (pis & (1 << 30)) != 0 || (tfd & 0x01) != 0;
-        Some(!err)
+        // SAFETY: Slot 0 has completed. The command header contains the
+        // controller-written byte count for this non-NCQ DMA command.
+        let transferred = unsafe {
+            let hdr = (self.dma_va + OFF_CMD_LIST) as *const AhciCmdHeader;
+            read_volatile(core::ptr::addr_of!((*hdr).prdbc))
+        };
+        Some(!err && transferred as usize == expected_bytes)
     }
 
     /// Perform one synchronous interrupt-driven boot read (used strictly for GPT discovery).
@@ -385,7 +391,7 @@ impl AhciPort {
         }
         let deadline = sys::clock_ns().saturating_add(2_000_000_000);
         loop {
-            if let Some(ok) = self.check_completion() {
+            if let Some(ok) = self.check_completion(sectors * SECTOR_SIZE) {
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
                 if ok {
                     let n = (sectors * SECTOR_SIZE).min(dst.len());
@@ -444,7 +450,7 @@ fn start_next_request(
                     .is_ok()
             {
                 let n = req.bytes.min(MAX_TRANSFER_BYTES);
-                // SAFETY: `scratch_va` maps `client_shm` RO for `pages * 4096 >= n` bytes and `port.data_va()` is our 64 KiB DMA buffer.
+                // SAFETY: `scratch_va` maps `client_shm` RO for `pages * 4096 >= n` bytes and `port.data_va()` is our 256 KiB DMA buffer.
                 unsafe {
                     core::ptr::copy_nonoverlapping(scratch_va as *const u8, port.data_va(), n);
                 }
@@ -491,10 +497,6 @@ fn complete_active_req(
             stats.write_ops += 1;
             stats.sectors_written += req.sector_count as u64;
         } else {
-            stats.read_ops += 1;
-            stats.sectors_read += req.sector_count as u64;
-        }
-        if !req.is_write && req.client_shm != 0 {
             let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
             if sys::vm_map(
                 CAP_SELF_ASPACE,
@@ -506,11 +508,16 @@ fn complete_active_req(
             .is_ok()
             {
                 let n = req.bytes.min(MAX_TRANSFER_BYTES);
-                // SAFETY: `port.data_va()` (64 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are disjoint mapped buffers.
+                // SAFETY: `port.data_va()` (256 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are disjoint mapped buffers.
                 unsafe {
                     core::ptr::copy_nonoverlapping(port.data_va(), scratch_va as *mut u8, n);
                 }
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                stats.read_ops += 1;
+                stats.sectors_read += req.sector_count as u64;
+            } else {
+                finish_req_err(req, -EIO);
+                return;
             }
         }
         reply.words[0] = req.bytes as u64;
@@ -603,7 +610,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         // 1. AHCI MSI completion wakeup.
         if wait_items[0].triggered_badge != 0 {
             if let Some(port) = port_opt.as_ref() {
-                if let Some(ok) = port.check_completion() {
+                let expected = active.as_ref().map_or(0, |req| req.bytes);
+                if let Some(ok) = port.check_completion(expected) {
                     if let Some(req) = active.take() {
                         complete_active_req(port, req, ok, scratch_va, &mut stats);
                     }
@@ -629,14 +637,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let rel_lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).clamp(1, MAX_SECTORS_PER_REQ);
+                    let sector_count = (msg.words[1] as usize).min(MAX_SECTORS_PER_REQ);
                     let bytes = sector_count * SECTOR_SIZE;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                    if client_shm == 0 {
+                        let mut reply = IpcMsg::default();
+                        reply.words[0] = (-EIO as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                        continue;
+                    }
 
                     let (Some(port), Some(bounds)) = (port_opt.as_ref(), bounds_opt) else {
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                        let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-ENODEV as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
@@ -645,9 +657,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
                     // Strictly clamp and translate every LBA within `CorgOS-Scratch`.
                     let Some(phys_lba) = bounds.checked_phys_lba(rel_lba, sector_count as u64) else {
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                        let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-EIO as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
@@ -664,6 +674,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     });
                     start_next_request(port, &mut queue, &mut active, scratch_va);
                 } else {
+                    // The first BlkWriteBatch probe passes a frame even on backends
+                    // that only implement single-run I/O.
+                    for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                        let _ = sys::cap_delete(cap);
+                    }
                     let mut reply = IpcMsg::default();
                     reply.words[0] = (-ENOSYS as i64) as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);

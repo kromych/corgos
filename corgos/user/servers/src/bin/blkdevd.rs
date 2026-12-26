@@ -5,8 +5,8 @@
 //! saving each caller's one-shot reply capability, and waiting in
 //! `SYS_EVENT_WAIT([irq_notif, svc_ep])` for hardware completion interrupts or new IPCs.
 //!
-//! Limitations: uses a fixed 4-slot DMA pool (up to 4 concurrent in-flight requests,
-//! each capped at 128 sectors / 64 KiB per IPC call) and does not implement flush/barrier
+//! Limitations: uses a fixed 8-slot DMA pool (up to 8 concurrent in-flight requests,
+//! each capped at 512 sectors / 256 KiB per IPC call) and does not implement flush/barrier
 //! or discard commands. Runs in stub mode (returning `-ENODEV`) if no VirtIO-Blk device
 //! was discovered by `init`.
 
@@ -29,7 +29,6 @@ use libcorgo::{heap, sys, uprintln};
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
-const MAX_INFLIGHT: usize = 64;
 const SECTOR_SIZE: usize = 512;
 const MAX_SECTORS_PER_REQ: usize = 512; // 256 KiB (64 x 4 KiB blocks)
 const MAX_TRANSFER_BYTES: usize = MAX_SECTORS_PER_REQ * SECTOR_SIZE;
@@ -66,7 +65,7 @@ impl InflightReq {
     };
 }
 
-/// Pre-allocated per-slot DMA buffers (header + status page + 64 KiB contiguous data buffer).
+/// Pre-allocated per-slot DMA buffers (header + status page + 256 KiB contiguous data buffer).
 struct DmaSlotPool {
     slot_va: [u64; DMA_SLOTS],
     slot_pa: [u64; DMA_SLOTS],
@@ -139,33 +138,25 @@ struct BlkStats {
 
 fn drain_completions(
     vq: &mut VirtQueue,
-    inflight: &mut [InflightReq; MAX_INFLIGHT],
+    inflight: &mut [InflightReq],
     pool: &mut DmaSlotPool,
     scratch_va: u64,
     stats: &mut BlkStats,
 ) {
-    while let Some((head, _used_len)) = vq.pop_used() {
-        let idx = (head as usize) % MAX_INFLIGHT;
-        let req = inflight[idx];
-        inflight[idx] = InflightReq::EMPTY;
-        vq.free_chain(head);
-
-        if !req.active {
+    while let Some((head, used_len)) = vq.pop_used() {
+        let Some(entry) = inflight.get_mut(head as usize).filter(|e| e.active) else {
             continue;
-        }
+        };
+        let req = core::mem::replace(entry, InflightReq::EMPTY);
+        vq.free_chain(head);
         // SAFETY: `req.slot_idx < DMA_SLOTS` points into our mapped DMA pool; volatile read observes device status byte.
         let status = unsafe { read_volatile(pool.status_va(req.slot_idx)) };
         let mut reply = IpcMsg::default();
-        if status == 0 {
+        // The used length includes the status byte and only device-written data.
+        let expected_len = if req.is_write { 1 } else { req.bytes + 1 };
+        if status == 0 && used_len as usize == expected_len {
             let secs = (req.bytes / SECTOR_SIZE) as u64;
-            if req.is_write {
-                stats.write_ops += 1;
-                stats.sectors_written += secs;
-            } else {
-                stats.read_ops += 1;
-                stats.sectors_read += secs;
-            }
-            if !req.is_write && req.client_shm != 0 {
+            if !req.is_write {
                 let pages = req.bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
                 if sys::vm_map(
                     CAP_SELF_ASPACE,
@@ -177,7 +168,7 @@ fn drain_completions(
                 .is_ok()
                 {
                     let n = req.bytes.min(MAX_TRANSFER_BYTES);
-                    // SAFETY: `pool.data_va(slot_idx)` (64 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are distinct mapped buffers.
+                    // SAFETY: `pool.data_va(slot_idx)` (256 KiB DMA) and `scratch_va` (`pages * 4096 >= n`) are distinct mapped buffers.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             pool.data_va(req.slot_idx),
@@ -186,9 +177,17 @@ fn drain_completions(
                         );
                     }
                     let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                    stats.read_ops += 1;
+                    stats.sectors_read += secs;
+                    reply.words[0] = req.bytes as u64;
+                } else {
+                    reply.words[0] = (-EIO as i64) as u64;
                 }
+            } else {
+                stats.write_ops += 1;
+                stats.sectors_written += secs;
+                reply.words[0] = req.bytes as u64;
             }
-            reply.words[0] = req.bytes as u64;
         } else {
             reply.words[0] = (-EIO as i64) as u64;
         }
@@ -265,8 +264,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         uprintln!("[blkdevd] No VirtIO-Blk PCI device present; running in stub mode");
     }
 
-    let mut pool = DmaSlotPool::new();
-    let mut inflight = [InflightReq::EMPTY; MAX_INFLIGHT];
+    let mut device = vq_opt.map(|vq| {
+        let inflight = alloc::vec![InflightReq::EMPTY; vq.size as usize];
+        (vq, DmaSlotPool::new(), inflight)
+    });
     let mut stats = BlkStats {
         read_ops: 0,
         write_ops: 0,
@@ -298,14 +299,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 1. Hardware PCI IRQ wakeup: clear legacy INTx ISR only when MSI-X is inactive, drain used ring, ACK IRQ, and re-drain.
         if wait_items[0].triggered_badge != 0 {
-            if let Some(vq) = vq_opt.as_mut() {
+            if let Some((vq, pool, inflight)) = device.as_mut() {
                 if cfg.use_msix == 0 {
                     // SAFETY: `isr_va` lies inside the mapped VirtIO-Blk MMIO BAR (`cfg.hw_present != 0`).
                     let _isr = unsafe { virtio::mmio_r8(isr_va, 0) };
                 }
-                drain_completions(vq, &mut inflight, &mut pool, scratch_va, &mut stats);
+                drain_completions(vq, inflight, pool, scratch_va, &mut stats);
                 let _ = sys::irq_ack(SLOT_HW_IRQ);
-                drain_completions(vq, &mut inflight, &mut pool, scratch_va, &mut stats);
+                drain_completions(vq, inflight, pool, scratch_va, &mut stats);
             }
         }
 
@@ -326,14 +327,23 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).clamp(1, MAX_SECTORS_PER_REQ);
+                    let sector_count = (msg.words[1] as usize).min(MAX_SECTORS_PER_REQ);
                     let bytes = sector_count * SECTOR_SIZE;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                    if client_shm == 0 || sector_count == 0 {
+                        if client_shm != 0 {
+                            let _ = sys::cap_delete(client_shm);
+                        }
+                        let mut reply = IpcMsg::default();
+                        reply.words[0] = (-EIO as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &reply);
+                        continue;
+                    }
 
                     if ramdisk_va != 0 {
                         let byte_off = (lba as usize).saturating_mul(SECTOR_SIZE);
                         let mut reply = IpcMsg::default();
-                        if byte_off.saturating_add(bytes) <= ramdisk_bytes && client_shm != 0 {
+                        if byte_off.saturating_add(bytes) <= ramdisk_bytes {
                             let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
                             let perms = if is_write {
                                 VmPerms::READ
@@ -373,17 +383,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         } else {
                             reply.words[0] = (-EIO as i64) as u64;
                         }
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                        let _ = sys::cap_delete(client_shm);
                         let _ = sys::ipc_reply(reply_cap, &reply);
                         continue;
                     }
 
-                    let Some(vq) = vq_opt.as_mut() else {
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                    let Some((vq, pool, inflight)) = device.as_mut() else {
+                        let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-ENODEV as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
@@ -391,21 +397,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     };
 
                     let Some(slot_idx) = pool.alloc() else {
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                        let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-EIO as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
                         continue;
                     };
 
-                    if is_write && client_shm != 0 {
+                    if is_write {
                         let pages = bytes.div_ceil(4096).clamp(1, MAX_TRANSFER_PAGES) as u64;
                         if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, pages)
                             .is_ok()
                         {
-                            // SAFETY: `scratch_va` maps `client_shm` readable for `pages * 4096 >= bytes` and `pool.data_va(slot_idx)` is a distinct 64 KiB DMA buffer.
+                            // SAFETY: `scratch_va` maps `client_shm` readable for `pages * 4096 >= bytes` and `pool.data_va(slot_idx)` is a distinct 256 KiB DMA buffer.
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
                                     scratch_va as *const u8,
@@ -414,6 +418,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 );
                             }
                             let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
+                        } else {
+                            pool.free(slot_idx);
+                            let _ = sys::cap_delete(client_shm);
+                            let mut reply = IpcMsg::default();
+                            reply.words[0] = (-EIO as i64) as u64;
+                            let _ = sys::ipc_reply(reply_cap, &reply);
+                            continue;
                         }
                     }
 
@@ -436,7 +447,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         (pool.status_pa(slot_idx), 1, true),
                     ];
                     if let Some(head) = vq.submit_chain(&chain) {
-                        inflight[(head as usize) % MAX_INFLIGHT] = InflightReq {
+                        inflight[head as usize] = InflightReq {
                             active: true,
                             is_write,
                             bytes,
@@ -446,14 +457,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         };
                     } else {
                         pool.free(slot_idx);
-                        if client_shm != 0 {
-                            let _ = sys::cap_delete(client_shm);
-                        }
+                        let _ = sys::cap_delete(client_shm);
                         let mut reply = IpcMsg::default();
                         reply.words[0] = (-EIO as i64) as u64;
                         let _ = sys::ipc_reply(reply_cap, &reply);
                     }
                 } else {
+                    // The first BlkWriteBatch probe passes a frame even on backends
+                    // that only implement single-run I/O.
+                    for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                        let _ = sys::cap_delete(cap);
+                    }
                     let mut reply = IpcMsg::default();
                     reply.words[0] = (-ENOSYS as i64) as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);

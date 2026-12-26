@@ -145,6 +145,9 @@ struct MockScsiDevice {
     pending_csw: Option<Csw>,
     pending_write: Option<(usize, usize, u32)>, // (lba, count, tag)
     synced: bool,
+    short_read: bool,
+    residue: u32,
+    fail_sync: bool,
 }
 
 impl MockScsiDevice {
@@ -156,6 +159,9 @@ impl MockScsiDevice {
             pending_csw: None,
             pending_write: None,
             synced: false,
+            short_read: false,
+            residue: 0,
+            fail_sync: false,
         }
     }
 }
@@ -169,7 +175,7 @@ impl UsbBulkTransport for MockScsiDevice {
             }
             self.pending_csw = Some(Csw {
                 tag,
-                data_residue: 0,
+                data_residue: self.residue,
                 status: CSW_STATUS_PASSED,
             });
             return Ok(data.len());
@@ -236,9 +242,12 @@ impl UsbBulkTransport for MockScsiDevice {
                 for i in 0..count {
                     self.pending_in.extend_from_slice(&self.sectors[lba + i]);
                 }
+                if self.short_read {
+                    self.pending_in.pop();
+                }
                 self.pending_csw = Some(Csw {
                     tag: cbw.tag,
-                    data_residue: 0,
+                    data_residue: self.residue,
                     status: CSW_STATUS_PASSED,
                 });
             }
@@ -252,7 +261,7 @@ impl UsbBulkTransport for MockScsiDevice {
                 self.pending_csw = Some(Csw {
                     tag: cbw.tag,
                     data_residue: 0,
-                    status: CSW_STATUS_PASSED,
+                    status: if self.fail_sync { CSW_STATUS_FAILED } else { CSW_STATUS_PASSED },
                 });
             }
             other => panic!("unexpected SCSI opcode {other:#x}"),
@@ -275,6 +284,25 @@ impl UsbBulkTransport for MockScsiDevice {
         }
         Err(-5)
     }
+}
+
+#[test]
+fn scsi_rejects_incomplete_data_and_failed_cache_flush() {
+    let mut disk = UsbScsiDisk::new(MockScsiDevice::new(8));
+    disk.init().unwrap();
+    let mut block = [0; 512];
+    disk.transport_mut().short_read = true;
+    assert_eq!(disk.read_sectors(0, 1, &mut block), Err(-5));
+    disk.transport_mut().short_read = false;
+    disk.transport_mut().residue = 1;
+    assert_eq!(disk.read_sectors(0, 1, &mut block), Err(-5));
+    assert_eq!(disk.write_sectors(0, 1, &block), Err(-5));
+    disk.transport_mut().residue = 0;
+    assert_eq!(disk.read_sectors(0, 1, &mut block), Ok(512));
+    disk.transport_mut().fail_sync = true;
+    assert_eq!(disk.sync_cache(), Err(-5));
+    disk.transport_mut().fail_sync = false;
+    disk.sync_cache().unwrap();
 }
 
 #[test]

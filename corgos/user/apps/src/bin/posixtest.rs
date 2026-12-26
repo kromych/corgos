@@ -183,7 +183,50 @@ fn test_periodic_perf_reads() {
     );
 }
 
+fn test_tmpfs_tree_and_open_files() {
+    let dir = "/tmp/posixtest-tree";
+    let moved = "/tmp/posixtest-moved";
+    let file = "/tmp/posixtest-tree/file";
+    let new_file = "/tmp/posixtest-moved/file";
+    assert_eq!(posix::mkdir(dir, 0o700), 0);
+    assert_eq!(posix::chmod(dir, 0o750), 0);
+    assert_eq!(posix::stat(dir).unwrap().st_mode & S_IFMT, S_IFDIR);
+    let fd = posix::open(file, O_CREAT | O_RDWR, 0o600);
+    assert!(fd >= 0);
+    assert_eq!(posix::write(fd, b"abc"), 3);
+    assert_eq!(posix::rmdir(file), -ENOTDIR);
+    assert_eq!(posix::unlink(dir), -EISDIR);
+    assert_eq!(posix::rmdir(dir), -ENOTEMPTY);
+    assert_eq!(posix::rename(dir, "/tmp/posixtest-tree/sub"), -EINVAL);
+    assert_eq!(posix::rename(dir, moved), 0);
+    assert!(posix::stat(file).is_err());
+    assert_eq!(posix::rename(new_file, new_file), 0);
+    assert_eq!(posix::write(fd, b"d"), 1);
+    assert_eq!(posix::read_file_bytes(new_file).unwrap(), b"abcd");
+    assert_eq!(posix::mkdir(dir, 0o700), 0);
+    assert_eq!(posix::rename(dir, moved), -ENOTEMPTY);
+    assert_eq!(posix::rename(dir, new_file), -ENOTDIR);
+    assert_eq!(posix::write(fd, b"e"), 1);
+    let reader = posix::open(new_file, O_RDONLY, 0);
+    assert!(reader >= 0);
+    assert_eq!(posix::unlink(new_file), 0);
+    assert_eq!(posix::write(fd, b"f"), 1);
+    let mut buf = [0u8; 8];
+    assert_eq!(posix::read(reader, &mut buf), 6);
+    assert_eq!(&buf[..6], b"abcdef");
+    assert_eq!(posix::lseek(reader, 10, SEEK_SET), 10);
+    assert_eq!(posix::read(reader, &mut buf), 0);
+    assert_eq!(posix::close(reader), 0);
+    assert_eq!(posix::close(fd), 0);
+    assert_eq!(posix::rmdir(dir), 0);
+    assert_eq!(posix::rmdir(moved), 0);
+
+    let sample = posix::read_file_to_string("/proc/battery").expect("battery status");
+    assert!(sample == "present: 0\n" || sample.starts_with("present: 1\nac_online: "));
+}
+
 fn test_ext2_storage_driver() {
+    test_tmpfs_tree_and_open_files();
     let _ = posix::unlink("/testdir/file.txt");
     let _ = posix::rmdir("/testdir");
     assert_eq!(posix::mkdir("/testdir", 0o755), 0, "mkdir /testdir failed");
@@ -192,6 +235,7 @@ fn test_ext2_storage_driver() {
     assert!(fd >= 0, "open create failed: {fd}");
     let payload = b"CorgOS VirtIO-Blk + ext2 persistence OK";
     assert_eq!(posix::write(fd, payload) as usize, payload.len());
+    assert_eq!(posix::fsync(fd), 0);
     assert_eq!(posix::lseek(fd, 0, SEEK_SET), 0);
 
     let mut rb = [0u8; 128];
@@ -200,6 +244,7 @@ fn test_ext2_storage_driver() {
     assert_eq!(&rb[..payload.len()], payload);
     assert_eq!(posix::close(fd), 0);
 
+    assert_eq!(posix::fsync(fd), -EBADF);
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
@@ -211,7 +256,48 @@ fn test_ext2_storage_driver() {
     pprintln!("[TEST 3/8 PASS] Persistent ext2/3/4 storage over VirtIO-Blk (mkdir/open/write/lseek/read/stat/getdents/unlink)");
 }
 
+fn test_fd_failure_cleanup() {
+    let (r, w) = posix::pipe().expect("pipe");
+    assert_eq!(posix::fsync(-1), -EBADF);
+    assert_eq!(posix::fsync(w), -EINVAL);
+    assert_eq!(posix::dup2(w, w), w);
+    assert_eq!(posix::dup2(w, -1), -EBADF);
+
+    let path = "/tmp/posixtest-fd";
+    let file = posix::open(path, O_CREAT | O_RDWR | O_TRUNC, 0o600);
+    assert!(file >= 0);
+    assert_eq!(posix::write(file, b"keep"), 4);
+    let mut copies = alloc::vec::Vec::new();
+    loop {
+        let fd = posix::dup(file);
+        if fd < 0 {
+            assert_eq!(fd, -EMFILE);
+            break;
+        }
+        copies.push(fd);
+    }
+    assert_eq!(posix::dup(w), -EMFILE);
+    assert_eq!(posix::pipe(), Err(-EMFILE));
+    assert_eq!(posix::open(path, O_WRONLY | O_TRUNC, 0), -EMFILE);
+    assert_eq!(posix::close(w), 0);
+    // With one open slot, a failed pipe must not install its read end.
+    assert_eq!(posix::pipe(), Err(-EMFILE));
+    assert_eq!(posix::dup(file), w);
+    assert_eq!(posix::close(w), 0);
+    let mut poll = [PollFd { fd: r, events: POLLIN, revents: 0 }];
+    assert_eq!(posix::poll(&mut poll), 1);
+    assert_ne!(poll[0].revents & POLLHUP, 0);
+    assert_eq!(posix::close(r), 0);
+    for fd in copies {
+        assert_eq!(posix::close(fd), 0);
+    }
+    assert_eq!(posix::close(file), 0);
+    assert_eq!(posix::read_file_bytes(path).unwrap(), b"keep");
+    assert_eq!(posix::unlink(path), 0);
+}
+
 fn test_fork_pipe_poll_exec_waitpid() {
+    test_fd_failure_cleanup();
     let (rfd, wfd) = posix::pipe().expect("pipe()");
     let pid = posix::fork();
     assert!(pid >= 0, "fork() failed: {pid}");

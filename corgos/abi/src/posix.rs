@@ -390,6 +390,8 @@ pub enum PosixOp {
     PtyCtl = 66,
     UserLimits = 67,
     SystemShutdown = 68,
+    /// POSIX fd in words[0]. vfsd accepts a path and its Open identity in words[3].
+    Fsync = 69,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -398,6 +400,10 @@ pub enum PosixOp {
     BlkFlush = 83,
     BlkProcInfo = 84,
     BlkWriteBatch = 85,
+    /// vfsd returns the primary root boot LBA or -ENODEV, plus a persistent-root flag.
+    RootBootBlock = 86,
+    /// Acknowledge the archived boot-block record by sequence and CRC through vfsd's cache.
+    ConsumeRootCrash = 87,
     NetInfo = 90,
     NetPing = 91,
     DnsResolve = 92,

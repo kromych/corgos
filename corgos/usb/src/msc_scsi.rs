@@ -357,49 +357,56 @@ pub trait UsbBulkTransport {
     /// Perform USB Mass Storage Bulk-Only Reset (`bmRequestType=0x21, bRequest=0xFF`)
     /// followed by clearing `ENDPOINT_HALT` on both Bulk IN and Bulk OUT pipes.
     fn bot_reset(&mut self) -> Result<(), i32> {
-        let _ = self.clear_halt(true);
-        let _ = self.clear_halt(false);
-        Ok(())
+        self.clear_halt(true)?;
+        self.clear_halt(false)
     }
     /// Sleep `ms` milliseconds while allowing the host controller to drain IRQs (no busy-wait).
     fn delay_ms(&mut self, _ms: u64) {}
 
-    /// Execute a complete BOT transaction (`CBW` -> optional `Data` -> `CSW`).
-    /// Host controllers with multi-TD rings may override this to pipeline CBW/Data/CSW
-    /// doorbells and reduce per-command interrupt latency.
+    /// A controller may submit both OUT transfers to the same pipe with one doorbell.
+    fn write_cbw_and_data(&mut self, cbw: &[u8; CBW_LEN], src: &[u8]) -> Result<usize, i32> {
+        if self.bulk_out(cbw)? != CBW_LEN {
+            return Err(-5);
+        }
+        self.bulk_out(src)
+    }
+
+    /// Complete the CBW before arming Data IN, and complete the data phase before
+    /// arming the CSW. Independent IN and OUT endpoints need not run in enqueue order.
     fn execute_bot_xfer(
         &mut self,
         cbw: &[u8; CBW_LEN],
         dir_in: bool,
-        mut data_in: Option<&mut [u8]>,
+        data_in: Option<&mut [u8]>,
         data_out: Option<&[u8]>,
         csw_out: &mut [u8; CSW_LEN],
     ) -> Result<usize, i32> {
-        self.bulk_out(cbw)?;
-        let data_len = if dir_in {
-            data_in.as_ref().map_or(0, |d| d.len())
+        let (expected, transferred) = if let Some(src) = data_out.filter(|d| !dir_in && !d.is_empty()) {
+            (src.len(), self.write_cbw_and_data(cbw, src))
         } else {
-            data_out.map_or(0, |d| d.len())
+            if self.bulk_out(cbw)? != CBW_LEN {
+                return Err(-5);
+            }
+            match data_in.filter(|d| dir_in && !d.is_empty()) {
+                Some(dst) => (dst.len(), self.bulk_in(dst)),
+                None => (0, Ok(0)),
+            }
         };
-        if data_len > 0 {
-            let xfer_res = if dir_in {
-                let dst = data_in.take().ok_or(-22)?;
-                self.bulk_in(dst)
-            } else {
-                let src = data_out.ok_or(-22)?;
-                self.bulk_out(src)
-            };
-            if xfer_res.is_err() {
-                let _ = self.clear_halt(dir_in);
-            }
+        if transferred.is_err() {
+            self.clear_halt(dir_in)?;
         }
-        match self.bulk_in(csw_out) {
-            Ok(n) => Ok(n),
+        // Drain the CSW even on short transfers before sending another CBW.
+        let status_len = match self.bulk_in(csw_out) {
+            Ok(n) => n,
             Err(_) => {
-                let _ = self.clear_halt(true);
-                self.bulk_in(csw_out)
+                self.clear_halt(true)?;
+                self.bulk_in(csw_out)?
             }
+        };
+        if transferred? != expected {
+            return Err(-5);
         }
+        Ok(status_len)
     }
 }
 
@@ -508,7 +515,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
                 }
                 Err(e) => {
                     last_err = e;
-                    let _ = self.transport.bot_reset();
+                    self.transport.bot_reset()?;
                     self.transport.delay_ms(100 * (attempt + 1) as u64);
                 }
             }
@@ -542,7 +549,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
                 }
                 Err(_) => {
                     no_media_streak = 0;
-                    let _ = self.transport.bot_reset();
+                    self.transport.bot_reset()?;
                     self.transport.delay_ms(100);
                 }
             }
@@ -571,7 +578,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
                     self.transport.delay_ms(100);
                 }
                 Err(_) => {
-                    let _ = self.transport.bot_reset();
+                    self.transport.bot_reset()?;
                     self.transport.delay_ms(100);
                 }
             }
@@ -594,7 +601,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
                         self.transport.delay_ms(100);
                     }
                     Err(_) => {
-                        let _ = self.transport.bot_reset();
+                        self.transport.bot_reset()?;
                         self.transport.delay_ms(100);
                     }
                 }
@@ -624,7 +631,10 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             let _ = self.request_sense();
             return Err(-5);
         }
-        Ok(expected.saturating_sub(csw.data_residue as usize))
+        if csw.data_residue != 0 {
+            return Err(-5);
+        }
+        Ok(expected)
     }
 
     pub fn write_sectors(&mut self, lba: u64, count: u16, src: &[u8]) -> Result<usize, i32> {
@@ -645,7 +655,10 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             let _ = self.request_sense();
             return Err(-5);
         }
-        Ok(expected.saturating_sub(csw.data_residue as usize))
+        if csw.data_residue != 0 {
+            return Err(-5);
+        }
+        Ok(expected)
     }
 
     pub fn sync_cache(&mut self) -> Result<(), i32> {
@@ -653,6 +666,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         let csw = self.execute_bot(cb, cb_len, false, None, None)?;
         if csw.status != CSW_STATUS_PASSED {
             let _ = self.request_sense();
+            return Err(-5);
         }
         Ok(())
     }

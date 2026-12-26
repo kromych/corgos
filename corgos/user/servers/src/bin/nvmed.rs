@@ -750,9 +750,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
             let is_write = op == PosixOp::BlkWrite as u64;
             let rel_lba = msg.words[0];
-            let sec_cnt = (msg.words[1] as usize).clamp(1, MAX_TRANSFER_BYTES / 512);
-            let bytes = sec_cnt * 512;
-            let abs_lba_opt = if let Some(bounds) = bounds_opt {
+            let sec_cnt = (msg.words[1] as usize).min(MAX_TRANSFER_BYTES / lba_bytes as usize);
+            let bytes = sec_cnt * lba_bytes as usize;
+            let abs_lba_opt = if sec_cnt == 0 {
+                None
+            } else if let Some(bounds) = bounds_opt {
                 bounds.confine(rel_lba, sec_cnt as u64)
             } else if !is_write {
                 rel_lba
@@ -818,10 +820,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 };
             }
         } else if op == PosixOp::BlkWriteBatch as u64 {
-            let run_cnt = (msg.words[0] as usize).min(MAX_BATCH_RUNS);
-            let data_bytes = (msg.words[1] as usize).min(MAX_TRANSFER_BYTES);
+            let run_cnt = msg.words[0] as usize;
+            let data_bytes = msg.words[1] as usize;
             if let (Some(ctrl), Some(bounds)) = (ctrl_opt.as_mut(), bounds_opt) {
-                if client_shm != 0 && run_cnt > 0 && data_bytes > 0 {
+                if client_shm != 0 && (1..=MAX_BATCH_RUNS).contains(&run_cnt) && (1..=MAX_TRANSFER_BYTES).contains(&data_bytes) {
                     let pages = (1 + data_bytes.div_ceil(4096)).min(SCRATCH_SHM_PAGES) as u64;
                     if sys::vm_map(CAP_SELF_ASPACE, client_shm, scratch_va, VmPerms::READ, pages)
                         .is_ok()
@@ -838,7 +840,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             };
                             let sc = r.sector_count as usize;
                             let bo = r.byte_offset as usize;
-                            let rbytes = sc.saturating_mul(512);
+                            let rbytes = sc.saturating_mul(lba_bytes as usize);
                             if sc == 0
                                 || sc > (u16::MAX as usize)
                                 || bo.saturating_add(rbytes) > data_bytes

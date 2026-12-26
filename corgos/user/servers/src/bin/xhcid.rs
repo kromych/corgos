@@ -25,14 +25,14 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_DELETE};
+use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::InputShmRing;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::{
-    emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, TbtHotplugCfg,
+    read_boot_config, signal_daemon_ready, TbtHotplugCfg, CON_INPUT_KEYS, CON_INPUT_REBOOT,
     SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_REG, SLOT_HW_REG1,
     SLOT_HW_REG2, SLOT_HW_REG3, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_NIC0_RX_NOTIF,
     SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_NIC1_RX_NOTIF, SLOT_NIC1_SHM, SLOT_NIC1_TX_NOTIF,
@@ -163,6 +163,9 @@ struct UsbNicRuntime {
 }
 
 struct UsbMscRuntime {
+    // BlkInfo looks up the public /dev/usbN slot. Every I/O instead presents this
+    // attachment ID, so cached writes cannot follow the slot to a replacement disk.
+    media_id: u64,
     host_idx: usize,
     slot_id: u8,
     iface_num: u8,
@@ -229,14 +232,13 @@ struct XhciHost {
     use_msi: bool,
     ctrl_buf: DmaSlice,
     msc_buf: DmaSlice,
-    cbw_csw_buf: DmaSlice,
+    cbw_buf: DmaSlice,
     hub_intr_dma: DmaSlice,
     hub_buf_mask: u32,
     hid_intr_dma: DmaSlice,
     hid_buf_mask: u32,
     input_ring: Option<InputShmRing>,
     has_con_input: bool,
-    has_vfs: bool,
     pending: VecDeque<XhciEvent>,
     nics: Vec<UsbNicRuntime>,
     root_port_done: [bool; 32],
@@ -729,6 +731,16 @@ impl XhciHost {
         }
     }
 
+    // A disconnect/reconnect during an outstanding command invalidates the slot,
+    // even if the controller is already reporting a device on the same port.
+    fn check_slot_port(&self, slot_id: u8) -> Result<(), i32> {
+        let slot = self.hc.slots.get(slot_id as usize).ok_or(-ENODEV)?;
+        if !slot.active || self.hc.read_portsc(slot.port_id) & (PORTSC_CCS | PORTSC_CSC) != PORTSC_CCS {
+            return Err(-ENODEV);
+        }
+        Ok(())
+    }
+
     /// Block in `SYS_EVENT_WAIT` until a Transfer Event on `(slot_id, dci)` arrives.
     fn wait_xfer(
         &mut self,
@@ -736,18 +748,6 @@ impl XhciHost {
         target_dci: u8,
         timeout_ms: u64,
     ) -> Result<(u8, u32), i32> {
-        let (_, cc, residual) = self.wait_xfer_ex(target_slot, target_dci, timeout_ms)?;
-        Ok((cc, residual))
-    }
-
-    /// Block in `SYS_EVENT_WAIT` until a Transfer Event for `(target_slot, target_dci)` arrives,
-    /// returning `(trb_pa, completion_code, residual_length)`.
-    fn wait_xfer_ex(
-        &mut self,
-        target_slot: u8,
-        target_dci: u8,
-        timeout_ms: u64,
-    ) -> Result<(u64, u8, u32), i32> {
         let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
         loop {
             self.drain_irq();
@@ -762,17 +762,17 @@ impl XhciHost {
             }
             if let Some(i) = idx_found {
                 if let Some(XhciEvent::Transfer {
-                    trb_pa,
                     cc,
                     residual,
                     ..
                 }) = self.pending.remove(i)
                 {
                     self.service_nic_events();
-                    return Ok((trb_pa, cc, residual));
+                    return Ok((cc, residual));
                 }
             }
             self.service_nic_events();
+            self.check_slot_port(target_slot)?;
             let now = sys::clock_ns();
             if now >= deadline {
                 return Err(-110);
@@ -826,6 +826,7 @@ impl XhciHost {
             if let Some(res) = matched {
                 return Ok(res);
             }
+            self.check_slot_port(target_slot)?;
             let now = sys::clock_ns();
             if now >= deadline {
                 return Err(-110);
@@ -1028,16 +1029,9 @@ impl XhciHost {
 
     /// Consume any queued `PortChange` events and return `true` if any were seen.
     fn take_port_changes(&mut self) -> bool {
-        let mut saw_change = false;
-        let mut keep = VecDeque::new();
-        while let Some(ev) = self.pending.pop_front() {
-            match ev {
-                XhciEvent::PortChange { .. } => saw_change = true,
-                other => keep.push_back(other),
-            }
-        }
-        self.pending = keep;
-        saw_change
+        let before = self.pending.len();
+        self.pending.retain(|ev| !matches!(ev, XhciEvent::PortChange { .. }));
+        self.pending.len() != before
     }
 
     /// Arm one Interrupt IN status-change transfer on `active_hubs[hub_idx]` so downstream
@@ -1157,7 +1151,7 @@ impl XhciHost {
         let mut stalled: Vec<(u8, u8)> = Vec::new();
         let mut events: Vec<InputEvent> = Vec::new();
         let mut pushed_gfx = false;
-        let mut pushed_con = false;
+        let mut console_badge = 0;
         let gfx_active = self.input_ring.is_some_and(|r| r.is_gfx_active());
 
         while let Some(ev) = self.pending.pop_front() {
@@ -1209,31 +1203,17 @@ impl XhciHost {
                                 }
                             }
                             for &ie in &events {
-                                if ie.kind == INPUT_KEY
-                                    && ie.is_pressed()
-                                    && ie.code == KEY_DELETE
-                                    && ie.ctrl()
-                                    && ie.alt()
-                                {
-                                    emergency_sync_and_reboot(self.has_vfs);
+                                if self.has_con_input && ie.is_ctrl_alt_delete() {
+                                    console_badge |= CON_INPUT_REBOOT;
+                                    continue;
                                 }
-                            }
-                            if let Some(ring) = self.input_ring {
+                                let Some(ring) = self.input_ring else { continue };
                                 if gfx_active {
-                                    for &ie in &events {
-                                        if ring.push(ie) {
-                                            pushed_gfx = true;
-                                        }
-                                    }
-                                } else if self.has_con_input {
-                                    for &ie in &events {
-                                        if ie.kind == INPUT_KEY
-                                            && ie.is_pressed()
-                                            && ring.push_console(ie)
-                                        {
-                                            pushed_con = true;
-                                        }
-                                    }
+                                    pushed_gfx |= ring.push(ie);
+                                } else if self.has_con_input && ie.kind == INPUT_KEY
+                                    && ie.is_pressed() && ring.push_console(ie)
+                                {
+                                    console_badge |= CON_INPUT_KEYS;
                                 }
                             }
                         }
@@ -1273,8 +1253,8 @@ impl XhciHost {
         if pushed_gfx {
             let _ = sys::notify_signal(SLOT_INPUT_NOTIF, 1);
         }
-        if pushed_con {
-            let _ = sys::notify_signal(SLOT_CON_INPUT_NOTIF, 1);
+        if console_badge != 0 {
+            let _ = sys::notify_signal(SLOT_CON_INPUT_NOTIF, console_badge);
         }
     }
 
@@ -1436,6 +1416,7 @@ struct XhciMscTransport<'a> {
 
 impl UsbBulkTransport for XhciMscTransport<'_> {
     fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32> {
+        self.host.check_slot_port(self.slot_id)?;
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(MAX_BLK_BYTES);
@@ -1467,6 +1448,7 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
     }
 
     fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32> {
+        self.host.check_slot_port(self.slot_id)?;
         let mut off = 0usize;
         while off < dst.len() {
             let chunk = (dst.len() - off).min(MAX_BLK_BYTES);
@@ -1501,6 +1483,7 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
     }
 
     fn clear_halt(&mut self, is_in: bool) -> Result<(), i32> {
+        self.host.check_slot_port(self.slot_id)?;
         let (dci, addr) = if is_in {
             (self.ep_in_dci, self.ep_in_addr)
         } else {
@@ -1512,219 +1495,50 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
             let _ = self.host.wait_cmd(d_pa, 500);
         }
         let mut empty = [];
-        let _ = self.host.control_xfer(
+        self.host.control_xfer(
             self.slot_id,
             UsbSetupPacket::clear_endpoint_halt(addr),
             &mut empty,
-        );
+        )?;
         Ok(())
     }
 
     fn bot_reset(&mut self) -> Result<(), i32> {
+        self.host.check_slot_port(self.slot_id)?;
         let mut empty = [];
-        let _ = self.host.control_xfer(
+        self.host.control_xfer(
             self.slot_id,
             UsbSetupPacket::msc_bulk_only_reset(self.iface_num),
             &mut empty,
-        );
+        )?;
         self.host.sleep_and_drain(25);
-        let _ = self.clear_halt(true);
-        let _ = self.clear_halt(false);
-        Ok(())
+        self.clear_halt(true)?;
+        self.clear_halt(false)
     }
 
     fn delay_ms(&mut self, ms: u64) {
         self.host.sleep_and_drain(ms);
     }
 
-    fn execute_bot_xfer(
-        &mut self,
-        cbw: &[u8; 31],
-        dir_in: bool,
-        mut data_in: Option<&mut [u8]>,
-        data_out: Option<&[u8]>,
-        csw_out: &mut [u8; 13],
-    ) -> Result<usize, i32> {
-        let data_len = if dir_in {
-            data_in.as_ref().map_or(0, |d| d.len())
-        } else {
-            data_out.map_or(0, |d| d.len())
-        };
-        // Pipelined fast path for sector-sized SCSI READ/WRITE transfers (`512..=MAX_BLK_BYTES`).
-        // Sub-sector control commands (`INQUIRY`, `REQUEST SENSE`, `READ CAPACITY`) use the
-        // strictly sequential CBW -> Data -> CSW path below to avoid full-duplex SuperSpeed+
-        // CBW/IN races on USB-to-NVMe bridges (such as Realtek RTL9210).
-        if (512..=MAX_BLK_BYTES).contains(&data_len) {
-            let cbw_va = self.host.cbw_csw_buf.va as *mut u8;
-            let cbw_pa = self.host.cbw_csw_buf.pa;
-            let csw_va = (self.host.cbw_csw_buf.va + 64) as *const u8;
-            let csw_pa = self.host.cbw_csw_buf.pa + 64;
-            // SAFETY: `cbw_csw_buf` is a dedicated 4 KiB DMA page owned exclusively by `self.host`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(cbw.as_ptr(), cbw_va, 31);
-            }
-
-            if !dir_in {
-                let src = data_out.ok_or(-EINVAL)?;
-                // SAFETY: `msc_buf` maps `MAX_BLK_BYTES >= src.len()` contiguous DMA bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        self.host.msc_buf.va as *mut u8,
-                        src.len(),
-                    );
-                }
-                // Pipeline CBW (no IOC) + Data OUT (IOC) on `ep_out` behind one doorbell;
-                // wait for `ep_out` before arming `CSW IN` on `ep_in` to preserve the USB BOT
-                // cross-endpoint phase barrier.
-                self.host
-                    .hc
-                    .enqueue_bulk_opts(self.slot_id, self.ep_out_dci, cbw_pa, 31, false, false)?;
-                self.host.hc.enqueue_bulk_opts(
-                    self.slot_id,
-                    self.ep_out_dci,
-                    self.host.msc_buf.pa,
-                    src.len(),
-                    false,
-                    true,
-                )?;
-                self.host.hc.ring_doorbell(self.slot_id, self.ep_out_dci as u32);
-                match self.host.wait_xfer(self.slot_id, self.ep_out_dci, 3000) {
-                    Ok((cc, _)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {}
-                    _ => {
-                        let _ = self.clear_halt(false);
-                    }
-                }
-                self.host
-                    .hc
-                    .enqueue_bulk_opts(self.slot_id, self.ep_in_dci, csw_pa, 13, true, true)?;
-                self.host.hc.ring_doorbell(self.slot_id, self.ep_in_dci as u32);
-                match self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000) {
-                    Ok((cc, residual)) if cc == CC_SUCCESS || cc == CC_SHORT_PACKET => {
-                        let got = 13usize.saturating_sub(residual as usize);
-                        if got > 0 {
-                            // SAFETY: `csw_va` holds `got <= 13` DMA bytes written by the xHC.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(csw_va, csw_out.as_mut_ptr(), got);
-                            }
-                        }
-                        return Ok(got);
-                    }
-                    _ => {
-                        let _ = self.clear_halt(true);
-                        return self.bulk_in(csw_out);
-                    }
-                }
-            } else {
-                let dst = data_in.take().ok_or(-EINVAL)?;
-                // Pipeline CBW OUT (no IOC) on `ep_out` and Data IN (no IOC, ISP=1) + CSW IN
-                // (IOC=1, ISP=1) back-to-back on `ep_in` behind a single doorbell and single IRQ.
-                self.host
-                    .hc
-                    .enqueue_bulk_opts(self.slot_id, self.ep_out_dci, cbw_pa, 31, false, false)?;
-                self.host.hc.ring_doorbell(self.slot_id, self.ep_out_dci as u32);
-                self.host.hc.enqueue_bulk_opts(
-                    self.slot_id,
-                    self.ep_in_dci,
-                    self.host.msc_buf.pa,
-                    dst.len(),
-                    true,
-                    false,
-                )?;
-                let csw_trb_pa = self
-                    .host
-                    .hc
-                    .enqueue_bulk_opts(self.slot_id, self.ep_in_dci, csw_pa, 13, true, true)?;
-                self.host.hc.ring_doorbell(self.slot_id, self.ep_in_dci as u32);
-
-                match self.host.wait_xfer_ex(self.slot_id, self.ep_in_dci, 3000) {
-                    Ok((trb_pa, cc, residual))
-                        if trb_pa == csw_trb_pa
-                            && (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) =>
-                    {
-                        // Full Data IN TD completed silently and CSW IN completed back-to-back.
-                        // SAFETY: `msc_buf.va` holds `dst.len() <= MAX_BLK_BYTES` DMA bytes.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                self.host.msc_buf.va as *const u8,
-                                dst.as_mut_ptr(),
-                                dst.len(),
-                            );
-                        }
-                        let got = 13usize.saturating_sub(residual as usize);
-                        if got > 0 {
-                            // SAFETY: `csw_va` holds `got <= 13` DMA bytes written by the xHC.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(csw_va, csw_out.as_mut_ptr(), got);
-                            }
-                        }
-                        return Ok(got);
-                    }
-                    Ok((_data_trb, CC_SHORT_PACKET, residual)) => {
-                        let got_data = dst.len().saturating_sub(residual as usize);
-                        if got_data > 0 {
-                            // SAFETY: `msc_buf.va` holds `got_data <= dst.len()` DMA bytes.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    self.host.msc_buf.va as *const u8,
-                                    dst.as_mut_ptr(),
-                                    got_data,
-                                );
-                            }
-                        }
-                        // Per xHCI §4.10.1.1, Short Packet advances the ring to the queued CSW TD.
-                        match self.host.wait_xfer_ex(self.slot_id, self.ep_in_dci, 3000) {
-                            Ok((trb_pa, cc, csw_res))
-                                if trb_pa == csw_trb_pa
-                                    && (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) =>
-                            {
-                                let got = 13usize.saturating_sub(csw_res as usize);
-                                if got > 0 {
-                                    // SAFETY: `csw_va` holds `got <= 13` DMA bytes written by the xHC.
-                                    unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            csw_va,
-                                            csw_out.as_mut_ptr(),
-                                            got,
-                                        );
-                                    }
-                                }
-                                return Ok(got);
-                            }
-                            _ => {
-                                let _ = self.clear_halt(true);
-                                return self.bulk_in(csw_out);
-                            }
-                        }
-                    }
-                    _ => {
-                        let _ = self.clear_halt(true);
-                        return self.bulk_in(csw_out);
-                    }
-                }
-            }
+    fn write_cbw_and_data(&mut self, cbw: &[u8; 31], src: &[u8]) -> Result<usize, i32> {
+        self.host.check_slot_port(self.slot_id)?;
+        if src.len() > MAX_BLK_BYTES {
+            return Err(-EINVAL);
         }
-
-        // Fallback for 0-byte or oversized commands (e.g. TEST UNIT READY, SYNC CACHE).
-        self.bulk_out(cbw)?;
-        if data_len > 0 {
-            let xfer_res = if dir_in {
-                let dst = data_in.take().ok_or(-EINVAL)?;
-                self.bulk_in(dst)
-            } else {
-                let src = data_out.ok_or(-EINVAL)?;
-                self.bulk_out(src)
-            };
-            if xfer_res.is_err() {
-                let _ = self.clear_halt(dir_in);
-            }
+        // SAFETY: The command and payload occupy distinct, exclusively owned DMA buffers.
+        unsafe {
+            core::ptr::copy_nonoverlapping(cbw.as_ptr(), self.host.cbw_buf.va as *mut u8, 31);
+            core::ptr::copy_nonoverlapping(src.as_ptr(), self.host.msc_buf.va as *mut u8, src.len());
         }
-        match self.bulk_in(csw_out) {
-            Ok(n) => Ok(n),
-            Err(_) => {
-                let _ = self.clear_halt(true);
-                self.bulk_in(csw_out)
-            }
+        self.host.hc.enqueue_bulk_opts(
+            self.slot_id, self.ep_out_dci, self.host.cbw_buf.pa, 31, false, false,
+        )?;
+        self.host.hc.submit_bulk(
+            self.slot_id, self.ep_out_dci, self.host.msc_buf.pa, src.len(), false,
+        )?;
+        match self.host.wait_xfer(self.slot_id, self.ep_out_dci, 3000)? {
+            (CC_SUCCESS, 0) => Ok(src.len()),
+            _ => Err(-EIO),
         }
     }
 }
@@ -1841,6 +1655,10 @@ fn bind_usb_msc(
         );
         return None;
     }
+    if !(512..=MAX_BLK_BYTES as u32).contains(&disk.sector_size) || !disk.sector_size.is_power_of_two() {
+        uprintln!("[xhcid] Unsupported USB sector size {}", disk.sector_size);
+        return None;
+    }
     if disk.sector_count == 0 {
         uprintln!(
             "[xhcid] Bus {} port {} slot {}: USB Mass Storage reported 0 sectors (no media)",
@@ -1863,6 +1681,8 @@ fn bind_usb_msc(
         (disk.sector_count * disk.sector_size as u64) >> 20
     );
     Some(UsbMscRuntime {
+        // Monotonic across daemon restarts. Slot reuse requires a fresh enumeration.
+        media_id: (sys::clock_ns().max(1) << 3) | usb_idx as u64,
         host_idx,
         slot_id,
         iface_num: m.iface_num,
@@ -2069,8 +1889,6 @@ fn bind_usb_nic(
         };
         *trb_slot = tpa;
     }
-    host.hc.ring_doorbell(slot_id, m.ep_in_dci as u32);
-
     let Some((channel, ch_cfg)) = nic_pool.alloc() else {
         host.arena.free_pages(rx_dma);
         host.arena.free_pages(tx_dma);
@@ -2079,6 +1897,8 @@ fn bind_usb_nic(
         }
         return None;
     };
+    // Only publish the DMA buffers once no allocation failure can release them.
+    host.hc.ring_doorbell(slot_id, m.ep_in_dci as u32);
     let nic_ring = ch_cfg.ring;
     let rx_notif = ch_cfg.rx_notif;
     nic_ring.publish_mac(mac);
@@ -3160,6 +2980,40 @@ fn scan_host_ports(
     }
 }
 
+/// Enumeration can consume IRQ notifications while waiting for a control transfer.
+/// Check both hub and root-port completions before sleeping again.
+fn service_host_events(
+    h: &mut XhciHost,
+    hi: usize,
+    msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
+    nic_pool: &mut UsbNicPool,
+) {
+    for _ in 0..4 {
+        h.drain_irq();
+        h.service_nic_events();
+        h.service_nic_relinks();
+        h.service_hid_events();
+        let changed = h.take_port_changes();
+        if changed {
+            scan_host_ports(h, hi, true, msc_devs, nic_pool);
+        }
+        let hubs = h.take_hub_changes();
+        if !changed && hubs.is_empty() {
+            break;
+        }
+        for (slot, bitmap) in hubs {
+            if let Some(idx) = h.active_hubs.iter().position(|hub| hub.slot_id == slot) {
+                if bitmap & !1 != 0 {
+                    scan_hub_ports(h, hi, idx, bitmap, msc_devs, nic_pool);
+                }
+                if let Some(idx) = h.active_hubs.iter().position(|hub| hub.slot_id == slot) {
+                    h.arm_hub_intr(idx);
+                }
+            }
+        }
+    }
+}
+
 /// Drain pending xHCI events and process only root-port or external-hub status changes
 /// signaled by hardware interrupts (zero unconditional USB bus control transfers).
 fn service_usb_hotplug(
@@ -3189,37 +3043,10 @@ fn service_usb_hotplug(
                 usbsts
             );
         }
-        h.drain_irq();
-        h.service_nic_events();
-        h.service_nic_relinks();
-        h.service_hid_events();
-        for _ in 0..4 {
-            if !h.take_port_changes() {
-                break;
-            }
-            scan_host_ports(h, hi, true, msc_devs, nic_pool);
-            h.drain_irq();
-            h.service_nic_events();
-            h.service_hid_events();
-        }
-        let hub_changes = h.take_hub_changes();
-        for (hub_slot, bitmap) in hub_changes {
-            if let Some(hub_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot) {
-                if (bitmap & !1) != 0 {
-                    scan_hub_ports(h, hi, hub_idx, bitmap, msc_devs, nic_pool);
-                }
-                if let Some(re_idx) = h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
-                {
-                    h.arm_hub_intr(re_idx);
-                }
-            }
-        }
+        service_host_events(h, hi, msc_devs, nic_pool);
     }
-    if let Some(hp) = tbt_hp.as_mut() {
-        let bus2_offline = hp
-            .bus2_host_idx
-            .is_none_or(|idx| !hosts.get(idx).is_some_and(|h| h.online));
-        if need_tbt_sync || bus2_offline {
+    if need_tbt_sync {
+        if let Some(hp) = tbt_hp.as_mut() {
             service_tbt_hotplug(hp, hosts, msc_devs, nic_pool);
         }
     }
@@ -3323,7 +3150,6 @@ fn init_host_from_resources(
     target_cpu: u32,
     input_ring: Option<InputShmRing>,
     has_con_input: bool,
-    has_vfs: bool,
 ) -> Option<XhciHost> {
     // SAFETY: `res.dma_va` maps `DMA_ARENA_PAGES` contiguous DMA pages backed by `res.dma_pa`.
     let mut arena = unsafe { DmaArena::new(res.dma_va as usize, res.dma_pa, DMA_ARENA_PAGES * 4096) };
@@ -3342,7 +3168,7 @@ fn init_host_from_resources(
 
     let ctrl_buf = arena.alloc_pages(1)?;
     let msc_buf = arena.alloc_pages(MAX_BLK_PAGES)?;
-    let cbw_csw_buf = arena.alloc_pages(1)?;
+    let cbw_buf = arena.alloc_pages(1)?;
     let hub_intr_dma = arena.alloc_pages(1)?;
     let hid_intr_dma = arena.alloc_pages(1)?;
 
@@ -3366,14 +3192,13 @@ fn init_host_from_resources(
         use_msi: res.use_msi,
         ctrl_buf,
         msc_buf,
-        cbw_csw_buf,
+        cbw_buf,
         hub_intr_dma,
         hub_buf_mask: 0,
         hid_intr_dma,
         hid_buf_mask: 0,
         input_ring,
         has_con_input,
-        has_vfs,
         pending: VecDeque::new(),
         nics: Vec::new(),
         root_port_done: [false; 32],
@@ -3415,12 +3240,14 @@ struct TbtHotplugRuntime {
     rp_cfg_va: u64,
     sub_ecam_va: u64,
     hp_irq_notif: CapId,
+    retry_at: Option<u64>,
+    deadline: u64,
+    os_up_pending: bool,
     bus2_res: ControllerResources,
     bus2_host_idx: Option<usize>,
     target_cpu: u32,
     input_ring: Option<InputShmRing>,
     has_con_input: bool,
-    has_vfs: bool,
 }
 
 fn init_tbt_hotplug(
@@ -3430,7 +3257,6 @@ fn init_tbt_hotplug(
     target_cpu: u32,
     input_ring: Option<InputShmRing>,
     has_con_input: bool,
-    has_vfs: bool,
 ) -> Option<TbtHotplugRuntime> {
     if cfg.enabled == 0 || cfg.ecam_bus_count < 4 {
         return None;
@@ -3462,12 +3288,14 @@ fn init_tbt_hotplug(
         rp_cfg_va,
         sub_ecam_va,
         hp_irq_notif,
+        retry_at: bus2_host_idx.is_none().then_some(0),
+        deadline: 0,
+        os_up_pending: false,
         bus2_res,
         bus2_host_idx,
         target_cpu,
         input_ring,
         has_con_input,
-        has_vfs,
     })
 }
 
@@ -3478,88 +3306,65 @@ fn service_tbt_hotplug(
     nic_pool: &mut UsbNicPool,
 ) {
     // SAFETY: `hp.rp_cfg_va` maps the 4 KiB PCIe ECAM page of the Hot-Plug Root Port.
-    let (mut dllla, mut pds, mut lnksta, mut sltsta) = unsafe {
+    let (dllla, pds, lnksta, sltsta) = unsafe {
         pci::ack_pcie_hotplug_status(hp.rp_cfg_va, hp.cfg.rp_pcie_cap, hp.cfg.rp_vendor_id)
     };
-    // If Presence Detect is asserted while the PCIe link is still training, wait briefly for DLLLA.
-    if !dllla && pds {
-        for _ in 0..16 {
-            sys::thread_sleep_ns(25_000_000);
-            // SAFETY: `hp.rp_cfg_va` maps the Root Port ECAM page.
-            let st = unsafe {
-                pci::ack_pcie_hotplug_status(hp.rp_cfg_va, hp.cfg.rp_pcie_cap, hp.cfg.rp_vendor_id)
-            };
-            dllla = st.0;
-            pds = st.1;
-            lnksta = st.2;
-            sltsta = st.3;
-            if dllla || !pds {
-                break;
+    if let Some(h) = hp.bus2_host_idx.and_then(|idx| hosts.get_mut(idx)) {
+        if h.online {
+            if dllla && h.hc.read_status_regs().1 != u32::MAX {
+                return;
             }
+            h.force_offline_teardown(msc_devs, nic_pool);
+            uprintln!("[xhcid] PCIe hotplug: Bus {} xHCI offline (D3cold)", h.bus_num);
         }
     }
-
-    if !dllla {
-        if let Some(idx) = hp.bus2_host_idx {
-            if let Some(h) = hosts.get_mut(idx) {
-                if h.online {
-                    h.force_offline_teardown(msc_devs, nic_pool);
-                    uprintln!(
-                        "[xhcid] PCIe hotplug link down (lnk={:#x} slt={:#x}): Bus {} xHCI offline (D3cold)",
-                        lnksta,
-                        sltsta,
-                        h.bus_num
-                    );
-                }
-            }
+    // Alpine Ridge can take several seconds to wake, including transient link loss.
+    // Schedule one ECAM pass per timer tick so other USB hosts and IPC keep running.
+    let now = sys::clock_ns();
+    if hp.deadline == 0 {
+        if !dllla && !pds {
+            hp.retry_at = None;
+            return;
+        }
+        hp.deadline = now.saturating_add(8_000_000_000);
+    }
+    let expired = now >= hp.deadline;
+    if hp.os_up_pending {
+        // SAFETY: The mailbox request was issued on this same secondary ECAM mapping.
+        hp.os_up_pending = unsafe { pci::poll_tbt_os_up(hp.sub_ecam_va, expired) }.is_none();
+    }
+    if expired {
+        hp.retry_at = None;
+        hp.deadline = 0;
+        if dllla {
+            uprintln!("[xhcid] PCIe hotplug: no xHCI endpoint found under bus {:02x}", hp.cfg.sec_bus);
         }
         return;
     }
-
-    // Link is active (`DLLLA == 1`): if Bus 2 is already online and responding, nothing to re-init.
-    if let Some(idx) = hp.bus2_host_idx {
-        if let Some(h) = hosts.get(idx) {
-            if h.online && h.hc.read_status_regs().1 != 0xFFFF_FFFF {
-                return;
-            }
-        }
+    hp.retry_at = Some(now.saturating_add(100_000_000));
+    if !dllla || hp.os_up_pending {
+        return;
     }
-
-    if let Some(idx) = hp.bus2_host_idx {
-        if let Some(h) = hosts.get_mut(idx) {
-            if h.online {
-                h.force_offline_teardown(msc_devs, nic_pool);
-            }
-        }
-    }
-
-    // SAFETY: `hp.rp_cfg_va` and `hp.sub_ecam_va` map the Root Port and `ecam_bus_count` subordinate buses.
+    // SAFETY: The mapped Root Port page and subordinate ECAM windows are kept for this host.
     let found = unsafe {
+        if pci::wake_device_d0(hp.rp_cfg_va, 0, 0).0 {
+            return;
+        }
+        pci::enable_bridge_routing(hp.rp_cfg_va, 0, 0);
+        if pci::start_tbt_os_up(hp.sub_ecam_va) {
+            hp.os_up_pending = true;
+            return;
+        }
         pci::bringup_tbt_xhci_under_root_port(
-            hp.rp_cfg_va,
-            hp.cfg.rp_pcie_cap,
             hp.sub_ecam_va,
             hp.cfg.sec_bus,
             hp.cfg.ecam_bus_count,
             hp.cfg.mem_base,
             hp.cfg.xhci_lapic_id,
             (0x20 + hp.bus2_res.irq_num) as u8,
-            |ms| sys::thread_sleep_ns(ms * 1_000_000),
         )
     };
     let Some(xd) = found else {
-        // Clear any SltSta bits latched during Alpine Ridge's power-on link bounce so future
-        // hotplug MSIs can fire on the next 0->1 transition (PCIe §6.7.3.4).
-        // SAFETY: `hp.rp_cfg_va` maps the 4 KiB PCIe ECAM page of the Hot-Plug Root Port.
-        let _ = unsafe {
-            pci::ack_pcie_hotplug_status(hp.rp_cfg_va, hp.cfg.rp_pcie_cap, hp.cfg.rp_vendor_id)
-        };
-        uprintln!(
-            "[xhcid] PCIe hotplug link up (lnk={:#x} slt={:#x}): no xHCI endpoint found under bus {:02x}",
-            lnksta,
-            sltsta,
-            hp.cfg.sec_bus
-        );
         return;
     };
 
@@ -3579,13 +3384,14 @@ fn service_tbt_hotplug(
     }
 
     let bus_num = hp.bus2_host_idx.map_or((hosts.len() + 1) as u8, |i| (i + 1) as u8);
+    hp.deadline = 0;
+    hp.retry_at = None;
     let Some(mut new_host) = init_host_from_resources(
         bus_num,
         &hp.bus2_res,
         hp.target_cpu,
         hp.input_ring,
         hp.has_con_input,
-        hp.has_vfs,
     ) else {
         return;
     };
@@ -3602,19 +3408,7 @@ fn service_tbt_hotplug(
     let h = &mut hosts[host_idx];
     h.take_port_changes();
     scan_host_ports(h, host_idx, false, msc_devs, nic_pool);
-    h.drain_irq();
-    h.service_nic_events();
-    h.service_nic_relinks();
-    h.service_hid_events();
-    for _ in 0..4 {
-        if !h.take_port_changes() {
-            break;
-        }
-        scan_host_ports(h, host_idx, true, msc_devs, nic_pool);
-        h.drain_irq();
-        h.service_nic_events();
-        h.service_hid_events();
-    }
+    service_host_events(h, host_idx, msc_devs, nic_pool);
     let (cmd, sts, iman, _erdp) = h.hc.read_status_regs();
     let mut psum = String::new();
     for p in 1..=h.hc.max_ports.min(31) {
@@ -3650,12 +3444,34 @@ fn service_tbt_hotplug(
     }
 }
 
+fn disk_by_id(
+    disks: &mut [Option<UsbMscRuntime>],
+    media_id: u64,
+) -> Result<&mut UsbMscRuntime, i32> {
+    disks.iter_mut().flatten().find(|m| m.media_id == media_id).ok_or(-ENODEV)
+}
+
+impl UsbMscRuntime {
+    fn disk<'a>(&self, host: &'a mut XhciHost) -> UsbScsiDisk<XhciMscTransport<'a>> {
+        let mut disk = UsbScsiDisk::new(XhciMscTransport {
+            host,
+            slot_id: self.slot_id,
+            iface_num: self.iface_num,
+            ep_in_addr: self.ep_in_addr,
+            ep_out_addr: self.ep_out_addr,
+            ep_in_dci: self.ep_in_dci,
+            ep_out_dci: self.ep_out_dci,
+        });
+        disk.sector_count = self.sector_count;
+        disk.sector_size = self.sector_size;
+        disk
+    }
+}
+
 fn handle_blk_ipc(
     msg: IpcMsg,
-    hosts: &mut Vec<XhciHost>,
-    tbt_hp: &mut Option<TbtHotplugRuntime>,
+    hosts: &mut [XhciHost],
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
-    nic_pool: &mut UsbNicPool,
     scratch_va: u64,
 ) -> IpcMsg {
     let mut reply = IpcMsg::default();
@@ -3666,7 +3482,6 @@ fn handle_blk_ipc(
                 if shm_cap == 0 {
                     return Err(-EINVAL);
                 }
-                service_usb_hotplug(hosts, tbt_hp, msc_devs, nic_pool);
                 let text = format_proc_usb(hosts);
                 let bytes = text.as_bytes();
                 let n = bytes.len().min(MAX_BLK_BYTES);
@@ -3691,8 +3506,8 @@ fn handle_blk_ipc(
             }
             x if x == PosixOp::BlkInfo as u64 => {
                 let dev_idx = msg.words[0] as usize;
-                service_usb_hotplug(hosts, tbt_hp, msc_devs, nic_pool);
                 if let Some(m) = msc_devs.get(dev_idx).and_then(|s| s.as_ref()) {
+                    reply.tag = m.media_id;
                     reply.words[0] = m.sector_count;
                     // backend=3 (usb-scsi), bit 40 = writable
                     reply.words[1] = (m.sector_size as u64) | (3u64 << 32) | (1u64 << 40);
@@ -3706,19 +3521,15 @@ fn handle_blk_ipc(
                 Ok(())
             }
             x if x == PosixOp::BlkRead as u64 || x == PosixOp::BlkWrite as u64 => {
-                let dev_idx = msg.words[2] as usize;
-                let Some(m) = msc_devs.get_mut(dev_idx).and_then(|s| s.as_mut()) else {
-                    return Err(-ENODEV);
-                };
+                let m = disk_by_id(msc_devs, msg.words[2])?;
                 let Some(host) = hosts.get_mut(m.host_idx).filter(|h| h.online) else {
                     return Err(-ENODEV);
                 };
                 let is_write = x == PosixOp::BlkWrite as u64;
                 let sector = msg.words[0];
-                let count = (msg.words[1] as usize)
-                    .clamp(1, MAX_BLK_BYTES / (m.sector_size as usize).max(512));
-                let bytes = count * (m.sector_size as usize);
-                if bytes > MAX_BLK_BYTES || shm_cap == 0 {
+                let count = msg.words[1] as usize;
+                let bytes = count.saturating_mul(m.sector_size as usize);
+                if count == 0 || count > u16::MAX as usize || bytes > MAX_BLK_BYTES || shm_cap == 0 {
                     return Err(-EINVAL);
                 }
                 let pages = bytes.div_ceil(4096).clamp(1, MAX_BLK_PAGES) as u64;
@@ -3729,37 +3540,7 @@ fn handle_blk_ipc(
                 };
                 sys::vm_map(CAP_SELF_ASPACE, shm_cap, scratch_va, perms, pages).map_err(|_| -EIO)?;
 
-                let (
-                    slot_id,
-                    iface_num,
-                    ep_in_addr,
-                    ep_out_addr,
-                    ep_in_dci,
-                    ep_out_dci,
-                    sec_cnt,
-                    sec_sz,
-                ) = (
-                    m.slot_id,
-                    m.iface_num,
-                    m.ep_in_addr,
-                    m.ep_out_addr,
-                    m.ep_in_dci,
-                    m.ep_out_dci,
-                    m.sector_count,
-                    m.sector_size,
-                );
-                let mut disk = UsbScsiDisk::new(XhciMscTransport {
-                    host,
-                    slot_id,
-                    iface_num,
-                    ep_in_addr,
-                    ep_out_addr,
-                    ep_in_dci,
-                    ep_out_dci,
-                });
-                disk.sector_count = sec_cnt;
-                disk.sector_size = sec_sz;
-
+                let mut disk = m.disk(host);
                 let io_res = if is_write {
                     // SAFETY: `scratch_va` maps `shm_cap` readable for `pages * 4096 >= bytes`.
                     let src = unsafe { core::slice::from_raw_parts(scratch_va as *const u8, bytes) };
@@ -3784,16 +3565,13 @@ fn handle_blk_ipc(
                 Ok(())
             }
             x if x == PosixOp::BlkWriteBatch as u64 => {
-                let run_cnt = (msg.words[0] as usize).min(16);
-                let data_bytes = (msg.words[1] as usize).min(MAX_BLK_BYTES);
-                let dev_idx = msg.words[2] as usize;
-                let Some(m) = msc_devs.get_mut(dev_idx).and_then(|s| s.as_mut()) else {
-                    return Err(-ENODEV);
-                };
+                let run_cnt = msg.words[0] as usize;
+                let data_bytes = msg.words[1] as usize;
+                let m = disk_by_id(msc_devs, msg.words[2])?;
                 let Some(host) = hosts.get_mut(m.host_idx).filter(|h| h.online) else {
                     return Err(-ENODEV);
                 };
-                if run_cnt == 0 || data_bytes == 0 || shm_cap == 0 {
+                if !(1..=16).contains(&run_cnt) || !(1..=MAX_BLK_BYTES).contains(&data_bytes) || shm_cap == 0 {
                     return Err(-EINVAL);
                 }
                 let data_pages = data_bytes.div_ceil(4096).clamp(1, MAX_BLK_PAGES) as u64;
@@ -3809,27 +3587,7 @@ fn handle_blk_ipc(
                     }
                 }
                 let sec_sz = (m.sector_size as usize).max(512);
-                let (slot_id, iface_num, ep_in_addr, ep_out_addr, ep_in_dci, ep_out_dci, sec_cnt) = (
-                    m.slot_id,
-                    m.iface_num,
-                    m.ep_in_addr,
-                    m.ep_out_addr,
-                    m.ep_in_dci,
-                    m.ep_out_dci,
-                    m.sector_count,
-                );
-                let mut disk = UsbScsiDisk::new(XhciMscTransport {
-                    host,
-                    slot_id,
-                    iface_num,
-                    ep_in_addr,
-                    ep_out_addr,
-                    ep_in_dci,
-                    ep_out_dci,
-                });
-                disk.sector_count = sec_cnt;
-                disk.sector_size = sec_sz as u32;
-
+                let mut disk = m.disk(host);
                 let payload_base = (scratch_va + 4096) as *const u8;
                 let mut total_written = 0usize;
                 let mut total_ops = 0u64;
@@ -3839,7 +3597,7 @@ fn handle_blk_ipc(
                     let off = run.byte_offset as usize;
                     let cnt = run.sector_count as usize;
                     let len = cnt.saturating_mul(sec_sz);
-                    if cnt == 0 || off + len > data_bytes {
+                    if cnt == 0 || cnt > u16::MAX as usize || off.saturating_add(len) > data_bytes {
                         batch_res = Err(-EINVAL);
                         break;
                     }
@@ -3865,21 +3623,9 @@ fn handle_blk_ipc(
                 Ok(())
             }
             x if x == PosixOp::BlkFlush as u64 => {
-                let dev_idx = msg.words[0] as usize;
-                if let Some(m) = msc_devs.get_mut(dev_idx).and_then(|s| s.as_mut()) {
-                    if let Some(host) = hosts.get_mut(m.host_idx).filter(|h| h.online) {
-                        let mut disk = UsbScsiDisk::new(XhciMscTransport {
-                            host,
-                            slot_id: m.slot_id,
-                            iface_num: m.iface_num,
-                            ep_in_addr: m.ep_in_addr,
-                            ep_out_addr: m.ep_out_addr,
-                            ep_in_dci: m.ep_in_dci,
-                            ep_out_dci: m.ep_out_dci,
-                        });
-                        let _ = disk.sync_cache();
-                    }
-                }
+                let m = disk_by_id(msc_devs, msg.words[0])?;
+                let host = hosts.get_mut(m.host_idx).filter(|h| h.online).ok_or(-ENODEV)?;
+                m.disk(host).sync_cache()?;
                 reply.words[0] = 0;
                 Ok(())
             }
@@ -3887,8 +3633,8 @@ fn handle_blk_ipc(
         }
     })();
 
-    if shm_cap != 0 {
-        let _ = sys::cap_delete(shm_cap);
+    for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+        let _ = sys::cap_delete(cap);
     }
     if let Err(e) = res {
         reply.words[0] = (e as i64) as u64;
@@ -3993,7 +3739,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
 
     let has_con_input = (cfg.hw_present & 16) != 0;
-    let has_vfs = (cfg.hw_present & 2) != 0;
     let mut hosts: Vec<XhciHost> = Vec::new();
     if let Some(res0) = map_controller_resources(
         1,
@@ -4011,7 +3756,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             cfg.target_cpu,
             input_ring_opt,
             has_con_input,
-            has_vfs,
         ) {
             hosts.push(h0);
         }
@@ -4042,7 +3786,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 cfg.target_cpu,
                 input_ring_opt,
                 has_con_input,
-                has_vfs,
             ) {
                 bus2_host_idx = Some(hosts.len());
                 hosts.push(h1);
@@ -4058,20 +3801,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 cfg.target_cpu,
                 input_ring_opt,
                 has_con_input,
-                has_vfs,
             )
         })
     } else {
         None
     };
 
-    if hosts.is_empty() && tbt_hp.is_none() {
-        signal_daemon_ready();
-        loop {
-            sys::thread_sleep_ns(1_000_000_000);
-        }
-    }
-
+    // Even with no initialized hosts the service endpoint must answer BlkInfo
+    // and return ENODEV for I/O. vfsd probes it synchronously during startup.
     // Real xHCI silicon (e.g. Intel PCH) requires ~250 ms after HCRST + port power-on
     // before root ports debounce and assert PORTSC.CCS.
     for h in hosts.iter_mut() {
@@ -4082,21 +3819,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     for (hi, h) in hosts.iter_mut().enumerate() {
         h.take_port_changes();
         scan_host_ports(h, hi, false, &mut msc_devs, &mut nic_pool);
-        // Drain any HID/NIC/PortChange completions that arrived while later ports enumerated
-        // so no hotplug event or armed interrupt endpoint is stranded before `event_wait`.
-        h.drain_irq();
-        h.service_nic_events();
-        h.service_nic_relinks();
-        h.service_hid_events();
-        for _ in 0..4 {
-            if !h.take_port_changes() {
-                break;
-            }
-            scan_host_ports(h, hi, true, &mut msc_devs, &mut nic_pool);
-            h.drain_irq();
-            h.service_nic_events();
-            h.service_hid_events();
-        }
+        service_host_events(h, hi, &mut msc_devs, &mut nic_pool);
         let (cmd, sts, iman, _erdp) = h.hc.read_status_regs();
         let mut psum = String::new();
         for p in 1..=h.hc.max_ports.min(31) {
@@ -4167,61 +3890,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
-        if sys::event_wait(&mut wait_items[..wait_count], 0).is_err() {
-            continue;
-        }
+        let retry_at = tbt_hp.as_ref().and_then(|hp| hp.retry_at);
+        let timeout = retry_at.map_or(0, |at| at.saturating_sub(sys::clock_ns()).max(1));
+        let _ = sys::event_wait(&mut wait_items[..wait_count], timeout);
 
-        if hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0 {
+        if (hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0)
+            || retry_at.is_some_and(|at| sys::clock_ns() >= at)
+        {
             if let Some(hp) = tbt_hp.as_mut() {
                 service_tbt_hotplug(hp, &mut hosts, &mut msc_devs, &mut nic_pool);
             }
         }
-
-        for (hi, &wi_idx) in irq_slots.iter().enumerate() {
-            if wi_idx < wait_count && wait_items[wi_idx].triggered_badge != 0 {
-                if !hosts.get(hi).is_some_and(|h| h.online) {
-                    continue;
-                }
-                if hosts[hi].hc.read_status_regs().1 == 0xFFFF_FFFF
-                    && tbt_hp
-                        .as_ref()
-                        .is_some_and(|hp| hp.bus2_host_idx == Some(hi))
-                {
-                    if let Some(hp) = tbt_hp.as_mut() {
-                        service_tbt_hotplug(hp, &mut hosts, &mut msc_devs, &mut nic_pool);
-                    }
-                    continue;
-                }
-                let h = &mut hosts[hi];
-                h.drain_irq();
-                h.service_nic_events();
-                h.service_nic_relinks();
-                h.service_hid_events();
-                for _ in 0..4 {
-                    if !h.take_port_changes() {
-                        break;
-                    }
-                    scan_host_ports(h, hi, true, &mut msc_devs, &mut nic_pool);
-                    h.drain_irq();
-                    h.service_nic_events();
-                    h.service_hid_events();
-                }
-                let hub_changes = h.take_hub_changes();
-                for (hub_slot, bitmap) in hub_changes {
-                    if let Some(hub_idx) =
-                        h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
-                    {
-                        if (bitmap & !1) != 0 {
-                            scan_hub_ports(h, hi, hub_idx, bitmap, &mut msc_devs, &mut nic_pool);
-                        }
-                        if let Some(re_idx) =
-                            h.active_hubs.iter().position(|hub| hub.slot_id == hub_slot)
-                        {
-                            h.arm_hub_intr(re_idx);
-                        }
-                    }
-                }
-            }
+        if irq_slots.iter().any(|&i| i < wait_count && wait_items[i].triggered_badge != 0) {
+            service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
         }
         for &tx_idx in &nic_tx_slots {
             if tx_idx < wait_count && wait_items[tx_idx].triggered_badge != 0 {
@@ -4239,16 +3920,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
-                let reply = handle_blk_ipc(
-                    msg,
-                    &mut hosts,
-                    &mut tbt_hp,
-                    &mut msc_devs,
-                    &mut nic_pool,
-                    scratch_va,
-                );
+                let reply = handle_blk_ipc(msg, &mut hosts, &mut msc_devs, scratch_va);
                 let _ = sys::ipc_reply(reply_cap, &reply);
-                service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
+                // Synchronous transfers can consume IRQ notifications while waiting.
+                // Pure info requests only read the already-maintained device inventory.
+                if msg.tag != PosixOp::BlkInfo as u64 && msg.tag != PosixOp::BlkProcInfo as u64 {
+                    service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
+                }
             }
         }
     }

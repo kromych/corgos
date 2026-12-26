@@ -621,6 +621,9 @@ impl PosixState {
                 return Err(prc);
             }
             let pst = self.read_shm_stat();
+            if (pst.st_mode & S_IFMT) != S_IFDIR {
+                return Err(-ENOTDIR);
+            }
             if !check_inode_access(pst.st_uid, pst.st_gid, pst.st_mode, creds, false, true, true) {
                 return Err(-EACCES);
             }

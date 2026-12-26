@@ -125,7 +125,9 @@ fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
     // SAFETY: `va` maps freshly allocated `NIC_RING_PAGES` RW exclusively in `init`.
     let ring = unsafe { NicShmRing::from_mapped(va) };
     ring.init_header();
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64);
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64).is_ok() {
+        heap::release_va_range(va, (NIC_RING_PAGES * PAGE_SIZE) as u64);
+    }
 
     let rx_n = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("nic rx notif");
     let rx_sig = sys::cap_derive(rx_n, CapRights::SIGNAL | CapRights::GRANT, 0).expect("rx sig");
@@ -133,6 +135,8 @@ fn alloc_nic_shm_channel() -> (CapId, CapId, CapId, CapId, CapId) {
     let tx_n = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("nic tx notif");
     let tx_sig = sys::cap_derive(tx_n, CapRights::SIGNAL | CapRights::GRANT, 0).expect("tx sig");
     let tx_wait = sys::cap_derive(tx_n, CapRights::WAIT | CapRights::GRANT, 0).expect("tx wait");
+    let _ = sys::cap_delete(rx_n);
+    let _ = sys::cap_delete(tx_n);
     (shm, rx_sig, rx_wait, tx_sig, tx_wait)
 }
 
@@ -150,12 +154,15 @@ fn alloc_input_shm_channel() -> (CapId, CapId, CapId) {
     // SAFETY: `va` maps a freshly allocated 4 KiB RW page exclusively in `init`.
     let ring = unsafe { InputShmRing::from_mapped(va) };
     ring.init_header();
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, 1);
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, 1).is_ok() {
+        heap::release_va_range(va, PAGE_SIZE as u64);
+    }
 
     let notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("input notif");
     let sig =
         sys::cap_derive(notif, CapRights::SIGNAL | CapRights::GRANT, 0).expect("input sig");
     let wait = sys::cap_derive(notif, CapRights::WAIT | CapRights::GRANT, 0).expect("input wait");
+    let _ = sys::cap_delete(notif);
     (shm, sig, wait)
 }
 
@@ -761,8 +768,16 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
     {
         let mut fallback_hp_rp = None;
         for d in pci_devs.iter().take(pci_cnt).flatten() {
-            if d.bus != 0 || !d.is_bridge || d.sec_bus == 0 || d.sub_bus < d.sec_bus.saturating_add(3)
-            {
+            let sub_bus = d.sub_bus.min(end_bus);
+            if d.bus != 0 || !d.is_bridge || d.sec_bus == 0 || sub_bus.saturating_sub(d.sec_bus) < 3 {
+                continue;
+            }
+            // A surprise-capable root port might serve ordinary PCIe storage or a NIC.
+            // Only consider an identified Thunderbolt switch or an empty Intel port.
+            let child = pci_devs.iter().take(pci_cnt).flatten().find(|c| c.bus == d.sec_bus);
+            if child.is_some_and(|c| {
+                c.dev != 0 || c.func != 0 || !c.is_bridge || !pci::is_tbt_bridge(c.vendor_id, c.device_id)
+            }) {
                 continue;
             }
             // SAFETY: `bus0_va` maps 1 MiB of bus-0 PCIe ECAM Device MMIO.
@@ -782,15 +797,16 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo) -> DiscoveredHardware 
             }
             let owns_xhci1 = hw
                 .xhci_devs[1]
-                .is_some_and(|x| x.bus >= d.sec_bus && x.bus <= d.sub_bus);
+                .is_some_and(|x| child.is_some() && x.bus >= d.sec_bus && x.bus <= sub_bus);
             if owns_xhci1 {
-                hw.tbt_hp_rp = Some((*d, pcie_cap, d.sec_bus, d.sub_bus, mem_base, mem_limit));
+                hw.tbt_hp_rp = Some((*d, pcie_cap, d.sec_bus, sub_bus, mem_base, mem_limit));
                 break;
             }
-            let is_surprise_tbt = (sltcap & (1 << 5)) != 0
+            let is_surprise_tbt = d.vendor_id == pci::PCI_VENDOR_INTEL
+                && (sltcap & (1 << 5)) != 0
                 && mem_limit.saturating_sub(mem_base) >= 0x00FF_FFFF;
             if is_surprise_tbt && fallback_hp_rp.is_none() {
-                fallback_hp_rp = Some((*d, pcie_cap, d.sec_bus, d.sub_bus, mem_base, mem_limit));
+                fallback_hp_rp = Some((*d, pcie_cap, d.sec_bus, sub_bus, mem_base, mem_limit));
             }
         }
         if hw.tbt_hp_rp.is_none() && hw.xhci_devs[1].is_none() {
@@ -1870,8 +1886,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         let ic = sys::cap_create(CapKind::Irq, CAP_ROOT_CPU_CONTROL as u64, irq as u64, 0)
             .expect("mint xhci irq");
         let uep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("usb blk ep");
-        let vfs_usb =
-            sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs usb send");
         let mut xhci_cfg = ServerBootConfig {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
@@ -1886,7 +1900,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             (uep, SLOT_SVC_EP),
             (mmio, SLOT_HW_REG),
             (ic, SLOT_HW_IRQ),
-            (vfs_usb, SLOT_VFS_EP),
             (shm, SLOT_NIC0_SHM),
             (rx_sig, SLOT_NIC0_RX_NOTIF),
             (tx_wait, SLOT_NIC0_TX_NOTIF),
@@ -2199,7 +2212,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
-    // 4. Register `Vfs` — depends strictly on `PrimaryBlk`, optional `Xhci`, and optional `Nvme`.
+    // 4. Register `Vfs` with all synchronous block and /proc providers.
     let vfs_cpu = 3 % n_cpus;
     let has_live_rd = live_ramdisk.is_some();
     #[cfg(target_arch = "x86_64")]
@@ -2267,7 +2280,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     } else {
         0
     };
-    let mut vfs_deps = DaemonId::PrimaryBlk.bit();
+    // VFS may be blocked querying /proc/gfx or /proc/audio when a daemon exits.
+    // The supervisor must be able to restart that provider before logging to VFS.
+    let mut vfs_deps = DaemonId::PrimaryBlk.bit() | DaemonId::Gfx.bit() | DaemonId::Audio.bit();
     if usb_blk_ep != 0 {
         vfs_deps |= DaemonId::Xhci.bit();
     }

@@ -9,7 +9,7 @@
 //! full-duplex `AF_UNIX` socket; `sendmsg`/`recvmsg` only process the first `iovec` and
 //! ignore ancillary control data; and `setsockopt`/`getsockopt`/`shutdown` are no-op stubs.
 
-use crate::posix_state::{FdKind, Pipe, PosixState, SocketMeta, IPC_SHM_MAX, MAX_PIPES};
+use crate::posix_state::{FdKind, PosixState, SocketMeta, IPC_SHM_MAX};
 use crate::SLOT_NET_EP;
 use alloc::vec;
 use corgos_abi::cap::CapId;
@@ -70,23 +70,8 @@ pub fn handle_linux_net(
             match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let sid = r.words[0] as u32;
-                    *st.socket_refs.entry(sid).or_insert(0) += 1;
-                    st.socket_meta.insert(
-                        sid,
-                        SocketMeta {
-                            proto,
-                            local_port: 0,
-                            peer_ip: 0,
-                            peer_port: 0,
-                        },
-                    );
-                    Some(
-                        st.procs
-                            .get_mut(&pid)
-                            .unwrap()
-                            .alloc_fd_with_cloexec(FdKind::Socket(sid), cloexec)
-                            .unwrap_or(-EMFILE) as i64,
-                    )
+                    let meta = SocketMeta { proto, local_port: 0, peer_ip: 0, peer_port: 0 };
+                    Some(st.install_socket(pid, sid, meta, cloexec) as i64)
                 }
                 Ok(r) => Some(r.words[0] as i64),
                 Err(_) => Some(-EIO as i64),
@@ -94,32 +79,8 @@ pub fn handle_linux_net(
         }
         LinuxSyscall::SocketPair => {
             // Approximate local `AF_UNIX` `socketpair()` with a pipe pair (sufficient for one-way IPC in `git`/`cargo`/`perl`).
-            if st.pipes.len() >= MAX_PIPES {
-                return Some(-EMFILE as i64);
-            }
             let cloexec = (a1 as i32 & SOCK_CLOEXEC) != 0;
-            let pipe_id = st.next_pipe;
-            st.next_pipe += 1;
-            st.pipes.insert(pipe_id, Pipe::new(1, 1));
-            let Some(proc) = st.procs.get_mut(&pid) else {
-                return Some(-ESRCH as i64);
-            };
-            match (
-                proc.alloc_fd_with_cloexec(FdKind::PipeRead(pipe_id), cloexec),
-                proc.alloc_fd_with_cloexec(FdKind::PipeWrite(pipe_id), cloexec),
-            ) {
-                (Ok(f0), Ok(f1)) => {
-                    let mut pair = [0u8; 8];
-                    pair[0..4].copy_from_slice(&f0.to_le_bytes());
-                    pair[4..8].copy_from_slice(&f1.to_le_bytes());
-                    if sys::vm_write(aspace, _a3, &pair).is_ok() {
-                        Some(0)
-                    } else {
-                        Some(-EFAULT as i64)
-                    }
-                }
-                _ => Some(-EMFILE as i64),
-            }
+            Some(super::fs::create_linux_pipe(st, pid, aspace, _a3, cloexec, false))
         }
         LinuxSyscall::Bind | LinuxSyscall::Connect => {
             let sid = match st
@@ -231,26 +192,12 @@ pub fn handle_linux_net(
                             st.close_net_socket(peer_sid);
                             continue;
                         }
-                        *st.socket_refs.entry(peer_sid).or_insert(0) += 1;
-                        st.socket_meta.insert(
-                            peer_sid,
-                            SocketMeta {
-                                proto: FILTER_PROTO_TCP,
-                                local_port,
-                                peer_ip,
-                                peer_port,
-                            },
-                        );
-                        if a1 != 0 {
+                        let meta = SocketMeta { proto: FILTER_PROTO_TCP, local_port, peer_ip, peer_port };
+                        let fd = st.install_socket(pid, peer_sid, meta, cloexec);
+                        if fd >= 0 && a1 != 0 {
                             write_sockaddr_in(aspace, a1, a2, peer_ip, peer_port);
                         }
-                        return Some(
-                            st.procs
-                                .get_mut(&pid)
-                                .unwrap()
-                                .alloc_fd_with_cloexec(FdKind::Socket(peer_sid), cloexec)
-                                .unwrap_or(-EMFILE) as i64,
-                        );
+                        return Some(fd as i64);
                     }
                     Ok(r) => return Some(r.words[0] as i64),
                     Err(_) => return Some(-EIO as i64),

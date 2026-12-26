@@ -3,15 +3,16 @@
 
 Boots CorgOS under QEMU with `-device qemu-xhci,id=xhci` and a QMP control socket,
 then dynamically attaches and detaches USB Mass Storage, USB HID keyboard, USB HID
-mouse, and USB Hub + downstream storage devices across intervals from 50 ms (rapid
-port bounce) up to 1.5 s, verifying `lsusb`, `lsblk`, raw `/dev/usb0` reads, zero
-DMA page leaks, and full recovery on replug.
+mouse, and USB Hub + downstream storage devices across intervals from 20 ms
+up to 1 s. Checks enumeration, raw reads, writeback, stale descriptors and mounts,
+and DMA reclamation after replug.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -26,10 +27,9 @@ import run as corgos_run  # noqa: E402
 
 
 class QmpClient:
-    def __init__(self, sock_path: Path) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
         self.sock.settimeout(10.0)
-        self.sock.connect(str(sock_path))
         self.buf = b""
         greeting = self._read_msg()
         assert "QMP" in greeting, f"unexpected QMP greeting: {greeting}"
@@ -54,17 +54,10 @@ class QmpClient:
             if "return" in msg or "error" in msg:
                 return msg
 
-    def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
 
 class SerialSession:
     def __init__(self, proc: subprocess.Popen[bytes]) -> None:
         self.proc = proc
-        self.buf = bytearray()
 
     def pump(self, timeout: float = 0.05) -> str:
         assert self.proc.stdout is not None
@@ -75,7 +68,6 @@ class SerialSession:
         data = os.read(fd, 8192)
         if not data:
             return ""
-        self.buf.extend(data)
         return data.decode("utf-8", errors="replace")
 
     def wait_for(self, needle: str, timeout: float = 20.0) -> str:
@@ -93,21 +85,10 @@ class SerialSession:
 
     def run_cmd(self, cmd: str, marker: str, timeout: float = 20.0) -> str:
         assert self.proc.stdin is not None
-        self.proc.stdin.write(f"{cmd}; echo {marker}\n".encode("utf-8"))
+        self.proc.stdin.write(f"{cmd}; echo; echo {marker}\n".encode("utf-8"))
         self.proc.stdin.flush()
-        # Wait for BOTH the echoed command line AND the actual output line of `echo <marker>`.
-        end = time.monotonic() + timeout
-        out = []
-        while time.monotonic() < end:
-            chunk = self.pump(0.1)
-            if chunk:
-                out.append(chunk)
-                joined = "".join(out)
-                if joined.count(marker) >= 2:
-                    return joined
-            if self.proc.poll() is not None:
-                break
-        raise TimeoutError(f"timed out waiting for {marker!r}; tail={''.join(out)[-500:]!r}")
+        # Command echo can occur twice. Require the separate output line.
+        return self.wait_for(f"\n{marker}\r\n", timeout)
 
 
 def make_usb_disk(path: Path, tag: bytes, mib: int = 2) -> None:
@@ -121,22 +102,29 @@ def main() -> int:
     arch = "x86_64"
     print("[usb-stress] Building x86_64 CorgOS image...")
     corgos_run.build_arch(arch, release=True)
-    esp, ovmf, disk_img = corgos_run.assemble_images(
-        arch,
-        release=True,
-        autorun_test=False,
-        rc_cmd="echo USB_STRESS_READY",
-    )
-
     with tempfile.TemporaryDirectory(prefix="corgos_usb_stress_") as tmp:
         tmp_dir = Path(tmp)
-        qmp_sock = tmp_dir / "qmp.sock"
+        esp, ovmf, disk_img = corgos_run.assemble_images(
+            arch,
+            release=True,
+            autorun_test=False,
+            rc_cmd="echo USB_STRESS_READY",
+            output_dir=tmp_dir,
+        )
         usb_a = tmp_dir / "usb_a.img"
         usb_b = tmp_dir / "usb_b.img"
         make_usb_disk(usb_a, b"CORGOS-USB-DISK-A-MARKER")
-        make_usb_disk(usb_b, b"CORGOS-USB-DISK-B-MARKER")
+        make_usb_disk(usb_b, b"CORGOS-USB-DISK-B-MARKER", mib=4)
+
+        source = tmp_dir / "source"
+        source.mkdir()
+        (source / "proof").write_text("CORGOS-USB-FS-PROOF\n")
+        usb_c = tmp_dir / "usb_c.img"
+        corgos_run.mkext2.build_ext2_image(source, usb_c, size_mib=4)
 
         cfg = corgos_run.ARCH_CONFIG[arch]
+        # Inherit one end of a private socket pair. No filesystem socket or bind needed.
+        control, guest = socket.socketpair()
         qemu_cmd = [
             f"qemu-system-{arch}",
             "-nodefaults",
@@ -164,31 +152,42 @@ def main() -> int:
             f"driver=raw,node-name=usba,file.driver=file,file.filename={usb_a}",
             "-blockdev",
             f"driver=raw,node-name=usbb,file.driver=file,file.filename={usb_b}",
+            "-blockdev",
+            f"driver=raw,node-name=usbc,file.driver=file,file.filename={usb_c}",
             "-serial",
             "stdio",
-            "-qmp",
-            f"unix:{qmp_sock},server,nowait",
+            "-chardev",
+            f"socket,id=qmp,fd={guest.fileno()}",
+            "-mon",
+            "chardev=qmp,mode=control",
             "-nographic",
             *cfg["semihosting"],
         ]
 
-        proc = subprocess.Popen(
-            qemu_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        qmp: QmpClient | None = None
+        with guest:
+            proc = subprocess.Popen(
+                qemu_cmd,
+                pass_fds=(guest.fileno(),),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
         try:
-            # Wait for QMP socket.
-            for _ in range(100):
-                if qmp_sock.exists():
-                    break
-                time.sleep(0.05)
-            qmp = QmpClient(qmp_sock)
+            qmp = QmpClient(control)
             sess = SerialSession(proc)
             sess.wait_for("USB_STRESS_READY", timeout=30.0)
             time.sleep(0.3)
+
+            # Measure the empty controller before exercising simultaneous devices.
+            assert "error" not in qmp.cmd(
+                "device_add", {"driver": "usb-storage", "id": "baseline", "drive": "usba", "bus": "xhci.0"}
+            )
+            time.sleep(0.5)
+            assert "usb0" in sess.run_cmd("lsblk", "BASE_UP")
+            assert "error" not in qmp.cmd("device_del", {"id": "baseline"})
+            time.sleep(0.3)
+            initial = re.findall(r"reclaimed .*?dma_pages=(\d+)/", sess.run_cmd("dmesg", "BASE_DOWN"))
+            assert initial, "missing initial DMA usage"
 
             # Cycle schedule: varied intervals (ultra-fast 20ms bounce, 50ms, 100ms, 250ms, 500ms, 1.0s).
             intervals = [
@@ -245,14 +244,59 @@ def main() -> int:
             time.sleep(0.4)
             dual_up = sess.run_cmd("lsblk", "DUAL_UP")
             assert "usb0" in dual_up and "usb1" in dual_up, f"expected usb0+usb1:\n{dual_up}"
+            before_raw = usb_a.read_bytes()
+            # Hold a raw writer open while the slot is unplugged, reused and opened anew.
+            sess.run_cmd("sh -c 'sleep 3; echo STALE' | dd of=/dev/usb0 bs=6 count=1 & sleep 0.1", "RAW_OPEN")
             assert "error" not in qmp.cmd("device_del", {"id": "dual_a"})
             time.sleep(0.4)
             dual_mid = sess.run_cmd(
                 "lsblk; dd if=/dev/usb1 of=/tmp/u1 bs=512 count=1; cat /tmp/u1", "DUAL_MID"
             )
+            assert re.search(r"(?m)^usb1 +disk +usb +4\.0M", dual_mid), f"missing usb1 listing:\n{dual_mid}"
             assert "CORGOS-USB-DISK-B-MARKER" in dual_mid, f"usb1 failed after usb0 unplug:\n{dual_mid}"
+            assert "error" not in qmp.cmd(
+                "device_add", {"driver": "usb-storage", "id": "raw_again", "drive": "usba", "bus": "xhci.0"}
+            )
+            time.sleep(0.5)
+            raw = sess.run_cmd("dd if=/dev/usb0 of=/tmp/u0 bs=512 count=1; cat /tmp/u0; wait", "RAW_AGAIN")
+            assert "CORGOS-USB-DISK-A-MARKER" in raw, f"fresh descriptor failed:\n{raw}"
+            assert "dd: write error (-19)" in raw, f"stale raw writer was not rejected:\n{raw}"
+            assert usb_a.read_bytes() == before_raw, "stale descriptor modified the reattached disk"
+            assert "error" not in qmp.cmd("device_del", {"id": "raw_again"})
             assert "error" not in qmp.cmd("device_del", {"id": "dual_b"})
             time.sleep(0.4)
+
+            # Keep a mounted filesystem across an unplug, then attempt writeback on the reused slot.
+            print("[usb-stress] Testing stale USB mount after same-size disk replacement...")
+            assert "error" not in qmp.cmd(
+                "device_add", {"driver": "usb-storage", "id": "mounted", "drive": "usbc", "bus": "xhci.0"}
+            )
+            time.sleep(0.5)
+            mounted = sess.run_cmd("mount /dev/usb0 /mnt; cat /mnt/proof", "MOUNTED")
+            assert "CORGOS-USB-FS-PROOF" in mounted, f"USB mount/read failed:\n{mounted}"
+            # Redirection keeps a descriptor on this mount alive until umount exits.
+            busy = sess.run_cmd("umount /mnt/. </mnt/proof", "BUSY")
+            assert "failed to unmount '/mnt/.' (err=-16)" in busy, f"expected EBUSY:\n{busy}"
+            again = sess.run_cmd("umount /mnt; mount /dev/usb0 /mnt; cat /mnt/proof", "REMOUNT")
+            assert "failed" not in again and "CORGOS-USB-FS-PROOF" in again, again
+            live = sess.run_cmd("echo saved >/mnt/proof; sync; cat /mnt/proof", "LIVE_WRITE")
+            assert re.search(r"(?m)^saved\r?$", live), f"USB write/read failed:\n{live}"
+            assert b"saved\n" in usb_c.read_bytes(), "sync did not persist the live write"
+            assert "error" not in qmp.cmd("device_del", {"id": "mounted"})
+            time.sleep(0.5)
+            before = usb_b.read_bytes()
+            assert "error" not in qmp.cmd(
+                "device_add", {"driver": "usb-storage", "id": "replacement", "drive": "usbb", "bus": "xhci.0"}
+            )
+            time.sleep(0.5)
+            stale = sess.run_cmd("lsblk; echo DIRTY >/mnt/proof; umount /mnt", "STALE")
+            assert re.search(r"(?m)^usb0 +disk +usb +4\.0M", stale), stale
+            assert "cannot open '/mnt/proof' for write" in stale or "failed to unmount" in stale, (
+                f"stale mount accepted a write:\n{stale}"
+            )
+            assert usb_b.read_bytes() == before, "stale writeback modified the replacement disk"
+            assert "error" not in qmp.cmd("device_del", {"id": "replacement"})
+            time.sleep(0.5)
 
             # Hub + downstream storage attach and whole-hub unplug!
             print("[usb-stress] Testing external usb-hub + downstream usb-storage hotplug/unplug...")
@@ -293,10 +337,7 @@ def main() -> int:
             proc.stdin.flush()
             time.sleep(0.03)
             assert "error" not in qmp.cmd("device_del", {"id": "mid_stg"})
-            mid_out = sess.wait_for("MID_DONE", timeout=15.0)
-            # Wait for actual execution line too (second MID_DONE) if first was echo.
-            if mid_out.count("MID_DONE") < 2:
-                mid_out += sess.wait_for("MID_DONE", timeout=15.0)
+            sess.wait_for("\nMID_DONE\r\n", timeout=15.0)
             time.sleep(0.3)
 
             # Final steady attach + verify real data integrity read via `dd` + inspect `dmesg` DMA count.
@@ -320,32 +361,30 @@ def main() -> int:
             for line in final_out.splitlines():
                 if "FPU/SIMD context switch:" in line or "[sshd] CorgOS SSH-2 server listening" in line:
                     print(f"[usb-stress] Verified boot log: {line.strip()}")
-            # Verify DMA usage stayed bounded (no monotonic growth).
-            dma_counts = []
-            for line in final_out.splitlines():
-                if "dma_pages=" in line:
-                    frag = line.split("dma_pages=")[1].split("/")[0]
-                    try:
-                        dma_counts.append(int(frag))
-                    except ValueError:
-                        pass
-            print(f"[usb-stress] Observed post-unplug dma_pages watermarks: {dma_counts}")
-            assert dma_counts, "no dma_pages disconnect logs found"
-            assert max(dma_counts) <= min(dma_counts) + 12, (
-                f"DMA pages leaked across hotplug cycles: {dma_counts}"
+            assert "error" not in qmp.cmd("device_del", {"id": "final_stg"})
+            assert "error" not in qmp.cmd("device_del", {"id": "final_ms"})
+            time.sleep(0.5)
+            down = sess.run_cmd("lsblk; dmesg", "ALL_DOWN")
+            assert not re.search(r"(?m)^usb[0-9] +disk", down), "stale block disk after final unplug"
+            dma_counts = re.findall(r"reclaimed .*?dma_pages=(\d+)/", down)
+            assert len(dma_counts) >= 3 and dma_counts[-1] == initial[-1], (
+                f"DMA pages failed to return to baseline {initial[-1]}: {dma_counts}"
             )
-            sess.run_cmd("shutdown", "SHUTDOWN_SENT", timeout=5.0) if proc.poll() is None else None
+            print(f"[usb-stress] DMA pages returned to {dma_counts[-1]} after unplug")
+            proc.stdin.write(b"shutdown\n")
+            proc.stdin.flush()
+            proc.wait(timeout=10)
             print("[usb-stress] PASS: all rapid/varied-interval USB hotplug/unplug & hub cycles succeeded with 0 DMA leaks.")
             return 0
         finally:
-            if qmp is not None:
-                qmp.close()
+            control.close()
             if proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait()
 
 
 if __name__ == "__main__":

@@ -388,13 +388,15 @@ def assemble_images(
     max_mem_mib: int | None = None,
     console_log: bool = False,
     doom_wad: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
-    esp = ROOT / "esp"
-    ovmf = ROOT / "ovmf"
-    rootfs = ROOT / "target" / f"rootfs-{arch}"
-    disk_img = disk_img_override if disk_img_override is not None else (ROOT / f"disk-{arch}.img")
+    output = ROOT if output_dir is None else output_dir
+    esp = output / "esp"
+    ovmf = output / "ovmf"
+    rootfs = output / "target" / f"rootfs-{arch}"
+    disk_img = disk_img_override if disk_img_override is not None else (output / f"disk-{arch}.img")
     disk_img.parent.mkdir(parents=True, exist_ok=True)
 
     for d in (esp, ovmf, rootfs):

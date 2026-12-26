@@ -11,7 +11,7 @@
 
 use crate::posix_auth::pack_owner;
 use crate::posix_state::{
-    FdKind, PendingPipeRead, Pipe, PosixState, IPC_SHM_MAX, MAX_FDS, MAX_PIPES, PIPE_BUF_CAP,
+    FdKind, PendingPipeRead, PosixState, IPC_SHM_MAX, MAX_FDS, PIPE_BUF_CAP,
 };
 use crate::{serial_ep_for_tty, serial_vt_for_tty, SLOT_NET_EP};
 use alloc::format;
@@ -31,6 +31,25 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+
+pub(super) fn create_linux_pipe(
+    st: &mut PosixState,
+    pid: u32,
+    aspace: CapId,
+    dst: u64,
+    cloexec: bool,
+    nonblock: bool,
+) -> i64 {
+    st.create_pipe(pid, cloexec, nonblock, |r, w| {
+        let mut pair = [0u8; 8];
+        pair[..4].copy_from_slice(&r.to_le_bytes());
+        pair[4..].copy_from_slice(&w.to_le_bytes());
+        match sys::vm_write(aspace, dst, &pair) {
+            Ok(8) => Ok(()),
+            _ => Err(-EFAULT),
+        }
+    }).map_or_else(|e| e as i64, |_| 0)
+}
 
 fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<Vec<u8>> {
     let self_prefix = format!("/proc/{pid}/");
@@ -630,76 +649,15 @@ pub fn handle_linux_io_and_fds(
         LinuxSyscall::Pipe | LinuxSyscall::Pipe2 => {
             let cloexec = sc == LinuxSyscall::Pipe2 && (a1 as u32 & O_CLOEXEC) != 0;
             let nonblock = sc == LinuxSyscall::Pipe2 && (a1 as u32 & O_NONBLOCK) != 0;
-            if st.pipes.len() >= MAX_PIPES {
-                return Some(-EMFILE as i64);
-            }
-            let pipe_id = st.next_pipe;
-            st.next_pipe += 1;
-            st.pipes.insert(pipe_id, Pipe::new(1, 1));
-            let Some(proc) = st.procs.get_mut(&pid) else {
-                return Some(-ESRCH as i64);
-            };
-            match (
-                proc.alloc_fd_with_cloexec(FdKind::PipeRead(pipe_id), cloexec),
-                proc.alloc_fd_with_cloexec(FdKind::PipeWrite(pipe_id), cloexec),
-            ) {
-                (Ok(rfd), Ok(wfd)) => {
-                    if nonblock {
-                        proc.fd_nonblock[rfd as usize] = true;
-                        proc.fd_nonblock[wfd as usize] = true;
-                    }
-                    let mut pair = [0u8; 8];
-                    pair[0..4].copy_from_slice(&rfd.to_le_bytes());
-                    pair[4..8].copy_from_slice(&wfd.to_le_bytes());
-                    if sys::vm_write(aspace, a0, &pair).is_ok() {
-                        Some(0)
-                    } else {
-                        Some(-EFAULT as i64)
-                    }
-                }
-                _ => Some(-EMFILE as i64),
-            }
+            Some(create_linux_pipe(st, pid, aspace, a0, cloexec, nonblock))
         }
         LinuxSyscall::Dup | LinuxSyscall::Dup2 | LinuxSyscall::Dup3 => {
-            let cloexec = sc == LinuxSyscall::Dup3 && (a2 as u32 & O_CLOEXEC) != 0;
-            let dup_kind = st
-                .procs
-                .get(&pid)
-                .and_then(|p| p.fds.get(a0 as usize))
-                .and_then(|s| s.clone());
-            let Some(k) = dup_kind else {
-                return Some(-EBADF as i64);
-            };
-            if sc == LinuxSyscall::Dup2 && a0 == a1 {
-                return Some(a1 as i64);
-            }
             if sc == LinuxSyscall::Dup3 && a0 == a1 {
                 return Some(-EINVAL as i64);
             }
-            st.dup_fd_kind(&k);
-            if sc == LinuxSyscall::Dup {
-                Some(
-                    st.procs
-                        .get_mut(&pid)
-                        .unwrap()
-                        .alloc_fd_with_cloexec(k, false)
-                        .unwrap_or(-EMFILE) as i64,
-                )
-            } else {
-                let newfd = a1 as usize;
-                if newfd >= MAX_FDS {
-                    st.close_fd_kind(k);
-                    Some(-EBADF as i64)
-                } else {
-                    let proc = st.procs.get_mut(&pid).unwrap();
-                    let prev = proc.fds[newfd].replace(k);
-                    proc.fd_cloexec[newfd] = cloexec;
-                    if let Some(pk) = prev {
-                        st.close_fd_kind(pk);
-                    }
-                    Some(newfd as i64)
-                }
-            }
+            let cloexec = sc == LinuxSyscall::Dup3 && (a2 as u32 & O_CLOEXEC) != 0;
+            let target = (sc != LinuxSyscall::Dup).then_some(a1 as usize);
+            Some(st.duplicate_fd(pid, a0 as usize, target, 0, cloexec).unwrap_or_else(|e| e) as i64)
         }
         LinuxSyscall::Close => {
             let old = st.procs.get_mut(&pid).and_then(|p| {
@@ -788,19 +746,7 @@ pub fn handle_linux_io_and_fds(
                 F_DUPFD | F_DUPFD_CLOEXEC => {
                     let min_fd = (a2 as usize).min(MAX_FDS);
                     let cloexec = a1 == F_DUPFD_CLOEXEC;
-                    let kind = st.procs.get(&pid).and_then(|p| p.fds[fd].clone()).unwrap();
-                    st.dup_fd_kind(&kind);
-                    if let Some(proc) = st.procs.get_mut(&pid) {
-                        for idx in min_fd..MAX_FDS {
-                            if proc.fds[idx].is_none() {
-                                proc.fds[idx] = Some(kind);
-                                proc.fd_cloexec[idx] = cloexec;
-                                return Some(idx as i64);
-                            }
-                        }
-                    }
-                    st.close_fd_kind(kind);
-                    Some(-EMFILE as i64)
+                    Some(st.duplicate_fd(pid, fd, None, min_fd, cloexec).unwrap_or_else(|e| e) as i64)
                 }
                 _ => Some(0),
             }
@@ -1065,6 +1011,9 @@ pub fn handle_linux_path_ops(
                                 .unwrap_or(-EMFILE) as i64,
                         ),
                         _ => {
+                            if let Err(e) = st.check_vfs_open_capacity(pid) {
+                                return Some(e as i64);
+                            }
                             let eff_host_path = match st.check_open_perm(pid, &host_path, flags) {
                                 Ok(p) => p,
                                 Err(e) => return Some(e as i64),
@@ -1094,7 +1043,7 @@ pub fn handle_linux_path_ops(
                                 owner_word,
                             ) {
                                 Ok(r) if (r.words[0] as i64) >= 0 => {
-                                    let kind = match st.alloc_vfs_file(eff_host_path, flags) {
+                                    let kind = match st.alloc_vfs_file(eff_host_path, flags, r.words[1]) {
                                         Ok(k) => k,
                                         Err(e) => return Some(e as i64),
                                     };
@@ -1313,29 +1262,20 @@ pub fn handle_linux_path_ops(
             }
         }
         LinuxSyscall::Fchdir => {
-            let info = st.procs.get(&pid).and_then(|p| {
-                let jr = p.jail_root.as_deref().unwrap_or(DEFAULT_LINUX_JAIL_ROOT);
-                match p.fds.get(a0 as usize).and_then(|s| s.as_ref()) {
-                    Some(FdKind::VfsFile(fid)) => {
-                        let path = st.open_files.get(fid).map_or("/", |f| f.path.as_str());
-                        let virt = path.strip_prefix(jr).unwrap_or("/");
-                        Some(if virt.is_empty() {
-                            String::from("/")
-                        } else {
-                            String::from(virt)
-                        })
+            if (a0 as i32) < 0 {
+                return Some(-EBADF as i64);
+            }
+            match st.resolve_linux_at(pid, a0 as i32, ".", true) {
+                Ok((host_path, virt_path)) => {
+                    if let Err(e) = st.check_chdir_perm(pid, &host_path) {
+                        return Some(e as i64);
                     }
-                    _ => None,
-                }
-            });
-            match info {
-                Some(v) => {
                     if let Some(p) = st.procs.get_mut(&pid) {
-                        p.cwd = v;
+                        p.cwd = virt_path;
                     }
                     Some(0)
                 }
-                None => Some(-EBADF as i64),
+                Err(e) => Some(e as i64),
             }
         }
         LinuxSyscall::Mkdir | LinuxSyscall::MkdirAt => {
@@ -1390,18 +1330,13 @@ pub fn handle_linux_path_ops(
                     if let Err(e) = st.check_delete_perm(pid, &host_path) {
                         return Some(e as i64);
                     }
-                    if !is_rmdir {
-                        st.account_jail_unlink(&host_path);
-                        st.detach_unlinked_open_files(&host_path);
-                    }
-                    st.invalidate_symlink_cache();
                     let op = if is_rmdir {
                         PosixOp::Rmdir
                     } else {
                         PosixOp::Unlink
                     };
                     Some(
-                        st.vfs_call(op, &host_path, 0, 0)
+                        st.vfs_remove(op, &host_path)
                             .map_or(-EIO as i64, |r| r.words[0] as i64),
                     )
                 }
@@ -1424,7 +1359,6 @@ pub fn handle_linux_path_ops(
             if let Err(e) = st.check_rename_perm(pid, &old_host, &new_host) {
                 return Some(e as i64);
             }
-            st.detach_unlinked_open_files(&new_host);
             Some(
                 st.vfs_call_two_paths(PosixOp::Rename, &old_host, &new_host)
                     .map_or(-EIO as i64, |r| r.words[0] as i64),
@@ -1449,16 +1383,10 @@ pub fn handle_linux_path_ops(
             }
         }
         LinuxSyscall::Fchmod => {
-            let path_opt = st.procs.get(&pid).and_then(|p| {
-                match p.fds.get(a0 as usize).and_then(|s| s.as_ref()) {
-                    Some(FdKind::VfsFile(fid)) => st
-                        .open_files
-                        .get(fid)
-                        .filter(|f| f.unlinked_data.is_none())
-                        .map(|f| f.path.clone()),
-                    _ => None,
-                }
-            });
+            let path_opt = match st.checked_fd_path(pid, a0 as usize) {
+                Ok(path) => path,
+                Err(e) => return Some(e as i64),
+            };
             match path_opt {
                 Some(path) => match st.check_chmod_perm(pid, &path, a1 as u32) {
                     Ok(sanitized) => Some(
@@ -1517,15 +1445,15 @@ pub fn handle_linux_path_ops(
                 .and_then(|s| s.clone());
             match kind {
                 Some(FdKind::VfsFile(fid)) => {
-                    let Some((path, offset)) =
-                        st.open_files.get(&fid).map(|f| (f.path.clone(), f.offset))
+                    let Some((path, offset, media_id)) =
+                        st.open_files.get(&fid).map(|f| (f.path.clone(), f.offset, f.media_id))
                     else {
                         return Some(-EBADF as i64);
                     };
                     if let Err(e) = st.check_dir_read_perm(pid, &path) {
                         return Some(e as i64);
                     }
-                    match st.vfs_call(PosixOp::GetDents, &path, offset as u64, 0) {
+                    match st.vfs_call_owned(PosixOp::GetDents, &path, offset as u64, 0, media_id) {
                         Ok(r) if (r.words[0] as i64) > 0 => {
                             let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirent>();
                             let cnt = (r.words[0] as usize).min(max_ents);
@@ -1565,7 +1493,8 @@ pub fn handle_linux_path_ops(
                 _ => Some(-ENOTDIR as i64),
             }
         }
-        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync | LinuxSyscall::Sync => {
+        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => Some(st.fsync(pid, a0 as usize)),
+        LinuxSyscall::Sync => {
             let _ = st.vfs_call(PosixOp::Sync, "/", 0, 0);
             Some(0)
         }
@@ -1595,19 +1524,10 @@ pub fn handle_linux_path_ops(
             };
             let target_host = if a1 == 0 {
                 // `futimens(dirfd, times)`
-                match st
-                    .procs
-                    .get(&pid)
-                    .and_then(|p| p.fds.get(a0 as usize))
-                    .and_then(|s| s.as_ref())
-                {
-                    Some(FdKind::VfsFile(fid)) => match st.open_files.get(fid) {
-                        Some(f) if f.unlinked_data.is_none() => Ok(f.path.clone()),
-                        Some(_) => return Some(0),
-                        None => Err(-EBADF),
-                    },
-                    Some(_) => return Some(0),
-                    None => Err(-EBADF),
+                match st.checked_fd_path(pid, a0 as usize) {
+                    Ok(Some(path)) => Ok(path),
+                    Ok(None) => return Some(0),
+                    Err(e) => Err(e),
                 }
             } else {
                 let raw = st.read_remote_cstr(aspace, a1);
@@ -1663,16 +1583,10 @@ pub fn handle_linux_path_ops(
             }
         }
         LinuxSyscall::Fchown => {
-            let path_opt = st.procs.get(&pid).and_then(|p| {
-                match p.fds.get(a0 as usize).and_then(|s| s.as_ref()) {
-                    Some(FdKind::VfsFile(fid)) => st
-                        .open_files
-                        .get(fid)
-                        .filter(|f| f.unlinked_data.is_none())
-                        .map(|f| f.path.clone()),
-                    _ => None,
-                }
-            });
+            let path_opt = match st.checked_fd_path(pid, a0 as usize) {
+                Ok(path) => path,
+                Err(e) => return Some(e as i64),
+            };
             match path_opt {
                 Some(path) => {
                     let uid_raw = a1 as u32;

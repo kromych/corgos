@@ -37,8 +37,8 @@ use corgos_abi::vm::VmPerms;
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_fs::{BlockDevice, CachedBlockDev, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use corgos_servers::ext2::{
-    mount_ipc_apfs_dev, mount_ipc_ext, mount_ipc_ext_dev, mount_ipc_fat_dev, mount_ipc_hfsplus_dev,
-    mount_ipc_hpfs_dev, mount_ipc_ntfs_dev, mount_ramdisk_ext, open_ipc_cached_raw_dev, ApfsVolume,
+    mount_ipc_apfs_dev, mount_ipc_ext_dev, mount_ipc_fat_dev, mount_ipc_hfsplus_dev,
+    mount_ipc_hpfs_dev, mount_ipc_ntfs_dev, mount_ramdisk_ext, mount_root, open_ipc_cached_raw_dev, ApfsVolume,
     BlkIpcDevice, Ext2Fs, FatFs, HfsPlusVolume, HpfsVolume, NtfsVolume,
 };
 #[cfg(target_arch = "x86_64")]
@@ -68,12 +68,27 @@ fn parse_usb_dev_idx(path: &str) -> Option<usize> {
     None
 }
 
+fn virtual_path(path: &str) -> bool {
+    matches!(path, "/tmp" | "/proc" | "/dev")
+        || path.starts_with("/tmp/") || path.starts_with("/proc/") || path.starts_with("/dev/")
+}
+
+/// A pathname alone cannot distinguish an old descriptor after a remount.
+/// The mount token also changes if vfsd restarts. The optional USB identity
+/// prevents cached blocks from serving an unplugged attachment.
+#[derive(Clone, Copy)]
+struct MountIdentity {
+    token: u64,
+    usb: Option<(usize, u64)>,
+}
+
 enum IsoBacking {
     ExtFile,
     BlkDev(alloc::boxed::Box<CachedBlockDev<BlkIpcDevice>>),
 }
 
 struct IsoMount {
+    identity: MountIdentity,
     mountpoint: String,
     source: String,
     source_size: u64,
@@ -82,12 +97,14 @@ struct IsoMount {
 }
 
 struct ExtMount {
+    identity: MountIdentity,
     mountpoint: String,
     source: String,
     fs: Ext2Fs,
 }
 
 struct FatMount {
+    identity: MountIdentity,
     mountpoint: String,
     source: String,
     fs: FatFs,
@@ -147,6 +164,7 @@ impl RoFs {
 }
 
 struct NtfsMount {
+    identity: MountIdentity,
     mountpoint: String,
     source: String,
     fs: RoFs,
@@ -347,12 +365,6 @@ struct TmpFile {
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
-impl Default for TmpFile {
-    fn default() -> Self {
-        Self::new_with_meta(0o644, 0, 0)
-    }
-}
-
 impl TmpFile {
     fn new_with_meta(mode: u32, uid: u32, gid: u32) -> Self {
         Self {
@@ -373,6 +385,11 @@ impl TmpFile {
             chunks: Vec::new(),
         }
     }
+
+    fn is_dir(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFDIR
+    }
+
     fn len(&self) -> usize {
         self.len
     }
@@ -445,6 +462,14 @@ impl TmpFile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootSource {
+    Primary(u64),
+    Usb(usize, u64),
+    Nvme,
+    Live,
+}
+
 struct VfsState {
     ext2: Option<Ext2Fs>,
     ext_mounts: Vec<ExtMount>,
@@ -460,18 +485,19 @@ struct VfsState {
     has_nvme_blk: bool,
     has_gfx: bool,
     has_audio: bool,
-    root_on_usb: bool,
-    root_on_nvme: bool,
-    root_on_ramdisk: bool,
+    root: Option<RootSource>,
     usb_shm_cap: CapId,
     usb_shm_va: u64,
-    usb_blk_info_cache: [Option<BlkDevInfo>; MAX_USB_BLK],
+    dirty_usb: [Option<u64>; MAX_USB_BLK],
     nvme_blk_info_cache: Option<BlkDevInfo>,
     battery: corgos_abi::acpi::AcpiBatteryDiscovery,
+    battery_cache: Option<(u64, String)>,
 }
 
 #[derive(Clone, Copy)]
 struct BlkDevInfo {
+    // Hot-pluggable disks return a fresh ID for each attachment in the BlkInfo tag.
+    device_id: u64,
     sectors: u64,
     sec_sz: u32,
     backend: u32,
@@ -494,10 +520,12 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
     req.words[0] = dev_idx as u64;
     let rep = ipc_call_resilient(ep, &req).ok()?;
     let sectors = rep.words[0];
-    if sectors == 0 {
+    let sec_sz = rep.words[1] as u32;
+    if (sectors as i64) <= 0 || !(512..=VFS_SHM_MAX).contains(&(sec_sz as usize))
+        || !sec_sz.is_power_of_two() || (ep == SLOT_USB_BLK_EP && rep.tag == 0)
+    {
         return None;
     }
-    let sec_sz = (rep.words[1] & 0xFFFF_FFFF) as u32;
     let backend = ((rep.words[1] >> 32) & 0xFF) as u32;
     let writable = if backend == 3 {
         ((rep.words[1] >> 40) & 1) != 0
@@ -505,8 +533,9 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
         true
     };
     Some(BlkDevInfo {
+        device_id: if ep == SLOT_USB_BLK_EP { rep.tag } else { dev_idx as u64 },
         sectors,
-        sec_sz: if sec_sz == 0 { 512 } else { sec_sz },
+        sec_sz,
         backend,
         writable,
         r_ops: rep.words[2],
@@ -715,12 +744,12 @@ impl VfsState {
     }
 
     fn raw_blk_xfer(
-        &self,
         ep: CapId,
-        dev_idx: usize,
+        info: BlkDevInfo,
         op: PosixOp,
         sector: u64,
         count: u64,
+        shm_cap: CapId,
     ) -> Result<usize, i32> {
         let mut req = IpcMsg {
             tag: op as u64,
@@ -728,56 +757,55 @@ impl VfsState {
         };
         req.words[0] = sector;
         req.words[1] = count;
-        req.words[2] = dev_idx as u64;
-        req.caps[0] = self.usb_shm_cap;
+        req.words[2] = info.device_id;
+        req.caps[0] = shm_cap;
         req.cap_count = 1;
         let rep = ipc_call_resilient(ep, &req).map_err(|_| -EIO)?;
         let rv = rep.words[0] as i64;
         if rv < 0 {
             Err(rv as i32)
+        } else if rv as u64 != count * u64::from(info.sec_sz) {
+            Err(-EIO)
         } else {
             Ok(rv as usize)
         }
     }
 
-    fn cached_blk_info(&mut self, ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
-        if ep == SLOT_USB_BLK_EP && dev_idx < MAX_USB_BLK {
-            if let Some(info) = self.usb_blk_info_cache[dev_idx] {
-                return Some(info);
-            }
-            let fresh = query_blk_ep_idx(ep, dev_idx);
-            self.usb_blk_info_cache[dev_idx] = fresh;
-            return fresh;
+    fn raw_blk_ep(&self, path: &str) -> Option<(CapId, usize)> {
+        if let Some(idx) = parse_usb_dev_idx(path) {
+            Some((SLOT_USB_BLK_EP, idx))
+        } else if path == "/dev/nvme0n1" {
+            Some((SLOT_NVME_EP, 0))
+        } else {
+            self.is_primary_raw_blk_dev(path).map(|_| (SLOT_BLK_EP, 0))
         }
-        if ep == SLOT_NVME_EP && dev_idx == 0 {
-            if let Some(info) = self.nvme_blk_info_cache {
-                return Some(info);
-            }
-            let fresh = query_blk_ep_idx(ep, dev_idx);
-            self.nvme_blk_info_cache = fresh;
-            return fresh;
-        }
-        query_blk_ep_idx(ep, dev_idx)
     }
 
-    fn invalidate_blk_info(&mut self, ep: CapId, dev_idx: usize) {
-        if ep == SLOT_USB_BLK_EP && dev_idx < MAX_USB_BLK {
-            self.usb_blk_info_cache[dev_idx] = None;
-        } else if ep == SLOT_NVME_EP && dev_idx == 0 {
-            self.nvme_blk_info_cache = None;
+    fn cached_blk_info(&mut self, ep: CapId, idx: usize, media_id: u64) -> Result<BlkDevInfo, i32> {
+        // Only Open can select fresh media. A stale descriptor must never adopt
+        // the geometry or attachment ID of a device opened by a later caller.
+        if ep == SLOT_USB_BLK_EP {
+            return self.query_usb_blk_idx(idx).filter(|i| i.device_id == media_id).ok_or(-ENODEV);
         }
+        if ep == SLOT_NVME_EP {
+            if self.nvme_blk_info_cache.is_none() {
+                self.nvme_blk_info_cache = query_blk_ep(ep);
+            }
+            return self.nvme_blk_info_cache.ok_or(-ENODEV);
+        }
+        query_blk_ep(ep).ok_or(-ENODEV)
     }
 
     /// Zero-copy fast path for sector-aligned raw block reads straight into the client's `data_shm`.
     fn read_raw_blk_direct(
         &mut self,
-        ep: CapId,
-        dev_idx: usize,
+        (ep, idx): (CapId, usize),
+        media_id: u64,
         offset: usize,
         max_len: usize,
         data_shm: u32,
     ) -> Result<(usize, bool), i32> {
-        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
+        let info = self.cached_blk_info(ep, idx, media_id)?;
         let sec_sz = info.sec_sz as usize;
         let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
         let req_len = max_len.min(VFS_SHM_MAX);
@@ -788,48 +816,9 @@ impl VfsState {
         if data_shm != 0 && offset.is_multiple_of(sec_sz) && to_read.is_multiple_of(sec_sz) {
             let start_sec = (offset / sec_sz) as u64;
             let need_secs = ((to_read / sec_sz) as u64).min(info.sectors - start_sec);
-            let mut req = IpcMsg {
-                tag: PosixOp::BlkRead as u64,
-                ..IpcMsg::default()
-            };
-            req.words[0] = start_sec;
-            req.words[1] = need_secs;
-            req.words[2] = dev_idx as u64;
-            req.caps[0] = data_shm;
-            req.cap_count = 1;
-            let rep = match ipc_call_resilient(ep, &req) {
-                Ok(r) => r,
-                Err(_) => {
-                    self.invalidate_blk_info(ep, dev_idx);
-                    return Err(-EIO);
-                }
-            };
-            let rv = rep.words[0] as i64;
-            if rv < 0 {
-                self.invalidate_blk_info(ep, dev_idx);
-                return Err(rv as i32);
-            }
-            return Ok(((rv as usize).min(to_read), true));
+            let n = Self::raw_blk_xfer(ep, info, PosixOp::BlkRead, start_sec, need_secs, data_shm)?;
+            return Ok((n, true));
         }
-        self.read_raw_blk_into_io_buf(ep, dev_idx, offset, to_read)
-            .map(|n| (n, false))
-    }
-
-    fn read_raw_blk_into_io_buf(
-        &mut self,
-        ep: CapId,
-        dev_idx: usize,
-        offset: usize,
-        max_len: usize,
-    ) -> Result<usize, i32> {
-        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
-        let sec_sz = info.sec_sz as usize;
-        let total_bytes = (info.sectors as usize).saturating_mul(sec_sz);
-        let req_len = max_len.min(self.io_buf.len());
-        if offset >= total_bytes || req_len == 0 {
-            return Ok(0);
-        }
-        let to_read = req_len.min(total_bytes - offset);
         let mut done = 0usize;
         while done < to_read {
             let pos = offset + done;
@@ -839,7 +828,7 @@ impl VfsState {
             let need_secs = ((sec_off + (to_read - done)).div_ceil(sec_sz) as u64)
                 .min(max_secs)
                 .min(info.sectors - start_sec);
-            let got = self.raw_blk_xfer(ep, dev_idx, PosixOp::BlkRead, start_sec, need_secs)?;
+            let got = Self::raw_blk_xfer(ep, info, PosixOp::BlkRead, start_sec, need_secs, self.usb_shm_cap)?;
             let take = (to_read - done).min(got.saturating_sub(sec_off));
             if take == 0 {
                 break;
@@ -851,11 +840,17 @@ impl VfsState {
             self.io_buf[done..done + take].copy_from_slice(src);
             done += take;
         }
-        Ok(done)
+        Ok((done, false))
     }
 
-    fn write_raw_blk(&mut self, ep: CapId, dev_idx: usize, offset: usize, src: &[u8]) -> Result<usize, i32> {
-        let info = self.cached_blk_info(ep, dev_idx).ok_or(-ENODEV)?;
+    fn write_raw_blk(
+        &mut self,
+        (ep, idx): (CapId, usize),
+        media_id: u64,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<usize, i32> {
+        let info = self.cached_blk_info(ep, idx, media_id)?;
         if !info.writable {
             return Err(-EROFS);
         }
@@ -885,24 +880,60 @@ impl VfsState {
                 (full_secs, (full_secs as usize) * sec_sz, false)
             };
             if needs_rmw {
-                let got = self.raw_blk_xfer(ep, dev_idx, PosixOp::BlkRead, start_sec, need_secs)?;
-                if got < sec_sz {
-                    return Err(-EIO);
-                }
+                Self::raw_blk_xfer(ep, info, PosixOp::BlkRead, start_sec, need_secs, self.usb_shm_cap)?;
             }
             // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX` RW exclusively in `vfsd`; `sec_off + actual <= VFS_SHM_MAX`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut((self.usb_shm_va as *mut u8).add(sec_off), actual)
             };
             dst.copy_from_slice(&src[done..done + actual]);
-            let wrote = self.raw_blk_xfer(ep, dev_idx, PosixOp::BlkWrite, start_sec, need_secs)?;
-            let advanced = actual.min(wrote.saturating_sub(sec_off));
-            if advanced == 0 {
-                return Err(-EIO);
+            Self::raw_blk_xfer(ep, info, PosixOp::BlkWrite, start_sec, need_secs, self.usb_shm_cap)?;
+            if ep == SLOT_USB_BLK_EP {
+                self.dirty_usb[idx] = Some(info.device_id);
             }
-            done += advanced;
+            done += actual;
         }
         Ok(done)
+    }
+
+    fn flush_raw(ep: CapId, media_id: u64) -> Result<(), i32> {
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkFlush as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = media_id;
+        let rc = ipc_call_resilient(ep, &req).map_err(|_| -EIO)?.words[0] as i32;
+        // The primary VirtIO/AHCI drivers still complete writes synchronously
+        // without an explicit flush operation, as in BlkIpcDevice::flush.
+        if rc == 0 || (ep == SLOT_BLK_EP && rc == -ENOSYS) {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn sync_file(&mut self, path: &str, media_id: u64) -> Result<(), i32> {
+        if let Some((ep, idx)) = self.raw_blk_ep(path) {
+            let info = self.cached_blk_info(ep, idx, media_id)?;
+            Self::flush_raw(ep, info.device_id)?;
+            if ep == SLOT_USB_BLK_EP && self.dirty_usb[idx] == Some(info.device_id) {
+                self.dirty_usb[idx] = None;
+            }
+            return Ok(());
+        }
+        if self.find_iso_mount(path).is_some() || self.find_ntfs_mount_sub(path).is_some() {
+            return Ok(());
+        }
+        if let Some((idx, _)) = self.find_fat_mount_sub(path) {
+            return self.fat_mounts[idx].fs.device().flush_all();
+        }
+        if let Some((idx, _)) = self.find_ext_mount_sub(path) {
+            return self.ext_mounts[idx].fs.device().flush_all();
+        }
+        if virtual_path(path) {
+            return Ok(());
+        }
+        self.ext2.as_ref().ok_or(-ENODEV)?.device().flush_all()
     }
 
     fn find_ext_mount_sub<'p>(&self, path: &'p str) -> Option<(usize, &'p str)> {
@@ -948,6 +979,9 @@ impl VfsState {
     }
 
     fn is_primary_raw_blk_dev(&self, path: &str) -> Option<BlkDevInfo> {
+        if !matches!(path, "/dev/vda" | "/dev/sda") {
+            return None;
+        }
         let info = query_primary_blk()?;
         match (path, info.backend) {
             ("/dev/vda", 1) | ("/dev/sda", 2) => Some(info),
@@ -957,11 +991,11 @@ impl VfsState {
 
     fn is_blk_dev_mounted(&self, dev: &str) -> bool {
         let root_on_primary =
-            self.ext2.is_some() && !self.root_on_usb && !self.root_on_nvme && !self.root_on_ramdisk;
+            matches!(self.root, Some(RootSource::Primary(_)));
         let is_root_primary = root_on_primary && self.is_primary_raw_blk_dev(dev).is_some();
         is_root_primary
-            || (dev == "/dev/usb0" && self.root_on_usb)
-            || (dev == "/dev/nvme0n1" && self.root_on_nvme)
+            || parse_usb_dev_idx(dev).is_some_and(|idx| matches!(self.root, Some(RootSource::Usb(slot, _)) if slot == idx))
+            || (dev == "/dev/nvme0n1" && self.root == Some(RootSource::Nvme))
             || self.ext_mounts.iter().any(|m| m.source == dev)
             || self.fat_mounts.iter().any(|m| m.source == dev)
             || self.ntfs_mounts.iter().any(|m| m.source == dev)
@@ -983,72 +1017,66 @@ impl VfsState {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn ec_wait_ibf_clear() -> bool {
+    fn ec_wait(mask: u32, expected: u32, deadline: u64) -> Option<()> {
+        // A single deadline covers all fields in the sample on the shared VFS thread.
         for _ in 0..20_000 {
-            if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x02) == 0 {
-                return true;
+            if sys::clock_ns() >= deadline {
+                break;
+            }
+            if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & mask) == expected {
+                return Some(());
             }
             core::hint::spin_loop();
         }
-        false
+        None
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn ec_wait_obf_set() -> bool {
-        for _ in 0..20_000 {
-            if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) != 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn ec_read_u8(offset: u8) -> Option<u8> {
-        if !Self::ec_wait_ibf_clear() {
-            return None;
-        }
+    fn ec_read_u8(offset: u8, deadline: u64) -> Option<u8> {
+        Self::ec_wait(2, 0, deadline)?; // IBF clear
         sys::ioport_out(SLOT_EC_CMD_IO, 0, 1, 0x80); // RD_EC
-        if !Self::ec_wait_ibf_clear() {
-            return None;
-        }
+        Self::ec_wait(2, 0, deadline)?;
         sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, offset as u32);
-        if !Self::ec_wait_obf_set() {
-            return None;
-        }
+        Self::ec_wait(1, 1, deadline)?; // OBF set
         Some(sys::ioport_in(SLOT_EC_DATA_IO, 0, 1) as u8)
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn ec_write_u8(offset: u8, val: u8) -> bool {
-        if !Self::ec_wait_ibf_clear() {
-            return false;
-        }
+    fn ec_write_u8(offset: u8, val: u8, deadline: u64) -> Option<()> {
+        Self::ec_wait(2, 0, deadline)?;
         sys::ioport_out(SLOT_EC_CMD_IO, 0, 1, 0x81); // WR_EC
-        if !Self::ec_wait_ibf_clear() {
-            return false;
-        }
+        Self::ec_wait(2, 0, deadline)?;
         sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, offset as u32);
-        if !Self::ec_wait_ibf_clear() {
-            return false;
-        }
+        Self::ec_wait(2, 0, deadline)?;
         sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, val as u32);
-        Self::ec_wait_ibf_clear()
+        Self::ec_wait(2, 0, deadline)
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn ec_read_u16_le(offset: u8) -> Option<u16> {
-        let lo = Self::ec_read_u8(offset)?;
-        let hi = Self::ec_read_u8(offset.wrapping_add(1))?;
+    fn ec_read_u16_le(offset: u8, deadline: u64) -> Option<u16> {
+        let lo = Self::ec_read_u8(offset, deadline)?;
+        let hi = Self::ec_read_u8(offset.wrapping_add(1), deadline)?;
         Some(u16::from_le_bytes([lo, hi]))
     }
 
-    fn query_battery_proc(&self) -> String {
+    fn read_battery_proc(&mut self) -> String {
+        let now = sys::clock_ns();
+        if let Some((stamp, sample)) = &self.battery_cache {
+            if now.saturating_sub(*stamp) < 1_000_000_000 {
+                return sample.clone();
+            }
+        }
+        // Cache negative results too. A failed controller must not stall each read and EOF.
+        let sample = self.query_battery_proc().unwrap_or_else(|| String::from("present: 0\n"));
+        self.battery_cache = Some((sys::clock_ns(), sample.clone()));
+        sample
+    }
+
+    fn query_battery_proc(&self) -> Option<String> {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = self.battery;
-            String::from("present: 0\n")
+            None
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -1056,11 +1084,12 @@ impl VfsState {
 
             let b = self.battery;
             if b.kind == BATTERY_KIND_NONE || b.data_port == 0 || b.cmd_port == 0 {
-                return String::from("present: 0\n");
+                return None;
             }
+            let deadline = sys::clock_ns().saturating_add(20_000_000);
             let sts0 = sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) as u8;
             if sts0 == 0xFF {
-                return String::from("present: 0\n");
+                return None;
             }
             for _ in 0..8 {
                 if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) == 0 {
@@ -1069,56 +1098,47 @@ impl VfsState {
                 let _ = sys::ioport_in(SLOT_EC_DATA_IO, 0, 1);
             }
 
-            let (present, ac_online, bst_flags, rem, full, volt, direct_pct, src_label) =
+            let (ac_online, bst_flags, rem, full, volt, direct_pct, src_label) =
                 match b.kind {
                     BATTERY_KIND_GPD_ECF2 => {
-                        let Some(ecwr) = Self::ec_read_u8(b.ecwr_off) else {
-                            return String::from("present: 0\n");
-                        };
+                        let ecwr = Self::ec_read_u8(b.ecwr_off, deadline)?;
                         let ac = (ecwr & 0x01) != 0;
-                        let pres = (ecwr & 0x02) != 0;
-                        if !pres {
-                            return String::from("present: 0\n");
+                        if ecwr & 0x02 == 0 {
+                            return None;
                         }
-                        let st = Self::ec_read_u8(b.b1st_off).unwrap_or(0);
-                        let fc = Self::ec_read_u16_le(b.b1fc_off).unwrap_or(0);
-                        let rc = Self::ec_read_u16_le(b.b1rc_off).unwrap_or(0);
+                        let st = Self::ec_read_u8(b.b1st_off, deadline)?;
+                        let fc = Self::ec_read_u16_le(b.b1fc_off, deadline)?;
+                        let rc = Self::ec_read_u16_le(b.b1rc_off, deadline)?;
                         let vt = if b.b1vt_off != 0 {
-                            Self::ec_read_u16_le(b.b1vt_off).unwrap_or(0)
+                            Self::ec_read_u16_le(b.b1vt_off, deadline)?
                         } else {
                             0
                         };
                         let dp = if b.bpcn_off != 0 {
-                            Self::ec_read_u8(b.bpcn_off).unwrap_or(0)
+                            Self::ec_read_u8(b.bpcn_off, deadline)?
                         } else {
                             0
                         };
-                        (pres, ac, st, rc, fc, vt, dp, "acpi-ec-ecf2")
+                        (ac, st, rc, fc, vt, dp, "acpi-ec-ecf2")
                     }
                     BATTERY_KIND_DELL_ECDV => {
-                        let Some(ecg5) = Self::ec_read_u8(0x06) else {
-                            return String::from("present: 0\n");
-                        };
-                        let pres = (ecg5 & 0x02) != 0;
-                        if !pres {
-                            return String::from("present: 0\n");
+                        let ecg5 = Self::ec_read_u8(0x06, deadline)?;
+                        if ecg5 & 0x02 == 0 {
+                            return None;
                         }
-                        let ac = Self::ec_read_u8(0x00).is_some_and(|v| (v & 0x01) != 0);
-                        let _ = Self::ec_write_u8(0x03, 1);
-                        let st = Self::ec_read_u8(0x10).unwrap_or(0);
-                        let rc = Self::ec_read_u16_le(0x16).unwrap_or(0);
-                        let vt = Self::ec_read_u16_le(0x14).unwrap_or(0);
-                        let mut fc = Self::ec_read_u16_le(0x1E).unwrap_or(0);
+                        let ac = Self::ec_read_u8(0x00, deadline)? & 0x01 != 0;
+                        Self::ec_write_u8(0x03, 1, deadline)?;
+                        let st = Self::ec_read_u8(0x10, deadline)?;
+                        let rc = Self::ec_read_u16_le(0x16, deadline)?;
+                        let vt = Self::ec_read_u16_le(0x14, deadline)?;
+                        let mut fc = Self::ec_read_u16_le(0x1E, deadline)?;
                         if fc == 0 || fc == 0xFFFF {
-                            fc = Self::ec_read_u16_le(0x20).unwrap_or(0);
+                            fc = Self::ec_read_u16_le(0x20, deadline)?;
                         }
-                        (pres, ac, st, rc, fc, vt, 0u8, "dell-ecdv")
+                        (ac, st, rc, fc, vt, 0u8, "dell-ecdv")
                     }
-                    _ => return String::from("present: 0\n"),
+                    _ => return None,
                 };
-            if !present {
-                return String::from("present: 0\n");
-            }
             let pct: u32 = if (1..=100).contains(&direct_pct) {
                 direct_pct as u32
             } else if full > 0 && full != 0xFFFF && rem != 0xFFFF {
@@ -1141,16 +1161,16 @@ impl VfsState {
             } else {
                 "idle"
             };
-            format!(
+            Some(format!(
                 "present: 1\nac_online: {}\nstate: {state}\npercent: {pct}\nremaining_mah: {rem}\nfull_mah: {full}\nvoltage_mv: {volt}\nsource: {src_label} ({:#x}/{:#x})\n",
                 if ac_online { 1 } else { 0 },
                 b.data_port,
                 b.cmd_port
-            )
+            ))
         }
     }
 
-    fn render_proc_file(&self, name: &str) -> Option<String> {
+    fn render_proc_file(&mut self, name: &str) -> Option<String> {
         match name {
             "perf" => {
                 let info = sys::sysinfo().ok()?;
@@ -1328,18 +1348,15 @@ impl VfsState {
                     } else {
                         "ext2"
                     };
-                    let dev = if self.root_on_ramdisk {
-                        "/dev/ram0"
-                    } else if self.root_on_nvme {
-                        "/dev/nvme0n1"
-                    } else if self.root_on_usb {
-                        "/dev/usb0"
-                    } else {
-                        match query_primary_blk().map(|b| b.backend) {
+                    let dev = match self.root {
+                        Some(RootSource::Live) => String::from("/dev/ram0"),
+                        Some(RootSource::Nvme) => String::from("/dev/nvme0n1"),
+                        Some(RootSource::Usb(idx, _)) => format!("/dev/usb{idx}"),
+                        _ => String::from(match query_primary_blk().map(|b| b.backend) {
                             Some(2) => "/dev/sda",
                             Some(4) => "/dev/ram0",
                             _ => "/dev/vda",
-                        }
+                        }),
                     };
                     out.push_str(&format!("{dev} / {fstype} rw 0 0\n"));
                 }
@@ -1393,8 +1410,6 @@ impl VfsState {
                             "usb{idx} usb-scsi {} {} {} {} {} {}\n",
                             b.sectors, b.sec_sz, b.r_ops, b.w_ops, b.r_sec, b.w_sec
                         ));
-                    } else {
-                        break;
                     }
                 }
                 if let Some(extra) = self.proc_tables.get("iostat_extra") {
@@ -1411,7 +1426,7 @@ impl VfsState {
                 let arch = "aarch64";
                 Some(format!(
                     "uefi=1 arch={arch} live={}\n",
-                    if self.root_on_ramdisk { 1 } else { 0 }
+                    if self.root == Some(RootSource::Live) { 1 } else { 0 }
                 ))
             }
             "acpi" => {
@@ -1434,7 +1449,7 @@ impl VfsState {
                 }
                 Some(out)
             }
-            "battery" => Some(self.query_battery_proc()),
+            "battery" => Some(self.read_battery_proc()),
             "efi" => {
                 use corgos_abi::efi::*;
                 let mut out = String::new();
@@ -1485,8 +1500,8 @@ impl VfsState {
             "blk" => {
                 let mut out = String::new();
                 let root_on_primary =
-                    self.ext2.is_some() && !self.root_on_usb && !self.root_on_nvme && !self.root_on_ramdisk;
-                if self.root_on_ramdisk {
+                    matches!(self.root, Some(RootSource::Primary(_)));
+                if self.root == Some(RootSource::Live) {
                     let bytes = self.ext2.as_ref().map_or(0, |fs| fs.device().block_count() * 4096);
                     out.push_str(&format!("ram0 disk ramdisk {bytes} ext2 /\n"));
                 }
@@ -1516,7 +1531,7 @@ impl VfsState {
                 }
                 if let Some(b) = self.query_nvme_blk() {
                     let bytes = b.sectors.saturating_mul(b.sec_sz as u64);
-                    let (fstype, mount) = if self.root_on_nvme {
+                    let (fstype, mount) = if self.root == Some(RootSource::Nvme) {
                         let ft = self.ext2.as_ref().map_or("ext2", ext_fstype);
                         (ft, "/")
                     } else if let Some(m) = self.ext_mounts.iter().find(|m| m.source == "/dev/nvme0n1") {
@@ -1530,11 +1545,11 @@ impl VfsState {
                 }
                 for idx in 0..MAX_USB_BLK {
                     let Some(b) = self.query_usb_blk_idx(idx) else {
-                        break;
+                        continue;
                     };
                     let bytes = b.sectors.saturating_mul(b.sec_sz as u64);
                     let dev_path = format!("/dev/usb{idx}");
-                    let (fstype, mount) = if idx == 0 && self.root_on_usb {
+                    let (fstype, mount) = if matches!(self.root, Some(RootSource::Usb(slot, _)) if slot == idx) {
                         ("ext2", "/")
                     } else if let Some(m) = self.ext_mounts.iter().find(|m| m.source == dev_path) {
                         (ext_fstype(&m.fs), m.mountpoint.as_str())
@@ -1574,7 +1589,7 @@ impl VfsState {
         }
     }
 
-    fn stat_path_entry(&mut self, path: &str, nofollow: bool) -> Result<PosixStat, i32> {
+    fn stat_path_entry(&mut self, path: &str, nofollow: bool, media_id: u64) -> Result<PosixStat, i32> {
         if path == "/tmp" {
             Ok(PosixStat {
                 st_mode: S_IFDIR | 0o1777,
@@ -1602,28 +1617,34 @@ impl VfsState {
             } else {
                 S_IFREG | 0o444
             };
-            self.render_proc_file(sub)
-                .map(|s| PosixStat {
-                    st_mode: mode,
-                    st_nlink: 1,
-                    st_size: s.len() as i64,
-                    st_blksize: 4096,
-                    ..Default::default()
-                })
-                .ok_or(-ENOENT)
-        } else if let Some(usb_idx) = parse_usb_dev_idx(path) {
-            if let Some(b) = self.query_usb_blk_idx(usb_idx) {
-                Ok(PosixStat {
-                    st_mode: S_IFBLK | 0o660,
-                    st_nlink: 1,
-                    st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
-                    st_blksize: b.sec_sz as i64,
-                    st_blocks: b.sectors as i64,
-                    ..Default::default()
-                })
+            // Stat and open are metadata operations. Only reads should contact the EC.
+            let size = if sub == "battery" {
+                Some(self.battery_cache.as_ref().map_or(0, |(_, s)| s.len()))
             } else {
-                Err(-ENOENT)
-            }
+                self.render_proc_file(sub).map(|s| s.len())
+            };
+            size.map(|len| PosixStat {
+                st_mode: mode,
+                st_nlink: 1,
+                st_size: len as i64,
+                st_blksize: 4096,
+                ..Default::default()
+            })
+            .ok_or(-ENOENT)
+        } else if let Some(usb_idx) = parse_usb_dev_idx(path) {
+            let b = if media_id == 0 {
+                self.query_usb_blk_idx(usb_idx).ok_or(-ENOENT)?
+            } else {
+                self.cached_blk_info(SLOT_USB_BLK_EP, usb_idx, media_id)?
+            };
+            Ok(PosixStat {
+                st_mode: S_IFBLK | if b.writable { 0o660 } else { 0o440 },
+                st_nlink: 1,
+                st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                st_blksize: b.sec_sz as i64,
+                st_blocks: b.sectors as i64,
+                ..Default::default()
+            })
         } else if path == "/dev/nvme0n1" {
             if let Some(b) = self.query_nvme_blk() {
                 Ok(PosixStat {
@@ -1730,6 +1751,27 @@ impl VfsState {
         }
     }
 
+    fn mount_identity(&self, path: &str) -> Option<MountIdentity> {
+        if let Some((mount, _)) = self.find_iso_mount(path) {
+            return Some(mount.identity);
+        }
+        if let Some((idx, _)) = self.find_fat_mount_sub(path) {
+            return Some(self.fat_mounts[idx].identity);
+        }
+        if let Some((idx, _)) = self.find_ntfs_mount_sub(path) {
+            return Some(self.ntfs_mounts[idx].identity);
+        }
+        if let Some((idx, _)) = self.find_ext_mount_sub(path) {
+            return Some(self.ext_mounts[idx].identity);
+        }
+        if !virtual_path(path) {
+            if let Some(RootSource::Usb(idx, id)) = self.root {
+                return Some(MountIdentity { token: id, usb: Some((idx, id)) });
+            }
+        }
+        None
+    }
+
     fn handle_stat_open_read(
         &mut self,
         op: u64,
@@ -1738,10 +1780,36 @@ impl VfsState {
         data_shm: u32,
     ) -> Option<IpcMsg> {
         let mut reply = IpcMsg::default();
+        let opening = op == PosixOp::Open as u64;
+        let file_op = opening || op == PosixOp::Stat as u64 || op == PosixOp::Lstat as u64
+            || op == PosixOp::Read as u64 || op == PosixOp::Write as u64
+            || op == PosixOp::GetDents as u64 || op == PosixOp::Truncate as u64
+            || op == PosixOp::Fsync as u64;
+        if op == PosixOp::Truncate as u64 && self.raw_blk_ep(path).is_some() {
+            reply.words[0] = (-EINVAL as i64) as u64;
+            return Some(reply);
+        }
+        // Raw USB operations check the attachment directly in cached_blk_info.
+        // Open carries the owner in words[3]. A zero token on subsequent
+        // operations is a direct path lookup rather than a mounted descriptor.
+        if file_op && parse_usb_dev_idx(path).is_none() {
+            let identity = self.mount_identity(path);
+            let token = identity.map_or(0, |m| m.token);
+            let stale = !opening && msg.words[3] != 0 && msg.words[3] != token;
+            if stale || identity.and_then(|m| m.usb).is_some_and(|(idx, id)| {
+                self.query_usb_blk_idx(idx).is_none_or(|info| info.device_id != id)
+            }) {
+                reply.words[0] = (-ENODEV as i64) as u64;
+                return Some(reply);
+            }
+            if opening {
+                reply.words[1] = token;
+            }
+        }
         match op {
             x if x == PosixOp::Stat as u64 || x == PosixOp::Lstat as u64 => {
                 let nofollow = x == PosixOp::Lstat as u64;
-                match self.stat_path_entry(path, nofollow) {
+                match self.stat_path_entry(path, nofollow, msg.words[3]) {
                     Ok(st) => {
                         // SAFETY: `PosixStat` is a `#[repr(C)]` plain-old-data ABI struct with no uninit padding.
                         let bytes = unsafe {
@@ -1777,6 +1845,10 @@ impl VfsState {
                         } else {
                             Err(-ENOENT)
                         }
+                    } else if (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0
+                        && self.tmpfs.get(sub).is_some_and(TmpFile::is_dir)
+                    {
+                        Err(-EISDIR)
                     } else {
                         if (flags & O_TRUNC) != 0 {
                             if let Some(v) = self.tmpfs.get_mut(sub) {
@@ -1791,6 +1863,7 @@ impl VfsState {
                         || (sub == "nvme" && self.has_nvme_blk)
                         || (sub == "gfx" && self.has_gfx)
                         || (sub == "audio" && self.has_audio)
+                        || sub == "battery"
                         || self.render_proc_file(sub).is_some()
                     {
                         Ok(0)
@@ -1798,12 +1871,15 @@ impl VfsState {
                         Err(-ENOENT)
                     }
                 } else if let Some(usb_idx) = parse_usb_dev_idx(path) {
-                    if self.query_usb_blk_idx(usb_idx).is_some() {
+                    if let Some(info) = self.query_usb_blk_idx(usb_idx) {
                         if self.is_blk_dev_mounted(path)
                             && (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0
                         {
                             Err(-EBUSY)
+                        } else if !info.writable && (flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0 {
+                            Err(-EROFS)
                         } else {
+                            reply.words[1] = info.device_id;
                             Ok(0)
                         }
                     } else {
@@ -1884,26 +1960,8 @@ impl VfsState {
             x if x == PosixOp::Read as u64 => {
                 let offset = msg.words[1] as usize;
                 let max_len = (msg.words[2] as usize).min(VFS_SHM_MAX);
-                let res: Result<usize, i32> = if let Some(usb_idx) = parse_usb_dev_idx(path) {
-                    match self.read_raw_blk_direct(SLOT_USB_BLK_EP, usb_idx, offset, max_len, data_shm) {
-                        Ok((n, true)) => {
-                            reply.words[0] = n as u64;
-                            return Some(reply);
-                        }
-                        Ok((n, false)) => Ok(n),
-                        Err(e) => Err(e),
-                    }
-                } else if path == "/dev/nvme0n1" {
-                    match self.read_raw_blk_direct(SLOT_NVME_EP, 0, offset, max_len, data_shm) {
-                        Ok((n, true)) => {
-                            reply.words[0] = n as u64;
-                            return Some(reply);
-                        }
-                        Ok((n, false)) => Ok(n),
-                        Err(e) => Err(e),
-                    }
-                } else if self.is_primary_raw_blk_dev(path).is_some() {
-                    match self.read_raw_blk_direct(SLOT_BLK_EP, 0, offset, max_len, data_shm) {
+                let res: Result<usize, i32> = if let Some(dev) = self.raw_blk_ep(path) {
+                    match self.read_raw_blk_direct(dev, msg.words[3], offset, max_len, data_shm) {
                         Ok((n, true)) => {
                             reply.words[0] = n as u64;
                             return Some(reply);
@@ -1928,6 +1986,7 @@ impl VfsState {
                     }
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get(sub) {
+                        Some(v) if v.is_dir() => Err(-EISDIR),
                         Some(v) => {
                             if offset >= v.len() || max_len == 0 {
                                 Ok(0)
@@ -2123,6 +2182,23 @@ impl VfsState {
     ) -> Option<IpcMsg> {
         let mut reply = IpcMsg::default();
         match op {
+            x if x == PosixOp::RootBootBlock as u64 => {
+                reply.words[0] = match self.root {
+                    Some(RootSource::Primary(lba)) => lba,
+                    _ => (-ENODEV as i64) as u64,
+                };
+                reply.words[1] = u64::from(matches!(self.root,
+                    Some(RootSource::Primary(_) | RootSource::Nvme | RootSource::Usb(..))));
+            }
+            x if x == PosixOp::ConsumeRootCrash as u64 => {
+                let result = match (self.root, &mut self.ext2) {
+                    (Some(RootSource::Primary(_)), Some(fs)) => fs
+                        .consume_boot_crash(msg.words[1], msg.words[2] as u32)
+                        .and_then(|()| fs.device().flush_all()),
+                    _ => Err(-ENODEV),
+                };
+                reply.words[0] = result.err().unwrap_or(0) as u64;
+            }
             x if x == PosixOp::ProcPublish as u64 => {
                 let len = (msg.words[1] as usize).min(VFS_SHM_MAX);
                 let mut buf = alloc::vec![0u8; len];
@@ -2140,6 +2216,7 @@ impl VfsState {
             x if x == PosixOp::Mount as u64 => {
                 let target = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
                 let target_clean = target.trim_end_matches('/');
+                let mut identity = MountIdentity { token: sys::clock_ns().max(1), usb: None };
                 if target_clean.is_empty()
                     || !target_clean.starts_with('/')
                     || matches!(target_clean, "/proc" | "/dev" | "/tmp")
@@ -2168,6 +2245,7 @@ impl VfsState {
                         reply.words[0] = (-ENODEV as i64) as u64;
                         return Some(reply);
                     };
+                    identity.usb = usb_idx_opt.map(|idx| (idx, blk_info.device_id));
                     if self.is_blk_dev_mounted(path) {
                         Err(-EBUSY)
                     } else {
@@ -2176,6 +2254,10 @@ impl VfsState {
                             None => (SLOT_NVME_EP, 0),
                         };
                         if let Some(fs) = mount_ipc_ext_dev(ep, dev_idx) {
+                            if !blk_info.writable {
+                                reply.words[0] = (-EROFS as i64) as u64;
+                                return Some(reply);
+                            }
                             uprintln!(
                                 "[vfsd] Mounted {} on {} ({}, rw)",
                                 path,
@@ -2183,14 +2265,20 @@ impl VfsState {
                                 ext_fstype(&fs)
                             );
                             self.ext_mounts.push(ExtMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs,
                             });
                             Ok(())
                         } else if let Some(fs) = mount_ipc_fat_dev(ep, dev_idx) {
+                            if !blk_info.writable {
+                                reply.words[0] = (-EROFS as i64) as u64;
+                                return Some(reply);
+                            }
                             uprintln!("[vfsd] Mounted {} on {} (vfat, rw)", path, target_clean);
                             self.fat_mounts.push(FatMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs,
@@ -2199,6 +2287,7 @@ impl VfsState {
                         } else if let Some(fs) = mount_ipc_ntfs_dev(ep, dev_idx) {
                             uprintln!("[vfsd] Mounted {} on {} (ntfs, ro)", path, target_clean);
                             self.ntfs_mounts.push(NtfsMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs: RoFs::Ntfs(fs),
@@ -2207,6 +2296,7 @@ impl VfsState {
                         } else if let Some(fs) = mount_ipc_apfs_dev(ep, dev_idx) {
                             uprintln!("[vfsd] Mounted {} on {} (apfs, ro)", path, target_clean);
                             self.ntfs_mounts.push(NtfsMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs: RoFs::Apfs(fs),
@@ -2215,6 +2305,7 @@ impl VfsState {
                         } else if let Some(fs) = mount_ipc_hfsplus_dev(ep, dev_idx) {
                             uprintln!("[vfsd] Mounted {} on {} (hfsplus, ro)", path, target_clean);
                             self.ntfs_mounts.push(NtfsMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs: RoFs::HfsPlus(fs),
@@ -2223,6 +2314,7 @@ impl VfsState {
                         } else if let Some(fs) = mount_ipc_hpfs_dev(ep, dev_idx) {
                             uprintln!("[vfsd] Mounted {} on {} (hpfs, ro)", path, target_clean);
                             self.ntfs_mounts.push(NtfsMount {
+                                identity,
                                 mountpoint: String::from(target_clean),
                                 source: String::from(path),
                                 fs: RoFs::Hpfs(fs),
@@ -2243,6 +2335,7 @@ impl VfsState {
                                         target_clean
                                     );
                                     self.iso_mounts.push(IsoMount {
+                                        identity,
                                         mountpoint: String::from(target_clean),
                                         source: String::from(path),
                                         source_size: src_size,
@@ -2270,6 +2363,7 @@ impl VfsState {
                             match iso9660::parse_volume(&src) {
                                 Ok(vol) => {
                                     self.iso_mounts.push(IsoMount {
+                                        identity,
                                         mountpoint: String::from(target_clean),
                                         source: String::from(path),
                                         source_size: src_size,
@@ -2297,6 +2391,14 @@ impl VfsState {
                 let clean = path.trim_end_matches('/');
                 if let Some(pos) = self.ext_mounts.iter().position(|m| m.mountpoint == clean) {
                     let flush_res = self.ext_mounts[pos].fs.device().flush_all();
+                    // Preserve dirty data for retry on transient failure. An unplugged
+                    // attachment cannot be recovered by writing to its replacement.
+                    if let Err(e) = flush_res {
+                        if e != -ENODEV {
+                            reply.words[0] = (e as i64) as u64;
+                            return Some(reply);
+                        }
+                    }
                     let removed = self.ext_mounts.remove(pos);
                     uprintln!(
                         "[vfsd] Unmounted {} from {}",
@@ -2310,6 +2412,14 @@ impl VfsState {
                 } else if let Some(pos) = self.fat_mounts.iter().position(|m| m.mountpoint == clean)
                 {
                     let flush_res = self.fat_mounts[pos].fs.device().flush_all();
+                    // Preserve dirty data for retry on transient failure. An unplugged
+                    // attachment cannot be recovered by writing to its replacement.
+                    if let Err(e) = flush_res {
+                        if e != -ENODEV {
+                            reply.words[0] = (e as i64) as u64;
+                            return Some(reply);
+                        }
+                    }
                     let removed = self.fat_mounts.remove(pos);
                     uprintln!(
                         "[vfsd] Unmounted {} from {}",
@@ -2390,8 +2500,6 @@ impl VfsState {
                     for (idx, &name) in USB_DEV_NAMES.iter().enumerate() {
                         if self.query_usb_blk_idx(idx).is_some() {
                             list.push((20 + idx as u64, 3, name));
-                        } else {
-                            break;
                         }
                     }
                     if self.query_nvme_blk().is_some() {
@@ -2412,18 +2520,14 @@ impl VfsState {
                         .filter(|(k, _)| !k.contains('/'))
                         .enumerate()
                         .map(|(i, (k, v))| {
-                            let dtype = if (v.mode & S_IFMT) == S_IFDIR { 2 } else { 1 };
+                            let dtype = if v.is_dir() { 2 } else { 1 };
                             ((i + 1) as u64, dtype, k.as_str())
                         })
                         .collect();
                     Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     let clean = sub.trim_end_matches('/');
-                    if self
-                        .tmpfs
-                        .get(clean)
-                        .is_some_and(|v| (v.mode & S_IFMT) == S_IFDIR)
-                    {
+                    if self.tmpfs.get(clean).is_some_and(TmpFile::is_dir) {
                         let prefix = format!("{clean}/");
                         let list: Vec<(u64, u8, &str)> = self
                             .tmpfs
@@ -2433,13 +2537,15 @@ impl VfsState {
                                 if rest.is_empty() || rest.contains('/') {
                                     return None;
                                 }
-                                let dtype = if (v.mode & S_IFMT) == S_IFDIR { 2 } else { 1 };
+                                let dtype = if v.is_dir() { 2 } else { 1 };
                                 Some((dtype, rest))
                             })
                             .enumerate()
                             .map(|(i, (dt, name))| ((i + 1) as u64, dt, name))
                             .collect();
                         Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                    } else if self.tmpfs.contains_key(clean) {
+                        Err(-ENOTDIR)
                     } else {
                         Err(-ENOENT)
                     }
@@ -2553,35 +2659,27 @@ impl VfsState {
         Some(reply)
     }
 
-    fn write_payload(&mut self, path: &str, offset: usize, payload: &[u8]) -> Result<usize, i32> {
-        if let Some(usb_idx) = parse_usb_dev_idx(path) {
+    fn write_payload(&mut self, path: &str, offset: usize, payload: &[u8], media_id: u64) -> Result<usize, i32> {
+        if let Some(dev) = self.raw_blk_ep(path) {
             if self.is_blk_dev_mounted(path) {
                 return Err(-EBUSY);
             }
-            self.write_raw_blk(SLOT_USB_BLK_EP, usb_idx, offset, payload)
-        } else if path == "/dev/nvme0n1" {
-            if self.is_blk_dev_mounted("/dev/nvme0n1") {
-                return Err(-EBUSY);
-            }
-            self.write_raw_blk(SLOT_NVME_EP, 0, offset, payload)
-        } else if self.is_primary_raw_blk_dev(path).is_some() {
-            if self.is_blk_dev_mounted(path) {
-                return Err(-EBUSY);
-            }
-            self.write_raw_blk(SLOT_BLK_EP, 0, offset, payload)
+            self.write_raw_blk(dev, media_id, offset, payload)
         } else if let Some(sub) = path.strip_prefix("/tmp/") {
-            let new_entry = !self.tmpfs.contains_key(sub);
-            if new_entry && self.tmpfs.len() >= MAX_TMPFS_FILES {
-                return Err(-ENOSPC);
+            let entry = self.tmpfs.get_mut(sub).ok_or(-ENOENT)?;
+            if entry.is_dir() {
+                return Err(-EISDIR);
             }
-            let cur_len = self.tmpfs.get(sub).map_or(0, |f| f.len());
+            if payload.is_empty() {
+                return Ok(0);
+            }
+            let cur_len = entry.len();
             let end = offset.checked_add(payload.len()).ok_or(-ENOSPC)?;
             let growth = end.saturating_sub(cur_len);
             if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
                 return Err(-ENOSPC);
             }
-            let v = self.tmpfs.entry(String::from(sub)).or_default();
-            v.write_at(offset, payload);
+            entry.write_at(offset, payload);
             self.tmpfs_bytes = self.tmpfs_bytes.saturating_add(growth);
             Ok(payload.len())
         } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
@@ -2611,6 +2709,59 @@ impl VfsState {
         } else {
             Err(-ENOENT)
         }
+    }
+
+    fn remove_tmp(&mut self, sub: &str, dir: bool) -> Result<u64, i32> {
+        let entry = self.tmpfs.get(sub).ok_or(-ENOENT)?;
+        if entry.is_dir() != dir {
+            return Err(if dir { -ENOTDIR } else { -EISDIR });
+        }
+        if dir {
+            let prefix = format!("{sub}/");
+            if self.tmpfs.keys().any(|key| key.starts_with(&prefix)) {
+                return Err(-ENOTEMPTY);
+            }
+        }
+        let file = self.tmpfs.remove(sub).ok_or(-ENOENT)?;
+        self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(file.len());
+        Ok(0)
+    }
+
+    fn rename_tmp(&mut self, old: &str, new: &str) -> Result<u64, i32> {
+        let dir = self.tmpfs.get(old).ok_or(-ENOENT)?.is_dir();
+        if old == new {
+            return Ok(0);
+        }
+        let prefix = format!("{old}/");
+        if dir && new.starts_with(&prefix) {
+            return Err(-EINVAL);
+        }
+        if let Some((parent, _)) = new.rsplit_once('/') {
+            if !self.tmpfs.get(parent).ok_or(-ENOENT)?.is_dir() {
+                return Err(-ENOTDIR);
+            }
+        }
+        // The flat map holds the whole subtree. Validate every new path before changing it.
+        let mut children = Vec::new();
+        if dir {
+            for key in self.tmpfs.keys().filter(|key| key.starts_with(&prefix)) {
+                if "/tmp/".len() + new.len() + key.len() - old.len() > 4095 {
+                    return Err(-ENAMETOOLONG);
+                }
+                children.push(key.clone());
+            }
+        }
+        if self.tmpfs.contains_key(new) {
+            self.remove_tmp(new, dir)?;
+        }
+        let entry = self.tmpfs.remove(old).ok_or(-ENOENT)?;
+        self.tmpfs.insert(String::from(new), entry);
+        for key in children {
+            if let Some(child) = self.tmpfs.remove(&key) {
+                self.tmpfs.insert(format!("{new}{}", &key[old.len()..]), child);
+            }
+        }
+        Ok(0)
     }
 
     fn handle_mutate_ops(&mut self, op: u64, path: &str, msg: &IpcMsg, data_shm: u32) -> IpcMsg {
@@ -2651,7 +2802,7 @@ impl VfsState {
                         let payload = unsafe {
                             core::slice::from_raw_parts(self.scratch_va as *const u8, len)
                         };
-                        let res = self.write_payload(path, offset, payload);
+                        let res = self.write_payload(path, offset, payload, msg.words[3]);
                         let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
                         reply.words[0] = match res {
                             Ok(n) => n as u64,
@@ -2662,7 +2813,7 @@ impl VfsState {
                 }
                 let got = read_shm_bytes(data_shm, len, &mut self.io_buf, self.scratch_va);
                 let copy = self.io_buf[..got].to_vec();
-                let res = self.write_payload(path, offset, &copy);
+                let res = self.write_payload(path, offset, &copy, msg.words[3]);
                 reply.words[0] = match res {
                     Ok(n) => n as u64,
                     Err(e) => (e as i64) as u64,
@@ -2673,7 +2824,9 @@ impl VfsState {
             x if x == PosixOp::Mkdir as u64 => {
                 let mode = msg.words[1] as u32;
                 let (uid, gid) = unpack_owner(msg.words[3]);
-                let res = if let Some(sub) = path.strip_prefix("/tmp/") {
+                let res = if path == "/tmp" {
+                    Err(-EEXIST)
+                } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     let clean = sub.trim_end_matches('/');
                     if clean.is_empty() || self.tmpfs.contains_key(clean) {
                         Err(-EEXIST)
@@ -2708,14 +2861,10 @@ impl VfsState {
             }
 
             x if x == PosixOp::Unlink as u64 => {
-                let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    self.tmpfs
-                        .remove(sub)
-                        .map(|f| {
-                            self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(f.len());
-                            0
-                        })
-                        .ok_or(-ENOENT)
+                let res: Result<u64, i32> = if path == "/tmp" {
+                    Err(-EBUSY)
+                } else if let Some(sub) = path.strip_prefix("/tmp/") {
+                    self.remove_tmp(sub, false)
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.unlink(sub).map(|()| 0)
@@ -2734,14 +2883,10 @@ impl VfsState {
             }
 
             x if x == PosixOp::Rmdir as u64 => {
-                let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
-                    self.tmpfs
-                        .remove(sub)
-                        .map(|f| {
-                            self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(f.len());
-                            0
-                        })
-                        .ok_or(-ENOENT)
+                let res: Result<u64, i32> = if path == "/tmp" {
+                    Err(-EBUSY)
+                } else if let Some(sub) = path.strip_prefix("/tmp/") {
+                    self.remove_tmp(sub, true)
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     fat_mount_meta_dirty = Some(idx);
                     self.fat_mounts[idx].fs.rmdir(sub).map(|()| 0)
@@ -2827,18 +2972,14 @@ impl VfsState {
 
             x if x == PosixOp::Rename as u64 => {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
-                let res: Result<u64, i32> = if let (Some(old_sub), Some(new_sub)) =
+                let res: Result<u64, i32> = if path == "/tmp" || new_path == "/tmp" {
+                    Err(-EBUSY)
+                } else if let (Some(old_sub), Some(new_sub)) =
                     (path.strip_prefix("/tmp/"), new_path.strip_prefix("/tmp/"))
                 {
-                    match self.tmpfs.remove(old_sub) {
-                        Some(v) => {
-                            if let Some(prev) = self.tmpfs.insert(String::from(new_sub), v) {
-                                self.tmpfs_bytes = self.tmpfs_bytes.saturating_sub(prev.len());
-                            }
-                            Ok(0)
-                        }
-                        None => Err(-ENOENT),
-                    }
+                    self.rename_tmp(old_sub, new_sub)
+                } else if path.starts_with("/tmp/") || new_path.starts_with("/tmp/") {
+                    Err(-EXDEV)
                 } else if let (Some((i1, s1)), Some((i2, s2))) = (
                     self.find_fat_mount_sub(path),
                     self.find_fat_mount_sub(&new_path),
@@ -2875,8 +3016,10 @@ impl VfsState {
                 let new_size = msg.words[1];
                 let res: Result<u64, i32> = if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get_mut(sub) {
+                        Some(v) if v.is_dir() => Err(-EISDIR),
+                        Some(_) if new_size > MAX_TMPFS_BYTES as u64 => Err(-ENOSPC),
                         Some(v) => {
-                            let target_len = new_size.min(MAX_TMPFS_BYTES as u64) as usize;
+                            let target_len = new_size as usize;
                             if target_len > v.len() {
                                 let growth = target_len - v.len();
                                 if self.tmpfs_bytes.saturating_add(growth) > MAX_TMPFS_BYTES {
@@ -2921,7 +3064,7 @@ impl VfsState {
                 let res = if let Some(sub) = path.strip_prefix("/tmp/") {
                     match self.tmpfs.get_mut(sub) {
                         Some(f) => {
-                            f.mode = S_IFREG | (mode & 0o7777);
+                            f.mode = (f.mode & S_IFMT) | (mode & 0o7777);
                             Ok(0u64)
                         }
                         None => Err(-ENOENT),
@@ -2990,6 +3133,11 @@ impl VfsState {
                 };
             }
 
+            x if x == PosixOp::Fsync as u64 => {
+                reply.words[0] = self.sync_file(path, msg.words[3]).err().unwrap_or(0) as u64;
+                return reply;
+            }
+
             x if x == PosixOp::Sync as u64 => {
                 let mut res: Result<u64, i32> = match self.ext2.as_ref() {
                     Some(fs) => fs.device().flush_all().map(|()| 0u64),
@@ -3005,19 +3153,17 @@ impl VfsState {
                         res = Err(e);
                     }
                 }
-                if self.has_usb_blk {
-                    for idx in 0..MAX_USB_BLK {
-                        if self.query_usb_blk_idx(idx).is_none() {
-                            break;
-                        }
-                        let dev_path = format!("/dev/usb{idx}");
-                        if !self.is_blk_dev_mounted(&dev_path) {
-                            let mut req = IpcMsg {
-                                tag: PosixOp::BlkFlush as u64,
-                                ..IpcMsg::default()
-                            };
-                            req.words[0] = idx as u64;
-                            let _ = ipc_call_resilient(SLOT_USB_BLK_EP, &req);
+                // Only raw writes require a separate barrier. Use the recorded
+                // attachment, never whichever disk now occupies the slot.
+                for pending in &mut self.dirty_usb {
+                    let Some(id) = *pending else { continue };
+                    match Self::flush_raw(SLOT_USB_BLK_EP, id) {
+                        Ok(()) => *pending = None,
+                        Err(e) => {
+                            if e == -ENODEV {
+                                *pending = None;
+                            }
+                            res = Err(e);
                         }
                     }
                 }
@@ -3100,6 +3246,44 @@ impl VfsState {
     }
 }
 
+fn select_root(cfg: &corgos_servers::ServerBootConfig) -> Option<(Ext2Fs, RootSource)> {
+    if cfg.hw_present & 16 != 0 {
+        // A broken Live image must never turn an installation target into /.
+        return mount_ramdisk_ext(cfg.bar_phys, cfg.bar_size as usize)
+            .map(|fs| (fs, RootSource::Live));
+    }
+    let guid = sys::root_partition_guid().ok()?;
+    let primary = query_primary_blk();
+    let usable = |b: &BlkDevInfo| b.writable && b.sec_sz == 512;
+    let mut selected = primary.filter(usable).filter(|b| b.backend != 4).and_then(|b| {
+        mount_root(SLOT_BLK_EP, 0, b.sectors, guid, b.backend == 2)
+            .map(|(fs, lba)| (fs, RootSource::Primary(lba)))
+    });
+    if guid == [0; 16] && cfg.hw_present & 2 != 0 && primary.is_none_or(|b| b.backend == 4) {
+        selected = query_blk_ep(SLOT_NVME_EP).filter(usable).and_then(|b| {
+            mount_root(SLOT_NVME_EP, 0, b.sectors, guid, true)
+                .map(|(fs, _)| (fs, RootSource::Nvme))
+        });
+    }
+    if cfg.hw_present & 1 != 0 {
+        for idx in 0..MAX_USB_BLK {
+            let Some(b) = query_blk_ep_idx(SLOT_USB_BLK_EP, idx).filter(usable) else {
+                continue;
+            };
+            if let Some((fs, _)) = mount_root(SLOT_USB_BLK_EP, idx, b.sectors, guid, false) {
+                if selected.replace((fs, RootSource::Usb(idx, b.device_id))).is_some() {
+                    uprintln!("[vfsd] Ambiguous CorgOS root partition");
+                    return None;
+                }
+            }
+        }
+    }
+    if selected.is_none() && guid != [0; 16] {
+        uprintln!("[vfsd] Configured CorgOS root partition is unavailable");
+    }
+    selected
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
@@ -3111,51 +3295,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let has_nvme_blk = (cfg.hw_present & 2) != 0;
     let has_gfx = (cfg.hw_present & 4) != 0;
     let has_audio = (cfg.hw_present & 8) != 0;
-    let has_live_rd = (cfg.hw_present & 16) != 0 && cfg.bar_phys != 0 && cfg.bar_size >= 65536;
-    let mut root_on_usb = false;
-    let mut root_on_nvme = false;
-    let mut root_on_ramdisk = false;
-    let primary_is_ramdisk = query_primary_blk().is_some_and(|b| b.backend == 4);
-    let mut ext2 = None;
-
-    if has_live_rd {
-        if let Some(rd_fs) = mount_ramdisk_ext(cfg.bar_phys, cfg.bar_size as usize) {
-            ext2 = Some(rd_fs);
-            root_on_ramdisk = true;
-        }
-    }
-    if ext2.is_none() && has_nvme_blk {
-        if let Some(nv) = query_blk_ep(SLOT_NVME_EP) {
-            if nv.writable && (primary_is_ramdisk || query_primary_blk().is_none()) {
-                if let Some(nvme_fs) = mount_ipc_ext(SLOT_NVME_EP) {
-                    if nvme_fs.stat_path("/bin/sh").is_ok() {
-                        ext2 = Some(nvme_fs);
-                        root_on_nvme = true;
-                    }
-                }
-            }
-        }
-    }
-    if ext2.is_none() {
-        ext2 = mount_ipc_ext(SLOT_BLK_EP);
-    }
-    if ext2.is_none() && has_usb_blk {
-        // `init` starts `vfsd` only after both `PrimaryBlk` and `Xhci` signaled readiness.
-        if let Some(usb_fs) = mount_ipc_ext(SLOT_USB_BLK_EP) {
-            ext2 = Some(usb_fs);
-            root_on_usb = true;
-        }
-    }
-    if let Some(ref fs) = ext2 {
+    let (ext2, root) = select_root(&cfg).unzip();
+    if let (Some(fs), Some(source)) = (&ext2, root) {
         let feat = fs.features();
-        let src_label = if root_on_ramdisk {
-            "Live ISO RAM disk"
-        } else if root_on_nvme {
-            "NVMe CorgOS-Scratch"
-        } else if root_on_usb {
-            "USB SCSI"
-        } else {
-            "primary"
+        let src_label = match source {
+            RootSource::Live => "Live ISO RAM disk",
+            RootSource::Nvme => "NVMe CorgOS-Scratch",
+            RootSource::Usb(..) => "USB SCSI",
+            RootSource::Primary(_) => "primary",
         };
         uprintln!(
             "[vfsd] Mounted persistent read/write ext2/3/4 root filesystem ({src_label}) on CPU {} (journal={}, extents={})",
@@ -3199,14 +3346,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         has_nvme_blk,
         has_gfx,
         has_audio,
-        root_on_usb,
-        root_on_nvme,
-        root_on_ramdisk,
+        root,
         usb_shm_cap,
         usb_shm_va,
-        usb_blk_info_cache: [None; MAX_USB_BLK],
+        dirty_usb: [None; MAX_USB_BLK],
         nvme_blk_info_cache: None,
         battery: cfg.battery,
+        battery_cache: None,
     };
     let mut wait_items = [EventWaitItem {
         cap: SLOT_SVC_EP,

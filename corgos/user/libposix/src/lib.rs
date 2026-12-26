@@ -579,6 +579,13 @@ pub fn truncate(path: &str, size: u64) -> i32 {
     })
 }
 
+/// Flush only the device backing this file descriptor.
+pub fn fsync(fd: i32) -> i32 {
+    let mut req = posix_msg(PosixOp::Fsync);
+    req.words[0] = fd as u64;
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i32)
+}
+
 pub fn sync() -> i32 {
     let req = posix_msg(PosixOp::Sync);
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
