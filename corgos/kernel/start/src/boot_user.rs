@@ -17,9 +17,8 @@ use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::perf::PerfImages;
 use corgos_elf_posix::elf_loader::{native_image, Layout};
 use corgos_abi::tar::TarIter;
-use corgos_abi::vm::{
-    align_up, phys_to_hhdm, VmPerms, PAGE_SIZE, USER_STACK_PAGES,
-};
+use crate::layout::phys_to_hhdm;
+use corgos_abi::vm::{align_up, VmPerms, PAGE_SIZE, USER_STACK_PAGES};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
@@ -330,7 +329,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     sched::dec_aspace_external_ref(aspace_id);
 
     kprintln!(
-        "[kernel] Spawned root userspace /init (tid={tid}, entry={entry_va:#012x}, initrd={} KiB, source={initrd_src})",
+        "[kernel] Spawned root userspace /init (tid={tid}, initrd={} KiB, source={initrd_src})",
         initrd_size / 1024
     );
 }

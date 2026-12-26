@@ -12,7 +12,7 @@ use corgos_abi::fbcon::{
     FbVtSet, MAX_FB_COLS, MAX_FB_ROWS,
 };
 use corgos_abi::fbcon_glyphs::{glyph_bitmap, FbCell};
-use corgos_abi::vm::KERNEL_MMIO_BASE;
+use crate::layout;
 use spin::Mutex;
 
 const MAX_SCANLINE_PX: usize = 4096;
@@ -337,7 +337,7 @@ pub fn init(boot_info: &BootInfo) {
     let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
     let con = FbConsole {
         fb_phys: boot_info.fb_phys,
-        va: KERNEL_MMIO_BASE + boot_info.fb_phys,
+        va: layout::get().mmio + boot_info.fb_phys,
         phys_width,
         phys_height,
         width,
@@ -490,7 +490,7 @@ pub fn reconfigure(
         return false;
     }
     let va = crate::mm::virt::map_kernel_fb_wc(fb_phys, fb_bytes)
-        .unwrap_or(KERNEL_MMIO_BASE + fb_phys);
+        .unwrap_or(layout::get().mmio + fb_phys);
     let Some(mut fb_guard) = FB.try_lock() else {
         return false;
     };

@@ -32,7 +32,7 @@ use corgos_abi::crash::{
     CrashKind, CrashRecord, CRASH_STORE_BYTES, CRASH_STORE_PAGES,
 };
 use corgos_abi::time::{civil_to_unix_secs, ClockSource, FALLBACK_UNIX_SECS, MIN_VALID_RTC_SECS};
-use corgos_abi::vm::{align_up, phys_to_hhdm, KERNEL_HHDM_BASE, MAX_PHYS_MEMORY, PAGE_SIZE};
+use corgos_abi::vm::{align_up, MAX_PHYS_MEMORY, PAGE_SIZE};
 use loader::{
     load_initrd, load_kernel_elf, open_boot_esp_root, CORGOS_BOOTINFO_MEMORY_TYPE,
     CORGOS_INITRD_MEMORY_TYPE, CORGOS_KERNEL_IMAGE_MEMORY_TYPE, CORGOS_MEMORY_MAP_MEMORY_TYPE,
@@ -42,7 +42,6 @@ use log::LevelFilter;
 use page_bitmap::{DefaultPageBitmap, PageFrameNumber, PageRange};
 use paging::{
     build_efi_runtime_tables, build_upper_half_tables, jump_to_kernel, PtPool, BOOT_STACK_PAGES,
-    BOOT_STACK_TOP_VA,
 };
 use uefi::boot::{
     self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams,
@@ -441,7 +440,7 @@ fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) {
     };
     const REPORT_SCRATCH_PAGES: usize = 5;
     let Ok(scratch_ptr) =
-        boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, REPORT_SCRATCH_PAGES)
+        boot::allocate_pages(AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1), MemoryType::LOADER_DATA, REPORT_SCRATCH_PAGES)
     else {
         return;
     };
@@ -547,9 +546,9 @@ fn check_and_clear_intel_oc_wdt_status() -> Option<(u16, u32)> {
     None
 }
 
-fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt_fired: Option<(u16, u32)>) {
+fn write_diagnostic_boot_log(oc_wdt_fired: Option<(u16, u32)>) {
     let Ok(rec_ptr) =
-        boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, CRASH_STORE_PAGES)
+        boot::allocate_pages(AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1), MemoryType::LOADER_DATA, CRASH_STORE_PAGES)
     else {
         return;
     };
@@ -563,7 +562,7 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
         rec.exit_code = -1;
         rec.set_daemon_name(b"intel_oc_wdt");
         let mut msg = [0u8; 160];
-        let n = format_oc_wdt_msg(&mut msg, port, ctl, prev_pa, raw_magic);
+        let n = format_oc_wdt_msg(&mut msg, port, ctl);
         rec.set_msg(&msg[..n]);
         rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
         write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
@@ -572,9 +571,7 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
         rec.kind = CrashKind::BootLog as u32;
         rec.exit_code = 0;
         rec.set_daemon_name(b"boot_loader");
-        let mut msg = [0u8; 160];
-        let n = format_missing_rec_msg(&mut msg, prev_pa, raw_magic, raw_kind);
-        rec.set_msg(&msg[..n]);
+        rec.set_msg(b"no valid unconsumed CrashRecord in RAM");
         rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
         write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
     }
@@ -582,7 +579,7 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
     let _ = unsafe { boot::free_pages(rec_ptr, CRASH_STORE_PAGES) };
 }
 
-fn format_oc_wdt_msg(out: &mut [u8], port: u16, ctl: u32, prev_pa: u64, raw_magic: u64) -> usize {
+fn format_oc_wdt_msg(out: &mut [u8], port: u16, ctl: u32) -> usize {
     use core::fmt::Write;
     struct Buf<'a> {
         b: &'a mut [u8],
@@ -599,31 +596,45 @@ fn format_oc_wdt_msg(out: &mut [u8], port: u16, ctl: u32, prev_pa: u64, raw_magi
     let mut w = Buf { b: out, n: 0 };
     let _ = write!(
         w,
-        "Intel OC_WDT hardware reset detected (port={port:#06x} ctl={ctl:#010x}; cold global reset cleared RAM @ {prev_pa:#x}, magic={raw_magic:#x})"
+        "Intel OC_WDT hardware reset detected (port={port:#06x} ctl={ctl:#010x}, no valid crash record)"
     );
     w.n
 }
 
-fn format_missing_rec_msg(out: &mut [u8], prev_pa: u64, raw_magic: u64, raw_kind: u32) -> usize {
-    use core::fmt::Write;
-    struct Buf<'a> {
-        b: &'a mut [u8],
-        n: usize,
+/// Firmware variables survive hardware and memory-map changes. Claim the
+/// complete old buffer before dereferencing it or allocating archive data.
+/// Refuse stale addresses in devices, firmware, or already-allocated memory.
+struct PreviousStore(core::ptr::NonNull<u8>);
+
+impl PreviousStore {
+    fn claim(pa: u64) -> Option<Self> {
+        if pa == 0 || !pa.is_multiple_of(PAGE_SIZE as u64)
+            || pa > MAX_PHYS_MEMORY - CRASH_STORE_BYTES as u64 {
+            return None;
+        }
+        boot::allocate_pages(AllocateType::Address(pa), MemoryType::LOADER_DATA, CRASH_STORE_PAGES)
+            .ok().map(Self)
     }
-    impl Write for Buf<'_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let take = s.len().min(self.b.len().saturating_sub(self.n));
-            self.b[self.n..self.n + take].copy_from_slice(&s.as_bytes()[..take]);
-            self.n += take;
-            Ok(())
+
+    fn record(&self) -> &CrashRecord {
+        // SAFETY: This claim owns the page-aligned, identity-mapped store.
+        unsafe { self.0.cast::<CrashRecord>().as_ref() }
+    }
+
+    fn consume(&mut self) {
+        // SAFETY: The claim still owns the store and no readers remain.
+        unsafe {
+            let ptr = self.0.cast::<CrashRecord>().as_ptr();
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).consumed), 1);
         }
     }
-    let mut w = Buf { b: out, n: 0 };
-    let _ = write!(
-        w,
-        "no valid unconsumed CrashRecord in RAM @ {prev_pa:#x} (magic={raw_magic:#x} kind={raw_kind})"
-    );
-    w.n
+}
+
+impl Drop for PreviousStore {
+    fn drop(&mut self) {
+        // SAFETY: claim acquired this exact extent and readers borrow self.
+        let _ = unsafe { boot::free_pages(self.0, CRASH_STORE_PAGES) };
+    }
 }
 
 /// Handle one-shot bare-metal boot-log collection (`collect_boot_log = true`).
@@ -640,9 +651,6 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
             let _ = runtime::delete_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR);
             let _ = runtime::delete_variable(BOOT_NEXT_VAR, &VariableVendor::GLOBAL_VARIABLE);
             let mut archived = false;
-            let mut prev_pa = 0u64;
-            let mut raw_magic = 0u64;
-            let mut raw_kind = 0u32;
             let mut var_buf = [0u8; 16];
             if let Ok((pbytes, _)) =
                 runtime::get_variable(CRASH_BUF_VAR, &CORGOS_VENDOR, &mut var_buf)
@@ -650,22 +658,15 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
                 if matches!(pbytes.len(), 8 | 16) {
                     let mut raw = [0u8; 8];
                     raw.copy_from_slice(&pbytes[..8]);
-                    prev_pa = u64::from_le_bytes(raw);
-                    if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
-                        // SAFETY: `prev_pa` was stored by Boot #1 and points to 16 KiB identity-mapped RAM.
-                        let rec = unsafe { &*(prev_pa as *const CrashRecord) };
-                        raw_magic = rec.magic;
-                        raw_kind = rec.kind;
+                    let prev_pa = u64::from_le_bytes(raw);
+                    if let Some(mut store) = PreviousStore::claim(prev_pa) {
+                        let rec = store.record();
                         if rec.is_valid_unconsumed() {
                             write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
                             if rec.kind != CrashKind::BootLog as u32 {
                                 write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
                             }
-                            // SAFETY: Mark RAM record consumed after archival.
-                            unsafe {
-                                let ptr = prev_pa as *mut CrashRecord;
-                                core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).consumed), 1);
-                            }
+                            store.consume();
                             archived = true;
                         }
                     }
@@ -673,7 +674,7 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
             }
             if !archived {
                 let oc_fired = check_and_clear_intel_oc_wdt_status();
-                write_diagnostic_boot_log(prev_pa, raw_magic, raw_kind, oc_fired);
+                write_diagnostic_boot_log(oc_fired);
             }
             if has_other_default_boot_entry() {
                 log::info!("Boot log archived; issuing UEFI warm reset to default BootOrder");
@@ -752,7 +753,7 @@ fn capture_gop_framebuffer() -> (u64, u32, u32, u32, u32) {
     if pa == 0 || w == 0 || h == 0 || stride < w {
         return (0, 0, 0, 0, FB_FMT_NONE);
     }
-    log::info!("UEFI GOP framebuffer: {w}x{h} stride={stride} fmt={fmt} PA={pa:#012x}");
+    log::info!("UEFI GOP framebuffer: {w}x{h} stride={stride} fmt={fmt}");
     (pa, w as u32, h as u32, stride as u32, fmt)
 }
 
@@ -770,21 +771,17 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
             let mut raw = [0u8; 8];
             raw.copy_from_slice(&bytes[..8]);
             let prev_pa = u64::from_le_bytes(raw);
-            if prev_pa != 0 && (prev_pa & 0xFFF) == 0 && prev_pa < MAX_PHYS_MEMORY {
-                // SAFETY: `prev_pa` was stored by our previous boot into UEFI NVRAM and points to
-                // 16 KiB of identity-mapped RAM; inspect before large boot allocations.
-                let rec = unsafe { &*(prev_pa as *const CrashRecord) };
+            if let Some(mut store) = PreviousStore::claim(prev_pa) {
+                let rec = store.record();
                 if rec.is_valid_unconsumed() {
                     log::warn!(
-                        "Recovered durable crash from previous boot: seq={} kind={} daemon={} exit={} {}",
+                        "Recovered durable crash from previous boot: seq={} kind={} exit={}",
                         rec.seq,
                         CrashKind::from_u32(rec.kind).as_str(),
-                        rec.daemon_name_str(),
-                        rec.exit_code,
-                        rec.build()
+                        rec.exit_code
                     );
                     if let Ok(copy_ptr) = boot::allocate_pages(
-                        AllocateType::AnyPages,
+                        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
                         MemoryType::LOADER_DATA,
                         CRASH_STORE_PAGES,
                     ) {
@@ -800,11 +797,7 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
                     }
                     archive_crash_to_esp(rec);
                     // Mark old RAM buffer consumed so a secondary reset does not duplicate it.
-                    // SAFETY: `prev_pa` holds the validated `CrashRecord` in identity-mapped RAM.
-                    unsafe {
-                        let ptr = prev_pa as *mut CrashRecord;
-                        core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).consumed), 1);
-                    }
+                    store.consume();
                 }
             }
         }
@@ -846,7 +839,7 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
             )
             .or_else(|_| {
                 boot::allocate_pages(
-                    AllocateType::AnyPages,
+                    AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
                     MemoryType::RESERVED,
                     CRASH_STORE_PAGES,
                 )
@@ -892,7 +885,7 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
         log::warn!("Failed to persist CorgosCrashBufPa UEFI variable: {e:?}");
     } else {
         log::info!(
-            "CrashStore reserved @ PA={crash_store_phys:#012x} ({CRASH_STORE_BYTES} bytes, prev={prev_crash_phys:#012x})"
+            "CrashStore reserved ({CRASH_STORE_BYTES} bytes)"
         );
     }
     (crash_store_phys, prev_crash_phys, generation)
@@ -910,7 +903,7 @@ fn find_acpi_and_dtb() -> (u64, u64) {
     uefi::system::with_config_table(|tables| {
         for t in tables {
             let name = uefi_guids::get_uefi_table_name(&t.guid);
-            log::info!("  UEFI table {} ({}) @ {:#012x}", name, t.guid, t.address as u64);
+            log::info!("  UEFI table {} ({})", name, t.guid);
             if t.guid == uefi_guids::EFI_ACPI20_TABLE_GUID {
                 rsdp_phys = t.address as u64;
             } else if t.guid == uefi_guids::EFI_ACPI10_TABLE_GUID && rsdp10_phys == 0 {
@@ -927,14 +920,14 @@ fn find_acpi_and_dtb() -> (u64, u64) {
     if rsdp_phys != 0 {
         // SAFETY: Under UEFI identity mapping, `rsdp_phys` from the UEFI config table points to
         // readable firmware ACPI tables.
-        let xsdt = unsafe { acpi::validate_rsdp(rsdp_phys, &|p| p as *const u8) }
+        let _xsdt = unsafe { acpi::validate_rsdp(rsdp_phys, &|p| p as *const u8) }
             .expect("ACPI 2.0 RSDP failed validation");
-        log::info!("Validated ACPI 2.0 RSDP @ {rsdp_phys:#012x}, XSDT @ {xsdt:#012x}");
+        log::info!("Validated ACPI 2.0 RSDP and XSDT");
     } else {
         log::warn!("No ACPI 2.0 RSDP found in UEFI config table");
     }
     if dtb_phys != 0 {
-        log::info!("Found DTB @ {dtb_phys:#012x}");
+        log::info!("Found DTB");
     }
     (rsdp_phys, dtb_phys)
 }
@@ -988,7 +981,7 @@ fn serial_descriptor(cfg: &BootLoaderConfig) -> (u32, u64, u32) {
 #[cfg_attr(target_os = "uefi", panic_handler)]
 #[cfg_attr(not(target_os = "uefi"), allow(dead_code))]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    log::error!("BOOT PANIC: {info}");
+    log::error!("BOOT PANIC at {:?}: {}", info.location(), info.message().as_str().unwrap_or("dynamic details omitted"));
     semihosting::Semihosting.exit_host_failure();
     let _ = CORGOS_BARF;
     #[cfg(target_arch = "x86_64")]
@@ -1043,7 +1036,10 @@ fn main() -> Status {
         arm_boot_wdat(rsdp_phys, wd_sec);
     }
 
-    let kernel = load_kernel_elf(CORGOS_KERNEL_PATHS);
+    let layout_seed = boot_entropy();
+    let layout = corgos_abi::layout::KernelLayout::from_entropy(layout_seed);
+    assert!(layout.valid(), "invalid kernel layout");
+    let kernel = load_kernel_elf(CORGOS_KERNEL_PATHS, layout.image);
     // Installed and USB media pin a persistent root and carry matching servers
     // in the kernel. A stale Live initrd on a shared ESP must not override it.
     let initrd = if config.root_part_guid == [0; 16] {
@@ -1057,21 +1053,21 @@ fn main() -> Status {
     let bitmap_size = DefaultPageBitmap::bitmap_storage_size(CORGOS_MAX_MEMORY_BYTES);
     let bitmap_pages = bitmap_size.div_ceil(PAGE_SIZE);
     let alloc_bitmap_phys = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
         bitmap_pages,
     )
     .expect("Failed to allocate alloc bitmap")
     .as_ptr() as u64;
     let reserved_bitmap_phys = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
         bitmap_pages,
     )
     .expect("Failed to allocate reserved bitmap")
     .as_ptr() as u64;
     let bitmap_struct_phys = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
         1,
     )
@@ -1081,7 +1077,7 @@ fn main() -> Status {
     let boot_info_pages =
         align_up(core::mem::size_of::<BootInfo>() as u64, PAGE_SIZE as u64) as usize / PAGE_SIZE;
     let boot_info_phys = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
         boot_info_pages,
     )
@@ -1089,7 +1085,7 @@ fn main() -> Status {
     .as_ptr() as u64;
 
     let boot_stack_phys = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
         BOOT_STACK_PAGES,
     )
@@ -1100,12 +1096,14 @@ fn main() -> Status {
         // Keep root PML4 strictly below 4 GiB so the 32-bit x86_64 AP trampoline can load CR3.
         AllocateType::MaxAddress(0xFFFF_FFFF)
     } else {
-        AllocateType::AnyPages
+        AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1)
     };
+    // One extra L3 per 2 MiB of image, above fixed boot/firmware overhead.
+    let pool_pages = PT_POOL_PAGES + kernel.total_size.div_ceil(2 << 20) as usize;
     let pt_pool_phys = boot::allocate_pages(
         pt_alloc_type,
         MemoryType::LOADER_DATA,
-        PT_POOL_PAGES,
+        pool_pages,
     )
     .expect("Failed to allocate page table pool")
     .as_ptr() as u64;
@@ -1154,6 +1152,7 @@ fn main() -> Status {
     };
 
     let boot_seed = boot_entropy();
+    assert!(boot_seed != layout_seed, "boot entropy source repeated a sample");
     log::info!("Exiting UEFI Boot Services...");
     // SAFETY: All UEFI boot-time allocations and filesystem reads are complete; no UEFI boot
     // services will be invoked after this call.
@@ -1285,16 +1284,17 @@ fn main() -> Status {
     }
 
     let max_phys_gib = align_up(max_phys_addr.max(4 << 30), 1 << 30) >> 30;
-    let mut pt_pool = PtPool::new(pt_pool_phys, PT_POOL_PAGES);
+    let mut pt_pool = PtPool::new(pt_pool_phys, pool_pages);
     let root_pt_phys = build_upper_half_tables(
         &mut pt_pool,
         &kernel,
+        &layout,
         boot_stack_phys,
         max_phys_gib,
         &cpu_features,
     );
     let efi_rt_pt_phys =
-        build_efi_runtime_tables(&mut pt_pool, root_pt_phys, &regions[..region_count]);
+        build_efi_runtime_tables(&mut pt_pool, root_pt_phys, &regions[..region_count], &kernel);
 
     let (serial_kind, serial_base, serial_irq) = serial_descriptor(&config);
     let (initrd_phys, initrd_size) = initrd.map_or((0, 0), |b| (b.phys_addr, b.size));
@@ -1357,11 +1357,10 @@ fn main() -> Status {
         version: BOOT_INFO_VERSION,
         boot_seed,
         arch: arch_id,
-        hhdm_offset: KERNEL_HHDM_BASE,
+        layout,
         rsdp_phys,
         dtb_phys,
         kernel_phys_base: kernel.phys_base,
-        kernel_virt_base: kernel.virt_base,
         kernel_size: kernel.total_size,
         initrd_phys,
         initrd_size,
@@ -1370,7 +1369,6 @@ fn main() -> Status {
         page_bitmap_reserved_phys: reserved_bitmap_phys,
         page_bitmap_max_mem: CORGOS_MAX_MEMORY_BYTES as u64,
         root_pt_phys,
-        kernel_stack_top: BOOT_STACK_TOP_VA,
         serial_kind,
         serial_irq,
         serial_base,
@@ -1427,17 +1425,12 @@ fn main() -> Status {
         flush_crash_store_poc(crash_store_phys, CRASH_STORE_BYTES);
     }
 
-    let boot_info_hhdm_va = phys_to_hhdm(boot_info_phys);
-    log::info!(
-        "Jumping to upper-half microkernel @ {:#018x} (root_pt={:#012x}, BootInfo={:#018x})",
-        kernel.entry_va,
-        root_pt_phys,
-        boot_info_hhdm_va
-    );
+    let boot_info_hhdm_va = layout.phys_to_hhdm(boot_info_phys);
+    log::info!("Jumping to upper-half microkernel");
 
     // SAFETY: `root_pt_phys` maps the kernel ELF, boot stack, HHDM (`boot_info_hhdm_va`), and
     // identity trampoline after `ExitBootServices`.
-    unsafe { jump_to_kernel(root_pt_phys, kernel.entry_va, boot_info_hhdm_va) }
+    unsafe { jump_to_kernel(root_pt_phys, kernel.entry_va, boot_info_hhdm_va, layout.boot_stack_top()) }
 }
 
 /// A clock, a MAC address or a fixed seed cannot provide address randomization.

@@ -17,7 +17,7 @@ use corgos_abi::efi::{
     EfiVarStorageInfo, EFI_BUFFER_TOO_SMALL, EFI_INVALID_PARAMETER, EFI_SUCCESS, EFI_UNSUPPORTED,
     EFI_VAR_MAX_DATA_BYTES, EFI_VAR_MAX_NAME_BYTES,
 };
-use corgos_abi::vm::phys_to_hhdm;
+use crate::layout::phys_to_hhdm;
 
 const EFI_RT_SIG: u64 = 0x5652_4553_544E_5552; // "RUNTSERV"
 const OFF_GET_VARIABLE: usize = 0x48;

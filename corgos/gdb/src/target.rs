@@ -14,6 +14,7 @@ use gdbstub::target::ext::base::singlethread::{
 };
 use gdbstub::target::ext::base::BaseOps;
 use gdbstub::target::ext::breakpoints::{Breakpoints, BreakpointsOps, SwBreakpoint, SwBreakpointOps};
+use gdbstub::target::ext::section_offsets::{Offsets, SectionOffsets, SectionOffsetsOps};
 use gdbstub::target::{Target, TargetError, TargetResult};
 use gdbstub_arch::aarch64::reg::AArch64CoreRegs;
 use gdbstub_arch::aarch64::AArch64;
@@ -32,8 +33,18 @@ pub enum ResumeAction {
 
 /// Safe virtual/physical memory accessor used by the GDB target (never faults on bad addresses).
 pub trait DebugMemory {
+    /// Runtime image base minus the ELF link base, modulo the target word size.
+    fn image_slide(&self) -> u64;
     fn read_byte(&self, addr: u64) -> Option<u8>;
     fn write_byte(&mut self, addr: u64, val: u8) -> bool;
+}
+
+fn image_offsets(slide: u64) -> Offsets<u64> {
+    Offsets::Sections {
+        text: slide,
+        data: slide,
+        bss: Some(slide),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +119,16 @@ impl<M: DebugMemory> Target for CorgosX64Target<M> {
 
     fn support_breakpoints(&mut self) -> Option<BreakpointsOps<'_, Self>> {
         Some(self)
+    }
+
+    fn support_section_offsets(&mut self) -> Option<SectionOffsetsOps<'_, Self>> {
+        Some(self)
+    }
+}
+
+impl<M: DebugMemory> SectionOffsets for CorgosX64Target<M> {
+    fn get_section_offsets(&mut self) -> Result<Offsets<u64>, Self::Error> {
+        Ok(image_offsets(self.mem.image_slide()))
     }
 }
 
@@ -269,6 +290,16 @@ impl<M: DebugMemory> Target for CorgosArm64Target<M> {
 
     fn support_breakpoints(&mut self) -> Option<BreakpointsOps<'_, Self>> {
         Some(self)
+    }
+
+    fn support_section_offsets(&mut self) -> Option<SectionOffsetsOps<'_, Self>> {
+        Some(self)
+    }
+}
+
+impl<M: DebugMemory> SectionOffsets for CorgosArm64Target<M> {
+    fn get_section_offsets(&mut self) -> Result<Offsets<u64>, Self::Error> {
+        Ok(image_offsets(self.mem.image_slide()))
     }
 }
 

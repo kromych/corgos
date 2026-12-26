@@ -349,9 +349,12 @@ arm64_restore_fp:
     msr FPSR, x10
     ret
 
-/* Physical entry for secondary CPUs booted via PSCI CPU_ON. */
+/* TTBR0 maps exactly one RX page for the MMU transition. Read every
+ * boot parameter before enabling translation, including the upper stack. */
+.balign 4096
 .global arm64_ap_trampoline
 arm64_ap_trampoline:
+.Lap_trampoline_start:
     msr daifset, #0xf
     msr TPIDR_EL1, xzr
     msr TPIDR_EL0, xzr
@@ -363,6 +366,9 @@ arm64_ap_trampoline:
     msr TTBR0_EL1, x1
     ldr x1, [x0, #24]
     msr TTBR1_EL1, x1
+    ldr x2, [x0, #32]
+    ldr x3, [x0, #40]
+    ldr x4, [x0, #48]
     dsb ish
     isb
     tlbi vmalle1
@@ -376,11 +382,11 @@ arm64_ap_trampoline:
     msr SCTLR_EL1, x1
     isb
 
-    ldr x2, [x0, #32]
-    ldr x3, [x0, #40]
-    ldr x4, [x0, #48]
     mov sp, x2
     mov x29, xzr
     mov x30, xzr
     mov x0, x4
     br x3
+/* Reserve the rest of the page. A backwards .org is an assembly error
+ * if the trampoline ever grows beyond its one-page identity mapping. */
+.org .Lap_trampoline_start + 4096, 0

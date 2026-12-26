@@ -7,7 +7,8 @@
 
 use crate::mm::phys;
 use corgos_abi::acpi::AcpiPlatformInfo;
-use corgos_abi::vm::{phys_to_hhdm, KERNEL_MMIO_BASE};
+use crate::layout::phys_to_hhdm;
+
 use corgos_usb::dbc::{XhciDbc, DMA_BYTES};
 use corgos_usb::xhci::{
     probe_xhci_caps, RawMmio, PCI_CLASS_SERIAL_BUS, PCI_PROGIF_XHCI, PCI_SUBCLASS_USB,
@@ -37,7 +38,7 @@ fn ecam_read32(ecam_va: u64, bus: u8, dev: u8, func: u8, off: u16) -> u32 {
         + ((dev as usize) << 15)
         + ((func as usize) << 12)
         + (off as usize);
-    // SAFETY: `ecam_va` is the ACPI MCFG PCIe ECAM base mapped uncached under `KERNEL_MMIO_BASE`.
+    // SAFETY: `ecam_va` is the ACPI MCFG PCIe ECAM base mapped uncached under `crate::layout::get().mmio`.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 
@@ -47,7 +48,7 @@ fn ecam_write16(ecam_va: u64, bus: u8, dev: u8, func: u8, off: u16, val: u16) {
         + ((dev as usize) << 15)
         + ((func as usize) << 12)
         + (off as usize);
-    // SAFETY: `ecam_va` is the ACPI MCFG PCIe ECAM base mapped uncached under `KERNEL_MMIO_BASE`.
+    // SAFETY: `ecam_va` is the ACPI MCFG PCIe ECAM base mapped uncached under `crate::layout::get().mmio`.
     unsafe { core::ptr::write_volatile(addr as *mut u16, val) }
 }
 
@@ -79,7 +80,7 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
         return None;
     }
     let ecam_phys = platform.ecams[0].base_phys;
-    let ecam_va = KERNEL_MMIO_BASE + ecam_phys;
+    let ecam_va = crate::layout::get().mmio + ecam_phys;
 
     for bus in 0..=4u8 {
         for dev in 0..32u8 {
@@ -114,7 +115,7 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
                     0
                 };
                 let bar_phys = ((bar0_lo & !0xF) as u64) | (bar0_hi << 32);
-                // Match bootloader's `KERNEL_MMIO_BASE` map: up to 512 GiB when 1 GiB pages are active, else 4 GiB.
+                // Match bootloader's `crate::layout::get().mmio` map: up to 512 GiB when 1 GiB pages are active, else 4 GiB.
                 let max_mmio = {
                     let ext_edx = core::arch::x86_64::__cpuid(0x8000_0001).edx;
                     if (ext_edx & (1 << 26)) != 0 {
@@ -127,8 +128,8 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
                     continue;
                 }
 
-                // SAFETY: `bar_phys` is the validated PCIe BAR0 of the xHCI controller mapped uncached under `KERNEL_MMIO_BASE`.
-                let mmio = unsafe { RawMmio::new((KERNEL_MMIO_BASE + bar_phys) as usize, 65536) };
+                // SAFETY: `bar_phys` is the validated PCIe BAR0 of the xHCI controller mapped uncached under `crate::layout::get().mmio`.
+                let mmio = unsafe { RawMmio::new((crate::layout::get().mmio + bar_phys) as usize, 65536) };
                 let Some(caps) = probe_xhci_caps(&mmio) else {
                     continue;
                 };

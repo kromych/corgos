@@ -36,7 +36,7 @@ use corgos_abi::perf::PERF_SNAPSHOT_INTERVAL_NS;
 use corgos_abi::perm::CHOWN_NO_CHANGE;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
-use corgos_elf_posix::stack_symbols::StackSymbols;
+use corgos_elf_posix::stack_symbols::{private_map_size, StackSymbols};
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_fs::{BlockDevice, CachedBlockDev, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use corgos_servers::ext2::{
@@ -373,13 +373,7 @@ fn read_stack_map(root: &Ext2Fs, path: &str, buf: &mut [u8]) -> Option<usize> {
             return None;
         }
     }
-    let st = root.lstat_path(path).ok()?;
-    if st.st_uid != 0 || st.st_mode & S_IFMT != S_IFREG || st.st_nlink != 1
-        || !matches!(st.st_mode & 0o7777, 0o400 | 0o600)
-    {
-        return None;
-    }
-    let n = usize::try_from(st.st_size).ok()?;
+    let n = private_map_size(&root.lstat_path(path).ok()?)?;
     let got = root.read_file_into(path, 0, buf.get_mut(..n)?).ok()?;
     (n == got).then_some(n)
 }
@@ -1120,6 +1114,7 @@ impl VfsState {
                 let _ = self.stack_symbols.write(
                     &mut self.stack_snapshot,
                     &samples,
+                    sys::perf_kernel_id(CAP_PERF_READER).unwrap_or_default(),
                     &mut self.io_buf,
                     |path, buf| read_stack_map(root?, path, buf),
                 );

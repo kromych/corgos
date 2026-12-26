@@ -185,7 +185,7 @@ ISR_NOERR 31
     .set v, v + 1
 .endr
 
-.section .rodata
+.section .data.rel.ro.x64_isr_stub_table,"aw",@progbits
 .align 8
 .global x64_isr_stub_table
 x64_isr_stub_table:

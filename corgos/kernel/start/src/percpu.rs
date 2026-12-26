@@ -8,7 +8,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use corgos_abi::perf::{PerfSample, PERF_HISTORY_LEN};
 
-pub const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = corgos_abi::layout::CPU_COUNT;
 pub const PAGE_MAGAZINE_CAP: usize = 128;
 pub const PAGE_MAGAZINE_BATCH: usize = 32;
 pub const INBOX_CAP: usize = 512;
@@ -319,31 +319,48 @@ impl CpuLocal {
     }
 }
 
-const fn init_cpus() -> [CpuLocal; MAX_CPUS] {
-    let mut arr = [const { CpuLocal::new(0) }; MAX_CPUS];
-    let mut i = 0;
-    while i < MAX_CPUS {
-        arr[i] = CpuLocal::new(i as u32);
-        i += 1;
-    }
-    arr
+// Before the BSP installs GS/TPIDR, early page allocations use this
+// magazine. Transfer it to CPU 0 exactly once, with interrupts still off.
+static EARLY: CpuLocal = CpuLocal::new(0);
+static CPU_ADDRS: spin::Once<[usize; MAX_CPUS]> = spin::Once::new();
+
+pub fn init_windows(count: u32) {
+    use crate::mm::{phys::{self, PageTag}, virt};
+    use corgos_abi::{layout::{cpu_va, CPU_SLOT}, vm::{PAGE_SIZE, VmPerms}};
+    const SIZE: usize = core::mem::size_of::<CpuLocal>();
+    const _: () = assert!(SIZE + PAGE_SIZE * 2 <= CPU_SLOT as usize);
+    static TEMPLATE: CpuLocal = CpuLocal::new(0);
+    CPU_ADDRS.call_once(|| {
+        let mut addresses = [0; MAX_CPUS];
+        // Map CPU 0 last so its magazine includes all bootstrap allocations.
+        for id in (0..count as usize).rev() {
+            let va = cpu_va(crate::layout::get(), id, crate::random::word());
+            for page in 0..SIZE.div_ceil(PAGE_SIZE) {
+                let pa = phys::alloc_page_zeroed_tagged(PageTag::KernelOther).expect("allocate CPU state");
+                virt::map_kernel_page(va + (page * PAGE_SIZE) as u64, pa, VmPerms::READ | VmPerms::WRITE)
+                    .expect("map CPU state");
+            }
+            let ptr = va as *mut CpuLocal;
+            // SAFETY: The BSP alone owns these aligned, disjoint pages. No
+            // references to the new object exist yet. No APs or interrupts
+            // can access EARLY, which is retired on publication below.
+            unsafe {
+                let src = if id == 0 { &EARLY } else { &TEMPLATE };
+                core::ptr::copy_nonoverlapping(src, ptr, 1);
+                (*ptr).self_ptr = ptr as usize;
+                (*ptr).cpu_id = id as u32;
+            }
+            addresses[id] = va as usize;
+        }
+        addresses
+    });
 }
 
-static CPUS: [CpuLocal; MAX_CPUS] = init_cpus();
 static TOTAL_CPUS: AtomicU32 = AtomicU32::new(1);
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(0);
 
 pub fn init_cpu_slot(cpu_id: u32, hw_id: u64) -> &'static CpuLocal {
-    let idx = cpu_id as usize;
-    assert!(idx < MAX_CPUS);
-    let cpu = &CPUS[idx];
-    let ptr = cpu as *const CpuLocal as usize;
-    // SAFETY: Called once on BSP before secondary CPU `cpu_id` boots (and before `GS_BASE`/`TPIDR_EL1`
-    // is loaded for `cpu_id`), so initializing `self_ptr` has no concurrent readers or writers.
-    unsafe {
-        let mut_ptr = cpu as *const CpuLocal as *mut CpuLocal;
-        (*mut_ptr).self_ptr = ptr;
-    }
+    let cpu = cpu_by_id(cpu_id);
     cpu.hw_id.store(hw_id, Ordering::Release);
     cpu.inbox.init_sequences();
     cpu
@@ -364,6 +381,13 @@ pub fn mark_cpu_online(cpu_id: u32) {
     }
 }
 
+/// A detected processor may have failed to start. No runnable work or
+/// device interrupt may depend on an offline mailbox being serviced.
+pub fn online_target(requested: u32) -> u32 {
+    let id = requested % total_cpus();
+    if cpu_by_id(id).online.load(Ordering::Acquire) { id } else { 0 }
+}
+
 pub fn online_cpus() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
 }
@@ -372,23 +396,28 @@ pub fn online_cpus() -> u32 {
 pub fn total_magazine_pages() -> u64 {
     let n = total_cpus().min(MAX_CPUS as u32) as usize;
     let mut sum = 0u64;
-    for cpu in &CPUS[..n] {
+    for id in 0..n {
+        let cpu = cpu_by_id(id as u32);
         sum = sum.saturating_add(cpu.page_mag_count.load(Ordering::Acquire));
     }
     sum
 }
 
 pub fn cpu_by_id(cpu_id: u32) -> &'static CpuLocal {
-    &CPUS[(cpu_id as usize).min(MAX_CPUS - 1)]
+    let Some(addresses) = CPU_ADDRS.get() else { return &EARLY };
+    let ptr = addresses[cpu_id as usize];
+    assert!(ptr != 0, "CPU outside configured set");
+    // SAFETY: init_windows publishes fully initialized permanent objects.
+    unsafe { &*(ptr as *const CpuLocal) }
 }
 
 #[inline]
 pub fn current_cpu() -> &'static CpuLocal {
     let ptr = crate::arch::read_percpu_ptr();
     if ptr == 0 {
-        &CPUS[0]
+        cpu_by_id(0)
     } else {
-        // SAFETY: `GS_BASE` / `TPIDR_EL1` is initialized strictly to `&CPUS[cpu_id]`, which has `'static` lifetime.
+        // SAFETY: `GS_BASE` / `TPIDR_EL1` is initialized strictly to `the CPU-local object`, which has `'static` lifetime.
         unsafe { &*(ptr as *const CpuLocal) }
     }
 }

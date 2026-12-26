@@ -30,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSROOT = ROOT / "target" / "sysroot"
+KERNEL_SYSROOT = ROOT / "target" / "sysroot-kernel-pic"
 USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 K_LDS = ROOT / "build" / "kernel.lds"
@@ -100,6 +101,8 @@ def ensure_sysroots(members: set[str]) -> None:
         return
     if not (
         (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
+        and (KERNEL_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
+        and (KERNEL_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none-softfloat" / "lib" / "liballoc.rlib").exists()
         and (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
         and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
     ):
@@ -132,6 +135,10 @@ def run_commit_gate() -> None:
             )
 
     if "corgos/kernel/start" in members and K_LDS.exists():
+        pie = (
+            "-C relocation-model=pic -C code-model=small -C link-arg=-pie "
+            f"-C link-arg=--no-dynamic-linker -C link-arg=--build-id=sha1 -C link-arg=-T{K_LDS}"
+        )
         run_step(
             "Clippy kernel_start x86-64-v3 (-D warnings)",
             [
@@ -140,10 +147,10 @@ def run_commit_gate() -> None:
                 "--", "-D", "warnings",
             ],
             rustflags=(
-                f"--sysroot {SYSROOT} -C target-cpu=x86-64-v3 "
+                f"--sysroot {KERNEL_SYSROOT} -C target-cpu=x86-64-v3 "
                 f"-C target-feature=-sse,-sse2,-avx,-avx2,-fma,-f16c "
                 '--cfg chacha20_backend="soft" '
-                f"-C relocation-model=static -C code-model=kernel -C link-arg=-T{K_LDS}"
+                f"{pie}"
             ),
         )
         run_step(
@@ -154,9 +161,9 @@ def run_commit_gate() -> None:
                 "--", "-D", "warnings",
             ],
             rustflags=(
-                f"--sysroot {SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
+                f"--sysroot {KERNEL_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve,-neon "
                 '--cfg chacha20_backend="soft" '
-                f"-C relocation-model=static -C link-arg=-T{K_LDS}"
+                f"{pie}"
             ),
         )
 
@@ -199,6 +206,8 @@ def run_commit_gate() -> None:
     man_test = ROOT / "tools" / "test_manpages.py"
     if man_test.exists():
         run_step("Inbox manual page coverage check", [sys.executable, str(man_test)])
+
+    run_step("Offline crash symbols", [sys.executable, str(ROOT / "tools" / "test_symbolize_crash.py")])
 
 
 def run_push_gate() -> None:

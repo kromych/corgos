@@ -105,9 +105,7 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
     let from_user = (tf.cs & 3) != 0;
 
     if vec < 32 {
-        // Route kernel/debug `#DB` (vec 1) and `#BP` (vec 3) traps on the dedicated IST3 stack to `gdbstub`.
-        if !from_user && (vec == 1 || vec == 3) {
-            crate::gdb::handle_x64_debug_trap(tf, vec == 1);
+        if !from_user && (vec == 1 || vec == 3) && crate::gdb::handle_debug_trap(tf, vec == 1) {
             return;
         }
         if vec == 14 {
@@ -127,11 +125,9 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
                     crate::mm::virt::CowFaultResult::Resolved => return,
                     crate::mm::virt::CowFaultResult::Oom => {
                         kprintln!(
-                            "[oom] user CoW/demand-zero physical OOM on CPU {} tid={} rip={:#018x} cr2={:#018x}",
+                            "[oom] user CoW/demand-zero physical OOM on CPU {} tid={}",
                             current_cpu().cpu_id,
-                            sched::current_tid(),
-                            tf.rip,
-                            cr2
+                            sched::current_tid()
                         );
                         sched::exit_faulted_user_thread(
                             tf,
@@ -146,33 +142,22 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
             current_cpu().perf.page_faults.fetch_add(1, Ordering::Relaxed);
             if from_user {
                 kprintln!(
-                    "[fault] user #PF (SIGSEGV) on CPU {} tid={} rip={:#018x} cr2={:#018x} rsp={:#018x} err={:#x}",
+                    "[fault] user #PF (SIGSEGV) on CPU {} tid={} err={:#x}",
                     current_cpu().cpu_id,
                     sched::current_tid(),
-                    tf.rip,
-                    cr2,
-                    tf.rsp,
                     tf.err_code
                 );
                 sched::exit_faulted_user_thread(tf, corgos_abi::posix::SIGSEGV, cr2, false);
             }
+            crate::arch::log_exception(tf.rip, format_args!("#PF err={:#x}", tf.err_code));
             crate::crash::record_crash(
                 corgos_abi::crash::CrashKind::KernelException,
                 b"kernel",
                 14,
                 tf.rip,
-                cr2,
-                tf.rsp,
                 b"kernel page fault (#PF)",
             );
-            panic!(
-                "Kernel #PF on CPU {}: rip={:#018x} cr2={:#018x} err={:#x} rsp={:#018x}",
-                current_cpu().cpu_id,
-                tf.rip,
-                cr2,
-                tf.err_code,
-                tf.rsp
-            );
+            panic!("Kernel page fault (#PF)");
         }
         if from_user {
             let sig = match vec {
@@ -183,34 +168,25 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
                 _ => corgos_abi::posix::SIGSEGV,
             };
             kprintln!(
-                "[fault] user exception vec={} (SIG{}={}) on CPU {} tid={} rip={:#018x} rsp={:#018x} err={:#x}",
+                "[fault] user exception vec={} (SIG{}={}) on CPU {} tid={} err={:#x}",
                 vec,
                 corgos_abi::posix::signal_name(sig).unwrap_or("?"),
                 sig,
                 current_cpu().cpu_id,
                 sched::current_tid(),
-                tf.rip,
-                tf.rsp,
                 tf.err_code
             );
             sched::exit_faulted_user_thread(tf, sig, tf.rip, false);
         }
+        crate::arch::log_exception(tf.rip, format_args!("vec={vec} err={:#x}", tf.err_code));
         crate::crash::record_crash(
             corgos_abi::crash::CrashKind::KernelException,
             b"kernel",
             vec as i32,
             tf.rip,
-            tf.err_code,
-            tf.rsp,
             b"kernel CPU exception",
         );
-        panic!(
-            "Kernel CPU {} exception vec={vec} err={:#x} rip={:#018x} rsp={:#018x}",
-            current_cpu().cpu_id,
-            tf.err_code,
-            tf.rip,
-            tf.rsp
-        );
+        panic!("Kernel CPU exception");
     }
 
     match vec {

@@ -17,7 +17,7 @@ pub const ROOT_ONLY_APPS: &[&str] = &[
 pub fn root_only_proc(name: &str) -> bool {
     matches!(
         name,
-        "dmesg" | "previous_boot" | "e2fsck" | "stacks" | "perf" | "profile"
+        "dmesg" | "previous_boot" | "last_crash" | "e2fsck" | "stacks" | "perf" | "profile"
             | "acpi" | "efi" | "uefi" | "nvme"
     )
 }

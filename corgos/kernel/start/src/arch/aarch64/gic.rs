@@ -7,7 +7,7 @@ use crate::arch::aarch64::{cpu, timer};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use corgos_abi::acpi::AcpiPlatformInfo;
-use corgos_abi::vm::KERNEL_MMIO_BASE;
+use crate::layout;
 
 pub const SGI_RESCHED: u32 = 0;
 pub const SGI_TLB: u32 = 1;
@@ -33,7 +33,7 @@ static GICR_LEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn mmio_read32(base: u64, off: usize) -> u32 {
-    // SAFETY: `base` is `KERNEL_MMIO_BASE + gicd/gicr_phys` mapped as Device_nGnRnE by bootloader;
+    // SAFETY: `base` is `layout::get().mmio + gicd/gicr_phys` mapped as Device_nGnRnE by bootloader;
     // `off` is a valid 4-byte aligned GICv3 register offset.
     unsafe { core::ptr::read_volatile((base as usize + off) as *const u32) }
 }
@@ -83,9 +83,9 @@ pub fn init_bsp(platform: &AcpiPlatformInfo) {
         0x00F6_0000
     };
 
-    let gicd = KERNEL_MMIO_BASE + gicd_phys;
+    let gicd = layout::get().mmio + gicd_phys;
     GICD_VA.store(gicd, Ordering::Release);
-    GICR_BASE_VA.store(KERNEL_MMIO_BASE + gicr_phys, Ordering::Release);
+    GICR_BASE_VA.store(layout::get().mmio + gicr_phys, Ordering::Release);
     GICR_LEN.store(gicr_len, Ordering::Release);
 
     // Disable distributor, configure ARE_NS, place all SPIs in Group 1 NS, mask all SPIs.

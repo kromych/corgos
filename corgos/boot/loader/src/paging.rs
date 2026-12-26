@@ -3,7 +3,7 @@
 use crate::cpu_check::VerifiedCpuFeatures;
 use crate::loader::LoadedKernel;
 pub use corgos_abi::vm::{
-    BOOT_STACK_PAGES, BOOT_STACK_TOP_VA, BOOT_STACK_VA_BASE, PAGE_SIZE, RECURSIVE_SELF_SLOT,
+    BOOT_STACK_PAGES, PAGE_SIZE, RECURSIVE_SELF_SLOT,
 };
 
 /// Bump allocator over pre-allocated zeroed 4 KiB physical pages for page tables.
@@ -35,14 +35,66 @@ impl PtPool {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+use arm64 as arch;
+#[cfg(target_arch = "x86_64")]
+use x64 as arch;
+
+/// The new tables are still private to the loader. Split a large mapping
+/// without changing cacheability or permissions of its neighbours.
+fn split_block(pool: &mut PtPool, entry: &mut u64, stride: u64) -> u64 {
+    if arch::block(*entry) {
+        let child = pool.alloc_zeroed();
+        let first = if stride == PAGE_SIZE as u64 { arch::small_page(*entry) } else { *entry };
+        for (i, e) in arch::table_mut(child).iter_mut().enumerate() {
+            *e = first + i as u64 * stride;
+        }
+        *entry = child | arch::BRANCH;
+    }
+    *entry & arch::ADDR_MASK
+}
+
+/// Keep a read-only NX direct alias for stack walks. Remove the image
+/// entirely from uncached, trampoline and firmware identity mappings.
+/// Only the two boundary blocks need 4 KiB page tables.
+fn protect_image(pool: &mut PtPool, root: u64, base: u64, kernel: &LoadedKernel, direct: bool) {
+    const BLOCK: u64 = 2 << 20;
+    let mut pa = kernel.phys_base;
+    let end = pa + kernel.total_size;
+    let restrict = |e| if direct { arch::read_only(e) } else { 0 };
+    while pa < end {
+        let [i, j, k, _] = corgos_abi::vm::page_indices_4level(base + pa);
+        let l1 = arch::table_mut(root)[i] & arch::ADDR_MASK;
+        if l1 == 0 || arch::table_mut(l1)[j] == 0 {
+            assert!(!direct, "kernel outside direct map");
+            return;
+        }
+        let l2 = split_block(pool, &mut arch::table_mut(l1)[j], BLOCK);
+        let e = &mut arch::table_mut(l2)[k];
+        assert!(arch::block(*e), "expected boot block mapping");
+        if pa.is_multiple_of(BLOCK) && end - pa >= BLOCK {
+            *e = restrict(*e);
+            pa += BLOCK;
+        } else {
+            let l3 = split_block(pool, e, PAGE_SIZE as u64);
+            let limit = end.min((pa & !(BLOCK - 1)) + BLOCK);
+            while pa < limit {
+                let leaf = &mut arch::table_mut(l3)[(pa % BLOCK) as usize / PAGE_SIZE];
+                *leaf = restrict(*leaf);
+                pa += PAGE_SIZE as u64;
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x64 {
-    use super::{PtPool, BOOT_STACK_PAGES, BOOT_STACK_TOP_VA, BOOT_STACK_VA_BASE};
+    use super::{PtPool, BOOT_STACK_PAGES};
     use crate::cpu_check::VerifiedCpuFeatures;
     use crate::loader::LoadedKernel;
     use core::arch::asm;
     use corgos_abi::vm::{
-        page_indices_4level, VmPerms, KERNEL_HHDM_BASE, KERNEL_MMIO_BASE, PAGE_SIZE,
+        page_indices_4level, VmPerms, PAGE_SIZE,
     };
 
     const PTE_PRESENT: u64 = 1 << 0;
@@ -52,13 +104,18 @@ mod x64 {
     const PTE_HUGE: u64 = 1 << 7;
     const PTE_GLOBAL: u64 = 1 << 8;
     const PTE_NX: u64 = 1 << 63;
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    pub(super) const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-    fn table_mut(phys: u64) -> &'static mut [u64; 512] {
+    pub(super) fn table_mut(phys: u64) -> &'static mut [u64; 512] {
         // SAFETY: Under UEFI identity mapping, `phys` is a page-aligned 4 KiB page table owned by
         // the single-threaded bootloader (`PtPool`) with no overlapping live mutable references.
         unsafe { &mut *(phys as *mut [u64; 512]) }
     }
+
+    pub(super) const BRANCH: u64 = PTE_PRESENT | PTE_WRITABLE;
+    pub(super) fn block(entry: u64) -> bool { entry & PTE_HUGE != 0 }
+    pub(super) fn small_page(entry: u64) -> u64 { entry & !PTE_HUGE }
+    pub(super) fn read_only(entry: u64) -> u64 { (entry & !PTE_WRITABLE) | PTE_NX }
 
     fn ensure_subtable(pool: &mut PtPool, table_phys: u64, idx: usize) -> u64 {
         let tbl = table_mut(table_phys);
@@ -133,6 +190,7 @@ mod x64 {
     pub fn build_upper_half_tables(
         pool: &mut PtPool,
         kernel: &LoadedKernel,
+        layout: &corgos_abi::layout::KernelLayout,
         boot_stack_phys: u64,
         max_phys_gib: u64,
         features: &VerifiedCpuFeatures,
@@ -144,7 +202,7 @@ mod x64 {
         map_phys_span(
             pool,
             pml4,
-            KERNEL_HHDM_BASE,
+            layout.hhdm,
             0,
             map_gibs,
             PTE_WRITABLE | PTE_NX,
@@ -162,7 +220,7 @@ mod x64 {
         map_phys_span(
             pool,
             pml4,
-            KERNEL_MMIO_BASE,
+            layout.mmio,
             0,
             mmio_gibs,
             PTE_WRITABLE | PTE_NX | PTE_PWT | PTE_PCD,
@@ -197,7 +255,7 @@ mod x64 {
             map_4k(
                 pool,
                 pml4,
-                BOOT_STACK_VA_BASE + off,
+                layout.boot_stack_base() + off,
                 boot_stack_phys + off,
                 VmPerms::READ | VmPerms::WRITE,
             );
@@ -253,12 +311,13 @@ mod x64 {
     /// Switch to the upper-half page tables and transfer control to `kernel_start`.
     ///
     /// # Safety
-    /// `root_pt_phys` must map the current instruction stream (identity map), `BOOT_STACK_TOP_VA`,
+    /// `root_pt_phys` must map the current instruction stream (identity map), `stack_top`,
     /// `boot_info_va`, and `entry_va` with valid executable kernel permissions.
     pub unsafe fn jump_to_kernel(
         root_pt_phys: u64,
         entry_va: u64,
         boot_info_va: u64,
+        stack_top: u64,
     ) -> ! {
         // SAFETY: Bootloader owns the BSP after `ExitBootServices`, `root_pt_phys` maps both the
         // identity trampoline and upper-half kernel/stack/BootInfo, and this function never returns.
@@ -280,7 +339,7 @@ mod x64 {
                 "mov rdi, r10",
                 "jmp r11",
                 in("r8") root_pt_phys,
-                in("r9") BOOT_STACK_TOP_VA,
+                in("r9") stack_top,
                 in("r10") boot_info_va,
                 in("r11") entry_va,
                 options(noreturn),
@@ -291,12 +350,12 @@ mod x64 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm64 {
-    use super::{PtPool, BOOT_STACK_PAGES, BOOT_STACK_TOP_VA, BOOT_STACK_VA_BASE};
+    use super::{PtPool, BOOT_STACK_PAGES};
     use crate::cpu_check::VerifiedCpuFeatures;
     use crate::loader::LoadedKernel;
     use core::arch::asm;
     use corgos_abi::vm::{
-        page_indices_4level, VmPerms, KERNEL_HHDM_BASE, KERNEL_MMIO_BASE, PAGE_SIZE,
+        page_indices_4level, VmPerms, PAGE_SIZE,
     };
 
     // MAIR_EL1 matching EDK2 ArmPkg indices so live TTBR0 remains valid across handoff:
@@ -319,7 +378,7 @@ mod arm64 {
     const DESC_UXN: u64 = 1 << 54;
     const DESC_PXN_TABLE: u64 = 1 << 59;
     const DESC_UXN_TABLE: u64 = 1 << 60;
-    const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+    pub(super) const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
     /// Table descriptor carrying valid L3 leaf attributes (ignored by hardware at L0/L1/L2,
     /// honored when accessed as a 4 KiB page through recursive mapping at L3).
@@ -331,11 +390,16 @@ mod arm64 {
         | DESC_PXN
         | DESC_UXN;
 
-    fn table_mut(phys: u64) -> &'static mut [u64; 512] {
+    pub(super) fn table_mut(phys: u64) -> &'static mut [u64; 512] {
         // SAFETY: Under UEFI identity mapping, `phys` is a page-aligned 4 KiB page table owned by
         // the single-threaded bootloader (`PtPool`) with no overlapping live mutable references.
         unsafe { &mut *(phys as *mut [u64; 512]) }
     }
+
+    pub(super) const BRANCH: u64 = RECURSIVE_BRANCH_ATTRS;
+    pub(super) fn block(entry: u64) -> bool { entry & DESC_TABLE == DESC_BLOCK }
+    pub(super) fn small_page(entry: u64) -> u64 { entry | DESC_PAGE }
+    pub(super) fn read_only(entry: u64) -> u64 { entry | DESC_AP_RO_EL1 | DESC_PXN | DESC_UXN }
 
     fn ensure_subtable(pool: &mut PtPool, table_phys: u64, idx: usize) -> u64 {
         let tbl = table_mut(table_phys);
@@ -386,6 +450,7 @@ mod arm64 {
     pub fn build_upper_half_tables(
         pool: &mut PtPool,
         kernel: &LoadedKernel,
+        layout: &corgos_abi::layout::KernelLayout,
         boot_stack_phys: u64,
         max_phys_gib: u64,
         _features: &VerifiedCpuFeatures,
@@ -396,21 +461,21 @@ mod arm64 {
         // 1. Direct physical map (HHDM) at 0xFFFF_8000_0000_0000 (Normal WB, NX).
         for g in 0..map_gibs {
             let off = g << 30;
-            map_1g_block(pool, ttbr1_l0, KERNEL_HHDM_BASE + off, off, false);
+            map_1g_block(pool, ttbr1_l0, layout.hhdm + off, off, false);
         }
 
         // 2. MMIO Device_nGnRnE remap window at 0xFFFF_9000_0000_0000 for 0..4 GiB
         //    (covers GIC at 0x0800_0000, PL011 at 0x0900_0000, PCIe MMIO/ECAM at 0x1000_0000..).
         for g in 0..4u64 {
             let off = g << 30;
-            map_1g_block(pool, ttbr1_l0, KERNEL_MMIO_BASE + off, off, true);
+            map_1g_block(pool, ttbr1_l0, layout.mmio + off, off, true);
         }
         // Also map high PCIe ECAM window (QEMU virt puts ECAM at 0x40_1000_0000 = 256 GiB)
         // only when the CPU's physical address width can address bit 38 (PA >= 39 bits).
         if _features.pa_range_bits >= 39 {
             for g in 256u64..260u64 {
                 let off = g << 30;
-                map_1g_block(pool, ttbr1_l0, KERNEL_MMIO_BASE + off, off, true);
+                map_1g_block(pool, ttbr1_l0, layout.mmio + off, off, true);
             }
         }
 
@@ -428,7 +493,7 @@ mod arm64 {
             map_4k(
                 pool,
                 ttbr1_l0,
-                BOOT_STACK_VA_BASE + off,
+                layout.boot_stack_base() + off,
                 boot_stack_phys + off,
                 VmPerms::READ | VmPerms::WRITE,
             );
@@ -496,12 +561,13 @@ mod arm64 {
     /// Activate `TTBR1_EL1` upper-half tables and branch into `kernel_start`.
     ///
     /// # Safety
-    /// `root_pt_phys` must be a valid 4-level AArch64 TTBR1 table mapping `BOOT_STACK_TOP_VA`,
+    /// `root_pt_phys` must be a valid 4-level AArch64 TTBR1 table mapping `stack_top`,
     /// `boot_info_va`, and `entry_va`.
     pub unsafe fn jump_to_kernel(
         root_pt_phys: u64,
         entry_va: u64,
         boot_info_va: u64,
+        stack_top: u64,
     ) -> ! {
         // SAFETY: Bootloader owns the BSP at EL1 after `ExitBootServices`; `TTBR0_EL1` remains
         // valid during the switch while `TTBR1_EL1` activates the upper-half kernel, and never returns.
@@ -545,7 +611,7 @@ mod arm64 {
                 mair = in(reg) MAIR_VALUE,
                 ttbr1 = in(reg) root_pt_phys,
                 tcr = in(reg) new_tcr,
-                stack = in(reg) BOOT_STACK_TOP_VA,
+                stack = in(reg) stack_top,
                 boot_info = in(reg) boot_info_va,
                 entry = in(reg) entry_va,
                 options(noreturn),
@@ -557,50 +623,50 @@ mod arm64 {
 pub fn build_upper_half_tables(
     pool: &mut PtPool,
     kernel: &LoadedKernel,
+        layout: &corgos_abi::layout::KernelLayout,
     boot_stack_phys: u64,
     max_phys_gib: u64,
     features: &VerifiedCpuFeatures,
 ) -> u64 {
+    let root = arch::build_upper_half_tables(pool, kernel, layout, boot_stack_phys, max_phys_gib, features);
+    protect_image(pool, root, layout.hhdm, kernel, true);
+    protect_image(pool, root, layout.mmio, kernel, false);
     #[cfg(target_arch = "x86_64")]
-    {
-        x64::build_upper_half_tables(pool, kernel, boot_stack_phys, max_phys_gib, features)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        arm64::build_upper_half_tables(pool, kernel, boot_stack_phys, max_phys_gib, features)
-    }
+    protect_image(pool, root, 0, kernel, false);
+    root
 }
 
 pub fn build_efi_runtime_tables(
     pool: &mut PtPool,
     root_pt_phys: u64,
     regions: &[corgos_abi::boot::MemRegion],
+    kernel: &LoadedKernel,
 ) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    {
-        x64::build_efi_runtime_tables(pool, root_pt_phys, regions)
-    }
+    let root = x64::build_efi_runtime_tables(pool, root_pt_phys, regions);
     #[cfg(target_arch = "aarch64")]
-    {
+    let root = {
         let _ = root_pt_phys;
         arm64::build_efi_runtime_tables(pool, regions)
-    }
+    };
+    protect_image(pool, root, 0, kernel, false);
+    root
 }
 
 /// Transfer execution from UEFI to the upper-half microkernel entry point.
 ///
 /// # Safety
 /// `root_pt_phys` must be a valid upper-half page-table root mapping `entry_va`, `boot_info_va`,
-/// and `BOOT_STACK_TOP_VA`, called strictly after `ExitBootServices`.
-pub unsafe fn jump_to_kernel(root_pt_phys: u64, entry_va: u64, boot_info_va: u64) -> ! {
+/// and `stack_top`, called strictly after `ExitBootServices`.
+pub unsafe fn jump_to_kernel(root_pt_phys: u64, entry_va: u64, boot_info_va: u64, stack_top: u64) -> ! {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: Forwarded from caller's `jump_to_kernel` preconditions.
     unsafe {
-        x64::jump_to_kernel(root_pt_phys, entry_va, boot_info_va)
+        x64::jump_to_kernel(root_pt_phys, entry_va, boot_info_va, stack_top)
     }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: Forwarded from caller's `jump_to_kernel` preconditions.
     unsafe {
-        arm64::jump_to_kernel(root_pt_phys, entry_va, boot_info_va)
+        arm64::jump_to_kernel(root_pt_phys, entry_va, boot_info_va, stack_top)
     }
 }

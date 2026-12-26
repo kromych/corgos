@@ -18,6 +18,7 @@ mod ipc;
 mod ipc_refs;
 mod irq;
 mod jail;
+mod layout;
 mod mm;
 mod perf;
 mod percpu;
@@ -33,7 +34,7 @@ use corgos_abi::boot::{
     BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT,
     BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, MAX_BOOT_MEM_REGIONS,
 };
-use corgos_abi::vm::phys_to_hhdm;
+use crate::layout::phys_to_hhdm;
 use spin::Mutex;
 
 static BOOT_INFO_COPY: Mutex<Option<BootInfo>> = Mutex::new(None);
@@ -69,7 +70,8 @@ fn panic_handler(info: &core::panic::PanicInfo<'_>) -> ! {
         }
     }
     console::write_panic_str("\n[KERNEL PANIC] ");
-    let _ = core::fmt::Write::write_fmt(&mut PanicWriter, format_args!("{info}\n"));
+    crash::write_panic_message(&mut PanicWriter, info);
+    console::write_panic_str("\n");
     crash::record_panic(info);
     if !crash::panic_reboot_enabled() {
         semihosting::Semihosting.exit_host_failure();
@@ -115,6 +117,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     let mut boot_info = unsafe { *boot_info_ptr };
     assert!(boot_info.validate(), "Invalid BootInfo magic/version");
 
+    layout::init(&boot_info);
     random::init(core::mem::take(&mut boot_info.boot_seed));
     // SAFETY: Boot services have transferred this writable HHDM page to the BSP.
     // Remove the secret from the original handoff before starting other CPUs.
@@ -142,11 +145,9 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         corgos_abi::build_info::GIT_REV,
     );
     kprintln!(
-        "[boot] Kernel VA={:#018x}, PA={:#012x}, size={} KiB, HHDM={:#018x}",
-        boot_info.kernel_virt_base,
-        boot_info.kernel_phys_base,
+        "[boot] Randomized kernel image ({} KiB) and six independent windows, boot ABI v{}",
         boot_info.kernel_size / 1024,
-        boot_info.hhdm_offset
+        boot_info.version
     );
 
     *BOOT_INFO_COPY.lock() = Some(boot_info);
@@ -157,6 +158,8 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     mm::virt::init_kernel_root_pt(boot_info.root_pt_phys);
     mm::virt::unmap_boot_trampoline();
     mm::phys::init(&boot_info);
+    mm::virt::init_guarded_kstack_root();
+    layout::verify(&boot_info);
 
     // 2. Parse ACPI 2.0 platform tables via HHDM.
     let platform = if boot_info.rsdp_phys != 0 {
@@ -168,14 +171,11 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         AcpiPlatformInfo::default()
     };
     kprintln!(
-        "[acpi] CPUs={}, IOAPICs={}, ECAMs={}, GICv{} (GICD={:#x}, GICR={:#x}), LAPIC={:#x}",
+        "[acpi] CPUs={}, IOAPICs={}, ECAMs={}, GICv{}",
         platform.cpu_count,
         platform.ioapic_count,
         platform.ecam_count,
         platform.gic_version,
-        platform.gicd_base,
-        platform.gicr_base,
-        platform.lapic_base
     );
     *PLATFORM_INFO.lock() = Some(platform);
     wdat::init(&platform, boot_info.watchdog_sec, boot_info.auto_reboot_sec);
@@ -197,10 +197,10 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
             boot_info.max_mem_mib
         );
     }
+    percpu::init_windows(cpu_total);
     percpu::set_total_cpus(cpu_total);
     arch::init_bsp(&boot_info, &platform);
     time::init(&boot_info);
-    mm::virt::init_guarded_kstack_root();
     mm::pt_protect::init_recursive_roots(boot_info.root_pt_phys);
     fbcon::remap_wc();
     arch::upgrade_fault_stacks_guarded(0);
@@ -222,13 +222,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         boot_info.usable_ram_bytes >> 20,
         mm::phys::free_bytes_approx() >> 20
     );
-    kprintln!(
-        "[gdb] gdbstub 0.7 ready over {} (dedicated debug fault stack active)",
-        console::active_transport_name()
-    );
-    if (boot_info.boot_flags & BOOT_FLAG_GDB_WAIT) != 0 {
-        gdb::run_boot_debug_demo();
-    }
+    gdb::init(boot_info.boot_flags);
 
     // 5. Spawn root userspace server `/init` from initrd and enter the scheduler.
     boot_user::spawn_root_init(&boot_info);

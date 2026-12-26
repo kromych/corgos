@@ -620,6 +620,11 @@ fn sys_perf_profile(
             perf::profile_reset();
             Ok(0)
         }
+        corgos_abi::perf::PERF_PROF_KERNEL_ID => {
+            let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
+            copy_struct_to_user(aspace_id, a2, &perf::kernel_id())?;
+            Ok(0)
+        }
         PERF_PROF_STATUS => {
             let _ = sched::get_current_cap(a1 as CapId, CapKind::PerfReader, CapRights::CONTROL)?;
             let hdr: PerfProfileHeader = perf::profile_status();
@@ -870,8 +875,6 @@ fn sys_crash_log(
                     &name_buf[..name_len],
                     exit_code,
                     0,
-                    0,
-                    0,
                     &msg_buf[..msg_len],
                 );
                 let name_s = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("daemon");
@@ -1038,7 +1041,7 @@ fn sys_acpi_table(
     let count = unsafe {
         corgos_abi::acpi::enumerate_tables(
             rsdp,
-            |p| corgos_abi::vm::phys_to_hhdm(p) as *const u8,
+            |p| crate::layout::phys_to_hhdm(p) as *const u8,
             &mut entries,
         )
     };
@@ -1077,7 +1080,7 @@ fn sys_acpi_table(
             // SAFETY: `entry.phys_addr..entry.phys_addr + tbl_len` is a validated ACPI table mapped in HHDM.
             let src = unsafe {
                 core::slice::from_raw_parts(
-                    (corgos_abi::vm::phys_to_hhdm(entry.phys_addr) as *const u8).add(offset),
+                    (crate::layout::phys_to_hhdm(entry.phys_addr) as *const u8).add(offset),
                     take,
                 )
             };
@@ -1332,7 +1335,7 @@ fn forbidden_syscall(role: SyscallRole, num: u64) -> ! {
     };
     if role != SyscallRole::Client {
         // Supervised services report exit status to init outside the POSIX core path.
-        crate::kprintln!("[kernel] SIGSYS role={role:?} syscall={num} pc={pc:#018x}");
+        crate::kprintln!("[kernel] SIGSYS role={role:?} syscall={num}");
     }
     sched::exit_faulted_user_thread(&tf, corgos_abi::posix::SIGSYS, pc, false)
 }
@@ -1705,7 +1708,7 @@ pub fn dispatch(
             let notif_e = sched::get_current_cap(a1 as CapId, CapKind::Notification, CapRights::SIGNAL);
             irq_e.and_then(|ie| {
                 let ne = notif_e?;
-                let cpu = (a3 as u32) % total_cpus().max(1);
+                let cpu = crate::percpu::online_target(a3 as u32);
                 irq::bind(ie.object_id as u32, ne.object_id, a2, cpu).map(|()| 0)
             })
         }
@@ -1817,6 +1820,7 @@ pub fn dispatch(
                             skipped.writes, skipped.bytes
                         );
                     }
+                    corgos_abi::crash::redact_kernel_addresses(&mut buf[..len]);
                     console::write_bytes(&buf[..len]);
                 }
                 // Debug output is best effort. Never make a caller retry a dropped write.

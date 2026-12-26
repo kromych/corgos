@@ -310,7 +310,6 @@ pub fn handle_process_fault(
         let arch = if is_x86_64_arch(snap.arch) { CoreArch::X86_64 } else { CoreArch::Aarch64 };
         location.push_str(&format!(" syscall={}", snap.gprs[arch.syscall_reg()]));
     }
-    let sp = snap.fault_sp;
     let addr = if snap.fault_addr != 0 {
         snap.fault_addr
     } else {
@@ -333,15 +332,15 @@ pub fn handle_process_fault(
     let sig_str = signal_name(sig).unwrap_or("?");
     if is_oom {
         uprintln!(
-            "[oom] pid={pid} tid={tid} exe={exe_path} killed (SIG{sig_str}={sig}) due to memory exhaustion pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x}"
+            "[oom] pid={pid} tid={tid} exe={exe_path} killed (SIG{sig_str}={sig}) due to memory exhaustion {location}"
         );
     } else if let Some((ref path, bytes)) = core_info {
         uprintln!(
-            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x} core={path} ({bytes} B)"
+            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) {location} core={path} ({bytes} B)"
         );
     } else {
         uprintln!(
-            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) pc={pc:#018x} {location} addr={addr:#018x} sp={sp:#018x}"
+            "[proc] pid={pid} tid={tid} exe={exe_path} faulted with SIG{sig_str}({sig}) {location}"
         );
     }
 

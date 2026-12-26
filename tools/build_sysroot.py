@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build offline Rust bare-metal and UEFI sysroots (`core`, `compiler_builtins`,
-`alloc`) from the installed `rust-src` component into `target/sysroot` and
-`target/sysroot-user-x64`.
+`alloc`) from the installed `rust-src` component into `target/sysroot*`.
 
 Skips any target whose `libcore.rlib`, `libcompiler_builtins.rlib`, and
 `liballoc.rlib` already exist.
@@ -65,7 +64,8 @@ TARGETS: dict[str, list[str]] = {
 USER_ARM_SYSROOT = ROOT / "target" / "sysroot-user-arm-pic"
 USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 # Separate x86-64-v2 sysroots for CPUs without AVX/AVX2/BMI2 (such as Intel Celeron N4100).
-KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-x64-v2"
+KERNEL_SYSROOT = ROOT / "target" / "sysroot-kernel-pic"
+KERNEL_X64_V2_SYSROOT = ROOT / "target" / "sysroot-kernel-x64-v2-pic"
 USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 
 
@@ -210,12 +210,16 @@ def main() -> int:
 
 def build_sysroots() -> int:
     tc_root = find_toolchain_root()
-    for sr in (SYSROOT, USER_ARM_SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
+    for sr in (SYSROOT, KERNEL_SYSROOT, USER_ARM_SYSROOT, USER_X64_SYSROOT, KERNEL_X64_V2_SYSROOT, USER_X64_V2_SYSROOT):
         link_host_rustlib(sr, tc_root)
 
+    # The kernel and its entire dependency graph must use the same PIE code model.
+    kernel_flags = ["-C", "relocation-model=pic", "-C", "code-model=small"]
     for target, flags in TARGETS.items():
         if target == "aarch64-unknown-none":
             build_target(USER_ARM_SYSROOT, tc_root, target, flags + ["-C", "relocation-model=pic"])
+        elif target in ("x86_64-unknown-none", "aarch64-unknown-none-softfloat"):
+            build_target(KERNEL_SYSROOT, tc_root, target, flags + kernel_flags)
         else:
             build_target(SYSROOT, tc_root, target, flags)
 
@@ -236,7 +240,7 @@ def build_sysroots() -> int:
             "target-cpu=x86-64-v2",
             "-C",
             "target-feature=-mmx,-sse,-sse2,-avx,-avx2,-fma,-f16c,-x87",
-        ],
+        ] + kernel_flags,
     )
     build_target(
         USER_X64_V2_SYSROOT,

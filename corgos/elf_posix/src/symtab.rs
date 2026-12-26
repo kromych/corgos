@@ -89,7 +89,8 @@ impl SymbolTable {
             } else {
                 rest
             };
-            if addr == 0 || name.is_empty() {
+            // The first instruction in a kernel map can have RVA zero.
+            if name.is_empty() {
                 continue;
             }
             entries.push(SymbolEntry {

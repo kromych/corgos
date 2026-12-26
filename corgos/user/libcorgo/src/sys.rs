@@ -934,6 +934,21 @@ fn read_profile_samples(
     Ok((n as usize, meta[0], meta[1]))
 }
 
+/// Query once per report. Every kernel frame from this boot uses the same map.
+pub fn perf_kernel_id(perf_cap: CapId) -> Result<corgos_abi::perf::KernelId, SysError> {
+    use corgos_abi::perf::{KernelId, PERF_PROF_KERNEL_ID};
+    let mut id = KernelId::default();
+    SysError::from_raw(raw_syscall(
+        SYS_PERF_PROFILE,
+        PERF_PROF_KERNEL_ID,
+        perf_cap as u64,
+        &mut id as *mut KernelId as u64,
+        0,
+        0,
+    ))?;
+    Ok(id)
+}
+
 /// Request a one-shot CPU stack snapshot. Nearby requests share a generation.
 pub fn perf_snapshot(perf_cap: CapId) -> Result<u64, SysError> {
     SysError::from_raw(raw_syscall(

@@ -1,7 +1,6 @@
 //! UEFI filesystem loaders for the upper-half kernel ELF64 image and `initrd.tar`.
 //!
-//! Enforces upper-half kernel addresses, W^X segment permissions, and a fixed
-//! cap of `MAX_KERNEL_SEGMENTS` `PT_LOAD` segments.
+//! Validate and relocate the static PIE before mapping its RX, R and RW pages.
 
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::kernel_image::{KernelImage, MAX_KERNEL_SEGMENTS};
@@ -39,7 +38,6 @@ impl LoadedSegment {
 pub struct LoadedKernel {
     pub entry_va: u64,
     pub phys_base: u64,
-    pub virt_base: u64,
     pub total_size: u64,
     pub segment_count: usize,
     pub segments: [LoadedSegment; MAX_KERNEL_SEGMENTS],
@@ -119,7 +117,7 @@ fn read_esp_file(paths: &[&CStr16], mem_type: MemoryType) -> Option<(&'static mu
     let alloc_size = checked_align_up(exact_size.max(PAGE_SIZE) as u64, PAGE_SIZE as u64)? as usize;
     let pages = alloc_size / PAGE_SIZE;
 
-    let ptr = boot::allocate_pages(AllocateType::AnyPages, mem_type, pages).ok()?;
+    let ptr = boot::allocate_pages(AllocateType::MaxAddress(corgos_abi::vm::MAX_PHYS_MEMORY - 1), mem_type, pages).ok()?;
     // SAFETY: `boot::allocate_pages` succeeded for `pages` 4 KiB pages (`alloc_size` bytes) owned exclusively by us.
     let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), alloc_size) };
     slice.fill(0);
@@ -138,7 +136,7 @@ fn read_esp_file(paths: &[&CStr16], mem_type: MemoryType) -> Option<(&'static mu
     Some((slice, exact_size))
 }
 
-pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
+pub fn load_kernel_elf(paths: &[&CStr16], runtime_base: u64) -> LoadedKernel {
     let (elf_buf, exact_size) = read_esp_file(paths, MemoryType::LOADER_DATA)
         .expect("Failed to read /corgos kernel ELF from ESP");
     log::info!("Read kernel ELF ({exact_size} bytes)");
@@ -150,52 +148,51 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
     };
     let image = KernelImage::parse(&elf_buf[..exact_size], expected_machine)
         .expect("Invalid kernel ELF64 image");
-    let entry_va = image.entry;
-    let min_va = image.start;
-    let total_size = image.end - min_va;
+    let total_size = image.size();
     let total_pages = (total_size as usize) / PAGE_SIZE;
 
-    let phys_ptr = boot::allocate_pages(
-        AllocateType::AnyPages,
-        MemoryType::LOADER_DATA,
-        total_pages,
-    )
-    .expect("Failed to allocate physical pages for kernel image")
-    .as_ptr();
+    let phys_ptr =
+        boot::allocate_pages(AllocateType::MaxAddress(corgos_abi::vm::MAX_PHYS_MEMORY - 1), MemoryType::LOADER_DATA, total_pages)
+            .expect("Failed to allocate physical pages for kernel image")
+            .as_ptr();
     let phys_base = phys_ptr as u64;
     // SAFETY: `boot::allocate_pages` succeeded for `total_pages` 4 KiB pages (`total_size` bytes) exclusively owned here.
     let image_mem = unsafe { core::slice::from_raw_parts_mut(phys_ptr, total_size as usize) };
-    image_mem.fill(0);
-
+    let entry_va = image
+        .load_into(runtime_base, image_mem)
+        .expect("Failed to relocate kernel image");
     let mut segments = [LoadedSegment::ZERO; MAX_KERNEL_SEGMENTS];
-    for (out_idx, seg) in image.segments().iter().enumerate() {
-        let offset = (seg.vaddr - min_va) as usize;
-        image_mem[offset..offset + seg.data.len()].copy_from_slice(seg.data);
-        let perms = seg.perms;
-        let seg_va_aligned = seg.page_start;
-        let seg_phys = phys_base + (seg_va_aligned - min_va);
-        let page_count = (seg.page_end - seg_va_aligned) / PAGE_SIZE as u64;
-        log::info!(
-            "Kernel PT_LOAD[{out_idx}]: VA={seg_va_aligned:#018x} PA={seg_phys:#012x} pages={page_count} perms={perms:?}"
-        );
-        segments[out_idx] = LoadedSegment {
-            vaddr: seg_va_aligned,
-            paddr: seg_phys,
-            page_count,
-            perms,
+    for (i, seg) in image.segments().iter().enumerate() {
+        segments[i] = LoadedSegment {
+            vaddr: runtime_base + seg.offset,
+            paddr: phys_base + seg.offset,
+            page_count: seg.page_count,
+            perms: seg.perms,
         };
+        log::info!(
+            "Kernel PT_LOAD[{i}]: pages={} perms={:?}",
+            seg.page_count,
+            seg.perms
+        );
     }
-
     log::info!(
-        "Loaded upper-half kernel: entry={entry_va:#018x}, VA={min_va:#018x}, PA={phys_base:#012x}, size={total_size} bytes"
+        "Loaded upper-half kernel: size={total_size} bytes, relative relocations={}",
+        image.relocation_count()
     );
+    let segment_count = image.segments().len();
+    let pages = elf_buf.len() / PAGE_SIZE;
+    let ptr = core::ptr::NonNull::from(elf_buf).cast::<u8>();
+    // SAFETY: read_esp_file allocated this exact page range. All references
+    // into the file have expired and the loaded image owns a separate copy.
+    if unsafe { boot::free_pages(ptr, pages) }.is_err() {
+        log::warn!("Could not release kernel file buffer before ExitBootServices");
+    }
 
     LoadedKernel {
         entry_va,
         phys_base,
-        virt_base: min_va,
         total_size,
-        segment_count: image.segments().len(),
+        segment_count,
         segments,
     }
 }
@@ -203,7 +200,7 @@ pub fn load_kernel_elf(paths: &[&CStr16]) -> LoadedKernel {
 pub fn load_initrd(paths: &[&CStr16]) -> Option<LoadedBlob> {
     let (buf, exact_size) = read_esp_file(paths, MemoryType::LOADER_DATA)?;
     let phys_addr = buf.as_ptr() as u64;
-    log::info!("Loaded initrd: PA={phys_addr:#012x}, size={exact_size} bytes");
+    log::info!("Loaded initrd: size={exact_size} bytes");
     Some(LoadedBlob {
         phys_addr,
         size: exact_size as u64,
