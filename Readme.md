@@ -22,7 +22,7 @@ Release builds produce UEFI-only Live ISO images and GPT USB flash images for x8
 
 ### Installing to Disk
 
-The `/bin/install` utility requires a writable raw GPT disk with 512-byte logical sectors and a partition entry array of at most 256 KiB. Use a VirtIO block device or USB mass storage device. AHCI exposes only a `CorgOS-Scratch` partition, and NVMe limits writes to that partition or operates read-only when it is absent.
+The `/bin/install` utility requires a writable raw GPT disk with 512-byte logical sectors and a partition entry array of at most 256 KiB. Use a VirtIO block device or USB mass storage device. The internal AHCI and NVMe drivers export a selected GPT partition with partition-relative sector numbers. They do not grant the installer whole-disk writes.
 
 Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root filesystem, either in one unallocated gap or in an existing Linux/CorgOS partition. The installer checks the boot files and available ESP space before changing the GPT or formatting the root. Allow space for the kernel, two copies of the EFI loader, the boot INI, and 2 MiB of headroom. The installer does not shrink or resize partitions.
 
@@ -46,13 +46,21 @@ Alternatively, to use partition 1 as the ESP and **erase and reformat existing p
 install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
 ```
 
-The installed INI records the selected GPT partition GUID in `root_part_guid`. When this setting is present, the loader uses the kernel’s bundled initrd and VFS requires a matching root. Update the UEFI loader and kernel together for BootInfo version 2.
+The installed INI records the selected GPT partition GUID in `root_part_guid`. When this setting is present, the loader uses the kernel’s bundled initrd and VFS requires a matching root. Update the UEFI loader, kernel, initrd and userspace together. BootInfo version 3 carries a one-time random seed and all user programs must be PIEs.
+
+AHCI and NVMe validate the primary GPT header, entry array, CRCs and partition bounds before enabling writes. With `root_part_guid` set, the selected Linux or CorgOS partition must match that GUID and contain an ext filesystem signature. If no partition matches, VFS reports the missing root and leaves persistent storage unmounted.
+
+The original GPD MicroPC and XPS 9370 installations use `CorgOS-Scratch` as their persistent root. Without `root_part_guid`, the internal drivers require a single partition with that exact name and the CorgOS type GUID (`434f5247-4f53-5343-5241-544348000001`). NVMe also accepts the Linux filesystem type with that name. With no usable selection, AHCI refuses disk I/O and NVMe allows read-only inspection. A Live ISO boot keeps its root in RAM.
+
+AHCI issues one command at a time. While a command is in flight the driver waits for an interrupt and rechecks completion every 250 ms. Runtime I/O times out after 10 seconds. NVMe allows two seconds for a single command and four seconds for a batch. It checks the queue and command ID on each completion. On timeout the driver reports an I/O error, takes the affected AHCI port or NVMe controller offline and keeps its DMA buffers reserved until reboot. Both drivers wait for the device to complete a cache flush before reporting success.
 
 After installation finishes, remove the Live medium and select the target disk in UEFI firmware. The installer leaves the firmware boot order unchanged.
 
 ### Consoles, Shortcuts, and Shell
 
 CorgOS provides nine UTF-8 virtual text consoles switched with `Alt+1` through `Alt+9`, rendering ASCII, Latin-1 Supplement, Cyrillic, Greek, box drawing, Braille, Katakana, and mathematical/UI symbols with RFC 3629 validation (`U+FFFD` replacement).
+
+Interactive consoles prompt for a login and password by default. On a fresh image, sign in as `root` with password `corgos` and change it with `passwd`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
 
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
@@ -81,6 +89,8 @@ The interactive UTF-8 shell `/bin/sh` supports Tab autocompletion, command pipel
 man ls
 man -k install
 man --list
+
+Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
 ```
 
 ### Desktop, Audio, and Games
@@ -113,12 +123,12 @@ Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`,
 
 | Category | Commands |
 | :--- | :--- |
-| Shell and documentation | `sh`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
+| Shell and documentation | `sh`, `nano`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
 | Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
 | Hardware and firmware | `lspci`, `lsusb`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
-| Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `ulimit`, `jail` |
+| Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
 | Time and location | `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
@@ -129,15 +139,36 @@ Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`,
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. CorgOS stores salted PBKDF2-HMAC-SHA256 password hashes in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.
 
+List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. Each invocation asks a non-root caller for their own password on a terminal. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
+
 TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) check the certificate chain, SAN hostname, validity dates, and loaded revocation lists by default. They reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. The `pkgget` options `--ca` and `--crl` require readable, valid PEM files.
 
 Private key directories `/etc/ssh`, `/etc/ssl/private`, and `/etc/pki/tls/private` are restricted to mode `0700` owned by root. The `sshd` daemon (mode `0700`, root only) prevents duplicate listeners by binding the requested port. Its PID file `/var/run/sshd.pid` (or `/var/run/sshd-PORT.pid` for other ports) is advisory. On first boot, `sshd` generates a unique CSPRNG ECDSA P-256 host key at `/etc/ssh/ssh_host_ecdsa_key` (`0600`) and refuses private keys with permissive modes or mismatched ownership. The `ssh` client enforces the same `0600` checks on identity files.
 
 Core microkernel servers start from the initrd outside the POSIX PID table and require the `ServerBootConfig` capability page supplied by `/init`. Regular users cannot start or kill system daemons or `sshd`.
 
-Inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
+As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
 
 Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
+
+### System Diagnostics and Recovery
+
+Use these commands as host root on a running system.
+
+```sh
+dmesg | grep previous     # Reboot reason, previous uptime and last counters
+e2fsck                    # Review the startup filesystem and permission checks
+free -v                   # Memory use by allocation class
+cat /proc/stacks          # Snapshot each processor now
+perf stacks 3             # Sample over three seconds
+iostat                    # Block I/O counters
+```
+
+`/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
+
+Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
+
+A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 
 ### Filesystems
 
@@ -199,6 +230,8 @@ git clone --recurse-submodules https://github.com/kromych/corgos
 
 The Cargo workspace separates hardware-independent logic into host-testable `no_std` libraries (`corgos/abi`, `corgos/fs`, `corgos/net`, `corgos/usb`, `corgos/wifi`, `corgos/nvme`, `corgos/audio`, `corgos/gfx`, `corgos/pkg`, `corgos/gdb`, `corgos/elf_posix`, and `support/*`) so protocols, parsers, filesystems, and allocators run under host `cargo test` and fuzz suites before booting in QEMU. Bounded protocol models, bit-vector proofs, and concurrency tests live under `formal/`. The UEFI loader lives in `corgos/boot/loader`, the upper-half microkernel in `corgos/kernel/start`, core daemons in `corgos/user/servers`, user libraries in `corgos/user/libcorgo` and `corgos/user/libposix`, and CLI applications in `corgos/user/apps`. Manual pages live in `data/man/` and are regenerated by `tools/gen_manpages.py`.
 
+The planned system Rust compiler is [badc](https://github.com/kromych/badc) once its Rust frontend, currently on `exp/rust`, is ready. The current build uses `rustc` and the installed `rust-src` component.
+
 ### Building, Running, and Media Generation
 
 Use `run.py -a` to build and boot one target under QEMU. The `-b` option builds both architectures without launching QEMU.
@@ -218,11 +251,14 @@ python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
 
-Run the Live media and USB hotplug tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader replacement, GPT root selection, standalone UEFI boot, and USB unplug during I/O.
+Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a cache flush after a write. With a missing GUID it checks that the whole disk stays unchanged.
 
 ```sh
 python3 tools/test_live_install.py
+python3 tools/test_internal_storage.py
 python3 tools/usb_hotplug_stress.py
+python3 tools/test_console.py -a x86_64
+python3 tools/test_console.py -a aarch64 --accel
 ```
 
 ### Verification Gates and Coding Standards
@@ -252,7 +288,7 @@ Project source and configuration files stay at or below 200,000 bytes and functi
 
 For a dual-boot test, keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
 
-On an idle system with a writable test root, check that `/stress_io` is unused before running `stresstest`. The file I/O phase creates and removes files there. Compare the frame and DMA page counts and memory accounting deltas before and after the run.
+As host root on an idle system with a writable test root, check that `/stress_io` is unused before running `stresstest`. The file I/O phase creates and removes files there. Compare the frame and DMA page counts and memory accounting deltas before and after the run.
 
 ```sh
 dmesg
@@ -267,25 +303,37 @@ iostat
 
 Set `wait_for_start = true` in the boot INI to stop in the kernel's boot-time debugger over a serial UART or supported x86-64 USB xHCI Debug Capability (DbC). Under QEMU, run `./run.py -a x86_64 --gdb-port 1234` and connect from GDB with `target remote 127.0.0.1:1234`. Use `--qemu-gdb 1234` for QEMU's own debugger stub.
 
-Inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
+As host root, inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
+
+`posixd` writes ELF64 core dumps as root with mode `0600` in `/var/cores` (`0700`). A dump is limited to 8 MiB, and the directory to 32 files and 64 MiB. Archive or remove old dumps to make room. Out-of-memory termination skips the dump.
+
+The `CORGOS` note (`0x52564101`) records ten little-endian 64-bit words. They are the version, object (0 unknown, 1 program, 2 interpreter), original PC, relative virtual address (RVA), then the load bias, start and exclusive end for each object. Use the reported `rva` with the matching unstripped binary, for example `llvm-addr2line -fe target/x86_64-unknown-linux-none/release/sh 0x1234`. `NT_PRSTATUS` and `PT_LOAD` retain absolute addresses for debuggers. `perf stacks` uses relative program addresses when merging samples across launches.
 
 ## Technical Reference
 
 ### Kernel Architecture
 
-The microkernel executes in the upper half above `0xFFFF_8000_0000_0000` with strict `W^X` section permissions (RX text, RO rodata, RW data). Page tables are accessed through recursive mapping and are mapped read-only outside explicit update scopes when debug page-table protection is active. Every kernel stack and user stack is bracketed by unmapped overflow and underflow guard pages. Hardware exceptions on x86_64 switch onto dedicated IST fault stacks.
+The installer and UEFI loader share the kernel ELF64 validator. The loader maps the kernel above `0xFFFF_8000_0000_0000` with RX text, read-only non-executable constants, and writable non-executable data. The kernel's direct physical map remains writable and non-executable. The debugger uses this mapping to patch breakpoints. Page tables are accessed through recursive mapping and are mapped read-only outside explicit update scopes when debug page-table protection is active. Every kernel stack and user stack is bracketed by unmapped overflow and underflow guard pages. Hardware exceptions on x86_64 switch onto dedicated IST fault stacks.
 
 Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample ring. On bare-metal Intel processors supporting `MONITOR`/`MWAIT` and ARAT, the kernel selects an advertised idle hint up to C8 (`0x40`). It requests `EPP=0x90` and `IA32_ENERGY_PERF_BIAS=9` where supported. The idle perf timer runs at 1 Hz. Virtualized x86-64 CPUs use `sti; hlt`.
 
 ### Virtual Address Space Layout
 
+The kernel, `init` and `posixd` share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
+
+UEFI RNG or x86 RDRAND seeds the kernel ChaCha20 generator before userspace starts. Boot stops if entropy is unavailable. QEMU supplies a VirtIO RNG device. The seed is cleared from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
+
 | Region | Start Address | End / Size | Purpose |
 | :--- | :--- | :--- | :--- |
 | User null guard | `0x0000_0000_0000_0000` | `64 KiB` | Unmapped null dereference trap |
-| User ELF image | `0x0000_0000_0040_0000` | Dynamic | Position-fixed or PIE ELF64 segments |
-| User heap | `0x0000_0000_4000_0000` | `31 GiB` | Per-process allocator arena |
-| User mmap | `0x0000_0010_0000_0000` | `0x0000_6FFF_FFFF_FFFF` | Shared memory, DMA, and anonymous maps |
-| User stack | `0x0000_7FFF_FFDF_F000` | `2 MiB` | Guarded below and above (`USER_STACK_TOP = 0x7FFF_FFFF_F000`) |
+| User heap | `1 GiB` | `32 GiB` limit | Allocator starts below 17 GiB |
+| User mappings | `64 GiB` | `320 GiB` base limit | Shared memory, DMA and anonymous maps |
+| User ELF image | `512 GiB` | `1 TiB` base limit | Randomized static PIE or Linux PIE |
+| User interpreter | `1280 GiB` | `1792 GiB` base limit | Independently randomized Linux interpreter |
+| Boot configuration | `2 TiB` | `2560 GiB` base limit | Randomized boot data |
+| Initial RAM disk | `3 TiB` | `3584 GiB` base limit | Randomized initrd |
+| Linux mappings | `4 TiB` | `12 TiB` base limit | Linux jail mmap base |
+| User stack slots | `0x0000_7000_0000_0000` | `16 TiB` | Randomized 2 MiB stack with guard pages, 256 KiB in Linux jails limited to less than 4 MiB |
 | Kernel HHDM | `0xFFFF_8000_0000_0000` | `1 TiB` | Direct physical memory map (64 GiB physical memory limit) |
 | Kernel MMIO | `0xFFFF_9000_0000_0000` | `1 TiB` | Uncached device register windows |
 | Kernel per-CPU | `0xFFFF_A000_0000_0000` | `1 TiB` | Per-CPU state and boot stacks |
@@ -307,13 +355,15 @@ Per-address-space capability tables assign explicit rights to kernel resources (
 | `40..=49` | `THREAD_SPAWN`, `EXIT`, `YIELD`, `SLEEP_NS`, `SET_AFFINITY`, `SELF`, `SET_TLS`, `SET_REGS`, `FORK`, `PERSONALITY_BIND` | Thread scheduling, fork, and Linux personality traps |
 | `50..=55` | `IRQ_BIND`, `IRQ_ACK`, `MMIO_MAP`, `IOPORT_IN`, `IOPORT_OUT`, `ASPACE_SET_TLS` | Userspace device interrupt and register access |
 | `60..=65` | `PERF_READ`, `SYSINFO`, `CLOCK_NS`, `DEBUG_WRITE`, `SHUTDOWN`, `BOOT_INFO_MAP` | Hardware PMU counters, clocks, boot info, power control |
-| `66..=78` | `CLOCK_REALTIME`, `CLOCK_SET`, `JAIL_CONFIG`, `ASPACE_SET_JAIL`, `PERF_PROFILE`, `ASPACE_KILL`, `CONSOLE_LOG`, `ASPACE_WATCH`, `CRASH_LOG`, `ASPACE_INSPECT`, `MEM_STATS`, `ACPI_TABLE`, `EFI_VAR` | Wall clock, jails, stack profiling, log ring, crash store, core inspection, memory accounting, ACPI tables, and UEFI Runtime NVRAM |
+| `66..=79` | `CLOCK_REALTIME`, `CLOCK_SET`, `JAIL_CONFIG`, `ASPACE_SET_JAIL`, `PERF_PROFILE`, `ASPACE_KILL`, `CONSOLE_LOG`, `ASPACE_WATCH`, `CRASH_LOG`, `ASPACE_INSPECT`, `MEM_STATS`, `ACPI_TABLE`, `EFI_VAR`, `RANDOM` | Wall clock, jails, stack profiling, log ring, crash store, core inspection, memory accounting, ACPI tables, UEFI Runtime NVRAM and random bytes |
 
 ### Daemon Supervision and Driver Model
 
 The root process `init` enumerates PCIe/ECAM bridges and ACPI tables, mints scoped MMIO, IO port, and MSI/MSI-X/IOAPIC IRQ capabilities for each discovered device, validates the daemon dependency DAG, and starts services strictly after their dependencies signal readiness.
 
-Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM), `nvmed` (PCIe NVMe 1.4 with GPT scratch confinement), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
+Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM), `nvmed` (PCIe NVMe 1.4 with GPT partition bounds), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
+
+`init` selects a stable CPU for each driver and its interrupt route. It uses separate physical cores first, then SMT siblings, and shares CPUs when needed. With the documented XPS 9370 topology, NVMe, xHCI, Wi-Fi and audio use different cores. On the four-CPU GPD MicroPC, AHCI, xHCI, Wi-Fi and Ethernet get separate CPUs before audio shares one. Restarts reuse the assignment. Ordinary processes can still run on those CPUs.
 
 `vfsd` serves disk filesystems, tmpfs, devfs, and procfs. `netd` provides smoltcp TCP/IP, DHCPv4, DNS, mDNS, SNTP, packet capture, and jail traffic filtering. `posixd` manages POSIX processes, pipes, PTYs, authentication, per-user limits, jail confinement, Linux syscall translation, and ELF core dumps.
 
@@ -348,7 +398,7 @@ With `collect_boot_log = true`, the loader tries to set `BootNext` to the curren
 
 ### Virtual Filesystem Interfaces
 
-`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, `/proc/acpi` (firmware table inventory), `/proc/efi` (UEFI Runtime NVRAM storage and variable inventory), `/proc/battery` (ACPI EC battery telemetry when present), and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
+`/proc` exposes runtime telemetry and configuration read-only to authorized callers: `/proc/perf` (per-CPU hardware PMU counters and busy/idle milliseconds), `/proc/profile` (sampled kernel and userspace stack traces), `/proc/stacks` (per-CPU snapshot), `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/blk`, `/proc/iostat`, `/proc/nvme` (SMART/Health), `/proc/usb`, `/proc/gfx` (display pipeline and hotplug state), `/proc/audio`, `/proc/uefi`, `/proc/acpi` (firmware table inventory), `/proc/efi` (UEFI Runtime NVRAM storage and variable inventory), `/proc/battery` (ACPI EC battery telemetry when present), and `/proc/dmesg` (mode `0400`, root only). `/dev` exposes `/dev/console`, `/dev/ttyS0`, `/dev/tty1` through `/dev/tty9`, `/dev/null`, `/dev/zero`, and discovered block devices (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, `/dev/usb0` through `/dev/usb7`).
 
 ### Origin Notes
 
