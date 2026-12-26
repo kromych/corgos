@@ -1,8 +1,8 @@
 //! System identification utility (`/bin/uname`).
 //!
 //! Supports `-s` (kernel name), `-n` (hostname/nodename), `-r` (release),
-//! `-m` (machine architecture), and `-a` (all fields). Default output with no
-//! flags preserves the concise CorgOS summary line.
+//! `-v` (Git revision), `-m` (machine architecture), and `-a` (all fields).
+//! With no flags, print a concise CorgOS summary including the CPU count.
 
 #![no_std]
 #![no_main]
@@ -11,7 +11,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::boot::{ARCH_X86_64_V2, ARCH_X86_64_V3};
+use corgos_abi::build_info::{arch_name, GIT_REV, VERSION};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
@@ -20,21 +20,16 @@ use libposix::{self as posix, pprintln};
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let info = sys::sysinfo().unwrap_or_default();
-    let arch = if info.arch == ARCH_X86_64_V3 {
-        "x86_64-v3"
-    } else if info.arch == ARCH_X86_64_V2 {
-        "x86_64-v2"
-    } else {
-        "aarch64-v8.4"
-    };
+    let arch = arch_name(info.arch);
     if args.len() <= 1 {
-        pprintln!("CorgOS 0.1.0 {arch} ({} CPUs)", info.online_cpus);
+        pprintln!("CorgOS {VERSION} {GIT_REV} {arch} ({} CPUs)", info.online_cpus);
         posix::exit(0);
     }
 
     let mut show_s = false;
     let mut show_n = false;
     let mut show_r = false;
+    let mut show_v = false;
     let mut show_m = false;
     for arg in &args[1..] {
         if let Some(flags) = arg.strip_prefix('-') {
@@ -44,18 +39,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         show_s = true;
                         show_n = true;
                         show_r = true;
+                        show_v = true;
                         show_m = true;
                     }
                     's' => show_s = true,
                     'n' => show_n = true,
                     'r' => show_r = true,
+                    'v' => show_v = true,
                     'm' => show_m = true,
                     _ => {}
                 }
             }
         }
     }
-    if !show_s && !show_n && !show_r && !show_m {
+    if !show_s && !show_n && !show_r && !show_v && !show_m {
         show_s = true;
     }
 
@@ -72,7 +69,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         parts.push(&host);
     }
     if show_r {
-        parts.push("0.1.0");
+        parts.push(VERSION);
+    }
+    if show_v {
+        parts.push(GIT_REV);
     }
     if show_m {
         parts.push(arch);

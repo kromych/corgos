@@ -1,4 +1,4 @@
-//! Fixed-size previous-boot counters. Never print strings supplied by the disk.
+//! Fixed-size previous-boot counters. Never print unchecked strings from disk.
 //! The CRC detects torn writes. It does not authenticate the storage.
 
 use crate::crash::{crc32_finalize, crc32_update};
@@ -7,6 +7,51 @@ use core::fmt;
 const MAGIC: &[u8; 8] = b"CORBOOT1";
 pub const BOOT_STATS_BYTES: usize = 256;
 const END: usize = BOOT_STATS_BYTES - 4;
+
+const VERSION_BYTES: usize = 20;
+pub(crate) const BUILD_BYTES: usize = VERSION_BYTES + 12;
+const BUILD_OFFSET: usize = END - BUILD_BYTES;
+
+/// ASCII tokens, NUL padded. CORBOOT1 writers predating this field zeroed
+/// these reserved bytes. The enclosing record's CRC covers both tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootBuild(pub(crate) [u8; BUILD_BYTES]);
+
+impl BootBuild {
+    pub const UNKNOWN: Self = Self([0; BUILD_BYTES]);
+
+    pub(crate) fn new(version: &str, git: &str) -> Self {
+        let mut build = Self::UNKNOWN;
+        let (v, g) = build.0.split_at_mut(VERSION_BYTES);
+        if version.len() <= v.len() && git.len() <= g.len() {
+            v[..version.len()].copy_from_slice(version.as_bytes());
+            g[..git.len()].copy_from_slice(git.as_bytes());
+        }
+        build
+    }
+}
+
+impl Default for BootBuild {
+    fn default() -> Self {
+        Self::new(crate::build_info::VERSION, crate::build_info::GIT_REV)
+    }
+}
+
+impl fmt::Display for BootBuild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn token(raw: &[u8]) -> Option<&str> {
+            let s = core::str::from_utf8(raw).ok()?.trim_end_matches('\0');
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+                .then_some(s)
+        }
+        let (v, g) = self.0.split_at(VERSION_BYTES);
+        let git = token(g).filter(|s| *s == "dev" || (s.len() >= 4 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+        if let (Some(version), Some(git)) = (token(v), git) {
+            return write!(f, "version={version} git={git}");
+        }
+        f.write_str("version=unknown git=unknown")
+    }
+}
 
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +97,7 @@ macro_rules! counters {
         #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
         pub struct BootStats {
             $(pub $field: u64,)+
+            pub build: BootBuild,
         }
 
         impl BootStats {
@@ -59,10 +105,11 @@ macro_rules! counters {
                 let mut out = [0; BOOT_STATS_BYTES];
                 out[..8].copy_from_slice(MAGIC);
                 let values = [$(self.$field,)+];
-                assert!(values.len() * 8 + 8 <= END);
-                for (word, value) in out[8..END].chunks_exact_mut(8).zip(values) {
+                assert!(values.len() * 8 + 8 <= BUILD_OFFSET);
+                for (word, value) in out[8..BUILD_OFFSET].chunks_exact_mut(8).zip(values) {
                     word.copy_from_slice(&value.to_le_bytes());
                 }
+                out[BUILD_OFFSET..END].copy_from_slice(&self.build.0);
                 let crc = crc32_finalize(crc32_update(!0, &out[..END]));
                 out[END..].copy_from_slice(&crc.to_le_bytes());
                 out
@@ -74,9 +121,10 @@ macro_rules! counters {
                 {
                     return None;
                 }
-                let mut words = raw[8..END].chunks_exact(8);
+                let mut words = raw[8..BUILD_OFFSET].chunks_exact(8);
                 let stats = Self {
                     $($field: u64::from_le_bytes(words.next()?.try_into().ok()?),)+
+                    build: BootBuild(raw[BUILD_OFFSET..END].try_into().ok()?),
                 };
                 BootReason::label(stats.reason)?;
                 Some(stats)
@@ -148,14 +196,14 @@ impl fmt::Display for BootStats {
         if self.reason == BootReason::Running as u64 {
             writeln!(
                 f,
-                "[previous] reason={reason} last_sample_ms={} source={source} unix={}",
-                self.uptime_ms, self.unix_secs
+                "[previous] reason={reason} last_sample_ms={} source={source} unix={} {}",
+                self.uptime_ms, self.unix_secs, self.build
             )?;
         } else {
             writeln!(
                 f,
-                "[previous] reason={reason} uptime_ms={} source={source} unix={}",
-                self.uptime_ms, self.unix_secs
+                "[previous] reason={reason} uptime_ms={} source={source} unix={} {}",
+                self.uptime_ms, self.unix_secs, self.build
             )?;
         }
         if self.cpus != 0 {
@@ -209,6 +257,38 @@ impl fmt::Display for BootStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_build_survives_disk_and_firmware_relay() {
+        let stats = BootStats {
+            reason: BootReason::Reboot as u64,
+            generation: 3,
+            build: BootBuild::new("2.0.0-rc1", "abcdef012345"),
+            ..BootStats::default()
+        };
+        let disk = BootStats::decode(&stats.encode()).unwrap();
+        let firmware = BootStats::from_firmware(&disk.encode(), 3).unwrap();
+        assert_eq!(firmware, stats);
+        assert!(disk.to_string().contains("version=2.0.0-rc1 git=abcdef012345"));
+        assert!(format!("{firmware:#}").contains("source=uefi unix=0 version=2.0.0-rc1 git=abcdef012345"));
+        let invalid = BootBuild::new("invalid\nversion", "abcd");
+        assert_eq!(invalid.to_string(), "version=unknown git=unknown");
+    }
+
+    #[test]
+    fn legacy_boot_record_is_never_stamped_by_the_reader() {
+        // Original 256-byte CORBOOT1 with 25 little-endian counters and zero padding.
+        let mut raw = [0; 256];
+        raw[..8].copy_from_slice(b"CORBOOT1");
+        raw[8] = 6;
+        raw[16..24].copy_from_slice(&414u64.to_le_bytes());
+        raw[200] = 7;
+        raw[252..].copy_from_slice(&0x4903_7cceu32.to_le_bytes());
+        let stats = BootStats::from_firmware(&raw, 7).unwrap();
+        assert_eq!(stats.encode(), raw);
+        assert!(stats.to_string().contains("reason=kernel_panic uptime_ms=414"));
+        assert!(format!("{stats:#}").contains("version=unknown git=unknown"));
+    }
 
     #[test]
     fn firmware_generation_rejects_stale_or_torn_summaries() {

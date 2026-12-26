@@ -213,7 +213,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut rows: Vec<String> = Vec::new();
     rows.push(format!("{c_head}root@{hostname}{c_rst}"));
     rows.push(String::from("-----------"));
-    rows.push(format!("{c_key}OS{c_rst}:      CorgOS 0.1.0 ({arch_str})"));
+    rows.push(format!(
+        "{c_key}OS{c_rst}:      {} ({arch_str})",
+        corgos_abi::build_info::BUILD
+    ));
     rows.push(format!("{c_key}Kernel{c_rst}:  upper-half microkernel (W^X, SMP)"));
     rows.push(format!("{c_key}Uptime{c_rst}:  {uptime}"));
     rows.push(format!(

@@ -602,7 +602,7 @@ pub fn build_linux_utsname_with_host(arch: LinuxArch, hostname: &str) -> LinuxUt
         sysname: copy_cstr65("Linux"),
         nodename: copy_cstr65(node),
         release: copy_cstr65("6.8.0-corgos"),
-        version: copy_cstr65("#1 SMP CorgOS Microkernel"),
+        version: copy_cstr65(corgos_abi::build_info::BUILD),
         machine: copy_cstr65(machine),
         domainname: copy_cstr65("(none)"),
     }

@@ -198,6 +198,7 @@ fn persist_summary(store: &CrashStore) {
         _ => return,
     };
     let stats = BootStats {
+        build: prev.build,
         reason: reason as u64,
         generation: u64::from(generation),
         uptime_ms: prev.uptime_ns / 1_000_000,
@@ -302,7 +303,7 @@ fn write_record_to_store(p: CrashParams<'_>) {
     dst.set_daemon_name(p.daemon_name);
     dst.set_msg(p.msg);
     if !p.transient {
-        let n = console::read_tail_nonblocking(&mut dst.log_tail);
+        let n = console::read_tail_nonblocking(dst.log_tail_buffer());
         dst.log_tail_len = n as u32;
     }
     store.finalize(sample_counters(), p.transient);
@@ -440,7 +441,7 @@ pub fn heartbeat_watchdog(now_ns: u64) {
     dst.uptime_ns = now_ns;
     dst.set_daemon_name(b"watchdog");
     dst.set_msg(b"last watchdog heartbeat before a possible unclean reset");
-    let n = console::read_tail_nonblocking(&mut dst.log_tail);
+    let n = console::read_tail_nonblocking(dst.log_tail_buffer());
     dst.log_tail_len = n as u32;
     store.finalize(sample_counters(), false);
     flush_to_poc(va, core::mem::size_of::<CrashStore>());

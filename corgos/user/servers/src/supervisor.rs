@@ -29,6 +29,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
     PosixOp, PosixStat, EACCES, EIO, ENOENT, O_CREAT, O_EXCL, O_RDWR, S_IFDIR, S_IFMT, S_IFREG,
 };
+use corgos_abi::previous::BootBuild;
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{
     VmPerms, PAGE_SIZE, USER_STACK_PAGES,
@@ -315,9 +316,10 @@ impl<'a> SupervisorRuntime<'a> {
         let n = rec.format_report(&mut report);
         report.truncate(n);
         uprintln!(
-            "[init] Recovered raw disk boot-block crash event (seq={}, daemon={}); archiving to {CRASH_LOG_PATH}",
+            "[init] Recovered raw disk boot-block crash event (seq={}, daemon={}, {}); archiving to {CRASH_LOG_PATH}",
             rec.seq,
-            rec.daemon_name_str()
+            rec.daemon_name_str(),
+            rec.build()
         );
         self.last_crash_report = report;
         let mut ack = IpcMsg { tag: PosixOp::ConsumeRootCrash as u64, ..IpcMsg::default() };
@@ -470,8 +472,9 @@ impl<'a> SupervisorRuntime<'a> {
                     }
 
                     let line = format!(
-                        "=== CORGOS DAEMON CRASH unix={unix_secs} uptime_ms={} daemon={name} exit={exit_code} action=restart attempt={restart_count} ===\n",
-                        now_ns / 1_000_000
+                        "=== CORGOS DAEMON CRASH unix={unix_secs} uptime_ms={} daemon={name} exit={exit_code} action=restart attempt={restart_count} {} ===\n",
+                        now_ns / 1_000_000,
+                        BootBuild::default()
                     );
                     self.last_crash_report = line.as_bytes().to_vec();
                     // Restart first. VFS itself may be waiting on the failed daemon.
@@ -502,9 +505,10 @@ impl<'a> SupervisorRuntime<'a> {
                     );
                     uprintln!("[init] FATAL: {reason}; syncing durable storage and rebooting...");
                     let line = format!(
-                        "=== CORGOS CRASH EVENT kind={} unix={unix_secs} uptime_ms={} daemon={name} exit={exit_code} ===\nreason: {reason}\n",
+                        "=== CORGOS CRASH EVENT kind={} unix={unix_secs} uptime_ms={} daemon={name} exit={exit_code} {} ===\nreason: {reason}\n",
                         kind.as_str(),
-                        now_ns / 1_000_000
+                        now_ns / 1_000_000,
+                        BootBuild::default()
                     );
                     if sync_vfs {
                         let _ = append_vfs_crash_log(self.vfs(), line.as_bytes());

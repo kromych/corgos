@@ -12,10 +12,12 @@
 
 #![forbid(unsafe_code)]
 
+use crate::previous::{BootBuild, BUILD_BYTES};
 use core::fmt::{self, Write};
 
 pub const CRASH_STORE_MAGIC: u64 = 0x4352_4743_5241_5348; // "CRGCRASH"
-pub const CRASH_STORE_VERSION: u32 = 1;
+const LEGACY_VERSION: u32 = 1;
+pub const CRASH_STORE_VERSION: u32 = 2;
 pub const CRASH_STORE_PAGES: usize = 4;
 pub const CRASH_STORE_BYTES: usize = CRASH_STORE_PAGES * 4096;
 
@@ -25,7 +27,10 @@ pub const DISK_CRASH_BYTES: usize = 1024;
 pub const CRASH_BACKTRACE_MAX: usize = 16;
 pub const CRASH_DAEMON_NAME_CAP: usize = 32;
 pub const CRASH_MSG_CAP: usize = 512;
-pub const CRASH_LOG_TAIL_CAP: usize = 14336;
+// Keep the v1 record size, counter offsets and all v1 console bytes intact.
+// In v2 the last 32 bytes of this region hold the writer's build identity.
+const TAIL_STORAGE_BYTES: usize = 14336;
+pub const CRASH_LOG_TAIL_CAP: usize = TAIL_STORAGE_BYTES - BUILD_BYTES;
 
 /// Maximum size of each of init's two on-disk crash log generations.
 pub const CRASH_LOG_BYTES: usize = 256 * 1024;
@@ -219,7 +224,7 @@ pub struct CrashRecord {
     pub backtrace: [u64; CRASH_BACKTRACE_MAX],
     pub daemon_name: [u8; CRASH_DAEMON_NAME_CAP],
     pub msg: [u8; CRASH_MSG_CAP],
-    pub log_tail: [u8; CRASH_LOG_TAIL_CAP],
+    log_tail: [u8; TAIL_STORAGE_BYTES],
 }
 
 /// Approximate system-wide counters sampled without taking allocator or scheduler locks.
@@ -260,6 +265,7 @@ const _: () = assert!(core::mem::size_of::<CrashStore>() <= CRASH_STORE_BYTES);
 
 pub struct PreviousBoot<'a> {
     pub reason: &'static str,
+    pub build: BootBuild,
     pub last_observation: bool,
     pub uptime_ns: u64,
     pub unix_secs: u64,
@@ -271,8 +277,8 @@ impl fmt::Display for PreviousBoot<'_> {
         let time = if self.last_observation { "last_sample" } else { "uptime" };
         write!(
             f,
-            "[previous] reason={} {time}_ms={} source=ram unix={} {time}_ns={}",
-            self.reason, self.uptime_ns / 1_000_000, self.unix_secs, self.uptime_ns
+            "[previous] reason={} {time}_ms={} source=ram unix={} {time}_ns={} {}",
+            self.reason, self.uptime_ns / 1_000_000, self.unix_secs, self.uptime_ns, self.build
         )?;
         if let Some(s) = self.counters {
             write!(
@@ -348,6 +354,7 @@ impl CrashStore {
         };
         Some(PreviousBoot {
             reason,
+            build: rec.build(),
             last_observation,
             uptime_ns: rec.uptime_ns,
             unix_secs: rec.unix_secs,
@@ -379,7 +386,7 @@ impl CrashRecord {
             backtrace: [0; CRASH_BACKTRACE_MAX],
             daemon_name: [0; CRASH_DAEMON_NAME_CAP],
             msg: [0; CRASH_MSG_CAP],
-            log_tail: [0; CRASH_LOG_TAIL_CAP],
+            log_tail: [0; TAIL_STORAGE_BYTES],
         }
     }
 
@@ -451,8 +458,24 @@ impl CrashRecord {
         self.log_tail_len = slice.len() as u32;
     }
 
+    pub fn log_tail_buffer(&mut self) -> &mut [u8] {
+        &mut self.log_tail[..CRASH_LOG_TAIL_CAP]
+    }
+
+    fn tail_capacity(&self) -> usize {
+        if self.version == LEGACY_VERSION { TAIL_STORAGE_BYTES } else { CRASH_LOG_TAIL_CAP }
+    }
+
+    pub fn build(&self) -> BootBuild {
+        if self.version == CRASH_STORE_VERSION {
+            BootBuild(*self.log_tail.last_chunk().unwrap())
+        } else {
+            BootBuild::UNKNOWN
+        }
+    }
+
     pub fn log_tail_str(&self) -> &str {
-        let n = (self.log_tail_len as usize).min(CRASH_LOG_TAIL_CAP);
+        let n = (self.log_tail_len as usize).min(self.tail_capacity());
         core::str::from_utf8(&self.log_tail[..n]).unwrap_or("")
     }
 
@@ -481,15 +504,24 @@ impl CrashRecord {
         c = crc32_update(c, &self.daemon_name);
         let msg_n = (self.msg_len as usize).min(CRASH_MSG_CAP);
         c = crc32_update(c, &self.msg[..msg_n]);
-        let tail_n = (self.log_tail_len as usize).min(CRASH_LOG_TAIL_CAP);
+        let tail_n = (self.log_tail_len as usize).min(self.tail_capacity());
         c = crc32_update(c, &self.log_tail[..tail_n]);
+        if self.version == CRASH_STORE_VERSION {
+            c = crc32_update(c, &self.log_tail[CRASH_LOG_TAIL_CAP..]);
+        }
         crc32_finalize(c)
     }
 
     /// Populate header magic/version, mark unconsumed, and seal the CRC32 checksum.
     pub fn finalize(&mut self) {
+        self.finalize_with_build(BootBuild::default());
+    }
+
+    /// A recovered record must retain its writer's build, even if unknown.
+    pub fn finalize_with_build(&mut self, build: BootBuild) {
         self.magic = CRASH_STORE_MAGIC;
         self.version = CRASH_STORE_VERSION;
+        self.log_tail[CRASH_LOG_TAIL_CAP..].copy_from_slice(&build.0);
         self.consumed = 0;
         self.backtrace_len = self.backtrace_len.min(CRASH_BACKTRACE_MAX as u32);
         self.msg_len = self.msg_len.min(CRASH_MSG_CAP as u32);
@@ -499,11 +531,11 @@ impl CrashRecord {
 
     pub fn is_valid(&self) -> bool {
         self.magic == CRASH_STORE_MAGIC
-            && self.version == CRASH_STORE_VERSION
+            && matches!(self.version, LEGACY_VERSION | CRASH_STORE_VERSION)
             && self.kind != CrashKind::None as u32
             && (self.backtrace_len as usize) <= CRASH_BACKTRACE_MAX
             && (self.msg_len as usize) <= CRASH_MSG_CAP
-            && (self.log_tail_len as usize) <= CRASH_LOG_TAIL_CAP
+            && (self.log_tail_len as usize) <= self.tail_capacity()
             && self.crc32 == self.compute_crc32()
     }
 
@@ -518,14 +550,15 @@ impl CrashRecord {
         let dname = self.daemon_name_str();
         let _ = writeln!(
             w,
-            "=== CORGOS CRASH EVENT seq={} kind={} unix={} uptime_ms={} cpu={} arch={} exit={} ===",
+            "=== CORGOS CRASH EVENT seq={} kind={} unix={} uptime_ms={} cpu={} arch={} exit={} {} ===",
             self.seq,
             kind,
             self.unix_secs,
             self.uptime_ns / 1_000_000,
             self.cpu_id,
             self.arch,
-            self.exit_code
+            self.exit_code,
+            self.build()
         );
         if !dname.is_empty() {
             let _ = writeln!(w, "daemon: {dname}");
@@ -578,6 +611,7 @@ pub struct DiskCrashRecord {
     pub crc32: u32,
     pub daemon_name: [u8; CRASH_DAEMON_NAME_CAP],
     pub msg: [u8; CRASH_MSG_CAP],
+    pub build: BootBuild,
 }
 
 impl DiskCrashRecord {
@@ -598,6 +632,7 @@ impl DiskCrashRecord {
             crc32: 0,
             daemon_name: rec.daemon_name,
             msg: rec.msg,
+            build: rec.build(),
         };
         out.crc32 = out.compute_crc32();
         out
@@ -616,7 +651,7 @@ impl DiskCrashRecord {
         r.daemon_name = self.daemon_name;
         r.msg = self.msg;
         r.msg_len = self.msg_len.min(CRASH_MSG_CAP as u32);
-        r.finalize();
+        r.finalize_with_build(self.build);
         r.consumed = self.consumed;
         r
     }
@@ -637,6 +672,9 @@ impl DiskCrashRecord {
         c = crc32_update(c, &self.daemon_name);
         let n = (self.msg_len as usize).min(CRASH_MSG_CAP);
         c = crc32_update(c, &self.msg[..n]);
+        if self.version == CRASH_STORE_VERSION {
+            c = crc32_update(c, &self.build.0);
+        }
         crc32_finalize(c)
     }
 
@@ -657,6 +695,9 @@ impl DiskCrashRecord {
         buf[68..72].copy_from_slice(&self.crc32.to_le_bytes());
         buf[72..104].copy_from_slice(&self.daemon_name);
         buf[104..616].copy_from_slice(&self.msg);
+        if self.version == CRASH_STORE_VERSION {
+            buf[616..616 + BUILD_BYTES].copy_from_slice(&self.build.0);
+        }
         buf
     }
 
@@ -664,7 +705,7 @@ impl DiskCrashRecord {
         let magic = u64::from_le_bytes(buf[0..8].try_into().ok()?);
         let version = u32::from_le_bytes(buf[8..12].try_into().ok()?);
         let kind = u32::from_le_bytes(buf[12..16].try_into().ok()?);
-        if magic != DISK_CRASH_MAGIC || version != CRASH_STORE_VERSION || kind == 0 {
+        if magic != DISK_CRASH_MAGIC || !matches!(version, LEGACY_VERSION | CRASH_STORE_VERSION) || kind == 0 {
             return None;
         }
         let msg_len = u32::from_le_bytes(buf[64..68].try_into().ok()?);
@@ -691,6 +732,11 @@ impl DiskCrashRecord {
             crc32: u32::from_le_bytes(buf[68..72].try_into().ok()?),
             daemon_name,
             msg,
+            build: if version == CRASH_STORE_VERSION {
+                BootBuild(buf[616..616 + BUILD_BYTES].try_into().ok()?)
+            } else {
+                BootBuild::UNKNOWN
+            },
         };
         if rec.crc32 == rec.compute_crc32() {
             Some(rec)
@@ -748,6 +794,7 @@ mod tests {
         let store = saved_boot(CrashKind::KernelPanic, b"panic details", false);
         let text = store.previous_boot().unwrap().to_string();
         assert!(text.starts_with("[previous] reason=kernel_panic uptime_ms=9876 source=ram"));
+        assert!(text.contains(&format!("version={} git={}", crate::build_info::VERSION, crate::build_info::GIT_REV)));
         assert!(text.contains("uptime_ns=9876543210"));
         assert!(text.contains("online_cpus=7/8"));
         assert!(text.contains("usable_bytes=4096 free_bytes=0"));
@@ -757,6 +804,63 @@ mod tests {
         assert_eq!(auto.previous_boot().unwrap().reason, "auto_reboot");
         let saved = saved_boot(CrashKind::BootLog, b"userspace reboot --save-log", false);
         assert_eq!(saved.previous_boot().unwrap().reason, "reboot_save_log");
+    }
+
+    #[test]
+    fn legacy_ram_retains_the_full_console_tail_and_counter_offsets() {
+        let mut store = saved_boot(CrashKind::KernelPanic, b"", false);
+        // Fixed checksums for the v1 wire layout, including the old CS01 extension.
+        store.record = CrashRecord {
+            magic: CRASH_STORE_MAGIC,
+            version: 1,
+            kind: 1,
+            seq: 17,
+            uptime_ns: 123_000_000,
+            log_tail_len: 14336,
+            log_tail: [b'z'; 14336],
+            crc32: 0x0293_da62,
+            ..CrashRecord::zeroed()
+        };
+        store.counters = CrashCounters { cpus: 4, online: 3, ..CrashCounters::default() };
+        store.crc32 = 0x8473_0199;
+        let prev = store.previous_boot().unwrap();
+        assert_eq!(prev.counters.unwrap().online, 3);
+        assert!(prev.to_string().contains("version=unknown git=unknown"));
+        assert_eq!(store.record.log_tail_str().len(), 14336);
+    }
+
+    #[test]
+    fn legacy_disk_crash_ignores_bytes_outside_its_crc() {
+        // v1 fixture from the live installer test, including its independent CRC.
+        let mut raw = [0u8; DISK_CRASH_BYTES];
+        raw[..8].copy_from_slice(&DISK_CRASH_MAGIC.to_le_bytes());
+        raw[8] = 1;
+        raw[12] = 4;
+        raw[16] = 17;
+        raw[64] = 15;
+        raw[68..72].copy_from_slice(&0x5eb2_2b37u32.to_le_bytes());
+        raw[104..119].copy_from_slice(b"selected-volume");
+        raw[616..648].copy_from_slice(&BootBuild::default().0);
+        let rec = DiskCrashRecord::decode(&raw).unwrap().to_crash();
+        assert!(rec.is_valid());
+        assert_eq!(rec.msg_str(), "selected-volume");
+        assert_eq!(rec.build(), BootBuild::UNKNOWN);
+    }
+
+    #[test]
+    fn crash_build_survives_recovery_and_is_covered_by_both_checksums() {
+        let mut rec = CrashRecord::zeroed();
+        rec.kind = CrashKind::KernelPanic as u32;
+        rec.finalize_with_build(BootBuild::new("2.1.3", "abcd1234"));
+        let mut disk = DiskCrashRecord::from_crash(&rec).encode();
+        let restored = DiskCrashRecord::decode(&disk).unwrap().to_crash();
+        let mut report = [0; 512];
+        let n = restored.format_report(&mut report);
+        assert!(core::str::from_utf8(&report[..n]).unwrap().contains("version=2.1.3 git=abcd1234"));
+        rec.log_tail[CRASH_LOG_TAIL_CAP] ^= 1;
+        assert!(!rec.is_valid());
+        disk[616] ^= 1;
+        assert!(DiskCrashRecord::decode(&disk).is_none());
     }
 
     #[test]
@@ -814,7 +918,7 @@ mod tests {
         rec.set_daemon_name(&[b'd'; CRASH_DAEMON_NAME_CAP]);
         rec.set_msg(&[b'm'; CRASH_MSG_CAP]);
         rec.set_log_tail(&[b'x'; CRASH_LOG_TAIL_CAP]);
-        rec.log_tail[CRASH_LOG_TAIL_CAP - 4..].copy_from_slice(b"last");
+        rec.log_tail_buffer()[CRASH_LOG_TAIL_CAP - 4..].copy_from_slice(b"last");
         rec.finalize();
 
         let mut buf = [0; CRASH_STORE_BYTES];

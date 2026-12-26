@@ -556,6 +556,8 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
     // SAFETY: `rec_ptr` owns `CRASH_STORE_PAGES` 4 KiB pages exclusively here.
     let rec = unsafe { &mut *(rec_ptr.as_ptr() as *mut CrashRecord) };
     rec.clear_in_place();
+    // These diagnostics describe missing RAM from an unidentified boot.
+    // Do not attribute that event to the loader performing recovery.
     if let Some((port, ctl)) = oc_wdt_fired {
         rec.kind = CrashKind::WatchdogReset as u32;
         rec.exit_code = -1;
@@ -563,7 +565,7 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
         let mut msg = [0u8; 160];
         let n = format_oc_wdt_msg(&mut msg, port, ctl, prev_pa, raw_magic);
         rec.set_msg(&msg[..n]);
-        rec.finalize();
+        rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
         write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
         write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
     } else {
@@ -573,7 +575,7 @@ fn write_diagnostic_boot_log(prev_pa: u64, raw_magic: u64, raw_kind: u32, oc_wdt
         let mut msg = [0u8; 160];
         let n = format_missing_rec_msg(&mut msg, prev_pa, raw_magic, raw_kind);
         rec.set_msg(&msg[..n]);
-        rec.finalize();
+        rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
         write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
     }
     // SAFETY: `rec_ptr` was allocated above with `CRASH_STORE_PAGES` and is no longer referenced.
@@ -774,11 +776,12 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
                 let rec = unsafe { &*(prev_pa as *const CrashRecord) };
                 if rec.is_valid_unconsumed() {
                     log::warn!(
-                        "Recovered durable crash from previous boot: seq={} kind={} daemon={} exit={}",
+                        "Recovered durable crash from previous boot: seq={} kind={} daemon={} exit={} {}",
                         rec.seq,
                         CrashKind::from_u32(rec.kind).as_str(),
                         rec.daemon_name_str(),
-                        rec.exit_code
+                        rec.exit_code,
+                        rec.build()
                     );
                     if let Ok(copy_ptr) = boot::allocate_pages(
                         AllocateType::AnyPages,

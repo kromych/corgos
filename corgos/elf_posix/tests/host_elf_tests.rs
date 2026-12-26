@@ -185,6 +185,9 @@ fn test_linux_syscall_decoding_and_abi_serializers() {
 
     let uts = build_linux_utsname(LinuxArch::X86_64);
     assert_eq!(&uts.sysname[..5], b"Linux");
+    let build = corgos_abi::build_info::BUILD.as_bytes();
+    assert_eq!(&uts.version[..build.len()], build);
+    assert_eq!(uts.version[build.len()], 0);
     assert_eq!(&uts.machine[..6], b"x86_64");
 
     let st = PosixStat {
