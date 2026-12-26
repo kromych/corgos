@@ -7,7 +7,7 @@ SYNOPSIS
     feeds [-n N] hn | reddit SUB | https://HOST/PATH | FILE | --opml FILE | --token FILE x USER_ID
 
 DESCRIPTION
-    Reads RSS or Atom, Hacker News, a subreddit or an X user timeline. A local file may contain RSS, Atom or X JSON. HTTPS requires a valid clock and trusted certificate.
+    Reads RSS or Atom, Hacker News, a subreddit or an X user timeline. A local file may contain RSS, Atom or X JSON. Limit 512 KiB per document. HTTPS requires a valid clock and trusted certificate.
 
 OPTIONS
     -n N
@@ -15,7 +15,7 @@ OPTIONS
     --opml FILE
         List subscriptions without fetching them
     --token FILE x USER_ID
-        Read an X API bearer token from an owned file with mode 0400 or 0600. Use the numeric user ID
+        Use the numeric X user ID and a single-link regular token file you own (0400 or 0600, 1..4096 bytes) on root ext or in /tmp
 
 SEE ALSO
     irc(1), matrix(1)

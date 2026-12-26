@@ -7,17 +7,17 @@ SYNOPSIS
     matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | matrix --file FILE
 
 DESCRIPTION
-    Uses the homeserver's HTTPS API. Supply an access token in an owned, private file (0400 or 0600). Quote room IDs. This client has no end-to-end encryption. Encrypted messages appear as placeholders and sending to encrypted rooms is disabled.
+    Uses the homeserver's HTTPS API. Read up to 512 KiB. Use a single-link regular token file you own (0400 or 0600, 1..4096 bytes) on the root ext filesystem or in /tmp. Quote room IDs. This client has no end-to-end encryption. Encrypted messages appear as placeholders and sending to encrypted rooms is disabled.
 
 OPTIONS
     rooms
-        List joined room IDs
+        List up to 256 joined room IDs
     read ROOM_ID
-        Print recent messages
+        Inspect the latest 20 events
     send ROOM_ID
         Read one line of text and send it to a plaintext room
     --file FILE
-        Display a saved messages response offline
+        Read a saved joined_rooms or messages response offline
 
 SEE ALSO
     irc(1), feeds(1)

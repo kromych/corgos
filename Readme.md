@@ -2,6 +2,11 @@
 
 CorgOS is an upper-half Rust microkernel operating system with POSIX userspace and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
 
+![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
+
+<details>
+<summary>Hardware, console and game screenshots</summary>
+
 ![CorgOS 2D Desktop with Bark Music Player on Dell XPS 13 9370](docs/screenshots/desktop.png)
 
 ![CorgOS btop System Monitor showing eight logical CPUs on a Dell XPS 13 9370](docs/screenshots/btop.png)
@@ -13,6 +18,38 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
 ![CorgOS Lode Runner and Tetris Terminal Games](docs/screenshots/games.png)
 
 ![CorgOS aynid gameplay on Intel UHD 620](docs/screenshots/doom.png)
+
+</details>
+
+## Table of Contents
+
+- **[User Manual](#user-manual)**
+  - [Booting Live Media](#booting-live-media)
+  - [Installing to Disk](#installing-to-disk)
+  - [Consoles, Shortcuts, and Shell](#consoles-shortcuts-and-shell)
+  - [Terminal Sessions](#terminal-sessions)
+  - [Desktop, Audio, and Games](#desktop-audio-and-games)
+  - [System Administration, Time, and Networking](#system-administration-time-and-networking)
+  - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
+  - [Included Commands](#included-commands)
+  - [Users, Limits, PKI, and Jails](#users-limits-pki-and-jails)
+  - [System Diagnostics and Recovery](#system-diagnostics-and-recovery)
+  - [Filesystems](#filesystems)
+- **[Developer Manual](#developer-manual)**
+  - [Build Host Setup](#build-host-setup)
+  - [Workspace Layout](#workspace-layout)
+  - [Building, Running, and Media Generation](#building-running-and-media-generation)
+  - [Verification Gates and Coding Standards](#verification-gates-and-coding-standards)
+  - [Bare-Metal Verification](#bare-metal-verification)
+  - [Debugging and Profiling](#debugging-and-profiling)
+- **[Technical Reference](#technical-reference)**
+  - [Kernel Architecture](#kernel-architecture)
+  - [Virtual Address Space Layout](#virtual-address-space-layout)
+  - [Capability Model and System Calls](#capability-model-and-system-calls)
+  - [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model)
+  - [Boot Configuration](#boot-configuration)
+  - [Virtual Filesystem Interfaces](#virtual-filesystem-interfaces)
+  - [Origin Notes](#origin-notes)
 
 ## User Manual
 
@@ -91,13 +128,38 @@ The interactive UTF-8 shell `/bin/sh` supports Tab autocompletion, command pipel
 man ls
 man -k install
 man --list
+```
 
 Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
+
+### Terminal Sessions
+
+Run `tmux new -s work` on the console or over SSH. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
+
+To start a separate session in the background, use `-d`. After attaching, detach again before the final command.
+
+```sh
+tmux new -d -s build
+tmux ls
+tmux attach -t build
+tmux kill-session -t build
 ```
+
+Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
 
 ### Desktop, Audio, and Games
 
-Run `desktop` on a framebuffer console to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+As host root, run `desktop` on a framebuffer console to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. As host root, capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+
+Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop follows the UTC clock in the top bar. In the shell, `cal` uses local time. Run `cal 2 2024` for one month or `cal 2026` for a year.
+
+Open a PNG or JPEG in File Explorer or run `desktop --calendar --view /path/to/picture.png`. The terminal viewer works as an ordinary user and uses 256 colors and half-block characters. Use `view --sixel FILE` over SSH if the receiving terminal supports SIXEL. Both viewers accept JPEG and non-interlaced 8-bit PNG images up to 16 MiB, 8192 pixels per side and 8,388,608 pixels total.
+
+```sh
+screenshot --vram /tmp/console.png
+view --info /tmp/console.png
+view /tmp/console.png
+```
 
 Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards. Run `screensaver` for the Matrix rain and Cardigan Corgi animation or configure automatic idle activation in the shell with `screensaver -t 180`.
 
@@ -121,19 +183,49 @@ geoip --set-tz
 
 Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
 
+### Feeds, Chat, and Mail
+
+Use `feeds` for headlines, `irc` for a live chat session and `matrix` to read or send messages in a room. The clients verify the server certificate and hostname. Check the clock with `date` before connecting. Outbound TCP handshakes time out after 15 seconds. DNS resolution and subsequent transfers have separate waits. After the last descriptor closes, TCP allows up to 30 seconds for the peer to acknowledge remaining data before freeing the buffers. Open connections have no such idle timeout.
+
+```sh
+feeds -n 10 hn
+feeds reddit rust
+feeds https://example.org/news.xml
+feeds --opml subscriptions.opml
+feeds --token /home/alice/x.token x 123456
+irc irc.example.org alice '#corgos'
+matrix chat.example.org --token /home/alice/matrix.token rooms
+matrix chat.example.org --token /home/alice/matrix.token read '!room:example.org'
+```
+
+`feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. `vfsd` checks ownership, links, mode and size on the file it reads. The clients take the file path on the command line and refuse redirects.
+
+IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. It has no end-to-end encryption support. Encrypted events appear as placeholders.
+
+`mail` prompts for the password on a terminal. It uses IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465, both over implicit TLS. Use printable ASCII credentials. Append `:PORT` to override either port. Use `list` to find the IMAP UID, then `read` to display the plain text without marking the message as seen. The complete raw message, including MIME encoding and headers, must fit in 256 KiB. `send` submits a UTF-8 text file up to 256 KiB to one recipient. HTML, attachments, STARTTLS and OAuth are unsupported.
+
+```sh
+mail list imap.example.org alice
+mail read imap.example.org alice 42
+mail send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
+```
+
+![CorgOS console showing a detached session, leap day, feeds and Matrix messages from offline test files](docs/screenshots/terminal.png)
+
 ### Included Commands
 
 | Category | Commands |
 | :--- | :--- |
-| Shell and documentation | `sh`, `nano`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
+| Shell and documentation | `sh`, `nano`, `tmux`, `tmuxd`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
 | Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
 | Hardware and firmware | `lspci`, `lsusb`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
-| Time and location | `date`, `ntpdate`, `geoip` |
-| Graphics, audio, and games | `desktop`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
+| Feeds, chat, and mail | `feeds`, `irc`, `matrix`, `mail` |
+| Time and location | `cal`, `date`, `ntpdate`, `geoip` |
+| Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit` |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
@@ -157,22 +249,22 @@ Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
 
 Use these commands as host root on a running system.
 
-```sh
-dmesg | grep previous     # Previous build, reboot reason, uptime and last counters
-dmesg --logins            # Successful and failed logins since boot
-dmesg --exec              # Successful program starts with effective UID 0
-e2fsck                    # Review the startup filesystem and permission checks
-free -v                   # Memory use by allocation class
-cat /proc/stacks          # Snapshot each processor now
-perf stacks 3             # Sample over three seconds
-iostat                    # Block I/O counters
-```
+| Command | Report |
+| :--- | :--- |
+| `dmesg \| grep previous` | Previous build, reboot reason, uptime and last counters |
+| `dmesg --logins` | Successful and failed logins since boot |
+| `dmesg --exec` | Successful program starts with effective UID 0 |
+| `e2fsck` | Review the startup filesystem and permission checks |
+| `free -v` | Memory use by allocation class |
+| `cat /proc/stacks` | Snapshot each processor now |
+| `perf stacks 3` | Sample over three seconds |
+| `iostat` | Block I/O counters |
 
 `/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
-Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
+Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
 `dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too. Both histories are private to host root and volatile.
 
@@ -184,12 +276,12 @@ Use `mount <source> <mountpoint>` to mount a filesystem. The ext driver requires
 
 On every boot, including after a panic or an unclean shutdown, `vfsd` checks the root before account setup and before it starts serving requests. The read-only check covers classic 4 KiB ext2 allocation maps, inode and block references, directory entries, reachability, link counts, and the owners and permissions of system paths. It checks the directory entries themselves without following symlinks. The check also runs when `vfsd` restarts.
 
-```sh
-e2fsck                    # Show the latest startup report
-cat /proc/e2fsck          # Same report after the dmesg ring wraps
-e2fsck -n /tmp/data.img   # Check an offline ext2 image
-e2fsck --root /tmp/os.img # Include the CorgOS root permission checks
-```
+| Command | Report |
+| :--- | :--- |
+| `e2fsck` | Show the latest startup report |
+| `cat /proc/e2fsck` | Same report after the dmesg ring wraps |
+| `e2fsck -n /tmp/data.img` | Check an offline ext2 image |
+| `e2fsck --root /tmp/os.img` | Include the CorgOS root permission checks |
 
 The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result. The startup budget is 16,384 metadata reads and three seconds, checked between batches of reads. A blocked device request can exceed that time.
 
@@ -261,7 +353,7 @@ python3 tools/build_live_media.py -a x86_64 --x86-v2
 python3 tools/build_live_media.py -a aarch64
 ```
 
-Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an existing release build, an ephemeral client key and a loopback-only guest. It pins the host key from the guest console and checks login records for a PTY and a remote command. With a missing GUID it checks that the whole disk stays unchanged.
+Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login records for a PTY and a remote command.
 
 ```sh
 python3 tools/test_live_install.py
@@ -270,7 +362,11 @@ python3 tools/usb_hotplug_stress.py
 python3 tools/test_console.py -a x86_64
 python3 tools/test_console.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a aarch64 --accel
+python3 tools/test_ssh_login.py -a x86_64
+python3 tools/test_userland.py
 ```
+
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key, disconnects a client and reattaches to its running shell. The desktop test runs with the network disabled. It captures the console and compositor, checks the viewer output and reopens the saved desktop PNG. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 
@@ -287,7 +383,7 @@ The push gate adds dual-architecture QEMU verification and GDB/LLDB stub validat
 
 The bounded protocol models in `formal/` check invariants and deadlocks. Progress checks verify that every reachable model state has a path to completion, even when unrelated work could continue indefinitely. This establishes possible progress within the model. Time bounds and starvation under arbitrary schedules remain outside the guarantee. Hosted tests also exercise the kernel's capability table, object lifetimes, and IPC directly.
 
-Replay the hosted IPC, TCP, DNS and storage fault tests with a fixed seed. They exercise delayed cancellation, dropped, reordered and duplicate packets, canceled DNS lookups, failed metadata reads, partial writes and failed flushes. The crash archive model also checks rotation and retries after a lost reply.
+Replay the hosted IPC, TCP, DNS and storage fault tests with a fixed seed. They exercise delayed cancellation, dropped, reordered and duplicate packets, canceled DNS lookups, failed metadata reads, partial writes and failed flushes. The crash archive model checks rotation and retries after a lost reply. The terminal session model checks ownership, descriptor accounting, disconnects during handoff and recovery after temporary pipe exhaustion. The fork model follows one inherited descriptor through parent and child startup in either order, failed delivery and parent exit. It assumes that a surviving sender can deliver its bind, abort or exit request.
 
 ```sh
 CORGOS_CHAOS_SEED=167 cargo test --locked --release --offline -p corgos_formal -p corgos_net -p corgos_fs chaos_

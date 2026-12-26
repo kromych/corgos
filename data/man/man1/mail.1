@@ -7,7 +7,7 @@ SYNOPSIS
     mail list HOST[:PORT] USER [COUNT] | mail read HOST[:PORT] USER UID | mail send HOST[:PORT] USER FROM TO SUBJECT FILE
 
 DESCRIPTION
-    Prompts for the password on a terminal. Requires a valid clock and trusted certificate. Uses implicit TLS for IMAP (993) and SMTP (465).
+    Prompts for the password on a terminal. Requires a valid clock and trusted certificate. Uses IMAP LOGIN (993) and SMTP AUTH PLAIN (465) over implicit TLS with printable ASCII credentials. Raw IMAP messages including headers are limited to 256 KiB.
 
 OPTIONS
     list
