@@ -98,6 +98,20 @@ pub const fn decode_gcap(gcap: u16) -> (usize, usize, usize, bool) {
     (iss, oss, bss, ok64)
 }
 
+/// Validate the descriptor layout before taking over firmware DMA. INTCTL
+/// has 30 stream bits. NSDO = 3 is reserved and we need a dedicated output.
+pub fn playback_streams(gcap: u16) -> Option<(usize, usize, usize)> {
+    let (iss, oss, bss, _) = decode_gcap(gcap);
+    let total = iss + oss + bss;
+    (oss != 0 && total <= 30 && gcap & 6 != 6).then_some((iss, oss, total))
+}
+
+/// Do not touch an inaccessible controller, reserved bits, or a pending flush.
+/// In particular an all-ones read must never make reset release look successful.
+pub fn controller_active(gctl: u32) -> Option<bool> {
+    (gctl & !(GCTL_CRST | GCTL_UNSOL) == 0).then_some(gctl & GCTL_CRST != 0)
+}
+
 /// Limit the whole codec walk, including route setup. A per-command timeout
 /// alone can be multiplied by every function group, widget and connection.
 pub struct HdaProbeBudget {
@@ -451,6 +465,21 @@ pub fn decode_conn_list_short(raw: u32, remaining: usize, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_firmware_handoff_before_reset() {
+        assert_eq!(playback_streams(0x4401), Some((4, 4, 8)));
+        assert_eq!(playback_streams(0x4471), Some((4, 4, 22)));
+        assert_eq!(playback_streams(0xff01), Some((15, 15, 30)));
+        for invalid in [0, 0x0401, 0x4407, 0xff09, u16::MAX] {
+            assert_eq!(playback_streams(invalid), None);
+        }
+        assert_eq!(controller_active(0), Some(false));
+        assert_eq!(controller_active(GCTL_CRST | GCTL_UNSOL), Some(true));
+        for invalid in [3, 1 << 31, u32::MAX] {
+            assert_eq!(controller_active(invalid), None);
+        }
+    }
 
     #[test]
     fn probe_budget_caps_elapsed_time_and_command_count() {

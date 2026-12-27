@@ -155,53 +155,48 @@ impl HdaHw {
         };
 
         let gcap = hw.r16(HDA_REG_GCAP);
-        if gcap == u16::MAX {
-            uprintln!("[audiod] HDA registers unavailable");
+        let Some((iss, oss, streams)) = playback_streams(gcap) else {
+            uprintln!("[audiod] HDA GCAP={gcap:#06x} has no usable output layout");
             return None;
-        }
-        let (iss, oss, _bss, _ok64) = decode_gcap(gcap);
-        if oss == 0 {
-            uprintln!("[audiod] HDA GCAP={gcap:#06x} reports 0 output streams");
+        };
+        let Some(active) = controller_active(hw.r32(HDA_REG_GCTL)) else {
+            uprintln!("[audiod] HDA controller unavailable or flushing");
             return None;
-        }
+        };
         hw.iss = iss;
         hw.oss = oss;
         hw.out_sd_idx = iss;
 
-        // 1. Controller global reset (`GCTL.CRST`: 0 -> 1).
-        hw.w32(HDA_REG_INTCTL, 0);
-        hw.w32(HDA_REG_GCTL, 0);
-        for _ in 0..50 {
-            if (hw.r32(HDA_REG_GCTL) & GCTL_CRST) == 0 {
-                break;
+        // Intel HDA §3.3.7 requires every DMA engine stopped before asserting reset.
+        if active {
+            if !hw.stop_firmware_dma(streams) {
+                uprintln!("[audiod] HDA DMA still active, skipping reset");
+                return None;
             }
-            sys::thread_sleep_ns(1_000_000);
+            // STATESTS survives link reset. Clear old reports before assertion
+            // because some controllers (including QEMU) report codecs during reset.
+            hw.w16(HDA_REG_STATESTS, 0x7fff);
+            hw.w32(HDA_REG_GCTL, 0);
+            if !hw.wait_for_controller(false, 50) {
+                uprintln!("[audiod] HDA controller failed to enter reset");
+                return None;
+            }
         }
-        if hw.r32(HDA_REG_GCTL) & GCTL_CRST != 0 {
-            uprintln!("[audiod] HDA controller failed to enter reset");
-            return None;
-        }
+        // Allow a full millisecond for RESET# before releasing it (§5.5.1).
+        sys::thread_sleep_ns(1_000_000);
         hw.w32(HDA_REG_GCTL, GCTL_CRST);
-        let mut up = false;
-        for _ in 0..100 {
-            if (hw.r32(HDA_REG_GCTL) & GCTL_CRST) != 0 {
-                up = true;
-                break;
-            }
-            sys::thread_sleep_ns(1_000_000);
-        }
-        if !up {
+        if !hw.wait_for_controller(true, 100) {
             uprintln!("[audiod] HDA controller failed to exit reset");
             return None;
         }
         // Wait for codecs on the HDA link to finish frame sync and report in STATESTS.
         sys::thread_sleep_ns(5_000_000);
         let statests = hw.r16(HDA_REG_STATESTS);
-        hw.w16(HDA_REG_STATESTS, statests);
-        if (statests & 0x7FFF) == 0 {
-            uprintln!("[audiod] HDA controller online (GCAP={gcap:#06x}) but STATESTS=0 (no codecs)");
+        if statests == u16::MAX || statests & 0x7fff == 0 {
+            uprintln!("[audiod] HDA GCAP={gcap:#06x} STATESTS={statests:#06x} (no codecs)");
             return None;
         }
+        hw.w16(HDA_REG_STATESTS, statests & 0x7fff);
 
         // 2. Allocate 1 DMA page for CORB (offset 0) + RIRB (offset 2048).
         let cr = DmaBuffer::allocate(1)?;
@@ -273,6 +268,43 @@ impl HdaHw {
 
         self.start_output_stream(bdl.phys);
         Some(())
+    }
+
+    fn wait_for_controller(&self, active: bool, attempts: usize) -> bool {
+        for _ in 0..attempts {
+            match controller_active(self.r32(HDA_REG_GCTL)) {
+                Some(state) if state == active => return true,
+                Some(_) => sys::thread_sleep_ns(1_000_000),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn stop_firmware_dma(&self, streams: usize) -> bool {
+        self.w32(HDA_REG_INTCTL, 0);
+        // Touch only the low control byte. The adjacent status byte is W1C.
+        for i in 0..streams {
+            let ctl = hda_sd_base(i) + HDA_SD_CTL;
+            let value = self.r8(ctl);
+            if value == u8::MAX {
+                return false;
+            }
+            if value & SD_CTL_RUN as u8 != 0 {
+                self.w8(ctl, value & !(SD_CTL_RUN as u8));
+            }
+        }
+        if !self.stop_rings() {
+            return false;
+        }
+        // One shared wait bound even for controllers with 30 streams.
+        for _ in 0..20 {
+            if (0..streams).all(|i| self.r8(hda_sd_base(i) + HDA_SD_CTL) & SD_CTL_RUN as u8 == 0) {
+                return true;
+            }
+            sys::thread_sleep_ns(200_000);
+        }
+        false
     }
 
     fn stop_rings(&self) -> bool {
