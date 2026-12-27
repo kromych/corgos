@@ -5,7 +5,7 @@ NAME
 
 SYNOPSIS
     stresstest [--disk16] [--https16] [--exhaust] [--combo] [--jail]
-    stresstest --https8 https://IPv4:PORT [KiB] --nic NAME [--nic NAME ...]
+    stresstest --https8 https://IPv4:PORT [KiB] --nic NAME[=KiB] [--nic NAME[=KiB] ...]
 
 DESCRIPTION
     Runs concurrent scheduling, IPC, filesystem I/O and network workloads to check stability under load. Requires host root access to performance counters.
@@ -17,8 +17,8 @@ OPTIONS
         Run 16-way concurrent HTTPS transfer stress
     --https8
         Run eight downloads and eight uploads simultaneously per selected interface. Specify 1 to 262144 KiB per worker (default 2048). Use a trusted TLS 1.3 peer reachable by IPv4 from every selected interface. GET /dl/INDEX?bytes=N must return N bytes. POST /ul/INDEX accepts N bytes and returns OK N. Both require HTTP 200 for indices 0 through 7. Any failed worker, timeout after 180 seconds or insufficient interface counters fails the entire run.
-    --nic NAME
-        Repeat for each interface listed by ip addr or use --nic all for every active non-loopback IPv4 interface. Report payload Mbps separately by interface and direction, including TLS setup.
+    --nic NAME[=KiB]
+        Repeat for each interface listed by ip addr or use --nic all for every active non-loopback IPv4 interface. Override the transfer size for a faster link with --nic NAME=KiB to keep both adapters busy. Report payload Mbps separately by interface and direction, including TLS setup.
     --exhaust
         Run thread/process exhaustion and OOM resilience checks
     --combo
