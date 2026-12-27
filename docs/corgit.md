@@ -134,6 +134,18 @@ A host build of Corgit at `3826dde` cloned a single-branch native Git pack of Co
 
 A separate host clone over HTTPS saw 32 advertised refs and checked out the public CorgOS repository in 145 seconds at `6ab1f87`. Native Git checked HEAD, status and object integrity. On both the XPS 9370 and the ThinkPad X1, the ordinary `corgi` account obtained the same HEAD over HTTPS using the system trust store.
 
+### Two parallel Linux checkouts
+
+Point the test at a local Git repository containing Linux's first upstream commit, `1da177e4` (v2.6.12-rc2). This revision has 17,291 files and no parent commits. Current Linux exceeds Corgit's object, pack and checkout limits.
+
+```sh
+python3 tools/test_corgit.py -a aarch64 --accel --linux-pair ../linux
+```
+
+The loopback peer serves that one commit. Two `corgi` processes run in the same guest with 3 GiB of RAM and a disposable 3 GiB ext2 disk. The test checks that both jobs overlap, samples memory and disk use and verifies both tips, indexes and three file hashes per checkout. Times include checkout and are sampled about once a second.
+
+In an ARM64 QEMU run with hardware acceleration, both packed clones finished in 244 seconds and used 573 MiB and 36,760 inodes together. Each clone kept 18,195 objects in one Git pack with a v2 index.
+
 ## Storage and limits
 
 Use a private repository with stable paths. On CorgOS, use ext2 for persistent work or `/tmp` for experiments that may disappear on reboot. The directory listing format can truncate names at 63 bytes. Corgit refuses ambiguous names and limits each component to 62 bytes, including the `.lock` suffix when it needs one. This limit applies to the CorgOS adapter.
@@ -148,4 +160,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-On the full guest checkout, most time went into writing loose objects, checking the object graph and creating files. Measure peak memory during import and the cost of flushing each object. For larger repositories, add incremental fetch negotiation and a streaming pack index before increasing transfer limits.
+For larger repositories, stream incoming packs to disk, build the index with bounded memory and negotiate incremental fetches. Measure the cost of flushing each file during checkout before increasing transfer limits.
