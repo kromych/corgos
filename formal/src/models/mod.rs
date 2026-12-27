@@ -22,3 +22,4 @@ pub mod tmux;
 pub mod topo_deps;
 
 pub mod crash_archive;
+pub mod ref_publication;

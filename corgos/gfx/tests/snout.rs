@@ -2,13 +2,28 @@
 //! The real UVC request API is replaced here, never in the application.
 extern crate alloc;
 
+#[cfg(unix)]
+#[path = "../../user/apps/src/bin/snout/lan.rs"]
+mod lan;
+#[cfg(unix)]
+#[path = "snout/lan_test.rs"]
+mod lan_test;
+#[cfg(unix)]
+#[path = "../../user/apps/src/bin/snout/peer.rs"]
+mod peer;
 #[path = "../../user/apps/src/bin/snout/photo.rs"]
 mod photo;
 #[path = "../../user/apps/src/bin/snout/preview.rs"]
 mod preview;
+#[path = "../../user/apps/src/bin/snout/screen.rs"]
+mod screen;
+#[cfg(unix)]
+use photo::PrivateBytes;
 
 use corgos_abi::posix::{PollFd, EOPNOTSUPP, EPERM, POLLHUP, POLLIN};
 use corgos_gfx::picture::Picture;
+#[cfg(unix)]
+use lan_test::check_destination;
 use photo::{Format, Photo};
 use preview::Exit;
 use std::cell::RefCell;
@@ -35,6 +50,9 @@ thread_local! {
 }
 
 mod sys {
+    #[cfg(unix)]
+    pub use super::lan_test::random_bytes;
+
     pub fn sysinfo() -> Result<corgos_abi::syscall::SysInfo, ()> {
         Ok(corgos_abi::syscall::SysInfo {
             fb_width: 2560,
@@ -44,17 +62,27 @@ mod sys {
     }
 
     pub fn clock_ns() -> u64 {
+        #[cfg(unix)]
+        if let Some(now) = super::lan_test::clock() {
+            return now;
+        }
         super::MOCK.with_borrow(|c| c.ms * 1_000_000)
     }
 }
 
 mod posix {
+    #[cfg(unix)]
+    pub use super::lan_test::posix::*;
     use super::*;
 
-    pub fn camera_capture(bus: u8, slot: u8, _: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    pub fn camera_capture(bus: u8, slot: u8, _out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
         assert_eq!((bus, slot), CAMERA);
         MOCK.with_borrow_mut(|c| {
             c.jpeg_requests += 1;
+            #[cfg(unix)]
+            if lan_test::active() {
+                return lan_test::camera(c, _out);
+            }
             Err(if c.revoke { -EPERM } else { -EOPNOTSUPP })
         })
     }
@@ -93,8 +121,16 @@ mod posix {
     }
 
     pub fn poll_timeout(fds: &mut [PollFd], delay: i32) -> i32 {
+        #[cfg(unix)]
+        if fds[0].fd != 0 {
+            return lan_test::poll(&mut fds[0], delay);
+        }
         assert_eq!(fds[0].fd, 0);
         assert!((0..=500).contains(&delay));
+        #[cfg(unix)]
+        if delay > 0 && lan_test::clock().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(delay as u64));
+        }
         MOCK.with_borrow_mut(|c| {
             if c.hangup {
                 fds[0].revents = POLLHUP;
@@ -112,8 +148,19 @@ mod posix {
     }
 
     pub fn read(fd: i32, keys: &mut [u8]) -> isize {
+        #[cfg(unix)]
+        if fd != 0 {
+            return lan_test::read(keys);
+        }
         assert_eq!(fd, 0);
-        keys[0] = MOCK.with_borrow_mut(|c| c.key.take().unwrap().1);
+        keys[0] = MOCK.with_borrow_mut(|c| {
+            let key = c.key.take().unwrap().1;
+            #[cfg(unix)]
+            if key == b'y' && lan_test::one_way() {
+                c.key = Some((c.ms + 1, b'q'));
+            }
+            key
+        });
         1
     }
 }
@@ -136,6 +183,10 @@ fn capture_error(e: i32) -> &'static str {
 }
 
 fn save(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    #[cfg(unix)]
+    if matches!(path, "snout.key" | "/tmp/bench.key") {
+        return lan_test::save_key(data);
+    }
     assert_eq!(path, "preview.png");
     MOCK.with_borrow_mut(|c| {
         assert_eq!(c.modes.last(), Some(&(true, true)));

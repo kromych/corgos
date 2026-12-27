@@ -200,6 +200,8 @@ Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting
 
 Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
+For a [two-way video call on a LAN](docs/snout.md#video-calls-on-a-lan), run `snout --identity snout.key` on each CorgOS console. Exchange the displayed fingerprints over a trusted channel. Start `--answer` on one console and `--call` on the other. Both people confirm locally before TLS 1.3 authenticates both devices and the cameras start. Snout targets 30 fps and shows the measured rate. Press **Q** to hang up or the call ends after one minute. For one-way snapshots use `--receive` and `--send`.
+
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
@@ -235,7 +237,7 @@ The driver reads the file at startup. After booting back into CorgOS, check `wla
 
 On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
 
-On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build an x86-64 trial with `--recovery-slot <payload-directory> --iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
+On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join WPA2-Personal networks on 2.4 and 5 GHz in a Live RAM trial. It supports HT20 and receive Block Ack. Build an x86-64 trial with `--recovery-slot <payload-directory> --iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
@@ -296,8 +298,12 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Feeds, chat, and mail | `feeds`, `irc`, `matrix`, `mail` |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
-| Packages and self-hosting | `pkgget`, `buildgit` |
+| Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
+
+[Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. It can clone, commit named files, switch branches, tag, fetch, merge, rebase linear history and push. Use an explicit `--force-with-lease=OID` when replacing a known remote tip. Conflicts stop the operation and leave the working files in place.
+
+The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice as `corgi`. It measures elapsed time, disk space, inode use and block device I/O through the final sync.
 
 ### Users, Limits, PKI, and Jails
 
@@ -457,13 +463,16 @@ python3 tools/test_console.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_https8.py -a x86_64
+python3 tools/test_https8.py -a x86_64 --usb-net
 python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
 The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
-The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The server waits for all 32 transfers and deliberately sends one wrong byte count in a second run to check failure handling.
+The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The default uses VirtIO-Net. Pass `--usb-net` to exercise two CDC-ECM adapters through `xhcid` and `netd`. The server waits for all 32 transfers and deliberately sends one wrong byte count in a later run to check failure handling.
+
+The [host TCP benchmark](docs/perf_parallel_scp.md#shared-nic-queues) runs eight uploads and eight downloads through the shared NIC ring used by Wi-Fi, USB and Realtek Ethernet. It checks every byte and reports elapsed time and peak queued frames.
 
 ### Verification Gates and Coding Standards
 
@@ -617,7 +626,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.2"
+revision = "v0.2.3"
 log_device = com1
 log_level = info
 wait_for_start = false

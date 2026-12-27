@@ -6,8 +6,8 @@ use alloc::{collections::VecDeque, string::String};
 use corgos_abi::cap::CAP_SELF_ASPACE;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
-    BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP,
-    ETIMEDOUT,
+    CameraLease, BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, CAMERA_YUY2, EAGAIN, EBUSY,
+    EINVAL, EIO, ENODEV, EOPNOTSUPP, ETIMEDOUT,
 };
 use corgos_abi::vm::VmPerms;
 use corgos_usb::descriptors::UsbSetupPacket;
@@ -61,6 +61,12 @@ pub(super) struct Job {
     queue: Option<Queue>,
     activation: Option<Activation>,
     frame: Frame,
+    live: Option<Live>,
+}
+
+struct Live {
+    lease: CameraLease,
+    latest: Frame,
 }
 
 struct Queue {
@@ -76,8 +82,11 @@ impl Queue {
         Ok(())
     }
 
-    fn start(&mut self, h: &mut XhciHost, slot: u8) -> Result<(), i32> {
-        let stride = self.stream.bytes.max(4096).next_power_of_two();
+    fn start(&mut self, h: &mut XhciHost, slot: u8, live: bool) -> Result<(), i32> {
+        // Powers of two stay inside 64 KiB DMA boundaries. Use up to
+        // 128 of 255 ring entries to tolerate scheduler jitter at 8 kHz.
+        let minimum = if live { 1024 } else { 4096 };
+        let stride = self.stream.bytes.max(minimum).next_power_of_two();
         for offset in (0..self.dma.len).step_by(stride) {
             self.post(h, slot, offset)?;
         }
@@ -87,7 +96,13 @@ impl Queue {
 
     /// At most one queue's worth of completions per pass. Reject out-of-order
     /// or stale events before touching a DMA buffer; never repost a live TRB.
-    fn receive(&mut self, h: &mut XhciHost, slot: u8, frame: &mut Frame) -> Result<bool, i32> {
+    fn receive(
+        &mut self,
+        h: &mut XhciHost,
+        slot: u8,
+        frame: &mut Frame,
+        live: &mut Option<Live>,
+    ) -> Result<bool, i32> {
         let dci = self.stream.endpoint.dci;
         let mut posted = false;
         for _ in 0..self.posted.len() {
@@ -123,7 +138,11 @@ impl Queue {
             // in this mapped DMA slice until post() below. Frame copies the data.
             let packet =
                 unsafe { core::slice::from_raw_parts((self.dma.va + offset) as *const u8, len) };
-            if frame.payload(packet)? {
+            if let Some(stream) = live {
+                // Repost even at EOF. Leaving the queue idle here would force
+                // a sensor restart and could starve the isochronous ring.
+                frame.stream_payload(packet, &mut stream.latest)?;
+            } else if frame.payload(packet)? {
                 return Ok(true);
             }
             self.post(h, slot, offset)?;
@@ -216,7 +235,7 @@ impl Job {
                         );
                     }
                 }
-                queue.start(h, self.slot)?;
+                queue.start(h, self.slot, self.live.is_some())?;
                 self.stage = Stage::Receive;
             }
             Err(e) if e == -ETIMEDOUT && allowed.is_ok() => {
@@ -302,24 +321,29 @@ impl Job {
                     });
                     Stage::Activate
                 } else {
-                    queue.start(h, self.slot)?;
+                    queue.start(h, self.slot, self.live.is_some())?;
                     Stage::Receive
                 }
             }
             Stage::Receive => {
-                return self
-                    .queue
-                    .as_mut()
-                    .ok_or(-EIO)?
-                    .receive(h, self.slot, &mut self.frame);
+                return self.queue.as_mut().ok_or(-EIO)?.receive(
+                    h,
+                    self.slot,
+                    &mut self.frame,
+                    &mut self.live,
+                );
             }
             Stage::Done(_) => return Err(-EINVAL),
         };
         Ok(false)
     }
 
-    fn deliver(self, msg: &IpcMsg, reply: &mut IpcMsg, scratch_va: u64) -> Result<(), i32> {
-        let bytes = self.frame.bytes();
+    fn deliver(&self, msg: &IpcMsg, reply: &mut IpcMsg, scratch_va: u64) -> Result<(), i32> {
+        let bytes = self
+            .live
+            .as_ref()
+            .map_or(&self.frame, |live| &live.latest)
+            .bytes();
         let pages = (BLK_PROC_MAX_BYTES / 4096) as u64;
         sys::vm_map(
             CAP_SELF_ASPACE,
@@ -395,6 +419,7 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
                     }
                 }
             }
+            job.live = None;
             job.stage = Stage::Done(outcome);
             job.deadline = job.deadline.min(sys::clock_ns()).saturating_add(RETAIN_NS);
         }
@@ -440,7 +465,7 @@ pub(super) fn request(
     let cancel = msg.words[3];
     let format = msg.words[5];
     if (selector.0 == 0) != (selector.1 == 0)
-        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_MJPEG_STREAM | CAMERA_YUY2)
         || cancel > 1
         || (cancel != 0 && token == 0)
         || msg.cap_count != 1
@@ -477,11 +502,18 @@ pub(super) fn request(
         }
         let proposal = cam.config.propose(dev.speed, format)?;
         let token = sys::random_word().max(1);
+        let live = (format == CAMERA_MJPEG_STREAM).then(|| Live {
+            lease: CameraLease::new(now),
+            latest: Frame::default(),
+        });
         hosts[i].capture = Some(Job {
             slot,
             selector,
             token,
-            deadline: now.saturating_add(CAPTURE_NS),
+            deadline: live
+                .as_ref()
+                .map_or(now.saturating_add(CAPTURE_NS), |s| s.lease.deadline()),
+            live,
             abort: false,
             proposal,
             params: proposal.probe(),
@@ -517,6 +549,21 @@ pub(super) fn request(
         result?;
         h.check_slot_port(job.slot)?;
         return job.deliver(msg, reply, scratch_va);
+    }
+    if let Some(live) = job.live.as_mut() {
+        if now >= msg.words[4] {
+            return Err(-ETIMEDOUT);
+        }
+        job.deadline = live.lease.renew(now)?;
+        if !live.latest.bytes().is_empty() {
+            let slot = job.slot;
+            h.check_slot_port(slot)?;
+            let job = h.capture.as_mut().ok_or(-ENODEV)?;
+            let result = job.deliver(msg, reply, scratch_va);
+            job.live.as_mut().ok_or(-ENODEV)?.latest.clear();
+            job.abort = result.is_err();
+            return result;
+        }
     }
     reply.words[1] = token;
     Err(-EAGAIN)

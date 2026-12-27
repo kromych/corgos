@@ -536,66 +536,9 @@ pub fn camera_capture_yuy2(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, 
     capture_frame(bus, slot, CAMERA_YUY2, out)
 }
 
-fn capture_frame(bus: u8, slot: u8, format: u64, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
-    const _: () = assert!(BLK_PROC_MAX_BYTES == SHM_BYTES);
-    out.fill(0);
-    if (bus == 0) != (slot == 0) {
-        return Err(-EINVAL);
-    }
-    if out.is_empty() {
-        return Err(-ENOSPC);
-    }
-    // A timed-out call may still be completing. Do not lend the global
-    // scratch window to a capture, or keep its mutex locked between polls.
-    let (frame, _) = sys::frame_alloc(SHM_PAGES).map_err(|_| -ENOMEM)?;
-    let mut req = posix_msg(PosixOp::CameraCapture);
-    req.words[0] = u64::from(bus);
-    req.words[1] = u64::from(slot);
-    req.caps[0] = frame;
-    req.cap_count = 1;
-    let deadline = sys::clock_ns().saturating_add(6_000_000_000);
-    req.words[4] = deadline;
-    req.words[5] = format;
-    let result = loop {
-        let left = deadline.saturating_sub(sys::clock_ns());
-        if left == 0 {
-            break Err(-ETIMEDOUT);
-        }
-        let reply = match sys::ipc_call_timeout(CAP_POSIX_ENDPOINT, &req, left) {
-            Ok(reply) => reply,
-            Err(corgos_abi::syscall::SysError::TimedOut) => break Err(-ETIMEDOUT),
-            Err(_) => break Err(-EIO),
-        };
-        let (n, w, h) = match camera_result(&reply, format) {
-            Ok(frame) => frame,
-            Err(e) if e == -EAGAIN => {
-                req.words[2] = 1;
-                sys::thread_sleep_ns(20_000_000);
-                continue;
-            }
-            Err(e) => break Err(e),
-        };
-        if n > out.len() {
-            break Err(-ENOSPC);
-        }
-        let va = heap::reserve_va_range(SHM_BYTES as u64);
-        if sys::vm_map(CAP_SELF_ASPACE, frame, va, VmPerms::READ, SHM_PAGES as u64).is_err() {
-            heap::release_va_range(va, SHM_BYTES as u64);
-            break Err(-ENOMEM);
-        }
-        // SAFETY: posixd has finished writing, and n is within our mapped frame.
-        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
-        out[..bytes.len()].copy_from_slice(bytes);
-        if sys::vm_unmap(CAP_SELF_ASPACE, va, SHM_PAGES as u64).is_err() {
-            out.fill(0);
-            break Err(-EIO);
-        }
-        heap::release_va_range(va, SHM_BYTES as u64);
-        break Ok((n, w, h));
-    };
-    let _ = sys::cap_delete(frame);
-    result
-}
+mod camera;
+pub use camera::MjpegStream;
+use camera::capture_frame;
 
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {
@@ -852,6 +795,14 @@ pub fn rmdir(path: &str) -> i32 {
 }
 
 fn two_path_op(op: PosixOp, p1: &str, p2: &str) -> i32 {
+    for path in [p1, p2] {
+        if path.is_empty() || path.as_bytes().contains(&0) {
+            return -EINVAL;
+        }
+        if path.len() > 4095 {
+            return -ENAMETOOLONG;
+        }
+    }
     with_shm(|shm| {
         let mut buf = Vec::with_capacity(p1.len() + 1 + p2.len());
         buf.extend_from_slice(p1.as_bytes());
@@ -876,6 +827,12 @@ pub fn link(oldpath: &str, newpath: &str) -> i32 {
 
 pub fn rename(oldpath: &str, newpath: &str) -> i32 {
     two_path_op(PosixOp::Rename, oldpath, newpath)
+}
+
+/// Publish a completed file within its directory. Unsupported filesystems
+/// fail before removing the old name. Use fsync separately for durability.
+pub fn rename_atomic(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::RenameAtomic, oldpath, newpath)
 }
 
 pub fn readlink(path: &str) -> Result<String, i32> {
@@ -949,10 +906,16 @@ pub fn dns_resolve(host: &str) -> Result<u32, i32> {
 }
 
 pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
+    getdents_from(path, 0)
+}
+
+/// Resume a directory listing at an entry index in a stable directory.
+pub fn getdents_from(path: &str, start: usize) -> Result<Vec<PosixDirent>, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);
         let mut req = posix_msg(PosixOp::GetDents);
         req.words[0] = n as u64;
+        req.words[1] = start as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;

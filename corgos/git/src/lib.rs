@@ -1,0 +1,142 @@
+//! Git SHA-1 repositories for CorgOS and the host command-line client.
+//! All filesystem access goes through [`Fs`]. Transport I/O belongs to the caller.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod advertise;
+mod cli;
+mod commit;
+mod history;
+mod index;
+mod management;
+mod merge_lines;
+pub mod network;
+mod object;
+mod pack;
+mod push;
+mod refs;
+mod repository;
+mod transfer;
+mod tree;
+mod worktree;
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+
+pub use cli::{run, USAGE};
+pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use push::PushPolicy;
+pub use refs::Head;
+pub use repository::Repository;
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    NotFound,
+    Exists,
+    Io,
+    Invalid(&'static str),
+    Unsupported(&'static str),
+    TooLarge,
+    ResponseTooLarge(usize),
+    IndexPending(Oid),
+    Conflict(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("file, object or reference not found"),
+            Self::Exists => f.write_str("destination or lock already exists"),
+            Self::Io => f.write_str("I/O error"),
+            Self::Invalid(what) => write!(f, "invalid {what}"),
+            Self::Unsupported(what) => write!(f, "unsupported {what}"),
+            Self::Conflict(path) => write!(f, "conflict at {path}"),
+            Self::IndexPending(id) => write!(
+                f,
+                "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
+            ),
+            Self::TooLarge => f.write_str("repository limit exceeded"),
+            Self::ResponseTooLarge(limit) => {
+                write!(f, "remote response exceeds {limit} bytes")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    File,
+    Directory,
+    Other,
+}
+
+/// Exclusive file creation inside a freshly allocated worktree.
+pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
+
+/// The caller chooses a local root it controls. Repositories must stay
+/// quiescent except for cooperating writers using Git's lockfile protocol.
+pub trait Fs {
+    /// Like lstat. Symlinks and devices must return `Some(Entry::Other)`.
+    fn kind(&self, path: &str) -> Result<Option<Entry>>;
+    /// Refuse a file exceeding `limit` instead of returning a prefix.
+    fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>>;
+    /// Immediate names only, excluding "." and "..".
+    fn list(&self, path: &str) -> Result<Vec<String>>;
+    /// Both directory and file creation are exclusive.
+    fn mkdir(&self, path: &str) -> Result<()>;
+    /// Write and flush a fresh regular file. Remove it on write failure.
+    fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()>;
+    /// Populate a new clone before publishing its index or refs. An adapter
+    /// with a mount-wide barrier can group writes on the anchor's filesystem.
+    /// Success must cover every created file, including a partial last batch.
+    fn checkout_files<T>(
+        &self,
+        _anchor: &str,
+        populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T>
+    where
+        Self: Sized,
+    {
+        populate(&mut |path, data, exec| self.create(path, data, exec))
+    }
+    /// Atomic same-directory rename. Return Unsupported if unavailable.
+    /// A copy followed by unlink would expose a partial reference.
+    fn rename(&self, from: &str, to: &str) -> Result<()>;
+    fn remove_file(&self, path: &str) -> Result<()>;
+    /// Only empty directories created by the current transaction may be removed.
+    fn remove_dir(&self, _path: &str) -> Result<()> {
+        Err(Error::Unsupported("removing directories"))
+    }
+    /// Required only for commit. Use the owner's executable bit.
+    fn executable(&self, _path: &str) -> Result<bool> {
+        Err(Error::Unsupported("file mode"))
+    }
+    fn unix_seconds(&self) -> Result<u64> {
+        Err(Error::Unsupported("wall clock"))
+    }
+}
+
+fn join(root: &str, path: &str) -> String {
+    if root == "." || path.starts_with('/') {
+        path.into()
+    } else {
+        format!("{}/{path}", root.trim_end_matches('/'))
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<&str> {
+    core::str::from_utf8(bytes).map_err(|_| Error::Invalid("UTF-8"))
+}
+
+fn require(fs: &impl Fs, path: &str, expected: Entry) -> Result<()> {
+    match fs.kind(path)? {
+        None => Err(Error::NotFound),
+        Some(actual) if actual == expected => Ok(()),
+        _ => Err(Error::Invalid("file type")),
+    }
+}

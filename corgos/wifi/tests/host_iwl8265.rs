@@ -18,7 +18,9 @@ use std::cell::{Cell, RefCell};
 #[derive(Default)]
 struct MockBus {
     time: Cell<u64>,
+    clock_reads: Cell<u64>,
     interrupts: Cell<u32>,
+    status_reads: Cell<usize>,
     pending: Cell<bool>,
     hung: Cell<bool>,
     lost_clock: bool,
@@ -32,6 +34,7 @@ struct MockBus {
     sent: RefCell<Vec<Vec<u8>>>,
     completed: Cell<Option<u16>>,
     cleared: RefCell<Vec<usize>>,
+    staged_tx: RefCell<Vec<(u8, u8, Vec<u8>)>>,
     transmitted: RefCell<Vec<Vec<u8>>>,
     rates: RefCell<Vec<(u8, u8)>>,
 }
@@ -39,7 +42,10 @@ struct MockBus {
 impl Bus for MockBus {
     fn read(&self, reg: u32) -> Result8265<u32> {
         Ok(match reg {
-            fw::CSR_INT => self.interrupts.get(),
+            fw::CSR_INT => {
+                self.status_reads.set(self.status_reads.get() + 1);
+                self.interrupts.get()
+            }
             fw::CSR_FH_INT_STATUS => 0,
             fw::CSR_HW_REV => 0x230,
             fw::CSR_RESET => {
@@ -84,6 +90,19 @@ impl Bus for MockBus {
 
     fn write(&self, reg: u32, value: u32) {
         self.writes.borrow_mut().push((reg, value));
+        if reg == fw::HBUS_TARG_WRPTR && matches!((value >> 8) as u8, live::DATA | live::MGMT) {
+            let mut staged = self.staged_tx.borrow_mut();
+            if let Some((q, index, _)) = staged.last() {
+                assert_eq!(
+                    value,
+                    (u32::from(*q) << 8) | u32::from(index.wrapping_add(1))
+                );
+                for (queue, _, frame) in staged.drain(..) {
+                    assert_eq!(queue, (value >> 8) as u8);
+                    self.transmitted.borrow_mut().push(frame);
+                }
+            }
+        }
         if reg == fw::CSR_INT {
             self.interrupts.set(self.interrupts.get() & !value);
         }
@@ -93,6 +112,7 @@ impl Bus for MockBus {
     }
 
     fn now(&self) -> u64 {
+        self.clock_reads.set(self.clock_reads.get() + 1);
         self.time.get()
     }
 
@@ -130,11 +150,27 @@ impl Ring for MockBus {
     fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64> {
         Ok(0xd_2000_0000 + live::queue_slot(q)? as u64 * 65536 + u64::from(index % 32) * 2048)
     }
-    fn submit(&self, p: live::TxPacket<'_>) -> Result8265<()> {
+    fn stage_tx(&self, p: live::TxPacket<'_>) -> Result8265<()> {
         assert_eq!(&p.header[..4], &[fw::MVM_TX_CMD, 0, p.index, p.queue]);
         assert_eq!(p.count, (p.frame.len() as u16 + 8).div_ceil(4));
         assert_eq!(p.tfd[8], 0x4d);
-        self.transmitted.borrow_mut().push(p.frame.to_vec());
+        if p.frame[0] == 0xd0 {
+            assert_eq!(p.queue, live::MGMT);
+            assert_eq!(p.tfd[3], 3);
+            assert_eq!(p.header[4..6], 33u16.to_le_bytes());
+            assert_eq!(p.header[16], 13); // baseline OFDM
+            let addr = self.tx_buffer(p.queue, p.index)?;
+            for (i, (offset, len)) in [(0, 20), (20, 64), (84, 9)].into_iter().enumerate() {
+                let at = 4 + 6 * i;
+                let lo = u32::from_le_bytes(p.tfd[at..at + 4].try_into().unwrap());
+                let hi = u16::from_le_bytes(p.tfd[at + 4..at + 6].try_into().unwrap());
+                assert_eq!(u64::from(lo) | (u64::from(hi & 15) << 32), addr + offset);
+                assert_eq!(hi >> 4, len);
+            }
+        }
+        self.staged_tx
+            .borrow_mut()
+            .push((p.queue, p.index, p.frame.to_vec()));
         self.rates.borrow_mut().push((p.header[16], p.header[54]));
         Ok(())
     }
@@ -190,6 +226,117 @@ fn live_wrap_reposts_consumed_slots_only_and_limits_batches() {
 }
 
 #[test]
+fn station_checks_status_once_per_batch_and_again_after_preemption() {
+    let bus = MockBus::default();
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    let mut frame = [0u8; 64];
+    frame[..2].copy_from_slice(&[8, 0x41]);
+    bus.status_reads.set(0);
+    let mut batch = live::Batch::begin(&bus).unwrap();
+    assert_eq!(batch.irq, 0);
+    assert_eq!(batch.drain(&mut session), Ok(0));
+    for _ in 0..live::SLOTS - 1 {
+        batch.send(session.active().unwrap(), &frame).unwrap();
+    }
+    assert_eq!(bus.status_reads.get(), 1);
+    bus.time.set(bus.time.get() + MS / 4);
+    bus.interrupts.set(fw::CSR_INT_BIT_HW_ERR);
+    assert!(batch.send(session.active().unwrap(), &frame).is_err());
+    assert!(live::Batch::begin(&bus).is_err());
+    assert!(batch.flush().is_err());
+    assert!(bus.transmitted.borrow().is_empty());
+    assert_eq!(bus.staged_tx.borrow().len(), live::SLOTS - 1);
+}
+
+#[test]
+fn station_data_publish_rechecks_after_preemption_and_never_rings_empty_or_faulted_batches() {
+    let bus = MockBus::default();
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    let mut frame = [0u8; 64];
+    frame[..2].copy_from_slice(&[8, 0x41]);
+    let mut batch = live::Batch::begin(&bus).unwrap();
+    batch.flush().unwrap();
+    let writes = bus.writes.borrow().len();
+    batch.send(session.active().unwrap(), &frame).unwrap();
+    batch.send(session.active().unwrap(), &frame).unwrap();
+    assert_eq!(bus.writes.borrow().len(), writes);
+    assert!(bus.transmitted.borrow().is_empty());
+    batch.flush().unwrap();
+    batch.flush().unwrap();
+    assert_eq!(bus.transmitted.borrow().len(), 2);
+    assert_eq!(
+        &bus.writes.borrow()[writes..],
+        &[(fw::HBUS_TARG_WRPTR, 0x402)]
+    );
+    batch.send(session.active().unwrap(), &frame).unwrap();
+    bus.time.set(MS / 4);
+    bus.interrupts.set(fw::CSR_INT_BIT_HW_ERR);
+    assert!(batch.flush().is_err());
+    assert_eq!(bus.transmitted.borrow().len(), 2);
+    assert_eq!(bus.writes.borrow().len(), writes + 1);
+}
+
+#[test]
+fn station_rx_periodic_only_rearms_on_fresh_rx() {
+    let bus = MockBus::default();
+    let periodic = fw::CSR_INT_BIT_RX_PERIODIC;
+    let fh = fw::CSR_INT_BIT_FH_RX;
+    for (irq, expected) in [
+        (0, &[][..]),
+        (fw::CSR_INT_BIT_FH_TX, &[]),
+        (periodic, &[0]),
+        (fh, &[0, 255]),
+        (fw::CSR_INT_BIT_SW_RX, &[0, 255]),
+        (fh | periodic, &[0, 255]),
+    ] {
+        bus.interrupts.set(irq);
+        let mut writes = Vec::new();
+        live::Batch::begin(&bus)
+            .unwrap()
+            .pace_rx(|v| writes.push(v));
+        assert_eq!(writes, expected);
+    }
+}
+
+#[test]
+fn station_rechecks_late_rx_and_bounds_wait_for_both_tx_queues() {
+    for q in [live::DATA, live::MGMT] {
+        let bus = MockBus {
+            replies: vec![completion(q, 0)],
+            ..Default::default()
+        };
+        let mut session = Session::default();
+        session
+            .start_live(&bus, "fixture", &calibrated_radio())
+            .unwrap();
+        let batch = live::Batch::begin(&bus).unwrap();
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(50 * MS));
+        bus.completed.set(Some(0));
+        let mut frame = [0; 64];
+        if q == live::DATA {
+            frame[..2].copy_from_slice(&[8, 0x41]);
+        }
+        session.active().unwrap().transmit(&bus, q, &frame).unwrap();
+        assert_eq!(batch.drain(&mut session), Ok(0));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(2 * MS));
+        assert_eq!(batch.wait_ns(&mut session, MS / 2), Ok(MS / 2));
+        assert_eq!(batch.wait_ns(&mut session, 0), Ok(0));
+        bus.completed.set(Some(1));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(0));
+        assert_eq!(batch.drain(&mut session), Ok(1));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(50 * MS));
+        bus.completed.set(Some(256));
+        assert!(batch.wait_ns(&mut session, 50 * MS).is_err());
+    }
+}
+
+#[test]
 fn station_tx_credit_wrap_duplicate_and_timeout() {
     let bus = MockBus {
         replies: (0..=255)
@@ -205,13 +352,23 @@ fn station_tx_credit_wrap_duplicate_and_timeout() {
     frame[..2].copy_from_slice(&[8, 0x41]);
     for batch in 1..=9 {
         let station = session.active().unwrap();
+        let mut tx = live::Batch::begin(&bus).unwrap();
+        let writes = bus.writes.borrow().len();
         for _ in 0..32 {
-            station.transmit(&bus, live::DATA, &frame).unwrap();
+            tx.send(station, &frame).unwrap();
         }
+        assert_eq!(tx.send(station, &frame), Err("station batch exhausted"));
+        tx.flush().unwrap();
+        assert_eq!(
+            &bus.writes.borrow()[writes..],
+            &[(fw::HBUS_TARG_WRPTR, 0x400 | ((u32::from(batch) * 32) & 255))]
+        );
         assert!(station.transmit(&bus, live::DATA, &frame).is_err());
         assert!(station.transmit(&bus, live::MGMT, &frame).is_err());
         bus.completed.set(Some((32 * batch) & 255));
+        bus.clock_reads.set(0);
         assert_eq!(session.pump(&bus), Ok(32));
+        assert_eq!(bus.clock_reads.get(), 1); // one expiry check, no per-reply clock calls
         let q = session.active().unwrap().queue(live::DATA).unwrap();
         assert_eq!(
             (q.pending(), q.acked, q.failed),
@@ -833,6 +990,7 @@ fn every_shutdown_path_disables_pci_even_if_device_stop_failed() {
 }
 
 mod station {
+    mod block_ack;
     use super::*;
     use command::station::{valid, Station};
     use corgos_wifi::{crypto, ieee80211 as wlan, WifiConfig};
@@ -859,6 +1017,15 @@ mod station {
         packet(fw::MVM_REPLY_RX_MPDU_CMD, 0x8000, &data)
     }
     fn scan(allowed: bool) -> MockBus {
+        scan_with_ht(allowed, false)
+    }
+    fn append_ht(ies: &mut Vec<u8>) {
+        ies.extend([45, 26, 12, 0, 0, 255, 255]);
+        ies.extend([0; 21]);
+        ies.extend([221, 24, 0, 0x50, 0xf2, 2, 1, 1]);
+        ies.extend([0; 18]);
+    }
+    fn scan_with_ht(allowed: bool, ht: bool) -> MockBus {
         let mut bus = listen_bus();
         // Channel 153 is index 43 in the 8000 extended channel map.
         bus.replies[5][8 + 16 + 43 * 4..8 + 18 + 43 * 4]
@@ -873,6 +1040,9 @@ mod station {
         let mut page = packet(fw::MVM_REPLY_RX_PHY_CMD, 0x8000, &phy);
         page.extend(mpdu(&beacon)); // privacy bit only is insufficient
         beacon.extend(wlan::WPA2_CCMP_RSN_IE);
+        if ht {
+            append_ht(&mut beacon);
+        }
         page.extend(mpdu(&beacon));
         page.extend_from_slice(&bus.replies[7]);
         bus.replies[7] = page;
@@ -1063,9 +1233,8 @@ mod station {
         assert!(te.started(uid).is_err());
     }
 
-    #[test]
-    fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
-        let mut bus = scan(true);
+    fn exchange(ht: bool) -> (MockBus, Session, Station, wlan::ScannedBss, [u8; 16]) {
+        let mut bus = scan_with_ht(true, ht);
         let mut event = [0; 16];
         // The echoed status is only diagnostic. A successful START
         // in this same page must be retained until its UID is known.
@@ -1079,6 +1248,9 @@ mod station {
         let mut assoc = from_ap(0x10, 0);
         assoc.extend([0x11, 0, 0, 0, 1, 0xc0]);
         assoc.extend([1, 2, 0x8c, 0x98]);
+        if ht {
+            append_ht(&mut assoc);
+        }
         let (first, third, tk) = key_packets();
         bus.replies.extend([
             packet(8, 8, &[]),
@@ -1099,45 +1271,74 @@ mod station {
             [completion(4, 1), third].concat(),
         ]);
         let mut session = Session::default();
-        let radio = calibrated_radio();
+        let mut radio = calibrated_radio();
+        radio.ht = ht;
         session.start_live(&bus, "fixture", &radio).unwrap();
         assert_eq!(session.listen(&bus, &radio), Ok(Some((1, 3))));
         let peer = session.configure(&bus, &radio).unwrap();
         assert!(session.active().unwrap().matched_ssid);
         assert_eq!(peer.channel, 153);
-        let mut station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
+        let station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
+        (bus, session, station, peer, tk)
+    }
+
+    fn send_data(
+        bus: &MockBus,
+        session: &mut Session,
+        station: &mut Station,
+        eth: &[u8],
+    ) -> Result8265<()> {
+        let mut batch = live::Batch::begin(bus)?;
+        station.transmit(&mut batch, session, eth)?;
+        batch.flush()
+    }
+
+    #[test]
+    fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
+        let (mut bus, mut session, mut station, peer, tk) = exchange(false);
         let mut eth = vec![0xff; 6];
         eth.extend(LOCAL);
         eth.extend([8, 6, 1, 2, 3, 4]);
-        assert!(station.transmit(&bus, &mut session, &eth).is_err());
+        assert!(send_data(&bus, &mut session, &mut station, &eth).is_err());
         session.associate(&bus, &peer).unwrap();
         station.authorize(&mut session, &bus, &peer).unwrap();
         assert_eq!(
             session.active().unwrap().queue(live::DATA).unwrap().acked,
             2
         );
-        station.transmit(&bus, &mut session, &eth).unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         let tx = bus.transmitted.borrow();
         assert_eq!(tx.len(), 5);
         let sent = &tx[4];
         assert_eq!(sent[1], 0x41);
         let (llc, pn) = crypto::ccmp_decrypt(&tk, &sent[..24], &sent[24..]).unwrap();
         assert_eq!((pn, &llc[6..]), (1, &eth[12..]));
-        let mut dst = [0; 2048];
+        let mut receive = |frame: &[u8]| {
+            session.active().unwrap().incoming.push_back(frame.to_vec());
+            let mut dst = None;
+            let pushed = station
+                .drain_rx(&bus, &mut session, |packet| {
+                    dst = Some(packet.to_vec());
+                    true
+                })
+                .unwrap();
+            assert_eq!(pushed, dst.is_some());
+            dst
+        };
         let mut frame = from_ap(8, 0x42);
         let body = crypto::ccmp_encrypt(&tk, &frame, 0, 2, &llc).unwrap();
         frame.extend(body);
-        assert_eq!(station.receive(&frame, &mut dst), Some(eth.len()));
-        assert_eq!(&dst[12..eth.len()], &eth[12..]);
-        assert_eq!(station.receive(&frame, &mut dst), None);
+        let dst = receive(&frame).unwrap();
+        assert_eq!(&dst[12..], &eth[12..]);
+        assert_eq!(receive(&frame), None);
         frame[1] = 2;
-        assert_eq!(station.receive(&frame, &mut dst), None);
+        assert_eq!(receive(&frame), None);
         let mut group = from_ap(8, 0x42);
         group[4..10].fill(255);
         let body = crypto::ccmp_encrypt(&[7; 16], &group, 1, 1, &llc).unwrap();
         group.extend(body);
-        assert_eq!(station.receive(&group, &mut dst), Some(eth.len()));
-        assert_eq!(station.receive(&group, &mut dst), None);
+        assert_eq!(receive(&group).unwrap().len(), eth.len());
+        assert_eq!(receive(&group), None);
         drop(tx);
         // Management, EAPOL and encrypted broadcast stayed at the
         // baseline. The AP confirmed only 6 and 12 Mbps at association.
@@ -1146,16 +1347,16 @@ mod station {
         session.pump(&bus).unwrap();
         eth[0] = 2;
         for i in 3..=10 {
-            station.transmit(&bus, &mut session, &eth).unwrap();
+            send_data(&bus, &mut session, &mut station, &eth).unwrap();
             bus.replies.push(completion(4, i));
             session.pump(&bus).unwrap();
         }
         assert_eq!(*bus.rates.borrow(), [(13, 15); 13]);
-        station.transmit(&bus, &mut session, &eth).unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         assert_eq!(bus.rates.borrow().last(), Some(&(5, 2)));
         bus.replies.push(completion(4, 11));
         session.pump(&bus).unwrap();
-        station.transmit(&bus, &mut session, &eth).unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         assert_eq!(bus.rates.borrow().last(), Some(&(5, 4)));
     }
 }
@@ -1182,14 +1383,17 @@ fn disconnect_requires_consumer_ack_and_discards_both_directions() {
     assert_eq!(ring.read_mac(), Some([2; 6]));
     assert!(ring.push_rx(&[1, 2]));
     assert!(ring.push_tx(&[3, 4]));
-    ring.set_tx_blocked(true);
+    for _ in 2..nic_ring::NIC_RING_SLOTS {
+        assert!(ring.push_tx(&[6]));
+    }
     assert!(!ring.finish_disconnect());
     ring.begin_disconnect();
     assert!(!ring.is_link_up());
     assert!(!ring.finish_disconnect());
     assert!(ring.push_tx(&[5])); // a write already in progress in netd
+    assert!(!ring.push_tx(&[7])); // full ring requested a wakeup
     ring.acknowledge_disconnect();
-    assert_eq!(ring.tx_used(), 2);
+    assert_eq!(ring.tx_used(), nic_ring::NIC_RING_SLOTS);
     assert_eq!(ring.peek_tx_len(), Some(2));
     assert!(ring.finish_disconnect());
     assert!(!ring.take_tx_blocked());
@@ -1206,11 +1410,12 @@ fn disconnect_requires_consumer_ack_and_discards_both_directions() {
         assert!(ring.push_rx(&[9]));
     }
     for expected in [64, 64, 2, 0] {
-        let n = ring.rx_batch_len();
+        let mut n = 0;
+        ring.drain_rx_batch(|frame| {
+            assert_eq!(frame, [9]);
+            n += 1;
+        });
         assert_eq!(n, expected);
-        for _ in 0..n {
-            assert_eq!(ring.pop_rx(&mut out), Some(1));
-        }
     }
 }
 

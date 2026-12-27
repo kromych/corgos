@@ -72,11 +72,28 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Write the same run layout directly from borrowed cache pages. Return
+    /// `None` only before any I/O to request the contiguous buffer fallback.
+    fn write_cached_runs(
+        &mut self,
+        _runs: &[(u32, usize)],
+        _pages: &[&[u8; BLOCK_SIZE]],
+    ) -> Option<Result<(), i32>> {
+        None
+    }
+
     /// Read `dst.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
         for (i, blk) in dst.iter_mut().enumerate() {
             self.read_block(start_blk.wrapping_add(i as u32), blk)?;
         }
+        Ok(())
+    }
+
+    /// Complete buffered writes to the device before releasing undo data.
+    /// Direct devices already do this in write_block. Media cache barriers
+    /// remain a separate operation so ordinary renames do not force fsync.
+    fn writeback(&mut self) -> Result<(), i32> {
         Ok(())
     }
 

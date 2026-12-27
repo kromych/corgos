@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Compare native Git and an ordinary CorgOS user against a disposable HTTPS peer."""
+import argparse
+import http.server
+import os
+import re
+from pathlib import Path
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from test_https8 import ROOT, certificates, guest, run
+
+# The first upstream Linux commit is a complete repository with no parents.
+LINUX = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.serve_git(True)
+
+    def do_POST(self):
+        self.serve_git(False)
+
+    def serve_git(self, discovery):
+        match = re.fullmatch(r"/(src|cut|sink|large|stream)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        if not match or bool(match[2]) != discovery:
+            return self.send_error(404)
+        if match[1] == "sink":
+            if self.headers.get("Authorization") != "Bearer fixture":
+                return self.send_error(403)
+            repo = "sink"
+        elif match[3] == "upload":
+            repo = "fixture"
+        else:
+            return self.send_error(404)
+        service = match[3] + "-pack"
+        command = ["git", service, "--stateless-rpc"]
+        if discovery:
+            command.append("--advertise-refs")
+            line = f"# service=git-{service}\n"
+            response = f"{4+len(line):04x}{line}0000".encode()
+            body = b""
+            kind = "advertisement"
+        else:
+            if self.headers.get("Content-Type") != f"application/x-git-{service}-request":
+                return self.send_error(400)
+            n = int(self.headers["Content-Length"])
+            if n < 1 or n > 2 ** 20:
+                return self.send_error(400)
+            body = self.rfile.read(n)
+            response = b""
+            kind = "result"
+        response += subprocess.check_output(command + ["."], env=self.server.env,
+                                            cwd=self.server.work / repo, input=body, timeout=20)
+        if match[1] == "cut":
+            response = response[:-1]
+        self.send_response(200)
+        self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
+        if match[1] == "large" and not discovery:
+            # The header alone should fail, before the client notices the missing body.
+            self.send_header("Content-Length", str(64 * 1024 * 1024 + 9))
+            self.end_headers()
+        elif match[1] == "stream" and discovery:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write((b"4000\r\n" + bytes(16384) + b"\r\n") * 128 + b"1\r\nx\r\n0\r\n\r\n")
+        elif discovery or len(response) > 8 * 1024 * 1024:
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        else:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for off in range(0, len(response), 29):
+                chunk = response[off:off + 29]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+
+def fixture(work, arch, server, self_clone, linux):
+    repo = work / "fixture"
+    repo.mkdir()
+    env = dict(PATH=os.environ["PATH"], HOME=str(work), GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+               GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=env)
+
+    server.work = work
+    server.env = env
+    root = work / "target" / f"rootfs-{arch}"
+    if self_clone or linux:
+        # Expose just the requested commit and its history to the loopback peer.
+        # Never include the developer's working files, configuration or remotes.
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        git("init", "-q", "--bare", "-b", "main")
+        if linux:
+            env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+            source = linux.resolve(strict=True)
+            git("fetch", "-q", "--no-tags", str(source), f"{LINUX}:refs/heads/main")
+            assert git("rev-list", "--parents", "-1", "HEAD").strip() == LINUX.encode()
+            names = ("README", "Makefile", "kernel/sched.c")
+        else:
+            git("fetch", "-q", "--no-tags", str(ROOT), "HEAD:refs/heads/main")
+            names = ("Readme.md", "Cargo.lock", "corgos/git/src/worktree.rs")
+        git("fsck", "--strict")
+        run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=3072 if linux else 1536)
+        samples = {name: git("rev-parse", "HEAD:" + name).strip() for name in names}
+        return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), samples
+
+    git("init", "-q", "-b", "main")
+    for line in ("first", "second"):
+        (repo / "file").write_text(line + "\n")
+        git("add", "file")
+        git("commit", "-qm", line)
+    git("tag", "sample")
+    git("checkout", "-qb", "large")
+    # Cross the 256 KiB IPC window and the first indirect ext2 blocks.
+    (repo / "file").write_bytes(bytes(range(256)) * 8192 + b"corgit")
+    git("commit", "-qam", "large binary")
+    git("tag", "payload-id", "HEAD:file")
+    git("checkout", "-q", "main")
+    git("repack", "-ad")
+    git("pack-refs", "--all")
+    git("init", "--bare", "-q", "-b", "main", "../sink")
+    dest = root / "usr/share/fixture.git"
+    # Just refs and a pack. No host hooks, identity files or local configuration.
+    (dest / "objects/pack").mkdir(parents=True)
+    (dest / "refs/heads").mkdir(parents=True)
+    (dest / "refs/tags").mkdir()
+    for name in ("HEAD", "packed-refs"):
+        (dest / name).write_bytes((repo / ".git" / name).read_bytes())
+    for item in (repo / ".git/objects/pack").iterdir():
+        if item.suffix in (".idx", ".pack"):
+            (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
+    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=32)
+    return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
+
+
+def linux_pair(command, url, disk, samples):
+    def counters():
+        # This guest uses one VirtIO root. Count at the block device so
+        # metadata rewrites are visible even when net disk use is unchanged.
+        lines = command("cat /proc/iostat")
+        for line in lines:
+            fields = line.split()
+            if fields[:2] == [b"vda", b"virtio-blk"]:
+                _, sector_size, reads, writes, read_sectors, written_sectors = map(int, fields[2:8])
+                return reads, writes, read_sectors * sector_size, written_sectors * sector_size
+        raise RuntimeError(("No VirtIO root statistics", lines))
+
+    def free():
+        with disk.open("rb") as image:
+            image.seek(1024 + 12)
+            blocks, inodes, _, log_block = struct.unpack("<4I", image.read(16))
+            return blocks * (1024 << log_block), inodes
+
+    assert b"SYNCED" in command("sync && echo SYNCED")
+    initial_io = counters()
+    before, available = free()
+    print("Cloning Linux", LINUX, "twice as corgi over loopback HTTPS", flush=True)
+    start = time.monotonic()
+    for name in ("a", "b"):
+        command(f"corgit clone {url}/src.git linux-{name} > {name}.log &")
+    jobs = command("jobs -l")
+    assert sum(b"Running" in line and b"corgit clone" in line for line in jobs) == 2, jobs
+    finished = {}
+    report = 0
+    while len(finished) != 2:
+        time.sleep(1)
+        for name in ("a", "b"):
+            if name in finished:
+                continue
+            lines = command(f"cat {name}.log")
+            if any(b"corgit:" in line for line in lines):
+                raise RuntimeError((name, lines))
+            if f"Cloned into linux-{name}".encode() in lines:
+                finished[name] = time.monotonic() - start
+        elapsed = time.monotonic() - start
+        if elapsed > 3600:
+            raise TimeoutError((finished, command("jobs -l"), command("ps")))
+        if elapsed >= report:
+            left, unused = free()
+            print(f"{elapsed:.1f}s, {(before - left) / 2**20:.1f} MiB, {available - unused} inodes",
+                  command("free"), flush=True)
+            report = elapsed + 30
+        if len(finished) < 2 and not any(b"Running" in line for line in command("jobs -l")):
+            # Recheck both logs after the last job exited between the two commands.
+            for name in ("a", "b"):
+                lines = command(f"cat {name}.log")
+                assert f"Cloned into linux-{name}".encode() in lines, (name, lines)
+                finished.setdefault(name, time.monotonic() - start)
+    command("wait")
+    assert b"SYNCED" in command("sync && echo SYNCED")
+    left, unused = free()
+    reads, writes, received, sent = (b - a for a, b in zip(initial_io, counters()))
+    assert reads >= 0 and writes > 0 and received >= 0 and sent > 0
+    print(f"Root I/O through sync: {reads:,} reads ({received / 2**20:.1f} MiB), "
+          f"{writes:,} writes ({sent / 2**20:.1f} MiB)", flush=True)
+    print("Clone times in seconds", finished,
+          f"{(before - left) / 2**20:.1f} MiB and {available - unused} inodes total", flush=True)
+    for name in ("a", "b"):
+        git = f"corgit -C linux-{name}"
+        assert LINUX.encode() in command(f"{git} rev-parse HEAD")
+        for path, oid in samples.items():
+            assert oid in command(f"{git} hash-object {path}"), (name, path)
+        # Corgit's v2 index has zeroed stat fields, so every entry is reproducible.
+        index = command(f"{git} hash-object .git/index")
+        assert b"2b76469e85ec3b8d61707cff2c5be936776cb0cf" in index, index
+    print("Verified both Linux tips, indexes and sample files")
+
+
+def exercise(proc, port, expected, head, samples, linux_disk=None):
+    pending = b""
+
+    def expect(marker, timeout=120):
+        nonlocal pending
+        deadline = time.monotonic() + timeout
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"no {marker!r}, tail {pending[-400:]!r}")
+            if select.select([proc.stdout], [], [], 0.2)[0]:
+                pending = (pending + os.read(proc.stdout.fileno(), 8192))[-16384:]
+        output, _, pending = pending.partition(marker)
+        return output.splitlines()
+
+    def command(line, marker=b"corgos:/home/corgi$ ", timeout=120):
+        proc.stdin.write(line.encode() + b"\n")
+        proc.stdin.flush()
+        return expect(marker, timeout)
+
+    expect(b"tty1 login: ")
+    command("corgi", b"Password: ")
+    command("")
+    url = f"https://10.0.2.2:{port}"
+    lines = command(f"corgit ls-remote {url}/src.git")
+    assert [line for line in lines if b"\t" in line] == expected, lines
+    lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
+    assert b"REFUSED" in lines and not any(b"\t" in line for line in lines), lines
+    print("Corgit HTTPS discovery matches git ls-remote and rejects a truncated reply")
+    lines = command(f"corgit ls-remote {url}/stream.git || echo REFUSED")
+    assert b"REFUSED" in lines and b"corgit: remote response exceeds 2097152 bytes" in lines, lines
+    lines = command(f"corgit clone {url}/large.git large || echo REFUSED")
+    assert b"REFUSED" in lines and b"corgit: remote response exceeds 67108872 bytes" in lines, lines
+    print("Corgit reports the response limit for both streamed and declared oversize replies")
+    if linux_disk:
+        return linux_pair(command, url, linux_disk, samples)
+    if samples:
+        print("Cloning CorgOS at", head.decode(), "as corgi over loopback HTTPS", flush=True)
+        start = time.monotonic()
+        lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
+        assert b"CLONED" in lines, lines
+        assert head in command("corgit -C repo rev-parse HEAD")
+        for name, oid in samples.items():
+            lines = command(f"corgit -C repo hash-object {name}")
+            assert oid in lines, (name, lines)
+        assert b"SYNCED" in command("sync && echo SYNCED")
+        print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
+        return
+    lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
+    assert b"second" in lines, lines
+    assert head in command("corgit -C checkout rev-parse sample")
+    lines = command("corgit init --bare sink && corgit -C checkout push ../sink main")
+    assert head + b" -> refs/heads/main" in lines, lines
+    assert head in command("corgit -C sink rev-parse main")
+    print("Corgit packed local clone, checkout, tag and bare push passed as corgi")
+    author = "'Test User <test@example.invalid>'"
+    lines = command(f"echo third > checkout/file && corgit -C checkout commit --author {author} -m third file")
+    commits = [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)]
+    assert len(commits) == 1 and commits[0] != head, lines
+    new = commits[0]
+    assert b"parent " + head in command("corgit -C checkout cat-file -p HEAD")
+    assert new + b" -> refs/heads/main" in command("corgit -C checkout push ../sink main")
+    assert new in command("corgit -C sink rev-parse main")
+    assert b"third" in command("corgit clone sink again && cat again/file")
+    assert b"REFUSED" in command("corgit -C /usr/share/fixture.git push /home/corgi/sink main || echo REFUSED")
+    assert new in command("corgit -C sink rev-parse main")
+    print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
+    # Restore sink after checking an exact lease, then advance a local branch.
+    prefix = "corgit -C checkout "
+    fixture = "corgit -C /usr/share/fixture.git "
+    stale = "--force-with-lease=" + head.decode()
+    lease = "--force-with-lease=" + new.decode()
+    assert b"REFUSED" in command(fixture + f"push {stale} /home/corgi/sink main || echo REFUSED")
+    assert head + b" -> refs/heads/main" in command(fixture + f"push {lease} /home/corgi/sink main")
+    assert new + b" -> refs/heads/main" in command(prefix + "push ../sink main")
+    assert b"HEAD at " + head in command(prefix + "checkout -b topic sample")
+    assert b"second" in command("cat checkout/file")
+    command("echo dirty > checkout/file")
+    assert b"REFUSED" in command(prefix + "checkout main || echo REFUSED")
+    assert b"dirty" in command("cat checkout/file")
+    command("echo second > checkout/file")
+    assert b"HEAD at " + new in command(prefix + "pull ../sink main")
+    assert b"third" in command("cat checkout/file")
+    assert head in command(prefix + "rev-parse ORIG_HEAD")
+    assert new in command(prefix + "rev-parse FETCH_HEAD")
+    assert b"HEAD at " + new in command(prefix + "checkout main")
+    assert b"DONE" in command(prefix + "branch -d topic && echo DONE")
+    assert b"DONE" in command(prefix + f"tag -a release --author {author} -m release && echo DONE")
+    assert b"tag" in command(prefix + "cat-file -t release")
+    assert b"DONE" in command(prefix + "push ../sink release && echo DONE")
+    assert b"tag" in command("corgit -C sink cat-file -t release")
+    print("Corgit exact leases, checkout protection, local pull and published tag passed")
+    def commit_file(name, value):
+        lines = command(f"echo {value} > checkout/{name} && {prefix}commit --author {author} -m {name} {name}")
+        ids = [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)]
+        assert len(ids) == 1, lines
+        return ids[0]
+
+    assert b"HEAD at " + new in command(prefix + "checkout -b experiment")
+    left = commit_file("left", "left")
+    assert b"DONE" in command(prefix + "branch replay && echo DONE")
+    assert b"HEAD at " + new in command(prefix + "checkout main")
+    right = commit_file("right", "right")
+    assert b"REFUSED" in command(prefix + "merge --ff-only experiment || echo REFUSED")
+    assert b"DONE" in command(prefix + f"merge --author {author} -m joined experiment && echo DONE")
+    parents = [line for line in command(prefix + "cat-file -p HEAD") if line.startswith(b"parent ")]
+    assert parents == [b"parent " + right, b"parent " + left], parents
+    assert b"HEAD at " + left in command(prefix + "switch replay")
+    assert b"DONE" in command(prefix + f"rebase --author {author} {right.decode()} && echo DONE")
+    assert left in command(prefix + "rev-parse ORIG_HEAD")
+    assert b"parent " + right in command(prefix + "cat-file -p HEAD")
+    lines = command("cat checkout/left && cat checkout/right")
+    assert b"left" in lines and b"right" in lines, lines
+    replay = commit_file("file", "replay")
+    assert b"DONE" in command(prefix + "switch main && echo DONE")
+    current = commit_file("file", "current")
+    for op in (f"merge --author {author} -m joined replay", f"rebase --author {author} main"):
+        if op.startswith("rebase"):
+            assert b"HEAD at " + replay in command(prefix + "switch replay")
+        lines = command(prefix + op + " || echo REFUSED")
+        assert b"REFUSED" in lines and any(b"conflict at file" in line for line in lines), lines
+        conflict_tip, expected_file = (current, b"current") if op.startswith("merge") else (replay, b"replay")
+        assert conflict_tip in command(prefix + "rev-parse HEAD")
+        assert expected_file in command("cat checkout/file")
+    print("Corgit two-parent merge, linear rebase and conflict preservation passed")
+    blob = next(line.split(b"\t", 1)[0] for line in expected if line.endswith(b"refs/tags/payload-id"))
+    assert b"HEAD at " + head in command(prefix + "checkout -b big-check sample")
+    assert b"DONE" in command(prefix + "merge --ff-only large && echo DONE")
+    assert b"2097158" in command(prefix + "cat-file -s payload-id")
+    assert blob in command(prefix + "hash-object file")
+    for op in (f"merge --author {author} -m conflict main", f"rebase --author {author} main"):
+        lines = command(prefix + op + " || echo REFUSED")
+        assert b"REFUSED" in lines and any(b"conflict at file" in line for line in lines), lines
+        assert blob in command(prefix + "hash-object file")
+    assert b"current" in command(prefix + "checkout main && cat checkout/file")
+    print("Corgit 2 MiB binary update, exact blob ID and conflicting history checks passed")
+
+    # The history exercises advanced main through a two-parent merge.
+    assert current in command(prefix + "rev-parse main")
+    lines = command(f"corgit clone {url}/src.git wire && cat wire/file")
+    assert b"second" in lines, lines
+    assert head in command("corgit -C wire rev-parse sample")
+    sink = f"{url}/sink.git"
+    assert b"REFUSED" in command(f"corgit -C checkout push {sink} main || echo REFUSED")
+    command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
+    git = "corgit --auth-file token"
+    lines = command(f"{git} -C checkout push {sink} main")
+    assert current + b" -> refs/heads/main" in lines, lines
+    lines = command(f"{git} -C checkout push {sink} sample")
+    assert head + b" -> refs/tags/sample" in lines, lines
+    lines = command(f"{git} -C wire fetch {sink} main")
+    assert current + b" -> FETCH_HEAD" in lines, lines
+    assert b"REFUSED" in command(f"{git} -C wire push {sink} main || echo REFUSED")
+    lines = command(f"{git} -C wire push --force {sink} main")
+    assert head + b" -> refs/heads/main" in lines, lines
+    assert current + b" -> refs/heads/main" in command(f"{git} -C checkout push {sink} main")
+    lines = command(f"{git} -C wire pull {sink} main && cat wire/file")
+    assert b"HEAD at " + current in lines and b"current" in lines, lines
+    print("Verified HTTPS clone, authenticated push, tag, fetch, rewind rejection, explicit force and pull")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
+    parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--skip-build", action="store_true")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--self-clone", action="store_true",
+                        help="Clone the full committed CorgOS HEAD instead of the small test fixture")
+    source.add_argument("--linux-pair", type=Path, metavar="REPO",
+                        help="Clone the first upstream Linux commit twice using a local Linux repository")
+    args = parser.parse_args()
+    if not args.skip_build:
+        subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
+                       cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix="corgit-") as tmp, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        work = Path(tmp)
+        context = certificates(work)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        cmd = guest(args.arch, args.accel, work)
+        if args.self_clone or args.linux_pair:
+            cmd[cmd.index("-m") + 1] = "3072M"
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
+                    exercise(proc, server.server_port, expected, head, samples, disk)
+                    if not samples:
+                        subprocess.run(["git", "fsck", "--strict"], env=server.env,
+                                       cwd=work / "sink", check=True)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

@@ -82,6 +82,18 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     identity = b"uid=1000(corgi) gid=1000(corgi)"
     check_list(b"id", identity, corgi)
     check_list(b"pwd", b"/home/corgi", corgi)
+    # Git's well-known blob ID for the six bytes "hello\n". Exercise
+    # exclusive publication, a stale lock and the ordinary user's home.
+    blob = b"ce013625030ba8dba906f756967f9e9ca394464a"
+    check_list(b"corgit init work", b"Initialized Git repository in work", corgi)
+    check_list(b"echo hello > work/note; corgit -C work hash-object -w note", blob, corgi)
+    check_list(b"corgit -C work cat-file -p " + blob, b"hello", corgi)
+    check_list(b"echo busy > work/.git/refs/tags/review.lock; corgit -C work tag review " + blob +
+               b" && echo WRONG || cat work/.git/refs/tags/review.lock", b"busy", corgi)
+    check_list(b"rm work/.git/refs/tags/review.lock; corgit -C work tag review " + blob +
+               b" && corgit -C work rev-parse review", blob, corgi)
+    check_list(b"corgit -C work tag", b"review", corgi)
+    print("Corgit loose Git object, tag and existing lock verified as corgi")
     send(b"stat /home/corgi\n")
     home = expect(corgi)
     assert re.search(rb"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", home), home
@@ -123,7 +135,25 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
                b"snout: capture requires the active local console in the foreground", corgi)
     check_list(b"snout --preview photo.jpg",
                b"snout: output already exists, choose a new file", corgi)
-    print("Snout missing controller, output protection and redirected input checks passed")
+    check_list(b"snout --receive 4433 snout.key unused < photo.jpg",
+               b"snout: calling requires the active local console in the foreground", corgi)
+    send(b"snout --identity snout.key\n")
+    pin = re.search(rb"(?m)^([0-9a-f]{64})\r?$", expect(corgi))
+    assert pin, "no public Snout fingerprint"
+    check_list(b"snout --identity snout.key", pin[1], corgi)
+    check_list(b"snout --receive 4433 snout.key " + pin[1],
+               b"snout: supply the other device's fingerprint", corgi)
+    for command in (b"--receive 4433", b"--call 192.168.1.2:4433", b"--answer 4433"):
+        send(b"snout " + command + b" snout.key " + b"ab" * 32 + b"\n")
+        consent = expect(rb"\[Y\] Confirm")
+        assert (b"Share your camera" in consent) == (b"--receive" not in command)
+        send(b"q")
+        expect(b"snout: call ended")
+        expect(corgi)
+    check_list(b"snout --answer 4433 snout.key unused < photo.jpg",
+               b"snout: calling requires the active local console in the foreground", corgi)
+    check_list(b"rm snout.key && echo KEY_REMOVED", b"KEY_REMOVED", corgi)
+    print("Snout missing camera, private identity, local consent and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated

@@ -630,26 +630,26 @@ pub fn parse_bar_tid_ssn(frame: &[u8], our_mac: [u8; 6], bssid: [u8; 6]) -> Opti
 
 /// IEEE 802.11n §10.24.4 per-TID RX Block Ack reordering buffer (up to 64 frames).
 ///
-/// Single-queue Intel 7265 firmware delivers A-MPDU subframes immediately as they pass CRC
+/// Single-queue Intel 7265 and 8265 firmware delivers A-MPDU subframes immediately as they pass CRC
 /// without hardware reordering. Reordering here restores in-order TCP segment delivery when
 /// a single subframe in an A-MPDU requires link-layer retransmission, preventing false
 /// duplicate ACKs and TCP congestion-window collapse.
-pub struct RxBaReorderBuf {
+pub struct RxBaReorderBuf<T = Vec<u8>> {
     active: bool,
     head_sn: u16,
     win_size: u16,
     stored: usize,
     head_wait_ns: u64,
-    slots: [Option<Vec<u8>>; 64],
+    slots: [Option<(T, u64)>; 64],
 }
 
-impl Default for RxBaReorderBuf {
+impl<T> Default for RxBaReorderBuf<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RxBaReorderBuf {
+impl<T> RxBaReorderBuf<T> {
     pub const fn new() -> Self {
         Self {
             active: false,
@@ -672,7 +672,7 @@ impl RxBaReorderBuf {
     }
 
     /// Start (or reset) an RX BA reordering window at `ssn` with size `win_size` (1..=64).
-    pub fn start(&mut self, ssn: u16, win_size: u16, out: &mut Vec<Vec<u8>>) {
+    pub fn start(&mut self, ssn: u16, win_size: u16, out: &mut Vec<T>) {
         self.flush_all(out);
         self.active = true;
         self.head_sn = ssn & 0x0FFF;
@@ -682,19 +682,19 @@ impl RxBaReorderBuf {
     }
 
     /// Tear down the session and emit any remaining buffered frames in sequence order.
-    pub fn stop(&mut self, out: &mut Vec<Vec<u8>>) {
+    pub fn stop(&mut self, out: &mut Vec<T>) {
         self.flush_all(out);
         self.active = false;
     }
 
-    fn flush_all(&mut self, out: &mut Vec<Vec<u8>>) {
+    fn flush_all(&mut self, out: &mut Vec<T>) {
         if self.stored == 0 {
             return;
         }
         let mut sn = self.head_sn;
         for _ in 0..64usize {
             let slot = (sn as usize) & 63;
-            if let Some(frame) = self.slots[slot].take() {
+            if let Some((frame, _)) = self.slots[slot].take() {
                 self.stored = self.stored.saturating_sub(1);
                 out.push(frame);
             }
@@ -704,10 +704,10 @@ impl RxBaReorderBuf {
         self.head_wait_ns = 0;
     }
 
-    fn drain_contiguous(&mut self, now_ns: u64, out: &mut Vec<Vec<u8>>) {
+    fn drain_contiguous(&mut self, out: &mut Vec<T>) {
         while self.stored > 0 {
             let slot = (self.head_sn as usize) & 63;
-            if let Some(frame) = self.slots[slot].take() {
+            if let Some((frame, _)) = self.slots[slot].take() {
                 self.stored -= 1;
                 out.push(frame);
                 self.head_sn = (self.head_sn + 1) & 0x0FFF;
@@ -715,10 +715,15 @@ impl RxBaReorderBuf {
                 break;
             }
         }
-        self.head_wait_ns = if self.stored > 0 { now_ns } else { 0 };
+        // Advancing across one hole must not reset the timer for a second.
+        self.head_wait_ns = if self.stored > 0 {
+            self.slots.iter().flatten().map(|(_, at)| *at).min().unwrap_or(0)
+        } else {
+            0
+        };
     }
 
-    fn advance_head_to(&mut self, target_sn: u16, now_ns: u64, out: &mut Vec<Vec<u8>>) {
+    fn advance_head_to(&mut self, target_sn: u16, out: &mut Vec<T>) {
         let steps = (target_sn.wrapping_sub(self.head_sn)) & 0x0FFF;
         if steps == 0 || steps >= 2048 {
             return;
@@ -730,13 +735,13 @@ impl RxBaReorderBuf {
         }
         for _ in 0..steps {
             let slot = (self.head_sn as usize) & 63;
-            if let Some(frame) = self.slots[slot].take() {
+            if let Some((frame, _)) = self.slots[slot].take() {
                 self.stored = self.stored.saturating_sub(1);
                 out.push(frame);
             }
             self.head_sn = (self.head_sn + 1) & 0x0FFF;
         }
-        self.drain_contiguous(now_ns, out);
+        self.drain_contiguous(out);
     }
 
     /// Fast-path in-order check: when `sn == head_sn` and no frames are buffered behind it,
@@ -758,7 +763,7 @@ impl RxBaReorderBuf {
     }
 
     /// Insert a decrypted Ethernet frame with 12-bit 802.11 sequence number `sn`.
-    pub fn insert(&mut self, sn: u16, eth: Vec<u8>, now_ns: u64, out: &mut Vec<Vec<u8>>) {
+    pub fn insert(&mut self, sn: u16, eth: T, now_ns: u64, out: &mut Vec<T>) {
         let sn = sn & 0x0FFF;
         if !self.active {
             out.push(eth);
@@ -769,67 +774,55 @@ impl RxBaReorderBuf {
             // Duplicate or stale frame behind the current window head; drop.
             return;
         }
-        if diff == 0 {
+        if diff >= self.win_size {
+            let new_head = sn.wrapping_add(1).wrapping_sub(self.win_size) & 0x0FFF;
+            self.advance_head_to(new_head, out);
+        }
+        if sn == self.head_sn {
             out.push(eth);
             self.head_sn = (self.head_sn + 1) & 0x0FFF;
-            self.drain_contiguous(now_ns, out);
+            self.drain_contiguous(out);
             return;
         }
-        if diff < self.win_size {
-            let slot = (sn as usize) & 63;
-            if self.slots[slot].is_none() {
-                self.stored += 1;
-                if self.stored == 1 {
-                    self.head_wait_ns = now_ns;
-                }
+        let slot = &mut self.slots[(sn as usize) & 63];
+        // Keep the original frame and its deadline across retransmissions.
+        if slot.is_none() {
+            *slot = Some((eth, now_ns));
+            self.stored += 1;
+            if self.stored == 1 {
+                self.head_wait_ns = now_ns;
             }
-            self.slots[slot] = Some(eth);
-            return;
-        }
-        // Frame lies ahead of the current window; shift window forward so `sn` fits.
-        let new_head = sn.wrapping_add(1).wrapping_sub(self.win_size) & 0x0FFF;
-        self.advance_head_to(new_head, now_ns, out);
-        let diff2 = sn.wrapping_sub(self.head_sn) & 0x0FFF;
-        if diff2 == 0 {
-            out.push(eth);
-            self.head_sn = (self.head_sn + 1) & 0x0FFF;
-            self.drain_contiguous(now_ns, out);
-        } else if diff2 < self.win_size {
-            let slot = (sn as usize) & 63;
-            if self.slots[slot].is_none() {
-                self.stored += 1;
-                if self.stored == 1 {
-                    self.head_wait_ns = now_ns;
-                }
-            }
-            self.slots[slot] = Some(eth);
         }
     }
 
     /// Advance the window on receipt of a `BlockAckReq` carrying starting sequence `ssn`.
-    pub fn on_bar(&mut self, ssn: u16, now_ns: u64, out: &mut Vec<Vec<u8>>) {
+    pub fn on_bar(&mut self, ssn: u16, _now_ns: u64, out: &mut Vec<T>) {
         if !self.active {
             return;
         }
-        self.advance_head_to(ssn & 0x0FFF, now_ns, out);
+        self.advance_head_to(ssn & 0x0FFF, out);
     }
 
-    /// Release frames stuck behind a permanently lost MPDU once `timeout_ns` has elapsed.
-    pub fn flush_expired(&mut self, now_ns: u64, timeout_ns: u64, out: &mut Vec<Vec<u8>>) {
-        if !self.active || self.stored == 0 {
+    /// Remaining wait until the oldest buffered frame expires, even when RX goes idle.
+    pub fn wait_ns(&self, now_ns: u64, timeout_ns: u64) -> Option<u64> {
+        self.has_buffered()
+            .then(|| timeout_ns.saturating_sub(now_ns.saturating_sub(self.head_wait_ns)))
+    }
+
+    /// Release through the furthest expired frame, crossing all earlier holes once.
+    pub fn flush_expired(&mut self, now_ns: u64, timeout_ns: u64, out: &mut Vec<T>) {
+        if self.wait_ns(now_ns, timeout_ns) != Some(0) {
             return;
         }
-        if now_ns.saturating_sub(self.head_wait_ns) < timeout_ns {
-            return;
-        }
-        for _ in 0..64usize {
-            let slot = (self.head_sn as usize) & 63;
-            if self.slots[slot].is_some() {
+        for offset in (1..self.win_size).rev() {
+            let sn = (self.head_sn + offset) & 0x0FFF;
+            if self.slots[(sn as usize) & 63].as_ref().is_some_and(|(_, at)| {
+                now_ns.saturating_sub(*at) >= timeout_ns
+            }) {
+                self.advance_head_to(sn, out);
                 break;
             }
-            self.head_sn = (self.head_sn + 1) & 0x0FFF;
         }
-        self.drain_contiguous(now_ns, out);
     }
 }
 
@@ -1309,6 +1302,27 @@ mod tests {
         rb.on_bar(7, 61_000_000, &mut out);
         assert_eq!(out, vec![vec![10]]);
         assert!(!rb.has_buffered());
+    }
+
+    #[test]
+    fn rx_ba_keeps_first_copy_and_bounds_wait_across_multiple_gaps() {
+        let mut rb = RxBaReorderBuf::new();
+        let mut out = Vec::new();
+        rb.start(4094, 8, &mut out);
+        rb.insert(1, 1, 10, &mut out);
+        rb.insert(1, 99, 11, &mut out);
+        rb.insert(4095, 4095, 12, &mut out);
+        rb.insert(3, 3, 15, &mut out);
+        rb.insert(4094, 4094, 45, &mut out);
+        assert_eq!(out, [4094, 4095]);
+        assert_eq!(rb.wait_ns(49, 40), Some(1));
+        rb.flush_expired(50, 40, &mut out);
+        assert_eq!(out, [4094, 4095, 1]);
+        assert_eq!(rb.wait_ns(50, 40), Some(5));
+        rb.insert(5, 5, 55, &mut out);
+        rb.flush_expired(95, 40, &mut out);
+        assert_eq!(out, [4094, 4095, 1, 3, 5]);
+        assert_eq!(rb.wait_ns(95, 40), None);
     }
 
     #[test]

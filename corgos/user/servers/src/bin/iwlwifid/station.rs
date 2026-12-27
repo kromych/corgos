@@ -1,9 +1,9 @@
-//! One non-HT WPA2-PSK station on the API 36 DQA firmware. All management
+//! One WPA2-PSK station on the API 36 DQA firmware. All management
 //! traffic is for the configured BSS. There is no plaintext data fallback.
 //! See Intel iwlwifi fw/api/{sta,mac,binding,time-event}.h and mvm/sta.c.
 use super::{
     fw,
-    live::{DATA, MGMT},
+    live::{Batch, DATA, MGMT},
     Radio, Result8265, Ring, Session, MS,
 };
 use alloc::vec::Vec;
@@ -12,6 +12,9 @@ use corgos_wifi::{
     ieee80211::{self as wlan, ScannedBss, Wpa2Handshake, Wpa2State},
     WifiConfig,
 };
+
+#[path = "rx_ba.rs"]
+mod rx_ba;
 
 pub(crate) fn valid(config: &WifiConfig) -> bool {
     (1..=32).contains(&config.ssid.len())
@@ -38,7 +41,7 @@ pub(crate) fn reconnect_delay(reason: &str, retries: usize) -> Option<u64> {
     }
 }
 
-fn mac(peer: &ScannedBss, local: [u8; 6], aid: u16) -> Vec<u8> {
+fn mac(peer: &ScannedBss, local: [u8; 6], aid: u16, ht: bool) -> Vec<u8> {
     let mut cmd = fw::build_mac_context_cmd(fw::MacContextCfg {
         mac_id: 0,
         action: if aid == 0 {
@@ -49,16 +52,19 @@ fn mac(peer: &ScannedBss, local: [u8; 6], aid: u16) -> Vec<u8> {
         node_mac: local,
         bssid: peer.bssid,
         associated: aid != 0,
-        has_ht: false,
+        has_ht: peer.has_ht,
         erp_use_prot: peer.erp_use_prot,
-        ht_prot_mode: 0,
+        ht_prot_mode: if peer.has_ht { peer.ht_prot_mode } else { 0 },
         aid,
         beacon_interval: peer.beacon_interval,
         scan_listen: false,
     });
     // Always pass encrypted frames untouched and retain the beacon watchdog.
     cmd[52] |= (1 << 3) | (1 << 4) | (1 << 6);
-    cmd[56..60].fill(0);
+    // Keep WMM and TGN enabled only when the association confirmed HT.
+    if !ht {
+        cmd[56..60].fill(0);
+    }
     if peer.channel > 14 {
         cmd[32..36].fill(0);
     }
@@ -90,10 +96,10 @@ impl Session {
             queues,
             0xffff,
             aid,
-            false,
-            false,
-            0,
-            0,
+            peer.has_ht,
+            self.active()?.mimo,
+            peer.ht_ampdu_max_exp,
+            peer.ht_mpdu_spacing,
             update,
         );
         cmd.resize(48, 0);
@@ -126,7 +132,11 @@ impl Session {
                 (radio.phy >> 20) & 15,
             ),
         )?;
-        self.send(bus, fw::MVM_MAC_CONTEXT_CMD, &mac(&peer, radio.address, 0))?;
+        self.send(
+            bus,
+            fw::MVM_MAC_CONTEXT_CMD,
+            &mac(&peer, radio.address, 0, false),
+        )?;
         if self.send(
             bus,
             fw::MVM_BINDING_CONTEXT_CMD,
@@ -167,7 +177,8 @@ impl Session {
         self.request(bus, peer, uid, true)?;
         let aid = self.request(bus, peer, uid, false)?;
         self.station_entry(bus, peer, true, aid)?;
-        self.send(bus, fw::MVM_MAC_CONTEXT_CMD, &mac(peer, local, aid))?;
+        let ht = self.active()?.rate.ht_enabled();
+        self.send(bus, fw::MVM_MAC_CONTEXT_CMD, &mac(peer, local, aid, ht))?;
         // v2 quota: give all 128 fragments to the only active binding.
         let mut quota = [0; 64];
         quota[4] = 128;
@@ -199,13 +210,15 @@ impl Session {
             let request = if auth {
                 wlan::build_auth_req(local, peer.bssid, seq)
             } else {
-                wlan::build_assoc_req(
+                wlan::build_assoc_req_ht(
                     local,
                     peer.bssid,
                     &peer.ssid,
                     seq + 2,
                     peer.channel > 14,
                     true,
+                    peer.has_ht,
+                    self.active()?.mimo,
                 )
             };
             self.active()?.transmit(bus, MGMT, &request)?;
@@ -229,7 +242,8 @@ impl Session {
                         if status != 0 || !(1..=2007).contains(&aid) {
                             return Err("AP association rejected");
                         }
-                        self.active()?.rate.associated(&frame[30..]);
+                        let live = self.active()?;
+                        live.rate.associated(&frame[30..], peer.has_ht, live.mimo);
                         return Ok(aid);
                     }
                 }
@@ -248,7 +262,7 @@ const EAPOL: [u8; 2] = [0x88, 0x8e];
 pub(crate) struct Station {
     keys: Wpa2Handshake,
     replay: Option<u64>,
-    rx_pn: [[u64; 16]; 2],
+    pub(crate) ba: rx_ba::State,
     sequence: u16,
 }
 
@@ -267,7 +281,7 @@ impl Station {
         Ok(Self {
             keys,
             replay: None,
-            rx_pn: [[0; 16]; 2],
+            ba: Default::default(),
             sequence: 4,
         })
     }
@@ -309,7 +323,7 @@ impl Station {
             }
             let mut rsc = [0; 8];
             rsc[..6].copy_from_slice(&e[65..71]);
-            self.rx_pn[1].fill(u64::from_le_bytes(rsc));
+            self.ba.set_group_rsc(u64::from_le_bytes(rsc));
         }
         self.replay = Some(replay);
         let mut eth = Vec::with_capacity(14 + reply.len());
@@ -397,7 +411,7 @@ impl Station {
 
     pub(crate) fn transmit(
         &mut self,
-        bus: &impl Ring,
+        batch: &mut Batch<'_, impl Ring>,
         session: &mut Session,
         eth: &[u8],
     ) -> Result8265<()> {
@@ -408,36 +422,6 @@ impl Station {
         {
             return Ok(());
         }
-        session
-            .active()?
-            .transmit(bus, DATA, &self.wrap(eth, true)?)
-    }
-
-    pub(crate) fn receive(&mut self, frame: &[u8], dst: &mut [u8]) -> Option<usize> {
-        if self.keys.state != Wpa2State::Established {
-            return None;
-        }
-        let (hdr, body) = self.split(frame, true)?;
-        let group = usize::from(hdr[4] & 1 != 0);
-        let tid = if hdr[0] == 0x88 {
-            usize::from(hdr[24] & 15)
-        } else {
-            0
-        };
-        let (key, id) = if group == 0 {
-            (&self.keys.tk_sched, 0)
-        } else {
-            (&self.keys.gtk_sched, self.keys.gtk_key_id)
-        };
-        if *body.get(3)? != 0x20 | (id << 6) {
-            return None;
-        }
-        let (llc, pn) = crypto::ccmp_decrypt_with_key(key, hdr, body)?;
-        if pn <= self.rx_pn[group][tid] {
-            return None;
-        }
-        self.rx_pn[group][tid] = pn;
-        let n = wlan::data_80211_to_eth_into(hdr, &llc, dst)?;
-        (dst[12..14] != EAPOL).then_some(n)
+        batch.send(session.active()?, &self.wrap(eth, true)?)
     }
 }

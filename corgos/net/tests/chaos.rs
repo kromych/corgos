@@ -74,6 +74,12 @@ fn disrupt(src: &mut CorgosNetStack, dst: &mut CorgosNetStack, seed: u64) -> Opt
 
 #[test]
 fn chaos_tcp_recovers_after_loss_duplication_and_reordering() {
+    for watermark in [0, 8] {
+        tcp_loss_recovery(watermark);
+    }
+}
+
+fn tcp_loss_recovery(watermark: usize) {
     let seed = std::env::var("CORGOS_CHAOS_SEED")
         .map(|s| {
             s.parse::<u64>()
@@ -82,6 +88,8 @@ fn chaos_tcp_recovers_after_loss_duplication_and_reordering() {
         .unwrap_or(20261226);
     eprintln!("CORGOS_CHAOS_SEED={seed}");
     let (mut client, mut server) = endpoints();
+    client.set_tx_watermark(watermark);
+    server.set_tx_watermark(watermark);
     let baseline = (client.sockets.iter().count(), server.sockets.iter().count());
     let mut now = 0;
     let ip = u32::from_be_bytes(SERVER);

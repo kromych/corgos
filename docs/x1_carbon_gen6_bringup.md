@@ -126,7 +126,9 @@ After boot, use `sudo nano /etc/wifi.conf` on the RAM root. Give the `[iwl8265]`
 
 Check `sudo dmesg | grep 8265`, `ip addr` and `ip route`. The probe shuts down after listening. Station mode publishes the link to `netd` after WPA2 authorization. Confirm a DHCP lease on `wlan0` separately from `usb0`. A failed DMA stop pins the buffers until reboot.
 
-With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The 8265 uses a 20 MHz channel and software CCMP. For protected unicast data, the driver tries higher legacy OFDM rates advertised in both the beacon and association response. Failed transmissions or excessive retries bring it back to 6 Mbit/s.
+With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The 8265 uses a 20 MHz channel and software CCMP. For protected unicast data the driver tries higher OFDM and HT20 rates common to the beacon and association response. Failed transmissions or excessive retries lower the rate.
+
+After an HT association with WMM, the access point can request immediate Block Ack for incoming traffic. The driver authenticates each MPDU, buffers up to 64 frames per traffic identifier and waits up to 40 ms for gaps. Outgoing data still uses single MPDUs. During sustained transfers check the 8265 TX reports in `sudo dmesg`. The `rx_ba` and `ba_refused` counts track agreements started and requests declined. The `ba_frames` count tracks incoming protected frames processed under an agreement, and `ba_timeouts` counts releases after a gap expired. An agreement alone does not establish how many frames the access point aggregated.
 
 On `c0e8697` the ThinkPad started `usb0` and SSH with no profile present. After provisioning the RAM root, INIT and runtime completed. A firmware regulatory update (notification `0xc9`) interrupted the passive sweep. Both station TX queues were empty and the driver confirmed PCI DMA was off. No Wi-Fi lease was obtained.
 
@@ -136,21 +138,33 @@ On `ca1ef23` the firmware refreshed the regulatory profile and the station selec
 
 On `3f603c8` a 5 GHz profile for the network used by the [XPS 9370 on channel 153](xps_9370_bringup.md#choosing-a-band-on-the-qca6174) produced no match in two scans. Both `NVM station channels` and `eligible channels` listed only channels 1 through 11. Check these lists before investigating authentication. The driver never attempted WPA2 on channel 153. Restoring the 2.4 GHz profile in RAM during retry brought up `wlan0` on channel 7 without a reboot. Both adapters received DHCP leases.
 
+On `5ec7b51` the station included valid 20 MHz channels in its passive scan even when the NVM did not permit active probing. It still required firmware regulatory approval before transmission. On `154e0ff` channel 153 appeared in all three scans. Only the third captured a matching beacon. The station completed WPA2, obtained a lease and negotiated receive Block Ack. The 130 Mbit/s figure in the boot log is a transmit rate ceiling. It does not measure payload throughput.
+
 ### Simultaneous traffic on the 8265 and RTL8153
 
-The table shows median HTTPS payload rates in Mbit/s across three runs per row. Each interface used eight uploads and eight downloads. Sizes are per worker. All 32 transfers started together. The first two rows compare the same workload. The last row keeps the faster adapter busy longer.
+The table shows median HTTPS payload rates in Mbit/s across three runs per row. Each interface used eight uploads and eight downloads. Sizes are per worker. All 32 transfers started together. The first two rows compare the same workload. Larger Ethernet transfers keep the faster adapter busy longer.
 
 | Build | Ethernet / Wi-Fi KiB | Ethernet RX | Ethernet TX | Wi-Fi RX | Wi-Fi TX |
 |---|---:|---:|---:|---:|---:|
 | `2ff5b2d` fixed rate | 512 / 512 | 416.8 | 144.3 | 3.0 | 3.3 |
 | `3f603c8` adaptive | 512 / 512 | 469.9 | 117.8 | 8.4 | 9.0 |
 | `3f603c8` adaptive | 32768 / 512 | 661.4 | 779.0 | 7.5 | 8.2 |
+| `154e0ff` HT20, channel 153 | 8192 / 512 | 813.2 | 508.5 | 45.2 | 17.2 |
+| `067a534` shorter interrupt delay, warm link | 8192 / 512 | 805.1 | 552.9 | 45.5 | 16.7 |
+| `54e9631` batched TX notifications | 8192 / 512 | 799.7 | 584.3 | 46.0 | 17.0 |
+| `54e9631` batched TX notifications | 32768 / 2048 | 868.3 | 792.1 | 57.0 | 20.5 |
 
-The short Ethernet transfers include a large share of connection setup time. Use `--nic usb0=32768 --nic wlan0=512` to repeat the longer test. The driver reached the negotiated 54 Mbit/s transmit rate and also fell back during the run. The results describe this LAN and access point. The station does not yet negotiate HT or VHT.
+For the 512 KiB Ethernet transfers, connection setup takes a large share of the test time. To repeat the longer simultaneous workload, run `sudo stresstest --https8 https://192.0.2.10:8443 2048 --nic usb0=32768 --nic wlan0` with the address of your trusted test peer. The 8265 currently supports HT20 and single-frame transmission. Wider channels and VHT are still open work.
 
 The [SCP test](stress_scp.md) ran three uploads and three downloads per interface, with 4096 KiB files over Ethernet and 128 KiB over Wi-Fi. All 24.75 MiB matched. All ten daemons stayed ready with zero restarts. Frame and DMA allocations remained at 1167 and 2159 pages respectively, and both memory accounting deltas were zero.
 
 Stack samples on `3f603c8` frequently landed in Wi-Fi transmit and completion processing. Earlier wired-only samples on `2ff5b2d` often landed in `netd`, including kernel page release and mapping work. Frequent context switches could postpone sampling in these builds. Repeat the profile on a build with the scheduler deadline fix before comparing percentages.
+
+On `154e0ff` a separate Wi-Fi-only run with 2048 KiB per worker reached 49.6 Mbit/s RX and 19.7 Mbit/s TX. In a 15-second sample of mixed and wireless transfers, `perf stacks 15 --hz 997` attributed 48% of busy samples to `iwlwifid`. Two device status reads in the service loop accounted for about half of those samples. The comparison with earlier runs also changes band and access point conditions.
+
+On `067a534` the driver reduced the interrupt delay after WPA2 authorization, checked for late completions before sleeping and limited waits to 2 ms with TX outstanding. In the same Wi-Fi-only workload, the warmed link reached 52.2 Mbit/s RX and 20.7 Mbit/s TX. Total system interrupts rose from 7,559 to 12,965 during these runs. On `54e9631` the driver also publishes up to 32 queued data descriptors with one register write. This does not aggregate frames over the air.
+
+The three longer runs on `54e9631` completed all 96 transfers. A separate Ethernet-only run with 32768 KiB per worker reached 925.8 Mbit/s RX and 825.0 Mbit/s TX. The final 8265 report during the test showed 85,283 acknowledged frames, two failed transmissions, two receive Block Ack agreements, zero receive drops and zero reorder timeouts. All ten services stayed ready with zero restarts. Both memory accounting deltas in `free -v` were zero.
 
 ## Regression tests
 

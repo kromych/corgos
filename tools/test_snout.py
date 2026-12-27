@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Exchange synthetic MJPEG over TLS between two isolated release guests."""
+
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import run  # noqa: E402
+
+
+def build(arch: str) -> Path:
+    target = run.ARCH_CONFIG[arch]["user_target"]
+    if arch == "x86_64":
+        flags = f'--sysroot {run.USER_X64_SYSROOT} -C target-cpu=x86-64-v3 --cfg chacha20_backend="avx2"'
+    else:
+        flags = f"--sysroot {run.USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve"
+    flags += (" -C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie"
+              f" -C link-arg=--no-dynamic-linker -C link-arg=-T{ROOT / 'build/user.lds'}")
+    run.run_cargo(["--release", "--target", target, "-p", "corgos_apps", "--example", "snoutbench"], flags)
+    path = ROOT / "target" / target / "release/examples/snoutbench"
+    run.check_user_elf(path, arch)
+    return path
+
+
+class Guest:
+    prompt = b"corgos:/home/corgi$ "
+
+    def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int):
+        cfg = run.ARCH_CONFIG[arch]
+        addr = f"192.168.100.{number}/24"
+        esp, ovmf, disk = run.assemble_images(
+            arch, True, True, output_dir=work, rc_cmd=f"ip addr add eth0 {addr}",
+        )
+        root = work / "target" / f"rootfs-{arch}"
+        shutil.copy(program, root / "bin/snoutbench")
+        run.mkext2.build_ext2_image(root, disk, size_mib=64)
+        fd = link.fileno()
+        cmd = [
+            f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], "-cpu", cfg["cpu"],
+            "-m", "512M", "-smp", "2", *cfg["semihosting"],
+            "-chardev", "stdio,id=con0", "-device", "virtio-serial-pci,disable-legacy=on",
+            "-device", "virtconsole,chardev=con0", "-serial", f"file:{work / 'uart.log'}",
+            "-drive", f"format=raw,file=fat:rw:{esp}",
+            "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_code'].name},readonly=on",
+            "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_vars'].name}",
+            "-drive", f"id=disk0,file={disk},format=raw,if=none",
+            "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
+            "-netdev", f"socket,id=net0,fd={fd}",
+            "-device", f"virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:0{number}",
+            "-device", "virtio-rng-pci", "-nographic",
+        ]
+        self.pending = b""
+        self.proc = subprocess.Popen(cmd, cwd=ROOT, pass_fds=(fd,), stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    def expect(self, marker: bytes, timeout: int = 40) -> bytes:
+        deadline = time.monotonic() + timeout
+        while marker not in self.pending:
+            if time.monotonic() >= deadline or self.proc.poll() is not None:
+                raise RuntimeError(f"no {marker!r}, tail {self.pending[-350:]!r}")
+            if select.select([self.proc.stdout], [], [], 0.2)[0]:
+                self.pending = (self.pending + os.read(self.proc.stdout.fileno(), 8192))[-32768:]
+        output, _, self.pending = self.pending.partition(marker)
+        return output
+
+    def send(self, command: str):
+        self.proc.stdin.write(command.encode() + b"\n")
+        self.proc.stdin.flush()
+
+    def identity(self) -> str:
+        self.expect(b"tty1 login: ", 120)
+        self.send("corgi")
+        self.expect(b"Password: ")
+        self.send("")
+        self.expect(self.prompt)
+        self.send("snoutbench --identity /tmp/test.key")
+        result = self.expect(self.prompt)
+        pin = re.search(rb"(?m)^([0-9a-f]{64})\r?$", result)
+        if not pin:
+            raise RuntimeError(f"no temporary benchmark identity: {result[-240:]!r}")
+        return pin[1].decode()
+
+    def result(self, width: int, count: int) -> int:
+        out = self.expect(self.prompt, 80)
+        summary = re.search(
+            rf"snoutbench: {width}x{width * 3 // 4} {count} pairs in \d+ ms, \d+\.\d fps, "
+            r"([1-9]\d*) JPEG bytes received, ([1-9]\d*) bytes rendered to memory",
+            out.decode(errors="replace"),
+        )
+        if not summary:
+            raise RuntimeError(f"no benchmark result: {out[-350:]!r}")
+        print(summary[0], flush=True)
+        # With an odd frame count each peer renders a different last pattern.
+        # Color codes differ in length. The JPEG payloads are equally sized.
+        return int(summary[1])
+
+
+def exercise(arch: str, program: Path, count: int):
+    # The only Ethernet link is this local socket pair. No host forwarding.
+    with ExitStack() as stack:
+        work = stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="snout-"))
+        left, right = socket.socketpair()
+        with left, right:
+            server = Guest(arch, Path(work) / "answer", program, left, 1)
+            stack.callback(server.stop)
+            client = Guest(arch, Path(work) / "call", program, right, 2)
+            stack.callback(client.stop)
+        answer_pin, caller_pin = server.identity(), client.identity()
+        for width in (320, 640):
+            port = 4400 + width
+            server.send(f"snoutbench --answer {port} /tmp/test.key {caller_pin} {width} {count}")
+            server.expect(b"snoutbench: listening")
+            client.send(f"snoutbench --call 192.168.100.1:{port} /tmp/test.key {answer_pin} {width} {count}")
+            if client.result(width, count) != server.result(width, count):
+                raise RuntimeError("synthetic frame totals differ")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", choices=run.ARCH_CONFIG, default="x86_64")
+    parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--frames", type=int, default=30)
+    args = parser.parse_args()
+    if not 1 <= args.frames <= 900:
+        parser.error("--frames must be between 1 and 900")
+    binary = build(args.arch)
+    print(binary, flush=True)
+    if not args.build_only:
+        exercise(args.arch, binary, args.frames)

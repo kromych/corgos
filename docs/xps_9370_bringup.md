@@ -19,15 +19,18 @@ For current deployments, follow the [dual-boot update and recovery procedure](ba
   - `00:14.0` Intel Sunrise Point-LP xHCI 1.2 `[8086:9d2f]` (`BAR0=0xdc410000`, 18 ports, MSI)
   - `01:00.0` Realtek RTS525A PCIe Card Reader `[10ec:525a]`
   - `02:00.0` Qualcomm Atheros QCA6174 hw3.2 Wi-Fi `[168c:003e]` (Killer 1435 `1a56:143a`, `BAR0=0xdc000000`, MSI)
-  - `6e:00.0` WD PC SN730 NVMe 512 GB `[15b7:5006]` (`BAR0=0xdc200000`, MSI-X 65 vectors). Partition layout: `nvme0n1p1` 600 MiB FAT32 ESP, `nvme0n1p2` 1 GiB `/boot`, `nvme0n1p3` 473.4 GiB btrfs (shrunk by 2 GiB), `nvme0n1p4` 2048 MiB GPT partition labeled `CorgOS-Scratch` (`LBA 996020224..=1000214527`).
+  - `6e:00.0` WD PC SN730 NVMe 512 GB `[15b7:5006]` (`BAR0=0xdc200000`, MSI-X 65 vectors). In disk order, p1 holds the 600 MiB FAT32 ESP, p2 holds 1 GiB of `/boot`, p3 holds 441.35 GiB of Fedora Btrfs, p5 holds 32 GiB of CorgOS ext2 and p4 holds the original 2 GiB CorgOS root.
 
 ## Boot Layout and Safety Controls
 
 - CorgOS boot artifacts are installed under `/boot/efi/EFI/CORGOS/` (`bootx64.efi`, `corgos`, `corgos-boot-x86_64.ini`); the gzip-compressed userspace `initrd.tar.gz` is linked directly into the read-only `.initrd` ELF64 section of `corgos`.
-- Persistent ext2 root filesystem resides on `/dev/nvme0n1p4` (`CorgOS-Scratch`, 2048 MiB), carrying `/bin`, `/etc`, `/lib/firmware/ath10k/QCA6174/hw3.0/{firmware-6.bin,board-2.bin}`, `/etc/wifi.conf` (mode `0600`, provisioned locally on-device), and `/linux`.
+- The active root is `/dev/nvme0n1p5` (`CorgOS-Root`, LBA 928911360 through 996020223). The INI selects its GPT PARTUUID with `root_part_guid`. The root carries local accounts, SSH keys, `/etc/wifi.conf` (mode `0600`), QCA6174 firmware and `/linux`.
+- Keep `/dev/nvme0n1p4` (`CorgOS-Scratch`, LBA 996020224 through 1000214527) intact. Earlier test results below refer to this volume. To roll back from Fedora, verify the original root and restore its matching EFI backup including the p4 selector. Boot once and check the selected LBA range in `/proc/nvme`. Changes made on p5 stay on p5.
 - UEFI boot entry `Boot0002* CorgOS` points to `\EFI\CORGOS\bootx64.efi`. `BootOrder` stays fixed at `0003,0001` (`Boot0003* Fedora` default). Unattended runs always use one-shot `efibootmgr -n 0002`.
 - Both `boot_loader` and `kernel_start` arm `intel_oc_wdt` at `0x1854` (`watchdog_sec = 30`) so a firmware or kernel stall triggers a hardware reboot back into Fedora.
-- `nvmed` verifies every read/write/batch run against the `CorgOS-Scratch` GPT bounds before submitting NVMe SQEs and refuses any write outside `CorgOS-Scratch` with `-EROFS`.
+- `nvmed` exposes the selected root with partition-relative sectors. During the p5 trial, `/proc/nvme` reported p5 read/write and p1 through p4 unavailable.
+
+The 32 GiB migration used a fresh ext2 filesystem with 4 KiB blocks, 256 groups of 32,768 blocks and 1,048,576 inodes. Growing the original layout in place would have required 745 block groups, above the startup checker's limit of 512. Fedora verified the restored files and permissions and read back the entire partition before the first boot. Startup `e2fsck` took 151 ms with zero errors and warnings. The four stress phases and 16-reader, 16-writer test passed. Fedora checked both unmounted roots before the trial timer was removed.
 
 ## Root Cause and Fix: Linux Mount `"structure needs cleaning"` (`EUCLEAN`)
 
@@ -86,6 +89,10 @@ Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines mea
 | **16x16 HTTPS TLS 1.3 over 5 GHz Wi-Fi** (32 MiB RX + 32 MiB TX) | -- | 11.9 MiB/s (99.8 Mbps) | 48.6 MiB/s (407.7 Mbps) | **53.8 MiB/s (451.3 Mbps)** (26.9 / 26.9, 1189 ms) | **100.2%** of Fedora raw TCP ceiling (**4.52x**) |
 | **16x16 SCP `-O` over 5 GHz Wi-Fi <-> SN730 NVMe** (64 MiB DL + 64 MiB UL) | -- | 7.27 MiB/s (61.0 Mbps) | 16.74 MiB/s (140.4 Mbps) | **50.89 MiB/s (426.9 Mbps)** (2.52 s, 16/16 SHA-256) | **94.8%** of Fedora raw TCP ceiling (**7.00x**) |
 | **Post-stress `e2fsck -fn /dev/nvme0n1p4` + Linux `mount`** | 0 errors | 0 errors | 0 errors | **0 errors (`LINUX_MOUNT_OK`)** | Pass |
+
+### Parallel SCP on channel 153
+
+With six uploads and six downloads of 3072 KiB each, the median aggregate rate over three runs was 378.73 Mbit/s on `2954c62` and 382.85 Mbit/s on `75554be`. Each run verified all 36 MiB. The ranges overlapped. A 997 Hz stack sample on the updated build attributed 25% of busy samples to `sshd`, 24% to `posixd`, 24% to `netd` and 13% to `ath10kd`. See the [SCP procedure](stress_scp.md) and the [two-way video measurements](snout.md#measure-two-machines-on-a-lan).
 
 ### Choosing a band on the QCA6174
 

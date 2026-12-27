@@ -4,10 +4,12 @@ These steps apply to the [Dell XPS 13 9370](xps_9370_bringup.md) and [GPD MicroP
 
 | Machine | Build | Fedora recovery | One-shot CorgOS boot | CorgOS root as seen from Fedora |
 | --- | --- | --- | --- | --- |
-| XPS 9370 | x86-64-v3 | Boot0003, Intel OC watchdog | `efibootmgr -n 0002` | `/dev/nvme0n1p4`, 2 GiB, Linux filesystem GPT type |
+| XPS 9370 | x86-64-v3 | Boot0003, Intel OC watchdog | `efibootmgr -n 0002` | `/dev/nvme0n1p5`, 32 GiB, CorgOS GPT type |
 | GPD MicroPC | x86-64-v2 | Boot0001, ACPI WDAT | `grub2-reboot 'CorgOS-BareMetal'` | `/dev/sda4`, 16 GiB, CorgOS GPT type |
 
 The identifiers above describe these installations. Verify the current values before using them. The GPD firmware can ignore UEFI BootNext.
+
+The XPS keeps its original 2 GiB root on p4 for rollback. The [XPS boot layout](xps_9370_bringup.md#boot-layout-and-safety-controls) explains how to distinguish the two. Check the configured `root_part_guid` against the actual GPT before an update. Both filesystems contain a valid installation and the partition numbers are out of disk order.
 
 For the Windows [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md), use a removable Live RAM image with F12. Leave the internal drive and firmware boot order alone.
 

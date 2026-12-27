@@ -8,9 +8,13 @@
 
 use corgos_abi::posix::*;
 use corgos_fs::{BlockDevice, ExtFs, BLOCK_SIZE};
+use std::cell::Cell;
 
 struct MemBlockDev {
     blocks: Vec<[u8; BLOCK_SIZE]>,
+    reads: Cell<usize>,
+    writes: usize,
+    unreadable: Cell<Option<u32>>,
 }
 
 impl MemBlockDev {
@@ -82,7 +86,12 @@ impl MemBlockDev {
         rd[20] = b'.';
         rd[21] = b'.';
 
-        Self { blocks }
+        Self {
+            blocks,
+            reads: Cell::new(0),
+            writes: 0,
+            unreadable: Cell::new(None),
+        }
     }
 }
 
@@ -91,15 +100,134 @@ impl BlockDevice for MemBlockDev {
         self.blocks.len() as u64
     }
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.reads.set(self.reads.get() + 1);
+        if self.unreadable.get() == Some(blk_num) {
+            return Err(-EIO);
+        }
         let b = self.blocks.get(blk_num as usize).ok_or(-EIO)?;
         dst.copy_from_slice(b);
         Ok(())
     }
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.writes += 1;
         let b = self.blocks.get_mut(blk_num as usize).ok_or(-EIO)?;
         b.copy_from_slice(src);
         Ok(())
     }
+}
+
+#[test]
+fn checkout_reuses_path_inodes() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(1024)).unwrap();
+    let dir = "/home/corgi/tree/include/linux";
+    for path in [
+        "/home",
+        "/home/corgi",
+        "/home/corgi/tree",
+        "/home/corgi/tree/include",
+        dir,
+    ] {
+        fs.mkdir(path, 0o755).unwrap();
+    }
+    for i in 0..500 {
+        fs.create_file(&format!("{dir}/header{i:03}.h"), 0o644).unwrap();
+    }
+    let parent = fs.read_inode(fs.resolve_path(dir).unwrap()).unwrap();
+    assert_eq!(parent.size, 3 * BLOCK_SIZE as u64);
+
+    // Count requests at the cache boundary, including hits. A negative lookup,
+    // creation, partial write and stat used to cost 107 block reads. Four
+    // walks need 14 + 14 + 15 + 15 reads, plus 12 for the mutations.
+    let path = format!("{dir}/added.h");
+    fs.device().reads.set(0);
+    let writes = fs.device().writes;
+    assert_eq!(fs.lstat_path(&path).unwrap_err(), -ENOENT);
+    let ino = fs.create_file_owned(&path, 0o644, 1000, 1000).unwrap();
+    assert_eq!(fs.write_file(&path, 0, b"header"), Ok(6));
+    assert_eq!(fs.stat_path(&path).unwrap().st_ino, ino as u64);
+    let reads = fs.device().reads.get();
+    let writes = fs.device().writes - writes;
+    assert!(reads <= 70, "{reads} reads");
+    assert_eq!(writes, 11);
+
+    // Finding a name in block zero must not hide an error later in the directory.
+    let before = fs.device().writes;
+    fs.device().unreadable.set(Some(parent.direct(2)));
+    assert_eq!(fs.resolve_path(&format!("{dir}/header000.h")), Err(-EIO));
+    assert_eq!(fs.create_file(&path, 0o644), Err(-EIO));
+    assert_eq!(fs.device().writes, before);
+}
+
+#[test]
+fn hard_link_requires_a_complete_destination_lookup() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.create_file("/source", 0o600).unwrap();
+    let dir = fs.mkdir("/dst", 0o755).unwrap();
+    for i in 0..220 {
+        fs.create_file(&format!("/dst/header{i:03}.h"), 0o644).unwrap();
+    }
+    // Make space in the first block. An insertion would succeed there even
+    // when the second block cannot be checked for a conflicting name.
+    fs.unlink("/dst/header000.h").unwrap();
+    let second = fs.read_inode(dir).unwrap().direct(1);
+    assert_ne!(second, 0);
+    let writes = fs.device().writes;
+    fs.device().unreadable.set(Some(second));
+    assert_eq!(fs.create_hard_link("/source", "/dst/link"), Err(-EIO));
+    assert_eq!(fs.device().writes, writes);
+    fs.device().unreadable.set(None);
+    assert_eq!(fs.stat_path("/source").unwrap().st_nlink, 1);
+    assert_eq!(fs.resolve_path("/dst/link"), Err(-ENOENT));
+    fs.create_hard_link("/source", "/dst/link").unwrap();
+    assert_eq!(fs.stat_path("/source").unwrap().st_nlink, 2);
+}
+
+#[test]
+fn lookup_follows_relative_links_and_preserves_the_final_component() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.mkdir("/src", 0o755).unwrap();
+    fs.mkdir("/src/include", 0o755).unwrap();
+    fs.create_symlink("/src/inc", "include").unwrap();
+    let link = fs.create_symlink("/src/include/ref", "../header").unwrap();
+    assert_eq!(fs.create_file("/src/inc/ref", 0o644), Err(-EEXIST));
+    let file = fs.create_file("/src/header", 0o644).unwrap();
+    let path = "/./src//inc/./ref";
+    assert_eq!(fs.resolve_path(path), Ok(file));
+    assert_eq!(fs.resolve_path_nofollow(path), Ok(link));
+    fs.create_symlink("/src/loop", "loop").unwrap();
+    assert_eq!(fs.resolve_path("/src/loop"), Err(-ELOOP));
+}
+
+#[test]
+fn exclusive_create_checks_the_final_name_before_allocating() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.mkdir("/dir", 0o755).unwrap();
+    fs.create_symlink("/alias", "/dir").unwrap();
+    fs.create_file_owned("/alias/ref", 0o600, 41, 42).unwrap();
+    fs.write_file("/dir/ref", 0, b"old").unwrap();
+    fs.create_symlink("/dir/live", "ref").unwrap();
+    fs.create_symlink("/dir/dangling", "missing").unwrap();
+
+    // vfsd delegates O_CREAT | O_EXCL directly to this operation, even
+    // with O_TRUNC. A dangling link still occupies its directory entry.
+    let writes = fs.device().writes;
+    for (path, errno) in [
+        ("/", EEXIST),
+        ("///", EEXIST),
+        ("/dir/", EEXIST),
+        ("/alias/ref///", EEXIST),
+        ("/dir/live", EEXIST),
+        ("/alias/dangling", EEXIST),
+        ("/dir/absent/ref", ENOENT),
+        ("/dir/ref/sub", ENOTDIR),
+    ] {
+        assert_eq!(fs.create_file_owned(path, 0o644, 1, 2), Err(-errno), "{path}");
+    }
+    assert_eq!(fs.device().writes, writes);
+    assert_eq!(fs.resolve_path("/dir/missing"), Err(-ENOENT));
+    let st = fs.stat_path("/dir/ref").unwrap();
+    assert_eq!((st.st_uid, st.st_gid, st.st_mode & 0o777), (41, 42, 0o600));
+    assert_eq!(fs.read_file("/dir/ref", 0, 8).unwrap(), b"old");
 }
 
 #[test]
@@ -834,4 +962,81 @@ fn unlink_device_node_preserves_blocks_matching_device_number() {
         assert_eq!(fs.free_blocks(), free);
         assert!(fs.device().blocks[2] == bitmap);
     }
+}
+
+#[path = "host_fs_tests/rename.rs"]
+mod rename;
+
+#[test]
+fn oversized_directories_never_report_partial_results_or_vacancy() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    let dir = fs.mkdir("/dir", 0o755).unwrap();
+    fs.create_file("/dir/early", 0o600).unwrap();
+    let mut dev = fs.into_device();
+    let size = (dir as usize - 1) * 128 + 4;
+    for bytes in [4 * 1024 * 1024 + 1, u32::MAX] {
+        dev.blocks[4][size..size + 4].copy_from_slice(&bytes.to_le_bytes());
+        let mut fs = ExtFs::mount(dev).unwrap();
+        let writes = fs.device().writes;
+        assert_eq!(fs.read_dir_entries(dir), Err(-EIO));
+        assert_eq!(fs.dir_usage_bytes("/"), Err(-EIO));
+        assert_eq!(fs.resolve_path("/dir/early"), Err(-EIO));
+        assert_eq!(fs.resolve_path_nofollow("/dir/missing"), Err(-EIO));
+        assert_eq!(fs.create_file("/dir/another", 0o600), Err(-EIO));
+        assert_eq!(fs.rmdir("/dir"), Err(-EIO));
+        assert_eq!(fs.device().writes, writes);
+        dev = fs.into_device();
+    }
+}
+
+#[test]
+fn full_size_directory_can_reuse_space_but_cannot_grow() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(1200)).unwrap();
+    let target = fs.create_file("/target", 0o600).unwrap();
+    let dir = fs.create_file("/dir", 0o755).unwrap();
+
+    // Build all but the last block using the regular file writer to avoid
+    // thousands of successive directory walks. Each record fills its slot.
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut data = vec![0u8; LIMIT - BLOCK_SIZE];
+    for (i, slot) in data.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        slot[..4].copy_from_slice(&target.to_le_bytes());
+        slot[4..6].copy_from_slice(&256u16.to_le_bytes());
+        slot[6] = 248;
+        slot[7] = 1;
+        slot[8..].copy_from_slice(format!("{i:0248}").as_bytes());
+    }
+    // Split the first slot into ".", ".." and a 232-byte record.
+    for (off, ino, name) in [(0, dir, "."), (12, 2, "..")] {
+        data[off..off + 4].copy_from_slice(&ino.to_le_bytes());
+        data[off + 4..off + 6].copy_from_slice(&12u16.to_le_bytes());
+        data[off + 6] = name.len() as u8;
+        data[off + 7] = 2;
+        data[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    data[24..28].copy_from_slice(&target.to_le_bytes());
+    data[28..30].copy_from_slice(&232u16.to_le_bytes());
+    data[30] = 224;
+    data[31] = 1;
+    assert_eq!(fs.write_file("/dir", 0, &data), Ok(data.len()));
+    let mut dev = fs.into_device();
+    let mode = (dir as usize - 1) * 128;
+    dev.blocks[4][mode..mode + 2].copy_from_slice(&((S_IFDIR | 0o755) as u16).to_le_bytes());
+    let mut fs = ExtFs::mount(dev).unwrap();
+    let free = fs.free_blocks();
+    // The first insertion grows to exactly 4 MiB. The others consume
+    // remaining slack in that last block without extending the directory.
+    let mut saved = 0;
+    for i in 0..16 {
+        saved = fs.create_file(&format!("/dir/x{i:0247}"), 0o600).unwrap();
+    }
+    assert_eq!(fs.free_blocks(), free - 1);
+    let inode_bitmap = fs.device().blocks[3];
+    assert_eq!(fs.create_file("/dir/overflow", 0o600), Err(-ENOSPC));
+    assert_eq!(fs.device().blocks[3], inode_bitmap);
+    assert_eq!(fs.free_blocks(), free - 1);
+    let fs = ExtFs::mount(fs.into_device()).unwrap();
+    assert_eq!(fs.read_inode(dir).unwrap().size, LIMIT as u64);
+    assert_eq!(fs.resolve_path(&format!("/dir/x{:0247}", 15)), Ok(saved));
+    assert_eq!(fs.resolve_path("/dir/overflow"), Err(-ENOENT));
 }

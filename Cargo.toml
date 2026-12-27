@@ -9,6 +9,7 @@ members = [
   "corgos/fs",
   "corgos/gdb",
   "corgos/gfx",
+  "corgos/git",
   "corgos/kernel/start",
   "corgos/net",
   "corgos/nvme",
@@ -24,11 +25,12 @@ members = [
   "support/page_bitmap",
   "support/poll_uart",
   "support/semihosting",
+  "support/sha1",
   "support/uefi_guids",
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 license = "MIT"
 
 [workspace.dependencies]
@@ -47,8 +49,10 @@ corgos_gdb = { path = "corgos/gdb" }
 corgos_gfx = { path = "corgos/gfx" }
 corgos_nvme = { path = "corgos/nvme" }
 corgos_pkg = { path = "corgos/pkg" }
+corgos_sha1 = { path = "support/sha1" }
 corgos_usb = { path = "corgos/usb" }
 corgos_wifi = { path = "corgos/wifi" }
+corgos_git = { path = "corgos/git" }
 boot_logger = { path = "corgos/boot/logger" }
 ini_file = { path = "support/ini_file" }
 page_bitmap = { path = "support/page_bitmap" }

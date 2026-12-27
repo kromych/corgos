@@ -7,6 +7,11 @@ import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .gen_manpages import PAGES, render_page
+else:
+    from gen_manpages import PAGES, render_page
+
 ROOT = Path(__file__).resolve().parent.parent
 MAN_DIR = ROOT / "data" / "man"
 SECTIONS = ("1", "5", "8")
@@ -59,9 +64,14 @@ def main() -> int:
         if f"    {name} - " not in content:
             errors.append(f"{page.relative_to(ROOT)}: NAME line missing `    {name} - ...` summary")
 
-    # Verify tools/gen_manpages.py covers every inbox program too so regeneration never drops pages.
-    gen_text = (ROOT / "tools" / "gen_manpages.py").read_text(encoding="utf-8")
-    gen_names = set(re.findall(r'\(\s*"[158]"\s*,\s*"([^"]+)"\s*,', gen_text))
+    # Compare in memory. Running the generator here would hide stale installed pages.
+    gen_names = set()
+    for spec in PAGES:
+        sec, name = spec[:2]
+        gen_names.add(name)
+        path = MAN_DIR / f"man{sec}" / f"{name}.{sec}"
+        if not path.is_file() or path.read_text(encoding="utf-8") != render_page(*spec):
+            errors.append(f"{path.relative_to(ROOT)} is missing or stale. Run python3 tools/gen_manpages.py")
     for name in all_inbox:
         if name not in gen_names:
             errors.append(f"Inbox program `{name}` missing from tools/gen_manpages.py PAGES")

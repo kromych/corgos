@@ -1,5 +1,5 @@
 //! Synthetic configuration descriptors. No controller or camera is required.
-use corgos_abi::posix::CAMERA_MJPEG;
+use corgos_abi::posix::{CAMERA_MJPEG, CAMERA_MJPEG_STREAM};
 use corgos_usb::uvc::parse_config;
 
 const STREAM: &[u8] = &[9, 4, 1, 0, 0, 14, 2, 0, 0];
@@ -249,6 +249,23 @@ fn capture_requires_complete_consistent_descriptor_and_negotiation() {
 }
 
 #[test]
+fn stream_keeps_first_packet_across_fid_transition_and_discards_damaged_images() {
+    use corgos_usb::uvc::capture::Frame;
+    let (mut wire, mut ready) = (Frame::default(), Frame::default());
+    wire.stream_payload(&[2, 0, 0xff, 0xd8, 1, 0xff, 0xd9], &mut ready).unwrap();
+    assert!(ready.bytes().is_empty());
+    wire.stream_payload(&[2, 1, 0xff, 0xd8, 2], &mut ready).unwrap();
+    assert_eq!(ready.bytes(), [0xff, 0xd8, 1, 0xff, 0xd9]);
+    wire.stream_payload(&[2, 3, 0xff, 0xd9], &mut ready).unwrap();
+    assert_eq!(ready.bytes(), [0xff, 0xd8, 2, 0xff, 0xd9]);
+    wire.stream_payload(&[2, 0x42, 0xff, 0xd8, 3, 0xff, 0xd9], &mut ready).unwrap();
+    assert_eq!(ready.bytes(), [0xff, 0xd8, 2, 0xff, 0xd9]);
+    ready.clear();
+    wire.stream_payload(&[2, 3, 0xff, 0xd8, 4, 0xff, 0xd9], &mut ready).unwrap();
+    assert_eq!(ready.bytes(), [0xff, 0xd8, 4, 0xff, 0xd9]);
+}
+
+#[test]
 fn fid_change_without_eof_requires_an_intact_jpeg() {
     use corgos_usb::uvc::capture::Frame;
     let mut frame = Frame::default();
@@ -329,7 +346,7 @@ fn x1_gen6_selects_supported_frames_and_the_smallest_sufficient_alt() {
         STREAM, &vs,
     ]);
     let camera = parse_config(&raw).unwrap();
-    for (format, w, h) in [(CAMERA_MJPEG, 640, 480), (CAMERA_YUY2, 320, 240)] {
+    for (format, w, h) in [(CAMERA_MJPEG, 640, 480), (CAMERA_YUY2, 320, 240), (CAMERA_MJPEG_STREAM, 320, 240)] {
         let proposal = camera.propose(3, format).unwrap();
         assert_eq!((proposal.width, proposal.height), (w, h));
         let mut reply = proposal.probe();

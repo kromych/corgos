@@ -1,5 +1,5 @@
 //! 8265 gen1 station rings. See Intel iwlwifi v6.12 pcie/tx.c,
-//! mvm/tx.c, fw/api/{tx,txq}.h. No aggregation or hardware key slots.
+//! mvm/tx.c, fw/api/{tx,txq}.h. No TX aggregation or hardware key slots.
 //! The short-lived diagnostic probe never enables this path.
 
 use super::{fw, Result8265, Ring, Session, MS, RX_PUBLISHED, TFD_BYTES};
@@ -57,7 +57,8 @@ fn packet<'a>(
     let management = queue == MGMT;
     if frame[4] & 1 != 0
         || if management {
-            !matches!(frame[0], 0xb0 | 0x00) || frame[1] != 0
+            let addba = frame[0] == 0xd0 && frame.len() == 33 && frame[24..26] == [3, 1];
+            frame[1] != 0 || !(matches!(frame[0], 0xb0 | 0x00) || addba)
         } else {
             frame[0] != 8 || !matches!(frame[1], 1 | 0x41)
         }
@@ -206,6 +207,102 @@ impl AssociationEvent {
     }
 }
 
+// One fence and write pointer for a contiguous run on a single queue.
+// The 8-bit next index wraps to zero even for a non-empty run.
+fn publish_tx(bus: &impl Ring, queue: u8, next: u8) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    bus.write(
+        fw::HBUS_TARG_WRPTR,
+        (u32::from(queue) << 8) | u32::from(next),
+    );
+}
+
+/// One bounded service pass. A PCIe status read can wait behind posted
+/// writes. Check faults, RF kill and MAC clock together once before the
+/// drain, then again if preemption or RX work made that snapshot stale.
+pub(crate) struct Batch<'a, B: Ring> {
+    bus: &'a B,
+    pub(crate) irq: u32,
+    checked: u64,
+    remaining: usize,
+    staged: Option<u8>,
+}
+
+impl<'a, B: Ring> Batch<'a, B> {
+    pub(crate) fn begin(bus: &'a B) -> Result8265<Self> {
+        let irq = bus.interrupts()?;
+        Ok(Self {
+            bus,
+            irq,
+            checked: bus.now(),
+            remaining: SLOTS,
+            staged: None,
+        })
+    }
+
+    // The gen1 RX interrupt can precede the DMA update to closed_rb_num.
+    // Schedule one follow-up, as on the 7265. Never rearm from a bare
+    // periodic interrupt or cancel a pending timer on a TX-only wakeup.
+    pub(crate) fn pace_rx(&self, mut set: impl FnMut(u8)) {
+        let rx = self.irq & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX) != 0;
+        if rx || self.irq & fw::CSR_INT_BIT_RX_PERIODIC != 0 {
+            set(0);
+            if rx {
+                set(0xff);
+            }
+        }
+    }
+
+    // Recheck the DMA producer after processing the batch. TX replies use
+    // this same RX ring. Avoid a full idle sleep with outstanding credits
+    // even if the device misses a wake, without polling an idle adapter.
+    pub(crate) fn wait_ns(&self, session: &mut Session, limit: u64) -> Result8265<u64> {
+        if session.ready(self.bus)? != 0 {
+            return Ok(0);
+        }
+        if session.active()?.tx.iter().any(|q| q.pending() != 0) {
+            return Ok(limit.min(2 * MS));
+        }
+        Ok(limit)
+    }
+
+    pub(crate) fn drain(&self, session: &mut Session) -> Result8265<usize> {
+        session.drain(self.bus)
+    }
+
+    fn recheck(&mut self) -> Result8265<u64> {
+        let now = self.bus.now();
+        if now.saturating_sub(self.checked) >= MS / 4 {
+            self.bus.interrupts()?;
+            self.checked = self.bus.now();
+            return Ok(self.checked);
+        }
+        Ok(now)
+    }
+
+    pub(crate) fn send(&mut self, live: &mut Live, frame: &[u8]) -> Result8265<()> {
+        if self.remaining == 0 {
+            return Err("station batch exhausted");
+        }
+        let now = self.recheck()?;
+        let next = live.stage_tx(self.bus, DATA, frame, now)?;
+        self.staged = Some(next);
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    // On a transport error the station exits and stops DMA. Never publish
+    // a partial batch from Drop or after observing a fault.
+    pub(crate) fn flush(&mut self) -> Result8265<()> {
+        if let Some(next) = self.staged {
+            self.recheck()?;
+            publish_tx(self.bus, DATA, next);
+            self.staged = None;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Live {
     ssid: String,
     pub(crate) channels: Vec<u8>,
@@ -220,6 +317,8 @@ pub(crate) struct Live {
     pub(crate) time_event: AssociationEvent,
     pub(crate) rate: rate::Control,
     channel: u8,
+    pub(crate) mimo: bool,
+    ht: bool,
     antennas: u32,
     tx: [Queue; 2],
 }
@@ -239,12 +338,18 @@ impl Live {
         Ok(&self.tx[queue_slot(q)?])
     }
     pub(crate) fn transmit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
+        bus.interrupts()?;
+        // Association, EAPOL and Block Ack responses must go out immediately.
+        let next = self.stage_tx(bus, q, frame, bus.now())?;
+        publish_tx(bus, q, next);
+        Ok(())
+    }
+
+    fn stage_tx(&mut self, bus: &impl Ring, q: u8, frame: &[u8], now: u64) -> Result8265<u8> {
         let queue = &mut self.tx[queue_slot(q)?];
-        let now = bus.now();
         if queue.full() {
             return Err("station TX queue full");
         }
-        bus.interrupts()?;
         let index = queue.next;
         let pa = bus.tx_buffer(q, index)?;
         let attempt = if q == DATA {
@@ -252,7 +357,7 @@ impl Live {
         } else {
             None
         };
-        bus.submit(packet(
+        bus.stage_tx(packet(
             q,
             index,
             pa,
@@ -266,10 +371,16 @@ impl Live {
         }
         queue.deadlines[index as usize % SLOTS] = now.saturating_add(TX_TIMEOUT);
         queue.next = index.wrapping_add(1);
-        Ok(())
+        Ok(queue.next)
     }
 
-    pub(super) fn observe(&mut self, op: u8, seq: u16, payload: &[u8], now: u64) -> Result8265<()> {
+    pub(super) fn observe(
+        &mut self,
+        op: u8,
+        seq: u16,
+        payload: &[u8],
+        bus: &impl Ring,
+    ) -> Result8265<()> {
         match op {
             fw::MVM_TX_CMD => {
                 let q = ((seq >> 8) & 31) as u8;
@@ -287,9 +398,9 @@ impl Live {
                 if frame[0] == 0x80 {
                     if let Some(peer) = &self.candidate {
                         if frame[10..16] == peer.bssid && frame[16..22] == peer.bssid {
-                            self.last_beacon = now;
+                            self.last_beacon = bus.now();
                         }
-                    } else if let Some(peer) = parse_beacon_or_probe_resp(frame, self.channel) {
+                    } else if let Some(mut peer) = parse_beacon_or_probe_resp(frame, self.channel) {
                         self.matched_ssid |= peer.ssid == self.ssid;
                         if peer.ssid == self.ssid
                             && peer.bssid == frame[10..16]
@@ -300,8 +411,9 @@ impl Live {
                             && peer.capability & 0x11 == 0x11
                             && secured(&peer.rsn_ie)
                         {
-                            self.last_beacon = now;
+                            self.last_beacon = bus.now();
                             self.rate.beacon(&frame[36..]);
+                            peer.has_ht &= self.ht && self.rate.can_ht();
                             self.candidate = Some(peer);
                         }
                     }
@@ -312,7 +424,10 @@ impl Live {
                         if matches!(frame[0], 0xc0 | 0xa0) {
                             return Err("station disconnected");
                         }
-                        if matches!(frame[0], 0x10 | 0xb0 | 0x08 | 0x88)
+                        // Only retain addressed Block Ack control traffic.
+                        let ba = frame[4..10] == self.local
+                            && (frame[0] == 0x84 || frame[0] == 0xd0 && frame.get(24) == Some(&3));
+                        if (ba || matches!(frame[0], 0x10 | 0xb0 | 0x08 | 0x88))
                             && frame.len() <= FRAME_BYTES
                         {
                             if self.incoming.len() < 64 {
@@ -333,7 +448,13 @@ impl Live {
 pub(super) fn mpdu(data: &[u8]) -> Option<&[u8]> {
     let len = usize::from(u16::from_le_bytes(*data.first_chunk()?));
     let status = data.get(4 + len..8 + len)?;
-    (len >= 24 && status[0] & 3 == 3).then(|| &data[4..4 + len])
+    let frame = &data[4..4 + len];
+    let valid_len = if frame.first() == Some(&0x84) {
+        len == 20
+    } else {
+        len >= 24
+    };
+    (valid_len && status[0] & 3 == 3).then_some(frame)
 }
 
 // WPA2 PSK, CCMP group and pairwise ciphers, no mandatory PMF.
@@ -383,6 +504,8 @@ impl Session {
             last_beacon: 0,
             time_event: Default::default(),
             rate: Default::default(),
+            ht: radio.ht,
+            mimo: radio.mimo,
             antennas: (radio.phy >> 16) & 15,
             tx: Default::default(),
         });
@@ -416,6 +539,10 @@ impl Session {
 
     pub(crate) fn pump(&mut self, bus: &impl Ring) -> Result8265<usize> {
         bus.interrupts()?;
+        self.drain(bus)
+    }
+
+    fn drain(&mut self, bus: &impl Ring) -> Result8265<usize> {
         let now = bus.now();
         // A driver preempted at the deadline may already have a TX reply
         // behind normal RX traffic. Check one snapshot of closed pages

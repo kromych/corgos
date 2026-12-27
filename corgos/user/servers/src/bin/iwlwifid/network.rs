@@ -116,7 +116,7 @@ impl Network {
         self.ring.publish_mac(session.active()?.local);
         self.ring.set_link_up(true);
         uprintln!(
-            "[iwlwifid] 8265 WPA2 authorized, link up, TX OFDM ceiling={} Mbps",
+            "[iwlwifid] 8265 WPA2 authorized, link up, TX ceiling={} Mbps",
             session.active()?.rate.maximum()
         );
         let result = self
@@ -147,49 +147,56 @@ impl Network {
                 triggered_badge: 0,
             },
         ];
+        // 256 us once authorized. Leave probe and firmware startup timings alone.
+        dev.coalescing(fw::CSR_HOST_INT_TIMEOUT_LOW);
         let mut eth = [0; NIC_SLOT_STRIDE];
-        let mut last_rate = session.active()?.rate.current();
+        let mut last_tx = 0;
+        let mut last_ba = (0, 0);
         let mut next_report = dev.now().saturating_add(2_000 * MS);
         loop {
             // Acknowledge old causes before consuming the producer index.
             // Re-arm MSI before draining to avoid a lost wakeup. A bounded
             // wait also covers devices that close a page after their IRQ.
             dev.write(fw::CSR_INT_MASK, 0);
-            let irq = dev.interrupts()?;
-            dev.write(fw::CSR_INT, irq);
+            let mut batch = live::Batch::begin(dev)?;
+            dev.write(fw::CSR_INT, batch.irq);
             dev.write(
                 fw::CSR_FH_INT_STATUS,
                 fw::CSR_FH_INT_RX_MASK | fw::CSR_FH_INT_TX_MASK,
             );
+            batch.pace_rx(|v| dev.periodic_rx(v));
             sys::irq_ack(SLOT_HW_IRQ).map_err(|_| "station IRQ acknowledge failed")?;
             dev.write(fw::CSR_INT_MASK, fw::CSR_INI_SET_MASK);
-            let n = session.pump(dev)?;
+            let n = batch.drain(session)?;
             let active = session.active()?;
             let now = dev.now();
             if now.saturating_sub(active.last_beacon) > 10_000 * MS {
                 return Err("station beacon timeout");
             }
-            if now >= next_report && active.rate.current() != last_rate {
-                last_rate = active.rate.current();
-                next_report = now.saturating_add(30_000 * MS);
-                uprintln!(
-                    "[iwlwifid] 8265 TX OFDM={} Mbps fallbacks={}",
-                    last_rate,
-                    active.rate.fallbacks
-                );
+            if now >= next_report {
+                let data = active.queue(live::DATA)?;
+                let ba = (station.ba.started, station.ba.refused);
+                if data.acked.saturating_sub(last_tx) >= 256 || ba != last_ba {
+                    last_tx = data.acked;
+                    last_ba = ba;
+                    uprintln!(
+                        "[iwlwifid] 8265 TX={} Mbps acked={} failed={} fallbacks={} rx_drops={} rx_ba={} ba_refused={} ba_frames={} ba_timeouts={}",
+                        active.rate.current(),
+                        data.acked,
+                        data.failed,
+                        active.rate.fallbacks,
+                        active.dropped,
+                        station.ba.started,
+                        station.ba.refused,
+                        station.ba.frames,
+                        station.ba.timeouts
+                    );
+                }
+                next_report = now.saturating_add(10_000 * MS);
             }
             let mut badge = 0;
-            for _ in 0..live::SLOTS {
-                let Some(frame) = active.incoming.pop_front() else {
-                    break;
-                };
-                if let Some(len) = station.receive(&frame, &mut eth) {
-                    if self.ring.push_rx(&eth[..len]) {
-                        badge |= 1;
-                    } else {
-                        active.dropped += 1;
-                    }
-                }
+            if station.drain_rx(dev, session, |packet| self.ring.push_rx(packet))? {
+                badge |= 1;
             }
             let had_backlog = self.ring.tx_used() >= 192;
             for _ in 0..live::SLOTS {
@@ -199,8 +206,9 @@ impl Network {
                 let Some(len) = self.ring.pop_tx(&mut eth) else {
                     break;
                 };
-                station.transmit(dev, session, &eth[..len])?;
+                station.transmit(&mut batch, session, &eth[..len])?;
             }
+            batch.flush()?;
             if self.ring.tx_used() < 192 && (self.ring.take_tx_blocked() || had_backlog) {
                 badge |= 2;
             }
@@ -214,7 +222,11 @@ impl Network {
             {
                 continue;
             }
-            match sys::event_wait(&mut items, 50 * MS) {
+            let wait = batch.wait_ns(session, station.ba.wait_ns(dev.now()))?;
+            if wait == 0 {
+                continue;
+            }
+            match sys::event_wait(&mut items, wait) {
                 Ok(_) | Err(SysError::TimedOut) => {}
                 Err(_) => return Err("station event wait failed"),
             }

@@ -24,6 +24,8 @@ pub mod pki;
 #[cfg(feature = "tls")]
 pub mod poly1305;
 #[cfg(feature = "tls")]
+pub mod snout;
+#[cfg(feature = "tls")]
 pub mod ssh;
 #[cfg(feature = "tls")]
 pub mod ssh_client;

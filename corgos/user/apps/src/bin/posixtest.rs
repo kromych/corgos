@@ -257,12 +257,41 @@ fn test_tmpfs_tree_and_open_files() {
     );
 }
 
+fn test_ref_replacement(path: &str, lock: &str) {
+    let fd = posix::open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(fd >= 0);
+    assert_eq!(posix::write(fd, b"old"), 3);
+    assert_eq!(posix::close(fd), 0);
+    let reader = posix::open(path, O_RDONLY, 0);
+    assert!(reader >= 0);
+    let writer = posix::open(lock, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(writer >= 0);
+    assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_WRONLY, 0o600), -EEXIST);
+    assert_eq!(posix::write(writer, b"new"), 3);
+    assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0o600), -EEXIST);
+    assert_eq!(posix::fsync(writer), 0);
+    assert_eq!(posix::rename_atomic(lock, "/not-a-sibling"), -EXDEV);
+    assert_eq!(posix::read_file_bytes(path).unwrap(), b"old");
+    assert_eq!(posix::rename_atomic(lock, path), 0);
+    assert_eq!(posix::fsync(writer), 0);
+    assert_eq!(posix::close(writer), 0);
+    let mut buf = [0; 3];
+    assert_eq!(posix::read(reader, &mut buf), 3);
+    assert_eq!(buf, *b"old");
+    assert_eq!(posix::close(reader), 0);
+    assert_eq!(posix::read_file_bytes(path).unwrap(), b"new");
+    assert_eq!(posix::open(lock, O_RDONLY, 0), -ENOENT);
+    assert_eq!(posix::unlink(path), 0);
+}
+
 fn test_ext2_storage_driver() {
     test_tmpfs_tree_and_open_files();
+    test_ref_replacement("/tmp/test-ref", "/tmp/test-ref.lock");
     let _ = posix::unlink("/testdir/file.txt");
     let _ = posix::rmdir("/testdir");
     assert_eq!(posix::mkdir("/testdir", 0o755), 0, "mkdir /testdir failed");
 
+    test_ref_replacement("/testdir/ref", "/testdir/ref.lock");
     let fd = posix::open("/testdir/file.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     assert!(fd >= 0, "open create failed: {fd}");
     let payload = b"CorgOS VirtIO-Blk + ext2 persistence OK";
@@ -280,6 +309,15 @@ fn test_ext2_storage_driver() {
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
     test_private_read("/testdir/file.txt", payload);
+    let alias = "/testdir/alias";
+    assert_eq!(posix::link("/testdir/file.txt", alias), 0);
+    let writer = posix::open(alias, O_WRONLY, 0);
+    assert!(writer >= 0);
+    assert_eq!(posix::rename_atomic("/testdir/file.txt", alias), 0);
+    assert_eq!(posix::write(writer, b"X"), 1);
+    assert_eq!(posix::close(writer), 0);
+    assert_eq!(posix::read_file_bytes("/testdir/file.txt").unwrap()[0], b'X');
+    assert_eq!(posix::unlink(alias), 0);
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 
@@ -1334,6 +1372,42 @@ fn assert_unprivileged_diagnostics() {
     ));
 }
 
+fn test_directory_search() {
+    const DIR: &str = "/home/sec_alice/walk";
+    const DEEP: &str = "/home/sec_alice/walk/deep";
+    const LEAF: &str = "/home/sec_alice/walk/deep/leaf";
+    const ALIAS: &str = "/home/sec_alice/alias";
+    const VIA_LINK: &str = "/home/sec_alice/alias/leaf";
+    assert_eq!(posix::mkdir(DIR, 0o700), 0);
+    assert_eq!(posix::mkdir(DEEP, 0o700), 0);
+    let fd = posix::open(LEAF, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(fd >= 0);
+    posix::close(fd);
+    assert_eq!(posix::symlink("walk/deep", ALIAS), 0);
+    assert_eq!(posix::lstat(ALIAS).unwrap().st_mode & S_IFMT, S_IFLNK);
+    assert_eq!(posix::stat(ALIAS).unwrap().st_mode & S_IFMT, S_IFDIR);
+    assert_eq!(posix::open(ALIAS, O_CREAT | O_EXCL | O_WRONLY, 0o600), -EEXIST);
+
+    // The ancestor must be searchable on every request, including after
+    // following a relative link. Directory read permission is independent.
+    assert_eq!(posix::chmod(DIR, 0o600), 0);
+    assert_eq!(posix::stat(LEAF).unwrap_err(), -EACCES);
+    assert_eq!(posix::open(VIA_LINK, O_RDONLY, 0), -EACCES);
+    assert_eq!(posix::chmod(DIR, 0o100), 0);
+    assert!(posix::stat(LEAF).is_ok());
+    let fd = posix::open(VIA_LINK, O_RDONLY, 0);
+    assert!(fd >= 0);
+    posix::close(fd);
+    assert_eq!(posix::stat("/home/sec_alice/alias/leaf/child").unwrap_err(), -ENOTDIR);
+    assert_eq!(posix::stat("/home/sec_alice/walk/missing/child").unwrap_err(), -ENOENT);
+
+    assert_eq!(posix::chmod(DIR, 0o700), 0);
+    assert_eq!(posix::unlink(ALIAS), 0);
+    assert_eq!(posix::unlink(LEAF), 0);
+    assert_eq!(posix::rmdir(DEEP), 0);
+    assert_eq!(posix::rmdir(DIR), 0);
+}
+
 fn test_users_permissions_and_sysctl() {
     assert_eq!(posix::console_login_required(), Ok(false));
     assert_eq!(posix::sudo_exec(&[alloc::string::String::from("echo")]), -EPERM);
@@ -1449,6 +1523,7 @@ fn test_users_permissions_and_sysctl() {
         assert!(ro >= 0);
         assert_eq!(posix::write(ro, b"no"), -EBADF as isize);
         posix::close(ro);
+        test_directory_search();
 
         // Privileged ops (chmod/chown/sysctl/hostname/bind<1024/kill root/useradd/root passwd) must fail.
         assert_eq!(posix::chmod("/etc/passwd", 0o777), -EPERM);
@@ -1571,16 +1646,21 @@ fn test_users_permissions_and_sysctl() {
         assert_eq!(posix::symlink("/etc/host_secret", "/home/jail_bob/esc"), 0);
         assert!(posix::open("/home/jail_bob/esc", O_RDONLY, 0) < 0);
         let _ = posix::unlink("/home/jail_bob/esc");
-        // Files inside the jail remain accessible.
-        let mfd = posix::open("/etc/motd", O_RDONLY, 0);
-        assert!(mfd >= 0, "jailed user should see /linux/etc/motd as /etc/motd");
-        let mut mbuf = [0u8; 64];
-        let mn = posix::read(mfd, &mut mbuf);
-        posix::close(mfd);
-        assert!(mn > 0);
-        assert!(core::str::from_utf8(&mbuf[..mn as usize])
-            .unwrap_or("")
-            .contains("CorgOS-Linux-Jail"));
+        // A relative link with excess ".." stays at the jail root, and
+        // the remaining path component still resolves inside that jail.
+        assert_eq!(posix::symlink("../../../../etc", "/home/jail_bob/esc"), 0);
+        for path in ["/etc/motd", "/home/jail_bob/esc/motd"] {
+            let mfd = posix::open(path, O_RDONLY, 0);
+            assert!(mfd >= 0, "jailed user should see /linux/etc/motd via {path}");
+            let mut mbuf = [0u8; 64];
+            let mn = posix::read(mfd, &mut mbuf);
+            posix::close(mfd);
+            assert!(mn > 0);
+            assert!(core::str::from_utf8(&mbuf[..mn as usize])
+                .unwrap_or("")
+                .contains("CorgOS-Linux-Jail"));
+        }
+        assert_eq!(posix::unlink("/home/jail_bob/esc"), 0);
         posix::exit(0);
     }
     let (_, jst) = posix::waitpid(jchild, 0).expect("waitpid jail_bob");

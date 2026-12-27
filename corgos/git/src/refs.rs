@@ -1,0 +1,216 @@
+//! Direct loose and packed refs with a symbolic or detached HEAD.
+use super::{join, text, Entry, Error, Fs, Oid, Repository, Result};
+use alloc::{collections::BTreeMap, format, string::String, vec};
+
+const MAX_REFS: usize = 16_384;
+const HEADS: &str = "refs/heads/";
+const TAGS: &str = "refs/tags/";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Head {
+    Branch(String),
+    Detached(Oid),
+}
+
+pub(crate) fn valid(name: &str) -> Result<()> {
+    if name.len() > 1024
+        || name.starts_with('-')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || matches!(name, "@" | "HEAD")
+        || name
+            .bytes()
+            .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+        || name.split('/').any(|s| {
+            s.is_empty()
+                || s.len() > 250
+                || s.starts_with('.')
+                || s.to_ascii_lowercase().ends_with(".lock")
+        })
+    {
+        return Err(Error::Invalid("reference name"));
+    }
+    Ok(())
+}
+
+fn direct(value: &str) -> Result<Oid> {
+    let id: Oid = value.parse()?;
+    if id.0 == [0; 20] {
+        return Err(Error::Invalid("null reference"));
+    }
+    Ok(id)
+}
+
+impl<F: Fs> Repository<'_, F> {
+    pub fn head(&self) -> Result<Head> {
+        let raw = self.read("HEAD", 2048)?;
+        let line = text(&raw)?.trim_end();
+        if let Some(name) = line.strip_prefix("ref: refs/heads/") {
+            valid(name)?;
+            return Ok(Head::Branch(name.into()));
+        }
+        Ok(Head::Detached(direct(line)?))
+    }
+
+    /// Loose refs shadow packed refs. Only expose local branches and tags.
+    pub fn refs(&self) -> Result<BTreeMap<String, Oid>> {
+        let mut refs = BTreeMap::new();
+        if let Some(raw) = self.optional("packed-refs", 2 * 1024 * 1024)? {
+            for line in text(&raw)?.lines() {
+                if line.starts_with(['#', '^']) {
+                    continue;
+                }
+                let (hex, name) = line.split_once(' ').ok_or(Error::Invalid("packed ref"))?;
+                if let Some(short) = name.strip_prefix(HEADS).or_else(|| name.strip_prefix(TAGS)) {
+                    valid(short)?;
+                    if refs.insert(name.into(), direct(hex)?).is_some() {
+                        return Err(Error::Invalid("duplicate packed ref"));
+                    }
+                    if refs.len() > MAX_REFS {
+                        return Err(Error::TooLarge);
+                    }
+                }
+            }
+        }
+        let mut dirs = vec![String::from("refs/heads"), String::from("refs/tags")];
+        let mut remaining = MAX_REFS;
+        while let Some(dir) = dirs.pop() {
+            let path = join(&self.dir, &dir);
+            match self.fs.kind(&path)? {
+                None => continue,
+                Some(Entry::Directory) => (),
+                _ => return Err(Error::Invalid("reference directory")),
+            }
+            for name in self.fs.list(&path)? {
+                if name.ends_with(".lock") {
+                    continue;
+                }
+                remaining = remaining.checked_sub(1).ok_or(Error::TooLarge)?;
+                let rel = join(&dir, &name);
+                let short = rel
+                    .strip_prefix(HEADS)
+                    .or_else(|| rel.strip_prefix(TAGS))
+                    .ok_or(Error::Invalid("reference path"))?;
+                valid(short)?;
+                match self.fs.kind(&join(&self.dir, &rel))? {
+                    Some(Entry::Directory) => dirs.push(rel),
+                    Some(Entry::File) => {
+                        let raw = self.read(&rel, 128)?;
+                        refs.insert(rel, direct(text(&raw)?.trim_end())?);
+                    }
+                    _ => return Err(Error::Invalid("reference file")),
+                }
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Resolve HEAD, a full object ID, a full ref, or an unambiguous short name.
+    pub fn resolve(&self, name: &str) -> Result<Oid> {
+        if matches!(name, "FETCH_HEAD" | "ORIG_HEAD") {
+            let raw = self.read(name, 64 * 1024)?;
+            return direct(
+                text(&raw)?
+                    .split_ascii_whitespace()
+                    .next()
+                    .ok_or(Error::Invalid("ref marker"))?,
+            );
+        }
+        if name == "HEAD" {
+            return match self.head()? {
+                Head::Detached(id) => Ok(id),
+                Head::Branch(branch) => self
+                    .refs()?
+                    .get(&format!("{HEADS}{branch}"))
+                    .copied()
+                    .ok_or(Error::NotFound),
+            };
+        }
+        if let Ok(id) = direct(name) {
+            return Ok(id);
+        }
+        let refs = self.refs()?;
+        if name.starts_with("refs/") {
+            return refs.get(name).copied().ok_or(Error::NotFound);
+        }
+        valid(name)?;
+        match (
+            refs.get(&format!("{HEADS}{name}")),
+            refs.get(&format!("{TAGS}{name}")),
+        ) {
+            (Some(_), Some(_)) => Err(Error::Invalid("ambiguous revision")),
+            (Some(id), None) | (None, Some(id)) => Ok(*id),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// Create a branch or unannotated tag without replacing an existing ref.
+    pub fn create_ref(&self, tag: bool, name: &str, id: Oid) -> Result<()> {
+        valid(name)?;
+        if tag {
+            self.object(id)?;
+            return self.compare_and_set(&format!("{TAGS}{name}"), None, id);
+        }
+        let id = self.commit_id(id)?;
+        self.locked("HEAD", || self.create_other_branch(name, id))
+    }
+
+    /// Caller holds HEAD.lock and has validated the branch and commit. HEAD
+    /// can already name an unborn branch. Creating its ref alone would
+    /// strand the worktree without an index. Also reserve its namespace so
+    /// a nested ref cannot block the first commit by creating a directory.
+    pub(crate) fn create_other_branch(&self, name: &str, id: Oid) -> Result<()> {
+        if let Head::Branch(active) = self.head()? {
+            let overlaps = active
+                .split('/')
+                .zip(name.split('/'))
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if overlaps && !self.configured_bare()? {
+                return Err(Error::Invalid(
+                    "current branch name (use checkout -b NAME REV or pull for an initial checkout)",
+                ));
+            }
+        }
+        self.compare_and_set(&format!("{HEADS}{name}"), None, id)
+    }
+
+    /// Cooperate with Git writers by checking loose *and* packed values
+    /// under the same exclusive lock that will be renamed into place.
+    pub(crate) fn compare_and_set(&self, rel: &str, old: Option<Oid>, new: Oid) -> Result<()> {
+        // Reject a packed parent before creating intermediate directories
+        // that would block a later loose update to that parent.
+        if old.is_none() && rel.matches('/').count() > 2 {
+            let refs = self.refs()?;
+            if rel
+                .match_indices('/')
+                .any(|(end, _)| refs.contains_key(&rel[..end]))
+            {
+                return Err(Error::Exists);
+            }
+        }
+        self.publish_if(rel, format!("{new}\n").as_bytes(), |path| {
+            let refs = self.refs()?;
+            let actual = refs.get(rel).copied();
+            if actual != old {
+                return Err(if old.is_none() {
+                    Error::Exists
+                } else {
+                    Error::Invalid("expected reference value")
+                });
+            }
+            if old.is_none() && self.fs.kind(path)?.is_some() {
+                return Err(Error::Exists);
+            }
+            if refs.keys().any(|key| {
+                key != rel
+                    && (key.eq_ignore_ascii_case(rel)
+                        || key.strip_prefix(rel).is_some_and(|s| s.starts_with('/'))
+                        || rel.strip_prefix(key).is_some_and(|s| s.starts_with('/')))
+            }) {
+                return Err(Error::Exists);
+            }
+            Ok(())
+        })
+    }
+}

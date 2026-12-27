@@ -1,6 +1,8 @@
 //! A bounded, authorized snapshot and the exact pixels displayed for it.
 use super::{capture_error, posix, save};
-use alloc::{vec, vec::Vec};
+use alloc::vec;
+mod bytes;
+pub(super) use bytes::PrivateBytes;
 use corgos_abi::posix::{BLK_PROC_MAX_BYTES, EOPNOTSUPP};
 use corgos_gfx::picture::Picture;
 
@@ -31,21 +33,32 @@ impl Format {
     }
 }
 
-struct PrivateBytes(Vec<u8>);
-
-impl Drop for PrivateBytes {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        core::hint::black_box(&self.0);
-    }
-}
-
 pub(super) struct Photo {
     pub picture: Picture,
     jpeg: Option<PrivateBytes>,
 }
 
 impl Photo {
+    pub fn from_jpeg(
+        mut frame: PrivateBytes,
+        len: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, &'static str> {
+        let (picture, data) = Picture::decode_camera_jpeg(&mut frame.0, len, width, height)
+            .map_err(|_| "invalid JPEG frame")?;
+        let len = data.len();
+        frame.0.truncate(len);
+        Ok(Self {
+            picture,
+            jpeg: Some(frame),
+        })
+    }
+
+    pub fn jpeg(&self) -> Option<&[u8]> {
+        self.jpeg.as_ref().map(|bytes| bytes.0.as_slice())
+    }
+
     pub fn format(&self) -> Format {
         if self.jpeg.is_some() {
             Format::Mjpeg
@@ -62,15 +75,7 @@ impl Photo {
         if format != Some(Format::Yuy2) {
             match posix::camera_capture(bus, slot, raw) {
                 Ok((len, width, height)) => {
-                    let (picture, data) =
-                        Picture::decode_camera_jpeg(&mut frame.0, len, width, height)
-                            .map_err(|_| "invalid JPEG frame")?;
-                    let len = data.len();
-                    frame.0.truncate(len);
-                    return Ok(Self {
-                        picture,
-                        jpeg: Some(frame),
-                    });
+                    return Self::from_jpeg(frame, len, width, height);
                 }
                 Err(e) if e == -EOPNOTSUPP && format.is_none() => {}
                 Err(e) => return Err(capture_error(e)),
@@ -87,9 +92,9 @@ impl Photo {
     }
 
     pub fn write(&self, path: &str) -> Result<usize, &'static str> {
-        if let Some(jpeg) = &self.jpeg {
-            save(path, &jpeg.0)?;
-            return Ok(jpeg.0.len());
+        if let Some(jpeg) = self.jpeg() {
+            save(path, jpeg)?;
+            return Ok(jpeg.len());
         }
         let pic = &self.picture;
         let png = PrivateBytes(corgos_gfx::png::encode_argb_png(
