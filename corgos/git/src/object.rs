@@ -151,8 +151,14 @@ pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 impl<F: Fs> Repository<'_, F> {
     pub fn object(&self, id: Oid) -> Result<Object> {
-        let input = self.read(&id.path(), MAX_LOOSE)?;
-        Object::decode(id, &input)
+        if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
+            return Object::decode(id, &input);
+        }
+        if self.packs.get().is_none() {
+            let packs = super::pack::Packs::load(self)?;
+            self.packs.set(packs).map_err(|_| Error::Io)?;
+        }
+        self.packs.get().ok_or(Error::Io)?.object(id)
     }
 
     pub fn write_object(&self, object: &Object) -> Result<Oid> {

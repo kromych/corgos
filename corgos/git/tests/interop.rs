@@ -189,3 +189,148 @@ fn rejected_metadata_links_cannot_redirect_a_write() {
     repo.reject(&["branch", "link/file"]);
     assert!(!repo.0.join("file").exists());
 }
+
+#[test]
+fn repacked_deltas_match_git_and_bad_pack_or_index_is_rejected() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    let mut data = vec![b'a'; 16_384];
+    let mut ids = Vec::new();
+    for n in 0..6 {
+        data[n * 100] = b'b';
+        fs::write(repo.0.join("data"), &data).unwrap();
+        repo.git(&["add", "data"]);
+        repo.git(&["commit", "-m", "change"]);
+        ids.push(String::from_utf8(repo.git(&["rev-parse", "HEAD:data"])).unwrap());
+    }
+    for offset_delta in ["true", "false"] {
+        repo.git(&[
+            "-c",
+            &format!("repack.useDeltaBaseOffset={offset_delta}"),
+            "repack",
+            "-a",
+            "-d",
+            "-f",
+        ]);
+        repo.git(&["prune-packed"]);
+        let dir = repo.0.join(".git/objects/pack");
+        let idx = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().unwrap() == "idx")
+            .unwrap();
+        let verify = repo.git(&["verify-pack", "-v", idx.to_str().unwrap()]);
+        let data = fs::read(idx.with_extension("pack")).unwrap();
+        let delta_kind = if offset_delta == "true" { 6 } else { 7 };
+        // Read the actual packed type at an offset Git marked as a delta.
+        assert!(std::str::from_utf8(&verify).unwrap().lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() == 7
+                && fields[1] == "blob"
+                && (data[fields[4].parse::<usize>().unwrap()] >> 4) & 7 == delta_kind
+        }));
+        for id in &ids {
+            repo.same(&["cat-file", "-p", id.trim()]);
+        }
+        repo.same(&["cat-file", "-p", "HEAD"]);
+        for path in [idx.with_extension("pack"), idx] {
+            let mut bytes = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            bytes[13] ^= 1;
+            fs::write(&path, &bytes).unwrap();
+            repo.reject(&["cat-file", "-p", "HEAD"]);
+            bytes[13] ^= 1;
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    repo.corgit(&["branch", "also-packed"]);
+    repo.git(&["fsck", "--strict"]);
+}
+
+#[test]
+fn clone_checks_out_packed_history_and_supplies_git_index_v2() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "trunk"]);
+    repo.commit();
+    repo.git(&["tag", "-a", "v1", "-m", "release"]);
+    repo.git(&["branch", "topic/one"]);
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(repo.0.join("src/run me"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(repo.0.join("src/xyz"), [0, 7, 0, 9, 255]).unwrap();
+    fs::write(repo.0.join("src.dat"), b"data").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["update-index", "--chmod=+x", "src/run me"]);
+    let first = String::from_utf8(repo.git(&["rev-parse", "HEAD"])).unwrap();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        first.trim(),
+        "dependency",
+    ]);
+    repo.git(&["commit", "-m", "second"]);
+    repo.git(&["gc", "--quiet"]);
+    fs::write(repo.0.join("hello.txt"), b"dirty").unwrap();
+    fs::write(repo.0.join(".git/hooks/post-checkout"), b"do not copy").unwrap();
+    repo.corgit(&["clone", ".", "copy"]);
+    repo.reject(&["clone", ".", "copy"]);
+    repo.corgit(&["clone", "--bare", ".", "bare"]);
+    for to in ["bare", "copy"] {
+        assert_eq!(repo.git(&["-C", to, "show-ref"]), repo.git(&["show-ref"]));
+        repo.git(&["-C", to, "fsck", "--strict"]);
+        repo.same(&["-C", to, "rev-parse", "HEAD"]);
+    }
+    assert!(!repo.0.join("copy/.git/hooks/post-checkout").exists());
+    assert_eq!(
+        repo.git(&["-C", "copy", "ls-files", "--stage"]),
+        repo.git(&["ls-files", "--stage"])
+    );
+    assert!(repo
+        .git(&["-C", "copy", "status", "--porcelain"])
+        .is_empty());
+    assert_eq!(fs::read(repo.0.join("copy/hello.txt")).unwrap(), b"hello\n");
+    assert!(repo.0.join("copy/dependency").is_dir());
+    repo.git(&["update-ref", "--no-deref", "HEAD", first.trim()]);
+    repo.corgit(&["clone", ".", "detached"]);
+    assert_eq!(
+        repo.git(&["-C", "detached", "rev-parse", "HEAD"]),
+        first.as_bytes()
+    );
+    assert!(!repo.0.join("detached/src").exists());
+}
+
+#[test]
+fn empty_clone_existing_destination_and_missing_reachable_object() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "trunk"]);
+    repo.corgit(&["clone", ".", "empty"]);
+    assert_eq!(
+        repo.git(&["-C", "empty", "symbolic-ref", "HEAD"]),
+        b"refs/heads/trunk\n"
+    );
+    repo.commit();
+    let blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:hello.txt"])).unwrap();
+    let id = blob.trim();
+    let loose = repo.0.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    fs::remove_file(loose).unwrap();
+    repo.reject(&["clone", ".", "empty"]);
+    repo.reject(&["clone", ".", "broken"]);
+    assert!(!repo.0.join("broken/.git/HEAD").exists());
+    assert!(!repo.0.join("broken/.git/refs/heads/trunk").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn bare_clone_preserves_links_but_checkout_refuses_them() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    std::os::unix::fs::symlink("../../outside", repo.0.join("link")).unwrap();
+    repo.git(&["add", "link"]);
+    repo.git(&["commit", "-m", "symlink"]);
+    repo.reject(&["clone", ".", "copy"]);
+    assert!(repo.0.join("copy/link").symlink_metadata().is_err());
+    assert!(!repo.0.join("copy/.git/HEAD").exists());
+    repo.corgit(&["clone", "--bare", ".", "bare"]);
+    repo.git(&["-C", "bare", "fsck", "--strict"]);
+}
