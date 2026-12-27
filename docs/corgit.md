@@ -144,7 +144,17 @@ python3 tools/test_corgit.py -a aarch64 --accel --linux-pair ../linux
 
 The loopback peer serves that one commit. Two `corgi` processes run in the same guest with 3 GiB of RAM and a disposable 3 GiB ext2 disk. The test checks that both jobs overlap, samples memory and disk use and verifies both tips, indexes and three file hashes per checkout. Times include checkout and are sampled about once a second.
 
-In an ARM64 QEMU run with hardware acceleration, both packed clones finished in 244 seconds and used 573 MiB and 36,760 inodes together. Each clone kept 18,195 objects in one Git pack with a v2 index.
+Each clone stores 18,195 objects in one Git pack with a v2 index. The following runs used the same Linux commit. Elapsed time covers both parallel jobs and disk use includes both worktrees. The two guest runs used different loopback forwarding paths and ran under varying host load.
+
+| System | Transfer and storage | Both complete | Disk space | Inodes |
+| --- | --- | ---: | ---: | ---: |
+| ARM64 QEMU, hardware acceleration | Loopback HTTPS, loose objects | 1,334 s | 672 MiB | 73,675 |
+| ARM64 QEMU, hardware acceleration | Loopback HTTPS, packed objects | 244 s | 573 MiB | 36,760 |
+| XPS 9370, NVMe | LAN SSH over Wi-Fi, packed objects | 70.7 s | 573 MiB | 36,759 |
+
+On the XPS, both transfers finished within 2.1 seconds at the server. The two client commands, including a final HEAD check, took 70.2 and 70.7 seconds. NVMe recorded 294,010 writes and 24,388 flushes across the run. In the first 36 seconds, `perf stacks` attributed 68% of busy samples to Corgit and 23% to `vfsd`. After sync and reboot, Fedora checked the unmounted filesystem, verified both packs with native Git and matched every file hash, executable bit and index entry to the commit.
+
+Two attempts to clone current Linux from GitHub in parallel reached the 64 MiB pack limit. The reported 67,108,872-byte limit includes the eight-byte Git negotiation reply. Increasing disk capacity leaves these client limits in place.
 
 ## Storage and limits
 
