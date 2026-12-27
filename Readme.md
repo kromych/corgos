@@ -50,6 +50,7 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
   - [Boot Configuration](#boot-configuration)
   - [Virtual Filesystem Interfaces](#virtual-filesystem-interfaces)
   - [Origin Notes](#origin-notes)
+- **[License](#license)**
 
 ## User Manual
 
@@ -573,3 +574,7 @@ With `collect_boot_log = true`, the loader tries to set `BootNext` to the curren
 ### Origin Notes
 
 Early serial port, self-relocation, and page-table routines drew inspiration from [aarch64-lab](https://github.com/kromych/aarch64-lab) and ToyOS (my never released old OS project).
+
+## License
+
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses.

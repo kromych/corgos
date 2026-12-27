@@ -49,6 +49,7 @@ ESP_LBA = 2048
 ESP_MIB = 48
 BOOT_DIR = "/usr/share/corgos-boot"
 MUSIC_DIR = "/usr/share/music"
+LICENSE_PATH = "/usr/share/licenses/corgos/LICENSE"
 MUSIC_PATHS = [f"{MUSIC_DIR}/{name}" for name in sorted(blm.corgos_run.LIVE_MUSIC_SHA256)]
 PAYLOAD_MODES = {
     BOOT_DIR: 0o40700,
@@ -56,6 +57,7 @@ PAYLOAD_MODES = {
     f"{BOOT_DIR}/BOOTX64.EFI": 0o100600,
     f"{BOOT_DIR}/corgos-boot-x86_64.ini": 0o100600,
     MUSIC_DIR: 0o40755,
+    LICENSE_PATH: 0o100644,
     **dict.fromkeys(MUSIC_PATHS, 0o100644),
 }
 
@@ -67,6 +69,8 @@ def check_payload(log: str) -> None:
     for path, mode in PAYLOAD_MODES.items():
         if not re.search(rf"path={re.escape(path)} ino=\d+ mode={mode:#o} uid=0 gid=0 ", log):
             raise SystemExit(f"[e2e-install] FAIL: missing or insecure payload {path}")
+    if f"{sha256_file(ROOT / 'LICENSE')}  {LICENSE_PATH} " not in log:
+        raise SystemExit("[e2e-install] FAIL: missing or altered MIT notice")
     # Match Bark's numbered playlist, excluding echoed stat commands and file metadata.
     listed = re.findall(r"\b\d+\. [^\r\n]*\) (/usr/share/music/[^\r\n]+\.mp3)", log)
     if listed != MUSIC_PATHS:
@@ -433,7 +437,10 @@ def main() -> int:
         make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=True)
         before_sha = sha256_file(full_disk)
 
-        inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES), "bark --list"]
+        inspect_payload = [
+            "cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES),
+            f"pkgget --sha256-file {LICENSE_PATH}", "bark --list",
+        ]
         neg_rc = "\n".join(inspect_payload) + "\n" + (
             "cat /proc/mounts\n"
             "install --list\n"

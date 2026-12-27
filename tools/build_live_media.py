@@ -620,6 +620,7 @@ def build_media(
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
         corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
+        corgos_run.stage_license(rootfs_dir)
         linux_jail = rootfs_dir / "linux"
         for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
             (linux_jail / sub).mkdir(parents=True, exist_ok=True)
