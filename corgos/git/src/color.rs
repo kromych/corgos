@@ -53,11 +53,19 @@ impl Colors {
                     argv.push(arg);
                     argv.push(iter.next().ok_or(Error::Invalid("count"))?);
                 }
-                _ if command.is_some() && arg.starts_with('-') && arg != "--" => argv.push(arg),
                 _ => {
                     argv.push(arg);
-                    argv.extend(iter);
-                    break;
+                    // Revisions can precede color flags. Branch names and
+                    // remote subcommands end option parsing.
+                    let done = match command {
+                        None => true,
+                        Some("branch" | "remote") => !arg.starts_with('-'),
+                        Some(_) => false,
+                    };
+                    if done || arg == "--" {
+                        argv.extend(iter);
+                        break;
+                    }
                 }
             }
         }
@@ -102,6 +110,7 @@ mod tests {
         for args in [
             &["-C", "--no-color", "status"][..],
             &["diff", "--", "--color=never"],
+            &["log", "HEAD", "--", "--no-color"],
             &["commit", "-m", "--no-color"],
             &["remote", "add", "origin", "--no-color"],
         ] {

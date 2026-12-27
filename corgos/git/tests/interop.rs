@@ -13,10 +13,10 @@ mod color;
 mod conflict;
 #[path = "interop/history_view.rs"]
 mod history_view;
-#[path = "interop/staging.rs"]
-mod staging;
 #[path = "interop/recovery.rs"]
 mod recovery;
+#[path = "interop/staging.rs"]
+mod staging;
 
 struct Scratch(PathBuf);
 

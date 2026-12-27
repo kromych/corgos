@@ -56,6 +56,21 @@ fn color_changes_only_presentation_and_defaults_to_plain_in_pipes() {
             }
         }
     }
+
+    for args in [
+        &["show", "HEAD", "-s"][..],
+        &["log", "HEAD", "-n", "1"],
+        &["reflog", "show", "-n", "1"],
+        &["diff", "HEAD"],
+    ] {
+        let mut trailing = args.to_vec();
+        trailing.insert(2, "--color=always");
+        let mut leading = args.to_vec();
+        leading.insert(1, "--color=always");
+        let colored = repo.corgit(&trailing);
+        assert!(colored.contains(&0x1b), "{args:?}");
+        assert_eq!(colored, repo.corgit(&leading), "{args:?}");
+    }
 }
 
 #[test]
@@ -80,10 +95,9 @@ fn forced_color_preserves_machine_output_and_raw_blobs() {
         ["show", "HEAD:patch"],
         ["show", "HEAD:binary"],
     ] {
-        assert_eq!(
-            repo.corgit(&[cmd, "--color=always", arg]),
-            repo.git(&[cmd, arg]),
-            "{cmd} {arg}"
-        );
+        let expected = repo.git(&[cmd, arg]);
+        for args in [[cmd, "--color=always", arg], [cmd, arg, "--color=always"]] {
+            assert_eq!(repo.corgit(&args), expected, "{args:?}");
+        }
     }
 }
