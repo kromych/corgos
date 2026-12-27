@@ -436,6 +436,7 @@ def main() -> int:
         inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES), "bark --list"]
         neg_rc = "\n".join(inspect_payload) + "\n" + (
             "cat /proc/mounts\n"
+            "snout --list && echo SNOUT_LIST_OK\n"
             "install --list\n"
             "install --disk /dev/sda --yes\n"
             "install --disk /dev/nvme0n1 --yes\n"
@@ -685,6 +686,12 @@ def main() -> int:
             ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash, test_identity=True,
         )
         check_payload(usb_log)
+        # xHCI and a working mass-storage device, but no USB camera.
+        # Check complete output lines to exclude the echoed shell command.
+        lines = usb_log.splitlines()
+        if "snout: no USB video inputs reported" not in lines or "SNOUT_LIST_OK" not in lines:
+            sys.stderr.write(usb_log)
+            raise SystemExit("[e2e-install] FAIL: Snout could not read the empty camera inventory")
         for marker in (
             "[system] LENOVO 20KHCTO1WW ThinkPad X1 Carbon 6th", "[cpu] ", "CPUID=", "microcode=",
             "[init] Daemon nvmed signaled ready", "[init] Daemon xhcid signaled ready",

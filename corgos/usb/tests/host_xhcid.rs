@@ -5,6 +5,8 @@ extern crate alloc;
 mod cameras;
 #[path = "../../user/servers/src/bin/xhcid/events.rs"]
 mod events;
+#[path = "host_xhcid/snout.rs"]
+mod snout;
 
 use corgos_usb::xhci_hcd::XhciEvent;
 use std::collections::VecDeque;

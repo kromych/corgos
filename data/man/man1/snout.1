@@ -1,0 +1,19 @@
+SNOUT(1)                   CorgOS Manual                   SNOUT(1)
+
+NAME
+    snout - list USB cameras and advertised video modes
+
+SYNOPSIS
+    snout [-l | --list]
+
+DESCRIPTION
+    Reads a snapshot from /proc/cameras. Each camera is identified by its USB bus, slot and vendor/product IDs. Snout reports recognized formats, frame sizes, rates and bulk or isochronous endpoints. It does not start a stream or capture images. An empty list succeeds. An incomplete or unavailable report returns status 1.
+
+OPTIONS
+    -l, --list
+        List USB cameras (the default)
+    -h, --help
+        Show usage
+
+SEE ALSO
+    lsusb(8), view(1)

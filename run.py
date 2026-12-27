@@ -156,6 +156,7 @@ APPS = [
     "feeds",
     "irc",
     "matrix",
+    "snout",
     "view",
     "more",
     "less",
