@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "boot_loader"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "boot_logger",
  "corgos_abi",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "boot_logger"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "log",
@@ -151,14 +151,14 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "corgos_abi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "corgos_apps"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aynid_engine",
  "corgos_abi",
@@ -177,21 +177,21 @@ dependencies = [
 
 [[package]]
 name = "corgos_audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sori-mp3-dec",
 ]
 
 [[package]]
 name = "corgos_elf_posix"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
 ]
 
 [[package]]
 name = "corgos_formal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "corgos_fs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "spin",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "corgos_gdb"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_usb",
  "gdbstub",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "corgos_gfx"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "miniz_oxide",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "corgos_net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chacha20",
  "corgos_abi",
@@ -250,11 +250,11 @@ dependencies = [
 
 [[package]]
 name = "corgos_nvme"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "corgos_pkg"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_elf_posix",
  "lzma-rust2",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "corgos_servers"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "corgos_audio",
@@ -281,14 +281,14 @@ dependencies = [
 
 [[package]]
 name = "corgos_usb"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
 ]
 
 [[package]]
 name = "corgos_wifi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sha2",
 ]
@@ -591,7 +591,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kernel_start"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chacha20",
  "corgos_abi",
@@ -620,7 +620,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libcorgo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "spin",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "libposix"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "corgos_abi",
  "libcorgo",
