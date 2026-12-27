@@ -14,6 +14,8 @@ import re
 import sys
 from pathlib import Path
 
+import wifi_firmware
+
 MAX_FILE_BYTES = 200_000
 MAX_FUNC_LINES = 500
 
@@ -228,6 +230,13 @@ def main() -> int:
     checked_files = 0
     total_unsafe = 0
 
+    # Only these exact upstream files are exempt from the project source limit.
+    try:
+        verified = {wifi_firmware.SOURCE / name for name in wifi_firmware.load()}
+    except (OSError, ValueError) as err:
+        print(f"[FAIL] Wi-Fi firmware: {err}")
+        return 1
+
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         # Skip upstream Cargo sources while still checking local code in vendor/.
@@ -237,7 +246,7 @@ def main() -> int:
             if fname in SKIP_FILES or fname.endswith((".log", ".img", ".tar", ".efi")):
                 continue
             path = Path(dirpath) / fname
-            if not path.is_file() or path.is_symlink():
+            if path in verified or not path.is_file() or path.is_symlink():
                 continue
             checked_files += 1
             size = path.stat().st_size
