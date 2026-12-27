@@ -6,7 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use crate::sched::TimerCache;
+use crate::sched::{ProfileDeadline, TimerCache};
 use corgos_abi::perf::{PerfSample, PERF_HISTORY_LEN};
 
 pub const MAX_CPUS: usize = corgos_abi::layout::CPU_COUNT;
@@ -164,7 +164,7 @@ pub struct PerfCpuState {
     pub idle_ns: AtomicU64,
     pub last_account_ns: AtomicU64,
     pub next_sample_ns: AtomicU64,
-    pub next_profile_ns: AtomicU64,
+    pub profile_deadline: ProfileDeadline,
     pub latest: UnsafeCell<PerfSample>,
     pub prev: UnsafeCell<PerfSample>,
     pub history: UnsafeCell<[PerfSample; PERF_HISTORY_LEN]>,
@@ -211,7 +211,7 @@ impl PerfCpuState {
             idle_ns: AtomicU64::new(0),
             last_account_ns: AtomicU64::new(0),
             next_sample_ns: AtomicU64::new(0),
-            next_profile_ns: AtomicU64::new(0),
+            profile_deadline: ProfileDeadline::new(),
             latest: UnsafeCell::new(ZERO_SAMPLE),
             prev: UnsafeCell::new(ZERO_SAMPLE),
             history: UnsafeCell::new([ZERO_SAMPLE; PERF_HISTORY_LEN]),
