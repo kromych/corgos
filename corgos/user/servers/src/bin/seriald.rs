@@ -1322,6 +1322,7 @@ fn enqueue_tx_buf(tx_q: &mut VecDeque<u8>, bytes: &[u8]) {
 struct TtyMux {
     vts: Vec<VtChannel>,
     active_vt: usize,
+    vt_generation: u64,
     tx_q: VecDeque<u8>,
     esc_meta_pending: bool,
     is_fb: bool,
@@ -1338,6 +1339,7 @@ impl TtyMux {
         Self {
             vts,
             active_vt: 0,
+            vt_generation: 0,
             tx_q: VecDeque::new(),
             esc_meta_pending: false,
             is_fb,
@@ -1353,6 +1355,7 @@ impl TtyMux {
         let changed = new_vt != self.active_vt;
         self.active_vt = new_vt;
         if changed {
+            self.vt_generation = self.vt_generation.wrapping_add(1);
             if self.is_fb {
                 let _ = sys::fb_console_switch_vt(CAP_PERF_READER, new_vt as u8);
             } else {
@@ -1613,6 +1616,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if op == PosixOp::SerialActiveVt as u64 {
                     let mut reply = IpcMsg::default();
                     reply.words[0] = (mux.active_vt + 1) as u64;
+                    reply.words[1] = mux.vt_generation;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::SerialWrite as u64 {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);

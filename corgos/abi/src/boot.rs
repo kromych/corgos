@@ -93,6 +93,42 @@ pub const BOOT_FLAG_QUIET: u32 = 1 << 6;
 pub const BOOT_FLAG_RAM_ROOT: u32 = 1 << 7;
 /// Enable the optional Intel Wireless-AC 8265 probe for this boot.
 pub const BOOT_FLAG_IWL8265_PROBE: u32 = 1 << 8;
+/// Enable a station NIC only on an explicitly selected 8265 boot.
+pub const BOOT_FLAG_IWL8265_STATION: u32 = 1 << 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iwl8265Mode {
+    Off,
+    Probe,
+    Station,
+}
+
+impl Iwl8265Mode {
+    /// A second selector (even the other mode) disables the device for this boot.
+    pub fn select(current: &mut Option<Self>, requested: Self, value: &[u8]) {
+        *current = Some(if current.is_none() && value == b"true" {
+            requested
+        } else {
+            Self::Off
+        });
+    }
+
+    pub const fn flag(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Probe => BOOT_FLAG_IWL8265_PROBE,
+            Self::Station => BOOT_FLAG_IWL8265_STATION,
+        }
+    }
+
+    pub const fn from_flags(flags: u32) -> Self {
+        match flags & (BOOT_FLAG_IWL8265_PROBE | BOOT_FLAG_IWL8265_STATION) {
+            BOOT_FLAG_IWL8265_PROBE => Self::Probe,
+            BOOT_FLAG_IWL8265_STATION => Self::Station,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// Ordinary diagnostic messages remain private unless explicitly mirrored.
 pub const fn echo_log(flags: u32, milestone: bool) -> bool {
@@ -278,6 +314,30 @@ pub fn parse_ipv4_port(spec: &str, default_port: u16) -> Option<(u32, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_and_probe_are_separate_explicit_boot_modes() {
+        use Iwl8265Mode::*;
+        assert_eq!(Iwl8265Mode::from_flags(BOOT_FLAG_RAM_ROOT), Off);
+        assert_eq!(Iwl8265Mode::from_flags(Probe.flag() | Station.flag()), Off);
+        for mode in [Probe, Station] {
+            for value in [b"".as_slice(), b"True", b"false", b"1", b"true "] {
+                let mut current = None;
+                Iwl8265Mode::select(&mut current, mode, value);
+                assert_eq!(current, Some(Off));
+                Iwl8265Mode::select(&mut current, Station, b"true");
+                assert_eq!(current, Some(Off));
+            }
+            for next in [Probe, Station] {
+                let mut current = None;
+                Iwl8265Mode::select(&mut current, mode, b"true");
+                assert_eq!(current, Some(mode));
+                assert_eq!(Iwl8265Mode::from_flags(mode.flag() | BOOT_FLAG_RAM_ROOT), mode);
+                Iwl8265Mode::select(&mut current, next, b"true");
+                assert_eq!(current, Some(Off));
+            }
+        }
+    }
 
     #[test]
     fn loader_log_is_optional_bounded_and_plain_text() {

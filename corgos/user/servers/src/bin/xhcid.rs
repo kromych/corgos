@@ -3,7 +3,7 @@
 //! Drives up to two PCIe xHCI controllers (`0x0C:0x03:0x30`, e.g., Intel PCH xHCI plus
 //! Thunderbolt xHCI), enumerates root-hub ports and nested USB 2.0 / SuperSpeed external
 //! hubs (up to tier 5) via interrupt-driven Event Ring handling (`SYS_EVENT_WAIT`),
-//! serves live `/proc/usb` device tables via `PosixOp::BlkProcInfo`, handles runtime
+//! serves `/proc/usb` and `/proc/cameras` via `PosixOp::BlkProcInfo`, handles runtime
 //! `PortChange` hotplug events, and provides:
 //! - USB Mass Storage Bulk-Only Transport + SCSI block storage (`BlkInfo`/`BlkRead`/`BlkWrite`
 //!   over `SLOT_SVC_EP` for `/dev/usb0`, `lsblk`, `iostat`, and `dd`)
@@ -19,6 +19,10 @@
 
 extern crate alloc;
 
+#[path = "xhcid/cameras.rs"]
+mod cameras;
+#[path = "xhcid/capture.rs"]
+mod capture;
 #[path = "xhcid/events.rs"]
 mod events;
 
@@ -30,7 +34,10 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS, ETIMEDOUT};
+use corgos_abi::posix::{
+    BlkBatchRun, PosixOp, BLK_PROC_CAMERAS, BLK_PROC_DEFAULT, BLK_PROC_MAX_BYTES, EBUSY, EINVAL, EIO, ENODEV,
+    ENOSYS, ETIMEDOUT,
+};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
@@ -42,8 +49,8 @@ use corgos_servers::{
     SLOT_SVC_EP,
 };
 use corgos_usb::descriptors::{
-    decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
-    usb_speed_name, ParsedConfig, UsbDeviceDescriptor, UsbSetupPacket,
+    decode_usb_string_desc, parse_mac_hex_string, usb_class_name, usb_speed_name,
+    UsbDeviceDescriptor, UsbSetupPacket,
 };
 use corgos_usb::hid::{
     classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse,
@@ -217,7 +224,6 @@ struct ActiveHid {
     vt_keys: VtKeys,
 }
 
-#[derive(Clone)]
 struct UsbDeviceRecord {
     bus: u8,
     slot_id: u8,
@@ -227,6 +233,7 @@ struct UsbDeviceRecord {
     speed: u8,
     class_name: &'static str,
     label: String,
+    camera: Option<capture::Camera>,
 }
 
 struct XhciHost {
@@ -237,7 +244,7 @@ struct XhciHost {
     irq_cap: CapId,
     irq_notif: CapId,
     use_msi: bool,
-    ctrl_buf: DmaSlice,
+    control_pages: events::ControlPages,
     msc_buf: DmaSlice,
     cbw_buf: DmaSlice,
     hub_intr_dma: DmaSlice,
@@ -254,6 +261,7 @@ struct XhciHost {
     active_hubs: Vec<ActiveHub>,
     active_hids: Vec<ActiveHid>,
     devices: Vec<UsbDeviceRecord>,
+    capture: Option<capture::Job>,
 }
 
 impl XhciHost {
@@ -806,40 +814,19 @@ impl XhciHost {
         }
     }
 
-    /// Block in `SYS_EVENT_WAIT` until a Control Transfer Event matching `status_pa`
-    /// (or an error completion on `(target_slot, 1)`) arrives, discarding stale completions.
+    /// Wait for this transfer's Status Stage or an error in its Setup or Data Stage.
     fn wait_control_xfer(
         &mut self,
         target_slot: u8,
         status_pa: u64,
+        has_data: bool,
         timeout_ms: u64,
     ) -> Result<(u8, u32), i32> {
         let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
+        let mut completion = events::ControlCompletion::new(status_pa, has_data);
         loop {
             self.drain_irq();
-            let mut matched: Option<(u8, u32)> = None;
-            let mut keep = VecDeque::with_capacity(self.pending.len());
-            while let Some(ev) = self.pending.pop_front() {
-                if matched.is_none() {
-                    if let XhciEvent::Transfer {
-                        trb_pa,
-                        slot_id,
-                        dci,
-                        cc,
-                        residual,
-                    } = ev
-                    {
-                        if slot_id == target_slot && dci == 1 {
-                            if trb_pa == status_pa || (cc != CC_SUCCESS && cc != CC_SHORT_PACKET) {
-                                matched = Some((cc, residual));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                keep.push_back(ev);
-            }
-            self.pending = keep;
+            let matched = completion.take(target_slot, &mut self.pending);
             self.service_nic_events();
             if let Some(res) = matched {
                 return Ok(res);
@@ -892,29 +879,47 @@ impl XhciHost {
         }
     }
 
-    fn disable_slot(&mut self, slot_id: u8) {
-        if slot_id != 0 {
-            let pa = self.hc.submit_disable_slot(slot_id);
-            let _ = self.wait_cmd(pa, 500);
-            self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
-            // Discard any stale Transfer Events belonging to the disabled slot so slot-ID reuse
-            // cannot confuse an upcoming device's completions.
-            self.pending.retain(|ev| {
-                !matches!(ev, XhciEvent::Transfer { slot_id: s, .. } if *s == slot_id)
-            });
+    fn disable_slot(&mut self, slot_id: u8) -> bool {
+        if slot_id == 0 {
+            return false;
         }
+        if self.capture.as_ref().is_some_and(|job| job.slot == slot_id) {
+            self.capture = None;
+        }
+        let pa = self.hc.submit_disable_slot(slot_id);
+        if !events::completed(slot_id, self.wait_cmd(pa, 500)) {
+            uprintln!("[xhcid] Disable Slot {slot_id} failed, retaining slot DMA");
+            return false;
+        }
+        self.control_pages.disabled(slot_id, &mut self.arena);
+        self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
+        // Discard stale completions before slot-ID reuse.
+        self.pending.retain(|ev| {
+            !matches!(ev, XhciEvent::Transfer { slot_id: s, .. } if *s == slot_id)
+        });
+        true
     }
 
-    fn recover_ep0(&mut self, slot_id: u8, stop_first: bool) {
+    fn recover_ep0(&mut self, slot_id: u8, stop_first: bool, has_data: bool) {
         let cmd_pa = if stop_first {
             self.hc.submit_stop_endpoint(slot_id, 1)
         } else {
             self.hc.submit_reset_endpoint(slot_id, 1)
         };
-        let _ = self.wait_cmd(cmd_pa, 250);
-        if let Ok(d_pa) = self.hc.submit_set_tr_deq(slot_id, 1) {
-            let _ = self.wait_cmd(d_pa, 250);
+        let recovered = events::completed(slot_id, self.wait_cmd(cmd_pa, 250))
+            && self.hc.submit_set_tr_deq(slot_id, 1)
+                .is_ok_and(|pa| events::completed(slot_id, self.wait_cmd(pa, 250)));
+        if !recovered {
+            self.control_pages.quarantine(slot_id, has_data);
+            uprintln!("[xhcid] EP0 recovery failed on slot {slot_id}, quarantined until detach");
         }
+    }
+
+    /// SET_INTERFACE has no Data Stage. It can stay in flight without owning
+    /// the shared staging page while other USB devices use their own EP0.
+    fn submit_camera_alt(&mut self, slot: u8, interface: u8, alt: u8) -> Result<u64, i32> {
+        self.control_pages.get(slot, &mut self.arena)?;
+        self.hc.submit_control(slot, UsbSetupPacket::set_interface(interface, alt), 0)
     }
 
     /// Execute one synchronous USB Control transfer on `slot_id`'s EP0.
@@ -934,36 +939,45 @@ impl XhciHost {
         buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<usize, i32> {
-        let len = (setup.w_length as usize).min(buf.len()).min(4096);
+        if self.capture.as_ref().is_some_and(|job| job.owns_ep0(slot_id)) {
+            return Err(-EBUSY);
+        }
+        // submit_control programs the setup packet's wLength into the Data TRB.
+        // Clipping only the CPU copy would still let DMA cross the staging page.
+        let len = usize::from(setup.w_length);
+        let ctrl_buf = self.control_pages.get(slot_id, &mut self.arena)?;
+        if len > buf.len() || len > ctrl_buf.len {
+            return Err(-EINVAL);
+        }
         if !setup.is_dir_in() && len > 0 {
-            // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
+            // SAFETY: `ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), self.ctrl_buf.va as *mut u8, len);
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), ctrl_buf.va as *mut u8, len);
             }
         } else if setup.is_dir_in() && len > 0 {
             // Zero the staging page before IN transfers so short packets cannot expose stale bytes.
-            // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
+            // SAFETY: `ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
             unsafe {
-                core::ptr::write_bytes(self.ctrl_buf.va as *mut u8, 0, len);
+                core::ptr::write_bytes(ctrl_buf.va as *mut u8, 0, len);
             }
         }
-        let status_pa = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
-        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, timeout_ms) {
+        let status_pa = self.hc.submit_control(slot_id, setup, ctrl_buf.pa)?;
+        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, len != 0, timeout_ms) {
             Ok(v) => v,
             Err(e) => {
-                self.recover_ep0(slot_id, true);
+                self.recover_ep0(slot_id, true, len != 0);
                 return Err(e);
             }
         };
         if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-            self.recover_ep0(slot_id, cc != CC_STALL);
+            self.recover_ep0(slot_id, cc != CC_STALL, len != 0);
             return Err(-EIO);
         }
-        let got = len.saturating_sub(residual as usize);
+        let got = len.checked_sub(residual as usize).ok_or(-EIO)?;
         if setup.is_dir_in() && got > 0 {
-            // SAFETY: `self.ctrl_buf.va` holds `got <= 4096` DMA bytes received from EP0.
+            // SAFETY: `ctrl_buf.va` holds `got <= 4096` DMA bytes received from EP0.
             unsafe {
-                core::ptr::copy_nonoverlapping(self.ctrl_buf.va as *const u8, buf.as_mut_ptr(), got);
+                core::ptr::copy_nonoverlapping(ctrl_buf.va as *const u8, buf.as_mut_ptr(), got);
             }
         }
         Ok(got)
@@ -1317,27 +1331,21 @@ impl XhciHost {
         let mut freed_hub_slots = Vec::new();
         self.active_hubs.retain(|h| {
             if matches_prefix(&h.topo.port_path_string()) {
-                freed_hub_slots.push(h.intr_buf_slot);
+                freed_hub_slots.push((h.slot_id, h.intr_buf_slot));
                 false
             } else {
                 true
             }
         });
-        for b in freed_hub_slots {
-            self.free_hub_buf_slot(b);
-        }
         let mut freed_hid_slots = Vec::new();
         self.active_hids.retain(|h| {
             if matches_prefix(&h.port_path) {
-                freed_hid_slots.push(h.buf_slot);
+                freed_hid_slots.push((h.slot_id, h.buf_slot));
                 false
             } else {
                 true
             }
         });
-        for b in freed_hid_slots {
-            self.free_hid_buf_slot(b);
-        }
         let my_host_idx = self.bus_num.saturating_sub(1) as usize;
         for (idx, slot) in msc_devs.iter_mut().enumerate() {
             if let Some(ref m) = slot {
@@ -1372,14 +1380,22 @@ impl XhciHost {
             }
         }
         // Per xHCI 1.2 §4.6.4, disable downstream child slots before their parent hub slot.
-        dead_slots.sort_by_key(|a| core::cmp::Reverse(a.0));
+        events::disable_slots(&mut dead_slots, |slot| self.disable_slot(slot));
         let slot_count = dead_slots.len();
-        for (_, s) in dead_slots {
-            self.disable_slot(s);
+        let disabled = |slot| dead_slots.iter().any(|&(_, s)| s == slot);
+        for (slot, b) in freed_hub_slots {
+            if disabled(slot) {
+                self.free_hub_buf_slot(b);
+            }
         }
-        // Release NIC RX/TX/INTR DMA pages only after `Disable Slot` completed on the controller.
+        for (slot, b) in freed_hid_slots {
+            if disabled(slot) {
+                self.free_hid_buf_slot(b);
+            }
+        }
+        // External DMA buffers are owned by the same slot as the transfer rings.
         let removed_nic = !dead_nics.is_empty();
-        for n in dead_nics {
+        for n in dead_nics.into_iter().filter(|n| disabled(n.slot_id)) {
             self.arena.free_pages(n.rx_dma);
             self.arena.free_pages(n.tx_dma);
             if let Some(idma) = n.intr_dma {
@@ -1410,6 +1426,7 @@ impl XhciHost {
         nic_pool: &mut UsbNicPool,
     ) {
         self.online = false;
+        self.capture = None;
         self.root_port_done = [false; 32];
         self.pending.clear();
         self.devices.clear();
@@ -2211,50 +2228,31 @@ fn enumerate_device_tree(
     };
 
     let num_cfgs = dev_desc.b_num_configurations.clamp(1, 4);
-    let mut all_cfgs: Vec<ParsedConfig> = Vec::new();
+    let mut all_cfgs = Vec::new();
     for cfg_idx in 0..num_cfgs {
-        let mut cfg_hdr = [0u8; 9];
-        if host
-            .control_xfer(
+        if let Some(config) = cameras::read_config(|buf| {
+            host.control_xfer(
                 slot_id,
-                UsbSetupPacket::get_config_desc(cfg_idx, 9),
-                &mut cfg_hdr,
+                UsbSetupPacket::get_config_desc(cfg_idx, buf.len() as u16),
+                buf,
             )
-            .is_ok()
-        {
-            let total_len = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]).clamp(9, 2048);
-            let mut cfg_full = vec![0u8; total_len as usize];
-            if host
-                .control_xfer(
-                    slot_id,
-                    UsbSetupPacket::get_config_desc(cfg_idx, total_len),
-                    &mut cfg_full,
-                )
-                .is_ok()
-            {
-                if let Some(parsed) = parse_config_descriptor(&cfg_full) {
-                    all_cfgs.push(parsed);
-                }
-            }
+        }) {
+            all_cfgs.push(config);
         }
     }
-    let parsed_cfg: Option<ParsedConfig> = all_cfgs
-        .iter()
-        .find(|c| {
-            classify_usb_hub(&dev_desc, c).is_some()
-                || classify_usb_msc(c).is_some()
-                || matches!(
-                    classify_usb_nic(&dev_desc, c).map(|m| m.kind),
-                    Some(UsbNicKind::Rtl8152)
-                )
-        })
-        .or_else(|| {
-            all_cfgs
-                .iter()
-                .find(|c| classify_usb_nic(&dev_desc, c).is_some())
-        })
-        .cloned()
-        .or_else(|| all_cfgs.into_iter().next());
+    // Preserve the original configuration preference. A camera on a composite
+    // device must not switch it away from its hub, storage or NIC configuration.
+    let selected = all_cfgs.into_iter().min_by_key(|(c, _)| {
+        if classify_usb_hub(&dev_desc, c).is_some() || classify_usb_msc(c).is_some() {
+            return 0;
+        }
+        match classify_usb_nic(&dev_desc, c).map(|m| m.kind) {
+            Some(UsbNicKind::Rtl8152) => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    });
+    let (parsed_cfg, raw_config) = selected.unzip();
 
     let vendor_str = host.read_usb_string(slot_id, dev_desc.i_manufacturer);
     let prod_str = host.read_usb_string(slot_id, dev_desc.i_product);
@@ -2285,6 +2283,18 @@ fn enumerate_device_tree(
     let port_path = topo.port_path_string();
     let class_name = usb_class_name(cls, sub, proto);
 
+    // Cache only descriptor-derived capabilities, never the device's string
+    // descriptors. Reading /proc/cameras does no USB transfers or streaming.
+    let camera = raw_config
+        .as_deref()
+        .and_then(corgos_usb::uvc::parse_config)
+        .map(|config| capture::Camera {
+            report: config.report_at_speed(host.bus_num, slot_id, vid, pid, topo.speed),
+            config,
+            enabled: false,
+            failures: 0,
+            slow_start_logged: false,
+        });
     host.devices.push(UsbDeviceRecord {
         bus: host.bus_num,
         slot_id,
@@ -2294,6 +2304,7 @@ fn enumerate_device_tree(
         speed: topo.speed,
         class_name,
         label: label.clone(),
+        camera,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",
@@ -2323,6 +2334,10 @@ fn enumerate_device_tree(
             slot_id,
             cfg.config_value
         );
+    } else if let Some(camera) = host.devices.last_mut().and_then(|d| d.camera.as_mut()) {
+        // Do not reconfigure endpoints belonging to a composite storage, hub or NIC device.
+        camera.enabled = cfg.config_value != 0 && classify_usb_hub(&dev_desc, &cfg).is_none()
+            && classify_usb_msc(&cfg).is_none() && classify_usb_nic(&dev_desc, &cfg).is_none();
     }
 
     if let Some(hub_match) = classify_usb_hub(&dev_desc, &cfg) {
@@ -3247,7 +3262,6 @@ fn init_host_from_resources(
         }
     };
 
-    let ctrl_buf = arena.alloc_pages(1)?;
     let msc_buf = arena.alloc_pages(MAX_BLK_PAGES)?;
     let cbw_buf = arena.alloc_pages(1)?;
     let hub_intr_dma = arena.alloc_pages(1)?;
@@ -3271,7 +3285,7 @@ fn init_host_from_resources(
         irq_cap: res.irq_cap,
         irq_notif: res.irq_notif,
         use_msi: res.use_msi,
-        ctrl_buf,
+        control_pages: events::ControlPages::default(),
         msc_buf,
         cbw_buf,
         hub_intr_dma,
@@ -3288,6 +3302,7 @@ fn init_host_from_resources(
         active_hubs: Vec::new(),
         active_hids: Vec::new(),
         devices: Vec::new(),
+        capture: None,
     };
 
     // Verify two consecutive hardware MSI/IRQ edges before powering on root ports so
@@ -3562,13 +3577,27 @@ fn handle_blk_ipc(
     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
     let res: Result<(), i32> = (|| {
         match msg.tag {
+            x if x == PosixOp::CameraCapture as u64 => {
+                capture::request(hosts, &msg, &mut reply, scratch_va)
+            }
             x if x == PosixOp::BlkProcInfo as u64 => {
                 if shm_cap == 0 {
                     return Err(-EINVAL);
                 }
-                let text = format_proc_usb(hosts);
+                let text = match msg.words[0] {
+                    BLK_PROC_DEFAULT => format_proc_usb(hosts),
+                    BLK_PROC_CAMERAS => cameras::snapshot(
+                        hosts.iter().filter(|h| h.online).flat_map(|h| {
+                            h.devices.iter().filter_map(|d| d.camera.as_ref().map(|c| c.report.as_str()))
+                        }),
+                    ),
+                    _ => return Err(-EINVAL),
+                };
                 let bytes = text.as_bytes();
-                let n = bytes.len().min(MAX_BLK_BYTES);
+                let n = bytes.len();
+                if n > BLK_PROC_MAX_BYTES {
+                    return Err(-EIO);
+                }
                 if n > 0 {
                     let pages = n.div_ceil(4096).clamp(1, MAX_BLK_PAGES) as u64;
                     sys::vm_map(
@@ -3973,10 +4002,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
+        let camera_in = capture::advance(&mut hosts);
         let retry_at = tbt_hp.as_ref().and_then(|hp| hp.retry_at);
         let follow_up = hosts.iter().any(|h| h.online && h.hotplug_follow_up);
         let retry_in = retry_at.map(|at| at.saturating_sub(sys::clock_ns()));
-        let timeout = events::wait_timeout(retry_in, follow_up);
+        let timeout = events::wait_timeout(camera_in.into_iter().chain(retry_in).min(), follow_up);
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout);
 
         if (hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0)

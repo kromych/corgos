@@ -7,9 +7,13 @@ SYNOPSIS
     screensaver [-c 1..6] [--fps 5..30] [--size WxH] [--ascii] [--once] [--frames N] [--no-clear]
 
 DESCRIPTION
-    Animates falling Katakana columns and jumping Blue Merle Cardigan Corgi sprites. Exits on any keypress.
+    Animates falling Katakana columns and jumping Blue Merle Cardigan Corgi sprites. Press any key to exit. Run manually on the console, over SSH or in tmux. Only a foreground shell directly on the active console starts it automatically.
 
 OPTIONS
+    screensaver -t, --timeout [SEC|default]
+        In sh, show the effective timeout or set it for this shell. Positive values are limited to 5..86400 seconds. Use default to follow hw.console.screensaver_sec (initially 300 seconds).
+    screensaver off
+        Disable automatic start in this shell. Equivalent to screensaver -t 0.
     -c, --corgis N
         Number of corgis (1..6)
     --fps N

@@ -30,7 +30,11 @@ pub struct NicRingHeader {
     pub tx_blocked: AtomicU32,
     pub rx_len: [AtomicU32; NIC_RING_SLOTS],
     pub tx_len: [AtomicU32; NIC_RING_SLOTS],
+    // Optional reconnect handshake in the unused end of the header page.
+    // Legacy drivers keep this zero and all previous fields retain offsets.
+    disconnect_pending: AtomicU32,
 }
+const _: () = assert!(core::mem::size_of::<NicRingHeader>() <= NIC_RX_DATA_OFF);
 
 /// Safe handle over a mapped 257-page (`NIC_RING_BYTES`) shared-memory NIC ring.
 #[derive(Clone, Copy)]
@@ -58,6 +62,7 @@ impl NicShmRing {
     /// Initialize ring header fields (called once by `init` or the NIC driver before enabling).
     pub fn init_header(&self) {
         let h = self.hdr();
+        h.disconnect_pending.store(0, Ordering::Relaxed);
         h.link_up.store(0, Ordering::Release);
         h.mac_ready.store(0, Ordering::Release);
         h.rx_head.store(0, Ordering::Release);
@@ -106,6 +111,44 @@ impl NicShmRing {
     pub fn is_link_up(&self) -> bool {
         let h = self.hdr();
         h.magic.load(Ordering::Acquire) == NIC_RING_MAGIC && h.link_up.load(Ordering::Acquire) != 0
+    }
+
+    /// Driver has stopped producing RX and consuming TX. Keep link down
+    /// until netd observes the transition and finishes its last TX write.
+    pub fn begin_disconnect(&self) {
+        self.set_link_up(false);
+        self.hdr().disconnect_pending.store(1, Ordering::Release);
+    }
+
+    /// netd only, after deactivating the link. Discard any remaining RX
+    /// from that connection without ever writing the driver's head index.
+    pub fn acknowledge_disconnect(&self) {
+        let h = self.hdr();
+        if h.disconnect_pending.load(Ordering::Acquire) == 1 {
+            h.rx_tail.store(h.rx_head.load(Ordering::Acquire), Ordering::Release);
+            h.disconnect_pending.store(0, Ordering::Release);
+        }
+    }
+
+    /// Driver only, before reconnecting. Fail closed if netd has not
+    /// acknowledged, including when paired with a legacy consumer.
+    pub fn finish_disconnect(&self) -> bool {
+        let h = self.hdr();
+        if h.disconnect_pending.load(Ordering::Acquire) != 0 || self.is_link_up() {
+            return false;
+        }
+        h.tx_tail.store(h.tx_head.load(Ordering::Acquire), Ordering::Release);
+        h.tx_blocked.store(0, Ordering::Release);
+        true
+    }
+
+    /// netd takes a bounded snapshot before each turn so a producer
+    /// replenishing a hot ring cannot monopolize the networking thread.
+    pub fn rx_batch_len(&self) -> usize {
+        let h = self.hdr();
+        let head = h.rx_head.load(Ordering::Acquire);
+        let tail = h.rx_tail.load(Ordering::Relaxed);
+        (head.wrapping_sub(tail) as usize).min(64)
     }
 
     /// Driver producer: enqueue one received Ethernet frame for `netd`.

@@ -64,6 +64,12 @@ Eight runs of `stresstest` passed all four phases on eight logical CPUs with zer
 | Wireless | `02:00.0 8086:24fd`, Intel Wireless-AC 8265/8275. Bluetooth `8087:0a2b` enumerated separately. |
 | Other USB | Camera `5986:2115` and `06cb:009a` enumerated. The `0bda:0328` reader on port 15 timed out during SCSI probe after 1,003 ms. The external `2537:1081` bridge separately reported no media. |
 
+### Physical camera inventory
+
+On `c9468b9`, [Snout](snout.md) read the `5986:2115` camera as UVC 1.0, 480 Mbit/s, bus 1 slot 7. Interface 1 advertised 11 isochronous settings on endpoint `0x81`, from 192 to 3060 bytes per service interval. The camera advertised nine MJPEG and nine YUY2 modes. These include 640×480 MJPEG and 320×240 YUY2 at 30 fps. The shutter can stay closed for enumeration. The slot can change on another boot.
+
+Root SSH requests for an absent test selector failed the active-console check for JPEG on `c9468b9` and PNG on `49a21ad`. Neither created a file. To check the sensor, run `snout --list` at the physical console, open the shutter, then try `snout --capture photo.jpg` and `view photo.jpg` from an ordinary account. On `49a21ad` or later also try `snout --capture photo.png` for the smaller YUY2 mode. Watch the camera light and check that it turns off. Keep the USB Ethernet adapter attached to exercise concurrent traffic. A mode listing alone does not verify a captured picture.
+
 ## Follow-up checks
 
 Run these as root on the Live system. Keep the full log, firmware tables and network identifiers private.
@@ -83,7 +89,7 @@ bark --list
 
 * **Battery.** Build `d39e98a` reported no battery. On `b757842`, `acpi battery` and `/proc/battery` agreed on AC power and charging at 79% and 12,467 mV. Later samples reached 82% and 12,554 mV. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
 * **Audio.** On B, `bark --list` found all four tracks in the image. Each `bark --bench` completed in 24–31 ms without playback. Listen at low volume to check the speaker and headphone routes.
-* **Networking.** Keep the RTL8153 attached. The 8265 can be selected for a [firmware startup test](#intel-wireless-ac-8265). It does not supply an interface to `netd`.
+* **Networking.** Keep the RTL8153 attached for recovery. The 8265 [firmware startup test](#intel-wireless-ac-8265) stops after listening. The experimental [station trial](#station-trial) supplies an interface to `netd` after WPA2 authorization.
 * **Card reader.** On B the `0bda:0328` reader again timed out after 1,002 ms during SCSI initialization. This does not establish whether a card was present. Log the failing SCSI command and transfer phase, then compare cold boots with and without a card. The separate Norelsys device reported no media.
 * **Display and USB.** Try a 30 Hz external screen, switch back to the integrated panel, and check the console on another VT. Reconnect the external hub with network traffic active. Compare `free -v` and the display and USB reports before and after. Preserve the Intel port settling period and the dock's AUX retry behavior. Repeated unrelated interrupts must leave a due timer armed.
 
@@ -100,7 +106,51 @@ python3 tools/build_live_media.py -a x86_64 --out-dir target/iwl-media \
 (cd target/iwl-media/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
 ```
 
-The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`. A successful INIT ALIVE response would confirm execution on the card. It would still leave NVM, calibration, runtime startup, scanning, association and DHCP to verify. No SSID, passphrase or captured frame data is needed for this test.
+The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`.
+
+The probe follows Intel's [two-stage startup](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/mvm/fw.c). Look for `INIT ALIVE`, the NVM summary and the number of calibration blocks. After a confirmed stop with PCI DMA disabled, the driver loads the runtime image on fresh rings. Look for `RUNTIME ALIVE`, `paging enabled`, `PHY configured` and a second confirmed stop. An unconfirmed stop keeps DMA pages pinned until reboot. If a stage fails, record the stage, opcode and section.
+
+Before the second stop the driver can listen once on channels 1, 6 and 11. It requires location-aware regulation and checks each channel against both the NVM and the card's current regulatory profile. A completed passive scan reports the number of channels requested and the number of valid beacons received. Multiple beacons can come from the same access point. No names or addresses are logged. The probe sends no probe requests, does not associate and leaves DHCP to the wired interface.
+
+### Physical trial results
+
+On `eaea077`, firmware `36.c8e8e144` completed 11 upload chunks and reached `INIT ALIVE` with the radio enabled. The first NVM read failed because the card did not echo the section number. With command sequence and offset matching in `c9468b9`, the driver reached optional section 11, which returned status `0x0100` and the requested length. Both trials stopped the card and disabled PCI DMA. The wired default route remained on `usb0`. The second boot had ten ready daemons with no restarts, 1694 DMA pages and zero accounting deltas.
+
+On `49a21ad`, the driver used the verified hardware address when the optional override was unavailable. NVM version `0x101b` reported antenna mask `0x33` and 46 channels. Calibration produced 17 blocks in 62 ms. Runtime firmware started, enabled paging, replayed all 17 blocks and configured the PHY. The passive sweep heard **12 beacons on three channels**. The same access point can send several beacons. INIT stopped after 136 ms and runtime after 484 ms. Both stops confirmed PCI DMA disabled. The system returned to 1694 DMA pages. All ten daemons stayed ready with zero restarts. The filesystem check was clean and the internal NVMe drive remained read-only.
+
+### Station trial
+
+Keep the RTL8153 connected for recovery. Replace `--iwl8265-probe` with `--iwl8265-station` in the build command above to select the experimental station in RAM slot B. A remains unchanged. The two modes are mutually exclusive. A normal boot leaves the adapter unbound.
+
+After boot, use `sudo nano /etc/wifi.conf` on the RAM root. Give the `[iwl8265]` section an `ssid` and a `psk` as described in `man 5 wifi.conf`. Keep the file root-owned with mode `0600`. Never include it in the USB image. The driver waits for a valid WPA2-Personal profile before starting DMA and checks again every three seconds. It reads the profile again on reconnect.
+
+Check `sudo dmesg | grep 8265`, `ip addr` and `ip route`. The probe shuts down after listening. Station mode publishes the link to `netd` after WPA2 authorization. Confirm a DHCP lease on `wlan0` separately from `usb0`. A failed DMA stop pins the buffers until reboot.
+
+With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The 8265 uses a 20 MHz channel and software CCMP. For protected unicast data, the driver tries higher legacy OFDM rates advertised in both the beacon and association response. Failed transmissions or excessive retries bring it back to 6 Mbit/s.
+
+On `c0e8697` the ThinkPad started `usb0` and SSH with no profile present. After provisioning the RAM root, INIT and runtime completed. A firmware regulatory update (notification `0xc9`) interrupted the passive sweep. Both station TX queues were empty and the driver confirmed PCI DMA was off. No Wi-Fi lease was obtained.
+
+Five consecutive wired-only HTTPS runs used eight simultaneous downloads and eight uploads, each 8 MiB. Median payload rates were **588.1 Mbit/s RX** and **531.1 Mbit/s TX**. Each run transferred 64 MiB each way. All 80 requests completed, and the frame and DMA page counts stayed constant between runs. The rates include the TLS handshake and the path through the LAN peer.
+
+On `ca1ef23` the firmware refreshed the regulatory profile and the station selected channel 7. The driver then rejected the association time event. On `2ff5b2d` the driver matched the event identifier with a successful start notification. WPA2 authorization completed and DHCP assigned separate addresses to `wlan0` and `usb0`. The TLS peer saw all eight uploads and eight downloads from each address. No Wi-Fi profile, benchmark certificate or test host key was installed on the persistent root.
+
+On `3f603c8` a 5 GHz profile for the network used by the [XPS 9370 on channel 153](xps_9370_bringup.md#choosing-a-band-on-the-qca6174) produced no match in two scans. Both `NVM station channels` and `eligible channels` listed only channels 1 through 11. Check these lists before investigating authentication. The driver never attempted WPA2 on channel 153. Restoring the 2.4 GHz profile in RAM during retry brought up `wlan0` on channel 7 without a reboot. Both adapters received DHCP leases.
+
+### Simultaneous traffic on the 8265 and RTL8153
+
+The table shows median HTTPS payload rates in Mbit/s across three runs per row. Each interface used eight uploads and eight downloads. Sizes are per worker. All 32 transfers started together. The first two rows compare the same workload. The last row keeps the faster adapter busy longer.
+
+| Build | Ethernet / Wi-Fi KiB | Ethernet RX | Ethernet TX | Wi-Fi RX | Wi-Fi TX |
+|---|---:|---:|---:|---:|---:|
+| `2ff5b2d` fixed rate | 512 / 512 | 416.8 | 144.3 | 3.0 | 3.3 |
+| `3f603c8` adaptive | 512 / 512 | 469.9 | 117.8 | 8.4 | 9.0 |
+| `3f603c8` adaptive | 32768 / 512 | 661.4 | 779.0 | 7.5 | 8.2 |
+
+The short Ethernet transfers include a large share of connection setup time. Use `--nic usb0=32768 --nic wlan0=512` to repeat the longer test. The driver reached the negotiated 54 Mbit/s transmit rate and also fell back during the run. The results describe this LAN and access point. The station does not yet negotiate HT or VHT.
+
+The [SCP test](stress_scp.md) ran three uploads and three downloads per interface, with 4096 KiB files over Ethernet and 128 KiB over Wi-Fi. All 24.75 MiB matched. All ten daemons stayed ready with zero restarts. Frame and DMA allocations remained at 1167 and 2159 pages respectively, and both memory accounting deltas were zero.
+
+Stack samples on `3f603c8` frequently landed in Wi-Fi transmit and completion processing. Earlier wired-only samples on `2ff5b2d` often landed in `netd`, including kernel page release and mapping work. Frequent context switches could postpone sampling in these builds. Repeat the profile on a build with the scheduler deadline fix before comparing percentages.
 
 ## Regression tests
 

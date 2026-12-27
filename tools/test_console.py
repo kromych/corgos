@@ -66,6 +66,19 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     # Exercise the provisioned account before root changes any group memberships.
     login(b"corgi", b"")
     expect(corgi)
+    disabled = b"screensaver: idle timeout is disabled"
+    default = b"screensaver: idle timeout is 300s"
+    check_list(b"screensaver -t", default, corgi)
+    check_list(b"screensaver -t 1", b"screensaver: idle timeout is 5s", corgi)
+    expect(rb"\x1b\[\?25l\x1b\[2J\x1b\[H")
+    send(b"q")
+    expect(corgi)
+    check_list(b"screensaver off", b"screensaver: idle auto-start disabled", corgi)
+    check_list(b"screensaver -t", disabled, corgi)
+    check_list(b"screensaver -t default", default, corgi)
+    check_list(b"sh -c 'screensaver -t'", default, corgi)
+    check_list(b"sh -c 'screensaver -t' < /etc/passwd", disabled, corgi)
+    print("Ordinary console idle timer launched, dismissed and restored the shell")
     identity = b"uid=1000(corgi) gid=1000(corgi)"
     check_list(b"id", identity, corgi)
     check_list(b"pwd", b"/home/corgi", corgi)
@@ -92,6 +105,25 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"rm denied && nosuchcommand", b"sh: nosuchcommand: command not found", corgi)
     check_list(b"dmesg --logins && echo WRONG || echo DENIED", b"DENIED", corgi)
     print("Restricted commands, denied execution, stderr redirection and missing command diagnostics passed")
+    check_list(b"snout --list && echo WRONG", b"snout: USB camera inventory unavailable", corgi)
+    check_list(b"snout --preview && echo WRONG", b"snout: camera not found", corgi)
+    check_list(b"snout --camera 1:3 --preview board.png && echo WRONG", b"snout: camera not found", corgi)
+    check_list(b"snout --capture photo.jpg", b"snout: camera not found", corgi)
+    check_list(b"snout --capture board.png", b"snout: camera not found", corgi)
+    check_list(b"snout --capture video.mp4", b"snout: choose .jpg for MJPEG or .png for YUY2", corgi)
+    check_list(b"cat photo.jpg", b"cat: cannot open 'photo.jpg'", corgi)
+    check_list(b"snout --camera 0:0 --capture photo.jpg",
+               b"snout: expected a numeric BUS:SLOT from snout --list", corgi)
+    check_list(b"echo original > photo.jpg && snout --capture photo.jpg",
+               b"snout: output already exists, choose a new file", corgi)
+    check_list(b"cat photo.jpg", b"original", corgi)
+    check_list(b"snout --capture other.jpg < photo.jpg",
+               b"snout: capture requires the active local console in the foreground", corgi)
+    check_list(b"snout --preview < photo.jpg",
+               b"snout: capture requires the active local console in the foreground", corgi)
+    check_list(b"snout --preview photo.jpg",
+               b"snout: output already exists, choose a new file", corgi)
+    print("Snout missing controller, output protection and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated
@@ -113,6 +145,7 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     send(b"tmux\n")
     expect(rb"\[0:0 sh\]")
     expect(user)
+    check_list(b"screensaver -t 5", disabled, user)
     check_list(b"id", identity, user)
     send(b"desktop --smoke --frames 1\n")
     assert b"requires the active local console" in expect(user)
@@ -137,6 +170,18 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
 
     login(b"root", b"corgos")
     assert b"corgos\r\n" not in expect(root)
+    check_list(b"screensaver -t", default)
+    check_list(b"screensaver -t 60", b"screensaver: idle timeout is 60s")
+    check_list(b"sysctl -w hw.console.screensaver_sec=20", b"hw.console.screensaver_sec = 20")
+    check_list(b"screensaver -t", b"screensaver: idle timeout is 60s")
+    check_list(b"screensaver -t 0", disabled)
+    check_list(b"screensaver -t", disabled)
+    check_list(b"screensaver -t default", b"screensaver: idle timeout is 20s")
+    check_list(b"sysctl -w hw.console.screensaver_sec=0", b"hw.console.screensaver_sec = 0")
+    check_list(b"screensaver -t", disabled)
+    check_list(b"sysctl -w hw.console.screensaver_sec=300", b"hw.console.screensaver_sec = 300")
+    check_list(b"screensaver -t", default)
+    print("Root console idle settings respected local overrides and the system default")
     send(b"cat /proc/stacks\n")
     snapshot = expect(root)
     target = rb"x-v[23]" if guest_arch == "x86_64" else rb"av84"
@@ -296,15 +341,20 @@ def main() -> None:
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     args = parser.parse_args()
+    # The login deadline measures the guest, even on a cold compiler cache.
+    if not args.skip_build:
+        subprocess.run(
+            [sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
+            cwd=ROOT, check=True,
+        )
     disk = ROOT / "target" / f"console-{args.arch}.img"
     script = (
         "import run,sys; from pathlib import Path; "
-        "sys.argv[4]=='1' and run.build_arch(sys.argv[1], True, False); "
         "sys.exit(run.run_qemu(sys.argv[1], sys.argv[2]=='1', True, True, None, "
         "rc_cmd='echo console-test', disk_img_override=Path(sys.argv[3]), smp=4))"
     )
     proc = subprocess.Popen(
-        [sys.executable, "-Bu", "-c", script, args.arch, str(int(args.accel)), str(disk), str(int(not args.skip_build))],
+        [sys.executable, "-Bu", "-c", script, args.arch, str(int(args.accel)), str(disk)],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, start_new_session=True,
     )

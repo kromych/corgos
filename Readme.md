@@ -190,9 +190,15 @@ view --info /tmp/console.png
 view /tmp/console.png
 ```
 
-Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards. Run `screensaver` for the Matrix rain and Cardigan Corgi animation or configure automatic idle activation in the shell with `screensaver -t 180`.
+Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards.
+
+Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the console, over SSH or in `tmux`. Only an idle shell directly on the active console starts it automatically. Use `screensaver -t` to check the effective timeout, `screensaver -t 180` to set three minutes for this shell, or `screensaver off` to disable it. Use `screensaver -t default` to follow `hw.console.screensaver_sec` again. The system default is 300 seconds.
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
+
+Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. Open the photo with `view photo.jpg`. For a small uncompressed YUY2 stream, use `snout --capture photo.png` and `view photo.png`.
+
+Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
@@ -211,13 +217,29 @@ psk=Your passphrase
 
 Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
 
-The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+For a disk used with different adapters, put each pair under its card model. Use `[iwl7265]` for the GPD, `[qca6174]` for the XPS 9370 and `[iwl8265]` for the experimental ThinkPad station driver.
 
-The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests initialization only. Keep a wired connection for networking.
+```ini
+[qca6174]
+ssid=Office
+psk=Office passphrase
+
+[iwl8265]
+ssid=Home
+psk=Home passphrase
+```
+
+An unlisted card stays idle unless you supply a complete `[default]` section or a pair before the first section. Each section needs both settings. Older releases only understand the flat format. Update the driver before using sections.
+
+The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS 9370 or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+
+On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
+
+On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build an x86-64 trial with `--recovery-slot <payload-directory> --iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
-The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs, window resize events, `scp`, and SFTP. Connect outbound with `ssh` and `scp`.
+The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
 System time synchronizes over SNTP with `ntpdate`. Time zones are configured in `/etc/timezone` using IANA names or `/etc/localtime` TZif binary files. Query or update the timezone with `date` or detect location and timezone with `geoip`.
 
@@ -267,7 +289,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Shell and documentation | `sh`, `nano`, `tmux`, `tmuxd`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
 | Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
-| Hardware and firmware | `lspci`, `lsusb`, `acpi`, `efivar`, `dmesg`, `display` |
+| Hardware and firmware | `lspci`, `lsusb`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
@@ -418,7 +440,7 @@ python3 tools/check_live_media.py target/media
 
 For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
 
-The x86-64 builder verifies and copies the [vendored Wi-Fi firmware and notices](vendor/Readme.md#wi-fi-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-wifi-firmware` to omit these files. ARM images omit them by default.
+The x86-64 builder verifies and copies the [vendored network firmware and notices](vendor/Readme.md#network-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-network-firmware` to omit these files. The older `--no-wifi-firmware` flag does the same. ARM images omit them by default.
 
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
@@ -434,10 +456,14 @@ python3 tools/test_console.py -a x86_64
 python3 tools/test_console.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a x86_64
+python3 tools/test_https8.py -a x86_64
+python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
 The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+
+The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The server waits for all 32 transfers and deliberately sends one wrong byte count in a second run to check failure handling.
 
 ### Verification Gates and Coding Standards
 
@@ -478,6 +504,25 @@ perf stacks
 free -v
 iostat
 ```
+
+Run the duplex HTTPS test as host root with a TLS 1.3 server reachable from each selected interface. Check the clock and use an IPv4 address covered by a trusted certificate. Local CA certificates go in `/etc/ssl/local-roots.pem`.
+
+```sh
+ip addr
+stresstest --https8 https://192.0.2.10:8443 8192 --nic usb0 --nic wlan0
+stresstest --https8 https://192.0.2.10:8443 8192 --nic all
+stresstest --https8 https://192.0.2.10:8443 --nic usb0=32768 --nic wlan0=512
+```
+
+Each selected adapter starts eight downloads and eight uploads together. `--nic all` selects all active non-loopback IPv4 interfaces. The size is KiB per transfer, default 2048. For each index 0 through 7 the server must handle concurrent `GET /dl/INDEX?bytes=N` requests returning N bytes and `POST /ul/INDEX` requests accepting N bytes and replying `OK N`, both with HTTP status 200 and no redirects.
+
+Set `--nic NAME=KiB` to override the transfer size for one adapter. For example, the last command gives each Ethernet worker 32 MiB and each Wi-Fi worker 512 KiB. Adjust the sizes until the two adapters finish at about the same time.
+
+The test reports payload Mbps separately for each interface and direction from the common start until the last corresponding worker exits, including TLS setup. Each socket stays on the requested adapter. A failed transfer, a 180-second timeout, a changed adapter address or insufficient per-interface RX or TX byte counts fails the entire run.
+
+For a profile under load, run `sudo perf stacks 5 --hz 199 --top 12` from a second console during a long transfer. The profile's busy percentage is the share of samples taken outside idle. Idle CPUs can sleep between interrupts. Use the `busy/span` values in the stress report to compare CPU time with elapsed time. These are differences between periodic per-CPU samples, so the sample windows can differ from the transfer times. `n/a` marks CPUs without two usable samples. Only CPUs counted in `delta_cpus` contribute to the reported counter changes.
+
+To exercise SSH and the RAM filesystem together, run the [concurrent SCP test](docs/stress_scp.md) from another computer. It starts uploads and downloads together, checks every file byte for byte and removes the temporary files. Use three pairs per interface on a two-adapter host to leave four SSH sessions available.
 
 ### Debugging and Profiling
 
@@ -572,7 +617,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.1"
+revision = "v0.2.2"
 log_device = com1
 log_level = info
 wait_for_start = false
@@ -606,4 +651,4 @@ Early serial port, self-relocation, and page-table routines drew inspiration fro
 
 ## License
 
-CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. The Wi-Fi firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware) and [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) terms.
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. Network firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware), [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) and [Realtek](vendor/firmware/LICENSE.r8169) terms.

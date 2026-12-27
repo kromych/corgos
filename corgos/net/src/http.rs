@@ -6,7 +6,8 @@
 //!
 //! Limitations: supports `GET` requests with redirect following (up to `MAX_REDIRECTS`),
 //! `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies; does not pool
-//! keep-alive connections across requests or support other HTTP methods or request bodies.
+//! keep-alive connections across requests. Streaming `POST` is intended for stress uploads
+//! with small acknowledgement bodies.
 
 use crate::pki::{TlsVerifyMode, TrustStore};
 use crate::tls::{
@@ -421,7 +422,11 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<u64>().ok();
+                let len = val.parse::<u64>().map_err(|_| HttpError::BadResponse)?;
+                if content_length.is_some_and(|prev| prev != len) {
+                    return Err(HttpError::BadResponse);
+                }
+                content_length = Some(len);
             } else if key.eq_ignore_ascii_case("content-range") {
                 content_range = parse_content_range(val);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
@@ -806,7 +811,7 @@ where
 
 /// Perform an HTTP/1.1 or verified HTTPS (TLS 1.3) streaming `POST` upload, sourcing
 /// body chunks from `read_body` (total `content_length` bytes) and returning the status
-/// and response body bytes.
+/// and response body bytes (up to 64 KiB, content-length or close delimited).
 pub fn http_post_stream_with_store<C, R>(
     connector: &mut C,
     url: &str,
@@ -849,7 +854,7 @@ where
     while sent < content_length {
         let want = ((content_length - sent) as usize).min(buf.len());
         let n = read_body(&mut buf[..want])?;
-        if n == 0 {
+        if n == 0 || n > want {
             return Err(HttpError::IoError);
         }
         stream.write_all(&buf[..n])?;
@@ -871,25 +876,30 @@ where
         hdr_buf.extend_from_slice(&buf[..n]);
     };
     let headers = parse_response_headers(&hdr_buf[..hdr_end - 4])?;
+    // Many uploads may finish at once. Keep a fixed bound on each worker's
+    // acknowledgement, even if the peer omits Content-Length and never closes.
+    const MAX_ACK: usize = 64 * 1024;
+    if headers.chunked || headers.content_length.is_some_and(|n| n > MAX_ACK as u64) {
+        return Err(HttpError::BadResponse);
+    }
     let mut resp_body = hdr_buf[hdr_end..].to_vec();
-    if let Some(cl) = headers.content_length {
-        let target = cl as usize;
-        while resp_body.len() < target {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
+    let target = headers.content_length.map(|n| n as usize);
+    if resp_body.len() > target.unwrap_or(MAX_ACK) {
+        return Err(HttpError::BadResponse);
+    }
+    while target != Some(resp_body.len()) {
+        let want = (target.unwrap_or(MAX_ACK + 1) - resp_body.len()).min(buf.len());
+        let n = stream.read(&mut buf[..want])?;
+        if n == 0 {
+            if target.is_some() {
+                return Err(HttpError::IoError);
             }
-            resp_body.extend_from_slice(&buf[..n]);
+            break;
         }
-        resp_body.truncate(target);
-    } else {
-        loop {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            resp_body.extend_from_slice(&buf[..n]);
+        if resp_body.len() + n > MAX_ACK {
+            return Err(HttpError::BadResponse);
         }
+        resp_body.extend_from_slice(&buf[..n]);
     }
     Ok((headers.status, resp_body))
 }

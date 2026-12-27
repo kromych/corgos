@@ -119,7 +119,7 @@ pub struct BootLoaderConfig {
     /// Enable live daemon resilience and crash-event self-test inside `/init`.
     pub test_resilience: bool,
     /// Require a single explicit opt-in before touching the experimental 8265 transport.
-    pub iwl8265_probe: Option<bool>,
+    pub iwl8265: Option<corgos_abi::boot::Iwl8265Mode>,
     /// Arm one-shot UEFI `BootNext` log archival to `\EFI\CORGOS\boot.log` on the next reset.
     pub collect_boot_log: bool,
     /// Optional automatic reboot timeout in seconds for unattended bare-metal testing.
@@ -153,7 +153,7 @@ impl Default for BootLoaderConfig {
             test_panic: false,
             panic_reboot: false,
             test_resilience: false,
-            iwl8265_probe: None,
+            iwl8265: None,
             collect_boot_log: false,
             auto_reboot_seconds: None,
             netconsole_ip: 0,

@@ -71,10 +71,14 @@ const PATHS: &[(&str, u32)] = &[
     ("/lib/firmware/iwlwifi-7265D-29.ucode", FILE),
     ("/lib/firmware/iwlwifi-8265-36.ucode", FILE),
     ("/lib/firmware/LICENCE.iwlwifi_firmware", FILE),
+    ("/lib/firmware/LICENSE.r8169", FILE),
+    ("/lib/firmware/rtl_nic", DIR),
     ("/lib/firmware/LICENSE.QualcommAtheros_ath10k", FILE),
     ("/lib/firmware/ath10k", DIR),
     ("/lib/firmware/ath10k/QCA6174", DIR),
     ("/lib/firmware/ath10k/QCA6174/hw3.0", DIR),
+    ("/lib/firmware/ath10k/QCA9377", DIR),
+    ("/lib/firmware/ath10k/QCA9377/hw1.0", DIR),
 ];
 
 fn lookup(tree: &Tree, path: &str) -> Option<u32> {
@@ -139,7 +143,8 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
             "/bin" => PROGRAM,
             "/etc/syms" | "/etc/ssl/private" | "/etc/pki/tls/private" | "/var/cores"
                 | "/usr/share/corgos-boot" => SECRET,
-            "/lib/firmware/ath10k/QCA6174/hw3.0" => FILE,
+            "/lib/firmware/rtl_nic" | "/lib/firmware/ath10k/QCA6174/hw3.0"
+                | "/lib/firmware/ath10k/QCA9377/hw1.0" => FILE,
             _ => continue,
         };
         let Some(entries) = tree.entries.get(&ino) else { continue };
@@ -279,6 +284,42 @@ mod tests {
         assert_eq!(report.errors, 3);
         assert!(report.details.contains("/lib/firmware/iwlwifi-8265-36.ucode"));
         assert!(report.details.contains("/lib/firmware/LICENCE.iwlwifi_firmware"));
+    }
+
+    #[test]
+    fn realtek_and_qca9377_firmware_and_parents_must_be_protected() {
+        let (mut tree, _, _) = fresh();
+        let lib = add(&mut tree, EXT_ROOT_INO, b"lib", DIR);
+        let fw = add(&mut tree, lib, b"firmware", DIR);
+        let license = add(&mut tree, fw, b"LICENSE.r8169", FILE);
+        let rtl = add(&mut tree, fw, b"rtl_nic", DIR);
+        let phy = add(&mut tree, rtl, b"rtl8168f-1.fw", FILE);
+        let ath = add(&mut tree, fw, b"ath10k", DIR);
+        let qca = add(&mut tree, ath, b"QCA9377", DIR);
+        let hw = add(&mut tree, qca, b"hw1.0", DIR);
+        let board = add(&mut tree, hw, b"board-2.bin", FILE);
+        let image = add(&mut tree, hw, b"firmware-6.bin", FILE);
+        let notice = add(&mut tree, hw, b"notice_ath10k_firmware-6.txt", FILE);
+        assert_eq!(audit(&tree).errors, 0);
+        for dir in [rtl, ath, qca, hw] {
+            tree.nodes.get_mut(&dir).unwrap().mode |= 0o020;
+        }
+        tree.nodes.get_mut(&license).unwrap().mode = (S_IFLNK | 0o777) as u16;
+        tree.nodes.get_mut(&phy).unwrap().uid = 1000;
+        tree.nodes.get_mut(&board).unwrap().links_count = 2;
+        tree.nodes.get_mut(&image).unwrap().mode |= 0o100;
+        tree.nodes.get_mut(&notice).unwrap().mode |= 0o002;
+        let report = audit(&tree);
+        assert_eq!(report.errors, 9);
+        for path in [
+            "/lib/firmware/LICENSE.r8169",
+            "/lib/firmware/rtl_nic/rtl8168f-1.fw",
+            "/lib/firmware/ath10k/QCA9377/hw1.0/board-2.bin",
+            "/lib/firmware/ath10k/QCA9377/hw1.0/firmware-6.bin",
+            "/lib/firmware/ath10k/QCA9377/hw1.0/notice_ath10k_firmware-6.txt",
+        ] {
+            assert!(report.details.contains(path), "missing {path}");
+        }
     }
 
     #[test]

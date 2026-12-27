@@ -1,8 +1,12 @@
-//! Exercise the daemon's event policy without a kernel or a real controller.
+//! Exercise the daemon's event policy and camera reports without a kernel or a real controller.
 extern crate alloc;
 
+#[path = "../../user/servers/src/bin/xhcid/cameras.rs"]
+mod cameras;
 #[path = "../../user/servers/src/bin/xhcid/events.rs"]
 mod events;
+#[path = "host_xhcid/snout.rs"]
+mod snout;
 
 use corgos_usb::xhci_hcd::XhciEvent;
 use std::collections::VecDeque;

@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
+mod mjpeg;
+
 pub const FILE_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const DIM_LIMIT: usize = 8192;
 pub(crate) const INVALID: &str = "invalid or unsupported image";
@@ -39,6 +41,56 @@ impl Picture {
         if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             return crate::png::decode_png(&data[8..]);
         }
+        Self::decode_jpeg(data, None)
+    }
+
+    /// Reserve this much extra space after the raw camera transfer window.
+    pub const CAMERA_JPEG_EXTRA: usize = mjpeg::DHT.len();
+
+    /// Decode the exact standalone JPEG to be saved. Return both the preview
+    /// and the normalized bytes so displaying a photo needs no second decode.
+    pub fn decode_camera_jpeg(
+        frame: &mut [u8],
+        len: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, &[u8])> {
+        if len > corgos_abi::posix::BLK_PROC_MAX_BYTES {
+            return Err(INVALID);
+        }
+        let jpeg = mjpeg::standalone(frame, len)?;
+        let picture = Self::decode_jpeg(jpeg, Some((width as usize, height as usize)))?;
+        Ok((picture, jpeg))
+    }
+
+    /// Convert one packed YUY2 frame. Each pair of pixels shares Cb and Cr.
+    /// Use limited-range BT.601 for these standard-definition USB sources.
+    pub fn decode_camera_yuy2(data: &[u8], width: u32, height: u32) -> Result<Self> {
+        if corgos_abi::posix::camera_yuy2_len(width, height) != Some(data.len()) {
+            return Err(INVALID);
+        }
+        let mut pixels = buffer(data.len() / 2)?;
+        let channel = |n: i32| ((n + 128) >> 8).clamp(0, 255) as u8;
+        for &[y0, cb, y1, cr] in data.as_chunks::<4>().0 {
+            let u = i32::from(cb) - 128;
+            let v = i32::from(cr) - 128;
+            for y in [y0, y1] {
+                let luma = 298 * (i32::from(y) - 16);
+                pixels.push(crate::blit::rgb(
+                    channel(luma + 409 * v),
+                    channel(luma - 100 * u - 208 * v),
+                    channel(luma + 516 * u),
+                ));
+            }
+        }
+        Ok(Self {
+            width: width as usize,
+            height: height as usize,
+            pixels,
+        })
+    }
+
+    fn decode_jpeg(data: &[u8], expected: Option<(usize, usize)>) -> Result<Self> {
         if !data.starts_with(&[255, 216]) {
             return Err(INVALID);
         }
@@ -52,6 +104,9 @@ impl Picture {
         jpeg.decode_headers().map_err(|_| INVALID)?;
         let (width, height) = jpeg.dimensions().ok_or(INVALID)?;
         dimensions(width, height)?;
+        if expected.is_some_and(|size| size != (width, height)) {
+            return Err(INVALID);
+        }
         let size = jpeg.output_buffer_size().ok_or(INVALID)?;
         let mut decoded = buffer(size)?;
         decoded.resize(size, 0);
@@ -120,6 +175,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_yuy2_pairs_and_png_roundtrip() {
+        let pair = [16, 128, 235, 128, 81, 90, 81, 240];
+        let picture = Picture::decode_camera_yuy2(&pair, 2, 2).unwrap();
+        assert_eq!(
+            picture.pixels,
+            [0xff000000, 0xffffffff, 0xffff0000, 0xffff0000]
+        );
+        let png = crate::png::encode_argb_png(&picture.pixels, 2, 2);
+        let decoded = Picture::decode(&png).unwrap();
+        assert_eq!(decoded.pixels, picture.pixels);
+        for (data, w, h) in [(&pair[..7], 2, 2), (&pair[..], 1, 4), (&pair[..], 2, 1)] {
+            assert!(Picture::decode_camera_yuy2(data, w, h).is_err());
+        }
+    }
+
+    #[test]
     fn baseline_gray_jpeg_and_dimension_limits() {
         // Minimal one-block grayscale image. Both Huffman alphabets have
         // only a zero symbol, yielding a flat middle-gray block.
@@ -132,6 +203,15 @@ mod tests {
         }
         jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
         let img = Picture::decode(&jpeg).unwrap();
+        let original = jpeg.clone();
+        let len = jpeg.len();
+        assert_eq!(
+            Picture::decode_camera_jpeg(&mut jpeg, len, 1, 1).unwrap().1,
+            original
+        );
+        assert!(Picture::decode_camera_jpeg(&mut jpeg, len, 1, 2).is_err());
+        assert!(Picture::decode_camera_jpeg(&mut jpeg, len - 1, 1, 1).is_err());
+        assert!(Picture::decode_camera_jpeg(&mut [0xff, 0xd8, 0xff, 0xd9], 4, 1, 1).is_err());
         assert_eq!(img.pixels, [0xff808080]);
         assert_eq!(img.fit(0, 0), (1, 1));
         assert_eq!(img.fit(usize::MAX, usize::MAX), (DIM_LIMIT, DIM_LIMIT));

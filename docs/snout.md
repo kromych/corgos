@@ -1,0 +1,70 @@
+# Snout
+
+Run `snout` or `snout --list` to see the video modes advertised by USB cameras. Listing works over SSH and leaves the camera idle.
+
+```sh
+snout --list
+cat /proc/cameras
+```
+
+Each camera has a USB bus and slot, followed by the vendor and product IDs. Match the interface number on a mode to its endpoints. Alternate settings on the same interface can offer different bandwidths. A bus and slot identify the current attachment only. Run the command again after reconnecting a camera.
+
+The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
+
+## Take a picture
+
+Log in at the active local console and run Snout in the foreground. An ordinary user can take a picture in their home directory.
+
+```sh
+snout --capture photo.jpg
+view photo.jpg
+```
+
+If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. The file extension selects the input format. Use `.jpg` or `.jpeg` for MJPEG and `.png` for YUY2. Snout announces the request, checks the image against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path.
+
+On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
+
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
+
+## Preview before saving
+
+Run `snout --preview` at the active local console. Press **S** to save the displayed frame at its original resolution and exit. Press **Q**, **Esc** or **Ctrl+C** to quit without saving. Without a file name, Snout tries MJPEG first, then YUY2 if MJPEG is unsupported. It creates a new `snout-<milliseconds>.jpg` or `.png` in the current directory only when you press **S**. The number counts milliseconds since boot.
+
+To choose the format and destination in advance, give a new file name.
+
+```sh
+snout --preview portrait.jpg
+snout --camera 1:7 --preview board.png
+```
+
+The console uses two color samples per character cell. Snout waits at least half a second after each refresh and requests each frame separately. The camera light can blink between requests. The preview stops requesting frames after 60 seconds. A key pressed during capture takes effect when the request finishes, which can take up to six seconds if the camera stalls. A failed capture ends the preview without writing a file.
+
+## Camera support
+
+JPEG capture supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A listed mode may still exceed the available bandwidth or frame buffer. For a baseline MJPEG frame that omits the standard Huffman tables, Snout adds them before decoding and saving a standalone JPEG. It leaves tables supplied by the camera intact.
+
+`xhcid` negotiates a mode on demand and owns the transfer buffers. Restarting an isochronous stream can take up to one second of the three-second capture budget. While the camera switches modes, the USB service continues handling input, storage and networking. It rejects incomplete frames and stops the stream after a still or a timeout. The driver restores the idle alternate setting and verifies that the controller disabled the video endpoint before reusing its buffers. If it cannot confirm that DMA stopped, it keeps the buffers reserved until the slot is disabled or the controller resets.
+
+If the first capture works and a later one fails, check `dmesg` as root for `[xhcid] Camera` messages. The driver logs the first successful alternate setting change taking at least 100 ms per attachment. Failure reports include the stage, interface, alternate setting, transfer size and cleanup result. An `Activate` timeout with `expired=false` indicates that the mode switch timed out before the overall capture deadline.
+
+The [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) enumerated a SunplusIT `5986:2115` camera and the [XPS 13 9370](xps_9370_bringup.md) a Realtek `0bda:58f4` camera. Both use 480 Mbit/s USB. Confirm the MJPEG modes with `snout --list` before testing capture. A physical privacy cover can stay closed for this check. Check that the indicator turns off and a second capture works while using USB Ethernet. A USB ID alone cannot confirm a working mode.
+
+### USB video development boards
+
+The [SLSTK3400A](https://github.com/kromych/slstk3400a-blink-rs/blob/134f7cb3f13da2637a11736950552b8cc4c550f8/support/efm32hg322_usb/src/video.rs) and [SLSTK3701A](https://github.com/kromych/slstk3701a-blink-rs/blob/0a204e1cd39ee0eb943456272b6fa18a0d5120af/support/efm32gg11b-usb/src/video.rs) USB video demos provide two full-speed UVC 1.0 sources without a camera sensor. Connect a board running its USB video demo, check the bus and slot, and request a PNG.
+
+```sh
+snout --list
+snout --capture board.png
+view board.png
+```
+
+Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets of up to 512 bytes. The 3701A sends 320×240 in packets of up to 1023 bytes. After the two-byte header, a 1021-byte payload can split a pixel pair across packets. Reassemble the whole frame before converting to RGB. Snout uses limited-range BT.601 and requires an even width and exactly two bytes per pixel, up to 256 KiB per frame. The host tests model the USB data and do not need the boards attached.
+
+## Proposed calls
+
+Start with two CorgOS machines on a LAN, an explicit address and a paired identity at each end. Use the existing [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) provider with client and server authentication. For a trusted connection, compare fingerprints once over a separate channel and remember the verified peer on each device. Reuse that trust on later calls. Require fresh confirmation if a key changes. Pairing never authorizes camera access. Each call still requires local acceptance before capture. Enable the listener only when the user asks to receive calls.
+
+Start with size-limited, timestamped MJPEG frames over TCP with a write deadline. Measure bandwidth and delay on the LAN before adding a video codec. An MP4 container is unnecessary for stills or live frames. Test one-way video before enabling both directions. Bound pending frames before writing to the socket. A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
+
+Internet calling needs a separate connectivity and transport design. Evaluate [ICE](https://www.rfc-editor.org/rfc/rfc8445.html) for UDP connectivity and [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) when a direct path is unavailable. Relay operation, browser interoperability and recording are outside the initial LAN scope.

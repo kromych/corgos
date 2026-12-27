@@ -1,6 +1,6 @@
-//! Intel Wireless-AC 7265 Wi-Fi driver and optional 8265 INIT probe (`iwlwifid`).
+//! Intel Wireless-AC 7265 Wi-Fi driver and optional 8265 probe (`iwlwifid`).
 //!
-//! The 8265 probe has no link to netd and stops after the INIT ALIVE check.
+//! The 8265 probe has no link to netd and stops after one passive scan.
 //! The 7265 path below is the only one that reads credentials or associates.
 //! Reads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `SLOT_VFS_EP`,
 //! initializes BAR0 PCIe CSR/PRPH/FH/SCD DMA rings, boots INIT firmware to read the
@@ -1573,7 +1573,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     // Installed firmware alone must not start the 7265. Leave wlan0 down
     // and unblock netd before allocating rings or binding the device IRQ.
-    let Some(wcfg) = read_config() else {
+    let Some(wcfg) = read_config(corgos_wifi::WifiCard::Intel7265) else {
         uprintln!("[iwlwifid] Missing or invalid /etc/wifi.conf, 7265 idle");
         signal_daemon_ready();
         idle();
@@ -1809,12 +1809,9 @@ fn run_sta_loop(
                     match phase {
                         StaPhase::Scanning => {
                             if let Some(bss) = parse_beacon_or_probe_resp(frame, rx_ch) {
-                                if bss.ssid == wcfg.ssid {
+                                if bss.ssid == wcfg.ssid && bss.has_rsn_wpa2 != wcfg.psk.is_empty() {
                                     uprintln!(
-                                        "[iwlwifid] Found SSID '{}' BSSID={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} wpa2={} ht={} ldpc={} ampdu_exp={} mpdu_dens={} erp_prot={} ht_prot={}",
-                                        bss.ssid,
-                                        bss.bssid[0], bss.bssid[1], bss.bssid[2],
-                                        bss.bssid[3], bss.bssid[4], bss.bssid[5],
+                                        "[iwlwifid] Found matching network ch={} wpa2={} ht={} ldpc={} ampdu_exp={} mpdu_dens={} erp_prot={} ht_prot={}",
                                         bss.channel,
                                         bss.has_rsn_wpa2,
                                         bss.has_ht,
@@ -1843,7 +1840,7 @@ fn run_sta_loop(
                         StaPhase::Associating => {
                             if let Some(ref bss) = target_bss {
                                 if let Some((0, aid)) = parse_assoc_resp(frame, our_mac, bss.bssid) {
-                                    uprintln!("[iwlwifid] Associated to '{}' (AID={aid})", bss.ssid);
+                                    uprintln!("[iwlwifid] Associated (AID={aid})");
                                     assoc_aid = aid;
                                     entered_assoc_done = true;
                                     if bss.has_rsn_wpa2 {

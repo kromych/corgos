@@ -10,7 +10,7 @@
 extern crate alloc;
 
 mod one_shot;
-pub(crate) use one_shot::TimerCache;
+pub(crate) use one_shot::{ProfileDeadline, TimerCache};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1807,20 +1807,7 @@ pub fn drain_local_inbox() {
                     cpu.lazy_has_personality.store(false, Ordering::Relaxed);
                 }
             }
-            CrossCpuMsg::RearmProfileTimer => {
-                if !cpu.is_idle.load(Ordering::Relaxed) {
-                    if let Some(p_ns) = perf::profile_period_ns() {
-                        let now = crate::arch::monotonic_ns();
-                        let next_perf = cpu.perf.next_sample_ns.load(Ordering::Acquire);
-                        let next_dl = PER_CPU_SCHED[my_cpu]
-                            .lock()
-                            .next_timer_deadline()
-                            .map_or(next_perf, |t| t.min(next_perf))
-                            .min(now.saturating_add(p_ns));
-                        program_timer_cached(cpu, next_dl);
-                    }
-                }
-            }
+            CrossCpuMsg::RearmProfileTimer => rearm_local_timer_for_profile(),
             CrossCpuMsg::Halt => {
                 crate::arch::irq_disable();
                 loop {
@@ -1832,22 +1819,18 @@ pub fn drain_local_inbox() {
 }
 
 #[inline]
-fn program_timer_cached(cpu: &crate::percpu::CpuLocal, deadline_ns: u64) {
-    cpu.timer.program(deadline_ns, crate::arch::timer_program_deadline_ns);
+fn program_timer_cached(cpu: &crate::percpu::CpuLocal, deadline_ns: u64, busy: bool) {
+    let target = cpu.perf.profile_deadline.limit(deadline_ns, busy, perf::profile_active());
+    cpu.timer.program(target, crate::arch::timer_program_deadline_ns);
 }
 
-/// Immediately shorten the current CPU's hardware timer deadline to begin sampling within one period.
-pub fn rearm_local_timer_for_profile(now_ns: u64, period_ns: u64) {
+/// A delayed profile-start IPI uses the same absolute deadline as the scheduler.
+pub fn rearm_local_timer_for_profile() {
     let irq = crate::arch::irq_save_disable();
     let cpu = current_cpu();
-    let my_cpu = cpu.cpu_id as usize;
-    let next_perf = cpu.perf.next_sample_ns.load(Ordering::Acquire);
-    let next_dl = PER_CPU_SCHED[my_cpu]
-        .lock()
-        .next_timer_deadline()
-        .map_or(next_perf, |t| t.min(next_perf))
-        .min(now_ns.saturating_add(period_ns));
-    program_timer_cached(cpu, next_dl);
+    let busy = !cpu.is_idle.load(Ordering::Relaxed);
+    let target = cpu.perf.profile_deadline.limit(u64::MAX, busy, perf::profile_active());
+    cpu.timer.shorten(target, crate::arch::timer_program_deadline_ns);
     crate::arch::irq_restore(irq);
 }
 
@@ -1873,7 +1856,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     let now = crate::arch::monotonic_ns();
     current_cpu().timer.on_irq();
     let next_perf = perf::sample_if_due(now);
-    let next_prof = perf::profile_sample_if_due(now, tf, from_user);
+    perf::profile_sample_if_due(now, tf, from_user);
     drain_local_inbox();
 
     let cpu_id = current_cpu_id() as usize;
@@ -1951,11 +1934,6 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
         None => next_perf,
     };
     let is_busy_now = cur_tid_now != current_cpu().idle_tid.load(Ordering::Acquire);
-    let next_dl = if is_busy_now {
-        next_dl.min(next_prof)
-    } else {
-        next_dl
-    };
     let final_dl = if s.ready.len > 0 || cur_jail_cpu_limited {
         next_dl.min(now + TIME_SLICE_NS)
     } else {
@@ -1963,7 +1941,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     };
     drop(s);
 
-    program_timer_cached(current_cpu(), final_dl);
+    program_timer_cached(current_cpu(), final_dl, is_busy_now);
 }
 
 /// Preemption point called before returning from IRQ to userspace if `need_resched` is set.
@@ -2128,15 +2106,6 @@ fn schedule_locked(blocking: bool) {
         Some(t) => t.min(next_perf),
         None => next_perf,
     };
-    let next_dl = if next_tid != idle_tid {
-        if let Some(p_ns) = perf::profile_period_ns() {
-            next_dl.min(now + p_ns)
-        } else {
-            next_dl
-        }
-    } else {
-        next_dl
-    };
     let final_dl = if next_tid != idle_tid && (s.ready.len > 0 || next_cpu_limited) {
         next_dl.min(now + TIME_SLICE_NS)
     } else {
@@ -2144,7 +2113,7 @@ fn schedule_locked(blocking: bool) {
     };
     drop(s);
 
-    program_timer_cached(cpu, final_dl);
+    program_timer_cached(cpu, final_dl, next_tid != idle_tid);
 
     if next_tid == cur_tid {
         let cur = require_thread(cur_tid);
@@ -2298,7 +2267,7 @@ pub fn enter_idle_loop() -> ! {
             .map_or(next_perf, |t| t.min(next_perf));
         let idle_enter_ns = crate::arch::monotonic_ns();
         perf::account_time(idle_enter_ns, false);
-        program_timer_cached(cpu, next_dl);
+        program_timer_cached(cpu, next_dl, false);
         crate::arch::cpu_enable_irqs_and_halt();
         perf::account_time(crate::arch::monotonic_ns(), true);
         cpu.is_idle.store(false, Ordering::Release);

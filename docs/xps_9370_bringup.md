@@ -55,6 +55,7 @@ After fixing `tools/mkext2.py` and `corgos/fs/src/ext4.rs` (with host regression
    - Spawned by `init` on CPU 4 when PCI `[168c:003e]` is detected; loads `/lib/firmware/ath10k/QCA6174/hw3.0/{firmware-6.bin,board-2.bin}` over VFS IPC.
    - Executes QCA6174 cold+warm reset, Copy Engine `CE0..CE7` setup, PLL clock init, BMI + CE7 diagnostic segmented firmware download, HTC (with `HTC_FLAG_NEED_CREDIT_UPDATE`), WMI-TLV, and HTT-TLV bringup.
    - Negotiates 5 GHz 80 MHz VHT80 2x2 MIMO (`MODE_11AC_VHT80`, Tag 191/192 VHT Capabilities/Operation, `WMI_TLV_PEER_VHT | WMI_TLV_PEER_80MHZ`, intersected VHT MCS 0..9 map `0xFFFA`) and WPA2-PSK 4-way handshake with hardware AES-CCMP.
+   - A dual-band network can also appear on channel 7 at 20 MHz. `ath10kd` waits for scan completion or six seconds and prefers 5 GHz VHT when the signal is usable. It keeps up to four compatible candidates for a bounded retry. A configured PSK requires WPA2-Personal with CCMP. Check the selected channel and bandwidth in `dmesg` without disclosing the network name or access point address.
    - Data path uses a 1024-entry HTT RX ring (`fill=511`), 256-slot HTT TX pool, zero-copy `eth_to_nwifi_tx_into` / `extract_rx_eth_frame_into`, batched CE4 doorbell kicks, zero-drop TX capacity pre-checks, and `NicShmRing::tx_blocked` wakeup signaling to `netd`.
    - Hot-plug link promotion uses `CorgosNetStack::activate_external_link(mac)` so pre-bound `sshd` listeners on port 22 survive Wi-Fi association.
 5. **1:1 Physical-Mode UEFI Runtime Crash Persistence (`corgos/boot/loader/src/paging.rs`, `corgos/kernel/start/src/crash.rs`)**:
@@ -85,6 +86,12 @@ Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines mea
 | **16x16 HTTPS TLS 1.3 over 5 GHz Wi-Fi** (32 MiB RX + 32 MiB TX) | -- | 11.9 MiB/s (99.8 Mbps) | 48.6 MiB/s (407.7 Mbps) | **53.8 MiB/s (451.3 Mbps)** (26.9 / 26.9, 1189 ms) | **100.2%** of Fedora raw TCP ceiling (**4.52x**) |
 | **16x16 SCP `-O` over 5 GHz Wi-Fi <-> SN730 NVMe** (64 MiB DL + 64 MiB UL) | -- | 7.27 MiB/s (61.0 Mbps) | 16.74 MiB/s (140.4 Mbps) | **50.89 MiB/s (426.9 Mbps)** (2.52 s, 16/16 SHA-256) | **94.8%** of Fedora raw TCP ceiling (**7.00x**) |
 | **Post-stress `e2fsck -fn /dev/nvme0n1p4` + Linux `mount`** | 0 errors | 0 errors | 0 errors | **0 errors (`LINUX_MOUNT_OK`)** | Pass |
+
+### Choosing a band on the QCA6174
+
+On `2954c62`, selecting the separate 5 GHz network in `/etc/wifi.conf` changed the link from channel 7 at 20 MHz to channel 153 at 80 MHz. After reboot, check `sudo dmesg | grep ath10kd` for the selected channel, `bw=80 MHz` and `vht=true`. The driver only considers access points matching the configured SSID.
+
+The [concurrent SCP test](stress_scp.md) ran six uploads and six downloads with 3072 KiB per file on the same LAN peer. Each run verified 36 MiB byte for byte. Combined payload throughput was 51.51 Mbit/s in one 2.4 GHz run and 327.99, 328.63 and 346.16 Mbit/s in three 5 GHz runs. These short transfers include SSH setup and use the RAM filesystem. The earlier 16×16 test used NVMe.
 
 ## Simultaneous Resource Exhaustion and Throughput Verification (`stresstest --combo`)
 
@@ -127,6 +134,14 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
     - `05e3:0610` `[480M]` GenesysLogic USB2.1 Hub (`[port 1]`) -> `0bda:5411` `[480M]` Generic USB2.1 Hub (`[port 1.1]`), plus `0bda:58f4` (`[port 5]`, `Video`) and `0489:e0a2` (`[port 7]`, `Bluetooth`).
   - `lsblk` listed `usb0` (`29.8G`, `/dev/usb0`); read-only `dd if=/dev/usb0 bs=512 count=4` matched Linux `/dev/sda` SHA-256 (`64d8c018...91b3df`) bit-for-bit.
   - `netd` switched from unconfigured `usb0` (`standby`) to `wlan0` (`192.168.1.23`, DHCPv4 + SNTP + 4/4 ICMP replies to `192.168.1.42`); post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
+
+## Integrated camera
+
+The Realtek `0bda:58f4` Integrated Webcam HD appeared on bus 1 port 5 at 480 Mbit/s. Use [`snout --list`](snout.md) to identify its current slot. On `d0ffc09` the UVC 1.5 camera offered four MJPEG and six YUY2 modes at 30 fps. The first photo worked. Two later attempts ten seconds apart logged `Activate failed (err=-110)` before frame reception.
+
+Repeated captures succeeded on the physical 9370 with `2954c62`. The driver logged `SET_INTERFACE(1, 7) completed in 129ms` on a successful capture. The previous 100 ms limit would have expired before that request completed. The USB service now allows up to one second for activation while it handles other devices. It verifies that the endpoint is disabled before reusing its DMA buffers.
+
+To check for a regression, take consecutive photos at the active console with different unused filenames. If a restart fails, check `sudo dmesg | grep Camera` for the alternate setting, activation time, deadline status and cleanup result.
 
 ## Parallel Multi-GiB ISO Downloads to USB 3.0 Flash Drive (`/dev/usb0`)
 

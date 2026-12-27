@@ -43,7 +43,7 @@ def guest_command(arch: str, accel: bool, work: Path, port: int, public_key: str
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
         "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
         "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
-        "-device", "virtio-rng-pci", "-nographic",
+        "-device", "qemu-xhci", "-device", "virtio-rng-pci", "-nographic",
     ]
 
 
@@ -280,6 +280,32 @@ def exercise_session(ssh: list[str]) -> None:
                 expect(b"corgos:/root# ", 5)
                 print("SSH btop updated in place and followed a small PTY before its next tick")
 
+            def check_idle_disabled(prompt: bytes) -> None:
+                for command in (b"screensaver -t", b"screensaver -t 5"):
+                    send(command + b"\n")
+                    output = expect(prompt, 5)
+                    if b"screensaver: idle timeout is disabled" not in output:
+                        raise RuntimeError(f"PTY enabled the console timer: {output[-300:]!r}")
+                if pending or receive(1.5):
+                    raise RuntimeError(f"unexpected idle PTY output: {pending[:120]!r}")
+
+            def check_nested_shells() -> None:
+                prompt = b"corgos:/root# "
+                send(b"sysctl -w hw.console.screensaver_sec=1\n")
+                expect(b"hw.console.screensaver_sec = 1", 5)
+                expect(prompt, 5)
+                check_idle_disabled(prompt)
+                for command, child in ((b"sh", prompt), (b"su corgi", b"$ ")):
+                    send(command + b"\n")
+                    expect(child, 5)
+                    check_idle_disabled(child)
+                    send(b"exit\n")
+                    expect(prompt, 5)
+                send(b"sysctl -w hw.console.screensaver_sec=300\n")
+                expect(b"hw.console.screensaver_sec = 300", 5)
+                expect(prompt, 5)
+                print("SSH login, nested sh and su stayed idle with a one-second console timer")
+
             def check_screensaver() -> None:
                 resize(8, 32)
                 send(b"screensaver --ascii --fps 5 --size 80x24\n")
@@ -337,6 +363,20 @@ def exercise_session(ssh: list[str]) -> None:
             try:
                 expect(b"# ")
                 if not resume:
+                    send(b"snout --list\n")
+                    expect(b"snout: no USB video inputs reported")
+                    expect(b"corgos:/root# ")
+                    send(b"snout --capture remote.jpg || echo capture-refused\n")
+                    expect(b"capture requires the active local console", timeout=5)
+                    expect(b"\ncapture-refused", timeout=5)
+                    expect(b"corgos:/root# ", timeout=5)
+                    send(b"snout --preview || echo preview-refused\n")
+                    denied = expect(b"capture requires the active local console", timeout=5)
+                    assert b"\x1b[?25l" not in denied and b"\x1b[2J" not in denied
+                    expect(b"\npreview-refused", timeout=5)
+                    expect(b"corgos:/root# ", timeout=5)
+                    print("SSH listed the camera inventory but could not capture or preview")
+                    check_nested_shells()
                     # A root PTY may run terminal apps, but cannot take over the display.
                     for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):
                         send(program + b" || echo gfx-refused\n")
@@ -363,6 +403,7 @@ def exercise_session(ssh: list[str]) -> None:
                     send(b"tmux new -s travel\n")
                     expect(b"[travel:0 sh]")
                     expect(b"# ")
+                    check_idle_disabled(b"corgos:/root# ")
                     send(b"less /usr/share/man/man1/nano.1\n")
                     expect(b"lines 1-23/", 5)
                     resize(16, 72)

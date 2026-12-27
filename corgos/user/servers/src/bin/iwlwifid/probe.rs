@@ -1,7 +1,9 @@
-//! Host-testable invariants of the one-shot 8265 INIT probe.
+//! Host-testable invariants of the one-shot 8265 probe.
 
 use corgos_wifi::iwl7265_fw as fw;
 use corgos_wifi::iwl8265_fw::{parse_alive_v3, Alive, FhOperation, FhTransport, FH_CHUNK_BYTES};
+#[path = "command.rs"]
+pub(super) mod command;
 
 pub(super) const RX_COUNT: usize = 256;
 // The probe never reposts a buffer. Leave one eight-entry group for the
@@ -36,8 +38,11 @@ pub(super) fn radio_config(old: u32, rev: u32, phy: u32) -> u32 {
 
 // Intel's iwl_set_hw_address_family_8000/iwl_flip_hw_address. This fallback
 // may differ from an NVM override. Don't publish or log the actual address.
-pub(super) fn wfmp_address_valid(first: u32, last: u32) -> bool {
-    first & (1 << 24) == 0 && last != u32::MAX && (first != 0 || last as u16 != 0)
+pub(super) fn wfmp_address(first: u32, last: u32) -> Option<[u8; 6]> {
+    let [a, b, c, d] = first.to_be_bytes();
+    let [e, f] = (last as u16).to_be_bytes();
+    (a & 1 == 0 && last != u32::MAX && (first != 0 || last as u16 != 0))
+        .then_some([a, b, c, d, e, f])
 }
 
 pub(super) fn closed_index(closed: u16, consumed: usize) -> Result<usize, &'static str> {
@@ -48,9 +53,12 @@ pub(super) fn closed_index(closed: u16, consumed: usize) -> Result<usize, &'stat
     Ok(index)
 }
 
-/// One closed, not yet recycled RX buffer. A hardware ALIVE interrupt alone
-/// does not establish a successful boot. Require the actual API 36 packet.
-pub(super) fn alive_packet(mut bytes: &[u8]) -> Result<Option<Alive>, &'static str> {
+/// A completed RBD can contain multiple aligned responses and notifications.
+/// Process the entire page even when the first response completes a command.
+fn packets(
+    mut bytes: &[u8],
+    mut handle: impl FnMut(u8, u8, u16, &[u8]) -> Result8265<()>,
+) -> Result8265<()> {
     while bytes.len() >= 8 {
         let header = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if header == fw::FH_RSCSR_FRAME_INVALID || header == 0 {
@@ -58,15 +66,29 @@ pub(super) fn alive_packet(mut bytes: &[u8]) -> Result<Option<Alive>, &'static s
         }
         let size = 4 + (header & 0x3fff) as usize;
         let payload = bytes.get(8..size).ok_or("invalid RX packet length")?;
-        if bytes[4] == fw::MVM_ALIVE && bytes[5] == 0 {
-            return parse_alive_v3(payload)
-                .map(Some)
-                .map_err(|_| "invalid INIT ALIVE");
+        let (op, group) = (bytes[4], bytes[5]);
+        if group == 0 && op == 2 {
+            return Err("firmware command error");
         }
+        handle(op, group, u16::from_le_bytes([bytes[6], bytes[7]]), payload)?;
         let stride = size.next_multiple_of(fw::FH_RSCSR_FRAME_ALIGN);
         bytes = bytes.get(stride..).unwrap_or_default();
     }
-    Ok(None)
+    Ok(())
+}
+
+pub(super) fn alive_packet(bytes: &[u8]) -> Result<Option<Alive>, &'static str> {
+    let mut alive = None;
+    packets(bytes, |op, group, _, payload| {
+        if op == fw::MVM_ALIVE && group == 0 {
+            if alive.is_some() {
+                return Err("duplicate ALIVE");
+            }
+            alive = Some(parse_alive_v3(payload).map_err(|_| "invalid ALIVE")?);
+        }
+        Ok(())
+    })?;
+    Ok(alive)
 }
 
 // Intel iwlwifi pcie/trans.c (iwl_pcie_load_cpu_sections_8000) and
@@ -77,7 +99,7 @@ pub(super) const SERVICE_CFG: u32 = fw::FH_TCSR_CHNL_TX_CONFIG_BASE + fw::FH_SRV
 pub(super) const MS: u64 = 1_000_000;
 pub(super) type Result8265<T> = Result<T, &'static str>;
 
-/// Only the bootstrap FH service channel is active. The probe holds
+/// During upload only the FH service channel is active. The probe holds
 /// MAC_ACCESS_REQ while touching the peripheral and flow handler windows.
 pub(super) trait Bus {
     fn read(&self, reg: u32) -> Result8265<u32>;
@@ -85,6 +107,22 @@ pub(super) trait Bus {
     fn now(&self) -> u64;
     fn sleep(&self, ns: u64);
     fn stage(&self, data: &[u8]) -> u64;
+
+    fn set(&self, reg: u32, bits: u32) -> Result8265<()> {
+        self.write(reg, self.read(reg)? | bits);
+        Ok(())
+    }
+
+    fn poll(&self, reg: u32, mask: u32, want: u32, stage: &'static str) -> Result8265<()> {
+        let end = self.now().saturating_add(50 * MS);
+        while self.read(reg)? & mask != want {
+            if self.now() >= end {
+                return Err(stage);
+            }
+            self.sleep(MS);
+        }
+        Ok(())
+    }
 
     fn peripheral(&self, addr: u32) -> Result8265<u32> {
         self.write(fw::HBUS_TARG_PRPH_RADDR, (addr & 0x000f_ffff) | (3 << 24));
@@ -115,6 +153,69 @@ pub(super) trait Bus {
     }
 }
 
+// Always clear and verify PCI bus mastering, even if a device-specific
+// stop failed early. Both results must permit DMA storage to be recycled.
+pub(super) fn quiesce(
+    bus: &impl Bus,
+    rev: u32,
+    dma_armed: bool,
+    tx_armed: bool,
+    disable: impl FnOnce() -> bool,
+) -> (Result8265<()>, bool) {
+    let stopped = stop(bus, rev, dma_armed, tx_armed);
+    (stopped, disable())
+}
+
+// A recoverable link error must never mask a failed stop. The caller
+// may retry only after both firmware and PCI have relinquished DMA.
+pub(super) fn finish<T>(
+    result: Result8265<T>,
+    stopped: Result8265<()>,
+    disabled: bool,
+) -> Result8265<T> {
+    stopped?;
+    if !disabled {
+        return Err("unconfirmed PCI DMA disable");
+    }
+    result
+}
+
+fn stop(bus: &impl Bus, rev: u32, dma_armed: bool, tx_armed: bool) -> Result8265<()> {
+    if bus.read(fw::CSR_HW_REV)? != rev {
+        return Err("hardware changed before stop");
+    }
+    bus.write(fw::CSR_INT_MASK, 0);
+    let gp = bus.read(fw::CSR_GP_CNTRL)?;
+    let access =
+        fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ;
+    let stopped = if !dma_armed {
+        Ok(())
+    } else if gp & (access | fw::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP) == access {
+        bus.write(SERVICE_CFG, 0);
+        let tx = if tx_armed { command::stop(bus) } else { Ok(()) };
+        bus.write(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+        let idle = fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE;
+        tx.and(bus.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout"))
+    } else {
+        Err("MAC access lost before RX stop")
+    };
+    bus.set(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_STOP_MASTER)?;
+    let disabled = fw::CSR_RESET_REG_FLAG_MASTER_DISABLED;
+    bus.poll(fw::CSR_RESET, disabled, disabled, "stop master timeout")?;
+    bus.write(
+        fw::CSR_GP_CNTRL,
+        bus.read(fw::CSR_GP_CNTRL)?
+            & !(fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ | fw::CSR_GP_CNTRL_REG_FLAG_INIT_DONE),
+    );
+    bus.write(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_SW_RESET);
+    bus.sleep(5 * MS);
+    if bus.read(fw::CSR_HW_REV)? != rev {
+        return Err("hardware changed on stop");
+    }
+    bus.write(fw::CSR_INT_MASK, 0);
+    stopped
+}
+
 pub(super) struct Upload<'a, B> {
     pub bus: &'a B,
     pub deadline: u64,
@@ -127,7 +228,7 @@ impl<'a, B: Bus> FhTransport<'a> for Upload<'_, B> {
     fn execute(&mut self, op: FhOperation<'a>) -> Result8265<()> {
         let b = self.bus;
         if b.now() >= self.deadline {
-            return Err("INIT upload timeout");
+            return Err("firmware upload timeout");
         }
         let irq = b.interrupts()?;
         match op {
@@ -177,9 +278,12 @@ impl<'a, B: Bus> FhTransport<'a> for Upload<'_, B> {
                 );
 
                 let end = self.deadline.min(b.now().saturating_add(1000 * MS));
-                while b.interrupts()? & fw::CSR_INT_BIT_FH_TX == 0 {
+                loop {
                     if b.now() >= end {
                         return Err("FH chunk timeout");
+                    }
+                    if b.interrupts()? & fw::CSR_INT_BIT_FH_TX != 0 {
+                        break;
                     }
                     b.sleep(MS);
                 }
@@ -219,10 +323,10 @@ mod tests {
         assert!(!is_8265(u32::MAX));
         assert!(is_8265(0x231));
         assert_eq!(radio_config(0x8000_ff0f, 0x231, 0x0033_0018), 0x8000_9001);
-        assert!(wfmp_address_valid(0x0200_0000, 1));
-        assert!(!wfmp_address_valid(0x0100_0000, 1));
-        assert!(!wfmp_address_valid(0, 0));
-        assert!(!wfmp_address_valid(u32::MAX, u32::MAX));
+        assert_eq!(wfmp_address(0x0203_0405, 0x0607), Some([2, 3, 4, 5, 6, 7]));
+        assert_eq!(wfmp_address(0x0100_0000, 1), None);
+        assert_eq!(wfmp_address(0, 0), None);
+        assert_eq!(wfmp_address(u32::MAX, u32::MAX), None);
     }
 
     #[test]

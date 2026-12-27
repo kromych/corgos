@@ -478,6 +478,7 @@ pub struct ScanEventInfo {
     pub event_type: u32,
     pub reason: u32,
     pub channel_freq: u32,
+    pub scan_id: u32,
     pub vdev_id: u32,
 }
 
@@ -488,6 +489,7 @@ pub fn parse_scan_event(tlvs: &[u8]) -> Option<ScanEventInfo> {
                 event_type: rd_u32(val, 0),
                 reason: rd_u32(val, 4),
                 channel_freq: rd_u32(val, 8),
+                scan_id: rd_u32(val, 16),
                 vdev_id: rd_u32(val, 20),
             });
         }
@@ -651,6 +653,18 @@ pub fn build_vdev_delete_cmd(vdev_id: u32) -> Vec<u8> {
     b.finish()
 }
 
+pub fn build_vdev_down_cmd(vdev_id: u32) -> Vec<u8> {
+    let mut b = WmiTlvBuilder::new(WMI_TLV_VDEV_DOWN_CMDID, 8);
+    b.push_tlv(TAG_STRUCT_VDEV_DOWN_CMD, &vdev_id.to_le_bytes());
+    b.finish()
+}
+
+pub fn build_vdev_stop_cmd(vdev_id: u32) -> Vec<u8> {
+    let mut b = WmiTlvBuilder::new(WMI_TLV_VDEV_STOP_CMDID, 8);
+    b.push_tlv(TAG_STRUCT_VDEV_STOP_CMD, &vdev_id.to_le_bytes());
+    b.finish()
+}
+
 pub fn build_vdev_set_param_cmd(vdev_id: u32, param_id: u32, value: u32) -> Vec<u8> {
     let mut b = WmiTlvBuilder::new(WMI_TLV_VDEV_SET_PARAM_CMDID, 16);
     let mut v = Vec::with_capacity(12);
@@ -753,7 +767,7 @@ pub fn build_start_scan_cmd(vdev_id: u32, scan_id: u32, freqs_mhz: &[u32], ssid:
         40,                     // repeat_probe_time
         0,                      // probe_spacing_time
         50,                     // idle_time
-        20_000,                 // max_scan_time
+        5_000,                  // max_scan_time, below the host's six-second watchdog
         0,                      // probe_delay
         scan_ctrl_flags,        // scan_ctrl_flags
         0,                      // burst_duration_ms
@@ -972,6 +986,15 @@ pub fn build_peer_create_cmd(vdev_id: u32, peer_mac: [u8; 6], peer_type: u32) ->
     put_wmi_mac(&mut v, peer_mac);
     put_u32(&mut v, peer_type);
     b.push_tlv(TAG_STRUCT_PEER_CREATE_CMD, &v);
+    b.finish()
+}
+
+pub fn build_peer_delete_cmd(vdev_id: u32, peer_mac: [u8; 6]) -> Vec<u8> {
+    let mut b = WmiTlvBuilder::new(WMI_TLV_PEER_DELETE_CMDID, 16);
+    let mut v = Vec::with_capacity(12);
+    put_u32(&mut v, vdev_id);
+    put_wmi_mac(&mut v, peer_mac);
+    b.push_tlv(TAG_STRUCT_PEER_DELETE_CMD, &v);
     b.finish()
 }
 

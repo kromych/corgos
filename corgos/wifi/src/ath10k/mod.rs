@@ -7,6 +7,7 @@
 pub mod fw;
 pub mod htc;
 pub mod htt;
+pub mod station;
 pub mod wmi_tlv;
 
 // --- QCA6174 BAR0 register base addresses (`qca6174_regs`) ---

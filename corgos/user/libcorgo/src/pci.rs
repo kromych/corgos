@@ -12,7 +12,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 #[path = "pci/polled.rs"]
 mod polled;
-pub use polled::{prepare_polled_pcie, set_polled_dma};
+pub use polled::{prepare_msi_pcie, prepare_polled_pcie, set_msi_dma, set_polled_dma};
 
 pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
@@ -1255,6 +1255,20 @@ pub unsafe fn enable_msi_x64(
     dest_lapic_id: u32,
     vector: u8,
 ) -> bool {
+    // SAFETY: inherited ECAM and interrupt routing contract.
+    unsafe { route_msi_x64(ecam_va, dev, dest_lapic_id, vector, true) }
+}
+
+/// # Safety
+/// As for enable_msi_x64. With mastering deferred, the caller has already
+/// disabled bus mastering and validated the endpoint's capability chain.
+unsafe fn route_msi_x64(
+    ecam_va: u64,
+    dev: &DiscoveredPciDev,
+    dest_lapic_id: u32,
+    vector: u8,
+    master: bool,
+) -> bool {
     if dev.msi_cap_off == 0 {
         return false;
     }
@@ -1297,6 +1311,9 @@ pub unsafe fn enable_msi_x64(
         let new_ctrl = (ctrl & !0x0070) | 0x0001;
         cfg_write16(ecam_va, dev.bus, dev.dev, dev.func, cap + 2, new_ctrl);
 
+        if !master {
+            return true;
+        }
         // Clear PCIe NoSnoop so Write-Back DMA buffers remain cache-coherent.
         let _ = disable_pci_nosnoop(ecam_va, dev);
         // Enable Memory Space (bit 1), Bus Master (bit 2), and disable legacy INTx (bit 10).

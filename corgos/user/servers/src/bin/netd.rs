@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENOENT, ENOSYS, POLLNVAL,
+    nic_binding_key, validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENODEV, ENOENT, ENOSYS, POLLNVAL,
     SOCK_DGRAM, SOCK_STREAM,
 };
 use corgos_abi::vm::VmPerms;
@@ -360,7 +360,22 @@ impl NetServer {
         Ok((nic_idx, inner_sid))
     }
 
-    fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16) -> Result<(), i32> {
+    fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16, key: [u64; 2]) -> Result<(), i32> {
+        if key != [0; 2] {
+            // A source address alone can match multiple interfaces. Attach
+            // only to the requested stack. Connect keeps a Single socket there.
+            if !matches!(self.get_sock(gsid), Some(GlobalSock::Unbound { sock_type: SOCK_STREAM }))
+                || ip == 0 || ip == u32::from_be_bytes(LOOPBACK_IP)
+            {
+                return Err(-EINVAL);
+            }
+            let target = self.nics.iter().position(|n| {
+                nic_binding_key(n.name) == Some(key) && n.has_hw_link() && n.stack.has_ipv4()
+                    && u32::from_be_bytes(n.stack.local_ip()) == ip
+            }).ok_or(-ENODEV)?;
+            let (ni, inner) = self.materialize_single(gsid, target)?;
+            return self.nics[ni].stack.bind(inner, ip, port);
+        }
         let stype = match self.get_sock(gsid) {
             Some(GlobalSock::Unbound { sock_type }) => *sock_type,
             Some(GlobalSock::Single { nic_idx, inner_sid }) => {
@@ -837,8 +852,12 @@ impl NetServer {
                     msg.words[0] as u32,
                     msg.words[1] as u32,
                     msg.words[2] as u16,
+                    [msg.words[3], msg.words[4]],
                 ) {
-                    Ok(()) => 0,
+                    Ok(()) => {
+                        reply.words[1..3].copy_from_slice(&msg.words[3..5]);
+                        0
+                    }
                     Err(e) => (e as i64) as u64,
                 };
             }
@@ -1510,10 +1529,11 @@ impl NetServer {
     }
 
     fn service_shm_nic(&mut self, nic_idx: usize, now: u64) -> bool {
-        let (is_up, mac_opt) = match &self.nics[nic_idx].transport {
-            NicTransport::Shm(p) => (p.ring.is_link_up(), p.ring.read_mac()),
+        let ring = match &self.nics[nic_idx].transport {
+            NicTransport::Shm(p) => p.ring,
             _ => return false,
         };
+        let (is_up, mac_opt) = (ring.is_link_up(), ring.read_mac());
         let mut activity = false;
         if self.nics[nic_idx].link_up && !is_up {
             uprintln!("[netd] NIC {} link down", self.nics[nic_idx].name);
@@ -1546,6 +1566,7 @@ impl NetServer {
             }
         }
         if !self.nics[nic_idx].link_up {
+            ring.acknowledge_disconnect();
             return activity;
         }
         let tx_had_backlog = !self.nics[nic_idx].stack.dev.tx_queue.is_empty();
@@ -1557,12 +1578,8 @@ impl NetServer {
         let mut any_fwd = false;
         let mut egress_kick_mask = 0u8;
         let mut tmp = [0u8; 2048];
-        loop {
-            let popped_len = match &self.nics[nic_idx].transport {
-                NicTransport::Shm(port) => port.ring.pop_rx(&mut tmp),
-                _ => None,
-            };
-            let Some(flen) = popped_len else {
+        for _ in 0..ring.rx_batch_len() {
+            let Some(flen) = ring.pop_rx(&mut tmp) else {
                 break;
             };
             if flen >= 14 {
@@ -2482,6 +2499,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         if virtio_count == 0 {
             srv.service_all_shm(now);
+            // A driver may have signalled just once for an entire ring.
+            // Self-wake on our otherwise idle notification rather than
+            // sleeping with unread frames or bypassing pending IPC.
+            if srv.nics.iter().any(|nic| {
+                nic.link_up && matches!(&nic.transport, NicTransport::Shm(port) if port.ring.rx_batch_len() != 0)
+            }) {
+                let _ = sys::notify_signal(irq_notif, 1);
+            }
         }
         if now >= next_housekeeping_ns {
             srv.post_poll_housekeeping(now);

@@ -7,7 +7,7 @@
 //! - `/dev`  : Static device nodes (`/dev/ttyS0`, `/dev/console`, `/dev/null`, `/dev/zero`)
 //! - `/proc` : Dynamic kernel/system views (`/proc/perf`, `/proc/profile`, `/proc/cpuinfo`,
 //!   `/proc/meminfo`, `/proc/uptime`, `/proc/time`, `/proc/mounts`, `/proc/iostat`,
-//!   `/proc/blk`, `/proc/pci`, `/proc/usb`, plus driver-published tables)
+//!   `/proc/blk`, `/proc/pci`, `/proc/usb`, `/proc/cameras`, plus driver-published tables)
 //! - `/tmp`  : In-memory `tmpfs` backed by a flat map of byte buffers
 //! - Loop-mounted ISO 9660 images and secondary ext2/3/4 block devices (`/dev/usb0`,
 //!   `/dev/nvme0n1`) mounted via `PosixOp::Mount`
@@ -52,7 +52,7 @@ use corgos_servers::{
 };
 use libcorgo::{heap, sys, uprintln};
 
-const VFS_SHM_MAX: usize = 262_144;
+const VFS_SHM_MAX: usize = BLK_PROC_MAX_BYTES;
 const VFS_SHM_PAGES: usize = VFS_SHM_MAX / 4096;
 const MAX_USB_BLK: usize = 8;
 /// Begin incremental 1 MiB writeback on secondary USB/block mounts once 4 MiB (1024 blocks)
@@ -594,14 +594,14 @@ impl VfsState {
         if !self.has_nvme_blk || self.usb_shm_cap == 0 {
             return None;
         }
-        self.query_blk_proc(SLOT_NVME_EP)
+        self.query_blk_proc(SLOT_NVME_EP, BLK_PROC_DEFAULT)
     }
 
-    fn query_usb_proc(&self) -> Option<String> {
+    fn query_usb_proc(&self, report: u64) -> Option<String> {
         if !self.has_usb_blk || self.usb_shm_cap == 0 {
             return None;
         }
-        self.query_blk_proc(SLOT_USB_BLK_EP)
+        self.query_blk_proc(SLOT_USB_BLK_EP, report)
     }
 
     fn query_gfx_proc(&self) -> Option<String> {
@@ -644,19 +644,19 @@ impl VfsState {
         core::str::from_utf8(slice).ok().map(String::from)
     }
 
-    fn query_blk_proc(&self, ep: CapId) -> Option<String> {
+    fn query_blk_proc(&self, ep: CapId, report: u64) -> Option<String> {
         let mut req = IpcMsg {
             tag: PosixOp::BlkProcInfo as u64,
             ..IpcMsg::default()
         };
+        req.words[0] = report;
         req.caps[0] = self.usb_shm_cap;
         req.cap_count = 1;
         let rep = ipc_call_resilient(ep, &req).ok()?;
-        let rv = rep.words[0] as i64;
-        if rv < 0 {
+        let n = rep.words[0] as usize;
+        if n > VFS_SHM_MAX {
             return None;
         }
-        let n = (rv as usize).min(VFS_SHM_MAX);
         // SAFETY: `self.usb_shm_va` maps `VFS_SHM_MAX >= n` bytes RW exclusively in `vfsd`.
         let slice = unsafe { core::slice::from_raw_parts(self.usb_shm_va as *const u8, n) };
         core::str::from_utf8(slice).ok().map(String::from)
@@ -1334,7 +1334,8 @@ impl VfsState {
             "nvme" => self.query_nvme_proc(),
             "gfx" => self.query_gfx_proc(),
             "audio" => self.query_audio_proc(),
-            "usb" => self.query_usb_proc().or_else(|| {
+            "cameras" => self.query_usb_proc(BLK_PROC_CAMERAS),
+            "usb" => self.query_usb_proc(BLK_PROC_DEFAULT).or_else(|| {
                 self.proc_tables
                     .get("usb")
                     .and_then(|v| core::str::from_utf8(v).ok())
@@ -1907,7 +1908,7 @@ impl VfsState {
                         Ok(0)
                     }
                 } else if let Some(sub) = path.strip_prefix("/proc/") {
-                    if (sub == "usb" && self.has_usb_blk)
+                    if (matches!(sub, "usb" | "cameras") && self.has_usb_blk)
                         || (sub == "nvme" && self.has_nvme_blk)
                         || (sub == "gfx" && self.has_gfx)
                         || (sub == "audio" && self.has_audio)
@@ -2296,8 +2297,8 @@ impl VfsState {
                 let key = path.strip_prefix("/proc/").unwrap_or(path);
                 let len = msg.words[1] as usize;
                 // Leave existing snapshots intact on a failed or oversized publication.
-                // Reserve the startup audit for VFS itself.
-                let result = if key == "e2fsck" {
+                // The startup audit and live camera inventory have dedicated providers.
+                let result = if matches!(key, "e2fsck" | "cameras") {
                     Err(-EROFS)
                 } else if key.is_empty() || key.len() > 64 || key.contains('/') {
                     Err(-EINVAL)
@@ -2585,6 +2586,7 @@ impl VfsState {
                     }
                     if self.has_usb_blk {
                         names.push("usb");
+                        names.push("cameras");
                     }
                     if self.has_gfx {
                         names.push("gfx");
@@ -3554,6 +3556,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                 break;
             };
+            if msg.tag == PosixOp::CameraCapture as u64 {
+                // There is no path in this request. The single shared frame
+                // comes from posixd and must never enter the procfs cache.
+                let mut reply = IpcMsg::default();
+                match corgos_servers::posix_state::camera::relay(&msg, st.has_usb_blk) {
+                    Ok(words) => reply.words = words,
+                    Err(e) => reply.words[0] = e as u64,
+                }
+                for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
+                }
+                let _ = sys::ipc_reply(reply_cap, &reply);
+                continue;
+            }
             if let Some(ref mut fs) = st.ext2 {
                 fs.set_now(now_sec);
             }

@@ -1,5 +1,12 @@
-//! Exercise the same foreground traversal used for display grants and revocations.
-use corgos_elf_posix::job_control::{foreground_console_job, ConsoleJob};
+//! Exercise the production foreground checks for display and camera access.
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::posix::{
+    camera_relay_timeout, camera_result, camera_selector, PosixOp, BLK_PROC_MAX_BYTES,
+    CAMERA_DISPATCH_NS, CAMERA_MJPEG, CAMERA_YUY2, POSIX_VFS_BADGE,
+};
+use corgos_elf_posix::job_control::{
+    foreground_camera_job, foreground_console_job, CameraJob, ConsoleJob,
+};
 
 #[test]
 fn console_requires_a_complete_live_foreground_chain() {
@@ -32,6 +39,105 @@ fn console_requires_a_complete_live_foreground_chain() {
             Some(job)
         });
         assert_eq!(desktop, mask & !(1 << 17) == 0, "desktop mask={mask:#x}");
+        // A camera client may be the ordinary login owner or an authorized sudo.
+        let camera = foreground_camera_job(1, 2, 3, jobs.len(), |pid| {
+            let job = *jobs.get(pid as usize - 1)?;
+            Some(CameraJob {
+                job, uid: job.euid, multiplexed: false, stdout: Some(2), stderr: Some(2),
+            })
+        });
+        assert_eq!(camera.is_some(), mask & !(1 << 17) == 0, "camera mask={mask:#x}");
+    }
+}
+
+#[test]
+fn camera_checks_credentials_and_both_outputs_at_every_link() {
+    // Vary multiplexing, redirection, account switches and mismatched real
+    // and effective IDs at each link. Either descendant may lose its origin.
+    for login in [0, 1000] {
+        for mask in 0..(1u32 << 17) {
+            let bit = |n: usize| mask & (1 << n) != 0;
+            let camera = foreground_camera_job(1, 2, 3, 3, |pid| {
+                let base = 5 * (pid as usize - 1);
+                let uid = if bit(base + 3) { 1001 } else { login };
+                let other = if uid == 0 { 1000 } else { 0 };
+                Some(CameraJob {
+                    job: ConsoleJob {
+                        parent: pid - 1,
+                        foreground: if pid == 3 { 0 } else { pid + 1 },
+                        session: 1, controlling_tty: Some(2), stdin: Some(2),
+                        running: true, jailed: false, desktop: false,
+                        origin_uid: if pid > 1 && bit(13 + pid as usize) { 1001 } else { login },
+                        euid: if bit(base + 4) { other } else { uid },
+                    },
+                    uid,
+                    multiplexed: bit(base),
+                    stdout: (!bit(base + 1)).then_some(2),
+                    stderr: Some(if bit(base + 2) { 1 } else { 2 }),
+                })
+            });
+            assert_eq!(camera.is_some(), mask == 0, "login={login} mask={mask:#x}");
+        }
+    }
+}
+
+#[test]
+fn camera_relay_binds_the_format_and_only_forwards_live_posix_requests() {
+    let mut msg = IpcMsg {
+        tag: PosixOp::CameraCapture as u64, caps: [7, 0, 0, 0], cap_count: 1,
+        ..Default::default()
+    };
+    for bus in [0, 1, 255, 256, u64::MAX] {
+        for slot in [0, 1, 255, 256, u64::MAX] {
+            let selected = (bus, slot) == (0, 0) || matches!((bus, slot), (1..=255, 1..=255));
+            for format in [CAMERA_MJPEG, CAMERA_YUY2, 2, u64::MAX] {
+                let valid = selected && format <= 1;
+                msg.words = [bus, slot, 0, 0, 0, format];
+                assert_eq!(camera_selector(&msg).ok(), valid.then_some([bus, slot, format]));
+                check_camera_relay(msg, valid);
+            }
+        }
+    }
+}
+
+fn check_camera_relay(mut msg: IpcMsg, selected: bool) {
+    for badge in [0, POSIX_VFS_BADGE, u64::MAX] {
+        msg.badge = badge;
+        for token in [0, 1, u64::MAX] {
+            for cancel in 0..=2 {
+                for deadline in [9, 10, 11, u64::MAX] {
+                    msg.words[2..5].copy_from_slice(&[token, cancel, deadline]);
+                    let allowed = selected && badge == POSIX_VFS_BADGE && deadline > 10
+                        && (cancel == 0 || cancel == 1 && token != 0);
+                    let expected = allowed.then(|| (deadline - 10).min(CAMERA_DISPATCH_NS));
+                    assert_eq!(camera_relay_timeout(&msg, true, 10).ok(), expected,
+                        "badge={badge} words={:?}", msg.words);
+                    assert!(camera_relay_timeout(&msg, false, 10).is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn camera_frame_bounds_distinguish_mjpeg_from_packed_pixel_pairs() {
+    // Cover both parities, a full 512x256 YUY2 window and the 16-bit limit.
+    let dims = (0..=16u64).chain([255, 256, 257, 512, 65534, 65535, 65536]);
+    let max = BLK_PROC_MAX_BYTES as u64;
+    for w in dims.clone() {
+        for h in dims.clone() {
+            let pixels = (1..=65535).contains(&w) && (1..=65535).contains(&h);
+            let raw = w * h * 2;
+            for n in [0, 3, 4, raw.saturating_sub(1), raw, raw + 1, max, max + 1, u64::MAX] {
+                let msg = IpcMsg { words: [n, w, h, 0, 0, 0], ..Default::default() };
+                let bounded = pixels && (4..=max).contains(&n);
+                let exact = bounded && w.is_multiple_of(2) && n == raw;
+                let frame = (n as usize, w as u32, h as u32);
+                assert_eq!(camera_result(&msg, CAMERA_MJPEG).ok(), bounded.then_some(frame));
+                assert_eq!(camera_result(&msg, CAMERA_YUY2).ok(), exact.then_some(frame));
+                assert!(camera_result(&msg, 2).is_err());
+            }
+        }
     }
 }
 

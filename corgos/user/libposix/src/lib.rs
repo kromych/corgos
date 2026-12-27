@@ -525,6 +525,78 @@ pub fn sethostname(name: &str) -> i32 {
     })
 }
 
+/// Capture one MJPEG frame from the active local terminal. (0, 0) requires
+/// exactly one camera. The result is (bytes written, width, height).
+pub fn camera_capture(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    capture_frame(bus, slot, CAMERA_MJPEG, out)
+}
+
+/// As for `camera_capture`, returning packed YUY2 (Y0 U Y1 V) without row padding.
+pub fn camera_capture_yuy2(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    capture_frame(bus, slot, CAMERA_YUY2, out)
+}
+
+fn capture_frame(bus: u8, slot: u8, format: u64, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    const _: () = assert!(BLK_PROC_MAX_BYTES == SHM_BYTES);
+    out.fill(0);
+    if (bus == 0) != (slot == 0) {
+        return Err(-EINVAL);
+    }
+    if out.is_empty() {
+        return Err(-ENOSPC);
+    }
+    // A timed-out call may still be completing. Do not lend the global
+    // scratch window to a capture, or keep its mutex locked between polls.
+    let (frame, _) = sys::frame_alloc(SHM_PAGES).map_err(|_| -ENOMEM)?;
+    let mut req = posix_msg(PosixOp::CameraCapture);
+    req.words[0] = u64::from(bus);
+    req.words[1] = u64::from(slot);
+    req.caps[0] = frame;
+    req.cap_count = 1;
+    let deadline = sys::clock_ns().saturating_add(6_000_000_000);
+    req.words[4] = deadline;
+    req.words[5] = format;
+    let result = loop {
+        let left = deadline.saturating_sub(sys::clock_ns());
+        if left == 0 {
+            break Err(-ETIMEDOUT);
+        }
+        let reply = match sys::ipc_call_timeout(CAP_POSIX_ENDPOINT, &req, left) {
+            Ok(reply) => reply,
+            Err(corgos_abi::syscall::SysError::TimedOut) => break Err(-ETIMEDOUT),
+            Err(_) => break Err(-EIO),
+        };
+        let (n, w, h) = match camera_result(&reply, format) {
+            Ok(frame) => frame,
+            Err(e) if e == -EAGAIN => {
+                req.words[2] = 1;
+                sys::thread_sleep_ns(20_000_000);
+                continue;
+            }
+            Err(e) => break Err(e),
+        };
+        if n > out.len() {
+            break Err(-ENOSPC);
+        }
+        let va = heap::reserve_va_range(SHM_BYTES as u64);
+        if sys::vm_map(CAP_SELF_ASPACE, frame, va, VmPerms::READ, SHM_PAGES as u64).is_err() {
+            heap::release_va_range(va, SHM_BYTES as u64);
+            break Err(-ENOMEM);
+        }
+        // SAFETY: posixd has finished writing, and n is within our mapped frame.
+        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
+        out[..bytes.len()].copy_from_slice(bytes);
+        if sys::vm_unmap(CAP_SELF_ASPACE, va, SHM_PAGES as u64).is_err() {
+            out.fill(0);
+            break Err(-EIO);
+        }
+        heap::release_va_range(va, SHM_BYTES as u64);
+        break Ok((n, w, h));
+    };
+    let _ = sys::cap_delete(frame);
+    result
+}
+
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {
     let req = posix_msg(PosixOp::AcquireDisplay);
@@ -926,6 +998,17 @@ pub fn isatty(fd: i32) -> bool {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
 }
 
+/// The current system default, only for a direct foreground console.
+/// A zero default is distinct from an ineligible terminal or a failed query.
+pub fn console_idle_timeout() -> Option<u32> {
+    let req = posix_msg(PosixOp::Isatty);
+    let reply = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).ok()?;
+    if reply.words[0] != 1 || reply.words[1] != 1 {
+        return None;
+    }
+    u32::try_from(reply.words[2]).ok()
+}
+
 pub fn set_tty_mode(fd: i32, canonical: bool, echo: bool) -> i32 {
     let mut req = posix_msg(PosixOp::SerialSetMode);
     req.words[0] = fd as u64;
@@ -1123,6 +1206,23 @@ pub fn bind(fd: i32, ip_be: u32, port: u16) -> i32 {
     req.words[1] = ip_be as u64;
     req.words[2] = port as u64;
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+/// Pin a fresh TCP socket to a named, active interface and its current
+/// source IPv4 address. Close the socket on error, including on old servers
+/// which performed an ordinary bind without confirming the interface.
+pub fn bind_interface(fd: i32, name: &str, ip_be: u32) -> Result<(), i32> {
+    let key = nic_binding_key(name).ok_or(-EINVAL)?;
+    let mut req = posix_msg(PosixOp::Bind);
+    req.words = [fd as u64, ip_be as u64, 0, key[0], key[1], 0];
+    let reply = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    if reply.words[0] != 0 {
+        return Err(reply.words[0] as i32);
+    }
+    if reply.words[1..3] != key {
+        return Err(-EOPNOTSUPP);
+    }
+    Ok(())
 }
 
 pub fn listen(fd: i32, backlog: i32) -> i32 {

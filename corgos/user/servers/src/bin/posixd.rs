@@ -945,6 +945,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 _ => false,
             };
             reply.words[0] = if is_tty { 1 } else { 0 };
+            if is_tty && msg.words[0] == 0 {
+                if let Some(timeout) = st.console_idle_timeout(pid) {
+                    reply.words[1] = 1;
+                    reply.words[2] = u64::from(timeout);
+                }
+            }
         }
         x if x == PosixOp::PtyCtl as u64 => {
             let fd = msg.words[0] as usize;
@@ -1537,6 +1543,10 @@ fn handle_jail_ops(
 fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
     let pid = msg.badge as u32;
     let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+    if msg.tag == PosixOp::CameraCapture as u64 {
+        st.handle_camera(pid, &msg, reply_cap);
+        return;
+    }
     if let Some(reply) = handle_jail_ops(st, pid, msg, shm0) {
         if shm0 != 0 {
             let _ = sys::cap_delete(shm0);
@@ -1589,6 +1599,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         let _ = sys::event_wait(&mut wait_items, timeout_ns);
         let after = sys::clock_ns();
+        state.expire_camera(after);
         if state.has_timed_futexes() {
             state.expire_timed_futexes(after);
         }

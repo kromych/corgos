@@ -272,6 +272,8 @@ impl DeferredIo {
 mod tmux;
 #[path = "display.rs"]
 mod display;
+#[path = "camera.rs"]
+pub mod camera;
 
 /// Weak identities only. A controlling terminal must never hold a pipe open
 /// or delay EOF on disconnect. Pipe IDs are monotonic for the server lifetime.
@@ -601,6 +603,7 @@ pub struct PosixState {
     pub active_vt: u8,
     /// One foreground process may control scanout and physical input.
     display_pid: Option<u32>,
+    camera: Option<camera::Capture>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
@@ -678,6 +681,7 @@ impl PosixState {
             pending_bw_delay_ns: 0,
             active_vt: 0,
             display_pid: None,
+            camera: None,
             vt_shell_pids: [0; NUM_VTS],
             secondary_shell_pid: 0,
             init_sshd_pid: 0,
@@ -996,6 +1000,10 @@ impl PosixState {
                 }
                 _ => {}
             }
+        }
+        if let Some(capture) = &self.camera {
+            let rem = capture.deadline.saturating_sub(now_ns).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
         }
         best.unwrap_or(0)
     }
@@ -2134,6 +2142,33 @@ impl PosixState {
                 e
             }
         }
+    }
+
+    /// Walk from the prompt back to the active login, checking each parent's
+    /// foreground choice. Unlike a display grant, an idle timer is independent
+    /// of user identity and requires all three standard fds on that console.
+    pub fn console_idle_timeout(&self, pid: u32) -> Option<u32> {
+        let leader = self.vt_shell_pids[self.active_vt as usize];
+        let tty = tty_for_vt(self.active_vt);
+        let mut current = pid;
+        let mut foreground = 0;
+        for _ in 0..MAX_PROCS {
+            let p = self.procs.get(&current)?;
+            if leader == 0 || p.console_session != leader || p.fg_pid != foreground
+                || p.exited || p.stopped || p.fork_pending || p.jail_id != 0
+                || p.mux.is_some() || p.mux_window != 0
+                || !matches!(p.controlling_tty, Some(ControllingTty::Serial(t)) if t == tty)
+                || !p.fds.get(..3)?.iter().all(|fd| matches!(fd, Some(FdKind::SerialTty(t)) if *t == tty))
+            {
+                return None;
+            }
+            if current == leader {
+                return Some(self.sysctl.screensaver_sec);
+            }
+            foreground = current;
+            current = p.ppid;
+        }
+        None
     }
 
     /// Only the calling process's own pair of live PTY descriptors can

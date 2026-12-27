@@ -1,4 +1,4 @@
-//! PCIe setup for a polled transport. The driver receives only its function's
+//! PCIe setup for polled and MSI transports. The driver receives only its function's
 //! configuration page and must reset the device before enabling DMA.
 
 use super::{cfg_read16, cfg_read32, cfg_write16, DiscoveredPciDev};
@@ -129,6 +129,59 @@ pub unsafe fn prepare_polled_pcie(page: u64, d: &DiscoveredPciDev) -> Result<(),
     }
 }
 
+/// Configure a single physical-destination MSI, leaving DMA off until the driver
+/// has replaced all firmware descriptors. The kernel maps IRQs at vector 0x20.
+///
+/// # Safety
+/// As for prepare_polled_pcie. The IRQ and LAPIC must be assigned to this driver.
+pub unsafe fn prepare_msi_pcie(
+    page: u64,
+    d: &DiscoveredPciDev,
+    lapic: u32,
+    irq: u8,
+) -> Result<(), &'static str> {
+    let vector = irq.checked_add(0x20).ok_or("invalid MSI vector")?;
+    if irq == 0 || vector == 0xff || lapic >= 255 || d.msi_cap_off == 0 {
+        return Err("invalid MSI destination");
+    }
+    // SAFETY: The function is exclusively mapped. Preparation checks the offsets
+    // and lengths before any MSI access. Read layout bits from the same mapping.
+    unsafe {
+        prepare_polled_pcie(page, d)?;
+        let mut local = *d;
+        local.bus = 0;
+        local.dev = 0;
+        local.func = 0;
+        let ctrl = cfg_read16(page, 0, 0, 0, d.msi_cap_off + 2);
+        local.msi_is_64 = ctrl & 0x80 != 0;
+        local.msi_maskable = ctrl & 0x100 != 0;
+        if !super::route_msi_x64(page, &local, lapic, vector, false)
+            || cfg_read32(page, 0, 0, 0, d.msi_cap_off + 4) != 0xfee0_0000 | lapic << 12
+            || !set_msi_dma(page, d.vendor_id, d.device_id, irq, false)
+        {
+            prepare_polled_pcie(page, d)?;
+            return Err("MSI route readback failed");
+        }
+    }
+    Ok(())
+}
+
+fn msi_matches(read: impl Fn(u16) -> u16, cap: u16, irq: u8) -> bool {
+    if cap == 0 || !(1..223).contains(&irq) {
+        return false;
+    }
+    let ctrl = read(cap + 2);
+    let wide = ctrl & 0x80 != 0;
+    let data = cap + if wide { 12 } else { 8 };
+    let addr = u32::from(read(cap + 4)) | u32::from(read(cap + 6)) << 16;
+    ctrl & 0x71 == 1
+        && addr & 0xfff0_0fff == 0xfee0_0000
+        && addr != 0xfeef_f000
+        && (!wide || (read(cap + 8) | read(cap + 10)) == 0)
+        && read(data) == 0x20 + u16::from(irq)
+        && (ctrl & 0x100 == 0 || read(data + 4) & 1 == 0)
+}
+
 /// Set PCI bus mastering. On shutdown clear the master bit first, then verify
 /// the command, power, interrupt and transaction state. Keep buffers pinned if
 /// verification fails. The caller must separately verify device-specific stop.
@@ -137,6 +190,26 @@ pub unsafe fn prepare_polled_pcie(page: u64, d: &DiscoveredPciDev) -> Result<(),
 /// `page` is the function page passed to `prepare_polled_pcie`. Before enabling,
 /// reset the endpoint and replace any firmware descriptors with owned DMA memory.
 pub unsafe fn set_polled_dma(page: u64, vendor_id: u16, device_id: u16, enabled: bool) -> bool {
+    // SAFETY: inherited polled function page and DMA contract.
+    unsafe { set_dma(page, vendor_id, device_id, None, enabled) }
+}
+
+/// Verify the single live MSI route and set bus mastering.
+///
+/// # Safety
+/// As for set_polled_dma, with a function configured by prepare_msi_pcie.
+pub unsafe fn set_msi_dma(page: u64, vendor: u16, device: u16, irq: u8, enabled: bool) -> bool {
+    // SAFETY: inherited MSI function page and DMA contract.
+    unsafe { set_dma(page, vendor, device, Some(irq), enabled) }
+}
+
+unsafe fn set_dma(
+    page: u64,
+    vendor_id: u16,
+    device_id: u16,
+    irq: Option<u8>,
+    enabled: bool,
+) -> bool {
     // SAFETY: All register accesses are within the supplied function page.
     unsafe {
         let read = |off| cfg_read16(page, 0, 0, 0, off);
@@ -158,10 +231,12 @@ pub unsafe fn set_polled_dma(page: u64, vendor_id: u16, device_id: u16, enabled:
         };
         if cmd & (INTX_DISABLE | MEMORY) != INTX_DISABLE | MEMORY
             || read(caps.pcie + 10) & TX_PENDING != 0
-            || caps
-                .controls()
-                .iter()
-                .any(|&(off, mask)| mask != 0 && read(off) & mask != 0)
+            || read(caps.pcie + 8) & NO_SNOOP != 0
+            || (caps.msix != 0 && read(caps.msix + 2) & 0x8000 != 0)
+            || match irq {
+                Some(n) => !msi_matches(read, caps.msi, n),
+                None => caps.msi != 0 && read(caps.msi + 2) & 1 != 0,
+            }
         {
             return false;
         }
@@ -179,6 +254,7 @@ pub unsafe fn set_polled_dma(page: u64, vendor_id: u16, device_id: u16, enabled:
 #[cfg(test)]
 mod tests {
     use super::super::{prepare_polled_pcie, set_polled_dma, DiscoveredPciDev};
+    use super::super::{prepare_msi_pcie, set_msi_dma};
 
     fn fixture() -> ([u32; 1024], DiscoveredPciDev) {
         let mut page = [0; 1024];
@@ -202,6 +278,43 @@ mod tests {
             ..Default::default()
         };
         (page, d)
+    }
+
+    #[test]
+    fn msi_route_must_match_before_mastering_and_during_drain() {
+        for layout in [0, 0x80, 0x100, 0x180] {
+            let (mut page, d) = fixture();
+            page[0x70 / 4] = (layout << 16) | 0x9005;
+            let va = page.as_mut_ptr() as u64;
+            let data = if layout & 0x80 != 0 { 0x7c } else { 0x78 };
+            // SAFETY: Exclusively owned mock ECAM function page.
+            unsafe {
+                prepare_msi_pcie(va, &d, 7, 132).unwrap();
+                assert_eq!(page[1] & 4, 0);
+                assert_eq!(page[0x74 / 4], 0xfee0_7000);
+                assert_eq!(page[data / 4], 164);
+                assert!(!set_polled_dma(va, d.vendor_id, d.device_id, true));
+                assert!(!set_msi_dma(va, d.vendor_id, d.device_id, 131, true));
+                for (off, mask) in [
+                    (0x70, 1 << 16),
+                    (0x70, 1 << 20),
+                    (0x74, 4),
+                    (data, 1),
+                    (0x90, 1 << 31),
+                    (0x58, 1 << 11),
+                ] {
+                    page[off / 4] ^= mask;
+                    assert!(!set_msi_dma(va, d.vendor_id, d.device_id, 132, true));
+                    assert_eq!(page[1] & 4, 0);
+                    page[off / 4] ^= mask;
+                }
+                assert!(set_msi_dma(va, d.vendor_id, d.device_id, 132, true));
+                assert_ne!(page[1] & 4, 0);
+                page[data / 4] ^= 1;
+                assert!(!set_msi_dma(va, d.vendor_id, d.device_id, 132, false));
+                assert_eq!(page[1] & 4, 0);
+            }
+        }
     }
 
     #[test]

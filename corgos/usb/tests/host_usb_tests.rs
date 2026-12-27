@@ -12,6 +12,11 @@
 //!    BIOS handoff), Command/Transfer/Event ring wraparound, `AddressDevice`, Control Stage
 //!    TRB direction rules, `ConfigureEndpoint`, and 64 KiB boundary Bulk TRB chaining.
 
+extern crate alloc;
+
+#[path = "host_xhcid/capture.rs"]
+mod camera_capture;
+
 use corgos_usb::dbc::{
     ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
     TRB_TYPE_NORMAL, TRB_TYPE_TRANSFER_EVENT,
@@ -1093,6 +1098,16 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
         let ring_before = hc.slots[1].rings[1].unwrap();
         let setup = if i % 2 == 0 {
             UsbSetupPacket::set_configuration(1)
+        } else if i % 4 == 1 {
+            UsbSetupPacket::get_config_desc(1, 4096)
+        } else if i % 8 == 3 {
+            UsbSetupPacket {
+                bm_request_type: 0xa1,
+                b_request: 0x81,
+                w_value: if i % 16 == 3 { 0x0100 } else { 0x0200 },
+                w_index: 1,
+                w_length: 34,
+            }
         } else {
             UsbSetupPacket::get_device_desc(18)
         };
@@ -1114,7 +1129,9 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
             let st_trb = *base.add(status_idx);
             assert_eq!(st_trb.trb_type(), TRB_TYPE_STATUS_STAGE);
             if td_slots == 3 {
-                assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_DATA_STAGE);
+                let data = *base.add(status_idx - 1);
+                assert_eq!(data.trb_type(), TRB_TYPE_DATA_STAGE);
+                assert_eq!(data.control & TRB_FLAG_ISP != 0, i % 4 == 1 || i % 16 == 3);
                 assert_eq!((*base.add(status_idx - 2)).trb_type(), TRB_TYPE_SETUP_STAGE);
             } else {
                 assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_SETUP_STAGE);

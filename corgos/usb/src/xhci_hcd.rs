@@ -8,14 +8,14 @@
 //! contexts, scratchpad buffer allocation, 64 KiB physical boundary TRB splitting, and
 //! interrupt-driven Event Ring draining without runtime polling.
 //!
-//! Limitations: manages Interrupter 0 directly; USB bulk streams and isochronous
-//! scheduling are not implemented.
+//! Manages Interrupter 0 directly. Isochronous support covers full- and high-speed IN
+//! endpoints only. USB bulk streams are not implemented.
 
 use crate::dbc::{
     ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
     TRB_TYPE_NORMAL, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_TRANSFER_EVENT,
 };
-use crate::descriptors::UsbSetupPacket;
+use crate::descriptors::{UsbSetupPacket, USB_DESC_CONFIG, USB_REQ_GET_DESCRIPTOR};
 use crate::hub::MAX_USB_HUB_DEPTH;
 use crate::xhci::{
     find_extended_cap, MmioSpace, CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1,
@@ -96,6 +96,8 @@ pub const ERDP_EHB: u64 = 1 << 3;
 pub const TRB_TYPE_SETUP_STAGE: u32 = 2;
 pub const TRB_TYPE_DATA_STAGE: u32 = 3;
 pub const TRB_TYPE_STATUS_STAGE: u32 = 4;
+const TRB_TYPE_ISOCH: u32 = 5;
+const TRB_ISOCH_SIA: u32 = 1 << 31;
 pub const TRB_TYPE_NOOP: u32 = 8;
 pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
@@ -124,6 +126,7 @@ pub const CC_CMD_RING_STOPPED: u8 = 25;
 pub const EP_TYPE_BULK_OUT: u32 = 2;
 pub const EP_TYPE_INTR_OUT: u32 = 3;
 pub const EP_TYPE_CONTROL: u32 = 4;
+pub const EP_TYPE_ISOCH_IN: u32 = 5;
 pub const EP_TYPE_BULK_IN: u32 = 6;
 pub const EP_TYPE_INTR_IN: u32 = 7;
 
@@ -423,6 +426,31 @@ pub struct XhciEpConfig {
     pub interval: u8,
 }
 
+impl XhciEpConfig {
+    /// Apply the same USB 2 limits at mode selection and before programming
+    /// the slot. Only high-speed isochronous endpoints can use multiple
+    /// transactions in one service interval.
+    pub(crate) fn video_supported(self, speed: u8) -> bool {
+        if self.dci % 2 != 1 || !(3..MAX_DCI).contains(&(self.dci as usize)) {
+            return false;
+        }
+        match (speed, self.ep_type) {
+            (1, EP_TYPE_ISOCH_IN) => {
+                (1..=1023).contains(&self.max_packet_size)
+                    && self.max_burst == 0
+                    && (1..=16).contains(&self.interval)
+            }
+            (3, EP_TYPE_ISOCH_IN) => {
+                (1..=1024).contains(&self.max_packet_size)
+                    && self.max_burst <= 2
+                    && (1..=16).contains(&self.interval)
+            }
+            (3, EP_TYPE_BULK_IN) => self.max_packet_size == 512 && self.max_burst == 0,
+            _ => false,
+        }
+    }
+}
+
 /// USB topology coordinates encoded into an xHCI Slot Context (xHCI 1.2 §6.2.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotTopology {
@@ -516,6 +544,9 @@ pub struct SlotState {
     pub dev_ctx: DmaSlice,
     pub rings: [Option<ProducerRing>; MAX_DCI],
     pub ep_mps: [u16; MAX_DCI],
+    // A video transfer can still be in flight when a device is unplugged.
+    // Retain its pages until Drop Endpoint or Disable Slot completes.
+    video_dma: Option<(XhciEpConfig, DmaSlice)>,
 }
 
 impl SlotState {
@@ -533,6 +564,7 @@ impl SlotState {
             dev_ctx: DmaSlice::default(),
             rings: [None; MAX_DCI],
             ep_mps: [0; MAX_DCI],
+            video_dma: None,
         }
     }
 }
@@ -972,6 +1004,7 @@ impl<M: MmioSpace> XhciController<M> {
         unsafe {
             write_volatile((self.dcbaa.va + sid * 8) as *mut u64, 0u64);
         }
+        self.reclaim_video_dma(slot_id, arena);
         let old = core::mem::replace(&mut self.slots[sid], SlotState::empty());
         if old.dev_ctx.len > 0 {
             arena.free_pages(old.dev_ctx);
@@ -1105,6 +1138,7 @@ impl<M: MmioSpace> XhciController<M> {
             dev_ctx,
             rings: [None; MAX_DCI],
             ep_mps: [0; MAX_DCI],
+            video_dma: None,
         };
         self.slots[sid].rings[1] = Some(ep0_ring);
 
@@ -1234,7 +1268,7 @@ impl<M: MmioSpace> XhciController<M> {
         }
     }
 
-    /// Allocate Transfer Rings and submit `Configure Endpoint` for one or more Bulk/Interrupt endpoints.
+    /// Allocate transfer rings. Preserve other interfaces on composite devices.
     pub fn submit_configure_endpoints(
         &mut self,
         slot_id: u8,
@@ -1247,12 +1281,13 @@ impl<M: MmioSpace> XhciController<M> {
         }
         let speed = self.slots[sid].speed;
         let mut add_flags: u32 = 1 << 0; // Slot Context
-        let mut max_dci: u8 = 1;
+        let mut max_dci = self.slots[sid].rings.iter().rposition(Option::is_some).unwrap_or(1) as u8;
 
         self.clear_input_ctx();
         for ep in eps {
             let dci = ep.dci as usize;
-            if !(2..MAX_DCI).contains(&dci) {
+            let is_iso = ep.ep_type == EP_TYPE_ISOCH_IN;
+            if !(2..MAX_DCI).contains(&dci) || (is_iso && !ep.video_supported(speed)) {
                 return Err(-22);
             }
             if ep.dci > max_dci {
@@ -1272,7 +1307,11 @@ impl<M: MmioSpace> XhciController<M> {
 
             let ctx_idx = 1 + dci;
             let is_intr = ep.ep_type == EP_TYPE_INTR_IN || ep.ep_type == EP_TYPE_INTR_OUT;
-            let interval_val: u32 = if is_intr {
+            let interval_val: u32 = if is_iso {
+                // Isochronous bInterval encodes 2^(bInterval-1) units.
+                // A full-speed frame spans eight xHCI microframes.
+                u32::from(ep.interval - 1) + if speed == 1 { 3 } else { 0 }
+            } else if is_intr {
                 if speed >= 3 {
                     ep.interval.clamp(1, 16).saturating_sub(1) as u32
                 } else {
@@ -1287,7 +1326,7 @@ impl<M: MmioSpace> XhciController<M> {
             self.write_ctx_dw(
                 ctx_idx,
                 1,
-                (3 << 1)
+                (if is_iso { 0 } else { 3 << 1 })
                     | (ep.ep_type << 3)
                     | ((ep.max_burst as u32) << 8)
                     | ((ep.max_packet_size as u32) << 16),
@@ -1295,7 +1334,7 @@ impl<M: MmioSpace> XhciController<M> {
             let deq = ring.pa | 1;
             self.write_ctx_dw(ctx_idx, 2, deq as u32);
             self.write_ctx_dw(ctx_idx, 3, (deq >> 32) as u32);
-            let max_esit_lo = if is_intr {
+            let max_esit_lo = if is_intr || is_iso {
                 let payload = (ep.max_packet_size as u32)
                     .saturating_mul((ep.max_burst as u32) + 1)
                     .min(0xFFFF);
@@ -1303,7 +1342,9 @@ impl<M: MmioSpace> XhciController<M> {
             } else {
                 0
             };
-            let avg_len = if is_intr {
+            let avg_len = if is_iso {
+                max_esit_lo >> 16
+            } else if is_intr {
                 // xHCI §6.2.3.6: Interrupt Average TRB Length must not exceed Max ESIT Payload.
                 (ep.max_packet_size as u32).clamp(1, 3072)
             } else {
@@ -1322,6 +1363,96 @@ impl<M: MmioSpace> XhciController<M> {
             status: 0,
             control: (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
         }))
+    }
+
+    /// Reserve one unused IN endpoint and its bounded staging area. Every
+    /// payload fits a single TRB, including at 64 KiB physical boundaries.
+    pub fn submit_video_endpoint(
+        &mut self, slot_id: u8, ep: XhciEpConfig, arena: &mut DmaArena,
+    ) -> Result<(u64, DmaSlice), i32> {
+        let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
+        if !slot.active || !ep.video_supported(slot.speed)
+            || !matches!(slot.rings.get(ep.dci as usize), Some(None))
+            || slot.video_dma.is_some()
+        {
+            return Err(-22);
+        }
+        let dma = arena.alloc_pages_aligned(32, 16).ok_or(-12)?;
+        match self.submit_configure_endpoints(slot_id, &[ep], arena) {
+            Ok(cmd) => {
+                self.slots[slot_id as usize].video_dma = Some((ep, dma));
+                Ok((cmd, dma))
+            }
+            Err(e) => {
+                arena.free_pages(dma);
+                Err(e)
+            }
+        }
+    }
+
+    /// One isochronous IN service interval per TD. SIA lets xHC schedule
+    /// the next available interval; TBC and TLBPC are zero for USB 2.
+    pub fn enqueue_video_in(
+        &mut self, slot_id: u8, offset: usize, len: usize,
+    ) -> Result<u64, i32> {
+        let slot = self.slots.get_mut(slot_id as usize).ok_or(-22)?;
+        let (ep, dma) = slot.video_dma.ok_or(-22)?;
+        let isoch = ep.ep_type == EP_TYPE_ISOCH_IN;
+        let service_bytes = usize::from(ep.max_packet_size) * (usize::from(ep.max_burst) + 1);
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > dma.len)
+            || (offset & 0xffff) + len > 65536 || (isoch && len != service_bytes)
+        {
+            return Err(-22);
+        }
+        let control = if isoch {
+            (TRB_TYPE_ISOCH << 10) | TRB_ISOCH_SIA
+        } else {
+            TRB_TYPE_NORMAL << 10
+        };
+        let ring = slot.rings[ep.dci as usize].as_mut().ok_or(-22)?;
+        Ok(ring.push(Trb {
+            param: dma.pa + offset as u64,
+            status: len as u32,
+            control: control | TRB_FLAG_ISP | TRB_FLAG_IOC,
+        }))
+    }
+
+    /// Configure Endpoint with Drop set only for the video IN context.
+    pub fn submit_drop_video(&mut self, slot_id: u8) -> Result<u64, i32> {
+        let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
+        let (ep, _) = slot.video_dma.ok_or(-22)?;
+        let dci = ep.dci;
+        let last = slot.rings.iter().enumerate().rposition(|(i, ring)| {
+            i != dci as usize && ring.is_some()
+        }).unwrap_or(1);
+        self.clear_input_ctx();
+        self.write_ctx_dw(0, 0, 1 << dci);
+        self.write_ctx_dw(0, 1, 1);
+        self.write_slot_ctx(slot_id as usize, last as u8);
+        fence(Ordering::Release);
+        Ok(self.submit_command(Trb {
+            param: self.input_ctx.pa,
+            status: 0,
+            control: (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
+        }))
+    }
+
+    /// Call only after a successful Drop, Disable Slot or a rejected Configure Endpoint.
+    /// A timed-out command does not prove DMA is quiescent.
+    pub fn reclaim_video_dma(&mut self, slot_id: u8, arena: &mut DmaArena) {
+        let Some(slot) = self.slots.get_mut(slot_id as usize) else { return };
+        if let Some((ep, dma)) = slot.video_dma.take() {
+            let dci = ep.dci;
+            // SAFETY: The controller has released this private staging area.
+            // It is still mapped RW in the arena and will not be reposted.
+            unsafe { core::ptr::write_bytes(dma.va as *mut u8, 0, dma.len) };
+            core::hint::black_box(dma.va);
+            arena.free_pages(dma);
+            slot.ep_mps[dci as usize] = 0;
+            if let Some(ring) = slot.rings[dci as usize].take() {
+                arena.free_pages(DmaSlice { va: ring.va, pa: ring.pa, len: DMA_PAGE_SIZE });
+            }
+        }
     }
 
     /// Enqueue a Control Transfer (`SetupStage` + optional `DataStage` + `StatusStage`) on EP0
@@ -1355,10 +1486,23 @@ impl<M: MmioSpace> XhciController<M> {
         });
 
         if len > 0 {
+            // Only the Data Stage reports a short read's missing byte count.
+            // Require it for configuration descriptors and UVC VS_PROBE_CONTROL
+            // GET_CUR. The Status Stage can still succeed after a short reply.
+            let mut control = (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 };
+            let config = setup.bm_request_type == 0x80
+                && setup.b_request == USB_REQ_GET_DESCRIPTOR
+                && setup.w_value >> 8 == u16::from(USB_DESC_CONFIG);
+            let probe = setup.bm_request_type == 0xa1
+                && setup.b_request == 0x81
+                && setup.w_value == 0x0100;
+            if config || probe {
+                control |= TRB_FLAG_ISP;
+            }
             ring.push(Trb {
                 param: data_pa,
                 status: len as u32,
-                control: (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 },
+                control,
             });
         }
 
