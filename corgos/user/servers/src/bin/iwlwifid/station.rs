@@ -19,6 +19,24 @@ pub(crate) fn valid(config: &WifiConfig) -> bool {
         && config.psk.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
+// Only explicit link-layer outcomes are transient. Firmware, transport,
+// regulatory and shutdown errors (including unknown errors) are terminal.
+pub(crate) fn reconnect_delay(reason: &str, retries: usize) -> Option<u64> {
+    match reason {
+        "configured WPA2 network not found"
+        | "AP authentication timeout"
+        | "AP authentication rejected"
+        | "AP association timeout"
+        | "AP association rejected"
+        | "WPA2 authentication failed"
+        | "WPA2 handshake timeout"
+        | "WPA2 response was not acknowledged"
+        | "station disconnected"
+        | "station beacon timeout" => [3, 9, 27].get(retries).map(|s| s * 1000 * MS),
+        _ => None,
+    }
+}
+
 fn mac(peer: &ScannedBss, local: [u8; 6], aid: u16) -> Vec<u8> {
     let mut cmd = fw::build_mac_context_cmd(fw::MacContextCfg {
         mac_id: 0,

@@ -166,6 +166,20 @@ pub(super) fn quiesce(
     (stopped, disable())
 }
 
+// A recoverable link error must never mask a failed stop. The caller
+// may retry only after both firmware and PCI have relinquished DMA.
+pub(super) fn finish<T>(
+    result: Result8265<T>,
+    stopped: Result8265<()>,
+    disabled: bool,
+) -> Result8265<T> {
+    stopped?;
+    if !disabled {
+        return Err("unconfirmed PCI DMA disable");
+    }
+    result
+}
+
 fn stop(bus: &impl Bus, rev: u32, dma_armed: bool, tx_armed: bool) -> Result8265<()> {
     if bus.read(fw::CSR_HW_REV)? != rev {
         return Err("hardware changed before stop");
