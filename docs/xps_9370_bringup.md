@@ -133,7 +133,9 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
 
 The Realtek `0bda:58f4` Integrated Webcam HD appeared on bus 1 port 5 at 480 Mbit/s. Use [`snout --list`](snout.md) to identify its current slot. On `d0ffc09` the UVC 1.5 camera offered four MJPEG and six YUY2 modes at 30 fps. The first photo worked. Two later attempts ten seconds apart logged `Activate failed (err=-110)` before frame reception.
 
-Build `2954c62` gives the camera up to a second to select the streaming interface while the USB service handles other devices. It checks that the endpoint is disabled before reusing its DMA buffers. At the active console, take consecutive photos with different unused filenames. If a restart fails, check `sudo dmesg | grep Camera` for the alternate setting, activation time, deadline status and cleanup result.
+Repeated captures succeeded on the physical 9370 with `2954c62`. The driver logged `SET_INTERFACE(1, 7) completed in 129ms` on a successful capture. The previous 100 ms limit would have expired before that request completed. The USB service now allows up to one second for activation while it handles other devices. It verifies that the endpoint is disabled before reusing its DMA buffers.
+
+To check for a regression, take consecutive photos at the active console with different unused filenames. If a restart fails, check `sudo dmesg | grep Camera` for the alternate setting, activation time, deadline status and cleanup result.
 
 ## Parallel Multi-GiB ISO Downloads to USB 3.0 Flash Drive (`/dev/usb0`)
 
