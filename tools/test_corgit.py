@@ -60,7 +60,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response = response[:-1]
         self.send_response(200)
         self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
-        if discovery:
+        if discovery or len(response) > 8 * 1024 * 1024:
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
             self.wfile.write(response)
@@ -73,7 +73,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server):
+def fixture(work, arch, server, self_clone):
     repo = work / "fixture"
     repo.mkdir()
     env = dict(PATH=os.environ["PATH"], HOME=str(work), GIT_CONFIG_NOSYSTEM="1",
@@ -82,6 +82,21 @@ def fixture(work, arch, server):
 
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=repo, env=env)
+
+    server.work = work
+    server.env = env
+    root = work / "target" / f"rootfs-{arch}"
+    if self_clone:
+        # Expose just the committed HEAD and its history to the loopback peer.
+        # Never include the developer's working files, configuration or remotes.
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        git("init", "-q", "--bare", "-b", "main")
+        git("fetch", "-q", "--no-tags", str(ROOT), "HEAD:refs/heads/main")
+        git("fsck", "--strict")
+        run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=1536)
+        samples = {name: git("rev-parse", "HEAD:" + name).strip()
+                   for name in ("Readme.md", "Cargo.lock", "corgos/git/src/worktree.rs")}
+        return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), samples
 
     git("init", "-q", "-b", "main")
     for line in ("first", "second"):
@@ -97,10 +112,7 @@ def fixture(work, arch, server):
     git("checkout", "-q", "main")
     git("repack", "-ad")
     git("pack-refs", "--all")
-    server.work = work
-    server.env = env
     git("init", "--bare", "-q", "-b", "main", "../sink")
-    root = work / "target" / f"rootfs-{arch}"
     dest = root / "usr/share/fixture.git"
     # Just refs and a pack. No host hooks, identity files or local configuration.
     (dest / "objects/pack").mkdir(parents=True)
@@ -112,15 +124,15 @@ def fixture(work, arch, server):
         if item.suffix in (".idx", ".pack"):
             (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
     run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=32)
-    return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip()
+    return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
 
 
-def exercise(proc, port, expected, head):
+def exercise(proc, port, expected, head, samples):
     pending = b""
 
-    def expect(marker):
+    def expect(marker, timeout=120):
         nonlocal pending
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + timeout
         while marker not in pending:
             if proc.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError(f"no {marker!r}, tail {pending[-400:]!r}")
@@ -129,10 +141,10 @@ def exercise(proc, port, expected, head):
         output, _, pending = pending.partition(marker)
         return output.splitlines()
 
-    def command(line, marker=b"corgos:/home/corgi$ "):
+    def command(line, marker=b"corgos:/home/corgi$ ", timeout=120):
         proc.stdin.write(line.encode() + b"\n")
         proc.stdin.flush()
-        return expect(marker)
+        return expect(marker, timeout)
 
     expect(b"tty1 login: ")
     command("corgi", b"Password: ")
@@ -143,6 +155,18 @@ def exercise(proc, port, expected, head):
     lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
     assert b"REFUSED" in lines and not any(b"\t" in line for line in lines), lines
     print("Corgit HTTPS discovery matches git ls-remote and rejects a truncated reply")
+    if samples:
+        print("Cloning CorgOS at", head.decode(), "as corgi over loopback HTTPS", flush=True)
+        start = time.monotonic()
+        lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
+        assert b"CLONED" in lines, lines
+        assert head in command("corgit -C repo rev-parse HEAD")
+        for name, oid in samples.items():
+            lines = command(f"corgit -C repo hash-object {name}")
+            assert oid in lines, (name, lines)
+        assert b"SYNCED" in command("sync && echo SYNCED")
+        print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
+        return
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
     assert head in command("corgit -C checkout rev-parse sample")
@@ -261,6 +285,8 @@ def main():
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--self-clone", action="store_true",
+                        help="Clone the full committed CorgOS HEAD instead of the small test fixture")
     args = parser.parse_args()
     if not args.skip_build:
         subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
@@ -271,15 +297,18 @@ def main():
         context = certificates(work)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
-        expected, head = fixture(work, args.arch, server)
+        if args.self_clone:
+            cmd[cmd.index("-m") + 1] = "3072M"
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
-                    exercise(proc, server.server_port, expected, head)
-                    subprocess.run(["git", "fsck", "--strict"], env=server.env,
-                                   cwd=work / "sink", check=True)
+                    exercise(proc, server.server_port, expected, head, samples)
+                    if not args.self_clone:
+                        subprocess.run(["git", "fsck", "--strict"], env=server.env,
+                                       cwd=work / "sink", check=True)
                 finally:
                     proc.terminate()
                     try:
