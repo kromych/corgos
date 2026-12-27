@@ -196,7 +196,7 @@ Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the consol
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
-Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. For a small uncompressed YUY2 stream, use `snout --capture photo.png`. Open it with `view photo.jpg`.
+Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. Open the photo with `view photo.jpg`. For a small uncompressed YUY2 stream, use `snout --capture photo.png` and `view photo.png`.
 
 Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
@@ -235,11 +235,11 @@ The driver reads the file at startup. After booting back into CorgOS, check `wla
 
 On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
 
-On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build with `--iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
+On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build an x86-64 trial with `--recovery-slot <payload-directory> --iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
-The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs, window resize events, `scp`, and SFTP. Connect outbound with `ssh` and `scp`.
+The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
 System time synchronizes over SNTP with `ntpdate`. Time zones are configured in `/etc/timezone` using IANA names or `/etc/localtime` TZif binary files. Query or update the timezone with `date` or detect location and timezone with `geoip`.
 
@@ -617,7 +617,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.1"
+revision = "v0.2.2"
 log_device = com1
 log_level = info
 wait_for_start = false

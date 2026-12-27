@@ -20,7 +20,9 @@ snout --capture photo.jpg
 view photo.jpg
 ```
 
-If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. The file extension selects the input format. Use `.jpg` or `.jpeg` for MJPEG and `.png` for YUY2. Snout announces the request, checks the image against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path. On Live media the home directory is in RAM.
+If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. The file extension selects the input format. Use `.jpg` or `.jpeg` for MJPEG and `.png` for YUY2. Snout announces the request, checks the image against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path.
+
+On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
 Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
 

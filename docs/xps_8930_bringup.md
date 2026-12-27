@@ -62,7 +62,7 @@ The [pinned firmware and notices](../vendor/Readme.md#network-firmware) are incl
    ```
 
 5. Check connectivity to a known LAN peer in both cold and warm boot trials. Check the RAM system's SSH host key at its console before connecting. If the Realtek fails, try a USB RTL8153 adapter and check the interface counters and route again. Keep the same monitor and keyboard available until recovery is proven.
-6. Run `sudo sync` and `sudo reboot`. Remove the stick on reset. Verify Fedora, its filesystems, the original network route and the boot order. If the shell stalls, try Ctrl+Alt+Del. Be prepared for a local power cycle if a hang precedes watchdog activation or the kernel continues feeding it.
+6. Run `sync` and then `sudo reboot`. Remove the stick on reset. Verify Fedora, its filesystems, the original network route and the boot order. If the shell stalls, try Ctrl+Alt+Del. Be prepared for a local power cycle if a hang precedes watchdog activation or the kernel continues feeding it.
 
 Fedora reported an active 60-second `intel_oc_wdt` and an inactive `iTCO_wdt`. ACPI lists `INT3F0D` without a `WDAT` table. CorgOS tries the [Intel OC fallback](../corgos/kernel/start/src/wdat.rs) after loading the configuration. Look for `[wdat] Intel OC hardware watchdog active` and check the timeout. Fedora's watchdog state cannot confirm coverage in CorgOS. The standard RAM image has no forced reboot deadline.
 
