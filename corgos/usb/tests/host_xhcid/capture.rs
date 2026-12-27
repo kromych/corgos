@@ -11,7 +11,7 @@ mod events;
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb, UsbSetupPacket};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
-    BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT,
+    CameraLease, BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, CAMERA_YUY2, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT,
 };
 use corgos_usb::uvc::parse_config;
 use corgos_usb::xhci_hcd::{
@@ -63,6 +63,7 @@ struct XhciHost {
     controls: Vec<UsbSetupPacket>,
     fail_cmd: bool,
     short_probe: bool,
+    live: bool,
     delay_activation: bool,
     active_status: Option<u64>,
     recoveries: Vec<bool>,
@@ -150,6 +151,7 @@ impl XhciHost {
             controls: Vec::new(),
             fail_cmd: false,
             short_probe: false,
+            live: false,
             delay_activation: false,
             active_status: None,
             recoveries: Vec::new(),
@@ -187,7 +189,7 @@ impl XhciHost {
                 (1, if self.isoch { 48 } else { 34 })
             );
             assert_eq!(&data[..4], &[1, 0, 2, 3]);
-            let ticks: u32 = if self.isoch { 333333 } else { 666666 };
+            let ticks: u32 = if self.isoch || self.live { 333333 } else { 666666 };
             assert_eq!(&data[4..8], &ticks.to_le_bytes());
             if s.b_request == 0x81 {
                 data[18..22].copy_from_slice(&614400u32.to_le_bytes());
@@ -294,7 +296,9 @@ impl XhciHost {
     }
 
     fn request(&mut self, token: u64, cancel: bool, out: &mut [u8]) -> (Result<(), i32>, IpcMsg) {
-        let format = if self.board.is_some() {
+        let format = if self.live {
+            CAMERA_MJPEG_STREAM
+        } else if self.board.is_some() {
             CAMERA_YUY2
         } else {
             CAMERA_MJPEG
@@ -372,7 +376,12 @@ impl XhciHost {
 
     fn packet(&mut self, index: usize, payload: &[u8]) {
         let ring = self.hc.slots[1].rings[3].unwrap();
-        assert!(index < ring.enq);
+        if self.live {
+            let count = if self.isoch { 64 } else { 8 };
+            assert!(index < 255 && (1..=count).contains(&((ring.enq + 255 - index) % 255)));
+        } else {
+            assert!(index < ring.enq);
+        }
         // SAFETY: ring is a 4 KiB page allocated in the fixture, index was posted.
         let trb = unsafe { *(ring.va as *const Trb).add(index) };
         let len = self
@@ -401,6 +410,62 @@ impl XhciHost {
             residual: len - payload.len() as u32,
         });
     }
+}
+
+#[test]
+fn sustained_capture_reposts_across_ring_wrap_without_restarting() {
+    for iso in [true, false] {
+        let mut backing = alloc_aligned_dma_backing(96);
+        let mut h = XhciHost::new(&mut backing, iso);
+        h.live = true;
+        let baseline = h.arena.used_pages();
+        let mut out = vec![0; BLK_PROC_MAX_BYTES];
+        let token = h.start(&mut out);
+        let pages = h.arena.used_pages();
+        let controls = h.controls.len();
+        assert_eq!(h.request_as(token, false, &mut out, CAMERA_MJPEG).0, Err(-ENODEV));
+        for i in 0..900 {
+            let fid = (i & 1) as u8;
+            h.packet(2 * i % 255, &[2, fid, 0xff, 0xd8, i as u8]);
+            h.packet((2 * i + 1) % 255, &[2, fid | 2, 0xff, 0xd9]);
+            h.advance();
+            assert_eq!(h.controls.len(), controls);
+            assert_eq!(h.arena.used_pages(), pages);
+            assert_eq!(h.stops, 0);
+            // A slow consumer should see only the newest complete image.
+            if i % 3 == 2 {
+                let (r, reply) = h.request(token, false, &mut out);
+                r.unwrap();
+                assert_eq!(&reply.words[..3], &[5, 640, 480]);
+                assert_eq!(&out[..5], &[0xff, 0xd8, i as u8, 0xff, 0xd9]);
+                assert_eq!(h.request(token, false, &mut out).0, Err(-EAGAIN));
+            }
+            sys::TIME.set(sys::clock_ns() + 33_333_333);
+        }
+        h.request(token, true, &mut out).0.unwrap();
+        h.advance();
+        assert_eq!(h.stops, 1);
+        assert!(h.capture.is_none());
+        assert_eq!(h.arena.used_pages(), baseline);
+    }
+}
+
+#[test]
+fn stalled_stream_expires_even_with_an_unclaimed_frame() {
+    let mut backing = alloc_aligned_dma_backing(96);
+    let mut h = XhciHost::new(&mut backing, true);
+    h.live = true;
+    let baseline = h.arena.used_pages();
+    let mut out = vec![0; BLK_PROC_MAX_BYTES];
+    let token = h.start(&mut out);
+    h.packet(0, &[2, 2, 0xff, 0xd8, 1, 0xff, 0xd9]);
+    h.advance();
+    sys::TIME.set(sys::clock_ns() + CameraLease::IDLE_NS);
+    h.advance();
+    assert_eq!(h.request(token, false, &mut out).0, Err(-ETIMEDOUT));
+    assert!(out.iter().all(|&b| b == 0));
+    assert_eq!(h.stops, 1);
+    assert_eq!(h.arena.used_pages(), baseline);
 }
 
 #[test]

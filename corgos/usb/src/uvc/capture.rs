@@ -1,12 +1,13 @@
 //! Bounded UVC VideoStreaming probe/commit and MJPEG or YUY2 reassembly.
-//! No USB access here. xhcid issues the requests only for an authorized snapshot.
+//! No USB access here. xhcid issues the requests only for an authorized camera job.
 
 use super::{Endpoint, VideoConfig};
 use crate::descriptors::UsbSetupPacket;
 use crate::xhci_hcd::{XhciEpConfig, EP_TYPE_BULK_IN, EP_TYPE_ISOCH_IN};
 use alloc::vec::Vec;
 use corgos_abi::posix::{
-    camera_yuy2_len, BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EINVAL, EIO, ENOSPC, EOPNOTSUPP,
+    camera_yuy2_len, BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, CAMERA_YUY2, EINVAL,
+    EIO, ENOSPC, EOPNOTSUPP,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +16,7 @@ pub struct Proposal {
     pub width: u16,
     pub height: u16,
     speed: u8,
+    selector: u64,
     yuy2_bytes: Option<usize>,
     format: u8,
     frame: u8,
@@ -57,9 +59,10 @@ impl VideoConfig {
     /// wire format, preferring VGA for JPEG and QVGA for uncompressed snapshots.
     pub fn propose(&self, speed: u8, format: u64) -> Result<Proposal, i32> {
         let (name, width, height) = match format {
+            CAMERA_MJPEG_STREAM if speed == 3 => ("MJPEG", 320, 240),
             CAMERA_MJPEG if speed == 3 => ("MJPEG", 640, 480),
             CAMERA_YUY2 => ("YUY2", 320, 240),
-            CAMERA_MJPEG => return Err(-EOPNOTSUPP),
+            CAMERA_MJPEG | CAMERA_MJPEG_STREAM => return Err(-EOPNOTSUPP),
             _ => return Err(-EINVAL),
         };
         if self.incomplete {
@@ -102,15 +105,24 @@ impl VideoConfig {
                     width: m.width,
                     height: m.height,
                     speed,
+                    selector: format,
                     yuy2_bytes,
                     format: m.format_index,
                     frame: m.frame_index,
-                    interval: m.interval?,
+                    interval: if format == CAMERA_MJPEG_STREAM {
+                        m.stream_interval?
+                    } else {
+                        m.interval?
+                    },
                     control_size,
                 })
             })
             .min_by_key(|p| {
-                u32::from(p.width.abs_diff(width)) + u32::from(p.height.abs_diff(height))
+                let slow = format == CAMERA_MJPEG_STREAM && p.interval > 666_667;
+                (
+                    slow,
+                    u32::from(p.width.abs_diff(width)) + u32::from(p.height.abs_diff(height)),
+                )
             })
             .ok_or(-EOPNOTSUPP)
     }
@@ -156,11 +168,7 @@ impl VideoConfig {
 
 impl Proposal {
     pub fn pixel_format(self) -> u64 {
-        if self.yuy2_bytes.is_some() {
-            CAMERA_YUY2
-        } else {
-            CAMERA_MJPEG
-        }
+        self.selector
     }
 
     pub fn new_frame(self) -> Frame {
@@ -226,7 +234,26 @@ impl Frame {
             }
     }
 
-    fn clear(&mut self) {
+    /// Keep a single complete frame available while assembling the next.
+    /// A FID transition can both complete the previous JPEG and supply the
+    /// first bytes of its successor. Always consume the packet exactly once.
+    pub fn stream_payload(&mut self, packet: &[u8], latest: &mut Frame) -> Result<(), i32> {
+        if let Some(&flags) = packet.get(1) {
+            if self.fid.is_some_and(|fid| fid != flags & 1) && self.complete() {
+                core::mem::swap(self, latest);
+                self.clear();
+            }
+        }
+        if self.payload(packet)? {
+            core::mem::swap(self, latest);
+            self.clear();
+        }
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.fid = None;
+        self.bad = false;
         self.data.fill(0);
         core::hint::black_box(&self.data);
         self.data.clear();

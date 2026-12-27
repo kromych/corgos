@@ -2,7 +2,7 @@
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
     camera_relay_timeout, camera_result, camera_selector, PosixOp, BLK_PROC_MAX_BYTES,
-    CAMERA_DISPATCH_NS, CAMERA_MJPEG, CAMERA_YUY2, POSIX_VFS_BADGE,
+    CameraLease, CAMERA_DISPATCH_NS, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, CAMERA_YUY2, POSIX_VFS_BADGE,
 };
 use corgos_elf_posix::job_control::{
     foreground_camera_job, foreground_console_job, CameraJob, ConsoleJob,
@@ -90,8 +90,8 @@ fn camera_relay_binds_the_format_and_only_forwards_live_posix_requests() {
     for bus in [0, 1, 255, 256, u64::MAX] {
         for slot in [0, 1, 255, 256, u64::MAX] {
             let selected = (bus, slot) == (0, 0) || matches!((bus, slot), (1..=255, 1..=255));
-            for format in [CAMERA_MJPEG, CAMERA_YUY2, 2, u64::MAX] {
-                let valid = selected && format <= 1;
+            for format in [CAMERA_MJPEG, CAMERA_YUY2, CAMERA_MJPEG_STREAM, 2, 257, u64::MAX] {
+                let valid = selected && matches!(format, CAMERA_MJPEG | CAMERA_YUY2 | CAMERA_MJPEG_STREAM);
                 msg.words = [bus, slot, 0, 0, 0, format];
                 assert_eq!(camera_selector(&msg).ok(), valid.then_some([bus, slot, format]));
                 check_camera_relay(msg, valid);
@@ -120,6 +120,32 @@ fn check_camera_relay(mut msg: IpcMsg, selected: bool) {
 }
 
 #[test]
+fn camera_lease_never_revives_or_extends_past_the_hard_stop() {
+    let budget = CameraLease::MAX_NS;
+    let idle = CameraLease::IDLE_NS;
+    for start in [0, 100, u64::MAX - budget, u64::MAX - idle, u64::MAX] {
+        for interval in [10_000_000, idle - 1, idle, idle + 1, budget] {
+            let mut lease = CameraLease::new(start);
+            let mut now = start;
+            let end = start.saturating_add(budget);
+            loop {
+                let previous = lease.deadline();
+                assert!(previous <= end && previous <= now.saturating_add(idle));
+                now = now.saturating_add(interval);
+                let next = lease.renew(now);
+                if now >= previous {
+                    assert!(next.is_err());
+                    assert!(lease.renew(now.saturating_add(1)).is_err());
+                    assert_eq!(lease.deadline(), previous);
+                    break;
+                }
+                assert_eq!(next, Ok(end.min(now.saturating_add(idle))));
+            }
+        }
+    }
+}
+
+#[test]
 fn camera_frame_bounds_distinguish_mjpeg_from_packed_pixel_pairs() {
     // Cover both parities, a full 512x256 YUY2 window and the 16-bit limit.
     let dims = (0..=16u64).chain([255, 256, 257, 512, 65534, 65535, 65536]);
@@ -135,6 +161,7 @@ fn camera_frame_bounds_distinguish_mjpeg_from_packed_pixel_pairs() {
                 let frame = (n as usize, w as u32, h as u32);
                 assert_eq!(camera_result(&msg, CAMERA_MJPEG).ok(), bounded.then_some(frame));
                 assert_eq!(camera_result(&msg, CAMERA_YUY2).ok(), exact.then_some(frame));
+                assert_eq!(camera_result(&msg, CAMERA_MJPEG_STREAM).ok(), bounded.then_some(frame));
                 assert!(camera_result(&msg, 2).is_err());
             }
         }

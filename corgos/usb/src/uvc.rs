@@ -30,6 +30,7 @@ const MAX_REPORT: usize = 16 * 1024;
 const MIN_INTERVAL: u32 = 166_666;
 const MAX_INTERVAL: u32 = 5_000_000;
 const PREFERRED_INTERVAL: u32 = 666_667;
+const STREAM_INTERVAL: u32 = 333_333;
 
 #[derive(Debug)]
 struct Endpoint {
@@ -50,6 +51,7 @@ struct Mode {
     format_index: u8,
     frame_index: u8,
     interval: Option<u32>,
+    stream_interval: Option<u32>,
     width: u16,
     height: u16,
     frame_bytes: u32,
@@ -79,13 +81,13 @@ fn fps(ticks: u32) -> Option<String> {
 
 // Continuous descriptors still require min + n * step. Find the nearest
 // allowed n without walking a potentially enormous device-provided range.
-fn continuous_interval(min: u32, max: u32, step: u32) -> Option<u32> {
+fn continuous_interval(min: u32, max: u32, step: u32, target: u32) -> Option<u32> {
     let first = MIN_INTERVAL.saturating_sub(min).div_ceil(step);
     let last = max.min(MAX_INTERVAL).checked_sub(min)? / step;
     if first > last {
         return None;
     }
-    let nearest = (PREFERRED_INTERVAL.saturating_sub(min) + step / 2) / step;
+    let nearest = (target.saturating_sub(min) + step / 2) / step;
     Some(min + nearest.clamp(first, last) * step)
 }
 
@@ -100,6 +102,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
     let intervals = d.get(26..26 + n * 4)?.as_chunks::<4>().0;
     let mut rates = String::new();
     let mut interval: Option<u32> = None;
+    let mut stream_interval: Option<u32> = None;
     if count == 0 {
         let min = u32::from_le_bytes(intervals[0]);
         let max = u32::from_le_bytes(intervals[1]);
@@ -109,7 +112,8 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
         }
         // The largest interval yields the lowest frame rate.
         rates = format!("{}-{} step_100ns={step}", fps(max)?, fps(min)?);
-        interval = continuous_interval(min, max, step);
+        interval = continuous_interval(min, max, step, PREFERRED_INTERVAL);
+        stream_interval = continuous_interval(min, max, step, STREAM_INTERVAL);
     } else {
         for &value in intervals {
             if !rates.is_empty() {
@@ -117,12 +121,15 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
             }
             let ticks = u32::from_le_bytes(value);
             rates.push_str(&fps(ticks)?);
-            if (MIN_INTERVAL..=MAX_INTERVAL).contains(&ticks)
-                && interval.is_none_or(|old| {
-                    ticks.abs_diff(PREFERRED_INTERVAL) < old.abs_diff(PREFERRED_INTERVAL)
-                })
-            {
-                interval = Some(ticks);
+            if (MIN_INTERVAL..=MAX_INTERVAL).contains(&ticks) {
+                for (chosen, target) in [
+                    (&mut interval, PREFERRED_INTERVAL),
+                    (&mut stream_interval, STREAM_INTERVAL),
+                ] {
+                    if chosen.is_none_or(|old| ticks.abs_diff(target) < old.abs_diff(target)) {
+                        *chosen = Some(ticks);
+                    }
+                }
             }
         }
     }
@@ -132,6 +139,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
         format_index,
         frame_index: d[3],
         interval,
+        stream_interval,
         width,
         height,
         frame_bytes: u32::from_le_bytes(d[17..21].try_into().ok()?),
