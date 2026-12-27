@@ -2,7 +2,8 @@
 //! including delta reconstruction. Untrusted pack bytes never name a file.
 
 use super::{
-    join, object::inflate, Entry, Error, Fs, Kind, Object, Oid, Repository, Result, MAX_OBJECT,
+    join, object::inflate_prefix, Entry, Error, Fs, Kind, Object, Oid, Repository, Result,
+    MAX_OBJECT,
 };
 use alloc::{collections::BTreeMap, format, vec::Vec};
 use corgos_sha1::sha1;
@@ -16,9 +17,14 @@ const PACK: Error = Error::Invalid("pack");
 const INDEX: Error = Error::Invalid("pack index");
 const DELTA: Error = Error::Invalid("pack delta");
 
-pub(crate) struct Packs(Vec<Pack>);
+pub(crate) enum Packs {
+    /// Only the unpublished clone holds this immutable, fully verified pack.
+    Received(Pack),
+    /// A repository opened from disk can also contain loose objects.
+    Indexed(Vec<Pack>),
+}
 
-struct Pack {
+pub(crate) struct Pack {
     bytes: Vec<u8>,
     /// End sentinel points to the checksum at the end of the pack.
     offsets: Vec<usize>,
@@ -30,7 +36,7 @@ impl Packs {
         let mut packs = Vec::new();
         let dir = join(&repo.dir, "objects/pack");
         match repo.fs.kind(&dir)? {
-            None => return Ok(Self(packs)),
+            None => return Ok(Self::Indexed(packs)),
             Some(Entry::Directory) => (),
             _ => return Err(Error::Invalid("pack directory")),
         }
@@ -55,11 +61,20 @@ impl Packs {
                 .ok_or(Error::TooLarge)?;
             packs.push(pack);
         }
-        Ok(Self(packs))
+        Ok(Self::Indexed(packs))
     }
 
     pub(crate) fn object(&self, id: Oid) -> Result<Object> {
-        for pack in &self.0 {
+        let indexed = match self {
+            Self::Received(pack) => {
+                // Import derived each ID from the very same bytes and resolved
+                // all delta chains. No disk index was involved in this lookup.
+                let &position = pack.positions.get(&id).ok_or(Error::NotFound)?;
+                return pack.decode(position, |_| Ok(()));
+            }
+            Self::Indexed(packs) => packs,
+        };
+        for pack in indexed {
             if let Some(&position) = pack.positions.get(&id) {
                 let obj = pack.decode(position, |_| Ok(()))?;
                 if obj.id()? != id {
@@ -202,7 +217,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn unpack(self, size: usize) -> Result<Vec<u8>> {
-        let data = inflate(self.0, size)?;
+        let (data, rest) = inflate_prefix(self.0, size)?;
+        if !rest.is_empty() {
+            return Err(Error::Invalid("zlib stream"));
+        }
         if data.len() != size {
             return Err(PACK);
         }
@@ -291,6 +309,28 @@ fn delta(base: &[u8], instructions: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_stream_sizes_and_boundaries_are_exact() {
+        use miniz_oxide::deflate::compress_to_vec_zlib;
+
+        let raw = alloc::vec![7; 65_536];
+        let mut first = compress_to_vec_zlib(&raw, 1);
+        let second = compress_to_vec_zlib(&[], 1);
+        assert_eq!(Cursor(&first).unpack(raw.len()).unwrap(), raw);
+        assert_eq!(Cursor(&first).unpack(raw.len() - 1), Err(Error::TooLarge));
+        assert_eq!(Cursor(&first).unpack(raw.len() + 1), Err(PACK));
+        assert_eq!(Cursor(&first).unpack(MAX_OBJECT + 1), Err(Error::TooLarge));
+        assert!(Cursor(&second).unpack(0).unwrap().is_empty());
+        first.extend_from_slice(&second);
+        let (data, rest) = inflate_prefix(&first, raw.len()).unwrap();
+        assert_eq!(data, raw);
+        assert_eq!(rest, second);
+        assert_eq!(
+            Cursor(&first).unpack(raw.len()),
+            Err(Error::Invalid("zlib stream"))
+        );
+    }
 
     #[test]
     fn delta_requires_exact_input_and_output_sizes_and_nonzero_opcodes() {

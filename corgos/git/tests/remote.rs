@@ -368,3 +368,93 @@ fn forward_ref_and_offset_chain_requires_an_in_pack_base() {
     );
     peer.git(&["-C", "mixed", "fsck", "--strict"]);
 }
+
+#[derive(Default)]
+struct Lookups {
+    loose: std::cell::Cell<usize>,
+    packs: std::cell::Cell<usize>,
+}
+
+impl corgos_git::Fs for Lookups {
+    fn kind(&self, path: &str) -> Result<Option<corgos_git::Entry>> {
+        if path
+            .rsplit_once("/objects/")
+            .is_some_and(|(_, name)| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.loose.set(self.loose.get() + 1);
+        }
+        host::Host.kind(path)
+    }
+
+    fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        if path.ends_with(".pack") || path.ends_with(".idx") {
+            self.packs.set(self.packs.get() + 1);
+        }
+        host::Host.read(path, limit)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<String>> {
+        host::Host.list(path)
+    }
+
+    fn mkdir(&self, path: &str) -> Result<()> {
+        host::Host.mkdir(path)
+    }
+
+    fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
+        host::Host.create(path, data, executable)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        host::Host.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &str) -> Result<()> {
+        host::Host.remove_file(path)
+    }
+}
+
+#[test]
+fn only_a_fresh_network_clone_skips_loose_object_probes() {
+    let mut peer = Peer::new();
+    let subdir = peer.path.join("source/files");
+    fs::create_dir(&subdir).unwrap();
+    for n in 0..96 {
+        fs::write(subdir.join(n.to_string()), [n]).unwrap();
+    }
+    peer.git(&["-C", "source", "add", "files"]);
+    peer.commit("initial");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+
+    let lookups = Lookups::default();
+    let path = peer.path.join("copy");
+    let root = path.to_str().unwrap();
+    run(
+        &lookups,
+        &["clone", HTTPS, root],
+        &mut peer,
+        &mut |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(lookups.loose.get(), 0);
+    assert_eq!(lookups.packs.get(), 0);
+    assert_eq!(peer.git(&["-C", "copy", "status", "--porcelain"]), "");
+    peer.git(&["-C", "copy", "fsck", "--strict"]);
+
+    // Opening that same repository must restore loose-first lookups even
+    // after its pack cache is warm. A corrupt loose copy must be reported.
+    let repo = corgos_git::Repository::open(&lookups, root).unwrap();
+    let hex = peer.git(&["-C", "copy", "rev-parse", "HEAD:files/0"]);
+    let id = hex.parse().unwrap();
+    assert_eq!(repo.object(id).unwrap().data, [0]);
+    assert_eq!(lookups.loose.get(), 1);
+    assert_eq!(lookups.packs.get(), 2);
+    let loose = path.join(".git/objects").join(&hex[..2]);
+    fs::create_dir(&loose).unwrap();
+    let wrong = miniz_oxide::deflate::compress_to_vec_zlib(b"blob 1\0x", 6);
+    fs::write(loose.join(&hex[2..]), wrong).unwrap();
+    assert_eq!(repo.object(id), Err(Error::Invalid("object checksum")));
+    assert_eq!(lookups.loose.get(), 2);
+    assert_eq!(lookups.packs.get(), 2);
+}

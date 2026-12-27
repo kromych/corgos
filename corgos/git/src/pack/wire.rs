@@ -6,7 +6,7 @@ use super::{
     Result, Vec, DELTA, MAX_DELTAS, MAX_OBJECTS, MAX_PACK_BYTES, PACK,
 };
 use crate::object::inflate_prefix;
-use alloc::{format, vec};
+use alloc::format;
 use corgos_abi::crash::{crc32_finalize, crc32_update};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
@@ -200,7 +200,9 @@ pub(crate) fn import(
         let stem = format!("objects/pack/pack-{hash}");
         repo.publish(&format!("{stem}.pack"), &pack.bytes)?;
         repo.publish(&format!("{stem}.idx"), &index(&pack, hash))?;
-        repo.packs.set(Packs(vec![pack])).map_err(|_| Error::Io)?;
+        repo.packs
+            .set(Packs::Received(pack))
+            .map_err(|_| Error::Io)?;
     }
     Ok(entries)
 }
@@ -259,5 +261,37 @@ impl Writer {
         self.bytes
             .extend_from_slice(&sha1(&self.bytes[self.start..]));
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn a_valid_index_checksum_does_not_verify_its_object_ids() {
+        let mut writer = Writer::new(Vec::new());
+        writer
+            .push(&Object {
+                kind: Kind::Blob,
+                data: b"file".to_vec(),
+            })
+            .unwrap();
+        let bytes = writer.finish();
+        let end = bytes.len() - 20;
+        let hash = Oid(sha1(&bytes[..end]));
+        let wrong = Oid([1; 20]);
+        let pack = Pack {
+            bytes,
+            offsets: vec![12, end],
+            positions: BTreeMap::from([(wrong, 0)]),
+        };
+        let idx = index(&pack, hash);
+        let indexed = Packs::Indexed(vec![Pack::parse(hash, pack.bytes, &idx).unwrap()]);
+        assert_eq!(
+            indexed.object(wrong),
+            Err(Error::Invalid("packed object checksum"))
+        );
     }
 }
