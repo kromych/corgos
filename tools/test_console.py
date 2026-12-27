@@ -77,7 +77,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     note = expect(corgi)
     assert re.search(rb"path=note ino=\d+ mode=0o100600 uid=1000 gid=1000 ", note), note
     check_list(b"rm note && stat note", b"stat: cannot stat 'note' (err=-2)", corgi)
-    for path in (b"/etc/shadow", b"/etc/corgi-live"):
+    send(b"fetch --plain\n")
+    assert b"corgi@corgos" in expect(corgi)
+    check_list(b"display status", b"display: operation not permitted (root required)", corgi)
+    for path in (b"/etc/shadow", b"/etc/corgi-live", b"/proc/gfx"):
         send(b"cat " + path + b"\n")
         assert b"cat: cannot open '" + path + b"'" in expect(corgi).splitlines(), path
     for app in (b"acpi", b"dmesg", b"e2fsck", b"efivar", b"perf", b"screenshot", b"sshd", b"tcpdump"):

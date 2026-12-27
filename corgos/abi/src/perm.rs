@@ -13,12 +13,12 @@ pub const ROOT_ONLY_APPS: &[&str] = &[
     "acpi", "dmesg", "e2fsck", "efivar", "perf", "screenshot", "sshd", "tcpdump",
 ];
 
-/// Sensitive procfs snapshots, including raw firmware and disk identity.
+/// Sensitive procfs snapshots, including raw firmware, GPU registers and disk identity.
 pub fn root_only_proc(name: &str) -> bool {
     matches!(
         name,
         "dmesg" | "previous_boot" | "last_crash" | "e2fsck" | "stacks" | "perf" | "profile"
-            | "acpi" | "efi" | "uefi" | "nvme"
+            | "acpi" | "efi" | "uefi" | "nvme" | "gfx"
     )
 }
 

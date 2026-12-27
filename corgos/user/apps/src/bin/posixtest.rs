@@ -1303,6 +1303,7 @@ fn assert_unprivileged_diagnostics() {
     for path in [
         "/proc/dmesg", "/proc/stacks", "/proc/previous_boot", "/proc/last_crash", "/proc/e2fsck",
         "/proc/perf", "/proc/profile", "/proc/uefi", "/proc/efi", "/proc/acpi", "/proc/nvme",
+        "/proc/gfx",
     ] {
         assert_eq!(posix::open(path, O_RDONLY, 0), -EACCES, "{path}");
     }

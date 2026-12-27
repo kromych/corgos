@@ -531,7 +531,11 @@ pub fn require_console_display(program: &str) {
     match sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map(|r| r.words[0] as i32) {
         Ok(0) => return,
         Ok(code) if code == -EPERM => {
-            crate::pprintln!("{program}: requires the active local console in the foreground as root");
+            if program == "desktop" {
+                crate::pprintln!("desktop: requires the active local console in the foreground as its owner or root");
+            } else {
+                crate::pprintln!("{program}: requires the active local console in the foreground as root");
+            }
         }
         _ => crate::pprintln!("{program}: display unavailable or busy"),
     }

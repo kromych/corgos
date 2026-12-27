@@ -141,7 +141,7 @@ The console banner identifies the architecture, hostname, release, Git revision 
 | `Ctrl+L` | Shell (`/bin/sh`) | Clear terminal screen and redraw prompt |
 | `Ctrl+C` / `Ctrl+Z` / `Ctrl+D` | Shell (`/bin/sh`) | Send `SIGINT`, suspend foreground job (`SIGTSTP`), or send EOF |
 | `F1` / `Alt+Space` | Desktop | Open or close Program Start menu |
-| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save `/tmp/screenshot.png` |
+| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save a new `/root/screenshot.png` as root |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Desktop | Copy, cut, or paste text and files via Wayland clipboard |
 | `Ctrl+Q` | Desktop | Exit desktop back to virtual console |
 
@@ -174,9 +174,11 @@ Each session starts one `tmuxd` under your account. The daemon keeps up to eight
 
 ### Desktop, Audio, and Games
 
-Log in on the active local console and run `desktop` or `aynid` in the foreground as host root. The same rule applies to `screenshot`, changes to display outputs and console scaling. SSH, tmux, background jobs and `/etc/rc.sh` cannot take over the screen. Root can still run `display status` over SSH. Switching virtual consoles releases the desktop and returns the keyboard to the text console.
+Log in on the active local console and run `desktop` in the foreground as your own user. The top panel shows the account name on a light background. A scarlet name means the desktop is running as root. File Explorer opens in your home directory for an ordinary login. Notes defaults to `~/notes.txt` for that account. Each user has a separate theme in `~/.desktop.theme`.
 
-Run `desktop` to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
+
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -312,7 +314,7 @@ User frames keep the original PC and include the image-relative address (`rva`) 
 
 Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
 
-Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
+Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
 Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
@@ -435,7 +437,7 @@ python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_userland.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 

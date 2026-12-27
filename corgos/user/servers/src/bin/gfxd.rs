@@ -51,7 +51,7 @@ use corgos_gfx::intel_gen9::{
     GEN9_BAR0_SIZE, PIPE_CONF_BASE, PLANE_BUF_CFG_1_BASE, PLANE_CTL_1_BASE, PLANE_SURF_1_BASE,
 };
 use corgos_gfx::wayland::{
-    Compositor, WlDisplayInfo, MAX_CLIPBOARD_BYTES, WL_CAPTURE_COMPOSITOR,
+    display_request_allowed, Compositor, WlDisplayInfo, MAX_CLIPBOARD_BYTES, WL_CAPTURE_COMPOSITOR,
     WL_CAPTURE_VRAM_LOGICAL, WL_CAPTURE_VRAM_RAW, WL_DISP_AUTO, WL_DISP_EXTERNAL,
     WL_DISP_INTERNAL, WL_DISP_SET_SCALE, WL_DISP_STATUS_TEXT, WL_DISP_TOGGLE,
     WL_HW_FLAG_EXTERNAL_ACTIVE,
@@ -751,7 +751,7 @@ struct ServerState {
     vram_pixels_written: u64,
     surfaces: BTreeMap<u32, MappedSurface>,
     client_wake_notif: Option<CapId>,
-    client_pid: u32,
+    client_badge: u64,
     display_acquired: bool,
     scratch_va: u64,
     capture_va: u64,
@@ -1515,7 +1515,7 @@ impl ServerState {
     }
 
     fn end_client(&mut self) -> usize {
-        self.client_pid = 0;
+        self.client_badge = 0;
         self.comp.seat_events.clear();
         self.comp.clipboard.clear();
         if let Some(wn) = self.client_wake_notif.take() {
@@ -1533,13 +1533,12 @@ impl ServerState {
         // Zero is reserved for the unbadged service endpoints. A queued
         // client request cannot reclaim the seat after posixd releases it.
         match msg.tag {
-            _ if msg.badge != 0 && (msg.badge != u64::from(self.client_pid)
-                || matches!(msg.tag, WL_OP_CLIENT_ENTER | WL_OP_CLIENT_EXIT)) => {
+            _ if !display_request_allowed(self.client_badge, msg.badge, msg.tag) => {
                 reply.words[0] = (-EPERM as i64) as u64;
             }
             WL_OP_CLIENT_ENTER => {
                 self.end_client();
-                self.client_pid = msg.words[0] as u32;
+                self.client_badge = msg.words[0];
             }
             WL_OP_GET_DISPLAY_INFO => {
                 let mut hw_flags = 0u32;
@@ -1868,7 +1867,7 @@ impl ServerState {
                 reply.words[1] = n as u64;
             }
             WL_OP_CLIENT_EXIT => {
-                if msg.words[0] == 0 || msg.words[0] == u64::from(self.client_pid) {
+                if msg.words[0] == 0 || msg.words[0] == u64::from(self.client_badge as u32) {
                     reply.words[0] = self.end_client() as u64;
                 }
             }
@@ -2031,7 +2030,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         vram_pixels_written: 0,
         surfaces: BTreeMap::new(),
         client_wake_notif: None,
-        client_pid: 0,
+        client_badge: 0,
         display_acquired: false,
         scratch_va: heap::reserve_va_range(4096),
         capture_va: heap::reserve_va_range(CAPTURE_CHUNK_PAGES * 4096),
