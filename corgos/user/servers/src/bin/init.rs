@@ -1034,8 +1034,9 @@ fn init_acpi_and_ec() -> acpi::AcpiBatteryDiscovery {
     let mut kbcd_off: Option<u8> = None;
     let mut ecwr_off: Option<u8> = None;
 
-    if let Some(ecdt_raw) = read_acpi_table_by_sig(&tables, b"ECDT") {
-        if let Some(ecdt) = parse_ecdt_table(&ecdt_raw) {
+    let ecdt = read_acpi_table_by_sig(&tables, b"ECDT");
+    if let Some(ecdt_raw) = ecdt.as_deref() {
+        if let Some(ecdt) = parse_ecdt_table(ecdt_raw) {
             if ecdt.ec_data_space == 1
                 && ecdt.ec_control_space == 1
                 && ecdt.ec_data_addr <= u16::MAX as u64
@@ -1047,6 +1048,11 @@ fn init_acpi_and_ec() -> acpi::AcpiBatteryDiscovery {
     }
     let mut bat_discovery = acpi::AcpiBatteryDiscovery::default();
     if let Some(dsdt_raw) = read_acpi_table_by_sig(&tables, b"DSDT") {
+        // N23 needs neither EC event draining nor GPD keyboard setup.
+        if let Some(bat) = ecdt.as_deref().and_then(|e| acpi::thinkpad::discover(&dsdt_raw, e)) {
+            uprintln!("[init] ThinkPad N23 BAT0 telemetry supported");
+            return bat;
+        }
         if let Some(ec) = discover_dsdt_ec(&dsdt_raw) {
             if ec_ports.is_none() {
                 ec_ports = Some((ec.data_port, ec.cmd_port));

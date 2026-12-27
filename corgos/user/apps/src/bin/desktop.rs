@@ -512,6 +512,8 @@ impl TelemetryTracker {
                 volt_mv / 1000,
                 (volt_mv % 1000) / 10
             )
+        } else if bat_present && volt_mv > 0 {
+            format!("{}.{:02}V", volt_mv / 1000, (volt_mv % 1000) / 10)
         } else {
             String::new()
         };

@@ -657,22 +657,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         "battery" | "bat" => {
             match posix::read_file_to_string("/proc/battery") {
-                Ok(text) => {
-                    let mut present = false;
+                Ok(text) if text.trim() == "present: 0" => pprintln!("No ACPI battery present"),
+                Ok(text) if !text.trim().is_empty() => {
                     for line in text.lines() {
-                        if line.trim() == "present: 1" {
-                            present = true;
-                        }
-                    }
-                    if !present {
-                        pprintln!("No ACPI battery present");
-                    } else {
-                        for line in text.lines() {
-                            pprintln!("{line}");
-                        }
+                        pprintln!("{line}");
                     }
                 }
-                Err(_) => pprintln!("No ACPI battery present"),
+                _ => pprintln!("Unable to read /proc/battery"),
             }
         }
         "dump" => {

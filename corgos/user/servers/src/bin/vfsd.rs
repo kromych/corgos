@@ -984,7 +984,13 @@ impl VfsState {
             }
         }
         // Cache negative results too. A failed controller must not stall each read and EOF.
-        let sample = self.query_battery_proc().unwrap_or_else(|| String::from("present: 0\n"));
+        let sample = self.query_battery_proc().unwrap_or_else(|| {
+            if self.battery.kind == corgos_abi::acpi::BATTERY_KIND_NONE {
+                String::from("present: 0\nreason: no supported battery interface\n")
+            } else {
+                String::from("present: 0\nreason: EC sample unavailable\n")
+            }
+        });
         self.battery_cache = Some((sys::clock_ns(), sample.clone()));
         sample
     }
@@ -997,7 +1003,10 @@ impl VfsState {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            use corgos_abi::acpi::{BATTERY_KIND_DELL_ECDV, BATTERY_KIND_GPD_ECF2, BATTERY_KIND_NONE};
+            use corgos_abi::acpi::{
+                thinkpad, BATTERY_KIND_DELL_ECDV, BATTERY_KIND_GPD_ECF2,
+                BATTERY_KIND_NONE, BATTERY_KIND_THINKPAD_N23,
+            };
 
             let b = self.battery;
             if b.kind == BATTERY_KIND_NONE || b.data_port == 0 || b.cmd_port == 0 {
@@ -1008,13 +1017,32 @@ impl VfsState {
             if sts0 == 0xFF {
                 return None;
             }
+            if b.kind == BATTERY_KIND_THINKPAD_N23 {
+                // Leave an outstanding response for its owner.
+                if sts0 & 3 != 0 {
+                    return Some(String::from("present: 0\nreason: EC busy\n"));
+                }
+                // Match BAT0._BST: select the live telemetry bank, never
+                // change charging parameters or enable SCI handling.
+                let sample = thinkpad::sample(
+                    |addr| Self::ec_read_u8(addr, deadline),
+                    || Self::ec_write_u8(thinkpad::HIID, 0, deadline),
+                );
+                return Some(match sample {
+                    Ok(Some(s)) => format!(
+                        "present: 1\nac_online: {}\nstate: {}\npercent: {}\nvoltage_mv: {}\nsource: thinkpad-n23\n",
+                        u8::from(s.ac), s.state, s.percent, s.voltage_mv
+                    ),
+                    Ok(None) => String::from("present: 0\n"),
+                    Err(why) => format!("present: 0\nreason: {why}\nsource: thinkpad-n23\n"),
+                });
+            }
             for _ in 0..8 {
                 if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) == 0 {
                     break;
                 }
                 let _ = sys::ioport_in(SLOT_EC_DATA_IO, 0, 1);
             }
-
             let (ac_online, bst_flags, rem, full, volt, direct_pct, src_label) =
                 match b.kind {
                     BATTERY_KIND_GPD_ECF2 => {
