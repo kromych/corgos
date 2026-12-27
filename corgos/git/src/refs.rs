@@ -12,7 +12,7 @@ pub enum Head {
     Detached(Oid),
 }
 
-fn valid(name: &str) -> Result<()> {
+pub(crate) fn valid(name: &str) -> Result<()> {
     if name.len() > 1024
         || name.starts_with('-')
         || name.ends_with('.')

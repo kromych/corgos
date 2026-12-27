@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod advertise;
 mod cli;
 mod object;
 mod refs;

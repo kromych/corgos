@@ -387,6 +387,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
     ("1", "corgit", "work with local Git repositories", "corgit [-C DIR] COMMAND [ARGS]",
      "Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. Repository updates use exclusive lock files. A stale lock is never stolen. The CorgOS directory interface limits component names to 62 bytes, including the .lock suffix.",
      [("init [--bare] [DIR]", "Create a new repository"),
+      ("ls-remote https://HOST/REPO.git", "List public SHA-1 refs over HTTPS using the system trust store"),
       ("hash-object [-w] FILE", "Print the Git blob ID and optionally write the object"),
       ("cat-file -p|-s|-t REV", "Show the object, its size in bytes or its type"),
       ("rev-parse REV", "Resolve a full object ID or reference"),

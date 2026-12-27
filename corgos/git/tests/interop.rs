@@ -78,6 +78,47 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn smart_http_discovery_matches_native_git_and_rejects_incomplete_replies() {
+    use corgos_git::advertise::{advertised_refs, discovery_url, MAX_ADVERTISEMENT};
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    let advertisement = || {
+        let mut wire = b"001e# service=git-upload-pack\n0000".to_vec();
+        wire.extend(repo.git(&["upload-pack", "--stateless-rpc", "--advertise-refs", "."]));
+        wire
+    };
+    assert!(advertised_refs(&advertisement()).unwrap().is_empty());
+    repo.commit();
+    repo.git(&["tag", "-a", "release", "-m", "fixture"]);
+    let mut wire = advertisement();
+    let mut output = String::new();
+    for (name, oid) in advertised_refs(&wire).unwrap() {
+        output.push_str(&format!("{oid}\t{name}\n"));
+    }
+    assert_eq!(output.as_bytes(), repo.git(&["ls-remote", "."]));
+    for end in 0..wire.len() {
+        assert!(advertised_refs(&wire[..end]).is_err(), "prefix {end}");
+    }
+    wire.extend(b"0000");
+    assert!(advertised_refs(&wire).is_err());
+    assert!(advertised_refs(&vec![0; MAX_ADVERTISEMENT + 1]).is_err());
+    for bad in [
+        "http://host/repo",
+        "https://name@host/repo",
+        "https://host/repo?x",
+        "https://host/foo\r\nbar",
+        "https://host",
+        "https://host/../repo",
+    ] {
+        assert!(discovery_url(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        discovery_url("https://host:443/repo.git/").unwrap(),
+        "https://host:443/repo.git/info/refs?service=git-upload-pack"
+    );
+}
+
+#[test]
 fn loose_objects_and_new_refs_are_readable_in_both_directions() {
     let repo = Scratch::new();
     repo.corgit(&["init"]);

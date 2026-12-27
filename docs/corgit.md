@@ -17,6 +17,10 @@ corgit -C work show-ref
 
 The ID above is Git's blob ID for `hello` followed by a newline. An unannotated tag can name this blob directly. A branch needs a commit. Writing a blob leaves the index and the current branch unchanged.
 
+## Read public refs over HTTPS
+
+On CorgOS, run `corgit ls-remote https://github.com/kromych/corgos.git` to list the advertised Git object IDs and names. The client uses the system trust store, checks the clock and accepts same-origin HTTPS redirects. It accepts Git v0 SHA-1 advertisements up to 2 MiB and validates the complete response before printing any names. This command does not transfer objects. It accepts no credentials in the URL.
+
 ## Build and test on the host
 
 ```sh

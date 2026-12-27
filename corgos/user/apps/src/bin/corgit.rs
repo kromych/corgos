@@ -4,6 +4,9 @@
 
 extern crate alloc;
 
+#[path = "corgit/remote.rs"]
+mod remote;
+
 use alloc::{string::String, vec, vec::Vec};
 use corgos_abi::posix::{
     PosixDirent, BLK_PROC_MAX_BYTES, EEXIST, ENAMETOOLONG, ENOENT, EOPNOTSUPP, EXDEV, O_CREAT,
@@ -175,7 +178,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let fs = Local {
         cwd_len: posix::getcwd().len(),
     };
-    if let Err(e) = corgos_git::run(&fs, &argv, &mut |data| write(1, data)) {
+    let result = match argv.as_slice() {
+        ["ls-remote", url] => remote::list(url),
+        ["-h" | "--help"] => write(1, corgos_git::USAGE.as_bytes())
+            .and_then(|_| write(1, b"       corgit ls-remote https://HOST/REPO.git\n")),
+        _ => corgos_git::run(&fs, &argv, &mut |data| write(1, data)),
+    };
+    if let Err(e) = result {
         pprintln!("corgit: {e}");
         posix::exit(1);
     }
