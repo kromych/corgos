@@ -52,3 +52,26 @@ pub(crate) fn print(data: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Re
         out(format!("{:0>6} {kind} {}\t{}\n", entry.mode, entry.id, entry.name).as_bytes())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuse_metadata_paths_and_truncated_tree_ids_before_visiting() {
+        for name in [".", "..", ".git", ".GIT", "a/b", "x\\y", "line\n"] {
+            let mut raw = format!("100644 {name}\0").into_bytes();
+            raw.extend_from_slice(&[1; 20]);
+            assert_eq!(
+                entries(&raw, |_| panic!()),
+                Err(Error::Invalid("tree name"))
+            );
+        }
+        let mut short = b"40000 x\0".to_vec();
+        short.extend_from_slice(&[0; 19]);
+        assert_eq!(
+            entries(&short, |_| panic!()),
+            Err(Error::Invalid("tree ID"))
+        );
+    }
+}

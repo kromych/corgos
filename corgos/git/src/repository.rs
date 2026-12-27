@@ -4,6 +4,7 @@ use alloc::{format, string::String, vec::Vec};
 pub struct Repository<'a, F> {
     pub(crate) fs: &'a F,
     pub(crate) dir: String,
+    pub(crate) packs: core::cell::OnceCell<super::pack::Packs>,
 }
 
 impl<'a, F: Fs> Repository<'a, F> {
@@ -14,6 +15,12 @@ impl<'a, F: Fs> Repository<'a, F> {
             Some(Entry::Directory) if !bare || fs.list(path)?.is_empty() => {}
             Some(_) => return Err(Error::Exists),
         }
+        let repo = Self::prepare(fs, path, bare)?;
+        repo.publish("HEAD", b"ref: refs/heads/main\n")?;
+        Ok(repo)
+    }
+
+    pub(crate) fn prepare(fs: &'a F, path: &str, bare: bool) -> Result<Self> {
         let dir = if bare {
             path.into()
         } else {
@@ -21,13 +28,16 @@ impl<'a, F: Fs> Repository<'a, F> {
             fs.mkdir(&dir)?;
             dir
         };
-        let repo = Self { fs, dir };
+        let repo = Self {
+            fs,
+            dir,
+            packs: core::cell::OnceCell::new(),
+        };
         for sub in ["objects", "objects/pack", "refs", "refs/heads", "refs/tags"] {
             fs.mkdir(&join(&repo.dir, sub))?;
         }
         let config = format!("[core]\n\trepositoryformatversion = 0\n\tbare = {bare}\n");
         repo.publish("config", config.as_bytes())?;
-        repo.publish("HEAD", b"ref: refs/heads/main\n")?;
         Ok(repo)
     }
 
@@ -40,7 +50,11 @@ impl<'a, F: Fs> Repository<'a, F> {
             Some(Entry::Directory) => git,
             _ => return Err(Error::Unsupported("gitfile or linked worktree")),
         };
-        let repo = Self { fs, dir };
+        let repo = Self {
+            fs,
+            dir,
+            packs: core::cell::OnceCell::new(),
+        };
         for sub in ["refs", "objects"] {
             require(fs, &join(&repo.dir, sub), Entry::Directory)?;
         }
@@ -102,14 +116,24 @@ impl<'a, F: Fs> Repository<'a, F> {
     /// Take the Git lock *before* checking the destination. Never steal
     /// another writer's lock or expose part of a new file.
     pub(crate) fn publish(&self, rel: &str, data: &[u8]) -> Result<()> {
+        self.publish_if(rel, data, |path| {
+            if self.fs.kind(path)?.is_some() {
+                return Err(Error::Exists);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn publish_if(
+        &self,
+        rel: &str,
+        data: &[u8],
+        check: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
         let path = self.path(rel, true)?;
         let lock = format!("{path}.lock");
         self.fs.create(&lock, data, false)?;
-        let result = match self.fs.kind(&path) {
-            Ok(None) => self.fs.rename(&lock, &path),
-            Ok(Some(_)) => Err(Error::Exists),
-            Err(e) => Err(e),
-        };
+        let result = check(&path).and_then(|_| self.fs.rename(&lock, &path));
         if result.is_err() {
             self.fs.remove_file(&lock)?;
         }

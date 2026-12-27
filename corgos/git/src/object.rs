@@ -151,21 +151,43 @@ pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 impl<F: Fs> Repository<'_, F> {
     pub fn object(&self, id: Oid) -> Result<Object> {
-        let input = self.read(&id.path(), MAX_LOOSE)?;
-        Object::decode(id, &input)
+        if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
+            return Object::decode(id, &input);
+        }
+        if self.packs.get().is_none() {
+            let packs = super::pack::Packs::load(self)?;
+            self.packs.set(packs).map_err(|_| Error::Io)?;
+        }
+        self.packs.get().ok_or(Error::Io)?.object(id)
     }
 
     pub fn write_object(&self, object: &Object) -> Result<Oid> {
         let raw = object.encode()?;
         let id = Oid(sha1(&raw));
-        let path = id.path();
-        if let Some(input) = self.optional(&path, MAX_LOOSE)? {
-            if inflate(&input, MAX_OBJECT + 32)? != raw {
-                return Err(Error::Invalid("existing object"));
-            }
-        } else {
-            self.publish(&path, &compress_to_vec_zlib(&raw, 6))?;
+        match self.object(id) {
+            Ok(existing) if &existing == object => (),
+            Ok(_) => return Err(Error::Invalid("existing object")),
+            Err(Error::NotFound) => self.publish(&id.path(), &compress_to_vec_zlib(&raw, 6))?,
+            Err(e) => return Err(e),
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_hash_cannot_hide_a_bad_header_or_oversize_stream() {
+        for raw in [&b"blob 01\0a"[..], b"blob 2\0a", b"bogus 1\0a", b"blob 0"] {
+            assert!(Object::decode(Oid(sha1(raw)), &compress_to_vec_zlib(raw, 1)).is_err());
+        }
+        let input = compress_to_vec_zlib(&vec![0; 64 * 1024], 1);
+        assert_eq!(inflate(&input, 1024), Err(Error::TooLarge));
+        assert_eq!(inflate(&input, 64 * 1024).unwrap().len(), 64 * 1024);
+        assert!("+000000000000000000000000000000000000000"
+            .parse::<Oid>()
+            .is_err());
     }
 }

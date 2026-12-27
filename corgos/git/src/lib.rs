@@ -9,8 +9,10 @@ extern crate alloc;
 pub mod advertise;
 mod cli;
 mod object;
+mod pack;
 mod refs;
 mod repository;
+mod transfer;
 mod tree;
 
 use alloc::{format, string::String, vec::Vec};

@@ -17,6 +17,18 @@ corgit -C work show-ref
 
 The ID above is Git's blob ID for `hello` followed by a newline. An unannotated tag can name this blob directly. A branch needs a commit. Writing a blob leaves the index and the current branch unchanged.
 
+## Local remotes
+
+```sh
+corgit clone /home/corgi/source.git checkout
+corgit -C checkout branch review main
+corgit init --bare sink.git
+corgit -C checkout push ../sink.git review
+corgit -C sink.git show-ref
+```
+
+Use an existing repository with a `main` branch for the source. Clone reads loose objects and indexed packs, copies local branches and tags, checks out the current commit and creates a Git index. Use `clone --bare` to skip checkout. Push accepts an explicit bare repository and updates the same branch name only if it can fast-forward. See the [storage limits](../corgos/git/Readme.md) for pack, delta and checkout bounds.
+
 ## Read public refs over HTTPS
 
 On CorgOS, run `corgit ls-remote https://github.com/kromych/corgos.git` to list the advertised Git object IDs and names. The client uses the system trust store, checks the clock and accepts same-origin HTTPS redirects. It accepts Git v0 SHA-1 advertisements up to 2 MiB and validates the complete response before printing any names. This command does not transfer objects. It accepts no credentials in the URL.
@@ -28,7 +40,7 @@ cargo build --frozen --release -p corgos_git --bin corgit
 cargo test --frozen --release -p corgos_git
 ```
 
-The interoperability tests use Git in disposable local repositories. The shared library uses Rust `alloc` and a filesystem adapter. The host binary uses the standard library and the CorgOS binary uses `libposix`. Use the host binary for format work and test the CorgOS binary in both QEMU guests with `tools/test_console.py`.
+The interoperability tests use Git in disposable local repositories. The shared library uses Rust `alloc` and a filesystem adapter. The host binary uses the standard library and the CorgOS binary uses `libposix`. Use the host binary for format work and test the CorgOS binary in both QEMU guests with `tools/test_console.py`. Run `python3 tools/test_corgit.py -a x86_64` or `python3 tools/test_corgit.py -a aarch64` to check HTTPS discovery and a complete local clone and push in QEMU.
 
 ## Storage and limits
 
