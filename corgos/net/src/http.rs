@@ -4,10 +4,9 @@
 //! on the host under `cargo test` (`std::net::TcpStream`) and inside CorgOS (`/bin/pkgget`)
 //! over `libposix` BSD sockets.
 //!
-//! Limitations: supports `GET` requests with redirect following (up to `MAX_REDIRECTS`),
-//! `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies; does not pool
-//! keep-alive connections across requests. Streaming `POST` is intended for stress uploads
-//! with small acknowledgement bodies.
+//! Follows redirects for `GET` (up to `MAX_REDIRECTS`). Fixed-length streaming
+//! `POST` requests are never replayed. Responses may use `Content-Length`,
+//! `Transfer-Encoding: chunked` or close delimiting. No connection pooling.
 
 use crate::pki::{TlsVerifyMode, TrustStore};
 use crate::tls::{
@@ -675,6 +674,44 @@ where
     H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
     F: FnMut(&[u8]) -> Result<(), HttpError>,
 {
+    let mut data = body;
+    https_post_stream_with_reader(
+        connector, url, unix_secs, trust_store, extra_headers, data.len() as u64,
+        |buf| {
+            let n = buf.len().min(data.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            data = &data[n..];
+            Ok(n)
+        },
+        on_headers, on_chunk,
+    )
+}
+
+struct PostBody<'a> {
+    len: u64,
+    read: &'a mut dyn FnMut(&mut [u8]) -> Result<usize, HttpError>,
+}
+
+/// A verified HTTPS POST with a fixed-length, single-use request reader.
+/// Reject a short source and never redirect or replay the request.
+#[allow(clippy::too_many_arguments)]
+pub fn https_post_stream_with_reader<C, R, H, F>(
+    connector: &mut C,
+    url: &str,
+    unix_secs: u64,
+    trust_store: &TrustStore,
+    extra_headers: &[(&str, &str)],
+    length: u64,
+    mut read: R,
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    R: FnMut(&mut [u8]) -> Result<usize, HttpError>,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
     if !parse_url(url)?.https || extra_headers.iter().any(|(name, _)| {
         ["Content-Length", "Transfer-Encoding", "Connection", "Host"].iter().any(|key| name.eq_ignore_ascii_case(key))
     }) {
@@ -682,7 +719,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        extra_headers, Some(body), on_headers, on_chunk,
+        extra_headers, Some(PostBody { len: length, read: &mut read }), on_headers, on_chunk,
     )
 }
 
@@ -695,7 +732,7 @@ fn request_stream<C, H, F>(
     verify_mode: TlsVerifyMode,
     resume_offset: u64,
     extra_headers: &[(&str, &str)],
-    body: Option<&[u8]>,
+    mut body: Option<PostBody<'_>>,
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -743,8 +780,8 @@ where
         if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept")) {
             req.push_str("Accept: */*\r\n");
         }
-        if let Some(data) = body {
-            req.push_str(&format!("Content-Length: {}\r\n", data.len()));
+        if let Some(data) = &body {
+            req.push_str(&format!("Content-Length: {}\r\n", data.len));
         }
         if resume_offset > 0 {
             req.push_str(&format!("Range: bytes={resume_offset}-\r\n"));
@@ -766,15 +803,13 @@ where
         bytes.fill(0);
         core::hint::black_box(&bytes);
         result?;
-        if let Some(data) = body {
-            for chunk in data.chunks(64 * 1024) {
-                stream.write_all(chunk)?;
-            }
+        let mut tmp = vec![0u8; 65536];
+        if let Some(data) = &mut body {
+            write_body(&mut stream, data.len, &mut tmp, &mut data.read)?;
         }
 
         // Read until end of HTTP response headers (`\r\n\r\n`).
         let mut hdr_buf = Vec::with_capacity(4096);
-        let mut tmp = vec![0u8; 65536];
         let hdr_end = loop {
             if let Some(pos) = find_header_end(&hdr_buf) {
                 break pos;
@@ -877,6 +912,24 @@ where
     Err(HttpError::TooManyRedirects)
 }
 
+fn write_body(
+    stream: &mut impl HttpStream,
+    mut remaining: u64,
+    buf: &mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, HttpError>,
+) -> Result<(), HttpError> {
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = read(&mut buf[..want])?;
+        if n == 0 || n > want {
+            return Err(HttpError::IoError);
+        }
+        stream.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 /// Perform an HTTP/1.1 or verified HTTPS (TLS 1.3) streaming `POST` upload, sourcing
 /// body chunks from `read_body` (total `content_length` bytes) and returning the status
 /// and response body bytes (up to 64 KiB, content-length or close delimited).
@@ -886,7 +939,7 @@ pub fn http_post_stream_with_store<C, R>(
     unix_secs: u64,
     trust_store: Option<&TrustStore>,
     content_length: u64,
-    mut read_body: R,
+    read_body: R,
 ) -> Result<(u16, Vec<u8>), HttpError>
 where
     C: HttpConnector,
@@ -918,16 +971,7 @@ where
     stream.write_all(req.as_bytes())?;
 
     let mut buf = vec![0u8; 65536];
-    let mut sent = 0u64;
-    while sent < content_length {
-        let want = ((content_length - sent) as usize).min(buf.len());
-        let n = read_body(&mut buf[..want])?;
-        if n == 0 || n > want {
-            return Err(HttpError::IoError);
-        }
-        stream.write_all(&buf[..n])?;
-        sent += n as u64;
-    }
+    write_body(&mut stream, content_length, &mut buf, read_body)?;
 
     let mut hdr_buf = Vec::with_capacity(4096);
     let hdr_end = loop {

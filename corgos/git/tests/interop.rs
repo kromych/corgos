@@ -7,6 +7,17 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "interop/color.rs"]
+mod color;
+#[path = "interop/conflict.rs"]
+mod conflict;
+#[path = "interop/history_view.rs"]
+mod history_view;
+#[path = "interop/recovery.rs"]
+mod recovery;
+#[path = "interop/staging.rs"]
+mod staging;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -150,6 +161,58 @@ fn loose_objects_and_new_refs_are_readable_in_both_directions() {
     repo.git(&["fsck", "--strict"]);
     repo.git(&["checkout", "--detach", "HEAD"]);
     repo.same(&["rev-parse", "HEAD"]);
+}
+
+#[test]
+fn verbose_remote_listing_matches_git() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.same(&["remote", "-v"]);
+    repo.corgit(&["remote", "add", "upstream", "../shared repo"]);
+    repo.git(&["remote", "add", "origin", "https://example.test/repo.git"]);
+    repo.git(&[
+        "config",
+        "remote.origin.pushurl",
+        "git@example.test:repo.git",
+    ]);
+    repo.same(&["remote"]);
+    repo.same(&["remote", "-v"]);
+    repo.git(&["config", "--add", "remote.origin.pushurl", "../mirror"]);
+    repo.git(&["config", "--add", "remote.upstream.url", "../extra"]);
+    repo.same(&["remote", "--verbose"]);
+}
+
+#[test]
+fn tracking_branch_listing_matches_git() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.same(&["branch", "-a"]);
+    repo.commit();
+    repo.git(&["branch", "work/local"]);
+    repo.git(&["tag", "release"]);
+    for name in ["upstream/topic/nested", "origin/main"] {
+        repo.git(&["update-ref", &format!("refs/remotes/{name}"), "HEAD"]);
+    }
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    repo.same(&["branch", "-a"]);
+    repo.same(&["branch", "-r"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.git(&["commit", "--allow-empty", "-m", "advance"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&["update-ref", "refs/remotes/origin/new", "HEAD"]);
+    repo.same(&["branch"]);
+    repo.same(&["branch", "--all"]);
+    repo.same(&["branch", "--remotes"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/missing",
+    ]);
+    repo.same(&["branch", "-a"]);
 }
 
 #[test]
@@ -320,10 +383,29 @@ fn clone_checks_out_packed_history_and_supplies_git_index_v2() {
     repo.reject(&["clone", ".", "copy"]);
     repo.corgit(&["clone", "--bare", ".", "bare"]);
     for to in ["bare", "copy"] {
-        assert_eq!(repo.git(&["-C", to, "show-ref"]), repo.git(&["show-ref"]));
+        assert_eq!(
+            repo.git(&["-C", to, "show-ref", "--heads", "--tags"]),
+            repo.git(&["show-ref"])
+        );
         repo.git(&["-C", to, "fsck", "--strict"]);
         repo.same(&["-C", to, "rev-parse", "HEAD"]);
     }
+    for branch in ["trunk", "topic/one"] {
+        assert_eq!(
+            repo.git(&[
+                "-C",
+                "copy",
+                "rev-parse",
+                &format!("refs/remotes/origin/{branch}")
+            ]),
+            repo.git(&["rev-parse", &format!("refs/heads/{branch}")])
+        );
+    }
+    assert_eq!(
+        repo.git(&["-C", "copy", "rev-parse", "@{upstream}"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+    assert!(repo.git(&["-C", "bare", "remote"]).is_empty());
     assert!(!repo.0.join("copy/.git/hooks/post-checkout").exists());
     assert_eq!(
         repo.git(&["-C", "copy", "ls-files", "--stage"]),
@@ -365,7 +447,7 @@ fn empty_clone_existing_destination_and_missing_reachable_object() {
 
 #[test]
 #[cfg(unix)]
-fn bare_clone_preserves_links_but_checkout_refuses_them() {
+fn bare_clone_preserves_links_but_checkout_refuses_escaping_targets() {
     let repo = Scratch::new();
     repo.git(&["init", "-b", "main"]);
     std::os::unix::fs::symlink("../../outside", repo.0.join("link")).unwrap();
@@ -376,6 +458,70 @@ fn bare_clone_preserves_links_but_checkout_refuses_them() {
     assert!(!repo.0.join("copy/.git/HEAD").exists());
     repo.corgit(&["clone", "--bare", ".", "bare"]);
     repo.git(&["-C", "bare", "fsck", "--strict"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn checkout_preserves_relative_file_and_directory_links_and_protects_local_edits() {
+    use std::os::unix::fs::symlink;
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    fs::create_dir_all(repo.0.join("scripts/dtc/include-prefixes")).unwrap();
+    fs::create_dir_all(repo.0.join("include/dt-bindings")).unwrap();
+    fs::write(repo.0.join("include/dt-bindings/input.h"), "codes").unwrap();
+    fs::write(repo.0.join("scripts/table"), "regular").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "regular files"]);
+    repo.git(&["tag", "-a", "v1", "-m", "before links"]);
+    fs::remove_file(repo.0.join("scripts/table")).unwrap();
+    let dir = "scripts/dtc/include-prefixes/dt-bindings";
+    let file = "scripts/table";
+    let target = ".././include/dt-bindings/input.h";
+    symlink("../../../include/dt-bindings", repo.0.join(dir)).unwrap();
+    symlink(target, repo.0.join(file)).unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "link files and directories"]);
+    repo.corgit(&["clone", ".", "copy"]);
+    let copy = repo.0.join("copy");
+    let link = copy.join(file);
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(target));
+    assert_eq!(fs::read(copy.join(dir).join("input.h")).unwrap(), b"codes");
+    assert!(repo
+        .git(&["-C", "copy", "status", "--porcelain"])
+        .is_empty());
+    for as_file in [false, true] {
+        fs::remove_file(&link).unwrap();
+        if as_file {
+            // Even a matching blob hash must not hide a different file type.
+            fs::write(&link, target).unwrap();
+        } else {
+            symlink("../elsewhere", &link).unwrap();
+        }
+        repo.reject(&["-C", "copy", "checkout", "v1"]);
+        assert!(copy.join(dir).is_symlink());
+        assert_eq!(
+            repo.git(&["-C", "copy", "branch", "--show-current"]),
+            b"main\n"
+        );
+    }
+    fs::remove_file(&link).unwrap();
+    symlink(target, &link).unwrap();
+    repo.corgit(&["-C", "copy", "checkout", "v1"]);
+    assert_eq!(fs::read(&link).unwrap(), b"regular");
+    assert!(!copy.join(dir).is_symlink());
+
+    // An unchanged tracked directory was replaced locally by a symlink.
+    fs::rename(copy.join("include"), copy.join("saved")).unwrap();
+    symlink("../include", copy.join("include")).unwrap();
+    repo.reject(&["-C", "copy", "switch", "main"]);
+    assert_eq!(fs::read(&link).unwrap(), b"regular");
+    fs::remove_file(copy.join("include")).unwrap();
+    fs::rename(copy.join("saved"), copy.join("include")).unwrap();
+    repo.corgit(&["-C", "copy", "switch", "main"]);
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(target));
+    assert!(repo
+        .git(&["-C", "copy", "status", "--porcelain"])
+        .is_empty());
 }
 
 #[test]
@@ -422,9 +568,9 @@ mod faults {
 
     /// An independent writer changes the ref after the initial read, just
     /// before we acquire its lock. Or the filesystem refuses publication.
-    struct Inject {
-        target: String,
-        replace: Option<Vec<u8>>,
+    pub(super) struct Inject {
+        pub(super) target: String,
+        pub(super) replace: Option<Vec<u8>>,
     }
 
     impl Fs for Inject {
@@ -446,13 +592,19 @@ mod faults {
         fn mkdir(&self, path: &str) -> Result<()> {
             Host.mkdir(path)
         }
+        fn symlink(&self, target: &str, path: &str) -> Result<()> {
+            Host.symlink(target, path)
+        }
+        fn read_link(&self, path: &str) -> Result<String> {
+            Host.read_link(path)
+        }
         fn checkout_files<T>(
             &self,
             anchor: &str,
             populate: impl FnOnce(&mut corgos_git::CheckoutWriter<'_>) -> Result<T>,
         ) -> Result<T> {
             let value = Host.checkout_files(anchor, populate)?;
-            if anchor == format!("{}/config", self.target) {
+            if anchor == format!("{}/config", self.target) || anchor == self.target {
                 return Err(Error::Io);
             }
             Ok(value)
@@ -473,6 +625,39 @@ mod faults {
         }
         fn remove_file(&self, path: &str) -> Result<()> {
             Host.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn failed_staging_index_publication_rolls_back_renames_and_deletes() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let root = repo.0.to_str().unwrap();
+        let index = repo.0.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let inject = Inject {
+            target: index.to_str().unwrap().into(),
+            replace: None,
+        };
+        for args in [
+            &["-C", root, "mv", "hello.txt", "moved"][..],
+            &["-C", root, "rm", "hello.txt"],
+        ] {
+            assert_eq!(
+                corgos_git::run(&inject, args, &mut |_| Ok(())),
+                Err(Error::Unsupported("atomic rename"))
+            );
+            assert_eq!(fs::read(&index).unwrap(), before);
+            assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"hello\n");
+            for name in [
+                ".git/index.lock",
+                "moved",
+                ".corgit-old-hello.txt",
+                ".corgit-new-moved",
+            ] {
+                assert!(!repo.0.join(name).exists(), "{name}");
+            }
         }
     }
 
@@ -534,6 +719,52 @@ mod faults {
         repo.corgit(&["checkout", "main"]);
         assert_eq!(fs::read(&path).unwrap(), contents);
         assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_switch_flush_or_head_rename_restores_symlinks_and_files() {
+        use std::os::unix::fs::symlink;
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let link = repo.0.join("link");
+        symlink("hello.txt", &link).unwrap();
+        repo.git(&["add", "link"]);
+        repo.git(&["commit", "-m", "link"]);
+        repo.git(&["branch", "linked"]);
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "ordinary").unwrap();
+        fs::write(repo.0.join("hello.txt"), "changed").unwrap();
+        repo.git(&["commit", "-am", "replacement"]);
+        repo.corgit(&["switch", "linked"]);
+        let root = repo.0.to_str().unwrap();
+        let index = fs::read(repo.0.join(".git/index")).unwrap();
+        for (target, error) in [
+            ("index.lock", Error::Io),
+            ("HEAD", Error::Unsupported("atomic rename")),
+        ] {
+            let fs = Inject {
+                target: format!("{root}/.git/{target}"),
+                replace: None,
+            };
+            assert_eq!(
+                Repository::open(&fs, root)
+                    .unwrap()
+                    .switch(root, Some("main"), false, None),
+                Err(error)
+            );
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                std::path::Path::new("hello.txt")
+            );
+            assert_eq!(fs::read(&link).unwrap(), b"hello\n");
+            assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), index);
+            assert_eq!(repo.git(&["branch", "--show-current"]), b"linked\n");
+            assert!(repo
+                .git(&["--no-optional-locks", "status", "--porcelain"])
+                .is_empty());
+        }
     }
 
     #[test]
@@ -828,7 +1059,7 @@ fn named_commits_make_a_pushable_history_without_sweeping_the_worktree() {
 }
 
 #[test]
-fn commit_refuses_staged_entries_unsupported_states_or_bad_arguments() {
+fn commit_refuses_unsupported_states_or_bad_arguments() {
     let repo = Scratch::new();
     repo.git(&["init", "-b", "main"]);
     repo.commit();
@@ -838,9 +1069,7 @@ fn commit_refuses_staged_entries_unsupported_states_or_bad_arguments() {
     fs::write(repo.0.join("other"), "other").unwrap();
     let commit = ["commit", "--author", AUTHOR, "-m", "change", "hello.txt"];
     repo.git(&["add", "other"]);
-    let staged = fs::read(&index).unwrap();
-    repo.reject(&commit);
-    assert_eq!(staged, fs::read(&index).unwrap());
+    repo.reject(&["switch", "-c", "with-staged-changes"]);
     repo.git(&["restore", "--staged", "other"]);
     repo.git(&["update-index", "--assume-unchanged", "hello.txt"]);
     repo.reject(&commit);
@@ -1219,3 +1448,6 @@ fn explicit_no_ff_creates_two_parents_and_rebase_refuses_to_flatten_a_merge() {
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), merged);
     repo.git(&["fsck", "--strict"]);
 }
+
+#[path = "interop/packed.rs"]
+mod packed;

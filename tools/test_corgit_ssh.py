@@ -17,6 +17,15 @@ import threading
 import time
 
 
+def fixture_dir(prefix):
+    # On Linux sshd checks every ancestor of AuthorizedKeysFile. A shared
+    # /tmp is writable by other accounts even with the sticky bit set.
+    tmp = Path(tempfile.gettempdir())
+    if sys.platform.startswith("linux") and tmp.stat().st_mode & 0o022:
+        tmp = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=tmp)
+
+
 @contextlib.contextmanager
 def peer(work):
     """Never use installed host identities, login files or a user's repositories."""
@@ -102,7 +111,7 @@ ForceCommand {shlex.quote(str(helper))}
             thread.join()
 
 
-def exercise(proc, url, expected, bulk):
+def exercise(proc, url, expected, bulk, large=False):
     pending = b""
 
     def expect(marker):
@@ -151,6 +160,11 @@ def exercise(proc, url, expected, bulk):
     assert any(head in line for line in lines), lines
     lines = command(f"corgit -C work tag sent HEAD && corgit -C work push {url} sent")
     assert any(head in line for line in lines), lines
+    if large:
+        assert head + b" -> FETCH_HEAD" in command(f"corgit -C before fetch {url} main")
+        assert b"8388608" in command("corgit -C before cat-file -s FETCH_HEAD:" + bulk[-1])
+        assert original in command("corgit -C before rev-parse main")
+        print("Verified SSH fetch above 64 MiB and reopened the received pack")
     # Use a second writer to attempt a rewind. Check the actual advertised
     # tip after each refusal and successful update, including an empty pack
     # when the remote already has the new tip through its tag.
@@ -180,12 +194,14 @@ def main():
     parser.add_argument("-a", "--arch", choices=("x86_64","aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
-    parser.add_argument("--bulk", action="store_true", help="Push 20 MiB of fresh incompressible blobs")
+    sizes = parser.add_mutually_exclusive_group()
+    sizes.add_argument("--bulk", action="store_true", help="Push 20 MiB of fresh incompressible blobs")
+    sizes.add_argument("--large", action="store_true", help="Push and fetch a 72 MiB pack over SSH")
     args = parser.parse_args()
     if not args.skip_build:
         subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
                        cwd=ROOT, check=True)
-    with tempfile.TemporaryDirectory(prefix="corgit-ssh-") as td, peer(Path(td)) as (url, expected, env):
+    with fixture_dir("corgit-ssh-") as td, peer(Path(td)) as (url, expected, env):
         work = Path(td)
         certificates(work)
         cmd = guest(args.arch, args.accel, work)
@@ -195,13 +211,18 @@ def main():
         pins = (work / "pins").read_text().replace("127.0.0.1", "10.0.2.2")
         (files / "good-host").write_text(pins)
         (files / "bad-host").write_text(pins.split()[0] + " " + (work / "client.pub").read_text())
-        bulk = [f"fresh{i}" for i in range(5)] if args.bulk else []
+        count, mib, disk = (5, 4, 128) if args.bulk else (0, 0, 48)
+        if args.large:
+            count, mib, disk = 9, 8, 768
+            (root / "etc/limits.conf").write_text("1000 128 256 512 128 0\n")
+            cmd[cmd.index("-m") + 1] = "3072M"
+        bulk = [f"fresh{i}" for i in range(count)]
         for name in bulk:
-            (files / name).write_bytes(os.urandom(4 * 1024 * 1024))
-        run.mkext2.build_ext2_image(root, work / f"disk-{args.arch}.img", size_mib=128 if bulk else 48)
+            (files / name).write_bytes(os.urandom(mib * 1024 * 1024))
+        run.mkext2.build_ext2_image(root, work / f"disk-{args.arch}.img", size_mib=disk)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
-                head = exercise(proc, url, expected, bulk)
+                head = exercise(proc, url, expected, bulk, args.large)
             finally:
                 proc.terminate()
                 try:
@@ -216,7 +237,7 @@ def main():
         for name in bulk:
             assert git("show", f"main:{name}") == (files / name).read_bytes()
         if bulk:
-            print("Verified all 20 MiB uploaded through SSH channel window updates")
+            print(f"Verified all {count * mib} MiB uploaded through SSH channel window updates")
         print("Verified SSH commit, branch push and tag against native git fsck --strict")
 
 

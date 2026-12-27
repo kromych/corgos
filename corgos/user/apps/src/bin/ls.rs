@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use corgos_abi::perm::format_mode_string;
-use corgos_abi::posix::{PosixStat, S_IFDIR, S_IFMT};
+use corgos_abi::posix::{PosixStat, DIRENTS_LONG_MAX, S_IFDIR, S_IFMT};
 use corgos_elf_posix::auth::{
     find_group_by_gid, find_user_by_uid, parse_group, parse_passwd, GroupEntry, PasswdEntry,
 };
@@ -89,7 +89,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
 
     let mut exit_code = 0;
+    let cwd = posix::getcwd().trim_end_matches('/').len() + 1;
     for path in paths {
+        let prefix = if path.starts_with('/') { 0 } else { cwd };
+        if prefix + path.len() > 4095 {
+            pprintln!("ls: path too long '{path}'");
+            exit_code = 1;
+            continue;
+        }
         if let Ok(st) = posix::lstat(path) {
             if (st.st_mode & S_IFMT) != S_IFDIR {
                 if long_fmt {
@@ -100,28 +107,42 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
         }
-        match posix::getdents(path) {
-            Ok(ents) => {
-                for e in ents {
-                    let name =
-                        core::str::from_utf8(&e.d_name[..e.d_namlen as usize]).unwrap_or("?");
-                    if !show_all && name.starts_with('.') && (long_fmt || (name != "." && name != "..")) {
+        let mut start = 0;
+        loop {
+            let entries = match posix::getdents_checked_from(path, start) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    pprintln!("ls: cannot list '{path}' (err={e})");
+                    exit_code = 1;
+                    break;
+                }
+            };
+            for entry in &entries {
+                let Ok(name) = entry.checked_name() else {
+                    exit_code = 1;
+                    continue;
+                };
+                if !show_all && name.starts_with('.') && (long_fmt || (name != "." && name != "..")) {
+                    continue;
+                }
+                if long_fmt {
+                    let full = join_path(path, name);
+                    if prefix + full.len() > 4095 {
+                        pprintln!("ls: path too long '{full}'");
+                        exit_code = 1;
                         continue;
                     }
-                    if long_fmt {
-                        let full = join_path(path, name);
-                        let st = posix::lstat(&full).unwrap_or_default();
-                        print_long_entry(name, &st, &users, &groups);
-                    } else {
-                        let tag = if e.d_type == 2 { "/" } else { "" };
-                        pprintln!("{name}{tag}");
-                    }
+                    let st = posix::lstat(&full).unwrap_or_default();
+                    print_long_entry(name, &st, &users, &groups);
+                } else {
+                    let tag = if entry.d_type == 2 { "/" } else { "" };
+                    pprintln!("{name}{tag}");
                 }
             }
-            Err(e) => {
-                pprintln!("ls: cannot list '{path}' (err={e})");
-                exit_code = 1;
+            if entries.len() < DIRENTS_LONG_MAX {
+                break;
             }
+            start += entries.len();
         }
     }
     posix::exit(exit_code);

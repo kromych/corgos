@@ -9,10 +9,10 @@ const MAX_LINES: usize = 4096;
 const MAX_CELLS: usize = 1_048_576;
 
 #[derive(PartialEq)]
-struct Edit<'a> {
-    start: usize,
-    end: usize,
-    lines: &'a [&'a [u8]],
+pub(crate) struct Edit<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub lines: &'a [&'a [u8]],
 }
 
 fn lines(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -27,7 +27,11 @@ fn lines(data: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// Trim identical margins before allocating a bounded suffix-LCS table.
-fn edits<'a>(base: &[&[u8]], side: &'a [&'a [u8]], budget: &mut usize) -> Option<Vec<Edit<'a>>> {
+pub(crate) fn edits<'a>(
+    base: &[&[u8]],
+    side: &'a [&'a [u8]],
+    budget: &mut usize,
+) -> Option<Vec<Edit<'a>>> {
     let prefix = base.iter().zip(side).take_while(|(a, b)| a == b).count();
     let mut a = &base[prefix..];
     let mut b = &side[prefix..];
@@ -114,9 +118,111 @@ pub(crate) fn combine(
     Some(out)
 }
 
+/// Render this side of one overlap group, including the unchanged lines
+/// between its edits. Insertions consume no base lines.
+fn section(base: &[&[u8]], mut start: usize, end: usize, edits: &[Edit<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for edit in edits {
+        for line in base[start..edit.start].iter().chain(edit.lines) {
+            out.extend_from_slice(line);
+        }
+        start = edit.end;
+    }
+    for line in &base[start..end] {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+/// Prepare an editable template, never the committed result. Follow the
+/// same adjacency rule as combine(). Keep whole-file markers as a fallback
+/// if either line diff would exceed its ordinary merge budget.
+pub(crate) fn markers(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    let (base, left, right) = (lines(base)?, lines(left)?, lines(right)?);
+    let mut budget = 2 * MAX_CELLS;
+    let left = edits(&base, &left, &mut budget)?;
+    let right = edits(&base, &right, &mut budget)?;
+    let (mut a, mut b, mut cursor) = (0, 0, 0);
+    let mut out = Vec::new();
+    while a < left.len() || b < right.len() {
+        let start = left
+            .get(a)
+            .into_iter()
+            .chain(right.get(b))
+            .map(|e| e.start)
+            .min()?;
+        let (first_a, first_b, mut end) = (a, b, start);
+        // An edit on one side can bridge multiple edits on the other.
+        // Expand until neither side has another adjacent edit.
+        loop {
+            let before = (a, b);
+            while let Some(e) = left.get(a).filter(|e| e.start <= end) {
+                end = end.max(e.end);
+                a += 1;
+            }
+            while let Some(e) = right.get(b).filter(|e| e.start <= end) {
+                end = end.max(e.end);
+                b += 1;
+            }
+            if before == (a, b) {
+                break;
+            }
+        }
+        for line in &base[cursor..start] {
+            out.extend_from_slice(line);
+        }
+        let ours = section(&base, start, end, &left[first_a..a]);
+        let theirs = section(&base, start, end, &right[first_b..b]);
+        if first_a == a {
+            out.extend_from_slice(&theirs);
+        } else if first_b == b || ours == theirs {
+            out.extend_from_slice(&ours);
+        } else {
+            for (header, data) in [
+                ("<<<<<<< ours\n", ours),
+                ("||||||| base\n", base[start..end].concat()),
+                ("=======\n", theirs),
+            ] {
+                out.extend_from_slice(header.as_bytes());
+                out.extend_from_slice(&data);
+                if !data.is_empty() && !data.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+            }
+            out.extend_from_slice(b">>>>>>> theirs\n");
+        }
+        cursor = end;
+    }
+    for line in &base[cursor..] {
+        out.extend_from_slice(line);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_groups_span_bridged_edits_insertions_and_deletions() {
+        let base = b"x\na\nb\nc\ny\n";
+        assert_eq!(
+            markers(base, b"x\nA\nb\nC\ny\n", b"x\na\nB\nc\ny\n").unwrap(),
+            b"x\n<<<<<<< ours\nA\nb\nC\n||||||| base\na\nb\nc\n=======\na\nB\nc\n>>>>>>> theirs\ny\n"
+        );
+        assert_eq!(
+            markers(b"a\nz", b"a\n1\nz", b"a\n2\nz").unwrap(),
+            b"a\n<<<<<<< ours\n1\n||||||| base\n=======\n2\n>>>>>>> theirs\nz"
+        );
+        assert_eq!(
+            markers(b"original", b"", b"changed").unwrap(),
+            b"<<<<<<< ours\n||||||| base\noriginal\n=======\nchanged\n>>>>>>> theirs\n"
+        );
+        assert!(markers(b"base", b"\0", b"b").is_none());
+        assert!(markers(b"base", &vec![b'a'; MAX_FILE + 1], b"b").is_none());
+        assert!(markers(&b"a\n".repeat(1200), &b"b\n".repeat(1200), b"other").is_none());
+    }
+
     #[test]
     fn separated_edits_insertions_shared_edits_and_final_newlines() {
         let mut budget = MAX_CELLS;

@@ -313,25 +313,61 @@ pub struct PosixStat {
     pub st_ctime: i64,
 }
 
+/// GetDents (31) and GetDentsLong (124) use separate record layouts.
+/// The original 80-byte layout is frozen for prebuilt clients and servers.
+/// d_namlen counts bytes before the NUL, excluding the terminator.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct PosixDirent {
+pub struct PosixDirentRecord<const N: usize> {
     pub d_ino: u64,
     pub d_type: u8,
     pub d_namlen: u8,
     pub _pad: [u8; 6],
-    pub d_name: [u8; 64],
+    pub d_name: [u8; N],
 }
 
-impl Default for PosixDirent {
+pub type PosixDirent = PosixDirentRecord<64>;
+pub type PosixDirentLong = PosixDirentRecord<256>;
+pub const DIRENTS_LONG_MAX: usize = BLK_PROC_MAX_BYTES / core::mem::size_of::<PosixDirentLong>();
+
+impl<const N: usize> Default for PosixDirentRecord<N> {
     fn default() -> Self {
-        Self {
-            d_ino: 0,
-            d_type: 0,
-            d_namlen: 0,
-            _pad: [0; 6],
-            d_name: [0; 64],
+        Self { d_ino: 0, d_type: 0, d_namlen: 0, _pad: [0; 6], d_name: [0; N] }
+    }
+}
+
+impl<const N: usize> PosixDirentRecord<N> {
+    pub fn encode(ino: u64, dtype: u8, name: &str) -> Result<Self, i32> {
+        let len = match N {
+            64 => name.len().min(63),
+            256 if name.len() <= 255 => name.len(),
+            _ => return Err(-ENAMETOOLONG),
+        };
+        let mut record = Self {
+            d_ino: ino,
+            d_type: dtype,
+            d_namlen: len as u8,
+            ..Self::default()
+        };
+        record.d_name[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Ok(record)
+    }
+
+    /// Only use complete, single components in a path. A legacy record
+    /// at maximum capacity cannot distinguish a full name from a prefix.
+    pub fn checked_name(&self) -> Result<&str, i32> {
+        let n = self.d_namlen as usize;
+        if N == 64 && n >= 63 {
+            return Err(-ENAMETOOLONG);
         }
+        if n == 0 || n >= N || self.d_name[n] != 0 {
+            return Err(-EIO);
+        }
+        let name = core::str::from_utf8(&self.d_name[..n]).map_err(|_| -EIO)?;
+        if name.contains(['/', '\0']) {
+            return Err(-EIO);
+        }
+        Ok(name)
     }
 }
 
@@ -582,6 +618,28 @@ pub enum PosixOp {
     /// Same-directory replacement on a filesystem with staged rename.
     /// This is a visibility guarantee, not a power-loss durability barrier.
     RenameAtomic = 123,
+    /// GetDents with 272-byte PosixDirentLong records. words[0] is the
+    /// request path length and reply record count, words[1] the start index.
+    /// Independent opcode so an older server returns ENOSYS, never a short
+    /// record that a newer client might misinterpret as a longer one.
+    GetDentsLong = 124,
+    /// Positional file read. A separate opcode keeps old servers from
+    /// interpreting the request as Read and advancing the shared offset.
+    Pread = 125,
+}
+
+/// Decode a single positional read into the caller's shared memory.
+pub fn pread_request(msg: &crate::ipc::IpcMsg) -> Result<[usize; 3], i32> {
+    let [fd, count, offset, ..] = msg.words;
+    if msg.tag != PosixOp::Pread as u64 || msg.cap_count != 1 || msg.caps[0] == 0
+        || count > BLK_PROC_MAX_BYTES as u64 || offset > i64::MAX as u64
+    {
+        return Err(-EINVAL);
+    }
+    if fd > i32::MAX as u64 {
+        return Err(-EBADF);
+    }
+    Ok([fd as usize, count as usize, offset as usize])
 }
 
 /// Bind the format to the selected bus and slot, including the (0,0) default.
@@ -806,6 +864,68 @@ mod tests {
             st.st_mode = mode;
             assert_eq!(private_file_len(&st, 27).is_ok(), matches!(mode, 0o100400 | 0o100600));
         }
+    }
+
+    #[test]
+    fn positional_reads_require_one_window_and_a_nonnegative_offset() {
+        assert_eq!(PosixOp::Read as u64, 22);
+        assert_eq!(PosixOp::Pread as u64, 125);
+        let msg = crate::ipc::IpcMsg {
+            tag: PosixOp::Pread as u64,
+            words: [3, BLK_PROC_MAX_BYTES as u64, 1 << 35, 0, 0, 0],
+            caps: [7, 0, 0, 0],
+            cap_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(pread_request(&msg), Ok([3, BLK_PROC_MAX_BYTES, 1 << 35]));
+        for (i, value, errno) in [
+            (0, 1 << 32, EBADF),
+            (1, BLK_PROC_MAX_BYTES as u64 + 1, EINVAL),
+            (2, 1 << 63, EINVAL),
+            (2, u64::MAX, EINVAL),
+        ] {
+            let mut bad = msg;
+            bad.words[i] = value;
+            assert_eq!(pread_request(&bad), Err(-errno));
+        }
+        for cap_count in [0, 2, 255] {
+            assert!(pread_request(&crate::ipc::IpcMsg { cap_count, ..msg }).is_err());
+        }
+        assert!(pread_request(&crate::ipc::IpcMsg { caps: [0; 4], ..msg }).is_err());
+    }
+
+    #[test]
+    fn directory_records_preserve_the_legacy_layout_and_never_guess_a_truncated_name() {
+        assert_eq!(PosixOp::GetDents as u64, 31);
+        assert_eq!(PosixOp::GetDentsLong as u64, 124);
+        assert_eq!(core::mem::size_of::<PosixDirent>(), 80);
+        assert_eq!(core::mem::size_of::<PosixDirentLong>(), 272);
+        assert_eq!(DIRENTS_LONG_MAX, 963);
+        for n in [1, 62, 63, 64, 254, 255, 256] {
+            let buf = [b'x'; 256];
+            let name = core::str::from_utf8(&buf[..n]).unwrap();
+            let legacy = PosixDirent::encode(9, 2, name).unwrap();
+            assert_eq!(legacy.d_namlen as usize, n.min(63));
+            assert_eq!(legacy.checked_name(), if n < 63 { Ok(name) } else { Err(-ENAMETOOLONG) });
+            let long = PosixDirentLong::encode(9, 2, name);
+            if n > 255 {
+                assert_eq!(long.unwrap_err(), -ENAMETOOLONG);
+            } else {
+                let record = long.unwrap();
+                assert_eq!(record.checked_name(), Ok(name));
+                assert_eq!((record.d_ino, record.d_type), (9, 2));
+                assert!(record.d_name[n..].iter().all(|&b| b == 0));
+            }
+        }
+        for bad in ["", "../other", "bad\0name"] {
+            assert_eq!(PosixDirentLong::encode(1, 1, bad).unwrap().checked_name(), Err(-EIO));
+        }
+        let mut bad = PosixDirentLong::encode(1, 1, "ok").unwrap();
+        bad.d_name[2] = b'x';
+        assert_eq!(bad.checked_name(), Err(-EIO));
+        bad.d_name[2] = 0;
+        bad.d_name[0] = 0xff;
+        assert_eq!(bad.checked_name(), Err(-EIO));
     }
 
     fn dirent(name: &str) -> PosixDirent {

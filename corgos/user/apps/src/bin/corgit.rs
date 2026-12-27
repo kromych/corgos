@@ -9,12 +9,12 @@ mod remote;
 #[path = "corgit/ssh.rs"]
 mod ssh;
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    PosixDirent, BLK_PROC_MAX_BYTES, EEXIST, ENAMETOOLONG, ENOENT, EOPNOTSUPP, EXDEV, O_CREAT,
-    O_EXCL, O_RDONLY, O_WRONLY, S_IFDIR, S_IFMT, S_IFREG,
+    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EPIPE,
+    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, SIGPIPE, S_IFDIR, S_IFMT, S_IFREG,
 };
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result, WorkingEntry};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -22,6 +22,8 @@ fn error(code: i32) -> Error {
         ENOENT => Error::NotFound,
         EEXIST => Error::Exists,
         ENAMETOOLONG => Error::TooLarge,
+        EDQUOT => Error::Quota,
+        ENOSPC => Error::NoSpace,
         EXDEV | EOPNOTSUPP => Error::Unsupported("atomic rename on this filesystem"),
         _ => Error::Io,
     }
@@ -35,11 +37,71 @@ fn checked(rc: i32) -> Result<()> {
     }
 }
 
-fn write(fd: i32, data: &[u8]) -> Result<()> {
-    if posix::write(fd, data) == data.len() as isize {
+fn write(fd: i32, mut data: &[u8]) -> Result<()> {
+    while !data.is_empty() {
+        let n = posix::write(fd, data);
+        if fd == 1 && n == -EPIPE as isize {
+            return Err(Error::OutputClosed);
+        }
+        if n <= 0 {
+            return Err(error(n as i32));
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+struct Reader {
+    fd: i32,
+    legacy_pos: Option<u64>,
+    size: u64,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        posix::close(self.fd);
+    }
+}
+
+impl PackReader for Reader {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        if offset > self.size || buf.len() as u64 > self.size - offset {
+            return Err(Error::Invalid("pack read range"));
+        }
+        while !buf.is_empty() {
+            let target = i64::try_from(offset).map_err(|_| Error::TooLarge)?;
+            let n = if let Some(pos) = &mut self.legacy_pos {
+                if *pos != offset {
+                    if posix::lseek(self.fd, target, SEEK_SET) != target {
+                        return Err(Error::Io);
+                    }
+                    *pos = offset;
+                }
+                posix::read(self.fd, buf)
+            } else {
+                let n = posix::pread(self.fd, buf, target);
+                if n == -ENOSYS as isize {
+                    // This private descriptor starts at zero. No previous
+                    // positional read could have advanced it.
+                    self.legacy_pos = Some(0);
+                    continue;
+                }
+                n
+            };
+            if n <= 0 {
+                return Err(error(n as i32));
+            }
+            offset += n as u64;
+            if self.legacy_pos.is_some() {
+                self.legacy_pos = Some(offset);
+            }
+            buf = &mut buf[n as usize..];
+        }
         Ok(())
-    } else {
-        Err(Error::Io)
     }
 }
 
@@ -48,8 +110,6 @@ struct Local {
 }
 
 impl Local {
-    // The path IPC slot holds 4095 bytes after normalization. A directory
-    // listing carries 63 bytes per name without a truncation indicator.
     fn validate(&self, path: &str) -> Result<()> {
         if path.is_empty() || path.as_bytes().contains(&0) {
             return Err(Error::Invalid("path"));
@@ -59,10 +119,37 @@ impl Local {
         } else {
             self.cwd_len + 1
         };
-        if path.len() + base > 4095 || path.split('/').any(|name| name.len() >= 63) {
+        if path.len() + base > 4095 || path.split('/').any(|name| name.len() > 255) {
             return Err(Error::TooLarge);
         }
         Ok(())
+    }
+
+    fn read_sized(&self, path: &str, length: i64, limit: usize) -> Result<Vec<u8>> {
+        let size = usize::try_from(length).map_err(|_| Error::TooLarge)?;
+        if size > limit {
+            return Err(Error::TooLarge);
+        }
+        let mut bytes = vec![0; size];
+        let fd = posix::open(path, O_RDONLY, 0);
+        checked(fd)?;
+        let result = (|| {
+            let mut offset = 0;
+            while offset < size {
+                let n = posix::read(fd, &mut bytes[offset..]);
+                if n <= 0 {
+                    return Err(Error::Io);
+                }
+                offset += n as usize;
+            }
+            if posix::read(fd, &mut [0]) != 0 {
+                return Err(Error::Io);
+            }
+            Ok(())
+        })();
+        let close = checked(posix::close(fd));
+        result.and(close)?;
+        Ok(bytes)
     }
 
     fn create_file(&self, path: &str, data: &[u8], executable: bool, flush: bool) -> Result<()> {
@@ -83,6 +170,33 @@ impl Local {
 }
 
 impl Fs for Local {
+    fn absolute(&self, path: &str) -> Result<Option<String>> {
+        let cwd = posix::getcwd();
+        Ok(Some(if path.starts_with('/') {
+            String::from(path)
+        } else {
+            alloc::format!("{}/{path}", cwd.trim_end_matches('/'))
+        }))
+    }
+    fn check_metadata_path(&self, rel: &str) -> Result<()> {
+        let mut parts = rel.rsplit('/');
+        let leaf = parts.next().unwrap_or("").len() + ".lock".len();
+        let longest = leaf.max(parts.map(str::len).max().unwrap_or(0));
+        if longest > 255 {
+            return Err(Error::TooLarge);
+        }
+        if longest >= 63 {
+            // Never create a ref that this installation cannot enumerate.
+            // Old servers reject the new opcode even on an empty page.
+            match posix::getdents_long_from("/", usize::MAX) {
+                Err(e) if e == -ENOSYS => return Err(Error::TooLarge),
+                Err(e) => return Err(error(e)),
+                Ok(_) => (),
+            }
+        }
+        Ok(())
+    }
+
     fn unix_seconds(&self) -> Result<u64> {
         corgos_apps::net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))
     }
@@ -115,30 +229,24 @@ impl Fs for Local {
         if st.st_mode & S_IFMT != S_IFREG {
             return Err(Error::Invalid("file type"));
         }
-        let size = usize::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
-        if size > limit {
-            return Err(Error::TooLarge);
-        }
-        let mut bytes = vec![0; size];
-        let fd = posix::open(path, O_RDONLY, 0);
-        checked(fd)?;
-        let result = (|| {
-            let mut offset = 0;
-            while offset < size {
-                let n = posix::read(fd, &mut bytes[offset..]);
-                if n <= 0 {
-                    return Err(Error::Io);
-                }
-                offset += n as usize;
-            }
-            if posix::read(fd, &mut [0]) != 0 {
-                return Err(Error::Io);
-            }
-            Ok(())
-        })();
-        let close = checked(posix::close(fd));
-        result.and(close)?;
-        Ok(bytes)
+        self.read_sized(path, st.st_size, limit)
+    }
+
+    fn working_entry(&self, path: &str, limit: usize) -> Result<Option<WorkingEntry>> {
+        self.validate(path)?;
+        let st = match posix::lstat(path) {
+            Ok(st) => st,
+            Err(e) if e == -ENOENT => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
+        Ok(Some(match st.st_mode & S_IFMT {
+            S_IFREG => WorkingEntry::File {
+                executable: st.st_mode & 0o100 != 0,
+                data: self.read_sized(path, st.st_size, limit)?,
+            },
+            S_IFDIR => WorkingEntry::Directory,
+            _ => WorkingEntry::Link(self.read_link(path)?),
+        }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -146,15 +254,10 @@ impl Fs for Local {
         let mut entries = Vec::new();
         let mut offset = 0;
         loop {
-            let batch = posix::getdents_from(path, offset).map_err(error)?;
+            let batch = posix::getdents_checked_from(path, offset).map_err(error)?;
             let count = batch.len();
             for entry in batch {
-                let n = entry.d_namlen as usize;
-                if n >= 63 {
-                    return Err(Error::TooLarge);
-                }
-                let name = core::str::from_utf8(&entry.d_name[..n])
-                    .map_err(|_| Error::Invalid("filename"))?;
+                let name = entry.checked_name().map_err(error)?;
                 if !matches!(name, "." | "..") {
                     if entries.len() >= 16_384 {
                         return Err(Error::TooLarge);
@@ -162,7 +265,7 @@ impl Fs for Local {
                     entries.push(String::from(name));
                 }
             }
-            if count < BLK_PROC_MAX_BYTES / core::mem::size_of::<PosixDirent>() {
+            if count < DIRENTS_LONG_MAX {
                 break;
             }
             offset += count;
@@ -179,6 +282,56 @@ impl Fs for Local {
         self.create_file(path, data, executable, true)
     }
 
+    fn reserve(&self, path: &str) -> Result<()> {
+        self.create_file(path, &[], false, false)
+    }
+
+    fn symlink(&self, target: &str, path: &str) -> Result<()> {
+        self.validate(path)?;
+        if path.len() + target.len() + self.cwd_len + 3 > 4096 {
+            return Err(Error::TooLarge);
+        }
+        checked(posix::symlink(target, path))
+    }
+
+    fn read_link(&self, path: &str) -> Result<String> {
+        self.validate(path)?;
+        posix::readlink(path).map_err(error)
+    }
+
+    fn open_pack(&self, path: &str) -> Result<Box<dyn PackReader>> {
+        self.validate(path)?;
+        let st = posix::lstat(path).map_err(error)?;
+        if st.st_mode & S_IFMT != S_IFREG {
+            return Err(Error::Invalid("pack file type"));
+        }
+        let size = u64::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
+        let fd = posix::open(path, O_RDONLY, 0);
+        checked(fd)?;
+        Ok(Box::new(Reader {
+            fd,
+            size,
+            legacy_pos: None,
+        }))
+    }
+
+    fn create_pack(
+        &self,
+        path: &str,
+        populate: impl FnOnce(&mut PackWriter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.validate(path)?;
+        let fd = posix::open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+        checked(fd)?;
+        let result = populate(&mut |data| write(fd, data))
+            .and_then(|_| checked(posix::fsync(fd)))
+            .and(checked(posix::close(fd)));
+        if result.is_err() {
+            self.remove_file(path)?;
+        }
+        result
+    }
+
     fn checkout_files<T>(
         &self,
         anchor: &str,
@@ -191,13 +344,13 @@ impl Fs for Local {
         checked(fd)?;
         let (mut files, mut bytes) = (0, 0);
         let result = populate(&mut |path, data, exec| {
-            self.create_file(path, data, exec, false)?;
-            files += 1;
-            bytes += data.len();
             if files >= 128 || bytes >= 4 * 1024 * 1024 {
                 checked(posix::fsync(fd))?;
                 (files, bytes) = (0, 0);
             }
+            self.create_file(path, data, exec, false)?;
+            files += 1;
+            bytes += data.len();
             Ok(())
         })
         .and_then(|value| {
@@ -241,16 +394,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         args => (None, args),
     };
     let mut peer = remote::Peer::new(auth);
-    let result = corgos_git::network::run(&fs, args, &mut peer, &mut |data| write(1, data))
-        .unwrap_or_else(|| {
-            if auth.is_some() {
-                return Err(Error::Invalid("--auth-file requires an HTTPS remote"));
+    let result = corgos_git::execute_with_color(
+        &fs,
+        args,
+        &mut peer,
+        auth.is_some(),
+        posix::isatty(1),
+        &mut |buf| {
+            let n = posix::read(0, buf);
+            if n < 0 {
+                Err(error(n as i32))
+            } else {
+                Ok(n as usize)
             }
-            corgos_git::run(&fs, args, &mut |data| write(1, data))
-        });
-    if let Err(e) = result {
-        pprintln!("corgit: {e}");
-        posix::exit(1);
+        },
+        &mut |data| write(1, data),
+    );
+    match result {
+        Ok(()) => posix::exit(0),
+        Err(Error::OutputClosed) => posix::exit(128 + SIGPIPE),
+        Err(e) => {
+            pprintln!("corgit: {e}");
+            posix::exit(1);
+        }
     }
-    posix::exit(0);
 }

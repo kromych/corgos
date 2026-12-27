@@ -585,6 +585,8 @@ pub struct PosixState {
     pub scratch_va: u64,
     pub shm_path: CapId,
     pub shm_path_va: u64,
+    shm_stat: CapId,
+    shm_stat_va: u64,
     pub shm_data: CapId,
     pub shm_data_va: u64,
     /// Cache of `host_path -> Option<symlink_target>`, invalidated on namespace mutations.
@@ -634,6 +636,14 @@ impl PosixState {
         sys::vm_map(CAP_SELF_ASPACE, shm_path, shm_path_va, VmPerms::READ | VmPerms::WRITE, 1)
             .expect("posixd map path shm");
 
+        // Path permission walks issue a stat for each component. Share
+        // only a single reply page rather than the full file I/O window.
+        const _: () = assert!(core::mem::size_of::<PosixStat>() <= 4096);
+        let (shm_stat, _) = sys::frame_alloc(1).expect("posixd stat shm");
+        let shm_stat_va = heap::reserve_va_range(4096);
+        sys::vm_map(CAP_SELF_ASPACE, shm_stat, shm_stat_va, VmPerms::READ, 1)
+            .expect("posixd map stat shm");
+
         let (shm_data, _) = sys::frame_alloc(IPC_SHM_PAGES).expect("posixd data shm");
         let shm_data_va = heap::reserve_va_range(IPC_SHM_MAX as u64);
         sys::vm_map(
@@ -670,6 +680,8 @@ impl PosixState {
             scratch_va: heap::reserve_va_range(IPC_SHM_MAX as u64),
             shm_path,
             shm_path_va,
+            shm_stat,
+            shm_stat_va,
             shm_data,
             shm_data_va,
             symlink_cache: BTreeMap::new(),
@@ -1217,8 +1229,14 @@ impl PosixState {
     }
 
     pub fn read_shm_stat(&self) -> PosixStat {
-        // SAFETY: `self.shm_data_va` is 4 KiB-aligned and populated by `vfsd` with `PosixStat` (`#[repr(C)]` POD).
-        unsafe { core::ptr::read_unaligned(self.shm_data_va as *const PosixStat) }
+        // SAFETY: vfsd populated the mapped reply page with a PosixStat on success.
+        unsafe { core::ptr::read_unaligned(self.shm_stat_va as *const PosixStat) }
+    }
+
+    pub fn stat_bytes(&self) -> &[u8] {
+        // SAFETY: the complete PosixStat fits on this mapped page and vfsd
+        // writes all bytes before replying to Stat or Lstat.
+        unsafe { core::slice::from_raw_parts(self.shm_stat_va as *const u8, core::mem::size_of::<PosixStat>()) }
     }
 
     pub fn vfs_call(&self, op: PosixOp, path: &str, w1: u64, w2: u64) -> Result<IpcMsg, i32> {
@@ -1255,8 +1273,18 @@ impl PosixState {
         req.words[2] = w2;
         req.words[3] = w3;
         req.caps[0] = self.shm_path;
-        req.caps[1] = data_shm;
-        req.cap_count = 2;
+        match op {
+            PosixOp::Open | PosixOp::Mkdir | PosixOp::Unlink | PosixOp::Rmdir
+            | PosixOp::Truncate | PosixOp::Chmod | PosixOp::Chown
+            | PosixOp::Fsync | PosixOp::Sync => req.cap_count = 1,
+            _ => {
+                req.caps[1] = match op {
+                    PosixOp::Stat | PosixOp::Lstat => self.shm_stat,
+                    _ => data_shm,
+                };
+                req.cap_count = 2;
+            }
+        }
         crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)
     }
 
@@ -2427,46 +2455,48 @@ impl PosixState {
         }
     }
 
-    /// Streaming zero-allocation `VfsFile` read directly from `vfsd`'s `shm_data` into `client_shm`.
-    pub fn vfs_file_read_to_shm(&mut self, fid: u32, max_len: usize, client_shm: CapId) -> i64 {
+    /// Forward the caller's SHM directly to vfsd. Positional reads never
+    /// advance the shared offset, including after unlink or replacement.
+    pub fn vfs_file_read_to_shm(
+        &mut self,
+        fid: u32,
+        explicit_off: Option<usize>,
+        max_len: usize,
+        client_shm: CapId,
+    ) -> i64 {
         let max_len = max_len.min(IPC_SHM_MAX);
-        let (path, off, media_id) = match self.open_files.get_mut(&fid) {
-            None => return -EBADF as i64,
-            Some(f) => {
-                if (f.flags & 3) == O_WRONLY {
-                    return -EBADF as i64;
-                }
-                if let Some(ref data) = f.unlinked_data {
-                    let start = f.offset;
-                    let data = data.clone();
-                    let data = data.borrow();
-                    if start >= data.len() {
-                        return 0;
-                    }
-                    let take = (data.len() - start).min(max_len);
-                    let chunk = &data[start..start + take];
-                    let written = self.write_client_bytes(client_shm, chunk);
-                    if let Some(f2) = self.open_files.get_mut(&fid) {
-                        f2.offset = start + written;
-                    }
-                    return written as i64;
-                }
-                (f.path.clone(), f.offset, f.media_id)
+        let Some(f) = self.open_files.get(&fid) else { return -EBADF as i64 };
+        if (f.flags & 3) == O_WRONLY {
+            return -EBADF as i64;
+        }
+        let off = explicit_off.unwrap_or(f.offset);
+        let n = if let Some(data) = &f.unlinked_data {
+            let data = data.borrow();
+            if off >= data.len() {
+                return 0;
+            }
+            let take = (data.len() - off).min(max_len);
+            if self.write_client_bytes(client_shm, &data[off..off + take]) != take {
+                return -EIO as i64;
+            }
+            take
+        } else {
+            let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
+            match self.vfs_call_with_shm(
+                PosixOp::Read, &f.path, off as u64, max_len as u64, f.media_id, target_shm,
+            ) {
+                Ok(r) if (r.words[0] as i64) < 0 => return r.words[0] as i64,
+                Ok(r) if r.words[0] <= max_len as u64 => r.words[0] as usize,
+                Ok(_) => return -EIO as i64,
+                Err(e) => return e as i64,
             }
         };
-        // Direct SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
-        let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
-        match self.vfs_call_with_shm(PosixOp::Read, &path, off as u64, max_len as u64, media_id, target_shm) {
-            Ok(r) if (r.words[0] as i64) >= 0 => {
-                let n = (r.words[0] as usize).min(max_len);
-                if let Some(f) = self.open_files.get_mut(&fid) {
-                    f.offset = off + n;
-                }
-                n as i64
+        if explicit_off.is_none() {
+            if let Some(f) = self.open_files.get_mut(&fid) {
+                f.offset = off + n;
             }
-            Ok(r) => r.words[0] as i64,
-            Err(e) => e as i64,
         }
+        n as i64
     }
 
     /// Streaming zero-allocation `VfsFile` write directly from `client_shm` into `vfsd`'s `shm_data`.

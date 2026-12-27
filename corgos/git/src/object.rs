@@ -1,7 +1,7 @@
 use super::{pack::Packs, text, Error, Fs, Repository, Result};
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{fmt, str::FromStr};
-use corgos_sha1::sha1;
+use corgos_sha1::{sha1, Sha1};
 use miniz_oxide::{
     deflate::compress_to_vec_zlib,
     inflate::{
@@ -10,8 +10,8 @@ use miniz_oxide::{
     },
 };
 
-/// Accommodates the largest individual files in this source tree.
-pub const MAX_OBJECT: usize = 16 * 1024 * 1024;
+/// Bound individual files and every intermediate delta result independently.
+pub const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_LOOSE: usize = MAX_OBJECT + 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq)]
@@ -19,32 +19,45 @@ pub struct Oid(pub [u8; 20]);
 
 impl fmt::Display for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        f.write_str(core::str::from_utf8(&self.hex()).map_err(|_| fmt::Error)?)
     }
 }
 
 impl FromStr for Oid {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
-        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        fn digit(b: u8) -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(Error::Invalid("object ID")),
+            }
+        }
+        if s.len() != 40 {
             return Err(Error::Invalid("object ID"));
         }
         let mut id = [0; 20];
-        for (index, byte) in id.iter_mut().enumerate() {
-            let at = index * 2;
-            *byte =
-                u8::from_str_radix(&s[at..at + 2], 16).map_err(|_| Error::Invalid("object ID"))?;
+        for (byte, &[a, b]) in id.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+            *byte = (digit(a)? << 4) | digit(b)?;
         }
         Ok(Self(id))
     }
 }
 
 impl Oid {
+    fn hex(self) -> [u8; 40] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0; 40];
+        for (pair, b) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            *pair = [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]];
+        }
+        out
+    }
+
     fn path(self) -> alloc::string::String {
-        let hex = format!("{self}");
+        let bytes = self.hex();
+        let hex = core::str::from_utf8(&bytes).expect("ASCII hex");
         format!("objects/{}/{}", &hex[..2], &hex[2..])
     }
 }
@@ -85,11 +98,15 @@ pub struct Object {
 }
 
 impl Object {
-    fn encode(&self) -> Result<Vec<u8>> {
+    fn header(&self) -> Result<alloc::string::String> {
         if self.data.len() > MAX_OBJECT {
             return Err(Error::TooLarge);
         }
-        let header = format!("{} {}\0", self.kind.name(), self.data.len());
+        Ok(format!("{} {}\0", self.kind.name(), self.data.len()))
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let header = self.header()?;
         let mut raw = Vec::with_capacity(header.len() + self.data.len());
         raw.extend_from_slice(header.as_bytes());
         raw.extend_from_slice(&self.data);
@@ -97,7 +114,10 @@ impl Object {
     }
 
     pub fn id(&self) -> Result<Oid> {
-        Ok(Oid(sha1(&self.encode()?)))
+        let mut hash = Sha1::new();
+        hash.update(self.header()?.as_bytes());
+        hash.update(&self.data);
+        Ok(Oid(hash.finalize()))
     }
 
     fn decode(id: Oid, input: &[u8]) -> Result<Self> {
@@ -170,13 +190,21 @@ fn inflate_stream(mut input: &[u8], limit: usize, initial: usize) -> Result<(Vec
 }
 
 impl<F: Fs> Repository<'_, F> {
+    /// Only a newly copied, unpublished set of packs is known to have no
+    /// loose objects. Reopening always restores loose-first lookup.
+    pub(crate) fn load_fresh_packs(&self) -> Result<()> {
+        self.packs
+            .set(Packs::load(self, true)?)
+            .map_err(|_| Error::Io)
+    }
+
     pub fn object(&self, id: Oid) -> Result<Object> {
-        if !matches!(self.packs.get(), Some(Packs::Received(_))) {
+        if !self.packs.get().is_some_and(Packs::fresh) {
             if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
                 return Object::decode(id, &input);
             }
             if self.packs.get().is_none() {
-                let packs = Packs::load(self)?;
+                let packs = Packs::load(self, false)?;
                 self.packs.set(packs).map_err(|_| Error::Io)?;
             }
         }
@@ -199,6 +227,23 @@ impl<F: Fs> Repository<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_ids_round_trip_every_byte_and_reject_non_hex_pairs() {
+        for b in 0..=255u8 {
+            let id = Oid([b; 20]);
+            let hex = format!("{b:02x}").repeat(20);
+            assert_eq!(format!("{id}"), hex);
+            assert_eq!(hex.parse(), Ok(id));
+            assert_eq!(hex.to_ascii_uppercase().parse(), Ok(id));
+        }
+        for bad in ["+1", "g1", "0 ", "é", ""] {
+            assert_eq!(
+                format!("{}{bad}", "0".repeat(38)).parse::<Oid>(),
+                Err(Error::Invalid("object ID"))
+            );
+        }
+    }
 
     #[test]
     fn matching_hash_cannot_hide_a_bad_header_or_oversize_stream() {

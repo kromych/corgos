@@ -159,6 +159,38 @@ fn checkout_reuses_path_inodes() {
 }
 
 #[test]
+fn directory_pages_keep_full_names_in_order_and_propagate_late_io_errors() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(512)).unwrap();
+    let dir = fs.mkdir("/entries", 0o755).unwrap();
+    let prefix = "x".repeat(251);
+    for i in 0..DIRENTS_LONG_MAX + 2 {
+        fs.create_file(&format!("/entries/{prefix}{i:04}"), 0o600).unwrap();
+    }
+    let full = fs.read_dir_entries(dir).unwrap();
+    assert_eq!(full.len(), DIRENTS_LONG_MAX + 4); // includes . and ..
+    let page = |start: usize| {
+        let mut skip = start;
+        let mut out = Vec::new();
+        fs.visit_dir_entries(dir, |ino, kind, name| {
+            if skip > 0 {
+                skip -= 1;
+            } else if out.len() < DIRENTS_LONG_MAX {
+                out.push((ino, kind, name.to_owned()));
+            }
+        })?;
+        Ok::<_, i32>(out)
+    };
+    assert_eq!(page(0).unwrap(), full[..DIRENTS_LONG_MAX]);
+    assert_eq!(page(DIRENTS_LONG_MAX).unwrap(), full[DIRENTS_LONG_MAX..]);
+    assert!(page(usize::MAX).unwrap().is_empty());
+    assert!(full[2..].iter().all(|(_, _, n)| n.len() == 255));
+    let second = fs.read_inode(dir).unwrap().direct(1);
+    fs.device().unreadable.set(Some(second));
+    assert_eq!(page(0), Err(-EIO));
+    assert_eq!(page(usize::MAX), Err(-EIO));
+}
+
+#[test]
 fn hard_link_requires_a_complete_destination_lookup() {
     let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
     fs.create_file("/source", 0o600).unwrap();
@@ -698,14 +730,78 @@ impl BlockDevice for SparseBlockDev {
     }
 }
 
+// Remount the backing store after dropping the entire write-back cache.
+impl BlockDevice for &mut SparseBlockDev {
+    fn block_count(&self) -> u64 {
+        SparseBlockDev::block_count(self)
+    }
+    fn read_block(&self, blk: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        SparseBlockDev::read_block(self, blk, dst)
+    }
+    fn write_block(&mut self, blk: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        SparseBlockDev::write_block(self, blk, src)
+    }
+    fn write_blocks(&mut self, start: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        SparseBlockDev::write_blocks(self, start, blocks)
+    }
+}
+
+#[test]
+fn interleaved_pack_writes_survive_eviction_and_cold_remount() {
+    use corgos_fs::CachedBlockDev;
+
+    let mut raw = SparseBlockDev::format_multi_group_ext2(128);
+    let mut fs = ExtFs::mount(CachedBlockDev::new(&mut raw, 96)).unwrap();
+    let names = [format!("{}a.pack", "p".repeat(64)), format!("{}b.pack", "p".repeat(64))];
+    fs.mkdir("/packs", 0o700).unwrap();
+    for (i, name) in names.iter().enumerate() {
+        fs.create_file(&format!("/packs/{name}"), 0o600).unwrap();
+        fs.create_symlink(&format!("/packs/link{i}"), name).unwrap();
+    }
+
+    // Alternate full IPC windows. Straddle the low size word rollover, then
+    // the double/triple transition 12 blocks into an aligned window.
+    const GIB: usize = 1 << 30;
+    const WINDOW: usize = BLK_PROC_MAX_BYTES;
+    let offsets = [0, 4 * GIB - 17, 4 * GIB + 1024 * BLOCK_SIZE, 6 * GIB - WINDOW];
+    let pattern = |i: usize, j: usize| {
+        let mut data = vec![0; WINDOW];
+        for (block, bytes) in data.chunks_mut(BLOCK_SIZE).enumerate() {
+            bytes.fill((block + 1) as u8);
+            bytes[0] = i as u8;
+            bytes[1] = j as u8;
+        }
+        data
+    };
+    for (j, offset) in offsets.into_iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
+            let path = format!("/packs/{name}");
+            assert_eq!(fs.write_file(&path, offset, &pattern(i, j)), Ok(WINDOW));
+        }
+    }
+    fs.device().flush_all().unwrap();
+    drop(fs);
+
+    let fs = ExtFs::mount(CachedBlockDev::new(raw, 96)).unwrap();
+    for (i, name) in names.iter().enumerate() {
+        let link = format!("/packs/link{i}");
+        assert_eq!(&fs.readlink_path(&link).unwrap(), name);
+        assert_eq!(fs.stat_path(&link).unwrap().st_size, (6 * GIB) as i64);
+        for (j, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(fs.read_file(&link, offset, WINDOW).unwrap(), pattern(i, j));
+        }
+        assert_eq!(fs.read_file(&link, 6 * GIB, 1).unwrap(), []);
+    }
+}
+
 #[test]
 fn test_triple_indirect_over_4gib_large_file_truncate_and_free_safety() {
     use corgos_fs::ext4::EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
     use corgos_fs::CachedBlockDev;
 
     // 64 block groups = 8 GiB virtual ext2 volume backed sparsely in RAM.
-    let raw = SparseBlockDev::format_multi_group_ext2(64);
-    let cached = CachedBlockDev::new(raw, 128);
+    let mut raw = SparseBlockDev::format_multi_group_ext2(64);
+    let cached = CachedBlockDev::new(&mut raw, 128);
     let mut fs = ExtFs::mount(cached).expect("mount 8 GiB sparse ext2");
     let free_initial = fs.free_blocks();
 
@@ -738,8 +834,8 @@ fn test_triple_indirect_over_4gib_large_file_truncate_and_free_safety() {
 
     // Flush and remount to prove 64-bit `i_size_high`, triple-indirect pointers, and superblock persist.
     fs.device().flush_all().unwrap();
-    let raw_dev = fs.into_device();
-    let mut fs2 = ExtFs::mount(raw_dev).expect("remount 8 GiB sparse ext2");
+    drop(fs);
+    let mut fs2 = ExtFs::mount(CachedBlockDev::new(raw, 128)).expect("remount 8 GiB sparse ext2");
     assert_eq!(fs2.stat_path("/ubuntu-6gib.iso").unwrap().st_size, 6_250_332_160);
     assert_ne!(fs2.features().ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE, 0);
     for &(off, tag) in offsets {

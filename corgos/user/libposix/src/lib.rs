@@ -2,12 +2,12 @@
 //!
 //! Wraps IPC calls to `posixd` over the process's PID-badged `CAP_POSIX_ENDPOINT`
 //! capability. Bulk payloads (paths, file data, stat/dirent arrays, socket buffers)
-//! are exchanged through a lazily allocated 64 KiB shared-memory scratch window
+//! are exchanged through a lazily allocated 256 KiB shared-memory scratch window
 //! (`SHM`) serialized by a spin mutex.
 //!
 //! Limitations: `SHM` is global per address space so concurrent calls serialize on
-//! its lock; single-call `read`/`sendto`/`recvfrom` payloads are capped at 64 KiB
-//! (while `write` loops in 64 KiB chunks); and `poll` supports at most 32 descriptors.
+//! its lock. A single `read` or `pread` transfers up to 256 KiB. `write` loops
+//! in 256 KiB chunks. `poll` supports at most 32 descriptors.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -599,22 +599,38 @@ pub fn close(fd: i32) -> i32 {
 }
 
 pub fn read(fd: i32, buf: &mut [u8]) -> isize {
+    read_into(fd, buf, PosixOp::Read, 0)
+}
+
+/// Read at offset without changing the open file description's cursor.
+pub fn pread(fd: i32, buf: &mut [u8], offset: i64) -> isize {
+    if offset < 0 {
+        return -EINVAL as isize;
+    }
+    read_into(fd, buf, PosixOp::Pread, offset)
+}
+
+fn read_into(fd: i32, buf: &mut [u8], op: PosixOp, offset: i64) -> isize {
     if buf.is_empty() {
         return 0;
     }
     let chunk = buf.len().min(SHM_BYTES);
     with_shm(|shm| {
-        let mut req = posix_msg(PosixOp::Read);
+        let mut req = posix_msg(op);
         req.words[0] = fd as u64;
         req.words[1] = chunk as u64;
+        req.words[2] = offset as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
             return -EIO as isize;
         };
         let n = rep.words[0] as i64;
+        if n > chunk as i64 {
+            return -EIO as isize;
+        }
         if n > 0 {
-            let take = (n as usize).min(chunk);
+            let take = n as usize;
             buf[..take].copy_from_slice(&shm.bytes[..take]);
             take as isize
         } else {
@@ -909,11 +925,51 @@ pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
     getdents_from(path, 0)
 }
 
-/// Resume a directory listing at an entry index in a stable directory.
+/// Legacy 63-byte names. Use getdents_checked_from before building paths.
 pub fn getdents_from(path: &str, start: usize) -> Result<Vec<PosixDirent>, i32> {
+    dirent_page(path, start, PosixOp::GetDents)
+}
+
+/// Read up to DIRENTS_LONG_MAX complete names, resuming by entry count in
+/// a stable directory. A short page indicates EOF. No legacy fallback.
+pub fn getdents_long_from(path: &str, start: usize) -> Result<Vec<PosixDirentLong>, i32> {
+    dirent_page(path, start, PosixOp::GetDentsLong)
+}
+
+/// Prefer 255-byte names. Only retry a server missing the new operation.
+/// On older servers, fail the page on any possible truncation rather than
+/// using a partial name. Preserve the wide page size for pagination.
+pub fn getdents_checked_from(path: &str, start: usize) -> Result<Vec<PosixDirentLong>, i32> {
+    match getdents_long_from(path, start) {
+        Err(e) if e == -ENOSYS => getdents_from(path, start)?
+            .into_iter()
+            .take(DIRENTS_LONG_MAX)
+            .map(|d| PosixDirentLong::encode(d.d_ino, d.d_type, d.checked_name()?))
+            .collect(),
+        Ok(page) => {
+            for d in &page {
+                d.checked_name()?;
+            }
+            Ok(page)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn dirent_page<const N: usize>(
+    path: &str,
+    start: usize,
+    op: PosixOp,
+) -> Result<Vec<PosixDirentRecord<N>>, i32> {
+    if path.len() > 4095 {
+        return Err(-ENAMETOOLONG);
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(-EINVAL);
+    }
     with_shm(|shm| {
         let n = shm.write_path(path);
-        let mut req = posix_msg(PosixOp::GetDents);
+        let mut req = posix_msg(op);
         req.words[0] = n as u64;
         req.words[1] = start as u64;
         req.caps[0] = shm.cap;
@@ -923,7 +979,10 @@ pub fn getdents_from(path: &str, start: usize) -> Result<Vec<PosixDirent>, i32> 
         if cnt < 0 {
             return Err(cnt as i32);
         }
-        Ok(shm.read_pod_vec::<PosixDirent>(cnt as usize))
+        if cnt as usize > SHM_BYTES / core::mem::size_of::<PosixDirentRecord<N>>() {
+            return Err(-EIO);
+        }
+        Ok(shm.read_pod_vec(cnt as usize))
     })
 }
 

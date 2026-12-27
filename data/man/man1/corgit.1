@@ -7,31 +7,65 @@ SYNOPSIS
     corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
 
 DESCRIPTION
-    Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. The CorgOS directory interface limits components to 62 bytes including lock suffixes. Use explicit regular files for commits. Checkout and integration refuse staged changes and local edits to affected paths. Conflicts leave the current branch and working files in place.
+    Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. Use names up to 255 bytes on ext2 including lock suffixes. Commit the staged index or name specific regular files. Checkout and integration refuse staged changes and local edits to affected paths. Conflicts leave the current branch and working files in place.
 
 OPTIONS
+    --color=auto|always|never | --no-color
+        Highlight history, changes and refs. Auto colors terminals only. Raw blobs and porcelain output remain unchanged
     init [--bare] [DIR]
         Create a new repository
     clone [--bare] SOURCE DEST
         Clone into a new directory. Use --bare to skip checkout
-    fetch SOURCE [REF]
+    clone --packed [--bare] SOURCE DEST
+        Copy all packs and indexes from a trusted local mirror, including unreachable objects
+    config user.name|user.email [VALUE]
+        Show or set the local commit identity
+    remote [-v | add NAME URL | get-url NAME]
+        List or configure remotes. Use -v to show fetch and push URLs
+    fetch [SOURCE [REF]]
         Download the named history to FETCH_HEAD without changing your branch
-    pull SOURCE [REF]
+    pull [SOURCE [REF]]
         Fetch then fast-forward the current branch
     ls-remote URL
         List the advertised Git references
     --auth-file FILE
         Use an HTTPS credentials file. Place this option before -C. See docs/corgit.md for HTTPS and SSH
-    commit --author 'Name <email>' -m MESSAGE FILE ...
-        Commit the named regular files and preserve other working edits
-    push DEST REF
+    status [--porcelain] [-z] [-uno|-uall]
+        Compare HEAD, staged entries and working files
+    add [-A|-u] [--] [PATH ...]
+        Stage files and directories. Use -u for tracked files and -A for all changes
+    rm [-r] [--cached] PATH ... | mv OLD NEW
+        Remove tracked paths or move a clean regular file
+    restore [--staged] PATH ...
+        Restore from the index, or use --staged to unstage without overwriting files
+    diff [--cached] [--stat|--name-only|--name-status] [REV [REV]] [-- PATH ...]
+        Review working changes, staged changes or differences between revisions
+    commit [--amend] [--author 'Name <email>'] -m MESSAGE [FILE ...]
+        Commit the index or named working files, leaving unrelated edits staged
+    reset [--soft|--mixed] [REV]
+        Move the branch. Mixed also resets the index. Both preserve working files
+    log [--oneline] [-n N] [--first-parent] [REV|A..B] [-- PATH]
+        Walk commit history. Use rev-list for IDs or rev-list --count for the count
+    show [-s] [REV[:PATH]]
+        Show a commit and patch or the contents of a path
+    reflog [show] [-n N] [BRANCH]
+        Inspect local reference movements. HEAD@{1} selects the previous tip
+    ls-tree [-rtz] [--name-only] REV | ls-files [-s|-u] [-z]
+        Inspect a tree or the index
+    read-tree REV | write-tree | update-index --refresh
+        Replace the index, write its tree, or refresh cached stat data
+    commit-tree TREE [-p PARENT ...] -m MESSAGE
+        Write a commit without moving a branch
+    merge-base A B
+        Find a single best common ancestor
+    push [-u] [DEST [REF]]
         Publish one branch or tag. Use full names when ambiguous. Local destinations must be bare
     push --force-with-lease=OID DEST REF
         Allow a rewrite only at the specified destination tip. An empty value requires a new ref
     push --force DEST REF
         Allow replacing history without specifying an expected destination tip
-    branch [NAME [REV]]
-        List branches or create one without switching
+    branch [-a | -r | NAME [REV]]
+        List local branches or create one without switching. Use -a to include remote-tracking branches or -r for those alone
     branch -d NAME | -D NAME
         Remove a merged branch. -D can discard unmerged commits
     checkout BRANCH | -b NAME [REV] | --detach REV
@@ -40,20 +74,30 @@ OPTIONS
         Switch branches or create a new branch and switch to it
     tag [NAME [REV]] | -d NAME
         List, create or delete a direct tag
-    tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
+    tag -a NAME [--author 'Name <email>'] -m MESSAGE [REV]
         Create an annotated tag
     merge [--ff-only] REV
         Integrate only when a merge commit is unnecessary
-    merge [--no-ff] --author 'Name <email>' -m MESSAGE REV
+    merge [--resolve] [--no-ff] [--author 'Name <email>'] -m MESSAGE REV
         Integrate divergent histories. --no-ff requests a merge commit even for a fast-forward
-    rebase --author 'Name <email>' REV
+    rebase [--resolve] [--author 'Name <email>'] REV
         Replay linear commits onto REV, preserving authors and using the supplied committer
+    merge --continue|--abort | rebase --continue|--abort
+        After a pause with --resolve, apply the selected files or discard the pending operation. Use status and ls-files -u to inspect conflicts
+    resolve --ours|--theirs|--delete PATH
+        Select a side or a deletion. During rebase ours is the new base with earlier commits replayed
+    resolve --show-base|--show-ours|--show-theirs PATH
+        Print one stage of a conflicting file
+    resolve --markers PATH | resolve --file EDIT PATH
+        Write a text template to stdout or select the contents and mode of a separate edited file
     hash-object [-w] FILE
         Print the blob ID and optionally write the object
     cat-file -p|-s|-t REV
         Show the object, size or type
-    rev-parse REV
-        Resolve a full object ID or reference
+    cat-file --batch|--batch-check [--buffer]
+        Read one revision per line, emitting objects or just headers
+    rev-parse [--short[=N]] REV
+        Resolve a revision or print a unique abbreviated ID
     show-ref
         List local branch and tag names with object IDs
 

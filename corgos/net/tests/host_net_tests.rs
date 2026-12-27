@@ -2253,4 +2253,25 @@ fn streaming_post_acknowledgements_are_complete_and_bounded() {
     let full = "x".repeat(65536);
     assert_eq!(post("", &full).unwrap().1.len(), full.len());
     assert_eq!(post("", &(full + "x")), Err(HttpError::BadResponse));
+
+    // The shared fixed-length sender must handle short source reads,
+    // and must not treat a response as success after a short upload.
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let mut left = 65537usize;
+    http_post_stream_with_store(
+        &mut Peer(reply), "http://peer/ul/0", 0, None, left as u64,
+        |buf| {
+            assert_eq!(buf.len(), left.min(65536));
+            let n = buf.len().min(4093);
+            left -= n;
+            Ok(n)
+        },
+    ).unwrap();
+    assert_eq!(left, 0);
+    for n in [0, 2] {
+        let result = http_post_stream_with_store(
+            &mut Peer(reply), "http://peer/ul/0", 0, None, 1, |_| Ok(n),
+        );
+        assert_eq!(result, Err(HttpError::IoError));
+    }
 }

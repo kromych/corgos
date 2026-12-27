@@ -4,35 +4,160 @@ use super::{
 };
 use alloc::{format, string::String};
 
+struct Tracking {
+    path: String,
+    old: Option<Oid>,
+}
+
+/// Keep a single fetch tied to the exact branch that was advertised.
+/// A named remote also has a tracking ref. Its previous value must
+/// still match when the completed transfer is published.
+pub(crate) struct Fetch {
+    previous: Option<alloc::vec::Vec<u8>>,
+    source: String,
+    tracking: Option<Tracking>,
+    pub(crate) base: Option<Oid>,
+}
+
 impl<F: Fs> Repository<'_, F> {
-    /// A fetch updates FETCH_HEAD only. Keep both the index and local
-    /// branches untouched until an explicit merge, rebase or checkout.
-    pub fn fetch_local(&self, source: &str, name: &str) -> Result<Oid> {
-        let src = Self::open(self.fs, source)?;
-        let id = if name == "HEAD" {
-            src.resolve(name)?
-        } else {
-            src.push_source(name)?.1
+    fn tracking(&self, key: &str, remote: Option<&str>) -> Result<Option<Tracking>> {
+        let (Some(name), Some(branch)) = (remote, key.strip_prefix("refs/heads/")) else {
+            return Ok(None);
         };
-        let previous = self.optional("FETCH_HEAD", 2 * 1024 * 1024)?;
-        src.transfer(self, alloc::vec![(id, None)])?;
-        self.publish_fetch_head(previous.as_deref(), id, &format!("local {name}"))?;
+        refs::valid(name)?;
+        refs::valid(branch)?;
+        let path = format!("refs/remotes/{name}/{branch}");
+        let old = match self.resolve(&path) {
+            Ok(id) => Some(id),
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Tracking { path, old }))
+    }
+
+    /// The server may have accepted our push even when the local tracking
+    /// update loses a race. Do not roll back or repeat the remote write.
+    pub(crate) fn push_tracking(
+        &self,
+        name: &str,
+        remote: Option<&str>,
+        send: impl FnOnce(&str, Oid) -> Result<()>,
+    ) -> Result<(String, Oid)> {
+        let (key, id) = self.push_source(name)?;
+        let tracking = self.tracking(&key, remote)?;
+        send(&key, id)?;
+        if let Some(Tracking { path, old }) = tracking {
+            self.compare_and_set(&path, old, id).map_err(|_| {
+                Error::Invalid("push succeeded but tracking update failed (fetch before retrying)")
+            })?;
+        }
+        Ok((key, id))
+    }
+
+    pub fn fetch_local(&self, source: &str, name: &str) -> Result<Oid> {
+        self.fetch_local_tracking(source, name, None)
+    }
+
+    pub(crate) fn fetch_local_tracking(
+        &self,
+        source: &str,
+        name: &str,
+        remote: Option<&str>,
+    ) -> Result<Oid> {
+        let src = Self::open(self.fs, source)?;
+        let (key, id) = if name == "HEAD" {
+            match src.head()? {
+                Head::Detached(id) => ("HEAD".into(), id),
+                Head::Branch(branch) => src.push_source(&format!("refs/heads/{branch}"))?,
+            }
+        } else {
+            src.push_source(name)?
+        };
+        let fetch = self.begin_fetch(&key, source, remote, false)?;
+        let expected = (key == "HEAD" || key.starts_with("refs/heads/")).then_some(Kind::Commit);
+        src.walk_changes(
+            self,
+            fetch.base,
+            alloc::vec![(id, expected)],
+            |_| false,
+            |_, obj| self.write_object(obj).map(|_| ()),
+        )?;
+        self.finish_fetch(fetch, id)?;
         Ok(id)
     }
 
-    /// Do not replace a newer fetch that completed during a long transfer.
-    pub(crate) fn publish_fetch_head(
+    pub(crate) fn begin_fetch(
         &self,
-        previous: Option<&[u8]>,
-        id: Oid,
-        source: &str,
-    ) -> Result<()> {
+        key: &str,
+        address: &str,
+        remote: Option<&str>,
+        network: bool,
+    ) -> Result<Fetch> {
+        // Bind a prior FETCH_HEAD to this source without persisting a
+        // potentially private URL. Never volunteer private local heads to
+        // the peer. Tags and detached tips keep the complete graph check.
+        let source = format!("{key} of {}", Oid(corgos_sha1::sha1(address.as_bytes())));
+        let previous = self.optional("FETCH_HEAD", 2 * 1024 * 1024)?;
+        let mut tracking = None;
+        let mut base = None;
+        if let Some(branch) = key.strip_prefix("refs/heads/") {
+            refs::valid(branch)?;
+            let origin = remote.is_none()
+                && network
+                && matches!(self.remote_url("origin"), Ok(Some(url)) if url == address);
+            let observed = self.tracking(key, remote.or(origin.then_some("origin")))?;
+            base = observed.as_ref().and_then(|r| r.old);
+            if remote.is_some() {
+                tracking = observed;
+            }
+            // For explicit URLs the previous fetch may be newer than
+            // origin's tracking ref. Require a single exact fetch record.
+            let last = previous
+                .as_deref()
+                .and_then(|raw| text(raw).ok())
+                .and_then(|s| s.strip_suffix('\n'))
+                .and_then(|s| s.split_once("\t\t"))
+                .filter(|(_, old)| *old == source)
+                .and_then(|(hex, _)| hex.parse().ok());
+            base = if remote.is_some() {
+                base.or(last)
+            } else {
+                last.or(base)
+            };
+            if base.is_none() && !network {
+                base = self.refs()?.get(key).copied();
+            }
+            if let Some(id) = base {
+                // A stale marker whose tip was pruned cannot serve as
+                // evidence for stopping the object walk.
+                match self.object(id) {
+                    Ok(obj) if obj.kind == Kind::Commit => (),
+                    Err(Error::NotFound) => base = None,
+                    Ok(_) => return Err(Error::Invalid("fetch base commit")),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(Fetch {
+            previous,
+            source,
+            tracking,
+            base,
+        })
+    }
+
+    /// Check both observations before advancing the tracking branch. A
+    /// failed final rename may leave the tracking branch ahead of FETCH_HEAD.
+    pub(crate) fn finish_fetch(&self, fetch: Fetch, id: Oid) -> Result<()> {
         self.publish_if(
             "FETCH_HEAD",
-            format!("{id}\t\t{source}\n").as_bytes(),
+            format!("{id}\t\t{}\n", fetch.source).as_bytes(),
             |_| {
-                if self.optional("FETCH_HEAD", 2 * 1024 * 1024)?.as_deref() != previous {
+                if self.optional("FETCH_HEAD", 2 * 1024 * 1024)? != fetch.previous {
                     return Err(Error::Invalid("concurrent FETCH_HEAD change"));
+                }
+                if let Some(Tracking { path, old }) = fetch.tracking {
+                    self.compare_and_set(&path, old, id)?;
                 }
                 Ok(())
             },
@@ -88,8 +213,10 @@ impl<F: Fs> Repository<'_, F> {
         let lock = format!("{}.lock", self.path(name, true)?);
         self.fs.create(&lock, &[], false)?;
         let result = op();
-        self.fs.remove_file(&lock)?;
-        result
+        let unlock = self.fs.remove_file(&lock);
+        let value = result?;
+        unlock?;
+        Ok(value)
     }
 
     /// Delete a named ref while holding HEAD, the ref and packed-refs locks.
@@ -123,6 +250,19 @@ impl<F: Fs> Repository<'_, F> {
                     }
                     let path = self.path(&key, false)?;
                     let loose = self.fs.kind(&path)? == Some(Entry::File);
+                    let log = if tag {
+                        None
+                    } else {
+                        match self.path(&format!("logs/{key}"), false) {
+                            Err(Error::NotFound) => None,
+                            Err(e) => return Err(e),
+                            Ok(path) => match self.fs.kind(&path)? {
+                                None => None,
+                                Some(Entry::File) => Some(path),
+                                Some(_) => return Err(Error::Invalid("branch log")),
+                            },
+                        }
+                    };
                     if let Some(raw) = self.optional("packed-refs", 2 * 1024 * 1024)? {
                         let packed = text(&raw)?;
                         let mut filtered = String::new();
@@ -151,6 +291,11 @@ impl<F: Fs> Repository<'_, F> {
                     }
                     if loose {
                         self.fs.remove_file(&path)?;
+                    }
+                    if let Some(log) = log {
+                        self.fs.remove_file(&log).map_err(|_| {
+                            Error::Unsupported("branch removed but reflog cleanup failed")
+                        })?;
                     }
                     Ok(())
                 })

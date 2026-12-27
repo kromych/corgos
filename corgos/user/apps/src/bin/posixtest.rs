@@ -239,6 +239,9 @@ fn test_tmpfs_tree_and_open_files() {
     assert_eq!(posix::unlink(new_file), 0);
     assert_eq!(posix::write(fd, b"f"), 1);
     let mut buf = [0u8; 8];
+    assert_eq!(posix::pread(reader, &mut buf, 4), 2);
+    assert_eq!(&buf[..2], b"ef");
+    assert_eq!(posix::pread(reader, &mut buf, 6), 0);
     assert_eq!(posix::read(reader, &mut buf), 6);
     assert_eq!(&buf[..6], b"abcdef");
     assert_eq!(posix::lseek(reader, 10, SEEK_SET), 10);
@@ -270,18 +273,66 @@ fn test_ref_replacement(path: &str, lock: &str) {
     assert_eq!(posix::write(writer, b"new"), 3);
     assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0o600), -EEXIST);
     assert_eq!(posix::fsync(writer), 0);
+    let mut buf = [0; 3];
+    assert_eq!(posix::pread(writer, &mut buf, 0), -EBADF as isize);
+    let copy = posix::dup(reader);
+    assert!(copy >= 0);
+    assert_eq!(posix::lseek(reader, 2, SEEK_SET), 2);
+    assert_eq!(posix::pread(copy, &mut buf, 0), 3);
+    assert_eq!(buf, *b"old");
+    assert_eq!(posix::pread(copy, &mut buf, -1), -EINVAL as isize);
+    assert_eq!(posix::pread(copy, &mut buf, 1 << 35), 0);
+    assert_eq!(posix::lseek(reader, 0, SEEK_CUR), 2);
     assert_eq!(posix::rename_atomic(lock, "/not-a-sibling"), -EXDEV);
     assert_eq!(posix::read_file_bytes(path).unwrap(), b"old");
     assert_eq!(posix::rename_atomic(lock, path), 0);
     assert_eq!(posix::fsync(writer), 0);
     assert_eq!(posix::close(writer), 0);
-    let mut buf = [0; 3];
-    assert_eq!(posix::read(reader, &mut buf), 3);
+    buf.fill(0);
+    assert_eq!(posix::pread(copy, &mut buf, 0), 3);
     assert_eq!(buf, *b"old");
+    assert_eq!(posix::close(copy), 0);
+    assert_eq!(posix::pread(copy, &mut buf, 0), -EBADF as isize);
+    assert_eq!(posix::read(reader, &mut buf), 1);
+    assert_eq!(buf[0], b'd');
     assert_eq!(posix::close(reader), 0);
     assert_eq!(posix::read_file_bytes(path).unwrap(), b"new");
     assert_eq!(posix::open(lock, O_RDONLY, 0), -ENOENT);
     assert_eq!(posix::unlink(path), 0);
+}
+
+fn test_full_directory_names() {
+    let dir = "/testdir/names";
+    assert_eq!(posix::mkdir(dir, 0o700), 0);
+    let prefix = "f".repeat(63);
+    let last = alloc::format!("{prefix}{}", "z".repeat(192));
+    for name in [&prefix, &last] {
+        let path = alloc::format!("{dir}/{name}");
+        let fd = posix::open(&path, O_CREAT | O_WRONLY | O_EXCL, 0o600);
+        assert!(fd >= 0);
+        assert_eq!(posix::close(fd), 0);
+    }
+    let legacy = posix::getdents(dir).unwrap();
+    assert_eq!(legacy.iter().filter(|d| d.d_namlen == 63).count(), 2);
+    let full = posix::getdents_checked_from(dir, 0).unwrap();
+    assert_eq!(full.len(), legacy.len());
+    for name in [&prefix, &last] {
+        let i = full.iter().position(|d| d.checked_name() == Ok(name.as_str())).unwrap();
+        let resumed = posix::getdents_long_from(dir, i).unwrap();
+        assert_eq!(resumed[0].checked_name(), Ok(name.as_str()));
+        assert_eq!(resumed.len(), full.len() - i);
+    }
+    assert!(posix::getdents_long_from(dir, full.len()).unwrap().is_empty());
+    assert!(posix::getdents_long_from("/", usize::MAX).unwrap().is_empty());
+    let (rc, names) = capture_exec_stdout("/bin/ls", &["ls", dir]);
+    assert_eq!(rc, 0);
+    assert!(names.lines().any(|n| n == prefix));
+    assert!(names.lines().any(|n| n == last));
+    assert_eq!(posix::symlink("/testdir/file.txt", "/testdir/names/link"), 0);
+    let (rc, output) = capture_exec_stdout("/bin/rm", &["rm", "-r", dir]);
+    assert_eq!(rc, 0, "recursive removal failed: {output}");
+    assert!(posix::stat(dir).is_err());
+    assert!(posix::stat("/testdir/file.txt").is_ok());
 }
 
 fn test_ext2_storage_driver() {
@@ -321,6 +372,7 @@ fn test_ext2_storage_driver() {
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 
+    test_full_directory_names();
     assert_eq!(posix::unlink("/testdir/file.txt"), 0);
     assert!(posix::stat("/testdir/file.txt").is_err());
     assert_eq!(posix::rmdir("/testdir"), 0);
@@ -329,6 +381,7 @@ fn test_ext2_storage_driver() {
 
 fn test_fd_failure_cleanup() {
     let (r, w) = posix::pipe().expect("pipe");
+    assert_eq!(posix::pread(r, &mut [0], 0), -ESPIPE as isize);
     assert_eq!(posix::fsync(-1), -EBADF);
     assert_eq!(posix::fsync(w), -EINVAL);
     assert_eq!(posix::dup2(w, w), w);

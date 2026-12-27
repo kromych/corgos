@@ -584,6 +584,22 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 Err(e) => reply.words[0] = e as u64,
             }
         }
+        x if x == PosixOp::Pread as u64 => {
+            // handle_request releases the first capability after dispatch.
+            for &cap in msg.caps.iter().take(msg.cap_count as usize).skip(1) {
+                if cap != 0 {
+                    let _ = sys::cap_delete(cap);
+                }
+            }
+            reply.words[0] = match pread_request(&msg) {
+                Err(e) => e as i64,
+                Ok([fd, len, off]) => match st.procs.get(&pid).and_then(|p| p.fds.get(fd)?.as_ref()) {
+                    Some(FdKind::VfsFile(fid)) => st.vfs_file_read_to_shm(*fid, Some(off), len, shm0),
+                    Some(_) => -ESPIPE as i64,
+                    None => -EBADF as i64,
+                },
+            } as u64;
+        }
         x if x == PosixOp::Read as u64 => {
             let fd = msg.words[0] as usize;
             let max_len = (msg.words[1] as usize).min(IPC_SHM_MAX);
@@ -637,7 +653,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     }
                 }
                 Some(FdKind::VfsFile(fid)) => {
-                    reply.words[0] = st.vfs_file_read_to_shm(fid, max_len, shm0) as u64;
+                    reply.words[0] = st.vfs_file_read_to_shm(fid, None, max_len, shm0) as u64;
                 }
                 Some(FdKind::PipeRead(pipe_id)) => {
                     let ready_or_eof = st
@@ -769,6 +785,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
             || x == PosixOp::Unlink as u64
             || x == PosixOp::Rmdir as u64
             || x == PosixOp::GetDents as u64
+            || x == PosixOp::GetDentsLong as u64
             || x == PosixOp::ReadLink as u64
             || x == PosixOp::Truncate as u64
             || x == PosixOp::Chmod as u64
@@ -786,6 +803,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 v if v == PosixOp::Truncate as u64 => PosixOp::Truncate,
                 v if v == PosixOp::Chmod as u64 => PosixOp::Chmod,
                 v if v == PosixOp::Chown as u64 => PosixOp::Chown,
+                v if v == PosixOp::GetDentsLong as u64 => PosixOp::GetDentsLong,
                 _ => PosixOp::GetDents,
             };
             let creds = st.proc_creds(pid);
@@ -795,7 +813,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
             let perm_res: Result<(), i32> = match op {
                 PosixOp::Stat => st.check_stat_perm(pid, &norm, true),
                 PosixOp::Lstat | PosixOp::ReadLink => st.check_stat_perm(pid, &norm, false),
-                PosixOp::GetDents => st.check_dir_read_perm(pid, &norm),
+                PosixOp::GetDents | PosixOp::GetDentsLong => st.check_dir_read_perm(pid, &norm),
                 PosixOp::Mkdir => {
                     let umask = st.procs.get(&pid).map_or(0o022, |p| p.umask);
                     let raw_m = if w1 == 0 { 0o777 } else { (w1 as u32) & 0o1777 };
@@ -831,17 +849,31 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                     if (r.words[0] as i64) >= 0
                         && matches!(
                             op,
-                            PosixOp::Stat | PosixOp::Lstat | PosixOp::GetDents | PosixOp::ReadLink
+                            PosixOp::Stat | PosixOp::Lstat | PosixOp::GetDents
+                                | PosixOp::GetDentsLong | PosixOp::ReadLink
                         )
                     {
                         let copy_len = match op {
                             PosixOp::Stat | PosixOp::Lstat => core::mem::size_of::<PosixStat>(),
-                            PosixOp::GetDents => {
-                                (r.words[0] as usize) * core::mem::size_of::<PosixDirent>()
+                            PosixOp::GetDents | PosixOp::GetDentsLong => {
+                                let size = if op == PosixOp::GetDentsLong {
+                                    core::mem::size_of::<PosixDirentLong>()
+                                } else {
+                                    core::mem::size_of::<PosixDirent>()
+                                };
+                                if r.words[0] > (IPC_SHM_MAX / size) as u64 {
+                                    reply.words[0] = (-EIO as i64) as u64;
+                                    return Some(reply);
+                                }
+                                r.words[0] as usize * size
                             }
                             _ => r.words[0] as usize,
                         };
-                        if st.write_client_bytes(shm0, st.read_shm_data(copy_len)) != copy_len {
+                        let bytes = match op {
+                            PosixOp::Stat | PosixOp::Lstat => st.stat_bytes(),
+                            _ => st.read_shm_data(copy_len),
+                        };
+                        if st.write_client_bytes(shm0, bytes) != copy_len {
                             reply.words[0] = (-EIO as i64) as u64;
                             return Some(reply);
                         }

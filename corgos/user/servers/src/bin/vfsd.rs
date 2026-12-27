@@ -530,13 +530,52 @@ fn write_shm_bytes(shm_cap: u32, data: &[u8], scratch_va: u64) -> usize {
     0
 }
 
-fn write_dirents_to_shm(
+/// The ext2 directory may occupy 4 MiB. Only retain one IPC page of
+/// names, including synthetic mount points at the end of the root listing.
+fn ext_dirents_to_shm<const N: usize>(
+    fs: &Ext2Fs,
+    path: &str,
+    root: bool,
+    mut skip: usize,
+    shm_cap: u32,
+    scratch: u64,
+) -> Result<usize, i32> {
+    let max = VFS_SHM_MAX / core::mem::size_of::<PosixDirentRecord<N>>();
+    let mut entries = Vec::new();
+    let mut push = |ino: u32, dtype: u8, name: &str| {
+        if skip > 0 {
+            skip -= 1;
+        } else if entries.len() < max {
+            entries.push((ino as u64, dtype, String::from(name)));
+        }
+    };
+    let mut virtuals = [Some("dev"), Some("proc"), Some("tmp")];
+    fs.visit_dir_entries(fs.resolve_path(path)?, |ino, dtype, name| {
+        if root {
+            for slot in &mut virtuals {
+                if *slot == Some(name) {
+                    *slot = None;
+                }
+            }
+        }
+        push(ino, dtype, name);
+    })?;
+    if root {
+        for name in virtuals.into_iter().flatten() {
+            push(0, 2, name);
+        }
+    }
+    let refs: Vec<_> = entries.iter().map(|(ino, dt, s)| (*ino, *dt, s.as_str())).collect();
+    write_dirents_to_shm::<N>(shm_cap, &refs, 0, scratch)
+}
+
+fn write_dirents_to_shm<const N: usize>(
     shm_cap: u32,
     entries: &[(u64, u8, &str)],
     start_idx: usize,
     scratch_va: u64,
 ) -> Result<usize, i32> {
-    let entry_sz = core::mem::size_of::<PosixDirent>();
+    let entry_sz = core::mem::size_of::<PosixDirentRecord<N>>();
     let max_entries = VFS_SHM_MAX / entry_sz;
     if start_idx >= entries.len() {
         return Ok(0);
@@ -558,22 +597,17 @@ fn write_dirents_to_shm(
     .is_ok()
     {
         // SAFETY: `scratch_va` is 4 KiB-aligned and maps `shm_cap` RW for `pages * 4096 >= total_bytes`.
-        let out = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut PosixDirent, count) };
-        for (i, &(ino, dtype, name)) in slice.iter().take(count).enumerate() {
-            let mut d = PosixDirent {
-                d_ino: ino,
-                d_type: dtype,
-                d_namlen: name.len().min(63) as u8,
-                _pad: [0; 6],
-                d_name: [0; 64],
-            };
-            let nb = name.as_bytes();
-            let l = nb.len().min(63);
-            d.d_name[..l].copy_from_slice(&nb[..l]);
-            out[i] = d;
-        }
+        let out = unsafe {
+            core::slice::from_raw_parts_mut(scratch_va as *mut PosixDirentRecord<N>, count)
+        };
+        // Always release the scratch mapping, including an overlong name
+        // error. No record from a failed batch is returned to the caller.
+        let result = out.iter_mut().zip(slice).try_for_each(|(slot, &(ino, dtype, name))| {
+            *slot = PosixDirentRecord::encode(ino, dtype, name)?;
+            Ok(())
+        });
         let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-        return Ok(count);
+        return result.map(|()| count);
     }
     Err(-EIO)
 }
@@ -1817,7 +1851,8 @@ impl VfsState {
         let opening = op == PosixOp::Open as u64;
         let file_op = opening || op == PosixOp::Stat as u64 || op == PosixOp::Lstat as u64
             || op == PosixOp::Read as u64 || op == PosixOp::Write as u64
-            || op == PosixOp::GetDents as u64 || op == PosixOp::Truncate as u64
+            || op == PosixOp::GetDents as u64 || op == PosixOp::GetDentsLong as u64
+            || op == PosixOp::Truncate as u64
             || op == PosixOp::Fsync as u64 || op == PosixOp::ReadPrivate as u64;
         if op == PosixOp::Truncate as u64 && self.raw_blk_ep(path).is_some() {
             reply.words[0] = (-EINVAL as i64) as u64;
@@ -2577,8 +2612,23 @@ impl VfsState {
                 }
             }
 
-            x if x == PosixOp::GetDents as u64 => {
+            x if x == PosixOp::GetDents as u64 || x == PosixOp::GetDentsLong as u64 => {
                 let start_idx = msg.words[1] as usize;
+                let scratch = self.scratch_va;
+                let emit = |entries: &[(u64, u8, &str)]| {
+                    if x == PosixOp::GetDentsLong as u64 {
+                        write_dirents_to_shm::<256>(data_shm, entries, start_idx, scratch)
+                    } else {
+                        write_dirents_to_shm::<64>(data_shm, entries, start_idx, scratch)
+                    }
+                };
+                let emit_ext = |fs: &Ext2Fs, sub: &str, root| {
+                    if x == PosixOp::GetDentsLong as u64 {
+                        ext_dirents_to_shm::<256>(fs, sub, root, start_idx, data_shm, scratch)
+                    } else {
+                        ext_dirents_to_shm::<64>(fs, sub, root, start_idx, data_shm, scratch)
+                    }
+                };
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
                         "perf", "profile", "stacks", "cpuinfo", "meminfo", "uptime", "time", "mounts",
@@ -2607,7 +2657,7 @@ impl VfsState {
                         .enumerate()
                         .map(|(i, &n)| ((i + 1) as u64, 1, n))
                         .collect();
-                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
+                    emit(&list)
                 } else if path == "/dev" {
                     let mut list = alloc::vec![
                         (1, 3, "ttyS0"),
@@ -2642,7 +2692,7 @@ impl VfsState {
                             _ => {}
                         }
                     }
-                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
+                    emit(&list)
                 } else if path == "/tmp" {
                     let list: Vec<(u64, u8, &str)> = self
                         .tmpfs
@@ -2654,7 +2704,7 @@ impl VfsState {
                             ((i + 1) as u64, dtype, k.as_str())
                         })
                         .collect();
-                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
+                    emit(&list)
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     let clean = sub.trim_end_matches('/');
                     if self.tmpfs.get(clean).is_some_and(TmpFile::is_dir) {
@@ -2673,7 +2723,7 @@ impl VfsState {
                             .enumerate()
                             .map(|(i, (dt, name))| ((i + 1) as u64, dt, name))
                             .collect();
-                        write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
+                        emit(&list)
                     } else if self.tmpfs.contains_key(clean) {
                         Err(-ENOTDIR)
                     } else {
@@ -2721,7 +2771,7 @@ impl VfsState {
                                 )
                             })
                             .collect();
-                        write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
+                        emit(&refs)
                     })
                 } else if let Some((idx, sub)) = self.find_fat_mount_sub(path) {
                     match self.fat_mounts[idx].fs.list_dir(sub) {
@@ -2730,7 +2780,7 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
                                 .collect();
-                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
+                            emit(&refs)
                         }
                         Err(e) => Err(e),
                     }
@@ -2741,40 +2791,14 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino, *dt, s.as_str()))
                                 .collect();
-                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
+                            emit(&refs)
                         }
                         Err(e) => Err(e),
                     }
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
-                    let fs = &self.ext_mounts[idx].fs;
-                    match fs.resolve_path(sub).and_then(|ino| fs.read_dir_entries(ino)) {
-                        Ok(ents) => {
-                            let refs: Vec<(u64, u8, &str)> = ents
-                                .iter()
-                                .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
-                                .collect();
-                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
-                        }
-                        Err(e) => Err(e),
-                    }
+                    emit_ext(&self.ext_mounts[idx].fs, sub, false)
                 } else if let Some(fs) = self.ext2.as_ref() {
-                    match fs.resolve_path(path).and_then(|ino| fs.read_dir_entries(ino)) {
-                        Ok(mut ents) => {
-                            if path == "/" {
-                                for virt in ["dev", "proc", "tmp"] {
-                                    if !ents.iter().any(|(_, _, n)| n == virt) {
-                                        ents.push((0, 2, String::from(virt)));
-                                    }
-                                }
-                            }
-                            let refs: Vec<(u64, u8, &str)> = ents
-                                .iter()
-                                .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
-                                .collect();
-                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
-                        }
-                        Err(e) => Err(e),
-                    }
+                    emit_ext(fs, path, path == "/")
                 } else {
                     Err(-ENOENT)
                 };

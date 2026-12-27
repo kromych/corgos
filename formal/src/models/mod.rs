@@ -11,6 +11,7 @@ pub mod event_driver_ring;
 pub mod fork;
 pub mod jail_path;
 pub mod microkernel_ipc;
+pub mod pack_publication;
 pub mod page_allocator;
 pub mod percpu_scheduler;
 #[cfg(test)]

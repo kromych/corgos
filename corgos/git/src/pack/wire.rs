@@ -5,9 +5,10 @@ use super::{
     be32, delta, sha1, BTreeMap, Cursor, Error, Fs, Kind, Object, Oid, Pack, Packs, Repository,
     Result, Vec, DELTA, MAX_DELTAS, MAX_OBJECTS, MAX_PACK_BYTES, PACK,
 };
-use crate::object::inflate_prefix;
+use crate::{object::inflate_prefix, PackWriter};
 use alloc::format;
 use corgos_abi::crash::{crc32_finalize, crc32_update};
+use corgos_sha1::Sha1;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 const MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -216,7 +217,6 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    /// Append directly to the request. Large pushes need only one pack buffer.
     pub(crate) fn new(mut bytes: Vec<u8>) -> Self {
         let start = bytes.len();
         bytes.extend_from_slice(b"PACK\0\0\0\x02\0\0\0\0");
@@ -227,40 +227,102 @@ impl Writer {
         }
     }
 
-    pub(crate) fn push(&mut self, obj: &Object) -> Result<()> {
-        if self.count >= MAX_OBJECTS {
-            return Err(Error::TooLarge);
-        }
+    pub(crate) fn fits_prefix(&self, obj: &Object) -> bool {
+        self.bytes.len() + obj.data.len() <= 1024 * 1024
+    }
+
+    fn record(obj: &Object, write: &mut PackWriter<'_>) -> Result<()> {
         let kind = match obj.kind {
             Kind::Commit => 1,
             Kind::Tree => 2,
             Kind::Blob => 3,
             Kind::Tag => 4,
         };
+        let mut header = [0u8; 12];
         let mut n = obj.data.len();
         let mut b = kind << 4 | (n & 15) as u8;
         n >>= 4;
+        let mut i = 0;
         while n != 0 {
-            self.bytes.push(b | 128);
+            header[i] = b | 128;
+            i += 1;
             b = (n & 127) as u8;
             n >>= 7;
         }
-        self.bytes.push(b);
-        let compressed = compress_to_vec_zlib(&obj.data, 6);
-        if self.bytes.len() - self.start + compressed.len() + 20 > MAX_PACK_BYTES {
+        header[i] = b;
+        write(&header[..=i])?;
+        write(&compress_to_vec_zlib(&obj.data, 6))
+    }
+
+    pub(crate) fn push(&mut self, obj: &Object) -> Result<()> {
+        if self.count >= MAX_OBJECTS {
             return Err(Error::TooLarge);
         }
-        self.bytes.extend_from_slice(&compressed);
+        Self::record(obj, &mut |data| {
+            if self.bytes.len() - self.start + data.len() + 20 > MAX_PACK_BYTES {
+                return Err(Error::TooLarge);
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(())
+        })?;
         self.count += 1;
         Ok(())
     }
 
+    fn set_count(&mut self, count: usize) {
+        self.bytes[self.start + 8..self.start + 12].copy_from_slice(&(count as u32).to_be_bytes());
+    }
+
     pub(crate) fn finish(mut self) -> Vec<u8> {
-        self.bytes[self.start + 8..self.start + 12]
-            .copy_from_slice(&(self.count as u32).to_be_bytes());
+        self.set_count(self.count);
         self.bytes
             .extend_from_slice(&sha1(&self.bytes[self.start..]));
         self.bytes
+    }
+
+    /// The walk already bounded and verified these IDs. Read them back
+    /// individually so the full request never has to fit in memory.
+    pub(crate) fn spool(
+        mut self,
+        repo: &Repository<'_, impl Fs>,
+        rest: &[Oid],
+        write: &mut PackWriter<'_>,
+    ) -> Result<u64> {
+        let count = self.count + rest.len();
+        if count > MAX_OBJECTS {
+            return Err(Error::TooLarge);
+        }
+        self.set_count(count);
+        let mut digest = Sha1::new();
+        digest.update(&self.bytes[self.start..]);
+        let mut len = self.bytes.len() as u64;
+        const BLOCK: usize = 256 * 1024;
+        let mut buf = Vec::with_capacity(BLOCK);
+        let mut append = |mut data: &[u8]| {
+            while !data.is_empty() {
+                let n = data.len().min(BLOCK - buf.len());
+                buf.extend_from_slice(&data[..n]);
+                data = &data[n..];
+                if buf.len() == BLOCK {
+                    write(&buf)?;
+                    buf.clear();
+                }
+            }
+            Ok(())
+        };
+        append(&self.bytes)?;
+        for &id in rest {
+            Self::record(&repo.object(id)?, &mut |data| {
+                len += data.len() as u64;
+                digest.update(data);
+                append(data)
+            })?;
+        }
+        append(&digest.finalize())?;
+        if !buf.is_empty() {
+            write(&buf)?;
+        }
+        Ok(len + 20)
     }
 }
 
@@ -288,7 +350,11 @@ mod tests {
             positions: BTreeMap::from([(wrong, 0)]),
         };
         let idx = index(&pack, hash);
-        let indexed = Packs::Indexed(vec![Pack::parse(hash, pack.bytes, &idx).unwrap()]);
+        let indexed = Packs::Indexed {
+            memory: vec![Pack::parse(hash, pack.bytes, &idx).unwrap()].into(),
+            disk: Default::default(),
+            fresh: false,
+        };
         assert_eq!(
             indexed.object(wrong),
             Err(Error::Invalid("packed object checksum"))

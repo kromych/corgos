@@ -5,6 +5,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+zlib-rs = { version = "0.6.9", default-features = false, features = ["rust-allocator"] }
 corgos_abi.workspace = true
 corgos_sha1.workspace = true
 miniz_oxide.workspace = true
@@ -12,3 +13,11 @@ miniz_oxide.workspace = true
 [[bin]]
 name = "corgit"
 path = "src/main.rs"
+
+# Runtime SIMD selection on conventional Linux hosts. The freestanding
+# x86-64 target uses target_env="" and only the configured CPU features.
+[target.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))'.dependencies]
+zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", default-features = false }

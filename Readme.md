@@ -301,9 +301,9 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
-[Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. It can clone, commit named files, switch branches, tag, fetch, merge, rebase linear history and push. Use an explicit `--force-with-lease=OID` when replacing a known remote tip. Conflicts stop the operation and leave the working files in place.
+[Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
 
-The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice as `corgi`. It measures elapsed time, disk space, inode use and block device I/O through the final sync.
+The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
 
 ### Users, Limits, PKI, and Jails
 
@@ -626,7 +626,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.3"
+revision = "v0.2.4"
 log_device = com1
 log_level = info
 wait_for_start = false
