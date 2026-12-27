@@ -1,8 +1,52 @@
 //! Event queue and wakeup policy shared with the host-side xhcid tests.
 
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
+use corgos_abi::posix::{EIO, ENOMEM};
 use corgos_usb::dbc::Trb;
-use corgos_usb::xhci_hcd::{XhciEvent, CC_SHORT_PACKET, CC_SUCCESS};
+use corgos_usb::xhci_hcd::{DmaArena, DmaSlice, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS};
+
+pub(super) fn completed(slot: u8, result: Result<(u8, u8), i32>) -> bool {
+    matches!(result, Ok((s, CC_SUCCESS)) if s == slot)
+}
+
+/// EP0 normally shares one page across all slots. Never reuse it or submit
+/// another transfer on that slot if endpoint recovery was inconclusive.
+#[derive(Default)]
+pub(super) struct ControlPages {
+    shared: Option<DmaSlice>,
+    held: Vec<(u8, DmaSlice)>,
+}
+
+impl ControlPages {
+    pub(super) fn get(&mut self, slot: u8, arena: &mut DmaArena) -> Result<DmaSlice, i32> {
+        if self.held.iter().any(|(s, _)| *s == slot) {
+            return Err(-EIO);
+        }
+        if self.shared.is_none() {
+            self.shared = arena.alloc_pages(1);
+        }
+        self.shared.ok_or(-ENOMEM)
+    }
+
+    pub(super) fn quarantine(&mut self, slot: u8) {
+        if let Some(page) = self.shared.take() {
+            self.held.push((slot, page));
+        }
+    }
+
+    pub(super) fn disabled(&mut self, slot: u8, arena: &mut DmaArena) {
+        if let Some(idx) = self.held.iter().position(|(s, _)| *s == slot) {
+            arena.free_pages(self.held.swap_remove(idx).1);
+        }
+    }
+}
+
+/// Keep the deepest-first teardown order and only remember successfully
+/// disabled slots. A sibling's success says nothing about outstanding DMA.
+pub(super) fn disable_slots(slots: &mut Vec<(usize, u8)>, mut disable: impl FnMut(u8) -> bool) {
+    slots.sort_by_key(|a| core::cmp::Reverse(a.0));
+    slots.retain(|&(_, slot)| disable(slot));
+}
 
 /// A short control IN can generate two events. The Data Stage supplies the
 /// residual, but the Status Stage must finish before the DMA page is reused.
@@ -86,12 +130,47 @@ mod tests {
     use corgos_usb::xhci_hcd::CC_STALL;
 
     #[test]
+    fn slot_dma_waits_for_matching_completion_and_ep0_failure_is_isolated() {
+        let mut backing = alloc::vec![0u8; 3 * 4096];
+        let va = (backing.as_mut_ptr() as usize + 4095) & !4095;
+        // SAFETY: backing holds two complete pages following the aligned start.
+        let mut arena = unsafe { DmaArena::new(va, 0x10000, 8192) };
+        let mut pages = ControlPages::default();
+        let old = pages.get(1, &mut arena).unwrap();
+        pages.quarantine(1);
+        assert_eq!(pages.get(1, &mut arena).unwrap_err(), -EIO);
+        assert_ne!(pages.get(2, &mut arena).unwrap().pa, old.pa);
+        let mut slots = alloc::vec![(1, 1), (3, 2), (3, 3), (3, 4)];
+        disable_slots(&mut slots, |s| completed(s, match s {
+            1 => Err(-EIO),
+            2 => Ok((2, CC_SUCCESS)),
+            3 => Ok((2, CC_SUCCESS)),
+            _ => Ok((4, CC_STALL)),
+        }));
+        assert_eq!(slots, [(3, 2)]);
+        pages.disabled(2, &mut arena);
+        assert_eq!(arena.used_pages(), 2);
+        pages.disabled(1, &mut arena);
+        assert_eq!(arena.used_pages(), 1);
+    }
+
+    #[test]
     fn control_short_keeps_data_residual_until_status() {
         let mut td = ControlCompletion::new(0x1020, true);
         assert_eq!(td.observe(0x0ff0, CC_STALL, 0), None);
         assert_eq!(td.observe(0x1030, CC_SHORT_PACKET, 20), None);
         assert_eq!(td.observe(0x1010, CC_SHORT_PACKET, 7), None);
         assert_eq!(td.observe(0x1020, CC_SUCCESS, 0), Some((CC_SUCCESS, 7)));
+    }
+
+    #[test]
+    fn short_uvc_probe_is_not_padded_by_successful_status() {
+        for requested in [34, 48] {
+            let mut td = ControlCompletion::new(0x1020, true);
+            assert_eq!(td.observe(0x1010, CC_SHORT_PACKET, requested - 26), None);
+            let (cc, residual) = td.observe(0x1020, CC_SUCCESS, 0).unwrap();
+            assert_eq!((cc, requested - residual), (CC_SUCCESS, 26));
+        }
     }
 
     #[test]

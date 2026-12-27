@@ -244,7 +244,7 @@ struct XhciHost {
     irq_cap: CapId,
     irq_notif: CapId,
     use_msi: bool,
-    ctrl_buf: DmaSlice,
+    control_pages: events::ControlPages,
     msc_buf: DmaSlice,
     cbw_buf: DmaSlice,
     hub_intr_dma: DmaSlice,
@@ -899,23 +899,25 @@ impl XhciHost {
         }
     }
 
-    fn disable_slot(&mut self, slot_id: u8) {
-        if slot_id != 0 {
-            if self.capture.as_ref().is_some_and(|job| job.slot == slot_id) {
-                self.capture = None;
-            }
-            let pa = self.hc.submit_disable_slot(slot_id);
-            if !matches!(self.wait_cmd(pa, 500), Ok((s, CC_SUCCESS)) if s == slot_id) {
-                uprintln!("[xhcid] Disable Slot {slot_id} failed, retaining slot DMA");
-                return;
-            }
-            self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
-            // Discard any stale Transfer Events belonging to the disabled slot so slot-ID reuse
-            // cannot confuse an upcoming device's completions.
-            self.pending.retain(|ev| {
-                !matches!(ev, XhciEvent::Transfer { slot_id: s, .. } if *s == slot_id)
-            });
+    fn disable_slot(&mut self, slot_id: u8) -> bool {
+        if slot_id == 0 {
+            return false;
         }
+        if self.capture.as_ref().is_some_and(|job| job.slot == slot_id) {
+            self.capture = None;
+        }
+        let pa = self.hc.submit_disable_slot(slot_id);
+        if !events::completed(slot_id, self.wait_cmd(pa, 500)) {
+            uprintln!("[xhcid] Disable Slot {slot_id} failed, retaining slot DMA");
+            return false;
+        }
+        self.control_pages.disabled(slot_id, &mut self.arena);
+        self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
+        // Discard stale completions before slot-ID reuse.
+        self.pending.retain(|ev| {
+            !matches!(ev, XhciEvent::Transfer { slot_id: s, .. } if *s == slot_id)
+        });
+        true
     }
 
     fn recover_ep0(&mut self, slot_id: u8, stop_first: bool) {
@@ -924,9 +926,12 @@ impl XhciHost {
         } else {
             self.hc.submit_reset_endpoint(slot_id, 1)
         };
-        let _ = self.wait_cmd(cmd_pa, 250);
-        if let Ok(d_pa) = self.hc.submit_set_tr_deq(slot_id, 1) {
-            let _ = self.wait_cmd(d_pa, 250);
+        let recovered = events::completed(slot_id, self.wait_cmd(cmd_pa, 250))
+            && self.hc.submit_set_tr_deq(slot_id, 1)
+                .is_ok_and(|pa| events::completed(slot_id, self.wait_cmd(pa, 250)));
+        if !recovered {
+            self.control_pages.quarantine(slot_id);
+            uprintln!("[xhcid] EP0 recovery failed on slot {slot_id}, retaining control DMA");
         }
     }
 
@@ -950,22 +955,23 @@ impl XhciHost {
         // submit_control programs the setup packet's wLength into the Data TRB.
         // Clipping only the CPU copy would still let DMA cross the staging page.
         let len = usize::from(setup.w_length);
-        if len > buf.len() || len > self.ctrl_buf.len {
+        let ctrl_buf = self.control_pages.get(slot_id, &mut self.arena)?;
+        if len > buf.len() || len > ctrl_buf.len {
             return Err(-EINVAL);
         }
         if !setup.is_dir_in() && len > 0 {
-            // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
+            // SAFETY: `ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), self.ctrl_buf.va as *mut u8, len);
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), ctrl_buf.va as *mut u8, len);
             }
         } else if setup.is_dir_in() && len > 0 {
             // Zero the staging page before IN transfers so short packets cannot expose stale bytes.
-            // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
+            // SAFETY: `ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
             unsafe {
-                core::ptr::write_bytes(self.ctrl_buf.va as *mut u8, 0, len);
+                core::ptr::write_bytes(ctrl_buf.va as *mut u8, 0, len);
             }
         }
-        let status_pa = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
+        let status_pa = self.hc.submit_control(slot_id, setup, ctrl_buf.pa)?;
         let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, len != 0, timeout_ms) {
             Ok(v) => v,
             Err(e) => {
@@ -979,9 +985,9 @@ impl XhciHost {
         }
         let got = len.checked_sub(residual as usize).ok_or(-EIO)?;
         if setup.is_dir_in() && got > 0 {
-            // SAFETY: `self.ctrl_buf.va` holds `got <= 4096` DMA bytes received from EP0.
+            // SAFETY: `ctrl_buf.va` holds `got <= 4096` DMA bytes received from EP0.
             unsafe {
-                core::ptr::copy_nonoverlapping(self.ctrl_buf.va as *const u8, buf.as_mut_ptr(), got);
+                core::ptr::copy_nonoverlapping(ctrl_buf.va as *const u8, buf.as_mut_ptr(), got);
             }
         }
         Ok(got)
@@ -1335,27 +1341,21 @@ impl XhciHost {
         let mut freed_hub_slots = Vec::new();
         self.active_hubs.retain(|h| {
             if matches_prefix(&h.topo.port_path_string()) {
-                freed_hub_slots.push(h.intr_buf_slot);
+                freed_hub_slots.push((h.slot_id, h.intr_buf_slot));
                 false
             } else {
                 true
             }
         });
-        for b in freed_hub_slots {
-            self.free_hub_buf_slot(b);
-        }
         let mut freed_hid_slots = Vec::new();
         self.active_hids.retain(|h| {
             if matches_prefix(&h.port_path) {
-                freed_hid_slots.push(h.buf_slot);
+                freed_hid_slots.push((h.slot_id, h.buf_slot));
                 false
             } else {
                 true
             }
         });
-        for b in freed_hid_slots {
-            self.free_hid_buf_slot(b);
-        }
         let my_host_idx = self.bus_num.saturating_sub(1) as usize;
         for (idx, slot) in msc_devs.iter_mut().enumerate() {
             if let Some(ref m) = slot {
@@ -1390,14 +1390,22 @@ impl XhciHost {
             }
         }
         // Per xHCI 1.2 §4.6.4, disable downstream child slots before their parent hub slot.
-        dead_slots.sort_by_key(|a| core::cmp::Reverse(a.0));
+        events::disable_slots(&mut dead_slots, |slot| self.disable_slot(slot));
         let slot_count = dead_slots.len();
-        for (_, s) in dead_slots {
-            self.disable_slot(s);
+        let disabled = |slot| dead_slots.iter().any(|&(_, s)| s == slot);
+        for (slot, b) in freed_hub_slots {
+            if disabled(slot) {
+                self.free_hub_buf_slot(b);
+            }
         }
-        // Release NIC RX/TX/INTR DMA pages only after `Disable Slot` completed on the controller.
+        for (slot, b) in freed_hid_slots {
+            if disabled(slot) {
+                self.free_hid_buf_slot(b);
+            }
+        }
+        // External DMA buffers are owned by the same slot as the transfer rings.
         let removed_nic = !dead_nics.is_empty();
-        for n in dead_nics {
+        for n in dead_nics.into_iter().filter(|n| disabled(n.slot_id)) {
             self.arena.free_pages(n.rx_dma);
             self.arena.free_pages(n.tx_dma);
             if let Some(idma) = n.intr_dma {
@@ -3263,7 +3271,6 @@ fn init_host_from_resources(
         }
     };
 
-    let ctrl_buf = arena.alloc_pages(1)?;
     let msc_buf = arena.alloc_pages(MAX_BLK_PAGES)?;
     let cbw_buf = arena.alloc_pages(1)?;
     let hub_intr_dma = arena.alloc_pages(1)?;
@@ -3287,7 +3294,7 @@ fn init_host_from_resources(
         irq_cap: res.irq_cap,
         irq_notif: res.irq_notif,
         use_msi: res.use_msi,
-        ctrl_buf,
+        control_pages: events::ControlPages::default(),
         msc_buf,
         cbw_buf,
         hub_intr_dma,

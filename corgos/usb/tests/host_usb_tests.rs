@@ -1100,6 +1100,14 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
             UsbSetupPacket::set_configuration(1)
         } else if i % 4 == 1 {
             UsbSetupPacket::get_config_desc(1, 4096)
+        } else if i % 8 == 3 {
+            UsbSetupPacket {
+                bm_request_type: 0xa1,
+                b_request: 0x81,
+                w_value: if i % 16 == 3 { 0x0100 } else { 0x0200 },
+                w_index: 1,
+                w_length: 34,
+            }
         } else {
             UsbSetupPacket::get_device_desc(18)
         };
@@ -1123,7 +1131,7 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
             if td_slots == 3 {
                 let data = *base.add(status_idx - 1);
                 assert_eq!(data.trb_type(), TRB_TYPE_DATA_STAGE);
-                assert_eq!(data.control & TRB_FLAG_ISP != 0, i % 4 == 1);
+                assert_eq!(data.control & TRB_FLAG_ISP != 0, i % 4 == 1 || i % 16 == 3);
                 assert_eq!((*base.add(status_idx - 2)).trb_type(), TRB_TYPE_SETUP_STAGE);
             } else {
                 assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_SETUP_STAGE);

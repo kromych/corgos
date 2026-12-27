@@ -55,6 +55,7 @@ struct XhciHost {
     capture: Option<capture::Job>,
     controls: Vec<UsbSetupPacket>,
     fail_cmd: bool,
+    short_probe: bool,
     isoch: bool,
 }
 
@@ -115,6 +116,7 @@ impl XhciHost {
             capture: None,
             controls: Vec::new(),
             fail_cmd: false,
+            short_probe: false,
             isoch,
         }
     }
@@ -143,6 +145,9 @@ impl XhciHost {
                 data[18..22].copy_from_slice(&614400u32.to_le_bytes());
                 let payload = if self.isoch { 1700u32 } else { 16384 };
                 data[22..26].copy_from_slice(&payload.to_le_bytes());
+                if self.short_probe {
+                    return Ok(26);
+                }
             }
         }
         Ok(s.w_length as usize)
@@ -227,6 +232,22 @@ impl XhciHost {
             residual: len - payload.len() as u32,
         });
     }
+}
+
+#[test]
+fn short_probe_never_commits_or_arms_the_camera() {
+    let mut backing = alloc_aligned_dma_backing(96);
+    let mut h = XhciHost::new(&mut backing, true);
+    h.short_probe = true;
+    let baseline = h.arena.used_pages();
+    let mut out = vec![0; BLK_PROC_MAX_BYTES];
+    let (result, reply) = h.request(0, false, &mut out);
+    assert_eq!(result, Err(-EAGAIN));
+    h.advance(); // SET_CUR
+    h.advance(); // GET_CUR returns only 26 of 34 requested bytes
+    assert_eq!(h.request(reply.words[1], false, &mut out).0, Err(-EIO));
+    assert_eq!(h.controls.len(), 2);
+    assert_eq!(h.arena.used_pages(), baseline);
 }
 
 #[test]
