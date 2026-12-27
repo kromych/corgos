@@ -3,6 +3,9 @@
 
 extern crate alloc;
 
+#[path = "../../user/apps/src/bin/stresstest/counters.rs"]
+mod counters;
+
 #[path = "../../user/apps/src/bin/stresstest/plan.rs"]
 mod plan;
 use plan::Plan;

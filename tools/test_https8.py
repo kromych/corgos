@@ -164,6 +164,7 @@ def exercise(proc, server):
                 assert (f"[HTTPS8 PASS] nic={name} source=10.0.2.15 8DL+8UL "
                         f"rx_bytes={8 * size} tx_bytes={8 * size}").encode() in output
             assert output.count(b" Mbps rx_ms=") == len(names)
+            assert b"[HTTPS8 sampled changes] perf: delta_cpus=" in output and b"busy/span" in output
         expected = collections.Counter(f"/dl/{i}?bytes={size}" for size in sizes.values() for i in range(8))
         expected.update({f"/ul/{i}": len(names) for i in range(8)})
         assert server.counts == expected, server.counts

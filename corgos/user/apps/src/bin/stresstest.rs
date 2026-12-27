@@ -21,6 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::CAP_PERF_READER;
 use corgos_abi::jail::JailRlimits;
+use corgos_abi::perf::PerfSample;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
 use corgos_net::http::{
@@ -31,6 +32,8 @@ use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
+#[path = "stresstest/counters.rs"]
+mod counters;
 #[path = "stresstest/network.rs"]
 mod network;
 
@@ -292,7 +295,7 @@ fn phase3_concurrent_network_stress() {
     );
 }
 
-fn phase4_stability_and_perf_audit(seq_before: &[u64], pf_before: u64) {
+fn phase4_stability_and_perf_audit(before: &[PerfSample]) {
     let info = sys::sysinfo().expect("sysinfo audit");
     // Wait up to 1.25 s so both busy CPUs (250 ms period) and idle CPUs (1 Hz deep-idle period)
     // complete at least one periodic PMU sample after the stress waves.
@@ -307,8 +310,9 @@ fn phase4_stability_and_perf_audit(seq_before: &[u64], pf_before: u64) {
         for c in 0..info.cpu_count {
             let ro = sys::perf_read(CAP_PERF_READER, c).expect("perf_read audit");
             total_pf += ro.latest.page_faults;
-            total_ctx += ro.latest.ctx_switches;
-            if ro.latest.sample_seq > seq_before[c as usize] {
+            let first = &before[c as usize];
+            total_ctx += ro.latest.ctx_switches.saturating_sub(first.ctx_switches);
+            if ro.latest.sample_seq > first.sample_seq {
                 advanced += 1;
             }
         }
@@ -316,6 +320,7 @@ fn phase4_stability_and_perf_audit(seq_before: &[u64], pf_before: u64) {
             break;
         }
     }
+    let pf_before: u64 = before.iter().map(|s| s.page_faults).sum();
     let delta_pf = total_pf.saturating_sub(pf_before);
     assert_eq!(
         advanced, info.cpu_count,
@@ -903,30 +908,32 @@ fn load_stress_trust_store() -> TrustStore {
     store
 }
 
-fn print_perf_snapshot(tag: &str, seq_before: &[u64]) {
+fn print_perf_snapshot(tag: &str, before: &[PerfSample]) {
     let info = sys::sysinfo().expect("sysinfo");
     let mut total_ctx = 0u64;
     let mut total_irq = 0u64;
     let mut total_sys = 0u64;
     let mut total_pf = 0u64;
     let mut busy_str = String::new();
-    for c in 0..info.cpu_count {
-        if let Ok(ro) = sys::perf_read(CAP_PERF_READER, c) {
-            total_ctx += ro.latest.ctx_switches;
-            total_irq += ro.latest.irqs;
-            total_sys += ro.latest.syscalls;
-            total_pf += ro.latest.page_faults;
-            let s = format!(
-                "c{}:{}ms ",
-                c,
-                ro.latest.busy_ns / 1_000_000
-            );
-            busy_str.push_str(&s);
-        }
+    let mut sampled = 0;
+    for (c, first) in before.iter().enumerate() {
+        let Some(d) = sys::perf_read(CAP_PERF_READER, c as u32)
+            .ok()
+            .and_then(|ro| counters::delta(first, &ro.latest))
+        else {
+            busy_str.push_str(&format!("c{c}:n/a "));
+            continue;
+        };
+        sampled += 1;
+        total_ctx += d.ctx;
+        total_irq += d.irqs;
+        total_sys += d.syscalls;
+        total_pf += d.faults;
+        busy_str.push_str(&format!("c{c}:{}/{}ms ", d.busy_ms, d.span_ms));
     }
-    let _ = seq_before;
     pprintln!(
-        "[{tag}] perf: syscalls={total_sys} irqs={total_irq} ctx_sw={total_ctx} pf={total_pf} free_ram={}MiB {}",
+        "[{tag}] perf: delta_cpus={sampled}/{} syscalls={total_sys} irqs={total_irq} ctx_sw={total_ctx} pf={total_pf} free_ram={}MiB busy/span {}",
+        before.len(),
         info.free_ram_bytes >> 20,
         busy_str.trim()
     );
@@ -1127,7 +1134,7 @@ fn run_https_duplex(
     (rx_bytes, tx_bytes, elapsed_ms)
 }
 
-fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u64], pf_before: u64) {
+fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, before: &[PerfSample]) {
     pprintln!("=== CorgOS Simultaneous Resource Exhaustion + Duplex Throughput Test ===");
     let info0 = sys::sysinfo().expect("sysinfo combo");
     pprintln!(
@@ -1286,8 +1293,8 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
         info0.free_ram_bytes >> 20,
         info_end.free_ram_bytes >> 20
     );
-    print_perf_snapshot("COMBO", seq_before);
-    phase4_stability_and_perf_audit(seq_before, pf_before);
+    print_perf_snapshot("COMBO", before);
+    phase4_stability_and_perf_audit(before);
     pprintln!("[STRESSTEST-COMBO] SIMULTANEOUS EXHAUSTION + THROUGHPUT PASSED");
 }
 
@@ -1296,15 +1303,13 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     let info = sys::sysinfo().expect("sysinfo");
-    let mut seq_before = Vec::new();
-    let mut pf_before = 0u64;
+    let mut before = Vec::new();
     for c in 0..info.cpu_count {
         let Ok(ro) = sys::perf_read(CAP_PERF_READER, c) else {
             pprintln!("stresstest: host root performance counters required");
             posix::exit(1);
         };
-        seq_before.push(ro.latest.sample_seq);
-        pf_before += ro.latest.page_faults;
+        before.push(ro.latest);
     }
 
     if args.iter().any(|a| a == "--https8" || a == "--nic") {
@@ -1312,7 +1317,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("[HTTPS8 FAIL] {e}");
             posix::exit(1);
         }
-        print_perf_snapshot("HTTPS8 system totals", &seq_before);
+        print_perf_snapshot("HTTPS8 sampled changes", &before);
     } else if let Some(pos) = args.iter().position(|a| a == "--disk16") {
         let size_kib = args
             .get(pos + 1)
@@ -1334,8 +1339,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             tot_kbs / 1024,
             (tot_kbs % 1024) * 10 / 1024,
         );
-        print_perf_snapshot("DISK16", &seq_before);
-        phase4_stability_and_perf_audit(&seq_before, pf_before);
+        print_perf_snapshot("DISK16", &before);
+        phase4_stability_and_perf_audit(&before);
     } else if let Some(pos) = args.iter().position(|a| a == "--https16") {
         let url = args
             .get(pos + 1)
@@ -1363,11 +1368,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             tot_kbs / 1024,
             (tot_kbs % 1024) * 10 / 1024,
         );
-        print_perf_snapshot("HTTPS16", &seq_before);
-        phase4_stability_and_perf_audit(&seq_before, pf_before);
+        print_perf_snapshot("HTTPS16", &before);
+        phase4_stability_and_perf_audit(&before);
     } else if let Some(pos) = args.iter().position(|a| a == "--combo") {
         let url = args.get(pos + 1).map(String::as_str);
-        run_combo_exhaustion_and_throughput(url, &seq_before, pf_before);
+        run_combo_exhaustion_and_throughput(url, &before);
     } else if args.iter().any(|a| a == "--exhaust" || a == "-e") {
         pprintln!("=== CorgOS Process, Thread & Resource Exhaustion Stress Test ===");
         exhaust_1_kill_semantics();
@@ -1375,14 +1380,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         exhaust_3_thread_storm(false);
         exhaust_4_fd_pipe_socket_mem(false);
         exhaust_5_jail_bomb_and_kill_jail();
-        phase4_stability_and_perf_audit(&seq_before, pf_before);
+        phase4_stability_and_perf_audit(&before);
         pprintln!("[STRESSTEST-EXHAUST] ALL 5/5 EXHAUSTION & KILL PHASES PASSED");
     } else {
         pprintln!("=== CorgOS Multi-CPU SMP Stress Test ===");
         let _ = phase1_process_churn_and_reclamation();
         let _ = phase2_concurrent_file_io();
         phase3_concurrent_network_stress();
-        phase4_stability_and_perf_audit(&seq_before, pf_before);
+        phase4_stability_and_perf_audit(&before);
     }
     posix::exit(0);
 }
