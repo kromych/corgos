@@ -124,7 +124,16 @@ impl Object {
 
 /// Decode one complete zlib stream. A second stream or trailing garbage
 /// is corruption even when the hash of the first object matches.
-pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let (data, rest) = inflate_prefix(input, limit)?;
+    if !rest.is_empty() {
+        return Err(Error::Invalid("zlib stream"));
+    }
+    Ok(data)
+}
+
+/// Packet boundaries in an unindexed pack are defined by the zlib streams.
+pub(crate) fn inflate_prefix(mut input: &[u8], limit: usize) -> Result<(Vec<u8>, &[u8])> {
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
     let mut out = vec![0; (input.len() * 2).clamp(1, limit + 1)];
@@ -137,9 +146,9 @@ pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
             return Err(Error::TooLarge);
         }
         match status {
-            TINFLStatus::Done if input.is_empty() => {
+            TINFLStatus::Done => {
                 out.truncate(pos);
-                return Ok(out);
+                return Ok((out, input));
             }
             TINFLStatus::HasMoreOutput if out.len() <= limit => {
                 out.resize((out.len() * 2).min(limit + 1), 0);

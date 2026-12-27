@@ -10,6 +10,7 @@ pub mod advertise;
 mod cli;
 mod commit;
 mod index;
+pub mod network;
 mod object;
 mod pack;
 mod push;
