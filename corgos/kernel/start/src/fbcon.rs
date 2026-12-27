@@ -34,6 +34,9 @@ fn wc_fence() {
 struct FbConsole {
     fb_phys: u64,
     va: u64,
+    // Reset for every WC mapping. Under FB, a CPU clears its bit only after
+    // discarding translations from all previous scanouts.
+    stale_tlb: u64,
     phys_width: usize,
     phys_height: usize,
     width: usize,
@@ -56,6 +59,20 @@ static FB_VTS: Mutex<FbVtSet> = Mutex::new(FbVtSet::const_empty());
 static ROW_SCRATCH: Mutex<[u32; MAX_SCANLINE_PX]> = Mutex::new([0u32; MAX_SCANLINE_PX]);
 
 impl FbConsole {
+    fn prepare_paint(&mut self) {
+        if self.stale_tlb == 0 {
+            return;
+        }
+        const _: () = assert!(crate::percpu::MAX_CPUS <= u64::BITS as usize);
+        let bit = 1u64 << crate::percpu::current_cpu_id();
+        if self.stale_tlb & bit != 0 {
+            // Console writers run with IRQs disabled. No remote CPU needs
+            // to take an IPI or acquire a lock for this local invalidation.
+            crate::mm::pt_protect::flush_local_recursive_tlb();
+            self.stale_tlb &= !bit;
+        }
+    }
+
     #[inline]
     fn write_pixel(&self, lx: usize, ly: usize, color: u32) {
         let (px, py) = if self.rotate_cw90 {
@@ -338,6 +355,7 @@ pub fn init(boot_info: &BootInfo) {
     let con = FbConsole {
         fb_phys: boot_info.fb_phys,
         va: layout::get().mmio + boot_info.fb_phys,
+        stale_tlb: 0,
         phys_width,
         phys_height,
         width,
@@ -362,22 +380,13 @@ pub fn init(boot_info: &BootInfo) {
 /// Upgrade the active boot framebuffer console mapping to Write-Combining (`WC`)
 /// once recursive kernel page tables and `KERNEL_FB_WC_BASE` are initialized.
 pub fn remap_wc() {
-    let params = {
-        let g = FB.lock();
-        g.as_ref().map(|fb| {
-            let bytes = (fb.stride as u64)
-                .saturating_mul(fb.phys_height as u64)
-                .saturating_mul(4);
-            (fb.fb_phys, bytes)
-        })
-    };
-    if let Some((phys, bytes)) = params {
-        if let Some(wc_va) = crate::mm::virt::map_kernel_fb_wc(phys, bytes) {
-            if let Some(ref mut fb) = *FB.lock() {
-                if fb.fb_phys == phys {
-                    fb.va = wc_va;
-                }
-            }
+    // Boot CPU only, before AP startup. Keep the original MMIO alias on failure.
+    if let Some(fb) = FB.lock().as_mut() {
+        let bytes = (fb.stride as u64)
+            .saturating_mul(fb.phys_height as u64)
+            .saturating_mul(4);
+        if let Some(va) = crate::mm::virt::map_kernel_fb_wc(fb.fb_phys, bytes) {
+            fb.va = va;
         }
     }
 }
@@ -386,6 +395,7 @@ fn repaint_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
     if fb.suspended {
         return;
     }
+    fb.prepare_paint();
     if let Some((oc, or)) = fb.drawn_cursor.take() {
         let cell = vts.cell_at(oc, or);
         fb.draw_cell(oc, or, cell, false);
@@ -404,6 +414,7 @@ fn redraw_full_active(fb: &mut FbConsole, vts: &mut FbVtSet) {
     if fb.suspended {
         return;
     }
+    fb.prepare_paint();
     fb.clear_all();
     fb.drawn_cursor = None;
     vts.flush_diff(|c, r, cell| {
@@ -489,9 +500,10 @@ pub fn reconfigure(
     if fb_phys.saturating_add(fb_bytes) > max_mmio {
         return false;
     }
-    let va = crate::mm::virt::map_kernel_fb_wc(fb_phys, fb_bytes)
-        .unwrap_or(layout::get().mmio + fb_phys);
     let Some(mut fb_guard) = FB.try_lock() else {
+        return false;
+    };
+    let Some(mut vts) = FB_VTS.try_lock() else {
         return false;
     };
     let is_bgr = fb_guard.as_ref().is_none_or(|f| f.is_bgr);
@@ -512,9 +524,19 @@ pub fn reconfigure(
     let (cell_w, cell_h) = fb_cell_size(sx, sy);
     let cols = (width / cell_w).clamp(1, MAX_FB_COLS);
     let rows = (height / cell_h).clamp(1, MAX_FB_ROWS);
+    // No fallible handoff steps after publishing the new WC translations.
+    let Some(va) = crate::mm::virt::map_kernel_fb_wc(fb_phys, fb_bytes) else {
+        return false;
+    };
     let mut con = FbConsole {
         fb_phys,
         va,
+        // The mapper flushed this CPU on x86 and all CPUs on AArch64.
+        stale_tlb: if cfg!(target_arch = "x86_64") {
+            !(1u64 << crate::percpu::current_cpu_id())
+        } else {
+            0
+        },
         phys_width,
         phys_height,
         width,
@@ -531,10 +553,8 @@ pub fn reconfigure(
         wm: CorgiWatermark::new(width, height, is_bgr),
         drawn_cursor: None,
     };
-    if let Some(mut vts) = FB_VTS.try_lock() {
-        vts.resize(cols, rows);
-        redraw_full_active(&mut con, &mut vts);
-    }
+    vts.resize(cols, rows);
+    redraw_full_active(&mut con, &mut vts);
     *fb_guard = Some(con);
     true
 }
