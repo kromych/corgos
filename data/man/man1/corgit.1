@@ -19,7 +19,7 @@ OPTIONS
     config user.name|user.email [VALUE]
         Show or set the local commit identity
     remote [-v | add NAME URL | get-url NAME]
-        List or configure local, HTTPS and SSH remotes
+        List or configure remotes. Use -v to show fetch and push URLs
     fetch [SOURCE [REF]]
         Download the named history to FETCH_HEAD without changing your branch
     pull [SOURCE [REF]]
@@ -62,8 +62,8 @@ OPTIONS
         Allow a rewrite only at the specified destination tip. An empty value requires a new ref
     push --force DEST REF
         Allow replacing history without specifying an expected destination tip
-    branch [NAME [REV]]
-        List branches or create one without switching
+    branch [-a | -r | NAME [REV]]
+        List local branches or create one without switching. Use -a to include remote-tracking branches or -r for those alone
     branch -d NAME | -D NAME
         Remove a merged branch. -D can discard unmerged commits
     checkout BRANCH | -b NAME [REV] | --detach REV

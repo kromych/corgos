@@ -76,6 +76,7 @@ corgit -C work push ../sink.git main
 corgit -C work push ../sink.git v1
 corgit clone sink.git checkout
 corgit -C checkout remote -v
+corgit -C checkout branch -a
 corgit -C checkout fetch origin main
 corgit -C checkout rev-parse FETCH_HEAD
 corgit -C checkout rev-parse origin/main
@@ -148,7 +149,11 @@ corgit -C corgos rev-parse '@{upstream}'
 corgit -C corgos pull
 ```
 
-Use `remote add NAME URL` to register another repository and `remote -v` to inspect the URLs. These settings also work for local paths. To publish a new branch and record its upstream, use `push -u NAME BRANCH`. Subsequent `fetch`, `pull` and `push` commands can use that upstream.
+Use `remote add NAME URL` to register another repository and `remote -v` to inspect its fetch and push URLs. The listing includes separate push URLs configured by Git. Corgit still refuses to push through a remote with push overrides. These settings also work for local paths.
+
+`branch -a` lists local and remote-tracking branches. `branch -r` lists only remote-tracking branches. Both read the local repository. To see the server's current refs, run `ls-remote URL`.
+
+To publish a new branch and record its upstream, use `push -u NAME BRANCH`. Subsequent `fetch`, `pull` and `push` commands can use that upstream.
 
 Fetch requests one branch or tag. A named branch fetch updates both `FETCH_HEAD` and `refs/remotes/NAME/BRANCH`. An explicit URL or path updates only `FETCH_HEAD`. With a remote name and no ref, Corgit requests the current branch's upstream on that remote if configured, otherwise the remote `HEAD`. Use `refs/heads/NAME` or `refs/tags/NAME` to disambiguate. Pull then checks the worktree and attempts a fast-forward. If this step fails, the fetched tip remains available for inspection.
 

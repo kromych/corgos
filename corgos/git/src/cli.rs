@@ -1,6 +1,6 @@
 use super::history::Operation;
 use super::{
-    join, require, Entry, Error, Fs, Head, Kind, Object, PushPolicy, Repository, Result, MAX_OBJECT,
+    join, require, Entry, Error, Fs, Kind, Object, PushPolicy, Repository, Result, MAX_OBJECT,
 };
 use alloc::format;
 
@@ -10,7 +10,7 @@ usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] clone [--bare] SOURCE DEST
        corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
        corgit [-C DIR] fetch [SOURCE [REF]]
-       corgit [-C DIR] remote [-v | add NAME URL | get-url NAME]
+       corgit [-C DIR] remote [-v | --verbose | add NAME URL | get-url NAME]
        corgit [-C DIR] config user.name|user.email [VALUE]
        corgit ls-remote URL
        corgit [-C DIR] status [--porcelain] [-z] [-uno|-uall]
@@ -42,7 +42,7 @@ usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] pull [SOURCE [REF]]
        corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
        corgit [-C DIR] switch BRANCH | -c NAME [REV]
-       corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
+       corgit [-C DIR] branch [-a | -r | NAME [REV] | -d NAME | -D NAME]
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
        corgit [-C DIR] tag -a NAME [--author 'Name <email>'] -m MESSAGE [REV]
 
@@ -250,21 +250,14 @@ pub(crate) fn local(
                 _ => output(&obj.data),
             }
         }
-        [cmd @ ("show-ref" | "branch" | "tag")] => {
+        ["branch", flags @ ..] if flags.is_empty() || flags[0].starts_with('-') => {
+            open()?.list_branches(flags, output)
+        }
+        [cmd @ ("show-ref" | "tag")] => {
             let repo = open()?;
-            let head = repo.head()?;
             for (name, id) in repo.refs()? {
                 if *cmd == "show-ref" {
                     output(format!("{id} {name}\n").as_bytes())?;
-                } else if *cmd == "branch" {
-                    if let Some(short) = name.strip_prefix("refs/heads/") {
-                        let mark = if matches!(&head, Head::Branch(cur) if cur == short) {
-                            '*'
-                        } else {
-                            ' '
-                        };
-                        output(format!("{mark} {short}\n").as_bytes())?;
-                    }
                 } else if let Some(short) = name.strip_prefix("refs/tags/") {
                     output(format!("{short}\n").as_bytes())?;
                 }

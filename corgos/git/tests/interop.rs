@@ -162,6 +162,58 @@ fn loose_objects_and_new_refs_are_readable_in_both_directions() {
 }
 
 #[test]
+fn verbose_remote_listing_matches_git() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.same(&["remote", "-v"]);
+    repo.corgit(&["remote", "add", "upstream", "../shared repo"]);
+    repo.git(&["remote", "add", "origin", "https://example.test/repo.git"]);
+    repo.git(&[
+        "config",
+        "remote.origin.pushurl",
+        "git@example.test:repo.git",
+    ]);
+    repo.same(&["remote"]);
+    repo.same(&["remote", "-v"]);
+    repo.git(&["config", "--add", "remote.origin.pushurl", "../mirror"]);
+    repo.git(&["config", "--add", "remote.upstream.url", "../extra"]);
+    repo.same(&["remote", "--verbose"]);
+}
+
+#[test]
+fn tracking_branch_listing_matches_git() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.same(&["branch", "-a"]);
+    repo.commit();
+    repo.git(&["branch", "work/local"]);
+    repo.git(&["tag", "release"]);
+    for name in ["upstream/topic/nested", "origin/main"] {
+        repo.git(&["update-ref", &format!("refs/remotes/{name}"), "HEAD"]);
+    }
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    repo.same(&["branch", "-a"]);
+    repo.same(&["branch", "-r"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.git(&["commit", "--allow-empty", "-m", "advance"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&["update-ref", "refs/remotes/origin/new", "HEAD"]);
+    repo.same(&["branch"]);
+    repo.same(&["branch", "--all"]);
+    repo.same(&["branch", "--remotes"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/missing",
+    ]);
+    repo.same(&["branch", "-a"]);
+}
+
+#[test]
 fn blobs_round_trip_and_reject_trailing_data_and_wrong_checksums() {
     let repo = Scratch::new();
     repo.corgit(&["init", "--bare", "store"]);

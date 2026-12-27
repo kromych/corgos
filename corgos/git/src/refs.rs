@@ -1,6 +1,6 @@
 //! Direct loose and packed refs with a symbolic or detached HEAD.
 use super::{join, text, Entry, Error, Fs, Oid, Repository, Result};
-use alloc::{collections::BTreeMap, format, string::String, vec};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 pub(crate) const MAX_REFS: usize = 16_384;
 const HEADS: &str = "refs/heads/";
@@ -56,6 +56,17 @@ impl<F: Fs> Repository<'_, F> {
 
     /// Loose refs shadow packed refs. Only expose local branches and tags.
     pub fn refs(&self) -> Result<BTreeMap<String, Oid>> {
+        self.collect_refs(&[HEADS, TAGS], |id| id, |_, line| direct(line))
+    }
+
+    /// Read only the requested namespaces. Packed refs always contain IDs,
+    /// while a loose remote-tracking ref may be symbolic (e.g. origin/HEAD).
+    fn collect_refs<T>(
+        &self,
+        prefixes: &[&str],
+        packed: impl Fn(Oid) -> T,
+        loose: impl Fn(&str, &str) -> Result<T>,
+    ) -> Result<BTreeMap<String, T>> {
         let mut refs = BTreeMap::new();
         if let Some(raw) = self.optional("packed-refs", 2 * 1024 * 1024)? {
             for line in text(&raw)?.lines() {
@@ -63,9 +74,9 @@ impl<F: Fs> Repository<'_, F> {
                     continue;
                 }
                 let (hex, name) = line.split_once(' ').ok_or(Error::Invalid("packed ref"))?;
-                if let Some(short) = name.strip_prefix(HEADS).or_else(|| name.strip_prefix(TAGS)) {
+                if let Some(short) = prefixes.iter().find_map(|p| name.strip_prefix(*p)) {
                     valid(short)?;
-                    if refs.insert(name.into(), direct(hex)?).is_some() {
+                    if refs.insert(name.into(), packed(direct(hex)?)).is_some() {
                         return Err(Error::Invalid("duplicate packed ref"));
                     }
                     if refs.len() > MAX_REFS {
@@ -74,7 +85,10 @@ impl<F: Fs> Repository<'_, F> {
                 }
             }
         }
-        let mut dirs = vec![String::from("refs/heads"), String::from("refs/tags")];
+        let mut dirs: Vec<String> = prefixes
+            .iter()
+            .map(|p| p.trim_end_matches('/').into())
+            .collect();
         let mut remaining = MAX_REFS;
         while let Some(dir) = dirs.pop() {
             let path = join(&self.dir, &dir);
@@ -89,22 +103,74 @@ impl<F: Fs> Repository<'_, F> {
                 }
                 remaining = remaining.checked_sub(1).ok_or(Error::TooLarge)?;
                 let rel = join(&dir, &name);
-                let short = rel
-                    .strip_prefix(HEADS)
-                    .or_else(|| rel.strip_prefix(TAGS))
+                let short = prefixes
+                    .iter()
+                    .find_map(|p| rel.strip_prefix(*p))
                     .ok_or(Error::Invalid("reference path"))?;
                 valid(short)?;
                 match self.fs.kind(&join(&self.dir, &rel))? {
                     Some(Entry::Directory) => dirs.push(rel),
                     Some(Entry::File) => {
-                        let raw = self.read(&rel, 128)?;
-                        refs.insert(rel, direct(text(&raw)?.trim_end())?);
+                        let limit = if rel.starts_with(REMOTES) { 2048 } else { 128 };
+                        let raw = self.read(&rel, limit)?;
+                        let value = loose(&rel, text(&raw)?.trim_end())?;
+                        refs.insert(rel, value);
                     }
                     _ => return Err(Error::Invalid("reference file")),
                 }
             }
         }
         Ok(refs)
+    }
+
+    pub(crate) fn list_branches(
+        &self,
+        flags: &[&str],
+        output: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let prefixes: &[&str] = match flags {
+            [] => &[HEADS],
+            ["-a" | "--all"] => &[HEADS, REMOTES],
+            ["-r" | "--remotes"] => &[REMOTES],
+            _ => return Err(Error::Invalid("branch listing")),
+        };
+        let head = self.head()?;
+        let branches = self.collect_refs(
+            prefixes,
+            |_| None,
+            |name, line| {
+                if name.starts_with(REMOTES) {
+                    if let Some(target) = line.strip_prefix("ref: refs/remotes/") {
+                        valid(target)?;
+                        return Ok(Some(String::from(target)));
+                    }
+                }
+                direct(line)?;
+                Ok(None)
+            },
+        )?;
+        let prefix = if prefixes.contains(&HEADS) {
+            "remotes/"
+        } else {
+            ""
+        };
+        for (name, target) in &branches {
+            if let Some(short) = name.strip_prefix(HEADS) {
+                let current = matches!(&head, Head::Branch(cur) if cur == short);
+                let mark = if current { '*' } else { ' ' };
+                output(format!("{mark} {short}\n").as_bytes())?;
+            } else if let Some(short) = name.strip_prefix(REMOTES) {
+                if let Some(target) = target {
+                    // Omit dangling aliases without following paths from ref contents.
+                    if matches!(branches.get(&format!("{REMOTES}{target}")), Some(None)) {
+                        output(format!("  {prefix}{short} -> {target}\n").as_bytes())?;
+                    }
+                } else {
+                    output(format!("  {prefix}{short}\n").as_bytes())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn tracking_tip(&self, key: &str) -> Result<Oid> {

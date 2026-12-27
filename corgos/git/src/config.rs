@@ -1,7 +1,7 @@
 //! Direct repository settings. Preserve unrelated sections verbatim and
 //! never follow includes or import configuration from a clone source.
 use super::{advertise, commit, network, refs, text, Error, Fs, Head, Repository, Result};
-use alloc::{collections::BTreeSet, format, string::String};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 const LIMIT: usize = 64 * 1024;
 const BAD: Error = Error::Unsupported("repository configuration");
@@ -41,6 +41,15 @@ fn address(url: &str) -> Result<&str> {
     Ok(url)
 }
 
+fn parse_value(raw: &str) -> Result<&str> {
+    let raw = raw.trim();
+    value(
+        raw.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw),
+    )
+}
+
 fn get(raw: &str, section: &str, key: &str) -> Result<Option<String>> {
     let mut inside = false;
     let mut found = None;
@@ -54,12 +63,7 @@ fn get(raw: &str, section: &str, key: &str) -> Result<Option<String>> {
                     if found.is_some() {
                         return Err(BAD);
                     }
-                    let raw = v.trim();
-                    let raw = raw
-                        .strip_prefix('"')
-                        .and_then(|x| x.strip_suffix('"'))
-                        .unwrap_or(raw);
-                    found = Some(String::from(value(raw)?));
+                    found = Some(String::from(parse_value(v)?));
                 }
             }
         }
@@ -162,20 +166,56 @@ impl<F: Fs> Repository<'_, F> {
             ["get-url", name] => {
                 out(format!("{}\n", self.remote_url(name)?.ok_or(Error::NotFound)?).as_bytes())
             }
-            [] | ["-v"] => {
+            [] | ["-v" | "--verbose"] => {
+                #[derive(Default)]
+                struct Urls<'a> {
+                    urls: Vec<&'a str>,
+                    push: Vec<&'a str>,
+                }
+                // Read one config snapshot. Listing a push override never
+                // authorizes using it for a transfer.
                 let raw = self.config()?;
-                let names: BTreeSet<_> = raw
-                    .lines()
-                    .filter_map(|l| l.trim().strip_prefix("[remote \"")?.strip_suffix("\"]"))
-                    .collect();
-                for name in names {
+                let mut remotes = BTreeMap::<_, Urls>::new();
+                let mut current = None;
+                for line in raw.lines().map(str::trim) {
+                    if line.starts_with('[') {
+                        current = None;
+                        if let Some(name) = line
+                            .strip_prefix("[remote \"")
+                            .and_then(|s| s.strip_suffix("\"]"))
+                        {
+                            remote_name(name)?;
+                            current = Some(remotes.entry(name).or_default());
+                        }
+                    } else if !args.is_empty() {
+                        if let (Some(remote), Some((key, raw))) =
+                            (&mut current, line.split_once('='))
+                        {
+                            if key.trim().eq_ignore_ascii_case("url") {
+                                remote.urls.push(address(parse_value(raw)?)?);
+                            } else if key.trim().eq_ignore_ascii_case("pushurl") {
+                                remote.push.push(address(parse_value(raw)?)?);
+                            }
+                        }
+                    }
+                }
+                for (name, remote) in remotes {
                     if args.is_empty() {
-                        remote_name(name)?;
                         out(format!("{name}\n").as_bytes())?;
+                        continue;
+                    }
+                    if let Some(url) = remote.urls.first() {
+                        out(format!("{name}\t{url} (fetch)\n").as_bytes())?;
                     } else {
-                        self.validate_push(name)?;
-                        let url = self.remote_url(name)?.ok_or(BAD)?;
-                        out(format!("{name}\t{url} (fetch)\n{name}\t{url} (push)\n").as_bytes())?;
+                        out(format!("{name}\t\n").as_bytes())?;
+                    }
+                    let push = if remote.push.is_empty() {
+                        remote.urls
+                    } else {
+                        remote.push
+                    };
+                    for url in push {
+                        out(format!("{name}\t{url} (push)\n").as_bytes())?;
                     }
                 }
                 Ok(())
