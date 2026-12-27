@@ -611,29 +611,31 @@ impl PosixState {
                 return Err(-EACCES);
             }
         }
-        let (start_cur, rel_slice) = if let Some(jr) = jail_root {
-            let suffix = norm_path.strip_prefix(jr).unwrap_or("");
-            (String::from(jr), suffix)
-        } else {
-            (String::from("/"), norm_path)
+        let (root, relative) = match jail_root {
+            Some(jr) => (jr, norm_path.strip_prefix(jr).unwrap_or("")),
+            None => ("/", norm_path),
         };
-        let comps: Vec<&str> = rel_slice
+        let mut comps = relative
             .split('/')
             .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        if comps.is_empty() {
-            return Ok(start_cur);
+            .peekable();
+        if comps.peek().is_none() {
+            return Ok(String::from(root));
         }
 
-        let mut cur = start_cur;
-        for (idx, &comp) in comps.iter().enumerate() {
-            // Require search (`X_OK`) on current directory before looking up `comp`.
-            let dir_rep = self.vfs_call(PosixOp::Stat, &cur, 0, 0)?;
-            let drc = dir_rep.words[0] as i64 as i32;
-            if drc < 0 {
-                return Err(drc);
-            }
-            let dir_st = self.read_shm_stat();
+        // Resolve the starting directory once per walk, including after a
+        // symlink restart. Each non-link Lstat below supplies the next
+        // directory's metadata. Keep a copy, never a reference into VFS SHM.
+        let dir_rep = self.vfs_call(PosixOp::Stat, root, 0, 0)?;
+        let drc = dir_rep.words[0] as i32;
+        if drc < 0 {
+            return Err(drc);
+        }
+        let mut dir_st = self.read_shm_stat();
+        let mut cur = String::with_capacity(norm_path.len());
+        cur.push_str(root);
+        while let Some(comp) = comps.next() {
+            // Require search on every directory, including mount roots.
             if (dir_st.st_mode & S_IFMT) != S_IFDIR {
                 return Err(-ENOTDIR);
             }
@@ -649,25 +651,25 @@ impl PosixState {
                 return Err(-EACCES);
             }
 
-            let next = if cur == "/" {
-                format!("/{comp}")
-            } else {
-                format!("{cur}/{comp}")
-            };
-            let is_last = idx + 1 == comps.len();
+            let parent_len = cur.len();
+            if cur != "/" {
+                cur.push('/');
+            }
+            cur.push_str(comp);
+            let is_last = comps.peek().is_none();
 
-            let lrep = self.vfs_call(PosixOp::Lstat, &next, 0, 0)?;
+            let lrep = self.vfs_call(PosixOp::Lstat, &cur, 0, 0)?;
             let lrc = lrep.words[0] as i64 as i32;
             if lrc < 0 {
                 // Missing final component is valid for create/open(O_CREAT); missing ancestor is ENOENT.
                 if is_last {
-                    return Ok(next);
+                    return Ok(cur);
                 }
                 return Err(lrc);
             }
-            let lst = self.read_shm_stat();
-            if (lst.st_mode & S_IFMT) == S_IFLNK && (!is_last || follow_final) {
-                let rrep = self.vfs_call(PosixOp::ReadLink, &next, 0, 0)?;
+            dir_st = self.read_shm_stat();
+            if (dir_st.st_mode & S_IFMT) == S_IFLNK && (!is_last || follow_final) {
+                let rrep = self.vfs_call(PosixOp::ReadLink, &cur, 0, 0)?;
                 let rlen = rrep.words[0] as i64;
                 if rlen <= 0 {
                     return Err(if rlen < 0 { rlen as i32 } else { -ENOENT });
@@ -676,18 +678,19 @@ impl PosixState {
                     core::str::from_utf8(self.read_shm_data((rlen as usize).min(4096)))
                         .unwrap_or(""),
                 );
+                let parent = &cur[..parent_len];
                 let resolved = if let Some(jr) = jail_root {
-                    let virt_cur = cur
+                    let virt_cur = parent
                         .strip_prefix(jr)
                         .map(|s| if s.is_empty() { "/" } else { s })
                         .unwrap_or("/");
                     let (host_res, _) = resolve_in_jail(jr, virt_cur, &target);
                     host_res
                 } else {
-                    normalize_absolute(&cur, &target)
+                    normalize_absolute(parent, &target)
                 };
                 let mut rebuilt = resolved;
-                for rem in &comps[idx + 1..] {
+                for rem in comps {
                     if rebuilt == "/" {
                         rebuilt.push_str(rem);
                     } else {
@@ -703,7 +706,6 @@ impl PosixState {
                     depth + 1,
                 );
             }
-            cur = next;
         }
         if let Some(jr) = jail_root {
             if !is_confined_to_jail(jr, &cur) {
