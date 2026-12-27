@@ -3,11 +3,20 @@
 
 mod host;
 mod host_transport;
+use corgos_abi::posix::SIGPIPE;
+use corgos_git::Error;
 use host::{err, Host};
 use std::{
     io::{self, Read, Write},
     process::ExitCode,
 };
+
+fn stdout_error(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe => Error::OutputClosed,
+        _ => err(e),
+    }
+}
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -24,7 +33,7 @@ fn main() -> ExitCode {
         args => (None, args),
     };
     let mut peer = host_transport::Peer::new(auth);
-    let mut emit = |data: &[u8]| stdout.write_all(data).map_err(err);
+    let mut emit = |data: &[u8]| stdout.write_all(data).map_err(stdout_error);
     match corgos_git::execute(
         &Host,
         argv,
@@ -33,9 +42,11 @@ fn main() -> ExitCode {
         &mut |buf| io::stdin().lock().read(buf).map_err(err),
         &mut emit,
     )
-    .and_then(|_| stdout.flush().map_err(err))
+    .and_then(|_| stdout.flush().map_err(stdout_error))
     {
         Ok(()) => ExitCode::SUCCESS,
+        // Let the command unwind normally and preserve the shell's SIGPIPE status.
+        Err(Error::OutputClosed) => ExitCode::from(128 + SIGPIPE as u8),
         Err(e) => {
             eprintln!("corgit: {e}");
             ExitCode::FAILURE

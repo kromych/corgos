@@ -1,6 +1,36 @@
 use super::Scratch;
 use std::fs;
 
+#[test]
+fn closed_pager_stops_output_quietly() {
+    use std::{io, process::Command};
+
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    // Close the reader before spawning so even small writes reliably hit EPIPE.
+    let run = |args: &[&str]| {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        Command::new(env!("CARGO_BIN_EXE_corgit"))
+            .current_dir(&repo.0)
+            .args(args)
+            .stdin(fs::File::open(repo.0.join(".git/refs/heads/main")).unwrap())
+            .stdout(writer)
+            .output()
+            .unwrap()
+    };
+    // A single buffered response reaches the pipe only at the final flush.
+    for args in [&["show"][..], &["cat-file", "--batch-check", "--buffer"]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(141), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+    let bad = run(&["show", "missing"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!bad.stderr.is_empty());
+}
+
 fn fixture() -> Scratch {
     let repo = Scratch::new();
     repo.corgit(&["init"]);

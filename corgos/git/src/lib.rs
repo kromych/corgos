@@ -52,6 +52,8 @@ pub enum Error {
     NotFound,
     Exists,
     Io,
+    /// The reader of the command's standard output closed its pipe.
+    OutputClosed,
     Invalid(&'static str),
     Unsupported(&'static str),
     TooLarge,
@@ -72,6 +74,7 @@ impl fmt::Display for Error {
             Self::NotFound => f.write_str("file, object or reference not found"),
             Self::Exists => f.write_str("destination or lock already exists"),
             Self::Io => f.write_str("I/O error"),
+            Self::OutputClosed => f.write_str("standard output pipe closed"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
             Self::Conflict(path) => write!(f, "conflict at {path}"),

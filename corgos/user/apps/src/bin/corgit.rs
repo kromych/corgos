@@ -11,8 +11,8 @@ mod ssh;
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EXDEV,
-    O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, S_IFDIR, S_IFMT, S_IFREG,
+    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EPIPE,
+    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, SIGPIPE, S_IFDIR, S_IFMT, S_IFREG,
 };
 use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
 use libposix::{self as posix, pprintln};
@@ -40,6 +40,9 @@ fn checked(rc: i32) -> Result<()> {
 fn write(fd: i32, mut data: &[u8]) -> Result<()> {
     while !data.is_empty() {
         let n = posix::write(fd, data);
+        if fd == 1 && n == -EPIPE as isize {
+            return Err(Error::OutputClosed);
+        }
         if n <= 0 {
             return Err(error(n as i32));
         }
@@ -367,9 +370,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         },
         &mut |data| write(1, data),
     );
-    if let Err(e) = result {
-        pprintln!("corgit: {e}");
-        posix::exit(1);
+    match result {
+        Ok(()) => posix::exit(0),
+        Err(Error::OutputClosed) => posix::exit(128 + SIGPIPE),
+        Err(e) => {
+            pprintln!("corgit: {e}");
+            posix::exit(1);
+        }
     }
-    posix::exit(0);
 }
