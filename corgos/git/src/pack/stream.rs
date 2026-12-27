@@ -250,16 +250,21 @@ pub(crate) fn install(
                 }
                 _ => return Err(Error::Exists),
             }
-            capacity(repo, size, count)?;
-            repo.fs.rename(temp, &path)?;
-            // Another receiver may immediately acquire the old temp name.
-            own_temp = false;
-            if let Err(err) = repo.fs.rename(&lock, &idx) {
-                repo.fs.remove_file(&path)?;
-                return Err(err);
-            }
-            own_index = false;
-            Ok(())
+            // After the first rename another transfer can acquire the
+            // temporary filename, even for a different pack hash. Serialize
+            // space accounting until the new pair is visible to readers.
+            repo.locked("objects/pack/corgit-install", || {
+                capacity(repo, size, count)?;
+                repo.fs.rename(temp, &path)?;
+                // Another receiver may immediately acquire the old temp name.
+                own_temp = false;
+                if let Err(err) = repo.fs.rename(&lock, &idx) {
+                    repo.fs.remove_file(&path)?;
+                    return Err(err);
+                }
+                own_index = false;
+                Ok(())
+            })
         })();
         if own_index {
             repo.fs.remove_file(&lock)?;

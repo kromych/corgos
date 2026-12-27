@@ -1,7 +1,7 @@
 //! The native Git server creates the real pack. Cross the disk spooling
 //! threshold even when the server delta-compresses all other records.
 use super::{fs, host, mixed_deltas, run, Error, Peer, Result, HTTPS, SSH};
-use corgos_git::{Entry, Fs, PackReader, PackWriter};
+use corgos_git::{network::Transport, Entry, Fs, PackReader, PackWriter};
 use std::path::Path;
 
 fn source() -> Peer {
@@ -123,6 +123,7 @@ impl Fs for RenameFault {
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         if to.ends_with(".idx") {
             let other = Path::new(to).with_file_name("corgit-incoming.lock");
+            assert!(other.with_file_name("corgit-install.lock").exists());
             host::Host.create(other.to_str().unwrap(), b"other", false)?;
             return Err(Error::NoSpace);
         }
@@ -149,4 +150,81 @@ fn lost_index_rename_rolls_back_only_this_pack() {
         fs::read(dir.join("corgit-incoming.lock")).unwrap(),
         b"other"
     );
+}
+
+struct Fragments(Peer);
+impl Transport for Fragments {
+    fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        self.0.advertise(url, service)
+    }
+    fn exchange(&mut self, _: &str, _: &str, _: &[u8], _: usize) -> Result<Vec<u8>> {
+        panic!("fetch must stream")
+    }
+    fn exchange_stream(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        let bytes = self.0.exchange(url, service, request, limit)?;
+        assert!(bytes.starts_with(b"0031ACK "));
+        assert!(bytes.len() > 4 * 1024 * 1024);
+        // Split every byte of the v0 negotiation and pack header, then
+        // cross page and write-buffer boundaries with an odd chunk size.
+        for byte in &bytes[..64] {
+            write(core::slice::from_ref(byte))?;
+        }
+        for chunk in bytes[64..].chunks(4093) {
+            write(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn streamed_ack_preserves_tracking_on_busy_install_then_reopens_during_pull() {
+    let mut peer = source();
+    peer.run(&["clone", HTTPS, "copy"]).unwrap();
+    let base = peer.git(&["-C", "copy", "rev-parse", "origin/main"]);
+    let mut seed = 1234u32;
+    let data: Vec<_> = (0..(5 << 20))
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    fs::write(peer.path.join("source/big"), &data).unwrap();
+    peer.git(&["-C", "source", "add", "big"]);
+    peer.commit("second");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+    let mut transport = Fragments(peer);
+    let root = transport.0.path.join("copy");
+    let dir = root.join(".git/objects/pack");
+    let lock = dir.join("corgit-install.lock");
+    fs::write(&lock, b"other owner").unwrap();
+    let pull = |transport: &mut Fragments| {
+        corgos_git::execute(
+            &host::Host,
+            &["-C", root.to_str().unwrap(), "pull"],
+            transport,
+            false,
+            &mut |_| Ok(0),
+            &mut |_| Ok(()),
+        )
+    };
+    assert_eq!(pull(&mut transport), Err(Error::Exists));
+    assert_eq!(fs::read(&lock).unwrap(), b"other owner");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    assert!(!root.join(".git/FETCH_HEAD").exists());
+    assert_eq!(
+        transport.0.git(&["-C", "copy", "rev-parse", "origin/main"]),
+        base
+    );
+    fs::remove_file(lock).unwrap();
+    pull(&mut transport).unwrap();
+    assert_eq!(fs::read(root.join("big")).unwrap(), data);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    transport.0.git(&["-C", "copy", "fsck", "--strict"]);
 }
