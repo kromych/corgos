@@ -303,6 +303,8 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. It can clone, commit named files, switch branches, tag, fetch, merge, rebase linear history and push. Use an explicit `--force-with-lease=OID` when replacing a known remote tip. Conflicts stop the operation and leave the working files in place.
 
+The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice as `corgi`. It measures elapsed time, disk space, inode use and block device I/O through the final sync.
+
 ### Users, Limits, PKI, and Jails
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. CorgOS stores salted PBKDF2-HMAC-SHA256 password hashes in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.

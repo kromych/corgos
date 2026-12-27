@@ -142,21 +142,35 @@ Point the test at a local Git repository containing Linux's first upstream commi
 python3 tools/test_corgit.py -a aarch64 --accel --linux-pair ../linux
 ```
 
-The loopback peer serves that one commit. Two `corgi` processes run in the same guest with 3 GiB of RAM and a disposable 3 GiB ext2 disk. The test checks that both jobs overlap, samples memory and disk use and verifies both tips, indexes and three file hashes per checkout. Times include checkout and are sampled about once a second.
+The loopback peer serves that one commit. Two `corgi` processes run in the same guest with 3 GiB of RAM and a disposable 3 GiB ext2 disk. The test checks that the jobs overlap, samples memory and disk use and verifies both tips, indexes and three file hashes per checkout. It samples completion about once a second and reports the change in `/proc/iostat` counters between two syncs. Device writes include repeated changes to the same blocks.
 
-Each clone stores 18,195 objects in one Git pack with a v2 index. The following runs used the same Linux commit. Elapsed time covers both parallel jobs and disk use includes both worktrees. The two guest runs used different loopback forwarding paths and ran under varying host load.
+Each packed clone stores 18,195 objects in one pack with a v2 index. Elapsed time covers both jobs, including checkout. Space and inode counts include both repositories. The accelerated ARM64 runs used loopback HTTPS under varying host load. Use the hardware runs to compare the client and filesystem changes.
 
-| System | Transfer and storage | Both complete | Disk space | Inodes |
+| System | Storage | Both complete | Disk space | Inodes |
 | --- | --- | ---: | ---: | ---: |
-| ARM64 QEMU, hardware acceleration | Loopback HTTPS, loose objects | 1,334 s | 672 MiB | 73,675 |
-| ARM64 QEMU, hardware acceleration | Loopback HTTPS, packed objects | 244 s | 573 MiB | 36,760 |
-| XPS 9370, NVMe | LAN SSH over Wi-Fi, packed objects | 70.7 s | 573 MiB | 36,759 |
+| ARM64 QEMU | Loose objects | 1,334 s | 672 MiB | 73,675 |
+| ARM64 QEMU | Packed objects | 244 s | 573 MiB | 36,760 |
+| ARM64 QEMU | Packed objects with grouped flushes and faster path lookup | 151.6 s | 573 MiB | 36,760 |
 
-On the XPS, both transfers finished within 2.1 seconds at the server. The two client commands, including a final HEAD check, took 70.2 and 70.7 seconds. NVMe recorded 294,010 writes and 24,388 flushes across the run. In the first 36 seconds, `perf stacks` attributed 68% of busy samples to Corgit and 23% to `vfsd`. After sync and reboot, Fedora checked the unmounted filesystem, verified both packs with native Git and matched every file hash, executable bit and index entry to the commit.
+The XPS 9370 used the same read-only Git server over SSH and Wi-Fi for all three runs. Both clients ran as `corgi` on the 32 GiB NVMe root. Each command included a final HEAD check. These are single runs. The device counters include system activity during sampling.
+
+| XPS 9370 | Both complete | NVMe writes | NVMe flushes |
+| --- | ---: | ---: | ---: |
+| Corgit `deae7d5` on `75554be` | 70.7 s | 294,010 | 24,388 |
+| Corgit `e6b12c3` on `75554be` | 33.2 s | 294,094 | 287 |
+| Corgit and storage stack at `3d61c5e` | 22.0 s | 294,220 | 288 |
+
+The client changes reduced flushes. All three runs still wrote about 1.82 GiB for 573 MiB of disk growth. The POSIX server now reuses metadata within one permission check. The filesystem compares names in place, skips a second lookup on exclusive creation and copies dirty pages directly into the shared block buffer.
+
+In 36-second `perf stacks` samples at 497 Hz, `vfsd` accounted for 25% of busy samples with the updated client alone and 7.5% with both changes. The hottest remaining stack was copying data during pack decompression. After sync and reboot, Fedora checked the unmounted filesystem, verified both packs with native Git and matched every file hash, executable bit and index entry to the commit.
 
 Two attempts to clone current Linux from GitHub in parallel reached the 64 MiB pack limit. The reported 67,108,872-byte limit includes the eight-byte Git negotiation reply. Increasing disk capacity leaves these client limits in place.
 
 ## Storage and limits
+
+During a network clone, Corgit reads objects from the pack it just verified. This avoids checking the loose object directories for every file. Opening the repository again uses the normal lookup and verification rules.
+
+On CorgOS, a fresh checkout keeps a descriptor for `.git/config` open on the destination filesystem. After writing 128 files or reaching 4 MiB of content, Corgit calls `fsync` on that descriptor. The threshold is checked after each file. CorgOS flushes the entire mount. A final flush and close must succeed before Corgit publishes the index or refs. Other operations keep their existing per-file flushes.
 
 Use a private repository with stable paths. On CorgOS, use ext2 for persistent work or `/tmp` for experiments that may disappear on reboot. The directory listing format can truncate names at 63 bytes. Corgit refuses ambiguous names and limits each component to 62 bytes, including the `.lock` suffix when it needs one. This limit applies to the CorgOS adapter.
 
@@ -170,4 +184,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-For larger repositories, stream incoming packs to disk, build the index with bounded memory and negotiate incremental fetches. Measure the cost of flushing each file during checkout before increasing transfer limits.
+For larger repositories, stream incoming packs to disk, build the index with bounded memory and negotiate incremental fetches. Track the number of writes and flushes alongside elapsed time when repeating the two-clone test.
