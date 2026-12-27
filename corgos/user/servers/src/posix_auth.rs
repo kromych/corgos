@@ -661,8 +661,8 @@ impl PosixState {
             let lrep = self.vfs_call(PosixOp::Lstat, &cur, 0, 0)?;
             let lrc = lrep.words[0] as i64 as i32;
             if lrc < 0 {
-                // Missing final component is valid for create/open(O_CREAT); missing ancestor is ENOENT.
-                if is_last {
+                // Only a missing final name can be created. Preserve other lookup errors.
+                if is_last && lrc == -ENOENT {
                     return Ok(cur);
                 }
                 return Err(lrc);
