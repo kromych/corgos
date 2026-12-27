@@ -17,12 +17,32 @@ corgit -C work show-ref
 
 The ID above is Git's blob ID for `hello` followed by a newline. An unannotated tag can name this blob directly. A branch needs a commit. Writing a blob leaves the index and the current branch unchanged.
 
-## Branches and tags
+## Stage and review changes
 
-Continue in the `work` repository above. Use your own name and email. Each commit takes literal paths relative to the repository root. Pass only files you want to add or update. Corgit leaves other edits in place and does not apply ignore rules or filters.
+An ordinary Git index in `.git/index` holds the selected blob IDs and modes. Use your own name and email. These settings apply only to this repository.
 
 ```sh
-corgit -C work commit --author 'Dev <dev@example.org>' -m 'Add note' note
+corgit -C work config user.name Dev
+corgit -C work config user.email dev@example.org
+corgit -C work add note
+echo later > work/note
+corgit -C work status --porcelain
+corgit -C work diff --cached
+corgit -C work diff
+corgit -C work commit -m 'Add note'
+corgit -C work show HEAD:note
+```
+
+The commit contains `hello`. The working file still contains `later`. The first status column compares the index with HEAD and the second compares the working file with the index. Use `diff --stat` for a summary. `add DIR` scans a directory, `add -u` updates tracked files and `add -A` includes new files and deletions. Use literal paths relative to the repository root. Directory scans apply common `.gitignore` and `.git/info/exclude` rules. Corgit does not run filters or hooks.
+
+Use `restore --staged PATH` to unstage a change. **`restore PATH` overwrites the working file with the staged version.** Use `rm --cached PATH` to stop tracking a file, `rm PATH` to also remove it, or `mv OLD NEW` to move a clean tracked regular file. Passing files directly to `commit` takes the named working files and preserves unrelated staged changes. Use `commit --amend -m MESSAGE` to replace the last commit with the current index and a new message.
+
+## Branches and tags
+
+Continue in the same directory. The first command below commits the later edit. An explicit `--author` overrides the repository identity.
+
+```sh
+corgit -C work commit -m 'Update note' note
 corgit -C work checkout -b review
 echo more > work/details
 corgit -C work commit --author 'Dev <dev@example.org>' -m 'Add details' details
@@ -33,6 +53,21 @@ corgit -C work tag -a v1 --author 'Dev <dev@example.org>' -m 'First version'
 
 Use `branch` or `tag` without a name to list them. `branch NAME [REV]` creates a branch without switching. `switch NAME` and `checkout NAME` switch branches. To inspect a tag or commit, use `checkout --detach REV`. Create a branch before making new commits. `branch -d NAME` checks that HEAD contains the branch. `branch -D NAME` can discard unmerged commits. Neither removes the current branch. `tag -d NAME` deletes the named tag.
 
+## Inspect history and recover a branch
+
+```sh
+corgit -C work log --oneline -n 10
+corgit -C work log --first-parent -- note
+corgit -C work show HEAD
+corgit -C work rev-list --count HEAD~2..HEAD
+corgit -C work ls-tree -r --name-only HEAD
+corgit -C work reflog -n 5
+```
+
+`log` walks commit parents. `reflog` lists local movements of HEAD or a branch, newest first. `HEAD^2` selects the second parent of a merge, `HEAD~2` follows the first parent twice and `HEAD@{2}` selects an earlier local tip. Use `branch saved 'HEAD@{1}'` to keep a previous tip before moving a branch. `reset --soft REV` moves an attached branch while keeping the index. `reset --mixed REV` also resets the index. Neither overwrites working files. Deleting a branch removes its branch log. Reflogs are local and do not contain unstaged file contents.
+
+Use `ls-files --stage` to inspect the index. `read-tree REV` replaces the index and `write-tree` writes its tree. `update-index --refresh` rechecks tracked files and updates cached stat information. `commit-tree TREE -m MESSAGE` creates a commit object without moving a branch. For scripts, `cat-file --batch` accepts one revision per input line and writes a header, the raw object bytes and a newline. `--batch-check` writes only headers.
+
 ## Local remotes
 
 ```sh
@@ -40,13 +75,17 @@ corgit init --bare sink.git
 corgit -C work push ../sink.git main
 corgit -C work push ../sink.git v1
 corgit clone sink.git checkout
-corgit -C checkout fetch ../sink.git main
+corgit -C checkout remote -v
+corgit -C checkout fetch origin main
 corgit -C checkout rev-parse FETCH_HEAD
+corgit -C checkout rev-parse origin/main
 ```
 
 Clone reads loose objects and indexed packs, copies local branches and tags, checks out the current commit and creates a Git index. Use `clone --bare` to skip checkout. See the [storage limits](../corgos/git/Readme.md) for pack, delta and checkout bounds.
 
-Local push writes to an explicit bare repository. It uses the same ref name. If a branch and tag share a name, use the full name, for example `refs/tags/v1`. By default a push can create a ref or advance a branch by fast-forward. To replace a known tip use `push --force-with-lease=OID DEST REF`, substituting the full expected destination ID. An empty lease requires an absent destination ref. `--force` can discard history without checking your expected ID. Corgit still refuses an update if the destination changes during transfer.
+Local push writes to a bare repository under the same ref name. Use a directory or a configured remote. A path such as `./backup` always names a directory, even if a remote named `backup` exists. If a branch and tag share a name, use the full name, for example `refs/tags/v1`. By default a push can create a ref or advance a branch by fast-forward. To replace a known tip use `push --force-with-lease=OID DEST REF`, substituting the full expected destination ID. An empty lease requires an absent destination ref. `--force` can discard history without checking your expected ID. Corgit still refuses an update if the destination changes during transfer.
+
+When a previous branch tip is available, local transfers compare the trees of changed directories and skip matching entries. A one-file update can stop at the old commit without reading its history or copying unchanged subtrees.
 
 ### Full history from a local mirror
 
@@ -73,16 +112,20 @@ Checkout, merge and rebase require an unstaged v2 index matching HEAD. They refu
 
 ## HTTPS and SSH remotes
 
-Use the same repository URL for `ls-remote`, `clone`, `fetch`, `pull` and `push`. Corgit never guesses a remote from repository configuration. For example, these commands clone a project and fetch its current main branch.
+Use the repository URL for `ls-remote` and `clone`. A working clone records `origin` in its own Git configuration and creates `origin/BRANCH` for each imported branch. Its current branch tracks the corresponding branch on `origin`. A bare clone skips this setup.
 
 ```sh
 corgit ls-remote https://github.com/kromych/corgos.git
 corgit clone https://github.com/kromych/corgos.git corgos
-corgit -C corgos fetch https://github.com/kromych/corgos.git main
-corgit -C corgos rev-parse FETCH_HEAD
+corgit -C corgos remote get-url origin
+corgit -C corgos fetch
+corgit -C corgos rev-parse '@{upstream}'
+corgit -C corgos pull
 ```
 
-Clone imports the advertised branches and tags. Fetch requests a single branch or tag and updates only `FETCH_HEAD`. With no name it requests the remote `HEAD`. Pull also fast-forwards the current branch after checking the worktree. A failed pull may leave a successful fetch available for inspection. Use `refs/heads/NAME` or `refs/tags/NAME` to disambiguate.
+Use `remote add NAME URL` to register another repository and `remote -v` to inspect the URLs. These settings also work for local paths. To publish a new branch and record its upstream, use `push -u NAME BRANCH`. Subsequent `fetch`, `pull` and `push` commands can use that upstream.
+
+Fetch requests one branch or tag. A named branch fetch updates both `FETCH_HEAD` and `refs/remotes/NAME/BRANCH`. An explicit URL or path updates only `FETCH_HEAD`. With a remote name and no ref, Corgit requests the current branch's upstream on that remote if configured, otherwise the remote `HEAD`. Use `refs/heads/NAME` or `refs/tags/NAME` to disambiguate. Pull then checks the worktree and attempts a fast-forward. If this step fails, the fetched tip remains available for inspection.
 
 ### HTTPS
 
@@ -113,7 +156,11 @@ corgit -C checkout push git@git.example.org:team/project.git refs/tags/test
 
 A push updates one named branch or tag. Normal pushes refuse a branch rewind or replacement of an existing tag. Use `--force-with-lease=EXPECTED_OID` with the full expected remote object ID for an intentional replacement, or `--force-with-lease=` to require a new ref. `--force` skips those checks. All updates include the tip observed during discovery and require a positive status for the exact ref. The server can still refuse an update. If the connection ends after sending a push, check `ls-remote` before retrying.
 
-Corgit uses Git's v0 SHA-1 protocol. The client validates the full advertisement before listing refs and checks the pack checksum, delta limits and object graph before publishing fetched refs. Fetch requests complete history without sending local object IDs. A new HTTPS or SSH clone stores the received pack and a Git v2 pack index. Fetch and pull into an existing repository add only missing objects as loose files. Push compresses individual objects without deltas, omits advertised tips and can reuse unchanged objects from the old branch's tree. A large initial push can exceed the size of a native Git pack.
+Corgit uses Git's v0 SHA-1 protocol. The client validates the full advertisement before listing refs and checks the pack checksum, delta limits and object graph before publishing fetched refs. A new HTTPS or SSH clone stores the received pack and a Git v2 pack index. Fetch and pull into an existing repository add missing objects as loose files.
+
+For an incremental fetch, Corgit can offer one previous commit with `have`. It uses a tracking ref for the requested branch or a matching earlier fetch from the same URL and branch. It does not list the user's private local branches to the server. If the server acknowledges that commit, every omitted object referenced by the incoming graph must be reachable from it. An unacknowledged transfer must supply the complete requested graph. The client does not request thin packs.
+
+Push compresses individual objects without deltas, omits advertised tips and reuses unchanged paths in a known base tree. A large initial push can exceed the size of a native Git pack. A successful push to a named remote also updates the local tracking branch. If another writer prevents that last update, the server may already have the new commit. Fetch again to check the result. The tracking branch and `FETCH_HEAD` use separate locks and renames. An interrupted fetch can leave the tracking branch ahead of `FETCH_HEAD`.
 
 Advertisements are limited to 2 MiB and 16,384 refs. Each transfer buffers one pack of up to 64 MiB, plus object decoding and compression space. See the [object limits](../corgos/git/Readme.md) before importing large repositories. CorgOS checks for stalled sockets after 15 seconds without progress and checks a 45-second discovery budget and a five-minute exchange budget between operations. Host helper processes have a five-minute deadline. Failed transfers can leave unreferenced objects or an incomplete clone directory.
 
@@ -140,9 +187,9 @@ To exercise a large checkout in a disposable guest, run the following on an ARM6
 python3 tools/test_corgit.py -a aarch64 --accel --self-clone
 ```
 
-A temporary HTTPS server on loopback offers the current committed HEAD and its history as a single branch. The guest logs in as `corgi`, checks the advertisement, clones the repository and compares HEAD and three working files against native Git. The test excludes uncommitted files, unrelated refs and submodule contents.
+A temporary HTTPS server on loopback offers the current committed HEAD and its history as a single branch. The guest logs in as `corgi`, checks the advertisement, clones the repository and compares HEAD and three working files against native Git. It then creates a branch, stages a new file, edits it again, commits and checks the parent, reflog, selected blob and remaining working edit. The test excludes uncommitted host files, unrelated refs and submodule contents.
 
-In a separate ARM64 QEMU run with hardware acceleration, `corgi` cloned `54e9631` over loopback HTTPS in 414 seconds. The checkout and 15,370 loose objects used about 286 MiB and 24,529 inodes on ext2. After a guest sync and QEMU shutdown, a host check of the disk image matched 7,057 file hashes and modes, one submodule reference and all 7,058 index entries. Native Git reported a clean checkout and passed `git fsck --strict`.
+In an earlier ARM64 QEMU run with hardware acceleration, `corgi` cloned `54e9631` over loopback HTTPS in 414 seconds. The checkout and 15,370 loose objects used about 286 MiB and 24,529 inodes on ext2. After a guest sync and QEMU shutdown, a host check of the disk image matched 7,057 file hashes and modes, one submodule reference and all 7,058 index entries. Native Git reported a clean checkout and passed `git fsck --strict`.
 
 A host build of Corgit at `3826dde` cloned a single-branch native Git pack of CorgOS at `52749b1` in 146 seconds. The checkout contained 7,057 files and one submodule reference. Native Git verified the blob IDs, modes and index, reported clean diffs and passed `git fsck --strict`. The submodule needs a separate checkout. Allow space for both the 163 MiB worktree and the loose objects.
 
@@ -206,17 +253,42 @@ Times cover each command through exit. After each pair the test called `sync` an
 
 During pack copying, Corgit accounted for 72.7% of busy samples in a 16-second `perf stacks` run at 497 Hz. The hottest Corgit offsets mapped to the SHA-1 compression loop. For a temporary executable, match the sampled offsets against that exact ELF file. The installed `/bin/corgit` can have different symbols. During file creation, `vfsd` accounted for 41.1% and `posixd` for 23.4% of busy samples in another 16-second run. The hottest kernel stacks updated shared page reference counts during IPC.
 
+### Host performance
+
+Use the same local repository and revision for both readers. The benchmark lists blobs in tree order and checks the length and SHA-256 digest of both complete streams. It then alternates the two clients with their output redirected to the null device.
+
+```sh
+cargo build --release --frozen -p corgos_git
+python3 tools/bench_corgit_reads.py --source ../linux
+```
+
+Warm medians over three runs on Linux `a10a019dd4c7` covered 96,039 paths and 1,645,743,662 output bytes. The baseline used a host driver calling the original object reader at `ed0df31`. The current measurement uses the Corgit command itself. Both use one process per pass. Corgit verifies each packed object's ID. Cached pages and the clients' verification work differ.
+
+| Host | Original reader | Corgit batch | Git batch |
+| --- | ---: | ---: | ---: |
+| macOS arm64 | 13.80 s | 4.35 s | 2.65 s |
+| XPS 9370, Fedora x86-64 | 10.58 s | 6.26 s | 2.79 s |
+
+Corgit uses RustCrypto's SHA-1 implementation and a reusable zlib-rs decoder for disk packs. Both fall back to portable code on CPUs without the corresponding instructions. On macOS, checkout workers call `fsync` on each file and request a drive flush after all workers finish. Index and ref locks keep their own flushes. The test with 512 files of 16 KiB each went from 2.67–2.77 seconds to 0.09–0.10 seconds. The host index caches stat data where timestamps are precise enough. The current CorgOS adapter compares contents.
+
+The paired full-history test used the same mirror. Both jobs copied the pack independently. The table gives elapsed seconds through the slower process exit, excluding verification. Native Git checked connectivity and both copies were verified against their indexes. These are local copies, with a warm source and varying host load.
+
+| Host | Clone pair | Switch to v7.3-rc3 | Return to master |
+| --- | ---: | ---: | ---: |
+| macOS arm64 | 32.11 | 1.55 | 0.99 |
+| XPS 9370, Fedora x86-64 | 59.28 | 1.35 | 1.17 |
+
 ## Storage and limits
 
 During a network clone, Corgit reads objects from the pack it just verified. This avoids checking the loose object directories for every file. Opening the repository again uses the normal lookup and verification rules.
 
 On CorgOS a fresh checkout holds `.git/config` open. Staging a switch uses `.git/index.lock` instead. After each group of 128 files or 4 MiB, Corgit calls `fsync` on the open descriptor before starting the next file. CorgOS flushes the entire mount. The final flush and close must succeed before Corgit publishes the index or refs.
 
-Use a private repository with stable paths. On CorgOS use ext2 for persistent work and `/tmp` for small experiments that may disappear on reboot. Checkout uses full ext2 names up to 255 bytes. Directory listings can truncate names at 63 bytes, so metadata that must be enumerated, including any `.lock` suffix, is limited to 62 bytes per component. When discarding a checkout with longer filenames on CorgOS, remove those files by their full paths before using recursive removal. The Linux revision above has three such files.
+Use a private repository with stable paths. On CorgOS use ext2 for persistent work and `/tmp` for disposable experiments. Corgit, `ls` and `rm` use paged directory listings with ext2 names up to 255 bytes. Ref components that need a `.lock` suffix have room for 250 bytes. With legacy servers the clients reject 63-byte names because the server may have truncated them.
 
 A writer creates a sibling lock file exclusively, writes and flushes the contents and checks the destination while it holds the lock. Publishing the completed file uses a same-directory rename. A competing writer leaves an existing lock alone. If interrupted, check for an active writer before inspecting or removing a stale lock.
 
-The [reference publication model](../formal/src/models/ref_publication.rs) explores two writers and a reader with missing, matching or stale expected tips. It checks that each matching writer has a path to success, stale writers cannot publish and an open reader can retain the old value. The model covers one reference and recoverable write failures.
+The [reference publication model](../formal/src/models/ref_publication.rs) checks competing writers and a reader. It also models the branch, both reflogs and prepared index for an attached commit. A failure before the ref moves rolls the logs back. If the ref moves and the index rename fails, the model checks that the prepared index remains available. These checks assume cleanup succeeds after a recoverable error. They exclude power loss.
 
 Corgit checks the branch and index under locks before publication. If the branch advances but the final index rename fails, keep the reported commit ID and inspect `.git/index.lock` before continuing. Checkout uses sibling backups for changed files. After an interruption check for `.corgit-*` files. See the [filesystem contract](../corgos/git/Readme.md#filesystem-contract) for recovery details.
 
@@ -224,4 +296,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-For large HTTPS and SSH transfers, stream incoming packs to disk, build their indexes with bounded memory and negotiate incremental fetches. Track the number of writes and flushes alongside elapsed time when repeating the two-clone test.
+For large HTTPS and SSH transfers, stream incoming packs to disk and build their indexes with bounded memory. Track the number of writes and flushes alongside elapsed time when repeating the two-clone test.

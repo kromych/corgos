@@ -177,3 +177,256 @@ fn competing_writers_must_match_the_tip_under_lock() {
         assert_eq!(can_publish, start.expected.map(|tip| tip == start.initial));
     }
 }
+
+/// An attached, non-bare commit through publish_index, update_ref and
+/// record_move. Each successful create includes its flush. The branch
+/// lock excludes other ref writers while the two logs are installed or
+/// restored. Either log lock can already belong to someone else. As in
+/// the single-ref model, cleanup and rollback I/O must succeed.
+pub struct CommitPublication;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum CommitStep {
+    PrepareIndex,
+    LockHead,
+    LockBranch,
+    LockLog(usize),
+    InstallLog(usize),
+    RenameBranch,
+    Unwind(usize),
+    RenameIndex,
+    Rejected,
+    IndexPending(Tip),
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum LogLock {
+    Free,
+    Other,
+    Ours,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct CommitState {
+    step: CommitStep,
+    // The tip identifies the transaction that prepared these index bytes.
+    // The index can still contain unrelated staged changes.
+    index_lock: Option<Tip>,
+    head_lock: bool,
+    branch_lock: bool,
+    branch: Tip,
+    index: Tip,
+    // Slot zero is the branch log, slot one is logs/HEAD. The initial
+    // contents distinguish restoring a file from unlinking a new one.
+    before: [Tip; 2],
+    logs: [Tip; 2],
+    occupied: [bool; 2],
+    log_locks: [LogLock; 2],
+}
+
+const NEW: Tip = Tip::Published(0);
+
+impl FormalModel for CommitPublication {
+    type State = CommitState;
+
+    fn name(&self) -> &'static str {
+        "attached commit with two reflogs and recoverable pending index"
+    }
+
+    fn initial_states(&self) -> Vec<CommitState> {
+        let mut states = Vec::new();
+        for originals in 0..4 {
+            let before = [1, 2].map(|bit| {
+                if originals & bit == 0 {
+                    Tip::Missing
+                } else {
+                    Tip::Original
+                }
+            });
+            for locks in 0..4 {
+                let occupied = [1, 2].map(|bit| locks & bit != 0);
+                states.push(CommitState {
+                    step: CommitStep::PrepareIndex,
+                    index_lock: None,
+                    head_lock: false,
+                    branch_lock: false,
+                    branch: Tip::Original,
+                    index: Tip::Original,
+                    before,
+                    logs: before,
+                    occupied,
+                    log_locks: occupied
+                        .map(|busy| if busy { LogLock::Other } else { LogLock::Free }),
+                });
+            }
+        }
+        states
+    }
+
+    fn next_states(&self, s: &CommitState) -> Vec<(&'static str, CommitState)> {
+        use CommitStep::*;
+        let mut next = Vec::new();
+        let mut add = |action, state: CommitState, step| {
+            next.push((action, CommitState { step, ..state }));
+        };
+        let mut n = *s;
+        match s.step {
+            PrepareIndex => {
+                add("index lock or write failed", n, Rejected);
+                n.index_lock = Some(NEW);
+                add("prepare complete index.lock", n, LockHead);
+            }
+            LockHead => {
+                add("HEAD lock unavailable", n, Unwind(0));
+                n.head_lock = true;
+                add("hold HEAD.lock", n, LockBranch);
+            }
+            LockBranch => {
+                add("snapshot changed or ref lock unavailable", n, Unwind(0));
+                n.branch_lock = true;
+                add("prepare ref lock after snapshot check", n, LockLog(0));
+            }
+            LockLog(i) => {
+                add("validation or log creation failed", n, Unwind(i));
+                if n.log_locks[i] == LogLock::Free {
+                    n.log_locks[i] = LogLock::Ours;
+                    add("prepare exclusive log replacement", n, InstallLog(i));
+                }
+            }
+            InstallLog(i) => {
+                n.log_locks[i] = LogLock::Free;
+                add("log check or rename failed, remove own lock", n, Unwind(i));
+                n.logs[i] = NEW;
+                add(
+                    "install a complete log",
+                    n,
+                    if i == 0 { LockLog(1) } else { RenameBranch },
+                );
+            }
+            RenameBranch => {
+                add("branch rename failed", n, Unwind(2));
+                n.branch_lock = false;
+                n.branch = NEW;
+                add("commit the branch tip", n, RenameIndex);
+            }
+            Unwind(0) => {
+                n.branch_lock = false;
+                n.index_lock = None;
+                n.head_lock = false;
+                add("discard prepared files and release HEAD", n, Rejected);
+            }
+            Unwind(count) => {
+                let i = count - 1;
+                if n.log_locks[i] == LogLock::Free {
+                    n.logs[i] = n.before[i];
+                    add("restore or unlink a log in reverse order", n, Unwind(i));
+                }
+            }
+            RenameIndex => {
+                n.head_lock = false;
+                add(
+                    "index rename failed, keep prepared index",
+                    n,
+                    IndexPending(NEW),
+                );
+                n.index = n.index_lock.take().expect("prepared index");
+                add("publish index and release HEAD", n, Complete);
+            }
+            Rejected | IndexPending(_) | Complete => {}
+        }
+        next
+    }
+
+    fn check_invariants(&self, s: &CommitState) -> Result<(), String> {
+        use CommitStep::*;
+        for (i, &lock) in s.log_locks.iter().enumerate() {
+            if (lock == LogLock::Other) != s.occupied[i]
+                || (lock == LogLock::Ours) != (s.step == InstallLog(i))
+            {
+                return Err("lost, stolen or leaked log lock".into());
+            }
+        }
+        // Logs are a prefix during publication, then shrink in reverse
+        // order on failure. Never erase a preexisting log when unwinding.
+        let installed = match s.step {
+            LockLog(i) | InstallLog(i) | Unwind(i) => i,
+            RenameBranch | RenameIndex | IndexPending(_) | Complete => 2,
+            _ => 0,
+        };
+        for i in 0..2 {
+            let expected = if i < installed { NEW } else { s.before[i] };
+            if s.logs[i] != expected {
+                return Err("wrong log order or incorrect rollback contents".into());
+            }
+        }
+        if s.branch == NEW {
+            if s.branch_lock || !matches!(s.step, RenameIndex | IndexPending(_) | Complete) {
+                return Err("committed branch lost its logs or entered rollback".into());
+            }
+        } else if s.logs != s.before && !(s.head_lock && s.branch_lock && s.index_lock == Some(NEW))
+        {
+            return Err("uncommitted log changes escaped their locks".into());
+        }
+        if s.step != Complete && s.index != Tip::Original {
+            return Err("index changed before successful publication".into());
+        }
+        if s.head_lock && s.index_lock != Some(NEW) {
+            return Err("HEAD held without the complete recovery index".into());
+        }
+        if self.is_valid_terminal(s) && (s.head_lock || s.branch_lock) {
+            return Err("leaked HEAD or branch lock".into());
+        }
+        let valid = match s.step {
+            Rejected => s.branch == Tip::Original && s.logs == s.before && s.index_lock.is_none(),
+            Complete => s.branch == NEW && s.index == NEW && s.index_lock.is_none(),
+            IndexPending(id) => {
+                s.branch == NEW
+                    && id == s.branch
+                    && s.index == Tip::Original
+                    && s.index_lock == Some(id)
+            }
+            RenameIndex => {
+                s.branch == NEW
+                    && s.head_lock
+                    && s.index == Tip::Original
+                    && s.index_lock == Some(NEW)
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err("commit outcome disagrees with visible files or recovery index".into());
+        }
+        Ok(())
+    }
+
+    fn is_valid_terminal(&self, s: &CommitState) -> bool {
+        use CommitStep::*;
+        matches!(s.step, Rejected | IndexPending(_) | Complete)
+    }
+}
+
+#[test]
+fn commit_rolls_back_only_before_the_branch_rename() {
+    use CommitStep::*;
+    let model = CommitPublication;
+    let stats = crate::model_checker::check_progress(&model, 1024).unwrap();
+    println!("{stats:?}");
+    for start in model.initial_states() {
+        let mut pending = vec![start];
+        let mut reached = std::collections::HashSet::new();
+        while let Some(state) = pending.pop() {
+            if reached.insert(state.step) {
+                pending.extend(model.next_states(&state).into_iter().map(|(_, n)| n));
+            }
+        }
+        // An occupied HEAD log can force rollback of the branch log.
+        // With both locks free, exercise failure on each side of commit.
+        let free = start.occupied == [false; 2];
+        assert!(reached.contains(&Rejected));
+        assert_eq!(reached.contains(&Unwind(1)), !start.occupied[0]);
+        assert_eq!(reached.contains(&Unwind(2)), free);
+        assert_eq!(reached.contains(&IndexPending(NEW)), free);
+        assert_eq!(reached.contains(&Complete), free);
+    }
+}

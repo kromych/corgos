@@ -265,6 +265,25 @@ def exercise(proc, port, expected, head, samples, linux_disk=None):
             assert oid in lines, (name, lines)
         assert b"SYNCED" in command("sync && echo SYNCED")
         print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
+        # Edit the actual checkout as the ordinary user. Keep the upstream
+        # and the developer's repository read-only throughout the test.
+        client = "corgit -C repo "
+        assert head in command(client + "rev-parse origin/main")
+        assert b"BRANCHED" in command(client + "switch -c self-test && echo BRANCHED", timeout=300)
+        assert b"READY" in command(client + "config user.name Corgi && echo READY")
+        assert b"READY" in command(client + "config user.email corgi@example.invalid && echo READY")
+        path = "corgos/git/self-test.txt"
+        assert b"STAGED" in command(f"echo selected > repo/{path} && {client}add {path} && echo STAGED")
+        assert b"CHANGED" in command(f"echo later > repo/{path} && echo CHANGED")
+        lines = command(client + "status --porcelain -uno", timeout=300)
+        assert b"AM " + path.encode() in lines, lines
+        lines = command(client + "commit -m self-test", timeout=300)
+        assert any(re.fullmatch(b"[a-f0-9]{40}", line) for line in lines), lines
+        assert head in command(client + "rev-parse 'HEAD^'")
+        assert head in command(client + "rev-parse 'HEAD@{1}'")
+        assert b"selected" in command(client + "show HEAD:" + path)
+        assert b"later" in command("cat repo/" + path)
+        print("CorgOS self-clone branch, stage, commit and reflog passed as corgi")
         return
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
@@ -285,6 +304,31 @@ def exercise(proc, port, expected, head, samples, linux_disk=None):
     assert b"REFUSED" in command("corgit -C /usr/share/fixture.git push /home/corgi/sink main || echo REFUSED")
     assert new in command("corgit -C sink rev-parse main")
     print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
+    # Keep the next transport scenario on its original branch. Use the
+    # disposable second clone for a complete index and recovery exercise.
+    work = "corgit -C again "
+    assert b"READY" in command(work + "config user.name Corgi && echo READY")
+    assert b"READY" in command(work + "config user.email corgi@example.invalid && echo READY")
+    long = "tracked-" + "z" * 70
+    assert b"STAGED" in command(f"echo staged > again/{long} && {work}add . && echo STAGED")
+    assert b"EDITED" in command(f"echo later > again/{long} && echo EDITED")
+    assert b"AM " + long.encode() in command(work + "status --porcelain")
+    assert long.encode() in command(work + "diff --cached --name-only")
+    assert long.encode() in command(work + "diff --name-only")
+    lines = command(work + "commit -m staged")
+    assert any(re.fullmatch(b"[a-f0-9]{40}", line) for line in lines), lines
+    assert b"staged" in command(work + "show HEAD:" + long)
+    assert b"staged" in command("echo HEAD:" + long + " | " + work + "cat-file --batch")
+    assert b"later" in command("cat again/" + long)
+    assert new in command(work + "rev-parse 'HEAD@{1}'")
+    assert new in command(work + "rev-parse 'HEAD~1'")
+    assert any(b"staged" in line for line in command(work + "log -n 1 --oneline"))
+    assert any(b"staged" in line for line in command(work + "reflog -n 1"))
+    assert b"HEAD at " + new in command(work + "reset --mixed 'HEAD~1'")
+    assert b"later" in command("cat again/" + long)
+    lines = command("rm -r again && echo CLEANED")
+    assert b"CLEANED" in lines, lines
+    print("Corgit long names, staging, history, reflog and mixed reset passed as corgi")
     # Restore sink after checking an exact lease, then advance a local branch.
     prefix = "corgit -C checkout "
     fixture = "corgit -C /usr/share/fixture.git "
