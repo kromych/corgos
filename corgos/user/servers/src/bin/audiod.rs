@@ -7,7 +7,7 @@
 //! BDL output stream serviced via `SYS_EVENT_WAIT` on hardware IOC interrupts.
 //!
 //! Defaults strictly to 10% master output volume (`DEFAULT_VOLUME_PCT = 10`) on boot.
-//! Falls back to a virtual software sink when no HDA PCIe controller is present.
+//! Falls back to a virtual software sink if HDA is absent or codec startup fails.
 
 #![no_std]
 #![no_main]
@@ -35,6 +35,37 @@ const PERIOD_BYTES: usize = 4096; // 1024 stereo 16-bit frames @ 48 kHz (~21.3 m
 const RING_DMA_BYTES: usize = BDL_PERIODS * PERIOD_BYTES;
 const STREAM_TAG: u8 = 1;
 
+/// Successful playback keeps these mappings for the daemon lifetime. During
+/// fallback, release a buffer only if the controller can no longer DMA into it.
+struct DmaBuffer {
+    cap: CapId,
+    va: u64,
+    phys: u64,
+    pages: u64,
+}
+
+impl DmaBuffer {
+    fn allocate(pages: usize) -> Option<Self> {
+        let (cap, phys) = sys::dma_alloc(pages).ok()?;
+        let pages = pages as u64;
+        let va = heap::reserve_va_range(pages * PAGE_SIZE as u64);
+        let perms = VmPerms::READ | VmPerms::WRITE;
+        if sys::vm_map(CAP_SELF_ASPACE, cap, va, perms, pages).is_err() {
+            heap::release_va_range(va, pages * PAGE_SIZE as u64);
+            let _ = sys::cap_delete(cap);
+            return None;
+        }
+        Some(Self { cap, va, phys, pages })
+    }
+
+    fn release(self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, self.pages).is_ok() {
+            heap::release_va_range(self.va, self.pages * PAGE_SIZE as u64);
+            let _ = sys::cap_delete(self.cap);
+        }
+    }
+}
+
 struct HdaHw {
     mmio_va: u64,
     vendor_id: u16,
@@ -50,6 +81,7 @@ struct HdaHw {
     corb_wp: u16,
     rirb_rp: u16,
     use_immediate: bool,
+    probe: Option<HdaProbeBudget>,
     // Output stream BDL + 4 x 4 KiB DMA period buffers
     pcm_dma_va: u64,
     last_filled_period: usize,
@@ -112,6 +144,7 @@ impl HdaHw {
             corb_wp: 0,
             rirb_rp: 0,
             use_immediate: false,
+            probe: Some(HdaProbeBudget::new(sys::clock_ns())),
             pcm_dma_va: 0,
             last_filled_period: BDL_PERIODS - 1,
             codec_addr: 0,
@@ -122,6 +155,10 @@ impl HdaHw {
         };
 
         let gcap = hw.r16(HDA_REG_GCAP);
+        if gcap == u16::MAX {
+            uprintln!("[audiod] HDA registers unavailable");
+            return None;
+        }
         let (iss, oss, _bss, _ok64) = decode_gcap(gcap);
         if oss == 0 {
             uprintln!("[audiod] HDA GCAP={gcap:#06x} reports 0 output streams");
@@ -139,6 +176,10 @@ impl HdaHw {
                 break;
             }
             sys::thread_sleep_ns(1_000_000);
+        }
+        if hw.r32(HDA_REG_GCTL) & GCTL_CRST != 0 {
+            uprintln!("[audiod] HDA controller failed to enter reset");
+            return None;
         }
         hw.w32(HDA_REG_GCTL, GCTL_CRST);
         let mut up = false;
@@ -163,96 +204,94 @@ impl HdaHw {
         }
 
         // 2. Allocate 1 DMA page for CORB (offset 0) + RIRB (offset 2048).
-        let (cr_cap, cr_phys) = sys::dma_alloc(1).ok()?;
-        let cr_va = heap::reserve_va_range(PAGE_SIZE as u64);
-        sys::vm_map(
-            CAP_SELF_ASPACE,
-            cr_cap,
-            cr_va,
-            VmPerms::READ | VmPerms::WRITE,
-            1,
-        )
-        .ok()?;
-        hw.corb_va = cr_va;
-        hw.rirb_va = cr_va + 2048;
-        hw.init_corb_rirb(cr_phys, cr_phys + 2048);
+        let cr = DmaBuffer::allocate(1)?;
+        hw.corb_va = cr.va;
+        hw.rirb_va = cr.va + 2048;
+        if !hw.init_corb_rirb(cr.phys, cr.phys + 2048) || hw.init_playback(statests).is_none() {
+            if hw.probe.as_ref().is_some_and(|budget| budget.exhausted(sys::clock_ns())) {
+                uprintln!("[audiod] HDA codec probe limit reached");
+            }
+            if hw.stop_rings() {
+                cr.release();
+            } else {
+                uprintln!("[audiod] HDA command DMA did not stop, retaining its page");
+            }
+            return None;
+        }
+        hw.probe = None;
+        Some(hw)
+    }
 
+    fn init_playback(&mut self, statests: u16) -> Option<()> {
         // 3. Probe codecs in STATESTS to locate an analog Speaker/HP/LineOut route.
         let mut best_codec: Option<(u8, u32, Vec<HdaOutputPath>)> = None;
         for codec in 0..15u8 {
             if (statests & (1u16 << codec)) == 0 {
                 continue;
             }
-            let Some(vid) = hw.verb(codec, 0, VERB_GET_PARAM, PARAM_VENDOR_ID as u8) else {
+            let Some(vid) = self.verb(codec, 0, VERB_GET_PARAM, PARAM_VENDOR_ID as u8) else {
                 continue;
             };
             if vid == 0 || vid == 0xFFFF_FFFF {
                 continue;
             }
-            let routes = hw.probe_codec_routes(codec);
+            let Some(routes) = self.probe_codec_routes(codec) else {
+                continue;
+            };
             uprintln!(
                 "[audiod] HDA codec #{codec} vendor={vid:#010x}: discovered {} analog output path(s)",
                 routes.len()
             );
-            if !routes.is_empty() && best_codec.is_none() {
+            if !routes.is_empty() {
                 best_codec = Some((codec, vid, routes));
+                break;
             }
         }
 
         let (codec_addr, codec_vendor, paths) = best_codec?;
-        hw.codec_addr = codec_addr;
-        hw.codec_vendor = codec_vendor;
-        hw.paths = paths;
+        self.codec_addr = codec_addr;
+        self.codec_vendor = codec_vendor;
+        self.paths = paths;
 
         // 4. Configure codec routes with safe 10% default night-time volume.
-        hw.configure_routes(DEFAULT_VOLUME_PCT);
+        self.configure_routes(DEFAULT_VOLUME_PCT)?;
 
         // 5. Allocate BDL (1 page) + 4 x 4 KiB output DMA buffers (4 contiguous pages).
-        let (bdl_cap, bdl_phys) = sys::dma_alloc(1).ok()?;
-        let bdl_va = heap::reserve_va_range(PAGE_SIZE as u64);
-        sys::vm_map(
-            CAP_SELF_ASPACE,
-            bdl_cap,
-            bdl_va,
-            VmPerms::READ | VmPerms::WRITE,
-            1,
-        )
-        .ok()?;
-
-        let (pcm_cap, pcm_phys) = sys::dma_alloc(BDL_PERIODS).ok()?;
-        let pcm_va = heap::reserve_va_range(RING_DMA_BYTES as u64);
-        sys::vm_map(
-            CAP_SELF_ASPACE,
-            pcm_cap,
-            pcm_va,
-            VmPerms::READ | VmPerms::WRITE,
-            BDL_PERIODS as u64,
-        )
-        .ok()?;
-        hw.pcm_dma_va = pcm_va;
-
-        let bdl = build_bdl_ring(pcm_phys, PERIOD_BYTES as u32, BDL_PERIODS);
-        for (i, entry) in bdl.iter().enumerate() {
-            // SAFETY: `bdl_va` maps a freshly allocated 4 KiB DMA page; `i < 4` fits well within 4096 bytes.
+        let bdl = DmaBuffer::allocate(1)?;
+        let Some(pcm) = DmaBuffer::allocate(BDL_PERIODS) else {
+            bdl.release();
+            return None;
+        };
+        self.pcm_dma_va = pcm.va;
+        let entries = build_bdl_ring(pcm.phys, PERIOD_BYTES as u32, BDL_PERIODS);
+        for (i, entry) in entries.iter().enumerate() {
+            // SAFETY: `bdl.va` maps a freshly allocated 4 KiB DMA page; `i < 4` fits well within 4096 bytes.
             unsafe {
-                write_volatile((bdl_va as *mut HdaBdlEntry).add(i), *entry);
+                write_volatile((bdl.va as *mut HdaBdlEntry).add(i), *entry);
             }
         }
 
-        hw.start_output_stream(bdl_phys);
-        Some(hw)
+        self.start_output_stream(bdl.phys);
+        Some(())
     }
 
-    fn init_corb_rirb(&mut self, corb_phys: u64, rirb_phys: u64) {
+    fn stop_rings(&self) -> bool {
         self.w8(HDA_REG_CORBCTL, 0);
         self.w8(HDA_REG_RIRBCTL, 0);
         for _ in 0..20 {
             if (self.r8(HDA_REG_CORBCTL) & CORBCTL_RUN) == 0
                 && (self.r8(HDA_REG_RIRBCTL) & RIRBCTL_DMAEN) == 0
             {
-                break;
+                return true;
             }
             sys::thread_sleep_ns(200_000);
+        }
+        false
+    }
+
+    fn init_corb_rirb(&mut self, corb_phys: u64, rirb_phys: u64) -> bool {
+        if !self.stop_rings() {
+            return false;
         }
 
         // Choose largest supported CORB size (256 -> 16 -> 2).
@@ -304,6 +343,7 @@ impl HdaHw {
 
         self.w8(HDA_REG_CORBCTL, CORBCTL_RUN);
         self.w8(HDA_REG_RIRBCTL, RIRBCTL_DMAEN);
+        true
     }
 
     fn send_raw_verb_immediate(&self, verb: u32) -> Option<u32> {
@@ -312,6 +352,9 @@ impl HdaHw {
                 break;
             }
             sys::thread_sleep_ns(50_000);
+        }
+        if self.r16(HDA_REG_ICIS) & ICIS_ICB != 0 {
+            return None;
         }
         self.w16(HDA_REG_ICIS, ICIS_IRV);
         self.w32(HDA_REG_ICOI, verb);
@@ -329,6 +372,9 @@ impl HdaHw {
     }
 
     fn send_raw_verb(&mut self, verb: u32) -> Option<u32> {
+        if self.probe.as_mut().is_some_and(|budget| !budget.admit(sys::clock_ns())) {
+            return None;
+        }
         if self.use_immediate {
             return self.send_raw_verb_immediate(verb);
         }
@@ -351,19 +397,19 @@ impl HdaHw {
                     let base = (self.rirb_va as *const u32).add((next_rp as usize) * 2);
                     (read_volatile(base), read_volatile(base.add(1)))
                 };
-                if (resp_ex & 0x10) == 0 {
-                    // Solicited response
+                if hda_reply_matches(verb, resp_ex) {
                     return Some(resp);
                 }
             }
             sys::thread_sleep_ns(50_000);
         }
-        // Fall back to Immediate Command Interface if CORB/RIRB DMA did not advance.
-        if let Some(resp) = self.send_raw_verb_immediate(verb) {
-            self.use_immediate = true;
-            return Some(resp);
+        // A late DMA response must not satisfy the next command. Stop both
+        // rings before switching to the immediate command interface.
+        if !self.stop_rings() {
+            return None;
         }
-        None
+        self.use_immediate = true;
+        self.send_raw_verb_immediate(verb)
     }
 
     fn verb(&mut self, codec: u8, nid: u8, verb_id: u32, payload: u8) -> Option<u32> {
@@ -374,85 +420,63 @@ impl HdaHw {
         self.send_raw_verb(hda_verb4(codec, nid, verb_id_hi, payload))
     }
 
-    fn probe_codec_routes(&mut self, codec: u8) -> Vec<HdaOutputPath> {
-        let Some(root_sub) = self.verb(codec, 0, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8) else {
-            return Vec::new();
-        };
-        let fg_start = ((root_sub >> 16) & 0xFF) as u8;
-        let fg_count = (root_sub & 0xFF) as u8;
-        for fg_idx in 0..fg_count {
-            let fg_nid = fg_start.wrapping_add(fg_idx);
-            let fgt = self
-                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_FUNC_GROUP_TYPE as u8)
-                .unwrap_or(0);
+    fn probe_codec_routes(&mut self, codec: u8) -> Option<Vec<HdaOutputPath>> {
+        let root_sub = self.verb(codec, 0, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8)?;
+        for fg_nid in hda_subnodes(root_sub)? {
+            let fgt = self.verb(codec, fg_nid, VERB_GET_PARAM, PARAM_FUNC_GROUP_TYPE as u8)?;
             if (fgt & 0xFF) as u8 != FGT_AUDIO_FUNCTION_GROUP {
                 continue;
             }
             // Power on AFG (D0).
-            let _ = self.verb(codec, fg_nid, VERB_SET_POWER_STATE, 0x00);
+            self.verb(codec, fg_nid, VERB_SET_POWER_STATE, 0x00)?;
             sys::thread_sleep_ns(2_000_000);
 
-            let afg_out_amp = self
-                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)
-                .unwrap_or(0);
-            let sub = self
-                .verb(codec, fg_nid, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8)
-                .unwrap_or(0);
-            let w_start = ((sub >> 16) & 0xFF) as u8;
-            let w_count = (sub & 0xFF) as u8;
-
-            let mut widgets = Vec::with_capacity(w_count as usize);
-            for i in 0..w_count {
-                let nid = w_start.wrapping_add(i);
-                let wcap = self
-                    .verb(codec, nid, VERB_GET_PARAM, PARAM_AUDIO_WIDGET_CAP as u8)
-                    .unwrap_or(0);
+            let afg_out_amp = self.verb(codec, fg_nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)?;
+            let sub = self.verb(codec, fg_nid, VERB_GET_PARAM, PARAM_SUB_NODE_COUNT as u8)?;
+            let Some(nodes) = hda_subnodes(sub) else { continue };
+            let mut widgets = Vec::with_capacity(nodes.len());
+            for nid in nodes {
+                let wcap = self.verb(codec, nid, VERB_GET_PARAM, PARAM_AUDIO_WIDGET_CAP as u8)?;
                 let wtype = ((wcap >> 20) & 0x0F) as u8;
                 let pin_caps = if wtype == WTYPE_PIN {
-                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_PIN_CAPS as u8)
-                        .unwrap_or(0)
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_PIN_CAPS as u8)?
                 } else {
                     0
                 };
                 let config_default = if wtype == WTYPE_PIN {
-                    self.verb(codec, nid, VERB_GET_CONFIG_DEFAULT, 0).unwrap_or(0)
+                    self.verb(codec, nid, VERB_GET_CONFIG_DEFAULT, 0)?
                 } else {
                     0
                 };
                 let out_amp_cap = if (wcap & (1 << 2)) != 0 {
-                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)
-                        .unwrap_or(0)
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_OUT_AMP_CAP as u8)?
                 } else {
                     0
                 };
                 let in_amp_cap = if (wcap & (1 << 1)) != 0 {
-                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_IN_AMP_CAP as u8)
-                        .unwrap_or(0)
+                    self.verb(codec, nid, VERB_GET_PARAM, PARAM_IN_AMP_CAP as u8)?
                 } else {
                     0
                 };
                 let mut conn_list = Vec::new();
                 if (wcap & (1 << 8)) != 0 {
-                    let cl_len_raw = self
-                        .verb(codec, nid, VERB_GET_PARAM, PARAM_CONN_LIST_LEN as u8)
-                        .unwrap_or(0);
+                    let cl_len_raw = self.verb(codec, nid, VERB_GET_PARAM, PARAM_CONN_LIST_LEN as u8)?;
                     let long_form = (cl_len_raw & 0x80) != 0;
                     let cl_len = (cl_len_raw & 0x7F) as usize;
                     if !long_form {
                         let mut off = 0usize;
                         while off < cl_len {
-                            let raw = self
-                                .verb(codec, nid, VERB_GET_CONN_LIST, off as u8)
-                                .unwrap_or(0);
+                            let raw = self.verb(codec, nid, VERB_GET_CONN_LIST, off as u8)?;
                             decode_conn_list_short(raw, cl_len - off, &mut conn_list);
+                            if conn_list.len() > 256 {
+                                return None;
+                            }
                             off += 4;
                         }
                     } else {
                         let mut off = 0usize;
                         while off < cl_len {
-                            let raw = self
-                                .verb(codec, nid, VERB_GET_CONN_LIST, off as u8)
-                                .unwrap_or(0);
+                            let raw = self.verb(codec, nid, VERB_GET_CONN_LIST, off as u8)?;
                             for k in 0..2 {
                                 if off + k < cl_len {
                                     let nid16 = ((raw >> (k * 16)) & 0xFFFF) as u16;
@@ -478,59 +502,60 @@ impl HdaHw {
             }
             let paths = find_output_paths(&widgets, afg_out_amp);
             if !paths.is_empty() {
-                return paths;
+                return Some(paths);
             }
         }
-        Vec::new()
+        Some(Vec::new())
     }
 
-    fn configure_routes(&mut self, volume_pct: u32) {
+    fn configure_routes(&mut self, volume_pct: u32) -> Option<()> {
         let codec = self.codec_addr;
         let paths = self.paths.clone();
         for p in &paths {
-            let _ = self.verb(codec, p.dac_nid, VERB_SET_POWER_STATE, 0x00);
-            let _ = self.verb(codec, p.pin_nid, VERB_SET_POWER_STATE, 0x00);
-            let _ = self.verb4(
+            self.verb(codec, p.dac_nid, VERB_SET_POWER_STATE, 0x00)?;
+            self.verb(codec, p.pin_nid, VERB_SET_POWER_STATE, 0x00)?;
+            self.verb4(
                 codec,
                 p.dac_nid,
                 VERB_SET_STREAM_FORMAT,
                 HDA_FMT_48KHZ_16BIT_STEREO,
-            );
-            let _ = self.verb(
+            )?;
+            self.verb(
                 codec,
                 p.dac_nid,
                 VERB_SET_CONV_STREAM_CHAN,
                 STREAM_TAG << 4,
-            );
+            )?;
 
             for &(hop_nid, conn_idx) in &p.hops {
-                let _ = self.verb(codec, hop_nid, VERB_SET_POWER_STATE, 0x00);
-                let _ = self.verb(codec, hop_nid, VERB_SET_CONN_SELECT, conn_idx);
+                self.verb(codec, hop_nid, VERB_SET_POWER_STATE, 0x00)?;
+                self.verb(codec, hop_nid, VERB_SET_CONN_SELECT, conn_idx)?;
                 // Unmute input amp on mixer/selector hops.
-                let _ = self.send_raw_verb(hda_amp_verb(
+                self.send_raw_verb(hda_amp_verb(
                     codec, hop_nid, false, true, conn_idx, false, 0,
-                ));
-                let _ = self.send_raw_verb(hda_amp_verb(
+                ))?;
+                self.send_raw_verb(hda_amp_verb(
                     codec, hop_nid, true, false, 0, false, 0,
-                ));
+                ))?;
             }
 
             let (dac_mute, dac_gain) = compute_hw_amp_gain(p.dac_out_amp_cap, volume_pct);
-            let _ = self.send_raw_verb(hda_amp_verb(
+            self.send_raw_verb(hda_amp_verb(
                 codec, p.dac_nid, true, false, 0, dac_mute, dac_gain,
-            ));
+            ))?;
 
             let (pin_mute, pin_gain) = compute_hw_amp_gain(p.pin_out_amp_cap, volume_pct);
-            let _ = self.send_raw_verb(hda_amp_verb(
+            self.send_raw_verb(hda_amp_verb(
                 codec, p.pin_nid, true, false, 0, pin_mute, pin_gain,
-            ));
+            ))?;
 
             let pin_ctrl = 0x40u8 | if p.pin_hp_drive { 0x80 } else { 0 };
-            let _ = self.verb(codec, p.pin_nid, VERB_SET_PIN_WIDGET_CTRL, pin_ctrl);
+            self.verb(codec, p.pin_nid, VERB_SET_PIN_WIDGET_CTRL, pin_ctrl)?;
             if p.pin_has_eapd {
-                let _ = self.verb(codec, p.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
+                self.verb(codec, p.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02)?;
             }
         }
+        Some(())
     }
 
     fn apply_volume(&mut self, volume_pct: u32) {
@@ -701,6 +726,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     irq_notif = n;
                 }
             }
+            uprintln!("[audiod] Probing HDA {vid:04x}:{did:04x} on CPU {}", cfg.target_cpu);
             hw = HdaHw::init(mmio_va, vid, did);
             if let Some(ref h) = hw {
                 uprintln!(

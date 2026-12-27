@@ -98,6 +98,47 @@ pub const fn decode_gcap(gcap: u16) -> (usize, usize, usize, bool) {
     (iss, oss, bss, ok64)
 }
 
+/// Limit the whole codec walk, including route setup. A per-command timeout
+/// alone can be multiplied by every function group, widget and connection.
+pub struct HdaProbeBudget {
+    deadline_ns: u64,
+    verbs_left: usize,
+}
+
+impl HdaProbeBudget {
+    pub fn new(now_ns: u64) -> Self {
+        Self { deadline_ns: now_ns.saturating_add(2_000_000_000), verbs_left: 4096 }
+    }
+
+    pub fn exhausted(&self, now_ns: u64) -> bool {
+        now_ns >= self.deadline_ns || self.verbs_left == 0
+    }
+
+    pub fn admit(&mut self, now_ns: u64) -> bool {
+        if self.exhausted(now_ns) {
+            return false;
+        }
+        self.verbs_left -= 1;
+        true
+    }
+}
+
+/// Children of a codec or function group occupy consecutive nonzero node IDs.
+/// Reject malformed counts before a scan could wrap through the root node.
+pub fn hda_subnodes(response: u32) -> Option<core::ops::RangeInclusive<u8>> {
+    let first = (response >> 16) as u8;
+    let count = response as u8;
+    if first == 0 || count == 0 {
+        return None;
+    }
+    Some(first..=first.checked_add(count - 1)?)
+}
+
+/// RIRB response extension bits 3:0 identify the codec. Bit 4 marks an unsolicited event.
+pub fn hda_reply_matches(verb: u32, response_ext: u32) -> bool {
+    response_ext & 0x1f == verb >> 28
+}
+
 // --- HDA Codec Verbs and Parameters ---
 pub const VERB_GET_PARAM: u32 = 0xF00;
 pub const VERB_GET_CONN_SELECT: u32 = 0xF01;
@@ -410,6 +451,31 @@ pub fn decode_conn_list_short(raw: u32, remaining: usize, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_budget_caps_elapsed_time_and_command_count() {
+        let mut slow = HdaProbeBudget::new(17);
+        assert!(slow.admit(2_000_000_016));
+        assert!(!slow.admit(2_000_000_017));
+        let mut stalled_clock = HdaProbeBudget::new(0);
+        for _ in 0..4096 {
+            assert!(stalled_clock.admit(0));
+        }
+        assert!(!stalled_clock.admit(0));
+    }
+
+    #[test]
+    fn probe_rejects_wrapped_nodes_and_unrelated_replies() {
+        assert_eq!(hda_subnodes(0x0002_0003), Some(2..=4));
+        assert_eq!(hda_subnodes(0x00fe_0002), Some(254..=255));
+        for response in [0, 1, 0x0001_0000, 0x00fe_0003, u32::MAX] {
+            assert_eq!(hda_subnodes(response), None);
+        }
+        let verb = hda_verb12(2, 0, VERB_GET_PARAM, PARAM_VENDOR_ID as u8);
+        assert!(hda_reply_matches(verb, 2));
+        assert!(!hda_reply_matches(verb, 0));
+        assert!(!hda_reply_matches(verb, 0x12));
+    }
 
     #[test]
     fn test_hda_verb_encoding_and_gcap() {
