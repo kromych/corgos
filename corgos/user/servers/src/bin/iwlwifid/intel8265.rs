@@ -501,12 +501,13 @@ impl Device {
 
 pub(super) fn run(cfg: &ServerBootConfig) {
     if let Err(stage) = attempt(cfg) {
-        uprintln!("[iwlwifid] 8265 probe failed: {stage}");
+        let mode = if cfg.irq_num == 0 { "probe" } else { "station" };
+        uprintln!("[iwlwifid] 8265 {mode} failed: {stage}");
     }
     // No further register access or filesystem requests from this process.
     for slot in [SLOT_HW_REG, SLOT_HW_REG1, SLOT_VFS_EP] {
         if sys::cap_delete(slot).is_err() {
-            uprintln!("[iwlwifid] 8265 failed to drop probe capability {slot}");
+            uprintln!("[iwlwifid] 8265 failed to drop capability {slot}");
         }
     }
 }

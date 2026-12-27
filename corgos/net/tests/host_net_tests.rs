@@ -2214,3 +2214,43 @@ fn http_request_headers_stay_on_origin() {
         assert_eq!(result.is_ok(), calls == 2);
     }
 }
+
+#[test]
+fn streaming_post_acknowledgements_are_complete_and_bounded() {
+    use corgos_net::http::{http_post_stream_with_store, HttpConnector, HttpError, HttpStream};
+    struct Peer<'a>(&'a [u8]);
+    impl HttpConnector for Peer<'_> {
+        type Stream = Self;
+        fn connect(&mut self, _: &str, _: u16) -> Result<Self, HttpError> {
+            Ok(Self(self.0))
+        }
+    }
+    impl HttpStream for Peer<'_> {
+        fn write_all(&mut self, _: &[u8]) -> Result<(), HttpError> {
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+            let len = buf.len().min(256);
+            std::io::Read::read(&mut self.0, &mut buf[..len]).map_err(|_| HttpError::IoError)
+        }
+    }
+    let post = |headers: &str, body: &str| {
+        let reply = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+        http_post_stream_with_store(&mut Peer(reply.as_bytes()), "http://peer/ul/0", 0, None, 1, |_| Ok(1))
+    };
+    for headers in ["", "Content-Length: 4\r\n"] {
+        assert_eq!(post(headers, "OK 1"), Ok((200, b"OK 1".to_vec())));
+    }
+    assert_eq!(post("Content-Length: 5\r\n", "OK 1"), Err(HttpError::IoError));
+    for headers in [
+        "Content-Length: 65537\r\n",
+        "Content-Length: invalid\r\n",
+        "Content-Length: 4\r\nContent-Length: 3\r\n",
+        "Transfer-Encoding: chunked\r\n",
+    ] {
+        assert_eq!(post(headers, "OK 1"), Err(HttpError::BadResponse));
+    }
+    let full = "x".repeat(65536);
+    assert_eq!(post("", &full).unwrap().1.len(), full.len());
+    assert_eq!(post("", &(full + "x")), Err(HttpError::BadResponse));
+}

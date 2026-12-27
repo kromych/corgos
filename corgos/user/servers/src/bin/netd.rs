@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENOENT, ENOSYS, POLLNVAL,
+    nic_binding_key, validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENODEV, ENOENT, ENOSYS, POLLNVAL,
     SOCK_DGRAM, SOCK_STREAM,
 };
 use corgos_abi::vm::VmPerms;
@@ -360,7 +360,22 @@ impl NetServer {
         Ok((nic_idx, inner_sid))
     }
 
-    fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16) -> Result<(), i32> {
+    fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16, key: [u64; 2]) -> Result<(), i32> {
+        if key != [0; 2] {
+            // A source address alone can match multiple interfaces. Attach
+            // only to the requested stack. Connect keeps a Single socket there.
+            if !matches!(self.get_sock(gsid), Some(GlobalSock::Unbound { sock_type: SOCK_STREAM }))
+                || ip == 0 || ip == u32::from_be_bytes(LOOPBACK_IP)
+            {
+                return Err(-EINVAL);
+            }
+            let target = self.nics.iter().position(|n| {
+                nic_binding_key(n.name) == Some(key) && n.has_hw_link() && n.stack.has_ipv4()
+                    && u32::from_be_bytes(n.stack.local_ip()) == ip
+            }).ok_or(-ENODEV)?;
+            let (ni, inner) = self.materialize_single(gsid, target)?;
+            return self.nics[ni].stack.bind(inner, ip, port);
+        }
         let stype = match self.get_sock(gsid) {
             Some(GlobalSock::Unbound { sock_type }) => *sock_type,
             Some(GlobalSock::Single { nic_idx, inner_sid }) => {
@@ -837,8 +852,12 @@ impl NetServer {
                     msg.words[0] as u32,
                     msg.words[1] as u32,
                     msg.words[2] as u16,
+                    [msg.words[3], msg.words[4]],
                 ) {
-                    Ok(()) => 0,
+                    Ok(()) => {
+                        reply.words[1..3].copy_from_slice(&msg.words[3..5]);
+                        0
+                    }
                     Err(e) => (e as i64) as u64,
                 };
             }

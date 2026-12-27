@@ -31,6 +31,9 @@ use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
+#[path = "stresstest/network.rs"]
+mod network;
+
 fn checksum(bytes: &[u8]) -> u32 {
     let mut h: u32 = 2166136261;
     for &b in bytes {
@@ -114,7 +117,7 @@ fn phase1_process_churn_and_reclamation() -> usize {
     total_spawned
 }
 
-fn reap_disk_workers(pids: Vec<i32>, test: &str) {
+fn reap_workers(pids: Vec<i32>, test: &str) {
     // Reap the entire batch before reporting the first failure. A signal or
     // core dump sets the low byte even when the exit code byte is zero.
     let mut failed = None;
@@ -125,7 +128,7 @@ fn reap_disk_workers(pids: Vec<i32>, test: &str) {
         }
     }
     if let Some((pid, result)) = failed {
-        let (wpid, st) = result.expect("disk worker waitpid");
+        let (wpid, st) = result.expect("worker waitpid");
         assert_eq!(wpid, pid as u32, "{test} waitpid");
         assert_eq!(st, 0, "{test} worker pid={pid} failed status={st:#x}");
     }
@@ -169,7 +172,7 @@ fn phase2_concurrent_file_io() -> usize {
         pids.push(pid);
     }
 
-    reap_disk_workers(pids, "file stress");
+    reap_workers(pids, "file stress");
 
     let ents = posix::getdents(dir).expect("stress getdents");
     let mut found = 0usize;
@@ -822,22 +825,37 @@ impl HttpStream for StressTcpStream {
     }
 }
 
-struct StressConnector;
+struct StressConnector<'a> {
+    interface: Option<&'a network::Interface>,
+    connected: bool,
+}
 
-impl HttpConnector for StressConnector {
+impl HttpConnector for StressConnector<'_> {
     type Stream = StressTcpStream;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
-        let ip = posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?;
+        let ip = if self.interface.is_some() {
+            // Do not follow a redirect to another peer or a different protocol.
+            if self.connected {
+                return Err(HttpError::BadResponse);
+            }
+            self.connected = true;
+            u32::from(host.parse::<core::net::Ipv4Addr>().map_err(|_| HttpError::InvalidUrl)?)
+        } else {
+            posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?
+        };
         let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if fd < 0 {
             return Err(HttpError::ConnectFailed);
         }
+        let stream = StressTcpStream { fd };
+        if let Some(nic) = self.interface {
+            posix::bind_interface(fd, &nic.name, nic.ip.into()).map_err(|_| HttpError::ConnectFailed)?;
+        }
         if posix::connect(fd, ip, port) != 0 {
-            posix::close(fd);
             return Err(HttpError::ConnectFailed);
         }
-        Ok(StressTcpStream { fd })
+        Ok(stream)
     }
 }
 
@@ -1054,7 +1072,7 @@ fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, 
         pids.push(pid);
     }
 
-    reap_disk_workers(pids, "disk16");
+    reap_workers(pids, "disk16");
     assert_eq!(posix::sync(), 0, "disk16 workload sync");
     let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
 
@@ -1088,96 +1106,21 @@ fn run_https_duplex(
     let t0 = sys::clock_ns();
     let mut pids = Vec::with_capacity(workers_per_dir * 2);
 
-    // 16 parallel HTTPS downloaders.
-    for i in 0..workers_per_dir {
-        let pid = fork_retry_eagain();
-        assert!(pid >= 0, "https16 dl fork {i} failed: {pid}");
-        if pid == 0 {
-            tls::mix_entropy(&(i as u64).wrapping_mul(0x9E37_79B9).to_le_bytes());
-            tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-            let url = format!("{base}/dl/{i}?bytes={total_bytes}");
-            let mut conn = StressConnector;
-            let mut got = 0u64;
-            let res = http_get_stream_with_store(
-                &mut conn,
-                &url,
-                unix_secs,
-                Some(&store),
-                0,
-                |_, _, _| Ok(()),
-                |chunk| {
-                    got += chunk.len() as u64;
-                    Ok(())
-                },
-            );
-            match res {
-                Ok(_) if got == total_bytes => posix::exit(0),
-                Ok(_) => {
-                    pprintln!("[https16] dl/{i} short read got={got} want={total_bytes}");
-                    posix::exit(31);
-                }
-                Err(e) => {
-                    pprintln!("[https16] dl/{i} err={e:?}");
-                    posix::exit(32);
-                }
+    for upload in [false, true] {
+        for i in 0..workers_per_dir {
+            let pid = fork_retry_eagain();
+            if pid < 0 {
+                network::stop_workers(&pids);
+                pprintln!("[https16] fork failed: {pid}");
+                posix::exit(1);
             }
-        }
-        pids.push(pid);
-    }
-
-    // 16 parallel HTTPS uploaders.
-    for i in 0..workers_per_dir {
-        let pid = fork_retry_eagain();
-        assert!(pid >= 0, "https16 ul fork {i} failed: {pid}");
-        if pid == 0 {
-            tls::mix_entropy(&(i as u64).wrapping_mul(0x517C_C1B7).to_le_bytes());
-            tls::mix_entropy(&sys::clock_ns().to_le_bytes());
-            let url = format!("{base}/ul/{i}");
-            let mut conn = StressConnector;
-            let mut sent = 0u64;
-            let mut blk = 0u32;
-            let res = http_post_stream_with_store(
-                &mut conn,
-                &url,
-                unix_secs,
-                Some(&store),
-                total_bytes,
-                |dst| {
-                    let take = ((total_bytes - sent) as usize).min(dst.len());
-                    fill_pattern(&mut dst[..take], (i as u8).wrapping_add(7), blk);
-                    sent += take as u64;
-                    blk += 1;
-                    Ok(take)
-                },
-            );
-            match res {
-                Ok((200, body)) => {
-                    let txt = core::str::from_utf8(&body).unwrap_or("").trim();
-                    let expect = format!("OK {total_bytes}");
-                    if txt.contains(&expect) {
-                        posix::exit(0);
-                    } else {
-                        pprintln!("[https16] ul/{i} unexpected body='{txt}'");
-                        posix::exit(41);
-                    }
-                }
-                Ok((st, _)) => {
-                    pprintln!("[https16] ul/{i} status={st}");
-                    posix::exit(42);
-                }
-                Err(e) => {
-                    pprintln!("[https16] ul/{i} err={e:?}");
-                    posix::exit(43);
-                }
+            if pid == 0 {
+                network::worker(base, total_bytes, unix_secs, &store, None, i, upload);
             }
+            pids.push(pid);
         }
-        pids.push(pid);
     }
-
-    for pid in pids {
-        let (_, st) = posix::waitpid(pid, 0).expect("https16 waitpid");
-        assert_eq!((st >> 8) & 0xFF, 0, "https16 worker pid={pid} failed status={st:#x}");
-    }
+    reap_workers(pids, "https16");
     let elapsed_ms = (sys::clock_ns().saturating_sub(t0) / 1_000_000).max(1);
     let rx_bytes = (workers_per_dir as u64) * total_bytes;
     let tx_bytes = (workers_per_dir as u64) * total_bytes;
@@ -1325,7 +1268,7 @@ fn run_combo_exhaustion_and_throughput(https_url: Option<&str>, seq_before: &[u6
     let (_, dst) = posix::waitpid(disk_coord, 0).expect("combo wait disk_coord");
     assert_eq!(dst, 0, "combo disk_coord failed status={dst:#x}");
     let (_, nst) = posix::waitpid(net_coord, 0).expect("combo wait net_coord");
-    assert_eq!((nst >> 8) & 0xFF, 0, "combo net_coord failed status={nst:#x}");
+    assert_eq!(nst, 0, "combo net_coord failed status={nst:#x}");
 
     // Follow with global process-table and thread-table cap storms once throughput workers finish,
     // so concurrent `fork()` calls in background I/O loops cannot collide with intentional `-EAGAIN`.
@@ -1356,12 +1299,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut seq_before = Vec::new();
     let mut pf_before = 0u64;
     for c in 0..info.cpu_count {
-        let ro = sys::perf_read(CAP_PERF_READER, c).unwrap();
+        let Ok(ro) = sys::perf_read(CAP_PERF_READER, c) else {
+            pprintln!("stresstest: host root performance counters required");
+            posix::exit(1);
+        };
         seq_before.push(ro.latest.sample_seq);
         pf_before += ro.latest.page_faults;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--disk16") {
+    if args.iter().any(|a| a == "--https8" || a == "--nic") {
+        if let Err(e) = network::run(&args[1..]) {
+            pprintln!("[HTTPS8 FAIL] {e}");
+            posix::exit(1);
+        }
+        print_perf_snapshot("HTTPS8 system totals", &seq_before);
+    } else if let Some(pos) = args.iter().position(|a| a == "--disk16") {
         let size_kib = args
             .get(pos + 1)
             .and_then(|s| s.parse::<usize>().ok())

@@ -454,10 +454,14 @@ python3 tools/test_console.py -a x86_64
 python3 tools/test_console.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a x86_64
+python3 tools/test_https8.py -a x86_64
+python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
 The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+
+The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The server waits for all 32 transfers and deliberately sends one wrong byte count in a second run to check failure handling.
 
 ### Verification Gates and Coding Standards
 
@@ -498,6 +502,18 @@ perf stacks
 free -v
 iostat
 ```
+
+Run the duplex HTTPS test as host root with a TLS 1.3 server reachable from each selected interface. Check the clock and use an IPv4 address covered by a trusted certificate. Local CA certificates go in `/etc/ssl/local-roots.pem`.
+
+```sh
+ip addr
+stresstest --https8 https://192.0.2.10:8443 8192 --nic usb0 --nic wlan0
+stresstest --https8 https://192.0.2.10:8443 8192 --nic all
+```
+
+Each selected adapter starts eight downloads and eight uploads together. `--nic all` selects all active non-loopback IPv4 interfaces. The size is KiB per transfer, default 2048. For each index 0 through 7 the server must handle concurrent `GET /dl/INDEX?bytes=N` requests returning N bytes and `POST /ul/INDEX` requests accepting N bytes and replying `OK N`, both with HTTP status 200 and no redirects.
+
+The test reports payload Mbps separately for each interface and direction from the common start until the last corresponding worker exits, including TLS setup. Each socket stays on the requested adapter. A failed transfer, a 180-second timeout, a changed adapter address or insufficient per-interface RX or TX byte counts fails the entire run.
 
 ### Debugging and Profiling
 
