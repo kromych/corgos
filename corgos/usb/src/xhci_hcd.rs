@@ -148,6 +148,23 @@ pub struct DmaSlice {
     pub len: usize,
 }
 
+impl DmaSlice {
+    /// Carve the command staging page into disjoint probe buffers. Slot 0
+    /// is reserved for the active disk's command block wrapper.
+    pub fn msc_probe_buffer(self, slot_id: u8) -> Option<Self> {
+        const STRIDE: usize = 64;
+        let slot = usize::from(slot_id);
+        if slot == 0 || slot > MAX_ACTIVE_SLOTS || (slot + 1) * STRIDE > self.len {
+            return None;
+        }
+        Some(Self {
+            va: self.va.checked_add(slot * STRIDE)?,
+            pa: self.pa.checked_add((slot * STRIDE) as u64)?,
+            len: STRIDE,
+        })
+    }
+}
+
 impl DmaArena {
     /// Wrap a contiguous, 4 KiB-aligned DMA memory region `[base_va, base_va + total_bytes)`.
     ///
@@ -1470,6 +1487,21 @@ mod tests {
     use super::*;
     use alloc::vec;
     use core::cell::RefCell;
+
+    #[test]
+    fn probe_dma_is_disjoint_from_runtime_cbw_and_other_slots() {
+        let page = DmaSlice { va: 4096, pa: 8192, len: 4096 };
+        let mut previous_end = page.pa + crate::msc_scsi::CBW_LEN as u64;
+        assert!(page.msc_probe_buffer(0).is_none());
+        for slot in 1..=MAX_ACTIVE_SLOTS {
+            let buf = page.msc_probe_buffer(slot as u8).unwrap();
+            assert!(buf.len >= 36 && buf.pa >= previous_end);
+            assert_eq!(buf.va - page.va, (buf.pa - page.pa) as usize);
+            previous_end = buf.pa + buf.len as u64;
+        }
+        assert!(previous_end <= page.pa + page.len as u64);
+        assert!(page.msc_probe_buffer((MAX_ACTIVE_SLOTS + 1) as u8).is_none());
+    }
 
     struct FakeXhciMmio {
         regs: RefCell<Vec<u32>>,

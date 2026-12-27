@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS, ETIMEDOUT};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
@@ -55,7 +55,9 @@ use corgos_usb::hub::{
     MAX_USB_HUB_DEPTH, PORT_CHANGE_BH_RESET, PORT_CHANGE_CONNECTION, PORT_CHANGE_ENABLE,
     PORT_CHANGE_LINK_STATE, PORT_CHANGE_RESET,
 };
-use corgos_usb::msc_scsi::{classify_usb_msc, UsbBulkTransport, UsbMscMatch, UsbScsiDisk};
+use corgos_usb::msc_scsi::{
+    classify_usb_msc, MscProbeDeadline, UsbBulkTransport, UsbMscMatch, UsbScsiDisk,
+};
 use corgos_usb::rtl8152::{
     parse_rtl8152_intr_link, rtl8152_detect_and_init, rtl8152_enable_datapath, Rtl8152ControlIo,
     RtlChip, RTL8152_AGG_BUF_SIZE, RTL8152_TX_BUF_ALIGN,
@@ -907,6 +909,16 @@ impl XhciHost {
         setup: UsbSetupPacket,
         buf: &mut [u8],
     ) -> Result<usize, i32> {
+        self.control_xfer_timeout(slot_id, setup, buf, 1000)
+    }
+
+    fn control_xfer_timeout(
+        &mut self,
+        slot_id: u8,
+        setup: UsbSetupPacket,
+        buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, i32> {
         let len = (setup.w_length as usize).min(buf.len()).min(4096);
         if !setup.is_dir_in() && len > 0 {
             // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
@@ -921,7 +933,7 @@ impl XhciHost {
             }
         }
         let status_pa = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
-        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, 1000) {
+        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, timeout_ms) {
             Ok(v) => v,
             Err(e) => {
                 self.recover_ep0(slot_id, true);
@@ -1414,6 +1426,7 @@ impl XhciHost {
 /// Synchronous bulk transport adapter for [`UsbScsiDisk`] backed by [`XhciHost`].
 struct XhciMscTransport<'a> {
     host: &'a mut XhciHost,
+    probe_deadline: Option<MscProbeDeadline>,
     slot_id: u8,
     iface_num: u8,
     ep_in_addr: u8,
@@ -1422,28 +1435,52 @@ struct XhciMscTransport<'a> {
     ep_out_dci: u8,
 }
 
+impl XhciMscTransport<'_> {
+    fn timeout_ms(&self, limit: u64) -> Result<u64, i32> {
+        match self.probe_deadline {
+            Some(end) => end.timeout_ms(sys::clock_ns(), limit),
+            None => Ok(limit),
+        }
+    }
+
+    fn transfer_params(&self, len: usize) -> Result<(DmaSlice, u64), i32> {
+        self.host.check_slot_port(self.slot_id)?;
+        if self.probe_deadline.is_none() {
+            return Ok((self.host.msc_buf, 3000));
+        }
+        // A late completion from a timed-out probe must not DMA into another
+        // slot's command, status or disk data. Reserve the first cache line
+        // for runtime CBWs and one line per slot for the <=36 byte probes.
+        let probe = self.host.cbw_buf.msc_probe_buffer(self.slot_id).ok_or(-EINVAL)?;
+        if len > probe.len {
+            return Err(-EINVAL);
+        }
+        Ok((probe, self.timeout_ms(1000)?))
+    }
+}
+
 impl UsbBulkTransport for XhciMscTransport<'_> {
     fn bulk_out(&mut self, data: &[u8]) -> Result<usize, i32> {
-        self.host.check_slot_port(self.slot_id)?;
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(MAX_BLK_BYTES);
-            // SAFETY: `self.host.msc_buf.va` is a 64 KiB DMA buffer exclusively owned by `self.host`.
+            let (buf, timeout) = self.transfer_params(chunk)?;
+            // SAFETY: transfer_params selected an exclusive DMA range of at least chunk bytes.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     data.as_ptr().add(off),
-                    self.host.msc_buf.va as *mut u8,
+                    buf.va as *mut u8,
                     chunk,
                 );
             }
             let _ = self.host.hc.submit_bulk(
                 self.slot_id,
                 self.ep_out_dci,
-                self.host.msc_buf.pa,
+                buf.pa,
                 chunk,
                 false,
             )?;
-            let (cc, residual) = self.host.wait_xfer(self.slot_id, self.ep_out_dci, 3000)?;
+            let (cc, residual) = self.host.wait_xfer(self.slot_id, self.ep_out_dci, timeout)?;
             if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
                 return Err(-EIO);
             }
@@ -1456,27 +1493,27 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
     }
 
     fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32> {
-        self.host.check_slot_port(self.slot_id)?;
         let mut off = 0usize;
         while off < dst.len() {
             let chunk = (dst.len() - off).min(MAX_BLK_BYTES);
+            let (buf, timeout) = self.transfer_params(chunk)?;
             let _ = self.host.hc.submit_bulk(
                 self.slot_id,
                 self.ep_in_dci,
-                self.host.msc_buf.pa,
+                buf.pa,
                 chunk,
                 true,
             )?;
-            let (cc, residual) = self.host.wait_xfer(self.slot_id, self.ep_in_dci, 3000)?;
+            let (cc, residual) = self.host.wait_xfer(self.slot_id, self.ep_in_dci, timeout)?;
             if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
                 return Err(-EIO);
             }
             let got = chunk.saturating_sub(residual as usize);
             if got > 0 {
-                // SAFETY: `self.host.msc_buf.va` contains `got <= MAX_BLK_BYTES` DMA bytes.
+                // SAFETY: this completed DMA range contains got <= chunk bytes.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        self.host.msc_buf.va as *const u8,
+                        buf.va as *const u8,
                         dst.as_mut_ptr().add(off),
                         got,
                     );
@@ -1497,35 +1534,43 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
         } else {
             (self.ep_out_dci, self.ep_out_addr)
         };
+        let timeout = self.timeout_ms(500)?;
         let r_pa = self.host.hc.submit_reset_endpoint(self.slot_id, dci);
-        let _ = self.host.wait_cmd(r_pa, 500);
+        self.host.wait_cmd(r_pa, timeout)?;
+        let timeout = self.timeout_ms(500)?;
         if let Ok(d_pa) = self.host.hc.submit_set_tr_deq(self.slot_id, dci) {
-            let _ = self.host.wait_cmd(d_pa, 500);
+            self.host.wait_cmd(d_pa, timeout)?;
         }
+        let timeout = self.timeout_ms(1000)?;
         let mut empty = [];
-        self.host.control_xfer(
+        self.host.control_xfer_timeout(
             self.slot_id,
             UsbSetupPacket::clear_endpoint_halt(addr),
             &mut empty,
+            timeout,
         )?;
         Ok(())
     }
 
     fn bot_reset(&mut self) -> Result<(), i32> {
         self.host.check_slot_port(self.slot_id)?;
+        let timeout = self.timeout_ms(1000)?;
         let mut empty = [];
-        self.host.control_xfer(
+        self.host.control_xfer_timeout(
             self.slot_id,
             UsbSetupPacket::msc_bulk_only_reset(self.iface_num),
             &mut empty,
+            timeout,
         )?;
-        self.host.sleep_and_drain(25);
+        self.delay_ms(25);
         self.clear_halt(true)?;
         self.clear_halt(false)
     }
 
     fn delay_ms(&mut self, ms: u64) {
-        self.host.sleep_and_drain(ms);
+        if let Ok(delay) = self.timeout_ms(ms) {
+            self.host.sleep_and_drain(delay);
+        }
     }
 
     fn write_cbw_and_data(&mut self, cbw: &[u8; 31], src: &[u8]) -> Result<usize, i32> {
@@ -1559,20 +1604,28 @@ fn bind_usb_msc(
     port_path: String,
     m: UsbMscMatch,
 ) -> Option<UsbMscRuntime> {
+    // Include endpoint setup, SCSI commands and any spin-up retries in a
+    // single per-device budget before publishing the xHCI service.
+    let started = sys::clock_ns();
+    let deadline = MscProbeDeadline::new(started);
     let mut empty = [];
     // Explicitly select the BOT alternate setting (e.g., alt 0 on dual BOT/UAS bridges
     // such as Realtek RTL9210 `0bda:9210`) so data toggles and protocol state start reset.
-    let _ = host.control_xfer(
-        slot_id,
-        UsbSetupPacket::set_interface(m.iface_num, m.alt_setting),
-        &mut empty,
-    );
     let mut max_lun = [0u8; 1];
-    let _ = host.control_xfer(
-        slot_id,
-        UsbSetupPacket::msc_get_max_lun(m.iface_num),
-        &mut max_lun,
-    );
+    for (setup, buf) in [
+        (UsbSetupPacket::set_interface(m.iface_num, m.alt_setting), empty.as_mut_slice()),
+        (UsbSetupPacket::msc_get_max_lun(m.iface_num), max_lun.as_mut_slice()),
+    ] {
+        // A single-LUN device may legitimately stall GET_MAX_LUN. A timed
+        // out or disconnected pipe, however, must not be used again.
+        let timeout = deadline.timeout_ms(sys::clock_ns(), 1000).ok()?;
+        if let Err(e) = host.control_xfer_timeout(slot_id, setup, buf, timeout) {
+            if e == -ETIMEDOUT || e == -ENODEV {
+                uprintln!("[xhcid] Bus {} port {port_path} slot {slot_id}: MSC control failed (err={e})", host.bus_num);
+                return None;
+            }
+        }
+    }
 
     let eps = [
         XhciEpConfig {
@@ -1590,6 +1643,7 @@ fn bind_usb_msc(
             interval: 0,
         },
     ];
+    let timeout = deadline.timeout_ms(sys::clock_ns(), 1000).ok()?;
     let cfg_pa = match host
         .hc
         .submit_configure_endpoints(slot_id, &eps, &mut host.arena)
@@ -1606,7 +1660,7 @@ fn bind_usb_msc(
             return None;
         }
     };
-    match host.wait_cmd(cfg_pa, 1000) {
+    match host.wait_cmd(cfg_pa, timeout) {
         Ok((_, CC_SUCCESS)) => {}
         Ok((_, cc)) => {
             uprintln!(
@@ -1639,6 +1693,7 @@ fn bind_usb_msc(
     let bus_num = host.bus_num;
     let transport = XhciMscTransport {
         host,
+        probe_deadline: Some(deadline),
         slot_id,
         iface_num: m.iface_num,
         ep_in_addr: m.ep_in_addr,
@@ -1647,13 +1702,14 @@ fn bind_usb_msc(
         ep_out_dci: m.ep_out_dci,
     };
     let mut disk = UsbScsiDisk::new(transport);
-    if let Err(e) = disk.init() {
+    if let Err(e) = disk.init().and_then(|_| disk.transport_mut().host.check_slot_port(slot_id)) {
         uprintln!(
-            "[xhcid] Bus {} port {} slot {}: USB Mass Storage SCSI init failed (err={}, iface={} alt={} in={:#x}/{} out={:#x}/{})",
+            "[xhcid] Bus {} port {} slot {}: USB Mass Storage SCSI init failed (err={}, elapsed_ms={}, iface={} alt={} in={:#x}/{} out={:#x}/{})",
             bus_num,
             port_path,
             slot_id,
             e,
+            sys::clock_ns().saturating_sub(started) / 1_000_000,
             m.iface_num,
             m.alt_setting,
             m.ep_in_addr,
@@ -3464,6 +3520,7 @@ impl UsbMscRuntime {
     fn disk<'a>(&self, host: &'a mut XhciHost) -> UsbScsiDisk<XhciMscTransport<'a>> {
         let mut disk = UsbScsiDisk::new(XhciMscTransport {
             host,
+            probe_deadline: None,
             slot_id: self.slot_id,
             iface_num: self.iface_num,
             ep_in_addr: self.ep_in_addr,
