@@ -10,6 +10,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use corgos_abi::boot::{LoaderLog, LOADER_LOG_CAP};
 use corgos_abi::fbcon::{
     fb_cell_size, fb_scale_for_resolution, pack_fb_pixel, CorgiWatermark, FbTextGrid, FB_BG_RGB,
     FB_FG_RGB, FONT_8X8, MAX_FB_COLS, MAX_FB_ROWS,
@@ -27,6 +28,69 @@ use uefi::system;
 static BOOT_SERVICES_ACTIVE: AtomicBool = AtomicBool::new(true);
 static GOP_FB: Mutex<Option<GopFbWriter>> = Mutex::new(None);
 static GOP_GRID: Mutex<FbTextGrid> = Mutex::new(FbTextGrid::const_empty());
+
+/// Only explicitly public loader records cross into the kernel console.
+/// Never tag private diagnostics, addresses, or firmware-provided secrets.
+pub const PUBLIC: &str = "corgos::loader_console";
+
+struct Transcript {
+    bytes: [u8; LOADER_LOG_CAP],
+    len: usize,
+}
+
+static TRANSCRIPT: Mutex<Transcript> = Mutex::new(Transcript::new());
+
+impl Transcript {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; LOADER_LOG_CAP],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> core::fmt::Result {
+        if self.len == self.bytes.len() {
+            // Evict whole lines only. Drop an oversized record, never
+            // preserve a fragment as if it were a new loader message.
+            let Some(end) = self.bytes.iter().position(|&b| b == b'\n') else {
+                self.len = 0;
+                return Err(core::fmt::Error);
+            };
+            self.bytes.copy_within(end + 1.., 0);
+            self.len -= end + 1;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn record(&mut self, record: &log::Record) {
+        if record.target() == PUBLIC {
+            // log_source_path is local to the original diagnostic output.
+            let _ = write_record(self, record, false).and_then(|()| self.push(b'\n'));
+        }
+    }
+}
+
+impl Write for Transcript {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes() {
+            self.push(if b.is_ascii_graphic() || b == b' ' {
+                b
+            } else {
+                b'?'
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Copy into the preallocated BootInfo extension without a large stack temporary.
+pub fn copy_transcript(copy: impl FnOnce(&[u8])) -> LoaderLog {
+    let log = TRANSCRIPT.lock();
+    copy(&log.bytes[..log.len]);
+    LoaderLog::new(log.len)
+}
 
 pub const MAX_REVISION_SIZE: usize = 64;
 
@@ -324,34 +388,28 @@ pub struct BootLogger {
     log_source_path: bool,
 }
 
+fn write_record(output: &mut dyn Write, record: &log::Record, source: bool) -> core::fmt::Result {
+    write!(
+        output,
+        "[{:7}][{}",
+        record.level(),
+        record.module_path().unwrap_or_default()
+    )?;
+    if source {
+        write!(
+            output,
+            "{}@{}",
+            record.file().unwrap_or_default(),
+            record.line().unwrap_or_default()
+        )?;
+    }
+    write!(output, "] {}", record.args())
+}
+
 impl BootLogger {
     fn write(&self, output: &mut dyn Write, record: &log::Record) {
-        output
-            .write_fmt(format_args!(
-                "[{:7}][{}",
-                record.level(),
-                record.module_path().unwrap_or_default(),
-            ))
-            .ok();
-        if self.log_source_path {
-            output
-                .write_fmt(format_args!(
-                    "{}@{}",
-                    record.file().unwrap_or_default(),
-                    record.line().unwrap_or_default(),
-                ))
-                .ok();
-        }
-        output.write_fmt(format_args!("] {}", record.args())).ok();
-        if matches!(
-            self.output,
-            Some(LogOutput::Stdout)
-                | Some(LogOutput::Fb)
-                | Some(LogOutput::Com(_))
-                | Some(LogOutput::Pl(_))
-        ) {
-            output.write_str("\r\n").ok();
-        }
+        let _ = write_record(output, record, self.log_source_path);
+        output.write_str("\r\n").ok();
     }
 }
 
@@ -367,6 +425,11 @@ impl log::Log for BootLogger {
     }
 
     fn log(&self, record: &log::Record) {
+        if self.output.is_some() {
+            if let Some(mut log) = TRANSCRIPT.try_lock() {
+                log.record(record);
+            }
+        }
         match &self.output {
             None => {}
             Some(LogOutput::Stdout) => {
@@ -482,4 +545,64 @@ pub fn reinit_serial_after_ebs(config: &BootLoaderConfig) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = config;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::{Level, Record};
+
+    #[test]
+    fn loader_log_retains_public_lines_in_order_without_controls_or_source_paths() {
+        let mut log = Transcript::new();
+        log.record(&Record::builder().args(format_args!("private")).build());
+        for (level, text) in [
+            (Level::Warn, "warning"),
+            (Level::Error, "error"),
+            (Level::Info, "next\x1b\r\n"),
+        ] {
+            log.record(
+                &Record::builder()
+                    .target(PUBLIC)
+                    .module_path(Some("boot_loader"))
+                    .file(Some("/private/source.rs"))
+                    .level(level)
+                    .args(format_args!("{text}"))
+                    .build(),
+            );
+        }
+        let bytes = &log.bytes[..log.len];
+        assert!(LoaderLog::valid_text(bytes));
+        assert_eq!(bytes, b"[WARN   ][boot_loader] warning\n[ERROR  ][boot_loader] error\n[INFO   ][boot_loader] next???\n");
+    }
+
+    #[test]
+    fn loader_log_evicts_whole_lines_and_recovers_after_an_oversized_record() {
+        let mut log = Transcript::new();
+        for _ in 0..256 {
+            log.record(
+                &Record::builder()
+                    .target(PUBLIC)
+                    .args(format_args!("012345678901234567890123456789"))
+                    .build(),
+            );
+        }
+        let line = b"[INFO   ][] 012345678901234567890123456789\n";
+        assert_eq!(log.len, LOADER_LOG_CAP / line.len() * line.len());
+        assert!(log.bytes[..log.len].chunks(line.len()).all(|b| b == line));
+
+        log.record(
+            &Record::builder()
+                .target(PUBLIC)
+                .args(format_args!("{:9000}", "x"))
+                .build(),
+        );
+        log.record(
+            &Record::builder()
+                .target(PUBLIC)
+                .args(format_args!("handoff"))
+                .build(),
+        );
+        assert_eq!(&log.bytes[..log.len], b"[INFO   ][] handoff\n");
+    }
 }

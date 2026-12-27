@@ -201,6 +201,19 @@ pub fn init(kind: u32, base: u64, flags: u32) {
     BOOT_FLAGS.store(flags, Ordering::Release);
 }
 
+/// BSP only, after the GOP reset and before the first kernel banner. Seed
+/// the actual VT so a redraw or VT switch keeps the loader history. Serial
+/// hardware has already received the original records.
+pub fn import_loader_log(bytes: &[u8]) {
+    if !corgos_abi::boot::LoaderLog::valid_text(bytes) {
+        return;
+    }
+    append_ring(bytes, true);
+    if corgos_abi::boot::echo_log(BOOT_FLAGS.load(Ordering::Relaxed), true) {
+        crate::fbcon::write_bytes_vt(0, bytes);
+    }
+}
+
 /// Write interactive TTY bytes directly to virtual console `vt` (`0..9`) on the UEFI GOP
 /// framebuffer without appending them into the kernel `dmesg` log ring.
 pub fn write_tty_fb(vt: usize, bytes: &[u8]) {

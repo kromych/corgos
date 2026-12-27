@@ -102,7 +102,7 @@ impl EspFile {
     pub fn into_initrd(self) -> LoadedBlob {
         let phys_addr = self.buffer.as_ptr() as u64;
         let size = self.size as u64;
-        log::info!("Loaded initrd: size={size} bytes");
+        log::info!(target: boot_logger::PUBLIC, "Loaded initrd: size={size} bytes");
         // Ownership passes to the kernel, which reserves this range.
         core::mem::forget(self);
         LoadedBlob { phys_addr, size }
@@ -155,7 +155,7 @@ pub fn read_esp_file(root: &mut Directory, paths: &[&CStr16]) -> Option<EspFile>
 }
 
 pub fn load_kernel_elf(file: EspFile, runtime_base: u64) -> LoadedKernel {
-    log::info!("Read kernel ELF ({} bytes)", file.size);
+    log::info!(target: boot_logger::PUBLIC, "Read kernel ELF ({} bytes)", file.size);
 
     let expected_machine = if cfg!(target_arch = "x86_64") {
         EM_X86_64
@@ -185,13 +185,13 @@ pub fn load_kernel_elf(file: EspFile, runtime_base: u64) -> LoadedKernel {
             page_count: seg.page_count,
             perms: seg.perms,
         };
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "Kernel PT_LOAD[{i}]: pages={} perms={:?}",
             seg.page_count,
             seg.perms
         );
     }
-    log::info!(
+    log::info!(target: boot_logger::PUBLIC,
         "Loaded upper-half kernel: size={total_size} bytes, relative relocations={}",
         image.relocation_count()
     );

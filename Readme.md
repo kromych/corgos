@@ -567,6 +567,8 @@ max_cpus = 8
 max_mem_mib = 4096
 ```
 
+The first framebuffer console keeps up to 8 KiB of complete public UEFI loader messages above the kernel banner. They scroll with the rest of the console. Root can read them again at the start of `dmesg` while they remain in the log buffer. The serial console prints each loader message once.
+
 By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision.
 
 After three seconds without startup progress, the supervisor names the services still starting and shows the age and activity of the latest sample from each assigned CPU. If `gfxd` or `audiod` is still probing hardware, startup can continue to a text login. Check `/proc/daemons` for deferred drivers. The supervisor connects them to `vfsd` and `posixd` when they signal readiness. Storage and console dependencies remain mandatory. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.

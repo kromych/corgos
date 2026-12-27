@@ -349,8 +349,8 @@ fn try_arm_intel_oc_wdt(pm1a_evt_blk: u32, timeout_sec: usize) -> bool {
         let armed = (verify & !INTEL_OC_WDT_TOV_MASK) | tov | INTEL_OC_WDT_EN | INTEL_OC_WDT_RLD;
         asm!("out dx, eax", in("dx") port, in("eax") armed, options(nomem, nostack));
     }
-    log::info!(
-        "Armed Intel OC hardware watchdog @ port {port:#06x}: {}s",
+    log::info!(target: boot_logger::PUBLIC,
+        "Armed Intel OC hardware watchdog: {}s",
         tov + 1
     );
     true
@@ -368,7 +368,7 @@ fn arm_boot_wdat(rsdp_phys: u64, timeout_sec: usize) {
     let w = &plat.wdat;
     if !w.present || w.timer_period_ms == 0 {
         if !try_arm_intel_oc_wdt(plat.pm1a_evt_blk, timeout_sec) {
-            log::warn!("No ACPI WDAT or unlocked Intel OC watchdog found; skipping arm");
+            log::warn!(target: boot_logger::PUBLIC, "No ACPI WDAT or unlocked Intel OC watchdog found; skipping arm");
         }
         return;
     }
@@ -381,7 +381,7 @@ fn arm_boot_wdat(rsdp_phys: u64, timeout_sec: usize) {
     wdat_exec_action(w, acpi::WDAT_ACTION_RESET, 0);
     wdat_exec_action(w, acpi::WDAT_ACTION_SET_RUNNING, 0);
     wdat_exec_action(w, acpi::WDAT_ACTION_RESET, 0);
-    log::info!(
+    log::info!(target: boot_logger::PUBLIC,
         "Armed ACPI WDAT hardware watchdog: {}s ({ticks} ticks x {}ms)",
         (ticks as u64 * w.timer_period_ms as u64) / 1000,
         w.timer_period_ms
@@ -486,9 +486,9 @@ fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) {
                     if regular.write(&report_buf[..n]).is_ok() {
                         let _ = regular.flush();
                         if append {
-                            log::info!("Archived crash report ({n} bytes) to ESP");
+                            log::info!(target: boot_logger::PUBLIC, "Archived crash report ({n} bytes) to ESP");
                         } else {
-                            log::info!("Archived boot log ({n} bytes) to ESP");
+                            log::info!(target: boot_logger::PUBLIC, "Archived boot log ({n} bytes) to ESP");
                         }
                         break;
                     }
@@ -699,10 +699,10 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
                 write_diagnostic_boot_log(oc_fired);
             }
             if has_other_default_boot_entry() {
-                log::info!("Boot log archived; issuing UEFI warm reset to default BootOrder");
+                log::info!(target: boot_logger::PUBLIC, "Boot log archived; issuing UEFI warm reset to default BootOrder");
                 runtime::reset(ResetType::WARM, Status::SUCCESS, None);
             }
-            log::info!("ARCHIVED_BOOT_LOG_DONE");
+            log::info!(target: boot_logger::PUBLIC, "ARCHIVED_BOOT_LOG_DONE");
             return Some(Status::LOAD_ERROR);
         }
     }
@@ -727,7 +727,7 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
                     )
                     .is_ok()
                     {
-                        log::info!(
+                        log::info!(target: boot_logger::PUBLIC,
                             "Armed one-shot BootNext={:04X} for post-reset ESP boot.log archival",
                             u16::from_le_bytes(boot_num)
                         );
@@ -775,7 +775,7 @@ fn capture_gop_framebuffer() -> (u64, u32, u32, u32, u32) {
     if pa == 0 || w == 0 || h == 0 || stride < w {
         return (0, 0, 0, 0, FB_FMT_NONE);
     }
-    log::info!("UEFI GOP framebuffer: {w}x{h} stride={stride} fmt={fmt}");
+    log::info!(target: boot_logger::PUBLIC, "UEFI GOP framebuffer: {w}x{h} stride={stride} fmt={fmt}");
     (pa, w as u32, h as u32, stride as u32, fmt)
 }
 
@@ -796,7 +796,7 @@ fn recover_and_alloc_crash_store(archive: bool) -> (u64, u64, u16) {
             if let Some(mut store) = PreviousStore::claim(prev_pa) {
                 let rec = store.record();
                 if rec.is_valid_unconsumed() {
-                    log::warn!(
+                    log::warn!(target: boot_logger::PUBLIC,
                         "Recovered durable crash from previous boot: seq={} kind={} exit={}",
                         rec.seq,
                         CrashKind::from_u32(rec.kind).as_str(),
@@ -906,9 +906,9 @@ fn recover_and_alloc_crash_store(archive: bool) -> (u64, u64, u16) {
         &pointer,
     ) {
         generation = 0;
-        log::warn!("Failed to persist CorgosCrashBufPa UEFI variable: {e:?}");
+        log::warn!(target: boot_logger::PUBLIC, "Failed to persist CorgosCrashBufPa UEFI variable: {e:?}");
     } else {
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "CrashStore reserved ({CRASH_STORE_BYTES} bytes)"
         );
     }
@@ -920,14 +920,14 @@ fn find_acpi_and_dtb() -> (u64, u64) {
     let mut rsdp10_phys = 0u64;
     let mut dtb_phys = 0u64;
 
-    log::info!(
+    log::info!(target: boot_logger::PUBLIC,
         "Scanning UEFI configuration tables ({} known GUIDs)",
         uefi_guids::get_uefi_known_guids_count()
     );
     uefi::system::with_config_table(|tables| {
         for t in tables {
             let name = uefi_guids::get_uefi_table_name(&t.guid);
-            log::info!("  UEFI table {} ({})", name, t.guid);
+            log::info!(target: boot_logger::PUBLIC, "  UEFI table {} ({})", name, t.guid);
             if t.guid == uefi_guids::EFI_ACPI20_TABLE_GUID {
                 rsdp_phys = t.address as u64;
             } else if t.guid == uefi_guids::EFI_ACPI10_TABLE_GUID && rsdp10_phys == 0 {
@@ -946,12 +946,12 @@ fn find_acpi_and_dtb() -> (u64, u64) {
         // readable firmware ACPI tables.
         let _xsdt = unsafe { acpi::validate_rsdp(rsdp_phys, &|p| p as *const u8) }
             .expect("ACPI 2.0 RSDP failed validation");
-        log::info!("Validated ACPI 2.0 RSDP and XSDT");
+        log::info!(target: boot_logger::PUBLIC, "Validated ACPI 2.0 RSDP and XSDT");
     } else {
-        log::warn!("No ACPI 2.0 RSDP found in UEFI config table");
+        log::warn!(target: boot_logger::PUBLIC, "No ACPI 2.0 RSDP found in UEFI config table");
     }
     if dtb_phys != 0 {
-        log::info!("Found DTB");
+        log::info!(target: boot_logger::PUBLIC, "Found DTB");
     }
     (rsdp_phys, dtb_phys)
 }
@@ -1010,7 +1010,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = CORGOS_BARF;
     #[cfg(target_arch = "x86_64")]
     {
-        log::error!("Resetting machine via 0xCF9...");
+        log::error!("Resetting machine...");
         bare_metal_reset_x64();
     }
     #[cfg(target_arch = "aarch64")]
@@ -1052,9 +1052,9 @@ fn main() -> Status {
     } else {
         "aarch64-v8.4"
     };
-    log::info!(
+    log::info!(target: boot_logger::PUBLIC,
         "Booting CorgOS/{arch_str} (\"{}\")",
-        config.revision_str()
+        corgos_abi::boot::display_label(&config.revision)
     );
 
     let cpu_features = cpu_check::verify_boot_cpu();
@@ -1117,8 +1117,8 @@ fn main() -> Status {
     .expect("Failed to allocate PageBitmap header")
     .as_ptr() as u64;
 
-    let boot_info_pages =
-        align_up(core::mem::size_of::<BootInfo>() as u64, PAGE_SIZE as u64) as usize / PAGE_SIZE;
+    let boot_info_pages = (core::mem::size_of::<BootInfo>() + corgos_abi::boot::LOADER_LOG_CAP)
+        .div_ceil(PAGE_SIZE);
     let boot_info_phys = boot::allocate_pages(
         AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1),
         MemoryType::LOADER_DATA,
@@ -1177,7 +1177,7 @@ fn main() -> Status {
             let tz_offset_secs = t.time_zone().map_or(0i64, |m| (m as i64) * 60);
             match base.and_then(|s| s.checked_add(tz_offset_secs)) {
                 Some(unix) if unix >= MIN_VALID_RTC_SECS as i64 => {
-                    log::info!(
+                    log::info!(target: boot_logger::PUBLIC,
                         "UEFI RTC UTC: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z (unix={unix})",
                         t.year(),
                         t.month(),
@@ -1196,12 +1196,12 @@ fn main() -> Status {
 
     let boot_seed = boot_entropy();
     assert!(boot_seed != layout_seed, "boot entropy source repeated a sample");
-    log::info!("Exiting UEFI Boot Services...");
+    log::info!(target: boot_logger::PUBLIC, "Exiting UEFI Boot Services...");
     // SAFETY: All UEFI boot-time allocations and filesystem reads are complete; no UEFI boot
     // services will be invoked after this call.
     let mut memory_map = unsafe { boot::exit_boot_services(None) };
     boot_logger::reinit_serial_after_ebs(&config);
-    log::info!("Exited UEFI Boot Services ({} map descriptors)", memory_map.len());
+    log::info!(target: boot_logger::PUBLIC, "Exited UEFI Boot Services ({} map descriptors)", memory_map.len());
     memory_map.sort();
 
     let mut total_ram = 0u64;
@@ -1306,14 +1306,14 @@ fn main() -> Status {
     if let Some(cap_mib) = config.max_mem_mib {
         let cap_bytes = (cap_mib as u64).saturating_mul(1 << 20);
         total_ram = total_ram.min(cap_bytes).max(usable_ram);
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "PageBitmap initialized with max_mem_mib={cap_mib}: {} free pages ({} MiB usable, {} MiB total)",
             page_bitmap.available_pages(),
             usable_ram >> 20,
             total_ram >> 20
         );
     } else {
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "PageBitmap initialized: {} free pages ({} MiB usable, {} MiB total)",
             page_bitmap.available_pages(),
             usable_ram >> 20,
@@ -1358,7 +1358,7 @@ fn main() -> Status {
         // before kernel handoff.
         arm_boot_wdat(rsdp_phys, wd_sec);
         if config.test_hang {
-            log::info!("test_hang=true: halting CPU with IRQs disabled to verify watchdog reboot");
+            log::info!(target: boot_logger::PUBLIC, "test_hang=true: halting CPU with IRQs disabled to verify watchdog reboot");
             write_boot_watchdog_record(
                 crash_store_phys,
                 arch_id,
@@ -1403,7 +1403,7 @@ fn main() -> Status {
         None => {}
     }
 
-    let boot_info = BootInfo {
+    let mut boot_info = BootInfo {
         magic: BOOT_INFO_MAGIC,
         version: BOOT_INFO_VERSION,
         boot_seed,
@@ -1446,7 +1446,7 @@ fn main() -> Status {
         fb_stride,
         fb_pixel_format,
         fb_rotation: resolve_fb_rotation(config.display_rotate, fb_width, fb_height),
-        _fb_rot_pad: 0,
+        loader_log: Default::default(),
         efi_rt_services_phys,
         efi_rt_pt_phys,
         efi_scratch_phys,
@@ -1455,11 +1455,6 @@ fn main() -> Status {
         root_part_guid: config.root_part_guid,
         mem_regions: regions,
     };
-    // SAFETY: `boot_info_phys` is a freshly allocated, 4 KiB-aligned buffer sized for `BootInfo`.
-    unsafe {
-        core::ptr::write(boot_info_phys as *mut BootInfo, boot_info);
-    }
-
     #[cfg(target_arch = "x86_64")]
     if config.collect_boot_log && !config.test_hang && crash_store_phys != 0 {
         // Seed a valid BootLog breadcrumb before kernel handoff so Boot #2 can distinguish
@@ -1478,7 +1473,15 @@ fn main() -> Status {
     }
 
     let boot_info_hhdm_va = layout.phys_to_hhdm(boot_info_phys);
-    log::info!("Jumping to upper-half microkernel");
+    log::info!(target: boot_logger::PUBLIC, "Jumping to upper-half microkernel");
+    let info = boot_info_phys as *mut BootInfo;
+    boot_info.loader_log = boot_logger::copy_transcript(|bytes| {
+        // SAFETY: boot_info_pages includes LOADER_LOG_CAP bytes immediately
+        // after the header. The source is separate static logger storage.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), info.add(1).cast(), bytes.len()) };
+    });
+    // SAFETY: the loader exclusively owns the aligned BootInfo allocation.
+    unsafe { info.write(boot_info) };
 
     // SAFETY: `root_pt_phys` maps the kernel ELF, boot stack, HHDM (`boot_info_hhdm_va`), and
     // identity trampoline after `ExitBootServices`.

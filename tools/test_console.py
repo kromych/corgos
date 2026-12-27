@@ -108,9 +108,13 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"uname -r", release)
     check_list(b"uname -a", b" ".join([b"CorgOS corgos", release, revision, arch]))
     check_list(b"uname", b" ".join([b"CorgOS", release, revision, arch, f"({cpus} CPUs)".encode()]))
-    send(b"dmesg | grep 'CorgOS ('\n")
-    assert b" v" + release + b", git " + revision in expect(root)
-    print("Console banner, uname and kernel build identity passed")
+    send(b"dmesg\n")
+    boot = expect(root)
+    handoff = b"Jumping to upper-half microkernel"
+    kernel = re.search(rb"CorgOS \([^)]+\) v" + re.escape(release) + b", git " + revision, boot)
+    assert boot.count(handoff) == 1 and kernel, boot[:650]
+    assert boot.index(b"Booting CorgOS/") < boot.index(handoff) < kernel.start()
+    print("Console banner, uname, loader handoff and kernel build identity passed")
     send(b"dmesg | more\n")
     expect(b"--More--")
     send(b"q")
