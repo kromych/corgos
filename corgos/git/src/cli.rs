@@ -23,7 +23,7 @@ usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] reflog [show] [-n N] [BRANCH]
        corgit [-C DIR] log | rev-list [--first-parent] [-n N] [REV|A..B] [-- PATH]
        corgit [-C DIR] show [-s] [--oneline] [REV[:PATH]]
-       corgit [-C DIR] ls-files [-s] [-z] | ls-tree [-rtz] [--name-only] REV
+       corgit [-C DIR] ls-files [-s|-u] [-z] | ls-tree [-rtz] [--name-only] REV
        corgit [-C DIR] read-tree REV | write-tree | update-index --refresh
        corgit [-C DIR] commit-tree TREE [-p PARENT ...] [--author ID] -m MESSAGE
        corgit [-C DIR] merge-base A B
@@ -34,8 +34,11 @@ usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] rev-parse [--short[=N]] REV
        corgit [-C DIR] show-ref
        corgit [-C DIR] merge [--ff-only] REV
-       corgit [-C DIR] merge [--no-ff] [--author 'Name <email>'] -m MESSAGE REV
-       corgit [-C DIR] rebase [--author 'Name <email>'] REV
+       corgit [-C DIR] merge [--resolve] [--no-ff] [--author 'Name <email>'] -m MESSAGE REV
+       corgit [-C DIR] rebase [--resolve] [--author 'Name <email>'] REV
+       corgit [-C DIR] merge --continue|--abort | rebase --continue|--abort
+       corgit [-C DIR] resolve --ours|--theirs|--delete PATH | resolve --file FILE PATH
+       corgit [-C DIR] resolve --markers|--show-base|--show-ours|--show-theirs PATH
        corgit [-C DIR] pull [SOURCE [REF]]
        corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
        corgit [-C DIR] switch BRANCH | -c NAME [REV]
@@ -136,38 +139,48 @@ pub(crate) fn local(
             let id = open()?.switch(root, Some(name), false, None)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
-        ["merge", "-m", message, rev] | ["merge", "--no-ff", "-m", message, rev] => {
-            let repo = open()?;
-            let author = repo.user()?;
-            let mode = Operation::Merge {
-                author: &author,
-                message,
-                no_ff: args.len() == 5,
-            };
-            let id = repo.integrate(root, rev, mode)?;
-            output(format!("HEAD at {id}\n").as_bytes())
+        ["resolve", rest @ ..] => open()?.resolve_conflict(root, rest, output),
+        [cmd @ ("merge" | "rebase"), flag @ ("--continue" | "--abort")] => {
+            match open()?.finish_operation(root, cmd, *flag == "--abort")? {
+                Some(id) => output(format!("HEAD at {id}\n").as_bytes()),
+                None => output(format!("{cmd} aborted\n").as_bytes()),
+            }
         }
-        ["merge", "--author", author, "-m", message, rev]
-        | ["merge", "--no-ff", "--author", author, "-m", message, rev] => {
-            let mode = Operation::Merge {
-                author,
-                message,
-                no_ff: args.len() == 7,
-            };
-            let id = open()?.integrate(root, rev, mode)?;
-            output(format!("HEAD at {id}\n").as_bytes())
-        }
-        ["rebase", rev] => {
-            let repo = open()?;
-            let id = repo.integrate(root, rev, Operation::Rebase(&repo.user()?))?;
-            output(format!("HEAD at {id}\n").as_bytes())
-        }
-        ["rebase", "--author", author, rev] => {
-            let id = open()?.integrate(root, rev, Operation::Rebase(author))?;
-            output(format!("HEAD at {id}\n").as_bytes())
-        }
-        ["merge", rev] | ["merge", "--ff-only", rev] => {
+        ["merge", rev] | ["merge", "--ff-only", rev] if !rev.starts_with('-') => {
             let id = open()?.fast_forward(root, rev)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        [cmd @ ("merge" | "rebase"), rest @ ..] => {
+            let repo = open()?;
+            let (pause, rest) = match rest {
+                ["--resolve", tail @ ..] => (true, tail),
+                _ => (false, rest),
+            };
+            let (no_ff, rest) = match rest {
+                ["--no-ff", tail @ ..] if *cmd == "merge" => (true, tail),
+                _ => (false, rest),
+            };
+            let configured;
+            let (author, rest) = match rest {
+                ["--author", id, tail @ ..] => (*id, tail),
+                _ => {
+                    configured = repo.user()?;
+                    (configured.as_str(), rest)
+                }
+            };
+            let (mode, rev) = match (*cmd, rest) {
+                ("merge", ["-m", message, rev]) if !rev.starts_with('-') => (
+                    Operation::Merge {
+                        author,
+                        message,
+                        no_ff,
+                    },
+                    rev,
+                ),
+                ("rebase", [rev]) if !rev.starts_with('-') => (Operation::Rebase(author), rev),
+                _ => return Err(Error::Invalid("merge or rebase arguments")),
+            };
+            let id = repo.integrate_with(root, rev, mode, pause)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
         ["pull", src, ..] if args.len() <= 3 => {

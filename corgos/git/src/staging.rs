@@ -77,7 +77,7 @@ pub(crate) fn change(before: Option<File>, after: Option<File>) -> char {
 // Git porcelain quotes spaces, double quotes, and non-ASCII bytes unless
 // the caller requested NUL-delimited records. Control bytes and backslashes
 // have already been excluded by tree::valid_name.
-fn quoted(name: &str, nul: bool, spaces: bool) -> String {
+pub(crate) fn quoted(name: &str, nul: bool, spaces: bool) -> String {
     if nul || (name.is_ascii() && !name.contains('"') && !(spaces && name.contains(' '))) {
         return name.into();
     }
@@ -213,20 +213,28 @@ impl<F: Fs> Repository<'_, F> {
             let id = self.commit_tree(tree, rest)?;
             return output(format!("{id}\n").as_bytes());
         }
+        if matches!(args, ["status" | "ls-files", ..]) && self.resolving()? {
+            return self.conflict_status(args, output);
+        }
         let state = self.index_snapshot(root)?;
         match args {
             ["update-index", rest @ ..] => self.update_index(root, &state, rest),
             ["ls-files", rest @ ..] => {
                 let (mut stage, mut nul, mut rest) = (false, false, rest);
+                let mut unresolved = false;
                 while let Some((flag, tail)) = rest.split_first() {
                     match *flag {
                         "-s" | "--stage" => stage = true,
+                        "-u" | "--unmerged" => unresolved = true,
                         "-z" => nul = true,
                         _ => break,
                     }
                     rest = tail;
                 }
                 let paths = Paths::parse(rest)?;
+                if unresolved {
+                    return Ok(());
+                }
                 let end = if nul { '\0' } else { '\n' };
                 for (path, (mode, id)) in &state.files {
                     if paths.contains(path) {

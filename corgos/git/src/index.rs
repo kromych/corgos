@@ -1,4 +1,5 @@
-//! Stage-zero Git index v2 and deterministic tree construction.
+//! Git index v2 and deterministic tree construction. Higher stages are
+//! accepted only in Corgit's private conflict index.
 use super::{text, tree, Error, Fs, Kind, Object, Oid, Result, MAX_OBJECT};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::borrow::Borrow;
@@ -72,6 +73,22 @@ pub(crate) fn stats<'a>(files: &'a Files, raw: &[u8], stamp: [u32; 10]) -> Stats
     out
 }
 
+pub(crate) type Stages = [Option<(u32, Oid)>; 3];
+pub(crate) type Conflicts = BTreeMap<String, Stages>;
+
+fn entry(data: &mut Vec<u8>, path: &str, (mode, id): (u32, Oid), stage: u16, mut words: [u32; 10]) {
+    let start = data.len();
+    words[6] = mode;
+    for word in words {
+        data.extend_from_slice(&word.to_be_bytes());
+    }
+    data.extend_from_slice(&id.0);
+    let flags = (stage << 12) | path.len() as u16;
+    data.extend_from_slice(&flags.to_be_bytes());
+    data.extend_from_slice(path.as_bytes());
+    data.resize(start + (data.len() + 1 - start).next_multiple_of(8), 0);
+}
+
 pub(crate) fn encode_cached(files: &Files, stats: &Stats<'_>) -> Vec<u8> {
     let size = files
         .keys()
@@ -80,20 +97,65 @@ pub(crate) fn encode_cached(files: &Files, stats: &Stats<'_>) -> Vec<u8> {
     let mut data = Vec::with_capacity(32 + size);
     data.extend_from_slice(b"DIRC\0\0\0\x02");
     data.extend_from_slice(&(files.len() as u32).to_be_bytes());
-    for (path, &(mode, id)) in files {
-        let start = data.len();
-        let mut words = stats.get(path.as_str()).copied().unwrap_or_default();
-        words[6] = mode;
-        for word in words {
-            data.extend_from_slice(&word.to_be_bytes());
-        }
-        data.extend_from_slice(&id.0);
-        data.extend_from_slice(&(path.len() as u16).to_be_bytes());
-        data.extend_from_slice(path.as_bytes());
-        data.resize(start + (data.len() + 1 - start).next_multiple_of(8), 0);
+    for (path, &file) in files {
+        entry(
+            &mut data,
+            path,
+            file,
+            0,
+            stats.get(path.as_str()).copied().unwrap_or_default(),
+        );
     }
     data.extend_from_slice(&sha1(&data));
     data
+}
+
+/// A read-only alternate index for Git tools. Keep the operation
+/// descriptor in its own optional extension so one atomic rename publishes
+/// both the stage entries and the replay cursor.
+pub(crate) fn encode_conflicts(
+    files: &Files,
+    conflicts: &Conflicts,
+    state: &[u8],
+) -> Result<Vec<u8>> {
+    let mut data = Vec::from(&b"DIRC\0\0\0\x02\0\0\0\0"[..]);
+    let mut count = 0usize;
+    let mut names = MAX_CHECKOUT_NAMES;
+    for path in files
+        .keys()
+        .chain(conflicts.keys())
+        .collect::<alloc::collections::BTreeSet<_>>()
+    {
+        valid_path(path)?;
+        if let Some(stages) = conflicts.get(path) {
+            if files.contains_key(path) {
+                return Err(INVALID);
+            }
+            for (i, file) in stages.iter().enumerate() {
+                if let Some(file) = file {
+                    names = names.checked_sub(path.len()).ok_or(Error::TooLarge)?;
+                    entry(&mut data, path, *file, i as u16 + 1, [0; 10]);
+                    count += 1;
+                }
+            }
+        } else {
+            names = names.checked_sub(path.len()).ok_or(Error::TooLarge)?;
+            entry(&mut data, path, files[path], 0, [0; 10]);
+            count += 1;
+        }
+        if count > MAX_CHECKOUT_ENTRIES {
+            return Err(Error::TooLarge);
+        }
+    }
+    if data.len() + state.len() + 28 > MAX_INDEX {
+        return Err(Error::TooLarge);
+    }
+    data[8..12].copy_from_slice(&(count as u32).to_be_bytes());
+    data.extend_from_slice(b"CRGS");
+    data.extend_from_slice(&(state.len() as u32).to_be_bytes());
+    data.extend_from_slice(state);
+    data.extend_from_slice(&sha1(&data));
+    Ok(data)
 }
 
 pub(crate) fn valid_path(path: &str) -> Result<()> {
@@ -109,6 +171,32 @@ pub(crate) fn valid_path(path: &str) -> Result<()> {
 /// Accept exactly a plain stage-zero v2 index, plus the optional TREE
 /// cache. Ignore stat metadata. Callers validate changes against HEAD.
 pub(crate) fn decode(raw: &[u8]) -> Result<Files> {
+    let (files, data) = decode_entries(raw, None)?;
+    if !data.is_empty() {
+        extension(data, b"TREE")?;
+    }
+    Ok(files)
+}
+
+pub(crate) fn decode_conflicts(raw: &[u8]) -> Result<(Files, Conflicts, &[u8])> {
+    let mut conflicts = Conflicts::new();
+    let (files, data) = decode_entries(raw, Some(&mut conflicts))?;
+    Ok((files, conflicts, extension(data, b"CRGS")?))
+}
+
+fn extension<'a>(data: &'a [u8], expected: &[u8; 4]) -> Result<&'a [u8]> {
+    let header = data.first_chunk::<8>().ok_or(INVALID)?;
+    let len = u32::from_be_bytes(header[4..].try_into().map_err(|_| INVALID)?) as usize;
+    if &header[..4] != expected || data.len() - 8 != len {
+        return Err(Error::Unsupported("index extension"));
+    }
+    Ok(&data[8..])
+}
+
+fn decode_entries<'a>(
+    raw: &'a [u8],
+    mut conflicts: Option<&mut Conflicts>,
+) -> Result<(Files, &'a [u8])> {
     if raw.len() < 32 || &raw[..4] != b"DIRC" {
         return Err(INVALID);
     }
@@ -126,13 +214,15 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Files> {
     let mut data = &body[12..];
     let mut files = Files::new();
     let mut names = MAX_CHECKOUT_NAMES;
+    let mut previous: Option<(&str, u16)> = None;
     for _ in 0..count {
         let header = data.first_chunk::<62>().ok_or(INVALID)?;
         let flags = u16::from_be_bytes([header[60], header[61]]);
-        if flags & 0xf000 != 0 {
+        let stage = (flags >> 12) & 3;
+        if flags & 0xc000 != 0 || (stage != 0 && conflicts.is_none()) {
             return Err(Error::Unsupported("index flags or merge stages"));
         }
-        let len = flags as usize;
+        let len = (flags & 0x0fff) as usize;
         let end = (62 + len + 1).next_multiple_of(8);
         let (entry, tail) = data.split_at_checked(end).ok_or(INVALID)?;
         if entry[62 + len..].iter().any(|&b| b != 0) {
@@ -146,23 +236,19 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Files> {
         let path = text(&entry[62..62 + len])?;
         valid_path(path)?;
         names = names.checked_sub(len).ok_or(Error::TooLarge)?;
-        if files
-            .last_key_value()
-            .is_some_and(|(last, _)| last.as_str() >= path)
-        {
+        if previous.is_some_and(|(p, s)| p > path || (p == path && (s == 0 || s >= stage))) {
             return Err(INVALID);
         }
-        files.insert(path.into(), (mode, id));
+        previous = Some((path, stage));
+        if stage == 0 {
+            files.insert(path.into(), (mode, id));
+        } else {
+            let map = conflicts.as_deref_mut().ok_or(INVALID)?;
+            map.entry(path.into()).or_default()[usize::from(stage - 1)] = Some((mode, id));
+        }
         data = tail;
     }
-    if !data.is_empty() {
-        let header = data.first_chunk::<8>().ok_or(INVALID)?;
-        let len = u32::from_be_bytes(header[4..].try_into().map_err(|_| INVALID)?) as usize;
-        if &header[..4] != b"TREE" || data.len() - 8 != len {
-            return Err(Error::Unsupported("index extension"));
-        }
-    }
-    Ok(files)
+    Ok((files, data))
 }
 
 #[derive(Default)]
@@ -300,6 +386,40 @@ mod tests {
         }
         for n in 0..bytes.len() {
             assert!(decode(&bytes[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn alternate_stages_are_unique_ordered_and_never_valid_in_the_ordinary_index() {
+        let file = (0o100644, Oid([7; 20]));
+        let stages = Conflicts::from([("a".into(), [Some(file), Some(file), Some(file)])]);
+        let files = Files::new();
+        let raw = encode_conflicts(&files, &stages, b"operation").unwrap();
+        assert_eq!(
+            decode_conflicts(&raw).unwrap(),
+            (files, stages, b"operation".as_slice())
+        );
+        assert!(decode(&raw).is_err());
+        // Each "a" entry is exactly 64 bytes. Alter flag bits, the name,
+        // the extension type and its length under a valid checksum.
+        let extension = 12 + 3 * 64;
+        for (at, value) in [
+            (72, 0),
+            (72, 0x30),
+            (72 + 64, 0x10),
+            (72 + 128, 0),
+            (72 + 128, 0x20),
+            (74, b'b'),
+            (extension, b'X'),
+            (extension + 7, 0xff),
+        ] {
+            let mut bad = raw.clone();
+            bad[at] = value;
+            resign(&mut bad);
+            assert!(decode_conflicts(&bad).is_err(), "byte {at}: {value}");
+        }
+        for end in 0..raw.len() {
+            assert!(decode_conflicts(&raw[..end]).is_err());
         }
     }
 

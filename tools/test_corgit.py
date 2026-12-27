@@ -414,6 +414,29 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         assert conflict_tip in command(prefix + "rev-parse HEAD")
         assert expected_file in command("cat checkout/file")
     print("Corgit two-parent merge, linear rebase and conflict preservation passed")
+    # Resolve on a disposable branch. Pausing and aborting must leave
+    # the user's active index and checkout exactly where they were.
+    assert b"DONE" in command(prefix + "switch -c paused && echo DONE")
+    for op, target in (("rebase", "main"), ("merge", "-m integration main")):
+        lines = command(prefix + f"{op} --resolve --author {author} {target} || echo PAUSED")
+        assert b"PAUSED" in lines and any(b"paused" in line for line in lines), lines
+        assert b"UU file" in command(prefix + "status --porcelain")
+        stages = command(prefix + "ls-files -u")
+        assert sum(line.endswith(b"\tfile") for line in stages) == 3, stages
+        assert replay in command(prefix + "rev-parse HEAD")
+        assert b"replay" in command("cat checkout/file")
+        assert b"REFUSED" in command(prefix + op + " --continue || echo REFUSED")
+        if op == "rebase":
+            assert b"current" in command(prefix + "resolve --show-ours file")
+            assert b"DONE" in command(prefix + "rebase --abort && echo DONE")
+            assert replay in command(prefix + "rev-parse HEAD")
+    assert b"DONE" in command("echo combined > checkout/edit && " + prefix + "resolve --file edit file && echo DONE")
+    assert b"replay" in command("cat checkout/file")
+    assert b"DONE" in command(prefix + "merge --continue && echo DONE")
+    assert b"combined" in command("cat checkout/file")
+    assert replay in command(prefix + "rev-parse 'HEAD^1'")
+    assert current in command(prefix + "rev-parse 'HEAD^2'")
+    print("Corgit conflict stages, protected rebase abort and resolved merge passed as corgi")
     blob = next(line.split(b"\t", 1)[0] for line in expected if line.endswith(b"refs/tags/payload-id"))
     assert b"HEAD at " + head in command(prefix + "checkout -b big-check sample")
     assert b"DONE" in command(prefix + "merge --ff-only large && echo DONE")

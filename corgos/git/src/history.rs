@@ -2,7 +2,8 @@
 //! then publish once. Conflicts leave the index, files and branch intact.
 use super::{
     commit,
-    index::{self, Files, MAX_NODES},
+    conflict::{Action, Pending},
+    index::{self, Conflicts, Files, MAX_NODES},
     merge_lines,
     revision::WalkBudget,
     worktree::{Snapshot, Transition},
@@ -11,6 +12,7 @@ use super::{
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     format,
+    string::String,
     vec::Vec,
 };
 
@@ -111,7 +113,7 @@ impl History {
     fn replay_order(&self, mut tip: Oid) -> Result<Vec<Oid>> {
         let mut result = Vec::new();
         while tip != self.base {
-            if result.len() >= 512 {
+            if result.len() >= crate::conflict::MAX_REPLAY_COMMITS {
                 return Err(Error::TooLarge);
             }
             let node = self.nodes.get(&tip).ok_or(Error::Invalid("commit graph"))?;
@@ -189,12 +191,14 @@ impl Budget {
         base: &Files,
         left: &Files,
         right: &Files,
-    ) -> Result<Files> {
+        pause: bool,
+    ) -> Result<(Files, Conflicts)> {
         self.entries = self
             .entries
             .checked_sub(base.len() + left.len() + right.len())
             .ok_or(Error::TooLarge)?;
         let mut result = Files::new();
+        let mut conflicts = Conflicts::new();
         for path in base
             .keys()
             .chain(left.keys())
@@ -212,22 +216,36 @@ impl Budget {
                 }
                 continue;
             }
-            let conflict = || Error::Conflict(path.clone());
-            let (Some((am, ai)), Some((bm, bi)), Some((cm, ci))) = (a, b, c) else {
-                return Err(conflict());
-            };
-            if [am, bm, cm]
-                .into_iter()
-                .any(|m| !matches!(m, 0o100644 | 0o100755))
-            {
-                return Err(conflict());
+            let entries = [a, b, c];
+            let regular = entries
+                .iter()
+                .flatten()
+                .all(|(mode, _)| matches!(*mode, 0o100644 | 0o100755));
+            if regular {
+                if let [Some((am, ai)), Some((bm, bi)), Some((cm, ci))] = entries {
+                    if let Some(mode) = choose(am, bm, cm) {
+                        if let Some(id) = self.combine(repo, ai, bi, ci)? {
+                            result.insert(path.clone(), (mode, id));
+                            continue;
+                        }
+                    }
+                }
             }
-            let mode = choose(am, bm, cm).ok_or_else(conflict)?;
-            let id = self.combine(repo, ai, bi, ci)?.ok_or_else(conflict)?;
-            result.insert(path.clone(), (mode, id));
+            if !pause || !regular {
+                return Err(Error::Conflict(path.clone()));
+            }
+            conflicts.insert(path.clone(), entries);
         }
-        Ok(result)
+        Ok((result, conflicts))
     }
+}
+
+struct Replay {
+    parent: Oid,
+    todo: Vec<Oid>,
+    resolved: Option<Files>,
+    touched: BTreeSet<String>,
+    pause: bool,
 }
 
 impl<F: Fs> Repository<'_, F> {
@@ -236,6 +254,16 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     pub(crate) fn integrate(&self, root: &str, rev: &str, operation: Operation<'_>) -> Result<Oid> {
+        self.integrate_with(root, rev, operation, false)
+    }
+
+    pub(crate) fn integrate_with(
+        &self,
+        root: &str,
+        rev: &str,
+        operation: Operation<'_>,
+        pause: bool,
+    ) -> Result<Oid> {
         let state = self.snapshot(root)?;
         if !matches!(state.head, Head::Branch(_)) {
             return Err(Error::Unsupported("integration on detached HEAD"));
@@ -269,59 +297,151 @@ impl<F: Fs> Repository<'_, F> {
                 Transition::Advance,
             );
         }
-        let (id, files) = match operation {
-            Operation::FastForward => {
-                return Err(Error::Invalid(
-                    "divergent branches, merge with --author or rebase",
-                ))
-            }
+        match operation {
+            Operation::FastForward => Err(Error::Invalid(
+                "divergent branches, merge with --author or rebase",
+            )),
             Operation::Merge {
                 author, message, ..
             } => {
                 commit::validate_metadata(author, message)?;
-                let identity = self.identity(author)?;
-                let files = Budget::new().merge(
+                let (files, conflicts) = Budget::new().merge(
                     self,
                     &self.files_at(history.base)?,
                     &state.files,
                     &self.files_at(other)?,
+                    pause,
                 )?;
-                let tree = index::tree_id(&files, |obj| self.write_object(obj))?;
-                let message = message.trim_end_matches('\n');
-                let raw=format!("tree {tree}\nparent {current}\nparent {other}\nauthor {identity}\ncommitter {identity}\n\n{message}\n");
-                let id = self.write_object(&Object {
-                    kind: Kind::Commit,
-                    data: raw.into_bytes(),
-                })?;
-                (id, files)
+                if !conflicts.is_empty() {
+                    let action = Action::Merge {
+                        other,
+                        message: message.into(),
+                    };
+                    let pending =
+                        Pending::new(&state, author, action, files, conflicts, BTreeSet::new())?;
+                    return self.pause_resolution(root, &state, pending);
+                }
+                self.finish_merge(root, &state, files, other, author, message)
             }
-            Operation::Rebase(author) => self.replay(&state, &history, other, author)?,
-        };
-        self.transition(root, &state, id, files, Transition::Advance)
+            Operation::Rebase(author) => {
+                let replay = Replay {
+                    parent: other,
+                    todo: history.replay_order(current)?,
+                    resolved: None,
+                    touched: BTreeSet::new(),
+                    pause,
+                };
+                self.replay(root, &state, author, replay)
+            }
+        }
     }
 
-    fn replay(
+    pub(crate) fn resume_history(
         &self,
+        root: &str,
         state: &Snapshot,
-        history: &History,
-        mut parent: Oid,
+        pending: Pending,
+    ) -> Result<Oid> {
+        self.check_resolution_paths(root, &state.files, &pending.files, &pending.touched)?;
+        match pending.action {
+            Action::Merge { other, message } => {
+                if self.object(other)?.kind != Kind::Commit {
+                    return Err(Error::Invalid("merge parent"));
+                }
+                self.finish_merge(root, state, pending.files, other, &pending.author, &message)
+            }
+            Action::Rebase { parent, todo } => {
+                let replay = Replay {
+                    parent,
+                    todo,
+                    resolved: Some(pending.files),
+                    touched: pending.touched,
+                    pause: true,
+                };
+                self.replay(root, state, &pending.author, replay)
+            }
+        }
+    }
+
+    fn finish_merge(
+        &self,
+        root: &str,
+        state: &Snapshot,
+        files: Files,
+        other: Oid,
         author: &str,
-    ) -> Result<(Oid, Files)> {
+        message: &str,
+    ) -> Result<Oid> {
+        let current = state.tip.ok_or(Error::Invalid("unborn branch"))?;
+        let identity = self.identity(author)?;
+        let tree = if state.resolution.is_some() {
+            self.write_staged_tree(&files, &state.files)?
+        } else {
+            index::tree_id(&files, |obj| self.write_object(obj))?
+        };
+        let message = message.trim_end_matches('\n');
+        let raw = format!(
+            "tree {tree}\nparent {current}\nparent {other}\n\
+             author {identity}\ncommitter {identity}\n\n{message}\n"
+        );
+        let id = self.write_object(&Object {
+            kind: Kind::Commit,
+            data: raw.into_bytes(),
+        })?;
+        self.finish_resolution(root, state, id, files)
+    }
+
+    fn replay(&self, root: &str, state: &Snapshot, author: &str, replay: Replay) -> Result<Oid> {
+        let Replay {
+            mut parent,
+            todo,
+            mut resolved,
+            touched,
+            pause,
+        } = replay;
         commit::validate_metadata(author, "rebase")?;
         let identity = self.identity(author)?;
         let mut budget = Budget::new();
-        let mut original = self.files_at(history.base)?;
         let mut onto = self.files_at(parent)?;
-        let current = state.tip.ok_or(Error::Invalid("unborn branch"))?;
-        for id in history.replay_order(current)? {
+        let mut original = None;
+        let mut walk = WalkBudget::new();
+        for (i, &id) in todo.iter().enumerate() {
+            let obj = walk.read(self, id)?;
+            let parents = walk.parents(&obj)?;
+            let [base] = parents.as_slice() else {
+                return Err(Error::Unsupported("rebase of a merge commit"));
+            };
+            if i != 0 && todo[i - 1] != *base {
+                return Err(Error::Invalid("rebase sequence"));
+            }
+            let (original_author, message) = replay_metadata(&obj.data)?;
+            let before = match original.take() {
+                Some(files) => files,
+                None => self.files_at(*base)?,
+            };
             let next = self.files_at(id)?;
-            let data = self.object(id)?.data;
-            let (original_author, message) = replay_metadata(&data)?;
-            let merged = budget.merge(self, &original, &onto, &next)?;
+            let (merged, checked_tree) = if let Some(files) = resolved.take() {
+                let tree = self.write_staged_tree(&files, &onto)?;
+                (files, Some(tree))
+            } else {
+                let (files, conflicts) = budget.merge(self, &before, &onto, &next, pause)?;
+                if !conflicts.is_empty() {
+                    let action = Action::Rebase {
+                        parent,
+                        todo: todo[i..].to_vec(),
+                    };
+                    let pending = Pending::new(state, author, action, files, conflicts, touched)?;
+                    return self.pause_resolution(root, state, pending);
+                }
+                (files, None)
+            };
             // Drop patches already present upstream. Preserve intentional
             // empty commits and the author's original name, date and message.
-            if merged != onto || original == next {
-                let tree = index::tree_id(&merged, |obj| self.write_object(obj))?;
+            if merged != onto || before == next {
+                let tree = match checked_tree {
+                    Some(id) => id,
+                    None => index::tree_id(&merged, |obj| self.write_object(obj))?,
+                };
                 let mut raw = format!("tree {tree}\nparent {parent}\n").into_bytes();
                 raw.extend_from_slice(original_author);
                 raw.extend_from_slice(format!("\ncommitter {identity}\n\n").as_bytes());
@@ -331,10 +451,10 @@ impl<F: Fs> Repository<'_, F> {
                     data: raw,
                 })?;
             }
-            original = next;
+            original = Some(next);
             onto = merged;
         }
-        Ok((parent, onto))
+        self.finish_resolution(root, state, parent, onto)
     }
 }
 

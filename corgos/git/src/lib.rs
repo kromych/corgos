@@ -11,6 +11,7 @@ mod batch;
 mod cli;
 mod commit;
 mod config;
+mod conflict;
 mod diff;
 mod dispatch;
 mod history;

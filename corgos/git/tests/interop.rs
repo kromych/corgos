@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "interop/conflict.rs"]
+mod conflict;
 #[path = "interop/history_view.rs"]
 mod history_view;
 #[path = "interop/staging.rs"]
@@ -512,9 +514,9 @@ mod faults {
 
     /// An independent writer changes the ref after the initial read, just
     /// before we acquire its lock. Or the filesystem refuses publication.
-    struct Inject {
-        target: String,
-        replace: Option<Vec<u8>>,
+    pub(super) struct Inject {
+        pub(super) target: String,
+        pub(super) replace: Option<Vec<u8>>,
     }
 
     impl Fs for Inject {

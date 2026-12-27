@@ -20,6 +20,7 @@ pub(crate) struct Snapshot {
     pub files: Files,
     pub raw: Option<Vec<u8>>,
     pub stamp: Option<[u32; 10]>,
+    pub resolution: Option<Oid>,
 }
 
 pub(crate) enum Transition<'a> {
@@ -30,15 +31,16 @@ pub(crate) enum Transition<'a> {
 
 impl<F: Fs> Repository<'_, F> {
     pub(crate) fn snapshot(&self, root: &str) -> Result<Snapshot> {
-        self.snapshot_with(root, Object::id)
+        self.snapshot_with(root, None, Object::id)
     }
 
-    fn snapshot_with(
+    pub(crate) fn snapshot_with(
         &self,
         root: &str,
+        resolution: Option<Oid>,
         hash_tree: impl FnMut(&Object) -> Result<Oid>,
     ) -> Result<Snapshot> {
-        let state = self.index_snapshot(root)?;
+        let state = self.read_snapshot(root, resolution)?;
         let staged = match state.tree {
             Some(id) => id != index::tree_id(&state.files, hash_tree)?,
             None => !state.files.is_empty(),
@@ -50,10 +52,15 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     pub(crate) fn index_snapshot(&self, root: &str) -> Result<Snapshot> {
+        self.read_snapshot(root, None)
+    }
+
+    fn read_snapshot(&self, root: &str, resolution: Option<Oid>) -> Result<Snapshot> {
         if join(root, ".git") != self.dir || self.configured_bare()? {
             return Err(Error::Unsupported("operation outside a working repository"));
         }
         self.ordinary_state()?;
+        self.check_resolution(resolution)?;
         let head = self.head()?;
         let tip = match &head {
             Head::Detached(id) => Some(*id),
@@ -82,11 +89,13 @@ impl<F: Fs> Repository<'_, F> {
             files,
             raw,
             stamp,
+            resolution,
         })
     }
 
     pub(crate) fn recheck(&self, state: &Snapshot) -> Result<()> {
         self.ordinary_state()?;
+        self.check_resolution(state.resolution)?;
         if self.head()? != state.head || self.optional("index", MAX_INDEX)? != state.raw {
             return Err(Error::Invalid("HEAD or index changed during commit"));
         }
@@ -237,7 +246,7 @@ impl<F: Fs> Repository<'_, F> {
         // tree bytes so a small switch reads only changed subtrees from the
         // pack. Their total size is bounded by index paths and entry count.
         let mut trees = Trees::new();
-        let state = self.snapshot_with(root, |object| {
+        let state = self.snapshot_with(root, None, |object| {
             let id = object.id()?;
             trees.entry(id).or_insert_with(|| object.data.clone());
             Ok(id)
@@ -437,6 +446,42 @@ impl<F: Fs> Repository<'_, F> {
         }
         cleanup?;
         result
+    }
+
+    /// In addition to the automatically merged changes, check the
+    /// original contents of every conflict, even when the user chooses
+    /// the current version and no final checkout write is needed.
+    pub(crate) fn check_resolution_paths(
+        &self,
+        root: &str,
+        old: &Files,
+        next: &Files,
+        touched: &alloc::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        self.plan(root, old, next)?;
+        for rel in touched {
+            // The plan already checked every changing path. Also check
+            // unchanged choices, including a deletion on both sides.
+            if old.get(rel) == next.get(rel) {
+                self.check_resolution_path(root, old, rel)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_resolution_path(&self, root: &str, old: &Files, rel: &str) -> Result<()> {
+        let before = old.get(rel).copied();
+        for parent in tree::new_parents(rel, "") {
+            match self.fs.kind(&join(root, parent))? {
+                Some(Entry::Directory) => (),
+                None if before.is_none() => return Ok(()),
+                _ => return Err(Error::Conflict(rel.into())),
+            }
+        }
+        if !matches_file(self.fs, &join(root, rel), before)? {
+            return Err(Error::Conflict(rel.into()));
+        }
+        Ok(())
     }
 
     fn plan<'a>(&self, root: &'a str, old: &'a Files, new: &'a Files) -> Result<Undo<'a>> {
