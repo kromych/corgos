@@ -841,7 +841,10 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                             }
                             _ => r.words[0] as usize,
                         };
-                        st.write_client_bytes(shm0, st.read_shm_data(copy_len));
+                        if st.write_client_bytes(shm0, st.read_shm_data(copy_len)) != copy_len {
+                            reply.words[0] = (-EIO as i64) as u64;
+                            return Some(reply);
+                        }
                     }
                     reply.words[0] = r.words[0];
                 }
@@ -885,7 +888,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
             }
             reply.words[0] = st
                 .vfs_call_two_paths_owned(op, &p1, &p2, w3)
-                .map_or((-EIO as i64) as u64, |r| r.words[0]);
+                .map_or_else(|e| (e as i64) as u64, |r| r.words[0]);
             Some(reply)
         }
         _ => None,

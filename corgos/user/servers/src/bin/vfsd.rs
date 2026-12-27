@@ -532,17 +532,17 @@ fn write_dirents_to_shm(
     entries: &[(u64, u8, &str)],
     start_idx: usize,
     scratch_va: u64,
-) -> usize {
+) -> Result<usize, i32> {
     let entry_sz = core::mem::size_of::<PosixDirent>();
     let max_entries = VFS_SHM_MAX / entry_sz;
-    if shm_cap == 0 || start_idx >= entries.len() {
-        return 0;
+    if start_idx >= entries.len() {
+        return Ok(0);
+    }
+    if shm_cap == 0 {
+        return Err(-EIO);
     }
     let slice = &entries[start_idx..];
     let count = slice.len().min(max_entries);
-    if count == 0 {
-        return 0;
-    }
     let total_bytes = count * entry_sz;
     let pages = total_bytes.div_ceil(4096).clamp(1, VFS_SHM_PAGES) as u64;
     if sys::vm_map(
@@ -570,9 +570,9 @@ fn write_dirents_to_shm(
             out[i] = d;
         }
         let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
-        return count;
+        return Ok(count);
     }
-    0
+    Err(-EIO)
 }
 
 impl VfsState {
@@ -2604,7 +2604,7 @@ impl VfsState {
                         .enumerate()
                         .map(|(i, &n)| ((i + 1) as u64, 1, n))
                         .collect();
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
                 } else if path == "/dev" {
                     let mut list = alloc::vec![
                         (1, 3, "ttyS0"),
@@ -2639,7 +2639,7 @@ impl VfsState {
                             _ => {}
                         }
                     }
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
                 } else if path == "/tmp" {
                     let list: Vec<(u64, u8, &str)> = self
                         .tmpfs
@@ -2651,7 +2651,7 @@ impl VfsState {
                             ((i + 1) as u64, dtype, k.as_str())
                         })
                         .collect();
-                    Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                    write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
                 } else if let Some(sub) = path.strip_prefix("/tmp/") {
                     let clean = sub.trim_end_matches('/');
                     if self.tmpfs.get(clean).is_some_and(TmpFile::is_dir) {
@@ -2670,7 +2670,7 @@ impl VfsState {
                             .enumerate()
                             .map(|(i, (dt, name))| ((i + 1) as u64, dt, name))
                             .collect();
-                        Ok(write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va))
+                        write_dirents_to_shm(data_shm, &list, start_idx, self.scratch_va)
                     } else if self.tmpfs.contains_key(clean) {
                         Err(-ENOTDIR)
                     } else {
@@ -2707,7 +2707,7 @@ impl VfsState {
                             None => Err(-ENOENT),
                         },
                     };
-                    ents_res.map(|ents| {
+                    ents_res.and_then(|ents| {
                         let refs: Vec<(u64, u8, &str)> = ents
                             .iter()
                             .map(|e| {
@@ -2727,7 +2727,7 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
                                 .collect();
-                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
                         }
                         Err(e) => Err(e),
                     }
@@ -2738,7 +2738,7 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino, *dt, s.as_str()))
                                 .collect();
-                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
                         }
                         Err(e) => Err(e),
                     }
@@ -2750,7 +2750,7 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
                                 .collect();
-                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
                         }
                         Err(e) => Err(e),
                     }
@@ -2768,7 +2768,7 @@ impl VfsState {
                                 .iter()
                                 .map(|(ino, dt, s)| (*ino as u64, *dt, s.as_str()))
                                 .collect();
-                            Ok(write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va))
+                            write_dirents_to_shm(data_shm, &refs, start_idx, self.scratch_va)
                         }
                         Err(e) => Err(e),
                     }
@@ -3140,12 +3140,17 @@ impl VfsState {
                         self.find_ext_mount_sub(&new_path),
                     ) {
                         (Some((i1, s1)), Some((i2, s2))) if i1 == i2 => {
-                            ext_mount_meta_dirty = Some(i1);
-                            self.ext_mounts[i1].fs.rename(s1, s2).map(|()| 0)
+                            self.ext_mounts[i1].fs.rename_changed(s1, s2).map(|changed| {
+                                reply.words[1] = u64::from(!changed);
+                                0
+                            })
                         }
                         (Some(_), _) | (_, Some(_)) => Err(-EXDEV),
                         (None, None) => match self.ext2.as_mut() {
-                            Some(fs) => fs.rename(path, &new_path).map(|()| 0),
+                            Some(fs) => fs.rename_changed(path, &new_path).map(|changed| {
+                                reply.words[1] = u64::from(!changed);
+                                0
+                            }),
                             None => Err(-ENOENT),
                         },
                     }
@@ -3154,6 +3159,12 @@ impl VfsState {
                     Ok(v) => v,
                     Err(e) => (e as i64) as u64,
                 };
+                // ext2 has completed writeback with undo data still held.
+                // A later error flushing an unrelated root must not turn a
+                // successful rename into a failure at the POSIX layer.
+                if fat_mount_meta_dirty.is_none() {
+                    return reply;
+                }
             }
 
             x if x == PosixOp::Truncate as u64 => {

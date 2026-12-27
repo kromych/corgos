@@ -2105,10 +2105,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if (inode.mode as u32 & S_IFMT) != S_IFDIR {
             return Err(-ENOTDIR);
         }
-        let ents = self.read_dir_entries(ino)?;
-        if ents.iter().any(|(_, _, n)| n != "." && n != "..") {
-            return Err(-ENOTEMPTY);
-        }
+        self.directory_parent(ino, true)?;
         self.unlink_inner(path, true)
     }
 }

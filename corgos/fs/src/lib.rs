@@ -80,6 +80,13 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Complete buffered writes to the device before releasing undo data.
+    /// Direct devices already do this in write_block. Media cache barriers
+    /// remain a separate operation so ordinary renames do not force fsync.
+    fn writeback(&mut self) -> Result<(), i32> {
+        Ok(())
+    }
+
     /// Commit any volatile device write caches to non-volatile media.
     fn flush(&mut self) -> Result<(), i32> {
         Ok(())

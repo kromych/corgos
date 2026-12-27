@@ -308,6 +308,15 @@ fn test_ext2_storage_driver() {
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
     test_private_read("/testdir/file.txt", payload);
+    let alias = "/testdir/alias";
+    assert_eq!(posix::link("/testdir/file.txt", alias), 0);
+    let writer = posix::open(alias, O_WRONLY, 0);
+    assert!(writer >= 0);
+    assert_eq!(posix::rename_atomic("/testdir/file.txt", alias), 0);
+    assert_eq!(posix::write(writer, b"X"), 1);
+    assert_eq!(posix::close(writer), 0);
+    assert_eq!(posix::read_file_bytes("/testdir/file.txt").unwrap()[0], b'X');
+    assert_eq!(posix::unlink(alias), 0);
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 

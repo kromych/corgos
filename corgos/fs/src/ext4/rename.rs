@@ -57,18 +57,25 @@ impl<D: BlockDevice> BlockDevice for Staged<'_, D> {
 
 impl<D: BlockDevice> Staged<'_, D> {
     fn publish(self) -> Result<(), i32> {
-        for (index, change) in self.changes.iter().enumerate() {
-            if let Err(mut error) = self.base.write_block(change.number, &change.after) {
-                // A failed write may have transferred part of a block.
-                // Restore it too, and attempt every remaining undo even
-                // if the device has gone offline.
-                for undo in self.changes[..=index].iter().rev() {
-                    if self.base.write_block(undo.number, &undo.before).is_err() {
-                        error = -EIO;
-                    }
-                }
-                return Err(error);
+        let mut touched = 0;
+        let result = (|| {
+            for change in &self.changes {
+                // The failed block itself may have been partially transferred.
+                touched += 1;
+                self.base.write_block(change.number, &change.after)?;
             }
+            // The cache may accept every write above, then fail midway
+            // through a batch. Do not release the before-images yet.
+            self.base.writeback()
+        })();
+        if let Err(mut error) = result {
+            for undo in self.changes[..touched].iter().rev() {
+                if self.base.write_block(undo.number, &undo.before).is_err() && error != -EROFS {
+                    error = -EIO;
+                }
+            }
+            self.base.writeback().map_err(|_| -EIO)?;
+            return Err(error);
         }
         Ok(())
     }
@@ -76,6 +83,12 @@ impl<D: BlockDevice> Staged<'_, D> {
 
 impl<D: BlockDevice> ExtFs<D> {
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
+        self.rename_changed(old_path, new_path).map(|_| ())
+    }
+
+    /// False means the names already refer to the same inode. Keep
+    /// descriptors on both paths attached to the original file.
+    pub fn rename_changed(&mut self, old_path: &str, new_path: &str) -> Result<bool, i32> {
         let (old_dir, old_name) = Self::split_parent(old_path)?;
         let (new_dir, new_name) = Self::split_parent(new_path)?;
         for name in [old_name, new_name] {
@@ -94,7 +107,7 @@ impl<D: BlockDevice> ExtFs<D> {
         let old_parent = self.resolve_path(old_dir)?;
         let new_parent = self.resolve_path(new_dir)?;
         let dst = match self.resolve_path_nofollow(new_path) {
-            Ok(ino) if ino == src => return Ok(()),
+            Ok(ino) if ino == src => return Ok(false),
             Ok(ino) => {
                 let dst_dir = self.read_inode(ino)?.mode as u32 & S_IFMT == S_IFDIR;
                 if is_dir != dst_dir {
@@ -158,7 +171,63 @@ impl<D: BlockDevice> ExtFs<D> {
         self.dirty_groups = tx.dirty_groups;
         self.last_alloc_group = tx.last_alloc_group;
         self.meta_dirty = tx.meta_dirty;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Lookup of ".." and emptiness checks must not depend on a truncated
+    /// UTF-8 listing. A live entry with an arbitrary byte name counts too.
+    pub(super) fn directory_parent(&self, ino: u32, require_empty: bool) -> Result<u32, i32> {
+        let dir = self.read_inode(ino)?;
+        if dir.mode as u32 & S_IFMT != S_IFDIR {
+            return Err(-ENOTDIR);
+        }
+        if dir.size == 0 || !dir.size.is_multiple_of(BLOCK_SIZE as u64) {
+            return Err(-EIO);
+        }
+        let blocks = (dir.size / BLOCK_SIZE as u64) as usize;
+        if blocks > 1024 {
+            return Err(-EIO);
+        }
+        let mut parent = None;
+        let mut block = [0; BLOCK_SIZE];
+        for lb in 0..blocks {
+            let pb = self.get_inode_block(&dir, lb)?;
+            if pb == 0 || pb >= self.sb.blocks_count {
+                return Err(-EIO);
+            }
+            self.dev.read_block(pb, &mut block)?;
+            let mut off = 0;
+            while off < BLOCK_SIZE {
+                if off + 8 > BLOCK_SIZE {
+                    return Err(-EIO);
+                }
+                let entry = r32(&block, off);
+                let len = r16(&block, off + 4) as usize;
+                let n = block[off + 6] as usize;
+                if len < 8 || !len.is_multiple_of(4) || off + len > BLOCK_SIZE {
+                    return Err(-EIO);
+                }
+                if entry != 0 {
+                    if n == 0 || 8 + n > len {
+                        return Err(-EIO);
+                    }
+                    match &block[off + 8..off + 8 + n] {
+                        b"." if lb == 0 && off == 0 && entry == ino => {}
+                        b".." if lb == 0 && parent.is_none() => {
+                            if !require_empty {
+                                return Ok(entry);
+                            }
+                            parent = Some(entry);
+                        }
+                        b"." | b".." => return Err(-EIO),
+                        _ if require_empty => return Err(-ENOTEMPTY),
+                        _ => {}
+                    }
+                }
+                off += len;
+            }
+        }
+        parent.ok_or(-EIO)
     }
 
     fn validate_move(&self, src: u32, mut parent: u32) -> Result<(), i32> {
@@ -171,12 +240,7 @@ impl<D: BlockDevice> ExtFs<D> {
             if parent == EXT_ROOT_INO {
                 return Ok(());
             }
-            parent = self
-                .read_dir_entries(parent)?
-                .into_iter()
-                .find(|(_, _, name)| name == "..")
-                .ok_or(-EIO)?
-                .0;
+            parent = self.directory_parent(parent, false)?;
         }
         Err(-ELOOP)
     }
