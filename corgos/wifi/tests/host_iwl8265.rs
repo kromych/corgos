@@ -228,7 +228,36 @@ fn station_tx_credit_wrap_duplicate_and_timeout() {
         .transmit(&bus, live::DATA, &frame)
         .unwrap();
     bus.time.set(2000 * MS);
+    bus.completed.set(Some(0));
     assert_eq!(session.pump(&bus), Err("station TX timeout"));
+}
+
+#[test]
+fn delayed_driver_finds_tx_reply_behind_a_full_batch() {
+    let mut bus = MockBus {
+        replies: vec![packet(0xb1, 0x8000, &[]); probe::RX_PUBLISHED],
+        ..Default::default()
+    };
+    let last = probe::RX_PUBLISHED - 1;
+    bus.replies[last] = completion(live::DATA, 0);
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    let mut frame = [0; 64];
+    frame[..2].copy_from_slice(&[8, 0x41]);
+    session
+        .active()
+        .unwrap()
+        .transmit(&bus, live::DATA, &frame)
+        .unwrap();
+    bus.time.set(2001 * MS);
+    bus.completed.set(Some(probe::RX_PUBLISHED as u16));
+    assert_eq!(session.pump(&bus), Ok(probe::RX_PUBLISHED));
+    assert_eq!(
+        session.active().unwrap().queue(live::DATA).unwrap().acked,
+        1
+    );
 }
 
 #[test]
@@ -891,6 +920,7 @@ mod station {
         let bus = scan(true);
         session.start_live(&bus, "other", &radio).unwrap();
         session.listen(&bus, &radio).unwrap();
+        assert!(!session.active().unwrap().matched_ssid);
         assert!(session.configure(&bus, &radio).is_err());
         assert!(bus.transmitted.borrow().is_empty());
     }
@@ -933,6 +963,7 @@ mod station {
         session.start_live(&bus, "fixture", &radio).unwrap();
         assert_eq!(session.listen(&bus, &radio), Ok(Some((1, 3))));
         let peer = session.configure(&bus, &radio).unwrap();
+        assert!(session.active().unwrap().matched_ssid);
         assert_eq!(peer.channel, 153);
         let mut station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
         let mut eth = vec![0xff; 6];
@@ -1012,6 +1043,16 @@ fn disconnect_requires_consumer_ack_and_discards_both_directions() {
     assert_eq!(ring.pop_tx(&mut out), Some(1));
     assert_eq!(out[0], 7);
     assert_eq!(ring.pop_rx_with(|p| assert_eq!(p, &[8])), Some(1));
+    for _ in 0..130 {
+        assert!(ring.push_rx(&[9]));
+    }
+    for expected in [64, 64, 2, 0] {
+        let n = ring.rx_batch_len();
+        assert_eq!(n, expected);
+        for _ in 0..n {
+            assert_eq!(ring.pop_rx(&mut out), Some(1));
+        }
+    }
 }
 
 #[test]

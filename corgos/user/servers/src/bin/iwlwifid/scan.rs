@@ -23,8 +23,10 @@ pub(super) fn lar_enabled(version: u32, tail: &[u8]) -> bool {
         .is_some_and(|b| b[0] & 7 != 0)
 }
 
-// Index in the 8000 extended regulatory table. For station use restrict
-// both NVM and the current profile to ordinary active, non-DFS channels.
+// NVM and MCC both use iwl_ext_nvm_channels (iwl-nvm-parse.c).
+// Keep even disabled entries in the index: 14 2.4 GHz slots, then 28
+// slots for 36..=144 by fours, so 149 starts at 42. Never infer the
+// offsets from the count of valid channels.
 fn channel_index(ch: u8) -> Option<usize> {
     match ch {
         1..=11 => Some(usize::from(ch - 1)),
@@ -224,5 +226,32 @@ impl Session {
         self.send(bus, REQUEST, &request(&channels))?;
         self.wait(bus, None, if station { 3500 } else { 1500 })?;
         Ok(Some((channels.len(), self.scan.as_ref().unwrap().beacons)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_upper_band_uses_same_slot_in_both_profiles() {
+        let mut reg = [0; 2 * 51];
+        let mut profile = [0; 16 + 4 * 51];
+        for (index, ch) in [(42, 149), (43, 153), (44, 157), (45, 161), (46, 165)] {
+            reg.fill(0);
+            reg[index * 2..index * 2 + 2].copy_from_slice(&[9, 1]);
+            let nvm = candidates(&reg, 2, true);
+            assert_eq!(nvm, [ch]);
+            profile.fill(0);
+            profile[12] = 51;
+            let at = 16 + index * 4;
+            profile[at..at + 2].copy_from_slice(&[9, 1]);
+            assert_eq!(eligible(&profile, &nvm, true).unwrap(), [ch]);
+            profile[12] = index as u8;
+            assert!(eligible(&profile[..at], &nvm, true).unwrap().is_empty());
+            profile[12] = 51;
+            profile[at] |= 16;
+            assert!(eligible(&profile, &nvm, true).unwrap().is_empty());
+        }
     }
 }
