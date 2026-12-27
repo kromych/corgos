@@ -18,6 +18,20 @@ use corgos_servers::{
 use corgos_wifi::WifiConfig;
 use libcorgo::{heap, sys, uprintln};
 
+const RING_SIZE: u64 = corgos_servers::nic_ring::NIC_RING_BYTES as u64;
+
+fn config() -> Option<WifiConfig> {
+    read_config(corgos_wifi::WifiCard::Intel8265).filter(station::valid)
+}
+
+fn unmap(va: u64) {
+    if sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64).is_ok() {
+        heap::release_va_range(va, RING_SIZE);
+    } else {
+        uprintln!("[iwlwifid] 8265 ring unmap failed");
+    }
+}
+
 pub(super) struct Network {
     pub(super) config: WifiConfig,
     pub(super) nonce: [u8; 32],
@@ -32,7 +46,7 @@ impl Network {
         // provision a RAM-only configuration over the wired interface.
         let mut logged = false;
         let config = loop {
-            if let Some(config) = read_config(corgos_wifi::WifiCard::Intel8265).filter(station::valid) {
+            if let Some(config) = config() {
                 break config;
             }
             if !logged {
@@ -43,7 +57,7 @@ impl Network {
         };
         let mut nonce = [0; 32];
         sys::random_bytes(&mut nonce);
-        let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
+        let va = heap::reserve_va_range(RING_SIZE);
         sys::vm_map(
             CAP_SELF_ASPACE,
             SLOT_NIC0_SHM,
@@ -51,7 +65,10 @@ impl Network {
             VmPerms::READ | VmPerms::WRITE,
             NIC_RING_PAGES as u64,
         )
-        .map_err(|_| "station ring mapping failed")?;
+        .map_err(|_| {
+            heap::release_va_range(va, RING_SIZE);
+            "station ring mapping failed"
+        })?;
         // SAFETY: the full NIC ring is mapped RW above. The handle is
         // private and all accesses end before the mapping is dropped.
         let ring = unsafe { NicShmRing::from_mapped(va) };
@@ -59,7 +76,7 @@ impl Network {
         let irq = match sys::cap_create(CapKind::Notification, 0, 0, 0) {
             Ok(cap) => cap,
             Err(_) => {
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64);
+                unmap(va);
                 return Err("station IRQ notification unavailable");
             }
         };
@@ -73,6 +90,17 @@ impl Network {
         sys::irq_bind(SLOT_HW_IRQ, irq, 1, cfg.target_cpu)
             .map_err(|_| "station IRQ binding failed")?;
         Ok(network)
+    }
+
+    pub(super) fn refresh(&mut self) -> Result8265<()> {
+        // Backoff also gives netd time to consume link-down. Do not reuse
+        // a ring if the consumer did not acknowledge the previous epoch.
+        if !self.ring.finish_disconnect() {
+            return Err("netd disconnect acknowledgement missing");
+        }
+        self.config = config().ok_or("station configuration unavailable")?;
+        sys::random_bytes(&mut self.nonce);
+        Ok(())
     }
 
     fn notify(&self, badge: u64) -> Result8265<()> {
@@ -91,8 +119,8 @@ impl Network {
         let result = self
             .notify(1)
             .and_then(|()| self.service(dev, session, station));
-        self.ring.set_link_up(false);
-        let _ = self.notify(1);
+        self.ring.begin_disconnect();
+        self.notify(1)?;
         result
     }
 
@@ -181,9 +209,7 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, NIC_RING_PAGES as u64).is_err() {
-            uprintln!("[iwlwifid] 8265 ring unmap failed");
-        }
+        unmap(self.va);
         for cap in [
             SLOT_HW_IRQ,
             self.irq,

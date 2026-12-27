@@ -1546,6 +1546,9 @@ impl NetServer {
             }
         }
         if !self.nics[nic_idx].link_up {
+            if let NicTransport::Shm(port) = &self.nics[nic_idx].transport {
+                port.ring.acknowledge_disconnect();
+            }
             return activity;
         }
         let tx_had_backlog = !self.nics[nic_idx].stack.dev.tx_queue.is_empty();

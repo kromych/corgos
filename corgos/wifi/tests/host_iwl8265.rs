@@ -969,3 +969,82 @@ mod station {
         assert_eq!(station.receive(&group, &mut dst), None);
     }
 }
+
+#[path = "../../user/servers/src/nic_ring.rs"]
+mod nic_ring;
+
+#[test]
+fn disconnect_requires_consumer_ack_and_discards_both_directions() {
+    use nic_ring::{NicShmRing, NIC_RING_BYTES, NIC_RING_PAGES};
+    #[derive(Clone)]
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut pages = vec![Page([0; 4096]); NIC_RING_PAGES];
+    assert_eq!(core::mem::size_of_val(&pages[..]), NIC_RING_BYTES);
+    assert_eq!(pages[0].0.as_ptr(), pages.as_ptr().cast());
+    // SAFETY: page-aligned allocation covers the entire ring and remains
+    // exclusively owned by this single-threaded test until its last access.
+    let ring = unsafe { NicShmRing::from_mapped(pages.as_mut_ptr() as u64) };
+    ring.init_header();
+    assert!(!ring.is_link_up());
+    ring.publish_mac([2; 6]);
+    ring.set_link_up(true);
+    assert_eq!(ring.read_mac(), Some([2; 6]));
+    assert!(ring.push_rx(&[1, 2]));
+    assert!(ring.push_tx(&[3, 4]));
+    ring.set_tx_blocked(true);
+    assert!(!ring.finish_disconnect());
+    ring.begin_disconnect();
+    assert!(!ring.is_link_up());
+    assert!(!ring.finish_disconnect());
+    assert!(ring.push_tx(&[5])); // a write already in progress in netd
+    ring.acknowledge_disconnect();
+    assert_eq!(ring.tx_used(), 2);
+    assert_eq!(ring.peek_tx_len(), Some(2));
+    assert!(ring.finish_disconnect());
+    assert!(!ring.take_tx_blocked());
+    let mut out = [0; 2];
+    assert_eq!(ring.pop_rx(&mut out), None);
+    assert_eq!(ring.pop_tx(&mut out), None);
+    ring.set_link_up(true);
+    assert!(ring.push_tx(&[7]));
+    assert!(ring.push_rx(&[8]));
+    assert_eq!(ring.pop_tx(&mut out), Some(1));
+    assert_eq!(out[0], 7);
+    assert_eq!(ring.pop_rx_with(|p| assert_eq!(p, &[8])), Some(1));
+}
+
+#[test]
+fn reconnect_backoff_requires_verified_teardown() {
+    use command::station::reconnect_delay;
+    for reason in [
+        "station beacon timeout",
+        "AP authentication rejected",
+        "WPA2 authentication failed",
+        "configured WPA2 network not found",
+    ] {
+        let link: Result8265<()> = Err(reason);
+        assert_eq!(probe::finish(link, Ok(()), true), link);
+        assert_eq!(
+            [0, 1, 2, 3].map(|n| reconnect_delay(reason, n)),
+            [Some(3000 * MS), Some(9000 * MS), Some(27000 * MS), None]
+        );
+        for (stopped, disabled) in [
+            (Err("TX stop timeout"), true),
+            (Ok(()), false),
+            (Err("stop master timeout"), false),
+        ] {
+            let final_error = probe::finish(link, stopped, disabled).unwrap_err();
+            assert_eq!(reconnect_delay(final_error, 0), None);
+        }
+    }
+    for reason in [
+        "unknown failure",
+        "firmware or DMA fault",
+        "DMA unmap failed, pages pinned",
+        "station TX timeout",
+        "hardware RF kill",
+    ] {
+        assert_eq!(reconnect_delay(reason, 0), None);
+    }
+}

@@ -512,11 +512,25 @@ pub(super) fn run(cfg: &ServerBootConfig) {
 }
 
 fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
-    let network = if cfg.irq_num != 0 {
-        Some(network::Network::wait(cfg)?)
-    } else {
-        None
-    };
+    if cfg.irq_num == 0 {
+        return connect(cfg, None);
+    }
+    let mut network = network::Network::wait(cfg)?;
+    let mut retries = 0;
+    while let Err(reason) = connect(cfg, Some(&network)) {
+        let delay = command::station::reconnect_delay(reason, retries).ok_or(reason)?;
+        retries += 1;
+        uprintln!(
+            "[iwlwifid] 8265 {reason}, retry={retries} delay_ms={}",
+            delay / MS
+        );
+        sys::thread_sleep_ns(delay);
+        network.refresh()?;
+    }
+    Ok(())
+}
+
+fn connect(cfg: &ServerBootConfig, network: Option<&network::Network>) -> Result8265<()> {
     let bytes = vfs_read_all(image::FIRMWARE_PATH, image::APPROVED_FIRMWARE_SIZE)
         .ok_or("firmware missing, unreadable or oversized")?;
     let parsed =
@@ -586,7 +600,7 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 &fw::build_phy_cfg_cmd(radio.phy, parsed.runtime_calib),
             )?;
             uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
-            if let Some(net) = &network {
+            if let Some(net) = network {
                 session.start_live(dev, &net.config.ssid, &radio)?;
             }
             match session.listen(dev, &radio)? {
@@ -595,7 +609,7 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 ),
                 None => uprintln!("[iwlwifid] 8265 passive scan skipped, no eligible channels"),
             }
-            if let Some(net) = &network {
+            if let Some(net) = network {
                 let peer = session.configure(dev, &radio)?;
                 uprintln!(
                     "[iwlwifid] 8265 WPA2 station configured channel={}",
@@ -685,9 +699,5 @@ fn epoch<T>(
     } else {
         uprintln!("[iwlwifid] 8265 stop={stopped:?} PCI DMA disabled={disabled}, DMA pages pinned");
     }
-    let value = result?;
-    stopped?;
-    disabled
-        .then_some(value)
-        .ok_or("unconfirmed PCI DMA disable")
+    probe::finish(result, stopped, disabled)
 }
