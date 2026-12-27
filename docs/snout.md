@@ -125,6 +125,30 @@ cargo test --release --frozen -p corgos_gfx --test snout measure_duplex_fps -- -
 
 The last command measures 90 frames in each direction at 320×240 and 640×480, including setup. It runs the call loop, TLS, JPEG normalization, decoding and ANSI rendering on a local socket pair with synthetic grayscale frames. USB, the network interface and physical console output are simulated. Use the on-screen counter to check a real LAN call. After hanging up, check that both camera lights go out and another call works.
 
+### Test the guest TCP stack
+
+Build release images first. The following example uses two disposable x86-64 guests, each with its own private key and an Ethernet link only to the other guest. Use `-a aarch64` for both commands to test ARM64.
+
+```sh
+python3 run.py -a x86_64 -r --build-only
+python3 tools/test_snout.py -a x86_64 --frames 30
+```
+
+Each guest exchanges 30 pairs of alternating grayscale images per resolution. The benchmark checks every JPEG against the expected frame, decodes it and renders changes to a 120×48 console in memory. The measured rate includes frame pacing, normalization, encrypted transfer, validation and rendering. Setup, USB capture and display I/O are excluded. Emulated CPU speed affects the results.
+
+### Measure two machines on a LAN
+
+`python3 tools/test_snout.py -a x86_64 --build-only` builds the separate `snoutbench` Cargo example for x86-64-v3 and prints its path. It stays off installation media. Copy the executable to each test machine. It can run over SSH because it has no camera or terminal interface. It uses a separate key format and TLS application protocol that real calls reject.
+
+Run `/tmp/snoutbench --identity /tmp/test.key` on each host with a fresh temporary file name. Exchange the printed SHA-256 fingerprints over a trusted channel. Start the answerer first, then the caller within 30 seconds. Substitute the other machine's fingerprint in each command and the answerer's LAN address on the caller.
+
+```sh
+/tmp/snoutbench --answer 4433 /tmp/test.key CALLER_PIN 320 150
+/tmp/snoutbench --call 192.168.1.2:4433 /tmp/test.key ANSWER_PIN 320 150
+```
+
+Choose the same width (`320` or `640`) and frame count (`1` through `900`) on both machines. A test ends after 60 seconds of media exchange even if fewer frames arrived. A timeout fails the run. Remove the temporary keys and benchmark executables afterward.
+
 ## Further work
 
 A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.

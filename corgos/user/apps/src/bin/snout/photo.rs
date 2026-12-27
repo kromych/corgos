@@ -1,6 +1,8 @@
 //! A bounded, authorized snapshot and the exact pixels displayed for it.
 use super::{capture_error, posix, save};
-use alloc::{vec, vec::Vec};
+use alloc::vec;
+mod bytes;
+pub(super) use bytes::PrivateBytes;
 use corgos_abi::posix::{BLK_PROC_MAX_BYTES, EOPNOTSUPP};
 use corgos_gfx::picture::Picture;
 
@@ -28,15 +30,6 @@ impl Format {
             Self::Mjpeg => "jpg",
             Self::Yuy2 => "png",
         }
-    }
-}
-
-pub(super) struct PrivateBytes(pub Vec<u8>);
-
-impl Drop for PrivateBytes {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        core::hint::black_box(&self.0);
     }
 }
 

@@ -56,7 +56,7 @@ pub struct Call<W> {
     seq: u32,
     last: u32,
     requested: bool,
-    duplex: bool,
+    protocol: &'static [u8],
     received_ms: u32,
 }
 
@@ -131,32 +131,72 @@ impl<W: Wire> Call<W> {
     /// Seed the provider with fresh system entropy before calling. Any error
     /// terminates the call. Drop the connection instead of retrying a record.
     pub fn open(wire: W, viewer: bool, id: Identity, peer: [u8; 32]) -> Result<Self> {
-        Self::connect(wire, viewer, id, peer, false)
+        Self::connect(wire, viewer, id, peer, auth::PROTOCOL)
     }
 
     /// The answerer is the TLS server. Both users must have explicitly
     /// consented to sending as well as receiving before this handshake.
     pub fn open_duplex(wire: W, answering: bool, id: Identity, peer: [u8; 32]) -> Result<Self> {
-        let mut call = Self::connect(wire, answering, id, peer, true)?;
-        // A TLS client can write before the server verifies the client's
-        // signature. Wait for the authenticated peer in both directions
-        // before the caller can arm a camera.
-        if answering {
-            call.drive(Some(b"ANSWER"))?;
-        }
-        let mut ready = [0; 6];
-        call.read_exact(&mut ready)?;
-        if &ready != if answering { b"CALLER" } else { b"ANSWER" } || call.pos != call.plain.len() {
-            return Err(INVALID);
-        }
-        if !answering {
-            call.drive(Some(b"CALLER"))?;
-        }
+        let mut call = Self::connect(wire, answering, id, peer, auth::DUPLEX)?;
+        call.agree(b"ANSWER", b"CALLER")?;
         Ok(call)
     }
 
-    fn connect(wire: W, viewer: bool, id: Identity, peer: [u8; 32], duplex: bool) -> Result<Self> {
-        let protocol = if duplex { auth::DUPLEX } else { auth::PROTOCOL };
+    /// Synthetic frames only. A distinct ALPN prevents a test peer from
+    /// negotiating a camera session even when a fingerprint is reused.
+    pub fn open_benchmark(
+        wire: W,
+        answering: bool,
+        id: Identity,
+        peer: [u8; 32],
+        width: u16,
+        frames: u32,
+    ) -> Result<Self> {
+        if !matches!(width, 320 | 640) || !(1..=900).contains(&frames) {
+            return Err("expected width 320 or 640 and 1-900 frames");
+        }
+        let mut call = Self::connect(wire, answering, id, peer, auth::BENCHMARK)?;
+        let mut params = [0; 6];
+        params[..2].copy_from_slice(&width.to_be_bytes());
+        params[2..].copy_from_slice(&frames.to_be_bytes());
+        call.agree(&params, &params)?;
+        Ok(call)
+    }
+
+    /// Wait for confirmation that both peers finished rendering the last frame.
+    pub fn finish_benchmark(mut self) -> Result<()> {
+        if self.protocol != auth::BENCHMARK {
+            return Err(INVALID);
+        }
+        self.agree(b"FINISH", b"ACKEND")
+    }
+
+    fn agree(&mut self, answer: &[u8; 6], caller: &[u8; 6]) -> Result<()> {
+        // A TLS client can write before the server verifies the client's
+        // signature. Wait for the authenticated peer in both directions
+        // before the caller can arm a camera.
+        let answering = matches!(self.tls, Tls::Viewer(_));
+        if answering {
+            self.drive(Some(answer))?;
+        }
+        let mut ready = [0; 6];
+        self.read_exact(&mut ready)?;
+        if &ready != if answering { caller } else { answer } || self.pos != self.plain.len() {
+            return Err(INVALID);
+        }
+        if !answering {
+            self.drive(Some(caller))?;
+        }
+        Ok(())
+    }
+
+    fn connect(
+        wire: W,
+        viewer: bool,
+        id: Identity,
+        peer: [u8; 32],
+        protocol: &'static [u8],
+    ) -> Result<Self> {
         if id.fingerprint() == peer {
             return Err("supply the other device's fingerprint");
         }
@@ -171,7 +211,7 @@ impl<W: Wire> Call<W> {
             seq: 0,
             last: 0,
             requested: false,
-            duplex,
+            protocol,
             received_ms: 0,
         };
         call.drive(Some(&[]))?;
@@ -251,7 +291,7 @@ impl<W: Wire> Call<W> {
     }
 
     fn request(&self) -> Result<[u8; 8]> {
-        if self.duplex || self.seq >= MAX_FRAMES || self.requested {
+        if self.protocol != auth::PROTOCOL || self.seq >= MAX_FRAMES || self.requested {
             return Err(INVALID);
         }
         let mut req = *b"NEXT\0\0\0\0";
@@ -276,7 +316,7 @@ impl<W: Wire> Call<W> {
     }
 
     pub fn send(&mut self, frame: Frame, jpeg: &[u8]) -> Result<()> {
-        if self.duplex || !self.requested {
+        if self.protocol != auth::PROTOCOL || !self.requested {
             return Err(INVALID);
         }
         self.write_frame(frame, jpeg)?;
@@ -329,7 +369,7 @@ impl<W: Wire> Call<W> {
     /// Both cameras stay active. Write the caller's image first, so even
     /// two maximum-sized JPEGs over small TCP windows cannot deadlock.
     pub fn exchange(&mut self, frame: Frame, jpeg: &[u8], buf: &mut [u8]) -> Result<Frame> {
-        if !self.duplex || self.seq >= VIDEO_FRAMES {
+        if self.protocol == auth::PROTOCOL || self.seq >= VIDEO_FRAMES {
             return Err(INVALID);
         }
         let remote = match self.tls {

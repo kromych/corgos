@@ -168,3 +168,21 @@ fn duplex_requires_matching_roles_and_both_fingerprints() {
         assert!(sender.join().unwrap());
     }
 }
+
+#[test]
+fn synthetic_protocol_is_incompatible_with_camera_sessions_and_requires_matching_parameters() {
+    for (mode, width, count) in [(0, 320, 4), (1, 320, 4), (2, 640, 4), (2, 320, 8)] {
+        let (tx, rx) = pair();
+        let caller = thread::spawn(move || {
+            Call::open_benchmark(tx, false, id(1), id(2).fingerprint(), 320, 4).is_err()
+        });
+        let peer = id(1).fingerprint();
+        let answer = match mode {
+            0 => Call::open(rx, true, id(2), peer),
+            1 => Call::open_duplex(rx, true, id(2), peer),
+            _ => Call::open_benchmark(rx, true, id(2), peer, width, count),
+        };
+        assert!(answer.is_err());
+        assert!(caller.join().unwrap());
+    }
+}

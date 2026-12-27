@@ -1,8 +1,12 @@
 //! Exercise both CLI call paths, the actual TLS provider and JPEG handling.
 //! Replace only the OS boundary. Even a failed test never opens a TCP socket.
+#[path = "../../../user/apps/examples/snoutbench/run.rs"]
+mod bench;
 #[path = "video.rs"]
 mod video;
 use super::{lan, Console, PollFd, RefCell, CAMERA, MOCK};
+#[path = "../../../user/apps/examples/snoutbench/fixture.rs"]
+mod fixture;
 use corgos_abi::posix::ENOENT;
 use lan::Mode;
 use std::{
@@ -45,7 +49,7 @@ pub fn random_bytes(out: &mut [u8]) {
 }
 
 pub(super) fn check_destination(path: &str) -> Result<(), &'static str> {
-    assert_eq!(path, "snout.key");
+    assert!(matches!(path, "snout.key" | "/tmp/bench.key"));
     Ok(())
 }
 
@@ -93,6 +97,11 @@ pub(super) fn read(buf: &mut [u8]) -> isize {
 pub mod posix {
     use super::*;
     pub use video::MjpegStream;
+
+    pub fn nanosleep(ns: u64) {
+        assert!((1..=34_000_000).contains(&ns));
+        MOCK.with_borrow_mut(|c| c.ms += ns.div_ceil(1_000_000));
+    }
 
     pub fn console_idle_timeout() -> Option<u32> {
         LOCAL.with_borrow(|d| (!d.revoked).then_some(0))
@@ -241,4 +250,81 @@ fn unattended_listener_closes_on_deadline() {
     );
     MOCK.with_borrow(|c| assert_eq!(c.ms, 30_001));
     LOCAL.with_borrow(|d| assert_eq!(d.closed, [3]));
+}
+
+fn bench_key(answering: bool) -> String {
+    LOCAL.with_borrow_mut(|d| d.viewer = answering);
+    let pin = bench::run(
+        &["--identity".into(), "/tmp/bench.key".into()],
+        |_| panic!(),
+    )
+    .unwrap();
+    assert!(LOCAL.with_borrow(|d| d.key.as_ref().unwrap().starts_with("snoutbench-key-v1 ")));
+    assert!(lan::identity("snout.key").is_err());
+    pin
+}
+
+fn synthetic_endpoint(stream: UnixStream, answering: bool, pin: String, width: &str) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    bench_key(answering);
+    LOCAL.with_borrow_mut(|d| d.stream = Some(stream));
+    let (op, target) = if answering {
+        ("--answer", "4433")
+    } else {
+        ("--call", "192.168.1.2:4433")
+    };
+    let args = [op, target, "/tmp/bench.key", &pin, width, "4"].map(String::from);
+    let summary = bench::run(&args, |status| assert!(status.starts_with("snoutbench:"))).unwrap();
+    assert!(
+        summary.contains("4 pairs") && summary.contains("bytes rendered to memory"),
+        "{summary}"
+    );
+    assert!(!summary.contains(", 0 bytes rendered"));
+    MOCK.with_borrow(|c| {
+        assert!(
+            c.modes.is_empty()
+                && c.output.is_empty()
+                && c.captures.is_empty()
+                && c.jpeg_requests == 0
+        );
+        assert!((133..=136).contains(&c.ms));
+    });
+    LOCAL.with_borrow(|d| assert!(d.stream.is_none()));
+}
+
+#[test]
+fn synthetic_calls_exchange_exact_frames_without_console_or_camera() {
+    for width in ["320", "640"] {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let answer_pin = thread::spawn(|| bench_key(true)).join().unwrap();
+        let caller_pin = thread::spawn(|| bench_key(false)).join().unwrap();
+        let c = thread::spawn(move || synthetic_endpoint(tx, false, answer_pin, width));
+        thread::spawn(move || synthetic_endpoint(rx, true, caller_pin, width))
+            .join()
+            .unwrap();
+        c.join().unwrap();
+    }
+}
+
+#[test]
+fn benchmark_rejects_camera_keys_bad_paths_and_unbounded_runs() {
+    let pin = identity(true);
+    for path in [
+        "/tmp/.key",
+        "/tmp/../user.key",
+        "/home/user.key",
+        "/tmp/file",
+    ] {
+        assert!(bench::run(&["--identity".into(), path.into()], |_| panic!()).is_err());
+    }
+    for (width, count) in [("640", "0"), ("320", "901"), ("321", "1"), ("320", "1")] {
+        let args = ["--answer", "4433", "/tmp/bench.key", &pin, width, count].map(String::from);
+        assert!(bench::run(&args, |_| panic!()).is_err());
+    }
+    LOCAL.with_borrow(|d| assert_eq!(d.opened, 0));
 }
