@@ -208,6 +208,7 @@ impl Network {
                 };
                 station.transmit(&mut batch, session, &eth[..len])?;
             }
+            batch.flush()?;
             if self.ring.tx_used() < 192 && (self.ring.take_tx_blocked() || had_backlog) {
                 badge |= 2;
             }

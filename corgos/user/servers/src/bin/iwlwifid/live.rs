@@ -207,6 +207,16 @@ impl AssociationEvent {
     }
 }
 
+// One fence and write pointer for a contiguous run on a single queue.
+// The 8-bit next index wraps to zero even for a non-empty run.
+fn publish_tx(bus: &impl Ring, queue: u8, next: u8) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    bus.write(
+        fw::HBUS_TARG_WRPTR,
+        (u32::from(queue) << 8) | u32::from(next),
+    );
+}
+
 /// One bounded service pass. A PCIe status read can wait behind posted
 /// writes. Check faults, RF kill and MAC clock together once before the
 /// drain, then again if preemption or RX work made that snapshot stale.
@@ -215,6 +225,7 @@ pub(crate) struct Batch<'a, B: Ring> {
     pub(crate) irq: u32,
     checked: u64,
     remaining: usize,
+    staged: Option<u8>,
 }
 
 impl<'a, B: Ring> Batch<'a, B> {
@@ -225,6 +236,7 @@ impl<'a, B: Ring> Batch<'a, B> {
             irq,
             checked: bus.now(),
             remaining: SLOTS,
+            staged: None,
         })
     }
 
@@ -258,17 +270,36 @@ impl<'a, B: Ring> Batch<'a, B> {
         session.drain(self.bus)
     }
 
-    pub(crate) fn send(&mut self, live: &mut Live, frame: &[u8]) -> Result8265<()> {
-        if self.remaining == 0 {
-            return Err("station batch exhausted");
-        }
+    fn recheck(&mut self) -> Result8265<u64> {
         let now = self.bus.now();
         if now.saturating_sub(self.checked) >= MS / 4 {
             self.bus.interrupts()?;
             self.checked = self.bus.now();
+            return Ok(self.checked);
         }
+        Ok(now)
+    }
+
+    pub(crate) fn send(&mut self, live: &mut Live, frame: &[u8]) -> Result8265<()> {
+        if self.remaining == 0 {
+            return Err("station batch exhausted");
+        }
+        let now = self.recheck()?;
+        let next = live.stage_tx(self.bus, DATA, frame, now)?;
+        self.staged = Some(next);
         self.remaining -= 1;
-        live.submit(self.bus, DATA, frame)
+        Ok(())
+    }
+
+    // On a transport error the station exits and stops DMA. Never publish
+    // a partial batch from Drop or after observing a fault.
+    pub(crate) fn flush(&mut self) -> Result8265<()> {
+        if let Some(next) = self.staged {
+            self.recheck()?;
+            publish_tx(self.bus, DATA, next);
+            self.staged = None;
+        }
+        Ok(())
     }
 }
 
@@ -308,12 +339,14 @@ impl Live {
     }
     pub(crate) fn transmit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
         bus.interrupts()?;
-        self.submit(bus, q, frame)
+        // Association, EAPOL and Block Ack responses must go out immediately.
+        let next = self.stage_tx(bus, q, frame, bus.now())?;
+        publish_tx(bus, q, next);
+        Ok(())
     }
 
-    fn submit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
+    fn stage_tx(&mut self, bus: &impl Ring, q: u8, frame: &[u8], now: u64) -> Result8265<u8> {
         let queue = &mut self.tx[queue_slot(q)?];
-        let now = bus.now();
         if queue.full() {
             return Err("station TX queue full");
         }
@@ -324,7 +357,7 @@ impl Live {
         } else {
             None
         };
-        bus.submit(packet(
+        bus.stage_tx(packet(
             q,
             index,
             pa,
@@ -338,10 +371,16 @@ impl Live {
         }
         queue.deadlines[index as usize % SLOTS] = now.saturating_add(TX_TIMEOUT);
         queue.next = index.wrapping_add(1);
-        Ok(())
+        Ok(queue.next)
     }
 
-    pub(super) fn observe(&mut self, op: u8, seq: u16, payload: &[u8], now: u64) -> Result8265<()> {
+    pub(super) fn observe(
+        &mut self,
+        op: u8,
+        seq: u16,
+        payload: &[u8],
+        bus: &impl Ring,
+    ) -> Result8265<()> {
         match op {
             fw::MVM_TX_CMD => {
                 let q = ((seq >> 8) & 31) as u8;
@@ -359,7 +398,7 @@ impl Live {
                 if frame[0] == 0x80 {
                     if let Some(peer) = &self.candidate {
                         if frame[10..16] == peer.bssid && frame[16..22] == peer.bssid {
-                            self.last_beacon = now;
+                            self.last_beacon = bus.now();
                         }
                     } else if let Some(mut peer) = parse_beacon_or_probe_resp(frame, self.channel) {
                         self.matched_ssid |= peer.ssid == self.ssid;
@@ -372,7 +411,7 @@ impl Live {
                             && peer.capability & 0x11 == 0x11
                             && secured(&peer.rsn_ie)
                         {
-                            self.last_beacon = now;
+                            self.last_beacon = bus.now();
                             self.rate.beacon(&frame[36..]);
                             peer.has_ht &= self.ht && self.rate.can_ht();
                             self.candidate = Some(peer);

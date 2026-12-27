@@ -134,7 +134,9 @@ pub(crate) trait Ring: Bus {
     fn closed(&self) -> u16;
     fn clear_rx(&self, index: usize);
     fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64>;
-    fn submit(&self, packet: live::TxPacket<'_>) -> Result8265<()>;
+    // Prepare a station descriptor. The driver publishes a contiguous
+    // prefix separately after all the payload and byte-count writes.
+    fn stage_tx(&self, packet: live::TxPacket<'_>) -> Result8265<()>;
     fn page(&self, index: usize) -> &[u8];
     fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()>;
 }
@@ -237,7 +239,7 @@ impl Session {
                 self.last_rx = Some((group, op, payload.len()));
                 if group == 0 && (seq & UNSOLICITED != 0 || op == fw::MVM_TX_CMD) {
                     if let Some(live) = &mut self.live {
-                        live.observe(op, seq, payload, bus.now())?;
+                        live.observe(op, seq, payload, bus)?;
                         if op == fw::MVM_TX_CMD {
                             return Ok(());
                         }

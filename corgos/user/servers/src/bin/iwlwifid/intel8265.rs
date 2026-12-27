@@ -153,7 +153,7 @@ impl Ring for Device {
         Ok(self.pa + (STA_PAYLOAD + slot * live::FRAME_BYTES) as u64)
     }
 
-    fn submit(&self, pkt: live::TxPacket<'_>) -> Result8265<()> {
+    fn stage_tx(&self, pkt: live::TxPacket<'_>) -> Result8265<()> {
         let index = usize::from(pkt.index);
         let offset = (self.tx_buffer(pkt.queue, pkt.index)? - self.pa) as usize;
         let tfd = STA_TFD + (live::queue_slot(pkt.queue)? * 256 + index) * command::TFD_BYTES;
@@ -163,7 +163,8 @@ impl Ring for Device {
         }
         // SAFETY: two 256-entry TFD rings, SLOTS distinct payloads per
         // queue and 31 byte-count rows. The queue bounds pending frames
-        // to SLOTS and the device sees the writes only after the fence.
+        // to SLOTS. live::publish_tx fences these writes before notifying
+        // the device, including when several DATA descriptors share a publish.
         unsafe {
             let base = self.va as *mut u8;
             core::ptr::copy_nonoverlapping(pkt.header.as_ptr(), base.add(offset), pkt.header.len());
@@ -179,11 +180,6 @@ impl Ring for Device {
                 write_volatile(bc.add(count + 256), pkt.count);
             }
         }
-        fence(Ordering::SeqCst);
-        self.write(
-            fw::HBUS_TARG_WRPTR,
-            (u32::from(pkt.queue) << 8) | u32::from(pkt.index.wrapping_add(1)),
-        );
         Ok(())
     }
 
