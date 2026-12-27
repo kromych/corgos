@@ -164,9 +164,8 @@ impl<F: Fs> Repository<'_, F> {
             let result = self.publish_index(&index, head.as_deref(), || {
                 self.recheck(state)?;
                 let outcome = (|| {
-                    for change in changes {
-                        undo.apply(self, change)?;
-                    }
+                    undo.prepare(self, changes)?;
+                    undo.install(self.fs)?;
                     match action {
                         Transition::Advance => {
                             let Head::Branch(name) = &state.head else {
@@ -212,7 +211,6 @@ impl<F: Fs> Repository<'_, F> {
 
     fn plan(&self, root: &str, old: &Files, new: &Files) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
-        let mut budget = LIMIT;
         for rel in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
             let before = old.get(rel).copied();
             let after = new.get(rel).copied();
@@ -238,13 +236,6 @@ impl<F: Fs> Repository<'_, F> {
             let path = join(root, rel);
             if !matches_file(self.fs, &path, before)? {
                 return Err(Error::Conflict(rel.clone()));
-            }
-            if let Some((_, oid)) = after {
-                let blob = self.object(oid)?;
-                if blob.kind != Kind::Blob {
-                    return Err(Error::Invalid("blob link"));
-                }
-                budget = budget.checked_sub(blob.data.len()).ok_or(Error::TooLarge)?;
             }
             changes.push(Change {
                 prefix: path.len() - rel.len(),
@@ -282,7 +273,8 @@ struct Change {
 }
 
 struct Applied {
-    path: String,
+    change: Change,
+    staged: Option<String>,
     backup: Option<String>,
     written: Option<File>,
 }
@@ -293,56 +285,88 @@ struct Undo {
     dirs: Vec<String>,
 }
 
+fn sibling(path: &str, role: &str) -> String {
+    let (base, name) = path.rsplit_once('/').unwrap_or((".", path));
+    // Stay within the CorgOS directory entry limit. Make short names
+    // recognizable if a process is killed during the final renames.
+    let suffix = if name.len() <= 42 {
+        String::from(name)
+    } else {
+        format!("id-{}", Oid(corgos_sha1::sha1(name.as_bytes())))
+    };
+    join(base, &format!(".corgit-{role}-{suffix}"))
+}
+
 impl Undo {
-    fn apply<F: Fs>(&mut self, repo: &Repository<'_, F>, change: Change) -> Result<()> {
-        let fs = repo.fs;
-        let Change {
-            path,
-            prefix,
-            before,
-            after,
-        } = change;
-        for (offset, _) in path[prefix..].match_indices('/') {
-            let dir = &path[..prefix + offset];
-            match fs.kind(dir)? {
-                Some(Entry::Directory) => (),
-                None => {
-                    fs.mkdir(dir)?;
-                    self.dirs.push(dir.into());
+    /// Flush all new contents before moving the first original. An out-of-
+    /// space error while writing a large blob cannot truncate a tracked path.
+    fn prepare<F: Fs>(&mut self, repo: &Repository<'_, F>, changes: Vec<Change>) -> Result<()> {
+        let mut budget = LIMIT;
+        for change in changes {
+            let path = &change.path;
+            for (offset, _) in path[change.prefix..].match_indices('/') {
+                let dir = &path[..change.prefix + offset];
+                match repo.fs.kind(dir)? {
+                    Some(Entry::Directory) => (),
+                    None => {
+                        repo.fs.mkdir(dir)?;
+                        self.dirs.push(dir.into());
+                    }
+                    _ => return Err(Error::Conflict(dir.into())),
                 }
-                _ => return Err(Error::Conflict(dir.into())),
             }
+            let staged = if let Some((mode, id)) = change.after {
+                let blob = repo.object(id)?;
+                if blob.kind != Kind::Blob {
+                    return Err(Error::Invalid("blob link"));
+                }
+                budget = budget.checked_sub(blob.data.len()).ok_or(Error::TooLarge)?;
+                let new = sibling(path, "new");
+                repo.fs.create(&new, &blob.data, mode == 0o100755)?;
+                Some(new)
+            } else {
+                None
+            };
+            self.edits.push(Applied {
+                change,
+                staged,
+                backup: None,
+                written: None,
+            });
         }
-        let backup = if before.is_some() {
-            let base = path.rsplit_once('/').map_or(".", |(d, _)| d);
-            let backup = join(
-                base,
-                &format!(".corgit-{}", Oid(corgos_sha1::sha1(path.as_bytes()))),
-            );
-            fs.create(&backup, &[], false)?;
-            if let Err(e) = fs.rename(&path, &backup) {
-                fs.remove_file(&backup)?;
-                return Err(e);
+        Ok(())
+    }
+
+    fn install(&mut self, fs: &impl Fs) -> Result<()> {
+        let empty = Oid(corgos_sha1::sha1(b"blob 0\0"));
+        for edit in &mut self.edits {
+            let Change {
+                path,
+                before,
+                after,
+                ..
+            } = &edit.change;
+            if before.is_some() {
+                let backup = sibling(path, "old");
+                fs.create(&backup, &[], false)?;
+                if let Err(e) = fs.rename(path, &backup) {
+                    fs.remove_file(&backup)?;
+                    return Err(e);
+                }
+                edit.backup = Some(backup);
+                if !matches_file(fs, edit.backup.as_deref().ok_or(Error::Io)?, *before)? {
+                    return Err(Error::Conflict(path.clone()));
+                }
             }
-            Some(backup)
-        } else {
-            None
-        };
-        self.edits.push(Applied {
-            path,
-            backup,
-            written: None,
-        });
-        let edit = self.edits.last_mut().ok_or(Error::Io)?;
-        if let Some(original) = &edit.backup {
-            if !matches_file(fs, original, before)? {
-                return Err(Error::Conflict(edit.path.clone()));
+            if let Some(new) = &edit.staged {
+                // Reserve a missing destination exclusively. Never rename
+                // onto an untracked file that appeared since the preflight.
+                fs.create(path, &[], false)?;
+                edit.written = Some((0o100644, empty));
+                fs.rename(new, path)?;
+                edit.staged = None;
+                edit.written = *after;
             }
-        }
-        if let Some((mode, id)) = after {
-            let blob = repo.object(id)?;
-            fs.create(&edit.path, &blob.data, mode == 0o100755)?;
-            edit.written = after;
         }
         Ok(())
     }
@@ -350,18 +374,21 @@ impl Undo {
     fn rollback(&mut self, fs: &impl Fs) -> Result<()> {
         let mut failed = false;
         for edit in self.edits.drain(..).rev() {
+            if let Some(new) = edit.staged {
+                failed |= fs.remove_file(&new).is_err();
+            }
             let restored = (|| {
                 if edit.written.is_some() {
-                    if !matches_file(fs, &edit.path, edit.written)? {
+                    if !matches_file(fs, &edit.change.path, edit.written)? {
                         return Err(Error::Io);
                     }
-                    fs.remove_file(&edit.path)?;
+                    fs.remove_file(&edit.change.path)?;
                 }
                 if let Some(backup) = edit.backup {
-                    if fs.kind(&edit.path)?.is_some() {
+                    if fs.kind(&edit.change.path)?.is_some() {
                         return Err(Error::Io);
                     }
-                    fs.rename(&backup, &edit.path)?;
+                    fs.rename(&backup, &edit.change.path)?;
                 }
                 Ok(())
             })();

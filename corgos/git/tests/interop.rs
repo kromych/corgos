@@ -455,7 +455,7 @@ mod faults {
             Host.create(path, data, executable)
         }
         fn rename(&self, from: &str, to: &str) -> Result<()> {
-            if self.replace.is_none() && to == self.target {
+            if self.replace.is_none() && to == self.target && !from.contains("/.corgit-old-") {
                 return Err(Error::Unsupported("atomic rename"));
             }
             Host.rename(from, to)
@@ -463,6 +463,44 @@ mod faults {
         fn remove_file(&self, path: &str) -> Result<()> {
             Host.remove_file(path)
         }
+    }
+
+    #[test]
+    fn checked_out_files_are_flushed_before_publication_and_failed_rename_restores_original() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        repo.corgit(&["branch", "first"]);
+        let contents = vec![127; 2 * 1024 * 1024 + 9];
+        let path = repo.0.join("hello.txt");
+        fs::write(&path, &contents).unwrap();
+        repo.git(&["commit", "-am", "large"]);
+        repo.corgit(&["checkout", "first"]);
+        for name in [".corgit-new-hello.txt", ".corgit-old-hello.txt"] {
+            let sibling = repo.0.join(name);
+            fs::write(&sibling, b"other").unwrap();
+            repo.reject(&["checkout", "main"]);
+            assert_eq!(fs::read(&sibling).unwrap(), b"other");
+            assert_eq!(fs::read(&path).unwrap(), b"hello\n");
+            fs::remove_file(&sibling).unwrap();
+        }
+        let root = repo.0.to_str().unwrap();
+        let inject = Inject {
+            target: path.to_str().unwrap().into(),
+            replace: None,
+        };
+        assert_eq!(
+            Repository::open(&inject, root)
+                .unwrap()
+                .switch(root, Some("main"), false, None),
+            Err(Error::Unsupported("atomic rename"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"hello\n");
+        assert_eq!(repo.git(&["branch", "--show-current"]), b"first\n");
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+        repo.corgit(&["checkout", "main"]);
+        assert_eq!(fs::read(&path).unwrap(), contents);
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
     }
 
     #[test]

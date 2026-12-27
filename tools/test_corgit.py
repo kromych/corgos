@@ -50,6 +50,12 @@ def fixture(work, arch, server):
         git("add", "file")
         git("commit", "-qm", line)
     git("tag", "sample")
+    git("checkout", "-qb", "large")
+    # Cross the 256 KiB IPC window and the first indirect ext2 blocks.
+    (repo / "file").write_bytes(bytes(range(256)) * 8192 + b"corgit")
+    git("commit", "-qam", "large binary")
+    git("tag", "payload-id", "HEAD:file")
+    git("checkout", "-q", "main")
     git("repack", "-ad")
     git("pack-refs", "--all")
     server.advertisement = b"001e# service=git-upload-pack\n0000" + git(
@@ -174,6 +180,17 @@ def exercise(proc, port, expected, head):
         assert conflict_tip in command(prefix + "rev-parse HEAD")
         assert expected_file in command("cat checkout/file")
     print("Corgit two-parent merge, linear rebase and conflict preservation passed")
+    blob = next(line.split(b"\t", 1)[0] for line in expected if line.endswith(b"refs/tags/payload-id"))
+    assert b"HEAD at " + head in command(prefix + "checkout -b big-check sample")
+    assert b"DONE" in command(prefix + "merge --ff-only large && echo DONE")
+    assert b"2097158" in command(prefix + "cat-file -s payload-id")
+    assert blob in command(prefix + "hash-object file")
+    for op in (f"merge --author {author} -m conflict main", f"rebase --author {author} main"):
+        lines = command(prefix + op + " || echo REFUSED")
+        assert b"REFUSED" in lines and any(b"conflict at file" in line for line in lines), lines
+        assert blob in command(prefix + "hash-object file")
+    assert b"current" in command(prefix + "checkout main && cat checkout/file")
+    print("Corgit 2 MiB binary update, exact blob ID and conflicting history checks passed")
 
 
 
