@@ -447,6 +447,8 @@ pub enum PosixOp {
 
     // Sockets
     Socket = 50,
+    /// Bind fd to an IPv4 address and port. Optional words[3..5] select an
+    /// exact interface for a fresh TCP socket and must be echoed in reply[1..3].
     Bind = 51,
     Listen = 52,
     Accept = 53,
@@ -522,6 +524,19 @@ pub enum PosixOp {
     ProcPublish = 122,
 }
 
+/// Pack an exact netd interface name. Zero preserves ordinary bind routing.
+pub fn nic_binding_key(name: &str) -> Option<[u64; 2]> {
+    if !(1..=16).contains(&name.len())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let mut bytes = [0; 16];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    let (lo, hi) = bytes.split_at(8);
+    Some([u64::from_le_bytes(lo.try_into().ok()?), u64::from_le_bytes(hi.try_into().ok()?)])
+}
+
 pub const TMUX_LISTEN: u64 = 1;
 pub const TMUX_ATTACH: u64 = 2;
 pub const TMUX_LIST: u64 = 3;
@@ -548,6 +563,17 @@ pub const fn same_tmux_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nic_binding_never_aliases_a_default_or_truncated_name() {
+        assert_eq!(nic_binding_key("eth0"), Some([u64::from_le_bytes(*b"eth0\0\0\0\0"), 0]));
+        assert!(nic_binding_key("rtl8168-eth0").is_some());
+        assert_ne!(nic_binding_key("rtl8168-eth0"), nic_binding_key("rtl8168-eth1"));
+        assert_ne!(nic_binding_key("usb0"), nic_binding_key("usb1"));
+        for name in ["", "eth0\0", "eth 0", "12345678901234567"] {
+            assert_eq!(nic_binding_key(name), None);
+        }
+    }
 
     #[test]
     fn private_files_require_exact_permissions_owner_links_and_length() {

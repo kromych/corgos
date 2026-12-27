@@ -1136,6 +1136,23 @@ pub fn bind(fd: i32, ip_be: u32, port: u16) -> i32 {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
 }
 
+/// Pin a fresh TCP socket to a named, active interface and its current
+/// source IPv4 address. Close the socket on error, including on old servers
+/// which performed an ordinary bind without confirming the interface.
+pub fn bind_interface(fd: i32, name: &str, ip_be: u32) -> Result<(), i32> {
+    let key = nic_binding_key(name).ok_or(-EINVAL)?;
+    let mut req = posix_msg(PosixOp::Bind);
+    req.words = [fd as u64, ip_be as u64, 0, key[0], key[1], 0];
+    let reply = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    if reply.words[0] != 0 {
+        return Err(reply.words[0] as i32);
+    }
+    if reply.words[1..3] != key {
+        return Err(-EOPNOTSUPP);
+    }
+    Ok(())
+}
+
 pub fn listen(fd: i32, backlog: i32) -> i32 {
     let mut req = posix_msg(PosixOp::Listen);
     req.words[0] = fd as u64;
