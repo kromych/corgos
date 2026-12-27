@@ -4,7 +4,7 @@
 use super::{
     index::{MAX_CHECKOUT_ENTRIES, MAX_CHECKOUT_NAMES, MAX_PATH},
     revision::WalkBudget,
-    text, tree, Error, Fs, Kind, Object, Oid, Repository, Result,
+    text, tree, Colors, Error, Fs, Kind, Object, Oid, Repository, Result,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -171,7 +171,12 @@ fn message(obj: &Object) -> &[u8] {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    pub(crate) fn history_view(&self, args: &[&str], output: &mut Output<'_>) -> Result<()> {
+    pub(crate) fn history_view(
+        &self,
+        args: &[&str],
+        colors: Colors,
+        output: &mut Output<'_>,
+    ) -> Result<()> {
         match args {
             ["merge-base", left, right] => {
                 let left = self.commit_id(self.resolve(left)?)?;
@@ -181,10 +186,10 @@ impl<F: Fs> Repository<'_, F> {
             ["ls-tree", rest @ ..] => self.ls_tree(rest, output),
             [cmd @ ("log" | "rev-list" | "show"), rest @ ..] => {
                 let opts = Options::parse(cmd, rest)?;
-                if *cmd == "show" {
-                    self.show(&opts, output)
-                } else {
-                    self.log(*cmd == "rev-list", &opts, output)
+                match *cmd {
+                    "show" => self.show(&opts, colors, output),
+                    "rev-list" => self.log(true, &opts, Colors::default(), output),
+                    _ => self.log(false, &opts, colors, output),
                 }
             }
             _ => Err(ARGS),
@@ -197,6 +202,7 @@ impl<F: Fs> Repository<'_, F> {
         object: &Object,
         parents: &[Oid],
         opts: &Options<'_>,
+        colors: Colors,
         output: &mut Output<'_>,
     ) -> Result<()> {
         let body = String::from_utf8_lossy(message(object));
@@ -211,11 +217,13 @@ impl<F: Fs> Repository<'_, F> {
                 subject.push_str(line.trim_end());
             }
             let sep = if subject.is_empty() { "" } else { " " };
-            return output(format!("{id}{sep}{}\n", printable(&subject)).as_bytes());
+            return output(
+                format!("{}{sep}{}\n", colors.yellow(id), printable(&subject)).as_bytes(),
+            );
         }
         let (author, when, zone) = stamp(header(object, b"author ")?)?;
         let date = pretty_date(when, zone)?;
-        output(format!("commit {id}\n").as_bytes())?;
+        output(format!("{}\n", colors.yellow(format_args!("commit {id}"))).as_bytes())?;
         if parents.len() > 1 {
             output(b"Merge:")?;
             for &parent in parents {
@@ -233,12 +241,12 @@ impl<F: Fs> Repository<'_, F> {
         Ok(())
     }
 
-    fn show(&self, opts: &Options<'_>, output: &mut Output<'_>) -> Result<()> {
+    fn show(&self, opts: &Options<'_>, colors: Colors, output: &mut Output<'_>) -> Result<()> {
         let mut budget = WalkBudget::new();
         let tip = self.resolve(opts.revision)?;
         let (id, obj) = budget.peel_with_tags(self, tip, None, |tag| {
             let name = printable(header(tag, b"tag ")?);
-            output(format!("tag {name}\n").as_bytes())?;
+            output(format!("{}\n", colors.yellow(format_args!("tag {name}"))).as_bytes())?;
             if !opts.oneline {
                 if let Ok(who) = header(tag, b"tagger ") {
                     let (name, when, zone) = stamp(who)?;
@@ -266,10 +274,10 @@ impl<F: Fs> Repository<'_, F> {
             }
             Kind::Commit => {
                 let parents = budget.parents(&obj)?;
-                self.print_commit(id, &obj, &parents, opts, output)?;
+                self.print_commit(id, &obj, &parents, opts, colors, output)?;
                 if !opts.no_patch && parents.len() <= 1 {
                     let mut separate = !opts.oneline;
-                    self.diff_commits(parents.first().copied(), id, &mut |data| {
+                    self.diff_commits(parents.first().copied(), id, colors, &mut |data| {
                         if separate {
                             output(b"\n")?;
                             separate = false;
@@ -321,7 +329,13 @@ impl<F: Fs> Repository<'_, F> {
         Ok(BTreeSet::from([omit]))
     }
 
-    fn log(&self, list: bool, opts: &Options<'_>, output: &mut Output<'_>) -> Result<()> {
+    fn log(
+        &self,
+        list: bool,
+        opts: &Options<'_>,
+        colors: Colors,
+        output: &mut Output<'_>,
+    ) -> Result<()> {
         let mut budget = WalkBudget::new();
         let resolve = |name: &str| {
             self.commit_id(self.resolve(if name.is_empty() { "HEAD" } else { name })?)
@@ -407,7 +421,7 @@ impl<F: Fs> Repository<'_, F> {
                         if count > 0 && !opts.oneline {
                             output(b"\n")?;
                         }
-                        self.print_commit(id, &obj, &parents, opts, output)?;
+                        self.print_commit(id, &obj, &parents, opts, colors, output)?;
                     }
                 }
                 count += 1;

@@ -308,12 +308,13 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         # and the developer's repository read-only throughout the test.
         client = "corgit -C repo "
         assert head in command(client + "rev-parse origin/main")
-        lines = command(client + "remote -v")
+        lines = command(client + "remote -v --no-color")
         for action in ("fetch", "push"):
             assert f"origin\t{url}/src.git ({action})".encode() in lines, lines
         lines = command(client + "branch -a")
-        assert b"* main" in lines and b"  remotes/origin/main" in lines, lines
-        assert b"  origin/main" in command(client + "branch -r")
+        assert b"* \x1b[32mmain\x1b[0m" in lines, lines
+        assert b"  \x1b[31mremotes/origin/main\x1b[0m" in lines, lines
+        assert b"  origin/main" in command(client + "branch -r | cat")
         start = time.monotonic()
         assert b"BRANCHED" in command(client + "switch -c self-test && echo BRANCHED", timeout=300)
         print(f"Branch switch in {time.monotonic() - start:.2f} seconds", flush=True)

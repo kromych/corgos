@@ -394,11 +394,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         args => (None, args),
     };
     let mut peer = remote::Peer::new(auth);
-    let result = corgos_git::execute(
+    let result = corgos_git::execute_with_color(
         &fs,
         args,
         &mut peer,
         auth.is_some(),
+        posix::isatty(1),
         &mut |buf| {
             let n = posix::read(0, buf);
             if n < 0 {

@@ -5,7 +5,7 @@ use super::{
 use alloc::format;
 
 pub const USAGE: &str = "\
-usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
+usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-color] COMMAND [ARGS]
        corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
        corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
@@ -54,6 +54,7 @@ pub(crate) fn local(
     fs: &impl Fs,
     args: &[&str],
     remote: Option<&str>,
+    colors: crate::Colors,
     output: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let (root, args) = match args {
@@ -65,10 +66,10 @@ pub(crate) fn local(
     };
     let open = || Repository::open(fs, root);
     match args {
-        ["reflog", rest @ ..] => open()?.reflog(rest, output),
+        ["reflog", rest @ ..] => open()?.reflog(rest, colors, output),
         ["config", key] => open()?.config_user(key, None, output),
         ["config", key, value] => open()?.config_user(key, Some(value), output),
-        ["remote", rest @ ..] => open()?.remotes(rest, output),
+        ["remote", rest @ ..] => open()?.remotes(rest, colors, output),
         ["--help" | "-h"] => output(USAGE.as_bytes()),
         ["init", rest @ ..] => {
             let (bare, path) = match rest {
@@ -94,7 +95,7 @@ pub(crate) fn local(
         }
         ["status" | "add" | "rm" | "mv" | "restore" | "diff" | "ls-files" | "write-tree"
         | "read-tree" | "commit-tree" | "update-index", ..] => {
-            open()?.stage_command(root, args, output)
+            open()?.stage_command(root, args, colors, output)
         }
         ["reset", rest @ ..] => {
             let (soft, rev) = match rest {
@@ -229,7 +230,7 @@ pub(crate) fn local(
             output(format!("{id}\n").as_bytes())
         }
         ["log" | "rev-list" | "show" | "ls-tree" | "merge-base", ..] => {
-            open()?.history_view(args, output)
+            open()?.history_view(args, colors, output)
         }
         ["rev-parse", opt, rev] if *opt == "--short" || opt.starts_with("--short=") => {
             let repo = open()?;
@@ -251,7 +252,7 @@ pub(crate) fn local(
             }
         }
         ["branch", flags @ ..] if flags.is_empty() || flags[0].starts_with('-') => {
-            open()?.list_branches(flags, output)
+            open()?.list_branches(flags, colors, output)
         }
         [cmd @ ("show-ref" | "tag")] => {
             let repo = open()?;

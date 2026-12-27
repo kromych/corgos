@@ -5,7 +5,7 @@ use super::{
     merge_lines::{self, Edit},
     staging::{change, File, Output, Paths},
     worktree::Snapshot,
-    Error, Fs, Oid, Repository, Result,
+    Colors, Error, Fs, Oid, Repository, Result,
 };
 use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 
@@ -21,6 +21,7 @@ enum Format {
 struct Diff<'a, 'p> {
     output: &'a mut Output<'p>,
     format: Format,
+    colors: Colors,
     files: usize,
     added: usize,
     removed: usize,
@@ -29,16 +30,21 @@ struct Diff<'a, 'p> {
 }
 
 impl<'a, 'p> Diff<'a, 'p> {
-    fn new(format: Format, output: &'a mut Output<'p>) -> Self {
+    fn new(format: Format, colors: Colors, output: &'a mut Output<'p>) -> Self {
         Self {
             output,
             format,
+            colors,
             files: 0,
             added: 0,
             removed: 0,
             budget: index::MAX_CHECKOUT_BYTES,
             cells: 16 * 1024 * 1024,
         }
+    }
+
+    fn header(&mut self, line: core::fmt::Arguments<'_>) -> Result<()> {
+        (self.output)(format!("{}\n", self.colors.bold(line)).as_bytes())
     }
 
     fn file(
@@ -53,18 +59,22 @@ impl<'a, 'p> Diff<'a, 'p> {
             return Ok(());
         }
         self.files += 1;
-        let out = &mut self.output;
         match self.format {
-            Format::Names => return out(format!("{name}\n").as_bytes()),
-            Format::Status => return out(format!("{}\t{name}\n", change(a, b)).as_bytes()),
+            Format::Names => return (self.output)(format!("{name}\n").as_bytes()),
+            Format::Status => {
+                return (self.output)(format!("{}\t{name}\n", change(a, b)).as_bytes())
+            }
             Format::Patch => {
-                out(format!("diff --git a/{name} b/{name}\n").as_bytes())?;
+                self.header(format_args!("diff --git a/{name} b/{name}"))?;
                 match (a, b) {
                     (Some((am, _)), Some((bm, _))) if am != bm => {
-                        out(format!("old mode {am:o}\nnew mode {bm:o}\n").as_bytes())?
+                        self.header(format_args!("old mode {am:o}"))?;
+                        self.header(format_args!("new mode {bm:o}"))?;
                     }
-                    (Some((am, _)), None) => out(format!("deleted file mode {am:o}\n").as_bytes())?,
-                    (None, Some((bm, _))) => out(format!("new file mode {bm:o}\n").as_bytes())?,
+                    (Some((am, _)), None) => {
+                        self.header(format_args!("deleted file mode {am:o}"))?
+                    }
+                    (None, Some((bm, _))) => self.header(format_args!("new file mode {bm:o}"))?,
                     _ => (),
                 }
                 if a.map(|v| v.1) == b.map(|v| v.1) {
@@ -76,12 +86,11 @@ impl<'a, 'p> Diff<'a, 'p> {
                     (Some((am, _)), Some((bm, _))) if am == bm => format!(" {am:o}"),
                     _ => String::new(),
                 };
-                out(format!(
-                    "index {}..{}{mode}\n",
+                self.header(format_args!(
+                    "index {}..{}{mode}",
                     repo.abbreviate_blob(old)?,
                     repo.abbreviate_blob(new)?
-                )
-                .as_bytes())?;
+                ))?;
             }
             Format::Stat => (),
         }
@@ -107,9 +116,11 @@ impl<'a, 'p> Diff<'a, 'p> {
         };
         if old.contains(&0) || new.contains(&0) {
             return if self.format == Format::Stat {
-                out(format!(" {name} | Bin {} -> {} bytes\n", old.len(), new.len()).as_bytes())
+                (self.output)(
+                    format!(" {name} | Bin {} -> {} bytes\n", old.len(), new.len()).as_bytes(),
+                )
             } else {
-                out(format!("Binary files {from} and {to} differ\n").as_bytes())
+                (self.output)(format!("Binary files {from} and {to} differ\n").as_bytes())
             };
         }
         let to_lines = |bytes: &[u8]| {
@@ -134,16 +145,19 @@ impl<'a, 'p> Diff<'a, 'p> {
             let minus = edits.iter().map(|e| e.end - e.start).sum::<usize>();
             self.added += plus;
             self.removed += minus;
-            out(format!(
-                " {name} | {} {}{}\n",
-                plus + minus,
-                "+".repeat(plus.min(40)),
-                "-".repeat(minus.min(40))
-            )
-            .as_bytes())?;
+            (self.output)(
+                format!(
+                    " {name} | {} {}{}\n",
+                    plus + minus,
+                    self.colors.when(plus != 0).green("+".repeat(plus.min(40))),
+                    self.colors.when(minus != 0).red("-".repeat(minus.min(40)))
+                )
+                .as_bytes(),
+            )?;
         } else if !edits.is_empty() {
-            out(format!("--- {from}\n+++ {to}\n").as_bytes())?;
-            hunks(&left, &edits, *out)?;
+            self.header(format_args!("--- {from}"))?;
+            self.header(format_args!("+++ {to}"))?;
+            hunks(&left, &edits, self.colors, self.output)?;
         }
         Ok(())
     }
@@ -209,13 +223,14 @@ impl<F: Fs> Repository<'_, F> {
         &self,
         old: Option<Oid>,
         new: Oid,
+        colors: Colors,
         output: &mut Output<'_>,
     ) -> Result<()> {
         let before = old
             .map(|id| self.files_at(id))
             .transpose()?
             .unwrap_or_default();
-        Diff::new(Format::Patch, output).compare(
+        Diff::new(Format::Patch, colors, output).compare(
             self,
             &before,
             &self.files_at(new)?,
@@ -229,6 +244,7 @@ impl<F: Fs> Repository<'_, F> {
         root: &str,
         state: &Snapshot,
         mut args: &[&str],
+        colors: Colors,
         output: &mut Output<'_>,
     ) -> Result<()> {
         let mut cached = false;
@@ -243,7 +259,7 @@ impl<F: Fs> Repository<'_, F> {
             }
             args = rest;
         }
-        let diff = Diff::new(format, output);
+        let diff = Diff::new(format, colors, output);
         let mut revisions = Vec::new();
         while let Some((arg, rest)) = args.split_first() {
             if *arg == "--" || revisions.len() == 2 || (cached && !revisions.is_empty()) {
@@ -288,18 +304,40 @@ fn range(pos: usize, n: usize) -> String {
     }
 }
 
-fn lines(prefix: u8, data: &[&[u8]], out: &mut Output<'_>) -> Result<()> {
+fn lines(prefix: u8, data: &[&[u8]], colors: Colors, out: &mut Output<'_>) -> Result<()> {
+    // A line may span the entire blob or contain non-UTF-8 bytes. Send its
+    // original slice directly and reset the terminal before the newline.
+    let marker = match (colors.enabled(), prefix) {
+        (true, b'-') => Some(b"\x1b[31m-"),
+        (true, b'+') => Some(b"\x1b[32m+"),
+        _ => None,
+    };
     for line in data {
-        out(&[prefix])?;
-        out(line)?;
-        if !line.ends_with(b"\n") {
+        let newline = line.ends_with(b"\n");
+        if let Some(marker) = marker {
+            out(marker)?;
+            let body = line.strip_suffix(b"\n").unwrap_or(line);
+            if !body.is_empty() {
+                out(body)?;
+            }
+            out(if newline { b"\x1b[0m\n" } else { b"\x1b[0m" })?;
+        } else {
+            out(&[prefix])?;
+            out(line)?;
+        }
+        if !newline {
             out(b"\n\\ No newline at end of file\n")?;
         }
     }
     Ok(())
 }
 
-fn hunks(old: &[&[u8]], mut edits: &[Edit<'_>], out: &mut Output<'_>) -> Result<()> {
+fn hunks(
+    old: &[&[u8]],
+    mut edits: &[Edit<'_>],
+    colors: Colors,
+    out: &mut Output<'_>,
+) -> Result<()> {
     let mut shift = 0isize;
     while let Some(first) = edits.first() {
         let start = first.start.saturating_sub(3);
@@ -317,15 +355,19 @@ fn hunks(old: &[&[u8]], mut edits: &[Edit<'_>], out: &mut Output<'_>) -> Result<
             start.wrapping_add_signed(shift),
             (stop - start).wrapping_add_signed(change),
         );
-        out(format!("@@ -{before} +{after} @@\n").as_bytes())?;
+        out(format!(
+            "{}\n",
+            colors.cyan(format_args!("@@ -{before} +{after} @@"))
+        )
+        .as_bytes())?;
         let mut pos = start;
         for e in &edits[..n] {
-            lines(b' ', &old[pos..e.start], out)?;
-            lines(b'-', &old[e.start..e.end], out)?;
-            lines(b'+', e.lines, out)?;
+            lines(b' ', &old[pos..e.start], colors, out)?;
+            lines(b'-', &old[e.start..e.end], colors, out)?;
+            lines(b'+', e.lines, colors, out)?;
             pos = e.end;
         }
-        lines(b' ', &old[pos..stop], out)?;
+        lines(b' ', &old[pos..stop], colors, out)?;
         edits = &edits[n..];
         shift += change;
     }

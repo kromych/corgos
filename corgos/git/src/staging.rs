@@ -224,14 +224,21 @@ impl<F: Fs> Repository<'_, F> {
         &self,
         root: &str,
         args: &[&str],
+        colors: crate::Colors,
         output: &mut Output<'_>,
     ) -> Result<()> {
         if let ["commit-tree", tree, rest @ ..] = args {
             let id = self.commit_tree(tree, rest)?;
             return output(format!("{id}\n").as_bytes());
         }
+        let colors = colors.when(
+            !args
+                .iter()
+                .take_while(|s| **s != "--")
+                .any(|s| matches!(*s, "--porcelain" | "--porcelain=v1" | "-z")),
+        );
         if matches!(args, ["status" | "ls-files", ..]) && self.resolving()? {
-            return self.conflict_status(args, output);
+            return self.conflict_status(args, colors, output);
         }
         let state = self.index_snapshot(root)?;
         match args {
@@ -280,8 +287,8 @@ impl<F: Fs> Repository<'_, F> {
             ["restore", rest @ ..] => self.restore(root, &state, rest),
             ["rm", rest @ ..] => self.remove(root, &state, rest),
             ["mv", from, to] | ["mv", "--", from, to] => self.move_file(root, &state, from, to),
-            ["status", rest @ ..] => self.status(root, &state, rest, output),
-            ["diff", rest @ ..] => self.diff_command(root, &state, rest, output),
+            ["status", rest @ ..] => self.status(root, &state, rest, colors, output),
+            ["diff", rest @ ..] => self.diff_command(root, &state, rest, colors, output),
             _ => Err(Error::Invalid("index command arguments")),
         }
     }
@@ -560,6 +567,7 @@ impl<F: Fs> Repository<'_, F> {
         root: &str,
         state: &Snapshot,
         mut args: &[&str],
+        colors: crate::Colors,
         output: &mut Output<'_>,
     ) -> Result<()> {
         let mut renames = true;
@@ -581,8 +589,12 @@ impl<F: Fs> Repository<'_, F> {
         let paths = Paths::parse(args)?;
         if !short {
             match &state.head {
-                Head::Branch(name) => output(format!("On branch {name}\n").as_bytes())?,
-                Head::Detached(id) => output(format!("HEAD detached at {id}\n").as_bytes())?,
+                Head::Branch(name) => {
+                    output(format!("On branch {}\n", colors.green(name)).as_bytes())?
+                }
+                Head::Detached(id) => {
+                    output(format!("HEAD detached at {}\n", colors.yellow(id)).as_bytes())?
+                }
             }
             if state.tip.is_none() {
                 output(b"No commits yet\n")?;
@@ -637,15 +649,20 @@ impl<F: Fs> Repository<'_, F> {
             if (x, y) != (' ', ' ') {
                 dirty = true;
                 let name = quoted(path, nul, true);
+                let y = colors.when(y != ' ').red(y);
                 if let Some(old) = moved.get(path) {
                     let old = quoted(old, nul, true);
                     if nul {
                         output(format!("R{y} {name}{end}{old}{end}").as_bytes())?;
                     } else {
-                        output(format!("R{y} {old} -> {name}{end}").as_bytes())?;
+                        output(
+                            format!("{}{y} {old} -> {name}{end}", colors.green("R")).as_bytes(),
+                        )?;
                     }
                 } else {
-                    output(format!("{x}{y} {name}{end}").as_bytes())?;
+                    output(
+                        format!("{}{y} {name}{end}", colors.when(x != ' ').green(x)).as_bytes(),
+                    )?;
                 }
             }
         }
@@ -670,7 +687,9 @@ impl<F: Fs> Repository<'_, F> {
                 }
                 if last != name {
                     dirty = true;
-                    output(format!("?? {}{end}", quoted(name, nul, true)).as_bytes())?;
+                    output(
+                        format!("{} {}{end}", colors.red("??"), quoted(name, nul, true)).as_bytes(),
+                    )?;
                     last = name;
                 }
             }

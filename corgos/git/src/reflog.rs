@@ -37,6 +37,7 @@ impl<F: Fs> Repository<'_, F> {
     pub(crate) fn reflog(
         &self,
         args: &[&str],
+        colors: crate::Colors,
         output: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut args = args.strip_prefix(&["show"]).unwrap_or(args);
@@ -54,7 +55,13 @@ impl<F: Fs> Repository<'_, F> {
         for (n, line) in text(&raw)?.lines().rev().take(max).enumerate() {
             let (id, msg) = parse(line)?;
             let msg: String = msg.chars().filter(|c| !c.is_control()).collect();
-            output(format!("{} {name}@{{{n}}}: {msg}\n", &format!("{id}")[..7]).as_bytes())?;
+            output(
+                format!(
+                    "{} {name}@{{{n}}}: {msg}\n",
+                    colors.yellow(&format!("{id}")[..7])
+                )
+                .as_bytes(),
+            )?;
         }
         Ok(())
     }

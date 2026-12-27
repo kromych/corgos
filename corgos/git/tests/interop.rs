@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "interop/color.rs"]
+mod color;
 #[path = "interop/conflict.rs"]
 mod conflict;
 #[path = "interop/history_view.rs"]

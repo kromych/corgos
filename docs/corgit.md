@@ -2,6 +2,8 @@
 
 Corgit uses the same Git object and reference code on CorgOS and the build host. It works in a repository root or a directory selected with `-C`. It does not run Git or shell commands on behalf of a repository.
 
+On a terminal, Corgit highlights branches, remote names, commit IDs, status codes and patches. Staged changes and added lines are green. Unstaged changes, untracked files and removed lines are red. Pipes and files get plain text by default. Use `corgit show --color=always | less -R` with a host pager that supports ANSI colors, or `corgit --no-color show` to disable color. The host also honors `NO_COLOR` and `TERM=dumb`. Raw blobs, porcelain status and NUL-delimited records keep their original bytes.
+
 ## Try it on CorgOS
 
 Run these commands in your home directory as an ordinary user. Choose a new directory for the example.

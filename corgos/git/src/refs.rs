@@ -126,6 +126,7 @@ impl<F: Fs> Repository<'_, F> {
     pub(crate) fn list_branches(
         &self,
         flags: &[&str],
+        colors: crate::Colors,
         output: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let prefixes: &[&str] = match flags {
@@ -158,15 +159,17 @@ impl<F: Fs> Repository<'_, F> {
             if let Some(short) = name.strip_prefix(HEADS) {
                 let current = matches!(&head, Head::Branch(cur) if cur == short);
                 let mark = if current { '*' } else { ' ' };
-                output(format!("{mark} {short}\n").as_bytes())?;
+                output(format!("{mark} {}\n", colors.when(current).green(short)).as_bytes())?;
             } else if let Some(short) = name.strip_prefix(REMOTES) {
+                let name = format_args!("{prefix}{short}");
+                let label = colors.red(name);
                 if let Some(target) = target {
                     // Omit dangling aliases without following paths from ref contents.
                     if matches!(branches.get(&format!("{REMOTES}{target}")), Some(None)) {
-                        output(format!("  {prefix}{short} -> {target}\n").as_bytes())?;
+                        output(format!("  {label} -> {target}\n").as_bytes())?;
                     }
                 } else {
-                    output(format!("  {prefix}{short}\n").as_bytes())?;
+                    output(format!("  {label}\n").as_bytes())?;
                 }
             }
         }

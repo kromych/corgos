@@ -16,7 +16,12 @@ fn code(stages: &Stages) -> &'static str {
 }
 
 impl Pending {
-    fn status(&self, mut args: &[&str], output: &mut Output<'_>) -> Result<()> {
+    fn status(
+        &self,
+        mut args: &[&str],
+        colors: crate::Colors,
+        output: &mut Output<'_>,
+    ) -> Result<()> {
         let (mut terse, mut nul) = (false, false);
         while let Some((flag, rest)) = args.split_first() {
             match *flag {
@@ -56,7 +61,14 @@ impl Pending {
         }
         for (path, stages) in &self.conflicts {
             if paths.contains(path) {
-                output(format!("{} {}{end}", code(stages), quoted(path, nul, true)).as_bytes())?;
+                output(
+                    format!(
+                        "{} {}{end}",
+                        colors.red(code(stages)),
+                        quoted(path, nul, true)
+                    )
+                    .as_bytes(),
+                )?;
             }
         }
         if !terse {
@@ -123,10 +135,15 @@ impl Pending {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    pub(crate) fn conflict_status(&self, args: &[&str], output: &mut Output<'_>) -> Result<()> {
+    pub(crate) fn conflict_status(
+        &self,
+        args: &[&str],
+        colors: crate::Colors,
+        output: &mut Output<'_>,
+    ) -> Result<()> {
         let (pending, _) = self.load_resolution()?;
         match args {
-            ["status", rest @ ..] => pending.status(rest, output),
+            ["status", rest @ ..] => pending.status(rest, colors, output),
             ["ls-files", rest @ ..] => pending.list(rest, output),
             _ => Err(Error::Invalid("resolution status arguments")),
         }

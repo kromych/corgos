@@ -7,7 +7,7 @@ use corgos_abi::posix::SIGPIPE;
 use corgos_git::Error;
 use host::{err, Host};
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     process::ExitCode,
 };
 
@@ -26,6 +26,9 @@ fn main() -> ExitCode {
     };
     let buffered =
         args.ends_with(&["--batch", "--buffer"]) || args.ends_with(&["--batch-check", "--buffer"]);
+    let auto_color = io::stdout().is_terminal()
+        && std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+        && std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
     let mut stdout =
         io::BufWriter::with_capacity(if buffered { 64 * 1024 } else { 0 }, io::stdout().lock());
     let (auth, argv) = match args.as_slice() {
@@ -34,11 +37,12 @@ fn main() -> ExitCode {
     };
     let mut peer = host_transport::Peer::new(auth);
     let mut emit = |data: &[u8]| stdout.write_all(data).map_err(stdout_error);
-    match corgos_git::execute(
+    match corgos_git::execute_with_color(
         &Host,
         argv,
         &mut peer,
         auth.is_some(),
+        auto_color,
         &mut |buf| io::stdin().lock().read(buf).map_err(err),
         &mut emit,
     )

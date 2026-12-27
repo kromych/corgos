@@ -159,6 +159,7 @@ impl<F: Fs> Repository<'_, F> {
     pub(crate) fn remotes(
         &self,
         args: &[&str],
+        colors: crate::Colors,
         out: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         match args {
@@ -200,6 +201,7 @@ impl<F: Fs> Repository<'_, F> {
                     }
                 }
                 for (name, remote) in remotes {
+                    let name = colors.cyan(name);
                     if args.is_empty() {
                         out(format!("{name}\n").as_bytes())?;
                         continue;

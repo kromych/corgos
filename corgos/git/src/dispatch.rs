@@ -1,11 +1,12 @@
 //! Expand configured remotes before choosing the local, HTTPS or SSH transport.
-use super::{cli, network, Error, Fs, Head, Repository, Result};
+use super::{cli, network, Colors, Error, Fs, Head, Repository, Result};
 use alloc::{format, vec, vec::Vec};
 
 type Output<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 
 pub fn run(fs: &impl Fs, args: &[&str], output: &mut Output<'_>) -> Result<()> {
-    dispatch(fs, args, output, |_, _, _| None)
+    let (colors, args) = Colors::parse(args, false)?;
+    dispatch(fs, &args, colors, output, |_, _, _| None)
 }
 
 pub fn execute(
@@ -16,6 +17,21 @@ pub fn execute(
     input: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
     output: &mut Output<'_>,
 ) -> Result<()> {
+    execute_with_color(fs, args, peer, auth, false, input, output)
+}
+
+/// The adapter supplies the terminal capability for automatic color.
+pub fn execute_with_color(
+    fs: &impl Fs,
+    args: &[&str],
+    peer: &mut impl network::Transport,
+    auth: bool,
+    auto_color: bool,
+    input: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    output: &mut Output<'_>,
+) -> Result<()> {
+    let (colors, argv) = Colors::parse(args, auto_color)?;
+    let args = argv.as_ref();
     let (root, cmd) = match args {
         ["-C", dir, rest @ ..] => (*dir, rest),
         _ => (".", args),
@@ -35,7 +51,7 @@ pub fn execute(
             output,
         );
     }
-    dispatch(fs, args, output, |argv, remote, out| {
+    dispatch(fs, args, colors, output, |argv, remote, out| {
         let result = network::run_tracking(fs, argv, peer, out, remote);
         if auth && result.is_none() {
             return Some(Err(Error::Invalid("--auth-file requires an HTTPS remote")));
@@ -47,6 +63,7 @@ pub fn execute(
 fn dispatch(
     fs: &impl Fs,
     argv: &[&str],
+    colors: Colors,
     out: &mut Output<'_>,
     mut network: impl FnMut(&[&str], Option<&str>, &mut Output<'_>) -> Option<Result<()>>,
 ) -> Result<()> {
@@ -55,7 +72,7 @@ fn dispatch(
         _ => (".", argv),
     };
     let mut call = |args: &[&str], remote| {
-        network(args, remote, out).unwrap_or_else(|| cli::local(fs, args, remote, out))
+        network(args, remote, out).unwrap_or_else(|| cli::local(fs, args, remote, colors, out))
     };
     let (command, mut rest) = match args {
         [cmd @ ("push" | "pull" | "fetch"), rest @ ..] => (*cmd, rest),

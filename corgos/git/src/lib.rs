@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod advertise;
 mod batch;
 mod cli;
+mod color;
 mod commit;
 mod config;
 mod conflict;
@@ -39,7 +40,8 @@ use core::fmt;
 
 pub use batch::BatchReader;
 pub use cli::USAGE;
-pub use dispatch::{execute, run};
+use color::Colors;
+pub use dispatch::{execute, execute_with_color, run};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
 pub use push::PushPolicy;
 pub use refs::Head;
