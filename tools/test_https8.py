@@ -181,7 +181,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--skip-build", action="store_true", help="Test existing release binaries")
     args = parser.parse_args()
+    # assemble_images packages existing binaries. Build before starting the
+    # TLS peer so an old guest cannot silently test a previous revision.
+    if not args.skip_build:
+        subprocess.run(
+            [sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
+            cwd=ROOT, check=True,
+        )
     with tempfile.TemporaryDirectory(prefix="corgos-https8-") as tmp, Peer(("127.0.0.1", 0), Handler) as server:
         work = Path(tmp)
         context = certificates(work)
