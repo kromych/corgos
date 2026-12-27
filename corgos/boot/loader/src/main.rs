@@ -7,7 +7,7 @@
 //! `MAX_BOOT_MEM_REGIONS` memory map entries.
 
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod cpu_check;
@@ -1035,6 +1035,9 @@ fn main() -> Status {
     };
     let live_slot = files.is_some();
     boot_logger::setup_logger(&config);
+    if let Some(reason) = files.as_ref().and_then(|payload| payload.fallback) {
+        log::warn!(target: boot_logger::PUBLIC, "{reason}");
+    }
 
     // The RAM USB picker never consumes a pending collector or changes BootNext.
     if !live_slot {

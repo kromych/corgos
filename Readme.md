@@ -582,7 +582,7 @@ max_cpus = 8
 max_mem_mib = 4096
 ```
 
-The first framebuffer console keeps up to 8 KiB of complete public UEFI loader messages above the kernel banner. They scroll with the rest of the console. Root can read them again at the start of `dmesg` while they remain in the log buffer. The serial console prints each loader message once.
+The first framebuffer console keeps up to 8 KiB of complete public UEFI loader messages above the kernel banner. They scroll with the rest of the console. Root can read them at the start of `dmesg` while they remain in the log buffer, including the reason a Live USB fell back to slot A. The loader's `log_level` applies even with `log_device = null`. The serial console prints each loader message once.
 
 By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision.
 

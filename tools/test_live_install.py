@@ -444,6 +444,9 @@ def main() -> int:
         ]
         neg_rc = "\n".join(inspect_payload) + "\n" + (
             "cat /proc/mounts\n"
+            "echo RECOVERY_LOG_BEGIN\n"
+            "dmesg | grep 'Trial read'\n"
+            "echo RECOVERY_LOG_END\n"
             "install --list\n"
             "install --disk /dev/sda --yes\n"
             "install --disk /dev/nvme0n1 --yes\n"
@@ -783,12 +786,17 @@ def main() -> int:
             if primary.read_bytes() != decoy:
                 raise SystemExit(f"[e2e-install] FAIL: {label} modified the VirtIO disk")
             expected, unexpected = ("RAM_TRIAL_B_DONE", "NEG_DONE") if expect_b else ("NEG_DONE", "RAM_TRIAL_B_DONE")
-            failed_trial = "Trial read or checksum failed. Booting A." in log
+            warning = "Trial read or checksum failed. Booting A."
+            # The loader prints the warning once on serial. Only an explicit
+            # dmesg read should repeat it, including on the fallback RAM root.
+            recovered = press_b and not expect_b
+            replay = log.partition("RECOVERY_LOG_BEGIN")[2].partition("RECOVERY_LOG_END")[0]
             automatic = expect_b and not press_b
             if (
                 "/dev/ram0 / ext2" not in log
                 or expected not in log or unexpected in log
-                or failed_trial != (press_b and not expect_b)
+                or log.count(warning) != (2 if recovered else 0)
+                or replay.count(warning) != int(recovered)
                 or (expect_b and "efivar get: CorgosLiveTrial (CORGOS) failed: EFI_NOT_FOUND" not in log)
                 or (automatic and "Press B to try" in log)
                 or (not automatic and "Default A in 5 seconds" not in log)

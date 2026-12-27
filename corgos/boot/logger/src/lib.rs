@@ -425,10 +425,10 @@ impl log::Log for BootLogger {
     }
 
     fn log(&self, record: &log::Record) {
-        if self.output.is_some() {
-            if let Some(mut log) = TRANSCRIPT.try_lock() {
-                log.record(record);
-            }
+        // A disabled or not-yet-active transport still has an in-memory
+        // destination. The configured level has already filtered this record.
+        if let Some(mut log) = TRANSCRIPT.try_lock() {
+            log.record(record);
         }
         match &self.output {
             None => {}
@@ -551,6 +551,21 @@ pub fn reinit_serial_after_ebs(config: &BootLoaderConfig) {
 mod tests {
     use super::*;
     use log::{Level, Record};
+
+    #[test]
+    fn loader_log_without_output_still_respects_level_and_public_target() {
+        setup_logger(&BootLoaderConfig {
+            log_device: LogDevice::Null,
+            log_level: LevelFilter::Warn,
+            ..BootLoaderConfig::default()
+        });
+        log::info!(target: PUBLIC, "below threshold");
+        log::error!("private");
+        log::warn!(target: PUBLIC, "public warning");
+        let expected = b"[WARN   ][boot_logger::tests] public warning\n";
+        let log = copy_transcript(|bytes| assert_eq!(bytes, expected));
+        assert_eq!(log.byte_len(), expected.len());
+    }
 
     #[test]
     fn loader_log_retains_public_lines_in_order_without_controls_or_source_paths() {
