@@ -9,6 +9,7 @@
 //! 6. Watched call cancellation vs dependency exit and reply
 //! 7. Watchdog heartbeat vs clean reboot and fatal crash recording
 //! 8. Timed call withdrawal vs server acceptance, reply and token reuse
+//! 9. Wi-Fi disconnect acknowledgment vs in-flight TX and driver reconnect
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -461,5 +462,52 @@ fn formal_loom_crash_store_shutdown_vs_heartbeat() {
         heartbeat.join().unwrap();
         assert_ne!(clean, fatal.join().unwrap());
         assert_eq!(store.magic.get(), if clean { 0 } else { 2 });
+    });
+}
+
+/// A driver may stop while netd still has one TX write in flight. Model the
+/// final publication in each direction and one nonblocking reconnect attempt.
+/// Mirrors NicShmRing::{begin,acknowledge,finish}_disconnect and netd's
+/// single-threaded ordering between its last send and the link-down handler.
+#[test]
+fn nic_reconnect_never_reuses_frames_from_the_previous_link() {
+    struct Link {
+        up: AtomicBool,
+        pending: AtomicBool,
+        rx_head: AtomicUsize,
+        rx_tail: AtomicUsize,
+        tx_head: AtomicUsize,
+        tx_tail: AtomicUsize,
+    }
+    loom::model(|| {
+        let link = Arc::new(Link {
+            up: AtomicBool::new(true),
+            pending: AtomicBool::new(false),
+            rx_head: AtomicUsize::new(usize::MAX),
+            rx_tail: AtomicUsize::new(usize::MAX),
+            tx_head: AtomicUsize::new(42),
+            tx_tail: AtomicUsize::new(42),
+        });
+        let net = link.clone();
+        let server = thread::spawn(move || {
+            // Already admitted by the previous link-up snapshot.
+            net.tx_head.store(43, Ordering::Release);
+            if !net.up.load(Ordering::Acquire) && net.pending.load(Ordering::Acquire) {
+                let last = net.rx_head.load(Ordering::Acquire);
+                net.rx_tail.store(last, Ordering::Release);
+                net.pending.store(false, Ordering::Release);
+            }
+        });
+        link.rx_head.store(0, Ordering::Release); // final RX wraps the index
+        link.up.store(false, Ordering::Release);
+        link.pending.store(true, Ordering::Release);
+        if !link.pending.load(Ordering::Acquire) && !link.up.load(Ordering::Acquire) {
+            let last = link.tx_head.load(Ordering::Acquire);
+            link.tx_tail.store(last, Ordering::Release);
+            // Check before join so it cannot hide a missing synchronization.
+            assert_eq!(link.rx_tail.load(Ordering::Relaxed), 0);
+            assert_eq!(link.tx_tail.load(Ordering::Relaxed), 43);
+        }
+        server.join().unwrap();
     });
 }

@@ -128,6 +128,10 @@ Check `sudo dmesg | grep 8265`, `ip addr` and `ip route`. The probe shuts down a
 
 With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The initial 8265 transport uses 20 MHz legacy rates and software CCMP. Its fixed data rate of 6 Mbit/s limits these measurements.
 
+On `c0e8697` the ThinkPad started `usb0` and SSH with no profile present. After provisioning the RAM root, INIT and runtime completed. A firmware regulatory update (notification `0xc9`) interrupted the passive sweep. Both station TX queues were empty and the driver confirmed PCI DMA was off. No Wi-Fi lease was obtained.
+
+Five consecutive wired-only HTTPS runs used eight simultaneous downloads and eight uploads, each 8 MiB. Median payload rates were **588.1 Mbit/s RX** and **531.1 Mbit/s TX**. Each run transferred 64 MiB each way. All 80 requests completed, and the frame and DMA page counts stayed constant between runs. The rates include the TLS handshake and the path through the LAN peer.
+
 ## Regression tests
 
 `python3 tools/test_live_install.py` boots both RAM slots under OVMF. The test sets the one-shot request in a separate Live ISO boot, starts B unattended, checks that the variable is gone and starts A unattended with the same firmware store. It also tries B from the keyboard, checks the next default boot and corrupts B's compressed archive to exercise recovery to A. Each run must mount the RAM root and leave a separate disk byte-for-byte unchanged.
