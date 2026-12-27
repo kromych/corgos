@@ -118,7 +118,15 @@ On `eaea077`, firmware `36.c8e8e144` completed 11 upload chunks and reached `INI
 
 On `49a21ad`, the driver used the verified hardware address when the optional override was unavailable. NVM version `0x101b` reported antenna mask `0x33` and 46 channels. Calibration produced 17 blocks in 62 ms. Runtime firmware started, enabled paging, replayed all 17 blocks and configured the PHY. The passive sweep heard **12 beacons on three channels**. The same access point can send several beacons. INIT stopped after 136 ms and runtime after 484 ms. Both stops confirmed PCI DMA disabled. The system returned to 1694 DMA pages. All ten daemons stayed ready with zero restarts. The filesystem check was clean and the internal NVMe drive remained read-only.
 
-Keep the RTL8153 connected. The 8265 probe shuts the device down after listening. A working `wlan0` still requires a persistent receive and transmit path, association, key installation and link notifications to `netd`.
+### Station trial
+
+Keep the RTL8153 connected for recovery. Replace `--iwl8265-probe` with `--iwl8265-station` in the build command above to select the experimental station in RAM slot B. A remains unchanged. The two modes are mutually exclusive. A normal boot leaves the adapter unbound.
+
+After boot, use `sudo nano /etc/wifi.conf` on the RAM root. Give the `[iwl8265]` section an `ssid` and a `psk` as described in `man 5 wifi.conf`. Keep the file root-owned with mode `0600`. Never include it in the USB image. The driver waits for a valid WPA2-Personal profile before starting DMA and checks again every three seconds. It reads the profile again on reconnect.
+
+Check `sudo dmesg | grep 8265`, `ip addr` and `ip route`. The probe shuts down after listening. Station mode publishes the link to `netd` after WPA2 authorization. Confirm a DHCP lease on `wlan0` separately from `usb0`. A failed DMA stop pins the buffers until reboot.
+
+With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The initial 8265 transport uses 20 MHz legacy rates and software CCMP. Its fixed data rate of 6 Mbit/s limits these measurements.
 
 ## Regression tests
 
