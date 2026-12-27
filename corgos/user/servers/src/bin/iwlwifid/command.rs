@@ -1,11 +1,15 @@
-//! API 36 command-only scheduler and receive path. Intel iwlwifi v6.12:
+//! API 36 command scheduler and receive path. Intel iwlwifi v6.12:
 //! cfg/8000.c, pcie/tx.c, iwl-{fh,prph,scd}.h, fw/api/{cmdhdr,txq}.h.
-//! No data frames, wrapping descriptor index, or asynchronous commands.
+//! Commands stay synchronous. Only station mode recycles completed descriptors.
 
 use super::{closed_index, dma_range, fw, packets, Bus, Result8265, MS, RX_PUBLISHED};
 use alloc::vec::Vec;
+#[path = "live.rs"]
+pub(crate) mod live;
 #[path = "scan.rs"]
 mod scan;
+#[path = "station.rs"]
+pub(crate) mod station;
 
 pub(crate) const COMMANDS: usize = 64;
 pub(crate) const TFD_BYTES: usize = 128;
@@ -128,6 +132,9 @@ pub(crate) fn descriptor(pa: u64, bytes: usize) -> Result8265<[u8; TFD_BYTES]> {
 
 pub(crate) trait Ring: Bus {
     fn closed(&self) -> u16;
+    fn clear_rx(&self, index: usize);
+    fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64>;
+    fn submit(&self, packet: live::TxPacket<'_>) -> Result8265<()>;
     fn page(&self, index: usize) -> &[u8];
     fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()>;
 }
@@ -142,6 +149,7 @@ pub(crate) struct Session {
     pub(crate) last_rx: Option<(u8, u8, usize)>,
     pub(crate) calibration: Calibration,
     collecting: bool,
+    live: Option<live::Live>,
     scan: Option<scan::Progress>,
     until: u64,
 }
@@ -158,21 +166,21 @@ impl Session {
         op: u8,
         data: &[u8],
     ) -> Result8265<Vec<u8>> {
-        if self.issued >= COMMANDS || data.len() > COMMAND_LIMIT {
+        if (self.live.is_none() && self.issued >= COMMANDS) || data.len() > COMMAND_LIMIT {
             return Err("command limit exceeded");
         }
         if self.issued == 0 {
             self.until = bus.now().saturating_add(6000 * MS);
         }
-        if bus.now() >= self.until || self.consumed >= RX_PUBLISHED {
+        if bus.now() >= self.until || (self.live.is_none() && self.consumed >= RX_PUBLISHED) {
             return Err("command budget exhausted");
         }
         bus.interrupts()?;
         self.last_op = op;
-        let seq = self.issued as u16;
+        let seq = (self.issued & 255) as u16;
         let length = (data.len() as u16).to_le_bytes();
         let header = [op, group, seq as u8, 0, length[0], length[1], 0, 0];
-        bus.publish(self.issued, header, data)?;
+        bus.publish(seq as usize, header, data)?;
         self.issued += 1;
         self.wait(bus, Some((group, op, seq)), 1000)
     }
@@ -184,43 +192,9 @@ impl Session {
         limit_ms: u64,
     ) -> Result8265<Vec<u8>> {
         let end = bus.now().saturating_add(limit_ms * MS).min(self.until);
-        let mut response = None;
         while bus.now() < end {
             bus.interrupts()?;
-            let closed = closed_index(bus.closed(), self.consumed)?;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            while self.consumed < closed {
-                let page = bus.page(self.consumed);
-                self.consumed += 1;
-                packets(page, |op, group, seq, payload| {
-                    self.last_rx = Some((group, op, payload.len()));
-                    if group == 0 && self.collecting && seq & UNSOLICITED != 0 {
-                        if op == fw::MVM_CALIB_RES_NOTIF_PHY_DB {
-                            return self.calibration.collect(payload);
-                        }
-                        if op == fw::MVM_INIT_COMPLETE_NOTIF {
-                            self.calibration.done = true;
-                            return Ok(());
-                        }
-                    }
-                    if seq & UNSOLICITED != 0 {
-                        if group == 0 {
-                            if let Some(scan) = &mut self.scan {
-                                scan.observe(op, payload)?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    // Legacy opcodes use a wide request, and may respond
-                    // with the legacy group. Data-path replies must match.
-                    if expected != Some((group.max(WIDE), op, seq)) || response.is_some() {
-                        return Err("unexpected command response");
-                    }
-                    response = Some(payload.to_vec());
-                    Ok(())
-                })?;
-            }
-            if let Some(bytes) = response {
+            if let Some(bytes) = self.receive(bus, expected)? {
                 return Ok(bytes);
             }
             if expected.is_none()
@@ -228,7 +202,7 @@ impl Session {
             {
                 return Ok(Vec::new());
             }
-            if self.consumed == RX_PUBLISHED {
+            if self.live.is_none() && self.consumed == RX_PUBLISHED {
                 return Err("command RX exhausted");
             }
             bus.sleep(MS);
@@ -240,6 +214,67 @@ impl Session {
         } else {
             "calibration timeout"
         })
+    }
+
+    fn receive(
+        &mut self,
+        bus: &impl Ring,
+        expected: Option<(u8, u8, u16)>,
+    ) -> Result8265<Option<Vec<u8>>> {
+        let mut response = None;
+        let ready = if self.live.is_some() {
+            self.ready(bus)?
+        } else {
+            closed_index(bus.closed(), self.consumed)? - self.consumed
+        };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        for _ in 0..ready {
+            let index = self.consumed & 255;
+            let page = bus.page(index);
+            self.consumed += 1;
+            packets(page, |op, group, seq, payload| {
+                self.last_rx = Some((group, op, payload.len()));
+                if group == 0 && (seq & UNSOLICITED != 0 || op == fw::MVM_TX_CMD) {
+                    if let Some(live) = &mut self.live {
+                        live.observe(op, seq, payload, bus.now())?;
+                        if op == fw::MVM_TX_CMD {
+                            return Ok(());
+                        }
+                    }
+                }
+                if group == 0 && self.collecting && seq & UNSOLICITED != 0 {
+                    if op == fw::MVM_CALIB_RES_NOTIF_PHY_DB {
+                        return self.calibration.collect(payload);
+                    }
+                    if op == fw::MVM_INIT_COMPLETE_NOTIF {
+                        self.calibration.done = true;
+                        return Ok(());
+                    }
+                }
+                if seq & UNSOLICITED != 0 {
+                    if group == 0 {
+                        if let Some(scan) = &mut self.scan {
+                            scan.observe(op, payload)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                // Legacy opcodes use a wide request, and may respond
+                // with the legacy group. Data-path replies must match.
+                if expected != Some((group.max(WIDE), op, seq)) || response.is_some() {
+                    return Err("unexpected command response");
+                }
+                response = Some(payload.to_vec());
+                Ok(())
+            })?;
+            if self.live.is_some() {
+                bus.clear_rx(index);
+                if self.consumed & 7 == 0 {
+                    self.repost(bus);
+                }
+            }
+        }
+        Ok(response)
     }
 
     pub(crate) fn calibrate(&mut self, bus: &impl Ring, phy_cmd: &[u8]) -> Result8265<()> {
@@ -329,6 +364,7 @@ pub(crate) struct Radio {
     pub(crate) mac_override: bool,
     address: [u8; 6],
     scan_channels: Vec<u8>,
+    station_channels: Vec<u8>,
 }
 
 // Only protocol metadata is printable, never the NVM body.
@@ -419,9 +455,14 @@ impl Session {
                 bands & band != 0 && flag[0] & 1 != 0
             })
             .count();
-        let scan_channels = if bands & 1 != 0 && reg.len() == 2048 {
-            let tail = self.chunk(bus, 3, 2048)?;
-            scan::candidates(version, &reg, &tail)
+        let lar = reg.len() == 2048 && scan::lar_enabled(version, &self.chunk(bus, 3, 2048)?);
+        let scan_channels = if lar {
+            scan::candidates(&reg, bands, false)
+        } else {
+            Vec::new()
+        };
+        let station_channels = if lar {
+            scan::candidates(&reg, bands, true)
         } else {
             Vec::new()
         };
@@ -444,6 +485,7 @@ impl Session {
             channels,
             mac_override: override_mac.is_some(),
             scan_channels,
+            station_channels,
             address,
         })
     }

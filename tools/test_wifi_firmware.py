@@ -10,6 +10,17 @@ import wifi_firmware as wifi
 
 
 class FirmwareTest(unittest.TestCase):
+    def test_station_is_explicit_and_never_implied_by_the_probe(self):
+        self.assertEqual(media.trial_wifi_ini(False, False), b"")
+        self.assertEqual(media.trial_wifi_ini(True, False), b"iwl8265_probe = true\n")
+        self.assertEqual(media.trial_wifi_ini(False, True), b"iwl8265_station = true\n")
+        for kwargs in ({}, {"recovery_slot": Path("."), "include_wifi": False},
+                       {"recovery_slot": Path("."), "iwl8265_probe": True}):
+            with self.assertRaises(ValueError):
+                media.build_media("x86_64", Path("."), iwl8265_station=True, **kwargs)
+        with self.assertRaisesRegex(ValueError, "x86-64"):
+            media.build_media("aarch64", Path("."), iwl8265_station=True, recovery_slot=Path("."))
+
     def test_probe_requires_8265_and_recovery(self):
         for kwargs in ({}, {"recovery_slot": Path("."), "include_wifi": False}):
             with self.assertRaisesRegex(ValueError, "--recovery-slot"):

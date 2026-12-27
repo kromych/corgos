@@ -17,23 +17,41 @@ fn allowed(flags: &[u8]) -> bool {
     u16::from_le_bytes([flags[0], flags[1]]) & 0x0131 == 0x0101
 }
 
-pub(super) fn candidates(version: u32, reg: &[u8], tail: &[u8]) -> Vec<u8> {
-    // Location-aware regulatory policy must be supported and enabled.
+pub(super) fn lar_enabled(version: u32, tail: &[u8]) -> bool {
     let lar = 2 * if version < 0xe39 { 0x4c7 } else { 0x507 };
-    if reg.len() != 2048
-        || tail
-            .get(lar - 2048..lar - 2048 + 2)
-            .is_none_or(|b| b[0] & 7 == 0)
-    {
-        return Vec::new();
+    tail.get(lar - 2048..lar - 2048 + 2)
+        .is_some_and(|b| b[0] & 7 != 0)
+}
+
+// Index in the 8000 extended regulatory table. For station use restrict
+// both NVM and the current profile to ordinary active, non-DFS channels.
+fn channel_index(ch: u8) -> Option<usize> {
+    match ch {
+        1..=11 => Some(usize::from(ch - 1)),
+        36 | 40 | 44 | 48 => Some(14 + usize::from(ch - 36) / 4),
+        149 | 153 | 157 | 161 | 165 => Some(42 + usize::from(ch - 149) / 4),
+        _ => None,
     }
-    [1u8, 6, 11]
+}
+pub(super) fn candidates(reg: &[u8], bands: u8, station: bool) -> Vec<u8> {
+    let candidates = [
+        1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 36, 40, 44, 48, 149, 153, 157, 161, 165,
+    ];
+    candidates
         .into_iter()
-        .filter(|c| allowed(&reg[2 * usize::from(*c - 1)..]))
+        .take(if station { 20 } else { 3 })
+        .filter(|&ch| {
+            let band = if ch <= 14 { 1 } else { 2 };
+            bands & band != 0
+                && channel_index(ch).is_some_and(|i| {
+                    reg.get(2 * i..2 * i + 2)
+                        .is_some_and(|flags| allowed(flags) && (!station || flags[0] & 8 != 0))
+                })
+        })
         .collect()
 }
 
-fn eligible(data: &[u8], nvm: &[u8]) -> Result8265<Vec<u8>> {
+fn eligible(data: &[u8], nvm: &[u8], station: bool) -> Result8265<Vec<u8>> {
     // GET_CURRENT response v3: accept only NEW or SAME channel profiles.
     let (header, map) = data.split_first_chunk::<16>().ok_or("short MCC response")?;
     let count = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
@@ -46,7 +64,12 @@ fn eligible(data: &[u8], nvm: &[u8]) -> Result8265<Vec<u8>> {
     Ok(nvm
         .iter()
         .copied()
-        .filter(|c| allowed(&map[4 * usize::from(*c - 1)..]))
+        .filter(|c| {
+            channel_index(*c).is_some_and(|i| {
+                map.get(4 * i..4 * i + 4)
+                    .is_some_and(|flags| allowed(flags) && (!station || flags[0] & 8 != 0))
+            })
+        })
         .collect())
 }
 
@@ -143,7 +166,13 @@ impl Session {
         bus: &impl Ring,
         radio: &Radio,
     ) -> Result8265<Option<(usize, usize)>> {
-        if radio.scan_channels.is_empty() {
+        let station = self.live.is_some();
+        let candidates = if station {
+            &radio.station_channels
+        } else {
+            &radio.scan_channels
+        };
+        if candidates.is_empty() {
             return Ok(None);
         }
         if self.scan.is_some() || self.calibration.done {
@@ -183,14 +212,17 @@ impl Session {
             fw::MVM_MCC_UPDATE_CMD,
             &fw::build_mcc_update_cmd(*b"ZZ", true),
         )?;
-        let channels = eligible(&profile, &radio.scan_channels)?;
+        let channels = eligible(&profile, candidates, station)?;
         if channels.is_empty() {
             return Ok(None);
         }
         self.send(bus, CFG, &config(radio, &channels))?;
+        if let Some(live) = &mut self.live {
+            live.channels = channels.clone();
+        }
         self.scan.as_mut().unwrap().active = true;
         self.send(bus, REQUEST, &request(&channels))?;
-        self.wait(bus, None, 1500)?;
+        self.wait(bus, None, if station { 3500 } else { 1500 })?;
         Ok(Some((channels.len(), self.scan.as_ref().unwrap().beacons)))
     }
 }

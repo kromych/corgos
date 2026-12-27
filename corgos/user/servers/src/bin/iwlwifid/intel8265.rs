@@ -1,8 +1,8 @@
-//! One-shot, polled 8086:24fd bring-up and passive listening. No association
-//! or netd access. See Intel iwlwifi cfg/8000.c, mvm/fw.c,
+//! 8086:24fd bring-up. The one-shot probe remains polled and passive.
+//! Station mode requires a separate MSI and netd grant. See Intel iwlwifi cfg/8000.c, mvm/fw.c,
 //! pcie/{trans,rx}.c, iwl-fh.h and iwl-prph.h for the gen1 transport.
 
-use super::probe::command::{self, Ring, Session};
+use super::probe::command::{self, live, Ring, Session};
 use super::probe::{self, Bus, Result8265, Upload, MS, RX_COUNT, RX_PUBLISHED};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -13,6 +13,8 @@ use corgos_servers::{ServerBootConfig, SLOT_HW_REG, SLOT_HW_REG1, SLOT_VFS_EP};
 use corgos_wifi::iwl7265_fw as fw;
 use corgos_wifi::iwl8265_fw::{self as image, Alive, FH_CHUNK_BYTES};
 use libcorgo::{heap, pci, sys, uprintln};
+#[path = "network.rs"]
+mod network;
 
 // One zeroed allocation. The first page holds 256 RBDs, the next two hold
 // the RX completion index and keep-warm buffer. All offsets are page aligned.
@@ -26,6 +28,9 @@ const BC: usize = TFD + 2 * 256 * command::TFD_BYTES;
 const CMD: usize = BC + 5 * PAGE; // 31 x (256+64) x u16 byte counts
 const PAGING: usize = CMD + command::COMMANDS * PAGE;
 const PAGES: usize = PAGING / PAGE + 1 + 5 * 8; // API 36 CSS + five 32 KiB blocks
+const STA_TFD: usize = PAGES * PAGE;
+const STA_PAYLOAD: usize = STA_TFD + 2 * 256 * command::TFD_BYTES;
+const STATION_PAGES: usize = (STA_PAYLOAD + 2 * live::SLOTS * live::FRAME_BYTES) / PAGE;
 const _: () = assert!(RX_COUNT * 4 <= PAGE && FH_CHUNK_BYTES.is_multiple_of(PAGE));
 const WFMP_MAC_ADDR_0: u32 = 0x00a0_3080;
 const WFMP_MAC_ADDR_1: u32 = 0x00a0_3084;
@@ -67,6 +72,8 @@ struct Device {
     cap: CapId,
     va: u64,
     pa: u64,
+    pages: usize,
+    irq: u8,
     dma_armed: bool,
     tx_armed: bool,
 }
@@ -122,21 +129,72 @@ impl Ring for Device {
     }
 
     fn page(&self, index: usize) -> &[u8] {
-        assert!(index < RX_PUBLISHED);
+        assert!(index < RX_COUNT);
         let va = self.va + (RX + index * PAGE) as u64;
-        // SAFETY: called only after the device closes the RBD. No buffer
-        // is published a second time during this firmware epoch.
+        // SAFETY: only called on a closed RBD after an acquire fence. The
+        // caller finishes processing the page before clearing and reposting it.
         unsafe { core::slice::from_raw_parts(va as *const u8, PAGE) }
     }
 
+    fn clear_rx(&self, index: usize) {
+        assert!(index < RX_COUNT);
+        // SAFETY: a closed page is exclusively CPU-owned after parsing.
+        // Clear stale packet boundaries before returning it to hardware.
+        unsafe {
+            core::ptr::write_bytes((self.va as *mut u8).add(RX + index * PAGE), 0, PAGE);
+        }
+    }
+
+    fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64> {
+        if self.pages != STATION_PAGES {
+            return Err("station DMA unavailable");
+        }
+        let slot = live::queue_slot(q)? * live::SLOTS + usize::from(index) % live::SLOTS;
+        Ok(self.pa + (STA_PAYLOAD + slot * live::FRAME_BYTES) as u64)
+    }
+
+    fn submit(&self, pkt: live::TxPacket<'_>) -> Result8265<()> {
+        let index = usize::from(pkt.index);
+        let offset = (self.tx_buffer(pkt.queue, pkt.index)? - self.pa) as usize;
+        let tfd = STA_TFD + (live::queue_slot(pkt.queue)? * 256 + index) * command::TFD_BYTES;
+        let count = usize::from(pkt.queue) * 320 + index;
+        if pkt.header.len() + pkt.frame.len() > live::FRAME_BYTES {
+            return Err("oversized TX frame");
+        }
+        // SAFETY: two 256-entry TFD rings, SLOTS distinct payloads per
+        // queue and 31 byte-count rows. The queue bounds pending frames
+        // to SLOTS and the device sees the writes only after the fence.
+        unsafe {
+            let base = self.va as *mut u8;
+            core::ptr::copy_nonoverlapping(pkt.header.as_ptr(), base.add(offset), pkt.header.len());
+            core::ptr::copy_nonoverlapping(
+                pkt.frame.as_ptr(),
+                base.add(offset + pkt.header.len()),
+                pkt.frame.len(),
+            );
+            core::ptr::copy_nonoverlapping(pkt.tfd.as_ptr(), base.add(tfd), pkt.tfd.len());
+            let bc = base.add(BC) as *mut u16;
+            write_volatile(bc.add(count), pkt.count);
+            if index < 64 {
+                write_volatile(bc.add(count + 256), pkt.count);
+            }
+        }
+        fence(Ordering::SeqCst);
+        self.write(
+            fw::HBUS_TARG_WRPTR,
+            (u32::from(pkt.queue) << 8) | u32::from(pkt.index.wrapping_add(1)),
+        );
+        Ok(())
+    }
+
     fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()> {
-        if index >= command::COMMANDS || data.len() > PAGE - header.len() {
+        if index >= 256 || data.len() > PAGE - header.len() {
             return Err("invalid command slot");
         }
-        let offset = CMD + index * PAGE;
+        let offset = CMD + (index % command::COMMANDS) * PAGE;
         let tfd = command::descriptor(self.pa + offset as u64, data.len() + header.len())?;
-        // SAFETY: each command uses a fresh page and TFD within the same
-        // allocation. The device sees them only after the doorbell write.
+        // SAFETY: all commands are synchronous. A page and TFD cannot be
+        // reused before successful completion. Both indices are bounded.
         unsafe {
             let base = self.va as *mut u8;
             core::ptr::copy_nonoverlapping(header.as_ptr(), base.add(offset), header.len());
@@ -152,15 +210,27 @@ impl Ring for Device {
             );
         }
         fence(Ordering::SeqCst);
-        self.write(fw::HBUS_TARG_WRPTR, (index + 1) as u32);
+        self.write(fw::HBUS_TARG_WRPTR, ((index + 1) & 255) as u32);
         Ok(())
     }
 }
 
-fn bus_master(ecam: u64, enable: bool) -> bool {
+fn bus_master(ecam: u64, irq: u8, enable: bool) -> bool {
     // SAFETY: init grants only this function's mapped ECAM page. Recheck
-    // PCI identity, polled interrupt state and the command bit on every use.
-    unsafe { pci::set_polled_dma(ecam, image::PCI_VENDOR_ID, image::PCI_DEVICE_ID, enable) }
+    // PCI identity, interrupt state and the command bit on every use.
+    unsafe {
+        if irq == 0 {
+            pci::set_polled_dma(ecam, image::PCI_VENDOR_ID, image::PCI_DEVICE_ID, enable)
+        } else {
+            pci::set_msi_dma(
+                ecam,
+                image::PCI_VENDOR_ID,
+                image::PCI_DEVICE_ID,
+                irq,
+                enable,
+            )
+        }
+    }
 }
 
 impl Device {
@@ -168,28 +238,30 @@ impl Device {
         if cfg.hw_present != 1 || cfg.bar_size != 8192 || cfg.bar1_size != 4096 {
             return Err("invalid PCI resource description");
         }
+        let irq = u8::try_from(cfg.irq_num).map_err(|_| "invalid MSI number")?;
+        let pages = if irq == 0 { PAGES } else { STATION_PAGES };
         let ecam = Registers::map(SLOT_HW_REG1, 1, "map ECAM")?;
-        if !bus_master(ecam.va, false) {
+        if !bus_master(ecam.va, irq, false) {
             return Err("PCI identity or command mismatch");
         }
         let bar = Registers::map(SLOT_HW_REG, 2, "map BAR0")?;
-        let (cap, pa) = sys::dma_alloc(PAGES).map_err(|_| "allocate DMA")?;
-        if !probe::dma_range(pa, PAGES) {
+        let (cap, pa) = sys::dma_alloc(pages).map_err(|_| "allocate DMA")?;
+        if !probe::dma_range(pa, pages) {
             let _ = sys::cap_delete(cap);
             return Err("DMA outside 36-bit aperture");
         }
-        let va = heap::reserve_va_range((PAGES * PAGE) as u64);
+        let va = heap::reserve_va_range((pages * PAGE) as u64);
         if sys::vm_map(
             CAP_SELF_ASPACE,
             cap,
             va,
             VmPerms::READ | VmPerms::WRITE,
-            PAGES as u64,
+            pages as u64,
         )
         .is_err()
         {
             let _ = sys::cap_delete(cap);
-            heap::release_va_range(va, (PAGES * PAGE) as u64);
+            heap::release_va_range(va, (pages * PAGE) as u64);
             return Err("map DMA");
         }
         for index in 0..RX_COUNT {
@@ -204,6 +276,8 @@ impl Device {
             cap,
             va,
             pa,
+            irq,
+            pages,
             dma_armed: false,
             tx_armed: false,
         })
@@ -212,9 +286,9 @@ impl Device {
     // Deliberately no Drop for DMA. Only recycle storage before enabling it or
     // after the device and PCI command register both confirm a clean stop.
     fn release(self) -> Result8265<()> {
-        sys::vm_unmap(CAP_SELF_ASPACE, self.va, PAGES as u64)
+        sys::vm_unmap(CAP_SELF_ASPACE, self.va, self.pages as u64)
             .map_err(|_| "DMA unmap failed, pages pinned")?;
-        heap::release_va_range(self.va, (PAGES * PAGE) as u64);
+        heap::release_va_range(self.va, (self.pages * PAGE) as u64);
         sys::cap_delete(self.cap).map_err(|_| "DMA capability release failed")
     }
 
@@ -298,11 +372,18 @@ impl Device {
         self.write_peripheral(fw::SCD_TXFACT, 0);
         self.write(fw::FH_KW_MEM_ADDR_REG, ((self.pa + KW as u64) >> 4) as u32);
         command::configure(self, self.pa + TFD as u64)?;
+        if self.irq != 0 {
+            for q in [live::DATA, live::MGMT] {
+                let addr =
+                    self.pa + (STA_TFD + live::queue_slot(q)? * 256 * command::TFD_BYTES) as u64;
+                self.write(fw::fh_mem_cbbc_queue(u32::from(q)), (addr >> 8) as u32);
+            }
+        }
         self.set(fw::CSR_MAC_SHADOW_REG_CTRL, 0x800f_ffff)?;
         self.interrupts()?;
         // A failed readback does not prove that the enable write failed.
         self.dma_armed = true;
-        if !bus_master(self.ecam.va, true) {
+        if !bus_master(self.ecam.va, self.irq, true) {
             return Err("enable PCI DMA");
         }
         self.write(
@@ -321,7 +402,7 @@ impl Device {
             )
         };
         self.write(fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, RX_PUBLISHED as u32);
-        // PCI INTx/MSI delivery is disabled; poll the internal cause bits.
+        // Bootstrap polls causes directly before starting the MSI event loop.
         self.write(fw::CSR_INT_MASK, fw::CSR_INT_BIT_FH_TX);
         self.write(fw::CSR_UCODE_DRV_GP1_CLR, fw::CSR_UCODE_SW_BIT_RFKILL);
         self.write(fw::CSR_UCODE_DRV_GP1_CLR, fw::CSR_UCODE_SW_BIT_RFKILL);
@@ -431,6 +512,11 @@ pub(super) fn run(cfg: &ServerBootConfig) {
 }
 
 fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
+    let network = if cfg.irq_num != 0 {
+        Some(network::Network::wait(cfg)?)
+    } else {
+        None
+    };
     let bytes = vfs_read_all(image::FIRMWARE_PATH, image::APPROVED_FIRMWARE_SIZE)
         .ok_or("firmware missing, unreadable or oversized")?;
     let parsed =
@@ -500,11 +586,31 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 &fw::build_phy_cfg_cmd(radio.phy, parsed.runtime_calib),
             )?;
             uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
+            if let Some(net) = &network {
+                session.start_live(dev, &net.config.ssid, &radio)?;
+            }
             match session.listen(dev, &radio)? {
                 Some((channels, beacons)) => uprintln!(
                     "[iwlwifid] 8265 passive scan complete channels={channels} beacons={beacons}"
                 ),
                 None => uprintln!("[iwlwifid] 8265 passive scan skipped, no eligible channels"),
+            }
+            if let Some(net) = &network {
+                let peer = session.configure(dev, &radio)?;
+                uprintln!(
+                    "[iwlwifid] 8265 WPA2 station configured channel={}",
+                    peer.channel
+                );
+                let mut station = command::station::Station::new(
+                    &net.config,
+                    &peer,
+                    session.active()?.local,
+                    net.nonce,
+                )?;
+                session.associate(dev, &peer)?;
+                uprintln!("[iwlwifid] 8265 associated, awaiting WPA2 authorization");
+                station.authorize(session, dev, &peer)?;
+                return net.serve(dev, session, &mut station);
             }
             Ok(())
         },
@@ -538,6 +644,19 @@ fn epoch<T>(
         .and_then(|()| device.boot(label, firmware, &mut session))
         .and_then(|wfmp| action(&device, &mut session, wfmp));
     if result.is_err() {
+        if let Ok(active) = session.active() {
+            for q in [live::MGMT, live::DATA] {
+                if let Ok(queue) = active.queue(q) {
+                    uprintln!(
+                        "[iwlwifid] 8265 queue={q} ack={} failed={} pending={} RX dropped={}",
+                        queue.acked,
+                        queue.failed,
+                        queue.pending(),
+                        active.dropped
+                    );
+                }
+            }
+        }
         uprintln!(
             "[iwlwifid] 8265 {label} op={:#x} section={} commands={} rx={} last(group,op,len)={:?} PHY_DB={}",
             session.last_op,
@@ -553,7 +672,7 @@ fn epoch<T>(
     }
     let (stopped, disabled) =
         probe::quiesce(&device, rev, device.dma_armed, device.tx_armed, || {
-            bus_master(device.ecam.va, false)
+            bus_master(device.ecam.va, device.irq, false)
         });
     if stopped.is_ok() && disabled {
         device.release()?;

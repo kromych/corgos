@@ -1,0 +1,343 @@
+//! 8265 gen1 station rings. See Intel iwlwifi v6.12 pcie/tx.c,
+//! mvm/tx.c, fw/api/{tx,txq}.h. No aggregation or hardware key slots.
+//! The short-lived diagnostic probe never enables this path.
+
+use super::{fw, Result8265, Ring, Session, MS, RX_PUBLISHED, TFD_BYTES};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use corgos_wifi::ieee80211::{parse_beacon_or_probe_resp, ScannedBss};
+
+pub(crate) const SLOTS: usize = 32;
+pub(crate) const FRAME_BYTES: usize = 2048;
+pub(crate) const DATA: u8 = 4; // DQA_BSS_CLIENT_QUEUE
+pub(crate) const MGMT: u8 = 5; // DQA_MIN_MGMT_QUEUE
+pub(crate) const RX_BUDGET: usize = 32;
+const TX_TIMEOUT: u64 = 2000 * MS;
+
+pub(crate) fn queue_slot(q: u8) -> Result8265<usize> {
+    match q {
+        DATA => Ok(0),
+        MGMT => Ok(1),
+        _ => Err("invalid station queue"),
+    }
+}
+
+// The 8000 byte-count table uses DWORDs, including CRC and delimiter.
+// CCMP is performed in software; frame already includes any CCMP trailer.
+pub(crate) struct TxPacket<'a> {
+    pub(crate) queue: u8,
+    pub(crate) index: u8,
+    pub(crate) tfd: [u8; TFD_BYTES],
+    pub(crate) header: [u8; 60],
+    pub(crate) frame: &'a [u8],
+    pub(crate) count: u16,
+}
+
+pub(crate) fn packet<'a>(
+    queue: u8,
+    index: u8,
+    pa: u64,
+    frame: &'a [u8],
+    antennas: u32,
+    is_5ghz: bool,
+) -> Result8265<TxPacket<'a>> {
+    queue_slot(queue)?;
+    if pa == 0
+        || pa > (1 << 36) - FRAME_BYTES as u64
+        || !pa.is_multiple_of(FRAME_BYTES as u64)
+        || !(24..=FRAME_BYTES - 60).contains(&frame.len())
+        || antennas & 3 == 0
+    {
+        return Err("invalid station frame");
+    }
+    // Restrict this initial station to 24-byte, unicast management and
+    // non-QoS ToDS data headers. Firmware assigns the 802.11 sequence.
+    let management = queue == MGMT;
+    if frame[4] & 1 != 0
+        || if management {
+            !matches!(frame[0], 0xb0 | 0x00) || frame[1] != 0
+        } else {
+            frame[0] != 8 || !matches!(frame[1], 1 | 0x41)
+        }
+    {
+        return Err("unsupported station frame");
+    }
+    let mut header = [0; 60];
+    header[..4].copy_from_slice(&[fw::MVM_TX_CMD, 0, index, queue]);
+    let mut cmd = fw::build_mvm_tx_cmd_hdr_ex(
+        frame.len(),
+        24,
+        false,
+        fw::STATION_ID,
+        is_5ghz,
+        management,
+        false,
+        0,
+        false,
+        false,
+        None,
+        pa + 12,
+    );
+    // Select one of the NVM-approved chains for the initial legacy rate.
+    let mut rate = u32::from_le_bytes(cmd[12..16].try_into().unwrap());
+    rate = (rate & !(7 << 14)) | (1 << (14 + antennas.trailing_zeros()));
+    cmd[12..16].copy_from_slice(&rate.to_le_bytes());
+    header[4..].copy_from_slice(&cmd);
+    let mut tfd = [0; TFD_BYTES];
+    for (offset, len) in [(0, 20), (20, 64), (84, frame.len() - 24)] {
+        if len == 0 {
+            break;
+        }
+        let addr = pa + offset;
+        let at = 4 + usize::from(tfd[3]) * 6;
+        tfd[at..at + 4].copy_from_slice(&(addr as u32).to_le_bytes());
+        let hi = ((addr >> 32) as u16) | ((len as u16) << 4);
+        tfd[at + 4..at + 6].copy_from_slice(&hi.to_le_bytes());
+        tfd[3] += 1;
+    }
+    Ok(TxPacket {
+        queue,
+        index,
+        tfd,
+        header,
+        frame,
+        count: (frame.len() as u16 + 8).div_ceil(4),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    next: u8,
+    oldest: u8,
+    deadlines: [u64; SLOTS],
+    pub(crate) acked: u64,
+    pub(crate) failed: u64,
+}
+impl Queue {
+    pub(crate) fn pending(&self) -> usize {
+        usize::from(self.next.wrapping_sub(self.oldest))
+    }
+    pub(crate) fn full(&self) -> bool {
+        self.pending() >= SLOTS
+    }
+    fn complete(&mut self, index: u8, payload: &[u8]) -> Result8265<()> {
+        // Single-frame gen1 TX_RSP v3: each status is followed by the SCD SSN.
+        if self.pending() == 0
+            || index != self.oldest
+            || payload.len() < 44
+            || payload[0] != 1
+            || payload[40] != index.wrapping_add(1)
+        {
+            return Err("invalid station TX completion");
+        }
+        if matches!(payload[36], 1 | 2) {
+            self.acked += 1;
+        } else {
+            self.failed += 1;
+        }
+        self.oldest = self.oldest.wrapping_add(1);
+        Ok(())
+    }
+    fn check(&self, now: u64) -> Result8265<()> {
+        if self.pending() != 0 && now >= self.deadlines[self.oldest as usize % SLOTS] {
+            return Err("station TX timeout");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Live {
+    ssid: String,
+    pub(crate) channels: Vec<u8>,
+    pub(crate) candidate: Option<ScannedBss>,
+    pub(crate) local: [u8; 6],
+    pub(crate) incoming: VecDeque<Vec<u8>>,
+    pub(crate) dropped: u64,
+    pub(crate) last_beacon: u64,
+    pub(crate) time_event: Option<u32>,
+    channel: u8,
+    antennas: u32,
+    tx: [Queue; 2],
+}
+
+impl Live {
+    pub(crate) fn queue(&self, q: u8) -> Result8265<&Queue> {
+        Ok(&self.tx[queue_slot(q)?])
+    }
+    pub(crate) fn transmit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
+        let queue = &mut self.tx[queue_slot(q)?];
+        let now = bus.now();
+        queue.check(now)?;
+        if queue.full() {
+            return Err("station TX queue full");
+        }
+        bus.interrupts()?;
+        let index = queue.next;
+        let pa = bus.tx_buffer(q, index)?;
+        bus.submit(packet(
+            q,
+            index,
+            pa,
+            frame,
+            self.antennas,
+            self.candidate.as_ref().is_some_and(|b| b.channel > 14),
+        )?)?;
+        queue.deadlines[index as usize % SLOTS] = now.saturating_add(TX_TIMEOUT);
+        queue.next = index.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(super) fn observe(&mut self, op: u8, seq: u16, payload: &[u8], now: u64) -> Result8265<()> {
+        match op {
+            fw::MVM_TX_CMD => {
+                let queue = queue_slot(((seq >> 8) & 31) as u8)?;
+                self.tx[queue].complete(seq as u8, payload)?;
+            }
+            fw::MVM_TIME_EVENT_NOTIFICATION if payload.len() >= 24 => {
+                let uid = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                if payload[16] & 1 != 0 && payload[20] & 1 != 0 {
+                    self.time_event = Some(uid);
+                }
+                if payload[16] & 2 != 0 && self.time_event == Some(uid) {
+                    self.time_event = None;
+                }
+            }
+            fw::MVM_REPLY_RX_PHY_CMD if payload.len() >= 24 => self.channel = payload[22],
+            fw::MVM_REPLY_RX_MPDU_CMD => {
+                let Some(frame) = mpdu(payload) else {
+                    return Ok(());
+                };
+                if frame[0] == 0x80 {
+                    if let Some(peer) = &self.candidate {
+                        if frame[10..16] == peer.bssid && frame[16..22] == peer.bssid {
+                            self.last_beacon = now;
+                        }
+                    } else if let Some(peer) = parse_beacon_or_probe_resp(frame, self.channel) {
+                        if peer.ssid == self.ssid
+                            && peer.bssid == frame[10..16]
+                            && peer.bssid[0] & 1 == 0
+                            && peer.bssid != [0; 6]
+                            && peer.channel == self.channel
+                            && self.channels.contains(&peer.channel)
+                            && peer.capability & 0x11 == 0x11
+                            && secured(&peer.rsn_ie)
+                        {
+                            self.last_beacon = now;
+                            self.candidate = Some(peer);
+                        }
+                    }
+                } else if let Some(peer) = &self.candidate {
+                    if frame[10..16] == peer.bssid
+                        && (frame[4..10] == self.local || frame[4] & 1 != 0)
+                    {
+                        if matches!(frame[0], 0xc0 | 0xa0) {
+                            return Err("station disconnected");
+                        }
+                        if matches!(frame[0], 0x10 | 0xb0 | 0x08 | 0x88)
+                            && frame.len() <= FRAME_BYTES
+                        {
+                            if self.incoming.len() < 64 {
+                                self.incoming.push_back(frame.to_vec());
+                            } else {
+                                self.dropped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn mpdu(data: &[u8]) -> Option<&[u8]> {
+    let len = usize::from(u16::from_le_bytes(*data.first_chunk()?));
+    let status = data.get(4 + len..8 + len)?;
+    (len >= 24 && status[0] & 3 == 3).then(|| &data[4..4 + len])
+}
+
+// WPA2 PSK, CCMP group and pairwise ciphers, no mandatory PMF.
+fn secured(ie: &[u8]) -> bool {
+    fn suites(data: &[u8], suite: u8) -> Option<&[u8]> {
+        let (n, data) = data.split_first_chunk::<2>()?;
+        let (list, rest) = data.split_at_checked(4 * usize::from(u16::from_le_bytes(*n)))?;
+        list.as_chunks::<4>()
+            .0
+            .contains(&[0, 15, 172, suite])
+            .then_some(rest)
+    }
+    if ie.len() < 8
+        || ie[0] != 48
+        || ie[1] as usize + 2 != ie.len()
+        || ie[2..8] != [1, 0, 0, 15, 172, 4]
+    {
+        return false;
+    }
+    suites(&ie[8..], 4)
+        .and_then(|rest| suites(rest, 2))
+        .is_some_and(|flags| flags.is_empty() || (flags.len() >= 2 && flags[0] & 0x40 == 0))
+}
+
+impl Session {
+    pub(crate) fn start_live(
+        &mut self,
+        bus: &impl Ring,
+        ssid: &str,
+        radio: &super::Radio,
+    ) -> Result8265<()> {
+        if self.live.is_some() || self.consumed > RX_PUBLISHED || ssid.is_empty() || ssid.len() > 32
+        {
+            return Err("invalid station epoch");
+        }
+        self.live = Some(Live {
+            ssid: ssid.into(),
+            local: radio.address,
+            channel: 0,
+            channels: Vec::new(),
+            candidate: None,
+            incoming: VecDeque::new(),
+            dropped: 0,
+            last_beacon: 0,
+            time_event: None,
+            antennas: (radio.phy >> 16) & 15,
+            tx: Default::default(),
+        });
+        self.until = bus.now().saturating_add(15_000 * MS);
+        for idx in 0..self.consumed {
+            bus.clear_rx(idx);
+        }
+        self.repost(bus);
+        Ok(())
+    }
+    pub(crate) fn active(&mut self) -> Result8265<&mut Live> {
+        self.live.as_mut().ok_or("station not enabled")
+    }
+
+    pub(super) fn repost(&self, bus: &impl Ring) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        bus.write(
+            fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG,
+            ((self.consumed + RX_PUBLISHED) & 0xf8) as u32,
+        );
+    }
+
+    pub(super) fn ready(&self, bus: &impl Ring) -> Result8265<usize> {
+        let closed = usize::from(bus.closed() & 0xfff);
+        let ready = closed.wrapping_sub(self.consumed) & 255;
+        if closed >= 256 || ready > RX_PUBLISHED - (self.consumed & 7) {
+            return Err("invalid live RX completion");
+        }
+        Ok(ready.min(RX_BUDGET))
+    }
+
+    pub(crate) fn pump(&mut self, bus: &impl Ring) -> Result8265<usize> {
+        bus.interrupts()?;
+        let now = bus.now();
+        for q in &self.active()?.tx {
+            q.check(now)?;
+        }
+        let before = self.consumed;
+        self.receive(bus, None)?;
+        Ok(self.consumed.wrapping_sub(before))
+    }
+}

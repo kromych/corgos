@@ -154,9 +154,14 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
             b"test_resilience" => {
                 config.test_resilience = matches!(value, b"yes" | b"on" | b"1" | b"true");
             }
-            b"iwl8265_probe" => {
-                // Missing, malformed or repeated keys leave the probe off.
-                config.iwl8265_probe = Some(config.iwl8265_probe.is_none() && value == b"true");
+            b"iwl8265_probe" | b"iwl8265_station" => {
+                use corgos_abi::boot::Iwl8265Mode;
+                let mode = if key == b"iwl8265_probe" {
+                    Iwl8265Mode::Probe
+                } else {
+                    Iwl8265Mode::Station
+                };
+                Iwl8265Mode::select(&mut config.iwl8265, mode, value);
             }
             b"console_log" => {
                 config.console_log = match value {
@@ -1397,9 +1402,7 @@ fn main() -> Status {
     if config.test_resilience {
         boot_flags |= BOOT_FLAG_TEST_RESILIENCE;
     }
-    if config.iwl8265_probe == Some(true) {
-        boot_flags |= corgos_abi::boot::BOOT_FLAG_IWL8265_PROBE;
-    }
+    boot_flags |= config.iwl8265.map_or(0, |mode| mode.flag());
     match config.console_log {
         Some(true) => boot_flags |= BOOT_FLAG_CONSOLE_LOG,
         Some(false) => boot_flags |= BOOT_FLAG_QUIET,
