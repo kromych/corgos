@@ -454,10 +454,13 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 fw::MVM_TX_ANT_CONFIGURATION_CMD,
                 &fw::build_tx_ant_cfg_cmd((radio.phy >> 16) & 15),
             )?;
+            uprintln!("[iwlwifid] 8265 INIT antennas configured, starting calibration");
+            let start = dev.now();
             session.calibrate(dev, &fw::build_phy_cfg_cmd(radio.phy, parsed.init_calib))?;
             uprintln!(
-                "[iwlwifid] 8265 INIT complete PHY_DB blocks={}",
-                session.calibration.commands().len()
+                "[iwlwifid] 8265 INIT complete PHY_DB blocks={} elapsed_ms={}",
+                session.calibration.commands().len(),
+                dev.now().saturating_sub(start) / MS
             );
             Ok((radio, core::mem::take(&mut session.calibration)))
         },
@@ -487,6 +490,10 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
             for data in calibration.commands() {
                 session.send(dev, fw::MVM_PHY_DB_CMD, data)?;
             }
+            uprintln!(
+                "[iwlwifid] 8265 RUNTIME replayed PHY_DB blocks={}",
+                calibration.commands().len()
+            );
             session.send(
                 dev,
                 fw::MVM_PHY_CONFIGURATION_CMD,
@@ -525,6 +532,7 @@ fn epoch<T>(
         firmware.cpu2().len()
     );
     let mut session = Session::default();
+    let start = device.now();
     let result = device
         .prepare(rev, phy)
         .and_then(|()| device.boot(label, firmware, &mut session))
@@ -549,7 +557,12 @@ fn epoch<T>(
         });
     if stopped.is_ok() && disabled {
         device.release()?;
-        uprintln!("[iwlwifid] 8265 {label} stopped, PCI DMA disabled");
+        uprintln!(
+            "[iwlwifid] 8265 {label} stopped, PCI DMA disabled commands={} rx={} elapsed_ms={}",
+            session.issued,
+            session.consumed,
+            sys::clock_ns().saturating_sub(start) / MS
+        );
     } else {
         uprintln!("[iwlwifid] 8265 stop={stopped:?} PCI DMA disabled={disabled}, DMA pages pinned");
     }

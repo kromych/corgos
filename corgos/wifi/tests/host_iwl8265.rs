@@ -330,6 +330,26 @@ fn nvm() -> MockBus {
 }
 
 #[test]
+fn missing_x1_override_still_requires_hardware_and_wfmp() {
+    let mut bus = nvm();
+    // X1 8265 API 36, offset=0, requested len=2048, no echo, status=0x100.
+    bus.replies[3] = packet(0x88, 3, &[0, 0, 0, 8, 0, 0, 0, 1]);
+    let wfmp = Some([2, 3, 4, 5, 6, 7]);
+    let radio = Session::default().radio(&bus, 0x330018, wfmp).unwrap();
+    assert!(!radio.mac_override);
+    assert_eq!(bus.sent.borrow().len(), 5);
+    bus.sent.borrow_mut().clear();
+    assert!(Session::default().radio(&bus, 0x330018, None).is_err());
+    bus.sent.borrow_mut().clear();
+    bus.replies[4][15] = 1;
+    assert!(Session::default().radio(&bus, 0x330018, wfmp).is_err());
+    bus.sent.borrow_mut().clear();
+    bus.replies[3][15] = 2;
+    assert!(Session::default().radio(&bus, 0x330018, wfmp).is_err());
+    assert_eq!(bus.sent.borrow().len(), 4);
+}
+
+#[test]
 fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
     let bus = nvm();
     let mut session = Session::default();

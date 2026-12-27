@@ -372,8 +372,13 @@ impl Session {
         if offset != requested {
             return Err("unexpected NVM offset");
         }
-        if (section == 11 || requested != 0) && status == 1 && data.len() <= CHUNK as usize {
-            return Ok(Vec::new()); // Optional override absent or exact 2K section.
+        // API 36 on the X1 returned 0x0100 and echoed the requested
+        // length when the optional MAC override was unavailable. Discard
+        // the whole failed body. Never accept it as a successful read.
+        let absent =
+            (section == 11 && matches!(status, 1 | 0x0100)) || (requested != 0 && status == 1); // exact 2K section
+        if absent && data.len() <= CHUNK as usize && size <= CHUNK {
+            return Ok(Vec::new());
         }
         if status != 0 || size > CHUNK || data.len() < size as usize || data.len() > CHUNK as usize
         {
