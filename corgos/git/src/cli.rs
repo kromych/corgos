@@ -1,17 +1,28 @@
-use super::{join, require, Entry, Error, Fs, Head, Kind, Object, Repository, Result, MAX_OBJECT};
+use super::history::Operation;
+use super::{
+    join, require, Entry, Error, Fs, Head, Kind, Object, PushPolicy, Repository, Result, MAX_OBJECT,
+};
 use alloc::format;
 
 pub const USAGE: &str = "\
 usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
+       corgit [-C DIR] fetch SOURCE [REV]
+       corgit ls-remote URL
        corgit [-C DIR] commit --author 'Name <email>' -m MESSAGE FILE [FILE ...]
-       corgit [-C DIR] push BARE_DIR BRANCH
+       corgit [-C DIR] push [--force|--force-with-lease=OID] DEST BRANCH_OR_TAG
        corgit [-C DIR] hash-object [-w] FILE
        corgit [-C DIR] cat-file (-t|-s|-p) REV
        corgit [-C DIR] rev-parse REV
        corgit [-C DIR] show-ref
-       corgit [-C DIR] branch [NAME [REV]]
-       corgit [-C DIR] tag [NAME [REV]]
+       corgit [-C DIR] merge [--ff-only] REV
+       corgit [-C DIR] merge [--no-ff] --author 'Name <email>' -m MESSAGE REV
+       corgit [-C DIR] rebase --author 'Name <email>' REV
+       corgit [-C DIR] pull SOURCE [REF]
+       corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
+       corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
+       corgit [-C DIR] tag [NAME [REV] | -d NAME]
+       corgit [-C DIR] tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
 ";
 
 /// Shared command entry point. Arguments exclude the executable name.
@@ -48,9 +59,60 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let id = open()?.commit(root, author, message, paths)?;
             output(format!("{id}\n").as_bytes())
         }
-        ["push", dest, branch] => {
-            let id = open()?.push_local(&join(root, dest), branch)?;
-            output(format!("{id} -> refs/heads/{branch}\n").as_bytes())
+        ["checkout" | "switch", "--detach", rev] => {
+            let id = open()?.switch(root, None, false, Some(rev))?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["checkout", "-b", name, ..] | ["switch", "-c", name, ..] if args.len() <= 4 => {
+            let id = open()?.switch(root, Some(name), true, args.get(3).copied())?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["checkout" | "switch", name] => {
+            let id = open()?.switch(root, Some(name), false, None)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["merge", "--author", author, "-m", message, rev]
+        | ["merge", "--no-ff", "--author", author, "-m", message, rev] => {
+            let mode = Operation::Merge {
+                author,
+                message,
+                no_ff: args.len() == 7,
+            };
+            let id = open()?.integrate(root, rev, mode)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["rebase", "--author", author, rev] => {
+            let id = open()?.integrate(root, rev, Operation::Rebase(author))?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["merge", rev] | ["merge", "--ff-only", rev] => {
+            let id = open()?.fast_forward(root, rev)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["pull", src, ..] if args.len() <= 3 => {
+            let repo = open()?;
+            let rev = args.get(2).copied().unwrap_or("HEAD");
+            let fetched = repo.fetch_local(&join(root, src), rev)?;
+            let id = repo.fast_forward(root, &format!("{fetched}"))?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["fetch", src, ..] if args.len() <= 3 => {
+            let rev = args.get(2).copied().unwrap_or("HEAD");
+            let id = open()?.fetch_local(&join(root, src), rev)?;
+            output(format!("{id} -> FETCH_HEAD\n").as_bytes())
+        }
+        ["branch", flag @ ("-d" | "-D"), name] => open()?.delete_ref(false, name, *flag == "-D"),
+        ["tag", "-d", name] => open()?.delete_ref(true, name, false),
+        ["tag", "-a", name, "--author", author, "-m", message, ..] if args.len() <= 8 => {
+            let repo = open()?;
+            let id = repo.resolve(args.get(7).copied().unwrap_or("HEAD"))?;
+            repo.annotate(name, id, author, message)?;
+            Ok(())
+        }
+        ["push", rest @ ..] => {
+            let (policy, dest, name) = PushPolicy::parse(rest)?;
+            let (key, id) = open()?.push_local_with(&join(root, dest), name, policy)?;
+            output(format!("{id} -> {key}\n").as_bytes())
         }
         ["hash-object", name] | ["hash-object", "-w", name] => {
             let path = join(root, name);

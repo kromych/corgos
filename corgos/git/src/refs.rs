@@ -1,5 +1,5 @@
 //! Direct loose and packed refs with a symbolic or detached HEAD.
-use super::{join, text, Entry, Error, Fs, Kind, Oid, Repository, Result};
+use super::{join, text, Entry, Error, Fs, Oid, Repository, Result};
 use alloc::{collections::BTreeMap, format, string::String, vec};
 
 const MAX_REFS: usize = 16_384;
@@ -108,6 +108,15 @@ impl<F: Fs> Repository<'_, F> {
 
     /// Resolve HEAD, a full object ID, a full ref, or an unambiguous short name.
     pub fn resolve(&self, name: &str) -> Result<Oid> {
+        if matches!(name, "FETCH_HEAD" | "ORIG_HEAD") {
+            let raw = self.read(name, 64 * 1024)?;
+            return direct(
+                text(&raw)?
+                    .split_ascii_whitespace()
+                    .next()
+                    .ok_or(Error::Invalid("ref marker"))?,
+            );
+        }
         if name == "HEAD" {
             return match self.head()? {
                 Head::Detached(id) => Ok(id),
@@ -141,9 +150,12 @@ impl<F: Fs> Repository<'_, F> {
         valid(name)?;
         let prefix = if tag { TAGS } else { HEADS };
         let rel = format!("{prefix}{name}");
-        if self.object(id)?.kind != Kind::Commit && !tag {
-            return Err(Error::Invalid("branch target (expected commit)"));
-        }
+        let id = if tag {
+            self.object(id)?;
+            id
+        } else {
+            self.commit_id(id)?
+        };
         self.compare_and_set(&rel, None, id)
     }
 

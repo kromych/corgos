@@ -116,6 +116,65 @@ def exercise(proc, port, expected, head):
     assert b"REFUSED" in command("corgit -C /usr/share/fixture.git push /home/corgi/sink main || echo REFUSED")
     assert new in command("corgit -C sink rev-parse main")
     print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
+    # Restore sink after checking an exact lease, then advance a local branch.
+    prefix = "corgit -C checkout "
+    fixture = "corgit -C /usr/share/fixture.git "
+    stale = "--force-with-lease=" + head.decode()
+    lease = "--force-with-lease=" + new.decode()
+    assert b"REFUSED" in command(fixture + f"push {stale} /home/corgi/sink main || echo REFUSED")
+    assert head + b" -> refs/heads/main" in command(fixture + f"push {lease} /home/corgi/sink main")
+    assert new + b" -> refs/heads/main" in command(prefix + "push ../sink main")
+    assert b"HEAD at " + head in command(prefix + "checkout -b topic sample")
+    assert b"second" in command("cat checkout/file")
+    command("echo dirty > checkout/file")
+    assert b"REFUSED" in command(prefix + "checkout main || echo REFUSED")
+    assert b"dirty" in command("cat checkout/file")
+    command("echo second > checkout/file")
+    assert b"HEAD at " + new in command(prefix + "pull ../sink main")
+    assert b"third" in command("cat checkout/file")
+    assert head in command(prefix + "rev-parse ORIG_HEAD")
+    assert new in command(prefix + "rev-parse FETCH_HEAD")
+    assert b"HEAD at " + new in command(prefix + "checkout main")
+    assert b"DONE" in command(prefix + "branch -d topic && echo DONE")
+    assert b"DONE" in command(prefix + f"tag -a release --author {author} -m release && echo DONE")
+    assert b"tag" in command(prefix + "cat-file -t release")
+    assert b"DONE" in command(prefix + "push ../sink release && echo DONE")
+    assert b"tag" in command("corgit -C sink cat-file -t release")
+    print("Corgit exact leases, checkout protection, local pull and published tag passed")
+    def commit_file(name, value):
+        lines = command(f"echo {value} > checkout/{name} && {prefix}commit --author {author} -m {name} {name}")
+        ids = [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)]
+        assert len(ids) == 1, lines
+        return ids[0]
+
+    assert b"HEAD at " + new in command(prefix + "checkout -b experiment")
+    left = commit_file("left", "left")
+    assert b"DONE" in command(prefix + "branch replay && echo DONE")
+    assert b"HEAD at " + new in command(prefix + "checkout main")
+    right = commit_file("right", "right")
+    assert b"REFUSED" in command(prefix + "merge --ff-only experiment || echo REFUSED")
+    assert b"DONE" in command(prefix + f"merge --author {author} -m joined experiment && echo DONE")
+    parents = [line for line in command(prefix + "cat-file -p HEAD") if line.startswith(b"parent ")]
+    assert parents == [b"parent " + right, b"parent " + left], parents
+    assert b"HEAD at " + left in command(prefix + "switch replay")
+    assert b"DONE" in command(prefix + f"rebase --author {author} {right.decode()} && echo DONE")
+    assert left in command(prefix + "rev-parse ORIG_HEAD")
+    assert b"parent " + right in command(prefix + "cat-file -p HEAD")
+    lines = command("cat checkout/left && cat checkout/right")
+    assert b"left" in lines and b"right" in lines, lines
+    replay = commit_file("file", "replay")
+    assert b"DONE" in command(prefix + "switch main && echo DONE")
+    current = commit_file("file", "current")
+    for op in (f"merge --author {author} -m joined replay", f"rebase --author {author} main"):
+        if op.startswith("rebase"):
+            assert b"HEAD at " + replay in command(prefix + "switch replay")
+        lines = command(prefix + op + " || echo REFUSED")
+        assert b"REFUSED" in lines and any(b"conflict at file" in line for line in lines), lines
+        conflict_tip, expected_file = (current, b"current") if op.startswith("merge") else (replay, b"replay")
+        assert conflict_tip in command(prefix + "rev-parse HEAD")
+        assert expected_file in command("cat checkout/file")
+    print("Corgit two-parent merge, linear rebase and conflict preservation passed")
+
 
 
 def main():

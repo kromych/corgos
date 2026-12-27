@@ -97,6 +97,10 @@ impl Fs for Host {
             .map_err(|_| Error::Io)
     }
 
+    fn remove_dir(&self, path: &str) -> Result<()> {
+        fs::remove_dir(path).map_err(err)
+    }
+
     fn remove_file(&self, path: &str) -> Result<()> {
         fs::remove_file(path).map_err(err)
     }

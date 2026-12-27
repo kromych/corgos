@@ -9,25 +9,31 @@ extern crate alloc;
 pub mod advertise;
 mod cli;
 mod commit;
+mod history;
 mod index;
+mod management;
+mod merge_lines;
 mod object;
 mod pack;
+mod push;
 mod refs;
 mod repository;
 mod transfer;
 mod tree;
+mod worktree;
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;
 
 pub use cli::{run, USAGE};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use push::PushPolicy;
 pub use refs::Head;
 pub use repository::Repository;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     NotFound,
     Exists,
@@ -36,6 +42,7 @@ pub enum Error {
     Unsupported(&'static str),
     TooLarge,
     IndexPending(Oid),
+    Conflict(String),
 }
 
 impl fmt::Display for Error {
@@ -46,9 +53,10 @@ impl fmt::Display for Error {
             Self::Io => f.write_str("I/O error"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
+            Self::Conflict(path) => write!(f, "conflict at {path}"),
             Self::IndexPending(id) => write!(
                 f,
-                "committed {id}, index unchanged. Check .git/index.lock before continuing"
+                "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
             ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
         }
@@ -79,6 +87,10 @@ pub trait Fs {
     /// A copy followed by unlink would expose a partial reference.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn remove_file(&self, path: &str) -> Result<()>;
+    /// Only empty directories created by the current transaction may be removed.
+    fn remove_dir(&self, _path: &str) -> Result<()> {
+        Err(Error::Unsupported("removing directories"))
+    }
     /// Required only for commit. Use the owner's executable bit.
     fn executable(&self, _path: &str) -> Result<bool> {
         Err(Error::Unsupported("file mode"))

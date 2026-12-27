@@ -466,6 +466,45 @@ mod faults {
     }
 
     #[test]
+    fn failed_head_publication_restores_removed_and_changed_files() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        repo.corgit(&["checkout", "-b", "next"]);
+        fs::write(repo.0.join("hello.txt"), "changed").unwrap();
+        fs::write(repo.0.join("extra"), "another").unwrap();
+        repo.corgit(&[
+            "commit",
+            "--author",
+            super::AUTHOR,
+            "-m",
+            "more",
+            "hello.txt",
+            "extra",
+        ]);
+        let dir = repo.0.to_str().unwrap();
+        let fault = Inject {
+            target: format!("{dir}/.git/HEAD"),
+            replace: None,
+        };
+        let before = fs::read(repo.0.join(".git/index")).unwrap();
+        assert_eq!(
+            Repository::open(&fault, dir)
+                .unwrap()
+                .switch(dir, Some("main"), false, None),
+            Err(Error::Unsupported("atomic rename"))
+        );
+        assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"changed");
+        assert_eq!(fs::read(repo.0.join("extra")).unwrap(), b"another");
+        assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), before);
+        assert_eq!(repo.git(&["branch", "--show-current"]), b"next\n");
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+        for name in ["HEAD.lock", "index.lock", "refs/heads/main.lock"] {
+            assert!(!repo.0.join(".git").join(name).exists());
+        }
+    }
+
+    #[test]
     fn competing_writer_refusal_and_missing_atomic_rename_preserve_old_tips() {
         let repo = Scratch::new();
         repo.corgit(&["init"]);
@@ -729,5 +768,304 @@ fn named_commit_preserves_unselected_gitlinks_and_symlinks() {
         repo.git(&["diff", "--name-only", "HEAD^", "HEAD"]),
         b"hello.txt\n"
     );
+    repo.git(&["fsck", "--strict"]);
+}
+
+#[test]
+fn explicit_force_and_exact_leases_support_branches_and_tags() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    let first = String::from_utf8(repo.git(&["rev-parse", "HEAD"])).unwrap();
+    let lease = format!("--force-with-lease={}", first.trim());
+    repo.git(&["tag", "-a", "v1", "-m", "release"]);
+    repo.corgit(&["init", "--bare", "server"]);
+    let push = |policy: &str, name: &str| repo.corgit(&["push", policy, "server", name]);
+    repo.reject(&["push", &lease, "server", "main"]);
+    push("--force-with-lease=", "main");
+    repo.corgit(&["push", "server", "v1"]);
+    assert_eq!(
+        repo.git(&["-C", "server", "rev-parse", "v1"]),
+        repo.git(&["rev-parse", "v1"])
+    );
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let second = repo.git(&["rev-parse", "HEAD"]);
+    repo.reject(&["push", "--force-with-lease=", "server", "main"]);
+    push(&lease, "main");
+    repo.git(&["tag", "-f", "v1"]);
+    repo.reject(&["push", "server", "v1"]);
+    repo.corgit(&["branch", "v1"]);
+    repo.reject(&["push", "--force", "server", "v1"]);
+    push("--force", "refs/tags/v1");
+    assert_eq!(repo.git(&["-C", "server", "rev-parse", "v1"]), second);
+    repo.git(&["update-ref", "refs/heads/main", first.trim()]);
+    repo.reject(&["push", &lease, "server", "main"]);
+    repo.reject(&["push", "--force-with-lease=bad", "server", "main"]);
+    repo.reject(&["push", "server", "main"]);
+    assert_eq!(repo.git(&["-C", "server", "rev-parse", "main"]), second);
+    push("--force", "main");
+    assert_eq!(
+        repo.git(&["-C", "server", "rev-parse", "main"]),
+        first.as_bytes()
+    );
+    repo.git(&["-C", "server", "fsck", "--strict"]);
+}
+
+#[test]
+fn annotated_tags_safe_branch_deletion_and_packed_ref_cleanup() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["tag", "-a", "v1", "--author", AUTHOR, "-m", "first release"]);
+    repo.same(&["cat-file", "-p", "v1"]);
+    assert_eq!(repo.git(&["cat-file", "-t", "v1"]), b"tag\n");
+    repo.corgit(&["branch", "feature/topic", "v1"]);
+    repo.git(&["tag", "keep"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.reject(&["branch", "-D", "main"]);
+    repo.corgit(&["branch", "-d", "feature/topic"]);
+    repo.reject(&["rev-parse", "feature/topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    repo.git(&["tag", "-f", "v1"]);
+    repo.corgit(&["tag", "-d", "v1"]);
+    assert_eq!(repo.git(&["tag"]), b"keep\n");
+    repo.git(&["fsck", "--strict"]);
+    repo.git(&["branch", "future"]);
+    repo.git(&["reset", "--soft", "HEAD^"]);
+    repo.reject(&["branch", "-d", "future"]);
+    repo.corgit(&["branch", "-D", "future"]);
+    repo.same(&["show-ref"]);
+}
+
+#[test]
+fn fetch_writes_only_objects_and_fetch_head_even_from_packed_bare() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["clone", ".", "peer"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    repo.corgit(&["clone", "--bare", ".", "remote"]);
+    repo.git(&["-C", "remote", "gc", "--quiet"]);
+    let before = repo.git(&["-C", "peer", "rev-parse", "HEAD"]);
+    repo.corgit(&["-C", "peer", "fetch", "../remote"]);
+    assert_eq!(repo.git(&["-C", "peer", "rev-parse", "HEAD"]), before);
+    repo.same(&["-C", "peer", "rev-parse", "FETCH_HEAD"]);
+    assert_eq!(
+        repo.git(&["-C", "peer", "rev-parse", "FETCH_HEAD"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+    repo.git(&["-C", "peer", "fsck", "--strict"]);
+}
+
+#[test]
+fn switch_branches_and_detach_tags_without_sweeping_local_files() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["tag", "-a", "v1", "--author", AUTHOR, "-m", "first"]);
+    repo.corgit(&["checkout", "-b", "work/topic"]);
+    assert_eq!(repo.git(&["branch", "--show-current"]), b"work/topic\n");
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(repo.0.join("src/nested"), "line").unwrap();
+    fs::write(repo.0.join("hello.txt"), "new version").unwrap();
+    repo.corgit(&[
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "change",
+        "src/nested",
+        "hello.txt",
+    ]);
+    let next = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.corgit(&["checkout", "main"]);
+    assert!(!repo.0.join("src/nested").exists());
+    assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"hello\n");
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+
+    let other = repo.0.join("src/nested");
+    fs::write(&other, "untracked").unwrap();
+    repo.reject(&["checkout", "work/topic"]);
+    assert_eq!(fs::read(&other).unwrap(), b"untracked");
+    assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"hello\n");
+    fs::remove_file(other).unwrap();
+    fs::write(repo.0.join("hello.txt"), "do not lose").unwrap();
+    for args in [
+        &["checkout", "work/topic"][..],
+        &["merge", "--ff-only", "work/topic"],
+    ] {
+        repo.reject(args);
+    }
+    repo.git(&["add", "hello.txt"]);
+    let index = fs::read(repo.0.join(".git/index")).unwrap();
+    repo.reject(&["switch", "work/topic"]);
+    repo.reject(&["merge", "--ff-only", "work/topic"]);
+    assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"do not lose");
+    repo.git(&["restore", "--staged", "--worktree", "hello.txt"]);
+    repo.corgit(&["merge", "--ff-only", "work/topic"]);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), next);
+    repo.corgit(&["checkout", "--detach", "v1"]);
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD"]),
+        repo.git(&["rev-parse", "v1^{}"])
+    );
+    assert!(repo.git(&["branch", "--show-current"]).is_empty());
+    repo.corgit(&["switch", "main"]);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    repo.git(&["fsck", "--strict"]);
+}
+
+#[test]
+fn local_pull_advances_a_branch_and_keeps_unrelated_edits() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["clone", ".", "peer"]);
+    fs::write(repo.0.join("next.txt"), "next").unwrap();
+    repo.corgit(&["commit", "--author", AUTHOR, "-m", "next", "next.txt"]);
+    fs::write(repo.0.join("peer/hello.txt"), "keep this").unwrap();
+    repo.corgit(&["-C", "peer", "pull", "..", "main"]);
+    assert_eq!(
+        fs::read(repo.0.join("peer/hello.txt")).unwrap(),
+        b"keep this"
+    );
+    assert_eq!(fs::read(repo.0.join("peer/next.txt")).unwrap(), b"next");
+    assert_eq!(
+        repo.git(&["-C", "peer", "status", "--porcelain"]),
+        b" M hello.txt\n"
+    );
+}
+
+fn diverged() -> Scratch {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    let path = repo.0.join("lines");
+    fs::write(&path, b"one\ntwo\nthree\nfour\nfive\n").unwrap();
+    repo.corgit(&["commit", "--author", AUTHOR, "-m", "base", "lines"]);
+    repo.corgit(&["checkout", "-b", "topic"]);
+    fs::write(&path, b"one\ntwo\nthree\nfour\nFIVE\n").unwrap();
+    repo.git(&["commit", "-am", "last line"]);
+    fs::write(repo.0.join("topic-only"), "unique").unwrap();
+    repo.corgit(&[
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "add topic file",
+        "topic-only",
+    ]);
+    repo.corgit(&["switch", "main"]);
+    fs::write(path, b"ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+    repo.git(&["commit", "-am", "first line"]);
+    repo.git(&["gc", "--quiet"]);
+    repo
+}
+
+#[test]
+fn three_way_merge_and_linear_rebase_are_interoperable_and_protect_local_edits() {
+    for rebase in [false, true] {
+        let repo = diverged();
+        let main = repo.git(&["rev-parse", "main"]);
+        let topic = repo.git(&["rev-parse", "topic"]);
+        let args = if rebase {
+            repo.corgit(&["checkout", "topic"]);
+            vec!["rebase", "--author", AUTHOR, "main"]
+        } else {
+            repo.reject(&["merge", "--ff-only", "topic"]);
+            vec!["merge", "--author", AUTHOR, "-m", "both sides", "topic"]
+        };
+        let original = repo.git(&["rev-parse", "HEAD"]);
+        let path = repo.0.join("lines");
+        fs::write(&path, b"keep this").unwrap();
+        repo.reject(&args);
+        assert_eq!(fs::read(&path).unwrap(), b"keep this");
+        repo.git(&["add", "lines"]);
+        let before = fs::read(repo.0.join(".git/index")).unwrap();
+        repo.reject(&args);
+        assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), before);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), original);
+        repo.git(&["restore", "--staged", "--worktree", "lines"]);
+        repo.corgit(&args);
+        assert_eq!(fs::read(path).unwrap(), b"ONE\ntwo\nthree\nfour\nFIVE\n");
+        assert_eq!(fs::read(repo.0.join("topic-only")).unwrap(), b"unique");
+        assert_eq!(repo.git(&["rev-parse", "ORIG_HEAD"]), original);
+        if rebase {
+            assert_eq!(repo.git(&["rev-parse", "HEAD~2"]), main);
+            assert_eq!(
+                repo.git(&["log", "-2", "--format=%s"]),
+                b"add topic file\nlast line\n"
+            );
+            assert_eq!(
+                repo.git(&["log", "-1", "--format=%an (%ae) - %cn", "HEAD^"]),
+                b"Test (test@example.invalid) - Corgi Test\n"
+            );
+            assert_ne!(repo.git(&["rev-parse", "HEAD"]), topic);
+        } else {
+            assert_eq!(repo.git(&["rev-parse", "HEAD^1"]), main);
+            assert_eq!(repo.git(&["rev-parse", "HEAD^2"]), topic);
+            assert_eq!(repo.git(&["log", "-1", "--format=%s"]), b"both sides\n");
+        }
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+        repo.git(&["fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn conflicts_stop_before_any_ref_or_index_changes_even_late_in_rebase() {
+    let repo = diverged();
+    fs::write(repo.0.join("topic-only"), "independent").unwrap();
+    repo.corgit(&[
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "same name",
+        "topic-only",
+    ]);
+    for rebase in [false, true] {
+        let args = if rebase {
+            repo.corgit(&["switch", "topic"]);
+            vec!["rebase", "--author", AUTHOR, "main"]
+        } else {
+            vec!["merge", "--author", AUTHOR, "-m", "both", "topic"]
+        };
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let before = fs::read(repo.0.join(".git/index")).unwrap();
+        let out = repo.command(env!("CARGO_BIN_EXE_corgit"), &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("conflict at topic-only"));
+        assert_eq!(tip, repo.git(&["rev-parse", "HEAD"]));
+        assert_eq!(before, fs::read(repo.0.join(".git/index")).unwrap());
+        assert!(!repo.0.join(".git/ORIG_HEAD").exists());
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+}
+
+#[test]
+fn explicit_no_ff_creates_two_parents_and_rebase_refuses_to_flatten_a_merge() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["branch", "independent"]);
+    repo.corgit(&["switch", "-c", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "new"]);
+    repo.corgit(&["checkout", "main"]);
+    repo.corgit(&[
+        "merge", "--no-ff", "--author", AUTHOR, "-m", "merge", "topic",
+    ]);
+    let merged = repo.git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD^2"]),
+        repo.git(&["rev-parse", "topic"])
+    );
+    repo.corgit(&["switch", "independent"]);
+    repo.git(&["commit", "--allow-empty", "-m", "new base"]);
+    repo.corgit(&["switch", "main"]);
+    repo.reject(&["rebase", "--author", AUTHOR, "independent"]);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), merged);
     repo.git(&["fsck", "--strict"]);
 }
