@@ -67,7 +67,7 @@ Verify the download in the directory containing both files. For the x86-64-v3 IS
 
 Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
 
-For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). An optional second slot lets you try a new build once. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
+For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). With two slots, press **B** at boot or use the builder's one-time `CorgosLiveTrial` request to try the new build unattended. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
 
 ### Installing to Disk
 
@@ -457,7 +457,7 @@ The kernel debugger is off by default. Set `wait_for_start = true` in the boot I
 
 Under QEMU, run `./run.py -a x86_64 --gdb-port 1234` and load the matching kernel ELF in GDB or LLDB. GDB applies the relocation from `qOffsets` on `target remote 127.0.0.1:1234`. In LLDB, use `gdb-remote 127.0.0.1:1234`, `command script import tools/lldb_corgos.py` and `corgos-relocate`. The separate `--qemu-gdb 1234` option starts QEMU's own debugger.
 
-As host root, inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
+As host root, inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md), [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
 
 `posixd` writes ELF64 core dumps as root with mode `0600` in `/var/cores` (`0700`). A dump is limited to 8 MiB, and the directory to 32 files and 64 MiB. Archive or remove old dumps to make room. Out-of-memory termination skips the dump.
 

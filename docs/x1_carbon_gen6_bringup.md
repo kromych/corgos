@@ -1,10 +1,10 @@
 # ThinkPad X1 Carbon Gen 6 bring-up
 
-The tested Lenovo 20KG0022US runs Windows on the internal NVMe drive. Leave Windows Boot Manager first. Use F12 to select the UEFI USB device for each CorgOS session. The [Fedora and GRUB procedure](bare_metal_update.md) applies to the other test machines.
+The tested Lenovo 20KG0022US runs Windows on the internal NVMe drive. Leave the firmware boot order alone. Use F12 to select the UEFI USB device if Windows Boot Manager comes first. On this unit USB HDD already precedes Windows Boot Manager. With the stick connected, a reboot starts CorgOS again. The [Fedora and GRUB procedure](bare_metal_update.md) applies to the other test machines.
 
 ## Live boot and recovery
 
-The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. It contains one GPT partition with the EFI loader, kernel and compressed Live root. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.
+The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. A fresh image contains one GPT partition with the EFI loader, kernel and compressed Live root. An older release stick refreshed with just the RAM image’s EFI partition retains its original second partition. The RAM boot leaves that filesystem unused. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.
 
 Build an x86-64-v3 image in a separate output directory. Keep the image, its SHA-256 file and the payload directory printed by the builder together.
 
@@ -23,7 +23,7 @@ python3 tools/build_live_media.py -a x86_64 --out-dir target/x1-trial \
 
 1. Keep a separate, tested single-slot image. Both slots share the new EFI loader and FAT32 volume. A second stick also protects against a failed rewrite or broken loader.
 2. Verify the removable device by capacity, USB identity and partition layout before writing. The `.img` is a whole-disk image and replaces the partition table. The `.esp` is just the FAT32 partition. Never write either to the internal drive. For an existing diagnostic stick, an ESP-only refresh requires an exact size match and a backup. Check the written bytes by reading them back, then eject the stick.
-3. Select the USB device with F12. Press **B** within five seconds to try the new system once. Enter or no key selects **A**. A single-slot image skips the menu. Confirm the revision on the login banner or with `uname -a`.
+3. Boot the USB device. At the menu press **B** within five seconds to try the new system once. Enter or no key selects **A**. A single-slot image skips the menu. Confirm the revision on the login banner or with `uname -a`.
 4. If the trial hangs, allow the watchdog to reset the machine. The boot configuration requests a 30-second hardware watchdog. A responsive kernel can continue feeding it even when a service stalls. Try Ctrl+Alt+Del from the keyboard. On the next USB boot let A start. Remove the stick to boot Windows.
 5. Confirm `/dev/ram0 / ext2` in `/proc/mounts`. A new RAM boot may have a different SSH host key. Verify the machine and its key locally before trusting the new key.
 
@@ -42,6 +42,14 @@ RAM USB skips boot-log collection and ESP crash archival. CorgOS can still use i
 | `d39e98a` | Live RAM boot reached login. Nine daemons were ready with zero restarts. The desktop, keyboard, USB Ethernet and SSH worked. |
 
 The working boot included the one-shot timer fix, bounded dependency waits for text login and HDA firmware stream shutdown before reset. The run did not isolate a single cause of the earlier stall. On the working boot, audio was ready at 0.662 s, graphics at 0.701 s, xHCI at 2.865 s, networking and VFS at 2.909 s, and the shell and SSH at 2.922 s and 2.923 s. The 44 MiB ext2 RAM root passed the startup check with zero errors and warnings. Both memory accounting deltas were zero.
+
+### Unattended USB trial
+
+With the RTL8153 hub plugged in at power-on, the loader from `8423130` selected B (`b757842`) once over A (`d39e98a`). The original stick's 48 MiB EFI partition was backed up, replaced and read back. Both GPTs and the unused 44 MiB USB root matched the originals. The internal NVMe device remained `ro-raw`. Firmware still reported USB HDD first and Windows Boot Manager second. B returned `EFI_NOT_FOUND` for `CorgosLiveTrial`. The next unattended boot into A was tested under OVMF.
+
+The Ethernet link came up at 4.405 s, xHCI was ready at 4.716 s and POSIX at 4.775 s. SSH returned after about 20 seconds offline. The 30-second Intel watchdog was active. The previous UEFI record reported an orderly reboot of `d39e98a` after 4,293,475 ms, including CPU, interrupt, memory, I/O and network counters. The RAM root check reported zero errors and warnings.
+
+Eight runs of `stresstest` passed all four phases on eight logical CPUs with zero reported page faults. All nine daemons stayed ready with zero restarts. Frame and DMA counts stayed at 909 and 1,694 pages, respectively. Both memory accounting deltas stayed zero. OS memory rose from 130.5 to 133.6 MiB on the first run and by another 76 KiB over the next four. The final three runs with profiling added 32 KiB. The measurements cover a short run. Stack snapshots resolved user frames, and `perf stacks 3` resolved kernel frames by image offset. Panel vblank counts advanced with zero FIFO underruns.
 
 ## Hardware observed on this unit
 
@@ -73,11 +81,12 @@ acpi battery
 bark --list
 ```
 
-* **Battery.** The working boot returned `present: 0`. The N23 reader matched this unit's DSDT and ECDT offline. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
-* **Audio.** The original image lacked the Bark tracks. All four bundled tracks decoded on the running machine after copying them to RAM. Check the new image's playlist, then try playback at a low volume.
+* **Battery.** Build `d39e98a` reported no battery. On `b757842`, `acpi battery` and `/proc/battery` agreed on AC power and charging at 79% and 12,467 mV. Later samples reached 82% and 12,554 mV. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
+* **Audio.** On B, `bark --list` found all four tracks in the image. Each `bark --bench` completed in 24–31 ms without playback. Listen at low volume to check the speaker and headphone routes.
 * **Networking.** Keep the RTL8153 attached. The 8265 code recognizes the device and tests the [API 36 firmware layout](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/cfg/8000.c) and [two-processor transfer sequence](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c.html#715) with synthetic inputs. It leaves the radio unbound. Hardware upload, firmware startup, NVM, scanning and association remain to be tested. No Intel firmware is bundled.
+* **Card reader.** On B the `0bda:0328` reader again timed out after 1,002 ms during SCSI initialization. This does not establish whether a card was present. Log the failing SCSI command and transfer phase, then compare cold boots with and without a card. The separate Norelsys device reported no media.
 * **Display and USB.** Try a 30 Hz external screen, switch back to the integrated panel, and check the console on another VT. Reconnect the external hub with network traffic active. Compare `free -v` and the display and USB reports before and after. Preserve the Intel port settling period and the dock's AUX retry behavior. Repeated unrelated interrupts must leave a due timer armed.
 
 ## Regression tests
 
-`python3 tools/test_live_install.py` boots both RAM slots under OVMF. The test selects B, reuses the same USB image and firmware variable store without a keypress, then changes a byte inside B's compressed archive and selects B again. Expect B, A and A with a checksum warning, respectively. Each run must mount the RAM root and leave a separate disk byte-for-byte unchanged. These checks passed under emulation. Physical A/B switching and battery readings are still pending.
+`python3 tools/test_live_install.py` boots both RAM slots under OVMF. The test sets the one-shot request in a separate Live ISO boot, starts B unattended, checks that the variable is gone and starts A unattended with the same firmware store. It also tries B from the keyboard, checks the next default boot and corrupts B's compressed archive to exercise recovery to A. Each run must mount the RAM root and leave a separate disk byte-for-byte unchanged.
