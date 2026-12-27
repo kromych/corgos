@@ -11,7 +11,7 @@ use crate::{BlockDevice, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::posix::EROFS;
+use corgos_abi::posix::{EIO, EROFS};
 use spin::Mutex;
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -358,6 +358,16 @@ impl<D: BlockDevice> CachedBlockDev<D> {
         }
     }
 
+    // Validate a complete span before admitting a prefix, evicting any
+    // dirty page, or narrowing offsets to the device's u32 block numbers.
+    fn check_span(&self, first: u32, count: usize) -> Result<(), i32> {
+        let limit = self.total_blocks.min(u64::from(u32::MAX) + 1);
+        if count as u64 > limit.saturating_sub(u64::from(first)) {
+            return Err(-EIO);
+        }
+        Ok(())
+    }
+
     /// One-way fence for a damaged mount. Reject writes at cache admission
     /// and writeback, including eviction caused by a reader.
     pub(crate) fn make_read_only(&self) {
@@ -407,11 +417,16 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         self.flush_dirty_blocks()
     }
 
+    fn flush(&mut self) -> Result<(), i32> {
+        self.flush_all()
+    }
+
     fn block_count(&self) -> u64 {
         self.total_blocks
     }
 
     fn read_for_scan(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.check_span(blk_num, 1)?;
         let g = self.inner.lock();
         if let Some(idx) = g.index.get(blk_num) {
             dst.copy_from_slice(&g.slots[idx].data[..]);
@@ -422,6 +437,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
     }
 
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.check_span(blk_num, 1)?;
         let mut g = self.inner.lock();
         if let Some(idx) = g.index.get(blk_num) {
             let slot = &mut g.slots[idx];
@@ -442,6 +458,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
     }
 
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.check_span(start_blk, dst.len())?;
         if dst.is_empty() {
             return Ok(());
         }
@@ -451,7 +468,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         let mut g = self.inner.lock();
         let mut i = 0usize;
         while i < dst.len() {
-            let bno = start_blk.wrapping_add(i as u32);
+            let bno = start_blk + i as u32;
             if let Some(idx) = g.index.get(bno) {
                 let slot = &mut g.slots[idx];
                 slot.referenced = true;
@@ -463,7 +480,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
             let run_start = i;
             let mut run_len = 0usize;
             while i + run_len < dst.len() && run_len < MAX_BATCH_BLOCKS {
-                let b = start_blk.wrapping_add((i + run_len) as u32);
+                let b = start_blk + (i + run_len) as u32;
                 if g.index.contains_key(b) {
                     break;
                 }
@@ -476,7 +493,7 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
                 g.dev.read_blocks(bno, run_slice)?;
             }
             for (k, blk_data) in run_slice.iter().enumerate() {
-                let b = bno.wrapping_add(k as u32);
+                let b = bno + k as u32;
                 let idx = g.evict_or_alloc()?;
                 let slot = &mut g.slots[idx];
                 slot.blk_num = b;
@@ -496,13 +513,14 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
     }
 
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.check_span(start_blk, blocks.len())?;
         if blocks.is_empty() {
             return Ok(());
         }
         let mut g = self.inner.lock();
         g.require_writable()?;
         for (i, src) in blocks.iter().enumerate() {
-            let blk_num = start_blk.wrapping_add(i as u32);
+            let blk_num = start_blk + i as u32;
             let idx = match g.index.get(blk_num) {
                 Some(idx) => idx,
                 None => {
@@ -530,7 +548,32 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
-    use corgos_abi::posix::EIO;
+
+    #[test]
+    fn invalid_span_does_not_evict_or_cache_a_prefix() {
+        for (count, last) in [(17, 16), (u64::MAX, u32::MAX)] {
+            let disk = crate::mkfs::tests::SparseBlockDev::new(count);
+            let mut cache = CachedBlockDev::new(disk, 16);
+            cache.write_blocks(0, &[[7; BLOCK_SIZE]; 16]).unwrap();
+            let mut dst = [[42; BLOCK_SIZE]; 2];
+            assert_eq!(cache.read_blocks(last, &mut dst), Err(-EIO));
+            assert_eq!(cache.write_blocks(last, &dst), Err(-EIO));
+            if last != u32::MAX {
+                assert_eq!(cache.write_block(last + 1, &dst[0]), Err(-EIO));
+                assert_eq!(cache.read_block(last + 1, &mut dst[0]), Err(-EIO));
+                assert_eq!(cache.read_for_scan(last + 1, &mut dst[0]), Err(-EIO));
+            }
+            assert_eq!(dst, [[42; BLOCK_SIZE]; 2]);
+            assert_eq!(cache.dirty_count(), 16);
+            assert_eq!(cache.inner.lock().clock_hand, 0);
+            cache.write_block(last, &dst[0]).unwrap();
+            cache.flush_all().unwrap();
+            let g = cache.inner.lock();
+            g.dev.read_block(0, &mut dst[0]).unwrap();
+            g.dev.read_block(last, &mut dst[1]).unwrap();
+            assert_eq!(dst, [[7; BLOCK_SIZE], [42; BLOCK_SIZE]]);
+        }
+    }
 
     #[derive(Default)]
     struct GatherDisk {
@@ -586,8 +629,8 @@ mod tests {
         assert_eq!(cache.inner.lock().dev.flushes, 0);
         assert_eq!(cache.flush_dirty_up_to(34), Ok(34));
         assert_eq!(cache.dirty_count(), 1);
-        cache.flush_all().unwrap();
-        cache.flush_all().unwrap();
+        BlockDevice::flush(&mut cache).unwrap();
+        BlockDevice::flush(&mut cache).unwrap();
         let g = cache.inner.lock();
         assert_eq!(g.batch_buf.capacity(), 0);
         assert_eq!(g.dev.flushes, 1);
