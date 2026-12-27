@@ -49,9 +49,9 @@ fn mac(peer: &ScannedBss, local: [u8; 6], aid: u16) -> Vec<u8> {
         node_mac: local,
         bssid: peer.bssid,
         associated: aid != 0,
-        has_ht: false,
+        has_ht: peer.has_ht,
         erp_use_prot: peer.erp_use_prot,
-        ht_prot_mode: 0,
+        ht_prot_mode: if peer.has_ht { peer.ht_prot_mode } else { 0 },
         aid,
         beacon_interval: peer.beacon_interval,
         scan_listen: false,
@@ -90,10 +90,10 @@ impl Session {
             queues,
             0xffff,
             aid,
-            false,
-            false,
-            0,
-            0,
+            peer.has_ht,
+            self.active()?.mimo,
+            peer.ht_ampdu_max_exp,
+            peer.ht_mpdu_spacing,
             update,
         );
         cmd.resize(48, 0);
@@ -199,13 +199,15 @@ impl Session {
             let request = if auth {
                 wlan::build_auth_req(local, peer.bssid, seq)
             } else {
-                wlan::build_assoc_req(
+                wlan::build_assoc_req_ht(
                     local,
                     peer.bssid,
                     &peer.ssid,
                     seq + 2,
                     peer.channel > 14,
                     true,
+                    peer.has_ht,
+                    self.active()?.mimo,
                 )
             };
             self.active()?.transmit(bus, MGMT, &request)?;
@@ -229,7 +231,8 @@ impl Session {
                         if status != 0 || !(1..=2007).contains(&aid) {
                             return Err("AP association rejected");
                         }
-                        self.active()?.rate.associated(&frame[30..]);
+                        let live = self.active()?;
+                        live.rate.associated(&frame[30..], peer.has_ht, live.mimo);
                         return Ok(aid);
                     }
                 }

@@ -220,6 +220,8 @@ pub(crate) struct Live {
     pub(crate) time_event: AssociationEvent,
     pub(crate) rate: rate::Control,
     channel: u8,
+    pub(crate) mimo: bool,
+    ht: bool,
     antennas: u32,
     tx: [Queue; 2],
 }
@@ -289,7 +291,7 @@ impl Live {
                         if frame[10..16] == peer.bssid && frame[16..22] == peer.bssid {
                             self.last_beacon = now;
                         }
-                    } else if let Some(peer) = parse_beacon_or_probe_resp(frame, self.channel) {
+                    } else if let Some(mut peer) = parse_beacon_or_probe_resp(frame, self.channel) {
                         self.matched_ssid |= peer.ssid == self.ssid;
                         if peer.ssid == self.ssid
                             && peer.bssid == frame[10..16]
@@ -302,6 +304,7 @@ impl Live {
                         {
                             self.last_beacon = now;
                             self.rate.beacon(&frame[36..]);
+                            peer.has_ht &= self.ht && self.rate.can_ht();
                             self.candidate = Some(peer);
                         }
                     }
@@ -383,6 +386,8 @@ impl Session {
             last_beacon: 0,
             time_event: Default::default(),
             rate: Default::default(),
+            ht: radio.ht,
+            mimo: radio.mimo,
             antennas: (radio.phy >> 16) & 15,
             tx: Default::default(),
         });

@@ -366,6 +366,8 @@ pub(crate) struct Radio {
     address: [u8; 6],
     scan_channels: Vec<u8>,
     pub(crate) station_channels: Vec<u8>,
+    pub(crate) ht: bool,
+    pub(crate) mimo: bool,
 }
 
 // Only protocol metadata is printable, never the NVM body.
@@ -487,6 +489,8 @@ impl Session {
             mac_override: override_mac.is_some(),
             scan_channels,
             station_channels,
+            ht: bands & 4 != 0,
+            mimo: bands & (1 << 5) == 0 && phy & 0x0033_0000 == 0x0033_0000,
             address,
         })
     }

@@ -116,7 +116,7 @@ impl Network {
         self.ring.publish_mac(session.active()?.local);
         self.ring.set_link_up(true);
         uprintln!(
-            "[iwlwifid] 8265 WPA2 authorized, link up, TX OFDM ceiling={} Mbps",
+            "[iwlwifid] 8265 WPA2 authorized, link up, TX ceiling={} Mbps",
             session.active()?.rate.maximum()
         );
         let result = self
@@ -148,7 +148,7 @@ impl Network {
             },
         ];
         let mut eth = [0; NIC_SLOT_STRIDE];
-        let mut last_rate = session.active()?.rate.current();
+        let mut last_tx = 0;
         let mut next_report = dev.now().saturating_add(2_000 * MS);
         loop {
             // Acknowledge old causes before consuming the producer index.
@@ -169,14 +169,20 @@ impl Network {
             if now.saturating_sub(active.last_beacon) > 10_000 * MS {
                 return Err("station beacon timeout");
             }
-            if now >= next_report && active.rate.current() != last_rate {
-                last_rate = active.rate.current();
-                next_report = now.saturating_add(30_000 * MS);
-                uprintln!(
-                    "[iwlwifid] 8265 TX OFDM={} Mbps fallbacks={}",
-                    last_rate,
-                    active.rate.fallbacks
-                );
+            if now >= next_report {
+                let data = active.queue(live::DATA)?;
+                if data.acked.saturating_sub(last_tx) >= 256 {
+                    last_tx = data.acked;
+                    uprintln!(
+                        "[iwlwifid] 8265 TX={} Mbps acked={} failed={} fallbacks={} rx_drops={}",
+                        active.rate.current(),
+                        data.acked,
+                        data.failed,
+                        active.rate.fallbacks,
+                        active.dropped
+                    );
+                }
+                next_report = now.saturating_add(10_000 * MS);
             }
             let mut badge = 0;
             for _ in 0..live::SLOTS {

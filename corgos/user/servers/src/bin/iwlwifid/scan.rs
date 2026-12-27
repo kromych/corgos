@@ -36,6 +36,9 @@ fn channel_index(ch: u8) -> Option<usize> {
     }
 }
 pub(super) fn candidates(reg: &[u8], bands: u8, station: bool) -> Vec<u8> {
+    // With LAR, the factory map is an inventory for passive discovery.
+    // Keep its valid, width, radar and indoor restrictions. The current
+    // firmware MCC profile below must explicitly permit active operation.
     let candidates = [
         1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 36, 40, 44, 48, 149, 153, 157, 161, 165,
     ];
@@ -45,10 +48,7 @@ pub(super) fn candidates(reg: &[u8], bands: u8, station: bool) -> Vec<u8> {
         .filter(|&ch| {
             let band = if ch <= 14 { 1 } else { 2 };
             bands & band != 0
-                && channel_index(ch).is_some_and(|i| {
-                    reg.get(2 * i..2 * i + 2)
-                        .is_some_and(|flags| allowed(flags) && (!station || flags[0] & 8 != 0))
-                })
+                && channel_index(ch).is_some_and(|i| reg.get(2 * i..2 * i + 2).is_some_and(allowed))
         })
         .collect()
 }
@@ -294,6 +294,30 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_passive_channel_requires_current_authorization() {
+        let mut factory = [0; 102];
+        factory[86..88].copy_from_slice(&[1, 1]);
+        let list = candidates(&factory, 2, true);
+        assert_eq!(list, [153]);
+        assert!(candidates(&factory, 1, true).is_empty());
+        assert!(candidates(&factory, 2, false).is_empty());
+        let mut profile = [0; 16 + 4 * 51];
+        profile[12] = 51;
+        let off = 16 + 4 * 43;
+        profile[off + 1] = 1;
+        for flags in [1, 8, 9 | 16, 9 | 32] {
+            profile[off] = flags;
+            assert!(eligible(&profile, &list, true).unwrap().is_empty());
+        }
+        profile[off] = 9;
+        assert_eq!(eligible(&profile, &list, true).unwrap(), [153]);
+        for flags in [0, 1 | 16, 1 | 32] {
+            factory[86] = flags;
+            assert!(candidates(&factory, 2, true).is_empty());
+        }
+    }
 
     #[test]
     fn extended_upper_band_uses_same_slot_in_both_profiles() {
