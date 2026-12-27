@@ -241,8 +241,8 @@ impl Tree {
         }
         // Match the directory size limit of read_dir_entries. Read the
         // single indirect block once, accounting for it in the scan budget.
-        let blocks = inode.size as usize / BLOCK_SIZE;
-        if blocks > 1024 || inode.uses_extents() {
+        let blocks = inode.directory_blocks().map_err(|_| -EOPNOTSUPP)?;
+        if inode.uses_extents() {
             return Err(-EOPNOTSUPP);
         }
         let valid = |b| b != 0 && b < fs.sb.blocks_count && maps.block(b) && !maps.metadata(b);

@@ -184,10 +184,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if dir.size == 0 || !dir.size.is_multiple_of(BLOCK_SIZE as u64) {
             return Err(-EIO);
         }
-        let blocks = (dir.size / BLOCK_SIZE as u64) as usize;
-        if blocks > 1024 {
-            return Err(-EIO);
-        }
+        let blocks = dir.directory_blocks()?;
         let mut parent = None;
         let mut block = [0; BLOCK_SIZE];
         for lb in 0..blocks {
