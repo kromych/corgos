@@ -97,7 +97,10 @@ impl Session {
             update,
         );
         cmd.resize(48, 0);
-        if self.send(bus, fw::MVM_ADD_STA, &cmd)? != [1, 0, 0, 0] {
+        // ADD_STA_STATUS_MASK selects the low byte. The upper bytes of
+        // this four-byte response are not part of the status code.
+        let reply = self.send(bus, fw::MVM_ADD_STA, &cmd)?;
+        if reply.len() != 4 || reply[0] != 1 {
             return Err("station entry rejected");
         }
         Ok(())
@@ -146,17 +149,15 @@ impl Session {
 
     pub(crate) fn associate(&mut self, bus: &impl Ring, peer: &ScannedBss) -> Result8265<()> {
         let local = self.active()?.local;
+        self.active()?.time_event = Default::default();
         let event = self.send(
             bus,
             fw::MVM_TIME_EVENT_CMD,
             &fw::build_time_event_cmd(0, 2000),
         )?;
-        if event.len() != 16 || event[..8] != [1, 0, 0, 0, 0, 0, 0, 0] || event[12..] != [0; 4] {
-            return Err("association time event rejected");
-        }
-        let uid = u32::from_le_bytes(event[8..12].try_into().unwrap());
+        let uid = self.active()?.time_event.response(&event)?;
         let until = bus.now().saturating_add(200 * MS);
-        while self.active()?.time_event != Some(uid) {
+        while !self.active()?.time_event.started(uid)? {
             if bus.now() >= until {
                 return Err("association time event timeout");
             }
@@ -192,7 +193,7 @@ impl Session {
         let local = self.active()?.local;
         self.active()?.incoming.clear();
         for seq in 0..2 {
-            if self.active()?.time_event != Some(uid) {
+            if !self.active()?.time_event.started(uid)? {
                 return Err("association window closed");
             }
             let request = if auth {

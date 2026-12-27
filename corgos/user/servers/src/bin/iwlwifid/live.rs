@@ -142,6 +142,63 @@ impl Queue {
     }
 }
 
+// Intel mvm/time-event.c: the reply identifies the requested event and
+// assigns a UID. Only a matching, executed START notification grants time
+// on the channel. It can arrive in the very same RX page as the reply.
+#[derive(Default, Debug)]
+pub(crate) struct AssociationEvent {
+    reply_len: usize,
+    reply: Option<[u32; 4]>, // status, event ID, unique ID, MAC context
+    notice_len: usize,
+    notice: Option<[u32; 4]>, // unique ID, MAC context, action, execution status
+}
+
+impl AssociationEvent {
+    fn fields(bytes: &[u8]) -> Option<[u32; 4]> {
+        let words: &[[u8; 4]; 4] = bytes.as_chunks::<4>().0.try_into().ok()?;
+        Some(words.map(u32::from_le_bytes))
+    }
+    pub(crate) fn response(&mut self, bytes: &[u8]) -> Result8265<u32> {
+        self.reply_len = bytes.len();
+        self.reply = Self::fields(bytes);
+        // Match TE_BSS_STA_AGGRESSIVE_ASSOC (0). As in the reference
+        // driver, the command status and color are not evidence of START.
+        match self.reply {
+            Some([_, 0, uid, _]) if bytes.len() == 16 => Ok(uid),
+            _ => Err("invalid association time event reply"),
+        }
+    }
+    pub(crate) fn notify(&mut self, bytes: &[u8]) -> Result8265<()> {
+        self.notice_len = bytes.len();
+        let Some(data) = bytes
+            .get(8..)
+            .filter(|data| data.len() == 16)
+            .and_then(Self::fields)
+        else {
+            return Err("invalid association time event notification");
+        };
+        if self.reply.is_none_or(|reply| reply[2] == data[0]) {
+            self.notice = Some(data);
+        }
+        Ok(())
+    }
+    pub(crate) fn started(&self, uid: u32) -> Result8265<bool> {
+        let Some([id, _, action, status]) = self.notice else {
+            return Ok(false);
+        };
+        if id != uid {
+            return Ok(false);
+        }
+        if status == 0 {
+            return Err("association time event not executed");
+        }
+        if action & 3 != 1 {
+            return Err("association time event ended");
+        }
+        Ok(true)
+    }
+}
+
 pub(crate) struct Live {
     ssid: String,
     pub(crate) channels: Vec<u8>,
@@ -153,7 +210,7 @@ pub(crate) struct Live {
     pub(crate) incoming: VecDeque<Vec<u8>>,
     pub(crate) dropped: u64,
     pub(crate) last_beacon: u64,
-    pub(crate) time_event: Option<u32>,
+    pub(crate) time_event: AssociationEvent,
     channel: u8,
     antennas: u32,
     tx: [Queue; 2],
@@ -200,15 +257,7 @@ impl Live {
                 let queue = queue_slot(((seq >> 8) & 31) as u8)?;
                 self.tx[queue].complete(seq as u8, payload)?;
             }
-            fw::MVM_TIME_EVENT_NOTIFICATION if payload.len() >= 24 => {
-                let uid = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-                if payload[16] & 1 != 0 && payload[20] & 1 != 0 {
-                    self.time_event = Some(uid);
-                }
-                if payload[16] & 2 != 0 && self.time_event == Some(uid) {
-                    self.time_event = None;
-                }
-            }
+            fw::MVM_TIME_EVENT_NOTIFICATION => self.time_event.notify(payload)?,
             fw::MVM_REPLY_RX_PHY_CMD if payload.len() >= 24 => self.channel = payload[22],
             fw::MVM_REPLY_RX_MPDU_CMD => {
                 let Some(frame) = mpdu(payload) else {
@@ -310,7 +359,7 @@ impl Session {
             incoming: VecDeque::new(),
             dropped: 0,
             last_beacon: 0,
-            time_event: None,
+            time_event: Default::default(),
             antennas: (radio.phy >> 16) & 15,
             tx: Default::default(),
         });
