@@ -14,7 +14,7 @@ use corgos_abi::posix::{
     PosixDirent, BLK_PROC_MAX_BYTES, EEXIST, ENAMETOOLONG, ENOENT, EOPNOTSUPP, EXDEV, O_CREAT,
     O_EXCL, O_RDONLY, O_WRONLY, S_IFDIR, S_IFMT, S_IFREG,
 };
-use corgos_git::{Entry, Error, Fs, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, Result};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -61,6 +61,22 @@ impl Local {
         };
         if path.len() + base > 4095 || path.split('/').any(|name| name.len() >= 63) {
             return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn create_file(&self, path: &str, data: &[u8], executable: bool, flush: bool) -> Result<()> {
+        self.validate(path)?;
+        let mode = if executable { 0o700 } else { 0o600 };
+        let fd = posix::open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+        checked(fd)?;
+        let mut result = write(fd, data);
+        if result.is_ok() && flush {
+            result = checked(posix::fsync(fd));
+        }
+        if let Err(e) = result.and(checked(posix::close(fd))) {
+            checked(posix::unlink(path))?;
+            return Err(e);
         }
         Ok(())
     }
@@ -160,17 +176,39 @@ impl Fs for Local {
     }
 
     fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
-        self.validate(path)?;
-        let mode = if executable { 0o700 } else { 0o600 };
-        let fd = posix::open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+        self.create_file(path, data, executable, true)
+    }
+
+    fn checkout_files<T>(
+        &self,
+        anchor: &str,
+        populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        // CorgOS fsync flushes the entire mount. Hold its original identity
+        // across the checkout so a detached USB device cannot be substituted.
+        self.validate(anchor)?;
+        let fd = posix::open(anchor, O_RDONLY, 0);
         checked(fd)?;
-        let result = write(fd, data).and_then(|_| checked(posix::fsync(fd)));
+        let (mut files, mut bytes) = (0, 0);
+        let result = populate(&mut |path, data, exec| {
+            self.create_file(path, data, exec, false)?;
+            files += 1;
+            bytes += data.len();
+            if files >= 128 || bytes >= 4 * 1024 * 1024 {
+                checked(posix::fsync(fd))?;
+                (files, bytes) = (0, 0);
+            }
+            Ok(())
+        })
+        .and_then(|value| {
+            // Also cover any trailing directories and empty worktrees.
+            checked(posix::fsync(fd))?;
+            Ok(value)
+        });
         let close = checked(posix::close(fd));
-        if let Err(e) = result.and(close) {
-            checked(posix::unlink(path))?;
-            return Err(e);
-        }
-        Ok(())
+        let value = result?;
+        close?;
+        Ok(value)
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {

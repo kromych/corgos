@@ -114,6 +114,18 @@ impl<F: Fs> Repository<'_, F> {
 
     /// Fresh checkout only. No overlays, link creation or submodule fetches.
     pub(crate) fn checkout(&self, dest: &str, id: Oid) -> Result<()> {
+        let files = self.fs.checkout_files(&join(&self.dir, "config"), |create| {
+            self.populate(dest, id, create)
+        })?;
+        self.publish("index", &index::encode(files))
+    }
+
+    fn populate(
+        &self,
+        dest: &str,
+        id: Oid,
+        create: &mut super::CheckoutWriter<'_>,
+    ) -> Result<index::Files> {
         let root = self.current_tree(id)?;
         let mut pending = vec![(String::new(), root)];
         let mut files = BTreeMap::new();
@@ -144,14 +156,14 @@ impl<F: Fs> Repository<'_, F> {
                         let data = self.object(entry.id)?.data;
                         bytes = bytes.checked_sub(data.len()).ok_or(Error::TooLarge)?;
                         let exec = entry.mode == "100755";
-                        self.fs.create(&path, &data, exec)?;
+                        create(&path, &data, exec)?;
                         files.insert(rel, (if exec { 0o100755 } else { 0o100644 }, entry.id));
                     }
                 }
                 Ok(())
             })?;
         }
-        self.publish("index", &index::encode(files))
+        Ok(files)
     }
 }
 

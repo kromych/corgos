@@ -446,6 +446,17 @@ mod faults {
         fn mkdir(&self, path: &str) -> Result<()> {
             Host.mkdir(path)
         }
+        fn checkout_files<T>(
+            &self,
+            anchor: &str,
+            populate: impl FnOnce(&mut corgos_git::CheckoutWriter<'_>) -> Result<T>,
+        ) -> Result<T> {
+            let value = Host.checkout_files(anchor, populate)?;
+            if anchor == format!("{}/config", self.target) {
+                return Err(Error::Io);
+            }
+            Ok(value)
+        }
         fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
             if let Some(other) = &self.replace {
                 if path == format!("{}.lock", self.target) {
@@ -462,6 +473,28 @@ mod faults {
         }
         fn remove_file(&self, path: &str) -> Result<()> {
             Host.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn failed_checkout_barrier_leaves_index_and_refs_unpublished() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let dest = repo.0.join("new");
+        let git = dest.join(".git");
+        let inject = Inject {
+            target: git.to_str().unwrap().into(),
+            replace: None,
+        };
+        let source = Repository::open(&inject, repo.0.to_str().unwrap()).unwrap();
+        assert_eq!(
+            source.clone_local(dest.to_str().unwrap(), false),
+            Err(Error::Io)
+        );
+        assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), b"hello\n");
+        for name in ["index", "index.lock", "refs/heads/main", "HEAD"] {
+            assert!(!git.join(name).exists(), "{name}");
         }
     }
 

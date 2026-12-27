@@ -75,6 +75,9 @@ pub enum Entry {
     Other,
 }
 
+/// Exclusive file creation inside a freshly allocated worktree.
+pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
+
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
@@ -88,6 +91,16 @@ pub trait Fs {
     fn mkdir(&self, path: &str) -> Result<()>;
     /// Write and flush a fresh regular file. Remove it on write failure.
     fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()>;
+    /// Populate a new clone before publishing its index or refs. An adapter
+    /// with a mount-wide barrier can group writes on the anchor's filesystem.
+    /// Success must cover every created file, including a partial last batch.
+    fn checkout_files<T>(
+        &self,
+        _anchor: &str,
+        populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        populate(&mut |path, data, exec| self.create(path, data, exec))
+    }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
