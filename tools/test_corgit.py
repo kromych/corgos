@@ -232,6 +232,8 @@ def exercise(proc, port, expected, head):
     assert b"current" in command(prefix + "checkout main && cat checkout/file")
     print("Corgit 2 MiB binary update, exact blob ID and conflicting history checks passed")
 
+    # The history exercises advanced main through a two-parent merge.
+    assert current in command(prefix + "rev-parse main")
     lines = command(f"corgit clone {url}/src.git wire && cat wire/file")
     assert b"second" in lines, lines
     assert head in command("corgit -C wire rev-parse sample")
@@ -240,17 +242,17 @@ def exercise(proc, port, expected, head):
     command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
     git = "corgit --auth-file token"
     lines = command(f"{git} -C checkout push {sink} main")
-    assert new + b" -> refs/heads/main" in lines, lines
+    assert current + b" -> refs/heads/main" in lines, lines
     lines = command(f"{git} -C checkout push {sink} sample")
     assert head + b" -> refs/tags/sample" in lines, lines
     lines = command(f"{git} -C wire fetch {sink} main")
-    assert new + b" -> FETCH_HEAD" in lines, lines
+    assert current + b" -> FETCH_HEAD" in lines, lines
     assert b"REFUSED" in command(f"{git} -C wire push {sink} main || echo REFUSED")
     lines = command(f"{git} -C wire push --force {sink} main")
     assert head + b" -> refs/heads/main" in lines, lines
-    assert new + b" -> refs/heads/main" in command(f"{git} -C checkout push {sink} main")
+    assert current + b" -> refs/heads/main" in command(f"{git} -C checkout push {sink} main")
     lines = command(f"{git} -C wire pull {sink} main && cat wire/file")
-    assert b"HEAD at " + new in lines and b"third" in lines, lines
+    assert b"HEAD at " + current in lines and b"current" in lines, lines
     print("Verified HTTPS clone, authenticated push, tag, fetch, rewind rejection, explicit force and pull")
 
 
