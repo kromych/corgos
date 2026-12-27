@@ -218,22 +218,6 @@ impl Device {
         sys::cap_delete(self.cap).map_err(|_| "DMA capability release failed")
     }
 
-    fn set(&self, reg: u32, bits: u32) -> Result8265<()> {
-        self.write(reg, self.read(reg)? | bits);
-        Ok(())
-    }
-
-    fn poll(&self, reg: u32, mask: u32, want: u32, stage: &'static str) -> Result8265<()> {
-        let end = self.now().saturating_add(50 * MS);
-        while self.read(reg)? & mask != want {
-            if self.now() >= end {
-                return Err(stage);
-            }
-            self.sleep(MS);
-        }
-        Ok(())
-    }
-
     fn claim(&self) -> Result8265<u32> {
         let rev = self.read(fw::CSR_HW_REV)?;
         if !probe::is_8265(rev) {
@@ -432,46 +416,6 @@ impl Device {
         session.send(self, image::FW_PAGING_BLOCK_CMD, &body)?;
         Ok(())
     }
-
-    fn stop(&self, rev: u32) -> Result8265<()> {
-        if self.read(fw::CSR_HW_REV)? != rev {
-            return Err("hardware changed before stop");
-        }
-        self.write(fw::CSR_INT_MASK, 0);
-        let gp = self.read(fw::CSR_GP_CNTRL)?;
-        let access =
-            fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ;
-        let stopped = if !self.dma_armed {
-            Ok(())
-        } else if gp & (access | fw::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP) == access {
-            self.write(probe::SERVICE_CFG, 0);
-            let tx = if self.tx_armed {
-                command::stop(self)
-            } else {
-                Ok(())
-            };
-            self.write(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
-            let idle = fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE;
-            tx.and(self.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout"))
-        } else {
-            Err("MAC access lost before RX stop")
-        };
-        self.set(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_STOP_MASTER)?;
-        let disabled = fw::CSR_RESET_REG_FLAG_MASTER_DISABLED;
-        self.poll(fw::CSR_RESET, disabled, disabled, "stop master timeout")?;
-        self.write(
-            fw::CSR_GP_CNTRL,
-            self.read(fw::CSR_GP_CNTRL)?
-                & !(fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ | fw::CSR_GP_CNTRL_REG_FLAG_INIT_DONE),
-        );
-        self.write(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_SW_RESET);
-        self.sleep(5 * MS);
-        if self.read(fw::CSR_HW_REV)? != rev {
-            return Err("hardware changed on stop");
-        }
-        self.write(fw::CSR_INT_MASK, 0);
-        stopped
-    }
 }
 
 pub(super) fn run(cfg: &ServerBootConfig) {
@@ -599,8 +543,10 @@ fn epoch<T>(
             uprintln!("[iwlwifid] 8265 {header:?}");
         }
     }
-    let stopped = device.stop(rev);
-    let disabled = bus_master(device.ecam.va, false);
+    let (stopped, disabled) =
+        probe::quiesce(&device, rev, device.dma_armed, device.tx_armed, || {
+            bus_master(device.ecam.va, false)
+        });
     if stopped.is_ok() && disabled {
         device.release()?;
         uprintln!("[iwlwifid] 8265 {label} stopped, PCI DMA disabled");

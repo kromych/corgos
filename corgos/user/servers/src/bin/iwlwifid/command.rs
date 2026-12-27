@@ -185,7 +185,7 @@ impl Session {
     ) -> Result8265<Vec<u8>> {
         let end = bus.now().saturating_add(limit_ms * MS).min(self.until);
         let mut response = None;
-        loop {
+        while bus.now() < end {
             bus.interrupts()?;
             let closed = closed_index(bus.closed(), self.consumed)?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
@@ -231,17 +231,15 @@ impl Session {
             if self.consumed == RX_PUBLISHED {
                 return Err("command RX exhausted");
             }
-            if bus.now() >= end {
-                return Err(if expected.is_some() {
-                    "command timeout"
-                } else if self.scan.is_some() {
-                    "passive scan timeout"
-                } else {
-                    "calibration timeout"
-                });
-            }
             bus.sleep(MS);
         }
+        Err(if expected.is_some() {
+            "command timeout"
+        } else if self.scan.is_some() {
+            "passive scan timeout"
+        } else {
+            "calibration timeout"
+        })
     }
 
     pub(crate) fn calibrate(&mut self, bus: &impl Ring, phy_cmd: &[u8]) -> Result8265<()> {

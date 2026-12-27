@@ -21,6 +21,10 @@ struct MockBus {
     interrupts: Cell<u32>,
     pending: Cell<bool>,
     hung: Cell<bool>,
+    lost_clock: bool,
+    hung_rx: bool,
+    hung_master: bool,
+    delayed_rx: bool,
     writes: RefCell<Vec<(u32, u32)>>,
     staged_bytes: Cell<usize>,
     sram: Cell<Option<u32>>,
@@ -33,8 +37,26 @@ impl Bus for MockBus {
         Ok(match reg {
             fw::CSR_INT => self.interrupts.get(),
             fw::CSR_FH_INT_STATUS => 0,
+            fw::CSR_HW_REV => 0x230,
+            fw::CSR_RESET => {
+                if self.hung_master {
+                    0
+                } else {
+                    fw::CSR_RESET_REG_FLAG_MASTER_DISABLED
+                }
+            }
+            fw::FH_MEM_RSSR_RX_STATUS_REG => {
+                if self.hung_rx {
+                    0
+                } else {
+                    fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE
+                }
+            }
+            fw::CSR_GP_CNTRL if self.lost_clock => 0,
             fw::CSR_GP_CNTRL => {
-                fw::CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW | fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY
+                fw::CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW
+                    | fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY
+                    | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ
             }
             fw::HBUS_TARG_PRPH_RDAT => self.sram.get().unwrap_or(0x50),
             fw::FH_TX_CHICKEN_BITS_REG => 0,
@@ -87,6 +109,9 @@ impl Bus for MockBus {
 
 impl Ring for MockBus {
     fn closed(&self) -> u16 {
+        if self.delayed_rx && self.now() < 1000 * MS {
+            return 0;
+        }
         self.sent.borrow().len().min(self.replies.len()) as u16
     }
     fn page(&self, index: usize) -> &[u8] {
@@ -547,4 +572,113 @@ fn passive_sweep_rejects_unconfirmed_setup_and_stale_completions() {
         Err("passive scan timeout")
     );
     assert_eq!(bus.now(), 1500 * MS);
+}
+
+#[test]
+fn late_completions_cannot_advance_upload_or_command() {
+    let bus = MockBus {
+        delayed_rx: true,
+        replies: vec![packet(0x88, 0, &[])],
+        ..Default::default()
+    };
+    let mut session = Session::default();
+    assert_eq!(session.send(&bus, 0x88, &[]), Err("command timeout"));
+    assert_eq!(session.consumed, 0);
+    let bus = MockBus::default();
+    let mut upload = Upload {
+        bus: &bus,
+        deadline: MS,
+        chunks: 0,
+    };
+    assert_eq!(upload.execute(transfer()), Err("FH chunk timeout"));
+    assert_eq!(upload.chunks, 0);
+}
+
+#[test]
+fn every_shutdown_path_disables_pci_even_if_device_stop_failed() {
+    for (rev, clock, tx, rx, master, elapsed, error) in [
+        (0x230, false, false, false, false, 5, None),
+        (
+            0x230,
+            false,
+            true,
+            false,
+            false,
+            55,
+            Some("TX stop timeout"),
+        ),
+        (
+            0x230,
+            false,
+            false,
+            true,
+            false,
+            55,
+            Some("RX stop timeout"),
+        ),
+        (
+            0x230,
+            true,
+            false,
+            false,
+            false,
+            5,
+            Some("MAC access lost before RX stop"),
+        ),
+        (
+            0x230,
+            false,
+            true,
+            true,
+            true,
+            150,
+            Some("stop master timeout"),
+        ),
+        (
+            0x240,
+            false,
+            false,
+            false,
+            false,
+            0,
+            Some("hardware changed before stop"),
+        ),
+    ] {
+        let bus = MockBus {
+            lost_clock: clock,
+            hung_rx: rx,
+            hung_master: master,
+            ..Default::default()
+        };
+        bus.hung.set(tx);
+        let called = Cell::new(false);
+        let (stop, disabled) = probe::quiesce(&bus, rev, true, true, || {
+            assert!(!called.replace(true));
+            assert_eq!(bus.now(), elapsed * MS);
+            false
+        });
+        assert_eq!(stop.err(), error);
+        assert!(called.get() && !disabled);
+        let writes = bus.writes.borrow();
+        if rev != 0x230 {
+            assert!(writes.is_empty());
+        } else {
+            assert!(writes
+                .iter()
+                .any(|&(r, v)| r == fw::CSR_RESET && v & fw::CSR_RESET_REG_FLAG_STOP_MASTER != 0));
+            assert_eq!(
+                writes.contains(&(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0)),
+                !clock
+            );
+        }
+    }
+    let bus = MockBus::default();
+    assert_eq!(
+        probe::quiesce(&bus, 0x230, false, false, || true),
+        (Ok(()), true)
+    );
+    assert!(!bus
+        .writes
+        .borrow()
+        .contains(&(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0)));
 }
