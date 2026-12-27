@@ -92,6 +92,17 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"rm denied && nosuchcommand", b"sh: nosuchcommand: command not found", corgi)
     check_list(b"dmesg --logins && echo WRONG || echo DENIED", b"DENIED", corgi)
     print("Restricted commands, denied execution, stderr redirection and missing command diagnostics passed")
+    check_list(b"snout --list && echo WRONG", b"snout: USB camera inventory unavailable", corgi)
+    check_list(b"snout --capture photo.jpg", b"snout: camera not found", corgi)
+    check_list(b"cat photo.jpg", b"cat: cannot open 'photo.jpg'", corgi)
+    check_list(b"snout --camera 0:0 --capture photo.jpg",
+               b"snout: expected a numeric BUS:SLOT from snout --list", corgi)
+    check_list(b"echo original > photo.jpg && snout --capture photo.jpg",
+               b"snout: output already exists, choose a new file", corgi)
+    check_list(b"cat photo.jpg", b"original", corgi)
+    check_list(b"snout --capture other.jpg < photo.jpg",
+               b"snout: capture requires the active local console in the foreground", corgi)
+    print("Snout missing controller, output protection and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated

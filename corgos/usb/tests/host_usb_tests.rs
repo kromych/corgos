@@ -12,6 +12,11 @@
 //!    BIOS handoff), Command/Transfer/Event ring wraparound, `AddressDevice`, Control Stage
 //!    TRB direction rules, `ConfigureEndpoint`, and 64 KiB boundary Bulk TRB chaining.
 
+extern crate alloc;
+
+#[path = "host_xhcid/capture.rs"]
+mod camera_capture;
+
 use corgos_usb::dbc::{
     ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
     TRB_TYPE_NORMAL, TRB_TYPE_TRANSFER_EVENT,

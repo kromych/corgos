@@ -12,6 +12,15 @@ fn empty_snapshot() {
 }
 
 #[test]
+fn explicit_camera_ids_never_fall_back_to_automatic_selection() {
+    assert_eq!(report::camera_id("1:7"), Some((1, 7)));
+    assert_eq!(report::camera_id("002:007"), Some((2, 7)));
+    for bad in ["", "0:0", "1:0", "0:7", "1", ":7", "+1:2", "2:256", "1:2:3"] {
+        assert_eq!(report::camera_id(bad), None);
+    }
+}
+
+#[test]
 fn groups_interfaces_by_camera() {
     let (text, complete) = report::render(
         b"cameras v1 count=2 omitted=0\n\
@@ -27,7 +36,7 @@ fn groups_interfaces_by_camera() {
     assert!(first.contains("Camera 1:7  USB 5986:2115"));
     assert!(first.contains("isochronous") && first.contains("MJPEG 640x480 fps=30,15"));
     assert!(second.contains("bulk") && second.contains("no recognized video modes"));
-    assert!(second.contains("Capture is unavailable"));
+    assert!(second.contains("--camera BUS:SLOT --capture"));
 }
 
 #[test]

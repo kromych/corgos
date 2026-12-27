@@ -1,7 +1,9 @@
 //! Passive USB Video Class inventory. Only VideoStreaming input interfaces
-//! describe capture. No camera controls, alternate settings or DMA are enabled.
+//! describe capture. Stream negotiation is separately requested by the caller.
 
 #![forbid(unsafe_code)]
+
+pub mod capture;
 
 use crate::descriptors::{
     USB_DESC_CONFIG, USB_DESC_CS_INTERFACE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
@@ -41,6 +43,9 @@ struct Endpoint {
 struct Mode {
     interface: u8,
     format: &'static str,
+    format_index: u8,
+    frame_index: u8,
+    interval: u32,
     width: u16,
     height: u16,
     rates: String,
@@ -50,6 +55,7 @@ struct Mode {
 pub struct VideoConfig {
     endpoints: Vec<Endpoint>,
     modes: Vec<Mode>,
+    versions: Vec<(u8, u16)>,
     incomplete: bool,
 }
 
@@ -66,7 +72,7 @@ fn fps(ticks: u32) -> Option<String> {
     Some(s)
 }
 
-fn frame(d: &[u8], interface: u8, format: &'static str) -> Option<Mode> {
+fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Option<Mode> {
     let count = usize::from(*d.get(25)?);
     let width = u16::from_le_bytes([d[5], d[6]]);
     let height = u16::from_le_bytes([d[7], d[8]]);
@@ -76,6 +82,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str) -> Option<Mode> {
     let n = if count == 0 { 3 } else { count };
     let intervals = d.get(26..26 + n * 4)?.as_chunks::<4>().0;
     let mut rates = String::new();
+    let mut interval = u32::from_le_bytes(intervals[0]);
     if count == 0 {
         let min = u32::from_le_bytes(intervals[0]);
         let max = u32::from_le_bytes(intervals[1]);
@@ -90,12 +97,19 @@ fn frame(d: &[u8], interface: u8, format: &'static str) -> Option<Mode> {
             if !rates.is_empty() {
                 rates.push(',');
             }
-            rates.push_str(&fps(u32::from_le_bytes(value))?);
+            let ticks = u32::from_le_bytes(value);
+            rates.push_str(&fps(ticks)?);
+            if ticks.abs_diff(666_667) < interval.abs_diff(666_667) {
+                interval = ticks;
+            }
         }
     }
     Some(Mode {
         interface,
         format,
+        format_index,
+        frame_index: d[3],
+        interval,
         width,
         height,
         rates,
@@ -120,6 +134,7 @@ pub fn parse_config(raw: &[u8]) -> Option<VideoConfig> {
         ..VideoConfig::default()
     };
     let mut stream = None;
+    let mut control = false;
     let mut saw_video = false;
     let mut inputs = [0u8; 256];
     let mut format = None;
@@ -135,16 +150,26 @@ pub fn parse_config(raw: &[u8]) -> Option<VideoConfig> {
         let follows_ep = core::mem::take(&mut previous_ep);
         if d[1] == USB_DESC_INTERFACE {
             stream = None;
+            control = false;
             format = None;
             if len < 9 {
                 config.incomplete = true;
             } else if d[5] == VIDEO {
                 saw_video = true;
+                control = d[6] == 1 && d[3] == 0;
                 if d[6] == STREAMING {
                     stream = Some((d[2], d[3]));
                 }
             }
             continue;
+        }
+        // VC_HEADER associates each streaming interface with a UVC version.
+        // Composite devices can contain more than one video function.
+        if control && len >= 12 && d[1] == USB_DESC_CS_INTERFACE && d[2] == 1 {
+            if let Some(interfaces) = d.get(12..12 + usize::from(d[11])) {
+                let version = u16::from_le_bytes([d[3], d[4]]);
+                config.versions.extend(interfaces.iter().map(|&i| (i, version)));
+            }
         }
         let Some((interface, alt)) = stream else {
             continue;
@@ -182,16 +207,16 @@ pub fn parse_config(raw: &[u8]) -> Option<VideoConfig> {
                         if len < minimum || d[3] == 0 || d[4] == 0 {
                             config.incomplete = true;
                         } else if subtype == VS_FORMAT_MJPEG {
-                            format = Some((VS_FRAME_MJPEG, "MJPEG"));
+                            format = Some((VS_FRAME_MJPEG, "MJPEG", d[3]));
                         } else if d[5..21] == *YUY2 && d[21] == 16 {
-                            format = Some((VS_FRAME_UNCOMPRESSED, "YUY2"));
+                            format = Some((VS_FRAME_UNCOMPRESSED, "YUY2", d[3]));
                         }
                     }
                     VS_FRAME_UNCOMPRESSED | VS_FRAME_MJPEG => {
-                        if let Some((expected, name)) = format {
+                        if let Some((expected, name, index)) = format {
                             if subtype != expected || config.modes.len() == MAX_MODES {
                                 config.incomplete = true;
-                            } else if let Some(mode) = frame(d, interface, name) {
+                            } else if let Some(mode) = frame(d, interface, name, index) {
                                 config.modes.push(mode);
                             } else {
                                 config.incomplete = true;
@@ -274,7 +299,18 @@ impl VideoConfig {
     /// Emit only locally generated ASCII. Never copy arbitrary USB strings,
     /// GUIDs or descriptor payloads into a terminal or log.
     pub fn report(&self, bus: u8, slot: u8, vid: u16, pid: u16) -> String {
-        let mut out = format!("camera {bus}:{slot} {vid:04x}:{pid:04x}\n");
+        self.report_at_speed(bus, slot, vid, pid, 0)
+    }
+
+    pub fn report_at_speed(&self, bus: u8, slot: u8, vid: u16, pid: u16, speed: u8) -> String {
+        let mut out = format!("camera {bus}:{slot} {vid:04x}:{pid:04x}");
+        if speed != 0 {
+            let _ = write!(out, " speed={}", crate::descriptors::usb_speed_name(speed));
+        }
+        if let Some((_, version)) = self.versions.first() {
+            let _ = write!(out, " bcdUVC={version:04x}");
+        }
+        out.push('\n');
         let endpoints = self.endpoints.iter().map(|ep| {
             let kind = if ep.isoch { "isochronous" } else { "bulk" };
             let mut line = format!(

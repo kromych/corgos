@@ -525,6 +525,68 @@ pub fn sethostname(name: &str) -> i32 {
     })
 }
 
+/// Capture one MJPEG frame from the active local terminal. (0, 0) requires
+/// exactly one camera. The result is (bytes written, width, height).
+pub fn camera_capture(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    const _: () = assert!(BLK_PROC_MAX_BYTES == SHM_BYTES);
+    out.fill(0);
+    if (bus == 0) != (slot == 0) {
+        return Err(-EINVAL);
+    }
+    if out.is_empty() {
+        return Err(-ENOSPC);
+    }
+    // A timed-out call may still be completing. Do not lend the global
+    // scratch window to a capture, or keep its mutex locked between polls.
+    let (frame, _) = sys::frame_alloc(SHM_PAGES).map_err(|_| -ENOMEM)?;
+    let mut req = posix_msg(PosixOp::CameraCapture);
+    req.words[0] = u64::from(bus);
+    req.words[1] = u64::from(slot);
+    req.caps[0] = frame;
+    req.cap_count = 1;
+    let deadline = sys::clock_ns().saturating_add(6_000_000_000);
+    req.words[4] = deadline;
+    let result = loop {
+        let left = deadline.saturating_sub(sys::clock_ns());
+        if left == 0 {
+            break Err(-ETIMEDOUT);
+        }
+        let reply = match sys::ipc_call_timeout(CAP_POSIX_ENDPOINT, &req, left) {
+            Ok(reply) => reply,
+            Err(corgos_abi::syscall::SysError::TimedOut) => break Err(-ETIMEDOUT),
+            Err(_) => break Err(-EIO),
+        };
+        let (n, w, h) = match camera_result(&reply) {
+            Ok(frame) => frame,
+            Err(e) if e == -EAGAIN => {
+                req.words[2] = 1;
+                sys::thread_sleep_ns(20_000_000);
+                continue;
+            }
+            Err(e) => break Err(e),
+        };
+        if n > out.len() {
+            break Err(-ENOSPC);
+        }
+        let va = heap::reserve_va_range(SHM_BYTES as u64);
+        if sys::vm_map(CAP_SELF_ASPACE, frame, va, VmPerms::READ, SHM_PAGES as u64).is_err() {
+            heap::release_va_range(va, SHM_BYTES as u64);
+            break Err(-ENOMEM);
+        }
+        // SAFETY: posixd has finished writing, and n is within our mapped frame.
+        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
+        out[..bytes.len()].copy_from_slice(bytes);
+        if sys::vm_unmap(CAP_SELF_ASPACE, va, SHM_PAGES as u64).is_err() {
+            out.fill(0);
+            break Err(-EIO);
+        }
+        heap::release_va_range(va, SHM_BYTES as u64);
+        break Ok((n, w, h));
+    };
+    let _ = sys::cap_delete(frame);
+    result
+}
+
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {
     let req = posix_msg(PosixOp::AcquireDisplay);

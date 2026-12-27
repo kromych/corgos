@@ -1,6 +1,6 @@
 # Snout
 
-Snout lists USB cameras and the video modes they advertise. It does not start a stream, take a picture, open a microphone or listen on the network.
+Run `snout` or `snout --list` to see the video modes advertised by USB cameras. Listing works over SSH and leaves the camera idle.
 
 ```sh
 snout --list
@@ -11,16 +11,26 @@ Each camera has a USB bus and slot, followed by the vendor and product IDs. Matc
 
 The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
 
-The [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) enumerated a SunplusIT `5986:2115` camera at 480 Mbit/s. Its USB ID alone does not tell us which modes will work. Check for an MJPEG mode and whether its interface has bulk or isochronous input. The current host controller schedules bulk transfers. Isochronous streaming needs additional scheduling, bandwidth accounting and cancellation support.
+## Take a picture
 
-## Proposed capture path
+Log in at the active local console and run Snout in the foreground. An ordinary user can take a picture in their home directory.
 
-1. Keep ownership of USB endpoints and DMA in `xhcid`. Negotiate one [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) mode on demand. Start with a modest resolution and rate that the camera actually lists. Return to the idle alternate setting on stop.
-2. Require an explicit request from the active physical session for a short-lived capture handle. Show an activity indicator. Revoke the handle on a console switch, logout, process exit or unplug. A listing over SSH must never activate the camera.
-3. Bound the transfer queue and assembled frame size. Discard partial frames on errors. Drop stale preview frames when the consumer is slow. Keep full-size display buffers out of the USB DMA pool shared with Ethernet and storage.
-4. Decode in userspace with the existing picture library. Reuse the desktop Picture window and terminal renderer. Save a validated, standalone JPEG if the camera supplies one. A raw YUY2 stream needs color conversion and can use the existing PNG writer. Create private files without overwriting an existing path.
+```sh
+snout --capture photo.jpg
+view photo.jpg
+```
 
-Test stop and restart, an interrupted frame, unplug during capture, and a stalled client while the same controller carries network traffic. Track delivered and discarded frames, maximum queue depth, timeouts, and DMA pages after close. Keep image contents out of diagnostics.
+If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. Snout announces the request, checks the decoded JPEG against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path. On Live media the home directory is in RAM.
+
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
+
+### Camera support
+
+The first capture path supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A camera offering only raw video can still appear in the list.
+
+`xhcid` negotiates a mode on demand and owns the transfer buffers. It rejects incomplete frames and stops the stream after a still or a timeout. The driver restores the idle alternate setting before releasing the video endpoint. If it cannot confirm that DMA stopped, it keeps the affected buffers reserved until reset.
+
+The [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) enumerated a SunplusIT `5986:2115` camera at 480 Mbit/s. Confirm the MJPEG modes with `snout --list` before testing capture. Check that the indicator turns off and a second capture works while using USB Ethernet. A USB ID alone cannot confirm a working mode.
 
 ## Proposed calls
 

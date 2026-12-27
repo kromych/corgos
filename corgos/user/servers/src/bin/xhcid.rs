@@ -21,6 +21,8 @@ extern crate alloc;
 
 #[path = "xhcid/cameras.rs"]
 mod cameras;
+#[path = "xhcid/capture.rs"]
+mod capture;
 #[path = "xhcid/events.rs"]
 mod events;
 
@@ -222,7 +224,6 @@ struct ActiveHid {
     vt_keys: VtKeys,
 }
 
-#[derive(Clone)]
 struct UsbDeviceRecord {
     bus: u8,
     slot_id: u8,
@@ -232,7 +233,7 @@ struct UsbDeviceRecord {
     speed: u8,
     class_name: &'static str,
     label: String,
-    camera: Option<String>,
+    camera: Option<capture::Camera>,
 }
 
 struct XhciHost {
@@ -260,6 +261,7 @@ struct XhciHost {
     active_hubs: Vec<ActiveHub>,
     active_hids: Vec<ActiveHid>,
     devices: Vec<UsbDeviceRecord>,
+    capture: Option<capture::Job>,
 }
 
 impl XhciHost {
@@ -899,8 +901,14 @@ impl XhciHost {
 
     fn disable_slot(&mut self, slot_id: u8) {
         if slot_id != 0 {
+            if self.capture.as_ref().is_some_and(|job| job.slot == slot_id) {
+                self.capture = None;
+            }
             let pa = self.hc.submit_disable_slot(slot_id);
-            let _ = self.wait_cmd(pa, 500);
+            if !matches!(self.wait_cmd(pa, 500), Ok((s, CC_SUCCESS)) if s == slot_id) {
+                uprintln!("[xhcid] Disable Slot {slot_id} failed, retaining slot DMA");
+                return;
+            }
             self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
             // Discard any stale Transfer Events belonging to the disabled slot so slot-ID reuse
             // cannot confuse an upcoming device's completions.
@@ -1420,6 +1428,7 @@ impl XhciHost {
         nic_pool: &mut UsbNicPool,
     ) {
         self.online = false;
+        self.capture = None;
         self.root_port_done = [false; 32];
         self.pending.clear();
         self.devices.clear();
@@ -2281,7 +2290,12 @@ fn enumerate_device_tree(
     let camera = raw_config
         .as_deref()
         .and_then(corgos_usb::uvc::parse_config)
-        .map(|video| video.report(host.bus_num, slot_id, vid, pid));
+        .map(|config| capture::Camera {
+            report: config.report_at_speed(host.bus_num, slot_id, vid, pid, topo.speed),
+            config,
+            enabled: false,
+            failures: 0,
+        });
     host.devices.push(UsbDeviceRecord {
         bus: host.bus_num,
         slot_id,
@@ -2321,6 +2335,10 @@ fn enumerate_device_tree(
             slot_id,
             cfg.config_value
         );
+    } else if let Some(camera) = host.devices.last_mut().and_then(|d| d.camera.as_mut()) {
+        // Do not reconfigure endpoints belonging to a composite storage, hub or NIC device.
+        camera.enabled = cfg.config_value != 0 && classify_usb_hub(&dev_desc, &cfg).is_none()
+            && classify_usb_msc(&cfg).is_none() && classify_usb_nic(&dev_desc, &cfg).is_none();
     }
 
     if let Some(hub_match) = classify_usb_hub(&dev_desc, &cfg) {
@@ -3286,6 +3304,7 @@ fn init_host_from_resources(
         active_hubs: Vec::new(),
         active_hids: Vec::new(),
         devices: Vec::new(),
+        capture: None,
     };
 
     // Verify two consecutive hardware MSI/IRQ edges before powering on root ports so
@@ -3560,6 +3579,9 @@ fn handle_blk_ipc(
     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
     let res: Result<(), i32> = (|| {
         match msg.tag {
+            x if x == PosixOp::CameraCapture as u64 => {
+                capture::request(hosts, &msg, &mut reply, scratch_va)
+            }
             x if x == PosixOp::BlkProcInfo as u64 => {
                 if shm_cap == 0 {
                     return Err(-EINVAL);
@@ -3568,7 +3590,7 @@ fn handle_blk_ipc(
                     BLK_PROC_DEFAULT => format_proc_usb(hosts),
                     BLK_PROC_CAMERAS => cameras::snapshot(
                         hosts.iter().filter(|h| h.online).flat_map(|h| {
-                            h.devices.iter().filter_map(|d| d.camera.as_deref())
+                            h.devices.iter().filter_map(|d| d.camera.as_ref().map(|c| c.report.as_str()))
                         }),
                     ),
                     _ => return Err(-EINVAL),
@@ -3982,10 +4004,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
+        let camera_in = capture::advance(&mut hosts);
         let retry_at = tbt_hp.as_ref().and_then(|hp| hp.retry_at);
         let follow_up = hosts.iter().any(|h| h.online && h.hotplug_follow_up);
         let retry_in = retry_at.map(|at| at.saturating_sub(sys::clock_ns()));
-        let timeout = events::wait_timeout(retry_in, follow_up);
+        let timeout = events::wait_timeout(camera_in.into_iter().chain(retry_in).min(), follow_up);
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout);
 
         if (hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0)

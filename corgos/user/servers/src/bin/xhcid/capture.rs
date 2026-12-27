@@ -1,0 +1,412 @@
+//! Single, demand-driven camera job. The caller polls instead of holding up
+//! the POSIX and VFS servers. No client mappings are held while streaming.
+
+use super::{sys, uprintln, DmaSlice, XhciEvent, XhciHost, CC_SHORT_PACKET, CC_SUCCESS};
+use alloc::{collections::VecDeque, string::String};
+use corgos_abi::cap::CAP_SELF_ASPACE;
+use corgos_abi::ipc::IpcMsg;
+use corgos_abi::posix::{
+    BLK_PROC_MAX_BYTES, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP, ETIMEDOUT,
+};
+use corgos_abi::vm::VmPerms;
+use corgos_usb::descriptors::UsbSetupPacket;
+use corgos_usb::uvc::{
+    capture::{Frame, Proposal, Stream},
+    VideoConfig,
+};
+use corgos_usb::xhci_hcd::EP_TYPE_ISOCH_IN;
+
+const CAPTURE_NS: u64 = 3_000_000_000;
+const RETAIN_NS: u64 = 1_000_000_000;
+const CONTROL_MS: u64 = 100;
+
+pub(super) struct Camera {
+    pub config: VideoConfig,
+    pub report: String,
+    pub enabled: bool,
+    pub failures: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Probe,
+    Inspect,
+    Commit(Stream),
+    Configure(Stream),
+    Activate,
+    Receive,
+    Done(Result<(), i32>),
+}
+
+pub(super) struct Job {
+    pub slot: u8,
+    selector: (u8, u8),
+    token: u64,
+    deadline: u64,
+    abort: bool,
+    stage: Stage,
+    proposal: Proposal,
+    params: [u8; 48],
+    queue: Option<Queue>,
+    frame: Frame,
+}
+
+struct Queue {
+    stream: Stream,
+    dma: DmaSlice,
+    posted: VecDeque<(u64, usize)>,
+}
+
+impl Queue {
+    fn post(&mut self, h: &mut XhciHost, slot: u8, offset: usize) -> Result<(), i32> {
+        let iso = self.stream.endpoint.ep_type == EP_TYPE_ISOCH_IN;
+        let pa =
+            h.hc.enqueue_video_in(slot, offset, self.stream.bytes, iso)?;
+        self.posted.push_back((pa, offset));
+        Ok(())
+    }
+
+    fn start(&mut self, h: &mut XhciHost, slot: u8) -> Result<(), i32> {
+        let stride = self.stream.bytes.max(4096).next_power_of_two();
+        for offset in (0..self.dma.len).step_by(stride) {
+            self.post(h, slot, offset)?;
+        }
+        h.hc.ring_doorbell(slot, u32::from(self.stream.endpoint.dci));
+        Ok(())
+    }
+
+    /// At most one queue's worth of completions per pass. Reject out-of-order
+    /// or stale events before touching a DMA buffer; never repost a live TRB.
+    fn receive(&mut self, h: &mut XhciHost, slot: u8, frame: &mut Frame) -> Result<bool, i32> {
+        let dci = self.stream.endpoint.dci;
+        let mut posted = false;
+        for _ in 0..self.posted.len() {
+            let Some(i) = h.pending.iter().position(|ev| {
+                matches!(ev,
+                    XhciEvent::Transfer { slot_id: s, dci: d, .. } if *s == slot && *d == dci
+                )
+            }) else {
+                break;
+            };
+            let Some(XhciEvent::Transfer {
+                trb_pa,
+                cc,
+                residual,
+                ..
+            }) = h.pending.remove(i)
+            else {
+                return Err(-EIO);
+            };
+            let (expected, offset) = self.posted.pop_front().ok_or(-EIO)?;
+            if trb_pa != expected || !matches!(cc, CC_SUCCESS | CC_SHORT_PACKET) {
+                return Err(-EIO);
+            }
+            let len = self
+                .stream
+                .bytes
+                .checked_sub(residual as usize)
+                .ok_or(-EIO)?;
+            if offset + len > self.dma.len {
+                return Err(-EIO);
+            }
+            // SAFETY: The matching completed TD owns [offset, offset + len)
+            // in this mapped DMA slice until post() below. Frame copies the data.
+            let packet =
+                unsafe { core::slice::from_raw_parts((self.dma.va + offset) as *const u8, len) };
+            if frame.payload(packet)? {
+                return Ok(true);
+            }
+            self.post(h, slot, offset)?;
+            posted = true;
+        }
+        if posted {
+            h.hc.ring_doorbell(slot, u32::from(dci));
+        }
+        Ok(false)
+    }
+
+    fn stop(self, h: &mut XhciHost, slot: u8, interface: u8) -> Result<(), i32> {
+        let dci = self.stream.endpoint.dci;
+        if h.hc.endpoint_state(slot, dci) == 1 {
+            let cmd = h.hc.submit_stop_endpoint(slot, dci);
+            let _ = h.wait_cmd(cmd, CONTROL_MS);
+        }
+        // USB video isochronous streams return to the zero-bandwidth alt.
+        // UVC bulk streams stop by clearing the endpoint halt/data toggle.
+        let idle = if self.stream.alt != 0 {
+            UsbSetupPacket::set_interface(interface, 0)
+        } else {
+            UsbSetupPacket::clear_endpoint_halt(0x80 | (dci >> 1))
+        };
+        let stopped = h.control_xfer_timeout(slot, idle, &mut [], CONTROL_MS);
+        let cmd = h.hc.submit_drop_video(slot)?;
+        if !matches!(h.wait_cmd(cmd, CONTROL_MS), Ok((s, CC_SUCCESS)) if s == slot) {
+            // Never reuse pages if the controller may still be fetching them.
+            uprintln!("[xhcid] Camera endpoint drop failed, retaining DMA until detach");
+            return Err(-EIO);
+        }
+        h.pending.retain(|ev| {
+            !matches!(ev,
+                XhciEvent::Transfer { slot_id: s, dci: d, .. } if *s == slot && *d == dci
+            )
+        });
+        h.hc.reclaim_video_dma(slot, &mut h.arena);
+        stopped.map(|_| ())
+    }
+}
+
+impl Job {
+    fn control(&mut self, h: &mut XhciHost, setup: UsbSetupPacket) -> Result<(), i32> {
+        let n = h.control_xfer_timeout(self.slot, setup, &mut self.params, CONTROL_MS)?;
+        if n != usize::from(setup.w_length) {
+            return Err(-EIO);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, h: &mut XhciHost) -> Result<bool, i32> {
+        h.check_slot_port(self.slot)?;
+        self.stage = match self.stage {
+            Stage::Probe => {
+                self.control(h, self.proposal.set_probe())?;
+                Stage::Inspect
+            }
+            Stage::Inspect => {
+                let get = self.proposal.get_probe();
+                self.control(h, get)?;
+                let camera = h
+                    .devices
+                    .iter()
+                    .find(|d| d.slot_id == self.slot)
+                    .and_then(|d| d.camera.as_ref())
+                    .ok_or(-ENODEV)?;
+                let reply = &self.params[..usize::from(get.w_length)];
+                let stream = camera.config.negotiated(self.proposal, reply)?;
+                if h.hc.slots[self.slot as usize].rings[stream.endpoint.dci as usize].is_some() {
+                    return Err(-EBUSY);
+                }
+                Stage::Commit(stream)
+            }
+            Stage::Commit(stream) => {
+                self.control(h, self.proposal.commit())?;
+                Stage::Configure(stream)
+            }
+            Stage::Configure(stream) => {
+                let (cmd, dma) =
+                    h.hc.submit_video_endpoint(self.slot, stream.endpoint, &mut h.arena)?;
+                let (s, cc) = h.wait_cmd(cmd, CONTROL_MS)?;
+                if s != self.slot {
+                    return Err(-EIO);
+                }
+                if cc != CC_SUCCESS {
+                    h.hc.reclaim_video_dma(self.slot, &mut h.arena);
+                    return Err(-EIO);
+                }
+                self.queue = Some(Queue {
+                    stream,
+                    dma,
+                    posted: VecDeque::new(),
+                });
+                Stage::Activate
+            }
+            Stage::Activate => {
+                let queue = self.queue.as_mut().ok_or(-EIO)?;
+                if queue.stream.alt != 0 {
+                    let setup =
+                        UsbSetupPacket::set_interface(self.proposal.interface, queue.stream.alt);
+                    h.control_xfer_timeout(self.slot, setup, &mut [], CONTROL_MS)?;
+                }
+                queue.start(h, self.slot)?;
+                Stage::Receive
+            }
+            Stage::Receive => {
+                return self
+                    .queue
+                    .as_mut()
+                    .ok_or(-EIO)?
+                    .receive(h, self.slot, &mut self.frame);
+            }
+            Stage::Done(_) => return Err(-EINVAL),
+        };
+        Ok(false)
+    }
+
+    fn deliver(self, msg: &IpcMsg, reply: &mut IpcMsg, scratch_va: u64) -> Result<(), i32> {
+        let bytes = self.frame.bytes();
+        let pages = (BLK_PROC_MAX_BYTES / 4096) as u64;
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            msg.caps[0],
+            scratch_va,
+            VmPerms::READ | VmPerms::WRITE,
+            pages,
+        )
+        .map_err(|_| -EIO)?;
+        // SAFETY: The received frame cap maps a fresh 256 KiB window. The
+        // bounded frame is stored in xhcid's separate heap, never a DMA alias.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch_va as *mut u8, bytes.len());
+        }
+        sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages).map_err(|_| -EIO)?;
+        reply.words[0] = bytes.len() as u64;
+        reply.words[1] = u64::from(self.proposal.width);
+        reply.words[2] = u64::from(self.proposal.height);
+        Ok(())
+    }
+}
+
+/// Run one control operation or one bounded set of completed transfers.
+/// The host loop still services IPC, hotplug, keyboard and NIC traffic between steps.
+pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
+    let h = hosts.iter_mut().find(|h| h.capture.is_some())?;
+    let mut job = h.capture.take()?;
+    let now = sys::clock_ns();
+    if !h.online {
+        return None;
+    }
+    if !matches!(job.stage, Stage::Done(_)) {
+        let receiving = matches!(job.stage, Stage::Receive);
+        let result = if job.abort || now >= job.deadline {
+            Err(-ETIMEDOUT)
+        } else {
+            job.step(h)
+        };
+        if !matches!(result, Ok(false)) {
+            let mut outcome = result.map(|_| ());
+            if let Some(queue) = job.queue.take() {
+                let stopped = queue.stop(h, job.slot, job.proposal.interface);
+                outcome = outcome.and(stopped);
+            }
+            if let Err(err) = outcome {
+                job.frame = Frame::default();
+                if let Some(cam) = h
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.slot_id == job.slot)
+                    .and_then(|d| d.camera.as_mut())
+                    .filter(|_| !job.abort)
+                {
+                    cam.failures = cam.failures.saturating_add(1);
+                    if cam.failures.is_power_of_two() {
+                        uprintln!(
+                            "[xhcid] Camera {}:{} {:?} failed (err={err}, total={})",
+                            h.bus_num,
+                            job.slot,
+                            job.stage,
+                            cam.failures
+                        );
+                    }
+                }
+            }
+            job.stage = Stage::Done(outcome);
+            job.deadline = job.deadline.min(sys::clock_ns()).saturating_add(RETAIN_NS);
+        }
+        // Synchronous commands can consume the IRQ notification for another endpoint.
+        if !receiving || !matches!(job.stage, Stage::Receive) {
+            h.hotplug_follow_up = true;
+        }
+    }
+    if job.abort {
+        return None;
+    }
+    let wait = match job.stage {
+        Stage::Done(_) => job.deadline.checked_sub(sys::clock_ns())?.max(1),
+        Stage::Receive => job.deadline.saturating_sub(now).max(1),
+        _ => 1,
+    };
+    h.capture = Some(job);
+    Some(wait)
+}
+
+/// The USB service capability is only delegated to VFS. The random token
+/// identifies the exact job even when a slot is detached and reused.
+pub(super) fn request(
+    hosts: &mut [XhciHost],
+    msg: &IpcMsg,
+    reply: &mut IpcMsg,
+    scratch_va: u64,
+) -> Result<(), i32> {
+    let selector = (
+        u8::try_from(msg.words[0]).map_err(|_| -EINVAL)?,
+        u8::try_from(msg.words[1]).map_err(|_| -EINVAL)?,
+    );
+    let token = msg.words[2];
+    let cancel = msg.words[3];
+    if (selector.0 == 0) != (selector.1 == 0)
+        || cancel > 1
+        || (cancel != 0 && token == 0)
+        || msg.cap_count != 1
+        || msg.caps[0] == 0
+    {
+        return Err(-EINVAL);
+    }
+    let now = sys::clock_ns();
+    if token == 0 {
+        if now >= msg.words[4] {
+            return Err(-ETIMEDOUT);
+        }
+        if hosts.iter().any(|h| h.capture.is_some()) {
+            return Err(-EBUSY);
+        }
+        let mut found = None;
+        for (i, h) in hosts.iter().enumerate().filter(|(_, h)| h.online) {
+            for dev in &h.devices {
+                if let Some(cam) = &dev.camera {
+                    if selector == (0, 0) || selector == (h.bus_num, dev.slot_id) {
+                        if found.is_some() {
+                            return Err(-EINVAL);
+                        }
+                        found = Some((i, dev, cam));
+                    }
+                }
+            }
+        }
+        let (i, dev, cam) = found.ok_or(-ENODEV)?;
+        let slot = dev.slot_id;
+        hosts[i].check_slot_port(slot)?;
+        if !cam.enabled {
+            return Err(-EOPNOTSUPP);
+        }
+        let proposal = cam.config.propose(dev.speed)?;
+        let token = sys::random_word().max(1);
+        hosts[i].capture = Some(Job {
+            slot,
+            selector,
+            token,
+            deadline: now.saturating_add(CAPTURE_NS),
+            abort: false,
+            proposal,
+            params: proposal.probe(),
+            stage: Stage::Probe,
+            frame: Frame::default(),
+            queue: None,
+        });
+        reply.words[1] = token;
+        return Err(-EAGAIN);
+    }
+    let h = hosts
+        .iter_mut()
+        .find(|h| {
+            h.online
+                && h.capture
+                    .as_ref()
+                    .is_some_and(|job| job.token == token && job.selector == selector)
+        })
+        .ok_or(-ENODEV)?;
+    let job = h.capture.as_mut().ok_or(-ENODEV)?;
+    if cancel != 0 {
+        job.abort = true;
+        return Ok(());
+    }
+    if job.abort || now >= job.deadline {
+        return Err(-ETIMEDOUT);
+    }
+    if let Stage::Done(result) = job.stage {
+        let job = h.capture.take().ok_or(-ENODEV)?;
+        result?;
+        h.check_slot_port(job.slot)?;
+        return job.deliver(msg, reply, scratch_va);
+    }
+    reply.words[1] = token;
+    Err(-EAGAIN)
+}

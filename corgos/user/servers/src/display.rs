@@ -1,6 +1,6 @@
 //! Attach the physical display to one authenticated foreground job. A PTY,
 //! an open /dev/console, and host root credentials alone confer no seat.
-use super::{ControllingTty, FdKind, PosixState, MAX_PROCS};
+use super::{ControllingTty, FdKind, PosixProc, PosixState, MAX_PROCS};
 use crate::{ipc_call_resilient, tty_for_vt, NUM_VTS, SLOT_GFX_EP, SLOT_SERIAL_EP};
 use corgos_abi::cap::{CapId, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER};
 use corgos_abi::ipc::IpcMsg;
@@ -11,16 +11,41 @@ use corgos_gfx::wayland::{
 };
 use libcorgo::sys;
 
+impl PosixProc {
+    pub(super) fn console_job(&self) -> ConsoleJob {
+        ConsoleJob {
+            parent: self.ppid,
+            foreground: self.fg_pid,
+            session: self.console_session,
+            controlling_tty: match self.controlling_tty {
+                Some(ControllingTty::Serial(t)) => Some(t),
+                _ => None,
+            },
+            stdin: match self.fds.first() {
+                Some(Some(FdKind::SerialTty(t))) => Some(*t),
+                _ => None,
+            },
+            running: !self.exited && !self.stopped && !self.fork_pending,
+            jailed: self.jail_id != 0,
+            origin_uid: self.origin_uid,
+            euid: self.euid,
+            desktop: self.exe_path == "/bin/desktop" && self.uid == self.euid,
+        }
+    }
+}
+
 impl PosixState {
     pub fn refresh_active_vt(&mut self) -> Result<(), i32> {
         let req = IpcMsg { tag: PosixOp::SerialActiveVt as u64, ..IpcMsg::default() };
-        match ipc_call_resilient(SLOT_SERIAL_EP, &req).map(|r| r.words[0]) {
-            Ok(n) if (1..=NUM_VTS as u64).contains(&n) => {
-                self.active_vt = (n - 1) as u8;
+        match ipc_call_resilient(SLOT_SERIAL_EP, &req) {
+            Ok(r) if (1..=NUM_VTS as u64).contains(&r.words[0]) => {
+                self.active_vt = (r.words[0] - 1) as u8;
+                self.check_camera_vt(r.words[1]);
                 self.check_display_owner();
                 Ok(())
             }
             _ => {
+                self.cancel_camera();
                 if let Some(owner) = self.display_pid {
                     self.release_display(owner);
                 }
@@ -33,25 +58,7 @@ impl PosixState {
         let leader = self.vt_shell_pids[self.active_vt as usize];
         let tty = tty_for_vt(self.active_vt);
         foreground_console_job(leader, tty, pid, MAX_PROCS, |current| {
-            let p = self.procs.get(&current)?;
-            Some(ConsoleJob {
-                parent: p.ppid,
-                foreground: p.fg_pid,
-                session: p.console_session,
-                controlling_tty: match p.controlling_tty {
-                    Some(ControllingTty::Serial(t)) => Some(t),
-                    _ => None,
-                },
-                stdin: match p.fds.first() {
-                    Some(Some(FdKind::SerialTty(t))) => Some(*t),
-                    _ => None,
-                },
-                running: !p.exited && !p.stopped && !p.fork_pending,
-                jailed: p.jail_id != 0,
-                origin_uid: p.origin_uid,
-                euid: p.euid,
-                desktop: p.exe_path == "/bin/desktop" && p.uid == p.euid,
-            })
+            self.procs.get(&current).map(PosixProc::console_job)
         })
     }
 
@@ -89,6 +96,7 @@ impl PosixState {
     }
 
     pub fn check_display_owner(&mut self) {
+        self.check_camera_owner();
         if let Some(pid) = self.display_pid {
             if !self.foreground_console(pid) {
                 self.release_display(pid);

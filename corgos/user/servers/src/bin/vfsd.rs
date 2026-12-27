@@ -3556,6 +3556,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                 break;
             };
+            if msg.tag == PosixOp::CameraCapture as u64 {
+                // There is no path in this request. The single shared frame
+                // comes from posixd and must never enter the procfs cache.
+                let mut reply = IpcMsg::default();
+                match corgos_servers::posix_state::camera::relay(&msg, st.has_usb_blk) {
+                    Ok(words) => reply.words = words,
+                    Err(e) => reply.words[0] = e as u64,
+                }
+                for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
+                }
+                let _ = sys::ipc_reply(reply_cap, &reply);
+                continue;
+            }
             if let Some(ref mut fs) = st.ext2 {
                 fs.set_now(now_sec);
             }

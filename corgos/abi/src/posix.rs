@@ -9,6 +9,9 @@ pub const BLK_INFO_PARTITION: u64 = 1 << 41;
 pub const BLK_PROC_DEFAULT: u64 = 0;
 pub const BLK_PROC_CAMERAS: u64 = 1;
 pub const BLK_PROC_MAX_BYTES: usize = 256 * 1024;
+/// init grants this VFS endpoint badge only to posixd.
+pub const POSIX_VFS_BADGE: u64 = 1;
+pub const CAMERA_DISPATCH_NS: u64 = 500_000_000;
 
 /// The primary endpoint uses 256 KiB DMA buffers for both AHCI and VirtIO.
 pub const PRIMARY_BLK_MAX_SECTORS: usize = 512;
@@ -483,6 +486,14 @@ pub enum PosixOp {
     AcquireDisplay = 73,
     /// Ask for read-only display information without granting screen access.
     DisplayStatus = 74,
+    /// Capture one JPEG. words[0..2] are a USB bus and slot (0,0 selects
+    /// the sole camera). Client words[2] is 0 to start or 1 to poll. Only
+    /// posixd keeps the driver's token, supplied instead of the poll flag
+    /// on the driver path, where words[3] requests cancellation. words[4]
+    /// is the absolute monotonic deadline in ns, shortened at each relay.
+    /// caps[0] is BLK_PROC_MAX_BYTES. Reply with length, width and height,
+    /// or negative errno. Only driver replies include a token on -EAGAIN.
+    CameraCapture = 75,
 
     // Driver-internal RPCs
     BlkInfo = 80,
@@ -509,7 +520,7 @@ pub enum PosixOp {
     SerialRead = 100,
     SerialWrite = 101,
     SerialSetMode = 102,
-    /// Primary terminal multiplexer returns a one-based active VT.
+    /// Primary multiplexer returns a one-based active VT and a switch counter.
     SerialActiveVt = 103,
     NetCapOpen = 105,
     NetCapClose = 106,
@@ -524,6 +535,51 @@ pub enum PosixOp {
     RegisterService = 120,
     LookupService = 121,
     ProcPublish = 122,
+}
+
+/// A camera selector is either the unambiguous default (0,0), or a
+/// one-based USB bus and slot. Reject truncating conversions at IPC edges.
+pub fn camera_selector(msg: &crate::ipc::IpcMsg) -> Result<[u64; 2], i32> {
+    let [bus, slot, ..] = msg.words;
+    if msg.tag != PosixOp::CameraCapture as u64 || msg.cap_count != 1 || msg.caps[0] == 0
+        || bus > 255 || slot > 255 || (bus == 0) != (slot == 0)
+    {
+        return Err(-EINVAL);
+    }
+    Ok([bus, slot])
+}
+
+/// Only the POSIX server may start, poll or cancel work through vfsd.
+pub fn camera_relay_timeout(msg: &crate::ipc::IpcMsg, has_usb: bool, now_ns: u64) -> Result<u64, i32> {
+    if msg.badge != POSIX_VFS_BADGE {
+        return Err(-EPERM);
+    }
+    camera_selector(msg)?;
+    let [_, _, token, abort, deadline, reserved] = msg.words;
+    if abort > 1 || (abort != 0 && token == 0) || reserved != 0 {
+        return Err(-EINVAL);
+    }
+    if !has_usb {
+        return Err(-ENODEV);
+    }
+    if deadline <= now_ns {
+        return Err(-ETIMEDOUT);
+    }
+    Ok((deadline - now_ns).min(CAMERA_DISPATCH_NS))
+}
+
+/// Validate the JPEG extent and dimensions before accessing the frame.
+pub fn camera_result(msg: &crate::ipc::IpcMsg) -> Result<(usize, u32, u32), i32> {
+    let [n, w, h, ..] = msg.words;
+    if (n as i64) < 0 {
+        return Err(i32::try_from(n as i64).unwrap_or(-EIO));
+    }
+    if !(4..=BLK_PROC_MAX_BYTES as u64).contains(&n)
+        || !(1..=65535).contains(&w) || !(1..=65535).contains(&h)
+    {
+        return Err(-EIO);
+    }
+    Ok((n as usize, w as u32, h as u32))
 }
 
 pub const TMUX_LISTEN: u64 = 1;
@@ -552,6 +608,53 @@ pub const fn same_tmux_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_relay_requires_posix_and_a_live_bounded_request() {
+        let mut msg = crate::ipc::IpcMsg {
+            tag: PosixOp::CameraCapture as u64,
+            words: [0, 0, 0, 0, 100, 0],
+            caps: [7, 0, 0, 0],
+            cap_count: 1,
+            ..Default::default()
+        };
+        for badge in [0, 2, u64::MAX] {
+            msg.badge = badge;
+            assert_eq!(camera_relay_timeout(&msg, true, 1), Err(-EPERM));
+        }
+        msg.badge = POSIX_VFS_BADGE;
+        assert_eq!(camera_relay_timeout(&msg, false, 1), Err(-ENODEV));
+        assert_eq!(camera_relay_timeout(&msg, true, 100), Err(-ETIMEDOUT));
+        assert_eq!(camera_relay_timeout(&msg, true, 99), Ok(1));
+        for (i, value) in [(0, 1), (1, 1), (3, 1), (3, 2), (5, 1)] {
+            let mut bad = msg;
+            bad.words[i] = value;
+            assert_eq!(camera_relay_timeout(&bad, true, 1), Err(-EINVAL));
+        }
+        msg.words = [1, 255, 32, 1, u64::MAX, 0];
+        assert_eq!(camera_relay_timeout(&msg, true, 0), Ok(CAMERA_DISPATCH_NS));
+        assert!(camera_selector(&crate::ipc::IpcMsg { tag: PosixOp::BlkRead as u64, ..msg }).is_err());
+        for cap_count in [0, 2, 255] {
+            assert!(camera_selector(&crate::ipc::IpcMsg { cap_count, ..msg }).is_err());
+        }
+        msg.words[0] = 257;
+        assert!(camera_selector(&msg).is_err());
+    }
+
+    #[test]
+    fn camera_reply_has_bounded_nonzero_dimensions_and_length() {
+        let max = BLK_PROC_MAX_BYTES as u64;
+        let result = |n, w, h| camera_result(&crate::ipc::IpcMsg {
+            words: [n, w, h, 0, 0, 0], ..Default::default()
+        });
+        assert_eq!(result(max, 640, 480), Ok((BLK_PROC_MAX_BYTES, 640, 480)));
+        assert_eq!(result((-EAGAIN) as u64, u64::MAX, 0), Err(-EAGAIN));
+        for (n, w, h) in [(0, 1, 1), (3, 1, 1), (max + 1, 1, 1), (4, 0, 1),
+            (4, 1, 0), (4, 65536, 1), (4, 1, u64::MAX), (i64::MIN as u64, 1, 1)]
+        {
+            assert_eq!(result(n, w, h), Err(-EIO));
+        }
+    }
 
     #[test]
     fn private_files_require_exact_permissions_owner_links_and_length() {

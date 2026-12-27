@@ -3,6 +3,18 @@
 use alloc::string::String;
 use core::fmt::Write;
 
+/// (0, 0) is reserved for implicit selection of a single attached camera.
+pub fn camera_id(value: &str) -> Option<(u8, u8)> {
+    let component = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u8>().ok().filter(|n| *n != 0)
+    };
+    let (bus, slot) = value.split_once(':')?;
+    Some((component(bus)?, component(slot)?))
+}
+
 pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
     // Only driver-generated ASCII belongs in the terminal output.
     if !bytes.ends_with(b"\n") || bytes.iter().any(|b| !matches!(b, b' '..=b'~' | b'\n')) {
@@ -55,7 +67,7 @@ pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
     if count == 0 {
         out.push_str("snout: no USB video inputs reported\n");
     } else {
-        out.push_str("snout: advertised modes only. Capture is unavailable.\n");
+        out.push_str("Use snout --camera BUS:SLOT --capture photo.jpg at the local console.\n");
     }
     Some((out, complete))
 }

@@ -35,31 +35,72 @@ pub fn foreground_console_job(
     tty: u8,
     requester: u32,
     limit: usize,
-    mut lookup: impl FnMut(u32) -> Option<ConsoleJob>,
+    lookup: impl FnMut(u32) -> Option<ConsoleJob>,
 ) -> bool {
+    foreground_login_job(leader, tty, requester, limit, lookup)
+        .is_some_and(|job| job.euid == 0 || job.desktop && job.euid == job.origin_uid)
+}
+
+/// The camera policy also checks both output descriptors, which need not
+/// be terminals for ordinary display clients.
+#[derive(Clone, Copy)]
+pub struct CameraJob {
+    pub job: ConsoleJob,
+    pub uid: u32,
+    pub multiplexed: bool,
+    pub stdout: Option<u8>,
+    pub stderr: Option<u8>,
+}
+
+pub fn foreground_camera_job(
+    leader: u32,
+    tty: u8,
+    requester: u32,
+    limit: usize,
+    mut lookup: impl FnMut(u32) -> Option<CameraJob>,
+) -> Option<ConsoleJob> {
+    foreground_login_job(leader, tty, requester, limit, |pid| {
+        let c = lookup(pid)?;
+        if c.multiplexed || c.uid != c.job.euid || (c.uid != c.job.origin_uid && c.uid != 0)
+            || c.stdout != Some(tty) || c.stderr != Some(tty)
+        {
+            return None;
+        }
+        Some(c.job)
+    })
+}
+
+/// Verify the foreground chain independently of any device's UID policy.
+fn foreground_login_job(
+    leader: u32,
+    tty: u8,
+    requester: u32,
+    limit: usize,
+    mut lookup: impl FnMut(u32) -> Option<ConsoleJob>,
+) -> Option<ConsoleJob> {
     if leader == 0 || requester == 0 {
-        return false;
+        return None;
     }
     let mut current = leader;
     let mut parent = None;
     let mut login_uid = None;
     for _ in 0..limit {
-        let Some(job) = lookup(current) else { return false };
+        let job = lookup(current)?;
         let owner = *login_uid.get_or_insert(job.origin_uid);
         if !job.running || job.jailed || job.session != leader
             || job.origin_uid != owner
             || job.controlling_tty != Some(tty) || job.stdin != Some(tty)
             || parent.is_some_and(|pid| job.parent != pid)
         {
-            return false;
+            return None;
         }
         if job.foreground == 0 {
-            return current == requester && (job.euid == 0 || job.desktop && job.euid == owner);
+            return (current == requester).then_some(job);
         }
         parent = Some(current);
         current = job.foreground;
     }
-    false
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +519,45 @@ pub fn format_job_line(job: &JobEntry, mark: char, show_pids: bool) -> String {
 mod tests {
     use super::*;
     use corgos_abi::posix::{make_stopped_status, SIGTSTP, WCONTINUED_STATUS};
+
+    #[test]
+    fn camera_requires_direct_stdio_and_a_live_console_chain_even_for_root() {
+        for uid in [0, 1000] {
+            let leader = CameraJob {
+                job: ConsoleJob {
+                    parent: 0, foreground: 7, session: 6, controlling_tty: Some(2),
+                    stdin: Some(2), running: true, jailed: false, origin_uid: uid, euid: uid,
+                    desktop: false,
+                },
+                uid, multiplexed: false, stdout: Some(2), stderr: Some(2),
+            };
+            let child = CameraJob { job: ConsoleJob { parent: 6, foreground: 0, ..leader.job }, ..leader };
+            let allowed = |login, command| foreground_camera_job(6, 2, 7, 2, |pid| match pid {
+                6 => Some(login),
+                7 => Some(command),
+                _ => None,
+            }).is_some();
+            assert!(allowed(leader, child));
+            for is_login in [false, true] {
+                let c = if is_login { leader } else { child };
+                for changed in [
+                    CameraJob { stdout: None, ..c },
+                    CameraJob { stderr: Some(1), ..c },
+                    CameraJob { multiplexed: true, ..c },
+                    CameraJob { uid: 1001, ..c },
+                    CameraJob { job: ConsoleJob { session: 0, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { stdin: None, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { controlling_tty: None, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { running: false, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { jailed: true, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { foreground: 8, ..c.job }, ..c },
+                    CameraJob { job: ConsoleJob { euid: 1001, ..c.job }, uid: 1001, ..c },
+                ] {
+                    assert!(!if is_login { allowed(changed, child) } else { allowed(leader, changed) });
+                }
+            }
+        }
+    }
 
     #[test]
     fn conditional_lists_are_foreground_and_left_associative() {

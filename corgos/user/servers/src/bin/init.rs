@@ -2522,8 +2522,9 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         target_cpu: 0,
         ..Default::default()
     };
-    let vfs_send =
-        sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0).expect("vfs send");
+    let vfs_send = sys::cap_derive(
+        vfs_ep, CapRights::SEND | CapRights::GRANT, corgos_abi::posix::POSIX_VFS_BADGE,
+    ).expect("vfs send");
     let ser_send =
         sys::cap_derive(serial_ep, CapRights::SEND | CapRights::GRANT, 0).expect("ser send");
     let ser1_send = serial1_ep

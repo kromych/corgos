@@ -43,7 +43,7 @@ def guest_command(arch: str, accel: bool, work: Path, port: int, public_key: str
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
         "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
         "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
-        "-device", "virtio-rng-pci", "-nographic",
+        "-device", "qemu-xhci", "-device", "virtio-rng-pci", "-nographic",
     ]
 
 
@@ -337,6 +337,14 @@ def exercise_session(ssh: list[str]) -> None:
             try:
                 expect(b"# ")
                 if not resume:
+                    send(b"snout --list\n")
+                    expect(b"snout: no USB video inputs reported")
+                    expect(b"corgos:/root# ")
+                    send(b"snout --capture remote.jpg || echo capture-refused\n")
+                    expect(b"capture requires the active local console", timeout=5)
+                    expect(b"\ncapture-refused", timeout=5)
+                    expect(b"corgos:/root# ", timeout=5)
+                    print("SSH listed the camera inventory but could not request a frame")
                     # A root PTY may run terminal apps, but cannot take over the display.
                     for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):
                         send(program + b" || echo gfx-refused\n")

@@ -39,6 +39,19 @@ impl Picture {
         if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             return crate::png::decode_png(&data[8..]);
         }
+        Self::decode_jpeg(data, None)
+    }
+
+    /// Validate one camera frame. Enforce the negotiated dimensions before
+    /// allocating surfaces, then check the entropy stream with the viewer.
+    pub fn validate_camera_jpeg(data: &[u8], width: u32, height: u32) -> Result<()> {
+        if data.len() > corgos_abi::posix::BLK_PROC_MAX_BYTES || !data.ends_with(&[0xff, 0xd9]) {
+            return Err(INVALID);
+        }
+        Self::decode_jpeg(data, Some((width as usize, height as usize))).map(drop)
+    }
+
+    fn decode_jpeg(data: &[u8], expected: Option<(usize, usize)>) -> Result<Self> {
         if !data.starts_with(&[255, 216]) {
             return Err(INVALID);
         }
@@ -52,6 +65,9 @@ impl Picture {
         jpeg.decode_headers().map_err(|_| INVALID)?;
         let (width, height) = jpeg.dimensions().ok_or(INVALID)?;
         dimensions(width, height)?;
+        if expected.is_some_and(|size| size != (width, height)) {
+            return Err(INVALID);
+        }
         let size = jpeg.output_buffer_size().ok_or(INVALID)?;
         let mut decoded = buffer(size)?;
         decoded.resize(size, 0);
@@ -132,6 +148,10 @@ mod tests {
         }
         jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
         let img = Picture::decode(&jpeg).unwrap();
+        assert!(Picture::validate_camera_jpeg(&jpeg, 1, 1).is_ok());
+        assert!(Picture::validate_camera_jpeg(&jpeg, 1, 2).is_err());
+        assert!(Picture::validate_camera_jpeg(&jpeg[..jpeg.len() - 1], 1, 1).is_err());
+        assert!(Picture::validate_camera_jpeg(&[0xff, 0xd8, 0xff, 0xd9], 1, 1).is_err());
         assert_eq!(img.pixels, [0xff808080]);
         assert_eq!(img.fit(0, 0), (1, 1));
         assert_eq!(img.fit(usize::MAX, usize::MAX), (DIM_LIMIT, DIM_LIMIT));

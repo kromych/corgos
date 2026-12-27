@@ -1,17 +1,22 @@
 SNOUT(1)                   CorgOS Manual                   SNOUT(1)
 
 NAME
-    snout - list USB cameras and advertised video modes
+    snout - list USB cameras or take a JPEG photo
 
 SYNOPSIS
     snout [-l | --list]
+    snout [--camera BUS:SLOT] --capture FILE.jpg
 
 DESCRIPTION
-    Reads a snapshot from /proc/cameras. Each camera is identified by its USB bus, slot and vendor/product IDs. Snout reports recognized formats, frame sizes, rates and bulk or isochronous endpoints. It does not start a stream or capture images. An empty list succeeds. An incomplete or unavailable report returns status 1.
+    Listing reads /proc/cameras without starting a stream. An empty list succeeds. An unavailable or incomplete report returns status 1. To take a photo, run Snout in the foreground on the active local console without redirection. SSH and tmux cannot capture. High-speed USB MJPEG input is limited to 1280x720 and 256 KiB per frame.
 
 OPTIONS
     -l, --list
-        List USB cameras (the default)
+        List USB cameras and advertised modes (the default)
+    --camera BUS:SLOT
+        Select a camera from the listing when several are attached
+    --capture FILE.jpg
+        Save one validated JPEG in a new file with mode 0600
     -h, --help
         Show usage
 

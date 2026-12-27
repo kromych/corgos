@@ -187,3 +187,55 @@ fn descriptor_and_report_limits_keep_line_boundaries() {
     assert!(text.ends_with("incomplete 1:7\n"));
     assert!(text.is_ascii() && text.len() <= 16 * 1024);
 }
+
+#[test]
+fn capture_requires_complete_consistent_descriptor_and_negotiation() {
+    let vc = &[9, 4, 0, 0, 0, 14, 1, 0, 0];
+    let alt = &[9, 4, 1, 1, 1, 14, 2, 0, 0];
+    let iso = &[7, 5, 0x81, 5, 0, 0x14, 1];
+    for (minor, size) in [(0, 26), (0x10, 34), (0x50, 48)] {
+        let header = &[13, 0x24, 1, minor, 1, 13, 0, 0, 0, 0, 0, 1, 1];
+        let raw = config(&[vc, header, STREAM, INPUT, MJPEG,
+            &frame(7, 2, &[333_333, 666_666]), alt, iso]);
+        let camera = parse_config(&raw).unwrap();
+        assert!(camera.propose(4).is_err());
+        assert!(parse_config(&raw[..raw.len()-1]).unwrap().propose(3).is_err());
+        let plan = camera.propose(3).unwrap();
+        assert_eq!((plan.set_probe().w_length, plan.commit().w_length), (size, size));
+        let mut buf = plan.probe();
+        let reply = &mut buf[..size as usize];
+        reply[18..22].copy_from_slice(&614400u32.to_le_bytes());
+        reply[22..26].copy_from_slice(&3072u32.to_le_bytes());
+        let stream = camera.negotiated(plan, reply).unwrap();
+        assert_eq!((stream.bytes, stream.alt, stream.endpoint.max_burst), (3072, 1, 2));
+        for n in 0..reply.len() {
+            assert!(camera.negotiated(plan, &reply[..n]).is_err());
+        }
+        for field in [2, 3, 4, 22] {
+            reply[field] += 1;
+            assert!(camera.negotiated(plan, reply).is_err());
+            reply[field] -= 1;
+        }
+    }
+}
+
+#[test]
+fn mjpeg_payloads_resync_on_fid_and_reject_bad_headers_and_oversize() {
+    use corgos_abi::posix::{BLK_PROC_MAX_BYTES, EIO, ENOSPC};
+    use corgos_usb::uvc::capture::Frame;
+    let mut frame = Frame::default();
+    for bad in [&[2][..], &[1,0], &[5,0], &[2,4], &[2,8], &[8,12,0,0,0,0,0,0]] {
+        assert_eq!(frame.payload(bad), Err(-EIO));
+    }
+    assert!(!frame.payload(&[]).unwrap());
+    assert!(!frame.payload(&[2,0x80,0xff,0xd8,0,0]).unwrap());
+    assert!(!frame.payload(&[2,0x83,0xff,0xd9]).unwrap()); // FID changed
+    assert!(!frame.payload(&[2,0xc2,0xff,0xd8,0xff,0xd9]).unwrap()); // ERR
+    assert!(!frame.payload(&[6,0x85,1,2,3,4,0xff,0xd8,5]).unwrap());
+    assert!(frame.payload(&[8,0x8b,0,0,0,0,0,0,6,0xff,0xd9]).unwrap());
+    assert_eq!(frame.bytes(), &[0xff,0xd8,5,6,0xff,0xd9]);
+    let mut huge = vec![0; BLK_PROC_MAX_BYTES+2];
+    huge[0] = 2;
+    assert!(!frame.payload(&huge).unwrap());
+    assert_eq!(frame.payload(&[2,2,1]), Err(-ENOSPC));
+}

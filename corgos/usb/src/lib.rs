@@ -7,7 +7,8 @@
 //! descriptor parsers, SCSI BOT transactions, and USB NIC framing can be tested on the
 //! host via `cargo test -p corgos_usb`.
 //!
-//! Limitations: isochronous endpoints and SuperSpeed bulk streams are not scheduled.
+//! Isochronous scheduling is limited to high-speed IN endpoints for single-frame
+//! MJPEG capture. SuperSpeed bulk streams are not scheduled.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
