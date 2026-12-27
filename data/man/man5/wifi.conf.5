@@ -1,0 +1,19 @@
+WIFI.CONF(5)                   CorgOS Manual                   WIFI.CONF(5)
+
+NAME
+    wifi.conf - configure Wi-Fi at startup
+
+SYNOPSIS
+    /etc/wifi.conf
+
+DESCRIPTION
+    Edit as root with sudo nano /etc/wifi.conf on a persistent filesystem. Use one setting per line, up to 4096 bytes total. Blank lines and lines starting with # are ignored. The driver reads this file at startup. Keep the file owned by root with mode 0600. The installer skips it.
+
+OPTIONS
+    ssid=Your network name
+        Network name, 1 to 32 bytes. Spaces inside the name are allowed
+    psk=Your passphrase
+        WPA2 passphrase in plain text. Anyone with sudo access can read it
+
+SEE ALSO
+    nano(1), sudo(1), ip(8), dmesg(8)

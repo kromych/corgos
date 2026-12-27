@@ -13,12 +13,12 @@ pub const ROOT_ONLY_APPS: &[&str] = &[
     "acpi", "dmesg", "e2fsck", "efivar", "perf", "screenshot", "sshd", "tcpdump",
 ];
 
-/// Sensitive procfs snapshots, including raw firmware and disk identity.
+/// Sensitive procfs snapshots, including raw firmware, GPU registers and disk identity.
 pub fn root_only_proc(name: &str) -> bool {
     matches!(
         name,
         "dmesg" | "previous_boot" | "last_crash" | "e2fsck" | "stacks" | "perf" | "profile"
-            | "acpi" | "efi" | "uefi" | "nvme"
+            | "acpi" | "efi" | "uefi" | "nvme" | "gfx"
     )
 }
 
@@ -54,6 +54,8 @@ pub const AUTH_OP_SUDO: u64 = 7;
 pub const AUTH_OP_SSH_AUDIT: u64 = 8;
 pub const AUTH_OP_LOGIN_LOG: u64 = 9;
 pub const AUTH_OP_EXEC_LOG: u64 = 10;
+/// Prompt hint only. AUTH_OP_SUDO must independently authorize every execution.
+pub const AUTH_OP_SUDO_STATUS: u64 = 11;
 /// Maximum total byte length of an Auth IPC payload including separators.
 pub const AUTH_PAYLOAD_MAX: usize = 64 * 1024;
 

@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Offline checks for the complete, unmodified Wi-Fi distribution."""
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+import build_live_media as media
+import wifi_firmware as wifi
+
+
+class FirmwareTest(unittest.TestCase):
+    def test_probe_requires_8265_and_recovery(self):
+        for kwargs in ({}, {"recovery_slot": Path("."), "include_wifi": False}):
+            with self.assertRaisesRegex(ValueError, "--recovery-slot"):
+                media.build_media("x86_64", Path("."), iwl8265_probe=True, **kwargs)
+        with self.assertRaisesRegex(ValueError, "x86-64"):
+            media.build_media("aarch64", Path("."), iwl8265_probe=True, recovery_slot=Path("."))
+
+    def test_notice_required_even_with_all_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp).resolve() / "input"
+            shutil.copytree(wifi.SOURCE, source)
+            notice = source / wifi.QCA / "notice_ath10k_firmware-6.txt"
+            notice.write_bytes(bytes(notice.stat().st_size))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                wifi.load(source)
+            notice.unlink()
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                wifi.load(source)
+            notice.symlink_to(wifi.SOURCE / notice.relative_to(source))
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                wifi.load(source)
+
+    def test_stage_only_pinned_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wifi.stage(root)
+            dest = root / "lib/firmware"
+            found = {}
+            for p in dest.rglob("*"):
+                if p.is_file():
+                    found[str(p.relative_to(dest))] = p.read_bytes()
+                self.assertEqual(p.stat().st_mode & 0o777, 0o755 if p.is_dir() else 0o644)
+            self.assertEqual(found, wifi.load())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,6 +10,10 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
+#[path = "pci/polled.rs"]
+mod polled;
+pub use polled::{prepare_polled_pcie, set_polled_dma};
+
 pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 pub const PCI_VENDOR_REALTEK: u16 = 0x10EC;

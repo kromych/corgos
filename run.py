@@ -522,6 +522,24 @@ def stage_symbols(rootfs: Path, kernel_path: Path, user_dir: Path, rev: str) -> 
     _extract_maps(files, rev)
 
 
+def stage_live_account(rootfs: Path) -> None:
+    """Request the local corgi account only on fresh QEMU and Live roots."""
+    marker = rootfs / "etc/corgi-live"
+    marker.write_bytes(b"corgos-live-test-v1\n")
+    marker.chmod(0o600)
+
+
+def stage_license(rootfs: Path) -> None:
+    """Include the CorgOS notice in both development and distribution images."""
+    directory = rootfs / "usr/share/licenses/corgos"
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.parent.chmod(0o755)
+    directory.chmod(0o755)
+    dst = directory / "LICENSE"
+    shutil.copyfile(ROOT / "LICENSE", dst)
+    dst.chmod(0o644)
+
+
 def stage_hwdata(rootfs: Path) -> None:
     """Reassemble chunked `data/hwdata/pci.ids.gz.*` into `/usr/share/hwdata/pci.ids.gz`."""
     hwdata_src = ROOT / "data" / "hwdata"
@@ -637,6 +655,7 @@ def assemble_images(
     rev = get_git_rev()
     user_dir = ROOT / "target" / cfg["user_target"] / mode
     stage_symbols(rootfs, esp / "corgos", user_dir, rev)
+    stage_license(rootfs)
 
     # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
     # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
@@ -657,6 +676,7 @@ def assemble_images(
         dst.write_bytes(raw)
         os.chmod(dst, 0o700 if app in ROOT_ONLY_APPS else 0o755)
     stage_motds(rootfs, arch, get_version())
+    stage_live_account(rootfs)
     host_secret = rootfs / "etc" / "host_secret"
     host_secret.write_text(
         "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"

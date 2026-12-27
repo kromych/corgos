@@ -7,13 +7,13 @@ SYNOPSIS
     desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]
 
 DESCRIPTION
-    Run as host root in the foreground of the active local console after login. Switching consoles releases the desktop. Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, non-interactive command runner, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
+    Run in the foreground of the active local console as its logged-in user or root. The top panel shows your account name in scarlet when running as root. Switching consoles releases the desktop. Screenshots, audio playback and CPU counters require root. F4 creates /root/screenshot.png if it does not exist. Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, non-interactive command runner, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
 
 OPTIONS
     --theme name
         Select palette: slate, amber, nord, forest, or paper
     --scale 1..4
-        Set initial desktop UI scaling factor (1x..4x)
+        Set initial desktop UI scaling factor (1x..4x, root only)
     --view FILE
         Open a JPEG or PNG picture. You can also open one in File Explorer
     --calendar
@@ -27,9 +27,9 @@ OPTIONS
     --hold-ms MS
         Hold display for MS milliseconds before exiting
     --screenshot PATH
-        Save compositor backbuffer PNG to PATH
+        Save compositor backbuffer PNG to a new file as root
     --vram-shot PATH
-        Save hardware scanout VRAM PNG to PATH
+        Save hardware scanout VRAM PNG to a new file as root
 
 SEE ALSO
     display(1), screenshot(1), bark(1)

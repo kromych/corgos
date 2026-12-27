@@ -107,7 +107,8 @@ pub extern "C" fn ap_kernel_main(cpu_id: u32) -> ! {
 ///
 /// # Safety
 /// Must be called exactly once by `boot_loader` on the BSP with `boot_info_ptr` pointing to a
-/// valid, initialized `BootInfo` structure mapped via HHDM.
+/// valid, initialized `BootInfo` structure mapped via HHDM. A nonempty
+/// loader_log describes initialized bytes immediately after the structure.
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
@@ -126,6 +127,13 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     arch::init_bsp_early();
     console::init(boot_info.serial_kind, boot_info.serial_base, boot_info.boot_flags);
     fbcon::init(&boot_info);
+    let log_len = core::mem::take(&mut boot_info.loader_log).byte_len();
+    if log_len != 0 {
+        // SAFETY: the tagged length is bounded by LOADER_LOG_CAP. The loader
+        // initialized these trailing bytes before transferring the allocation.
+        let bytes = unsafe { core::slice::from_raw_parts(boot_info_ptr.add(1).cast::<u8>(), log_len) };
+        console::import_loader_log(bytes);
+    }
     bootln!(
         "\nCorgOS ({}) v{}, git {}",
         if cfg!(target_arch = "x86_64") {

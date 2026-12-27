@@ -13,6 +13,9 @@ use corgos_abi::crash::{crc32_finalize, crc32_update};
 pub struct Payload {
     pub kernel: EspFile,
     pub initrd: EspFile,
+    // Slot selection precedes setup_logger. Carry only a static reason,
+    // never a firmware variable, checksum, or untrusted configuration text.
+    pub fallback: Option<&'static str>,
 }
 
 struct Slot {
@@ -63,22 +66,60 @@ impl Slot {
         {
             return None;
         }
-        Some((self.config, Payload { kernel, initrd }))
+        Some((
+            self.config,
+            Payload {
+                kernel,
+                initrd,
+                fallback: None,
+            },
+        ))
+    }
+}
+
+#[derive(PartialEq)]
+enum Trial {
+    Absent,
+    Requested(u32),
+    Unreadable,
+    NotConsumed,
+    LoadFailed,
+}
+
+impl Trial {
+    /// Called only if A won. A requested, available B would have been
+    /// selected automatically had it still matched the one-shot request.
+    fn fallback(self, b_available: bool) -> Option<&'static str> {
+        Some(match self {
+            Self::Absent => return None,
+            Self::Requested(_) if b_available => "Requested trial changed. Booting A.",
+            Self::Requested(_) => "Requested trial unavailable. Booting A.",
+            Self::Unreadable => "Could not read a valid trial request. Booting A.",
+            Self::NotConsumed => "Could not confirm trial request removal. Booting A.",
+            Self::LoadFailed => "Trial read or checksum failed. Booting A.",
+        })
     }
 }
 
 // Consume the CorgOS-specific request before opening either slot. Even a
 // failed trial, a changed image or a missing slot must not arm another boot.
 // Automatic selection requires positive confirmation that deletion persisted.
-fn take_trial() -> Option<u32> {
+fn take_trial() -> Trial {
     let name = cstr16!("CorgosLiveTrial");
     let mut buf = [0u8; 4];
-    let (data, _) = runtime::get_variable(name, &super::CORGOS_VENDOR, &mut buf).ok()?;
-    let token = u32::from_be_bytes(data.try_into().ok()?);
-    runtime::delete_variable(name, &super::CORGOS_VENDOR).ok()?;
+    let token = match runtime::get_variable(name, &super::CORGOS_VENDOR, &mut buf) {
+        Ok((data, _)) if data.len() == 4 => u32::from_be_bytes(buf),
+        Err(e) if matches!(e.status(), Status::NOT_FOUND | Status::UNSUPPORTED) => {
+            return Trial::Absent
+        }
+        _ => return Trial::Unreadable,
+    };
+    if runtime::delete_variable(name, &super::CORGOS_VENDOR).is_err() {
+        return Trial::NotConsumed;
+    }
     match runtime::get_variable(name, &super::CORGOS_VENDOR, &mut buf) {
-        Err(e) if e.status() == Status::NOT_FOUND => Some(token),
-        _ => None,
+        Err(e) if e.status() == Status::NOT_FOUND => Trial::Requested(token),
+        _ => Trial::NotConsumed,
     }
 }
 
@@ -130,22 +171,45 @@ pub fn choose(root: &mut Directory) -> Result<(BootLoaderConfig, Payload), Statu
     // Cover reads on slow or unresponsive removable storage before the
     // platform watchdog is configured by the normal boot path.
     let _ = boot::set_watchdog_timer(60, 0x10000, None);
-    let trial = take_trial();
+    let mut trial = take_trial();
     let a = Slot::open(root, cstr16!("EFI\\CORGOS\\A")).ok_or(Status::LOAD_ERROR)?;
-    if let Some(b) = Slot::open(root, cstr16!("EFI\\CORGOS\\B")) {
-        let automatic = trial == Some(b.checksum);
-        if automatic || select_b(&a.config, &b.config) {
-            if let Some(trial) = b.load() {
-                return Ok(trial);
+    let b = Slot::open(root, cstr16!("EFI\\CORGOS\\B"));
+    let b_available = b.is_some();
+    if let Some(b) = b {
+        if trial == Trial::Requested(b.checksum) || select_b(&a.config, &b.config) {
+            if let Some(loaded) = b.load() {
+                return Ok(loaded);
             }
-            // Only the interactive path has confirmed a working console.
-            if !automatic {
-                uefi::system::with_stdout(|out| {
-                    use core::fmt::Write;
-                    let _ = writeln!(out, "Trial read or checksum failed. Booting A.");
-                });
-            }
+            trial = Trial::LoadFailed;
         }
     }
-    a.load().ok_or(Status::LOAD_ERROR)
+    let (config, mut files) = a.load().ok_or(Status::LOAD_ERROR)?;
+    files.fallback = trial.fallback(b_available);
+    Ok((config, files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Trial;
+
+    #[test]
+    fn only_failed_trials_report_recovery() {
+        assert_eq!(Trial::Absent.fallback(false), None);
+        assert_eq!(Trial::Absent.fallback(true), None);
+        assert_eq!(
+            Trial::LoadFailed.fallback(true),
+            Some("Trial read or checksum failed. Booting A.")
+        );
+        assert_eq!(
+            Trial::Requested(1).fallback(true),
+            Some("Requested trial changed. Booting A.")
+        );
+        assert_eq!(
+            Trial::Requested(1).fallback(false),
+            Some("Requested trial unavailable. Booting A.")
+        );
+        for failure in [Trial::Unreadable, Trial::NotConsumed] {
+            assert!(failure.fallback(true).is_some());
+        }
+    }
 }

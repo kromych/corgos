@@ -1,6 +1,7 @@
 [package]
 name = "corgos_net"
 version.workspace = true
+license.workspace = true
 authors = ["kromych"]
 edition = "2021"
 

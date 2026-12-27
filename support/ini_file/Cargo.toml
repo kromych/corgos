@@ -1,5 +1,6 @@
 [package]
 name = "ini_file"
 version = "0.0.0"
+license.workspace = true
 authors = ["kromych"]
 edition = "2021"

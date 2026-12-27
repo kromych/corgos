@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::posix_state::{FdKind, PosixState};
+use crate::posix_state::{ControllingTty, FdKind, PosixState};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,14 +18,14 @@ use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
     detect_jail_root_for_home, validate_passwd_path, validate_username, Credentials,
     UserResourceLimits, AUTH_OP_CONSOLE_LOGIN, AUTH_OP_CONSOLE_STATUS, AUTH_OP_LOGIN,
-    AUTH_OP_PASSWD, AUTH_OP_SUDO, AUTH_OP_USERADD, AUTH_OP_VERIFY,
+    AUTH_OP_PASSWD, AUTH_OP_SUDO, AUTH_OP_SUDO_STATUS, AUTH_OP_USERADD, AUTH_OP_VERIFY,
     CHOWN_NO_CHANGE, R_OK, S_ISGID, S_ISUID, USER_LIMIT_OP_GET, USER_LIMIT_OP_SET, W_OK, X_OK,
 };
 use corgos_abi::posix::*;
 use corgos_elf_posix::auth::{
     default_group_text, default_limits_conf_text, default_passwd_text, default_shadow_text,
     dummy_verify_work, find_group_by_name, find_user_by_name, find_user_by_uid, format_group,
-    format_passwd, format_shadow, format_user_limits, hash_password, next_free_gid, next_free_uid,
+    format_passwd, format_shadow, format_user_limits, hash_password, live, next_free_gid, next_free_uid,
     parse_group, parse_passwd, parse_shadow, parse_user_limits, sudo_member, verify_password,
     GroupEntry, LimitSubject, PasswdEntry, ShadowEntry, UserLimitsEntry, DEFAULT_PBKDF2_ITERS,
     MAX_PASSWORD_LEN, PBKDF2_SALT_LEN,
@@ -38,7 +38,7 @@ const BOOT_PAYLOAD_DIR: &str = "/usr/share/corgos-boot";
 
 pub fn host_private(path: &str) -> bool {
     path.strip_prefix("/proc/").is_some_and(corgos_abi::perm::root_only_proc)
-        || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | "/.corgos-boot" | "/.sh_history"
+        || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | live::MARKER | "/.corgos-boot" | "/.sh_history"
         | "/dev/vda" | "/dev/sda" | "/dev/nvme0n1" | "/dev/ram0")
         || path.starts_with("/dev/usb")
         || path.starts_with("/var/log/corgos-crash.log")
@@ -210,14 +210,14 @@ impl PosixState {
 
     // Keep an interrupted first boot retryable. No default passwd/group
     // entries are committed until the complete shadow file has been installed.
-    fn provision_shadow(&mut self, text: &str) -> Result<(), i32> {
-        let tmp = format!("/etc/.shadow-init-{}", sys::clock_ns());
-        self.write_account_file(&tmp, 0o600, text.as_bytes(), O_EXCL)?;
+    fn provision_account_file(&mut self, path: &str, mode: u32, text: &str) -> Result<(), i32> {
+        let tmp = format!("/etc/.account-init-{}", sys::clock_ns());
+        self.write_account_file(&tmp, mode, text.as_bytes(), O_EXCL)?;
         let rc = (|| {
             if self.vfs_read_text_internal(&tmp, text.len() + 1).as_deref() != Some(text) {
                 return Err(-EIO);
             }
-            let rep = self.vfs_call_two_paths(PosixOp::Rename, &tmp, "/etc/shadow")?;
+            let rep = self.vfs_call_two_paths(PosixOp::Rename, &tmp, path)?;
             let rc = rep.words[0] as i32;
             if rc < 0 { Err(rc) } else { Ok(()) }
         })();
@@ -261,6 +261,23 @@ impl PosixState {
         }
     }
 
+    fn live_marker(&self) -> bool {
+        let Ok(st) = self.trusted_auth_file(live::MARKER) else { return false };
+        self.vfs_read_text_internal(live::MARKER, live::CONTENT.len())
+            .is_some_and(|text| live::valid_marker(&st, &text))
+    }
+
+    fn provision_live_home(&self) -> bool {
+        if self.boot_stat(live::HOME).is_err_and(|e| e == -ENOENT) {
+            let owner = pack_owner(Credentials::user(live::UID, live::GID));
+            let _ = self.vfs_call_owned(PosixOp::Mkdir, live::HOME, 0o700, 0, owner);
+        }
+        // Never take over an existing directory or follow a link here.
+        self.boot_stat(live::HOME).is_ok_and(|st| {
+            st.st_mode == S_IFDIR | 0o700 && st.st_uid == live::UID && st.st_gid == live::GID
+        })
+    }
+
     /// Initialize `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/limits.conf`, PKI directories,
     /// and enforce strict permissions on sensitive host files and directories at `posixd` boot.
     pub fn init_security_layout(&mut self) {
@@ -301,7 +318,14 @@ impl PosixState {
         // Only a confirmed absent entry permits provisioning. Neither a
         // transient VFS failure nor a dangling symlink means a new account.
         let missing = |path| self.boot_stat(path).is_err_and(|e| e == -ENOENT);
-        let fresh = missing("/etc/passwd") && missing("/etc/group");
+        let new_users = missing("/etc/passwd");
+        let new_groups = missing("/etc/group");
+        let fresh = new_users && new_groups;
+        // Publish groups before passwd. Resume only the original group file
+        // after interruption. Never add sudo membership to an existing group.
+        let live_account = new_users && self.live_marker()
+            && (new_groups || self.account_text("/etc/group").is_ok_and(|s| s == default_group_text() + live::GROUP))
+            && self.provision_live_home();
         if missing("/etc/shadow") {
             let legacy = "/etc/ssh/password";
             let password = match self.boot_stat(legacy) {
@@ -314,8 +338,11 @@ impl PosixState {
             };
             if let Some(password) = password {
                 let salt = self.next_auth_salt();
-                let text = default_shadow_text(password.trim(), &salt);
-                if let Err(e) = self.provision_shadow(&text) {
+                let mut text = default_shadow_text(password.trim(), &salt);
+                if live_account {
+                    text.push_str(live::SHADOW);
+                }
+                if let Err(e) = self.provision_account_file("/etc/shadow", 0o600, &text) {
                     libcorgo::uprintln!("[posixd] Could not provision shadow (err={e})");
                 }
             } else {
@@ -325,13 +352,25 @@ impl PosixState {
         let provision = self.boot_stat("/etc/shadow").is_ok_and(|st| {
             st.st_mode & S_IFMT == S_IFREG && st.st_size > 0 && st.st_uid == 0
         });
-        if provision && self.boot_stat("/etc/passwd").is_err_and(|e| e == -ENOENT) {
-            let text = default_passwd_text();
-            let _ = self.vfs_write_file_internal("/etc/passwd", 0o644, text.as_bytes());
+        let mut groups_ready = !new_groups;
+        if provision && new_groups {
+            let mut text = default_group_text();
+            if live_account {
+                text.push_str(live::GROUP);
+            }
+            match self.provision_account_file("/etc/group", 0o644, &text) {
+                Ok(()) => groups_ready = true,
+                Err(e) => libcorgo::uprintln!("[posixd] Could not provision group (err={e})"),
+            }
         }
-        if provision && self.boot_stat("/etc/group").is_err_and(|e| e == -ENOENT) {
-            let text = default_group_text();
-            let _ = self.vfs_write_file_internal("/etc/group", 0o644, text.as_bytes());
+        if provision && new_users && groups_ready {
+            let mut text = default_passwd_text();
+            if live_account {
+                text.push_str(live::PASSWD);
+            }
+            if let Err(e) = self.provision_account_file("/etc/passwd", 0o644, &text) {
+                libcorgo::uprintln!("[posixd] Could not provision passwd (err={e})");
+            }
         }
         if self.boot_stat("/etc/limits.conf").is_err_and(|e| e == -ENOENT) {
             let text = default_limits_conf_text();
@@ -1176,6 +1215,53 @@ impl PosixState {
         }
     }
 
+    // The Live exception is tied to a registered local console. A detached
+    // service, SSH PTY, jail or pre-login script cannot acquire it by UID.
+    fn live_console_user(&self, pid: u32, sudo: bool) -> bool {
+        let Some(p) = self.procs.get(&pid) else { return false };
+        let leader = if sudo { p.console_session } else { pid };
+        if leader == 0 || p.exited || p.jail_id != 0 {
+            return false;
+        }
+        let Some(vt) = self.vt_shell_pids.iter().position(|&id| id == leader) else {
+            return false;
+        };
+        let tty = crate::tty_for_vt(vt as u8);
+        if !matches!(p.controlling_tty, Some(ControllingTty::Serial(t)) if t == tty)
+            || !matches!(p.fds.first(), Some(Some(FdKind::SerialTty(t))) if *t == tty)
+        {
+            return false;
+        }
+        if sudo {
+            if p.exe_path != "/bin/sudo" || p.uid != live::UID || p.gid != live::GID
+                || p.origin_uid != live::UID || p.euid != p.uid || p.egid != p.gid
+                || !self.procs.get(&leader).is_some_and(|login| {
+                    !login.exited && login.console_session == leader && login.origin_uid == live::UID
+                })
+            {
+                return false;
+            }
+        } else if p.console_session != 0 {
+            return false;
+        }
+        if !self.live_marker() {
+            return false;
+        }
+        let Ok(passwd) = self.account_text("/etc/passwd") else { return false };
+        let Ok(shadow) = self.account_text("/etc/shadow") else { return false };
+        if !live::single_record(&passwd, live::NAME) || !live::single_record(&shadow, live::NAME) {
+            return false;
+        }
+        let users = parse_passwd(&passwd);
+        if !live::locked_account(&users, &parse_shadow(&shadow)) {
+            return false;
+        }
+        !sudo || self.account_text("/etc/group").is_ok_and(|text| {
+            live::single_record(&text, "sudo")
+                && sudo_member(&users, &parse_group(&text), live::UID).is_some()
+        })
+    }
+
     fn sudo_exec(&mut self, pid: u32, fields: &[&str]) -> Result<(u32, u32), i32> {
         let [password, cmd, ..] = fields else { return Err(-EINVAL) };
         if cmd.is_empty() || cmd.len() >= 4096 || password.len() > MAX_PASSWORD_LEN {
@@ -1194,10 +1280,14 @@ impl PosixState {
             // attempts across invocations, independently of process lifetime.
             let key = (1u64 << 32) | u64::from(creds.uid);
             self.check_auth_rate_limit(key)?;
-            let users = parse_passwd(&self.account_text("/etc/passwd")?);
-            let groups = parse_group(&self.account_text("/etc/group")?);
-            let member = sudo_member(&users, &groups, creds.uid).ok_or(-EPERM)?;
-            let result = self.verify_account_password(member, password);
+            let result = if password.is_empty() && self.live_console_user(pid, true) {
+                Ok(())
+            } else {
+                let users = parse_passwd(&self.account_text("/etc/passwd")?);
+                let groups = parse_group(&self.account_text("/etc/group")?);
+                let member = sudo_member(&users, &groups, creds.uid).ok_or(-EPERM)?;
+                self.verify_account_password(member, password)
+            };
             self.record_auth_outcome(key, result.is_ok());
             result?;
         }
@@ -1314,6 +1404,7 @@ impl PosixState {
                 self.login_log.record(sys::clock_realtime_ns() / 1_000_000_000, source, account, *status == "success");
                 Ok((0, 0))
             }
+            AUTH_OP_SUDO_STATUS if payload.is_empty() => Ok((u32::from(self.live_console_user(pid, true)), 0)),
             AUTH_OP_SUDO => self.sudo_exec(pid, &fields),
             AUTH_OP_VERIFY => {
                 if fields.len() < 2 {
@@ -1346,7 +1437,13 @@ impl PosixState {
                     (user.uid, user.gid, user.home.clone())
                 } else {
                     self.check_auth_rate_limit(u64::from(pid))?;
-                    let res = self.verify_user_password(username, password);
+                    let res = if console && username == live::NAME && password.is_empty()
+                        && self.live_console_user(pid, false)
+                    {
+                        Ok((live::UID, live::GID, String::from(live::HOME)))
+                    } else {
+                        self.verify_user_password(username, password)
+                    };
                     self.record_auth_outcome(u64::from(pid), res.is_ok());
                     res?
                 };

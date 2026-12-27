@@ -23,8 +23,8 @@ mod x64 {
         vendor[0..4].copy_from_slice(&basic.ebx.to_le_bytes());
         vendor[4..8].copy_from_slice(&basic.edx.to_le_bytes());
         vendor[8..12].copy_from_slice(&basic.ecx.to_le_bytes());
-        let vendor_str = core::str::from_utf8(&vendor).unwrap_or("Unknown");
-        log::info!("Boot CPU vendor: {vendor_str}, max CPUID leaf={max_leaf:#x}");
+        let vendor_str = corgos_abi::boot::display_label(&vendor);
+        log::info!(target: boot_logger::PUBLIC, "Boot CPU vendor: {vendor_str}, max CPUID leaf={max_leaf:#x}");
 
         let features = __cpuid(1);
         let (ecx1, edx1) = (features.ecx, features.edx);
@@ -109,7 +109,7 @@ mod x64 {
         let has_smep = (ebx7 & (1 << 7)) != 0;
         let has_smap = (ebx7 & (1 << 20)) != 0;
 
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "{isa_label} verified: 1GiB_pages={has_1gib_pages}, PA_bits={pa_bits}, x2APIC={has_x2apic}, SMEP={has_smep}, SMAP={has_smap}"
         );
 
@@ -164,7 +164,7 @@ mod arm64 {
         read_sysreg(&mut midr, 6);
 
         let el = (current_el >> 2) & 0x3;
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "Boot CPU ARM64: CurrentEL=EL{el}, MIDR={midr:#016x}, ISAR0={isar0:#016x}, ISAR1={isar1:#016x}, PFR0={pfr0:#016x}, MMFR0={mmfr0:#016x}"
         );
         assert!(
@@ -198,7 +198,7 @@ mod arm64 {
             6 => 52,
             _ => 48,
         };
-        log::info!(
+        log::info!(target: boot_logger::PUBLIC,
             "ARMv8.4-A verified: LSE={atomic}, DP={dp}, FlagM={ts}, RCPC2={lrcpc}, DIT={dit}, PAN={pan}, PA_bits={pa_bits}"
         );
 

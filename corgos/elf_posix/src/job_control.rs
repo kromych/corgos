@@ -21,12 +21,15 @@ pub struct ConsoleJob {
     pub stdin: Option<u8>,
     pub running: bool,
     pub jailed: bool,
-    pub root: bool,
+    pub origin_uid: u32,
+    pub euid: u32,
+    pub desktop: bool,
 }
 
 /// Follow the active login's foreground choices, checking both ends of
 /// each parent-child edge. A background subshell cannot promote itself.
-/// A user login may run an authorized command through sudo.
+/// Only the login owner can run an unprivileged desktop. An authorized
+/// command through sudo retains the original login identity.
 pub fn foreground_console_job(
     leader: u32,
     tty: u8,
@@ -39,16 +42,19 @@ pub fn foreground_console_job(
     }
     let mut current = leader;
     let mut parent = None;
+    let mut login_uid = None;
     for _ in 0..limit {
         let Some(job) = lookup(current) else { return false };
+        let owner = *login_uid.get_or_insert(job.origin_uid);
         if !job.running || job.jailed || job.session != leader
+            || job.origin_uid != owner
             || job.controlling_tty != Some(tty) || job.stdin != Some(tty)
             || parent.is_some_and(|pid| job.parent != pid)
         {
             return false;
         }
         if job.foreground == 0 {
-            return current == requester && job.root;
+            return current == requester && (job.euid == 0 || job.desktop && job.euid == owner);
         }
         parent = Some(current);
         current = job.foreground;

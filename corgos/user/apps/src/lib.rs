@@ -11,6 +11,27 @@ pub mod terminal;
 
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
+/// Resolve a display name and home by effective UID, including after sudo.
+pub fn account_home(uid: u32) -> (alloc::string::String, alloc::string::String) {
+    use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};
+    if let Ok(text) = libposix::read_file_to_string("/etc/passwd") {
+        if let Some(user) = find_user_by_uid(&parse_passwd(&text), uid) {
+            return (user.name.clone(), user.home.clone());
+        }
+    }
+    if uid == 0 {
+        ("root".into(), "/root".into())
+    } else {
+        (alloc::format!("{uid}"), "/".into())
+    }
+}
+
+/// Read only the current user's theme and accept known names only.
+pub fn desktop_theme(home: &str) -> Option<corgos_gfx::desktop::ThemeId> {
+    let path = corgos_gfx::desktop::join_path(home, ".desktop.theme");
+    corgos_gfx::desktop::ThemeId::from_name(&libposix::read_private_text(&path).ok()?)
+}
+
 // The desktop does this every second. Keep reads bounded even if a
 // configuration path resolves to a large file or a device.
 fn zone_file(path: &str, limit: usize) -> Option<alloc::vec::Vec<u8>> {

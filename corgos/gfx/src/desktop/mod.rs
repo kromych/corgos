@@ -48,7 +48,6 @@ pub const PLACES: &[(&str, &str)] = &[
     ("Config /etc", "/etc"),
     ("Proc /proc", "/proc"),
     ("Temp /tmp", "/tmp"),
-    ("Home /root", "/root"),
 ];
 
 pub const THEME_PILL_X: i32 = 404;
@@ -306,6 +305,7 @@ pub struct HotplugToast {
 pub struct DesktopMetrics {
     pub clock_time: String,
     pub clock_date: String,
+    pub cpu_available: bool,
     pub cpu_pct: u8,
     pub cpu_history: Vec<u8>,
     pub per_cpu: Vec<u8>,
@@ -326,6 +326,7 @@ pub struct DesktopMetrics {
     pub net_history: Vec<u8>,
     pub gpu_badge: String,
     pub gfx_proc: String,
+    pub audio_available: bool,
     pub audio_vol_pct: u32,
     pub audio_muted: bool,
     pub battery_present: bool,
@@ -348,7 +349,9 @@ impl DesktopMetrics {
     }
 
     pub fn push_history(&mut self, cpu: u8, io_pct: u8, net_pct: u8) {
-        push_ring_u8(&mut self.cpu_history, cpu.min(100), 32);
+        if self.cpu_available {
+            push_ring_u8(&mut self.cpu_history, cpu.min(100), 32);
+        }
         push_ring_u8(&mut self.io_history, io_pct.min(100), 32);
         push_ring_u8(&mut self.net_history, net_pct.min(100), 32);
     }
@@ -413,6 +416,7 @@ pub enum DesktopAction {
 }
 
 pub struct ExplorerState {
+    pub home: String,
     pub cwd: String,
     pub entries: Vec<FileEntry>,
     pub selected: usize,
@@ -426,6 +430,7 @@ pub struct ExplorerState {
 impl ExplorerState {
     fn new() -> Self {
         Self {
+            home: String::from("/root"),
             cwd: String::from("/"),
             entries: Vec::new(),
             selected: 0,
@@ -435,6 +440,10 @@ impl ExplorerState {
             last_click_idx: None,
             last_click_ms: 0,
         }
+    }
+
+    fn places(&self) -> impl Iterator<Item = (&str, &str)> {
+        PLACES.iter().copied().chain([("Home", self.home.as_str())])
     }
 
     pub fn selected_path(&self) -> Option<String> {
@@ -499,7 +508,7 @@ impl TerminalState {
             cmd_input: String::new(),
             output_lines: vec![
                 String::from("CorgOS Program Runner - type a command or click a preset."),
-                String::from("Example: uname -a, lsusb, lspci, cat /proc/gfx, ip addr"),
+                String::from("Example: uname -a, lsusb, lspci, cat /proc/uptime, ip addr"),
             ],
             scroll_back: 0,
             status_msg: String::from("Enter to run, Ctrl+C to copy output"),
@@ -571,6 +580,8 @@ pub struct DesktopShell {
     pub windows: Vec<WindowFrame>,
     pub start_menu_open: bool,
     pub start_hover: usize,
+    username: String,
+    can_manage_system: bool,
     pub explorer: ExplorerState,
     pub textpad: TextPadState,
     pub picture: Option<crate::picture::Picture>,
@@ -744,6 +755,8 @@ impl DesktopShell {
             net_iface: String::from("net0"),
             net_ip: String::from("offline"),
             gpu_badge: String::from("GOP"),
+            cpu_available: true,
+            audio_available: true,
             audio_vol_pct: 10,
             audio_muted: false,
             ..DesktopMetrics::default()
@@ -760,6 +773,8 @@ impl DesktopShell {
             windows,
             start_menu_open: false,
             start_hover: 0,
+            username: String::from("root"),
+            can_manage_system: true,
             explorer: ExplorerState::new(),
             textpad: TextPadState::new(),
             picture: None,
@@ -778,6 +793,27 @@ impl DesktopShell {
             dirty_rect: Rect::new(0, 0, w, h),
             needs_redraw: true,
         }
+    }
+
+    /// Reflect the session in the UI. The servers enforce device and power access.
+    pub fn set_session(&mut self, home: String, username: String, is_root: bool) {
+        self.explorer.home = home;
+        self.username = username;
+        self.can_manage_system = is_root;
+        self.metrics.cpu_available = is_root;
+        self.metrics.audio_available = is_root;
+        if !is_root {
+            self.textpad.path = join_path(&self.explorer.home, "notes.txt");
+        }
+        self.mark_top_bar_dirty();
+    }
+
+    fn start_item_enabled(&self, kind: StartItemKind) -> bool {
+        self.can_manage_system
+            || !matches!(
+                kind,
+                StartItemKind::SwitchDisplay | StartItemKind::Reboot | StartItemKind::Poweroff
+            )
     }
 
     #[inline]
@@ -1301,7 +1337,7 @@ impl DesktopShell {
                 actions.push(DesktopAction::ThemeChanged(next));
                 return;
             }
-            if (AUDIO_PILL_X..AUDIO_PILL_X + AUDIO_PILL_W).contains(&x) {
+            if self.metrics.audio_available && (AUDIO_PILL_X..AUDIO_PILL_X + AUDIO_PILL_W).contains(&x) {
                 let rel = x - AUDIO_PILL_X;
                 if rel < 24 {
                     actions.push(DesktopAction::AudioVolumeDelta(-5));
@@ -1420,7 +1456,7 @@ impl DesktopShell {
                             let p = parent_path(&self.explorer.cwd);
                             actions.push(DesktopAction::ListDir(p));
                         }
-                        "Home" => actions.push(DesktopAction::ListDir(String::from("/"))),
+                        "Home" => actions.push(DesktopAction::ListDir(self.explorer.home.clone())),
                         "Copy" => self.explorer_copy(false, actions),
                         "Cut" => self.explorer_copy(true, actions),
                         "Paste" => self.explorer_paste(actions),
@@ -1445,8 +1481,8 @@ impl DesktopShell {
         // Left Places sidebar.
         if x < rect.x + EXPLORER_SIDEBAR_W {
             let idx = ((y - content_y) / 26) as usize;
-            if let Some((_, path)) = PLACES.get(idx) {
-                actions.push(DesktopAction::ListDir(String::from(*path)));
+            if let Some((_, path)) = self.explorer.places().nth(idx) {
+                actions.push(DesktopAction::ListDir(String::from(path)));
             }
             return;
         }
@@ -1528,18 +1564,30 @@ impl DesktopShell {
         }
     }
 
+    fn terminal_presets(&self, rect: Rect) -> impl Iterator<Item = (Rect, &'static str, &'static str)> {
+        let root = self.can_manage_system;
+        TERM_PRESETS.iter()
+            .filter(move |&&(_, cmd)| root || cmd != "display status")
+            .scan(rect.x + 8, move |x, &(label, cmd)| {
+                let w = (label.len() as i32) * 8 + 14;
+                if *x + w >= rect.x2() - 70 {
+                    return None;
+                }
+                let button = Rect::new(*x, rect.y + TITLE_BAR_H + 3, w, 22);
+                *x += w + 5;
+                Some((button, label, cmd))
+            })
+    }
+
     fn click_terminal(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
         let tb_y = rect.y + TITLE_BAR_H;
         if y >= tb_y && y < tb_y + 28 {
-            let mut bx = rect.x + 8;
-            for &(label, cmd) in TERM_PRESETS {
-                let bw = (label.len() as i32) * 8 + 14;
-                if x >= bx && x < bx + bw {
+            for (button, _, cmd) in self.terminal_presets(rect) {
+                if button.contains(x, y) {
                     self.terminal.cmd_input = String::from(cmd);
                     actions.push(DesktopAction::RunCommand(String::from(cmd)));
                     return;
                 }
-                bx += bw + 5;
             }
             // Copy output button at right side of preset bar.
             if x >= rect.x2() - 64 && x < rect.x2() - 8 {
@@ -1564,6 +1612,9 @@ impl DesktopShell {
     }
 
     fn click_bark(&mut self, rect: Rect, x: i32, y: i32, actions: &mut Vec<DesktopAction>) {
+        if !self.metrics.audio_available {
+            return;
+        }
         let body_y = rect.y + TITLE_BAR_H;
         // Seek progress bar (`body_y + 100..118`, `rect.x + 12..rect.x2() - 12`).
         let bar_x = rect.x + 12;
@@ -1709,6 +1760,9 @@ impl DesktopShell {
     }
 
     fn key_bark(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        if !self.metrics.audio_available {
+            return;
+        }
         match ev.code {
             KEY_UP => {
                 if self.bark.selected > 0 {
@@ -2077,14 +2131,15 @@ impl DesktopShell {
             actions.push(DesktopAction::OpenPicture(path));
         } else if entry.name.to_ascii_lowercase().ends_with(".mp3") {
             self.focus_or_open(WindowKind::BarkPlayer);
-            actions.push(DesktopAction::BarkPlayPath(path));
+            if self.metrics.audio_available {
+                actions.push(DesktopAction::BarkPlayPath(path));
+            }
         } else if entry.is_exec || self.explorer.cwd == "/bin" {
             self.focus_or_open(WindowKind::Terminal);
             self.terminal.cmd_input = path.clone();
             actions.push(DesktopAction::RunCommand(path));
         } else {
             self.focus_or_open(WindowKind::TextPad);
-            self.textpad.path = path.clone();
             actions.push(DesktopAction::OpenFile(path));
         }
     }
@@ -2105,6 +2160,9 @@ impl DesktopShell {
     }
 
     fn activate_start_item(&mut self, kind: StartItemKind, actions: &mut Vec<DesktopAction>) {
+        if !self.start_item_enabled(kind) {
+            return;
+        }
         match kind {
             StartItemKind::OpenFiles => self.focus_or_open(WindowKind::FileExplorer),
             StartItemKind::OpenTextPad => self.focus_or_open(WindowKind::TextPad),
@@ -2196,6 +2254,52 @@ mod tests {
     }
 
     #[test]
+    fn username_badge_preserves_contrast_and_marks_privilege_on_every_theme() {
+        use crate::blit::rgb;
+
+        for &theme in ALL_THEMES {
+            let pal = theme.palette();
+            for (width, name, root, shown) in [
+                (640, "corgi", false, "corgi"),
+                (640, "administrator", true, "admin~"),
+                (1280, "corgi", false, "corgi"),
+                (1280, "root", true, "root"),
+            ] {
+                let mut sh = DesktopShell::new(width, 360);
+                sh.set_theme(theme);
+                sh.set_session(String::from("/"), String::from(name), root);
+                let mut pixels = vec![0; (width * TOP_BAR_H) as usize];
+                let mut canvas = Canvas::new(&mut pixels, width as usize, TOP_BAR_H as usize);
+                render::render_desktop(&sh, &mut canvas);
+
+                let text_w = shown.len() * 8;
+                let x = if width == 640 {
+                    60 - text_w / 2
+                } else {
+                    sh.clock_pill().1.x as usize - 6 - 7 - text_w
+                };
+                let bg = pixels[10 * width as usize + x - 2];
+                for shift in [0, 8, 16] {
+                    assert!((bg >> shift & 255) > (pal.bar_bg >> shift & 255));
+                }
+                let fg = if root {
+                    rgb(0xC8, 0x20, 0x0F)
+                } else if theme == ThemeId::Paper {
+                    pal.text
+                } else {
+                    pal.bar_bg
+                };
+                let mut expected = vec![bg; text_w * 16];
+                Canvas::new(&mut expected, text_w, 16).draw_text(0, 0, shown, fg);
+                for (y, row) in expected.chunks_exact(text_w).enumerate() {
+                    let start = (y + 9) * width as usize + x;
+                    assert_eq!(&pixels[start..start + text_w], row, "{theme:?} {name} {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn narrow_top_bar_keeps_volume_visible_and_clickable() {
         let mut reference = Vec::new();
         for width in [1280, 640, 699, 700, 800, 896] {
@@ -2279,6 +2383,49 @@ mod tests {
         assert_eq!(sh.calendar_date(), None);
         sh.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 240);
         assert_ne!(sh.focused_window(), Some(WindowKind::Calendar));
+    }
+
+    #[test]
+    fn ordinary_session_uses_home_and_skips_unavailable_controls() {
+        let mut sh = DesktopShell::new(1280, 720);
+        let home = String::from("/home/riley");
+        sh.set_session(home.clone(), String::from("riley"), false);
+        assert_eq!(sh.textpad.path, "/home/riley/notes.txt");
+        assert!(!sh.metrics.cpu_available && !sh.metrics.audio_available);
+        let mut actions = Vec::new();
+        let r = Rect::new(0, 0, 600, 460);
+        assert!(!sh.terminal_presets(r).any(|(_, _, cmd)| cmd == "display status"));
+        sh.click_explorer(r, 70, TITLE_BAR_H + 8, 0, &mut actions);
+        let row = sh.explorer.places().position(|(label, _)| label == "Home").unwrap();
+        let y = TITLE_BAR_H + EXPLORER_TOOLBAR_H + 22 + row as i32 * 26 + 10;
+        sh.click_explorer(r, 10, y, 0, &mut actions);
+        assert_eq!(actions, [DesktopAction::ListDir(home.clone()), DesktopAction::ListDir(home)]);
+        actions.clear();
+
+        for item in [StartItemKind::Reboot, StartItemKind::Poweroff, StartItemKind::SwitchDisplay] {
+            sh.activate_start_item(item, &mut actions);
+        }
+        sh.handle_left_click(AUDIO_PILL_X + 5, 10, 0, &mut actions);
+        sh.focus_or_open(WindowKind::BarkPlayer);
+        sh.click_bark(r, 80, TITLE_BAR_H + 130, &mut actions);
+        sh.key_bark(InputEvent::key(32, b' ', 0, true), &mut actions);
+        assert!(actions.is_empty());
+        sh.activate_start_item(StartItemKind::ExitToConsole, &mut actions);
+        assert_eq!(actions, [DesktopAction::ExitToConsole]);
+    }
+
+    #[test]
+    fn opening_a_file_keeps_the_previous_save_target_until_read_succeeds() {
+        let mut sh = DesktopShell::new(1280, 720);
+        sh.set_session(String::from("/home/corgi"), String::from("corgi"), false);
+        sh.explorer.set_entries(
+            String::from("/etc"),
+            vec![FileEntry { name: String::from("shadow"), is_dir: false, is_exec: false, size: 0 }],
+        );
+        let mut actions = Vec::new();
+        sh.explorer_open_selected(&mut actions);
+        assert_eq!(actions, [DesktopAction::OpenFile(String::from("/etc/shadow"))]);
+        assert_eq!(sh.textpad.path, "/home/corgi/notes.txt");
     }
 
     #[test]

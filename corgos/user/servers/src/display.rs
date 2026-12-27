@@ -7,7 +7,7 @@ use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{PosixOp, EBUSY, EIO, ENOMEM, EPERM};
 use corgos_elf_posix::job_control::{foreground_console_job, ConsoleJob};
 use corgos_gfx::wayland::{
-    WL_DISP_STATUS_TEXT, WL_OP_CLIENT_ENTER, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL,
+    display_client_badge, WL_DISP_STATUS_TEXT, WL_OP_CLIENT_ENTER, WL_OP_CLIENT_EXIT, WL_OP_DISPLAY_CTRL,
 };
 use libcorgo::sys;
 
@@ -48,13 +48,15 @@ impl PosixState {
                 },
                 running: !p.exited && !p.stopped && !p.fork_pending,
                 jailed: p.jail_id != 0,
-                root: p.euid == 0,
+                origin_uid: p.origin_uid,
+                euid: p.euid,
+                desktop: p.exe_path == "/bin/desktop" && p.uid == p.euid,
             })
         })
     }
 
     pub fn acquire_display(&mut self, pid: u32) -> Result<(), i32> {
-        if !self.is_host_root(pid) || self.procs.get(&pid).is_none_or(|p| p.console_session == 0) {
+        if self.procs.get(&pid).is_none_or(|p| p.console_session == 0 || p.jail_id != 0) {
             return Err(-EPERM);
         }
         self.refresh_active_vt()?;
@@ -65,13 +67,14 @@ impl PosixState {
             return if owner == pid { Ok(()) } else { Err(-EBUSY) };
         }
         let aspace = self.procs.get(&pid).and_then(|p| p.aspace_cap).ok_or(-EPERM)?;
+        let badge = display_client_badge(pid, self.is_host_root(pid));
         let mut req = IpcMsg { tag: WL_OP_CLIENT_ENTER, ..IpcMsg::default() };
-        req.words[0] = u64::from(pid);
+        req.words[0] = badge;
         if !ipc_call_resilient(SLOT_GFX_EP, &req).is_ok_and(|r| r.words[0] == 0) {
             return Err(-EIO);
         }
         self.display_pid = Some(pid);
-        let result = sys::cap_derive(SLOT_GFX_EP, CapRights::SEND | CapRights::GRANT, u64::from(pid))
+        let result = sys::cap_derive(SLOT_GFX_EP, CapRights::SEND | CapRights::GRANT, badge)
             .and_then(|cap| {
                 // Only SEND reaches the client. No derivation, delegation or fork inheritance.
                 let result = sys::client_cap(cap, aspace, CAP_GFX_ENDPOINT, true);

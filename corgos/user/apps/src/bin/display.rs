@@ -10,7 +10,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use corgos_abi::cap::{CAP_GFX_ENDPOINT, CAP_POSIX_ENDPOINT, CAP_SELF_ASPACE};
-use corgos_abi::posix::PosixOp;
+use corgos_abi::posix::{PosixOp, EPERM};
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::vm::VmPerms;
 use corgos_gfx::wayland::{
@@ -121,6 +121,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 for line in text.lines() {
                     pprintln!("{line}");
                 }
+            }
+            if rc as i64 == -(EPERM as i64) {
+                pprintln!("display: operation not permitted (root required)");
+                posix::exit(1);
             }
             if (rc as i64) < 0 {
                 posix::exit(1);

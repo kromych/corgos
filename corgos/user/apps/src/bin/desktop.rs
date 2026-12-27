@@ -26,7 +26,7 @@ use corgos_abi::input::{
 };
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    PollFd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, SIGKILL, S_IFDIR,
+    PollFd, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, SIGKILL, S_IFDIR,
     S_IFMT,
 };
 use corgos_audio::mp3::{parse_mp3_metadata, Mp3StreamDecoder};
@@ -302,6 +302,9 @@ impl WlClient {
     }
 
     fn capture_png(&self, source: u64, out_path: &str) -> Result<(u32, u32, usize), &'static str> {
+        if posix::geteuid() != 0 {
+            return Err("screen capture requires root");
+        }
         const CHUNK_PIXELS: usize = 16384;
         const CHUNK_PAGES: usize = 16;
         let (shm_cap, _) = sys::frame_alloc(CHUNK_PAGES).map_err(|_| "frame_alloc")?;
@@ -315,9 +318,16 @@ impl WlClient {
         )
         .is_err()
         {
+            heap::release_va_range(shm_va, (CHUNK_PAGES * 4096) as u64);
             let _ = sys::cap_delete(shm_cap);
             return Err("vm_map");
         }
+        let release = || {
+            if sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64).is_ok() {
+                heap::release_va_range(shm_va, (CHUNK_PAGES * 4096) as u64);
+            }
+            let _ = sys::cap_delete(shm_cap);
+        };
         let mut pixels = Vec::new();
         let mut width = 0u32;
         let mut height = 0u32;
@@ -334,18 +344,13 @@ impl WlClient {
             req.caps[0] = shm_cap;
             req.cap_count = 1;
             let Ok(rep) = sys::ipc_call(CAP_GFX_ENDPOINT, &req) else {
-                let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
-                let _ = sys::cap_delete(shm_cap);
+                release();
                 return Err("ipc_call");
             };
             let written = rep.words[0] as i64;
             if written <= 0 {
-                if offset == 0 {
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
-                    let _ = sys::cap_delete(shm_cap);
-                    return Err("empty capture");
-                }
-                break;
+                release();
+                return Err("incomplete capture");
             }
             let n = (written as usize).min(CHUNK_PIXELS);
             if offset == 0 {
@@ -363,16 +368,20 @@ impl WlClient {
                 break;
             }
         }
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, shm_va, CHUNK_PAGES as u64);
-        let _ = sys::cap_delete(shm_cap);
-        let non_black = pixels.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+        release();
+        if pixels.iter().all(|&p| (p & 0x00FF_FFFF) == 0) {
+            return Err("captured frame is all black");
+        }
         let png = encode_argb_png(&pixels, width, height);
         if png.is_empty() {
             return Err("png encode");
         }
-        let fd = posix::open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+        let fd = posix::open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+        if fd == -corgos_abi::posix::EEXIST {
+            return Err("file already exists");
+        }
         if fd < 0 {
-            return Err("open out_path");
+            return Err("cannot create file");
         }
         let mut off = 0usize;
         while off < png.len() {
@@ -380,19 +389,18 @@ impl WlClient {
             let w = posix::write(fd, &png[off..off + chunk]);
             if w <= 0 {
                 let _ = posix::close(fd);
+                let _ = posix::unlink(out_path);
                 return Err("write");
             }
             off += w as usize;
         }
         let _ = posix::close(fd);
-        if non_black == 0 {
-            return Err("captured frame is all black");
-        }
         Ok((width, height, png.len()))
     }
 }
 
 struct TelemetryTracker {
+    can_read_perf: bool,
     prev_ts_ns: u64,
     prev_busy: Vec<u64>,
     prev_idle: Vec<u64>,
@@ -449,8 +457,9 @@ fn format_gpu_badge(di: &WlDisplayInfo) -> String {
 }
 
 impl TelemetryTracker {
-    fn new(di: &WlDisplayInfo) -> Self {
+    fn new(di: &WlDisplayInfo, can_read_perf: bool) -> Self {
         Self {
+            can_read_perf,
             prev_ts_ns: 0,
             prev_busy: Vec::new(),
             prev_idle: Vec::new(),
@@ -603,7 +612,7 @@ impl TelemetryTracker {
 
         // 2. CPU utilization + Memory from microkernel PMU and sysinfo.
         let info = sys::sysinfo().unwrap_or_default();
-        let n_cpus = info.cpu_count.max(1) as usize;
+        let n_cpus = if self.can_read_perf { info.cpu_count as usize } else { 0 };
         m.cpus_online = info.online_cpus.max(1);
         m.mem_total_mib = info.total_ram_bytes >> 20;
         m.mem_used_mib = info.total_ram_bytes.saturating_sub(info.free_ram_bytes) >> 20;
@@ -628,6 +637,7 @@ impl TelemetryTracker {
                 tot_all += da;
             }
         }
+        m.cpu_available = !m.per_cpu.is_empty();
         m.cpu_pct = (tot_busy * 100).checked_div(tot_all).unwrap_or(0).min(100) as u8;
 
         // 3. Disk I/O rates from `/proc/iostat` + `/proc/blk`.
@@ -703,12 +713,29 @@ impl TelemetryTracker {
     }
 }
 
+fn save_theme(home: &str, theme: ThemeId) -> bool {
+    let path = join_path(home, ".desktop.theme");
+    let temp = format!("{path}.{}", posix::getpid());
+    let fd = posix::open(&temp, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    if fd < 0 {
+        return false;
+    }
+    let data = theme.slug().as_bytes();
+    let written = posix::write(fd, data) == data.len() as isize && posix::fsync(fd) == 0;
+    if posix::close(fd) == 0 && written && posix::rename(&temp, &path) == 0 {
+        return true;
+    }
+    let _ = posix::unlink(&temp);
+    false
+}
+
 fn read_dir_entries(path: &str) -> Vec<FileEntry> {
+    try_read_dir_entries(path).unwrap_or_default()
+}
+
+fn try_read_dir_entries(path: &str) -> Result<Vec<FileEntry>, i32> {
     let mut out = Vec::new();
-    let Ok(dents) = posix::getdents(path) else {
-        return out;
-    };
-    for d in dents {
+    for d in posix::getdents(path)? {
         let len = (d.d_namlen as usize).min(d.d_name.len());
         let name = core::str::from_utf8(&d.d_name[..len]).unwrap_or("");
         if name.is_empty() || name == "." || name == ".." {
@@ -730,7 +757,7 @@ fn read_dir_entries(path: &str) -> Vec<FileEntry> {
             size,
         });
     }
-    out
+    Ok(out)
 }
 
 fn copy_file_vfs(src: &str, dst_dir: &str, is_cut: bool) -> Result<String, &'static str> {
@@ -783,8 +810,8 @@ fn copy_file_vfs(src: &str, dst_dir: &str, is_cut: bool) -> Result<String, &'sta
     if !ok {
         return Err("I/O error during copy");
     }
-    if is_cut {
-        let _ = posix::unlink(src);
+    if is_cut && posix::unlink(src) < 0 {
+        return Err("Copied but could not remove the source");
     }
     Ok(dst)
 }
@@ -813,8 +840,9 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
         Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => {
             return format!("{prog}: is a directory");
         }
-        Err(_) => {
-            return format!("command not found: {}", parts[0]);
+        Err(rc) => {
+            let (_, reason) = corgos_elf_posix::exec_error::classify(&prog, rc);
+            return format!("{}: {reason}", parts[0]);
         }
         Ok(_) => {}
     }
@@ -841,10 +869,11 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
         let _ = posix::dup2(wfd, 1);
         let _ = posix::dup2(wfd, 2);
         let _ = posix::close(wfd);
-        let _ = posix::execve(&prog, &parts);
-        let msg = format!("exec failed: {prog}\n");
+        let rc = posix::execve(&prog, &parts);
+        let (status, reason) = corgos_elf_posix::exec_error::classify(&prog, rc);
+        let msg = format!("{}: {reason}\n", parts[0]);
         let _ = posix::write(2, msg.as_bytes());
-        posix::exit(127);
+        posix::exit(status);
     }
     let _ = posix::close(wfd);
 
@@ -981,9 +1010,10 @@ struct BarkAudioPlayer {
 }
 
 impl BarkAudioPlayer {
-    fn new() -> Self {
+    fn new(enabled: bool) -> Self {
         let pages = AUDIO_MAX_IPC_BYTES.div_ceil(4096);
-        let (shm_cap, shm_va) = if let Ok((c, _)) = sys::frame_alloc(pages) {
+        let allocation = if enabled { sys::frame_alloc(pages).ok() } else { None };
+        let (shm_cap, shm_va) = if let Some((c, _)) = allocation {
             let va = heap::reserve_va_range((pages * 4096) as u64);
             if sys::vm_map(
                 CAP_SELF_ASPACE,
@@ -996,6 +1026,7 @@ impl BarkAudioPlayer {
             {
                 (c, va)
             } else {
+                heap::release_va_range(va, (pages * 4096) as u64);
                 let _ = sys::cap_delete(c);
                 (0, 0)
             }
@@ -1007,19 +1038,33 @@ impl BarkAudioPlayer {
             shm_va,
             shm_pages: pages as u64,
             decoder: None,
-            pcm_buf: Vec::with_capacity(16_384),
+            pcm_buf: Vec::new(),
             last_ui_ns: 0,
         }
     }
 
-    fn query_audio_info(&self) -> AudioInfo {
+    fn update_audio(&mut self, shell: &mut DesktopShell) {
+        if self.shm_cap == 0 {
+            shell.metrics.audio_available = false;
+            return;
+        }
         let req = IpcMsg {
             tag: AUDIO_OP_GET_INFO,
             ..IpcMsg::default()
         };
-        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
-            .map(|r| AudioInfo::unpack_words(r.words))
-            .unwrap_or_default()
+        let reply = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
+        if shell.metrics.audio_available != reply.is_ok() {
+            shell.mark_window_dirty(WindowKind::BarkPlayer);
+        }
+        shell.metrics.audio_available = reply.is_ok();
+        if let Ok(reply) = reply {
+            let info = AudioInfo::unpack_words(reply.words);
+            shell.metrics.audio_vol_pct = info.volume_pct;
+            shell.metrics.audio_muted = info.muted;
+        } else {
+            shell.bark.playing = false;
+            self.decoder = None;
+        }
     }
 
     fn adjust_volume(&self, delta: i32) -> Option<(u32, bool)> {
@@ -1042,6 +1087,9 @@ impl BarkAudioPlayer {
     }
 
     fn clear_queue(&self) {
+        if self.shm_cap == 0 {
+            return;
+        }
         let req = IpcMsg {
             tag: AUDIO_OP_CLEAR_QUEUE,
             ..IpcMsg::default()
@@ -1329,20 +1377,25 @@ fn execute_action(
 ) -> bool {
     match act {
         DesktopAction::ListDir(path) => {
-            let entries = read_dir_entries(&path);
-            shell.explorer.status_msg = format!("Opened {path}");
-            shell.explorer.set_entries(path, entries);
+            match try_read_dir_entries(&path) {
+                Ok(entries) => {
+                    shell.explorer.status_msg = format!("Opened {path}");
+                    shell.explorer.set_entries(path, entries);
+                }
+                Err(_) => shell.explorer.status_msg = format!("Cannot open {path}"),
+            }
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::OpenPicture(path) => open_picture(shell, &path),
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
-                Ok(mut txt) => {
-                    if txt.len() > 65536 {
-                        txt.truncate(65536);
+                Ok(txt) => {
+                    if txt.len() > corgos_gfx::desktop::TEXTPAD_MAX_BYTES {
+                        shell.textpad.status_msg = format!("File too large: {path}");
+                    } else {
+                        shell.textpad.status_msg = format!("Loaded {path}");
+                        shell.textpad.set_text(path, txt);
                     }
-                    shell.textpad.set_text(path.clone(), txt);
-                    shell.textpad.status_msg = format!("Loaded {path}");
                 }
                 Err(_) => {
                     shell.textpad.status_msg = format!("Failed to read {path}");
@@ -1352,12 +1405,19 @@ fn execute_action(
         }
         DesktopAction::SaveFile { path, data } => {
             let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-            if fd >= 0 {
-                let _ = posix::write(fd, &data);
-                let _ = posix::close(fd);
+            let saved = fd >= 0 && {
+                let n = posix::write(fd, &data);
+                posix::close(fd) == 0 && n == data.len() as isize
+            };
+            if saved {
                 let cur = shell.explorer.cwd.clone();
                 let entries = read_dir_entries(&cur);
                 shell.explorer.set_entries(cur, entries);
+            } else if shell.focused_window() == Some(WindowKind::TextPad) {
+                shell.textpad.status_msg = format!("Cannot save {path}");
+                shell.textpad.dirty = true;
+            } else {
+                shell.explorer.status_msg = format!("Cannot save {path}");
             }
             shell.mark_window_dirty(WindowKind::FileExplorer);
             shell.mark_window_dirty(WindowKind::TextPad);
@@ -1425,11 +1485,8 @@ fn execute_action(
             shell.mark_top_bar_dirty();
         }
         DesktopAction::ThemeChanged(theme) => {
-            let _ = posix::mkdir("/tmp", 0o755);
-            let fd = posix::open("/tmp/desktop.theme", O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-            if fd >= 0 {
-                let _ = posix::write(fd, theme.slug().as_bytes());
-                let _ = posix::close(fd);
+            if !save_theme(&shell.explorer.home, theme) {
+                shell.explorer.status_msg = String::from("Could not save the theme in your home directory");
             }
             shell.mark_full_dirty();
         }
@@ -1577,25 +1634,31 @@ fn run_smoke_test(
     }
 
     // 2. Verify real File Explorer Copy + Paste via Wayland clipboard on VFS.
-    let _ = posix::mkdir("/tmp", 0o755);
-    let _ = posix::mkdir("/tmp/_desk_dst", 0o755);
-    let src_path = "/tmp/_desk_src.txt";
+    let home = shell.explorer.home.clone();
+    let name = format!(".desktop-smoke-{}.txt", posix::getpid());
+    let src_path = join_path(&home, &name);
+    let dst_dir = join_path(&home, &format!("{name}.dst"));
+    if posix::mkdir(&dst_dir, 0o700) < 0 {
+        pprintln!("[desktop-smoke] FAIL: cannot create {dst_dir}");
+        return 1;
+    }
     let payload = b"corgos-desktop-copy-paste-payload-2026\n";
-    let fd = posix::open(src_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    let fd = posix::open(&src_path, O_WRONLY | O_CREAT | O_EXCL, 0o600);
     if fd < 0 {
+        let _ = posix::rmdir(&dst_dir);
         pprintln!("[desktop-smoke] FAIL: cannot create {src_path}");
         return 1;
     }
     let _ = posix::write(fd, payload);
     let _ = posix::close(fd);
 
-    let entries = read_dir_entries("/tmp");
-    shell.explorer.set_entries(String::from("/tmp"), entries);
+    let entries = read_dir_entries(&home);
+    shell.explorer.set_entries(home, entries);
     if let Some(idx) = shell
         .explorer
         .entries
         .iter()
-        .position(|e| e.name == "_desk_src.txt")
+        .position(|e| e.name == name)
     {
         shell.explorer.selected = idx;
     }
@@ -1605,21 +1668,22 @@ fn run_smoke_test(
     }
     let (cm, _, cd) = wl.get_clipboard();
     if cm != CLIP_MIME_FILE_COPY || cd != src_path.as_bytes() {
+        let _ = posix::unlink(&src_path);
+        let _ = posix::rmdir(&dst_dir);
         pprintln!("[desktop-smoke] FAIL: file clipboard mismatch");
         return 1;
     }
-    let dst_entries = read_dir_entries("/tmp/_desk_dst");
-    shell
-        .explorer
-        .set_entries(String::from("/tmp/_desk_dst"), dst_entries);
+    let dst_entries = read_dir_entries(&dst_dir);
+    shell.explorer.set_entries(dst_dir.clone(), dst_entries);
     let p_acts = shell.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 200);
     for a in p_acts {
         let _ = execute_action(a, wl, surf, di, shell, bark);
     }
-    let pasted = posix::read_file_to_string("/tmp/_desk_dst/_desk_src.txt").unwrap_or_default();
-    let _ = posix::unlink("/tmp/_desk_dst/_desk_src.txt");
-    let _ = posix::rmdir("/tmp/_desk_dst");
-    let _ = posix::unlink(src_path);
+    let dst_path = join_path(&dst_dir, &name);
+    let pasted = posix::read_file_to_string(&dst_path).unwrap_or_default();
+    let _ = posix::unlink(&dst_path);
+    let _ = posix::rmdir(&dst_dir);
+    let _ = posix::unlink(&src_path);
     if pasted.as_bytes() != payload {
         pprintln!("[desktop-smoke] FAIL: pasted file content mismatch");
         return 1;
@@ -1780,6 +1844,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             "-h" | "--help" => {
                 pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
+                pprintln!("  Screen capture and --scale require root. Captures create new files only.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
                 posix::exit(0);
             }
@@ -1824,6 +1889,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     posix::require_console_display("desktop");
+    let uid = posix::geteuid();
+    let root = uid == 0;
+    if !root && (smoke_opts.shot_path.is_some() || smoke_opts.vram_shot_path.is_some()) {
+        pprintln!("desktop: screen capture requires root");
+        posix::exit(1);
+    }
+    if !root && cli_scale.is_some() {
+        pprintln!("desktop: --scale requires root");
+        posix::exit(1);
+    }
     let (wl, mut di) = match WlClient::connect() {
         Ok(v) => v,
         Err(e) => {
@@ -1845,23 +1920,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     };
 
     let mut shell = DesktopShell::new(di.logical_w as i32, di.logical_h as i32);
+    let (username, home) = corgos_apps::account_home(uid);
+    shell.set_session(home, username, root);
     let mut wp_cache = DesktopWallpaperCache::new();
-    if let Some(t) = cli_theme {
+    if let Some(t) = cli_theme.or_else(|| corgos_apps::desktop_theme(&shell.explorer.home)) {
         shell.set_theme(t);
-    } else if let Ok(saved) = posix::read_file_to_string("/tmp/desktop.theme") {
-        if let Some(t) = ThemeId::from_name(&saved) {
-            shell.set_theme(t);
+    }
+    let mut telemetry = TelemetryTracker::new(&di, root);
+    let _ = telemetry.update(&mut shell.metrics);
+    let mut bark = BarkAudioPlayer::new(root);
+    bark.update_audio(&mut shell);
+    if shell.metrics.audio_available {
+        bark.scan_music_dir(&mut shell);
+    }
+    let initial_dir = if root { String::from("/") } else { shell.explorer.home.clone() };
+    match try_read_dir_entries(&initial_dir) {
+        Ok(entries) => shell.explorer.set_entries(initial_dir, entries),
+        Err(_) => {
+            shell.explorer.status_msg = format!("Cannot open {initial_dir}");
+            shell.explorer.set_entries(String::from("/"), read_dir_entries("/"));
         }
     }
-    let mut telemetry = TelemetryTracker::new(&di);
-    let _ = telemetry.update(&mut shell.metrics);
-    let mut bark = BarkAudioPlayer::new();
-    let init_audio = bark.query_audio_info();
-    shell.metrics.audio_vol_pct = init_audio.volume_pct;
-    shell.metrics.audio_muted = init_audio.muted;
-    bark.scan_music_dir(&mut shell);
-    let root_entries = read_dir_entries("/");
-    shell.explorer.set_entries(String::from("/"), root_entries);
     // Sync initial Wayland clipboard before Frame 1 so iteration 1 does not trigger a second draw.
     let (init_cm, init_cs, init_cd) = wl.get_clipboard();
     shell.clipboard.mime = init_cm;
@@ -1874,18 +1953,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if smoke {
         let o_uname = run_command_capture("uname -a", &wl);
         let o_bad = run_command_capture("demsg", &wl);
-        let o_dmesg = run_command_capture("dmesg", &wl);
+        let command = "dmesg";
+        let output = run_command_capture(command, &wl);
         let o_cat = run_command_capture("cat", &wl);
         if !o_uname.contains("CorgOS")
             || !o_bad.contains("command not found")
-            || o_dmesg.is_empty()
+            || output.is_empty()
+            || (!root && !output.contains("operation not permitted (root required)"))
             || o_cat.contains("timed out")
         {
             pprintln!(
-                "[desktop-smoke] FAIL runner: uname='{}' bad='{}' dmesg={}B cat='{}'",
+                "[desktop-smoke] FAIL runner: uname='{}' bad='{}' {command}={}B cat='{}'",
                 o_uname.trim(),
                 o_bad.trim(),
-                o_dmesg.len(),
+                output.len(),
                 o_cat.trim()
             );
             if let Some(s) = surf.take() {
@@ -2007,9 +2088,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
-                let _ = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/tmp/screenshot.png");
-                shell.explorer.status_msg = String::from("Saved /tmp/screenshot.png");
-                shell.mark_window_dirty(WindowKind::FileExplorer);
+                let result = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/root/screenshot.png");
+                let detail = match result {
+                    Ok(_) => String::from("Saved /root/screenshot.png"),
+                    Err(e) => format!("Cannot save screenshot: {e}"),
+                };
+                shell.push_hotplug_toast(String::from("Screenshot"), detail, result.is_ok(), now_ms);
                 continue;
             }
             let acts = shell.handle_input(ev, now_ms);
@@ -2034,9 +2118,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             } else {
                 shell.expire_hotplug_toast(now_ms);
             }
-            let ainfo = bark.query_audio_info();
-            shell.metrics.audio_vol_pct = ainfo.volume_pct;
-            shell.metrics.audio_muted = ainfo.muted;
+            bark.update_audio(&mut shell);
             last_tick_ns = now_ns;
             shell.mark_telemetry_dirty();
         }

@@ -50,6 +50,7 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
   - [Boot Configuration](#boot-configuration)
   - [Virtual Filesystem Interfaces](#virtual-filesystem-interfaces)
   - [Origin Notes](#origin-notes)
+- **[License](#license)**
 
 ## User Manual
 
@@ -67,6 +68,8 @@ Verify the download in the directory containing both files. For the x86-64-v3 IS
 
 Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
 
+On the local console, sign in as `corgi` and press **Enter** at the password prompt. The Live and QEMU test images give this account a private home and passwordless `sudo` on the console. Anyone at that console can administer the system. Use `id` to check your account and `sudo install --list` to inspect disks.
+
 For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). With two slots, press **B** at boot or use the builder's one-time `CorgosLiveTrial` request to try the new build unattended. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
 
 ### Installing to Disk
@@ -80,26 +83,32 @@ Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root file
 Inspect candidate disks, existing partitions, and unallocated space before writing anything.
 
 ```sh
-install --list
+sudo install --list
 ```
 
-Run `install` with no arguments for interactive selection or choose one of the following commands. To create a new `CorgOS-Root` partition in the largest unallocated gap on `/dev/vda`, omit `--root-part`.
+Run `sudo install` for interactive selection. The installer asks for a username, primary group and password before writing the disk. Press **Enter** at the group prompt to use the username. The new user owns a private home and can run `sudo` with their own password. Direct root password login is locked when you create this account.
+
+You can supply the names with `--user` and `--group`. Enter the password twice on the terminal. The installer starts with fresh accounts and home directories and leaves Live credentials, host keys and the passwordless policy behind.
+
+To create a new `CorgOS-Root` partition in the largest unallocated gap on `/dev/vda`, omit `--root-part`.
 
 ```sh
-install --disk /dev/vda --hostname workstation
+sudo install --disk /dev/vda --hostname workstation --user sam --group staff
 ```
 
 Alternatively, to use partition 1 as the ESP and **erase and reformat existing partition 2** as the root, specify both partition numbers.
 
 ```sh
-install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
+sudo install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
 ```
 
 For a disk shared with Windows or GRUB, add `--shared-esp` to leave the fallback loader in place. The following command still **erases partition 2**.
 
 ```sh
-install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
+sudo install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
 ```
+
+Leaving the username empty creates a root-only installation. With `--yes`, the installer skips disk confirmation and optional questions. It still asks for a password if you specify `--user`. Without `--user`, sign in as `root` with `corgos` after installation and immediately run `passwd`.
 
 `install --list` and the confirmation screen look for common EFI filenames and report Windows Boot Manager or GRUB when found. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
 
@@ -111,7 +120,7 @@ The installed INI identifies the root partition by its GPT GUID (`root_part_guid
 
 CorgOS provides nine UTF-8 virtual text consoles switched with `Alt+1` through `Alt+9`, rendering ASCII, Latin-1 Supplement, Cyrillic, Greek, box drawing, Braille, Katakana, and mathematical/UI symbols with RFC 3629 validation (`U+FFFD` replacement).
 
-Interactive consoles prompt for a login and password by default. On a fresh image, sign in as `root` with password `corgos` and change it with `passwd`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
+Interactive consoles prompt for a login and password by default. Use the [Live account](#booting-live-media) on installation media or your [installed account](#installing-to-disk) on disk. Live media also accept `root` with password `corgos`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
 
 The console banner identifies the architecture, hostname, release, Git revision and terminal before each login. Run `uname -a` for the same build information from a shell. `uname -r` prints the release and `uname -v` prints the revision. The kernel records both in `dmesg` and the shutdown record. A previous build without these fields appears as `unknown`.
 
@@ -132,7 +141,7 @@ The console banner identifies the architecture, hostname, release, Git revision 
 | `Ctrl+L` | Shell (`/bin/sh`) | Clear terminal screen and redraw prompt |
 | `Ctrl+C` / `Ctrl+Z` / `Ctrl+D` | Shell (`/bin/sh`) | Send `SIGINT`, suspend foreground job (`SIGTSTP`), or send EOF |
 | `F1` / `Alt+Space` | Desktop | Open or close Program Start menu |
-| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save `/tmp/screenshot.png` |
+| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save a new `/root/screenshot.png` as root |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Desktop | Copy, cut, or paste text and files via Wayland clipboard |
 | `Ctrl+Q` | Desktop | Exit desktop back to virtual console |
 
@@ -144,11 +153,13 @@ man -k install
 man --list
 ```
 
+The shell reports a missing command with status 127. A command that exists but cannot run returns 126. For root-only tools such as `dmesg`, the shell and desktop show that root is required. Use `sudo dmesg` if your account has permission.
+
 Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
 
 ### Terminal Sessions
 
-Run `tmux new -s work` on the console or over SSH. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
+Run `tmux new -s work` under your own account on the console or over SSH. No `sudo` is needed. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
 
 To start a separate session in the background, use `-d`. After attaching, detach again before the final command.
 
@@ -163,9 +174,11 @@ Each session starts one `tmuxd` under your account. The daemon keeps up to eight
 
 ### Desktop, Audio, and Games
 
-Log in on the active local console and run `desktop` or `aynid` in the foreground as host root. The same rule applies to `screenshot`, changes to display outputs and console scaling. SSH, tmux, background jobs and `/etc/rc.sh` cannot take over the screen. Root can still run `display status` over SSH. Switching virtual consoles releases the desktop and returns the keyboard to the text console.
+Log in on the active local console and run `desktop` in the foreground as your own user. The top panel shows the account name on a light background. A scarlet name means the desktop is running as root. File Explorer opens in your home directory for an ordinary login. Notes defaults to `~/notes.txt` for that account. Each user has a separate theme in `~/.desktop.theme`.
 
-Run `desktop` to start the 2D compositor with a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator (displayed only when an ACPI battery is present), and the Bark MP3 player. Select color themes with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`, or adjust desktop scale dynamically with `Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `display scale <1..4|auto>`. Capture PNG screenshots of the compositor backbuffer with `screenshot` or hardware VRAM with `screenshot --vram`. Adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
+
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -189,7 +202,20 @@ Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. Wi-Fi requires `/etc/wifi.conf` and device firmware under `/lib/firmware/`. Live images omit both. Intel 7265D uses `iwlwifi-7265D-29.ucode`. QCA6174 uses `firmware-6.bin` and `board-2.bin` or `board.bin` under `ath10k/QCA6174/hw3.0/`.
+Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) and [Dell XPS 13 9370](docs/xps_9370_bringup.md).
+
+On a persistent root filesystem, run `sudo nano /etc/wifi.conf` and enter your network name and WPA2 passphrase in the editor. This keeps the passphrase out of shell history.
+
+```ini
+ssid=Your network name
+psk=Your passphrase
+```
+
+Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
+
+The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+
+The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests initialization only. Keep a wired connection for networking.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
@@ -257,7 +283,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. CorgOS stores salted PBKDF2-HMAC-SHA256 password hashes in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.
 
-List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. Each invocation asks a non-root caller for their own password on a terminal. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
+List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. On installed systems each invocation asks a non-root caller for their own password on a terminal. Only a local `corgi` console session on Live or test images can skip the password. The exception requires the root-owned `/etc/corgi-live` marker and a locked password entry. It does not apply to SSH or `su`. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
 
 TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) check the certificate chain, SAN hostname, validity dates, and loaded revocation lists by default. They reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. The `pkgget` options `--ca` and `--crl` require readable, valid PEM files.
 
@@ -290,7 +316,7 @@ User frames keep the original PC and include the image-relative address (`rva`) 
 
 Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
 
-Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
+Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
 Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
@@ -394,11 +420,13 @@ python3 tools/check_live_media.py target/media
 
 For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
 
+The x86-64 builder verifies and copies the [vendored Wi-Fi firmware and notices](vendor/Readme.md#wi-fi-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-wifi-firmware` to omit these files. ARM images omit them by default.
+
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
-Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
+Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, restricted command diagnostics, private Wi-Fi configuration in `nano`, ordinary user `tmux` sessions and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
 ```sh
 python3 tools/test_live_install.py
@@ -411,7 +439,7 @@ python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_userland.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It checks pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 ### Verification Gates and Coding Standards
 
@@ -546,7 +574,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.0"
+revision = "v0.2.1"
 log_device = com1
 log_level = info
 wait_for_start = false
@@ -555,6 +583,8 @@ panic_reboot = false
 max_cpus = 8
 max_mem_mib = 4096
 ```
+
+The first framebuffer console keeps up to 8 KiB of complete public UEFI loader messages above the kernel banner. They scroll with the rest of the console. Root can read them at the start of `dmesg` while they remain in the log buffer, including the reason a Live USB fell back to slot A. The loader's `log_level` applies even with `log_device = null`. The serial console prints each loader message once.
 
 By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision.
 
@@ -575,3 +605,7 @@ With `collect_boot_log = true`, the loader tries to set `BootNext` to the curren
 ### Origin Notes
 
 Early serial port, self-relocation, and page-table routines drew inspiration from [aarch64-lab](https://github.com/kromych/aarch64-lab) and ToyOS (my never released old OS project).
+
+## License
+
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. The Wi-Fi firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware) and [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) terms.

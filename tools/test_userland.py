@@ -86,6 +86,31 @@ def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
         try:
             qmp = QmpClient(control)
             check_denial(expect(b"tty1 login: ", 120), "before login")
+            send("corgi")
+            expect(b"Password: ")
+            send("")
+            user = b"corgos:/home/corgi$ "
+            expect(user)
+            send(SMOKE + " & wait %+")
+            check_denial(expect(user), "as a background user job")
+            send(SMOKE)
+            frame = expect(user)
+            if b"[desktop-smoke] PASS" not in frame or b"clipboard=ok file_copy_paste=ok" not in frame:
+                raise RuntimeError(f"ordinary desktop launch failed: {frame[-400:]!r}")
+            for flag in ("--screenshot", "--vram-shot"):
+                send(f"{SMOKE} {flag} /home/corgi/capture.png")
+                denied = expect(user)
+                if b"screen capture requires root" not in denied or b"[desktop-smoke] PASS" in denied:
+                    raise RuntimeError(f"expected capture refusal for {flag}: {denied[-400:]!r}")
+            send("stat /home/corgi/capture.png")
+            if b"err=-2" not in expect(user):
+                raise RuntimeError("ordinary desktop left a capture on disk")
+            send("id")
+            if b"uid=1000(corgi) gid=1000(corgi)" not in expect(user):
+                raise RuntimeError("desktop did not return to corgi")
+            send("exit")
+            expect(b"tty1 login: ")
+            print("Local corgi desktop, private clipboard, capture restrictions and logout passed")
             send("root")
             expect(b"Password: ")
             send("corgos")

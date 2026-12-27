@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+import wifi_firmware  # noqa: E402
 import mkext2  # noqa: E402
 import run as corgos_run  # noqa: E402
 
@@ -541,6 +542,7 @@ def read_slot(directory: Path, target: str) -> tuple[str, bytes, bytes]:
 def build_ram_usb(
     out: Path, target: str, efi_dst: str, loader: bytes, rev: str, kernel: bytes,
     initrd: bytes, esp_mib: int, recovery_slot: Path | None, log_device: str = "fb",
+    *, iwl8265_probe: bool = False,
 ) -> Path:
     """Default to A unless the operator presses B or requests this specific trial once."""
     if "LIVE.USB".encode("utf-16le") not in loader:
@@ -558,6 +560,8 @@ def build_ram_usb(
         ini = (
             f'log_device = {log_device}\nwatchdog_sec = 30\nlog_level = info\nrevision = "{version}"\n'
         ).encode("ascii")
+        if iwl8265_probe and label == "B":
+            ini += b"iwl8265_probe = true\n"
         checksum = zlib.crc32(archive, zlib.crc32(elf, zlib.crc32(ini)))
         files[f"{base}/live.ini"] = f"crc32 = {checksum:08x}\n".encode("ascii") + ini
     mib = 1 << 20
@@ -603,7 +607,12 @@ def build_media(
     rc_cmd: str | None = None,
     ram_usb: bool = False,
     recovery_slot: Path | None = None,
+    include_wifi: bool = True,
+    iwl8265_probe: bool = False,
 ) -> tuple[Path, Path]:
+    with_wifi = arch == "x86_64" and include_wifi
+    if iwl8265_probe and (recovery_slot is None or not with_wifi):
+        raise ValueError("--iwl8265-probe needs --recovery-slot and x86-64 Wi-Fi firmware")
     if not skip_build:
         corgos_run.build_arch(arch, release=True, debug_pt_protect=False, x86_v2=x86_v2)
 
@@ -620,6 +629,7 @@ def build_media(
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
         corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
+        corgos_run.stage_license(rootfs_dir)
         linux_jail = rootfs_dir / "linux"
         for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
             (linux_jail / sub).mkdir(parents=True, exist_ok=True)
@@ -644,9 +654,13 @@ def build_media(
         isa = "x86-64-v2" if (arch == "x86_64" and x86_v2) else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
         version = corgos_run.get_version()
         corgos_run.stage_motds(rootfs_dir, arch, version)
+        corgos_run.stage_live_account(rootfs_dir)
         corgos_run.stage_hwdata(rootfs_dir)
         corgos_run.stage_manpages(rootfs_dir)
         corgos_run.stage_music(rootfs_dir, live=True)
+        if with_wifi:
+            wifi_firmware.stage(rootfs_dir)
+            print("[media] Verified Intel 7265D, 8265 and Qualcomm QCA6174 firmware and notices", flush=True)
 
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
@@ -732,6 +746,7 @@ def build_media(
             build_ram_usb(
                 out_dir / "ram", suffix, efi_dst, boot_efi_bytes, rev, kernel_bytes,
                 iso_initrd_gz, esp_mib, recovery_slot, cfg["log_device"] if rc_cmd is not None else "fb",
+                iwl8265_probe=iwl8265_probe,
             )
         return out_iso, out_usb
 
@@ -741,6 +756,8 @@ def main() -> int:
     ap.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], default="x86_64")
     ap.add_argument("--x86-v2", action="store_true", help="Build x86-64-v2 variant (no AVX/AVX2)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "target" / "media")
+    ap.add_argument("--no-wifi-firmware", action="store_true", help="Omit the separately licensed x86-64 Wi-Fi files")
+    ap.add_argument("--iwl8265-probe", action="store_true", help="Enable the experimental 8265 probe in RAM trial B only")
     ap.add_argument("--rootfs-mib", type=int, default=44, help="Root ext2 filesystem size in MiB")
     ap.add_argument("--esp-mib", type=int, default=48, help="Minimum FAT32 ESP size in MiB")
     ap.add_argument("--rc-cmd", type=str, default=None, help="Optional /etc/rc.sh command for automated boot testing")
@@ -759,6 +776,8 @@ def main() -> int:
         rc_cmd=args.rc_cmd,
         ram_usb=args.ram_usb,
         recovery_slot=args.recovery_slot,
+        include_wifi=not args.no_wifi_firmware,
+        iwl8265_probe=args.iwl8265_probe,
     )
     return 0
 
