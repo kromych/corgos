@@ -48,6 +48,20 @@ Clone reads loose objects and indexed packs, copies local branches and tags, che
 
 Local push writes to an explicit bare repository. It uses the same ref name. If a branch and tag share a name, use the full name, for example `refs/tags/v1`. By default a push can create a ref or advance a branch by fast-forward. To replace a known tip use `push --force-with-lease=OID DEST REF`, substituting the full expected destination ID. An empty lease requires an absent destination ref. `--force` can discard history without checking your expected ID. Corgit still refuses an update if the destination changes during transfer.
 
+### Full history from a local mirror
+
+Use `--packed` with a trusted local Git repository whose objects are all in packs. Stop writes and repacking while cloning. The destination gets independent copies of the packs, indexes, local branches and tags. This includes every object in the packs, even objects no branch or tag can reach. Only copy mirrors whose entire contents you may keep.
+
+```sh
+corgit clone --packed /mirror linux
+corgit -C linux checkout --detach v7.3-rc3
+corgit -C linux switch master
+```
+
+Check the source with `git fsck --connectivity-only` on the host. Use `git count-objects -v` to check for loose objects. A fully packed mirror has `count: 0`. The copy checks both file hashes and the refs before publishing HEAD. It trusts the source for historical connectivity. If the operation stops before HEAD appears, discard the incomplete destination and retry in a new directory.
+
+For two current Linux checkouts, plan for at least 24 GiB of free space and 210,000 free inodes in addition to the source. The filesystem must support case-sensitive names and symbolic links. On CorgOS run `ulimit -a` before starting. The default 64 MiB file limit for ordinary users is too small for a multi-gigabyte pack. An administrator can set a per-user limit in `/etc/limits.conf`. The guest benchmark grants `corgi` 8 GiB per file and 1 GiB of memory on its disposable disk.
+
 ## Merge and rebase
 
 `fetch SOURCE [REF]` writes `FETCH_HEAD` without changing your current branch or working files. `pull SOURCE [REF]` fetches and attempts a fast-forward of the current branch. When branches diverge, choose how to integrate them.
@@ -166,13 +180,25 @@ In 36-second `perf stacks` samples at 497 Hz, `vfsd` accounted for 25% of busy s
 
 Two attempts to clone current Linux from GitHub in parallel reached the 64 MiB pack limit. The reported 67,108,872-byte limit includes the eight-byte Git negotiation reply. Increasing disk capacity leaves these client limits in place.
 
+### Two full Linux histories
+
+The host benchmark runs two packed clones at once, switches both to the selected tag, then switches back to the original branch. Native Git verifies connectivity, refs and index contents. The test checks file contents, modes and link targets against the index. Use a tag that resolves to a different commit from HEAD.
+
+```sh
+cargo build --release --frozen -p corgos_git
+python3 tools/test_corgit_history.py --source ../linux --tag v7.3-rc3
+python3 tools/test_corgit_guest_history.py --source ../linux --tag v7.3-rc3 --arch aarch64 --accel
+```
+
+The guest test runs the pair on a disposable 32 GiB ext2 disk inside CorgOS. Use the architecture matching the host for acceleration. Both tests need the full local Git database. HTTPS and SSH still use the buffered network transfer described above.
+
 ## Storage and limits
 
 During a network clone, Corgit reads objects from the pack it just verified. This avoids checking the loose object directories for every file. Opening the repository again uses the normal lookup and verification rules.
 
-On CorgOS, a fresh checkout keeps a descriptor for `.git/config` open on the destination filesystem. After writing 128 files or reaching 4 MiB of content, Corgit calls `fsync` on that descriptor. The threshold is checked after each file. CorgOS flushes the entire mount. A final flush and close must succeed before Corgit publishes the index or refs. Other operations keep their existing per-file flushes.
+On CorgOS a fresh checkout holds `.git/config` open. Staging a switch uses `.git/index.lock` instead. After each group of 128 files or 4 MiB, Corgit calls `fsync` on the open descriptor before starting the next file. CorgOS flushes the entire mount. The final flush and close must succeed before Corgit publishes the index or refs.
 
-Use a private repository with stable paths. On CorgOS, use ext2 for persistent work or `/tmp` for experiments that may disappear on reboot. The directory listing format can truncate names at 63 bytes. Corgit refuses ambiguous names and limits each component to 62 bytes, including the `.lock` suffix when it needs one. This limit applies to the CorgOS adapter.
+Use a private repository with stable paths. On CorgOS use ext2 for persistent work and `/tmp` for small experiments that may disappear on reboot. Checkout uses full ext2 names up to 255 bytes. Directory listings can truncate names at 63 bytes, so metadata that must be enumerated, including any `.lock` suffix, is limited to 62 bytes per component.
 
 A writer creates a sibling lock file exclusively, writes and flushes the contents and checks the destination while it holds the lock. Publishing the completed file uses a same-directory rename. A competing writer leaves an existing lock alone. If interrupted, check for an active writer before inspecting or removing a stale lock.
 
@@ -184,4 +210,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-For larger repositories, stream incoming packs to disk, build the index with bounded memory and negotiate incremental fetches. Track the number of writes and flushes alongside elapsed time when repeating the two-clone test.
+For large HTTPS and SSH transfers, stream incoming packs to disk, build their indexes with bounded memory and negotiate incremental fetches. Track the number of writes and flushes alongside elapsed time when repeating the two-clone test.

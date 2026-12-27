@@ -14,6 +14,8 @@ OPTIONS
         Create a new repository
     clone [--bare] SOURCE DEST
         Clone into a new directory. Use --bare to skip checkout
+    clone --packed [--bare] SOURCE DEST
+        Copy all packs and indexes from a trusted local mirror, including unreachable objects
     fetch SOURCE [REF]
         Download the named history to FETCH_HEAD without changing your branch
     pull SOURCE [REF]

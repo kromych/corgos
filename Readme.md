@@ -303,7 +303,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. It can clone, commit named files, switch branches, tag, fetch, merge, rebase linear history and push. Use an explicit `--force-with-lease=OID` when replacing a known remote tip. Conflicts stop the operation and leave the working files in place.
 
-The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice as `corgi`. It measures elapsed time, disk space, inode use and block device I/O through the final sync.
+The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) copies two independent repositories from a local Git mirror with `corgit clone --packed`, checks out a tag and switches back to the branch.
 
 ### Users, Limits, PKI, and Jails
 

@@ -393,6 +393,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
      "Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. The CorgOS directory interface limits components to 62 bytes including lock suffixes. Use explicit regular files for commits. Checkout and integration refuse staged changes and local edits to affected paths. Conflicts leave the current branch and working files in place.",
      [("init [--bare] [DIR]", "Create a new repository"),
       ("clone [--bare] SOURCE DEST", "Clone into a new directory. Use --bare to skip checkout"),
+      ("clone --packed [--bare] SOURCE DEST", "Copy all packs and indexes from a trusted local mirror, including unreachable objects"),
       ("fetch SOURCE [REF]", "Download the named history to FETCH_HEAD without changing your branch"),
       ("pull SOURCE [REF]", "Fetch then fast-forward the current branch"),
       ("ls-remote URL", "List the advertised Git references"),
