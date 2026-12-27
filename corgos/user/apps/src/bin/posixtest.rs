@@ -239,6 +239,9 @@ fn test_tmpfs_tree_and_open_files() {
     assert_eq!(posix::unlink(new_file), 0);
     assert_eq!(posix::write(fd, b"f"), 1);
     let mut buf = [0u8; 8];
+    assert_eq!(posix::pread(reader, &mut buf, 4), 2);
+    assert_eq!(&buf[..2], b"ef");
+    assert_eq!(posix::pread(reader, &mut buf, 6), 0);
     assert_eq!(posix::read(reader, &mut buf), 6);
     assert_eq!(&buf[..6], b"abcdef");
     assert_eq!(posix::lseek(reader, 10, SEEK_SET), 10);
@@ -270,14 +273,28 @@ fn test_ref_replacement(path: &str, lock: &str) {
     assert_eq!(posix::write(writer, b"new"), 3);
     assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0o600), -EEXIST);
     assert_eq!(posix::fsync(writer), 0);
+    let mut buf = [0; 3];
+    assert_eq!(posix::pread(writer, &mut buf, 0), -EBADF as isize);
+    let copy = posix::dup(reader);
+    assert!(copy >= 0);
+    assert_eq!(posix::lseek(reader, 2, SEEK_SET), 2);
+    assert_eq!(posix::pread(copy, &mut buf, 0), 3);
+    assert_eq!(buf, *b"old");
+    assert_eq!(posix::pread(copy, &mut buf, -1), -EINVAL as isize);
+    assert_eq!(posix::pread(copy, &mut buf, 1 << 35), 0);
+    assert_eq!(posix::lseek(reader, 0, SEEK_CUR), 2);
     assert_eq!(posix::rename_atomic(lock, "/not-a-sibling"), -EXDEV);
     assert_eq!(posix::read_file_bytes(path).unwrap(), b"old");
     assert_eq!(posix::rename_atomic(lock, path), 0);
     assert_eq!(posix::fsync(writer), 0);
     assert_eq!(posix::close(writer), 0);
-    let mut buf = [0; 3];
-    assert_eq!(posix::read(reader, &mut buf), 3);
+    buf.fill(0);
+    assert_eq!(posix::pread(copy, &mut buf, 0), 3);
     assert_eq!(buf, *b"old");
+    assert_eq!(posix::close(copy), 0);
+    assert_eq!(posix::pread(copy, &mut buf, 0), -EBADF as isize);
+    assert_eq!(posix::read(reader, &mut buf), 1);
+    assert_eq!(buf[0], b'd');
     assert_eq!(posix::close(reader), 0);
     assert_eq!(posix::read_file_bytes(path).unwrap(), b"new");
     assert_eq!(posix::open(lock, O_RDONLY, 0), -ENOENT);
@@ -364,6 +381,7 @@ fn test_ext2_storage_driver() {
 
 fn test_fd_failure_cleanup() {
     let (r, w) = posix::pipe().expect("pipe");
+    assert_eq!(posix::pread(r, &mut [0], 0), -ESPIPE as isize);
     assert_eq!(posix::fsync(-1), -EBADF);
     assert_eq!(posix::fsync(w), -EINVAL);
     assert_eq!(posix::dup2(w, w), w);

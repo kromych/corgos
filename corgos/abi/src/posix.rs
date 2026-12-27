@@ -623,6 +623,23 @@ pub enum PosixOp {
     /// Independent opcode so an older server returns ENOSYS, never a short
     /// record that a newer client might misinterpret as a longer one.
     GetDentsLong = 124,
+    /// Positional file read. A separate opcode keeps old servers from
+    /// interpreting the request as Read and advancing the shared offset.
+    Pread = 125,
+}
+
+/// Decode a single positional read into the caller's shared memory.
+pub fn pread_request(msg: &crate::ipc::IpcMsg) -> Result<[usize; 3], i32> {
+    let [fd, count, offset, ..] = msg.words;
+    if msg.tag != PosixOp::Pread as u64 || msg.cap_count != 1 || msg.caps[0] == 0
+        || count > BLK_PROC_MAX_BYTES as u64 || offset > i64::MAX as u64
+    {
+        return Err(-EINVAL);
+    }
+    if fd > i32::MAX as u64 {
+        return Err(-EBADF);
+    }
+    Ok([fd as usize, count as usize, offset as usize])
 }
 
 /// Bind the format to the selected bus and slot, including the (0,0) default.
@@ -847,6 +864,34 @@ mod tests {
             st.st_mode = mode;
             assert_eq!(private_file_len(&st, 27).is_ok(), matches!(mode, 0o100400 | 0o100600));
         }
+    }
+
+    #[test]
+    fn positional_reads_require_one_window_and_a_nonnegative_offset() {
+        assert_eq!(PosixOp::Read as u64, 22);
+        assert_eq!(PosixOp::Pread as u64, 125);
+        let msg = crate::ipc::IpcMsg {
+            tag: PosixOp::Pread as u64,
+            words: [3, BLK_PROC_MAX_BYTES as u64, 1 << 35, 0, 0, 0],
+            caps: [7, 0, 0, 0],
+            cap_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(pread_request(&msg), Ok([3, BLK_PROC_MAX_BYTES, 1 << 35]));
+        for (i, value, errno) in [
+            (0, 1 << 32, EBADF),
+            (1, BLK_PROC_MAX_BYTES as u64 + 1, EINVAL),
+            (2, 1 << 63, EINVAL),
+            (2, u64::MAX, EINVAL),
+        ] {
+            let mut bad = msg;
+            bad.words[i] = value;
+            assert_eq!(pread_request(&bad), Err(-errno));
+        }
+        for cap_count in [0, 2, 255] {
+            assert!(pread_request(&crate::ipc::IpcMsg { cap_count, ..msg }).is_err());
+        }
+        assert!(pread_request(&crate::ipc::IpcMsg { caps: [0; 4], ..msg }).is_err());
     }
 
     #[test]

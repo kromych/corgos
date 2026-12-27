@@ -53,7 +53,7 @@ fn write(fd: i32, mut data: &[u8]) -> Result<()> {
 
 struct Reader {
     fd: i32,
-    pos: u64,
+    legacy_pos: Option<u64>,
     size: u64,
 }
 
@@ -68,23 +68,37 @@ impl PackReader for Reader {
         self.size
     }
 
-    fn read_at(&mut self, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         if offset > self.size || buf.len() as u64 > self.size - offset {
             return Err(Error::Invalid("pack read range"));
         }
-        if offset != self.pos {
-            let target = i64::try_from(offset).map_err(|_| Error::TooLarge)?;
-            if posix::lseek(self.fd, target, SEEK_SET) != target {
-                return Err(Error::Io);
-            }
-            self.pos = offset;
-        }
         while !buf.is_empty() {
-            let n = posix::read(self.fd, buf);
+            let target = i64::try_from(offset).map_err(|_| Error::TooLarge)?;
+            let n = if let Some(pos) = &mut self.legacy_pos {
+                if *pos != offset {
+                    if posix::lseek(self.fd, target, SEEK_SET) != target {
+                        return Err(Error::Io);
+                    }
+                    *pos = offset;
+                }
+                posix::read(self.fd, buf)
+            } else {
+                let n = posix::pread(self.fd, buf, target);
+                if n == -ENOSYS as isize {
+                    // This private descriptor starts at zero. No previous
+                    // positional read could have advanced it.
+                    self.legacy_pos = Some(0);
+                    continue;
+                }
+                n
+            };
             if n <= 0 {
                 return Err(error(n as i32));
             }
-            self.pos += n as u64;
+            offset += n as u64;
+            if self.legacy_pos.is_some() {
+                self.legacy_pos = Some(offset);
+            }
             buf = &mut buf[n as usize..];
         }
         Ok(())
@@ -273,7 +287,7 @@ impl Fs for Local {
         let size = u64::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
         let fd = posix::open(path, O_RDONLY, 0);
         checked(fd)?;
-        Ok(Box::new(Reader { fd, size, pos: 0 }))
+        Ok(Box::new(Reader { fd, size, legacy_pos: None }))
     }
 
     fn create_pack(

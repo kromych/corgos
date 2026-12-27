@@ -2,12 +2,12 @@
 //!
 //! Wraps IPC calls to `posixd` over the process's PID-badged `CAP_POSIX_ENDPOINT`
 //! capability. Bulk payloads (paths, file data, stat/dirent arrays, socket buffers)
-//! are exchanged through a lazily allocated 64 KiB shared-memory scratch window
+//! are exchanged through a lazily allocated 256 KiB shared-memory scratch window
 //! (`SHM`) serialized by a spin mutex.
 //!
 //! Limitations: `SHM` is global per address space so concurrent calls serialize on
-//! its lock; single-call `read`/`sendto`/`recvfrom` payloads are capped at 64 KiB
-//! (while `write` loops in 64 KiB chunks); and `poll` supports at most 32 descriptors.
+//! its lock. A single `read` or `pread` transfers up to 256 KiB. `write` loops
+//! in 256 KiB chunks. `poll` supports at most 32 descriptors.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -599,22 +599,38 @@ pub fn close(fd: i32) -> i32 {
 }
 
 pub fn read(fd: i32, buf: &mut [u8]) -> isize {
+    read_into(fd, buf, PosixOp::Read, 0)
+}
+
+/// Read at offset without changing the open file description's cursor.
+pub fn pread(fd: i32, buf: &mut [u8], offset: i64) -> isize {
+    if offset < 0 {
+        return -EINVAL as isize;
+    }
+    read_into(fd, buf, PosixOp::Pread, offset)
+}
+
+fn read_into(fd: i32, buf: &mut [u8], op: PosixOp, offset: i64) -> isize {
     if buf.is_empty() {
         return 0;
     }
     let chunk = buf.len().min(SHM_BYTES);
     with_shm(|shm| {
-        let mut req = posix_msg(PosixOp::Read);
+        let mut req = posix_msg(op);
         req.words[0] = fd as u64;
         req.words[1] = chunk as u64;
+        req.words[2] = offset as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
             return -EIO as isize;
         };
         let n = rep.words[0] as i64;
+        if n > chunk as i64 {
+            return -EIO as isize;
+        }
         if n > 0 {
-            let take = (n as usize).min(chunk);
+            let take = n as usize;
             buf[..take].copy_from_slice(&shm.bytes[..take]);
             take as isize
         } else {
