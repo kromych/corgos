@@ -155,15 +155,15 @@ impl Network {
             // Re-arm MSI before draining to avoid a lost wakeup. A bounded
             // wait also covers devices that close a page after their IRQ.
             dev.write(fw::CSR_INT_MASK, 0);
-            let irq = dev.interrupts()?;
-            dev.write(fw::CSR_INT, irq);
+            let mut batch = live::Batch::begin(dev)?;
+            dev.write(fw::CSR_INT, batch.irq);
             dev.write(
                 fw::CSR_FH_INT_STATUS,
                 fw::CSR_FH_INT_RX_MASK | fw::CSR_FH_INT_TX_MASK,
             );
             sys::irq_ack(SLOT_HW_IRQ).map_err(|_| "station IRQ acknowledge failed")?;
             dev.write(fw::CSR_INT_MASK, fw::CSR_INI_SET_MASK);
-            let n = session.pump(dev)?;
+            let n = batch.drain(session)?;
             let active = session.active()?;
             let now = dev.now();
             if now.saturating_sub(active.last_beacon) > 10_000 * MS {
@@ -205,7 +205,7 @@ impl Network {
                 let Some(len) = self.ring.pop_tx(&mut eth) else {
                     break;
                 };
-                station.transmit(dev, session, &eth[..len])?;
+                station.transmit(&mut batch, session, &eth[..len])?;
             }
             if self.ring.tx_used() < 192 && (self.ring.take_tx_blocked() || had_backlog) {
                 badge |= 2;

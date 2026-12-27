@@ -3,7 +3,7 @@
 //! See Intel iwlwifi fw/api/{sta,mac,binding,time-event}.h and mvm/sta.c.
 use super::{
     fw,
-    live::{DATA, MGMT},
+    live::{Batch, DATA, MGMT},
     Radio, Result8265, Ring, Session, MS,
 };
 use alloc::vec::Vec;
@@ -400,7 +400,7 @@ impl Station {
 
     pub(crate) fn transmit(
         &mut self,
-        bus: &impl Ring,
+        batch: &mut Batch<'_, impl Ring>,
         session: &mut Session,
         eth: &[u8],
     ) -> Result8265<()> {
@@ -411,9 +411,7 @@ impl Station {
         {
             return Ok(());
         }
-        session
-            .active()?
-            .transmit(bus, DATA, &self.wrap(eth, true)?)
+        batch.send(session.active()?, &self.wrap(eth, true)?)
     }
 
     pub(crate) fn receive(&mut self, frame: &[u8], dst: &mut [u8]) -> Option<usize> {

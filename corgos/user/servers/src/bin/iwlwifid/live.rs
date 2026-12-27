@@ -206,6 +206,45 @@ impl AssociationEvent {
     }
 }
 
+/// One bounded service pass. A PCIe status read can wait behind posted
+/// writes. Check faults, RF kill and MAC clock together once before the
+/// drain, then again if preemption or RX work made that snapshot stale.
+pub(crate) struct Batch<'a, B: Ring> {
+    bus: &'a B,
+    pub(crate) irq: u32,
+    checked: u64,
+    remaining: usize,
+}
+
+impl<'a, B: Ring> Batch<'a, B> {
+    pub(crate) fn begin(bus: &'a B) -> Result8265<Self> {
+        let irq = bus.interrupts()?;
+        Ok(Self {
+            bus,
+            irq,
+            checked: bus.now(),
+            remaining: SLOTS,
+        })
+    }
+
+    pub(crate) fn drain(&self, session: &mut Session) -> Result8265<usize> {
+        session.drain(self.bus)
+    }
+
+    pub(crate) fn send(&mut self, live: &mut Live, frame: &[u8]) -> Result8265<()> {
+        if self.remaining == 0 {
+            return Err("station batch exhausted");
+        }
+        let now = self.bus.now();
+        if now.saturating_sub(self.checked) >= MS / 4 {
+            self.bus.interrupts()?;
+            self.checked = self.bus.now();
+        }
+        self.remaining -= 1;
+        live.submit(self.bus, DATA, frame)
+    }
+}
+
 pub(crate) struct Live {
     ssid: String,
     pub(crate) channels: Vec<u8>,
@@ -241,12 +280,16 @@ impl Live {
         Ok(&self.tx[queue_slot(q)?])
     }
     pub(crate) fn transmit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
+        bus.interrupts()?;
+        self.submit(bus, q, frame)
+    }
+
+    fn submit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
         let queue = &mut self.tx[queue_slot(q)?];
         let now = bus.now();
         if queue.full() {
             return Err("station TX queue full");
         }
-        bus.interrupts()?;
         let index = queue.next;
         let pa = bus.tx_buffer(q, index)?;
         let attempt = if q == DATA {
@@ -421,6 +464,10 @@ impl Session {
 
     pub(crate) fn pump(&mut self, bus: &impl Ring) -> Result8265<usize> {
         bus.interrupts()?;
+        self.drain(bus)
+    }
+
+    fn drain(&mut self, bus: &impl Ring) -> Result8265<usize> {
         let now = bus.now();
         // A driver preempted at the deadline may already have a TX reply
         // behind normal RX traffic. Check one snapshot of closed pages
