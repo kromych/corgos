@@ -627,16 +627,14 @@ impl<D: BlockDevice> ExtFs<D> {
             self.dev.read_block(bm_blk, &mut bm)?;
             let start_bit = if g_idx == 0 { 10 } else { 0 };
             let limit = self.sb.inodes_per_group as usize;
-            for bit in start_bit..limit {
-                if (bm[bit / 8] & (1 << (bit % 8))) == 0 {
-                    bm[bit / 8] |= 1 << (bit % 8);
-                    self.dev.write_block(bm_blk, &bm)?;
-                    self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_sub(1);
-                    self.groups[g_idx].free_inodes_count =
-                        self.groups[g_idx].free_inodes_count.saturating_sub(1);
-                    self.flush_meta(g_idx)?;
-                    return Ok((g_idx as u32) * self.sb.inodes_per_group + (bit as u32) + 1);
-                }
+            if let Some(bit) = Self::find_free_bit(&bm, start_bit, limit) {
+                bm[bit / 8] |= 1 << (bit % 8);
+                self.dev.write_block(bm_blk, &bm)?;
+                self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_sub(1);
+                self.groups[g_idx].free_inodes_count =
+                    self.groups[g_idx].free_inodes_count.saturating_sub(1);
+                self.flush_meta(g_idx)?;
+                return Ok((g_idx as u32) * self.sb.inodes_per_group + (bit as u32) + 1);
             }
         }
         Err(-ENOSPC)
@@ -811,16 +809,18 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(b)
     }
 
-    pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, String)>, i32> {
-        let inode = self.read_inode(dir_ino)?;
+    fn visit_dir(
+        &self,
+        inode: &ExtInode,
+        mut visit: impl FnMut(u32, u8, &[u8]),
+    ) -> Result<(), i32> {
         if (inode.mode as u32 & S_IFMT) != S_IFDIR {
             return Err(-ENOTDIR);
         }
-        let mut out = Vec::new();
         let num_blks = ((inode.size as usize).div_ceil(BLOCK_SIZE)).min(1024);
         let mut blk = [0u8; BLOCK_SIZE];
         for b in 0..num_blks {
-            let phys_b = self.get_inode_block(&inode, b)?;
+            let phys_b = self.get_inode_block(inode, b)?;
             if phys_b == 0 || phys_b >= self.sb.blocks_count {
                 continue;
             }
@@ -834,15 +834,35 @@ impl<D: BlockDevice> ExtFs<D> {
                 if rec_len < 8 || off + rec_len > BLOCK_SIZE {
                     break;
                 }
-                if ino != 0 && name_len > 0 && 8 + name_len <= rec_len && off + 8 + name_len <= BLOCK_SIZE {
-                    if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len]) {
-                        out.push((ino, file_type, String::from(name)));
-                    }
+                if ino != 0 && name_len > 0 && 8 + name_len <= rec_len {
+                    visit(ino, file_type, &blk[off + 8..off + 8 + name_len]);
                 }
                 off += rec_len;
             }
         }
+        Ok(())
+    }
+
+    pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, String)>, i32> {
+        let mut out = Vec::new();
+        self.visit_dir(&self.read_inode(dir_ino)?, |ino, file_type, bytes| {
+            if let Ok(name) = core::str::from_utf8(bytes) {
+                out.push((ino, file_type, String::from(name)));
+            }
+        })?;
         Ok(out)
+    }
+
+    // Compare names in the block buffer. As with a full listing, the first
+    // match wins and an I/O error in a later block still fails the lookup.
+    fn lookup_child(&self, dir: &ExtInode, name: &str) -> Result<Option<u32>, i32> {
+        let mut found = None;
+        self.visit_dir(dir, |ino, _, bytes| {
+            if found.is_none() && bytes == name.as_bytes() {
+                found = Some(ino);
+            }
+        })?;
+        Ok(found)
     }
 
     pub fn readlink_inode(&self, inode: &ExtInode) -> Result<String, i32> {
@@ -867,7 +887,10 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn resolve_path(&self, path: &str) -> Result<u32, i32> {
-        self.resolve_path_depth(path, 0)
+        if path.split('/').all(|s| s.is_empty() || s == ".") {
+            return Ok(EXT_ROOT_INO);
+        }
+        Ok(self.resolve_inode(path, 0)?.ino)
     }
 
     /// Resolve `path` following intermediate directory symlinks, without following the final
@@ -878,13 +901,8 @@ impl<D: BlockDevice> ExtFs<D> {
             return Ok(EXT_ROOT_INO);
         }
         let (parent_path, name) = Self::split_parent(trimmed)?;
-        let parent_ino = self.resolve_path_depth(parent_path, 0)?;
-        let entries = self.read_dir_entries(parent_ino)?;
-        entries
-            .iter()
-            .find(|(_, _, n)| n == name)
-            .map(|(ino, _, _)| *ino)
-            .ok_or(-ENOENT)
+        let parent = self.resolve_inode(parent_path, 0)?;
+        self.lookup_child(&parent, name)?.ok_or(-ENOENT)
     }
 
     pub fn readlink_path(&self, path: &str) -> Result<String, i32> {
@@ -917,27 +935,22 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(Self::inode_to_stat(&inode))
     }
 
-    fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<u32, i32> {
+    fn resolve_inode(&self, path: &str, depth: usize) -> Result<ExtInode, i32> {
         if depth > 32 {
             return Err(-ELOOP); // symlink loop guard
         }
-        let mut cur = EXT_ROOT_INO;
-        let parts: Vec<&str> = path
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        for (idx, part) in parts.iter().enumerate() {
-            let entries = self.read_dir_entries(cur)?;
-            let found = entries.iter().find(|(_, _, name)| name == part);
-            cur = found.ok_or(-ENOENT)?.0;
-            let inode = self.read_inode(cur)?;
+        let mut inode = self.read_inode(EXT_ROOT_INO)?;
+        let parts = path.split('/').filter(|s| !s.is_empty() && *s != ".");
+        for (idx, part) in parts.clone().enumerate() {
+            let ino = self.lookup_child(&inode, part)?.ok_or(-ENOENT)?;
+            inode = self.read_inode(ino)?;
             if (inode.mode as u32 & S_IFMT) == S_IFLNK {
                 let target = self.readlink_inode(&inode)?;
                 let mut next = if target.starts_with('/') {
                     target
                 } else {
                     let mut prefix = String::new();
-                    for p in &parts[..idx] {
+                    for p in parts.clone().take(idx) {
                         prefix.push('/');
                         prefix.push_str(p);
                     }
@@ -945,14 +958,14 @@ impl<D: BlockDevice> ExtFs<D> {
                     prefix.push_str(&target);
                     prefix
                 };
-                for rem in &parts[idx + 1..] {
+                for rem in parts.skip(idx + 1) {
                     next.push('/');
                     next.push_str(rem);
                 }
-                return self.resolve_path_depth(&next, depth + 1);
+                return self.resolve_inode(&next, depth + 1);
             }
         }
-        Ok(cur)
+        Ok(inode)
     }
 
     fn split_parent(path: &str) -> Result<(&str, &str), i32> {
@@ -967,9 +980,22 @@ impl<D: BlockDevice> ExtFs<D> {
         }
     }
 
+    // A successful negative lookup already identifies the parent. Keep it
+    // within this operation only, before any inode or block is allocated.
+    fn vacant_child<'a>(&self, path: &'a str) -> Result<(u32, &'a str), i32> {
+        if path.trim_end_matches('/').is_empty() {
+            return Err(-EEXIST);
+        }
+        let (parent_path, name) = Self::split_parent(path)?;
+        let parent = self.resolve_inode(parent_path, 0)?;
+        if self.lookup_child(&parent, name)?.is_some() {
+            return Err(-EEXIST);
+        }
+        Ok((parent.ino, name))
+    }
+
     pub fn stat_path(&self, path: &str) -> Result<PosixStat, i32> {
-        let ino = self.resolve_path(path)?;
-        let inode = self.read_inode(ino)?;
+        let inode = self.resolve_inode(path, 0)?;
         Ok(Self::inode_to_stat(&inode))
     }
 
@@ -1263,8 +1289,7 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn read_file_into(&self, path: &str, offset: usize, dst: &mut [u8]) -> Result<usize, i32> {
-        let ino = self.resolve_path(path)?;
-        let inode = self.read_inode(ino)?;
+        let inode = self.resolve_inode(path, 0)?;
         self.read_inode_into(&inode, offset, dst)
     }
 
@@ -1328,8 +1353,7 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn write_file(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<usize, i32> {
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(ino)?;
+        let mut inode = self.resolve_inode(path, 0)?;
         if (inode.mode as u32 & S_IFMT) == S_IFDIR {
             return Err(-EISDIR);
         }
@@ -1538,8 +1562,7 @@ impl<D: BlockDevice> ExtFs<D> {
 
     /// Truncate a file to 0 bytes and reclaim all direct and indirect data/metadata blocks.
     pub fn truncate_file(&mut self, path: &str) -> Result<(), i32> {
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(ino)?;
+        let mut inode = self.resolve_inode(path, 0)?;
         self.free_all_inode_blocks(&mut inode)?;
         inode.size = 0;
         inode.mtime = self.now_unix;
@@ -1553,8 +1576,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if new_size == 0 {
             return self.truncate_file(path);
         }
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(ino)?;
+        let mut inode = self.resolve_inode(path, 0)?;
         if (inode.mode as u32 & S_IFMT) == S_IFDIR {
             return Err(-EISDIR);
         }
@@ -1612,8 +1634,7 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i32> {
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(ino)?;
+        let mut inode = self.resolve_inode(path, 0)?;
         let ftype = (inode.mode as u32) & S_IFMT;
         inode.mode = (ftype | (mode & 0o7777)) as u16;
         inode.ctime = self.now_unix;
@@ -1778,11 +1799,7 @@ impl<D: BlockDevice> ExtFs<D> {
         uid: u32,
         gid: u32,
     ) -> Result<u32, i32> {
-        if self.resolve_path_nofollow(path).is_ok() {
-            return Err(-EEXIST);
-        }
-        let (parent_path, name) = Self::split_parent(path)?;
-        let parent_ino = self.resolve_path(parent_path)?;
+        let (parent_ino, name) = self.vacant_child(path)?;
         let ino = self.alloc_inode()?;
         let now = self.now_unix;
         let inode = ExtInode {
@@ -1822,11 +1839,7 @@ impl<D: BlockDevice> ExtFs<D> {
         uid: u32,
         gid: u32,
     ) -> Result<u32, i32> {
-        if self.resolve_path_nofollow(link_path).is_ok() {
-            return Err(-EEXIST);
-        }
-        let (parent_path, name) = Self::split_parent(link_path)?;
-        let parent_ino = self.resolve_path(parent_path)?;
+        let (parent_ino, name) = self.vacant_child(link_path)?;
         let ino = self.alloc_inode()?;
         let tb = target.as_bytes();
         let now = self.now_unix;
@@ -1888,11 +1901,7 @@ impl<D: BlockDevice> ExtFs<D> {
         uid: u32,
         gid: u32,
     ) -> Result<u32, i32> {
-        if self.resolve_path_nofollow(path).is_ok() {
-            return Err(-EEXIST);
-        }
-        let (parent_path, name) = Self::split_parent(path)?;
-        let parent_ino = self.resolve_path(parent_path)?;
+        let (parent_ino, name) = self.vacant_child(path)?;
         let ino = self.alloc_inode()?;
         let dir_blk = match self.alloc_block() {
             Ok(b) => b,
