@@ -179,7 +179,9 @@ Three terminal games run over both the local console and SSH PTY sessions. Launc
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
-Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs and sample MP3 files. For QEMU, `run.py` copies MP3 files from `assets/music/` and accepts `--doom-wad <path>` to include an IWAD.
+Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
+
+Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
 
 ### System Administration, Time, and Networking
 

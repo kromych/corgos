@@ -166,6 +166,14 @@ APPS = [
 # Same host /bin policy as corgos_abi::perm::ROOT_ONLY_APPS.
 ROOT_ONLY_APPS = {"acpi", "dmesg", "e2fsck", "efivar", "perf", "screenshot", "sshd", "tcpdump"}
 
+# Keep local additions and substitutions out of published installation media.
+LIVE_MUSIC_SHA256 = {
+    "01_corgi_meadow.mp3": "1ee2aebb31250b5683b3edc8b2956c3abde93b0df138535c0633c000853ee8ce",
+    "02_midnight_microkernel.mp3": "230f8a2d9b3be9ea57b680551e94a3dd8077840a78432e45cc559fea2ab8a0fb",
+    "03_upper_half_groove.mp3": "64ddb9a1f641891fdab4253bb7d4ca830be08b57f7b0670c6db7fb572161cb0e",
+    "04_cardigan_lullaby.mp3": "3f1a8f2aba630ac9999c50df3877084659ae79f6beab38d9a4a1add4d7af328f",
+}
+
 ARCH_CONFIG = {
     "x86_64": {
         "cpu": "Haswell-v2,-tsc-deadline,-pcid,-invpcid",
@@ -537,6 +545,25 @@ def stage_manpages(rootfs: Path) -> None:
     shutil.copytree(man_src, man_dst, dirs_exist_ok=True)
 
 
+def stage_music(rootfs: Path, *, live: bool) -> None:
+    """Install the bundled tracks on Live media and all local MP3s in QEMU."""
+    source = ROOT / "assets/music"
+    tracks = [source / name for name in LIVE_MUSIC_SHA256] if live else sorted(source.glob("*.mp3"))
+    if not tracks:
+        return
+    directory = rootfs / "usr/share/music"
+    directory.mkdir(parents=True)
+    directory.chmod(0o755)
+    for track in tracks:
+        if live and (track.is_symlink() or not track.is_file()):
+            raise ValueError(f"Expected a regular file for bundled track {track}")
+        dst = directory / track.name
+        shutil.copyfile(track, dst)
+        dst.chmod(0o644)
+        if live and hashlib.sha256(dst.read_bytes()).hexdigest() != LIVE_MUSIC_SHA256[track.name]:
+            raise ValueError(f"Bundled track failed SHA-256 verification: {track.name}")
+
+
 def set_rootfs_modes(rootfs: Path) -> None:
     """Make generated system paths independent of the host umask. Leave imported jail modes alone."""
     for name in (".", "bin", "etc", "var", "usr", "usr/share"):
@@ -642,13 +669,7 @@ def assemble_images(
         os.chmod(pub_dir, 0o755)
     stage_hwdata(rootfs)
     stage_manpages(rootfs)
-    music_src = ROOT / "assets" / "music"
-    has_music = music_src.exists() and any(music_src.glob("*.mp3"))
-    if has_music:
-        music_dst = rootfs / "usr" / "share" / "music"
-        music_dst.mkdir(parents=True, exist_ok=True)
-        for track in sorted(music_src.glob("*.mp3")):
-            shutil.copy2(track, music_dst / track.name)
+    stage_music(rootfs, live=False)
     if doom_wad is not None and doom_wad.exists():
         doom_dir = rootfs / "usr" / "share" / "doom"
         doom_dir.mkdir(parents=True, exist_ok=True)

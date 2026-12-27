@@ -46,21 +46,29 @@ SECTOR = 512
 ESP_LBA = 2048
 ESP_MIB = 48
 BOOT_DIR = "/usr/share/corgos-boot"
+MUSIC_DIR = "/usr/share/music"
+MUSIC_PATHS = [f"{MUSIC_DIR}/{name}" for name in sorted(blm.corgos_run.LIVE_MUSIC_SHA256)]
 PAYLOAD_MODES = {
     BOOT_DIR: 0o40700,
     f"{BOOT_DIR}/corgos": 0o100600,
     f"{BOOT_DIR}/BOOTX64.EFI": 0o100600,
     f"{BOOT_DIR}/corgos-boot-x86_64.ini": 0o100600,
+    MUSIC_DIR: 0o40755,
+    **dict.fromkeys(MUSIC_PATHS, 0o100644),
 }
 
 
-def check_payload_permissions(log: str) -> None:
+def check_payload(log: str) -> None:
     # Check the initial audit as well as the modes after posixd migration.
     if not re.search(r"status=\w+ errors=\d+ warnings=\d+", log) or f"permissions {BOOT_DIR}" in log:
         raise SystemExit("[e2e-install] FAIL: boot payload failed startup permission audit")
     for path, mode in PAYLOAD_MODES.items():
         if not re.search(rf"path={re.escape(path)} ino=\d+ mode={mode:#o} uid=0 gid=0 ", log):
-            raise SystemExit(f"[e2e-install] FAIL: missing or insecure boot payload {path}")
+            raise SystemExit(f"[e2e-install] FAIL: missing or insecure payload {path}")
+    # Match Bark's numbered playlist, excluding echoed stat commands and file metadata.
+    listed = re.findall(r"\b\d+\. [^\r\n]*\) (/usr/share/music/[^\r\n]+\.mp3)", log)
+    if listed != MUSIC_PATHS:
+        raise SystemExit(f"[e2e-install] FAIL: unexpected Bark playlist {listed!r}")
 
 
 def _guid_le(u: str) -> bytes:
@@ -396,7 +404,8 @@ def main() -> int:
         make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=True)
         before_sha = sha256_file(full_disk)
 
-        neg_rc = (
+        inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES), "bark --list"]
+        neg_rc = "\n".join(inspect_payload) + "\n" + (
             "cat /proc/mounts\n"
             "install --list\n"
             "install --disk /dev/sda --yes\n"
@@ -464,7 +473,6 @@ def main() -> int:
         target_disk = tmp / "target_disk.img"
         make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=False)
 
-        inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES)]
         inst_rc = "\n".join(inspect_payload) + "\n" + (
             "install --list\n"
             "install --disk /dev/vda --hostname installed-corgos --default-boot --yes\n"
@@ -477,7 +485,7 @@ def main() -> int:
             rc_cmd=inst_rc,
         )
         inst_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm)
-        check_payload_permissions(inst_log)
+        check_payload(inst_log)
         if "CorgOS UEFI installation complete" not in inst_log:
             sys.stderr.write(inst_log)
             raise SystemExit("[e2e-install] FAIL: Live ISO installation did not succeed")
@@ -512,7 +520,7 @@ def main() -> int:
             timeout_sec=120,
             use_kvm=args.kvm,
         )
-        check_payload_permissions(boot_log)
+        check_payload(boot_log)
         required = [
             "installed-corgos",
             "/etc/hostname",
@@ -615,6 +623,7 @@ def main() -> int:
         usb_log = run_qemu_uefi(
             ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash, test_identity=True,
         )
+        check_payload(usb_log)
         for marker in (
             "[system] LENOVO 20KHCTO1WW ThinkPad X1 Carbon 6th", "[cpu] ", "CPUID=", "microcode=",
             "[init] Daemon nvmed signaled ready", "[init] Daemon xhcid signaled ready",

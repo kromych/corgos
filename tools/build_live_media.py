@@ -552,6 +552,7 @@ def build_media(
         corgos_run.stage_motds(rootfs_dir, arch, version)
         corgos_run.stage_hwdata(rootfs_dir)
         corgos_run.stage_manpages(rootfs_dir)
+        corgos_run.stage_music(rootfs_dir, live=True)
 
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
