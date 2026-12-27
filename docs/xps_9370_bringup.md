@@ -128,6 +128,10 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
   - `lsblk` listed `usb0` (`29.8G`, `/dev/usb0`); read-only `dd if=/dev/usb0 bs=512 count=4` matched Linux `/dev/sda` SHA-256 (`64d8c018...91b3df`) bit-for-bit.
   - `netd` switched from unconfigured `usb0` (`standby`) to `wlan0` (`192.168.1.23`, DHCPv4 + SNTP + 4/4 ICMP replies to `192.168.1.42`); post-boot `e2fsck -fn /dev/nvme0n1p4` exited `0`.
 
+## Integrated camera
+
+On the installed `5bdd203` build, `lsusb` showed the Realtek `0bda:58f4` Integrated Webcam HD on bus 1 port 5 at 480 Mbit/s. That build predates [Snout](snout.md). On a newer build, use `snout --list` to identify the current slot, video modes and endpoint settings. A port number is not a slot number. Test a still from the active local console with the USB Ethernet adapter attached.
+
 ## Parallel Multi-GiB ISO Downloads to USB 3.0 Flash Drive (`/dev/usb0`)
 
 - **In-OS Formatting & Secondary Mount**:

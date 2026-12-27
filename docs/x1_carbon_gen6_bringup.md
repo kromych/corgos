@@ -64,6 +64,12 @@ Eight runs of `stresstest` passed all four phases on eight logical CPUs with zer
 | Wireless | `02:00.0 8086:24fd`, Intel Wireless-AC 8265/8275. Bluetooth `8087:0a2b` enumerated separately. |
 | Other USB | Camera `5986:2115` and `06cb:009a` enumerated. The `0bda:0328` reader on port 15 timed out during SCSI probe after 1,003 ms. The external `2537:1081` bridge separately reported no media. |
 
+### Physical camera inventory
+
+On `c9468b9`, [Snout](snout.md) read the `5986:2115` camera as UVC 1.0, 480 Mbit/s, bus 1 slot 7. Interface 1 advertised 11 isochronous settings on endpoint `0x81`, from 192 to 3060 bytes per service interval. The camera advertised nine MJPEG and nine YUY2 modes. These include 640×480 MJPEG and 320×240 YUY2 at 30 fps. The shutter can stay closed for enumeration. The slot can change on another boot.
+
+A root SSH request for an absent test selector failed the active-console check and created no file. To check the sensor, run `snout --list` at the physical console, open the shutter, then try `snout --capture photo.jpg` and `view photo.jpg` from an ordinary account. Watch the camera light and check that it turns off. Keep the USB Ethernet adapter attached to exercise concurrent traffic. A mode listing alone does not verify a captured picture.
+
 ## Follow-up checks
 
 Run these as root on the Live system. Keep the full log, firmware tables and network identifiers private.
@@ -105,6 +111,10 @@ The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the 
 The probe follows Intel's [two-stage startup](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/mvm/fw.c). Look for `INIT ALIVE`, the NVM summary and the number of calibration blocks. After a confirmed stop with PCI DMA disabled, the driver loads the runtime image on fresh rings. Look for `RUNTIME ALIVE`, `paging enabled`, `PHY configured` and a second confirmed stop. An unconfirmed stop keeps DMA pages pinned until reboot. If a stage fails, record the stage, opcode and section.
 
 Before the second stop the driver can listen once on channels 1, 6 and 11. It requires location-aware regulation and checks each channel against both the NVM and the card's current regulatory profile. A completed passive scan reports the number of channels requested and the number of valid beacons received. Multiple beacons can come from the same access point. No names or addresses are logged. The probe sends no probe requests, does not associate and leaves DHCP to the wired interface.
+
+### Physical trial results
+
+On `eaea077`, firmware `36.c8e8e144` completed 11 upload chunks and reached `INIT ALIVE` with the radio enabled. The first NVM read failed because the card did not echo the section number. With command sequence and offset matching in `c9468b9`, the driver reached optional section 11, which returned status `0x0100` and the requested length. Both trials stopped the card and disabled PCI DMA. The wired default route remained on `usb0`. The second boot had ten ready daemons with no restarts, 1694 DMA pages and zero accounting deltas.
 
 ## Regression tests
 
