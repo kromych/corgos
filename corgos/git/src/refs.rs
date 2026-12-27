@@ -4,6 +4,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec};
 
 pub(crate) const MAX_REFS: usize = 16_384;
 const HEADS: &str = "refs/heads/";
+const REMOTES: &str = "refs/remotes/";
 const TAGS: &str = "refs/tags/";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,8 +107,40 @@ impl<F: Fs> Repository<'_, F> {
         Ok(refs)
     }
 
+    fn tracking_tip(&self, key: &str) -> Result<Oid> {
+        valid(
+            key.strip_prefix(REMOTES)
+                .ok_or(Error::Invalid("tracking reference"))?,
+        )?;
+        if let Some(raw) = self.optional(key, 128)? {
+            return direct(text(&raw)?.trim_end());
+        }
+        if let Some(raw) = self.optional("packed-refs", 2 * 1024 * 1024)? {
+            for line in text(&raw)?.lines() {
+                if let Some((hex, k)) = line.split_once(' ') {
+                    if k == key {
+                        return direct(hex);
+                    }
+                }
+            }
+        }
+        Err(Error::NotFound)
+    }
+
     /// Resolve HEAD, a full object ID, a full ref, or an unambiguous short name.
-    pub fn resolve(&self, name: &str) -> Result<Oid> {
+    pub(crate) fn resolve_atom(&self, name: &str) -> Result<Oid> {
+        if name.starts_with(REMOTES) {
+            return self.tracking_tip(name);
+        }
+        if name == "@{u}" || name == "@{upstream}" {
+            let (remote, branch) = self.upstream()?;
+            return self.tracking_tip(&format!("{REMOTES}{remote}/{branch}"));
+        }
+        if let Some((key, n)) = name.strip_suffix('}').and_then(|s| s.rsplit_once("@{")) {
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                return self.reflog_id(key, n.parse().map_err(|_| Error::Invalid("reflog index"))?);
+            }
+        }
         if matches!(name, "FETCH_HEAD" | "ORIG_HEAD") {
             let raw = self.read(name, 64 * 1024)?;
             return direct(
@@ -141,7 +174,8 @@ impl<F: Fs> Repository<'_, F> {
         ) {
             (Some(_), Some(_)) => Err(Error::Invalid("ambiguous revision")),
             (Some(id), None) | (None, Some(id)) => Ok(*id),
-            _ => Err(Error::NotFound),
+            _ if name.contains('/') => self.tracking_tip(&format!("{REMOTES}{name}")),
+            _ => self.resolve_prefix(name),
         }
     }
 
@@ -178,6 +212,66 @@ impl<F: Fs> Repository<'_, F> {
     /// Cooperate with Git writers by checking loose *and* packed values
     /// under the same exclusive lock that will be renamed into place.
     pub(crate) fn compare_and_set(&self, rel: &str, old: Option<Oid>, new: Oid) -> Result<()> {
+        self.update_ref(
+            rel,
+            old,
+            new,
+            None,
+            if old.is_none() {
+                "branch: created"
+            } else {
+                "update"
+            },
+        )
+    }
+
+    pub(crate) fn update_ref(
+        &self,
+        rel: &str,
+        old: Option<Oid>,
+        new: Oid,
+        identity: Option<&str>,
+        message: &str,
+    ) -> Result<()> {
+        if rel.starts_with(REMOTES) {
+            valid(
+                rel.strip_prefix(REMOTES)
+                    .ok_or(Error::Invalid("tracking reference"))?,
+            )?;
+            if let Some(raw) = self.optional("packed-refs", 2 * 1024 * 1024)? {
+                let lower = rel.to_ascii_lowercase();
+                for key in text(&raw)?
+                    .lines()
+                    .filter_map(|s| s.split_once(' ').map(|(_, name)| name))
+                {
+                    if key == rel || !key.starts_with(REMOTES) {
+                        continue;
+                    }
+                    let other = key.to_ascii_lowercase();
+                    if lower == other
+                        || lower
+                            .strip_prefix(&other)
+                            .is_some_and(|s| s.starts_with('/'))
+                        || other
+                            .strip_prefix(&lower)
+                            .is_some_and(|s| s.starts_with('/'))
+                    {
+                        return Err(Error::Exists);
+                    }
+                }
+            }
+            return self.publish_if(rel, format!("{new}\n").as_bytes(), |_| {
+                let actual = match self.tracking_tip(rel) {
+                    Ok(id) => Some(id),
+                    Err(Error::NotFound) => None,
+                    Err(e) => return Err(e),
+                };
+                if actual != old {
+                    return Err(Error::Invalid("tracking reference changed"));
+                }
+                Ok(())
+            });
+        }
         // Reject a packed parent before creating intermediate directories
         // that would block a later loose update to that parent.
         if old.is_none() && rel.matches('/').count() > 2 {
@@ -189,28 +283,37 @@ impl<F: Fs> Repository<'_, F> {
                 return Err(Error::Exists);
             }
         }
-        self.publish_if(rel, format!("{new}\n").as_bytes(), |path| {
-            let refs = self.refs()?;
-            let actual = refs.get(rel).copied();
-            if actual != old {
-                return Err(if old.is_none() {
-                    Error::Exists
-                } else {
-                    Error::Invalid("expected reference value")
-                });
-            }
-            if old.is_none() && self.fs.kind(path)?.is_some() {
-                return Err(Error::Exists);
-            }
-            if refs.keys().any(|key| {
-                key != rel
-                    && (key.eq_ignore_ascii_case(rel)
-                        || key.strip_prefix(rel).is_some_and(|s| s.starts_with('/'))
-                        || rel.strip_prefix(key).is_some_and(|s| s.starts_with('/')))
-            }) {
-                return Err(Error::Exists);
-            }
-            Ok(())
-        })
+        self.publish_using(
+            rel,
+            format!("{new}\n").as_bytes(),
+            |path| {
+                let refs = self.refs()?;
+                let actual = refs.get(rel).copied();
+                if actual != old {
+                    return Err(if old.is_none() {
+                        Error::Exists
+                    } else {
+                        Error::Invalid("expected reference value")
+                    });
+                }
+                if old.is_none() && self.fs.kind(path)?.is_some() {
+                    return Err(Error::Exists);
+                }
+                if refs.keys().any(|key| {
+                    key != rel
+                        && (key.eq_ignore_ascii_case(rel)
+                            || key.strip_prefix(rel).is_some_and(|s| s.starts_with('/'))
+                            || rel.strip_prefix(key).is_some_and(|s| s.starts_with('/')))
+                }) {
+                    return Err(Error::Exists);
+                }
+                Ok(())
+            },
+            |lock, path| {
+                self.record_move(rel, old, new, identity, message, || {
+                    self.fs.rename(lock, path)
+                })
+            },
+        )
     }
 }

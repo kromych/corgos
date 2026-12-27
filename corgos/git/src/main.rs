@@ -5,7 +5,7 @@ mod host;
 mod host_transport;
 use host::{err, Host};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     process::ExitCode,
 };
 
@@ -15,23 +15,25 @@ fn main() -> ExitCode {
         eprintln!("corgit: expected UTF-8 arguments");
         return ExitCode::FAILURE;
     };
-    let mut stdout = io::stdout().lock();
+    let buffered =
+        args.ends_with(&["--batch", "--buffer"]) || args.ends_with(&["--batch-check", "--buffer"]);
+    let mut stdout =
+        io::BufWriter::with_capacity(if buffered { 64 * 1024 } else { 0 }, io::stdout().lock());
     let (auth, argv) = match args.as_slice() {
         ["--auth-file", path, rest @ ..] => (Some(*path), rest),
         args => (None, args),
     };
     let mut peer = host_transport::Peer::new(auth);
     let mut emit = |data: &[u8]| stdout.write_all(data).map_err(err);
-    match corgos_git::network::run(&Host, argv, &mut peer, &mut emit)
-        .unwrap_or_else(|| {
-            if auth.is_some() {
-                return Err(corgos_git::Error::Invalid(
-                    "--auth-file requires an HTTPS remote",
-                ));
-            }
-            corgos_git::run(&Host, argv, &mut emit)
-        })
-        .and_then(|_| stdout.flush().map_err(err))
+    match corgos_git::execute(
+        &Host,
+        argv,
+        &mut peer,
+        auth.is_some(),
+        &mut |buf| io::stdin().lock().read(buf).map_err(err),
+        &mut emit,
+    )
+    .and_then(|_| stdout.flush().map_err(err))
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

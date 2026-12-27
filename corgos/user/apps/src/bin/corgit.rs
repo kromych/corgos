@@ -126,6 +126,14 @@ impl Local {
 }
 
 impl Fs for Local {
+    fn absolute(&self, path: &str) -> Result<Option<String>> {
+        let cwd = posix::getcwd();
+        Ok(Some(if path.starts_with('/') {
+            String::from(path)
+        } else {
+            alloc::format!("{}/{path}", cwd.trim_end_matches('/'))
+        }))
+    }
     fn check_metadata_path(&self, rel: &str) -> Result<()> {
         let mut parts = rel.rsplit('/');
         let leaf = parts.next().unwrap_or("").len() + ".lock".len();
@@ -344,13 +352,21 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         args => (None, args),
     };
     let mut peer = remote::Peer::new(auth);
-    let result = corgos_git::network::run(&fs, args, &mut peer, &mut |data| write(1, data))
-        .unwrap_or_else(|| {
-            if auth.is_some() {
-                return Err(Error::Invalid("--auth-file requires an HTTPS remote"));
+    let result = corgos_git::execute(
+        &fs,
+        args,
+        &mut peer,
+        auth.is_some(),
+        &mut |buf| {
+            let n = posix::read(0, buf);
+            if n < 0 {
+                Err(error(n as i32))
+            } else {
+                Ok(n as usize)
             }
-            corgos_git::run(&fs, args, &mut |data| write(1, data))
-        });
+        },
+        &mut |data| write(1, data),
+    );
     if let Err(e) = result {
         pprintln!("corgit: {e}");
         posix::exit(1);

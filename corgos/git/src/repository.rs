@@ -178,10 +178,20 @@ impl<'a, F: Fs> Repository<'a, F> {
         data: &[u8],
         check: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
+        self.publish_using(rel, data, check, |lock, path| self.fs.rename(lock, path))
+    }
+
+    pub(crate) fn publish_using(
+        &self,
+        rel: &str,
+        data: &[u8],
+        check: impl FnOnce(&str) -> Result<()>,
+        install: impl FnOnce(&str, &str) -> Result<()>,
+    ) -> Result<()> {
         let path = self.path(rel, true)?;
         let lock = format!("{path}.lock");
         self.fs.create(&lock, data, false)?;
-        let result = check(&path).and_then(|_| self.fs.rename(&lock, &path));
+        let result = check(&path).and_then(|_| install(&lock, &path));
         if result.is_err() {
             self.fs.remove_file(&lock)?;
         }

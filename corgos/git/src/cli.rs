@@ -9,29 +9,50 @@ usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
        corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
-       corgit [-C DIR] fetch SOURCE [REF]
+       corgit [-C DIR] fetch [SOURCE [REF]]
+       corgit [-C DIR] remote [-v | add NAME URL | get-url NAME]
+       corgit [-C DIR] config user.name|user.email [VALUE]
        corgit ls-remote URL
-       corgit [-C DIR] commit --author 'Name <email>' -m MESSAGE FILE [FILE ...]
-       corgit [-C DIR] push [--force|--force-with-lease=OID] DEST BRANCH_OR_TAG
+       corgit [-C DIR] status [--porcelain] [-z] [-uno|-uall]
+       corgit [-C DIR] add [-A|-u] [--] [PATH ...]
+       corgit [-C DIR] rm [-r] [--cached] PATH ... | mv OLD NEW
+       corgit [-C DIR] restore [--staged] [--] PATH ...
+       corgit [-C DIR] diff [--cached] [--stat|--name-only|--name-status] [REV [REV]] [-- PATH ...]
+       corgit [-C DIR] commit [--amend] [--author 'Name <email>'] -m MESSAGE [FILE ...]
+       corgit [-C DIR] reset [--soft|--mixed] [REV]
+       corgit [-C DIR] reflog [show] [-n N] [BRANCH]
+       corgit [-C DIR] log | rev-list [--first-parent] [-n N] [REV|A..B] [-- PATH]
+       corgit [-C DIR] show [-s] [--oneline] [REV[:PATH]]
+       corgit [-C DIR] ls-files [-s] [-z] | ls-tree [-rtz] [--name-only] REV
+       corgit [-C DIR] read-tree REV | write-tree | update-index --refresh
+       corgit [-C DIR] commit-tree TREE [-p PARENT ...] [--author ID] -m MESSAGE
+       corgit [-C DIR] merge-base A B
+       corgit [-C DIR] push [-u|--force|--force-with-lease=OID] [DEST [BRANCH_OR_TAG]]
        corgit [-C DIR] hash-object [-w] FILE
        corgit [-C DIR] cat-file (-t|-s|-p) REV
-       corgit [-C DIR] rev-parse REV
+       corgit [-C DIR] cat-file (--batch|--batch-check) [--buffer]
+       corgit [-C DIR] rev-parse [--short[=N]] REV
        corgit [-C DIR] show-ref
        corgit [-C DIR] merge [--ff-only] REV
-       corgit [-C DIR] merge [--no-ff] --author 'Name <email>' -m MESSAGE REV
-       corgit [-C DIR] rebase --author 'Name <email>' REV
-       corgit [-C DIR] pull SOURCE [REF]
+       corgit [-C DIR] merge [--no-ff] [--author 'Name <email>'] -m MESSAGE REV
+       corgit [-C DIR] rebase [--author 'Name <email>'] REV
+       corgit [-C DIR] pull [SOURCE [REF]]
        corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
        corgit [-C DIR] switch BRANCH | -c NAME [REV]
        corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
-       corgit [-C DIR] tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
+       corgit [-C DIR] tag -a NAME [--author 'Name <email>'] -m MESSAGE [REV]
 
 Use --auth-file FILE before -C for HTTPS. See docs/corgit.md for HTTPS and SSH.
 ";
 
 /// Shared command entry point. Arguments exclude the executable name.
-pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn local(
+    fs: &impl Fs,
+    args: &[&str],
+    remote: Option<&str>,
+    output: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let (root, args) = match args {
         ["-C", path, rest @ ..] => {
             require(fs, path, Entry::Directory)?;
@@ -41,6 +62,10 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
     };
     let open = || Repository::open(fs, root);
     match args {
+        ["reflog", rest @ ..] => open()?.reflog(rest, output),
+        ["config", key] => open()?.config_user(key, None, output),
+        ["config", key, value] => open()?.config_user(key, Some(value), output),
+        ["remote", rest @ ..] => open()?.remotes(rest, output),
         ["--help" | "-h"] => output(USAGE.as_bytes()),
         ["init", rest @ ..] => {
             let (bare, path) = match rest {
@@ -64,6 +89,36 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             source.clone_local(&join(root, dest), args.len() == 4)?;
             output(format!("Cloned {src} into {dest}\n").as_bytes())
         }
+        ["status" | "add" | "rm" | "mv" | "restore" | "diff" | "ls-files" | "write-tree"
+        | "read-tree" | "commit-tree" | "update-index", ..] => {
+            open()?.stage_command(root, args, output)
+        }
+        ["reset", rest @ ..] => {
+            let (soft, rev) = match rest {
+                [] | ["--mixed"] => (false, "HEAD"),
+                ["--soft"] => (true, "HEAD"),
+                ["--soft", rev] => (true, *rev),
+                ["--mixed", rev] | [rev] if !rev.starts_with('-') => (false, *rev),
+                _ => return Err(Error::Invalid("reset arguments")),
+            };
+            let id = open()?.reset(root, rev, soft)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["commit", "-m", message, paths @ ..] => {
+            let repo = open()?;
+            let paths = paths.strip_prefix(&["--"]).unwrap_or(paths);
+            let id = repo.commit(root, &repo.user()?, message, paths)?;
+            output(format!("{id}\n").as_bytes())
+        }
+        ["commit", "--amend", "-m", message] => {
+            let repo = open()?;
+            let id = repo.commit_amend(root, &repo.user()?, message, true)?;
+            output(format!("{id}\n").as_bytes())
+        }
+        ["commit", "--amend", "--author", author, "-m", message] => {
+            let id = open()?.commit_amend(root, author, message, false)?;
+            output(format!("{id}\n").as_bytes())
+        }
         ["commit", "--author", author, "-m", message, paths @ ..] => {
             let paths = paths.strip_prefix(&["--"]).unwrap_or(paths);
             let id = open()?.commit(root, author, message, paths)?;
@@ -81,6 +136,17 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let id = open()?.switch(root, Some(name), false, None)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
+        ["merge", "-m", message, rev] | ["merge", "--no-ff", "-m", message, rev] => {
+            let repo = open()?;
+            let author = repo.user()?;
+            let mode = Operation::Merge {
+                author: &author,
+                message,
+                no_ff: args.len() == 5,
+            };
+            let id = repo.integrate(root, rev, mode)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
         ["merge", "--author", author, "-m", message, rev]
         | ["merge", "--no-ff", "--author", author, "-m", message, rev] => {
             let mode = Operation::Merge {
@@ -89,6 +155,11 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
                 no_ff: args.len() == 7,
             };
             let id = open()?.integrate(root, rev, mode)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["rebase", rev] => {
+            let repo = open()?;
+            let id = repo.integrate(root, rev, Operation::Rebase(&repo.user()?))?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
         ["rebase", "--author", author, rev] => {
@@ -102,17 +173,23 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
         ["pull", src, ..] if args.len() <= 3 => {
             let repo = open()?;
             let rev = args.get(2).copied().unwrap_or("HEAD");
-            let fetched = repo.fetch_local(&join(root, src), rev)?;
+            let fetched = repo.fetch_local_tracking(&join(root, src), rev, remote)?;
             let id = repo.fast_forward(root, &format!("{fetched}"))?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
         ["fetch", src, ..] if args.len() <= 3 => {
             let rev = args.get(2).copied().unwrap_or("HEAD");
-            let id = open()?.fetch_local(&join(root, src), rev)?;
+            let id = open()?.fetch_local_tracking(&join(root, src), rev, remote)?;
             output(format!("{id} -> FETCH_HEAD\n").as_bytes())
         }
         ["branch", flag @ ("-d" | "-D"), name] => open()?.delete_ref(false, name, *flag == "-D"),
         ["tag", "-d", name] => open()?.delete_ref(true, name, false),
+        ["tag", "-a", name, "-m", message, ..] if args.len() <= 6 => {
+            let repo = open()?;
+            let id = repo.resolve(args.get(5).copied().unwrap_or("HEAD"))?;
+            repo.annotate(name, id, &repo.user()?, message)?;
+            Ok(())
+        }
         ["tag", "-a", name, "--author", author, "-m", message, ..] if args.len() <= 8 => {
             let repo = open()?;
             let id = repo.resolve(args.get(7).copied().unwrap_or("HEAD"))?;
@@ -121,7 +198,7 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
         }
         ["push", rest @ ..] => {
             let (policy, dest, name) = PushPolicy::parse(rest)?;
-            let (key, id) = open()?.push_local_with(&join(root, dest), name, policy)?;
+            let (key, id) = open()?.push_local_tracking(&join(root, dest), name, policy, remote)?;
             output(format!("{id} -> {key}\n").as_bytes())
         }
         ["hash-object", name] | ["hash-object", "-w", name] => {
@@ -137,6 +214,17 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
                 obj.id()?
             };
             output(format!("{id}\n").as_bytes())
+        }
+        ["log" | "rev-list" | "show" | "ls-tree" | "merge-base", ..] => {
+            open()?.history_view(args, output)
+        }
+        ["rev-parse", opt, rev] if *opt == "--short" || opt.starts_with("--short=") => {
+            let repo = open()?;
+            let len = opt
+                .strip_prefix("--short=")
+                .map(|s| s.parse().map_err(|_| Error::Invalid("short length")))
+                .transpose()?;
+            output(format!("{}\n", repo.abbreviate(repo.resolve(rev)?, len)?).as_bytes())
         }
         ["rev-parse", rev] => output(format!("{}\n", open()?.resolve(rev)?).as_bytes()),
         ["cat-file", flag @ ("-t" | "-s" | "-p"), rev] => {

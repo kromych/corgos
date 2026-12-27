@@ -1,4 +1,4 @@
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, IndexedWriter, PackReader, PackWriter, Result};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -64,6 +64,14 @@ pub fn err(e: io::Error) -> Error {
 }
 
 impl Fs for Host {
+    fn absolute(&self, path: &str) -> Result<Option<String>> {
+        std::path::absolute(path)
+            .map_err(err)?
+            .into_os_string()
+            .into_string()
+            .map(Some)
+            .map_err(|_| Error::Invalid("filename"))
+    }
     fn kind(&self, path: &str) -> Result<Option<Entry>> {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_file() => Ok(Some(Entry::File)),
@@ -158,8 +166,18 @@ impl Fs for Host {
 
     fn checkout_files<T>(
         &self,
-        _anchor: &str,
+        anchor: &str,
         populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.checkout_with_stats(anchor, |create| {
+            populate(&mut |path, data, exec| create(path, data, exec).map(drop))
+        })
+    }
+
+    fn checkout_with_stats<T>(
+        &self,
+        _anchor: &str,
+        populate: impl FnOnce(&mut IndexedWriter<'_>) -> Result<T>,
     ) -> Result<T> {
         // Keep small checkouts synchronous. For larger ones, overlap sync_all
         // with decoding and writing, with at most one queued file per worker.
@@ -172,7 +190,11 @@ impl Fs for Host {
             let mut result = populate(&mut |path, data, exec| {
                 count += 1;
                 if count <= WORKERS {
-                    return self.create(path, data, exec);
+                    return write_file(path, data, exec, |file| {
+                        let stamp = file.metadata().ok().and_then(stat_words);
+                        file.sync_all().map_err(err)?;
+                        Ok(stamp)
+                    });
                 }
                 while workers.len() < WORKERS {
                     let (send, recv) = sync_channel::<File>(1);
@@ -194,7 +216,12 @@ impl Fs for Host {
                     if barrier.is_none() {
                         barrier = Some(file.try_clone().map_err(err)?);
                     }
-                    workers[count % WORKERS].0.send(file).map_err(|_| Error::Io)
+                    let stamp = file.metadata().ok().and_then(stat_words);
+                    workers[count % WORKERS]
+                        .0
+                        .send(file)
+                        .map_err(|_| Error::Io)?;
+                    Ok(stamp)
                 })
             });
             // All accepted files are now known to the caller's rollback log.
@@ -223,6 +250,15 @@ impl Fs for Host {
         Ok(fs::symlink_metadata(path).map_err(err)?.mode() & 0o100 != 0)
     }
 
+    #[cfg(unix)]
+    fn index_stat(&self, path: &str) -> Result<Option<[u32; 10]>> {
+        match fs::symlink_metadata(path) {
+            Ok(m) => Ok(stat_words(m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err(e)),
+        }
+    }
+
     fn unix_seconds(&self) -> Result<u64> {
         use std::time::{SystemTime, UNIX_EPOCH};
         SystemTime::now()
@@ -240,12 +276,47 @@ impl Fs for Host {
     }
 }
 
-fn write_file(
+#[cfg(not(unix))]
+fn stat_words(_m: fs::Metadata) -> Option<[u32; 10]> {
+    None
+}
+
+#[cfg(unix)]
+fn stat_words(m: fs::Metadata) -> Option<[u32; 10]> {
+    use std::os::unix::fs::MetadataExt;
+    if !m.is_file() || m.len() > u32::MAX as u64 {
+        return None;
+    }
+    let (Ok(ctime), Ok(mtime)) = (u32::try_from(m.ctime()), u32::try_from(m.mtime())) else {
+        return None;
+    };
+    if m.ctime_nsec() == 0 || m.mtime_nsec() == 0 {
+        return None;
+    }
+    Some([
+        ctime,
+        m.ctime_nsec() as u32,
+        mtime,
+        m.mtime_nsec() as u32,
+        m.dev() as u32,
+        m.ino() as u32,
+        if m.mode() & 0o100 != 0 {
+            0o100755
+        } else {
+            0o100644
+        },
+        m.uid(),
+        m.gid(),
+        m.len() as u32,
+    ])
+}
+
+fn write_file<T>(
     path: &str,
     data: &[u8],
     executable: bool,
-    finish: impl FnOnce(File) -> Result<()>,
-) -> Result<()> {
+    finish: impl FnOnce(File) -> Result<T>,
+) -> Result<T> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

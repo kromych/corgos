@@ -153,6 +153,40 @@ impl DiskPack {
         self.data.file.len()
     }
 
+    /// Abbreviations have at least one complete byte, so their lower and
+    /// upper bounds are in the same fanout bucket.
+    pub(super) fn prefix(
+        &mut self,
+        first: Oid,
+        last: Oid,
+        visit: &mut impl FnMut(Oid) -> Result<()>,
+    ) -> Result<()> {
+        let bucket = first.0[0] as usize;
+        let mut lo = self.index.fanout[bucket];
+        let end = self.index.fanout[bucket + 1];
+        let mut hi = end;
+        let mut id_at = |i| read(&mut *self.index.file, TABLE + 20 * i).map(Oid);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if id_at(mid)? < first {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for i in lo..end {
+            let id = id_at(i)?;
+            if id > last {
+                break;
+            }
+            if id < first || i - lo >= 2 {
+                return Err(INDEX);
+            }
+            visit(id)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn object(&mut self, id: Oid) -> Result<Option<Object>> {
         let Some(mut offset) = self.index.lookup(id)? else {
             return Ok(None);

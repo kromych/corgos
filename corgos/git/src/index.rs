@@ -1,5 +1,5 @@
 //! Stage-zero Git index v2 and deterministic tree construction.
-use super::{text, tree, Error, Kind, Object, Oid, Result};
+use super::{text, tree, Error, Fs, Kind, Object, Oid, Result, MAX_OBJECT};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::borrow::Borrow;
 use corgos_sha1::sha1;
@@ -19,7 +19,60 @@ const INVALID: Error = Error::Invalid("Git index");
 /// Git index v2, sorted by pathname. Zeroed stat fields force Git to
 /// refresh the metadata on first use rather than trust fabricated times.
 pub(crate) fn encode(files: impl Borrow<Files>) -> Vec<u8> {
-    let files = files.borrow();
+    encode_cached(files.borrow(), &Stats::new())
+}
+
+pub(crate) type Stats<'a> = BTreeMap<&'a str, [u32; 10]>;
+
+/// A post-write stat alone could bless edits made by another process.
+/// Only cache a regular file whose stable bytes match the staged object.
+pub(crate) fn verified_stat(
+    fs: &impl Fs,
+    path: &str,
+    (mode, id): (u32, Oid),
+    budget: &mut usize,
+) -> Option<[u32; 10]> {
+    let stat = fs.index_stat(path).ok()??;
+    let len = stat[9] as usize;
+    if stat[6] != mode || len > MAX_OBJECT {
+        return None;
+    }
+    *budget = budget.checked_sub(len)?;
+    let data = fs.read(path, len).ok()?;
+    if data.len() != len || fs.index_stat(path).ok()?? != stat {
+        return None;
+    }
+    let matches = (Object {
+        kind: Kind::Blob,
+        data,
+    })
+    .id()
+    .ok()?
+        == id;
+    matches.then_some(stat)
+}
+
+/// Read only a previously decoded index. Do not promote racy entries into
+/// a fresh index with a later mtime. The next reader must rehash them.
+pub(crate) fn stats<'a>(files: &'a Files, raw: &[u8], stamp: [u32; 10]) -> Stats<'a> {
+    let mut out = Stats::new();
+    let mut offset = 12;
+    for name in files.keys() {
+        let Some(bytes) = raw.get(offset..offset + 40) else {
+            break;
+        };
+        let (words, _) = bytes.as_chunks::<4>();
+        let entry: [u32; 10] = core::array::from_fn(|i| u32::from_be_bytes(words[i]));
+        if entry[1] != 0 && entry[3] != 0 && entry[0..2] < stamp[2..4] && entry[2..4] < stamp[2..4]
+        {
+            out.insert(name, entry);
+        }
+        offset += (63 + name.len()).next_multiple_of(8);
+    }
+    out
+}
+
+pub(crate) fn encode_cached(files: &Files, stats: &Stats<'_>) -> Vec<u8> {
     let size = files
         .keys()
         .map(|p| (63 + p.len()).next_multiple_of(8))
@@ -29,9 +82,11 @@ pub(crate) fn encode(files: impl Borrow<Files>) -> Vec<u8> {
     data.extend_from_slice(&(files.len() as u32).to_be_bytes());
     for (path, &(mode, id)) in files {
         let start = data.len();
-        data.extend_from_slice(&[0; 24]);
-        data.extend_from_slice(&mode.to_be_bytes());
-        data.extend_from_slice(&[0; 12]);
+        let mut words = stats.get(path.as_str()).copied().unwrap_or_default();
+        words[6] = mode;
+        for word in words {
+            data.extend_from_slice(&word.to_be_bytes());
+        }
         data.extend_from_slice(&id.0);
         data.extend_from_slice(&(path.len() as u16).to_be_bytes());
         data.extend_from_slice(path.as_bytes());
@@ -52,7 +107,7 @@ pub(crate) fn valid_path(path: &str) -> Result<()> {
 }
 
 /// Accept exactly a plain stage-zero v2 index, plus the optional TREE
-/// cache. Ignore stat metadata. Verify all staged IDs against HEAD later.
+/// cache. Ignore stat metadata. Callers validate changes against HEAD.
 pub(crate) fn decode(raw: &[u8]) -> Result<Files> {
     if raw.len() < 32 || &raw[..4] != b"DIRC" {
         return Err(INVALID);
@@ -195,6 +250,32 @@ mod tests {
     fn resign(bytes: &mut Vec<u8>) {
         bytes.truncate(bytes.len() - 20);
         bytes.extend_from_slice(&sha1(bytes));
+    }
+
+    #[test]
+    fn stat_hints_require_both_precise_timestamps_before_index_publication() {
+        let files = decode(&sample()).unwrap();
+        let index = [21, 200, 21, 100, 1, 2, 0o100644, 3, 4, 5];
+        for (ctime, mtime, valid) in [
+            ([20, 123], [21, 99], true),
+            ([21, 100], [21, 99], false),
+            ([20, 123], [21, 100], false),
+            ([20, 0], [20, 123], false),
+            ([20, 123], [20, 0], false),
+            ([22, 123], [21, 99], false),
+            ([20, 123], [21, 101], false),
+        ] {
+            let mut entry = index;
+            entry[..2].copy_from_slice(&ctime);
+            entry[2..4].copy_from_slice(&mtime);
+            let raw = encode_cached(&files, &Stats::from([("a", entry)]));
+            let good = stats(&files, &raw, index);
+            assert_eq!(good.contains_key("a"), valid);
+            let rewritten = encode_cached(&files, &good);
+            let mut later = index;
+            later[2] += 100;
+            assert_eq!(stats(&files, &rewritten, later).contains_key("a"), valid);
+        }
     }
 
     #[test]

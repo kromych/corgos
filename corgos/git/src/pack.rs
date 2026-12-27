@@ -105,6 +105,41 @@ impl Packs {
         matches!(self, Self::Received(_) | Self::Indexed { fresh: true, .. })
     }
 
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            Self::Received(pack) => pack.positions.len(),
+            Self::Indexed { memory, disk, .. } => {
+                memory.iter().map(|p| p.positions.len()).sum::<usize>()
+                    + disk.borrow().iter().map(disk::DiskPack::count).sum::<usize>()
+            }
+        }
+    }
+
+    /// Check every store, including possible copies of a single object in
+    /// multiple packs. The caller rejects the first distinct second ID.
+    pub(crate) fn prefix(
+        &self,
+        first: Oid,
+        last: Oid,
+        mut visit: impl FnMut(Oid) -> Result<()>,
+    ) -> Result<()> {
+        let packs = match self {
+            Self::Received(pack) => core::slice::from_ref(pack),
+            Self::Indexed { memory, disk, .. } => {
+                for pack in disk.borrow_mut().iter_mut() {
+                    pack.prefix(first, last, &mut visit)?;
+                }
+                memory.as_slice()
+            }
+        };
+        for pack in packs {
+            for (&id, _) in pack.positions.range(first..=last) {
+                visit(id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn object(&self, id: Oid) -> Result<Object> {
         let indexed = match self {
             Self::Received(pack) => {

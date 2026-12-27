@@ -9,10 +9,10 @@ const MAX_LINES: usize = 4096;
 const MAX_CELLS: usize = 1_048_576;
 
 #[derive(PartialEq)]
-struct Edit<'a> {
-    start: usize,
-    end: usize,
-    lines: &'a [&'a [u8]],
+pub(crate) struct Edit<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub lines: &'a [&'a [u8]],
 }
 
 fn lines(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -27,7 +27,11 @@ fn lines(data: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// Trim identical margins before allocating a bounded suffix-LCS table.
-fn edits<'a>(base: &[&[u8]], side: &'a [&'a [u8]], budget: &mut usize) -> Option<Vec<Edit<'a>>> {
+pub(crate) fn edits<'a>(
+    base: &[&[u8]],
+    side: &'a [&'a [u8]],
+    budget: &mut usize,
+) -> Option<Vec<Edit<'a>>> {
     let prefix = base.iter().zip(side).take_while(|(a, b)| a == b).count();
     let mut a = &base[prefix..];
     let mut b = &side[prefix..];

@@ -26,9 +26,18 @@ fn independent_packed_clone_includes_history_and_switches_tags() {
     fs::remove_dir_all(src.0.join(".git")).unwrap();
     for path in ["copy", "bare"] {
         src.git(&["-C", path, "fsck", "--strict"]);
-        assert_eq!(src.git(&["-C", path, "show-ref"]), refs);
+        assert_eq!(
+            src.git(&["-C", path, "show-ref", "--heads", "--tags"]),
+            refs
+        );
         assert_eq!(src.git(&["-C", path, "rev-parse", "HEAD"]), tip);
     }
+    assert_eq!(src.git(&["-C", "copy", "rev-parse", "@{upstream}"]), tip);
+    assert_eq!(
+        src.git(&["-C", "copy", "rev-parse", "refs/remotes/origin/topic/old"]),
+        first
+    );
+    assert!(src.git(&["-C", "bare", "remote"]).is_empty());
     src.corgit(&["-C", "copy", "checkout", "--detach", "old"]);
     assert_eq!(src.git(&["-C", "copy", "rev-parse", "HEAD"]), first);
     assert_eq!(fs::read(src.0.join("copy/hello.txt")).unwrap(), b"hello\n");

@@ -18,7 +18,8 @@ pub(crate) struct Snapshot {
     pub tip: Option<Oid>,
     pub tree: Option<Oid>,
     pub files: Files,
-    raw: Option<Vec<u8>>,
+    pub raw: Option<Vec<u8>>,
+    pub stamp: Option<[u32; 10]>,
 }
 
 pub(crate) enum Transition<'a> {
@@ -37,6 +38,18 @@ impl<F: Fs> Repository<'_, F> {
         root: &str,
         hash_tree: impl FnMut(&Object) -> Result<Oid>,
     ) -> Result<Snapshot> {
+        let state = self.index_snapshot(root)?;
+        let staged = match state.tree {
+            Some(id) => id != index::tree_id(&state.files, hash_tree)?,
+            None => !state.files.is_empty(),
+        };
+        if staged {
+            return Err(Error::Unsupported("staged changes"));
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn index_snapshot(&self, root: &str) -> Result<Snapshot> {
         if join(root, ".git") != self.dir || self.configured_bare()? {
             return Err(Error::Unsupported("operation outside a working repository"));
         }
@@ -46,26 +59,29 @@ impl<F: Fs> Repository<'_, F> {
             Head::Detached(id) => Some(*id),
             Head::Branch(name) => self.refs()?.get(&format!("refs/heads/{name}")).copied(),
         };
+        // Associate an index timestamp only with the bytes read from that
+        // same file. A simultaneous replacement must invalidate stat hints.
+        let path = join(&self.dir, "index");
+        let stamp = self.fs.index_stat(&path)?;
         let raw = self.optional("index", MAX_INDEX)?;
+        let stamp = if stamp.is_some() && self.fs.index_stat(&path)? == stamp {
+            stamp
+        } else {
+            None
+        };
         let files = match raw.as_deref() {
             Some(data) => index::decode(data)?,
             None if tip.is_none() => Files::new(),
             None => return Err(Error::Invalid("missing index")),
         };
         let tree = tip.map(|id| self.current_tree(id)).transpose()?;
-        let staged = match tree {
-            Some(id) => id != index::tree_id(&files, hash_tree)?,
-            None => !files.is_empty(),
-        };
-        if staged {
-            return Err(Error::Unsupported("staged changes"));
-        }
         Ok(Snapshot {
             head,
             tip,
             tree,
             files,
             raw,
+            stamp,
         })
     }
 
@@ -89,7 +105,28 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     fn files_at_with(&self, commit: Oid, trees: &Trees) -> Result<Files> {
-        let root = self.current_tree(commit)?;
+        self.tree_files(self.current_tree(commit)?, trees)
+    }
+
+    // Most index entries are unchanged. Reuse their tree bytes rather
+    // than inflating every subtree in HEAD again after staging one path.
+    pub(crate) fn head_files(&self, state: &Snapshot) -> Result<Files> {
+        let Some(root) = state.tree else {
+            return Ok(Files::new());
+        };
+        let mut trees = Trees::new();
+        let id = index::tree_id(&state.files, |obj| {
+            let id = obj.id()?;
+            trees.entry(id).or_insert_with(|| obj.data.clone());
+            Ok(id)
+        })?;
+        if id == root {
+            return Ok(state.files.clone());
+        }
+        self.tree_files(root, &trees)
+    }
+
+    pub(crate) fn tree_files(&self, root: Oid, trees: &Trees) -> Result<Files> {
         let mut pending = vec![(String::new(), root)];
         let mut files = Files::new();
         let mut entries = MAX_CHECKOUT_ENTRIES;
@@ -137,18 +174,7 @@ impl<F: Fs> Repository<'_, F> {
         Ok(blob.data)
     }
 
-    /// Create only direct links to regular files or directories in this
-    /// checkout. Check existing components one at a time with lstat so a
-    /// locally substituted symlink cannot redirect a link outside the tree.
-    pub(crate) fn create_link(
-        &self,
-        root: &str,
-        rel: &str,
-        path: &str,
-        data: &[u8],
-        files: &Files,
-    ) -> Result<()> {
-        let target = text(data)?;
+    pub(crate) fn checked_link(rel: &str, target: &str, files: &Files) -> Result<(String, Entry)> {
         let dest = tree::link_destination(rel, target)?;
         let expected = match files.get(&dest) {
             Some((0o100644 | 0o100755, _)) => Entry::File,
@@ -165,6 +191,22 @@ impl<F: Fs> Repository<'_, F> {
             }
             _ => return Err(Error::Invalid("indirect symbolic link target")),
         };
+        Ok((dest, expected))
+    }
+
+    /// Create only direct links to regular files or directories in this
+    /// checkout. Check existing components one at a time with lstat so a
+    /// locally substituted symlink cannot redirect a link outside the tree.
+    pub(crate) fn create_link(
+        &self,
+        root: &str,
+        rel: &str,
+        path: &str,
+        data: &[u8],
+        files: &Files,
+    ) -> Result<()> {
+        let target = text(data)?;
+        let (dest, expected) = Self::checked_link(rel, target, files)?;
         for part in tree::new_parents(&dest, "").chain(core::iter::once(dest.as_str())) {
             let kind = if part == dest {
                 expected
@@ -250,7 +292,16 @@ impl<F: Fs> Repository<'_, F> {
             Transition::Switch(name, _) => Some(format!("ref: refs/heads/{name}\n")),
             Transition::Detach => Some(format!("{id}\n")),
         };
-        let index = index::encode(&files);
+        let refresh = !undo.edits.is_empty() && self.can_cache(state);
+        let index = if refresh {
+            // Hold the lock continuously while the final working files
+            // acquire their timestamps. Complete it before moving HEAD.
+            Vec::new()
+        } else if state.stamp.is_some() {
+            index::encode_cached(&files, &self.retained_stats(state, &files))
+        } else {
+            index::encode(&files)
+        };
         let install = || {
             let mut new_lock = None;
             let result = self.publish_index(&index, head.as_deref(), || {
@@ -263,6 +314,17 @@ impl<F: Fs> Repository<'_, F> {
                             })?;
                     }
                     undo.install(self.fs)?;
+                    if refresh {
+                        let prepared = self.index_with_stats(root, state, &files);
+                        self.publish_if("index.lock", &prepared, |path| {
+                            if self.fs.kind(path)? != Some(Entry::File)
+                                || !self.fs.read(path, 0)?.is_empty()
+                            {
+                                return Err(Error::Invalid("index lock changed"));
+                            }
+                            Ok(())
+                        })?;
+                    }
                     match action {
                         Transition::Advance => {
                             let Head::Branch(name) = &state.head else {
@@ -289,8 +351,27 @@ impl<F: Fs> Repository<'_, F> {
                                     return Err(Error::Invalid("target branch changed"));
                                 }
                             }
-                            self.fs
-                                .rename(&join(&self.dir, "HEAD.lock"), &join(&self.dir, "HEAD"))?;
+                            let from = match &state.head {
+                                Head::Branch(b) => b.clone(),
+                                Head::Detached(old) => format!("{old}"),
+                            };
+                            let to = match action {
+                                Transition::Switch(name, _) => String::from(name),
+                                _ => format!("{id}"),
+                            };
+                            self.record_move(
+                                "HEAD",
+                                state.tip,
+                                id,
+                                None,
+                                &format!("checkout: moving from {from} to {to}"),
+                                || {
+                                    self.fs.rename(
+                                        &join(&self.dir, "HEAD.lock"),
+                                        &join(&self.dir, "HEAD"),
+                                    )
+                                },
+                            )?;
                         }
                     }
                     Ok(id)
@@ -318,6 +399,44 @@ impl<F: Fs> Repository<'_, F> {
         } else {
             install()
         }
+    }
+
+    /// Apply a worktree edit and stage its index under one lock. A failed
+    /// index rename must roll back even after a successful installation.
+    pub(crate) fn edit_index(
+        &self,
+        root: &str,
+        state: &Snapshot,
+        before: &Files,
+        after: &Files,
+        data: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut undo = self.plan(root, before, after)?;
+        let lock = join(&self.dir, "index.lock");
+        self.fs.create(&lock, data.unwrap_or_default(), false)?;
+        let result = (|| {
+            self.recheck(state)?;
+            if !undo.edits.is_empty() {
+                self.fs
+                    .checkout_files(&lock, |create| undo.prepare(self, after, create))?;
+                undo.install(self.fs)?;
+            }
+            if data.is_some() {
+                self.fs.rename(&lock, &join(&self.dir, "index"))?;
+            }
+            Ok(())
+        })();
+        let unlock = result.is_err() || data.is_none();
+        let cleanup = if result.is_err() {
+            undo.rollback(self.fs)
+        } else {
+            undo.cleanup(self.fs)
+        };
+        if unlock {
+            self.fs.remove_file(&lock)?;
+        }
+        cleanup?;
+        result
     }
 
     fn plan<'a>(&self, root: &'a str, old: &'a Files, new: &'a Files) -> Result<Undo<'a>> {

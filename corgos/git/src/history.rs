@@ -3,13 +3,14 @@
 use super::{
     commit,
     index::{self, Files, MAX_NODES},
-    merge_lines, transfer,
+    merge_lines,
+    revision::WalkBudget,
     worktree::{Snapshot, Transition},
     Error, Fs, Head, Kind, Object, Oid, Repository, Result,
 };
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    format, vec,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
     vec::Vec,
 };
 
@@ -35,54 +36,76 @@ struct History {
 }
 
 impl History {
-    /// Mark ancestors reached from either tip. A common ancestor that is
-    /// a parent of any other common ancestor cannot be a best merge base.
+    /// Walk both tips breadth-first. A direct fast-forward does not need to
+    /// visit the older tip's entire history. Propagate a common mark through
+    /// already read ancestors to cancel stale work on the other frontier.
     fn read<F: Fs>(repo: &Repository<'_, F>, left: Oid, right: Oid) -> Result<Self> {
         let mut nodes = BTreeMap::<Oid, Node>::new();
-        let mut bytes = 128 * 1024 * 1024usize;
-        let mut edges = 500_000usize;
-        let mut pending = vec![(left, 1), (right, 2)];
-        while let Some((id, side)) = pending.pop() {
-            if nodes.len() >= MAX_NODES && !nodes.contains_key(&id) {
-                return Err(Error::TooLarge);
-            }
-            let node = nodes.entry(id).or_default();
-            if node.reached & side != 0 {
-                continue;
-            }
-            if node.reached == 0 {
-                let obj = repo.object(id)?;
-                if obj.kind != Kind::Commit {
-                    return Err(Error::Invalid("commit parent"));
+        let mut budget = WalkBudget::new();
+        let mut pending = VecDeque::from([(right, 2), (left, 1)]);
+        let mut deferred = Vec::new();
+        let mut complete = false;
+        loop {
+            while let Some((id, side)) = pending.pop_front() {
+                if (id == left && side & 2 != 0) || (id == right && side & 1 != 0) {
+                    return Ok(Self { base: id, nodes });
                 }
-                bytes = bytes.checked_sub(obj.data.len()).ok_or(Error::TooLarge)?;
-                transfer::links(&obj, |target, kind| {
-                    if kind == Kind::Commit {
-                        edges = edges.checked_sub(1).ok_or(Error::TooLarge)?;
-                        node.parents.push(target);
+                if nodes.len() >= MAX_NODES && !nodes.contains_key(&id) {
+                    return Err(Error::TooLarge);
+                }
+                let node = nodes.entry(id).or_default();
+                if node.reached & side == side {
+                    continue;
+                }
+                if node.reached == 0 {
+                    if side == 3 && !complete {
+                        deferred.push(id);
+                    } else {
+                        let object = budget.read(repo, id)?;
+                        node.parents = budget.parents(&object)?;
                     }
-                    Ok(())
-                })?;
+                }
+                node.reached |= side;
+                for &parent in &node.parents {
+                    if node.reached == 3 {
+                        pending.push_front((parent, 3));
+                    } else {
+                        pending.push_back((parent, side));
+                    }
+                }
             }
-            node.reached |= side;
-            pending.extend(node.parents.iter().map(|&p| (p, side)));
-        }
-        let mut candidates: BTreeSet<_> = nodes
-            .iter()
-            .filter_map(|(&id, node)| (node.reached == 3).then_some(id))
-            .collect();
-        for node in nodes.values().filter(|n| n.reached == 3) {
-            for parent in &node.parents {
-                candidates.remove(parent);
+            let mut candidates: BTreeSet<_> = nodes
+                .iter()
+                .filter_map(|(&id, node)| (node.reached == 3).then_some(id))
+                .collect();
+            for node in nodes.values().filter(|n| n.reached == 3) {
+                for parent in &node.parents {
+                    candidates.remove(parent);
+                }
+            }
+            let base = candidates
+                .pop_first()
+                .ok_or(Error::Unsupported("unrelated histories"))?;
+            if candidates.is_empty() {
+                return Ok(Self { base, nodes });
+            }
+            // Unread ancestry could still connect apparently separate
+            // candidates. Expand that boundary to distinguish a redundant
+            // ancestor from a genuinely ambiguous criss-cross merge.
+            if deferred.is_empty() {
+                return Err(Error::Unsupported("multiple merge bases"));
+            }
+            complete = true;
+            for id in deferred.drain(..) {
+                let object = budget.read(repo, id)?;
+                let parents = budget.parents(&object)?;
+                pending.extend(parents.iter().map(|&p| (p, 3)));
+                nodes
+                    .get_mut(&id)
+                    .ok_or(Error::Invalid("commit graph"))?
+                    .parents = parents;
             }
         }
-        let base = candidates
-            .pop_first()
-            .ok_or(Error::Unsupported("unrelated histories"))?;
-        if !candidates.is_empty() {
-            return Err(Error::Unsupported("multiple merge bases"));
-        }
-        Ok(Self { base, nodes })
     }
 
     fn replay_order(&self, mut tip: Oid) -> Result<Vec<Oid>> {
@@ -208,6 +231,10 @@ impl Budget {
 }
 
 impl<F: Fs> Repository<'_, F> {
+    pub(crate) fn merge_base(&self, left: Oid, right: Oid) -> Result<Oid> {
+        Ok(History::read(self, left, right)?.base)
+    }
+
     pub(crate) fn integrate(&self, root: &str, rev: &str, operation: Operation<'_>) -> Result<Oid> {
         let state = self.snapshot(root)?;
         if !matches!(state.head, Head::Branch(_)) {

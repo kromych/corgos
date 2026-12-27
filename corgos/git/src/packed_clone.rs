@@ -178,6 +178,9 @@ impl<F: Fs> Repository<'_, F> {
             return Err(Error::Invalid("source changed during packed clone"));
         }
         dst.publish("packed-refs", packed.as_bytes())?;
+        if !bare {
+            dst.remember_source(self, &head)?;
+        }
         dst.publish("HEAD", head_line.as_bytes())
     }
 }

@@ -86,9 +86,14 @@ def check_objects(repo, expected):
 
 def check_checkout(repo, expected_refs, commit, branch):
     head = b"ref: " + branch if branch else commit
+    tracking = b"".join(
+        line.replace(b" refs/heads/", b" refs/remotes/origin/", 1)
+        for line in expected_refs.splitlines(keepends=True) if b" refs/heads/" in line
+    )
     if ((repo / ".git/HEAD").read_bytes().strip() != head
             or git(repo, "rev-parse", "--verify", "HEAD").strip() != commit
-            or refs(repo) != expected_refs):
+            or refs(repo, "refs/heads", "refs/tags") != expected_refs
+            or refs(repo, "refs/remotes") != tracking):
         raise RuntimeError(f"{repo} HEAD or refs differ")
     git(repo, "diff-index", "--quiet", "--cached", "--no-ext-diff", "--no-textconv", "HEAD", "--")
     others = git(repo, "ls-files", "--others", "-z")

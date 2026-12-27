@@ -139,7 +139,7 @@ fn packet(out: &mut Vec<u8>, line: &str) -> Result<()> {
     Ok(())
 }
 
-fn network_url(url: &str) -> bool {
+pub(crate) fn network_url(url: &str) -> bool {
     url.contains("://")
         || url
             .split_once(':')
@@ -152,6 +152,18 @@ pub fn run(
     args: &[&str],
     peer: &mut impl Transport,
     output: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Option<Result<()>> {
+    run_tracking(fs, args, peer, output, None)
+}
+
+/// Resolve a configured remote before dispatch, but retain its name to
+/// update the corresponding tracking branch on successful transfers.
+pub(crate) fn run_tracking(
+    fs: &impl Fs,
+    args: &[&str],
+    peer: &mut impl Transport,
+    output: &mut dyn FnMut(&[u8]) -> Result<()>,
+    remote: Option<&str>,
 ) -> Option<Result<()>> {
     let (root, args) = match args {
         ["-C", path, rest @ ..] => (*path, rest),
@@ -177,7 +189,10 @@ pub fn run(
         match args {
             ["push", rest @ ..] => {
                 let (policy, _, name) = PushPolicy::parse(rest)?;
-                let (key, id) = push::send(&open()?, name, policy, url, peer)?;
+                let repo = open()?;
+                let (key, id) = repo.push_tracking(name, remote, |key, id| {
+                    push::send(&repo, key, id, policy, url, peer)
+                })?;
                 output(format!("{id} -> {key}\n").as_bytes())
             }
             _ => {
@@ -203,6 +218,7 @@ pub fn run(
                             ad,
                             url,
                             peer,
+                            remote,
                         )?;
                         if args[0] == "pull" {
                             let current = repo.fast_forward(root, &format!("{id}"))?;

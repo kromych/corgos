@@ -7,9 +7,15 @@
 extern crate alloc;
 
 pub mod advertise;
+mod batch;
 mod cli;
 mod commit;
+mod config;
+mod diff;
+mod dispatch;
 mod history;
+mod history_view;
+mod ignore;
 mod index;
 mod management;
 mod merge_lines;
@@ -18,8 +24,11 @@ mod object;
 mod pack;
 mod packed_clone;
 mod push;
+mod reflog;
 mod refs;
 mod repository;
+mod revision;
+mod staging;
 mod transfer;
 mod tree;
 mod worktree;
@@ -27,7 +36,8 @@ mod worktree;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
-pub use cli::{run, USAGE};
+pub use cli::USAGE;
+pub use dispatch::{execute, run};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
 pub use push::PushPolicy;
 pub use refs::Head;
@@ -47,12 +57,16 @@ pub enum Error {
     Quota,
     NoSpace,
     IndexPending(Oid),
+    IoAfterPush,
     Conflict(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IoAfterPush => {
+                f.write_str("push succeeded, but updating upstream configuration failed")
+            }
             Self::NotFound => f.write_str("file, object or reference not found"),
             Self::Exists => f.write_str("destination or lock already exists"),
             Self::Io => f.write_str("I/O error"),
@@ -85,6 +99,10 @@ pub enum Entry {
 /// Exclusive file creation inside a freshly allocated worktree.
 pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 
+/// Like CheckoutWriter, with an optional stat measured on the exclusive
+/// creation handle immediately after the write.
+pub type IndexedWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<Option<[u32; 10]>> + 'a;
+
 /// A regular file held open across lookups. A short read must fail.
 pub trait PackReader {
     fn len(&self) -> u64;
@@ -99,6 +117,10 @@ pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
+    /// Absolute local source path to remember in a clone made through the CLI.
+    fn absolute(&self, _path: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Like lstat. Symlinks and devices must return `Some(Entry::Other)`.
     fn kind(&self, path: &str) -> Result<Option<Entry>>;
     /// Refuse a file exceeding `limit` instead of returning a prefix.
@@ -152,6 +174,20 @@ pub trait Fs {
     {
         populate(&mut |path, data, exec| self.create(path, data, exec))
     }
+    /// Backends without precise creation stamps still use the ordinary
+    /// checkout barrier. In that case readers must hash the working files.
+    fn checkout_with_stats<T>(
+        &self,
+        anchor: &str,
+        populate: impl FnOnce(&mut IndexedWriter<'_>) -> Result<T>,
+    ) -> Result<T>
+    where
+        Self: Sized,
+    {
+        self.checkout_files(anchor, |create| {
+            populate(&mut |path, data, exec| create(path, data, exec).map(|()| None))
+        })
+    }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
@@ -160,7 +196,13 @@ pub trait Fs {
     fn remove_dir(&self, _path: &str) -> Result<()> {
         Err(Error::Unsupported("removing directories"))
     }
-    /// Required only for commit. Use the owner's executable bit.
+    /// Optional Git v2 stat words from lstat for regular files. Return
+    /// None without reliable subsecond ctime and mtime. Only advisory
+    /// reads use the cache. Destructive edits always compare file bytes.
+    fn index_stat(&self, _path: &str) -> Result<Option<[u32; 10]>> {
+        Ok(None)
+    }
+    /// Use the owner's executable bit.
     fn executable(&self, _path: &str) -> Result<bool> {
         Err(Error::Unsupported("file mode"))
     }

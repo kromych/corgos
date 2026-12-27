@@ -7,6 +7,13 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "interop/history_view.rs"]
+mod history_view;
+#[path = "interop/staging.rs"]
+mod staging;
+#[path = "interop/recovery.rs"]
+mod recovery;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -320,10 +327,29 @@ fn clone_checks_out_packed_history_and_supplies_git_index_v2() {
     repo.reject(&["clone", ".", "copy"]);
     repo.corgit(&["clone", "--bare", ".", "bare"]);
     for to in ["bare", "copy"] {
-        assert_eq!(repo.git(&["-C", to, "show-ref"]), repo.git(&["show-ref"]));
+        assert_eq!(
+            repo.git(&["-C", to, "show-ref", "--heads", "--tags"]),
+            repo.git(&["show-ref"])
+        );
         repo.git(&["-C", to, "fsck", "--strict"]);
         repo.same(&["-C", to, "rev-parse", "HEAD"]);
     }
+    for branch in ["trunk", "topic/one"] {
+        assert_eq!(
+            repo.git(&[
+                "-C",
+                "copy",
+                "rev-parse",
+                &format!("refs/remotes/origin/{branch}")
+            ]),
+            repo.git(&["rev-parse", &format!("refs/heads/{branch}")])
+        );
+    }
+    assert_eq!(
+        repo.git(&["-C", "copy", "rev-parse", "@{upstream}"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+    assert!(repo.git(&["-C", "bare", "remote"]).is_empty());
     assert!(!repo.0.join("copy/.git/hooks/post-checkout").exists());
     assert_eq!(
         repo.git(&["-C", "copy", "ls-files", "--stage"]),
@@ -543,6 +569,39 @@ mod faults {
         }
         fn remove_file(&self, path: &str) -> Result<()> {
             Host.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn failed_staging_index_publication_rolls_back_renames_and_deletes() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let root = repo.0.to_str().unwrap();
+        let index = repo.0.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let inject = Inject {
+            target: index.to_str().unwrap().into(),
+            replace: None,
+        };
+        for args in [
+            &["-C", root, "mv", "hello.txt", "moved"][..],
+            &["-C", root, "rm", "hello.txt"],
+        ] {
+            assert_eq!(
+                corgos_git::run(&inject, args, &mut |_| Ok(())),
+                Err(Error::Unsupported("atomic rename"))
+            );
+            assert_eq!(fs::read(&index).unwrap(), before);
+            assert_eq!(fs::read(repo.0.join("hello.txt")).unwrap(), b"hello\n");
+            for name in [
+                ".git/index.lock",
+                "moved",
+                ".corgit-old-hello.txt",
+                ".corgit-new-moved",
+            ] {
+                assert!(!repo.0.join(name).exists(), "{name}");
+            }
         }
     }
 
@@ -944,7 +1003,7 @@ fn named_commits_make_a_pushable_history_without_sweeping_the_worktree() {
 }
 
 #[test]
-fn commit_refuses_staged_entries_unsupported_states_or_bad_arguments() {
+fn commit_refuses_unsupported_states_or_bad_arguments() {
     let repo = Scratch::new();
     repo.git(&["init", "-b", "main"]);
     repo.commit();
@@ -954,9 +1013,7 @@ fn commit_refuses_staged_entries_unsupported_states_or_bad_arguments() {
     fs::write(repo.0.join("other"), "other").unwrap();
     let commit = ["commit", "--author", AUTHOR, "-m", "change", "hello.txt"];
     repo.git(&["add", "other"]);
-    let staged = fs::read(&index).unwrap();
-    repo.reject(&commit);
-    assert_eq!(staged, fs::read(&index).unwrap());
+    repo.reject(&["switch", "-c", "with-staged-changes"]);
     repo.git(&["restore", "--staged", "other"]);
     repo.git(&["update-index", "--assume-unchanged", "hello.txt"]);
     repo.reject(&commit);
