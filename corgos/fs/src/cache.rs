@@ -175,6 +175,18 @@ impl<D: BlockDevice> CacheInner<D> {
         Ok(count)
     }
 
+    // Eviction writes whole runs without removing their old queue entries.
+    // Rebuild once per cache's worth of stale entries to bound long streams
+    // of writes between explicit flushes, including re-dirtied neighbours.
+    fn record_dirty(&mut self, blk_num: u32) {
+        if self.dirty_blks.len() < self.capacity.saturating_mul(2) {
+            self.dirty_blks.push(blk_num);
+        } else {
+            self.dirty_blks.clear();
+            self.dirty_blks.extend(self.slots.iter().filter(|s| s.valid && s.dirty).map(|s| s.blk_num));
+        }
+    }
+
     fn evict_or_alloc(&mut self) -> Result<usize, i32> {
         if self.slots.len() < self.capacity {
             let idx = self.slots.len();
@@ -497,65 +509,34 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
     }
 
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
-        let mut g = self.inner.lock();
-        g.require_writable()?;
-        if let Some(idx) = g.index.get(blk_num) {
-            let was_dirty = g.slots[idx].dirty;
-            let slot = &mut g.slots[idx];
-            slot.data.copy_from_slice(src);
-            slot.dirty = true;
-            slot.referenced = true;
-            if !was_dirty {
-                g.dirty_count += 1;
-                g.dirty_blks.push(blk_num);
-            }
-            return Ok(());
-        }
-        let idx = g.evict_or_alloc()?;
-        let slot = &mut g.slots[idx];
-        slot.blk_num = blk_num;
-        slot.valid = true;
-        slot.dirty = true;
-        slot.referenced = true;
-        slot.data.copy_from_slice(src);
-        g.dirty_count += 1;
-        g.dirty_blks.push(blk_num);
-        g.index.insert(blk_num, idx);
-        Ok(())
+        self.write_blocks(blk_num, core::slice::from_ref(src))
     }
 
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
         if blocks.is_empty() {
             return Ok(());
         }
-        if blocks.len() == 1 {
-            return self.write_block(start_blk, &blocks[0]);
-        }
         let mut g = self.inner.lock();
         g.require_writable()?;
         for (i, src) in blocks.iter().enumerate() {
             let blk_num = start_blk.wrapping_add(i as u32);
-            if let Some(idx) = g.index.get(blk_num) {
-                let was_dirty = g.slots[idx].dirty;
-                let slot = &mut g.slots[idx];
-                slot.data.copy_from_slice(src);
-                slot.dirty = true;
-                slot.referenced = true;
-                if !was_dirty {
-                    g.dirty_count += 1;
-                    g.dirty_blks.push(blk_num);
+            let idx = match g.index.get(blk_num) {
+                Some(idx) => idx,
+                None => {
+                    let idx = g.evict_or_alloc()?;
+                    g.index.insert(blk_num, idx);
+                    g.slots[idx].blk_num = blk_num;
+                    g.slots[idx].valid = true;
+                    idx
                 }
-            } else {
-                let idx = g.evict_or_alloc()?;
-                let slot = &mut g.slots[idx];
-                slot.blk_num = blk_num;
-                slot.valid = true;
+            };
+            let slot = &mut g.slots[idx];
+            slot.data.copy_from_slice(src);
+            slot.referenced = true;
+            if !slot.dirty {
                 slot.dirty = true;
-                slot.referenced = true;
-                slot.data.copy_from_slice(src);
                 g.dirty_count += 1;
-                g.dirty_blks.push(blk_num);
-                g.index.insert(blk_num, idx);
+                g.record_dirty(blk_num);
             }
         }
         Ok(())
@@ -582,6 +563,27 @@ mod tests {
         assert_eq!(buf, [7; BLOCK_SIZE]);
         cache.inner.lock().dev.read_block(0, &mut buf).unwrap();
         assert_eq!(buf, [0; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn eviction_bounds_dirty_queue_without_losing_rewrites() {
+        let dev = crate::mkfs::tests::SparseBlockDev::new(1024);
+        let mut cache = CachedBlockDev::new(dev, 16);
+        for n in 0..512 {
+            cache.write_block(n, &[n as u8; BLOCK_SIZE]).unwrap();
+            if n > 0 {
+                cache.write_block(n - 1, &[99; BLOCK_SIZE]).unwrap();
+            }
+            assert!(cache.inner.lock().dirty_blks.len() <= 32);
+        }
+        while cache.flush_dirty_up_to(3).unwrap() > 0 {}
+        let g = cache.inner.lock();
+        assert_eq!(g.dirty_count, 0);
+        let mut buf = [0; BLOCK_SIZE];
+        for n in 0..512 {
+            g.dev.read_block(n, &mut buf).unwrap();
+            assert_eq!(buf, [if n == 511 { 255 } else { 99 }; BLOCK_SIZE]);
+        }
     }
 
     #[test]
