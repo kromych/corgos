@@ -9,6 +9,7 @@ members = [
   "corgos/fs",
   "corgos/gdb",
   "corgos/gfx",
+  "corgos/git",
   "corgos/kernel/start",
   "corgos/net",
   "corgos/nvme",
@@ -24,6 +25,7 @@ members = [
   "support/page_bitmap",
   "support/poll_uart",
   "support/semihosting",
+  "support/sha1",
   "support/uefi_guids",
 ]
 
@@ -47,6 +49,7 @@ corgos_gdb = { path = "corgos/gdb" }
 corgos_gfx = { path = "corgos/gfx" }
 corgos_nvme = { path = "corgos/nvme" }
 corgos_pkg = { path = "corgos/pkg" }
+corgos_sha1 = { path = "support/sha1" }
 corgos_usb = { path = "corgos/usb" }
 corgos_wifi = { path = "corgos/wifi" }
 boot_logger = { path = "corgos/boot/logger" }

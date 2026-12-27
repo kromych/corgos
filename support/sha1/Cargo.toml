@@ -1,0 +1,5 @@
+[package]
+name = "corgos_sha1"
+version.workspace = true
+license.workspace = true
+edition = "2021"

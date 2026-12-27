@@ -49,9 +49,11 @@ HOST_CRATES = [
     ("corgos/elf_posix", "corgos_elf_posix"),
     ("corgos/gdb", "corgos_gdb"),
     ("corgos/gfx", "corgos_gfx"),
+    ("corgos/git", "corgos_git"),
     ("formal", "corgos_formal"),
     ("support/page_bitmap", "page_bitmap"),
     ("support/ini_file", "ini_file"),
+    ("support/sha1", "corgos_sha1"),
     ("support/uefi_guids", "uefi_guids"),
 ]
 
