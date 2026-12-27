@@ -148,15 +148,31 @@ impl<F: Fs> Repository<'_, F> {
     /// Create a branch or unannotated tag without replacing an existing ref.
     pub fn create_ref(&self, tag: bool, name: &str, id: Oid) -> Result<()> {
         valid(name)?;
-        let prefix = if tag { TAGS } else { HEADS };
-        let rel = format!("{prefix}{name}");
-        let id = if tag {
+        if tag {
             self.object(id)?;
-            id
-        } else {
-            self.commit_id(id)?
-        };
-        self.compare_and_set(&rel, None, id)
+            return self.compare_and_set(&format!("{TAGS}{name}"), None, id);
+        }
+        let id = self.commit_id(id)?;
+        self.locked("HEAD", || self.create_other_branch(name, id))
+    }
+
+    /// Caller holds HEAD.lock and has validated the branch and commit. HEAD
+    /// can already name an unborn branch. Creating its ref alone would
+    /// strand the worktree without an index. Also reserve its namespace so
+    /// a nested ref cannot block the first commit by creating a directory.
+    pub(crate) fn create_other_branch(&self, name: &str, id: Oid) -> Result<()> {
+        if let Head::Branch(active) = self.head()? {
+            let overlaps = active
+                .split('/')
+                .zip(name.split('/'))
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if overlaps && !self.configured_bare()? {
+                return Err(Error::Invalid(
+                    "current branch name (use checkout -b NAME REV or pull for an initial checkout)",
+                ));
+            }
+        }
+        self.compare_and_set(&format!("{HEADS}{name}"), None, id)
     }
 
     /// Cooperate with Git writers by checking loose *and* packed values

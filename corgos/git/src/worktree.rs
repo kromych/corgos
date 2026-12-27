@@ -130,7 +130,16 @@ impl<F: Fs> Repository<'_, F> {
                     return Err(Error::Exists);
                 }
                 let id = self.resolve(rev.unwrap_or("HEAD"))?;
-                (self.commit_id(id)?, Transition::Switch(name, true))
+                let action = if state.tip.is_none()
+                    && matches!(&state.head, Head::Branch(active) if active == name)
+                {
+                    // The first checkout of the unborn branch needs only a
+                    // ref update. Do not re-publish its existing HEAD.
+                    Transition::Advance
+                } else {
+                    Transition::Switch(name, true)
+                };
+                (self.commit_id(id)?, action)
             } else if let Some(id) = target {
                 (id, Transition::Switch(name, false))
             } else {
@@ -179,7 +188,7 @@ impl<F: Fs> Repository<'_, F> {
                         _ => {
                             if let Transition::Switch(name, create) = action {
                                 if create {
-                                    self.create_ref(false, name, id)?;
+                                    self.create_other_branch(name, id)?;
                                 } else if self.refs()?.get(&format!("refs/heads/{name}"))
                                     != Some(&id)
                                 {

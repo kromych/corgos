@@ -2,7 +2,7 @@ use super::{packet, Transport, UPLOAD};
 use crate::{
     advertise::{self, Advertisement},
     index::MAX_NODES,
-    pack, refs, transfer, Entry, Error, Fs, Kind, Oid, Repository, Result,
+    pack, refs, transfer, Error, Fs, Kind, Oid, Repository, Result,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -165,17 +165,6 @@ pub(super) fn fetch(
     }
     let old = repo.optional("FETCH_HEAD", 2 * 1024 * 1024)?;
     receive(repo, &BTreeMap::from([(key, id)]), ad.caps, url, peer)?;
-    repo.publish_if(
-        "FETCH_HEAD",
-        format!("{id}\t\t{key}\n").as_bytes(),
-        |path| {
-            if !matches!(repo.fs.kind(path)?, None | Some(Entry::File))
-                || repo.optional("FETCH_HEAD", 2 * 1024 * 1024)? != old
-            {
-                return Err(Error::Invalid("concurrent FETCH_HEAD change"));
-            }
-            Ok(())
-        },
-    )?;
+    repo.publish_fetch_head(old.as_deref(), id, key)?;
     Ok(id)
 }
