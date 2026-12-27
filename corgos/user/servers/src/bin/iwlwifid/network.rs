@@ -147,6 +147,8 @@ impl Network {
                 triggered_badge: 0,
             },
         ];
+        // 256 us once authorized. Leave probe and firmware startup timings alone.
+        dev.coalescing(fw::CSR_HOST_INT_TIMEOUT_LOW);
         let mut eth = [0; NIC_SLOT_STRIDE];
         let mut last_tx = 0;
         let mut last_ba = (0, 0);
@@ -162,6 +164,7 @@ impl Network {
                 fw::CSR_FH_INT_STATUS,
                 fw::CSR_FH_INT_RX_MASK | fw::CSR_FH_INT_TX_MASK,
             );
+            batch.pace_rx(|v| dev.periodic_rx(v));
             sys::irq_ack(SLOT_HW_IRQ).map_err(|_| "station IRQ acknowledge failed")?;
             dev.write(fw::CSR_INT_MASK, fw::CSR_INI_SET_MASK);
             let n = batch.drain(session)?;
@@ -218,7 +221,7 @@ impl Network {
             {
                 continue;
             }
-            let wait = station.ba.wait_ns(dev.now());
+            let wait = batch.wait_ns(session, station.ba.wait_ns(dev.now()))?;
             if wait == 0 {
                 continue;
             }

@@ -314,6 +314,26 @@ impl Device {
         Ok(rev)
     }
 
+    fn coalescing(&self, timeout: u8) {
+        // SAFETY: byte-wide CSR within BAR0. The adjacent byte controls RX periodic IRQs.
+        unsafe {
+            write_volatile(
+                (self.bar.va + fw::CSR_INT_COALESCING as u64) as *mut u8,
+                timeout,
+            );
+        }
+    }
+
+    fn periodic_rx(&self, value: u8) {
+        // SAFETY: byte-wide CSR within BAR0. Leave interrupt coalescing unchanged.
+        unsafe {
+            write_volatile(
+                (self.bar.va + fw::CSR_INT_PERIODIC_REG as u64) as *mut u8,
+                value,
+            );
+        }
+    }
+
     fn prepare(&mut self, rev: u32, phy: u32) -> Result8265<()> {
         self.write(fw::CSR_INT_MASK, 0);
         self.write(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_SW_RESET);
@@ -394,13 +414,7 @@ impl Device {
                 | (fw::FH_RX_RB_TIMEOUT << 4)
                 | (RX_COUNT.ilog2() << 20),
         );
-        // SAFETY: the byte-wide coalescing register is within BAR0.
-        unsafe {
-            write_volatile(
-                (self.bar.va + fw::CSR_INT_COALESCING as u64) as *mut u8,
-                fw::CSR_HOST_INT_TIMEOUT_DEF,
-            )
-        };
+        self.coalescing(fw::CSR_HOST_INT_TIMEOUT_DEF);
         self.write(fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, RX_PUBLISHED as u32);
         // Bootstrap polls causes directly before starting the MSI event loop.
         self.write(fw::CSR_INT_MASK, fw::CSR_INT_BIT_FH_TX);

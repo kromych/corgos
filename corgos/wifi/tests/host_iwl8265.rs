@@ -238,6 +238,60 @@ fn station_checks_status_once_per_batch_and_again_after_preemption() {
 }
 
 #[test]
+fn station_rx_periodic_only_rearms_on_fresh_rx() {
+    let bus = MockBus::default();
+    let periodic = fw::CSR_INT_BIT_RX_PERIODIC;
+    let fh = fw::CSR_INT_BIT_FH_RX;
+    for (irq, expected) in [
+        (0, &[][..]),
+        (fw::CSR_INT_BIT_FH_TX, &[]),
+        (periodic, &[0]),
+        (fh, &[0, 255]),
+        (fw::CSR_INT_BIT_SW_RX, &[0, 255]),
+        (fh | periodic, &[0, 255]),
+    ] {
+        bus.interrupts.set(irq);
+        let mut writes = Vec::new();
+        live::Batch::begin(&bus)
+            .unwrap()
+            .pace_rx(|v| writes.push(v));
+        assert_eq!(writes, expected);
+    }
+}
+
+#[test]
+fn station_rechecks_late_rx_and_bounds_wait_for_both_tx_queues() {
+    for q in [live::DATA, live::MGMT] {
+        let bus = MockBus {
+            replies: vec![completion(q, 0)],
+            ..Default::default()
+        };
+        let mut session = Session::default();
+        session
+            .start_live(&bus, "fixture", &calibrated_radio())
+            .unwrap();
+        let batch = live::Batch::begin(&bus).unwrap();
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(50 * MS));
+        bus.completed.set(Some(0));
+        let mut frame = [0; 64];
+        if q == live::DATA {
+            frame[..2].copy_from_slice(&[8, 0x41]);
+        }
+        session.active().unwrap().transmit(&bus, q, &frame).unwrap();
+        assert_eq!(batch.drain(&mut session), Ok(0));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(2 * MS));
+        assert_eq!(batch.wait_ns(&mut session, MS / 2), Ok(MS / 2));
+        assert_eq!(batch.wait_ns(&mut session, 0), Ok(0));
+        bus.completed.set(Some(1));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(0));
+        assert_eq!(batch.drain(&mut session), Ok(1));
+        assert_eq!(batch.wait_ns(&mut session, 50 * MS), Ok(50 * MS));
+        bus.completed.set(Some(256));
+        assert!(batch.wait_ns(&mut session, 50 * MS).is_err());
+    }
+}
+
+#[test]
 fn station_tx_credit_wrap_duplicate_and_timeout() {
     let bus = MockBus {
         replies: (0..=255)

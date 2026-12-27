@@ -228,6 +228,32 @@ impl<'a, B: Ring> Batch<'a, B> {
         })
     }
 
+    // The gen1 RX interrupt can precede the DMA update to closed_rb_num.
+    // Schedule one follow-up, as on the 7265. Never rearm from a bare
+    // periodic interrupt or cancel a pending timer on a TX-only wakeup.
+    pub(crate) fn pace_rx(&self, mut set: impl FnMut(u8)) {
+        let rx = self.irq & (fw::CSR_INT_BIT_FH_RX | fw::CSR_INT_BIT_SW_RX) != 0;
+        if rx || self.irq & fw::CSR_INT_BIT_RX_PERIODIC != 0 {
+            set(0);
+            if rx {
+                set(0xff);
+            }
+        }
+    }
+
+    // Recheck the DMA producer after processing the batch. TX replies use
+    // this same RX ring. Avoid a full idle sleep with outstanding credits
+    // even if the device misses a wake, without polling an idle adapter.
+    pub(crate) fn wait_ns(&self, session: &mut Session, limit: u64) -> Result8265<u64> {
+        if session.ready(self.bus)? != 0 {
+            return Ok(0);
+        }
+        if session.active()?.tx.iter().any(|q| q.pending() != 0) {
+            return Ok(limit.min(2 * MS));
+        }
+        Ok(limit)
+    }
+
     pub(crate) fn drain(&self, session: &mut Session) -> Result8265<usize> {
         session.drain(self.bus)
     }
