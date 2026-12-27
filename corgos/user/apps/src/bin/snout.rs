@@ -146,7 +146,7 @@ fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
         _ => return Err("choose .jpg for MJPEG or .png for YUY2"),
     };
     check_destination(path)?;
-    let mut frame = vec![0u8; BLK_PROC_MAX_BYTES];
+    let mut frame = vec![0u8; BLK_PROC_MAX_BYTES + Picture::CAMERA_JPEG_EXTRA];
     if !write_frame(b"snout: requesting one frame...\n") {
         return Err("cannot show capture indicator");
     }
@@ -156,9 +156,10 @@ fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
         } else {
             posix::camera_capture
         };
-        let (len, width, height) = request(bus, slot, &mut frame).map_err(capture_error)?;
-        let data = frame.get(..len).ok_or("invalid frame length")?;
+        let raw = &mut frame[..BLK_PROC_MAX_BYTES];
+        let (len, width, height) = request(bus, slot, raw).map_err(capture_error)?;
         let written = if yuy2 {
+            let data = raw.get(..len).ok_or("invalid frame length")?;
             let mut picture = Picture::decode_camera_yuy2(data, width, height)?;
             let mut png = corgos_gfx::png::encode_argb_png(&picture.pixels, width, height);
             picture.pixels.fill(0);
@@ -172,9 +173,10 @@ fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
             result?;
             png.len()
         } else {
-            Picture::validate_camera_jpeg(data, width, height).map_err(|_| "invalid JPEG frame")?;
-            save(path, data)?;
-            len
+            let jpeg = Picture::prepare_camera_jpeg(&mut frame, len, width, height)
+                .map_err(|_| "invalid JPEG frame")?;
+            save(path, jpeg)?;
+            jpeg.len()
         };
         pprintln!("snout: saved {path} ({width}x{height}, {written} bytes)");
         Ok(())

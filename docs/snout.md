@@ -26,7 +26,7 @@ Capture requires direct access to the active console for standard input, output 
 
 ### Camera support
 
-JPEG capture supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A listed mode may still exceed the available bandwidth or frame buffer.
+JPEG capture supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A listed mode may still exceed the available bandwidth or frame buffer. For a baseline MJPEG frame that omits the standard Huffman tables, Snout adds them before decoding and saving a standalone JPEG. It leaves tables supplied by the camera intact.
 
 `xhcid` negotiates a mode on demand and owns the transfer buffers. It rejects incomplete frames and stops the stream after a still or a timeout. The driver restores the idle alternate setting before releasing the video endpoint. If it cannot confirm that DMA stopped, it keeps the affected buffers reserved until reset.
 

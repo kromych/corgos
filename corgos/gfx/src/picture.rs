@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
+mod mjpeg;
+
 pub const FILE_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const DIM_LIMIT: usize = 8192;
 pub(crate) const INVALID: &str = "invalid or unsupported image";
@@ -42,13 +44,23 @@ impl Picture {
         Self::decode_jpeg(data, None)
     }
 
-    /// Validate one camera frame. Enforce the negotiated dimensions before
-    /// allocating surfaces, then check the entropy stream with the viewer.
-    pub fn validate_camera_jpeg(data: &[u8], width: u32, height: u32) -> Result<()> {
-        if data.len() > corgos_abi::posix::BLK_PROC_MAX_BYTES || !data.ends_with(&[0xff, 0xd9]) {
+    /// Reserve this much extra space after the raw camera transfer window.
+    pub const CAMERA_JPEG_EXTRA: usize = mjpeg::DHT.len();
+
+    /// Produce one standalone JPEG in the caller's frame buffer. Decode the
+    /// actual bytes to be saved, enforcing dimensions before surface allocation.
+    pub fn prepare_camera_jpeg(
+        frame: &mut [u8],
+        len: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<&[u8]> {
+        if len > corgos_abi::posix::BLK_PROC_MAX_BYTES {
             return Err(INVALID);
         }
-        Self::decode_jpeg(data, Some((width as usize, height as usize))).map(drop)
+        let jpeg = mjpeg::standalone(frame, len)?;
+        Self::decode_jpeg(jpeg, Some((width as usize, height as usize)))?;
+        Ok(jpeg)
     }
 
     /// Convert one packed YUY2 frame. Each pair of pixels shares Cb and Cr.
@@ -191,10 +203,15 @@ mod tests {
         }
         jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
         let img = Picture::decode(&jpeg).unwrap();
-        assert!(Picture::validate_camera_jpeg(&jpeg, 1, 1).is_ok());
-        assert!(Picture::validate_camera_jpeg(&jpeg, 1, 2).is_err());
-        assert!(Picture::validate_camera_jpeg(&jpeg[..jpeg.len() - 1], 1, 1).is_err());
-        assert!(Picture::validate_camera_jpeg(&[0xff, 0xd8, 0xff, 0xd9], 1, 1).is_err());
+        let original = jpeg.clone();
+        let len = jpeg.len();
+        assert_eq!(
+            Picture::prepare_camera_jpeg(&mut jpeg, len, 1, 1).unwrap(),
+            original
+        );
+        assert!(Picture::prepare_camera_jpeg(&mut jpeg, len, 1, 2).is_err());
+        assert!(Picture::prepare_camera_jpeg(&mut jpeg, len - 1, 1, 1).is_err());
+        assert!(Picture::prepare_camera_jpeg(&mut [0xff, 0xd8, 0xff, 0xd9], 4, 1, 1).is_err());
         assert_eq!(img.pixels, [0xff808080]);
         assert_eq!(img.fit(0, 0), (1, 1));
         assert_eq!(img.fit(usize::MAX, usize::MAX), (DIM_LIMIT, DIM_LIMIT));
