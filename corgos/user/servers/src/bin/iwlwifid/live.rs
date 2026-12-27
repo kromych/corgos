@@ -146,6 +146,8 @@ pub(crate) struct Live {
     ssid: String,
     pub(crate) channels: Vec<u8>,
     pub(crate) matched_ssid: bool,
+    pub(crate) profile_updates: u8,
+    pub(crate) profile_source: Option<u8>,
     pub(crate) candidate: Option<ScannedBss>,
     pub(crate) local: [u8; 6],
     pub(crate) incoming: VecDeque<Vec<u8>>,
@@ -158,6 +160,15 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(super) fn reset_scan(&mut self) {
+        self.candidate = None;
+        self.matched_ssid = false;
+        self.last_beacon = 0;
+        self.channel = 0;
+        self.incoming.clear();
+        self.channels.clear();
+    }
+
     pub(crate) fn queue(&self, q: u8) -> Result8265<&Queue> {
         Ok(&self.tx[queue_slot(q)?])
     }
@@ -293,6 +304,8 @@ impl Session {
             channel: 0,
             channels: Vec::new(),
             matched_ssid: false,
+            profile_updates: 0,
+            profile_source: None,
             candidate: None,
             incoming: VecDeque::new(),
             dropped: 0,

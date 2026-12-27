@@ -610,6 +610,13 @@ fn connect(cfg: &ServerBootConfig, network: Option<&network::Network>) -> Result
             let scan = session.listen(dev, &radio);
             if network.is_some() {
                 let active = session.active()?;
+                if active.profile_updates != 0 {
+                    uprintln!(
+                        "[iwlwifid] 8265 MCC refreshes={} source={:?}",
+                        active.profile_updates,
+                        active.profile_source
+                    );
+                }
                 uprintln!(
                     "[iwlwifid] 8265 eligible channels={:?} SSID match={} WPA2 candidate={}",
                     active.channels,

@@ -1,4 +1,4 @@
-//! One bounded, receive-only UMAC scan on the signed 8265 API 36 image.
+//! Bounded, receive-only UMAC scans on the signed 8265 API 36 image.
 //! Intel iwlwifi v6.12: mvm/{fw,sta,nvm,scan}.c, fw/api/{sta,nvm-reg,
 //! scan,rx}.h. This NIC uses the pre-CDB config and v7 request, with
 //! 52 channel slots and the legacy (two-band) tail.
@@ -127,18 +127,40 @@ pub(super) struct Progress {
     active: bool,
     pub(super) done: bool,
     beacons: usize,
+    refreshable: bool,
+    pending: Option<[u8; 3]>,
+    confirmed: Option<[u8; 3]>,
 }
 
 impl Progress {
     pub(super) fn observe(&mut self, op: u8, data: &[u8]) -> Result8265<()> {
         match op {
-            MCC_CHANGE => return Err("regulatory profile changed"),
+            MCC_CHANGE => {
+                // LAR_MCC_NOTIFY_S: little-endian MCC and source supplied
+                // by firmware. As in mvm/nvm.c, pass these back unchanged
+                // in MCC_UPDATE_CMD. Never infer a country from host data.
+                let &[lo, hi, source, 0] = data else {
+                    return Err("invalid MCC notification");
+                };
+                if !matches!(source, 0..=5 | 7)
+                    || !((lo.is_ascii_uppercase() && hi.is_ascii_uppercase()) || [lo, hi] == *b"00")
+                {
+                    return Err("invalid MCC notification");
+                }
+                if !self.refreshable {
+                    return Err("regulatory profile changed");
+                }
+                let change = [lo, hi, source];
+                if self.confirmed != Some(change) || self.pending.is_some() {
+                    self.pending = Some(change);
+                }
+            }
             COMPLETE => {
                 if !self.active
                     || self.done
                     || data.len() != 16
                     || data[..4] != [0; 4]
-                    || data[6] != 1
+                    || !(data[6] == 1 || (data[6] == 2 && self.pending.is_some()))
                 {
                     return Err("invalid or aborted scan completion");
                 }
@@ -208,24 +230,64 @@ impl Session {
             fw::MVM_POWER_TABLE_CMD,
             &fw::build_power_table_cmd(false),
         )?;
-        self.scan = Some(Progress::default());
-        let profile = self.send(
-            bus,
-            fw::MVM_MCC_UPDATE_CMD,
-            &fw::build_mcc_update_cmd(*b"ZZ", true),
-        )?;
-        let channels = eligible(&profile, candidates, station)?;
-        if channels.is_empty() {
-            return Ok(None);
+        let mut change: Option<[u8; 3]> = None;
+        // No station TX during discovery. Let a started passive sweep finish
+        // (or report its abort), discard every candidate from that sweep,
+        // and refresh under the original command deadline. Never reconfigure
+        // the scanner while an earlier request is still outstanding.
+        for updates in 0..=2 {
+            self.scan = Some(Progress {
+                refreshable: station,
+                ..Default::default()
+            });
+            if let Some(live) = &mut self.live {
+                live.reset_scan();
+                live.profile_updates = updates;
+                live.profile_source = change.map(|c| c[2]);
+            }
+            let mut query = fw::build_mcc_update_cmd(*b"ZZ", true);
+            if let Some(value) = change {
+                query[..3].copy_from_slice(&value);
+            }
+            let profile = self.send(bus, fw::MVM_MCC_UPDATE_CMD, &query)?;
+            let channels = eligible(&profile, candidates, station)?;
+            let scan = self.scan.as_mut().unwrap();
+            // Only coalesce an identical hint after the firmware itself
+            // confirmed that MCC and source in a valid NEW/SAME profile.
+            scan.confirmed = change.filter(|c| profile[4..6] == c[..2] && profile[7] == c[2]);
+            if scan.confirmed == scan.pending {
+                scan.pending = None;
+            }
+            if let Some(next) = scan.pending {
+                change = Some(next);
+                continue;
+            }
+            if channels.is_empty() {
+                return Ok(None);
+            }
+            self.send(bus, CFG, &config(radio, &channels))?;
+            if let Some(next) = self.scan.as_ref().unwrap().pending {
+                change = Some(next);
+                continue;
+            }
+            if let Some(live) = &mut self.live {
+                live.channels = channels.clone();
+            }
+            self.scan.as_mut().unwrap().active = true;
+            self.send(bus, REQUEST, &request(&channels))?;
+            self.wait(bus, None, if station { 3500 } else { 1500 })?;
+            let scan = self.scan.as_mut().unwrap();
+            scan.refreshable = false;
+            if let Some(next) = scan.pending {
+                change = Some(next);
+                continue;
+            }
+            return Ok(Some((channels.len(), scan.beacons)));
         }
-        self.send(bus, CFG, &config(radio, &channels))?;
         if let Some(live) = &mut self.live {
-            live.channels = channels.clone();
+            live.reset_scan();
         }
-        self.scan.as_mut().unwrap().active = true;
-        self.send(bus, REQUEST, &request(&channels))?;
-        self.wait(bus, None, if station { 3500 } else { 1500 })?;
-        Ok(Some((channels.len(), self.scan.as_ref().unwrap().beacons)))
+        Err("unstable regulatory profile")
     }
 }
 

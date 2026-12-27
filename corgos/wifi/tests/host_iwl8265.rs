@@ -875,6 +875,109 @@ mod station {
         bus.replies[7] = page;
         bus
     }
+    fn updated_profile(bus: &MockBus, seq: u8, change: [u8; 4]) -> Vec<u8> {
+        let mut reply = bus.replies[5].clone();
+        reply[6] = seq;
+        reply[12..14].copy_from_slice(&change[..2]);
+        reply[15] = change[2];
+        reply
+    }
+
+    fn sweep(seq: u8, change: [u8; 4]) -> Vec<u8> {
+        let mut page = scan(true).replies[7].clone();
+        for p in page.as_chunks_mut::<64>().0 {
+            if p[4] == 0x0d {
+                p[6] = seq;
+            }
+        }
+        let complete = page.split_off(page.len() - 64);
+        page.extend(packet(0xc9, 0x8000, &change));
+        page.extend(complete);
+        page
+    }
+
+    #[test]
+    fn refresh_discards_old_candidate_and_rechecks_the_radio_before_tx() {
+        let change = [b'S', b'U', 5, 0];
+        let mut bus = scan(true);
+        bus.replies[7] = sweep(7, change);
+        let profile = updated_profile(&bus, 8, change);
+        bus.replies
+            .extend([profile, packet(0x0c, 9, &[]), sweep(10, change)]);
+        let mut session = Session::default();
+        let radio = calibrated_radio();
+        session.start_live(&bus, "fixture", &radio).unwrap();
+        assert_eq!(session.listen(&bus, &radio), Ok(Some((1, 3))));
+        assert_eq!(&bus.sent.borrow()[8][8..12], &change);
+        let live = session.active().unwrap();
+        assert_eq!((live.profile_updates, live.profile_source), (1, Some(5)));
+        assert_eq!(live.candidate.as_ref().unwrap().channel, 153);
+        assert!(bus.transmitted.borrow().is_empty());
+        bus.replies.push(packet(0xc9, 0x8000, &change));
+        bus.completed.set(Some(12));
+        assert_eq!(session.pump(&bus), Err("regulatory profile changed"));
+
+        let mut bus = scan(true);
+        bus.replies[7] = sweep(7, change);
+        let mut profile = updated_profile(&bus, 8, change);
+        let last = bus.replies[7].len() - 64;
+        bus.replies[7][last + 14] = 2; // firmware aborted at channel change
+        profile[8 + 16 + 43 * 4] |= 16; // now radar restricted
+        bus.replies.push(profile);
+        let mut session = Session::default();
+        session.start_live(&bus, "fixture", &radio).unwrap();
+        assert_eq!(session.listen(&bus, &radio), Ok(None));
+        assert!(session.active().unwrap().candidate.is_none());
+        assert!(session.configure(&bus, &radio).is_err());
+        assert!(bus.transmitted.borrow().is_empty());
+    }
+
+    #[test]
+    fn invalid_or_unstable_country_hints_do_not_enable_transmission() {
+        let radio = calibrated_radio();
+        for change in [
+            [b'?', b'U', 5, 0],
+            [b'S', b'U', 0x11, 0],
+            [b'S', b'U', 5, 1],
+        ] {
+            let mut session = Session::default();
+            session
+                .start_live(&MockBus::default(), "fixture", &radio)
+                .unwrap();
+            let mut bus = scan(true);
+            bus.replies[7] = sweep(7, change);
+            assert_eq!(
+                session.listen(&bus, &radio),
+                Err("invalid MCC notification")
+            );
+            assert_eq!(bus.sent.borrow().len(), 8);
+            assert!(bus.transmitted.borrow().is_empty());
+        }
+        let mut bus = scan(true);
+        let change = [b'S', b'U', 5, 0];
+        let other = [b'A', b'C', 5, 0];
+        bus.replies[7] = sweep(7, change);
+        let first = updated_profile(&bus, 8, change);
+        let second = updated_profile(&bus, 11, other);
+        bus.replies.extend([
+            first,
+            packet(0xc, 9, &[]),
+            sweep(10, other),
+            second,
+            packet(0xc, 12, &[]),
+            sweep(13, change),
+        ]);
+        let mut session = Session::default();
+        session.start_live(&bus, "fixture", &radio).unwrap();
+        assert_eq!(
+            session.listen(&bus, &radio),
+            Err("unstable regulatory profile")
+        );
+        assert_eq!(bus.sent.borrow().len(), 14);
+        assert!(session.active().unwrap().candidate.is_none());
+        assert!(bus.transmitted.borrow().is_empty());
+    }
+
     fn key_packets() -> (Vec<u8>, Vec<u8>, [u8; 16]) {
         let conf = config();
         let mut ap = wlan::Wpa2Handshake::new(&conf.psk, &conf.ssid, AP, LOCAL, 0);
