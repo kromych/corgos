@@ -660,6 +660,14 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo, cpu_ids: CpuHardwareId
             && hw.iwl7265_dev.is_none()
         {
             hw.iwl7265_dev = Some(*d);
+        } else if corgos_wifi::iwl8265_fw::PROFILE.matches(d.vendor_id, d.device_id) {
+            // The 8000 family has its own two-CPU firmware transport. Do not
+            // grant the 7265 daemon this device's MMIO, IRQ or DMA resources.
+            let profile = corgos_wifi::iwl8265_fw::PROFILE;
+            uprintln!(
+                "[init] PCIe {:02x}:{:02x}.{} {} detected, driver offline (firmware API {} {})",
+                d.bus, d.dev, d.func, profile.name, profile.api, profile.firmware_path
+            );
         } else if d.vendor_id == PCI_VENDOR_QCA
             && d.device_id == PCI_DEV_QCA6174
             && hw.qca6174_dev.is_none()

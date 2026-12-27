@@ -1,5 +1,5 @@
-//! `no_std + alloc` Wi-Fi protocol stack, WPA2-PSK cryptography, and Intel 7265D
-//! (`iwlmvm`) TLV firmware / host command library for CorgOS.
+//! `no_std + alloc` Wi-Fi protocol stack, WPA2-PSK cryptography, Intel 7265D
+//! host commands and 7265D/8265 TLV firmware parsing for CorgOS.
 //!
 //! Designed to be unit-tested on the host (`cargo test -p corgos_wifi`)
 //! without hardware access, and linked into the userspace `iwlwifid`
@@ -19,6 +19,7 @@ pub mod ath10k;
 pub mod crypto;
 pub mod ieee80211;
 pub mod iwl7265_fw;
+pub mod iwl8265_fw;
 
 /// Parsed credentials from `/etc/wifi.conf` (stored strictly on the local target disk).
 #[derive(Debug, Clone, PartialEq, Eq)]
