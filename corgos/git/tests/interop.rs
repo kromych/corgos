@@ -504,6 +504,62 @@ mod faults {
     }
 
     #[test]
+    fn unborn_branch_must_publish_with_its_initial_checkout() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        repo.corgit(&["init", "work"]);
+        repo.corgit(&["-C", "work", "fetch", "..", "main"]);
+        let work = repo.0.join("work");
+        for name in ["main", "MAIN", "main/blocked"] {
+            repo.reject(&["-C", "work", "branch", name, "FETCH_HEAD"]);
+            assert!(!work.join(".git/refs/heads/main").exists());
+            assert!(!work.join(".git/index").exists());
+            assert!(!work.join("hello.txt").exists());
+        }
+        repo.corgit(&["-C", "work", "branch", "topic", "FETCH_HEAD"]);
+        let root = work.to_str().unwrap();
+        let checkout = |target: &str| {
+            let fs = Inject {
+                target: format!("{root}/.git/{target}"),
+                replace: None,
+            };
+            Repository::open(&fs, root).unwrap().switch(
+                root,
+                Some("main"),
+                true,
+                Some("FETCH_HEAD"),
+            )
+        };
+        assert_eq!(
+            checkout("refs/heads/main"),
+            Err(Error::Unsupported("atomic rename"))
+        );
+        assert!(!work.join("hello.txt").exists());
+        assert!(!work.join(".git/index").exists());
+        // HEAD already points at main. Only the branch and index need publishing.
+        let id = checkout("HEAD").unwrap();
+        assert_eq!(
+            format!("{id}\n").as_bytes(),
+            repo.git(&["rev-parse", "HEAD"])
+        );
+        assert_eq!(fs::read(work.join("hello.txt")).unwrap(), b"hello\n");
+        assert!(repo
+            .git(&["-C", "work", "status", "--porcelain"])
+            .is_empty());
+        repo.git(&["-C", "work", "fsck", "--strict"]);
+
+        // A bare repository has no accompanying checkout to update.
+        repo.corgit(&["init", "--bare", "sink"]);
+        repo.corgit(&["-C", "sink", "fetch", ".."]);
+        repo.corgit(&["-C", "sink", "branch", "main", "FETCH_HEAD"]);
+        assert_eq!(
+            repo.git(&["-C", "sink", "rev-parse", "HEAD"]),
+            repo.git(&["rev-parse", "HEAD"])
+        );
+    }
+
+    #[test]
     fn failed_head_publication_restores_removed_and_changed_files() {
         let repo = Scratch::new();
         repo.corgit(&["init"]);
@@ -540,6 +596,29 @@ mod faults {
         for name in ["HEAD.lock", "index.lock", "refs/heads/main.lock"] {
             assert!(!repo.0.join(".git").join(name).exists());
         }
+    }
+
+    #[test]
+    fn local_fetch_preserves_a_concurrent_fetch_head_update() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        repo.corgit(&["init", "peer"]);
+        let dir = repo.0.to_str().unwrap();
+        let root = format!("{dir}/peer");
+        let marker = format!("{root}/.git/FETCH_HEAD");
+        let competing = b"other fetch".to_vec();
+        let fs = Inject {
+            target: marker.clone(),
+            replace: Some(competing.clone()),
+        };
+        let peer = Repository::open(&fs, &root).unwrap();
+        assert_eq!(
+            peer.fetch_local(dir, "main"),
+            Err(Error::Invalid("concurrent FETCH_HEAD change"))
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), competing);
+        assert!(!std::path::Path::new(&format!("{marker}.lock")).exists());
     }
 
     #[test]

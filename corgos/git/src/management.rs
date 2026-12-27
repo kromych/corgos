@@ -14,9 +14,29 @@ impl<F: Fs> Repository<'_, F> {
         } else {
             src.push_source(name)?.1
         };
+        let previous = self.optional("FETCH_HEAD", 2 * 1024 * 1024)?;
         src.transfer(self, alloc::vec![(id, None)])?;
-        self.replace_marker("FETCH_HEAD", format!("{id}\t\tlocal {name}\n").as_bytes())?;
+        self.publish_fetch_head(previous.as_deref(), id, &format!("local {name}"))?;
         Ok(id)
+    }
+
+    /// Do not replace a newer fetch that completed during a long transfer.
+    pub(crate) fn publish_fetch_head(
+        &self,
+        previous: Option<&[u8]>,
+        id: Oid,
+        source: &str,
+    ) -> Result<()> {
+        self.publish_if(
+            "FETCH_HEAD",
+            format!("{id}\t\t{source}\n").as_bytes(),
+            |_| {
+                if self.optional("FETCH_HEAD", 2 * 1024 * 1024)?.as_deref() != previous {
+                    return Err(Error::Invalid("concurrent FETCH_HEAD change"));
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn replace_marker(&self, name: &str, value: &[u8]) -> Result<()> {
