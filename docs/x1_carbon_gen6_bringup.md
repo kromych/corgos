@@ -134,6 +134,8 @@ Five consecutive wired-only HTTPS runs used eight simultaneous downloads and eig
 
 On `ca1ef23` the firmware refreshed the regulatory profile and the station selected channel 7. The driver then rejected the association time event. On `2ff5b2d` the driver matched the event identifier with a successful start notification. WPA2 authorization completed and DHCP assigned separate addresses to `wlan0` and `usb0`. The TLS peer saw all eight uploads and eight downloads from each address. No Wi-Fi profile, benchmark certificate or test host key was installed on the persistent root.
 
+On `3f603c8` a 5 GHz profile for the network used by the [XPS 9370 on channel 153](xps_9370_bringup.md#choosing-a-band-on-the-qca6174) produced no match in two scans. Both `NVM station channels` and `eligible channels` listed only channels 1 through 11. Check these lists before investigating authentication. The driver never attempted WPA2 on channel 153. Restoring the 2.4 GHz profile in RAM during retry brought up `wlan0` on channel 7 without a reboot. Both adapters received DHCP leases.
+
 ### Simultaneous traffic on the 8265 and RTL8153
 
 The table shows median HTTPS payload rates in Mbit/s across three runs per row. Each interface used eight uploads and eight downloads. Sizes are per worker. All 32 transfers started together. The first two rows compare the same workload. The last row keeps the faster adapter busy longer.

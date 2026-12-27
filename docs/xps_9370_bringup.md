@@ -87,6 +87,12 @@ Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines mea
 | **16x16 SCP `-O` over 5 GHz Wi-Fi <-> SN730 NVMe** (64 MiB DL + 64 MiB UL) | -- | 7.27 MiB/s (61.0 Mbps) | 16.74 MiB/s (140.4 Mbps) | **50.89 MiB/s (426.9 Mbps)** (2.52 s, 16/16 SHA-256) | **94.8%** of Fedora raw TCP ceiling (**7.00x**) |
 | **Post-stress `e2fsck -fn /dev/nvme0n1p4` + Linux `mount`** | 0 errors | 0 errors | 0 errors | **0 errors (`LINUX_MOUNT_OK`)** | Pass |
 
+### Choosing a band on the QCA6174
+
+On `2954c62`, selecting the separate 5 GHz network in `/etc/wifi.conf` changed the link from channel 7 at 20 MHz to channel 153 at 80 MHz. After reboot, check `sudo dmesg | grep ath10kd` for the selected channel, `bw=80 MHz` and `vht=true`. The driver only considers access points matching the configured SSID.
+
+The [concurrent SCP test](stress_scp.md) ran six uploads and six downloads with 3072 KiB per file on the same LAN peer. Each run verified 36 MiB byte for byte. Combined payload throughput was 51.51 Mbit/s in one 2.4 GHz run and 327.99, 328.63 and 346.16 Mbit/s in three 5 GHz runs. These short transfers include SSH setup and use the RAM filesystem. The earlier 16×16 test used NVMe.
+
 ## Simultaneous Resource Exhaustion and Throughput Verification (`stresstest --combo`)
 
 Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVMe disk loops, continuous 8x8 duplex TLS 1.3 HTTPS loops, and a 256 MiB burst-allocation SIGKILL reclaim test:
