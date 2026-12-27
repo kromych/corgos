@@ -1,6 +1,7 @@
-//! Intel Wireless-AC 7265 (`8086:095a`) Wi-Fi driver (`iwlwifid`).
+//! Intel Wireless-AC 7265 Wi-Fi driver and optional 8265 INIT probe (`iwlwifid`).
 //!
-//! Spawned by `init` only when PCIe discovery finds an Intel 7265 network controller.
+//! The 8265 probe has no link to netd and stops after the INIT ALIVE check.
+//! The 7265 path below is the only one that reads credentials or associates.
 //! Reads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `SLOT_VFS_EP`,
 //! initializes BAR0 PCIe CSR/PRPH/FH/SCD DMA rings, boots INIT firmware to read the
 //! factory NVM MAC and run RF calibrations (`PHY_DB`), boots RUNTIME firmware and replays
@@ -17,18 +18,23 @@
 
 extern crate alloc;
 
+#[path = "iwlwifid/intel8265.rs"]
+mod intel8265;
+#[path = "iwlwifid/probe.rs"]
+mod probe;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
-use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::PosixOp;
+use corgos_abi::ipc::EventWaitItem;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
+use corgos_servers::wifi_files::{read_config, vfs_read_all};
 use corgos_servers::{
-    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_VFS_EP,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
 };
 use corgos_wifi::ieee80211::{
     build_addba_req, build_addba_resp, build_assoc_req_ht, build_auth_req, build_compressed_bar,
@@ -48,7 +54,8 @@ use corgos_wifi::iwl7265_fw::{
     build_tx_ant_cfg_cmd, parse_alive_resp, parse_nvm_hw_mac, parse_tlv_firmware, FwSection,
     MacContextCfg, ParsedIwlFirmware, TxRateProfile,
 };
-use corgos_wifi::{parse_wifi_conf, WifiConfig};
+use corgos_wifi::WifiConfig;
+use libcorgo::pci::{PCI_DEV_IWL7265, PCI_DEV_IWL7265_B, PCI_VENDOR_INTEL};
 use libcorgo::{heap, sys, uprintln};
 
 const RX_RING_COUNT: usize = 256;
@@ -60,7 +67,6 @@ const SCD_BC_ENTRIES_PER_Q: usize = 256 + 64;
 const SCD_BC_QUEUES: usize = 31;
 const SCD_BC_PAGES: usize = (SCD_BC_QUEUES * SCD_BC_ENTRIES_PER_Q * 2).div_ceil(4096);
 const FW_STAGE_PAGES: usize = 32; // 128 KiB DMA staging buffer for FH ucode load
-const VFS_CHUNK: usize = 65536;
 
 // We keep 4 active TX ring allocations mapped to concrete hardware queue IDs:
 // slot 0 = command queue (`DQA_CMD_QUEUE = 0` or `LEGACY_CMD_QUEUE = 9`),
@@ -72,75 +78,6 @@ const SLOT_CMD: usize = 0;
 const SLOT_AUX: usize = 1;
 const SLOT_DATA: usize = 2;
 const SLOT_AGG0: usize = 3;
-
-fn vfs_read_all(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    let pb = path.as_bytes();
-    if pb.is_empty() || pb.len() > 4096 {
-        return None;
-    }
-    let (p_shm, _) = sys::frame_alloc(1).ok()?;
-    let p_va = heap::reserve_va_range(4096);
-    sys::vm_map(CAP_SELF_ASPACE, p_shm, p_va, VmPerms::READ | VmPerms::WRITE, 1).ok()?;
-    // SAFETY: `p_va` maps freshly allocated `p_shm` RW (`pb.len() <= 4096`).
-    unsafe { core::ptr::copy_nonoverlapping(pb.as_ptr(), p_va as *mut u8, pb.len()) };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, p_va, 1);
-
-    let pages = VFS_CHUNK / 4096;
-    let (buf_shm, _) = sys::frame_alloc(pages).ok()?;
-    let buf_va = heap::reserve_va_range(VFS_CHUNK as u64);
-    sys::vm_map(
-        CAP_SELF_ASPACE,
-        buf_shm,
-        buf_va,
-        VmPerms::READ | VmPerms::WRITE,
-        pages as u64,
-    )
-    .ok()?;
-
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-    let mut ok_any = false;
-    while out.len() < max_bytes {
-        let mut rreq = IpcMsg {
-            tag: PosixOp::Read as u64,
-            ..IpcMsg::default()
-        };
-        rreq.words[0] = pb.len() as u64;
-        rreq.words[1] = offset;
-        rreq.words[2] = VFS_CHUNK as u64;
-        rreq.caps[0] = p_shm;
-        rreq.caps[1] = buf_shm;
-        rreq.cap_count = 2;
-        let Ok(rrep) = ipc_call_resilient(SLOT_VFS_EP, &rreq) else {
-            break;
-        };
-        let n = rrep.words[0] as i64;
-        if n < 0 {
-            break;
-        }
-        ok_any = true;
-        if n == 0 {
-            break;
-        }
-        let take = (n as usize).min(VFS_CHUNK).min(max_bytes - out.len());
-        // SAFETY: `buf_va` maps `buf_shm` RW (`take <= VFS_CHUNK`).
-        let slice = unsafe { core::slice::from_raw_parts(buf_va as *const u8, take) };
-        out.extend_from_slice(slice);
-        offset += take as u64;
-        if take < VFS_CHUNK {
-            break;
-        }
-    }
-
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, buf_va, pages as u64);
-    let _ = sys::cap_delete(buf_shm);
-    let _ = sys::cap_delete(p_shm);
-    if ok_any && !out.is_empty() {
-        Some(out)
-    } else {
-        None
-    }
-}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -1621,6 +1558,37 @@ fn extract_mpdu_80211(payload: &[u8]) -> Option<(&[u8], u32)> {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let cfg = read_boot_config(arg0);
     let _ = sys::thread_set_affinity(cfg.target_cpu);
+    if corgos_wifi::iwl8265_fw::PROFILE.matches(cfg.pci_vendor_id, cfg.pci_device_id) {
+        signal_daemon_ready();
+        intel8265::run(&cfg);
+        idle();
+    }
+    if cfg.pci_vendor_id != PCI_VENDOR_INTEL
+        || !matches!(cfg.pci_device_id, PCI_DEV_IWL7265 | PCI_DEV_IWL7265_B)
+    {
+        uprintln!("[iwlwifid] Unsupported PCI identity, idling");
+        signal_daemon_ready();
+        idle();
+    }
+
+    // Installed firmware alone must not start the 7265. Leave wlan0 down
+    // and unblock netd before allocating rings or binding the device IRQ.
+    let Some(wcfg) = read_config() else {
+        uprintln!("[iwlwifid] Missing or invalid /etc/wifi.conf, 7265 idle");
+        signal_daemon_ready();
+        idle();
+    };
+    let Some(fw_raw) = vfs_read_all("/lib/firmware/iwlwifi-7265D-29.ucode", 2 * 1024 * 1024) else {
+        uprintln!("[iwlwifid] Missing or unreadable 7265D-29 firmware, idling");
+        signal_daemon_ready();
+        idle();
+    };
+    let Some(parsed_fw) = parse_tlv_firmware(&fw_raw) else {
+        uprintln!("[iwlwifid] Invalid Intel TLV firmware header ({} bytes)", fw_raw.len());
+        drop(fw_raw);
+        signal_daemon_ready();
+        idle();
+    };
 
     let ring_va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
     sys::vm_map(
@@ -1651,34 +1619,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         cfg.irq_num
     );
 
-    // `init` starts `iwlwifid` only after `vfsd` has signaled readiness; read config and firmware directly.
-    let wifi_cfg: Option<WifiConfig> = vfs_read_all("/etc/wifi.conf", 4096)
-        .and_then(|b| core::str::from_utf8(&b).ok().and_then(parse_wifi_conf));
-    let fw_bytes = vfs_read_all("/lib/firmware/iwlwifi-7265D-29.ucode", 2 * 1024 * 1024);
-
-    let (Some(wcfg), Some(fw_raw)) = (wifi_cfg, fw_bytes) else {
-        uprintln!("[iwlwifid] Missing /etc/wifi.conf or /lib/firmware/iwlwifi-7265D-29.ucode; idling");
-        signal_daemon_ready();
-        loop {
-            let _ = sys::notify_wait(irq_notif);
-        }
-    };
-    let Some(parsed_fw) = parse_tlv_firmware(&fw_raw) else {
-        uprintln!("[iwlwifid] Invalid Intel TLV firmware header ({} bytes)", fw_raw.len());
-        signal_daemon_ready();
-        loop {
-            let _ = sys::notify_wait(irq_notif);
-        }
-    };
     uprintln!(
-        "[iwlwifid] Parsed 7265D-29.ucode (api={}, init={}, rt={}, phy_sku={:#x}, dqa={}, lar={}, SSID={})",
+        "[iwlwifid] Parsed 7265D-29.ucode (api={}, init={}, rt={}, phy_sku={:#x}, dqa={}, lar={})",
         parsed_fw.api_ver,
         parsed_fw.init_sections.len(),
         parsed_fw.runtime_sections.len(),
         parsed_fw.phy_sku,
         parsed_fw.dqa_support,
-        parsed_fw.lar_support,
-        wcfg.ssid
+        parsed_fw.lar_support
     );
 
     if !hw.bringup_firmware(&parsed_fw) {
@@ -1698,6 +1646,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     signal_daemon_ready();
 
     run_sta_loop(&mut hw, &ring, &wcfg, &parsed_fw, irq_notif);
+}
+
+fn idle() -> ! {
+    loop {
+        sys::thread_sleep_ns(60_000_000_000);
+    }
 }
 
 fn run_sta_loop(

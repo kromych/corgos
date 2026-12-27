@@ -24,6 +24,7 @@ pub mod posix_auth;
 pub mod posix_state;
 pub mod sntp_client;
 pub mod supervisor;
+pub mod wifi_files;
 
 use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
@@ -250,11 +251,16 @@ pub struct ServerBootConfig {
     pub irq1_num: u32,
     pub use_msix1: u32,
     pub extra_virtio_nics: u32,
-    pub _extra_pad: u32,
+    /// Intel Wi-Fi device identity. Reuse the reserved word so offsets stay unchanged.
+    pub pci_vendor_id: u16,
+    pub pci_device_id: u16,
     pub extra_nics: [VirtioExtraNicCfg; 3],
     pub tbt_hp: TbtHotplugCfg,
     pub battery: corgos_abi::acpi::AcpiBatteryDiscovery,
 }
+
+// Keep the existing config page offsets for every driver.
+const _: () = assert!(core::mem::offset_of!(ServerBootConfig, extra_nics) == 104);
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
 

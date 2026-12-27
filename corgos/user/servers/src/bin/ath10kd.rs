@@ -1,8 +1,9 @@
 //! Qualcomm Atheros QCA6174 hw3.2 (`168c:003e`) Wi-Fi driver (`ath10kd`).
 //!
 //! Spawned by `init` only when PCIe discovery finds a QCA6174 wireless controller.
-//! Reads `/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin`, `board-2.bin` (falling back to
-//! `board.bin`), and `/etc/wifi.conf` over `SLOT_VFS_EP`, executes the QCA6174 cold+warm reset
+//! Without a valid `/etc/wifi.conf`, signals ready and leaves the radio idle. Otherwise reads
+//! `/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin` and `board-2.bin` (falling back to
+//! `board.bin`) over `SLOT_VFS_EP`, executes the QCA6174 cold+warm reset
 //! sequence, configures Copy Engines `CE0..CE7`, initializes the PLL clock and uploads board
 //! calibration, OTP, and segmented firmware via BMI + CE7 diagnostic DMA, establishes HTC,
 //! WMI-TLV, and HTT-TLV channels, scans 5 GHz and 2.4 GHz channels for the configured SSID,
@@ -23,13 +24,13 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
-use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::PosixOp;
+use corgos_abi::ipc::EventWaitItem;
 use corgos_abi::vm::VmPerms;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE};
+use corgos_servers::wifi_files::{read_config, vfs_read_all};
 use corgos_servers::{
-    ipc_call_resilient, read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG,
-    SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF, SLOT_VFS_EP,
+    read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_NIC0_RX_NOTIF,
+    SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
 };
 use corgos_wifi::ath10k as hw_reg;
 use corgos_wifi::ath10k::fw::{
@@ -76,11 +77,10 @@ use corgos_wifi::ieee80211::{
     build_assoc_req_vht, build_auth_req, parse_assoc_resp, parse_auth_resp,
     parse_beacon_or_probe_resp, ScannedBss, Wpa2Handshake, Wpa2State, ETH_TYPE_EAPOL,
 };
-use corgos_wifi::{parse_wifi_conf, WifiConfig};
+use corgos_wifi::WifiConfig;
 use libcorgo::{heap, sys, uprintln};
 
 const BAR0_LEN: u32 = 2 * 1024 * 1024;
-const VFS_CHUNK: usize = 65536;
 const MAX_FW_BYTES: usize = 2 * 1024 * 1024;
 const HTT_RX_RING_SIZE: usize = 1024;
 const HTT_RX_RING_FILL_LEVEL: usize = 511;
@@ -101,76 +101,6 @@ const SCAN_FREQS_MHZ: [u32; 22] = [
 #[inline]
 const fn hi_addr(off: u32) -> u32 {
     hw_reg::QCA6174_HOST_INTEREST_ADDRESS + off
-}
-
-/// Read an entire file from `vfsd` via `SLOT_VFS_EP`.
-fn vfs_read_all(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    let pb = path.as_bytes();
-    if pb.is_empty() || pb.len() > 4096 {
-        return None;
-    }
-    let (p_shm, _) = sys::frame_alloc(1).ok()?;
-    let p_va = heap::reserve_va_range(4096);
-    sys::vm_map(CAP_SELF_ASPACE, p_shm, p_va, VmPerms::READ | VmPerms::WRITE, 1).ok()?;
-    // SAFETY: `p_va` maps freshly allocated `p_shm` RW (`pb.len() <= 4096`).
-    unsafe { core::ptr::copy_nonoverlapping(pb.as_ptr(), p_va as *mut u8, pb.len()) };
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, p_va, 1);
-
-    let pages = VFS_CHUNK / 4096;
-    let (buf_shm, _) = sys::frame_alloc(pages).ok()?;
-    let buf_va = heap::reserve_va_range(VFS_CHUNK as u64);
-    sys::vm_map(
-        CAP_SELF_ASPACE,
-        buf_shm,
-        buf_va,
-        VmPerms::READ | VmPerms::WRITE,
-        pages as u64,
-    )
-    .ok()?;
-
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-    let mut ok_any = false;
-    while out.len() < max_bytes {
-        let mut rreq = IpcMsg {
-            tag: PosixOp::Read as u64,
-            ..IpcMsg::default()
-        };
-        rreq.words[0] = pb.len() as u64;
-        rreq.words[1] = offset;
-        rreq.words[2] = VFS_CHUNK as u64;
-        rreq.caps[0] = p_shm;
-        rreq.caps[1] = buf_shm;
-        rreq.cap_count = 2;
-        let Ok(rrep) = ipc_call_resilient(SLOT_VFS_EP, &rreq) else {
-            break;
-        };
-        let n = rrep.words[0] as i64;
-        if n < 0 {
-            break;
-        }
-        ok_any = true;
-        if n == 0 {
-            break;
-        }
-        let take = (n as usize).min(VFS_CHUNK).min(max_bytes - out.len());
-        // SAFETY: `buf_va` maps `buf_shm` RW (`take <= VFS_CHUNK`).
-        let slice = unsafe { core::slice::from_raw_parts(buf_va as *const u8, take) };
-        out.extend_from_slice(slice);
-        offset += take as u64;
-        if take < VFS_CHUNK {
-            break;
-        }
-    }
-
-    let _ = sys::vm_unmap(CAP_SELF_ASPACE, buf_va, pages as u64);
-    let _ = sys::cap_delete(buf_shm);
-    let _ = sys::cap_delete(p_shm);
-    if ok_any && !out.is_empty() {
-        Some(out)
-    } else {
-        None
-    }
 }
 
 /// 32-bit DMA allocation wrapper (QCA6174 PCIe DMA addresses must fit within 32 bits).
@@ -2264,14 +2194,7 @@ impl StaDriver {
             bss.vht_center_seg0,
         );
         uprintln!(
-            "[ath10kd] Found SSID='{}' BSSID={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} ({} MHz, {} MHz center1={}, ht={}, vht={}, wpa2={})",
-            bss.ssid,
-            bss.bssid[0],
-            bss.bssid[1],
-            bss.bssid[2],
-            bss.bssid[3],
-            bss.bssid[4],
-            bss.bssid[5],
+            "[ath10kd] Found network on ch={} ({} MHz, {} MHz center1={}, ht={}, vht={}, wpa2={})",
             bss.channel,
             plan.freq_mhz,
             plan.bw_mhz,
@@ -2664,7 +2587,7 @@ impl StaDriver {
         };
 
         if let Some(id) = start_scan_id {
-            uprintln!("[ath10kd] Scanning for '{}' (attempt {id})", self.cfg.ssid);
+            uprintln!("[ath10kd] Scanning (attempt {id})");
             self.start_scan(hw, id);
         } else if let Some((bssid, f)) = retry_auth {
             let seq = self.next_seq();
@@ -2722,6 +2645,27 @@ fn load_board_data() -> Option<Vec<u8>> {
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg: u64) -> ! {
+    if let Err(reason) = run(arg) {
+        uprintln!("[ath10kd] {reason}; idle");
+    }
+    signal_daemon_ready();
+    loop {
+        sys::thread_sleep_ns(60_000_000_000);
+    }
+}
+
+fn run(arg: u64) -> Result<(), &'static str> {
+    // Firmware may be bundled even on an unconfigured Live system. Check
+    // the station config before touching the NIC ring, IRQ, BAR or DMA.
+    let wifi_cfg = read_config().ok_or("missing or invalid /etc/wifi.conf")?;
+    let fw_raw = vfs_read_all(
+        "/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin",
+        MAX_FW_BYTES,
+    )
+    .ok_or("missing or unreadable firmware-6.bin")?;
+    let fw = parse_firmware_blob(&fw_raw).ok_or("invalid firmware-6.bin container")?;
+    let board_data = load_board_data().ok_or("missing or unreadable board-2.bin / board.bin")?;
+
     let cfg = read_boot_config(arg);
     let shm_va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
     sys::vm_map(
@@ -2741,47 +2685,22 @@ pub extern "C" fn _start(arg: u64) -> ! {
         .expect("ath10kd map QCA6174 BAR0");
 
     let irq_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("ath10kd irq notif");
-    let timer_notif =
-        sys::cap_create(CapKind::Notification, 0, 0, 0).expect("ath10kd timer notif");
+    let timer_notif = sys::cap_create(CapKind::Notification, 0, 0, 0).expect("ath10kd timer notif");
     sys::irq_bind(SLOT_HW_IRQ, irq_notif, 1, cfg.target_cpu).expect("ath10kd irq_bind");
 
     uprintln!(
-        "[ath10kd] QCA6174 Wi-Fi driver online on CPU {} (BAR0={:#x}, irq={}, msi={})",
+        "[ath10kd] QCA6174 Wi-Fi driver online on CPU {} (irq={}, msi={})",
         cfg.target_cpu,
-        cfg.bar_phys,
         cfg.irq_num,
         cfg.use_msix
     );
 
-    let Some(fw_raw) = vfs_read_all(
-        "/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin",
-        MAX_FW_BYTES,
-    ) else {
-        uprintln!("[ath10kd] /lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin not found; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
-    };
-    let Some(fw) = parse_firmware_blob(&fw_raw) else {
-        uprintln!("[ath10kd] invalid firmware-6.bin container; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
-    };
-    let Some(board_data) = load_board_data() else {
-        uprintln!("[ath10kd] board-2.bin / board.bin not found; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
-    };
-
     let mut hw = Ath10kHw::new(bar0_va, irq_notif, timer_notif, ring);
     if !hw.force_wake() {
-        uprintln!("[ath10kd] initial PCIe force_wake timed out; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
+        return Err("initial PCIe force_wake timed out");
     }
     if !hw.chip_reset() {
-        uprintln!("[ath10kd] chip reset failed; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
+        return Err("chip reset failed");
     }
     let chip_id = hw.soc_r32(hw_reg::SOC_CHIP_ID_ADDRESS);
     uprintln!(
@@ -2793,38 +2712,22 @@ pub extern "C" fn _start(arg: u64) -> ! {
 
     hw.init_pipes();
     if !hw.init_config(chip_id) {
-        uprintln!("[ath10kd] init_config failed; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
+        return Err("init_config failed");
     }
     if !hw.bmi_boot_firmware(&fw, &board_data) {
-        uprintln!("[ath10kd] BMI firmware boot failed; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
+        return Err("BMI firmware boot failed");
     }
     drop(fw_raw);
     drop(board_data);
 
     hw.hif_start();
     if !hw.bring_up_protocols() {
-        uprintln!("[ath10kd] HTC/WMI/HTT bringup failed; idle");
-        signal_daemon_ready();
-        idle_forever(timer_notif);
+        return Err("HTC/WMI/HTT bringup failed");
     }
 
     // Publish factory MAC and notify `init` so `netd` starts immediately.
     ring.publish_mac(hw.mac);
     signal_daemon_ready();
-
-    let Some(conf_bytes) = vfs_read_all("/etc/wifi.conf", 4096) else {
-        uprintln!("[ath10kd] /etc/wifi.conf not present; radio initialized and idle");
-        idle_forever(timer_notif);
-    };
-    let conf_text = core::str::from_utf8(&conf_bytes).unwrap_or("");
-    let Some(wifi_cfg) = parse_wifi_conf(conf_text) else {
-        uprintln!("[ath10kd] /etc/wifi.conf has no ssid; idle");
-        idle_forever(timer_notif);
-    };
 
     let mut sta = StaDriver {
         cfg: wifi_cfg,
@@ -2863,17 +2766,5 @@ pub extern "C" fn _start(arg: u64) -> ! {
         sta.drain_tx_ring(&mut hw);
 
         let _ = sys::event_wait(&mut wait_items, timeout_ns);
-    }
-}
-
-fn idle_forever(timer_notif: CapId) -> ! {
-    let mut item = [EventWaitItem {
-        cap: timer_notif,
-        kind: 0,
-        user_data: 0,
-        triggered_badge: 0,
-    }];
-    loop {
-        let _ = sys::event_wait(&mut item, 60_000_000_000);
     }
 }

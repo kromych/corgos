@@ -57,6 +57,14 @@ pub struct DaemonRuntime {
     pub tid: u32,
 }
 
+fn retire_failed_aspace(cap: &mut CapId, action: SupervisorAction) {
+    // Deleting the last external reference can immediately reclaim DMA frames.
+    // On a fatal exit keep them pinned through crash logging, sync and reset.
+    if !matches!(action, SupervisorAction::PanicReboot { .. }) {
+        let _ = sys::cap_delete(core::mem::take(cap));
+    }
+}
+
 pub struct SupervisorRuntime<'a> {
     pub sup: DaemonSupervisor,
     pub daemons: [Option<DaemonRuntime>; MAX_DAEMONS],
@@ -481,24 +489,24 @@ impl<'a> SupervisorRuntime<'a> {
                 // Stale watch bit from an already-stopped older instance.
                 continue;
             }
+            let now_ns = sys::clock_ns();
+            let action = self.sup.on_daemon_exit(id, now_ns, exit_code);
             if let Some(rt) = self.daemons[idx].as_mut() {
-                rt.aspace_cap = 0;
+                retire_failed_aspace(&mut rt.aspace_cap, action);
                 rt.tid = 0;
             }
-            let _ = sys::cap_delete(cur_aspace);
             if id == DaemonId::PrimaryBlk {
                 self.crash_lba = None;
             }
 
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
-            let now_ns = sys::clock_ns();
             let unix_secs = sys::clock_realtime_ns() / 1_000_000_000;
             uprintln!(
                 "[init] ERROR: daemon {name} died unexpectedly (exit_code={exit_code}, uptime_ms={})",
                 now_ns / 1_000_000
             );
 
-            match self.sup.on_daemon_exit(id, now_ns, exit_code) {
+            match action {
                 SupervisorAction::None => {}
                 SupervisorAction::Restart {
                     stop_mask,
@@ -736,6 +744,16 @@ impl<'a> SupervisorRuntime<'a> {
             self.wait_all_ready(15_000_000_000),
             "[RESILIENCE-TEST] FAIL: timed out waiting for dependency-ordered boot"
         );
+        // Exercise both policies against a real disposable supervisor reference.
+        // The cloned supervisor cannot change any live daemon's restart state.
+        let mut policy = self.sup.clone();
+        let mut cap = sys::cap_create(CapKind::AddressSpace, 0, 0, 0).expect("test aspace");
+        let original = cap;
+        retire_failed_aspace(&mut cap, policy.on_daemon_exit(DaemonId::Posix, 0, -1));
+        assert!(cap == original && sys::aspace_exit_status(original).is_ok());
+        retire_failed_aspace(&mut cap, policy.on_daemon_exit(DaemonId::Net, 0, -1));
+        assert!(cap == 0 && sys::aspace_exit_status(original).is_err());
+        uprintln!("[RESILIENCE-TEST] PASS: fatal exit retains address space until reset");
         const TEST_PATH: &str = "/tmp_persist_test.bin";
         let expected_payload: Vec<u8> = (0..16384usize)
             .map(|i| ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)

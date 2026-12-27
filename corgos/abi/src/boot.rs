@@ -59,6 +59,8 @@ pub const BOOT_FLAG_CONSOLE_LOG: u32 = 1 << 5;
 pub const BOOT_FLAG_QUIET: u32 = 1 << 6;
 /// A RAM USB slot must contain an external initrd with its own root.
 pub const BOOT_FLAG_RAM_ROOT: u32 = 1 << 7;
+/// Enable the optional Intel Wireless-AC 8265 probe for this boot.
+pub const BOOT_FLAG_IWL8265_PROBE: u32 = 1 << 8;
 
 /// Ordinary diagnostic messages remain private unless explicitly mirrored.
 pub const fn echo_log(flags: u32, milestone: bool) -> bool {

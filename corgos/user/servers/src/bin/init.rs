@@ -21,8 +21,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::acpi;
 use corgos_abi::boot::{
-    BOOT_FLAG_TEST_RESILIENCE, SERIAL_GOP_FB, SERIAL_PL011_MMIO, SERIAL_UART16550_IO,
-    SERIAL_VIRTIO_CONSOLE,
+    BOOT_FLAG_IWL8265_PROBE, BOOT_FLAG_TEST_RESILIENCE, SERIAL_GOP_FB, SERIAL_PL011_MMIO,
+    SERIAL_UART16550_IO, SERIAL_VIRTIO_CONSOLE,
 };
 use corgos_abi::cap::{CapId, CapKind, CapRights, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::daemon::{DaemonId, DaemonPolicy, DaemonSpec};
@@ -72,6 +72,7 @@ const MSI_IRQ_AUDIO: u32 = 137;
 const MSI_IRQ_NET1: u32 = 138;
 const MSI_IRQ_NET2: u32 = 139;
 const MSI_IRQ_NET3: u32 = 140;
+const IWL8265_BAR_BYTES: u64 = 8192;
 #[cfg(target_arch = "x86_64")]
 const MSI_IRQ_PCIE_HP: u32 = 141;
 
@@ -93,6 +94,7 @@ struct DiscoveredHardware {
     nvme_dev: Option<DiscoveredPciDev>,
     rtl8168_dev: Option<DiscoveredPciDev>,
     iwl7265_dev: Option<DiscoveredPciDev>,
+    iwl8265_probe: Option<DiscoveredPciDev>,
     qca6174_dev: Option<DiscoveredPciDev>,
     intel_gfx_dev: Option<DiscoveredPciDev>,
     hda_dev: Option<DiscoveredPciDev>,
@@ -367,6 +369,7 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo, cpu_ids: CpuHardwareId
         nvme_dev: None,
         rtl8168_dev: None,
         iwl7265_dev: None,
+        iwl8265_probe: None,
         qca6174_dev: None,
         intel_gfx_dev: None,
         hda_dev: None,
@@ -661,12 +664,22 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo, cpu_ids: CpuHardwareId
         {
             hw.iwl7265_dev = Some(*d);
         } else if corgos_wifi::iwl8265_fw::PROFILE.matches(d.vendor_id, d.device_id) {
-            // The 8000 family has its own two-CPU firmware transport. Do not
-            // grant the 7265 daemon this device's MMIO, IRQ or DMA resources.
+            // The 8000 family has a separate two-CPU firmware transport.
             let profile = corgos_wifi::iwl8265_fw::PROFILE;
+            let probe = cfg!(target_arch = "x86_64")
+                && info.boot_flags & BOOT_FLAG_IWL8265_PROBE != 0
+                && hw.iwl8265_probe.is_none()
+                && d.class_code == 0x02 && d.subclass == 0x80 && !d.is_bridge
+                && d.bar_phys[0] != 0 && d.bar_phys[0] & (IWL8265_BAR_BYTES - 1) == 0
+                && hw.bus_va(d.bus) != 0;
+            if probe {
+                hw.iwl8265_probe = Some(*d);
+            }
             uprintln!(
-                "[init] PCIe {:02x}:{:02x}.{} {} detected, driver offline (firmware API {} {})",
-                d.bus, d.dev, d.func, profile.name, profile.api, profile.firmware_path
+                "[init] PCIe {:02x}:{:02x}.{} {} detected, {} (firmware API {} {})",
+                d.bus, d.dev, d.func, profile.name,
+                if probe { "probe requested" } else { "driver offline" },
+                profile.api, profile.firmware_path
             );
         } else if d.vendor_id == PCI_VENDOR_QCA
             && d.device_id == PCI_DEV_QCA6174
@@ -746,6 +759,19 @@ fn discover_hardware(info: &corgos_abi::syscall::SysInfo, cpu_ids: CpuHardwareId
                 );
                 *slot = Some(*d);
             }
+        }
+    }
+
+    // Resolve conflicts before assigning a CPU or programming the device.
+    if info.boot_flags & BOOT_FLAG_IWL8265_PROBE != 0 {
+        if hw.iwl8265_probe.is_none() {
+            uprintln!("[init] 8265 probe skipped: no eligible PCI endpoint");
+        } else if hw.net_devs[0].is_some() {
+            hw.iwl8265_probe = None;
+            uprintln!("[init] 8265 probe skipped: VirtIO network takes priority");
+        } else if hw.iwl7265_dev.is_some() || hw.qca6174_dev.is_some() {
+            hw.iwl8265_probe = None;
+            uprintln!("[init] 8265 probe skipped: existing Wi-Fi adapter takes priority");
         }
     }
 
@@ -936,6 +962,86 @@ fn setup_x64_msi(bus_va: u64, dev: &DiscoveredPciDev, irq_num: u32, dest_lapic_i
 #[cfg(not(target_arch = "x86_64"))]
 fn setup_x64_msi(_bus_va: u64, _dev: &DiscoveredPciDev, _irq_num: u32, _dest_lapic_id: u32) -> bool {
     false
+}
+
+fn register_iwl8265_probe(
+    sup: &mut SupervisorRuntime<'_>,
+    wd: &DiscoveredPciDev,
+    hw: &DiscoveredHardware,
+    cpu: u32,
+    vfs_ep: CapId,
+) {
+    // Give the driver only its own function page to gate DMA after reset.
+    let func_off = ((wd.dev as u64) << 15) | ((wd.func as u64) << 12);
+    let Some(ecam_phys) = hw.ecam_phys.checked_add(((wd.bus as u64) << 20) | func_off) else {
+        uprintln!("[init] 8265 probe skipped: invalid ECAM");
+        return;
+    };
+    let Ok(mmio) = sys::cap_create(
+        CapKind::MmioRegion,
+        CAP_ROOT_CPU_CONTROL as u64,
+        wd.bar_phys[0],
+        IWL8265_BAR_BYTES,
+    ) else {
+        uprintln!("[init] 8265 probe skipped: cannot grant BAR0");
+        return;
+    };
+    let Ok(vfs) = sys::cap_derive(vfs_ep, CapRights::SEND | CapRights::GRANT, 0) else {
+        let _ = sys::cap_delete(mmio);
+        uprintln!("[init] 8265 probe skipped: cannot grant VFS access");
+        return;
+    };
+    let Ok(ecam) = sys::cap_create(
+        CapKind::MmioRegion,
+        CAP_ROOT_CPU_CONTROL as u64,
+        ecam_phys,
+        PAGE_SIZE as u64,
+    ) else {
+        let _ = sys::cap_delete(vfs);
+        let _ = sys::cap_delete(mmio);
+        uprintln!("[init] 8265 probe skipped: cannot grant PCI function page");
+        return;
+    };
+    let page = hw.bus_va(wd.bus) + func_off;
+    // SAFETY: The selected endpoint has no other driver. page maps its ECAM function.
+    if let Err(reason) = unsafe { pci::prepare_polled_pcie(page, wd) } {
+        let _ = sys::cap_delete(ecam);
+        let _ = sys::cap_delete(vfs);
+        let _ = sys::cap_delete(mmio);
+        uprintln!("[init] 8265 probe skipped: {reason}");
+        return;
+    }
+    sup.register(
+        DaemonSpec {
+            id: DaemonId::IwlWifi,
+            name: "iwlwifid",
+            deps_mask: DaemonId::Vfs.bit(),
+            // An unexpected process fault could leave DMA active. Never
+            // restart a transport probe against the same live hardware.
+            policy: DaemonPolicy::PanicReboot,
+            cascade_on_restart: false,
+        },
+        DaemonRuntime {
+            id: DaemonId::IwlWifi,
+            binary: "iwlwifid",
+            cfg: ServerBootConfig {
+                magic: SERVER_CFG_MAGIC,
+                hw_present: 1,
+                target_cpu: cpu,
+                bar_phys: wd.bar_phys[0],
+                bar_size: IWL8265_BAR_BYTES,
+                bar1_phys: ecam_phys,
+                bar1_size: PAGE_SIZE as u64,
+                pci_vendor_id: wd.vendor_id,
+                pci_device_id: wd.device_id,
+                ..Default::default()
+            },
+            caps: vec![(mmio, SLOT_HW_REG), (ecam, SLOT_HW_REG1), (vfs, SLOT_VFS_EP)],
+            has_ramdisk: false,
+            aspace_cap: 0,
+            tid: 0,
+        },
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1192,7 +1298,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         primary_blk: hw.blk_dev.is_some() || hw.ahci_dev.is_some(),
         xhci: hw.xhci_devs[0].is_some(),
         virtio_net: hw.net_devs[0].is_some(),
-        wifi: hw.iwl7265_dev.or(hw.qca6174_dev).is_some_and(|dev| dev.bar_phys[0] != 0),
+        wifi: hw.iwl7265_dev.or(hw.qca6174_dev).or(hw.iwl8265_probe)
+            .is_some_and(|dev| dev.bar_phys[0] != 0),
         ethernet: hw.rtl8168_dev.is_some_and(|dev| dev.bar_phys[2] != 0),
         hda: hw.hda_dev.is_some(),
     }.place(&hw.cpu_ids, smt);
@@ -1776,6 +1883,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                     hw_present: 1,
                     bar_phys: bar0,
                     bar_size: 8192,
+                    pci_vendor_id: wd.vendor_id,
+                    pci_device_id: wd.device_id,
                     use_msix: if msi_ok { 1 } else { 0 },
                     ..Default::default()
                 };
@@ -1885,6 +1994,10 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 net_cfg.hw_present |= 4;
                 net_deps |= DaemonId::Ath10k.bit();
             }
+        } else if let Some(wd) = hw.iwl8265_probe {
+            // A diagnostic probe is never a netd provider. Keep all Ethernet
+            // slots, NIC channels and dependencies exactly as on a normal boot.
+            register_iwl8265_probe(&mut sup, &wd, &hw, cpus.wifi, vfs_ep);
         }
     }
 
