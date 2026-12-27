@@ -813,8 +813,9 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
         Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => {
             return format!("{prog}: is a directory");
         }
-        Err(_) => {
-            return format!("command not found: {}", parts[0]);
+        Err(rc) => {
+            let (_, reason) = corgos_elf_posix::exec_error::classify(&prog, rc);
+            return format!("{}: {reason}", parts[0]);
         }
         Ok(_) => {}
     }
@@ -841,10 +842,11 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
         let _ = posix::dup2(wfd, 1);
         let _ = posix::dup2(wfd, 2);
         let _ = posix::close(wfd);
-        let _ = posix::execve(&prog, &parts);
-        let msg = format!("exec failed: {prog}\n");
+        let rc = posix::execve(&prog, &parts);
+        let (status, reason) = corgos_elf_posix::exec_error::classify(&prog, rc);
+        let msg = format!("{}: {reason}\n", parts[0]);
         let _ = posix::write(2, msg.as_bytes());
-        posix::exit(127);
+        posix::exit(status);
     }
     let _ = posix::close(wfd);
 

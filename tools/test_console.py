@@ -80,7 +80,15 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     for path in (b"/etc/shadow", b"/etc/corgi-live"):
         send(b"cat " + path + b"\n")
         assert b"cat: cannot open '" + path + b"'" in expect(corgi).splitlines(), path
+    for app in (b"acpi", b"dmesg", b"e2fsck", b"efivar", b"perf", b"screenshot", b"sshd", b"tcpdump"):
+        check_list(app + b" --help", b"sh: " + app + b": operation not permitted (root required)", corgi)
+    check_list(b"/bin/dmesg --logins > denied", b"sh: /bin/dmesg: operation not permitted (root required)", corgi)
+    send(b"stat denied\n")
+    assert b"size=0 " in expect(corgi)
+    check_list(b"./denied", b"sh: ./denied: permission denied", corgi)
+    check_list(b"rm denied && nosuchcommand", b"sh: nosuchcommand: command not found", corgi)
     check_list(b"dmesg --logins && echo WRONG || echo DENIED", b"DENIED", corgi)
+    print("Restricted commands, denied execution, stderr redirection and missing command diagnostics passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated

@@ -153,6 +153,8 @@ man -k install
 man --list
 ```
 
+The shell reports a missing command with status 127. A command that exists but cannot run returns 126. For root-only tools such as `dmesg`, the shell and desktop show that root is required. Use `sudo dmesg` if your account has permission.
+
 Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
 
 ### Terminal Sessions
