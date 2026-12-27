@@ -203,6 +203,7 @@ def run_commit_gate() -> None:
     if man_test.exists():
         run_step("Inbox manual page coverage check", [sys.executable, str(man_test)])
 
+    run_step("Offline Wi-Fi firmware packaging", [sys.executable, str(ROOT / "tools" / "test_wifi_firmware.py")])
     run_step("Offline crash symbols", [sys.executable, str(ROOT / "tools" / "test_symbolize_crash.py")])
 
 

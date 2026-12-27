@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import build_live_media as blm  # noqa: E402
+import wifi_firmware  # noqa: E402
 
 SECTOR = 512
 ESP_LBA = 2048
@@ -424,6 +425,17 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built target binaries")
     ap.add_argument("--kvm", action="store_true", help="Enable KVM acceleration (Linux host)")
     args = ap.parse_args()
+    inspect_wifi = []
+    for name in wifi_firmware.FILES:
+        inspect_wifi.extend([f"stat /lib/firmware/{name}", f"pkgget --sha256-file /lib/firmware/{name}"])
+
+    def check_wifi(log: str) -> None:
+        for name, (_, digest) in wifi_firmware.FILES.items():
+            path = f"/lib/firmware/{name}"
+            if f"{digest}  {path} " not in log or not re.search(
+                rf"path={re.escape(path)} ino=\d+ mode=0o100644 uid=0 gid=0 ", log
+            ):
+                raise SystemExit(f"[e2e-install] FAIL: missing, insecure or altered {path} on guest root")
 
     ovmf_code = ROOT / "edk2-uefi" / "ovmf-x64" / "OVMF_CODE.fd"
     ovmf_vars = ROOT / "edk2-uefi" / "ovmf-x64" / "OVMF_VARS.fd"
@@ -510,7 +522,10 @@ def main() -> int:
         target_disk = tmp / "target_disk.img"
         make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=False)
 
-        inst_rc = "\n".join(inspect_payload) + "\n" + (
+        inst_rc = "\n".join(inspect_payload + inspect_wifi) + "\n" + (
+            "echo test-only > /etc/wifi.conf\n"
+            "chmod 600 /etc/wifi.conf\n"
+            "stat /etc/wifi.conf\n"
             "install --list\n"
             "install --disk /dev/vda --hostname installed-corgos --default-boot --yes\n"
             "poweroff\n"
@@ -523,6 +538,9 @@ def main() -> int:
         )
         inst_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm)
         check_payload(inst_log)
+        check_wifi(inst_log)
+        if not re.search(r"path=/etc/wifi\.conf ino=\d+ mode=0o100600 uid=0 gid=0 ", inst_log):
+            raise SystemExit("[e2e-install] FAIL: Live test did not create the Wi-Fi configuration")
         if "CorgOS UEFI installation complete" not in inst_log:
             sys.stderr.write(inst_log)
             raise SystemExit("[e2e-install] FAIL: Live ISO installation did not succeed")
@@ -532,6 +550,8 @@ def main() -> int:
         print("[e2e-install] Step 3: Booting installed GPT disk (Live ISO detached)...", flush=True)
         verify_cmds = [
             *inspect_payload,
+            *inspect_wifi,
+            "stat /etc/wifi.conf",
             "cat /etc/hostname",
             "hostname",
             "find /etc -name hostname",
@@ -558,6 +578,9 @@ def main() -> int:
             use_kvm=args.kvm,
         )
         check_payload(boot_log)
+        check_wifi(boot_log)
+        if "cannot stat '/etc/wifi.conf' (err=-2)" not in boot_log:
+            raise SystemExit("[e2e-install] FAIL: Live Wi-Fi configuration survived installation")
         required = [
             "installed-corgos",
             "/etc/hostname",
@@ -638,10 +661,15 @@ def main() -> int:
                 "echo RAM_TRIAL_B_DONE\npoweroff\n"
             ),
             recovery_slot=recovery.parent,
+            iwl8265_probe=True,
         )
         image = ab / "ram" / "corgos-ab-x86_64.img"
         ini_path = "EFI/CORGOS/B/live.ini"
         _, ini = read_esp_files(image, [ini_path])[ini_path]
+        _, base_ini = read_esp_files(image, ["EFI/CORGOS/A/live.ini"])["EFI/CORGOS/A/live.ini"]
+        probe = b"iwl8265_probe = true\n"
+        if probe in base_ini or probe not in ini:
+            raise SystemExit("[e2e-install] FAIL: unexpected Wi-Fi probe selection")
         match = re.match(rb"crc32 = ([0-9a-fA-F]{8})\n", ini)
         if not match:
             raise SystemExit("[e2e-install] FAIL: missing trial CRC in B/live.ini")

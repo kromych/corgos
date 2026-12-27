@@ -188,7 +188,9 @@ Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. Wi-Fi requires `/etc/wifi.conf` and device firmware under `/lib/firmware/`. Live images omit both. Intel 7265D uses `iwlwifi-7265D-29.ucode`. QCA6174 uses `firmware-6.bin` and `board-2.bin` or `board.bin` under `ath10k/QCA6174/hw3.0/`.
+Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) and [Dell XPS 13 9370](docs/xps_9370_bringup.md). To connect, create `/etc/wifi.conf` as root with mode `0600` and put `ssid=...` and `psk=...` on separate lines. The installer leaves the Live session's Wi-Fi settings behind. Configure the installed system separately.
+
+The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests initialization only. Keep a wired connection for networking.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
@@ -393,6 +395,8 @@ python3 tools/check_live_media.py target/media
 
 For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
 
+The x86-64 builder verifies and copies the [vendored Wi-Fi firmware and notices](vendor/Readme.md#wi-fi-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-wifi-firmware` to omit these files. ARM images omit them by default.
+
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
@@ -577,4 +581,4 @@ Early serial port, self-relocation, and page-table routines drew inspiration fro
 
 ## License
 
-CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses.
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. The Wi-Fi firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware) and [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) terms.

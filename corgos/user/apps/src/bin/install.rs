@@ -340,6 +340,7 @@ fn should_skip_path(path: &str) -> bool {
     path.starts_with("/var/run/") || matches!(
         path,
         "/etc/rc.sh"
+            | "/etc/wifi.conf"
             | "/etc/ssh/ssh_host_ecdsa_key"
             | "/etc/ssh/ssh_host_ecdsa_key.pub"
             | "/var/log/corgos-crash.log"
@@ -1006,7 +1007,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut files_copied = 0usize;
     let mut bytes_copied = 0u64;
-    for top in ["/bin", "/etc", "/usr", "/linux", "/root", "/home", "/var"] {
+    for top in ["/bin", "/etc", "/usr", "/lib", "/linux", "/root", "/home", "/var"] {
         if let Err(msg) = copy_tree_to_ext(&mut ext, top, &mut files_copied, &mut bytes_copied, 0) {
             posix::close(fd);
             pprintln!("install: copy failed: {msg}");

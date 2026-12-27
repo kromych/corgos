@@ -83,9 +83,24 @@ bark --list
 
 * **Battery.** Build `d39e98a` reported no battery. On `b757842`, `acpi battery` and `/proc/battery` agreed on AC power and charging at 79% and 12,467 mV. Later samples reached 82% and 12,554 mV. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
 * **Audio.** On B, `bark --list` found all four tracks in the image. Each `bark --bench` completed in 24–31 ms without playback. Listen at low volume to check the speaker and headphone routes.
-* **Networking.** Keep the RTL8153 attached. The 8265 code recognizes the device and tests the [API 36 firmware layout](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/cfg/8000.c) and [two-processor transfer sequence](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c.html#715) with synthetic inputs. It leaves the radio unbound. Hardware upload, firmware startup, NVM, scanning and association remain to be tested. No Intel firmware is bundled.
+* **Networking.** Keep the RTL8153 attached. The 8265 can be selected for a [firmware startup test](#intel-wireless-ac-8265). It does not supply an interface to `netd`.
 * **Card reader.** On B the `0bda:0328` reader again timed out after 1,002 ms during SCSI initialization. This does not establish whether a card was present. Log the failing SCSI command and transfer phase, then compare cold boots with and without a card. The separate Norelsys device reported no media.
 * **Display and USB.** Try a 30 Hz external screen, switch back to the integrated panel, and check the console on another VT. Reconnect the external hub with network traffic active. Compare `free -v` and the display and USB reports before and after. Preserve the Intel port settling period and the dock's AUX retry behavior. Repeated unrelated interrupts must leave a due timer armed.
+
+## Intel Wireless-AC 8265
+
+The 8265 needs a different firmware image and load sequence from the GPD's 7265D. The X1 uses [API 36](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/cfg/8000.c) and a [two-processor upload](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c.html#715). The pinned linux-firmware release is `20251021`, version `36.c8e8e144.0`. The driver checks the 2,432,528-byte image and its SHA-256 before using it. The loading test needs no Wi-Fi credentials.
+
+Keep a working recovery slot and an independent wired connection. Substitute the tested payload directory for the example. These commands build files locally and leave the stick alone.
+
+```sh
+cargo test --release --frozen -p corgos_wifi approved_8265_api36_upload_plan
+python3 tools/build_live_media.py -a x86_64 --out-dir target/iwl-media \
+    --recovery-slot target/x1-base/ram/x86_64-REVISION-DIGEST --iwl8265-probe
+(cd target/iwl-media/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
+```
+
+The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`. A successful INIT ALIVE response would confirm execution on the card. It would still leave NVM, calibration, runtime startup, scanning, association and DHCP to verify. No SSID, passphrase or captured frame data is needed for this test.
 
 ## Regression tests
 
