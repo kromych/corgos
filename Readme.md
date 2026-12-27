@@ -626,7 +626,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.3"
+revision = "v0.2.4"
 log_device = com1
 log_level = info
 wait_for_start = false
