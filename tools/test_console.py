@@ -66,6 +66,19 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     # Exercise the provisioned account before root changes any group memberships.
     login(b"corgi", b"")
     expect(corgi)
+    disabled = b"screensaver: idle timeout is disabled"
+    default = b"screensaver: idle timeout is 300s"
+    check_list(b"screensaver -t", default, corgi)
+    check_list(b"screensaver -t 1", b"screensaver: idle timeout is 5s", corgi)
+    expect(rb"\x1b\[\?25l\x1b\[2J\x1b\[H")
+    send(b"q")
+    expect(corgi)
+    check_list(b"screensaver off", b"screensaver: idle auto-start disabled", corgi)
+    check_list(b"screensaver -t", disabled, corgi)
+    check_list(b"screensaver -t default", default, corgi)
+    check_list(b"sh -c 'screensaver -t'", default, corgi)
+    check_list(b"sh -c 'screensaver -t' < /etc/passwd", disabled, corgi)
+    print("Ordinary console idle timer launched, dismissed and restored the shell")
     identity = b"uid=1000(corgi) gid=1000(corgi)"
     check_list(b"id", identity, corgi)
     check_list(b"pwd", b"/home/corgi", corgi)
@@ -126,6 +139,7 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     send(b"tmux\n")
     expect(rb"\[0:0 sh\]")
     expect(user)
+    check_list(b"screensaver -t 5", disabled, user)
     check_list(b"id", identity, user)
     send(b"desktop --smoke --frames 1\n")
     assert b"requires the active local console" in expect(user)
@@ -150,6 +164,18 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
 
     login(b"root", b"corgos")
     assert b"corgos\r\n" not in expect(root)
+    check_list(b"screensaver -t", default)
+    check_list(b"screensaver -t 60", b"screensaver: idle timeout is 60s")
+    check_list(b"sysctl -w hw.console.screensaver_sec=20", b"hw.console.screensaver_sec = 20")
+    check_list(b"screensaver -t", b"screensaver: idle timeout is 60s")
+    check_list(b"screensaver -t 0", disabled)
+    check_list(b"screensaver -t", disabled)
+    check_list(b"screensaver -t default", b"screensaver: idle timeout is 20s")
+    check_list(b"sysctl -w hw.console.screensaver_sec=0", b"hw.console.screensaver_sec = 0")
+    check_list(b"screensaver -t", disabled)
+    check_list(b"sysctl -w hw.console.screensaver_sec=300", b"hw.console.screensaver_sec = 300")
+    check_list(b"screensaver -t", default)
+    print("Root console idle settings respected local overrides and the system default")
     send(b"cat /proc/stacks\n")
     snapshot = expect(root)
     target = rb"x-v[23]" if guest_arch == "x86_64" else rb"av84"

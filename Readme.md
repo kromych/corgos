@@ -190,7 +190,9 @@ view --info /tmp/console.png
 view /tmp/console.png
 ```
 
-Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards. Run `screensaver` for the Matrix rain and Cardigan Corgi animation or configure automatic idle activation in the shell with `screensaver -t 180`.
+Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards.
+
+Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the console, over SSH or in `tmux`. Only an idle shell directly on the active console starts it automatically. Use `screensaver -t` to check the effective timeout, `screensaver -t 180` to set three minutes for this shell, or `screensaver off` to disable it. Use `screensaver -t default` to follow `hw.console.screensaver_sec` again. The system default is 300 seconds.
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 

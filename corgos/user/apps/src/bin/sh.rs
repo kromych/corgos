@@ -36,7 +36,21 @@ use corgos_elf_posix::line_edit::{
 use libposix::{self as posix, pprint, pprintln};
 
 const HISTORY_MAX_ENTRIES: usize = 256;
-const DEFAULT_SAVER_IDLE_SEC: u64 = 180;
+
+#[derive(Clone, Copy)]
+struct IdleSaver {
+    local: Option<u32>,
+    force_pty: bool,
+}
+
+impl IdleSaver {
+    fn seconds(self) -> u32 {
+        if self.force_pty || self.local == Some(0) {
+            return 0;
+        }
+        posix::console_idle_timeout().map_or(0, |default| self.local.unwrap_or(default))
+    }
+}
 
 fn user_home_dir() -> String {
     let euid = posix::geteuid();
@@ -205,7 +219,7 @@ fn run_builtin(
     cmd: &SimpleCmd,
     history: &mut CommandHistory,
     jobs: &mut JobTable,
-    saver_idle_sec: &mut u64,
+    saver: &mut IdleSaver,
 ) -> Option<Outcome> {
     let ok = Some(Outcome::exit(0));
     let failed = Some(Outcome::exit(1));
@@ -214,26 +228,28 @@ fn run_builtin(
         "false" => failed,
         "screensaver" => match cmd.argv.get(1).map(String::as_str) {
             Some("off") => {
-                *saver_idle_sec = 0;
+                saver.local = Some(0);
                 pprintln!("screensaver: idle auto-start disabled");
                 ok
             }
             Some("-t" | "--timeout") => {
                 if let Some(val) = cmd.argv.get(2) {
-                    if val == "off" || val == "0" {
-                        *saver_idle_sec = 0;
-                        pprintln!("screensaver: idle auto-start disabled");
-                    } else if let Ok(sec) = val.parse::<u64>() {
-                        *saver_idle_sec = sec.clamp(5, 86400);
-                        pprintln!("screensaver: idle timeout set to {}s", *saver_idle_sec);
+                    if val == "default" {
+                        saver.local = None;
+                    } else if val == "off" {
+                        saver.local = Some(0);
+                    } else if let Ok(sec) = val.parse::<u32>() {
+                        saver.local = Some(if sec == 0 { 0 } else { sec.clamp(5, 86400) });
                     } else {
                         pprintln!("screensaver: invalid timeout '{val}'");
                         return failed;
                     }
-                } else if *saver_idle_sec == 0 {
+                }
+                let seconds = saver.seconds();
+                if seconds == 0 {
                     pprintln!("screensaver: idle timeout is disabled");
                 } else {
-                    pprintln!("screensaver: idle timeout is {}s", *saver_idle_sec);
+                    pprintln!("screensaver: idle timeout is {seconds}s");
                 }
                 ok
             }
@@ -333,6 +349,7 @@ fn run_builtin(
         }
         "help" => {
             pprintln!("CorgOS shell");
+            pprintln!("Console idle timer: screensaver -t [SEC|default], screensaver off");
             pprintln!("Builtins: true, false, cd, pwd, clear, history [-c], jobs [-l], fg [%n], bg [%n], wait, help, exit, sync");
             pprintln!("Utilities: ls, cat, echo, mkdir, rm, stat, uname, hostname, ddns, date, ntpdate, sleep, jail, perf, btop,");
             pprintln!("           nano, su, sudo, passwd, useradd,");
@@ -432,13 +449,13 @@ fn run_pipeline(
     pipeline: Pipeline,
     history: &mut CommandHistory,
     jobs: &mut JobTable,
-    saver_idle_sec: &mut u64,
+    saver: &mut IdleSaver,
 ) -> Outcome {
     let Pipeline { stages, background, text, .. } = pipeline;
     if !background && stages.len() == 1 {
         let cmd = &stages[0];
         if cmd.redir_in.is_none() && cmd.redir_out.is_none() {
-            if let Some(result) = run_builtin(cmd, history, jobs, saver_idle_sec) {
+            if let Some(result) = run_builtin(cmd, history, jobs, saver) {
                 return result;
             }
         }
@@ -505,7 +522,7 @@ fn execute_line(
     line: &str,
     history: &mut CommandHistory,
     jobs: &mut JobTable,
-    saver_idle_sec: &mut u64,
+    saver: &mut IdleSaver,
 ) -> Outcome {
     let mut result = Outcome::exit(0);
     let trimmed = line.trim();
@@ -523,7 +540,7 @@ fn execute_line(
     // the status of the last pipeline actually executed intact.
     for pipeline in pipelines {
         if pipeline.run_if.accepts(result.code) {
-            result = run_pipeline(pipeline, history, jobs, saver_idle_sec);
+            result = run_pipeline(pipeline, history, jobs, saver);
             if result.stop {
                 break;
             }
@@ -642,8 +659,9 @@ fn read_line_interactive(
     editor: &mut LineEditor,
     history: &CommandHistory,
     pending_in: &mut VecDeque<u8>,
-    saver_idle_sec: u64,
+    saver: IdleSaver,
 ) -> Option<String> {
+    let mut saver_idle_sec = saver.seconds();
     let mut read_buf = [0u8; 64];
     let mut out_buf = Vec::with_capacity(128);
     let _ = posix::set_tty_mode(0, false, false);
@@ -672,9 +690,15 @@ fn read_line_interactive(
                 events: POLLIN,
                 revents: 0,
             }];
-            let wait_ms = saver_idle_sec.saturating_mul(1000).min(i32::MAX as u64) as i32;
+            let wait_ms = saver_idle_sec.saturating_mul(1000).min(i32::MAX as u32) as i32;
             let rc = posix::poll_timeout(&mut pfds, wait_ms);
             if rc == 0 {
+                // A VT switch or system policy change can occur during poll.
+                let current = saver.seconds();
+                if current != saver_idle_sec {
+                    saver_idle_sec = current;
+                    continue;
+                }
                 run_idle_screensaver();
                 let _ = posix::set_tty_mode(0, false, false);
                 let cur_text = editor.buffer_str();
@@ -737,10 +761,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let needs_login = posix::console_login_required().unwrap_or_else(|_| posix::exit(1));
     let mut history = CommandHistory::new(HISTORY_MAX_ENTRIES);
     let mut jobs = JobTable::new();
-    let mut saver_idle_sec = DEFAULT_SAVER_IDLE_SEC;
+    let mut saver = IdleSaver { local: None, force_pty: false };
     if !needs_login && args.get(1).is_some_and(|arg| arg == "-c") {
         let Some(line) = args.get(2) else { posix::exit(2) };
-        let result = execute_line(line, &mut history, &mut jobs, &mut saver_idle_sec);
+        let result = execute_line(line, &mut history, &mut jobs, &mut saver);
         posix::exit(result.code);
     }
     if !needs_login {
@@ -752,7 +776,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let mut result = Outcome::exit(0);
             for line in script.lines().map(str::trim) {
                 if !line.is_empty() && !line.starts_with('#') {
-                    result = execute_line(line, &mut history, &mut jobs, &mut saver_idle_sec);
+                    result = execute_line(line, &mut history, &mut jobs, &mut saver);
                     if result.stop {
                         break;
                     }
@@ -769,10 +793,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         .and_then(|w| w[1].parse::<u8>().ok())
         .filter(|&n| (1..=9).contains(&n));
     let no_rc = is_tty1 || force_pty || vt_num.is_some() || args.iter().any(|a| a == "--no-rc");
-    if force_pty {
-        // Remote SSH sessions must never launch the local framebuffer screensaver.
-        saver_idle_sec = 0;
-    }
+    saver.force_pty = force_pty;
 
     // Only the primary boot shell runs the trusted startup script, once.
     if needs_login && posix::getpid() == 1 && !no_rc && trusted_startup_script() {
@@ -781,7 +802,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     pprintln!("+ {trimmed}");
-                    if execute_line(trimmed, &mut history, &mut jobs, &mut saver_idle_sec).stop {
+                    if execute_line(trimmed, &mut history, &mut jobs, &mut saver).stop {
                         break;
                     }
                 }
@@ -828,21 +849,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprint!("{prompt}");
 
         let submitted = if interactive_tty {
-            let eff_saver = if force_pty {
-                0
-            } else if let Ok(s) = posix::sysctl_get("hw.console.screensaver_sec") {
-                s.split_once(" = ")
-                    .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-                    .unwrap_or(saver_idle_sec)
-            } else {
-                saver_idle_sec
-            };
             let Some(line) = read_line_interactive(
                 &prompt,
                 &mut editor,
                 &history,
                 &mut pending_in,
-                eff_saver,
+                saver,
             ) else {
                 pprintln!("");
                 posix::exit(0);
@@ -885,7 +897,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     save_history(&history);
                 }
             }
-            execute_line(&effective, &mut history, &mut jobs, &mut saver_idle_sec);
+            execute_line(&effective, &mut history, &mut jobs, &mut saver);
         }
     }
 }

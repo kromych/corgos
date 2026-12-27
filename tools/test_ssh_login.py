@@ -280,6 +280,32 @@ def exercise_session(ssh: list[str]) -> None:
                 expect(b"corgos:/root# ", 5)
                 print("SSH btop updated in place and followed a small PTY before its next tick")
 
+            def check_idle_disabled(prompt: bytes) -> None:
+                for command in (b"screensaver -t", b"screensaver -t 5"):
+                    send(command + b"\n")
+                    output = expect(prompt, 5)
+                    if b"screensaver: idle timeout is disabled" not in output:
+                        raise RuntimeError(f"PTY enabled the console timer: {output[-300:]!r}")
+                if pending or receive(1.5):
+                    raise RuntimeError(f"unexpected idle PTY output: {pending[:120]!r}")
+
+            def check_nested_shells() -> None:
+                prompt = b"corgos:/root# "
+                send(b"sysctl -w hw.console.screensaver_sec=1\n")
+                expect(b"hw.console.screensaver_sec = 1", 5)
+                expect(prompt, 5)
+                check_idle_disabled(prompt)
+                for command, child in ((b"sh", prompt), (b"su corgi", b"$ ")):
+                    send(command + b"\n")
+                    expect(child, 5)
+                    check_idle_disabled(child)
+                    send(b"exit\n")
+                    expect(prompt, 5)
+                send(b"sysctl -w hw.console.screensaver_sec=300\n")
+                expect(b"hw.console.screensaver_sec = 300", 5)
+                expect(prompt, 5)
+                print("SSH login, nested sh and su stayed idle with a one-second console timer")
+
             def check_screensaver() -> None:
                 resize(8, 32)
                 send(b"screensaver --ascii --fps 5 --size 80x24\n")
@@ -345,6 +371,7 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"\ncapture-refused", timeout=5)
                     expect(b"corgos:/root# ", timeout=5)
                     print("SSH listed the camera inventory but could not request a frame")
+                    check_nested_shells()
                     # A root PTY may run terminal apps, but cannot take over the display.
                     for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):
                         send(program + b" || echo gfx-refused\n")
@@ -371,6 +398,7 @@ def exercise_session(ssh: list[str]) -> None:
                     send(b"tmux new -s travel\n")
                     expect(b"[travel:0 sh]")
                     expect(b"# ")
+                    check_idle_disabled(b"corgos:/root# ")
                     send(b"less /usr/share/man/man1/nano.1\n")
                     expect(b"lines 1-23/", 5)
                     resize(16, 72)

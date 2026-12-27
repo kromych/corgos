@@ -998,6 +998,17 @@ pub fn isatty(fd: i32) -> bool {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
 }
 
+/// The current system default, only for a direct foreground console.
+/// A zero default is distinct from an ineligible terminal or a failed query.
+pub fn console_idle_timeout() -> Option<u32> {
+    let req = posix_msg(PosixOp::Isatty);
+    let reply = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).ok()?;
+    if reply.words[0] != 1 || reply.words[1] != 1 {
+        return None;
+    }
+    u32::try_from(reply.words[2]).ok()
+}
+
 pub fn set_tty_mode(fd: i32, canonical: bool, echo: bool) -> i32 {
     let mut req = posix_msg(PosixOp::SerialSetMode);
     req.words[0] = fd as u64;

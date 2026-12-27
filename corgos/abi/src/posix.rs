@@ -440,6 +440,8 @@ pub enum PosixOp {
     Pipe = 34,
     Poll = 35,
     Ioctl = 36,
+    /// words[0] is the fd. Reply with the TTY flag. For stdin, words[1]
+    /// marks direct foreground console I/O and words[2] is its idle timeout.
     Isatty = 37,
     Fcntl = 38,
     ReadLink = 39,
