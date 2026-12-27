@@ -12,6 +12,7 @@ mod commit;
 mod index;
 mod object;
 mod pack;
+mod push;
 mod refs;
 mod repository;
 mod transfer;
@@ -22,6 +23,7 @@ use core::fmt;
 
 pub use cli::{run, USAGE};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use push::PushPolicy;
 pub use refs::Head;
 pub use repository::Repository;
 

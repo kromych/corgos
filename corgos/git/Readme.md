@@ -19,7 +19,7 @@ A commit requires an attached branch, a working repository with a direct `core.b
 
 The index must be a plain stage-zero v2 index whose entries produce the exact tree at HEAD. A first commit can start without an index. Corgit accepts the optional TREE cache and discards it on rewrite. It refuses other extensions, staged changes, conflicts and operations such as merges or rebases. The new tree retains all unselected entries including symlinks and Gitlinks.
 
-A push takes one branch and an explicit local bare directory with `[core]` and `bare = true`. It creates the same branch there or checks that its old tip is an ancestor of the new commit. Corgit does not run server hooks, enforce a server's branch policy, write reflogs or configure remotes. Use only repositories you control. Do not use this local transport on a managed Git service's storage.
+A push takes one named branch or tag and an explicit local bare directory with `[core]` and `bare = true`. By default, a branch may only advance and an existing tag may only retain its current value. An ambiguous short name needs a full ref such as `refs/tags/v1`. Use `--force-with-lease=OID` to replace only the specified old tip or `--force-with-lease=` to require a new ref. Explicit `--force` allows a rewrite without a caller-supplied old tip. All three modes compare the observed value again under lock before publication. Corgit does not run server hooks, enforce a server's branch policy, write reflogs or configure remotes. Use only repositories you control. Do not use this local transport on a managed Git service's storage.
 
 ## Filesystem contract
 

@@ -731,3 +731,43 @@ fn named_commit_preserves_unselected_gitlinks_and_symlinks() {
     );
     repo.git(&["fsck", "--strict"]);
 }
+
+#[test]
+fn explicit_force_and_exact_leases_support_branches_and_tags() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    let first = String::from_utf8(repo.git(&["rev-parse", "HEAD"])).unwrap();
+    let lease = format!("--force-with-lease={}", first.trim());
+    repo.git(&["tag", "-a", "v1", "-m", "release"]);
+    repo.corgit(&["init", "--bare", "server"]);
+    let push = |policy: &str, name: &str| repo.corgit(&["push", policy, "server", name]);
+    repo.reject(&["push", &lease, "server", "main"]);
+    push("--force-with-lease=", "main");
+    repo.corgit(&["push", "server", "v1"]);
+    assert_eq!(
+        repo.git(&["-C", "server", "rev-parse", "v1"]),
+        repo.git(&["rev-parse", "v1"])
+    );
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let second = repo.git(&["rev-parse", "HEAD"]);
+    repo.reject(&["push", "--force-with-lease=", "server", "main"]);
+    push(&lease, "main");
+    repo.git(&["tag", "-f", "v1"]);
+    repo.reject(&["push", "server", "v1"]);
+    repo.corgit(&["branch", "v1"]);
+    repo.reject(&["push", "--force", "server", "v1"]);
+    push("--force", "refs/tags/v1");
+    assert_eq!(repo.git(&["-C", "server", "rev-parse", "v1"]), second);
+    repo.git(&["update-ref", "refs/heads/main", first.trim()]);
+    repo.reject(&["push", &lease, "server", "main"]);
+    repo.reject(&["push", "--force-with-lease=bad", "server", "main"]);
+    repo.reject(&["push", "server", "main"]);
+    assert_eq!(repo.git(&["-C", "server", "rev-parse", "main"]), second);
+    push("--force", "main");
+    assert_eq!(
+        repo.git(&["-C", "server", "rev-parse", "main"]),
+        first.as_bytes()
+    );
+    repo.git(&["-C", "server", "fsck", "--strict"]);
+}
