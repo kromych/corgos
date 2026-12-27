@@ -13,6 +13,9 @@ mod loom_concurrency;
 
 // Exercise production kernel code in the hosted test harness.
 #[cfg(test)]
+#[path = "../../corgos/kernel/start/src/mm/shared_refs.rs"]
+mod shared_refs;
+#[cfg(test)]
 #[path = "../../corgos/kernel/start/src/boot_user/initrd.rs"]
 mod initrd;
 #[cfg(test)]

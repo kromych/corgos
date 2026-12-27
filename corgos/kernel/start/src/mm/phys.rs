@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use super::shared_refs::{update_prefix, Change};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use crate::percpu::{current_cpu, total_magazine_pages, PAGE_MAGAZINE_BATCH, PAGE_MAGAZINE_CAP};
@@ -245,7 +246,8 @@ pub fn cow_share_inc_range(base_pa: u64, pages: usize) {
     }
     let zero_pa = ZERO_PAGE_PHYS.load(Ordering::Relaxed);
     let mut st = OWNED_STATE.lock();
-    for i in 0..pages {
+    let done = update_prefix(&mut st.refs, base_pa, pages, zero_pa, Change::Share);
+    for i in done..pages {
         let pa = base_pa + (i * PAGE_SIZE) as u64;
         if pa != 0 && pa != zero_pa {
             let entry = st.refs.entry(pa).or_insert(1);
@@ -264,6 +266,10 @@ pub fn release_owned_range(base_pa: u64, pages: usize) {
     let mut to_free: Vec<(u64, PageTag)> = Vec::new();
     {
         let mut st = OWNED_STATE.lock();
+        let done = update_prefix(&mut st.refs, base_pa, pages, zero_pa, Change::Release);
+        if done == pages {
+            return;
+        }
         // Fast path: releasing an entire unshared managed run in O(log N) without per-page splits.
         let end_pa = base_pa + (pages * PAGE_SIZE) as u64;
         let whole_unshared = st
@@ -290,7 +296,7 @@ pub fn release_owned_range(base_pa: u64, pages: usize) {
             free_contiguous_tagged(base_pa, pages, tag);
             return;
         }
-        for i in 0..pages {
+        for i in done..pages {
             let pa = base_pa + (i * PAGE_SIZE) as u64;
             if pa == 0 || pa == zero_pa {
                 continue;
