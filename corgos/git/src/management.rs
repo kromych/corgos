@@ -88,8 +88,10 @@ impl<F: Fs> Repository<'_, F> {
         let lock = format!("{}.lock", self.path(name, true)?);
         self.fs.create(&lock, &[], false)?;
         let result = op();
-        self.fs.remove_file(&lock)?;
-        result
+        let unlock = self.fs.remove_file(&lock);
+        let value = result?;
+        unlock?;
+        Ok(value)
     }
 
     /// Delete a named ref while holding HEAD, the ref and packed-refs locks.

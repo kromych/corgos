@@ -1,6 +1,6 @@
 //! Local Git object graph transfers. Metadata, hooks and filesystem entries
 //! from the source checkout are never copied. Only the named objects travel.
-use super::index::{self, MAX_CHECKOUT_NAMES, MAX_NODES, MAX_PATH};
+use super::index::{self, MAX_CHECKOUT_BYTES, MAX_NODES};
 use super::{join, text, tree, Error, Fs, Head, Kind, Object, Oid, PushPolicy, Repository, Result};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
@@ -112,7 +112,7 @@ impl<F: Fs> Repository<'_, F> {
         dst.publish("HEAD", head_line.as_bytes())
     }
 
-    /// Fresh checkout only. No overlays, link creation or submodule fetches.
+    /// Fresh checkout only. Verify the tree and index before creating files.
     pub(crate) fn checkout(&self, dest: &str, id: Oid) -> Result<()> {
         let files = self.fs.checkout_files(&join(&self.dir, "config"), |create| {
             self.populate(dest, id, create)
@@ -126,42 +126,25 @@ impl<F: Fs> Repository<'_, F> {
         id: Oid,
         create: &mut super::CheckoutWriter<'_>,
     ) -> Result<index::Files> {
-        let root = self.current_tree(id)?;
-        let mut pending = vec![(String::new(), root)];
-        let mut files = BTreeMap::new();
-        let mut entries = MAX_NODES;
-        let mut names = MAX_CHECKOUT_NAMES;
-        let mut bytes = MAX_TRANSFER;
-        while let Some((prefix, tree_id)) = pending.pop() {
-            let tree = self.object(tree_id)?;
-            tree::entries(&tree.data, |entry| {
-                let rel = format!("{prefix}{}", entry.name);
-                if rel.len() > MAX_PATH {
-                    return Err(Error::TooLarge);
-                }
-                entries = entries.checked_sub(1).ok_or(Error::TooLarge)?;
-                names = names.checked_sub(rel.len()).ok_or(Error::TooLarge)?;
-                let path = join(dest, &rel);
-                match entry.mode {
-                    "40000" => {
-                        self.fs.mkdir(&path)?;
-                        pending.push((format!("{rel}/"), entry.id));
-                    }
-                    "160000" => {
-                        self.fs.mkdir(&path)?;
-                        files.insert(rel, (0o160000, entry.id));
-                    }
-                    "120000" => return Err(Error::Unsupported("checkout of symbolic link")),
-                    _ => {
-                        let data = self.object(entry.id)?.data;
-                        bytes = bytes.checked_sub(data.len()).ok_or(Error::TooLarge)?;
-                        let exec = entry.mode == "100755";
-                        create(&path, &data, exec)?;
-                        files.insert(rel, (if exec { 0o100755 } else { 0o100644 }, entry.id));
-                    }
-                }
-                Ok(())
-            })?;
+        let files = self.files_at(id)?;
+        let mut previous = "";
+        let mut bytes = MAX_CHECKOUT_BYTES;
+        for (rel, &(mode, id)) in &files {
+            for parent in tree::new_parents(rel, previous) {
+                self.fs.mkdir(&join(dest, parent))?;
+            }
+            previous = rel;
+            let path = join(dest, rel);
+            if mode == 0o160000 {
+                self.fs.mkdir(&path)?;
+                continue;
+            }
+            let data = self.checkout_blob(id, &mut bytes)?;
+            if mode == 0o120000 {
+                self.create_link(dest, rel, &path, &data, &files)?;
+            } else {
+                create(&path, &data, mode == 0o100755)?;
+            }
         }
         Ok(files)
     }

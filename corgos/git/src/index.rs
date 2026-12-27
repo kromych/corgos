@@ -1,21 +1,33 @@
 //! Stage-zero Git index v2 and deterministic tree construction.
 use super::{text, tree, Error, Kind, Object, Oid, Result};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use core::borrow::Borrow;
 use corgos_sha1::sha1;
 
+/// Object graph traversal and network transfers have their own, smaller bounds.
 pub(crate) const MAX_NODES: usize = 100_000;
+pub(crate) const MAX_CHECKOUT_ENTRIES: usize = 160_000;
+pub(crate) const MAX_CHECKOUT_BYTES: usize = 3 * 1024 * 1024 * 1024;
 pub(crate) const MAX_CHECKOUT_NAMES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_PATH: usize = 2048;
-pub(crate) const MAX_INDEX: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INDEX: usize = 24 * 1024 * 1024;
+// Header, checksum, each v2 record with the maximum padding and the names.
+const _: () = assert!(32 + MAX_CHECKOUT_ENTRIES * 70 + MAX_CHECKOUT_NAMES <= MAX_INDEX);
 pub(crate) type Files = BTreeMap<String, (u32, Oid)>;
 const INVALID: Error = Error::Invalid("Git index");
 
 /// Git index v2, sorted by pathname. Zeroed stat fields force Git to
 /// refresh the metadata on first use rather than trust fabricated times.
-pub(crate) fn encode(files: Files) -> Vec<u8> {
-    let mut data = Vec::from(b"DIRC\0\0\0\x02");
+pub(crate) fn encode(files: impl Borrow<Files>) -> Vec<u8> {
+    let files = files.borrow();
+    let size = files
+        .keys()
+        .map(|p| (63 + p.len()).next_multiple_of(8))
+        .sum::<usize>();
+    let mut data = Vec::with_capacity(32 + size);
+    data.extend_from_slice(b"DIRC\0\0\0\x02");
     data.extend_from_slice(&(files.len() as u32).to_be_bytes());
-    for (path, (mode, id)) in files {
+    for (path, &(mode, id)) in files {
         let start = data.len();
         data.extend_from_slice(&[0; 24]);
         data.extend_from_slice(&mode.to_be_bytes());
@@ -53,7 +65,7 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Files> {
         return Err(Error::Invalid("index checksum"));
     }
     let count = u32::from_be_bytes(body[8..12].try_into().map_err(|_| INVALID)?) as usize;
-    if count > MAX_NODES {
+    if count > MAX_CHECKOUT_ENTRIES {
         return Err(Error::TooLarge);
     }
     let mut data = &body[12..];
@@ -136,12 +148,12 @@ fn finish(
 /// names. Close each subtree as soon as the next file leaves it. The
 /// caller can hash only (index validation) or write the resulting objects.
 pub(crate) fn tree_id(files: &Files, mut store: impl FnMut(&Object) -> Result<Oid>) -> Result<Oid> {
-    if files.len() > MAX_NODES {
+    if files.len() > MAX_CHECKOUT_ENTRIES {
         return Err(Error::TooLarge);
     }
     let mut stack = vec![Directory::default()];
     let mut names = MAX_CHECKOUT_NAMES;
-    let mut dirs = MAX_NODES - files.len();
+    let mut dirs = MAX_CHECKOUT_ENTRIES - files.len();
     for (path, &(mode, id)) in files {
         names = names.checked_sub(path.len()).ok_or(Error::TooLarge)?;
         let mut depth = 1;
@@ -215,5 +227,23 @@ mod tests {
         let mut files = decode(&sample()).unwrap();
         files.insert("a/b".into(), (0o100644, Oid([2; 20])));
         assert!(tree_id(&files, Object::id).is_err());
+    }
+
+    #[test]
+    fn linux_sized_index_round_trips_above_the_transfer_entry_limit() {
+        let files: Files = (0..=MAX_NODES)
+            .map(|n| {
+                (
+                    format!("src/{:04}/file{n}", n / 100),
+                    (0o100644, Oid([1; 20])),
+                )
+            })
+            .collect();
+        let root = tree_id(&files, Object::id).unwrap();
+        let bytes = encode(files);
+        assert!(bytes.len() < MAX_INDEX);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.len(), MAX_NODES + 1);
+        assert_eq!(tree_id(&decoded, Object::id).unwrap(), root);
     }
 }

@@ -1,5 +1,5 @@
-use super::{text, Error, Oid, Result};
-use alloc::format;
+use super::{index::MAX_PATH, text, Error, Oid, Result};
+use alloc::{format, string::String, vec::Vec};
 
 pub(crate) struct TreeEntry<'a> {
     pub mode: &'a str,
@@ -16,6 +16,46 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
         return Err(Error::Invalid("tree name"));
     }
     Ok(())
+}
+
+/// Resolve only leading parent steps, where the ancestors are known directories.
+/// Never cancel "name/.." lexically: name could be a link on disk. Keep the
+/// original spelling (including "./") for the symlink and Git blob checksum.
+pub(crate) fn link_destination(path: &str, target: &str) -> Result<String> {
+    if target.len() > MAX_PATH {
+        return Err(Error::TooLarge);
+    }
+    let mut parts: Vec<_> = path.split('/').collect();
+    parts.pop();
+    let mut named = false;
+    for name in target.split('/') {
+        match name {
+            "." => (),
+            ".." if !named && !parts.is_empty() => {
+                parts.pop();
+            }
+            _ => {
+                valid_name(name)?;
+                parts.push(name);
+                named = true;
+            }
+        }
+    }
+    if !named {
+        return Err(Error::Invalid("symbolic link target"));
+    }
+    let dest = parts.join("/");
+    if dest.len() > MAX_PATH {
+        return Err(Error::TooLarge);
+    }
+    Ok(dest)
+}
+
+/// Full paths are sorted, so a directory's children form one contiguous run.
+/// Only visit the parents we have yet to create or check for this run.
+pub(crate) fn new_parents<'a>(path: &'a str, previous: &'a str) -> impl Iterator<Item = &'a str> {
+    path.match_indices('/')
+        .filter_map(move |(end, _)| (!previous.starts_with(&path[..=end])).then_some(&path[..end]))
 }
 
 pub(crate) fn entries(
@@ -37,6 +77,9 @@ pub(crate) fn entries(
         let (raw, rest) = data[end + 1..]
             .split_first_chunk::<20>()
             .ok_or(Error::Invalid("tree ID"))?;
+        if *raw == [0; 20] {
+            return Err(Error::Invalid("tree ID"));
+        }
         visit(TreeEntry {
             mode,
             name,
@@ -63,6 +106,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relative_link_targets_must_remain_inside_the_checkout() {
+        let name = "arch/arm64/tools/syscall_64.tbl";
+        assert_eq!(
+            link_destination(name, "../.././../scripts/syscall.tbl").unwrap(),
+            "scripts/syscall.tbl"
+        );
+        for target in [
+            "",
+            "/",
+            "/tmp/file",
+            "../../../../outside",
+            "./../.gIt/config",
+            "../link/../file",
+            ".",
+            "a//b",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+        ] {
+            assert!(link_destination(name, target).is_err(), "{target:?}");
+        }
+        assert_eq!(
+            link_destination(name, &"a".repeat(MAX_PATH + 1)),
+            Err(Error::TooLarge)
+        );
+    }
+
+    #[test]
     fn refuse_metadata_paths_and_truncated_tree_ids_before_visiting() {
         for name in [".", "..", ".git", ".GIT", "a/b", "x\\y", "line\n"] {
             let mut raw = format!("100644 {name}\0").into_bytes();
@@ -78,5 +149,8 @@ mod tests {
             entries(&short, |_| panic!()),
             Err(Error::Invalid("tree ID"))
         );
+        let mut null = b"160000 link\0".to_vec();
+        null.extend_from_slice(&[0; 20]);
+        assert_eq!(entries(&null, |_| panic!()), Err(Error::Invalid("tree ID")));
     }
 }

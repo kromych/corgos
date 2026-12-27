@@ -105,6 +105,11 @@ pub trait Fs {
     fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>>;
     /// Immediate names only, excluding "." and "..".
     fn list(&self, path: &str) -> Result<Vec<String>>;
+    /// Reject metadata that cannot be represented in a subsequent listing.
+    /// The final component also needs space for its lock suffix.
+    fn check_metadata_path(&self, _rel: &str) -> Result<()> {
+        Ok(())
+    }
     /// Both directory and file creation are exclusive.
     fn mkdir(&self, path: &str) -> Result<()>;
     /// Write and flush a fresh regular file. Remove it on write failure.

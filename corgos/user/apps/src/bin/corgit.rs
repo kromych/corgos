@@ -128,6 +128,16 @@ impl Local {
 }
 
 impl Fs for Local {
+    fn check_metadata_path(&self, rel: &str) -> Result<()> {
+        let mut parts = rel.rsplit('/');
+        if parts.next().is_some_and(|n| n.len() + ".lock".len() >= 63)
+            || parts.any(|n| n.len() >= 63)
+        {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+
     fn unix_seconds(&self) -> Result<u64> {
         corgos_apps::net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))
     }
