@@ -852,6 +852,14 @@ pub fn rmdir(path: &str) -> i32 {
 }
 
 fn two_path_op(op: PosixOp, p1: &str, p2: &str) -> i32 {
+    for path in [p1, p2] {
+        if path.is_empty() || path.as_bytes().contains(&0) {
+            return -EINVAL;
+        }
+        if path.len() > 4095 {
+            return -ENAMETOOLONG;
+        }
+    }
     with_shm(|shm| {
         let mut buf = Vec::with_capacity(p1.len() + 1 + p2.len());
         buf.extend_from_slice(p1.as_bytes());
@@ -876,6 +884,12 @@ pub fn link(oldpath: &str, newpath: &str) -> i32 {
 
 pub fn rename(oldpath: &str, newpath: &str) -> i32 {
     two_path_op(PosixOp::Rename, oldpath, newpath)
+}
+
+/// Publish a completed file within its directory. Unsupported filesystems
+/// fail before removing the old name. Use fsync separately for durability.
+pub fn rename_atomic(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::RenameAtomic, oldpath, newpath)
 }
 
 pub fn readlink(path: &str) -> Result<String, i32> {

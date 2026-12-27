@@ -1116,7 +1116,10 @@ impl PosixState {
         path2: &str,
         w3: u64,
     ) -> Result<IpcMsg, i32> {
-        let rename = op == PosixOp::Rename && path1 != path2;
+        if path1.len() > 4095 || path2.len() > 4095 {
+            return Err(-ENAMETOOLONG);
+        }
+        let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
         let snapshot = if rename { self.snapshot_open_file(path2)? } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());

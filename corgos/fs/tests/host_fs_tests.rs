@@ -835,3 +835,6 @@ fn unlink_device_node_preserves_blocks_matching_device_number() {
         assert!(fs.device().blocks[2] == bitmap);
     }
 }
+
+#[path = "host_fs_tests/rename.rs"]
+mod rename;

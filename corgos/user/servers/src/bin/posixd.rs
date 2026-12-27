@@ -851,7 +851,8 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
         }
         x if x == PosixOp::Symlink as u64
             || x == PosixOp::Link as u64
-            || x == PosixOp::Rename as u64 =>
+            || x == PosixOp::Rename as u64
+            || x == PosixOp::RenameAtomic as u64 =>
         {
             // Two NUL-separated strings packed in `shm0`: `path1\0path2`
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -871,8 +872,12 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 let pr = st.check_hardlink_perm(pid, &p1, &p2);
                 (PosixOp::Link, pr, 0)
             } else {
-                let pr = st.check_rename_perm(pid, &p1, &p2);
-                (PosixOp::Rename, pr, 0)
+                let op = if x == PosixOp::RenameAtomic as u64 {
+                    PosixOp::RenameAtomic
+                } else {
+                    PosixOp::Rename
+                };
+                (op, st.check_rename_perm(pid, &p1, &p2), 0)
             };
             if let Err(e) = perm_res {
                 reply.words[0] = (e as i64) as u64;

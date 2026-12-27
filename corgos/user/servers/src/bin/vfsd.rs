@@ -2896,6 +2896,7 @@ impl VfsState {
                     || v == PosixOp::Symlink as u64
                     || v == PosixOp::Link as u64
                     || v == PosixOp::Rename as u64
+                    || v == PosixOp::RenameAtomic as u64
                     || v == PosixOp::Truncate as u64
                     || v == PosixOp::Chmod as u64
                     || v == PosixOp::Chown as u64
@@ -3102,13 +3103,18 @@ impl VfsState {
                 };
             }
 
-            x if x == PosixOp::Rename as u64 => {
+            x if x == PosixOp::Rename as u64 || x == PosixOp::RenameAtomic as u64 => {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
                 if new_path.is_empty() || new_path.len() as u64 != msg.words[1] {
                     reply.words[0] = (-EIO as i64) as u64;
                     return reply;
                 }
-                let res: Result<u64, i32> = if path == "/tmp" || new_path == "/tmp" {
+                let strict = x == PosixOp::RenameAtomic as u64;
+                let res: Result<u64, i32> = if strict
+                    && path.rsplit_once('/').map(|p| p.0) != new_path.rsplit_once('/').map(|p| p.0)
+                {
+                    Err(-EXDEV)
+                } else if path == "/tmp" || new_path == "/tmp" {
                     Err(-EBUSY)
                 } else if let (Some(old_sub), Some(new_sub)) =
                     (path.strip_prefix("/tmp/"), new_path.strip_prefix("/tmp/"))
@@ -3120,7 +3126,9 @@ impl VfsState {
                     self.find_fat_mount_sub(path),
                     self.find_fat_mount_sub(&new_path),
                 ) {
-                    if i1 == i2 {
+                    if strict {
+                        Err(-EOPNOTSUPP)
+                    } else if i1 == i2 {
                         fat_mount_meta_dirty = Some(i1);
                         self.fat_mounts[i1].fs.rename(s1, s2).map(|()| 0)
                     } else {
