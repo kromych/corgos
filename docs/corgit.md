@@ -192,13 +192,27 @@ python3 tools/test_corgit_guest_history.py --source ../linux --tag v7.3-rc3 --ar
 
 The guest test runs the pair on a disposable 32 GiB ext2 disk inside CorgOS. Use the architecture matching the host for acceleration. Both tests need the full local Git database. HTTPS and SSH still use the buffered network transfer described above.
 
+### XPS 9370 results
+
+The XPS 13 9370 ran the Corgit build from `0c036a3` on CorgOS `3d61c5e` with 16 GiB of RAM and a 32 GiB ext2 partition on NVMe. The source was a fully packed local mirror of Linux at `a10a019dd4c7` with 1,483,437 commits reachable from master, 946 tags and 11,840,263 packed objects. The 6,433,437,864-byte pack and its index were already on disk. The physical run used root in a private test directory and left the ordinary user limits unchanged.
+
+| Concurrent operation | First copy | Second copy |
+| --- | ---: | ---: |
+| Clone and check out master | 473.5 s | 474.7 s |
+| Check out v7.3-rc3 detached | 6.6 s | 6.6 s |
+| Switch back to master | 13.7 s | 6.8 s |
+
+Times cover each command through exit. After each pair the test called `sync` and compared HEAD, all local branches and tags, the full v2 index and selected files against Git. The two destinations used 16.35 GiB and 204,668 inodes. Device counters over all three phases, including verification, showed 10.5 GiB read and 24.8 GiB written. The host test also checked both copies byte for byte and ran Git's connectivity check. The ARM64 guest completed the same revision changes as `corgi`.
+
+During pack copying, Corgit accounted for 72.7% of busy samples in a 16-second `perf stacks` run at 497 Hz. The hottest Corgit offsets mapped to the SHA-1 compression loop. For a temporary executable, match the sampled offsets against that exact ELF file. The installed `/bin/corgit` can have different symbols. During file creation, `vfsd` accounted for 41.1% and `posixd` for 23.4% of busy samples in another 16-second run. The hottest kernel stacks updated shared page reference counts during IPC.
+
 ## Storage and limits
 
 During a network clone, Corgit reads objects from the pack it just verified. This avoids checking the loose object directories for every file. Opening the repository again uses the normal lookup and verification rules.
 
 On CorgOS a fresh checkout holds `.git/config` open. Staging a switch uses `.git/index.lock` instead. After each group of 128 files or 4 MiB, Corgit calls `fsync` on the open descriptor before starting the next file. CorgOS flushes the entire mount. The final flush and close must succeed before Corgit publishes the index or refs.
 
-Use a private repository with stable paths. On CorgOS use ext2 for persistent work and `/tmp` for small experiments that may disappear on reboot. Checkout uses full ext2 names up to 255 bytes. Directory listings can truncate names at 63 bytes, so metadata that must be enumerated, including any `.lock` suffix, is limited to 62 bytes per component.
+Use a private repository with stable paths. On CorgOS use ext2 for persistent work and `/tmp` for small experiments that may disappear on reboot. Checkout uses full ext2 names up to 255 bytes. Directory listings can truncate names at 63 bytes, so metadata that must be enumerated, including any `.lock` suffix, is limited to 62 bytes per component. When discarding a checkout with longer filenames on CorgOS, remove those files by their full paths before using recursive removal. The Linux revision above has three such files.
 
 A writer creates a sibling lock file exclusively, writes and flushes the contents and checks the destination while it holds the lock. Publishing the completed file uses a same-directory rename. A competing writer leaves an existing lock alone. If interrupted, check for an active writer before inspecting or removing a stale lock.
 
