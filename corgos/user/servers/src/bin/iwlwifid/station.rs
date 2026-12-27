@@ -229,6 +229,7 @@ impl Session {
                         if status != 0 || !(1..=2007).contains(&aid) {
                             return Err("AP association rejected");
                         }
+                        self.active()?.rate.associated(&frame[30..]);
                         return Ok(aid);
                     }
                 }

@@ -115,7 +115,10 @@ impl Network {
     ) -> Result8265<()> {
         self.ring.publish_mac(session.active()?.local);
         self.ring.set_link_up(true);
-        uprintln!("[iwlwifid] 8265 WPA2 authorized, link up");
+        uprintln!(
+            "[iwlwifid] 8265 WPA2 authorized, link up, TX OFDM ceiling={} Mbps",
+            session.active()?.rate.maximum()
+        );
         let result = self
             .notify(1)
             .and_then(|()| self.service(dev, session, station));
@@ -145,6 +148,8 @@ impl Network {
             },
         ];
         let mut eth = [0; NIC_SLOT_STRIDE];
+        let mut last_rate = session.active()?.rate.current();
+        let mut next_report = dev.now().saturating_add(2_000 * MS);
         loop {
             // Acknowledge old causes before consuming the producer index.
             // Re-arm MSI before draining to avoid a lost wakeup. A bounded
@@ -160,8 +165,18 @@ impl Network {
             dev.write(fw::CSR_INT_MASK, fw::CSR_INI_SET_MASK);
             let n = session.pump(dev)?;
             let active = session.active()?;
-            if dev.now().saturating_sub(active.last_beacon) > 10_000 * MS {
+            let now = dev.now();
+            if now.saturating_sub(active.last_beacon) > 10_000 * MS {
                 return Err("station beacon timeout");
+            }
+            if now >= next_report && active.rate.current() != last_rate {
+                last_rate = active.rate.current();
+                next_report = now.saturating_add(30_000 * MS);
+                uprintln!(
+                    "[iwlwifid] 8265 TX OFDM={} Mbps fallbacks={}",
+                    last_rate,
+                    active.rate.fallbacks
+                );
             }
             let mut badge = 0;
             for _ in 0..live::SLOTS {
