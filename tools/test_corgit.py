@@ -147,12 +147,25 @@ def fixture(work, arch, server, self_clone, linux):
 
 
 def linux_pair(command, url, disk, samples):
+    def counters():
+        # This guest uses one VirtIO root. Count at the block device so
+        # metadata rewrites are visible even when net disk use is unchanged.
+        lines = command("cat /proc/iostat")
+        for line in lines:
+            fields = line.split()
+            if fields[:2] == [b"vda", b"virtio-blk"]:
+                _, sector_size, reads, writes, read_sectors, written_sectors = map(int, fields[2:8])
+                return reads, writes, read_sectors * sector_size, written_sectors * sector_size
+        raise RuntimeError(("No VirtIO root statistics", lines))
+
     def free():
         with disk.open("rb") as image:
             image.seek(1024 + 12)
             blocks, inodes, _, log_block = struct.unpack("<4I", image.read(16))
             return blocks * (1024 << log_block), inodes
 
+    assert b"SYNCED" in command("sync && echo SYNCED")
+    initial_io = counters()
     before, available = free()
     print("Cloning Linux", LINUX, "twice as corgi over loopback HTTPS", flush=True)
     start = time.monotonic()
@@ -189,6 +202,10 @@ def linux_pair(command, url, disk, samples):
     command("wait")
     assert b"SYNCED" in command("sync && echo SYNCED")
     left, unused = free()
+    reads, writes, received, sent = (b - a for a, b in zip(initial_io, counters()))
+    assert reads >= 0 and writes > 0 and received >= 0 and sent > 0
+    print(f"Root I/O through sync: {reads:,} reads ({received / 2**20:.1f} MiB), "
+          f"{writes:,} writes ({sent / 2**20:.1f} MiB)", flush=True)
     print("Clone times in seconds", finished,
           f"{(before - left) / 2**20:.1f} MiB and {available - unused} inodes total", flush=True)
     for name in ("a", "b"):
