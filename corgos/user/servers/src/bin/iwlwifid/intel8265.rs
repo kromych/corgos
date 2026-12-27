@@ -603,8 +603,29 @@ fn connect(cfg: &ServerBootConfig, network: Option<&network::Network>) -> Result
             uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
             if let Some(net) = network {
                 session.start_live(dev, &net.config.ssid, &radio)?;
+                uprintln!(
+                    "[iwlwifid] 8265 NVM station channels={:?}",
+                    radio.station_channels
+                );
             }
-            match session.listen(dev, &radio)? {
+            let scan = session.listen(dev, &radio);
+            if network.is_some() {
+                let active = session.active()?;
+                if active.profile_updates != 0 {
+                    uprintln!(
+                        "[iwlwifid] 8265 MCC refreshes={} source={:?}",
+                        active.profile_updates,
+                        active.profile_source
+                    );
+                }
+                uprintln!(
+                    "[iwlwifid] 8265 eligible channels={:?} SSID match={} WPA2 candidate={}",
+                    active.channels,
+                    active.matched_ssid,
+                    active.candidate.is_some()
+                );
+            }
+            match scan? {
                 Some((channels, beacons)) => uprintln!(
                     "[iwlwifid] 8265 passive scan complete channels={channels} beacons={beacons}"
                 ),

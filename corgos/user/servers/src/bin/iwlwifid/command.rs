@@ -194,7 +194,7 @@ impl Session {
         let end = bus.now().saturating_add(limit_ms * MS).min(self.until);
         while bus.now() < end {
             bus.interrupts()?;
-            if let Some(bytes) = self.receive(bus, expected)? {
+            if let Some(bytes) = self.receive(bus, expected, live::RX_BUDGET)? {
                 return Ok(bytes);
             }
             if expected.is_none()
@@ -220,10 +220,11 @@ impl Session {
         &mut self,
         bus: &impl Ring,
         expected: Option<(u8, u8, u16)>,
+        budget: usize,
     ) -> Result8265<Option<Vec<u8>>> {
         let mut response = None;
         let ready = if self.live.is_some() {
-            self.ready(bus)?
+            self.ready(bus)?.min(budget)
         } else {
             closed_index(bus.closed(), self.consumed)? - self.consumed
         };
@@ -364,7 +365,7 @@ pub(crate) struct Radio {
     pub(crate) mac_override: bool,
     address: [u8; 6],
     scan_channels: Vec<u8>,
-    station_channels: Vec<u8>,
+    pub(crate) station_channels: Vec<u8>,
 }
 
 // Only protocol metadata is printable, never the NVM body.

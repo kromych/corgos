@@ -20,7 +20,7 @@ pub(crate) fn valid(config: &WifiConfig) -> bool {
 }
 
 // Only explicit link-layer outcomes are transient. Firmware, transport,
-// regulatory and shutdown errors (including unknown errors) are terminal.
+// malformed regulatory and shutdown errors (including unknown errors) are terminal.
 pub(crate) fn reconnect_delay(reason: &str, retries: usize) -> Option<u64> {
     match reason {
         "configured WPA2 network not found"
@@ -31,6 +31,7 @@ pub(crate) fn reconnect_delay(reason: &str, retries: usize) -> Option<u64> {
         | "WPA2 authentication failed"
         | "WPA2 handshake timeout"
         | "WPA2 response was not acknowledged"
+        | "regulatory profile changed"
         | "station disconnected"
         | "station beacon timeout" => [3, 9, 27].get(retries).map(|s| s * 1000 * MS),
         _ => None,

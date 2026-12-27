@@ -1529,10 +1529,11 @@ impl NetServer {
     }
 
     fn service_shm_nic(&mut self, nic_idx: usize, now: u64) -> bool {
-        let (is_up, mac_opt) = match &self.nics[nic_idx].transport {
-            NicTransport::Shm(p) => (p.ring.is_link_up(), p.ring.read_mac()),
+        let ring = match &self.nics[nic_idx].transport {
+            NicTransport::Shm(p) => p.ring,
             _ => return false,
         };
+        let (is_up, mac_opt) = (ring.is_link_up(), ring.read_mac());
         let mut activity = false;
         if self.nics[nic_idx].link_up && !is_up {
             uprintln!("[netd] NIC {} link down", self.nics[nic_idx].name);
@@ -1565,9 +1566,7 @@ impl NetServer {
             }
         }
         if !self.nics[nic_idx].link_up {
-            if let NicTransport::Shm(port) = &self.nics[nic_idx].transport {
-                port.ring.acknowledge_disconnect();
-            }
+            ring.acknowledge_disconnect();
             return activity;
         }
         let tx_had_backlog = !self.nics[nic_idx].stack.dev.tx_queue.is_empty();
@@ -1579,12 +1578,8 @@ impl NetServer {
         let mut any_fwd = false;
         let mut egress_kick_mask = 0u8;
         let mut tmp = [0u8; 2048];
-        loop {
-            let popped_len = match &self.nics[nic_idx].transport {
-                NicTransport::Shm(port) => port.ring.pop_rx(&mut tmp),
-                _ => None,
-            };
-            let Some(flen) = popped_len else {
+        for _ in 0..ring.rx_batch_len() {
+            let Some(flen) = ring.pop_rx(&mut tmp) else {
                 break;
             };
             if flen >= 14 {
@@ -2504,6 +2499,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         if virtio_count == 0 {
             srv.service_all_shm(now);
+            // A driver may have signalled just once for an entire ring.
+            // Self-wake on our otherwise idle notification rather than
+            // sleeping with unread frames or bypassing pending IPC.
+            if srv.nics.iter().any(|nic| {
+                nic.link_up && matches!(&nic.transport, NicTransport::Shm(port) if port.ring.rx_batch_len() != 0)
+            }) {
+                let _ = sys::notify_signal(irq_notif, 1);
+            }
         }
         if now >= next_housekeeping_ns {
             srv.post_poll_housekeeping(now);

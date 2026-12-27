@@ -137,17 +137,17 @@ impl Queue {
         self.oldest = self.oldest.wrapping_add(1);
         Ok(())
     }
-    fn check(&self, now: u64) -> Result8265<()> {
-        if self.pending() != 0 && now >= self.deadlines[self.oldest as usize % SLOTS] {
-            return Err("station TX timeout");
-        }
-        Ok(())
+    fn expired(&self, now: u64) -> bool {
+        self.pending() != 0 && now >= self.deadlines[self.oldest as usize % SLOTS]
     }
 }
 
 pub(crate) struct Live {
     ssid: String,
     pub(crate) channels: Vec<u8>,
+    pub(crate) matched_ssid: bool,
+    pub(crate) profile_updates: u8,
+    pub(crate) profile_source: Option<u8>,
     pub(crate) candidate: Option<ScannedBss>,
     pub(crate) local: [u8; 6],
     pub(crate) incoming: VecDeque<Vec<u8>>,
@@ -160,13 +160,21 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(super) fn reset_scan(&mut self) {
+        self.candidate = None;
+        self.matched_ssid = false;
+        self.last_beacon = 0;
+        self.channel = 0;
+        self.incoming.clear();
+        self.channels.clear();
+    }
+
     pub(crate) fn queue(&self, q: u8) -> Result8265<&Queue> {
         Ok(&self.tx[queue_slot(q)?])
     }
     pub(crate) fn transmit(&mut self, bus: &impl Ring, q: u8, frame: &[u8]) -> Result8265<()> {
         let queue = &mut self.tx[queue_slot(q)?];
         let now = bus.now();
-        queue.check(now)?;
         if queue.full() {
             return Err("station TX queue full");
         }
@@ -212,6 +220,7 @@ impl Live {
                             self.last_beacon = now;
                         }
                     } else if let Some(peer) = parse_beacon_or_probe_resp(frame, self.channel) {
+                        self.matched_ssid |= peer.ssid == self.ssid;
                         if peer.ssid == self.ssid
                             && peer.bssid == frame[10..16]
                             && peer.bssid[0] & 1 == 0
@@ -294,6 +303,9 @@ impl Session {
             local: radio.address,
             channel: 0,
             channels: Vec::new(),
+            matched_ssid: false,
+            profile_updates: 0,
+            profile_source: None,
             candidate: None,
             incoming: VecDeque::new(),
             dropped: 0,
@@ -327,17 +339,22 @@ impl Session {
         if closed >= 256 || ready > RX_PUBLISHED - (self.consumed & 7) {
             return Err("invalid live RX completion");
         }
-        Ok(ready.min(RX_BUDGET))
+        Ok(ready)
     }
 
     pub(crate) fn pump(&mut self, bus: &impl Ring) -> Result8265<usize> {
         bus.interrupts()?;
         let now = bus.now();
-        for q in &self.active()?.tx {
-            q.check(now)?;
-        }
+        // A driver preempted at the deadline may already have a TX reply
+        // behind normal RX traffic. Check one snapshot of closed pages
+        // (at most RX_PUBLISHED), never chase a moving producer.
+        let expired = self.active()?.tx.iter().any(|q| q.expired(now));
+        let budget = if expired { RX_PUBLISHED } else { RX_BUDGET };
         let before = self.consumed;
-        self.receive(bus, None)?;
+        self.receive(bus, None, budget)?;
+        if expired && self.active()?.tx.iter().any(|q| q.expired(now)) {
+            return Err("station TX timeout");
+        }
         Ok(self.consumed.wrapping_sub(before))
     }
 }

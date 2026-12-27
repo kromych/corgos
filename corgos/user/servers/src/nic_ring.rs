@@ -142,6 +142,15 @@ impl NicShmRing {
         true
     }
 
+    /// netd takes a bounded snapshot before each turn so a producer
+    /// replenishing a hot ring cannot monopolize the networking thread.
+    pub fn rx_batch_len(&self) -> usize {
+        let h = self.hdr();
+        let head = h.rx_head.load(Ordering::Acquire);
+        let tail = h.rx_tail.load(Ordering::Relaxed);
+        (head.wrapping_sub(tail) as usize).min(64)
+    }
+
     /// Driver producer: enqueue one received Ethernet frame for `netd`.
     pub fn push_rx(&self, frame: &[u8]) -> bool {
         if frame.is_empty() || frame.len() > NIC_SLOT_STRIDE {
