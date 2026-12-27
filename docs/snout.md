@@ -149,6 +149,15 @@ Run `/tmp/snoutbench --identity /tmp/test.key` on each host with a fresh tempora
 
 Choose the same width (`320` or `640`) and frame count (`1` through `900`) on both machines. A test ends after 60 seconds of media exchange even if fewer frames arrived. A timeout fails the run. Remove the temporary keys and benchmark executables afterward.
 
+The X1 Carbon Gen 6 (`54e9631`) answered calls from the XPS 13 9370 (`75554be`) on the same LAN. The XPS used 5 GHz Wi-Fi throughout. Each run exchanged 240 pairs at each resolution. Both ends verified every frame.
+
+| X1 connection | 320×240 (13,716 bytes/frame) | 640×480 (53,316 bytes/frame) |
+|---|---:|---:|
+| RTL8153 Ethernet, median of three runs | 29.5 fps | 11.7 fps |
+| Intel 8265 Wi-Fi, channel 153, one run | 21.3 fps | 11.1 fps |
+
+With the X1 on Ethernet the individual 320×240 runs ranged from 29.3 to 29.6 fps. The 640×480 rates were 11.7, 11.7 and 25.8 fps. Prefer 320×240 for smoother motion. These are synthetic results over the physical links. A live call also waits for the camera and console, and MJPEG frame sizes vary with the scene.
+
 ## Further work
 
 A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.

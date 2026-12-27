@@ -87,6 +87,10 @@ Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines mea
 | **16x16 SCP `-O` over 5 GHz Wi-Fi <-> SN730 NVMe** (64 MiB DL + 64 MiB UL) | -- | 7.27 MiB/s (61.0 Mbps) | 16.74 MiB/s (140.4 Mbps) | **50.89 MiB/s (426.9 Mbps)** (2.52 s, 16/16 SHA-256) | **94.8%** of Fedora raw TCP ceiling (**7.00x**) |
 | **Post-stress `e2fsck -fn /dev/nvme0n1p4` + Linux `mount`** | 0 errors | 0 errors | 0 errors | **0 errors (`LINUX_MOUNT_OK`)** | Pass |
 
+### Parallel SCP on channel 153
+
+With six uploads and six downloads of 3072 KiB each, the median aggregate rate over three runs was 378.73 Mbit/s on `2954c62` and 382.85 Mbit/s on `75554be`. Each run verified all 36 MiB. The ranges overlapped. A 997 Hz stack sample on the updated build attributed 25% of busy samples to `sshd`, 24% to `posixd`, 24% to `netd` and 13% to `ath10kd`. See the [SCP procedure](stress_scp.md) and the [two-way video measurements](snout.md#measure-two-machines-on-a-lan).
+
 ### Choosing a band on the QCA6174
 
 On `2954c62`, selecting the separate 5 GHz network in `/etc/wifi.conf` changed the link from channel 7 at 20 MHz to channel 153 at 80 MHz. After reboot, check `sudo dmesg | grep ath10kd` for the selected channel, `bw=80 MHz` and `vht=true`. The driver only considers access points matching the configured SSID.

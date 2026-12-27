@@ -118,11 +118,29 @@ python3 tools/test_corgit.py -a x86_64
 python3 tools/test_corgit_ssh.py -a x86_64 --bulk
 ```
 
+### Cloning CorgOS
+
+To exercise a large checkout in a disposable guest, run the following on an ARM64 host with hardware virtualization. On x86-64 use `-a x86_64`. Omit `--accel` for software emulation. The test reserves 3 GiB of guest RAM, builds a 1.5 GiB sparse ext2 disk and allows 20 minutes for cloning.
+
+```sh
+python3 tools/test_corgit.py -a aarch64 --accel --self-clone
+```
+
+A temporary HTTPS server on loopback offers the current committed HEAD and its history as a single branch. The guest logs in as `corgi`, checks the advertisement, clones the repository and compares HEAD and three working files against native Git. The test excludes uncommitted files, unrelated refs and submodule contents.
+
+In a separate ARM64 QEMU run with hardware acceleration, `corgi` cloned `54e9631` over loopback HTTPS in 414 seconds. The checkout and 15,370 loose objects used about 286 MiB and 24,529 inodes on ext2. After a guest sync and QEMU shutdown, a host check of the disk image matched 7,057 file hashes and modes, one submodule reference and all 7,058 index entries. Native Git reported a clean checkout and passed `git fsck --strict`.
+
+A host build of Corgit at `3826dde` cloned a single-branch native Git pack of CorgOS at `52749b1` in 146 seconds. The checkout contained 7,057 files and one submodule reference. Native Git verified the blob IDs, modes and index, reported clean diffs and passed `git fsck --strict`. The submodule needs a separate checkout. Allow space for both the 163 MiB worktree and the loose objects.
+
+A separate host clone over HTTPS saw 32 advertised refs and checked out the public CorgOS repository in 145 seconds at `6ab1f87`. Native Git checked HEAD, status and object integrity. On both the XPS 9370 and the ThinkPad X1, the ordinary `corgi` account obtained the same HEAD over HTTPS using the system trust store.
+
 ## Storage and limits
 
 Use a private repository with stable paths. On CorgOS, use ext2 for persistent work or `/tmp` for experiments that may disappear on reboot. The directory listing format can truncate names at 63 bytes. Corgit refuses ambiguous names and limits each component to 62 bytes, including the `.lock` suffix when it needs one. This limit applies to the CorgOS adapter.
 
 A writer creates a sibling lock file exclusively, writes and flushes the contents and checks the destination while it holds the lock. Publishing the completed file uses a same-directory rename. A competing writer leaves an existing lock alone. If interrupted, check for an active writer before inspecting or removing a stale lock.
+
+The [reference publication model](../formal/src/models/ref_publication.rs) explores two writers and a reader with missing, matching or stale expected tips. It checks that each matching writer has a path to success, stale writers cannot publish and an open reader can retain the old value. The model covers one reference and recoverable write failures.
 
 Corgit checks the branch and index under locks before publication. If the branch advances but the final index rename fails, keep the reported commit ID and inspect `.git/index.lock` before continuing. Checkout uses sibling backups for changed files. After an interruption check for `.corgit-*` files. See the [filesystem contract](../corgos/git/Readme.md#filesystem-contract) for recovery details.
 
@@ -130,4 +148,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-Measure peak memory and on-disk use with a full CorgOS checkout in a guest. For larger repositories, add incremental fetch negotiation and a streaming pack index before increasing transfer limits.
+On the full guest checkout, most time went into writing loose objects, checking the object graph and creating files. Measure peak memory during import and the cost of flushing each object. For larger repositories, add incremental fetch negotiation and a streaming pack index before increasing transfer limits.
