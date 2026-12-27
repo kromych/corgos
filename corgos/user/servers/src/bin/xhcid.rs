@@ -3302,7 +3302,7 @@ fn init_host_from_resources(
             triggered_badge: 0,
         }];
         let woke = sys::event_wait(&mut wi, 200_000_000).is_ok() && wi[0].triggered_badge != 0;
-        let ok = h.wait_cmd(noop_pa, 500).is_ok();
+        let ok = matches!(h.wait_cmd(noop_pa, 500), Ok((_, CC_SUCCESS)));
         (woke, ok)
     };
     let (woke1, ok1) = run_noop_irq_probe(&mut host);
