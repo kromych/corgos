@@ -20,18 +20,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/src.git/info/refs?service=git-upload-pack",
-                             "/cut.git/info/refs?service=git-upload-pack"):
-            self.send_error(404)
-            return
-        response = self.server.advertisement
-        if self.path.startswith("/cut."):
+        self.serve_git(True)
+
+    def do_POST(self):
+        self.serve_git(False)
+
+    def serve_git(self, discovery):
+        match = re.fullmatch(r"/(src|cut|sink)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        if not match or bool(match[2]) != discovery:
+            return self.send_error(404)
+        if match[1] == "sink":
+            if self.headers.get("Authorization") != "Bearer fixture":
+                return self.send_error(403)
+            repo = "sink"
+        elif match[3] == "upload":
+            repo = "fixture"
+        else:
+            return self.send_error(404)
+        service = match[3] + "-pack"
+        command = ["git", service, "--stateless-rpc"]
+        if discovery:
+            command.append("--advertise-refs")
+            line = f"# service=git-{service}\n"
+            response = f"{4+len(line):04x}{line}0000".encode()
+            body = b""
+            kind = "advertisement"
+        else:
+            if self.headers.get("Content-Type") != f"application/x-git-{service}-request":
+                return self.send_error(400)
+            n = int(self.headers["Content-Length"])
+            if n < 1 or n > 2 ** 20:
+                return self.send_error(400)
+            body = self.rfile.read(n)
+            response = b""
+            kind = "result"
+        response += subprocess.check_output(command + ["."], env=self.server.env,
+                                            cwd=self.server.work / repo, input=body, timeout=20)
+        if match[1] == "cut":
             response = response[:-1]
         self.send_response(200)
-        self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
-        self.send_header("Content-Length", str(len(response)))
-        self.end_headers()
-        self.wfile.write(response)
+        self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
+        if discovery:
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        else:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for off in range(0, len(response), 29):
+                chunk = response[off:off + 29]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
 
 
 def fixture(work, arch, server):
@@ -52,8 +91,9 @@ def fixture(work, arch, server):
     git("tag", "sample")
     git("repack", "-ad")
     git("pack-refs", "--all")
-    server.advertisement = b"001e# service=git-upload-pack\n0000" + git(
-        "upload-pack", "--stateless-rpc", "--advertise-refs", ".")
+    server.work = work
+    server.env = env
+    git("init", "--bare", "-q", "-b", "main", "../sink")
     root = work / "target" / f"rootfs-{arch}"
     dest = root / "usr/share/fixture.git"
     # Just refs and a pack. No host hooks, identity files or local configuration.
@@ -117,6 +157,24 @@ def exercise(proc, port, expected, head):
     assert new in command("corgit -C sink rev-parse main")
     print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
 
+    lines = command(f"corgit clone {url}/src.git wire && cat wire/file")
+    assert b"second" in lines, lines
+    assert head in command("corgit -C wire rev-parse sample")
+    sink = f"{url}/sink.git"
+    assert b"REFUSED" in command(f"corgit -C checkout push {sink} main || echo REFUSED")
+    command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
+    git = "corgit --auth-file token"
+    lines = command(f"{git} -C checkout push {sink} main")
+    assert new + b" -> refs/heads/main" in lines, lines
+    lines = command(f"{git} -C checkout push {sink} sample")
+    assert head + b" -> refs/tags/sample" in lines, lines
+    lines = command(f"{git} -C wire fetch {sink} main")
+    assert new + b" -> FETCH_HEAD" in lines, lines
+    assert b"REFUSED" in command(f"{git} -C wire push {sink} main || echo REFUSED")
+    lines = command(f"{git} -C wire push --force {sink} main")
+    assert head + b" -> refs/heads/main" in lines, lines
+    print("Verified HTTPS clone, authenticated push, tag, fetch, rewind rejection and explicit force")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -140,6 +198,8 @@ def main():
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     exercise(proc, server.server_port, expected, head)
+                    subprocess.run(["git", "fsck", "--strict"], env=server.env,
+                                   cwd=work / "sink", check=True)
                 finally:
                     proc.terminate()
                     try:

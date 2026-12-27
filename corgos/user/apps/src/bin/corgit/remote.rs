@@ -1,47 +1,134 @@
-//! Public, read-only Git discovery. The extra Accept header also keeps
-//! the HTTP library's redirect policy restricted to the same HTTPS origin.
-use alloc::{format, vec::Vec};
+//! Native smart HTTP and SSH adapters for CorgOS.
+use super::ssh::Ssh;
+use alloc::{format, vec, vec::Vec};
 use corgos_apps::{load_system_trust_store, net_client};
 use corgos_git::{
-    advertise::{advertised_refs, discovery_url, MAX_ADVERTISEMENT},
+    advertise::MAX_ADVERTISEMENT,
+    network::{authorization, service_url, Transport},
     Error, Result,
 };
-use corgos_net::http::{http_get_stream_with_headers, HttpError};
+use corgos_net::http::{http_get_stream_with_headers, https_post_stream_response, HttpError};
 
-pub(super) fn list(remote: &str) -> Result<()> {
-    let url = discovery_url(remote)?;
-    let mut body = Vec::new();
-    let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
-    http_get_stream_with_headers(
-        &mut net_client::Connector,
-        &url,
-        now,
-        Some(&load_system_trust_store()),
-        0,
-        &[("Accept", "application/x-git-upload-pack-advertisement")],
-        |_, size, _| {
-            if size.is_some_and(|n| n > MAX_ADVERTISEMENT as u64) {
-                return Err(HttpError::BadResponse);
-            }
-            Ok(())
-        },
-        |chunk| {
-            if chunk.len() > MAX_ADVERTISEMENT - body.len() {
-                return Err(HttpError::BadResponse);
-            }
-            body.extend_from_slice(chunk);
-            Ok(())
-        },
-    )
-    .map_err(|e| match e {
-        HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
-        HttpError::HttpStatus(401 | 403) => Error::Unsupported("authenticated remote"),
-        HttpError::HttpStatus(404) => Error::NotFound,
-        HttpError::TlsError(_) => Error::Invalid("TLS session"),
-        _ => Error::Io,
-    })?;
-    for (name, id) in advertised_refs(&body)? {
-        super::write(1, format!("{id}\t{name}\n").as_bytes())?;
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        core::hint::black_box(&self.0);
     }
-    Ok(())
+}
+
+pub(super) struct Peer<'a> {
+    auth: Option<&'a str>,
+    ssh: Ssh,
+}
+
+impl<'a> Peer<'a> {
+    pub(super) fn new(auth: Option<&'a str>) -> Self {
+        Self {
+            auth,
+            ssh: Ssh::default(),
+        }
+    }
+
+    fn https(
+        &self,
+        remote: &str,
+        service: &str,
+        request: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let url = service_url(remote, service, request.is_none())?;
+        let kind = if request.is_none() {
+            "advertisement"
+        } else {
+            "result"
+        };
+        let accept = format!("application/x-{service}-{kind}");
+        let mime = format!("application/x-{service}-request");
+        let mut headers = vec![("Accept", accept.as_str())];
+        let secret;
+        if let Some(path) = self.auth {
+            secret = Secret(
+                libposix::read_private_text(path)
+                    .map_err(|_| Error::Invalid("private HTTPS authorization file"))?
+                    .into_bytes(),
+            );
+            headers.push(("Authorization", authorization(&secret.0)?));
+        }
+        let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
+        let store = load_system_trust_store();
+        let mut response = Vec::new();
+        let size = |_: u16, n: Option<u64>, _: bool| {
+            if n.is_some_and(|n| n > limit as u64) {
+                return Err(HttpError::BadResponse);
+            }
+            Ok(())
+        };
+        let collect = |chunk: &[u8]| {
+            if chunk.len() > limit - response.len() {
+                return Err(HttpError::BadResponse);
+            }
+            response.extend_from_slice(chunk);
+            Ok(())
+        };
+        if let Some(data) = request {
+            headers.push(("Content-Type", &mime));
+            https_post_stream_response(
+                &mut net_client::Connector,
+                &url,
+                now,
+                &store,
+                &headers,
+                data,
+                size,
+                collect,
+            )
+        } else {
+            http_get_stream_with_headers(
+                &mut net_client::Connector,
+                &url,
+                now,
+                Some(&store),
+                0,
+                &headers,
+                size,
+                collect,
+            )
+        }
+        .map_err(|e| match e {
+            HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
+            HttpError::HttpStatus(401 | 403) => Error::Invalid("remote authorization"),
+            HttpError::HttpStatus(404) => Error::NotFound,
+            HttpError::TlsError(_) => Error::Invalid("TLS session"),
+            _ => Error::Io,
+        })?;
+        Ok(response)
+    }
+}
+
+impl Transport for Peer<'_> {
+    fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        if url.starts_with("https://") {
+            self.https(url, service, None, MAX_ADVERTISEMENT)
+        } else if self.auth.is_some() {
+            Err(Error::Invalid("--auth-file requires an HTTPS remote"))
+        } else {
+            self.ssh.advertise(url, service)
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        if url.starts_with("https://") {
+            self.https(url, service, Some(request), limit)
+        } else {
+            self.ssh.exchange(url, service, request, limit)
+        }
+    }
 }

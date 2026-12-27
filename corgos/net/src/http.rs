@@ -643,6 +643,59 @@ pub fn http_get_stream_with_options<C, H, F>(
     verify_mode: TlsVerifyMode,
     resume_offset: u64,
     extra_headers: &[(&str, &str)],
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    request_stream(
+        connector, initial_url, unix_secs, trust_store, verify_mode, resume_offset,
+        extra_headers, None, on_headers, on_chunk,
+    )
+}
+
+/// Send a fixed-length request over verified HTTPS and stream the response,
+/// including chunked responses. Never redirect or replay a POST.
+#[allow(clippy::too_many_arguments)]
+pub fn https_post_stream_response<C, H, F>(
+    connector: &mut C,
+    url: &str,
+    unix_secs: u64,
+    trust_store: &TrustStore,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    if !parse_url(url)?.https || extra_headers.iter().any(|(name, _)| {
+        ["Content-Length", "Transfer-Encoding", "Connection", "Host"].iter().any(|key| name.eq_ignore_ascii_case(key))
+    }) {
+        return Err(HttpError::InvalidUrl);
+    }
+    request_stream(
+        connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
+        extra_headers, Some(body), on_headers, on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_stream<C, H, F>(
+    connector: &mut C,
+    initial_url: &str,
+    unix_secs: u64,
+    trust_store: Option<&TrustStore>,
+    verify_mode: TlsVerifyMode,
+    resume_offset: u64,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -682,10 +735,17 @@ where
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
+        let method = if body.is_some() { "POST" } else { "GET" };
         let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{}\r\nAccept: */*\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{}\r\n",
             parsed.path, host_hdr, corgos_abi::build_info::VERSION
         );
+        if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept")) {
+            req.push_str("Accept: */*\r\n");
+        }
+        if let Some(data) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", data.len()));
+        }
         if resume_offset > 0 {
             req.push_str(&format!("Range: bytes={resume_offset}-\r\n"));
         }
@@ -706,6 +766,11 @@ where
         bytes.fill(0);
         core::hint::black_box(&bytes);
         result?;
+        if let Some(data) = body {
+            for chunk in data.chunks(64 * 1024) {
+                stream.write_all(chunk)?;
+            }
+        }
 
         // Read until end of HTTP response headers (`\r\n\r\n`).
         let mut hdr_buf = Vec::with_capacity(4096);
@@ -728,6 +793,9 @@ where
         let leftover = hdr_buf[hdr_end..].to_vec();
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
+            if body.is_some() {
+                return Err(HttpError::HttpStatus(headers.status));
+            }
             let loc = headers.location.ok_or(HttpError::BadResponse)?;
             current_url = resolve_redirect(&parsed, &loc)?;
             let next = parse_url(&current_url)?;

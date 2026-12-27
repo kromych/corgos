@@ -365,6 +365,15 @@ impl SshClientSession {
         core::mem::take(&mut self.events)
     }
 
+    /// Amount that can be packetized immediately without adding to the
+    /// plaintext queue. Bulk transfers should also drain pending ciphertext.
+    pub fn send_capacity(&self) -> usize {
+        if !self.is_session_active() || self.eof_pending || self.eof_sent {
+            return 0;
+        }
+        (self.peer_window as usize).saturating_sub(self.tx_channel_queue.len())
+    }
+
     /// Queue stdin bytes to send over the active SSH session channel.
     pub fn send_channel_data(&mut self, data: &[u8]) {
         if self.peer_channel_id.is_none() || data.is_empty() || self.eof_sent {
