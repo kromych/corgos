@@ -1,9 +1,13 @@
-//! Inspect USB video modes or take a single local, private still.
+//! Inspect USB video modes, preview locally or save a private still.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+#[path = "snout/photo.rs"]
+mod photo;
+#[path = "snout/preview.rs"]
+mod preview;
 #[path = "snout/report.rs"]
 mod report;
 
@@ -13,8 +17,9 @@ use corgos_abi::posix::{
     ETIMEDOUT, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, S_IFDIR, S_IFMT, S_IFREG,
 };
 use corgos_apps::terminal::write_frame;
-use corgos_gfx::picture::Picture;
+use libcorgo::sys;
 use libposix::{self as posix, pprintln};
+use photo::{Format, Photo};
 
 fn list() -> i32 {
     // One full IPC window keeps a hotplug event from mixing two snapshots.
@@ -137,79 +142,78 @@ fn capture_error(err: i32) -> &'static str {
     }
 }
 
-fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
-    let yuy2 = match path.rsplit_once('.') {
-        Some((_, ext)) if ext.eq_ignore_ascii_case("png") => true,
-        Some((_, ext)) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
-            false
-        }
-        _ => return Err("choose .jpg for MJPEG or .png for YUY2"),
+fn capture(camera: (u8, u8), path: Option<&str>, preview: bool) -> Result<(), &'static str> {
+    let format = path.map(Format::for_path).transpose()?;
+    if let Some(path) = path {
+        check_destination(path)?;
+    }
+    let indicator: &[u8] = if preview {
+        b"snout: starting camera preview...\n"
+    } else {
+        b"snout: requesting one frame...\n"
     };
-    check_destination(path)?;
-    let mut frame = vec![0u8; BLK_PROC_MAX_BYTES + Picture::CAMERA_JPEG_EXTRA];
-    if !write_frame(b"snout: requesting one frame...\n") {
+    if !write_frame(indicator) {
         return Err("cannot show capture indicator");
     }
-    let result = (|| {
-        let request = if yuy2 {
-            posix::camera_capture_yuy2
-        } else {
-            posix::camera_capture
-        };
-        let raw = &mut frame[..BLK_PROC_MAX_BYTES];
-        let (len, width, height) = request(bus, slot, raw).map_err(capture_error)?;
-        let written = if yuy2 {
-            let data = raw.get(..len).ok_or("invalid frame length")?;
-            let mut picture = Picture::decode_camera_yuy2(data, width, height)?;
-            let mut png = corgos_gfx::png::encode_argb_png(&picture.pixels, width, height);
-            picture.pixels.fill(0);
-            core::hint::black_box(&picture.pixels);
-            if png.is_empty() {
-                return Err("cannot encode PNG");
+    let mut photo = Photo::take(camera, format)?;
+    if preview {
+        match preview::run(camera, &mut photo)? {
+            preview::Exit::Save => {}
+            preview::Exit::Quit => return Ok(()),
+            preview::Exit::Timeout => {
+                pprintln!("snout: preview ended after 60 seconds");
+                return Ok(());
             }
-            let result = save(path, &png);
-            png.fill(0);
-            core::hint::black_box(&png);
-            result?;
-            png.len()
-        } else {
-            let jpeg = Picture::prepare_camera_jpeg(&mut frame, len, width, height)
-                .map_err(|_| "invalid JPEG frame")?;
-            save(path, jpeg)?;
-            jpeg.len()
-        };
-        pprintln!("snout: saved {path} ({width}x{height}, {written} bytes)");
-        Ok(())
-    })();
-    frame.fill(0);
-    core::hint::black_box(&frame);
-    result
+        }
+    }
+    let generated;
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let ext = photo.format().extension();
+            generated = alloc::format!("snout-{}.{ext}", sys::clock_ns() / 1_000_000);
+            check_destination(&generated)?;
+            &generated
+        }
+    };
+    let written = photo.write(path)?;
+    let (width, height) = (photo.picture.width, photo.picture.height);
+    pprintln!("snout: saved {path} ({width}x{height}, {written} bytes)");
+    Ok(())
 }
 
 fn usage() {
     pprintln!("Usage: snout [-l | --list]");
     pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
+    pprintln!("       snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]");
+    pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
 }
 
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
-    let result = match args.get(1..).unwrap_or_default() {
-        [] => posix::exit(list()),
-        [opt] if matches!(opt.as_str(), "-l" | "--list") => posix::exit(list()),
-        [opt] if matches!(opt.as_str(), "-h" | "--help") => {
-            usage();
-            posix::exit(0)
-        }
-        [opt, path] if opt == "--capture" => capture((0, 0), path),
-        [select, id, opt, path] if select == "--camera" && opt == "--capture" => {
+    let args = args.get(1..).unwrap_or_default();
+    let (camera, operation) = match args {
+        [select, id, rest @ ..] if select == "--camera" => {
             let Some(camera) = report::camera_id(id) else {
                 pprintln!("snout: expected a numeric BUS:SLOT from snout --list");
                 posix::exit(2);
             };
-            capture(camera, path)
+            (camera, rest)
         }
+        _ => ((0, 0), args),
+    };
+    let result = match operation {
+        [] if camera == (0, 0) => posix::exit(list()),
+        [opt] if camera == (0, 0) && matches!(opt.as_str(), "-l" | "--list") => posix::exit(list()),
+        [opt] if matches!(opt.as_str(), "-h" | "--help") => {
+            usage();
+            posix::exit(0)
+        }
+        [opt, path] if opt == "--capture" => capture(camera, Some(path), false),
+        [opt] if opt == "--preview" => capture(camera, None, true),
+        [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
         _ => {
             usage();
             posix::exit(2)

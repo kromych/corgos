@@ -190,20 +190,23 @@ mod tests {
         let (mut frame, sos) = abbreviated();
         let original = frame.clone();
         let n = frame.len();
-        assert!(Picture::prepare_camera_jpeg(&mut frame, n, 8, 8).is_err()); // no room
+        assert!(Picture::decode_camera_jpeg(&mut frame, n, 8, 8).is_err()); // no room
         frame.resize(n + Picture::CAMERA_JPEG_EXTRA, 0);
-        let jpeg = Picture::prepare_camera_jpeg(&mut frame, n, 8, 8).unwrap();
+        let (picture, jpeg) = Picture::decode_camera_jpeg(&mut frame, n, 8, 8).unwrap();
         assert_eq!(jpeg.len(), n + 420);
         assert_eq!(&jpeg[..sos], &original[..sos]);
         assert_eq!(&jpeg[sos..sos + 420], DHT);
         assert_eq!(&jpeg[sos + 420..], &original[sos..]);
-        assert_eq!(Picture::decode(jpeg).unwrap().pixels, [0xff808080; 64]);
+        assert_eq!(picture.pixels, [0xff808080; 64]);
+        assert_eq!(Picture::decode(jpeg).unwrap().pixels, picture.pixels);
         let mut tables = [0; 2];
         supplied_tables(&DHT[4..], &mut tables).unwrap();
         assert_eq!(tables, [3, 3]);
         let standalone = frame.clone();
         assert_eq!(
-            Picture::prepare_camera_jpeg(&mut frame, n + 420, 8, 8).unwrap(),
+            Picture::decode_camera_jpeg(&mut frame, n + 420, 8, 8)
+                .unwrap()
+                .1,
             standalone
         );
     }
@@ -222,8 +225,8 @@ mod tests {
         frame.extend_from_slice(&raw[2..]);
         assert_eq!(frame.len(), BLK_PROC_MAX_BYTES);
         frame.resize(BLK_PROC_MAX_BYTES + DHT.len(), 0);
-        assert!(Picture::prepare_camera_jpeg(&mut frame, BLK_PROC_MAX_BYTES + 1, 8, 8).is_err());
-        let jpeg = Picture::prepare_camera_jpeg(&mut frame, BLK_PROC_MAX_BYTES, 8, 8).unwrap();
+        assert!(Picture::decode_camera_jpeg(&mut frame, BLK_PROC_MAX_BYTES + 1, 8, 8).is_err());
+        let (_, jpeg) = Picture::decode_camera_jpeg(&mut frame, BLK_PROC_MAX_BYTES, 8, 8).unwrap();
         assert_eq!(jpeg.len(), BLK_PROC_MAX_BYTES + DHT.len());
     }
 
@@ -233,7 +236,7 @@ mod tests {
         let reject = |mut v: Vec<u8>, width| {
             let n = v.len();
             v.resize(n + DHT.len(), 0);
-            assert!(Picture::prepare_camera_jpeg(&mut v, n, width, 8).is_err());
+            assert!(Picture::decode_camera_jpeg(&mut v, n, width, 8).is_err());
         };
         reject(source.clone(), 7);
         for (index, byte) in [

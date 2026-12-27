@@ -1,11 +1,12 @@
 SNOUT(1)                   CorgOS Manual                   SNOUT(1)
 
 NAME
-    snout - list USB cameras or take a JPEG photo
+    snout - list USB cameras, preview or take a photo
 
 SYNOPSIS
     snout [-l | --list]
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
+    snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
 
 DESCRIPTION
     Listing reads /proc/cameras without starting a stream. An empty list succeeds. An unavailable or incomplete report returns status 1. To take a photo, run Snout in the foreground on the active local console without redirection. SSH and tmux cannot capture. Use .jpg for high-speed USB MJPEG up to 1280x720, or .png for packed YUY2. The USB frame must fit in 256 KiB.
@@ -17,6 +18,8 @@ OPTIONS
         Select a camera from the listing when several are attached
     --capture FILE
         Save a JPEG or PNG in a new file with mode 0600
+    --preview [FILE]
+        Press S to save the displayed photo and exit or Q to quit without saving. Without FILE, try MJPEG then YUY2 and use a new snout-<milliseconds>.jpg or .png. Requests stop after 60 seconds, with at least 500 ms between frames. The camera light can blink.
     -h, --help
         Show usage
 
