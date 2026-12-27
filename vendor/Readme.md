@@ -23,3 +23,14 @@ git add Cargo.lock vendor/crates
 ```
 
 Commit manifest changes and any additional notices with the corresponding update. To confirm that a checkout needs no registry cache, run the gate with `CARGO_HOME` set to an empty directory and the Rust toolchain already installed.
+
+## Wi-Fi firmware
+
+The x86-64 images carry unmodified files from [linux-firmware 20251021](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/20251021). See its [WHENCE](https://gitlab.com/kernel-firmware/linux-firmware/-/blob/20251021/WHENCE) for the mapping between devices, versions and licenses. The separate terms below apply to these files.
+
+| Device | Files in `firmware/` | Terms |
+| --- | --- | --- |
+| Intel Wireless-AC 7265D and 8265 | `iwlwifi-7265D-29.ucode` and `iwlwifi-8265-36.ucode` from upstream `intel/iwlwifi/` | [Intel](firmware/LICENCE.iwlwifi_firmware) |
+| Qualcomm Atheros QCA6174 hw3.2 | `ath10k/QCA6174/hw3.0/firmware-6.bin` and `board-2.bin` | [Qualcomm Atheros](firmware/LICENSE.QualcommAtheros_ath10k) and [firmware notices](firmware/ath10k/QCA6174/hw3.0/notice_ath10k_firmware-6.txt) |
+
+Keep the binaries unchanged and distribute the notices with them. The Qualcomm Atheros files are for use only with Qualcomm Atheros chipsets. The builder and commit gate verify each size and SHA-256 in [wifi_firmware.py](../tools/wifi_firmware.py). When updating a release, check the notices as well as the binaries and run the host Wi-Fi and Live installation tests. The 8265 driver also checks its specific release before DMA.

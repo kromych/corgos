@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod install;
+pub mod live;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

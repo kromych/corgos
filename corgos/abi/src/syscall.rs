@@ -2,6 +2,8 @@
 
 /// a3/a4 optionally name a notification and cancellation mask. Cancellation
 /// leaves the notification pending for the caller's event loop.
+/// Optional arguments are a notification and mask, or a null cap and
+/// relative timeout in nanoseconds. Two zeroes select an ordinary call.
 pub const SYS_IPC_CALL: u64 = 1;
 pub const SYS_IPC_SEND: u64 = 2;
 pub const SYS_IPC_RECV: u64 = 3;
@@ -52,6 +54,8 @@ pub const SYS_SYSINFO: u64 = 61;
 pub const SYS_CLOCK_NS: u64 = 62;
 pub const SYS_DEBUG_WRITE: u64 = 63;
 pub const SYS_SHUTDOWN: u64 = 64;
+/// Emergency reboot after an unsuccessful filesystem barrier.
+pub const SHUTDOWN_SYNC_FAILED: u64 = 4;
 pub const SYS_BOOT_INFO_MAP: u64 = 65;
 pub const SYS_CLOCK_REALTIME: u64 = 66;
 pub const SYS_CLOCK_SET: u64 = 67;

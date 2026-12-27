@@ -15,7 +15,7 @@ use spin::Mutex;
 static SERIAL_KIND: AtomicU32 = AtomicU32::new(0);
 static SERIAL_BASE: AtomicU64 = AtomicU64::new(0);
 static SERIAL_HANDED_OFF: AtomicBool = AtomicBool::new(false);
-static CONSOLE_ECHO: AtomicBool = AtomicBool::new(false);
+static BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
 static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
 static CONSOLE_LOG_NOTIF: AtomicU64 = AtomicU64::new(0);
 static SIGNALING_LOG_NOTIF: AtomicBool = AtomicBool::new(false);
@@ -194,11 +194,24 @@ pub fn read_tail_nonblocking(dst: &mut [u8]) -> usize {
     avail
 }
 
-pub fn init(kind: u32, base: u64, echo_to_console: bool) {
+pub fn init(kind: u32, base: u64, flags: u32) {
     SERIAL_KIND.store(kind, Ordering::Release);
     SERIAL_BASE.store(base, Ordering::Release);
     SERIAL_HANDED_OFF.store(false, Ordering::Release);
-    CONSOLE_ECHO.store(echo_to_console, Ordering::Release);
+    BOOT_FLAGS.store(flags, Ordering::Release);
+}
+
+/// BSP only, after the GOP reset and before the first kernel banner. Seed
+/// the actual VT so a redraw or VT switch keeps the loader history. Serial
+/// hardware has already received the original records.
+pub fn import_loader_log(bytes: &[u8]) {
+    if !corgos_abi::boot::LoaderLog::valid_text(bytes) {
+        return;
+    }
+    append_ring(bytes, true);
+    if corgos_abi::boot::echo_log(BOOT_FLAGS.load(Ordering::Relaxed), true) {
+        crate::fbcon::write_bytes_vt(0, bytes);
+    }
 }
 
 /// Write interactive TTY bytes directly to virtual console `vt` (`0..9`) on the UEFI GOP
@@ -414,9 +427,9 @@ pub fn try_read_raw_byte() -> Option<u8> {
     None
 }
 
-fn write_bytes_unlocked(bytes: &[u8]) {
+fn write_bytes_unlocked(bytes: &[u8], milestone: bool) {
     append_ring(bytes, true);
-    if !CONSOLE_ECHO.load(Ordering::Relaxed) {
+    if !corgos_abi::boot::echo_log(BOOT_FLAGS.load(Ordering::Relaxed), milestone) {
         return;
     }
     crate::fbcon::write_bytes(bytes);
@@ -437,10 +450,10 @@ fn write_bytes_unlocked(bytes: &[u8]) {
     }
 }
 
-pub fn write_bytes(bytes: &[u8]) {
+pub fn write_bytes(bytes: &[u8], milestone: bool) {
     let irq = crate::arch::irq_save_disable();
     let _guard = CONSOLE_LOCK.lock();
-    write_bytes_unlocked(bytes);
+    write_bytes_unlocked(bytes, milestone);
     drop(_guard);
     crate::arch::irq_restore(irq);
     maybe_signal_log_notif();
@@ -467,20 +480,22 @@ pub fn write_panic_str(s: &str) {
     }
 }
 
-struct LockedKernelWriter;
+struct LockedKernelWriter {
+    milestone: bool,
+}
 
 impl Write for LockedKernelWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_bytes_unlocked(s.as_bytes());
+        write_bytes_unlocked(s.as_bytes(), self.milestone);
         Ok(())
     }
 }
 
 /// Format a complete log line while holding `CONSOLE_LOCK` so SMP CPUs do not interleave mid-line.
-pub fn _print(args: fmt::Arguments<'_>) {
+pub fn _print(args: fmt::Arguments<'_>, milestone: bool) {
     let irq = crate::arch::irq_save_disable();
     let _guard = CONSOLE_LOCK.lock();
-    let _ = LockedKernelWriter.write_fmt(args);
+    let _ = LockedKernelWriter { milestone }.write_fmt(args);
     drop(_guard);
     crate::arch::irq_restore(irq);
     maybe_signal_log_notif();
@@ -488,7 +503,13 @@ pub fn _print(args: fmt::Arguments<'_>) {
 
 #[macro_export]
 macro_rules! kprint {
-    ($($arg:tt)*) => ($crate::console::_print(format_args!($($arg)*)));
+    ($($arg:tt)*) => ($crate::console::_print(format_args!($($arg)*), false));
+}
+
+/// Public startup messages only. Never pass credentials, unique IDs or addresses here.
+#[macro_export]
+macro_rules! bootln {
+    ($($arg:tt)*) => ($crate::console::_print(format_args!("{}\n", format_args!($($arg)*)), true));
 }
 
 #[macro_export]

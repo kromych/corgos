@@ -44,7 +44,7 @@ use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig,
-    CON_INPUT_KEYS, CON_INPUT_REBOOT, NUM_VTS,
+    AUDIO_HOTKEY_TIMEOUT_NS, CON_INPUT_KEYS, CON_INPUT_REBOOT, NUM_VTS,
     SLOT_AUDIO_EP, SLOT_AUX_IRQ, SLOT_CON_INPUT_NOTIF, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_REG,
     SLOT_HW_REG1, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP, SLOT_WAKE_NOTIF,
     WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT, WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT,
@@ -840,7 +840,7 @@ impl SerialHw {
             ..IpcMsg::default()
         };
         req.words[0] = (delta as i64) as u64;
-        let _ = sys::ipc_call(SLOT_AUDIO_EP, &req);
+        let _ = sys::ipc_call_timeout(SLOT_AUDIO_EP, &req, AUDIO_HOTKEY_TIMEOUT_NS);
     }
 
     fn toggle_audio_mute(&self) {
@@ -851,7 +851,7 @@ impl SerialHw {
             tag: AUDIO_OP_TOGGLE_MUTE,
             ..IpcMsg::default()
         };
-        let _ = sys::ipc_call(SLOT_AUDIO_EP, &req);
+        let _ = sys::ipc_call_timeout(SLOT_AUDIO_EP, &req, AUDIO_HOTKEY_TIMEOUT_NS);
     }
 
     fn set_tx_irq(&self, enable: bool) {

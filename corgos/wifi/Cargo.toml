@@ -1,6 +1,8 @@
 [package]
 name = "corgos_wifi"
 version.workspace = true
+license.workspace = true
 edition = "2021"
 
 [dependencies]
+sha2 = { version = "0.11", default-features = false }

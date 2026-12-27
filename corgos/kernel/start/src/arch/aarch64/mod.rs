@@ -14,6 +14,16 @@ use core::sync::atomic::Ordering;
 use corgos_abi::acpi::AcpiPlatformInfo;
 use corgos_abi::boot::BootInfo;
 
+pub fn print_cpu_identity() {
+    let midr: u64;
+    // SAFETY: MIDR_EL1 is a read-only CPU identification register accessible at EL1.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    crate::bootln!(
+        "[cpu] ARMv8.4-A MIDR={:#010x} part={:#05x} r{}p{}",
+        midr as u32, (midr >> 4) & 0xfff, (midr >> 20) & 0xf, midr & 0xf
+    );
+}
+
 /// Saved EL0/EL1 register frame pushed by `vectors.S` (288 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

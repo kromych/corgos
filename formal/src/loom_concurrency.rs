@@ -8,6 +8,7 @@
 //! 5. `commit_block()` / `schedule_locked()` vs cross-CPU `wake_thread()` race
 //! 6. Watched call cancellation vs dependency exit and reply
 //! 7. Watchdog heartbeat vs clean reboot and fatal crash recording
+//! 8. Timed call withdrawal vs server acceptance, reply and token reuse
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -389,6 +390,35 @@ fn formal_loom_watched_call_vs_dependency_exit() {
         assert!(interrupted || call.wake.load(Ordering::Acquire));
         assert_ne!(canceled, reply.join().unwrap());
         assert_eq!(call.badge.load(Ordering::Acquire), 6);
+    });
+}
+
+/// Model endpoint dequeue and generation-tagged reply consumption as separate
+/// linearization points. The receiver can accept a request before the timeout,
+/// but its late reply cannot complete a subsequent call using the same slot.
+#[test]
+fn formal_loom_timed_call_withdrawal_and_reply_reuse() {
+    loom::model(|| {
+        let queued = Arc::new(AtomicBool::new(true));
+        let token = Arc::new(AtomicUsize::new(1));
+        let request = queued.clone();
+        let reply = token.clone();
+        let server = thread::spawn(move || {
+            let accepted = request.swap(false, Ordering::AcqRel);
+            let delivered = accepted
+                && reply.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            (accepted, delivered)
+        });
+        let withdrawn = queued.swap(false, Ordering::AcqRel);
+        let expired = token.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if expired {
+            token.store(2, Ordering::Release);
+        }
+        let (accepted, delivered) = server.join().unwrap();
+        assert_ne!(withdrawn, accepted);
+        assert_ne!(expired, delivered);
+        assert!(!withdrawn || expired);
+        assert_eq!(token.load(Ordering::Acquire), if expired { 2 } else { 0 });
     });
 }
 

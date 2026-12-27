@@ -208,6 +208,122 @@ mod tests {
     use super::*;
     use crate::model_checker::check_progress;
     use corgos_abi::crash::CrashKind;
+    use DaemonId::{Audio, Gfx, Net, Nvme, Posix, PrimaryBlk, Serial0, Serial1, Vfs, Xhci};
+
+    const MEDIA: u32 = Gfx.bit() | Audio.bit();
+    const STORAGE: u32 = PrimaryBlk.bit() | Nvme.bit() | Xhci.bit();
+    const CONSOLE_NET: u32 = Serial0.bit() | Serial1.bit() | Net.bit();
+    const BOOT: u32 = STORAGE | CONSOLE_NET | MEDIA | Vfs.bit() | Posix.bit();
+
+    // Start all providers, then interleave each readiness notice with the
+    // media deadline and consumer launches. Keep the received bits separate
+    // so a supervisor that silently treats a deferred service as ready fails.
+    struct MediaBoot;
+
+    impl FormalModel for MediaBoot {
+        type State = (DaemonSupervisor, u32, bool);
+
+        fn name(&self) -> &'static str {
+            "DaemonSupervision(MediaDeadline)"
+        }
+
+        fn initial_states(&self) -> Vec<Self::State> {
+            let mut sup = DaemonSupervisor::new();
+            for id in [PrimaryBlk, Nvme, Xhci, Serial0, Serial1, Net, Gfx, Audio, Vfs, Posix] {
+                let deps_mask = match id {
+                    Vfs => STORAGE | MEDIA,
+                    Posix => CONSOLE_NET | Vfs.bit() | MEDIA,
+                    _ => 0,
+                };
+                sup.register(DaemonSpec {
+                    id,
+                    name: id.default_name(),
+                    deps_mask,
+                    policy: DaemonPolicy::Restart { max_restarts: 1, window_ns: 1_000_000 },
+                    cascade_on_restart: false,
+                });
+                if deps_mask == 0 {
+                    sup.mark_starting(id).unwrap();
+                }
+            }
+            vec![(sup, 0, false)]
+        }
+
+        fn next_states(&self, state: &Self::State) -> Vec<(&'static str, Self::State)> {
+            let &(ref sup, ready, expired) = state;
+            let mut out = Vec::new();
+            if !expired {
+                let mut next = sup.clone();
+                assert_eq!(next.defer_media(), MEDIA & !ready);
+                assert_eq!(next.defer_media(), 0);
+                out.push(("boot:deadline", (next, ready, true)));
+            }
+            for id in DaemonId::ALL {
+                if sup.state(id) == DaemonState::Starting {
+                    let mut next = sup.clone();
+                    next.mark_ready(id);
+                    out.push(("boot:ready", (next, ready | id.bit(), expired)));
+                }
+            }
+            for (id, required) in [(Vfs, STORAGE), (Posix, CONSOLE_NET | Vfs.bit())] {
+                if sup.state(id) == DaemonState::WaitingDeps {
+                    let deps = required | if expired { 0 } else { MEDIA };
+                    let allowed = ready & deps == deps;
+                    let mut next = sup.clone();
+                    assert_eq!(sup.startable_mask() & id.bit() != 0, allowed);
+                    assert_eq!(next.mark_starting(id).is_ok(), allowed);
+                    if allowed {
+                        out.push(("boot:start", (next, ready, expired)));
+                    }
+                }
+            }
+            out
+        }
+
+        fn check_invariants(&self, state: &Self::State) -> Result<(), String> {
+            let &(ref sup, ready, expired) = state;
+            let deferred = if expired { MEDIA & !ready } else { 0 };
+            if sup.ready_mask() != ready || sup.deferred_mask() != deferred {
+                return Err("Readiness or media deferral disagrees with delivered events".into());
+            }
+            if sup.login_ready() != (ready | deferred == BOOT) || sup.all_ready() != (ready == BOOT) {
+                return Err("Login or strict readiness disagrees with delivered events".into());
+            }
+            Ok(())
+        }
+
+        fn is_valid_terminal(&self, state: &Self::State) -> bool {
+            state.0.login_ready()
+        }
+    }
+
+    #[test]
+    fn formal_model_media_deadline_preserves_mandatory_dependencies() {
+        let stats = check_progress(&MediaBoot, 1_024).expect("Media boot supervision failed");
+        // Every subset of the eight providers can arrive on either side of the deadline.
+        assert!(stats.states_explored >= 2 * (1 << 8));
+    }
+
+    #[test]
+    fn media_restart_cannot_bypass_an_existing_consumer() {
+        for consumer in [Vfs, Posix] {
+            let (mut sup, _, _) = MediaBoot.initial_states().pop().unwrap();
+            for id in DaemonId::ALL {
+                sup.mark_ready(id);
+            }
+            sup.mark_starting(Vfs).unwrap();
+            if consumer == Posix {
+                sup.mark_ready(Vfs);
+                sup.mark_starting(Posix).unwrap();
+                sup.on_daemon_exit(Vfs, 1, 1);
+            }
+            sup.on_daemon_exit(Gfx, 2, 1);
+            sup.mark_starting(Gfx).unwrap();
+            assert_eq!(sup.state(consumer), DaemonState::Starting);
+            assert_eq!(sup.defer_media(), 0);
+            assert_eq!(sup.deferred_mask(), 0);
+        }
+    }
 
     #[test]
     fn formal_model_daemon_supervision_dag_and_escalation() {

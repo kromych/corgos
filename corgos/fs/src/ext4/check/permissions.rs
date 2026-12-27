@@ -45,6 +45,7 @@ const PATHS: &[(&str, u32)] = &[
     ("/etc/pki/tls/crl.pem", FILE),
     ("/etc/pki/tls/private", PRIVATE_DIR),
     ("/etc/wifi.conf", SECRET),
+    ("/etc/corgi-live", SECRET),
     ("/etc/wifi.ini", SECRET),
     ("/etc/ddns.conf", SECRET),
     ("/etc/host_secret", SECRET),
@@ -68,6 +69,9 @@ const PATHS: &[(&str, u32)] = &[
     ("/lib", DIR),
     ("/lib/firmware", DIR),
     ("/lib/firmware/iwlwifi-7265D-29.ucode", FILE),
+    ("/lib/firmware/iwlwifi-8265-36.ucode", FILE),
+    ("/lib/firmware/LICENCE.iwlwifi_firmware", FILE),
+    ("/lib/firmware/LICENSE.QualcommAtheros_ath10k", FILE),
     ("/lib/firmware/ath10k", DIR),
     ("/lib/firmware/ath10k/QCA6174", DIR),
     ("/lib/firmware/ath10k/QCA6174/hw3.0", DIR),
@@ -261,6 +265,20 @@ mod tests {
         for path in ["/bin", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/rc.sh"] {
             assert!(report.details.contains(path), "missing {path}");
         }
+    }
+
+    #[test]
+    fn wifi_payloads_are_optional_and_must_be_protected() {
+        let (mut tree, _, _) = fresh();
+        let lib = add(&mut tree, EXT_ROOT_INO, b"lib", DIR);
+        let fw = add(&mut tree, lib, b"firmware", DIR);
+        add(&mut tree, fw, b"iwlwifi-8265-36.ucode", FILE | 0o022);
+        add(&mut tree, fw, b"LICENCE.iwlwifi_firmware", S_IFLNK | 0o777);
+        add(&mut tree, fw, b"LICENSE.QualcommAtheros_ath10k", FILE | 0o002);
+        let report = audit(&tree);
+        assert_eq!(report.errors, 3);
+        assert!(report.details.contains("/lib/firmware/iwlwifi-8265-36.ucode"));
+        assert!(report.details.contains("/lib/firmware/LICENCE.iwlwifi_firmware"));
     }
 
     #[test]

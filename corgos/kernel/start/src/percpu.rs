@@ -6,6 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sched::TimerCache;
 use corgos_abi::perf::{PerfSample, PERF_HISTORY_LEN};
 
 pub const MAX_CPUS: usize = corgos_abi::layout::CPU_COUNT;
@@ -252,7 +253,7 @@ pub struct CpuLocal {
     pub lazy_comm_lo: AtomicU64,
     pub lazy_comm_hi: AtomicU64,
     pub lazy_has_personality: AtomicBool,
-    pub programmed_timer_deadline_ns: AtomicU64,
+    pub timer: TimerCache,
     pub active_user_root_phys: AtomicU64,
     pub tlb_ack_seq: AtomicU64,
     /// Wait-free 256-bit cross-CPU thread wakeup bitmap (one bit per TID, cannot overflow).
@@ -297,7 +298,7 @@ impl CpuLocal {
             lazy_comm_lo: AtomicU64::new(0),
             lazy_comm_hi: AtomicU64::new(0),
             lazy_has_personality: AtomicBool::new(false),
-            programmed_timer_deadline_ns: AtomicU64::new(0),
+            timer: TimerCache::new(),
             active_user_root_phys: AtomicU64::new(0),
             tlb_ack_seq: AtomicU64::new(0),
             wake_bitmap: [const { AtomicU64::new(0) }; WAKE_BITMAP_WORDS],

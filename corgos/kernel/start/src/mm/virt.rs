@@ -49,7 +49,12 @@ static ASID_ALLOC: CheckedIrqMutex<AsidPool> = CheckedIrqMutex::new(
         next_hint: 1,
     },
 );
-static KERNEL_PT_LOCK: CheckedIrqMutex<()> = CheckedIrqMutex::new("KERNEL_PT", ());
+struct KernelPtState {
+    fb_pages: usize,
+}
+
+static KERNEL_PT_LOCK: CheckedIrqMutex<KernelPtState> =
+    CheckedIrqMutex::new("KERNEL_PT", KernelPtState { fb_pages: 0 });
 
 fn alloc_asid() -> Result<u16, SysError> {
     let mut pool = ASID_ALLOC.lock();
@@ -483,60 +488,100 @@ pub fn map_kernel_page(va: u64, pa: u64, perms: VmPerms) -> Result<(), SysError>
     res
 }
 
-/// Map a linear physical framebuffer into the shared kernel `KERNEL_FB_WC_BASE` window with
-/// Write-Combining (`VmPerms::WRITE_COMBINE`) attributes for fast burst console painting.
+/// Replace the shared console mapping. The caller holds FB across this call
+/// and invalidates stale local translations before each other CPU first paints.
 pub fn map_kernel_fb_wc(fb_phys: u64, fb_bytes: u64) -> Option<u64> {
+    const LEAVES: usize = 512;
+    // Cover the largest pitch and height accepted by the console syscall.
+    const MAX_PAGES: usize = 8192 * 4320 * 4 / PAGE_SIZE;
     if fb_phys == 0 || fb_bytes == 0 {
         return None;
     }
     let pa_base = fb_phys & !(PAGE_SIZE as u64 - 1);
     let page_off = fb_phys - pa_base;
-    let total_pages = page_off.saturating_add(fb_bytes).div_ceil(PAGE_SIZE as u64);
-    if total_pages == 0 || total_pages > 16384 {
+    let pages = page_off.checked_add(fb_bytes)?.div_ceil(PAGE_SIZE as u64) as usize;
+    if pages > MAX_PAGES || fb_phys.checked_add(fb_bytes).is_none() {
         return None;
     }
-    let perms = VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE;
-    let _g = KERNEL_PT_LOCK.lock();
-    let ok = {
-        let mut guard = PtWriteGuard::kernel();
-        let mut mapped_ok = true;
-        for p in 0..total_pages {
-            let va = crate::layout::get().fb_wc + p * (PAGE_SIZE as u64);
-            let pa = pa_base + p * (PAGE_SIZE as u64);
-            let [i0, i1, i2, i3] = page_indices_4level(va);
-            if !pte::is_valid(guard.self_l0_mut()[i0]) {
-                mapped_ok = false;
-                break;
-            }
-            if !pte::is_valid(guard.self_l1_mut(i0)[i1]) {
-                let Some(child) = phys::alloc_page_tagged(PageTag::PageTable) else {
-                    mapped_ok = false;
-                    break;
-                };
-                guard.zero_new_pt_frame(child);
-                guard.self_l1_mut(i0)[i1] = pte::branch_entry(child, false);
-                flush_local_va(recursive_l2_va(i0, i1));
-            }
-            if !pte::is_valid(guard.self_l2_mut(i0, i1)[i2]) {
-                let Some(child) = phys::alloc_page_tagged(PageTag::PageTable) else {
-                    mapped_ok = false;
-                    break;
-                };
-                guard.zero_new_pt_frame(child);
-                guard.self_l2_mut(i0, i1)[i2] = pte::branch_entry(child, false);
-                flush_local_va(recursive_l3_va(i0, i1, i2));
-            }
-            guard.self_l3_mut(i0, i1, i2)[i3] = pte::leaf_entry(pa, perms, false);
-        }
-        publish_pt_store_barrier();
-        mapped_ok
-    };
-    crate::arch::flush_tlb_all();
-    if ok {
-        Some(crate::layout::get().fb_wc + page_off)
-    } else {
-        None
+    let base = crate::layout::get().fb_wc;
+    let indices = |page: usize| page_indices_4level(base + (page * PAGE_SIZE) as u64);
+    let mut state = KERNEL_PT_LOCK.lock();
+    let mut guard = PtWriteGuard::kernel();
+
+    // The layout gives this window a 2 MiB-aligned base in a shared L0
+    // branch. Count missing L3 tables and at most two L2 tables across a
+    // possible 1 GiB boundary. Reserve all frames before changing any PTE.
+    let [i0, _, _, _] = indices(0);
+    if !pte::is_valid(guard.self_l0_mut()[i0]) {
+        return None;
     }
+    let mut needed = 0;
+    for page in (0..pages).step_by(LEAVES) {
+        let [_, i1, i2, _] = indices(page);
+        let e1 = guard.self_l1_mut(i0)[i1];
+        if !pte::is_valid(e1) {
+            needed += 1 + usize::from(page == 0 || i2 == 0);
+        } else if pte::is_huge(e1) {
+            return None;
+        } else {
+            let e2 = guard.self_l2_mut(i0, i1)[i2];
+            if pte::is_huge(e2) {
+                return None;
+            }
+            needed += usize::from(!pte::is_valid(e2));
+        }
+    }
+    let mut frames = [0; MAX_PAGES.div_ceil(LEAVES) + 2];
+    for i in 0..needed {
+        let Some(pa) = phys::alloc_page_tagged(PageTag::PageTable) else {
+            for &frame in &frames[..i] {
+                phys::free_page_tagged(frame, PageTag::PageTable);
+            }
+            return None;
+        };
+        frames[i] = pa;
+    }
+
+    // Retire the entire old range, including any tail beyond a smaller
+    // scanout. AArch64 requires break-before-make for changes of output PA.
+    for page in (0..state.fb_pages).step_by(LEAVES) {
+        let [_, i1, i2, _] = indices(page);
+        guard.self_l3_mut(i0, i1, i2).fill(0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if state.fb_pages != 0 {
+        publish_pt_store_barrier();
+        crate::arch::flush_tlb_all();
+    }
+
+    let perms = VmPerms::READ | VmPerms::WRITE | VmPerms::WRITE_COMBINE;
+    for page in (0..pages).step_by(LEAVES) {
+        let [_, i1, i2, _] = indices(page);
+        if !pte::is_valid(guard.self_l1_mut(i0)[i1]) {
+            needed -= 1;
+            let child = frames[needed];
+            guard.zero_new_pt_frame(child);
+            guard.self_l1_mut(i0)[i1] = pte::branch_entry(child, false);
+            flush_local_va(recursive_l2_va(i0, i1));
+        }
+        if !pte::is_valid(guard.self_l2_mut(i0, i1)[i2]) {
+            needed -= 1;
+            let child = frames[needed];
+            guard.zero_new_pt_frame(child);
+            guard.self_l2_mut(i0, i1)[i2] = pte::branch_entry(child, false);
+            flush_local_va(recursive_l3_va(i0, i1, i2));
+        }
+        let table = guard.self_l3_mut(i0, i1, i2);
+        for (idx, entry) in table.iter_mut().take(pages - page).enumerate() {
+            let pa = pa_base + ((page + idx) * PAGE_SIZE) as u64;
+            *entry = pte::leaf_entry(pa, perms, false);
+        }
+    }
+    state.fb_pages = pages;
+    // Both callers run after init_recursive_roots. Dropping the guard
+    // publishes stores and restores the root with a local TLB flush.
+    drop(guard);
+    Some(base + page_off)
 }
 
 /// Unmap a 4 KiB kernel virtual page via recursive mapping and return its old physical address.

@@ -38,6 +38,32 @@ pub const WL_OP_CLIENT_EXIT: u64 = 13;
 /// Only posixd can authorize a PID-badged endpoint to control the seat.
 pub const WL_OP_CLIENT_ENTER: u64 = 14;
 
+// posixd sets the immutable endpoint badge. Keep privilege out of caller-controlled
+// request words and distinguish queued requests across a credential change.
+const DISPLAY_ADMIN: u64 = 1 << 32;
+
+pub fn display_client_badge(pid: u32, admin: bool) -> u64 {
+    u64::from(pid) | if admin { DISPLAY_ADMIN } else { 0 }
+}
+
+pub fn display_request_allowed(owner: u64, badge: u64, op: u64) -> bool {
+    if badge == 0 {
+        return true; // Unbadged service endpoints, including posixd and vfsd.
+    }
+    if badge != owner || badge as u32 == 0 {
+        return false;
+    }
+    match op {
+        WL_OP_GET_DISPLAY_INFO | WL_OP_CREATE_SURFACE | WL_OP_COMMIT_SURFACE
+        | WL_OP_DESTROY_SURFACE | WL_OP_SET_SURFACE_POS | WL_OP_POLL_EVENT
+        | WL_OP_REGISTER_WAKE | WL_OP_SET_CLIPBOARD | WL_OP_GET_CLIPBOARD => true,
+        WL_OP_QUERY_STATUS | WL_OP_CAPTURE_SCREENSHOT | WL_OP_DISPLAY_CTRL => {
+            badge & DISPLAY_ADMIN != 0
+        }
+        _ => false, // Clients can never acquire or release the seat themselves.
+    }
+}
+
 /// Sub-commands for `WL_OP_DISPLAY_CTRL`.
 pub const WL_DISP_AUTO: u64 = 0;
 pub const WL_DISP_INTERNAL: u64 = 1;
@@ -470,6 +496,30 @@ mod tests {
     use super::*;
     use crate::blit::{rgb, rgba, PixelOrder, Rotation};
     use corgos_abi::input::MOUSE_BTN_LEFT;
+
+    #[test]
+    fn desktop_badge_allows_only_the_current_sessions_surfaces_input_and_clipboard() {
+        let user = display_client_badge(42, false);
+        let root = display_client_badge(42, true);
+        for op in [WL_OP_GET_DISPLAY_INFO, WL_OP_CREATE_SURFACE, WL_OP_COMMIT_SURFACE,
+                   WL_OP_DESTROY_SURFACE, WL_OP_SET_SURFACE_POS, WL_OP_REGISTER_WAKE,
+                   WL_OP_POLL_EVENT, WL_OP_GET_CLIPBOARD, WL_OP_SET_CLIPBOARD] {
+            assert!(display_request_allowed(user, user, op));
+            assert!(!display_request_allowed(0, user, op));
+            assert!(!display_request_allowed(user, display_client_badge(7, false), op));
+            assert!(!display_request_allowed(user, root, op));
+        }
+        for op in [WL_OP_QUERY_STATUS, WL_OP_CAPTURE_SCREENSHOT, WL_OP_DISPLAY_CTRL] {
+            assert!(!display_request_allowed(user, user, op));
+            assert!(!display_request_allowed(root, user, op));
+            assert!(display_request_allowed(root, root, op));
+        }
+        for op in [WL_OP_CLIENT_ENTER, WL_OP_CLIENT_EXIT] {
+            assert!(display_request_allowed(user, 0, op));
+            assert!(!display_request_allowed(user, user, op));
+            assert!(!display_request_allowed(root, root, op));
+        }
+    }
 
     #[test]
     fn released_client_cannot_poll_or_register_wake_on_new_display() {

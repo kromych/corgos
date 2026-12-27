@@ -3,7 +3,39 @@
 //! Memory maps are bounded to `MAX_BOOT_MEM_REGIONS` entries.
 
 pub const BOOT_INFO_MAGIC: u64 = 0x434F_5247_424F_4F54; // ASCII `"CORGBOOT"`
-pub const BOOT_INFO_VERSION: u32 = 4;
+pub const BOOT_INFO_VERSION: u32 = 5;
+
+/// Optional v5 extension immediately following the fixed-size BootInfo. The
+/// former framebuffer padding word was always zero. Keep the transcript out
+/// of BootInfo itself, which the kernel copies on the syscall stack.
+pub const LOADER_LOG_CAP: usize = 8192;
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct LoaderLog(u32);
+
+impl LoaderLog {
+    const TAG: u32 = 0x4C47_0000;
+
+    pub fn new(len: usize) -> Self {
+        if (1..=LOADER_LOG_CAP).contains(&len) {
+            Self(Self::TAG | len as u32)
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn byte_len(self) -> usize {
+        let len = (self.0 ^ Self::TAG) as usize;
+        if len <= LOADER_LOG_CAP { len } else { 0 }
+    }
+
+    /// Only complete, plain ASCII lines can enter the VT escape parser.
+    pub fn valid_text(bytes: &[u8]) -> bool {
+        bytes.len() <= LOADER_LOG_CAP && bytes.ends_with(b"\n")
+            && bytes.iter().all(|&b| b == b'\n' || b.is_ascii_graphic() || b == b' ')
+    }
+}
 
 pub const ARCH_X86_64_V3: u32 = 1;
 pub const ARCH_AARCH64_V8_4: u32 = 2;
@@ -55,6 +87,28 @@ pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
 pub const BOOT_FLAG_PANIC_REBOOT: u32 = 1 << 3;
 pub const BOOT_FLAG_TEST_RESILIENCE: u32 = 1 << 4;
 pub const BOOT_FLAG_CONSOLE_LOG: u32 = 1 << 5;
+/// Suppress even the public boot milestones. The in-memory log remains available.
+pub const BOOT_FLAG_QUIET: u32 = 1 << 6;
+/// A RAM USB slot must contain an external initrd with its own root.
+pub const BOOT_FLAG_RAM_ROOT: u32 = 1 << 7;
+/// Enable the optional Intel Wireless-AC 8265 probe for this boot.
+pub const BOOT_FLAG_IWL8265_PROBE: u32 = 1 << 8;
+
+/// Ordinary diagnostic messages remain private unless explicitly mirrored.
+pub const fn echo_log(flags: u32, milestone: bool) -> bool {
+    flags & (BOOT_FLAG_CONSOLE_LOG | BOOT_FLAG_GDB_WAIT | BOOT_FLAG_TEST_RESILIENCE) != 0
+        || (milestone && flags & BOOT_FLAG_QUIET == 0)
+}
+
+/// Treat firmware and CPUID labels as data, never as console control sequences.
+pub fn display_label(bytes: &[u8]) -> &str {
+    let name = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    if name.iter().all(|&c| c == b' ' || c.is_ascii_graphic()) {
+        core::str::from_utf8(name).unwrap_or_default().trim()
+    } else {
+        ""
+    }
+}
 
 pub const MAX_BOOT_MEM_REGIONS: usize = 256;
 
@@ -152,7 +206,7 @@ pub struct BootInfo {
     pub fb_pixel_format: u32,
     /// Display rotation (`FB_ROTATE_0`, `FB_ROTATE_CW90`, `FB_ROTATE_180`, `FB_ROTATE_CW270`).
     pub fb_rotation: u32,
-    pub _fb_rot_pad: u32,
+    pub loader_log: LoaderLog,
     /// Physical address of the UEFI `EFI_RUNTIME_SERVICES` table (`0` if unavailable).
     pub efi_rt_services_phys: u64,
     /// Physical address of a 4-level page table mapping 0..4 GiB 1:1 for UEFI runtime calls (`0` if unavailable).
@@ -167,6 +221,8 @@ pub struct BootInfo {
     pub root_part_guid: [u8; 16],
     /// Loader-to-kernel only. Scrubbed before any boot info is published.
     pub boot_seed: [u8; 32],
+    /// Bounded, printable SMBIOS Type 1 display name. No serial or UUID.
+    pub system_name: [u8; 96],
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 
@@ -222,6 +278,39 @@ pub fn parse_ipv4_port(spec: &str, default_port: u16) -> Option<(u32, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loader_log_is_optional_bounded_and_plain_text() {
+        assert_eq!(LoaderLog::default().byte_len(), 0);
+        assert_eq!(LoaderLog(512).byte_len(), 0);
+        assert_eq!(LoaderLog(LoaderLog::TAG | 0xffff).byte_len(), 0);
+        assert_eq!(LoaderLog::new(LOADER_LOG_CAP + 1).byte_len(), 0);
+        assert_eq!(LoaderLog::new(LOADER_LOG_CAP).byte_len(), LOADER_LOG_CAP);
+        assert!(LoaderLog::valid_text(b"[WARN] loader\n[INFO] handoff\n"));
+        for bad in [&b""[..], b"line", b"\x1b[2J\n", b"\r\n", b"\xff\n", b"\x7f\n"] {
+            assert!(!LoaderLog::valid_text(bad));
+        }
+    }
+
+    #[test]
+    fn console_safe_labels() {
+        assert_eq!(display_label(b"   Core i7   \0private"), "Core i7");
+        for unsafe_text in [&b"name\nextra"[..], b"\x1b[2J", b"\xff", b"\x7f", b""] {
+            assert_eq!(display_label(unsafe_text), "");
+        }
+    }
+
+    #[test]
+    fn boot_milestones_are_distinct_from_diagnostics() {
+        assert!(echo_log(0, true));
+        assert!(!echo_log(0, false));
+        for milestone in [true, false] {
+            assert!(!echo_log(BOOT_FLAG_QUIET, milestone));
+            assert!(echo_log(BOOT_FLAG_CONSOLE_LOG, milestone));
+            assert!(echo_log(BOOT_FLAG_TEST_RESILIENCE, milestone));
+            assert!(echo_log(BOOT_FLAG_GDB_WAIT, milestone));
+        }
+    }
 
     #[test]
     fn test_parse_ipv4_port() {

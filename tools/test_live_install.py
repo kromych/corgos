@@ -10,7 +10,7 @@ Tests on x86_64 UEFI (OVMF):
    selector before writing.
 2. Live UEFI installation: boots the Live ISO with a 144 MiB GPT disk containing only
    a pre-existing 48 MiB FAT32 ESP and 95 MiB of unallocated space; runs
-   `install --disk /dev/vda --hostname installed-corgos --default-boot --yes`.
+   `sudo install` from the Live corgi account, then creates an administrator and group.
 3. Installed disk boot: detaches the Live ISO completely, boots UEFI directly from the
    installed GPT disk, and verifies `/etc/hostname`, `/bin/man`, `/bin/find`, `/bin/grep`,
    `/bin/xxd`, `/bin/date`, `/bin/geoip`, `/bin/ulimit`, `/bin/minesweeper`, `/bin/tetris`,
@@ -20,6 +20,8 @@ Tests on x86_64 UEFI (OVMF):
    and archives only its pending crash record. A separate shared ESP install
    must preserve the existing fallback, Windows and GRUB loaders.
 5. Boot the generated USB image via xHCI with another possible root on VirtIO.
+6. Try RAM USB slot B once by firmware request and once by key, verifying A
+   after each reboot. Retry with a damaged B archive.
 """
 
 from __future__ import annotations
@@ -41,26 +43,39 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import build_live_media as blm  # noqa: E402
+import wifi_firmware  # noqa: E402
 
 SECTOR = 512
 ESP_LBA = 2048
 ESP_MIB = 48
 BOOT_DIR = "/usr/share/corgos-boot"
+MUSIC_DIR = "/usr/share/music"
+LICENSE_PATH = "/usr/share/licenses/corgos/LICENSE"
+MUSIC_PATHS = [f"{MUSIC_DIR}/{name}" for name in sorted(blm.corgos_run.LIVE_MUSIC_SHA256)]
 PAYLOAD_MODES = {
     BOOT_DIR: 0o40700,
     f"{BOOT_DIR}/corgos": 0o100600,
     f"{BOOT_DIR}/BOOTX64.EFI": 0o100600,
     f"{BOOT_DIR}/corgos-boot-x86_64.ini": 0o100600,
+    MUSIC_DIR: 0o40755,
+    LICENSE_PATH: 0o100644,
+    **dict.fromkeys(MUSIC_PATHS, 0o100644),
 }
 
 
-def check_payload_permissions(log: str) -> None:
+def check_payload(log: str) -> None:
     # Check the initial audit as well as the modes after posixd migration.
     if not re.search(r"status=\w+ errors=\d+ warnings=\d+", log) or f"permissions {BOOT_DIR}" in log:
         raise SystemExit("[e2e-install] FAIL: boot payload failed startup permission audit")
     for path, mode in PAYLOAD_MODES.items():
         if not re.search(rf"path={re.escape(path)} ino=\d+ mode={mode:#o} uid=0 gid=0 ", log):
-            raise SystemExit(f"[e2e-install] FAIL: missing or insecure boot payload {path}")
+            raise SystemExit(f"[e2e-install] FAIL: missing or insecure payload {path}")
+    if f"{sha256_file(ROOT / 'LICENSE')}  {LICENSE_PATH} " not in log:
+        raise SystemExit("[e2e-install] FAIL: missing or altered MIT notice")
+    # Match Bark's numbered playlist, excluding echoed stat commands and file metadata.
+    listed = re.findall(r"\b\d+\. [^\r\n]*\) (/usr/share/music/[^\r\n]+\.mp3)", log)
+    if listed != MUSIC_PATHS:
+        raise SystemExit(f"[e2e-install] FAIL: unexpected Bark playlist {listed!r}")
 
 
 def _guid_le(u: str) -> bytes:
@@ -178,11 +193,15 @@ def make_gpt_disk(
         f.write(make_hdr(last_lba, 1, backup_entries_lba))
 
 
-def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
-    """Check directory entries and their FAT chains in the 512-byte-cluster test ESP."""
+def read_esp_files(disk: Path, paths: list[str]) -> dict[str, tuple[int, bytes]]:
+    """Read FAT chains in the test ESP and return each file's disk offset and contents."""
     with disk.open("rb") as f:
         f.seek(ESP_LBA * SECTOR)
-        esp = f.read(ESP_MIB << 20)
+        boot = f.read(SECTOR)
+        sectors = struct.unpack_from("<I", boot, 32)[0]
+        if boot[13] != 1 or sectors < 2 or (ESP_LBA + sectors) * SECTOR > disk.stat().st_size:
+            raise SystemExit("[e2e-install] FAIL: invalid FAT32 test ESP geometry")
+        esp = boot + f.read((sectors - 1) * SECTOR)
     fat = struct.unpack_from("<H", esp, 14)[0] * SECTOR
     data = fat + esp[16] * struct.unpack_from("<I", esp, 36)[0] * SECTOR
     root = struct.unpack_from("<I", esp, 44)[0]
@@ -228,12 +247,25 @@ def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
                 return (high << 16) | low, size
         raise SystemExit(f"[e2e-install] FAIL: missing ESP entry {name}")
 
-    for path, payload in expected.items():
+    files = {}
+    for path in paths:
         cluster = root
         for name in path.split("/"):
             cluster, size = lookup(cluster, name)
-        if size != len(payload) or chain(cluster)[:size] != payload:
+        payload = bytes(chain(cluster)[:size])
+        if len(payload) != size:
+            raise SystemExit(f"[e2e-install] FAIL: short ESP file {path}")
+        files[path] = ESP_LBA * SECTOR + data + (cluster - 2) * SECTOR, payload
+    return files
+
+
+def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> dict[str, int]:
+    offsets = {}
+    for path, (offset, payload) in read_esp_files(disk, list(expected)).items():
+        if payload != expected[path]:
             raise SystemExit(f"[e2e-install] FAIL: incorrect ESP loader {path}")
+        offsets[path] = offset
+    return offsets
 
 
 def sha256_file(p: Path) -> str:
@@ -250,13 +282,17 @@ def run_qemu_uefi(
     work_dir: Path,
     iso_path: Path | None,
     disk_path: Path,
-    serial_commands: list[str] | None = None,
+    dialogue: list[tuple[str, str]] | None = None,
     timeout_sec: int = 120,
     use_kvm: bool = False,
     usb_boot: Path | None = None,
+    test_identity: bool = False,
+    reuse_vars: bool = False,
+    try_b: bool = False,
 ) -> str:
     vars_copy = work_dir / "ovmf_vars.fd"
-    shutil.copy2(ovmf_vars_src, vars_copy)
+    if not reuse_vars:
+        shutil.copy2(ovmf_vars_src, vars_copy)
     cmd = [
         "qemu-system-x86_64",
         "-device", "virtio-rng-pci",
@@ -288,6 +324,15 @@ def run_qemu_uefi(
         "-device",
         "isa-debug-exit",
     ]
+    if test_identity:
+        nvme = work_dir / "identity.img"
+        with nvme.open("wb") as volume:
+            volume.truncate(512 * 1024 * 1024)
+        cmd.extend([
+            "-smbios", "type=1,manufacturer=LENOVO,product=20KHCTO1WW,version=ThinkPad X1 Carbon 6th,serial=PRIVATE-DMI",
+            "-drive", f"if=none,id=identity,format=raw,file={nvme}",
+            "-device", "nvme,drive=identity,serial=PRIVATE-SSD",
+        ])
     if iso_path is not None:
         cmd.extend([
             "-drive",
@@ -302,7 +347,7 @@ def run_qemu_uefi(
             "-device", "usb-storage,drive=flash,bus=xhci.0,bootindex=1",
         ])
 
-    if serial_commands is None:
+    if not dialogue and not try_b:
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -321,8 +366,8 @@ def run_qemu_uefi(
     assert proc.stdin is not None and proc.stdout is not None
     out_buf = bytearray()
     cmd_idx = 0
-    seen_prompts = 0
-    login_stage = 0
+    last_response = 0
+    sent_b = False
     import select
     import time
 
@@ -334,29 +379,23 @@ def run_qemu_uefi(
             if not chunk:
                 break
             out_buf.extend(chunk)
-            text_so_far = out_buf.decode("utf-8", errors="replace")
-            # Freshly installed test images require an interactive login.
-            if login_stage == 0 and text_so_far.rstrip().endswith("login:"):
-                proc.stdin.write(b"root\r")
+            if try_b and not sent_b and b"Press B to try" in out_buf:
+                proc.stdin.write(b"b")
                 proc.stdin.flush()
-                login_stage = 1
-            elif login_stage == 1 and text_so_far.rstrip().endswith("Password:"):
-                proc.stdin.write(b"corgos\r")
-                proc.stdin.flush()
-                login_stage = 2
-            prompt_count = text_so_far.count(":/# ")
-            if prompt_count > seen_prompts and cmd_idx < len(serial_commands):
-                seen_prompts = prompt_count
-                time.sleep(0.05)
-                line = (serial_commands[cmd_idx] + "\r").encode("utf-8")
+                sent_b = True
+            # Match only output since the previous input. A delayed password
+            # prompt cannot cause a response to land in a shell command.
+            if dialogue and cmd_idx < len(dialogue):
+                prompt, response = dialogue[cmd_idx]
+                if not out_buf[last_response:].rstrip().endswith(prompt.encode()):
+                    continue
+                last_response = len(out_buf)
+                line = (response + "\r").encode()
                 for off in range(0, len(line), 8):
                     proc.stdin.write(line[off : off + 8])
                     proc.stdin.flush()
                     time.sleep(0.02)
                 cmd_idx += 1
-            if "INSTALL_VERIFY_ALL_PASS" in text_so_far and cmd_idx >= len(serial_commands):
-                time.sleep(1.5)
-                break
         if proc.poll() is not None:
             break
     try:
@@ -365,6 +404,8 @@ def run_qemu_uefi(
     except Exception:
         proc.kill()
         proc.wait(timeout=5)
+    if dialogue and cmd_idx != len(dialogue):
+        raise SystemExit(f"[e2e-install] FAIL: expected {dialogue[cmd_idx][0]!r}, tail {out_buf[-450:]!r}")
     return out_buf.decode("utf-8", errors="replace")
 
 
@@ -373,6 +414,17 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built target binaries")
     ap.add_argument("--kvm", action="store_true", help="Enable KVM acceleration (Linux host)")
     args = ap.parse_args()
+    inspect_wifi = []
+    for name in wifi_firmware.FILES:
+        inspect_wifi.extend([f"stat /lib/firmware/{name}", f"pkgget --sha256-file /lib/firmware/{name}"])
+
+    def check_wifi(log: str) -> None:
+        for name, (_, digest) in wifi_firmware.FILES.items():
+            path = f"/lib/firmware/{name}"
+            if f"{digest}  {path} " not in log or not re.search(
+                rf"path={re.escape(path)} ino=\d+ mode=0o100644 uid=0 gid=0 ", log
+            ):
+                raise SystemExit(f"[e2e-install] FAIL: missing, insecure or altered {path} on guest root")
 
     ovmf_code = ROOT / "edk2-uefi" / "ovmf-x64" / "OVMF_CODE.fd"
     ovmf_vars = ROOT / "edk2-uefi" / "ovmf-x64" / "OVMF_VARS.fd"
@@ -386,8 +438,15 @@ def main() -> int:
         make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=True)
         before_sha = sha256_file(full_disk)
 
-        neg_rc = (
+        inspect_payload = [
+            "cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES),
+            f"pkgget --sha256-file {LICENSE_PATH}", "bark --list",
+        ]
+        neg_rc = "\n".join(inspect_payload) + "\n" + (
             "cat /proc/mounts\n"
+            "echo RECOVERY_LOG_BEGIN\n"
+            "dmesg | grep 'Trial read'\n"
+            "echo RECOVERY_LOG_END\n"
             "install --list\n"
             "install --disk /dev/sda --yes\n"
             "install --disk /dev/nvme0n1 --yes\n"
@@ -411,6 +470,7 @@ def main() -> int:
             out_dir=tmp / "media_neg",
             skip_build=args.skip_build,
             rc_cmd=neg_rc,
+            ram_usb=True,
         )
         for v2, revision in ((True, blm.corgos_run.get_git_rev()), (False, "stale")):
             try:
@@ -454,11 +514,15 @@ def main() -> int:
         target_disk = tmp / "target_disk.img"
         make_gpt_disk(target_disk, total_mib=144, esp_mib=ESP_MIB, fill_rest_with_ms_data=False)
 
-        inspect_payload = ["cat /proc/e2fsck", *(f"stat {path}" for path in PAYLOAD_MODES)]
-        inst_rc = "\n".join(inspect_payload) + "\n" + (
+        inst_rc = "\n".join(inspect_payload + inspect_wifi) + "\n" + (
+            "echo test-only > /etc/wifi.conf\n"
+            "chmod 600 /etc/wifi.conf\n"
+            "stat /etc/wifi.conf\n"
+            "echo test-only > /etc/ssh/authorized_keys\n"
+            "chmod 600 /etc/ssh/authorized_keys\n"
+            "stat /etc/ssh/authorized_keys\n"
             "install --list\n"
-            "install --disk /dev/vda --hostname installed-corgos --default-boot --yes\n"
-            "poweroff\n"
+            "stat /etc/corgi-live\n"
         )
         inst_iso, _ = blm.build_media(
             arch="x86_64",
@@ -466,8 +530,34 @@ def main() -> int:
             skip_build=True,
             rc_cmd=inst_rc,
         )
-        inst_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm)
-        check_payload_permissions(inst_log)
+        password = "temporary-test-only"
+        local = ":/home/corgi$"
+        inst_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm,
+            dialogue=[
+                ("login:", "corgi"), ("Password:", ""),
+                (local, "id"), (local, "echo local > live-only"), (local, "stat live-only"),
+                (local, "sudo install --disk /dev/vda --user corgi --group root --yes"),
+                (local, "sudo install --disk /dev/vda --user corgi --group staff --yes"),
+                ("New password:", password), ("Retype new password:", "no-match"),
+                (local, "sudo install --disk /dev/vda --hostname installed-corgos --default-boot"),
+                ("New administrator username (empty for root only):", "corgi"),
+                ("Primary group [corgi]:", "staff"),
+                ("New password:", password), ("Retype new password:", password),
+                ("Type YES to continue:", "YES"), (local, "sudo poweroff"),
+            ],
+        )
+        if password in inst_log or "uid=1000(corgi) gid=1000(corgi)" not in inst_log:
+            raise SystemExit("[e2e-install] FAIL: invalid Live account or password echoed")
+        if ("invalid or reserved primary group" not in inst_log
+                or "passwords must match" not in inst_log
+                or "path=live-only ino=" not in inst_log
+                or "path=/etc/ssh/authorized_keys ino=" not in inst_log):
+            raise SystemExit("[e2e-install] FAIL: account preflight or Live fixtures")
+        check_payload(inst_log)
+        check_wifi(inst_log)
+        if not re.search(r"path=/etc/wifi\.conf ino=\d+ mode=0o100600 uid=0 gid=0 ", inst_log):
+            raise SystemExit("[e2e-install] FAIL: Live test did not create the Wi-Fi configuration")
         if "CorgOS UEFI installation complete" not in inst_log:
             sys.stderr.write(inst_log)
             raise SystemExit("[e2e-install] FAIL: Live ISO installation did not succeed")
@@ -477,6 +567,13 @@ def main() -> int:
         print("[e2e-install] Step 3: Booting installed GPT disk (Live ISO detached)...", flush=True)
         verify_cmds = [
             *inspect_payload,
+            *inspect_wifi,
+            "stat /etc/wifi.conf",
+            "stat /etc/ssh/authorized_keys",
+            "stat /etc/corgi-live",
+            "stat /home/corgi/live-only",
+            "stat /home/corgi",
+            "stat /etc/shadow",
             "cat /etc/hostname",
             "hostname",
             "find /etc -name hostname",
@@ -498,12 +595,30 @@ def main() -> int:
             tmp,
             iso_path=None,
             disk_path=target_disk,
-            serial_commands=verify_cmds,
+            dialogue=[
+                ("login:", "root"), ("Password:", "corgos"),
+                ("login:", "corgi"), ("Password:", ""),
+                ("login:", "corgi"), ("Password:", password),
+                (local, "id"),
+                (local, "sudo whoami"), ("Password:", ""),
+                (local, "sudo sh"), ("Password:", password),
+                ("#", "cd /"), *((":/#", cmd) for cmd in verify_cmds),
+            ],
             timeout_sec=120,
             use_kvm=args.kvm,
         )
-        check_payload_permissions(boot_log)
+        check_payload(boot_log)
+        check_wifi(boot_log)
+        for name in ("/etc/wifi.conf", "/etc/ssh/authorized_keys", "/etc/corgi-live", "/home/corgi/live-only"):
+            if f"cannot stat '{name}' (err=-2)" not in boot_log:
+                raise SystemExit(f"[e2e-install] FAIL: Live file survived installation: {name}")
+        if (password in boot_log or boot_log.count("Login incorrect") < 2
+                or "sudo: permission denied" not in boot_log
+                or not re.search(r"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", boot_log)
+                or not re.search(r"path=/etc/shadow ino=\d+ mode=0o100600 uid=0 gid=0 ", boot_log)):
+            raise SystemExit("[e2e-install] FAIL: installed account policy or ownership")
         required = [
+            "uid=1000(corgi) gid=1000(staff)",
             "installed-corgos",
             "/etc/hostname",
             "SYNOPSIS",
@@ -551,11 +666,17 @@ def main() -> int:
             f.write(crash_record(b"selected-volume"))
         boot_log = run_qemu_uefi(
             ovmf_code, ovmf_vars, tmp, None, target_disk,
-            serial_commands=[
-                "cat /etc/hostname", "cat /var/log/corgos-crash.log", "echo INSTALL_VERIFY_ALL_PASS", "poweroff",
+            dialogue=[
+                ("login:", "root"), ("Password:", "corgos"),
+                (":/#", "cat /etc/hostname"), (":/#", "cat /var/log/corgos-crash.log"),
+                (":/#", "stat /home/corgi"), (":/#", "stat /etc/corgi-live"),
+                (":/#", "echo INSTALL_VERIFY_ALL_PASS"), (":/#", "poweroff"),
             ],
             use_kvm=args.kvm,
         )
+        for path in ("/home/corgi", "/etc/corgi-live"):
+            if f"cannot stat '{path}' (err=-2)" not in boot_log:
+                raise SystemExit(f"[e2e-install] FAIL: unexpected Live file {path} in unattended install")
         if "wrong-volume" in boot_log or any(
             text not in boot_log for text in ("pinned-root", "selected-volume", "INSTALL_VERIFY_ALL_PASS")
         ):
@@ -568,6 +689,34 @@ def main() -> int:
             if struct.unpack_from("<I", f.read(1024), 24)[0] != 1:
                 raise SystemExit("[e2e-install] FAIL: selected crash record was not marked consumed")
         print("[e2e-install] Step 4 PASS: replaced x64 fallback, preserved other loaders and booted partition 33.", flush=True)
+
+        # Build Step 6's image now so this separate ISO boot can arm the trial.
+        # Only the ISO and RAM USB use the private OVMF variable store in ab.
+        (recovery,) = (tmp / "media_neg" / "ram").glob("x86_64-*/slot.json")
+        ab = tmp / "media_ab"
+        blm.build_media(
+            arch="x86_64",
+            out_dir=ab,
+            skip_build=True,
+            rc_cmd=(
+                "cat /proc/mounts\n"
+                "efivar get CorgosLiveTrial -g corgos --hex\n"
+                "echo RAM_TRIAL_B_DONE\npoweroff\n"
+            ),
+            recovery_slot=recovery.parent,
+            iwl8265_probe=True,
+        )
+        image = ab / "ram" / "corgos-ab-x86_64.img"
+        ini_path = "EFI/CORGOS/B/live.ini"
+        _, ini = read_esp_files(image, [ini_path])[ini_path]
+        _, base_ini = read_esp_files(image, ["EFI/CORGOS/A/live.ini"])["EFI/CORGOS/A/live.ini"]
+        probe = b"iwl8265_probe = true\n"
+        if probe in base_ini or probe not in ini:
+            raise SystemExit("[e2e-install] FAIL: unexpected Wi-Fi probe selection")
+        match = re.match(rb"crc32 = ([0-9a-fA-F]{8})\n", ini)
+        if not match:
+            raise SystemExit("[e2e-install] FAIL: missing trial CRC in B/live.ini")
+        trial_crc = match[1].decode("ascii")
 
         print("[e2e-install] Step 4b: Installing alongside Windows and GRUB on a shared ESP...", flush=True)
         shared = {
@@ -584,10 +733,12 @@ def main() -> int:
             rc_cmd=(
                 "install --list\n"
                 "install --disk /dev/vda --shared-esp --default-boot --yes\n"
-                "install --disk /dev/vda --shared-esp --yes\npoweroff\n"
+                "install --disk /dev/vda --shared-esp --yes\n"
+                f"efivar set CorgosLiveTrial --hex {trial_crc}\n"
+                "efivar get CorgosLiveTrial -g corgos --hex\npoweroff\n"
             ),
         )
-        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, shared_iso, target_disk, use_kvm=args.kvm)
+        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, ab, shared_iso, target_disk, use_kvm=args.kvm)
         before, separator, after = shared_log.partition("--shared-esp and --default-boot cannot be used together")
         if not separator or "CorgOS UEFI installation complete" in before:
             raise SystemExit("[e2e-install] FAIL: conflicting boot modes were not rejected")
@@ -597,16 +748,80 @@ def main() -> int:
                 raise SystemExit(f"[e2e-install] FAIL: shared ESP list or install missing {message!r}")
         if "CorgOS UEFI installation complete" not in after:
             raise SystemExit("[e2e-install] FAIL: shared ESP installation did not complete")
+        if (
+            "Set CorgosLiveTrial (CORGOS, attrs=0x7, 4 bytes)" not in after
+            or f"0000: {bytes.fromhex(trial_crc).hex(' ')} " not in after
+        ):
+            sys.stderr.write(shared_log)
+            raise SystemExit("[e2e-install] FAIL: ISO did not arm the requested RAM USB trial")
         check_esp_loaders(target_disk, {**shared, "EFI/CORGOS/BOOTX64.EFI": loader})
         print("[e2e-install] Step 4b PASS: preserved fallback, Windows and GRUB loaders.", flush=True)
 
         primary = tmp / "decoy.img"
         primary.write_bytes(decoy)
-        usb_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash)
+        usb_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash, test_identity=True,
+        )
+        check_payload(usb_log)
+        for marker in (
+            "[system] LENOVO 20KHCTO1WW ThinkPad X1 Carbon 6th", "[cpu] ", "CPUID=", "microcode=",
+            "[init] Daemon nvmed signaled ready", "[init] Daemon xhcid signaled ready",
+        ):
+            if marker not in usb_log:
+                raise SystemExit(f"[e2e-install] FAIL: missing boot milestone {marker!r}")
+        if any(secret in usb_log for secret in ("PRIVATE-DMI", "PRIVATE-SSD", "[nvmed] Online")):
+            raise SystemExit("[e2e-install] FAIL: private device diagnostics on default console")
         if "/dev/usb0 / ext2" not in usb_log or "NEG_DONE" not in usb_log or primary.read_bytes() != decoy:
             sys.stderr.write(usb_log)
             raise SystemExit("[e2e-install] FAIL: USB boot selected or modified the wrong disk")
         print("[e2e-install] Step 5 PASS: booted the USB root and left the VirtIO disk unchanged.", flush=True)
+
+        print("[e2e-install] Step 6: Testing one-boot RAM USB trial and recovery...", flush=True)
+
+        def ram_boot(label: str, *, press_b: bool, expect_b: bool, reuse_vars: bool) -> None:
+            log = run_qemu_uefi(
+                ovmf_code, ovmf_vars, ab, None, primary, use_kvm=args.kvm,
+                usb_boot=image, reuse_vars=reuse_vars, try_b=press_b,
+            )
+            if primary.read_bytes() != decoy:
+                raise SystemExit(f"[e2e-install] FAIL: {label} modified the VirtIO disk")
+            expected, unexpected = ("RAM_TRIAL_B_DONE", "NEG_DONE") if expect_b else ("NEG_DONE", "RAM_TRIAL_B_DONE")
+            warning = "Trial read or checksum failed. Booting A."
+            # The loader prints the warning once on serial. Only an explicit
+            # dmesg read should repeat it, including on the fallback RAM root.
+            recovered = press_b and not expect_b
+            replay = log.partition("RECOVERY_LOG_BEGIN")[2].partition("RECOVERY_LOG_END")[0]
+            automatic = expect_b and not press_b
+            if (
+                "/dev/ram0 / ext2" not in log
+                or expected not in log or unexpected in log
+                or log.count(warning) != (2 if recovered else 0)
+                or replay.count(warning) != int(recovered)
+                or (expect_b and "efivar get: CorgosLiveTrial (CORGOS) failed: EFI_NOT_FOUND" not in log)
+                or (automatic and "Press B to try" in log)
+                or (not automatic and "Default A in 5 seconds" not in log)
+            ):
+                sys.stderr.write(log)
+                raise SystemExit(f"[e2e-install] FAIL: {label} did not select the expected RAM root")
+
+        # Both use DEVNULL for stdin. Keep the same variable store through
+        # the second boot so a persistent request would select B again.
+        ram_boot("automatic B trial", press_b=False, expect_b=True, reuse_vars=True)
+        ram_boot("reboot after automatic B", press_b=False, expect_b=False, reuse_vars=True)
+        ram_boot("B trial", press_b=True, expect_b=True, reuse_vars=False)
+        ram_boot("unattended reboot", press_b=False, expect_b=False, reuse_vars=True)
+
+        # Flip a byte in B's first data cluster, leaving the gzip header and A
+        # intact. This exercises payload validation after selecting the trial.
+        (trial,) = (ab / "ram").glob("x86_64-*/slot.json")
+        trial_archive = (trial.parent / "initrd.tar.gz").read_bytes()
+        path = "EFI/CORGOS/B/initrd.tar.gz"
+        offset = check_esp_loaders(image, {path: trial_archive})[path]
+        with image.open("r+b") as f:
+            f.seek(offset + 128)
+            f.write(bytes([trial_archive[128] ^ 1]))
+        ram_boot("damaged B", press_b=True, expect_b=False, reuse_vars=True)
+        print("[e2e-install] Step 6 PASS: one-shot firmware and keyboard trials, default and recovery A.", flush=True)
     return 0
 
 

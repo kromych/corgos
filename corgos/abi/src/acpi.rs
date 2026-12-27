@@ -4,6 +4,8 @@
 //! parser works under UEFI identity mapping and upper-half HHDM. Output lists
 //! use fixed-size arrays (`MAX_ACPI_*`); entries beyond those limits are ignored.
 
+pub mod thinkpad;
+
 pub const MAX_ACPI_CPUS: usize = 64;
 pub const MAX_ACPI_IOAPICS: usize = 8;
 pub const MAX_ACPI_ISOS: usize = 24;
@@ -129,6 +131,8 @@ pub const BATTERY_KIND_NONE: u8 = 0;
 pub const BATTERY_KIND_GPD_ECF2: u8 = 1;
 /// Dell `ECDV` EC layout (`ECOR` + `ECG5`/`ECG6`/`ECG9`, select `BAT0` via reg `0x03 = 1`).
 pub const BATTERY_KIND_DELL_ECDV: u8 = 2;
+/// ThinkPad X1 Carbon Gen 6, N23 EC with banked BAT0 telemetry.
+pub const BATTERY_KIND_THINKPAD_N23: u8 = 3;
 
 /// Compact ACPI battery EC discovery descriptor shared between `init` and `vfsd`.
 #[repr(C)]

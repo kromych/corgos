@@ -112,7 +112,10 @@ fn sys_ipc_send_or_call(
         let notif = sched::get_current_cap(watch.0, CapKind::Notification, CapRights::WAIT)?;
         Some((notif.object_id, watch.1))
     };
-    let reply = ipc::endpoint_send_or_call(entry.object_id, entry.badge, msg, caps, is_call, cancel)?;
+    let timeout_ns = if is_call && watch.0 == CAP_NULL { watch.1 } else { 0 };
+    let reply = ipc::endpoint_send_or_call(
+        entry.object_id, entry.badge, msg, caps, is_call, cancel, timeout_ns,
+    )?;
     if is_call && reply_va != 0 {
         copy_delivery(aspace_id, reply_va, &reply)?;
     } else {
@@ -1354,6 +1357,10 @@ fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
     if !can_shutdown {
         return Err(SysError::AccessDenied);
     }
+    if mode == SHUTDOWN_SYNC_FAILED {
+        crate::crash::record_boot_log(b"shutdown_sync_failed");
+        crate::wdat::hardware_reset();
+    }
     if mode == 3 {
         crate::crash::record_boot_log(b"userspace reboot --save-log");
         crate::wdat::hardware_reset();
@@ -1413,7 +1420,7 @@ pub fn dispatch(
             cap_count: 0,
             _pad: [0; 7],
         };
-        match ipc::endpoint_send_or_call(p_ep, full_badge, req, ipc::Transfer::EMPTY, true, None) {
+        match ipc::endpoint_send_or_call(p_ep, full_badge, req, ipc::Transfer::EMPTY, true, None, 0) {
             Ok(rep) => {
                 discard_delivery(aspace_id, &rep);
                 if rep.msg.tag == 0xDEAD_E001 || sched::is_current_killed() {
@@ -1804,6 +1811,11 @@ pub fn dispatch(
         SYS_ACPI_TABLE => sys_acpi_table(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
         SYS_EFI_VAR => sys_efi_var(aspace_id, a0 as CapId, a1, a2),
         SYS_DEBUG_WRITE => {
+            // Only the boot supervisor may mark sanitized startup milestones for
+            // public display. Apply the normal log quota and redaction either way.
+            let milestone = a2 != 0
+                && sched::get_current_cap(a2 as CapId, CapKind::CpuControl, CapRights::CONTROL)
+                    .is_ok();
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
             sched::with_aspace(aspace_id, |pa| {
@@ -1821,7 +1833,7 @@ pub fn dispatch(
                         );
                     }
                     corgos_abi::crash::redact_kernel_addresses(&mut buf[..len]);
-                    console::write_bytes(&buf[..len]);
+                    console::write_bytes(&buf[..len], milestone);
                 }
                 // Debug output is best effort. Never make a caller retry a dropped write.
                 len as u64

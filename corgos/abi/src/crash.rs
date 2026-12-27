@@ -423,6 +423,7 @@ impl CrashStore {
             CrashKind::BootLog => match rec.msg_str() {
                 "auto_reboot_sec limit reached" => ("auto_reboot", false),
                 "userspace reboot --save-log" => ("reboot_save_log", false),
+                "shutdown_sync_failed" => ("shutdown_sync_failed", false),
                 _ => ("unknown", true),
             },
             CrashKind::None => ("unknown", true),
@@ -990,6 +991,8 @@ mod tests {
         assert_eq!(auto.previous_boot().unwrap().reason, "auto_reboot");
         let saved = saved_boot(CrashKind::BootLog, b"userspace reboot --save-log", false);
         assert_eq!(saved.previous_boot().unwrap().reason, "reboot_save_log");
+        let failed = saved_boot(CrashKind::BootLog, b"shutdown_sync_failed", false);
+        assert_eq!(failed.previous_boot().unwrap().reason, "shutdown_sync_failed");
     }
 
     #[test]

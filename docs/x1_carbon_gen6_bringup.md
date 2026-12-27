@@ -1,0 +1,107 @@
+# ThinkPad X1 Carbon Gen 6 bring-up
+
+The tested Lenovo 20KG0022US runs Windows on the internal NVMe drive. Leave the firmware boot order alone. Use F12 to select the UEFI USB device if Windows Boot Manager comes first. On this unit USB HDD already precedes Windows Boot Manager. With the stick connected, a reboot starts CorgOS again. The [Fedora and GRUB procedure](bare_metal_update.md) applies to the other test machines.
+
+## Live boot and recovery
+
+The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. A fresh image contains one GPT partition with the EFI loader, kernel and compressed Live root. An older release stick refreshed with just the RAM image’s EFI partition retains its original second partition. The RAM boot leaves that filesystem unused. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.
+
+Build an x86-64-v3 image in a separate output directory. Keep the image, its SHA-256 file and the payload directory printed by the builder together.
+
+```sh
+python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base
+(cd target/x1-base/ram && shasum -a 256 -c corgos-ram-x86_64.img.sha256)
+```
+
+Once that build has booted on the machine, use its payload directory as A when building a trial. Replace the example path with the actual directory containing `slot.json`, `corgos` and `initrd.tar.gz`.
+
+```sh
+python3 tools/build_live_media.py -a x86_64 --out-dir target/x1-trial \
+    --recovery-slot target/x1-base/ram/x86_64-REVISION-DIGEST
+(cd target/x1-trial/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
+```
+
+1. Keep a separate, tested single-slot image. Both slots share the new EFI loader and FAT32 volume. A second stick also protects against a failed rewrite or broken loader.
+2. Verify the removable device by capacity, USB identity and partition layout before writing. The `.img` is a whole-disk image and replaces the partition table. The `.esp` is just the FAT32 partition. Never write either to the internal drive. For an existing diagnostic stick, an ESP-only refresh requires an exact size match and a backup. Check the written bytes by reading them back, then eject the stick.
+3. Boot the USB device. At the menu press **B** within five seconds to try the new system once. Enter or no key selects **A**. A single-slot image skips the menu. Confirm the revision on the login banner or with `uname -a`.
+4. If the trial hangs, allow the watchdog to reset the machine. The boot configuration requests a 30-second hardware watchdog. A responsive kernel can continue feeding it even when a service stalls. Try Ctrl+Alt+Del from the keyboard. On the next USB boot let A start. Remove the stick to boot Windows.
+5. Confirm `/dev/ram0 / ext2` in `/proc/mounts`. A new RAM boot may have a different SSH host key. Verify the machine and its key locally before trusting the new key.
+
+The loader reads all files from the volume that launched it. The builder checks the recovery target, boot ABI and file hashes. The loader checks the selected configuration, kernel and initrd together with CRC32 before handing off to the kernel. A failed B read or checksum falls back to A. CRC32 detects copy errors. Use trusted images and verify the distribution hashes separately.
+
+The keyboard menu keeps no state. For one unattended trial, the builder prints an optional command to run as host root on the test machine, `efivar set CorgosLiveTrial --hex XXXXXXXX`, using B's eight-digit CRC from `live.ini`. Verify the image and stick first. Read the variable back with `efivar get CorgosLiveTrial -g corgos`. Cancel a pending request with `efivar delete CorgosLiveTrial -g corgos`. A RAM USB loader with one-shot support consumes this CorgOS vendor variable before opening either slot. It automatically selects B only after confirming deletion and matching the CRC. A mismatched request leaves the keyboard menu available. A failed trial leaves A as the next default.
+
+RAM USB skips boot-log collection and ESP crash archival. CorgOS can still use its own UEFI crash and reboot variables. [UEFI BootNext](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) selects a firmware boot entry once. Both slots use the same entry, so there is no need to modify BootNext, BootOrder, Windows BCD or the internal ESP.
+
+## Physical boot record
+
+| Build | Observation |
+| --- | --- |
+| `1177158` (v0.2.0) | The keyboard echoed input without a login prompt. |
+| `8b79ca8` | The visible milestones stopped at `waiting for gfxd audiod`. Ctrl+Alt+Del rebooted it. The next boot recovered `shutdown_sync_failed` after 228,548 ms from UEFI. |
+| `d39e98a` | Live RAM boot reached login. Nine daemons were ready with zero restarts. The desktop, keyboard, USB Ethernet and SSH worked. |
+
+The working boot included the one-shot timer fix, bounded dependency waits for text login and HDA firmware stream shutdown before reset. The run did not isolate a single cause of the earlier stall. On the working boot, audio was ready at 0.662 s, graphics at 0.701 s, xHCI at 2.865 s, networking and VFS at 2.909 s, and the shell and SSH at 2.922 s and 2.923 s. The 44 MiB ext2 RAM root passed the startup check with zero errors and warnings. Both memory accounting deltas were zero.
+
+### Unattended USB trial
+
+With the RTL8153 hub plugged in at power-on, the loader from `8423130` selected B (`b757842`) once over A (`d39e98a`). The original stick's 48 MiB EFI partition was backed up, replaced and read back. Both GPTs and the unused 44 MiB USB root matched the originals. The internal NVMe device remained `ro-raw`. Firmware still reported USB HDD first and Windows Boot Manager second. B returned `EFI_NOT_FOUND` for `CorgosLiveTrial`. The next unattended boot into A was tested under OVMF.
+
+The Ethernet link came up at 4.405 s, xHCI was ready at 4.716 s and POSIX at 4.775 s. SSH returned after about 20 seconds offline. The 30-second Intel watchdog was active. The previous UEFI record reported an orderly reboot of `d39e98a` after 4,293,475 ms, including CPU, interrupt, memory, I/O and network counters. The RAM root check reported zero errors and warnings.
+
+Eight runs of `stresstest` passed all four phases on eight logical CPUs with zero reported page faults. All nine daemons stayed ready with zero restarts. Frame and DMA counts stayed at 909 and 1,694 pages, respectively. Both memory accounting deltas stayed zero. OS memory rose from 130.5 to 133.6 MiB on the first run and by another 76 KiB over the next four. The final three runs with profiling added 32 KiB. The measurements cover a short run. Stack snapshots resolved user frames, and `perf stacks 3` resolved kernel frames by image offset. Panel vblank counts advanced with zero FIFO underruns.
+
+## Hardware observed on this unit
+
+| Component | Observation |
+| --- | --- |
+| Processor and RAM | Core i7-8550U, CPUID `000806ea`, microcode `000000ea`, eight logical CPUs online, 16,161 MiB usable. Intel OC watchdog active. |
+| Graphics | `00:02.0 8086:5917`, UHD Graphics 620. GOP 1920×1080 with stride 1920. Gen9 pipe A drove the internal panel with vblank interrupts. Desktop scale changed from 2 to 1. |
+| Audio | `00:1f.3 8086:9d71`, Realtek ALC285 `10ec:0285`. Speaker pin 0x14, headphone pin 0x21, DAC 0x02, 48 kHz stereo 16-bit. Codec discovery and silent decoding verified. Speaker output still needs a listening test. |
+| Internal disk | `04:00.0 17aa:0006`, Lenovo LENSE30512GMSP34MEAT3TA, 476.9 GiB. No matching CorgOS root. The driver reported read-only raw access. |
+| USB | PCH `00:14.0 8086:9d2f` with 18 ports and Thunderbolt `3b:00.0 8086:15d4` with four. The `090c:1000` flash drive was bus 1 port 14, 29.8 GiB. |
+| Ethernet | RTL8153 `0bda:8153` through a VIA `2109:0817` USB 3 hub on bus 2 port 3.3. The RTL8152 driver brought up DHCP, mDNS, DNS, time sync and SSH. Built-in Intel `00:1f.6 8086:15d8` remains unbound. |
+| Wireless | `02:00.0 8086:24fd`, Intel Wireless-AC 8265/8275. Bluetooth `8087:0a2b` enumerated separately. |
+| Other USB | Camera `5986:2115` and `06cb:009a` enumerated. The `0bda:0328` reader on port 15 timed out during SCSI probe after 1,003 ms. The external `2537:1081` bridge separately reported no media. |
+
+## Follow-up checks
+
+Run these as root on the Live system. Keep the full log, firmware tables and network identifiers private.
+
+```sh
+uname -a
+cat /proc/mounts
+cat /proc/e2fsck
+dmesg | grep previous
+free -v
+cat /proc/gfx
+cat /proc/audio
+cat /proc/usb
+acpi battery
+bark --list
+```
+
+* **Battery.** Build `d39e98a` reported no battery. On `b757842`, `acpi battery` and `/proc/battery` agreed on AC power and charging at 79% and 12,467 mV. Later samples reached 82% and 12,554 mV. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
+* **Audio.** On B, `bark --list` found all four tracks in the image. Each `bark --bench` completed in 24–31 ms without playback. Listen at low volume to check the speaker and headphone routes.
+* **Networking.** Keep the RTL8153 attached. The 8265 can be selected for a [firmware startup test](#intel-wireless-ac-8265). It does not supply an interface to `netd`.
+* **Card reader.** On B the `0bda:0328` reader again timed out after 1,002 ms during SCSI initialization. This does not establish whether a card was present. Log the failing SCSI command and transfer phase, then compare cold boots with and without a card. The separate Norelsys device reported no media.
+* **Display and USB.** Try a 30 Hz external screen, switch back to the integrated panel, and check the console on another VT. Reconnect the external hub with network traffic active. Compare `free -v` and the display and USB reports before and after. Preserve the Intel port settling period and the dock's AUX retry behavior. Repeated unrelated interrupts must leave a due timer armed.
+
+## Intel Wireless-AC 8265
+
+The 8265 needs a different firmware image and load sequence from the GPD's 7265D. The X1 uses [API 36](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/cfg/8000.c) and a [two-processor upload](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c.html#715). The pinned linux-firmware release is `20251021`, version `36.c8e8e144.0`. The driver checks the 2,432,528-byte image and its SHA-256 before using it. The loading test needs no Wi-Fi credentials.
+
+Keep a working recovery slot and an independent wired connection. Substitute the tested payload directory for the example. These commands build files locally and leave the stick alone.
+
+```sh
+cargo test --release --frozen -p corgos_wifi approved_8265_api36_upload_plan
+python3 tools/build_live_media.py -a x86_64 --out-dir target/iwl-media \
+    --recovery-slot target/x1-base/ram/x86_64-REVISION-DIGEST --iwl8265-probe
+(cd target/iwl-media/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
+```
+
+The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`. A successful INIT ALIVE response would confirm execution on the card. It would still leave NVM, calibration, runtime startup, scanning, association and DHCP to verify. No SSID, passphrase or captured frame data is needed for this test.
+
+## Regression tests
+
+`python3 tools/test_live_install.py` boots both RAM slots under OVMF. The test sets the one-shot request in a separate Live ISO boot, starts B unattended, checks that the variable is gone and starts A unattended with the same firmware store. It also tries B from the keyboard, checks the next default boot and corrupts B's compressed archive to exercise recovery to A. Each run must mount the RAM root and leave a separate disk byte-for-byte unchanged.

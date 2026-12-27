@@ -15,3 +15,5 @@ __pycache__/
 *.vmdk
 *.vhdx
 !/vendor/crates/**
+!/vendor/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin
+!/vendor/firmware/ath10k/QCA6174/hw3.0/board-2.bin

@@ -200,9 +200,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let display = parse_display_summary();
     let disks = parse_blk_summary();
     let net = parse_net_summary();
-    let theme_raw = read_proc_text("/tmp/desktop.theme");
-    let theme = theme_raw.trim();
-    let theme_str = if theme.is_empty() { "merle" } else { theme };
+    let (username, home) = corgos_apps::account_home(posix::geteuid());
+    let theme_str = corgos_apps::desktop_theme(&home).unwrap_or_default().slug();
 
     let c_head = if plain { "" } else { "\x1b[1;36m" };
     let c_key = if plain { "" } else { "\x1b[1;34m" };
@@ -211,7 +210,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let hostname = posix::gethostname();
     let mut rows: Vec<String> = Vec::new();
-    rows.push(format!("{c_head}root@{hostname}{c_rst}"));
+    rows.push(format!("{c_head}{username}@{hostname}{c_rst}"));
     rows.push(String::from("-----------"));
     rows.push(format!(
         "{c_key}OS{c_rst}:      {} ({arch_str})",

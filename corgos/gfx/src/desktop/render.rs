@@ -2,7 +2,7 @@
 //!
 //! Renders the themed Cardigan Welsh Corgi wallpaper, top telemetry bar
 //! (Program Start menu, window pills, color theme switcher, CPU load, Disk I/O,
-//! Network indicator, Wayland clipboard badge, GPU/display badge, local clock),
+//! Network indicator, Wayland clipboard badge, GPU/display badge, username, local clock),
 //! and framed application windows (File Explorer, Text Pad, Terminal Runner,
 //! System Monitor).
 
@@ -12,14 +12,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::blit::{Canvas, Rect};
+use crate::blit::{rgb, Canvas, Rect};
 
 use super::theme::{ThemeId, ThemePalette};
 use super::{
     format_size_short, textpad_scrollbar_geom, window_shadow_rect, DesktopShell, StartItemKind,
     WindowFrame, WindowKind, AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W,
-    EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, PLACES, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
-    START_MENU_ITEMS, TASKBAR_PILLS, TERM_PRESETS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
+    EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
+    START_MENU_ITEMS, TASKBAR_PILLS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
     TELEMETRY_LEFT, TOP_BAR_H,
 };
 
@@ -144,6 +144,70 @@ pub fn render_desktop(shell: &DesktopShell, canvas: &mut Canvas<'_>) {
     }
 }
 
+fn render_audio_pill(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<'_>) {
+    // Clickable master audio control pill: `[-]` `[V: 10% / MUTE]` `[+]` (synced with Alt+-/+/=).
+    let aud_r = Rect::new(AUDIO_PILL_X, 5, AUDIO_PILL_W, TOP_BAR_H - 11);
+    if !shell.metrics.audio_available {
+        draw_pill(canvas, aud_r, pal.btn_bg, pal.bar_border);
+        canvas.draw_text(aud_r.x + 15, 9, "Audio N/A", pal.muted);
+        return;
+    }
+    canvas.fill_rounded_rect(aud_r, 3, pal.btn_bg);
+    canvas.stroke_rect(
+        aud_r,
+        if shell.metrics.audio_muted {
+            pal.red
+        } else {
+            pal.bar_border
+        },
+    );
+    canvas.draw_text(aud_r.x + 6, 9, "-", pal.text);
+    canvas.fill_rect(
+        Rect::new(aud_r.x + 19, aud_r.y + 3, 1, aud_r.h - 6),
+        pal.bar_border,
+    );
+    let vol_lbl = if shell.metrics.audio_muted {
+        String::from(" MUTE ")
+    } else {
+        format!("V:{:>3}%", shell.metrics.audio_vol_pct.min(100))
+    };
+    canvas.draw_text(
+        aud_r.x + 25,
+        9,
+        &vol_lbl,
+        if shell.metrics.audio_muted {
+            pal.red
+        } else {
+            pal.amber
+        },
+    );
+    canvas.fill_rect(
+        Rect::new(aud_r.x2() - 20, aud_r.y + 3, 1, aud_r.h - 6),
+        pal.bar_border,
+    );
+    canvas.draw_text(aud_r.x2() - 14, 9, "+", pal.text);
+}
+
+fn draw_username(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<'_>, rect: Rect) {
+    // Invert the bar colors on dark themes. Paper needs a lighter fill of its own.
+    let (bg, fg) = if shell.theme == ThemeId::Paper {
+        (pal.win_input, pal.text)
+    } else {
+        (pal.text, pal.bar_bg)
+    };
+    let fg = if shell.can_manage_system { rgb(0xC8, 0x20, 0x0F) } else { fg };
+    draw_pill(canvas, rect, bg, pal.bar_border);
+
+    let capacity = ((rect.w - 14) / 8) as usize;
+    let truncated = shell.username.len() > capacity;
+    let name = trim_str(&shell.username, capacity - usize::from(truncated));
+    let x = rect.x + (rect.w - 8 * shell.username.len().min(capacity) as i32) / 2;
+    canvas.draw_text(x, 9, name, fg);
+    if truncated {
+        canvas.draw_text(x + name.len() as i32 * 8, 9, "~", fg);
+    }
+}
+
 fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<'_>) {
     let w = shell.width;
     canvas.fill_rect(Rect::new(0, 0, w, TOP_BAR_H), pal.bar_bg);
@@ -166,7 +230,20 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     } else {
         pal.accent_text
     };
-    canvas.draw_text(29, 9, "CORGOS", start_fg);
+
+    // Prefer the space beside the clock. On the smallest displays replace the
+    // Start wordmark, keeping the corgi icon and every control's hit target.
+    let (clock_str, clock) = shell.clock_pill();
+    let mut right = clock.x - 6;
+    let cells = ((right - TELEMETRY_LEFT - 14) / 8).max(0) as usize;
+    if cells < shell.username.len().min(6) {
+        draw_username(shell, pal, canvas, Rect::new(29, 6, 62, 21));
+    } else {
+        canvas.draw_text(29, 9, "CORGOS", start_fg);
+        let width = 14 + 8 * shell.username.len().min(cells) as i32;
+        draw_username(shell, pal, canvas, Rect::new(right - width, 5, width, 24));
+        right -= width + 6;
+    }
 
     // Open-window taskbar pills.
     let focused = shell.focused_window();
@@ -203,48 +280,11 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     canvas.fill_rect(Rect::new(thm_r.x + 5, thm_r.y + 7, 5, 9), pal.accent);
     canvas.draw_text(thm_r.x + 13, 9, trim_str(shell.theme.label(), 5), pal.text);
 
-    // Clickable master audio control pill: `[-]` `[V: 10% / MUTE]` `[+]` (synced with Alt+-/+/=).
-    let aud_r = Rect::new(AUDIO_PILL_X, 5, AUDIO_PILL_W, TOP_BAR_H - 11);
-    canvas.fill_rounded_rect(aud_r, 3, pal.btn_bg);
-    canvas.stroke_rect(
-        aud_r,
-        if shell.metrics.audio_muted {
-            pal.red
-        } else {
-            pal.bar_border
-        },
-    );
-    canvas.draw_text(aud_r.x + 6, 9, "-", pal.text);
-    canvas.fill_rect(
-        Rect::new(aud_r.x + 19, aud_r.y + 3, 1, aud_r.h - 6),
-        pal.bar_border,
-    );
-    let vol_lbl = if shell.metrics.audio_muted {
-        String::from(" MUTE ")
-    } else {
-        format!("V:{:>3}%", shell.metrics.audio_vol_pct.min(100))
-    };
-    canvas.draw_text(
-        aud_r.x + 25,
-        9,
-        &vol_lbl,
-        if shell.metrics.audio_muted {
-            pal.red
-        } else {
-            pal.amber
-        },
-    );
-    canvas.fill_rect(
-        Rect::new(aud_r.x2() - 20, aud_r.y + 3, 1, aud_r.h - 6),
-        pal.bar_border,
-    );
-    canvas.draw_text(aud_r.x2() - 14, 9, "+", pal.text);
+    render_audio_pill(shell, pal, canvas);
 
     // Lay out telemetry from the right, keeping the clock and volume controls visible.
-    let (clock_str, clock) = shell.clock_pill();
     draw_pill(canvas, clock, pal.btn_bg, pal.bar_border);
     canvas.draw_text(clock.x + 7, 9, &clock_str, pal.text);
-    let mut right = clock.x - 6;
     let mut reserve = |width: i32| {
         let x = right - width;
         if x < TELEMETRY_LEFT {
@@ -354,6 +394,13 @@ fn render_top_bar(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canvas<
     }
 
     // 6. CPU load widget.
+    if !shell.metrics.cpu_available {
+        if let Some(rx) = reserve(70) {
+            draw_pill(canvas, Rect::new(rx, 5, 70, 24), pal.btn_bg, pal.bar_border);
+            canvas.draw_text(rx + 7, 9, "CPU N/A", pal.muted);
+        }
+        return;
+    }
     let cpu_txt = format!("CPU {:>2}%", shell.metrics.cpu_pct);
     let cpu_w = (cpu_txt.len() as i32) * 8 + 46;
     if let Some(rx) = reserve(cpu_w) {
@@ -378,7 +425,8 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
     for (i, item) in START_MENU_ITEMS.iter().enumerate() {
         let iy = mr.y + 6 + (i as i32) * START_ITEM_H;
         let row = Rect::new(mr.x + 5, iy, mr.w - 10, START_ITEM_H - 2);
-        let hovered = i == shell.start_hover;
+        let enabled = shell.start_item_enabled(item.kind);
+        let hovered = enabled && i == shell.start_hover;
         if hovered {
             canvas.fill_rounded_rect(row, 4, pal.accent_dark);
             canvas.stroke_rect(row, pal.accent);
@@ -397,9 +445,12 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             StartItemKind::Reboot | StartItemKind::Poweroff => pal.red,
         };
         canvas.fill_rounded_rect(Rect::new(row.x + 6, row.y + 5, 34, 20), 3, pal.win_input);
-        canvas.draw_text(row.x + 11, row.y + 7, item.badge, badge_col);
+        canvas.draw_text(row.x + 11, row.y + 7, item.badge, if enabled { badge_col } else { pal.muted });
         let dyn_label;
-        let lbl = if item.kind == StartItemKind::CycleTheme {
+        let lbl = if !enabled {
+            dyn_label = format!("{} (root)", item.label);
+            dyn_label.as_str()
+        } else if item.kind == StartItemKind::CycleTheme {
             dyn_label = format!("Theme: {}", shell.theme.label());
             dyn_label.as_str()
         } else {
@@ -409,7 +460,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             row.x + 48,
             row.y + 7,
             lbl,
-            if hovered { pal.accent_text } else { pal.text },
+            if !enabled { pal.muted } else if hovered { pal.accent_text } else { pal.text },
         );
     }
 }
@@ -544,7 +595,7 @@ fn render_explorer(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &m
         Rect::new(r.x + EXPLORER_SIDEBAR_W, content_y, 1, content_h),
         pal.win_border,
     );
-    for (i, &(label, path)) in PLACES.iter().enumerate() {
+    for (i, (label, path)) in shell.explorer.places().enumerate() {
         let py = content_y + (i as i32) * 26;
         if py + 24 > content_y2 {
             break;
@@ -712,17 +763,10 @@ fn render_textpad(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mu
 fn render_terminal(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
     let tb_y = r.y + TITLE_BAR_H;
     canvas.fill_rect(Rect::new(r.x + 1, tb_y, r.w - 2, 28), pal.win_alt);
-    let mut bx = r.x + 8;
-    for &(label, _) in TERM_PRESETS {
-        let bw = (label.len() as i32) * 8 + 14;
-        if bx + bw >= r.x2() - 70 {
-            break;
-        }
-        let br = Rect::new(bx, tb_y + 3, bw, 22);
+    for (br, label, _) in shell.terminal_presets(r) {
         canvas.fill_rounded_rect(br, 3, pal.btn_bg);
         canvas.stroke_rect(br, pal.btn_border);
         canvas.draw_text(br.x + 7, br.y + 3, label, pal.cyan);
-        bx += bw + 5;
     }
     let copy_r = Rect::new(r.x2() - 62, tb_y + 3, 54, 22);
     canvas.fill_rounded_rect(copy_r, 3, pal.btn_bg);
@@ -789,18 +833,24 @@ fn render_sysmon(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut
     let m = &shell.metrics;
 
     // CPU section.
-    let cpu_col = load_color(pal, m.cpu_pct);
-    let cpu_hdr = format!("CPU Load: {}% ({} cores online)", m.cpu_pct, m.cpus_online.max(1));
-    canvas.draw_text(x, y, &cpu_hdr, cpu_col);
-    y += 20;
-    canvas.draw_sparkline(
-        Rect::new(x, y, inner_w, 40),
-        &m.cpu_history,
-        cpu_col,
-        pal.win_input,
-    );
-    canvas.stroke_rect(Rect::new(x, y, inner_w, 40), pal.win_border);
-    y += 48;
+    let cores = m.cpus_online.max(1);
+    if m.cpu_available {
+        let cpu_col = load_color(pal, m.cpu_pct);
+        let cpu_hdr = format!("CPU Load: {}% ({cores} cores online)", m.cpu_pct);
+        canvas.draw_text(x, y, &cpu_hdr, cpu_col);
+        y += 20;
+        canvas.draw_sparkline(
+            Rect::new(x, y, inner_w, 40),
+            &m.cpu_history,
+            cpu_col,
+            pal.win_input,
+        );
+        canvas.stroke_rect(Rect::new(x, y, inner_w, 40), pal.win_border);
+        y += 48;
+    } else {
+        canvas.draw_text(x, y, &format!("CPU load unavailable ({cores} online)"), pal.muted);
+        y += 28;
+    }
 
     // Memory bar.
     let mem_pct = (m.mem_used_mib * 100)
@@ -872,6 +922,11 @@ fn render_bark(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut C
     let x = r.x + 12;
     let inner_w = (r.w - 24).max(120);
     let b = &shell.bark;
+
+    if !shell.metrics.audio_available {
+        canvas.draw_text(x, body_y + 12, "Audio unavailable in this session", pal.muted);
+        return;
+    }
 
     // 1. Now-playing header card + 8-band live spectrum visualizer.
     let card = Rect::new(x, body_y + 8, inner_w, 84);

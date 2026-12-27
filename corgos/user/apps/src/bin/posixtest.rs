@@ -249,7 +249,12 @@ fn test_tmpfs_tree_and_open_files() {
     assert_eq!(posix::rmdir(moved), 0);
 
     let sample = posix::read_file_to_string("/proc/battery").expect("battery status");
-    assert!(sample == "present: 0\n" || sample.starts_with("present: 1\nac_online: "));
+    assert!(
+        sample == "present: 0\n"
+            || sample.strip_prefix("present: 0\nreason: ")
+                .is_some_and(|reason| !reason.lines().next().unwrap_or("").is_empty())
+            || sample.starts_with("present: 1\nac_online: ")
+    );
 }
 
 fn test_ext2_storage_driver() {
@@ -1298,6 +1303,7 @@ fn assert_unprivileged_diagnostics() {
     for path in [
         "/proc/dmesg", "/proc/stacks", "/proc/previous_boot", "/proc/last_crash", "/proc/e2fsck",
         "/proc/perf", "/proc/profile", "/proc/uefi", "/proc/efi", "/proc/acpi", "/proc/nvme",
+        "/proc/gfx",
     ] {
         assert_eq!(posix::open(path, O_RDONLY, 0), -EACCES, "{path}");
     }

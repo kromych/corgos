@@ -24,6 +24,7 @@ pub mod posix_auth;
 pub mod posix_state;
 pub mod sntp_client;
 pub mod supervisor;
+pub mod wifi_files;
 
 use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
@@ -64,8 +65,9 @@ pub const SLOT_NVME_EP: CapId = 33;
 /// Secondary hardware MMIO and IRQ slots (e.g., second PCIe xHCI controller in `xhcid`).
 pub const SLOT_HW_REG1: CapId = 34;
 pub const SLOT_HW_IRQ1: CapId = 35;
-/// Wayland-style display/compositor IPC endpoint (`gfxd`).
-pub const SLOT_GFX_EP: CapId = 36;
+/// Use reserved slots below CAP_FIRST_FREE so a deferred provider's slot
+/// cannot alias a dynamically allocated frame, endpoint or reply.
+pub const SLOT_GFX_EP: CapId = corgos_abi::cap::CAP_GFX_ENDPOINT;
 /// Lock-free shared-memory hardware input ring (`seriald`/`xhcid` -> `gfxd`).
 pub const SLOT_INPUT_SHM: CapId = 37;
 pub const SLOT_INPUT_NOTIF: CapId = 38;
@@ -79,7 +81,7 @@ pub const CON_INPUT_KEYS: u64 = 1;
 /// Deliver Ctrl+Alt+Delete even when the input rings are full or the compositor is busy.
 pub const CON_INPUT_REBOOT: u64 = 2;
 /// Audio playback & mixer IPC endpoint (`audiod`).
-pub const SLOT_AUDIO_EP: CapId = 42;
+pub const SLOT_AUDIO_EP: CapId = corgos_abi::cap::CAP_AUDIO_ENDPOINT;
 /// Additional hardware MMIO and IRQ slots for multi-NIC VirtIO-Net (`eth2`, `eth3` in `netd`).
 pub const SLOT_HW_REG2: CapId = 43;
 pub const SLOT_HW_IRQ2: CapId = 44;
@@ -94,6 +96,10 @@ pub const SLOT_NIC3_TX_NOTIF: CapId = 49;
 pub const SLOT_EC_DATA_IO: CapId = 50;
 pub const SLOT_EC_CMD_IO: CapId = 51;
 
+/// Keep input responsive when audiod is still probing or has stalled.
+/// A timed-out adjustment or mute toggle may already have taken effect, so never retry it.
+pub const AUDIO_HOTKEY_TIMEOUT_NS: u64 = 25_000_000;
+
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
 /// platform reset via `SYS_SHUTDOWN(2)`. Only `seriald` handles Ctrl+Alt+Delete since
 /// `vfsd` can itself be waiting for a response from `xhcid` or `gfxd`.
@@ -105,7 +111,14 @@ pub fn emergency_sync_and_reboot(has_vfs: bool) -> ! {
             tag: corgos_abi::posix::PosixOp::Sync as u64,
             ..IpcMsg::default()
         };
-        let _ = libcorgo::sys::ipc_call(SLOT_VFS_EP, &req);
+        // seriald can receive Ctrl+Alt+Del before vfsd has even started.
+        // Give storage a chance to flush, but never wait forever for a receiver.
+        if !libcorgo::sys::ipc_call_timeout(SLOT_VFS_EP, &req, 10_000_000_000)
+            .is_ok_and(|reply| reply.words[0] == 0)
+        {
+            libcorgo::uprintln!("[ctrl+alt+del] Filesystem sync failed or timed out");
+            libcorgo::sys::shutdown(corgos_abi::syscall::SHUTDOWN_SYNC_FAILED);
+        }
     }
     libcorgo::sys::shutdown(2);
 }
@@ -238,11 +251,16 @@ pub struct ServerBootConfig {
     pub irq1_num: u32,
     pub use_msix1: u32,
     pub extra_virtio_nics: u32,
-    pub _extra_pad: u32,
+    /// Intel Wi-Fi device identity. Reuse the reserved word so offsets stay unchanged.
+    pub pci_vendor_id: u16,
+    pub pci_device_id: u16,
     pub extra_nics: [VirtioExtraNicCfg; 3],
     pub tbt_hp: TbtHotplugCfg,
     pub battery: corgos_abi::acpi::AcpiBatteryDiscovery,
 }
+
+// Keep the existing config page offsets for every driver.
+const _: () = assert!(core::mem::offset_of!(ServerBootConfig, extra_nics) == 104);
 
 pub const SERVER_CFG_MAGIC: u64 = 0x5352_5643_4647_0001;
 

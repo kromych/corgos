@@ -403,6 +403,8 @@ struct VfsState {
     nvme_blk_info_cache: Option<BlkDevInfo>,
     battery: corgos_abi::acpi::AcpiBatteryDiscovery,
     battery_cache: Option<(u64, String)>,
+    #[cfg(target_arch = "x86_64")]
+    battery_reply_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -950,11 +952,18 @@ impl VfsState {
 
     #[cfg(target_arch = "x86_64")]
     fn ec_read_u8(offset: u8, deadline: u64) -> Option<u8> {
+        Self::ec_read_tracked(offset, deadline, &mut false)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ec_read_tracked(offset: u8, deadline: u64, pending: &mut bool) -> Option<u8> {
         Self::ec_wait(2, 0, deadline)?; // IBF clear
         sys::ioport_out(SLOT_EC_CMD_IO, 0, 1, 0x80); // RD_EC
         Self::ec_wait(2, 0, deadline)?;
         sys::ioport_out(SLOT_EC_DATA_IO, 0, 1, offset as u32);
+        *pending = true;
         Self::ec_wait(1, 1, deadline)?; // OBF set
+        *pending = false;
         Some(sys::ioport_in(SLOT_EC_DATA_IO, 0, 1) as u8)
     }
 
@@ -984,12 +993,18 @@ impl VfsState {
             }
         }
         // Cache negative results too. A failed controller must not stall each read and EOF.
-        let sample = self.query_battery_proc().unwrap_or_else(|| String::from("present: 0\n"));
+        let sample = self.query_battery_proc().unwrap_or_else(|| {
+            if self.battery.kind == corgos_abi::acpi::BATTERY_KIND_NONE {
+                String::from("present: 0\nreason: no supported battery interface\n")
+            } else {
+                String::from("present: 0\nreason: EC sample unavailable\n")
+            }
+        });
         self.battery_cache = Some((sys::clock_ns(), sample.clone()));
         sample
     }
 
-    fn query_battery_proc(&self) -> Option<String> {
+    fn query_battery_proc(&mut self) -> Option<String> {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = self.battery;
@@ -997,16 +1012,46 @@ impl VfsState {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            use corgos_abi::acpi::{BATTERY_KIND_DELL_ECDV, BATTERY_KIND_GPD_ECF2, BATTERY_KIND_NONE};
+            use corgos_abi::acpi::{
+                thinkpad, BATTERY_KIND_DELL_ECDV, BATTERY_KIND_GPD_ECF2,
+                BATTERY_KIND_NONE, BATTERY_KIND_THINKPAD_N23,
+            };
 
             let b = self.battery;
             if b.kind == BATTERY_KIND_NONE || b.data_port == 0 || b.cmd_port == 0 {
                 return None;
             }
             let deadline = sys::clock_ns().saturating_add(20_000_000);
-            let sts0 = sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) as u8;
+            let mut sts0 = sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) as u8;
             if sts0 == 0xFF {
                 return None;
+            }
+            if b.kind == BATTERY_KIND_THINKPAD_N23 {
+                // Discard at most one late reply to our own timed-out RD_EC.
+                // Leave an unrelated byte alone, including on first use.
+                if self.battery_reply_pending && sts0 & 3 == 1 {
+                    let _ = sys::ioport_in(SLOT_EC_DATA_IO, 0, 1);
+                    sts0 = sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) as u8;
+                    self.battery_reply_pending = false;
+                }
+                if sts0 & 3 != 0 {
+                    return Some(String::from("present: 0\nreason: EC busy\n"));
+                }
+                self.battery_reply_pending = false;
+                // Match BAT0._BST: select the live telemetry bank, never
+                // change charging parameters or enable SCI handling.
+                let sample = thinkpad::sample(
+                    |addr| Self::ec_read_tracked(addr, deadline, &mut self.battery_reply_pending),
+                    || Self::ec_write_u8(thinkpad::HIID, 0, deadline),
+                );
+                return Some(match sample {
+                    Ok(Some(s)) => format!(
+                        "present: 1\nac_online: {}\nstate: {}\npercent: {}\nvoltage_mv: {}\nsource: thinkpad-n23\n",
+                        u8::from(s.ac), s.state, s.percent, s.voltage_mv
+                    ),
+                    Ok(None) => String::from("present: 0\n"),
+                    Err(why) => format!("present: 0\nreason: {why}\nsource: thinkpad-n23\n"),
+                });
             }
             for _ in 0..8 {
                 if (sys::ioport_in(SLOT_EC_CMD_IO, 0, 1) & 0x01) == 0 {
@@ -1014,14 +1059,13 @@ impl VfsState {
                 }
                 let _ = sys::ioport_in(SLOT_EC_DATA_IO, 0, 1);
             }
-
             let (ac_online, bst_flags, rem, full, volt, direct_pct, src_label) =
                 match b.kind {
                     BATTERY_KIND_GPD_ECF2 => {
                         let ecwr = Self::ec_read_u8(b.ecwr_off, deadline)?;
                         let ac = (ecwr & 0x01) != 0;
                         if ecwr & 0x02 == 0 {
-                            return None;
+                            return Some(String::from("present: 0\n"));
                         }
                         let st = Self::ec_read_u8(b.b1st_off, deadline)?;
                         let fc = Self::ec_read_u16_le(b.b1fc_off, deadline)?;
@@ -1041,7 +1085,7 @@ impl VfsState {
                     BATTERY_KIND_DELL_ECDV => {
                         let ecg5 = Self::ec_read_u8(0x06, deadline)?;
                         if ecg5 & 0x02 == 0 {
-                            return None;
+                            return Some(String::from("present: 0\n"));
                         }
                         let ac = Self::ec_read_u8(0x00, deadline)? & 0x01 != 0;
                         Self::ec_write_u8(0x03, 1, deadline)?;
@@ -3454,6 +3498,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         nvme_blk_info_cache: None,
         battery: cfg.battery,
         battery_cache: None,
+        #[cfg(target_arch = "x86_64")]
+        battery_reply_pending: false,
     };
     let mut wait_items = [EventWaitItem {
         cap: SLOT_SVC_EP,

@@ -123,6 +123,15 @@ pub fn ipc_call(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
     ipc_call_watched(ep, msg, 0, 0)
 }
 
+/// Bound a call by one relative deadline. An accepted message may still have
+/// effects after timeout, so do not reuse its buffers or assume rollback.
+pub fn ipc_call_timeout(ep: CapId, msg: &IpcMsg, timeout_ns: u64) -> Result<IpcMsg, SysError> {
+    if timeout_ns == 0 {
+        return Err(SysError::InvalidArg);
+    }
+    ipc_call_watched(ep, msg, 0, timeout_ns)
+}
+
 /// Return Revoked if a matching notification interrupts the call. The
 /// caller must be the sole consumer of the notification. Its bits remain
 /// pending. An accepted request may still have had side effects.
@@ -1346,6 +1355,15 @@ pub fn aspace_set_jail(
 }
 
 pub fn debug_write(s: &[u8]) {
+    write_log(0, s);
+}
+
+/// Root supervisor boot milestones also go to the physical console by default.
+pub fn boot_status(ctrl: CapId, message: &str) {
+    write_log(ctrl, message.as_bytes());
+}
+
+fn write_log(ctrl: CapId, s: &[u8]) {
     let mut off = 0;
     while off < s.len() {
         let chunk = (s.len() - off).min(512);
@@ -1353,7 +1371,7 @@ pub fn debug_write(s: &[u8]) {
             SYS_DEBUG_WRITE,
             s[off..].as_ptr() as u64,
             chunk as u64,
-            0,
+            ctrl as u64,
             0,
             0,
         );

@@ -7,7 +7,7 @@ SYNOPSIS
     dmesg [-n LINES] [-c] [-C] | dmesg --logins | dmesg --exec
 
 DESCRIPTION
-    Requires host root. Reads kernel boot and runtime log entries from the in-memory log ring. Lines tagged [previous] show the preceding CorgOS release, Git revision, reboot reason and uptime, or the last available sample after an unexpected reset. Orderly shutdown includes CPU, memory, interrupt, block I/O and network counters. The disk summary remains at /proc/previous_boot after the ring wraps.
+    Requires host root. Reads the in-memory log ring. Public UEFI loader messages precede the kernel banner and runtime log. Old entries expire when the ring wraps. Lines tagged [previous] show the preceding CorgOS release, Git revision, reboot reason and uptime, or the last available sample after an unexpected reset. Orderly shutdown includes CPU, memory, interrupt, block I/O and network counters. The disk summary remains at /proc/previous_boot after the ring wraps.
 
 OPTIONS
     --exec

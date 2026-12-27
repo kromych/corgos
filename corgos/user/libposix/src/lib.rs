@@ -410,6 +410,35 @@ pub fn prompt_auth<T>(
     result
 }
 
+/// Keep echo off across both fields. Never send password bytes to the shell.
+pub fn prompt_new_password<T>(apply: impl FnOnce(&str) -> T) -> Result<T, i32> {
+    if !isatty(0) || set_tty_mode(0, false, false) < 0 {
+        return Err(-ENOTTY);
+    }
+    let mut first = [0u8; 256];
+    let mut second = [0u8; 256];
+    let mut after_cr = false;
+    let password = login_field("New password: ", false, &mut first, &mut after_cr);
+    // Drain a pasted confirmation even when the first field is too long or
+    // malformed. An explicit interruption cancels without another prompt.
+    let verified = if password.is_ok() || password == Err(-EINVAL) {
+        login_field("\nRetype new password: ", false, &mut second, &mut after_cr)
+            .and_then(|again| password.and_then(|p| if p == again { Ok(p) } else { Err(-EINVAL) }))
+    } else {
+        password
+    };
+    let _ = write(2, b"\n");
+    let result = if set_tty_mode(0, true, true) < 0 {
+        Err(-EIO)
+    } else {
+        verified.map(apply)
+    };
+    first.fill(0);
+    second.fill(0);
+    core::hint::black_box((&first, &second));
+    result
+}
+
 pub fn console_login() -> Result<(u32, u32), i32> {
     prompt_auth(true, |user, password| {
         auth_ipc(corgos_abi::perm::AUTH_OP_CONSOLE_LOGIN, &[user, password])
@@ -423,7 +452,9 @@ pub fn sudo_exec(args: &[String]) -> i32 {
         fields.extend(args.iter().map(String::as_str));
         auth_ipc(corgos_abi::perm::AUTH_OP_SUDO, &fields)
     };
-    match if getuid() == 0 { run("", "") } else { prompt_auth(false, run) } {
+    let skip_prompt = getuid() == 0
+        || auth_ipc(corgos_abi::perm::AUTH_OP_SUDO_STATUS, &[]).is_ok_and(|(allow, _)| allow == 1);
+    match if skip_prompt { run("", "") } else { prompt_auth(false, run) } {
         Ok(_) => sys::thread_exit(0),
         Err(err) => err,
     }
@@ -500,7 +531,11 @@ pub fn require_console_display(program: &str) {
     match sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map(|r| r.words[0] as i32) {
         Ok(0) => return,
         Ok(code) if code == -EPERM => {
-            crate::pprintln!("{program}: requires the active local console in the foreground as root");
+            if program == "desktop" {
+                crate::pprintln!("desktop: requires the active local console in the foreground as its owner or root");
+            } else {
+                crate::pprintln!("{program}: requires the active local console in the foreground as root");
+            }
         }
         _ => crate::pprintln!("{program}: display unavailable or busy"),
     }

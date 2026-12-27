@@ -1,3 +1,4 @@
 vendor/crates/** -text -whitespace linguist-vendored
 # Upstream Markdown uses seven '=' characters for some title underlines.
 vendor/crates/**/*.md conflict-marker-size=32
+vendor/firmware/** -text -whitespace linguist-vendored

@@ -16,6 +16,31 @@ use crate::descriptors::{
     USB_MSC_SUBCLASS_SCSI,
 };
 use alloc::string::String;
+use corgos_abi::posix::{EIO, ENODEV, ETIMEDOUT};
+
+fn probe_aborted(err: i32) -> bool {
+    err == -ENODEV || err == -ETIMEDOUT
+}
+
+/// One budget for endpoint setup, spin-up and capacity probing of a single
+/// attachment. Keep room for bridges needing 2.5 seconds to become ready.
+#[derive(Clone, Copy)]
+pub struct MscProbeDeadline(u64);
+
+impl MscProbeDeadline {
+    pub fn new(now_ns: u64) -> Self {
+        Self(now_ns.saturating_add(4_000_000_000))
+    }
+
+    /// A zero timeout would mean an unbounded wait to the kernel.
+    pub fn timeout_ms(self, now_ns: u64, limit_ms: u64) -> Result<u64, i32> {
+        let remaining = self.0.saturating_sub(now_ns).div_ceil(1_000_000).min(limit_ms);
+        if remaining == 0 {
+            return Err(-ETIMEDOUT);
+        }
+        Ok(remaining)
+    }
+}
 
 pub const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
 pub const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
@@ -205,14 +230,14 @@ pub struct SenseData {
 
 impl SenseData {
     pub fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 14 {
-            return None;
-        }
-        Some(Self {
-            sense_key: raw[2] & 0x0F,
-            asc: raw[12],
-            ascq: raw[13],
-        })
+        // SPC fixed sense and descriptor sense put the key and ASC in different bytes.
+        // A descriptor response without additional descriptors is only eight bytes long.
+        let (key, asc, ascq) = match raw.first()? & 0x7f {
+            0x70 | 0x71 if raw.len() >= 14 => (raw[2], raw[12], raw[13]),
+            0x72 | 0x73 if raw.len() >= 8 => (raw[1], raw[2], raw[3]),
+            _ => return None,
+        };
+        Some(Self { sense_key: key & 0x0f, asc, ascq })
     }
 
     /// True for SCSI `NOT READY` (`0x02`) + `MEDIUM NOT PRESENT` (`ASC = 0x3A`), e.g. empty SD card slots.
@@ -377,7 +402,7 @@ pub trait UsbBulkTransport {
         &mut self,
         cbw: &[u8; CBW_LEN],
         dir_in: bool,
-        data_in: Option<&mut [u8]>,
+        mut data_in: Option<&mut [u8]>,
         data_out: Option<&[u8]>,
         csw_out: &mut [u8; CSW_LEN],
     ) -> Result<usize, i32> {
@@ -387,24 +412,39 @@ pub trait UsbBulkTransport {
             if self.bulk_out(cbw)? != CBW_LEN {
                 return Err(-5);
             }
-            match data_in.filter(|d| dir_in && !d.is_empty()) {
+            match data_in.as_deref_mut().filter(|d| dir_in && !d.is_empty()) {
                 Some(dst) => (dst.len(), self.bulk_in(dst)),
                 None => (0, Ok(0)),
             }
         };
-        if transferred.is_err() {
+        if let Err(e) = transferred {
+            // After a timeout or disconnect the transfer may still be owned by the xHC.
+            // Never submit a second transfer or attempt stall recovery on that pipe.
+            if probe_aborted(e) {
+                return Err(e);
+            }
             self.clear_halt(dir_in)?;
         }
         // Drain the CSW even on short transfers before sending another CBW.
         let status_len = match self.bulk_in(csw_out) {
             Ok(n) => n,
+            Err(e) if probe_aborted(e) => return Err(e),
             Err(_) => {
                 self.clear_halt(true)?;
                 self.bulk_in(csw_out)?
             }
         };
-        if transferred? != expected {
-            return Err(-5);
+        if transferred != Ok(expected) {
+            // A rejected READ CAPACITY may have no data phase. Keep its failed
+            // CSW so the caller can ask for sense instead of resetting the device.
+            // A successful short read is legal only for a complete sense record.
+            let failed = Csw::from_bytes(csw_out).is_some_and(|csw| csw.status == CSW_STATUS_FAILED);
+            let short_sense = cbw[15] == SCSI_REQUEST_SENS && transferred.is_ok_and(|n| {
+                data_in.and_then(|d| d.get(..n)).and_then(SenseData::parse).is_some()
+            });
+            if !failed && !short_sense {
+                return Err(-EIO);
+            }
         }
         Ok(status_len)
     }
@@ -476,7 +516,7 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
             return Err(-5);
         }
         let csw = Csw::from_bytes(&csw_buf).ok_or(-5)?;
-        if csw.tag != tag || csw.status == CSW_STATUS_PHASE_ERROR {
+        if csw.tag != tag || csw.status > CSW_STATUS_FAILED {
             return Err(-5);
         }
         Ok(csw)
@@ -492,123 +532,84 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         SenseData::parse(&buf).ok_or(-5)
     }
 
-    /// Run standard SCSI bringup: `INQUIRY`, `TEST UNIT READY` (clearing Unit Attention and
-    /// waiting for USB-NVMe / USB-SATA bridge spin-up), and `READ CAPACITY (10/16)`.
+    /// Return false for an empty reader. Only a device reporting spin-up gets
+    /// the long retry window; transport failures must not hold up other disks.
+    fn probe_command(&mut self, cmd: ([u8; 16], u8), mut dst: Option<&mut [u8]>) -> Result<bool, i32> {
+        let mut no_media = false;
+        let mut retries = 2;
+        for attempt in 0..30 {
+            let result = self.execute_bot(cmd.0, cmd.1, true, dst.as_deref_mut(), None);
+            let sense = match result {
+                Ok(csw) if csw.status == CSW_STATUS_PASSED && csw.data_residue == 0 => return Ok(true),
+                Ok(csw) if csw.status == CSW_STATUS_FAILED => self.request_sense(),
+                Ok(_) => return Err(-EIO),
+                Err(e) => Err(e),
+            };
+            let mut reset = false;
+            match sense {
+                Ok(s) if s.is_medium_not_present() => {
+                    if no_media {
+                        return Ok(false);
+                    }
+                    no_media = true;
+                }
+                // A USB-NVMe bridge can legitimately take 2.5 seconds to spin up.
+                Ok(s) if s.sense_key == 2 && s.asc == 4 => no_media = false,
+                other => {
+                    no_media = false;
+                    if let Err(e) = other {
+                        if probe_aborted(e) {
+                            return Err(e);
+                        }
+                        reset = true;
+                    }
+                    if retries == 0 {
+                        return Err(-EIO);
+                    }
+                    retries -= 1;
+                }
+            }
+            if attempt == 29 {
+                break;
+            }
+            if reset {
+                self.transport.bot_reset()?;
+            }
+            self.transport.delay_ms(100);
+        }
+        Err(-ETIMEDOUT)
+    }
+
+    /// Probe LUN 0. Only publish geometry after a successful readiness check
+    /// and a complete capacity response for this attachment.
     pub fn init(&mut self) -> Result<(), i32> {
-        let (inq_cb, inq_len) = build_cdb_inquiry(36);
-        let mut inq_buf = [0u8; 36];
-        let mut inq_ok = false;
-        let mut last_err = -5i32;
-        for attempt in 0..3 {
-            match self.execute_bot(inq_cb, inq_len, true, Some(&mut inq_buf), None) {
-                Ok(csw) if csw.status == CSW_STATUS_PASSED => {
-                    if let Some(inq) = InquiryData::parse(&inq_buf) {
-                        self.vendor = inq.vendor;
-                        self.product = inq.product;
-                    }
-                    inq_ok = true;
-                    break;
-                }
-                Ok(_) => {
-                    let _ = self.request_sense();
-                    self.transport.delay_ms(100);
-                }
-                Err(e) => {
-                    last_err = e;
-                    self.transport.bot_reset()?;
-                    self.transport.delay_ms(100 * (attempt + 1) as u64);
-                }
+        self.sector_count = 0;
+        let mut inq = [0u8; 36];
+        if !self.probe_command(build_cdb_inquiry(36), Some(&mut inq))? {
+            return Ok(());
+        }
+        if let Some(info) = InquiryData::parse(&inq) {
+            self.vendor = info.vendor;
+            self.product = info.product;
+        }
+        let mut raw = [0u8; 8];
+        if !self.probe_command(build_cdb_test_unit_ready(), None)?
+            || !self.probe_command(build_cdb_read_capacity_10(), Some(&mut raw))?
+        {
+            return Ok(());
+        }
+        if ReadCapacity10::needs_capacity_16(&raw) {
+            let mut raw = [0u8; 32];
+            if !self.probe_command(build_cdb_read_capacity_16(32), Some(&mut raw))? {
+                return Ok(());
             }
-        }
-        if !inq_ok {
-            return Err(last_err);
-        }
-
-        // USB-to-NVMe bridges (e.g. Realtek RTL9210) can report NOT READY (sense 0x02 / ASC 0x04)
-        // for 500-2500 ms while their internal PCIe NVMe controller finishes link training.
-        // Empty removable card readers (e.g. Norelsys NS1081) report NOT READY / MEDIUM NOT PRESENT
-        // (sense 0x02 / ASC 0x3A): exit promptly with `sector_count = 0` so enumeration does not stall.
-        let (tur_cb, tur_len) = build_cdb_test_unit_ready();
-        let mut no_media_streak = 0u8;
-        for _ in 0..30 {
-            match self.execute_bot(tur_cb, tur_len, true, None, None) {
-                Ok(csw) if csw.status == CSW_STATUS_PASSED => break,
-                Ok(_) => {
-                    if let Ok(sense) = self.request_sense() {
-                        if sense.is_medium_not_present() {
-                            no_media_streak += 1;
-                            if no_media_streak >= 2 {
-                                self.sector_count = 0;
-                                return Ok(());
-                            }
-                        } else {
-                            no_media_streak = 0;
-                        }
-                    }
-                    self.transport.delay_ms(100);
-                }
-                Err(_) => {
-                    no_media_streak = 0;
-                    self.transport.bot_reset()?;
-                    self.transport.delay_ms(100);
-                }
-            }
-        }
-
-        let (cap_cb, cap_len) = build_cdb_read_capacity_10();
-        let mut cap_buf = [0u8; 8];
-        let mut cap_ok = false;
-        let mut need_cap16 = false;
-        for _ in 0..10 {
-            match self.execute_bot(cap_cb, cap_len, true, Some(&mut cap_buf), None) {
-                Ok(csw) if csw.status == CSW_STATUS_PASSED => {
-                    if ReadCapacity10::needs_capacity_16(&cap_buf) {
-                        need_cap16 = true;
-                        break;
-                    }
-                    if let Some(cap) = ReadCapacity10::parse(&cap_buf) {
-                        self.sector_count = cap.block_count;
-                        self.sector_size = cap.block_size;
-                        cap_ok = true;
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    let _ = self.request_sense();
-                    self.transport.delay_ms(100);
-                }
-                Err(_) => {
-                    self.transport.bot_reset()?;
-                    self.transport.delay_ms(100);
-                }
-            }
-        }
-        if need_cap16 || !cap_ok {
-            let (cap16_cb, cap16_len) = build_cdb_read_capacity_16(32);
-            let mut cap16_buf = [0u8; 32];
-            for _ in 0..5 {
-                match self.execute_bot(cap16_cb, cap16_len, true, Some(&mut cap16_buf), None) {
-                    Ok(csw) if csw.status == CSW_STATUS_PASSED => {
-                        if let Some(cap16) = ReadCapacity16::parse(&cap16_buf) {
-                            self.sector_count = cap16.block_count;
-                            self.sector_size = cap16.block_size;
-                            cap_ok = true;
-                            break;
-                        }
-                    }
-                    Ok(_) => {
-                        let _ = self.request_sense();
-                        self.transport.delay_ms(100);
-                    }
-                    Err(_) => {
-                        self.transport.bot_reset()?;
-                        self.transport.delay_ms(100);
-                    }
-                }
-            }
-        }
-        if !cap_ok {
-            return Err(-5);
+            let cap = ReadCapacity16::parse(&raw).ok_or(-EIO)?;
+            self.sector_count = cap.block_count;
+            self.sector_size = cap.block_size;
+        } else {
+            let cap = ReadCapacity10::parse(&raw).ok_or(-EIO)?;
+            self.sector_count = cap.block_count;
+            self.sector_size = cap.block_size;
         }
         Ok(())
     }
@@ -675,6 +676,112 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_waits_share_one_deadline_and_never_wait_forever() {
+        let start = 17_000_000_000;
+        let deadline = MscProbeDeadline::new(start);
+        assert_eq!(deadline.timeout_ms(start, 1000), Ok(1000));
+        assert_eq!(deadline.timeout_ms(start + 3_995_000_000, 1000), Ok(5));
+        assert_eq!(deadline.timeout_ms(start + 3_999_999_999, 1000), Ok(1));
+        assert_eq!(deadline.timeout_ms(start + 4_000_000_000, 1000), Err(-ETIMEDOUT));
+        assert_eq!(deadline.timeout_ms(start, 0), Err(-ETIMEDOUT));
+    }
+
+    struct Reader {
+        last: Option<Cbw>,
+        reject: u8,
+        asc: u8,
+        fault: Option<i32>,
+        attempts: usize,
+        delays: u64,
+    }
+
+    impl UsbBulkTransport for Reader {
+        fn bulk_out(&mut self, src: &[u8]) -> Result<usize, i32> {
+            let cbw = Cbw::from_bytes(src).unwrap();
+            if cbw.cb[0] == self.reject {
+                self.attempts += 1;
+            }
+            self.last = Some(cbw);
+            Ok(src.len())
+        }
+
+        fn bulk_in(&mut self, dst: &mut [u8]) -> Result<usize, i32> {
+            let cbw = self.last.unwrap();
+            let op = cbw.cb[0];
+            if op == self.reject {
+                if let Some(e) = self.fault {
+                    return Err(e);
+                }
+            }
+            if dst.len() == CSW_LEN {
+                let csw = Csw {
+                    tag: cbw.tag,
+                    data_residue: if op == SCSI_REQUEST_SENS { 10 } else { 0 },
+                    status: if op == self.reject { CSW_STATUS_FAILED } else { CSW_STATUS_PASSED },
+                };
+                dst.copy_from_slice(&csw.to_bytes());
+                return Ok(CSW_LEN);
+            }
+            match op {
+                SCSI_INQUIRY => Ok(dst.len()),
+                SCSI_REQUEST_SENS => {
+                    dst[..8].copy_from_slice(&[0x72, 2, self.asc, 0, 0, 0, 0, 0]);
+                    Ok(8)
+                }
+                SCSI_READ_CAPACITY_10 if op == self.reject => Ok(0),
+                _ => panic!("unexpected probe after failed command: {op}"),
+            }
+        }
+
+        fn clear_halt(&mut self, _: bool) -> Result<(), i32> {
+            panic!("unexpected stall recovery")
+        }
+
+        fn delay_ms(&mut self, ms: u64) {
+            self.delays += ms;
+        }
+    }
+
+    fn reader(reject: u8, asc: u8, fault: Option<i32>) -> UsbScsiDisk<Reader> {
+        UsbScsiDisk::new(Reader { last: None, reject, asc, fault, attempts: 0, delays: 0 })
+    }
+
+    #[test]
+    fn descriptor_sense_detects_empty_reader_at_readiness_or_capacity() {
+        for op in [SCSI_TEST_UNIT_READY, SCSI_READ_CAPACITY_10] {
+            let mut disk = reader(op, 0x3a, None);
+            disk.sector_count = 8192;
+            disk.init().unwrap();
+            assert_eq!(disk.sector_count, 0);
+            assert_eq!(disk.transport.attempts, 2);
+            assert_eq!(disk.transport.delays, 100);
+        }
+        assert!(SenseData::parse(&[0x72, 2, 0x3a, 0]).is_none());
+    }
+
+    #[test]
+    fn failed_readiness_never_falls_through_to_capacity() {
+        let mut disk = reader(SCSI_TEST_UNIT_READY, 0x04, None);
+        assert_eq!(disk.init(), Err(-ETIMEDOUT));
+        assert_eq!(disk.transport.attempts, 30);
+        assert_eq!(disk.transport.delays, 2900);
+        assert_eq!(disk.sector_count, 0);
+    }
+
+    #[test]
+    fn timeout_or_disconnect_ends_probe_without_pipe_reuse() {
+        for op in [SCSI_INQUIRY, SCSI_TEST_UNIT_READY, SCSI_READ_CAPACITY_10] {
+            for e in [-ENODEV, -ETIMEDOUT] {
+                let mut disk = reader(op, 0, Some(e));
+                assert_eq!(disk.init(), Err(e));
+                assert_eq!(disk.transport.attempts, 1);
+                assert_eq!(disk.transport.delays, 0);
+                assert_eq!(disk.sector_count, 0);
+            }
+        }
+    }
 
     #[test]
     fn scsi_16_capacity_and_cdb_encoding() {
@@ -749,6 +856,7 @@ mod tests {
                     }
                     SCSI_REQUEST_SENS => {
                         dst.fill(0);
+                        dst[0] = 0x70;
                         dst[2] = 0x02; // NOT READY
                         dst[12] = 0x04;
                         Ok(dst.len())

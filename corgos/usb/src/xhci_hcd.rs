@@ -26,6 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
+use corgos_abi::posix::{EIO, ENODEV, ETIMEDOUT};
 
 pub const CAP_HCSPARAMS2: usize = 0x08;
 
@@ -146,6 +147,23 @@ pub struct DmaSlice {
     pub va: usize,
     pub pa: u64,
     pub len: usize,
+}
+
+impl DmaSlice {
+    /// Carve the command staging page into disjoint probe buffers. Slot 0
+    /// is reserved for the active disk's command block wrapper.
+    pub fn msc_probe_buffer(self, slot_id: u8) -> Option<Self> {
+        const STRIDE: usize = 64;
+        let slot = usize::from(slot_id);
+        if slot == 0 || slot > MAX_ACTIVE_SLOTS || (slot + 1) * STRIDE > self.len {
+            return None;
+        }
+        Some(Self {
+            va: self.va.checked_add(slot * STRIDE)?,
+            pa: self.pa.checked_add((slot * STRIDE) as u64)?,
+            len: STRIDE,
+        })
+    }
 }
 
 impl DmaArena {
@@ -587,31 +605,52 @@ impl<M: MmioSpace> XhciController<M> {
             }
         }
 
-        // 2. Halt controller (`USBCMD.RS = 0`) and wait for `USBSTS.HCH = 1`.
+        // Check both registers once more after the final sleep. On a restart
+        // the previous controller may still own the arena until reset completes.
+        enum Phase {
+            Halt,
+            Reset,
+            Run,
+        }
+        let mut wait_for = |phase: Phase| {
+            let (rs, hch, polls, delay_ms) = match phase {
+                Phase::Halt => (0, USBSTS_HCH, 50, 5),
+                Phase::Reset => (0, USBSTS_HCH, 100, 5),
+                Phase::Run => (USBCMD_RS, 0, 50, 2),
+            };
+            for attempt in 0..=polls {
+                let cmd = mmio.read32(op_base + OP_USBCMD);
+                let sts = mmio.read32(op_base + OP_USBSTS);
+                if cmd == u32::MAX || sts == u32::MAX {
+                    return Err(-ENODEV);
+                }
+                // A halted controller with a prior fault can recover by reset.
+                if !matches!(phase, Phase::Halt) && sts & (USBSTS_HSE | USBSTS_HCE) != 0 {
+                    return Err(-EIO);
+                }
+                if cmd & (USBCMD_HCRST | USBCMD_RS) == rs && sts & (USBSTS_CNR | USBSTS_HCH) == hch {
+                    return Ok(());
+                }
+                if attempt < polls {
+                    sleep_ms(delay_ms);
+                }
+            }
+            Err(-ETIMEDOUT)
+        };
+
+        // 2. RS may already be clear while the controller is still stopping.
         let cmd = mmio.read32(op_base + OP_USBCMD);
+        if cmd == u32::MAX {
+            return Err(-ENODEV);
+        }
         if (cmd & USBCMD_RS) != 0 {
             mmio.write32(op_base + OP_USBCMD, cmd & !USBCMD_RS);
-            for _ in 0..50 {
-                if (mmio.read32(op_base + OP_USBSTS) & USBSTS_HCH) != 0 {
-                    break;
-                }
-                sleep_ms(5);
-            }
         }
+        wait_for(Phase::Halt)?;
 
         // 3. Reset controller (`USBCMD.HCRST = 1`) and wait for `HCRST == 0 && CNR == 0`.
         mmio.write32(op_base + OP_USBCMD, USBCMD_HCRST);
-        for _ in 0..100 {
-            let c = mmio.read32(op_base + OP_USBCMD);
-            let s = mmio.read32(op_base + OP_USBSTS);
-            if (c & USBCMD_HCRST) == 0 && (s & USBSTS_CNR) == 0 {
-                break;
-            }
-            sleep_ms(5);
-        }
-        if (mmio.read32(op_base + OP_USBSTS) & USBSTS_CNR) != 0 {
-            return Err(-5);
-        }
+        wait_for(Phase::Reset)?;
 
         // 4. Allocate DCBAA, scratchpad buffers (if requested), Command Ring, ERST, Event Ring, Input Context.
         let dcbaa = arena.alloc_pages(1).ok_or(-12)?;
@@ -671,12 +710,7 @@ impl<M: MmioSpace> XhciController<M> {
         // Clear any latched status bits, then start the controller with interrupts enabled.
         mmio.write32(op_base + OP_USBSTS, USBSTS_EINT | USBSTS_PCD);
         mmio.write32(op_base + OP_USBCMD, USBCMD_RS | USBCMD_INTE | USBCMD_HSEE);
-        for _ in 0..50 {
-            if (mmio.read32(op_base + OP_USBSTS) & USBSTS_HCH) == 0 {
-                break;
-            }
-            sleep_ms(2);
-        }
+        wait_for(Phase::Run)?;
 
         let mut slots = Vec::with_capacity(MAX_ACTIVE_SLOTS + 1);
         for _ in 0..=MAX_ACTIVE_SLOTS {
@@ -1471,8 +1505,26 @@ mod tests {
     use alloc::vec;
     use core::cell::RefCell;
 
+    #[test]
+    fn probe_dma_is_disjoint_from_runtime_cbw_and_other_slots() {
+        let page = DmaSlice { va: 4096, pa: 8192, len: 4096 };
+        let mut previous_end = page.pa + crate::msc_scsi::CBW_LEN as u64;
+        assert!(page.msc_probe_buffer(0).is_none());
+        for slot in 1..=MAX_ACTIVE_SLOTS {
+            let buf = page.msc_probe_buffer(slot as u8).unwrap();
+            assert!(buf.len >= 36 && buf.pa >= previous_end);
+            assert_eq!(buf.va - page.va, (buf.pa - page.pa) as usize);
+            previous_end = buf.pa + buf.len as u64;
+        }
+        assert!(previous_end <= page.pa + page.len as u64);
+        assert!(page.msc_probe_buffer((MAX_ACTIVE_SLOTS + 1) as u8).is_none());
+    }
+
     struct FakeXhciMmio {
         regs: RefCell<Vec<u32>>,
+        halt_sts: u32,
+        reset: (u32, u32),
+        run_sts: u32,
     }
 
     impl FakeXhciMmio {
@@ -1489,13 +1541,17 @@ mod tests {
             // DBOFF=0x1000, RTSOFF=0x0800
             regs[CAP_DBOFF / 4] = 0x1000;
             regs[CAP_RTSOFF / 4] = 0x0800;
+            regs[(0x20 + OP_USBSTS) / 4] = USBSTS_HCH;
             Self {
                 regs: RefCell::new(regs),
+                halt_sts: USBSTS_HCH,
+                reset: (0, USBSTS_HCH),
+                run_sts: 0,
             }
         }
     }
 
-    impl MmioSpace for FakeXhciMmio {
+    impl MmioSpace for &FakeXhciMmio {
         fn read32(&self, off: usize) -> u32 {
             self.regs.borrow()[off / 4]
         }
@@ -1503,19 +1559,90 @@ mod tests {
         fn write32(&self, off: usize, val: u32) {
             let mut r = self.regs.borrow_mut();
             if off == 0x20 + OP_USBCMD {
-                // HCRST clears immediately; RS clears HCH.
-                let v = val & !USBCMD_HCRST;
-                r[off / 4] = v;
-                let st_idx = (0x20 + OP_USBSTS) / 4;
-                if (v & USBCMD_RS) != 0 {
-                    r[st_idx] &= !USBSTS_HCH;
+                let (cmd, sts) = if val & USBCMD_HCRST != 0 {
+                    self.reset
+                } else if val & USBCMD_RS != 0 {
+                    (val, self.run_sts)
                 } else {
-                    r[st_idx] |= USBSTS_HCH;
-                }
+                    (val, self.halt_sts)
+                };
+                r[off / 4] = cmd;
+                r[(0x20 + OP_USBSTS) / 4] = sts;
             } else {
                 r[off / 4] = val;
             }
         }
+    }
+
+    // A restart may be reusing the previous controller's physical DMA pages.
+    fn startup(mmio: &FakeXhciMmio, mut advance: impl FnMut(u32)) -> (Option<i32>, u32, usize) {
+        let mut backing = vec![0xa5u8; 9 * DMA_PAGE_SIZE];
+        let va = (backing.as_mut_ptr() as usize).next_multiple_of(DMA_PAGE_SIZE);
+        // SAFETY: backing includes one extra page for alignment and outlives the controller.
+        let mut arena = unsafe { DmaArena::new(va, 0x1000_0000, 8 * DMA_PAGE_SIZE) };
+        let mut elapsed = 0;
+        let result = XhciController::init(mmio, &mut arena, |ms| {
+            elapsed += ms;
+            advance(elapsed);
+        });
+        if arena.used_pages() == 0 {
+            assert!(backing.iter().all(|&b| b == 0xa5));
+            assert_eq!(mmio.read32(0x20 + OP_CONFIG), 0);
+        }
+        (result.err(), elapsed, arena.used_pages())
+    }
+
+    #[test]
+    fn restart_waits_for_halt_and_reset_before_reusing_dma() {
+        let mut mmio = FakeXhciMmio::new();
+        mmio.halt_sts = 0;
+        mmio.regs.borrow_mut()[(0x20 + OP_USBCMD) / 4] = USBCMD_RS;
+        assert_eq!(startup(&mmio, |_| {}), (Some(-ETIMEDOUT), 250, 0));
+        // RS was cleared by the first attempt but HCH is still clear.
+        assert_eq!(startup(&mmio, |_| {}), (Some(-ETIMEDOUT), 250, 0));
+
+        for reset in [(USBCMD_HCRST, USBSTS_HCH), (0, USBSTS_HCH | USBSTS_CNR)] {
+            let mut mmio = FakeXhciMmio::new();
+            mmio.reset = reset;
+            assert_eq!(startup(&mmio, |_| {}), (Some(-ETIMEDOUT), 500, 0));
+        }
+    }
+
+    #[test]
+    fn startup_rejects_stuck_run_faults_and_removed_controllers() {
+        let mut mmio = FakeXhciMmio::new();
+        mmio.run_sts = USBSTS_HCH;
+        assert_eq!(startup(&mmio, |_| {}), (Some(-ETIMEDOUT), 100, 8));
+        for (status, err) in [(USBSTS_HSE, -EIO), (USBSTS_HCE, -EIO), (u32::MAX, -ENODEV)] {
+            let mut mmio = FakeXhciMmio::new();
+            mmio.reset = (0, status | USBSTS_HCH);
+            assert_eq!(startup(&mmio, |_| {}), (Some(err), 0, 0));
+            mmio = FakeXhciMmio::new();
+            mmio.run_sts = status;
+            assert_eq!(startup(&mmio, |_| {}), (Some(err), 0, 8));
+        }
+    }
+
+    #[test]
+    fn startup_accepts_last_poll_of_each_phase() {
+        let mut mmio = FakeXhciMmio::new();
+        mmio.regs.borrow_mut()[(0x20 + OP_USBSTS) / 4] = 0;
+        mmio.reset = (USBCMD_HCRST, USBSTS_HCH | USBSTS_CNR);
+        mmio.run_sts = USBSTS_HCH;
+        let result = startup(&mmio, |elapsed| {
+            let mut regs = mmio.regs.borrow_mut();
+            let status = (0x20 + OP_USBSTS) / 4;
+            match elapsed {
+                250 => regs[status] = USBSTS_HCH,
+                750 => {
+                    regs[(0x20 + OP_USBCMD) / 4] = 0;
+                    regs[status] = USBSTS_HCH;
+                }
+                850 => regs[status] = 0,
+                _ => {}
+            }
+        });
+        assert_eq!(result, (None, 850, 8));
     }
 
     #[test]
@@ -1528,7 +1655,7 @@ mod tests {
         // SAFETY: `aligned_va` is 4 KiB aligned and has `total_pages * 4096` writable bytes inside `backing`.
         let mut arena = unsafe { DmaArena::new(aligned_va, 0x1000_0000, total_pages * DMA_PAGE_SIZE) };
         let mmio = FakeXhciMmio::new();
-        let mut hc = XhciController::init(mmio, &mut arena, |_| {}).expect("init fake xhci");
+        let mut hc = XhciController::init(&mmio, &mut arena, |_| {}).expect("init fake xhci");
         let baseline_used = arena.used_pages();
         assert_eq!(baseline_used, 8); // DCBAA + cmd + erst + 4-page event ring + input_ctx
 

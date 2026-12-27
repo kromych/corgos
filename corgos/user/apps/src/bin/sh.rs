@@ -422,9 +422,10 @@ fn exec_simple_in_child(cmd: &SimpleCmd) -> ! {
     }
     let path = resolve_cmd_path(&cmd.argv[0]);
     let refs: Vec<&str> = cmd.argv.iter().map(|s| s.as_str()).collect();
-    posix::execve(&path, &refs);
-    pprintln!("sh: command not found: {}", cmd.argv[0]);
-    posix::exit(127);
+    let rc = posix::execve(&path, &refs);
+    let (status, reason) = corgos_elf_posix::exec_error::classify(&path, rc);
+    let _ = posix::write(2, format!("sh: {}: {reason}\n", cmd.argv[0]).as_bytes());
+    posix::exit(status);
 }
 
 fn run_pipeline(
