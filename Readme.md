@@ -418,7 +418,7 @@ python3 tools/check_live_media.py target/media
 
 For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
 
-The x86-64 builder verifies and copies the [vendored Wi-Fi firmware and notices](vendor/Readme.md#wi-fi-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-wifi-firmware` to omit these files. ARM images omit them by default.
+The x86-64 builder verifies and copies the [vendored network firmware and notices](vendor/Readme.md#network-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-network-firmware` to omit these files. The older `--no-wifi-firmware` flag does the same. ARM images omit them by default.
 
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
@@ -606,4 +606,4 @@ Early serial port, self-relocation, and page-table routines drew inspiration fro
 
 ## License
 
-CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. The Wi-Fi firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware) and [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) terms.
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. Network firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware), [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) and [Realtek](vendor/firmware/LICENSE.r8169) terms.

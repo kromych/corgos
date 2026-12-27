@@ -1,4 +1,4 @@
-"""Verify and install the unmodified Wi-Fi files listed in vendor/Readme.md."""
+"""Verify and install the unmodified network firmware listed in vendor/Readme.md."""
 from __future__ import annotations
 
 import hashlib
@@ -6,6 +6,8 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "vendor/firmware"
 QCA = "ath10k/QCA6174/hw3.0"
+QCA9377 = "ath10k/QCA9377/hw1.0"
+ATH10K_NOTICE = (53425, "8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021")
 FILES = {
     "LICENCE.iwlwifi_firmware": (2046, "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"),
     "iwlwifi-7265D-29.ucode": (1036312, "c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e"),
@@ -13,7 +15,12 @@ FILES = {
     "LICENSE.QualcommAtheros_ath10k": (2713, "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f"),
     f"{QCA}/firmware-6.bin": (706360, "04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d"),
     f"{QCA}/board-2.bin": (740076, "66e83dde1c9af535df1fcd17c72971a96a263357300e921b358d35a353227d60"),
-    f"{QCA}/notice_ath10k_firmware-6.txt": (53425, "8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021"),
+    f"{QCA}/notice_ath10k_firmware-6.txt": ATH10K_NOTICE,
+    f"{QCA9377}/firmware-6.bin": (751436, "8f8b002fccfe81d42238f27dd1f56d189604f180bd4772c7c8e75ae1fef16f01"),
+    f"{QCA9377}/board-2.bin": (304308, "0fdcc7838f478da81704de88f7b33e28862110c6d5decf7818543f8e37e6cd98"),
+    f"{QCA9377}/notice_ath10k_firmware-6.txt": ATH10K_NOTICE,
+    "LICENSE.r8169": (219, "f9689ba2640d61e7b4527ad84cbfa6a9f0ec11484e2c9f6b5500197e22c27ecd"),
+    "rtl_nic/rtl8168f-1.fw": (3424, "ed3794c651d38b807168c7c49431bb8036922b16766588c520a20287f277615d"),
 }
 
 
@@ -27,7 +34,7 @@ def load(source: Path = SOURCE) -> dict[str, bytes]:
         with path.open("rb") as f:
             data = f.read(size + 1)
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"Wi-Fi firmware SHA-256 mismatch for {name}")
+            raise ValueError(f"Network firmware SHA-256 mismatch for {name}")
         files[name] = data
     return files
 

@@ -234,7 +234,7 @@ def main() -> int:
     try:
         verified = {wifi_firmware.SOURCE / name for name in wifi_firmware.load()}
     except (OSError, ValueError) as err:
-        print(f"[FAIL] Wi-Fi firmware: {err}")
+        print(f"[FAIL] Network firmware: {err}")
         return 1
 
     for dirpath, dirnames, filenames in os.walk(root):
