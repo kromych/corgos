@@ -98,6 +98,8 @@ fn loose_objects_and_new_refs_are_readable_in_both_directions() {
     repo.corgit(&["tag", "v1", "work/first"]);
     repo.git(&["pack-refs", "--all"]);
     repo.reject(&["branch", "work"]);
+    repo.reject(&["branch", "main/conflict"]);
+    assert!(!repo.0.join(".git/refs/heads/main").exists());
     repo.reject(&["tag", "v1"]);
     repo.corgit(&["branch", "topic", "v1"]);
     for cmd in ["show-ref", "branch", "tag"] {
@@ -333,4 +335,130 @@ fn bare_clone_preserves_links_but_checkout_refuses_them() {
     assert!(!repo.0.join("copy/.git/HEAD").exists());
     repo.corgit(&["clone", "--bare", ".", "bare"]);
     repo.git(&["-C", "bare", "fsck", "--strict"]);
+}
+
+#[test]
+fn push_requires_bare_and_advances_only_a_fast_forward_branch() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    repo.commit();
+    repo.git(&["init", "--bare", "-b", "main", "server"]);
+    repo.corgit(&["push", "server", "main"]);
+    repo.git(&["-C", "server", "gc", "--quiet"]);
+    repo.corgit(&["clone", "server", "peer"]);
+    repo.reject(&["push", "peer", "main"]);
+    repo.reject(&["push", "peer/.git", "main"]);
+    repo.reject(&["push", "server", "../main"]);
+
+    fs::write(repo.0.join("hello.txt"), b"second\n").unwrap();
+    repo.git(&["commit", "-am", "second"]);
+    repo.corgit(&["push", "server", "main"]);
+    let tip = repo.git(&["rev-parse", "HEAD"]);
+    let remote = ["-C", "server", "rev-parse", "HEAD"];
+    assert_eq!(repo.git(&remote), tip);
+    repo.corgit(&["push", "server", "main"]);
+    repo.reject(&["-C", "peer", "push", "../server", "main"]);
+    fs::write(repo.0.join("peer/hello.txt"), b"independent\n").unwrap();
+    repo.git(&["-C", "peer", "commit", "-am", "different change"]);
+    repo.reject(&["-C", "peer", "push", "../server", "main"]);
+    assert_eq!(repo.git(&remote), tip);
+    repo.corgit(&["-C", "peer", "branch", "topic/test"]);
+    repo.corgit(&["-C", "peer", "push", "../server", "topic/test"]);
+    assert_eq!(
+        repo.git(&["-C", "server", "rev-parse", "topic/test"]),
+        repo.git(&["-C", "peer", "rev-parse", "HEAD"])
+    );
+    repo.git(&["-C", "server", "fsck", "--strict"]);
+}
+
+#[path = "../src/host.rs"]
+mod host;
+
+mod faults {
+    use super::{host::Host, Scratch};
+    use corgos_git::{Entry, Error, Fs, Repository, Result};
+    use std::fs;
+
+    /// An independent writer changes the ref after the initial read, just
+    /// before we acquire its lock. Or the filesystem refuses publication.
+    struct Inject {
+        target: String,
+        replace: Option<Vec<u8>>,
+    }
+
+    impl Fs for Inject {
+        fn kind(&self, path: &str) -> Result<Option<Entry>> {
+            Host.kind(path)
+        }
+        fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+            Host.read(path, limit)
+        }
+        fn list(&self, path: &str) -> Result<Vec<String>> {
+            Host.list(path)
+        }
+        fn mkdir(&self, path: &str) -> Result<()> {
+            Host.mkdir(path)
+        }
+        fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
+            if let Some(other) = &self.replace {
+                if path == format!("{}.lock", self.target) {
+                    fs::write(&self.target, other).unwrap();
+                }
+            }
+            Host.create(path, data, executable)
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            if self.replace.is_none() && to == self.target {
+                return Err(Error::Unsupported("atomic rename"));
+            }
+            Host.rename(from, to)
+        }
+        fn remove_file(&self, path: &str) -> Result<()> {
+            Host.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn competing_writer_refusal_and_missing_atomic_rename_preserve_old_tips() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let initial = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["commit", "--allow-empty", "-m", "second"]);
+        repo.corgit(&["clone", "--bare", ".", "server"]);
+        let second = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["commit", "--allow-empty", "-m", "third"]);
+        let source = repo.0.to_str().unwrap();
+        let dest = format!("{source}/server");
+        let target = format!("{dest}/refs/heads/main");
+        let lock = format!("{target}.lock");
+        fs::write(&lock, b"other writer").unwrap();
+        repo.reject(&["push", "server", "main"]);
+        assert_eq!(fs::read(&lock).unwrap(), b"other writer");
+        fs::remove_file(&lock).unwrap();
+        let mut fs = Inject {
+            target: target.clone(),
+            replace: None,
+        };
+        assert_eq!(
+            Repository::open(&fs, source)
+                .unwrap()
+                .push_local(&dest, "main"),
+            Err(Error::Unsupported("atomic rename"))
+        );
+        assert_eq!(fs::read(&target).unwrap(), second);
+        assert!(!std::path::Path::new(&lock).exists());
+
+        fs.replace = Some(initial.clone());
+        assert_eq!(
+            Repository::open(&fs, source)
+                .unwrap()
+                .push_local(&dest, "main"),
+            Err(Error::Invalid("expected reference value"))
+        );
+        assert_eq!(fs::read(&target).unwrap(), initial);
+        assert!(!std::path::Path::new(&lock).exists());
+        repo.corgit(&["push", "server", "main"]);
+        repo.git(&["-C", "server", "fsck", "--strict"]);
+    }
 }

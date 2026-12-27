@@ -43,7 +43,9 @@ impl Packs {
                 return Err(Error::TooLarge);
             }
             let idx = repo.read(&format!("objects/pack/{name}"), 1072 + 28 * objects_left)?;
-            let data = repo.read(&format!("objects/pack/{stem}.pack"), bytes_left)?;
+            let data = repo
+                .read(&format!("objects/pack/{stem}.pack"), bytes_left)
+                .map_err(|err| if err == Error::NotFound { PACK } else { err })?;
             bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error::TooLarge)?;
             let pack = Pack::parse(id, data, &idx)?;
             objects_left = objects_left

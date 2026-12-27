@@ -4,6 +4,7 @@ use alloc::format;
 pub const USAGE: &str = "\
 usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
+       corgit [-C DIR] push BARE_DIR BRANCH
        corgit [-C DIR] hash-object [-w] FILE
        corgit [-C DIR] cat-file (-t|-s|-p) REV
        corgit [-C DIR] rev-parse REV
@@ -40,6 +41,10 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let source = Repository::open(fs, &join(root, src))?;
             source.clone_local(&join(root, dest), args.len() == 4)?;
             output(format!("Cloned {src} into {dest}\n").as_bytes())
+        }
+        ["push", dest, branch] => {
+            let id = open()?.push_local(&join(root, dest), branch)?;
+            output(format!("{id} -> refs/heads/{branch}\n").as_bytes())
         }
         ["hash-object", name] | ["hash-object", "-w", name] => {
             let path = join(root, name);

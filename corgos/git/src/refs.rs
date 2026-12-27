@@ -12,7 +12,7 @@ pub enum Head {
     Detached(Oid),
 }
 
-fn valid(name: &str) -> Result<()> {
+pub(crate) fn valid(name: &str) -> Result<()> {
     if name.len() > 1024
         || name.starts_with('-')
         || name.ends_with('.')
@@ -22,9 +22,12 @@ fn valid(name: &str) -> Result<()> {
         || name
             .bytes()
             .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
-        || name
-            .split('/')
-            .any(|s| s.is_empty() || s.len() > 250 || s.starts_with('.') || s.ends_with(".lock"))
+        || name.split('/').any(|s| {
+            s.is_empty()
+                || s.len() > 250
+                || s.starts_with('.')
+                || s.to_ascii_lowercase().ends_with(".lock")
+        })
     {
         return Err(Error::Invalid("reference name"));
     }
@@ -138,17 +141,48 @@ impl<F: Fs> Repository<'_, F> {
         valid(name)?;
         let prefix = if tag { TAGS } else { HEADS };
         let rel = format!("{prefix}{name}");
-        let refs = self.refs()?;
-        if refs.keys().any(|key| {
-            key == &rel
-                || key.strip_prefix(&rel).is_some_and(|s| s.starts_with('/'))
-                || rel.strip_prefix(key).is_some_and(|s| s.starts_with('/'))
-        }) {
-            return Err(Error::Exists);
-        }
         if self.object(id)?.kind != Kind::Commit && !tag {
             return Err(Error::Invalid("branch target (expected commit)"));
         }
-        self.publish(&rel, format!("{id}\n").as_bytes())
+        self.compare_and_set(&rel, None, id)
+    }
+
+    /// Cooperate with Git writers by checking loose *and* packed values
+    /// under the same exclusive lock that will be renamed into place.
+    pub(crate) fn compare_and_set(&self, rel: &str, old: Option<Oid>, new: Oid) -> Result<()> {
+        // Reject a packed parent before creating intermediate directories
+        // that would block a later loose update to that parent.
+        if old.is_none() && rel.matches('/').count() > 2 {
+            let refs = self.refs()?;
+            if rel
+                .match_indices('/')
+                .any(|(end, _)| refs.contains_key(&rel[..end]))
+            {
+                return Err(Error::Exists);
+            }
+        }
+        self.publish_if(rel, format!("{new}\n").as_bytes(), |path| {
+            let refs = self.refs()?;
+            let actual = refs.get(rel).copied();
+            if actual != old {
+                return Err(if old.is_none() {
+                    Error::Exists
+                } else {
+                    Error::Invalid("expected reference value")
+                });
+            }
+            if old.is_none() && self.fs.kind(path)?.is_some() {
+                return Err(Error::Exists);
+            }
+            if refs.keys().any(|key| {
+                key != rel
+                    && (key.eq_ignore_ascii_case(rel)
+                        || key.strip_prefix(rel).is_some_and(|s| s.starts_with('/'))
+                        || rel.strip_prefix(key).is_some_and(|s| s.starts_with('/')))
+            }) {
+                return Err(Error::Exists);
+            }
+            Ok(())
+        })
     }
 }

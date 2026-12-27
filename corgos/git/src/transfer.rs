@@ -45,11 +45,7 @@ fn links(obj: &Object, mut visit: impl FnMut(Oid, Kind) -> Result<()>) -> Result
 impl<F: Fs> Repository<'_, F> {
     /// Iterative traversal bounds the pending work even with deep history.
     /// Type-check repeated edges as well as each object's first occurrence.
-    fn transfer(
-        &self,
-        dst: &Self,
-        mut pending: Vec<(Oid, Option<Kind>)>,
-    ) -> Result<BTreeMap<Oid, Kind>> {
+    fn transfer(&self, dst: &Self, mut pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
         let mut seen = BTreeMap::new();
         let mut remaining = MAX_TRANSFER;
         while let Some((id, expected)) = pending.pop() {
@@ -78,7 +74,7 @@ impl<F: Fs> Repository<'_, F> {
                 return Err(INVALID_LINK);
             }
         }
-        Ok(seen)
+        Ok(())
     }
 
     /// Clone local heads and tags into a *new* directory. A failed operation
@@ -185,4 +181,94 @@ fn index(files: BTreeMap<String, (u32, Oid)>) -> Vec<u8> {
     }
     data.extend_from_slice(&sha1(&data));
     data
+}
+
+impl<F: Fs> Repository<'_, F> {
+    /// Publish a single named branch to a local bare repository. Prove
+    /// ancestry before copying anything, then recheck the observed tip
+    /// under the destination lock. Never fall back to a forced update.
+    pub fn push_local(&self, dest: &str, branch: &str) -> Result<Oid> {
+        super::refs::valid(branch)?;
+        let key = format!("refs/heads/{branch}");
+        let id = *self.refs()?.get(&key).ok_or(Error::NotFound)?;
+        let dst = Self::open(self.fs, dest)?;
+        if dst.dir != dest || !dst.explicitly_bare()? {
+            return Err(Error::Unsupported("push to non-bare repository"));
+        }
+        let before = dst.refs()?.get(&key).copied();
+        if let Some(old) = before {
+            if dst.object(old)?.kind != Kind::Commit {
+                return Err(Error::Invalid("destination branch"));
+            }
+            if old == id {
+                if self.object(id)?.kind != Kind::Commit {
+                    return Err(INVALID_LINK);
+                }
+                return Ok(id);
+            }
+            self.require_ancestor(old, id)?;
+        }
+        self.transfer(&dst, vec![(id, Some(Kind::Commit))])?;
+        dst.compare_and_set(&key, before, id)?;
+        Ok(id)
+    }
+
+    /// Limit push to an explicit, conventional [core] bare = true.
+    /// Refuse indirect configuration or a configured external worktree.
+    fn explicitly_bare(&self) -> Result<bool> {
+        let raw = self.read("config", 64 * 1024)?;
+        let mut core = false;
+        let mut bare = false;
+        for line in text(&raw)?.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                if line.to_ascii_lowercase().starts_with("[include") {
+                    return Ok(false);
+                }
+                core = line.eq_ignore_ascii_case("[core]");
+            } else if core {
+                if let Some((key, value)) = line.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("worktree") {
+                        return Ok(false);
+                    }
+                    if key.trim().eq_ignore_ascii_case("bare") {
+                        bare = value.trim().eq_ignore_ascii_case("true");
+                    }
+                }
+            }
+        }
+        Ok(bare)
+    }
+
+    fn require_ancestor(&self, old: Oid, new: Oid) -> Result<()> {
+        let mut pending = vec![new];
+        let mut visited = alloc::collections::BTreeSet::new();
+        let mut bytes = MAX_TRANSFER;
+        while let Some(id) = pending.pop() {
+            if id == old {
+                return Ok(());
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            if visited.len() > MAX_NODES {
+                return Err(Error::TooLarge);
+            }
+            let obj = self.object(id)?;
+            if obj.kind != Kind::Commit {
+                return Err(INVALID_LINK);
+            }
+            bytes = bytes.checked_sub(obj.data.len()).ok_or(Error::TooLarge)?;
+            links(&obj, |child, kind| {
+                if kind == Kind::Commit {
+                    if pending.len() >= MAX_NODES {
+                        return Err(Error::TooLarge);
+                    }
+                    pending.push(child);
+                }
+                Ok(())
+            })?;
+        }
+        Err(Error::Invalid("push (non-fast-forward)"))
+    }
 }

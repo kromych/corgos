@@ -116,14 +116,24 @@ impl<'a, F: Fs> Repository<'a, F> {
     /// Take the Git lock *before* checking the destination. Never steal
     /// another writer's lock or expose part of a new file.
     pub(crate) fn publish(&self, rel: &str, data: &[u8]) -> Result<()> {
+        self.publish_if(rel, data, |path| {
+            if self.fs.kind(path)?.is_some() {
+                return Err(Error::Exists);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn publish_if(
+        &self,
+        rel: &str,
+        data: &[u8],
+        check: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
         let path = self.path(rel, true)?;
         let lock = format!("{path}.lock");
         self.fs.create(&lock, data, false)?;
-        let result = match self.fs.kind(&path) {
-            Ok(None) => self.fs.rename(&lock, &path),
-            Ok(Some(_)) => Err(Error::Exists),
-            Err(e) => Err(e),
-        };
+        let result = check(&path).and_then(|_| self.fs.rename(&lock, &path));
         if result.is_err() {
             self.fs.remove_file(&lock)?;
         }
