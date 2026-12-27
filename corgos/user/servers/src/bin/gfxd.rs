@@ -2047,9 +2047,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     signal_daemon_ready();
 
     let mut hotplug = corgos_gfx::intel_ext::HotplugRetry::default();
+    let mut input_pending = false;
     loop {
         // Run due work on timeout and during sustained IPC or input traffic.
-        let Some(timeout) = hotplug.wait_timeout(sys::clock_ns) else {
+        let Some(timeout) = hotplug.wait_timeout(input_pending, sys::clock_ns) else {
             let was_ext = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
             if !state.force_internal {
                 if let Err(e) = state.rescan_outputs(false) {
@@ -2094,8 +2095,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             idx
         });
 
-        if sys::event_wait(&mut wait_items[..wait_count], timeout).is_err() {
-            continue;
+        match sys::event_wait(&mut wait_items[..wait_count], timeout) {
+            Ok(_) => {}
+            Err(corgos_abi::syscall::SysError::TimedOut) if input_pending => {}
+            Err(_) => continue,
         }
 
         // 1. Hardware VBlank / FIFO-underrun / HPD MSI from Intel Display Engine:
@@ -2128,17 +2131,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 2. Hardware PS/2 + USB HID input ring events:
         if let Some(ii) = input_slot {
-            if wait_items[ii].triggered_badge != 0 {
+            if input_pending || wait_items[ii].triggered_badge != 0 {
                 if let Some(ring) = state.input_ring {
                     let mut got_any = false;
                     let mut moved = false;
                     let mut emergency_release = false;
-                    while let Some(ev) = ring.pop() {
+                    // Bound work even when producers refill the ring as we read.
+                    // After a blocking hotkey or a full batch, service IPC, HPD
+                    // and VBlank before continuing without another input IRQ.
+                    input_pending = true;
+                    for _ in 0..INPUT_RING_CAP {
+                        let Some(ev) = ring.pop() else {
+                            input_pending = false;
+                            break;
+                        };
                         if ev.kind == INPUT_KEY && ev.code == KEY_BS && ev.is_pressed()
                             && ev.ctrl() && ev.alt()
                         {
                             emergency_release = true;
-                            continue;
+                            input_pending = false;
+                            break;
                         }
                         // Global audio hotkeys in graphics mode: `Alt+-` (-5%), `Alt++` (+5%), `Alt+=` (mute).
                         if state.has_audio
@@ -2180,7 +2192,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                     let _ = state.comp.push_input(InputEvent::audio_changed(vol, muted));
                                     got_any = true;
                                 }
-                                continue;
+                                break;
                             }
                         }
                         // Global desktop scaling hotkeys: `Ctrl++`/`Ctrl+=` (zoom in),
@@ -2202,7 +2214,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 if changed {
                                     got_any = true;
                                 }
-                                continue;
+                                break;
                             }
                         }
                         if state.comp.push_input(ev) {

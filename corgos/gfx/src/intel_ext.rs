@@ -2431,11 +2431,14 @@ impl HotplugRetry {
 
     /// None means probe now. Otherwise return the event_wait timeout, where zero
     /// means wait indefinitely. Avoid a clock syscall when no hotplug is pending.
-    pub fn wait_timeout(&self, clock_ns: impl FnOnce() -> u64) -> Option<u64> {
+    /// A backed-up input ring gets the shortest finite wait. A due probe
+    /// still runs first, even if the ring stays full across many batches.
+    pub fn wait_timeout(&self, input_pending: bool, clock_ns: impl FnOnce() -> u64) -> Option<u64> {
         if self.remaining == 0 {
-            return Some(0);
+            return Some(u64::from(input_pending));
         }
-        self.next_ns.checked_sub(clock_ns()).filter(|&ns| ns != 0)
+        let remaining = self.next_ns.checked_sub(clock_ns()).filter(|&ns| ns != 0)?;
+        Some(if input_pending { 1 } else { remaining })
     }
 
     pub fn after_probe(&mut self, now: u64, done: bool) {
@@ -2453,21 +2456,35 @@ mod tests {
     #[test]
     fn hotplug_debounce_and_retry_are_bounded() {
         let mut retry = HotplugRetry::default();
-        assert_eq!(retry.wait_timeout(|| panic!("idle clock read")), Some(0));
+        assert_eq!(retry.wait_timeout(false, || panic!("idle clock read")), Some(0));
         retry.arm(0);
         retry.arm(200_000_000);
-        assert_eq!(retry.wait_timeout(|| 200_000_000), Some(100_000_000));
+        assert_eq!(retry.wait_timeout(false, || 200_000_000), Some(100_000_000));
         for i in 0..6 {
             let now = 300_000_000 + i * 400_000_000;
-            assert_eq!(retry.wait_timeout(|| now - 1), Some(1));
-            assert_eq!(retry.wait_timeout(|| now), None);
-            assert_eq!(retry.wait_timeout(|| now + 1), None);
+            assert_eq!(retry.wait_timeout(false, || now - 1), Some(1));
+            assert_eq!(retry.wait_timeout(false, || now), None);
+            assert_eq!(retry.wait_timeout(false, || now + 1), None);
             retry.after_probe(now, false);
         }
-        assert_eq!(retry.wait_timeout(|| u64::MAX), Some(0));
+        assert_eq!(retry.wait_timeout(false, || u64::MAX), Some(0));
         retry.arm(3_000_000_000);
         retry.after_probe(3_300_000_000, true);
-        assert_eq!(retry.wait_timeout(|| 3_300_000_000), Some(0));
+        assert_eq!(retry.wait_timeout(false, || 3_300_000_000), Some(0));
+    }
+
+    #[test]
+    fn input_backlog_yields_to_hotplug_even_with_repeated_irqs() {
+        let mut retry = HotplugRetry::default();
+        assert_eq!(retry.wait_timeout(true, || panic!("idle clock read")), Some(1));
+        for tick in 0..=300 {
+            let now = tick * 1_000_000;
+            retry.arm(now);
+            let wait = retry.wait_timeout(true, || now);
+            assert_eq!(wait, (tick < 300).then_some(1));
+        }
+        retry.after_probe(300_000_000, true);
+        assert_eq!(retry.wait_timeout(false, || panic!("idle clock read")), Some(0));
     }
 
     struct MockExtHw {
