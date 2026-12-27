@@ -134,6 +134,20 @@ impl Ring for MockBus {
         assert_eq!(&p.header[..4], &[fw::MVM_TX_CMD, 0, p.index, p.queue]);
         assert_eq!(p.count, (p.frame.len() as u16 + 8).div_ceil(4));
         assert_eq!(p.tfd[8], 0x4d);
+        if p.frame[0] == 0xd0 {
+            assert_eq!(p.queue, live::MGMT);
+            assert_eq!(p.tfd[3], 3);
+            assert_eq!(p.header[4..6], 33u16.to_le_bytes());
+            assert_eq!(p.header[16], 13); // baseline OFDM
+            let addr = self.tx_buffer(p.queue, p.index)?;
+            for (i, (offset, len)) in [(0, 20), (20, 64), (84, 9)].into_iter().enumerate() {
+                let at = 4 + 6 * i;
+                let lo = u32::from_le_bytes(p.tfd[at..at + 4].try_into().unwrap());
+                let hi = u16::from_le_bytes(p.tfd[at + 4..at + 6].try_into().unwrap());
+                assert_eq!(u64::from(lo) | (u64::from(hi & 15) << 32), addr + offset);
+                assert_eq!(hi >> 4, len);
+            }
+        }
         self.transmitted.borrow_mut().push(p.frame.to_vec());
         self.rates.borrow_mut().push((p.header[16], p.header[54]));
         Ok(())
@@ -833,6 +847,7 @@ fn every_shutdown_path_disables_pci_even_if_device_stop_failed() {
 }
 
 mod station {
+    mod block_ack;
     use super::*;
     use command::station::{valid, Station};
     use corgos_wifi::{crypto, ieee80211 as wlan, WifiConfig};
@@ -859,6 +874,15 @@ mod station {
         packet(fw::MVM_REPLY_RX_MPDU_CMD, 0x8000, &data)
     }
     fn scan(allowed: bool) -> MockBus {
+        scan_with_ht(allowed, false)
+    }
+    fn append_ht(ies: &mut Vec<u8>) {
+        ies.extend([45, 26, 12, 0, 0, 255, 255]);
+        ies.extend([0; 21]);
+        ies.extend([221, 24, 0, 0x50, 0xf2, 2, 1, 1]);
+        ies.extend([0; 18]);
+    }
+    fn scan_with_ht(allowed: bool, ht: bool) -> MockBus {
         let mut bus = listen_bus();
         // Channel 153 is index 43 in the 8000 extended channel map.
         bus.replies[5][8 + 16 + 43 * 4..8 + 18 + 43 * 4]
@@ -873,6 +897,9 @@ mod station {
         let mut page = packet(fw::MVM_REPLY_RX_PHY_CMD, 0x8000, &phy);
         page.extend(mpdu(&beacon)); // privacy bit only is insufficient
         beacon.extend(wlan::WPA2_CCMP_RSN_IE);
+        if ht {
+            append_ht(&mut beacon);
+        }
         page.extend(mpdu(&beacon));
         page.extend_from_slice(&bus.replies[7]);
         bus.replies[7] = page;
@@ -1063,9 +1090,8 @@ mod station {
         assert!(te.started(uid).is_err());
     }
 
-    #[test]
-    fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
-        let mut bus = scan(true);
+    fn exchange(ht: bool) -> (MockBus, Session, Station, wlan::ScannedBss, [u8; 16]) {
+        let mut bus = scan_with_ht(true, ht);
         let mut event = [0; 16];
         // The echoed status is only diagnostic. A successful START
         // in this same page must be retained until its UID is known.
@@ -1079,6 +1105,9 @@ mod station {
         let mut assoc = from_ap(0x10, 0);
         assoc.extend([0x11, 0, 0, 0, 1, 0xc0]);
         assoc.extend([1, 2, 0x8c, 0x98]);
+        if ht {
+            append_ht(&mut assoc);
+        }
         let (first, third, tk) = key_packets();
         bus.replies.extend([
             packet(8, 8, &[]),
@@ -1099,13 +1128,20 @@ mod station {
             [completion(4, 1), third].concat(),
         ]);
         let mut session = Session::default();
-        let radio = calibrated_radio();
+        let mut radio = calibrated_radio();
+        radio.ht = ht;
         session.start_live(&bus, "fixture", &radio).unwrap();
         assert_eq!(session.listen(&bus, &radio), Ok(Some((1, 3))));
         let peer = session.configure(&bus, &radio).unwrap();
         assert!(session.active().unwrap().matched_ssid);
         assert_eq!(peer.channel, 153);
-        let mut station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
+        let station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
+        (bus, session, station, peer, tk)
+    }
+
+    #[test]
+    fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
+        let (mut bus, mut session, mut station, peer, tk) = exchange(false);
         let mut eth = vec![0xff; 6];
         eth.extend(LOCAL);
         eth.extend([8, 6, 1, 2, 3, 4]);
@@ -1123,21 +1159,32 @@ mod station {
         assert_eq!(sent[1], 0x41);
         let (llc, pn) = crypto::ccmp_decrypt(&tk, &sent[..24], &sent[24..]).unwrap();
         assert_eq!((pn, &llc[6..]), (1, &eth[12..]));
-        let mut dst = [0; 2048];
+        let mut receive = |frame: &[u8]| {
+            session.active().unwrap().incoming.push_back(frame.to_vec());
+            let mut dst = None;
+            let pushed = station
+                .drain_rx(&bus, &mut session, |packet| {
+                    dst = Some(packet.to_vec());
+                    true
+                })
+                .unwrap();
+            assert_eq!(pushed, dst.is_some());
+            dst
+        };
         let mut frame = from_ap(8, 0x42);
         let body = crypto::ccmp_encrypt(&tk, &frame, 0, 2, &llc).unwrap();
         frame.extend(body);
-        assert_eq!(station.receive(&frame, &mut dst), Some(eth.len()));
-        assert_eq!(&dst[12..eth.len()], &eth[12..]);
-        assert_eq!(station.receive(&frame, &mut dst), None);
+        let dst = receive(&frame).unwrap();
+        assert_eq!(&dst[12..], &eth[12..]);
+        assert_eq!(receive(&frame), None);
         frame[1] = 2;
-        assert_eq!(station.receive(&frame, &mut dst), None);
+        assert_eq!(receive(&frame), None);
         let mut group = from_ap(8, 0x42);
         group[4..10].fill(255);
         let body = crypto::ccmp_encrypt(&[7; 16], &group, 1, 1, &llc).unwrap();
         group.extend(body);
-        assert_eq!(station.receive(&group, &mut dst), Some(eth.len()));
-        assert_eq!(station.receive(&group, &mut dst), None);
+        assert_eq!(receive(&group).unwrap().len(), eth.len());
+        assert_eq!(receive(&group), None);
         drop(tx);
         // Management, EAPOL and encrypted broadcast stayed at the
         // baseline. The AP confirmed only 6 and 12 Mbps at association.

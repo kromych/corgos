@@ -149,6 +149,7 @@ impl Network {
         ];
         let mut eth = [0; NIC_SLOT_STRIDE];
         let mut last_tx = 0;
+        let mut last_ba = (0, 0);
         let mut next_report = dev.now().saturating_add(2_000 * MS);
         loop {
             // Acknowledge old causes before consuming the producer index.
@@ -171,31 +172,28 @@ impl Network {
             }
             if now >= next_report {
                 let data = active.queue(live::DATA)?;
-                if data.acked.saturating_sub(last_tx) >= 256 {
+                let ba = (station.ba.started, station.ba.refused);
+                if data.acked.saturating_sub(last_tx) >= 256 || ba != last_ba {
                     last_tx = data.acked;
+                    last_ba = ba;
                     uprintln!(
-                        "[iwlwifid] 8265 TX={} Mbps acked={} failed={} fallbacks={} rx_drops={}",
+                        "[iwlwifid] 8265 TX={} Mbps acked={} failed={} fallbacks={} rx_drops={} rx_ba={} ba_refused={} ba_frames={} ba_timeouts={}",
                         active.rate.current(),
                         data.acked,
                         data.failed,
                         active.rate.fallbacks,
-                        active.dropped
+                        active.dropped,
+                        station.ba.started,
+                        station.ba.refused,
+                        station.ba.frames,
+                        station.ba.timeouts
                     );
                 }
                 next_report = now.saturating_add(10_000 * MS);
             }
             let mut badge = 0;
-            for _ in 0..live::SLOTS {
-                let Some(frame) = active.incoming.pop_front() else {
-                    break;
-                };
-                if let Some(len) = station.receive(&frame, &mut eth) {
-                    if self.ring.push_rx(&eth[..len]) {
-                        badge |= 1;
-                    } else {
-                        active.dropped += 1;
-                    }
-                }
+            if station.drain_rx(dev, session, |packet| self.ring.push_rx(packet))? {
+                badge |= 1;
             }
             let had_backlog = self.ring.tx_used() >= 192;
             for _ in 0..live::SLOTS {
@@ -220,7 +218,11 @@ impl Network {
             {
                 continue;
             }
-            match sys::event_wait(&mut items, 50 * MS) {
+            let wait = station.ba.wait_ns(dev.now());
+            if wait == 0 {
+                continue;
+            }
+            match sys::event_wait(&mut items, wait) {
                 Ok(_) | Err(SysError::TimedOut) => {}
                 Err(_) => return Err("station event wait failed"),
             }

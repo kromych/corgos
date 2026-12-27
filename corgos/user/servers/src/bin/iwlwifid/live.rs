@@ -1,5 +1,5 @@
 //! 8265 gen1 station rings. See Intel iwlwifi v6.12 pcie/tx.c,
-//! mvm/tx.c, fw/api/{tx,txq}.h. No aggregation or hardware key slots.
+//! mvm/tx.c, fw/api/{tx,txq}.h. No TX aggregation or hardware key slots.
 //! The short-lived diagnostic probe never enables this path.
 
 use super::{fw, Result8265, Ring, Session, MS, RX_PUBLISHED, TFD_BYTES};
@@ -57,7 +57,8 @@ fn packet<'a>(
     let management = queue == MGMT;
     if frame[4] & 1 != 0
         || if management {
-            !matches!(frame[0], 0xb0 | 0x00) || frame[1] != 0
+            let addba = frame[0] == 0xd0 && frame.len() == 33 && frame[24..26] == [3, 1];
+            frame[1] != 0 || !(matches!(frame[0], 0xb0 | 0x00) || addba)
         } else {
             frame[0] != 8 || !matches!(frame[1], 1 | 0x41)
         }
@@ -315,7 +316,10 @@ impl Live {
                         if matches!(frame[0], 0xc0 | 0xa0) {
                             return Err("station disconnected");
                         }
-                        if matches!(frame[0], 0x10 | 0xb0 | 0x08 | 0x88)
+                        // Only retain addressed Block Ack control traffic.
+                        let ba = frame[4..10] == self.local
+                            && (frame[0] == 0x84 || frame[0] == 0xd0 && frame.get(24) == Some(&3));
+                        if (ba || matches!(frame[0], 0x10 | 0xb0 | 0x08 | 0x88))
                             && frame.len() <= FRAME_BYTES
                         {
                             if self.incoming.len() < 64 {
@@ -336,7 +340,13 @@ impl Live {
 pub(super) fn mpdu(data: &[u8]) -> Option<&[u8]> {
     let len = usize::from(u16::from_le_bytes(*data.first_chunk()?));
     let status = data.get(4 + len..8 + len)?;
-    (len >= 24 && status[0] & 3 == 3).then(|| &data[4..4 + len])
+    let frame = &data[4..4 + len];
+    let valid_len = if frame.first() == Some(&0x84) {
+        len == 20
+    } else {
+        len >= 24
+    };
+    (valid_len && status[0] & 3 == 3).then_some(frame)
 }
 
 // WPA2 PSK, CCMP group and pairwise ciphers, no mandatory PMF.

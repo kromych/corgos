@@ -143,6 +143,10 @@ impl Control {
         self.restart(0, CLEAN);
     }
 
+    pub(crate) fn ht_enabled(&self) -> bool {
+        self.common >> LEGACY.len() != 0
+    }
+
     pub(crate) fn maximum(&self) -> u8 {
         MBPS[15 - (self.common | 1).leading_zeros() as usize]
     }
