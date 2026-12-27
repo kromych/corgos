@@ -6,6 +6,8 @@ extern crate alloc;
 
 #[path = "corgit/remote.rs"]
 mod remote;
+#[path = "corgit/ssh.rs"]
+mod ssh;
 
 use alloc::{string::String, vec, vec::Vec};
 use corgos_abi::posix::{
@@ -196,12 +198,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let fs = Local {
         cwd_len: posix::getcwd().len(),
     };
-    let result = match argv.as_slice() {
-        ["ls-remote", url] => remote::list(url),
-        ["-h" | "--help"] => write(1, corgos_git::USAGE.as_bytes())
-            .and_then(|_| write(1, b"       corgit ls-remote https://HOST/REPO.git\n")),
-        _ => corgos_git::run(&fs, &argv, &mut |data| write(1, data)),
+    let (auth, args) = match argv.as_slice() {
+        ["--auth-file", path, rest @ ..] => (Some(*path), rest),
+        args => (None, args),
     };
+    let mut peer = remote::Peer::new(auth);
+    let result = corgos_git::network::run(&fs, args, &mut peer, &mut |data| write(1, data))
+        .unwrap_or_else(|| {
+            if auth.is_some() {
+                return Err(Error::Invalid("--auth-file requires an HTTPS remote"));
+            }
+            corgos_git::run(&fs, args, &mut |data| write(1, data))
+        });
     if let Err(e) = result {
         pprintln!("corgit: {e}");
         posix::exit(1);

@@ -1,5 +1,5 @@
 //! Git SHA-1 repositories for CorgOS and the host command-line client.
-//! All filesystem access goes through [`Fs`]. No command invokes another program.
+//! All filesystem access goes through [`Fs`]. Transport I/O belongs to the caller.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,6 +13,7 @@ mod history;
 mod index;
 mod management;
 mod merge_lines;
+pub mod network;
 mod object;
 mod pack;
 mod push;

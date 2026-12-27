@@ -47,4 +47,4 @@ This gives atomic visibility for one file. It does not promise durability across
 - Up to 1,024 selected files and 128 MiB per commit, 16 MiB of index data, 512 bytes of identity and 64 KiB of message text.
 - Up to 64 deltas per chain, 100,000 unique objects and 512 MiB of object contents per transfer. Checkout has its own 512 MiB limit, 100,000 entries, 8 MiB of names and a 2,048-byte path limit.
 - UTF-8 paths and refs. Tree names containing control characters or backslashes are unsupported. Ref names are limited to 1,024 bytes. The packed refs file is limited to 2 MiB. The host adapter reads at most 16,384 names per directory.
-- No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations, revision expressions or network transport.
+- No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations or revision expressions. See [network transports](../../docs/corgit.md#https-and-ssh-remotes) for wire protocol and transfer limits.

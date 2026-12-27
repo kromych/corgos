@@ -7,7 +7,9 @@ use super::{
 use alloc::{collections::BTreeMap, format, vec::Vec};
 use corgos_sha1::sha1;
 
-const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) mod wire;
+
+pub(crate) const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 100_000;
 const MAX_DELTAS: usize = 64;
 const PACK: Error = Error::Invalid("pack");

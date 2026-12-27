@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Check the host curl adapter against a disposable local smart HTTPS server."""
+import argparse
+import http.server
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+from test_corgit import Handler
+from test_https8 import ROOT, certificates
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # The first call intentionally uses the system trust store.
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, ssl.SSLError) or exc.reason != "TLSV1_ALERT_UNKNOWN_CA":
+            super().handle_error(request, client_address)
+
+
+def exercise(work, env, port):
+    corgit = ROOT / "target/release/corgit"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=work, env=env).strip()
+
+    def client(*args, refuse=False):
+        result = subprocess.run([corgit, *args], cwd=work, env=env, capture_output=True, timeout=30)
+        assert result.returncode == int(refuse), (args, result)
+        assert b"Bearer fixture" not in result.stdout + result.stderr
+        return result.stdout
+
+    git("init", "-qb", "main", "fixture")
+    git("init", "--bare", "-qb", "main", "sink")
+    # Span many HTTPS chunks without a large fixture.
+    content = os.urandom(128 * 1024)
+    (work / "fixture/file").write_bytes(content)
+    git("-C", "fixture", "add", "file")
+    git("-C", "fixture", "commit", "-qm", "first")
+    git("-C", "fixture", "tag", "-a", "sample", "-m", "tag")
+    head = git("-C", "fixture", "rev-parse", "HEAD")
+    base = f"https://127.0.0.1:{port}"
+    source = base + "/src.git"
+    dest = base + "/sink.git"
+    client("ls-remote", source, refuse=True)
+    env["CURL_CA_BUNDLE"] = str(work / "ca.pem")
+    assert client("ls-remote", source).strip() == git("ls-remote", "fixture")
+    client("clone", source, "copy")
+    assert (work / "copy/file").read_bytes() == content
+    git("-C", "copy", "fsck", "--strict")
+    client("-C", "copy", "push", dest, "main", refuse=True)
+    secret = work / "token"
+    secret.write_text("Authorization: Bearer fixture\n")
+    secret.chmod(0o644)
+    prefix = ["--auth-file", str(secret), "-C", "copy"]
+    client(*prefix, "push", dest, "main", refuse=True)
+    secret.chmod(0o600)
+    client(*prefix, "push", dest, "main")
+    client(*prefix, "push", dest, "sample")
+    assert git("-C", "sink", "rev-parse", "HEAD") == head
+    assert git("-C", "sink", "rev-parse", "sample^{}") == head
+    client(*prefix, "fetch", dest, "main")
+    assert git("-C", "copy", "rev-parse", "FETCH_HEAD") == head
+    (work / "fixture/file").write_bytes(content + b"changed")
+    git("-C", "fixture", "commit", "-qam", "next")
+    client("-C", "copy", "pull", source, "main")
+    assert (work / "copy/file").read_bytes() == content + b"changed"
+    git("-C", "sink", "fsck", "--strict")
+    print("Host HTTPS trust, authorization, discovery, clone, branch and tag push and fetch passed")
+
+
+def exercise_ssh(work):
+    from test_corgit_ssh import peer
+
+    corgit = ROOT / "target/release/corgit"
+    with peer(work) as (url, expected, env):
+        env["CORGIT_SSH_CONFIG"] = str(work / "client.conf")
+
+        def run(*args):
+            return subprocess.check_output(args, cwd=work, env=env, timeout=30)
+
+        assert run(corgit, "ls-remote", url) == expected
+        run(corgit, "clone", url, "copy")
+        assert (work / "copy/large").read_bytes() == (work / "src/large").read_bytes()
+        (work / "copy/file").write_text("hello CorgOS\\n")
+        new = run(corgit, "-C", "copy", "commit", "--author", "Test <test@example.invalid>",
+                  "-m", "second", "file").strip()
+        assert new in run(corgit, "-C", "copy", "push", url, "main")
+        run(corgit, "-C", "copy", "tag", "tested")
+        assert new in run(corgit, "-C", "copy", "push", url, "tested")
+        assert new in run(corgit, "-C", "src", "fetch", url, "main")
+        assert run("git", "-C", "src", "rev-parse", "FETCH_HEAD").strip() == new
+        run(corgit, "-C", "src", "pull", url, "main")
+        assert run("git", "-C", "src", "rev-parse", "HEAD").strip() == new
+        for name in ("fixture.git", "copy", "src"):
+            run("git", "-C", name, "fsck", "--strict")
+        (work / "pins").write_text("")
+        refusal = subprocess.run([corgit, "ls-remote", url], env=env, cwd=work,
+                                 timeout=30, capture_output=True)
+        assert refusal.returncode == 1 and not refusal.stdout
+        print("Host SSH clone, commit, branch and tag push, fetch, pull and unknown host rejection passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ssh", action="store_true", help="Also run the loopback OpenSSH fixture")
+    if parser.parse_args().ssh:
+        with tempfile.TemporaryDirectory(prefix="corgit-host-ssh-") as temp:
+            exercise_ssh(Path(temp))
+    with tempfile.TemporaryDirectory(prefix="corgit-host-") as temp, \
+            Server(("127.0.0.1", 0), Handler) as server:
+        work = Path(temp)
+        server.work = work
+        server.env = dict(PATH=os.environ["PATH"], HOME=temp, GIT_CONFIG_NOSYSTEM="1",
+                          GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                          GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        context = certificates(work, loopback=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            exercise(work, server.env, server.server_port)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()
