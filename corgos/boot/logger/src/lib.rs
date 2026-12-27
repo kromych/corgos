@@ -67,8 +67,8 @@ pub struct BootLoaderConfig {
     /// Optional cap on usable physical RAM handed to the kernel in MiB (`None` = unlimited).
     pub max_mem_mib: Option<usize>,
     pub root_part_guid: [u8; 16],
-    /// Mirror kernel and daemon logs to hardware serial/framebuffer in addition to the in-memory ring.
-    pub console_log: bool,
+    /// None shows public boot milestones. True mirrors diagnostics, false keeps the console quiet.
+    pub console_log: Option<bool>,
     /// Display rotation (`FB_ROTATE_AUTO`, `0`, `90`, `180`, `270`).
     pub display_rotate: u32,
 }
@@ -94,7 +94,7 @@ impl Default for BootLoaderConfig {
             max_cpus: None,
             max_mem_mib: None,
             root_part_guid: [0; 16],
-            console_log: false,
+            console_log: None,
             display_rotate: corgos_abi::boot::FB_ROTATE_AUTO,
         }
     }

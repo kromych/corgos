@@ -1346,6 +1346,15 @@ pub fn aspace_set_jail(
 }
 
 pub fn debug_write(s: &[u8]) {
+    write_log(0, s);
+}
+
+/// Root supervisor boot milestones also go to the physical console by default.
+pub fn boot_status(ctrl: CapId, message: &str) {
+    write_log(ctrl, message.as_bytes());
+}
+
+fn write_log(ctrl: CapId, s: &[u8]) {
     let mut off = 0;
     while off < s.len() {
         let chunk = (s.len() - off).min(512);
@@ -1353,7 +1362,7 @@ pub fn debug_write(s: &[u8]) {
             SYS_DEBUG_WRITE,
             s[off..].as_ptr() as u64,
             chunk as u64,
-            0,
+            ctrl as u64,
             0,
             0,
         );

@@ -13,6 +13,7 @@
 mod cpu_check;
 mod loader;
 mod paging;
+mod smbios;
 
 use boot_logger::{BootLoaderConfig, LogDevice};
 use core::arch::asm;
@@ -21,7 +22,7 @@ use corgos_abi::acpi;
 use corgos_abi::boot::{
     parse_ipv4_port, resolve_fb_rotation, BootInfo, MemRegion, MemRegionKind, ARCH_AARCH64_V8_4,
     ARCH_X86_64_V2, ARCH_X86_64_V3, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT,
-    BOOT_FLAG_PANIC_REBOOT, BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE,
+    BOOT_FLAG_PANIC_REBOOT, BOOT_FLAG_QUIET, BOOT_FLAG_TEST_HANG, BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE,
     BOOT_INFO_MAGIC, BOOT_INFO_VERSION, FB_FMT_BGRX, FB_FMT_NONE, FB_FMT_RGBX, FB_ROTATE_0,
     FB_ROTATE_180, FB_ROTATE_AUTO, FB_ROTATE_CW270, FB_ROTATE_CW90, MAX_BOOT_MEM_REGIONS,
     SERIAL_GOP_FB, SERIAL_NONE, SERIAL_PL011_MMIO, SERIAL_UART16550_IO, SERIAL_XHCI_DBC,
@@ -153,7 +154,11 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
                 config.test_resilience = matches!(value, b"yes" | b"on" | b"1" | b"true");
             }
             b"console_log" => {
-                config.console_log = matches!(value, b"yes" | b"on" | b"1" | b"true");
+                config.console_log = match value {
+                    b"yes" | b"on" | b"1" | b"true" => Some(true),
+                    b"no" | b"off" | b"0" | b"false" => Some(false),
+                    _ => None,
+                };
             }
             b"collect_boot_log" => {
                 config.collect_boot_log = matches!(value, b"yes" | b"on" | b"1" | b"true");
@@ -1022,6 +1027,7 @@ fn main() -> Status {
     );
 
     let cpu_features = cpu_check::verify_boot_cpu();
+    let system_name = smbios::system_name();
     let (crash_store_phys, prev_crash_phys, boot_generation) = recover_and_alloc_crash_store();
     let (fb_phys, fb_width, fb_height, fb_stride, fb_pixel_format) = capture_gop_framebuffer();
     let (rsdp_phys, dtb_phys) = find_acpi_and_dtb();
@@ -1346,14 +1352,17 @@ fn main() -> Status {
     if config.test_resilience {
         boot_flags |= BOOT_FLAG_TEST_RESILIENCE;
     }
-    if config.console_log {
-        boot_flags |= BOOT_FLAG_CONSOLE_LOG;
+    match config.console_log {
+        Some(true) => boot_flags |= BOOT_FLAG_CONSOLE_LOG,
+        Some(false) => boot_flags |= BOOT_FLAG_QUIET,
+        None => {}
     }
 
     let boot_info = BootInfo {
         magic: BOOT_INFO_MAGIC,
         version: BOOT_INFO_VERSION,
         boot_seed,
+        system_name,
         arch: arch_id,
         layout,
         rsdp_phys,

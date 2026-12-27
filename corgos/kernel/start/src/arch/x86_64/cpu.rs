@@ -4,6 +4,49 @@ use crate::percpu::{CpuLocal, MAX_CPUS};
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
+/// Identify the BSP once, before any per-CPU log traffic. A hypervisor may
+/// advertise a physical vendor while trapping the corresponding MSRs.
+pub fn print_cpu_identity() {
+    let id = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    for (chunk, word) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([id.ebx, id.edx, id.ecx]) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let mut brand = [0u8; 48];
+    if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+        for (i, dst) in brand.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let leaf = __cpuid(0x8000_0002 + i as u32);
+            for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip([leaf.eax, leaf.ebx, leaf.ecx, leaf.edx]) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    let info = __cpuid(1);
+    let signature = info.eax;
+    let family = (signature >> 8) & 0xf;
+    let revision = if info.ecx & (1 << 31) != 0 || info.edx & (1 << 5) == 0 {
+        None
+    } else {
+        match &vendor {
+            // IA32_BIOS_SIGN_ID is latched by CPUID.01H after clearing the MSR.
+            b"GenuineIntel" if family == 6 || family == 15 => {
+                wrmsr(0x8b, 0);
+                let _ = __cpuid(1);
+                Some((rdmsr(0x8b) >> 32) as u32)
+            }
+            // AMD exposes a read-only patch level in the low half instead.
+            b"AuthenticAMD" if family == 15 => Some(rdmsr(0x8b) as u32),
+            _ => None,
+        }
+    };
+    let name = corgos_abi::boot::display_label(&brand);
+    let name = if name.is_empty() { corgos_abi::boot::display_label(&vendor) } else { name };
+    match revision {
+        Some(rev) => crate::bootln!("[cpu] {name} CPUID={signature:#010x} microcode={rev:#010x}"),
+        None => crate::bootln!("[cpu] {name} CPUID={signature:#010x} microcode=unavailable"),
+    }
+}
+
 pub const MSR_EFER: u32 = 0xC000_0080;
 pub const MSR_STAR: u32 = 0xC000_0081;
 pub const MSR_LSTAR: u32 = 0xC000_0082;

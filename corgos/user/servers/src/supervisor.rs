@@ -416,7 +416,11 @@ impl<'a> SupervisorRuntime<'a> {
             }
             self.sup.mark_ready(id);
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
-            uprintln!("[init] Daemon {name} signaled ready");
+            if self.pending_launches[0] {
+                sys::boot_status(self.ctrl_cap, &format!("[init] Daemon {name} signaled ready\n"));
+            } else {
+                uprintln!("[init] Daemon {name} signaled ready");
+            }
             self.vfs_setup_pending |= id == DaemonId::Vfs;
         }
     }
@@ -578,8 +582,28 @@ impl<'a> SupervisorRuntime<'a> {
         backlog
     }
 
+    fn report_boot_delay(&self) {
+        if self.sup.all_ready() {
+            sys::boot_status(self.ctrl_cap, "[boot] Cannot start /bin/sh. Check the root filesystem. Retrying.\n");
+            return;
+        }
+        let mut waiting = String::from("[boot] Waiting for");
+        for id in DaemonId::ALL {
+            // Report the providers currently starting, not the entire chain of
+            // consumers waiting for them (e.g. vfsd and posixd behind xhcid).
+            if self.sup.state(id) == DaemonState::Starting {
+                waiting.push(' ');
+                waiting.push_str(self.sup.spec(id).map_or(id.default_name(), |s| s.name));
+            }
+        }
+        waiting.push('\n');
+        sys::boot_status(self.ctrl_cap, &waiting);
+    }
+
     pub fn run_forever(&mut self) -> ! {
         let mut retry_ns = 5_000_000_000;
+        let mut previous = None;
+        let mut report_at = None;
         loop {
             // Keep processing exit and ready events between retries. Allocation
             // failures may have no corresponding event, so also arm a retry.
@@ -594,6 +618,24 @@ impl<'a> SupervisorRuntime<'a> {
             // another daemon-ready event. Sleep between attempts.
             if timeout_ns == 0 && self.vfs_work_pending() && self.sup.all_ready() {
                 timeout_ns = retry_ns;
+            }
+            // A machine with a stuck driver may never send another ready event.
+            // Arm one wakeup per change in readiness, only until the first login.
+            if self.pending_launches[0] {
+                let now = sys::clock_ns();
+                let ready = self.sup.ready_mask();
+                if previous != Some(ready) {
+                    previous = Some(ready);
+                    report_at = Some(now.saturating_add(3_000_000_000));
+                }
+                if let Some(deadline) = report_at {
+                    if now >= deadline {
+                        self.report_boot_delay();
+                        report_at = None;
+                    } else if timeout_ns == 0 || deadline - now < timeout_ns {
+                        timeout_ns = deadline - now;
+                    }
+                }
             }
             retry_ns = if self.step_once(timeout_ns) { 10_000_000 } else { 5_000_000_000 };
         }

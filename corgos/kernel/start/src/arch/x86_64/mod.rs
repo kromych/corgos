@@ -7,6 +7,8 @@ pub mod pmu;
 pub mod smp;
 pub mod xhci_dbc;
 
+pub use cpu::print_cpu_identity;
+
 use crate::perf::HwPmuCounters;
 use crate::percpu::{cpu_by_id, current_cpu, init_cpu_slot};
 use core::arch::asm;

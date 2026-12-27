@@ -254,6 +254,7 @@ def run_qemu_uefi(
     timeout_sec: int = 120,
     use_kvm: bool = False,
     usb_boot: Path | None = None,
+    test_identity: bool = False,
 ) -> str:
     vars_copy = work_dir / "ovmf_vars.fd"
     shutil.copy2(ovmf_vars_src, vars_copy)
@@ -288,6 +289,15 @@ def run_qemu_uefi(
         "-device",
         "isa-debug-exit",
     ]
+    if test_identity:
+        nvme = work_dir / "identity.img"
+        with nvme.open("wb") as volume:
+            volume.truncate(512 * 1024 * 1024)
+        cmd.extend([
+            "-smbios", "type=1,manufacturer=LENOVO,product=20KHCTO1WW,version=ThinkPad X1 Carbon 6th,serial=PRIVATE-DMI",
+            "-drive", f"if=none,id=identity,format=raw,file={nvme}",
+            "-device", "nvme,drive=identity,serial=PRIVATE-SSD",
+        ])
     if iso_path is not None:
         cmd.extend([
             "-drive",
@@ -602,7 +612,17 @@ def main() -> int:
 
         primary = tmp / "decoy.img"
         primary.write_bytes(decoy)
-        usb_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash)
+        usb_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, None, primary, use_kvm=args.kvm, usb_boot=flash, test_identity=True,
+        )
+        for marker in (
+            "[system] LENOVO 20KHCTO1WW ThinkPad X1 Carbon 6th", "[cpu] ", "CPUID=", "microcode=",
+            "[init] Daemon nvmed signaled ready", "[init] Daemon xhcid signaled ready",
+        ):
+            if marker not in usb_log:
+                raise SystemExit(f"[e2e-install] FAIL: missing boot milestone {marker!r}")
+        if any(secret in usb_log for secret in ("PRIVATE-DMI", "PRIVATE-SSD", "[nvmed] Online")):
+            raise SystemExit("[e2e-install] FAIL: private device diagnostics on default console")
         if "/dev/usb0 / ext2" not in usb_log or "NEG_DONE" not in usb_log or primary.read_bytes() != decoy:
             sys.stderr.write(usb_log)
             raise SystemExit("[e2e-install] FAIL: USB boot selected or modified the wrong disk")

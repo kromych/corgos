@@ -293,7 +293,7 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     .expect("Failed to spawn /init thread");
     sched::dec_aspace_external_ref(aspace_id);
 
-    kprintln!(
+    crate::bootln!(
         "[kernel] Spawned root userspace /init (tid={tid}, initrd={} KiB, source={initrd_src})",
         initrd_size / 1024
     );

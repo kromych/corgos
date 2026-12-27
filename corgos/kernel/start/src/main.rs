@@ -31,8 +31,7 @@ mod wdat;
 use core::sync::atomic::{AtomicBool, Ordering};
 use corgos_abi::acpi::{self, AcpiPlatformInfo};
 use corgos_abi::boot::{
-    BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_CONSOLE_LOG, BOOT_FLAG_GDB_WAIT,
-    BOOT_FLAG_TEST_PANIC, BOOT_FLAG_TEST_RESILIENCE, MAX_BOOT_MEM_REGIONS,
+    BootInfo, MemRegion, ARCH_X86_64_V2, BOOT_FLAG_TEST_PANIC, MAX_BOOT_MEM_REGIONS,
 };
 use crate::layout::phys_to_hhdm;
 use spin::Mutex;
@@ -125,12 +124,9 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         core::ptr::addr_of_mut!((*boot_info_ptr.cast_mut()).boot_seed).write_volatile([0; 32]);
     }
     arch::init_bsp_early();
-    let console_echo = (boot_info.boot_flags
-        & (BOOT_FLAG_CONSOLE_LOG | BOOT_FLAG_GDB_WAIT | BOOT_FLAG_TEST_RESILIENCE))
-        != 0;
-    console::init(boot_info.serial_kind, boot_info.serial_base, console_echo);
+    console::init(boot_info.serial_kind, boot_info.serial_base, boot_info.boot_flags);
     fbcon::init(&boot_info);
-    kprintln!(
+    bootln!(
         "\nCorgOS ({}) v{}, git {}",
         if cfg!(target_arch = "x86_64") {
             if boot_info.arch == ARCH_X86_64_V2 {
@@ -144,7 +140,11 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         corgos_abi::build_info::VERSION,
         corgos_abi::build_info::GIT_REV,
     );
-    kprintln!(
+    let name = corgos_abi::boot::display_label(&boot_info.system_name);
+    if !name.is_empty() {
+        bootln!("[system] {name}");
+    }
+    bootln!(
         "[boot] Randomized kernel image ({} KiB), boot ABI v{}",
         boot_info.kernel_size / 1024,
         boot_info.version
@@ -200,6 +200,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
     percpu::init_windows(cpu_total);
     percpu::set_total_cpus(cpu_total);
     arch::init_bsp(&boot_info, &platform);
+    arch::print_cpu_identity();
     time::init(&boot_info);
     mm::pt_protect::init_recursive_roots(boot_info.root_pt_phys);
     fbcon::remap_wc();
@@ -215,7 +216,7 @@ pub unsafe extern "C" fn kernel_start(boot_info_ptr: *const BootInfo) -> ! {
         arch::start_secondary_cpus(&platform);
     }
 
-    kprintln!(
+    bootln!(
         "[smp] Online CPUs: {}/{} (usable RAM: {} MiB, free: {} MiB)",
         percpu::online_cpus(),
         percpu::total_cpus(),

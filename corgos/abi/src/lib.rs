@@ -24,6 +24,7 @@ pub mod perf;
 pub mod perm;
 pub mod posix;
 pub mod previous;
+pub mod smbios;
 pub mod syscall;
 pub mod sysctl;
 pub mod tar;

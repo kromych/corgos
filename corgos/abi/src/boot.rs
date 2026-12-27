@@ -3,7 +3,7 @@
 //! Memory maps are bounded to `MAX_BOOT_MEM_REGIONS` entries.
 
 pub const BOOT_INFO_MAGIC: u64 = 0x434F_5247_424F_4F54; // ASCII `"CORGBOOT"`
-pub const BOOT_INFO_VERSION: u32 = 4;
+pub const BOOT_INFO_VERSION: u32 = 5;
 
 pub const ARCH_X86_64_V3: u32 = 1;
 pub const ARCH_AARCH64_V8_4: u32 = 2;
@@ -55,6 +55,24 @@ pub const BOOT_FLAG_TEST_PANIC: u32 = 1 << 2;
 pub const BOOT_FLAG_PANIC_REBOOT: u32 = 1 << 3;
 pub const BOOT_FLAG_TEST_RESILIENCE: u32 = 1 << 4;
 pub const BOOT_FLAG_CONSOLE_LOG: u32 = 1 << 5;
+/// Suppress even the public boot milestones. The in-memory log remains available.
+pub const BOOT_FLAG_QUIET: u32 = 1 << 6;
+
+/// Ordinary diagnostic messages remain private unless explicitly mirrored.
+pub const fn echo_log(flags: u32, milestone: bool) -> bool {
+    flags & (BOOT_FLAG_CONSOLE_LOG | BOOT_FLAG_GDB_WAIT | BOOT_FLAG_TEST_RESILIENCE) != 0
+        || (milestone && flags & BOOT_FLAG_QUIET == 0)
+}
+
+/// Treat firmware and CPUID labels as data, never as console control sequences.
+pub fn display_label(bytes: &[u8]) -> &str {
+    let name = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    if name.iter().all(|&c| c == b' ' || c.is_ascii_graphic()) {
+        core::str::from_utf8(name).unwrap_or_default().trim()
+    } else {
+        ""
+    }
+}
 
 pub const MAX_BOOT_MEM_REGIONS: usize = 256;
 
@@ -167,6 +185,8 @@ pub struct BootInfo {
     pub root_part_guid: [u8; 16],
     /// Loader-to-kernel only. Scrubbed before any boot info is published.
     pub boot_seed: [u8; 32],
+    /// Bounded, printable SMBIOS Type 1 display name. No serial or UUID.
+    pub system_name: [u8; 96],
     pub mem_regions: [MemRegion; MAX_BOOT_MEM_REGIONS],
 }
 
@@ -222,6 +242,26 @@ pub fn parse_ipv4_port(spec: &str, default_port: u16) -> Option<(u32, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_safe_labels() {
+        assert_eq!(display_label(b"   Core i7   \0private"), "Core i7");
+        for unsafe_text in [&b"name\nextra"[..], b"\x1b[2J", b"\xff", b"\x7f", b""] {
+            assert_eq!(display_label(unsafe_text), "");
+        }
+    }
+
+    #[test]
+    fn boot_milestones_are_distinct_from_diagnostics() {
+        assert!(echo_log(0, true));
+        assert!(!echo_log(0, false));
+        for milestone in [true, false] {
+            assert!(!echo_log(BOOT_FLAG_QUIET, milestone));
+            assert!(echo_log(BOOT_FLAG_CONSOLE_LOG, milestone));
+            assert!(echo_log(BOOT_FLAG_TEST_RESILIENCE, milestone));
+            assert!(echo_log(BOOT_FLAG_GDB_WAIT, milestone));
+        }
+    }
 
     #[test]
     fn test_parse_ipv4_port() {

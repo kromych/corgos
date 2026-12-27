@@ -1804,6 +1804,11 @@ pub fn dispatch(
         SYS_ACPI_TABLE => sys_acpi_table(aspace_id, a0 as CapId, a1, a2, a3, a4, a5),
         SYS_EFI_VAR => sys_efi_var(aspace_id, a0 as CapId, a1, a2),
         SYS_DEBUG_WRITE => {
+            // Only the boot supervisor may mark sanitized startup milestones for
+            // public display. Apply the normal log quota and redaction either way.
+            let milestone = a2 != 0
+                && sched::get_current_cap(a2 as CapId, CapKind::CpuControl, CapRights::CONTROL)
+                    .is_ok();
             let len = (a1 as usize).min(512);
             let mut buf = [0u8; 512];
             sched::with_aspace(aspace_id, |pa| {
@@ -1821,7 +1826,7 @@ pub fn dispatch(
                         );
                     }
                     corgos_abi::crash::redact_kernel_addresses(&mut buf[..len]);
-                    console::write_bytes(&buf[..len]);
+                    console::write_bytes(&buf[..len], milestone);
                 }
                 // Debug output is best effort. Never make a caller retry a dropped write.
                 len as u64
