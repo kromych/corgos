@@ -21,6 +21,8 @@ The ID above is Git's blob ID for `hello` followed by a newline. An unannotated 
 
 ```sh
 corgit clone /home/corgi/source.git checkout
+echo hello > checkout/note
+corgit -C checkout commit --author 'Dev <dev@example.org>' -m 'Add note' note
 corgit -C checkout branch review main
 corgit init --bare sink.git
 corgit -C checkout push ../sink.git review
@@ -28,6 +30,8 @@ corgit -C sink.git show-ref
 ```
 
 Use an existing repository with a `main` branch for the source. Clone reads loose objects and indexed packs, copies local branches and tags, checks out the current commit and creates a Git index. Use `clone --bare` to skip checkout. Push accepts an explicit bare repository and updates the same branch name only if it can fast-forward. See the [storage limits](../corgos/git/Readme.md) for pack, delta and checkout bounds.
+
+Pass each file to commit explicitly, relative to the repository root. Use your own name and email. Corgit uses the system clock in UTC and checks the current branch and index while holding locks. It accepts new or changed regular files. Removing files, merging and staging a separate set of changes are outside this command. If the branch advances but publishing the index fails, keep the reported commit ID and inspect `.git/index.lock` before continuing.
 
 ## Read public refs over HTTPS
 

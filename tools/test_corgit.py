@@ -3,6 +3,7 @@
 import argparse
 import http.server
 import os
+import re
 from pathlib import Path
 import select
 import subprocess
@@ -103,6 +104,18 @@ def exercise(proc, port, expected, head):
     assert head + b" -> refs/heads/main" in lines, lines
     assert head in command("corgit -C sink rev-parse main")
     print("Corgit packed local clone, checkout, tag and bare push passed as corgi")
+    author = "'Test User <test@example.invalid>'"
+    lines = command(f"echo third > checkout/file && corgit -C checkout commit --author {author} -m third file")
+    commits = [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)]
+    assert len(commits) == 1 and commits[0] != head, lines
+    new = commits[0]
+    assert b"parent " + head in command("corgit -C checkout cat-file -p HEAD")
+    assert new + b" -> refs/heads/main" in command("corgit -C checkout push ../sink main")
+    assert new in command("corgit -C sink rev-parse main")
+    assert b"third" in command("corgit clone sink again && cat again/file")
+    assert b"REFUSED" in command("corgit -C /usr/share/fixture.git push /home/corgi/sink main || echo REFUSED")
+    assert new in command("corgit -C sink rev-parse main")
+    print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
 
 
 def main():

@@ -8,6 +8,8 @@ extern crate alloc;
 
 pub mod advertise;
 mod cli;
+mod commit;
+mod index;
 mod object;
 mod pack;
 mod refs;
@@ -33,6 +35,7 @@ pub enum Error {
     Invalid(&'static str),
     Unsupported(&'static str),
     TooLarge,
+    IndexPending(Oid),
 }
 
 impl fmt::Display for Error {
@@ -43,6 +46,10 @@ impl fmt::Display for Error {
             Self::Io => f.write_str("I/O error"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
+            Self::IndexPending(id) => write!(
+                f,
+                "committed {id}, index unchanged. Check .git/index.lock before continuing"
+            ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
         }
     }
@@ -72,6 +79,13 @@ pub trait Fs {
     /// A copy followed by unlink would expose a partial reference.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn remove_file(&self, path: &str) -> Result<()>;
+    /// Required only for commit. Use the owner's executable bit.
+    fn executable(&self, _path: &str) -> Result<bool> {
+        Err(Error::Unsupported("file mode"))
+    }
+    fn unix_seconds(&self) -> Result<u64> {
+        Err(Error::Unsupported("wall clock"))
+    }
 }
 
 fn join(root: &str, path: &str) -> String {

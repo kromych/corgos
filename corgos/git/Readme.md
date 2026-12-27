@@ -15,6 +15,10 @@ The pack reader checks the pack and index hashes, object offsets, object sizes, 
 
 A local clone needs a new destination directory. It writes the reachable objects as loose files and preserves local heads, tags and a symbolic or detached HEAD. A working clone writes an index v2 and checks out the committed files, including executable bits. Gitlinks become empty submodule directories. A bare clone can store symlink objects. Working checkouts refuse symlinks. Hooks, the source config, remote refs, staged changes and untracked files stay in the source.
 
+A commit requires an attached branch, a working repository with a direct `core.bare = false` setting, an explicit identity and a list of regular files relative to the repository root. For example, `corgit commit --author 'Corgi User <corgi@example.invalid>' -m 'Add the build script' build.sh` assigns the same identity and UTC timestamp to author and committer. Corgit stores the selected files as raw bytes and takes their executable bits from the filesystem. Specify literal paths. It does not apply ignore rules, run filters or hooks, walk directories, infer deletions or stage other edits.
+
+The index must be a plain stage-zero v2 index whose entries produce the exact tree at HEAD. A first commit can start without an index. Corgit accepts the optional TREE cache and discards it on rewrite. It refuses other extensions, staged changes, conflicts and operations such as merges or rebases. The new tree retains all unselected entries including symlinks and Gitlinks.
+
 A push takes one branch and an explicit local bare directory with `[core]` and `bare = true`. It creates the same branch there or checks that its old tip is an ancestor of the new commit. Corgit does not run server hooks, enforce a server's branch policy, write reflogs or configure remotes. Use only repositories you control. Do not use this local transport on a managed Git service's storage.
 
 ## Filesystem contract
@@ -23,11 +27,14 @@ Choose a trusted root. Corgit rejects symlinks in repository metadata and create
 
 The `Fs` adapter must create files exclusively, flush complete writes and support atomic rename within one directory, including replacement of an existing regular file. A reference update creates `<ref>.lock`, rechecks the loose or packed old value while holding that lock, then renames the lock to the destination. On failure it removes its own lock. A filesystem that lacks atomic rename must report an error. Emulating rename with unlink and copy would expose missing or partial references.
 
-This gives atomic visibility for one file. It does not promise durability across power loss. A failed clone can leave an incomplete directory. HEAD is published last. A failed push can leave unreachable objects in the destination. Inspect an interrupted operation before removing any stale lock.
+A commit writes the proposed index to `.git/index.lock` and acquires `.git/HEAD.lock`. It rechecks the current index, HEAD and branch tip before publishing the new branch value. The final rename publishes the index. If that rename fails, `IndexPending` reports the commit ID and keeps the prepared index. Check for active writers, confirm HEAD still matches the reported ID and inspect the lock before recovery. With Git installed, `GIT_INDEX_FILE=.git/index.lock git diff --cached --exit-code HEAD` should find no differences. Only then, while the repository stays idle, replace `.git/index` with `.git/index.lock`.
+
+This gives atomic visibility for one file. It does not promise durability across power loss. A failed clone can leave an incomplete directory. HEAD is published last. A failed commit or push can leave unreachable objects. Inspect an interrupted operation before removing any stale lock.
 
 ## Bounds and exclusions
 
 - 16 MiB per decoded object, 64 MiB of compressed packs in total, 64 packs and 100,000 index entries. Packs load on the first loose-object miss. Memory for indexes, checksums and expanded data is additional.
+- Up to 1,024 selected files and 128 MiB per commit, 16 MiB of index data, 512 bytes of identity and 64 KiB of message text.
 - Up to 64 deltas per chain, 100,000 unique objects and 512 MiB of object contents per transfer. Checkout has its own 512 MiB limit, 100,000 entries, 8 MiB of names and a 2,048-byte path limit.
 - UTF-8 paths and refs. Tree names containing control characters or backslashes are unsupported. Ref names are limited to 1,024 bytes. The packed refs file is limited to 2 MiB. The host adapter reads at most 16,384 names per directory.
 - No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations, revision expressions or network transport.

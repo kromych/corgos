@@ -391,6 +391,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
      "Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. Repository updates use exclusive lock files. A stale lock is never stolen. The CorgOS directory interface limits component names to 62 bytes, including the .lock suffix.",
      [("init [--bare] [DIR]", "Create a new repository"),
       ("clone [--bare] SOURCE DEST", "Clone a local repository into a fresh directory"),
+      ("commit --author 'Name <email>' -m MESSAGE FILE ...", "Commit the named regular files at the repository root. Other paths stay unchanged"),
       ("push BARE_DIR BRANCH", "Publish a local branch to a bare directory, fast-forward only"),
       ("ls-remote https://HOST/REPO.git", "List public SHA-1 refs over HTTPS using the system trust store"),
       ("hash-object [-w] FILE", "Print the Git blob ID and optionally write the object"),

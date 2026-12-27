@@ -1,13 +1,10 @@
 //! Local Git object graph transfers. Metadata, hooks and filesystem entries
 //! from the source checkout are never copied. Only the named objects travel.
+use super::index::{self, MAX_CHECKOUT_NAMES, MAX_NODES, MAX_PATH};
 use super::{join, text, tree, Error, Fs, Head, Kind, Object, Oid, Repository, Result};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
-use corgos_sha1::sha1;
 
-const MAX_NODES: usize = 100_000;
 const MAX_TRANSFER: usize = 512 * 1024 * 1024;
-const MAX_CHECKOUT_NAMES: usize = 8 * 1024 * 1024;
-const MAX_PATH: usize = 2048;
 const INVALID_LINK: Error = Error::Invalid("object link");
 
 fn linked_id(line: &[u8], prefix: &[u8]) -> Result<Oid> {
@@ -117,13 +114,7 @@ impl<F: Fs> Repository<'_, F> {
 
     /// Fresh checkout only. No overlays, link creation or submodule fetches.
     fn checkout(&self, dest: &str, id: Oid) -> Result<()> {
-        let commit = self.object(id)?;
-        let first = commit
-            .data
-            .split(|&b| b == b'\n')
-            .next()
-            .ok_or(INVALID_LINK)?;
-        let root = linked_id(first, b"tree ")?;
+        let root = self.current_tree(id)?;
         let mut pending = vec![(String::new(), root)];
         let mut files = BTreeMap::new();
         let mut entries = MAX_NODES;
@@ -160,27 +151,8 @@ impl<F: Fs> Repository<'_, F> {
                 Ok(())
             })?;
         }
-        self.publish("index", &index(files))
+        self.publish("index", &index::encode(files))
     }
-}
-
-/// Git index v2, sorted by pathname. Zeroed stat fields force Git to
-/// refresh the metadata on first use rather than trust fabricated times.
-fn index(files: BTreeMap<String, (u32, Oid)>) -> Vec<u8> {
-    let mut data = Vec::from(b"DIRC\0\0\0\x02");
-    data.extend_from_slice(&(files.len() as u32).to_be_bytes());
-    for (path, (mode, id)) in files {
-        let start = data.len();
-        data.extend_from_slice(&[0; 24]);
-        data.extend_from_slice(&mode.to_be_bytes());
-        data.extend_from_slice(&[0; 12]);
-        data.extend_from_slice(&id.0);
-        data.extend_from_slice(&(path.len() as u16).to_be_bytes());
-        data.extend_from_slice(path.as_bytes());
-        data.resize(start + (data.len() + 1 - start).next_multiple_of(8), 0);
-    }
-    data.extend_from_slice(&sha1(&data));
-    data
 }
 
 impl<F: Fs> Repository<'_, F> {
@@ -192,7 +164,7 @@ impl<F: Fs> Repository<'_, F> {
         let key = format!("refs/heads/{branch}");
         let id = *self.refs()?.get(&key).ok_or(Error::NotFound)?;
         let dst = Self::open(self.fs, dest)?;
-        if dst.dir != dest || !dst.explicitly_bare()? {
+        if dst.dir != dest || !dst.configured_bare()? {
             return Err(Error::Unsupported("push to non-bare repository"));
         }
         let before = dst.refs()?.get(&key).copied();
@@ -211,33 +183,6 @@ impl<F: Fs> Repository<'_, F> {
         self.transfer(&dst, vec![(id, Some(Kind::Commit))])?;
         dst.compare_and_set(&key, before, id)?;
         Ok(id)
-    }
-
-    /// Limit push to an explicit, conventional [core] bare = true.
-    /// Refuse indirect configuration or a configured external worktree.
-    fn explicitly_bare(&self) -> Result<bool> {
-        let raw = self.read("config", 64 * 1024)?;
-        let mut core = false;
-        let mut bare = false;
-        for line in text(&raw)?.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                if line.to_ascii_lowercase().starts_with("[include") {
-                    return Ok(false);
-                }
-                core = line.eq_ignore_ascii_case("[core]");
-            } else if core {
-                if let Some((key, value)) = line.split_once('=') {
-                    if key.trim().eq_ignore_ascii_case("worktree") {
-                        return Ok(false);
-                    }
-                    if key.trim().eq_ignore_ascii_case("bare") {
-                        bare = value.trim().eq_ignore_ascii_case("true");
-                    }
-                }
-            }
-        }
-        Ok(bare)
     }
 
     fn require_ancestor(&self, old: Oid, new: Oid) -> Result<()> {

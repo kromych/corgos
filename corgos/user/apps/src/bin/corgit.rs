@@ -65,6 +65,19 @@ impl Local {
 }
 
 impl Fs for Local {
+    fn unix_seconds(&self) -> Result<u64> {
+        corgos_apps::net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))
+    }
+
+    fn executable(&self, path: &str) -> Result<bool> {
+        self.validate(path)?;
+        let st = posix::lstat(path).map_err(error)?;
+        if st.st_mode & S_IFMT != S_IFREG {
+            return Err(Error::Invalid("file type"));
+        }
+        Ok(st.st_mode & 0o100 != 0)
+    }
+
     fn kind(&self, path: &str) -> Result<Option<Entry>> {
         self.validate(path)?;
         match posix::lstat(path) {

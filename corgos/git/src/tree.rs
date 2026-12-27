@@ -7,6 +7,17 @@ pub(crate) struct TreeEntry<'a> {
     pub id: Oid,
 }
 
+pub(crate) fn valid_name(name: &str) -> Result<()> {
+    if matches!(name, "" | "." | "..")
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid("tree name"));
+    }
+    Ok(())
+}
+
 pub(crate) fn entries(
     mut data: &[u8],
     mut visit: impl FnMut(TreeEntry<'_>) -> Result<()>,
@@ -22,13 +33,7 @@ pub(crate) fn entries(
         if !matches!(mode, "40000" | "100644" | "100755" | "120000" | "160000") {
             return Err(Error::Invalid("tree mode"));
         }
-        if matches!(name, "" | "." | "..")
-            || name.eq_ignore_ascii_case(".git")
-            || name.contains(['/', '\\'])
-            || name.chars().any(char::is_control)
-        {
-            return Err(Error::Invalid("tree name"));
-        }
+        valid_name(name)?;
         let (raw, rest) = data[end + 1..]
             .split_first_chunk::<20>()
             .ok_or(Error::Invalid("tree ID"))?;
