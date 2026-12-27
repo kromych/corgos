@@ -1,0 +1,13 @@
+[package]
+name = "corgos_git"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[dependencies]
+corgos_sha1.workspace = true
+miniz_oxide.workspace = true
+
+[[bin]]
+name = "corgit"
+path = "src/main.rs"

@@ -82,6 +82,7 @@ APPS = [
     "posixtest",
     "stresstest",
     "buildgit",
+    "corgit",
     "pkgget",
     "linux_elf_probe",
     "sshd",

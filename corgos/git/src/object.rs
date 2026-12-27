@@ -1,0 +1,171 @@
+use super::{text, Error, Fs, Repository, Result};
+use alloc::{boxed::Box, format, vec, vec::Vec};
+use core::{fmt, str::FromStr};
+use corgos_sha1::sha1;
+use miniz_oxide::{
+    deflate::compress_to_vec_zlib,
+    inflate::{
+        core::{decompress, inflate_flags::*, DecompressorOxide},
+        TINFLStatus,
+    },
+};
+
+/// Accommodates the largest individual files in this source tree.
+pub const MAX_OBJECT: usize = 16 * 1024 * 1024;
+const MAX_LOOSE: usize = MAX_OBJECT + 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq)]
+pub struct Oid(pub [u8; 20]);
+
+impl fmt::Display for Oid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for Oid {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid("object ID"));
+        }
+        let mut id = [0; 20];
+        for (index, byte) in id.iter_mut().enumerate() {
+            let at = index * 2;
+            *byte =
+                u8::from_str_radix(&s[at..at + 2], 16).map_err(|_| Error::Invalid("object ID"))?;
+        }
+        Ok(Self(id))
+    }
+}
+
+impl Oid {
+    fn path(self) -> alloc::string::String {
+        let hex = format!("{self}");
+        format!("objects/{}/{}", &hex[..2], &hex[2..])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Blob,
+    Tree,
+    Commit,
+    Tag,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blob => "blob",
+            Self::Tree => "tree",
+            Self::Commit => "commit",
+            Self::Tag => "tag",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Result<Self> {
+        match name {
+            "blob" => Ok(Self::Blob),
+            "tree" => Ok(Self::Tree),
+            "commit" => Ok(Self::Commit),
+            "tag" => Ok(Self::Tag),
+            _ => Err(Error::Invalid("object type")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Object {
+    pub kind: Kind,
+    pub data: Vec<u8>,
+}
+
+impl Object {
+    fn encode(&self) -> Result<Vec<u8>> {
+        if self.data.len() > MAX_OBJECT {
+            return Err(Error::TooLarge);
+        }
+        let header = format!("{} {}\0", self.kind.name(), self.data.len());
+        let mut raw = Vec::with_capacity(header.len() + self.data.len());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(&self.data);
+        Ok(raw)
+    }
+
+    pub fn id(&self) -> Result<Oid> {
+        Ok(Oid(sha1(&self.encode()?)))
+    }
+
+    fn decode(id: Oid, input: &[u8]) -> Result<Self> {
+        let mut raw = inflate(input, MAX_OBJECT + 32)?;
+        if Oid(sha1(&raw)) != id {
+            return Err(Error::Invalid("object checksum"));
+        }
+        let end = raw
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(Error::Invalid("object header"))?;
+        let (name, size) = text(&raw[..end])?
+            .split_once(' ')
+            .ok_or(Error::Invalid("object header"))?;
+        let kind = Kind::parse(name)?;
+        let len = raw.len() - end - 1;
+        if len > MAX_OBJECT || size != format!("{len}") {
+            return Err(Error::Invalid("object size"));
+        }
+        raw.drain(..=end);
+        Ok(Self { kind, data: raw })
+    }
+}
+
+/// Decode one complete zlib stream. A second stream or trailing garbage
+/// is corruption even when the hash of the first object matches.
+pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let mut state = Box::<DecompressorOxide>::default();
+    let mut out = vec![0; (input.len() * 2).clamp(1, limit + 1)];
+    let mut pos = 0;
+    loop {
+        let (status, used, wrote) = decompress(&mut state, input, &mut out, pos, flags);
+        pos += wrote;
+        input = &input[used..];
+        if pos > limit {
+            return Err(Error::TooLarge);
+        }
+        match status {
+            TINFLStatus::Done if input.is_empty() => {
+                out.truncate(pos);
+                return Ok(out);
+            }
+            TINFLStatus::HasMoreOutput if out.len() <= limit => {
+                out.resize((out.len() * 2).min(limit + 1), 0);
+            }
+            _ => return Err(Error::Invalid("zlib stream")),
+        }
+    }
+}
+
+impl<F: Fs> Repository<'_, F> {
+    pub fn object(&self, id: Oid) -> Result<Object> {
+        let input = self.read(&id.path(), MAX_LOOSE)?;
+        Object::decode(id, &input)
+    }
+
+    pub fn write_object(&self, object: &Object) -> Result<Oid> {
+        let raw = object.encode()?;
+        let id = Oid(sha1(&raw));
+        let path = id.path();
+        if let Some(input) = self.optional(&path, MAX_LOOSE)? {
+            if inflate(&input, MAX_OBJECT + 32)? != raw {
+                return Err(Error::Invalid("existing object"));
+            }
+        } else {
+            self.publish(&path, &compress_to_vec_zlib(&raw, 6))?;
+        }
+        Ok(id)
+    }
+}

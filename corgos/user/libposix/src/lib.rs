@@ -963,10 +963,16 @@ pub fn dns_resolve(host: &str) -> Result<u32, i32> {
 }
 
 pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
+    getdents_from(path, 0)
+}
+
+/// Resume a directory listing at an entry index in a stable directory.
+pub fn getdents_from(path: &str, start: usize) -> Result<Vec<PosixDirent>, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);
         let mut req = posix_msg(PosixOp::GetDents);
         req.words[0] = n as u64;
+        req.words[1] = start as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
