@@ -1116,7 +1116,10 @@ impl PosixState {
         path2: &str,
         w3: u64,
     ) -> Result<IpcMsg, i32> {
-        let rename = op == PosixOp::Rename && path1 != path2;
+        if path1.len() > 4095 || path2.len() > 4095 {
+            return Err(-ENAMETOOLONG);
+        }
+        let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
         let snapshot = if rename { self.snapshot_open_file(path2)? } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
@@ -1132,7 +1135,8 @@ impl PosixState {
         req.caps[1] = self.shm_data;
         req.cap_count = 2;
         let rep = crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)?;
-        if rename && (rep.words[0] as i64) >= 0 {
+        // A rename between hard links to one inode changes neither path.
+        if rename && (rep.words[0] as i64) >= 0 && rep.words[1] == 0 {
             self.detach_open_file(path2, snapshot);
             // Open descriptions are path-backed. Follow the source and its children.
             let move_path = |path: &mut String| {

@@ -82,6 +82,18 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     identity = b"uid=1000(corgi) gid=1000(corgi)"
     check_list(b"id", identity, corgi)
     check_list(b"pwd", b"/home/corgi", corgi)
+    # Git's well-known blob ID for the six bytes "hello\n". Exercise
+    # exclusive publication, a stale lock and the ordinary user's home.
+    blob = b"ce013625030ba8dba906f756967f9e9ca394464a"
+    check_list(b"corgit init work", b"Initialized Git repository in work", corgi)
+    check_list(b"echo hello > work/note; corgit -C work hash-object -w note", blob, corgi)
+    check_list(b"corgit -C work cat-file -p " + blob, b"hello", corgi)
+    check_list(b"echo busy > work/.git/refs/tags/review.lock; corgit -C work tag review " + blob +
+               b" && echo WRONG || cat work/.git/refs/tags/review.lock", b"busy", corgi)
+    check_list(b"rm work/.git/refs/tags/review.lock; corgit -C work tag review " + blob +
+               b" && corgit -C work rev-parse review", blob, corgi)
+    check_list(b"corgit -C work tag", b"review", corgi)
+    print("Corgit loose Git object, tag and existing lock verified as corgi")
     send(b"stat /home/corgi\n")
     home = expect(corgi)
     assert re.search(rb"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", home), home

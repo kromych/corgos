@@ -408,6 +408,10 @@ impl<D: BlockDevice> CachedBlockDev<D> {
 }
 
 impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
+    fn writeback(&mut self) -> Result<(), i32> {
+        self.flush_dirty_blocks()
+    }
+
     fn block_count(&self) -> u64 {
         self.total_blocks
     }

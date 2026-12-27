@@ -166,6 +166,7 @@ dependencies = [
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",
+ "corgos_git",
  "corgos_net",
  "corgos_pkg",
  "ini_file",
@@ -229,6 +230,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "corgos_git"
+version = "0.2.2"
+dependencies = [
+ "corgos_sha1",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "corgos_net"
 version = "0.2.2"
 dependencies = [
@@ -281,6 +290,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "corgos_sha1"
+version = "0.2.2"
+
+[[package]]
 name = "corgos_usb"
 version = "0.2.2"
 dependencies = [
@@ -291,6 +304,7 @@ dependencies = [
 name = "corgos_wifi"
 version = "0.2.2"
 dependencies = [
+ "corgos_sha1",
  "sha2",
 ]
 

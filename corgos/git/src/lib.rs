@@ -1,0 +1,95 @@
+//! Git SHA-1 repositories for CorgOS and the host command-line client.
+//! All filesystem access goes through [`Fs`]. No command invokes another program.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod advertise;
+mod cli;
+mod object;
+mod pack;
+mod refs;
+mod repository;
+mod transfer;
+mod tree;
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+
+pub use cli::{run, USAGE};
+pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use refs::Head;
+pub use repository::Repository;
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    NotFound,
+    Exists,
+    Io,
+    Invalid(&'static str),
+    Unsupported(&'static str),
+    TooLarge,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("file, object or reference not found"),
+            Self::Exists => f.write_str("destination or lock already exists"),
+            Self::Io => f.write_str("I/O error"),
+            Self::Invalid(what) => write!(f, "invalid {what}"),
+            Self::Unsupported(what) => write!(f, "unsupported {what}"),
+            Self::TooLarge => f.write_str("repository limit exceeded"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    File,
+    Directory,
+    Other,
+}
+
+/// The caller chooses a local root it controls. Repositories must stay
+/// quiescent except for cooperating writers using Git's lockfile protocol.
+pub trait Fs {
+    /// Like lstat. Symlinks and devices must return `Some(Entry::Other)`.
+    fn kind(&self, path: &str) -> Result<Option<Entry>>;
+    /// Refuse a file exceeding `limit` instead of returning a prefix.
+    fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>>;
+    /// Immediate names only, excluding "." and "..".
+    fn list(&self, path: &str) -> Result<Vec<String>>;
+    /// Both directory and file creation are exclusive.
+    fn mkdir(&self, path: &str) -> Result<()>;
+    /// Write and flush a fresh regular file. Remove it on write failure.
+    fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()>;
+    /// Atomic same-directory rename. Return Unsupported if unavailable.
+    /// A copy followed by unlink would expose a partial reference.
+    fn rename(&self, from: &str, to: &str) -> Result<()>;
+    fn remove_file(&self, path: &str) -> Result<()>;
+}
+
+fn join(root: &str, path: &str) -> String {
+    if root == "." || path.starts_with('/') {
+        path.into()
+    } else {
+        format!("{}/{path}", root.trim_end_matches('/'))
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<&str> {
+    core::str::from_utf8(bytes).map_err(|_| Error::Invalid("UTF-8"))
+}
+
+fn require(fs: &impl Fs, path: &str, expected: Entry) -> Result<()> {
+    match fs.kind(path)? {
+        None => Err(Error::NotFound),
+        Some(actual) if actual == expected => Ok(()),
+        _ => Err(Error::Invalid("file type")),
+    }
+}

@@ -542,6 +542,9 @@ pub enum PosixOp {
     RegisterService = 120,
     LookupService = 121,
     ProcPublish = 122,
+    /// Same-directory replacement on a filesystem with staged rename.
+    /// This is a visibility guarantee, not a power-loss durability barrier.
+    RenameAtomic = 123,
 }
 
 /// Bind the format to the selected bus and slot, including the (0,0) default.

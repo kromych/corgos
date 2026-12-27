@@ -257,12 +257,40 @@ fn test_tmpfs_tree_and_open_files() {
     );
 }
 
+fn test_ref_replacement(path: &str, lock: &str) {
+    let fd = posix::open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(fd >= 0);
+    assert_eq!(posix::write(fd, b"old"), 3);
+    assert_eq!(posix::close(fd), 0);
+    let reader = posix::open(path, O_RDONLY, 0);
+    assert!(reader >= 0);
+    let writer = posix::open(lock, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(writer >= 0);
+    assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_WRONLY, 0o600), -EEXIST);
+    assert_eq!(posix::write(writer, b"new"), 3);
+    assert_eq!(posix::fsync(writer), 0);
+    assert_eq!(posix::rename_atomic(lock, "/not-a-sibling"), -EXDEV);
+    assert_eq!(posix::read_file_bytes(path).unwrap(), b"old");
+    assert_eq!(posix::rename_atomic(lock, path), 0);
+    assert_eq!(posix::fsync(writer), 0);
+    assert_eq!(posix::close(writer), 0);
+    let mut buf = [0; 3];
+    assert_eq!(posix::read(reader, &mut buf), 3);
+    assert_eq!(buf, *b"old");
+    assert_eq!(posix::close(reader), 0);
+    assert_eq!(posix::read_file_bytes(path).unwrap(), b"new");
+    assert_eq!(posix::open(lock, O_RDONLY, 0), -ENOENT);
+    assert_eq!(posix::unlink(path), 0);
+}
+
 fn test_ext2_storage_driver() {
     test_tmpfs_tree_and_open_files();
+    test_ref_replacement("/tmp/test-ref", "/tmp/test-ref.lock");
     let _ = posix::unlink("/testdir/file.txt");
     let _ = posix::rmdir("/testdir");
     assert_eq!(posix::mkdir("/testdir", 0o755), 0, "mkdir /testdir failed");
 
+    test_ref_replacement("/testdir/ref", "/testdir/ref.lock");
     let fd = posix::open("/testdir/file.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     assert!(fd >= 0, "open create failed: {fd}");
     let payload = b"CorgOS VirtIO-Blk + ext2 persistence OK";
@@ -280,6 +308,15 @@ fn test_ext2_storage_driver() {
     let st = posix::stat("/testdir/file.txt").expect("stat /testdir/file.txt");
     assert_eq!(st.st_size as usize, payload.len());
     test_private_read("/testdir/file.txt", payload);
+    let alias = "/testdir/alias";
+    assert_eq!(posix::link("/testdir/file.txt", alias), 0);
+    let writer = posix::open(alias, O_WRONLY, 0);
+    assert!(writer >= 0);
+    assert_eq!(posix::rename_atomic("/testdir/file.txt", alias), 0);
+    assert_eq!(posix::write(writer, b"X"), 1);
+    assert_eq!(posix::close(writer), 0);
+    assert_eq!(posix::read_file_bytes("/testdir/file.txt").unwrap()[0], b'X');
+    assert_eq!(posix::unlink(alias), 0);
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 

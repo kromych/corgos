@@ -15,6 +15,7 @@
 
 pub mod check;
 mod previous;
+mod rename;
 
 use crate::BlockDevice;
 use alloc::string::String;
@@ -1704,6 +1705,9 @@ impl<D: BlockDevice> ExtFs<D> {
     ) -> Result<(), i32> {
         let mut dir = self.read_inode(dir_ino)?;
         let name_bytes = name.as_bytes();
+        if name_bytes.len() > u8::MAX as usize {
+            return Err(-ENAMETOOLONG);
+        }
         let needed = (8 + name_bytes.len() + 3) & !3;
         let num_blks = (dir.size as usize).div_ceil(BLOCK_SIZE).max(1);
         let mut blk = [0u8; BLOCK_SIZE];
@@ -1717,10 +1721,13 @@ impl<D: BlockDevice> ExtFs<D> {
                 let ino = r32(&blk, off);
                 let rec_len = r16(&blk, off + 4) as usize;
                 let nlen = blk[off + 6] as usize;
-                if rec_len == 0 {
-                    break;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
+                    return Err(-EIO);
                 }
                 let actual_len = if ino == 0 { 0 } else { (8 + nlen + 3) & !3 };
+                if actual_len > rec_len {
+                    return Err(-EIO);
+                }
                 if rec_len >= actual_len + needed {
                     if ino != 0 {
                         w16(&mut blk, off + 4, actual_len as u16);
@@ -2098,60 +2105,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if (inode.mode as u32 & S_IFMT) != S_IFDIR {
             return Err(-ENOTDIR);
         }
-        let ents = self.read_dir_entries(ino)?;
-        if ents.iter().any(|(_, _, n)| n != "." && n != "..") {
-            return Err(-ENOTEMPTY);
-        }
+        self.directory_parent(ino, true)?;
         self.unlink_inner(path, true)
-    }
-
-    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
-        if old_path == new_path {
-            return Ok(());
-        }
-        let src_ino = self.resolve_path_nofollow(old_path)?;
-        let src_inode = self.read_inode(src_ino)?;
-        let is_dir = (src_inode.mode as u32 & S_IFMT) == S_IFDIR;
-        let (old_parent_path, old_name) = Self::split_parent(old_path)?;
-        let (new_parent_path, new_name) = Self::split_parent(new_path)?;
-        let old_parent = self.resolve_path(old_parent_path)?;
-        let new_parent = self.resolve_path(new_parent_path)?;
-        if let Ok(dst_ino) = self.resolve_path_nofollow(new_path) {
-            if dst_ino == src_ino {
-                return Ok(());
-            }
-            let dst_inode = self.read_inode(dst_ino)?;
-            let dst_is_dir = (dst_inode.mode as u32 & S_IFMT) == S_IFDIR;
-            if is_dir && !dst_is_dir {
-                return Err(-ENOTDIR);
-            }
-            if !is_dir && dst_is_dir {
-                return Err(-EISDIR);
-            }
-            if dst_is_dir {
-                self.rmdir(new_path)?;
-            } else {
-                self.unlink(new_path)?;
-            }
-        }
-        let ftype = self.remove_dir_entry(old_parent, old_name, src_ino)?;
-        if let Err(e) = self.add_dir_entry(new_parent, src_ino, ftype, new_name) {
-            let _ = self.add_dir_entry(old_parent, src_ino, ftype, old_name);
-            return Err(e);
-        }
-        if is_dir && old_parent != new_parent {
-            self.update_dotdot(src_ino, new_parent)?;
-            let mut old_p = self.read_inode(old_parent)?;
-            old_p.links_count = old_p.links_count.saturating_sub(1);
-            old_p.mtime = self.now_unix;
-            old_p.ctime = self.now_unix;
-            self.write_inode(&old_p)?;
-            let mut new_p = self.read_inode(new_parent)?;
-            new_p.links_count = new_p.links_count.saturating_add(1);
-            new_p.mtime = self.now_unix;
-            new_p.ctime = self.now_unix;
-            self.write_inode(&new_p)?;
-        }
-        Ok(())
     }
 }

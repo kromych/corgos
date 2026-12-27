@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Compare native Git and an ordinary CorgOS user against a disposable HTTPS peer."""
+import argparse
+import http.server
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from test_https8 import ROOT, certificates, guest, run
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path not in ("/src.git/info/refs?service=git-upload-pack",
+                             "/cut.git/info/refs?service=git-upload-pack"):
+            self.send_error(404)
+            return
+        response = self.server.advertisement
+        if self.path.startswith("/cut."):
+            response = response[:-1]
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+def fixture(work, arch, server):
+    repo = work / "fixture"
+    repo.mkdir()
+    env = dict(PATH=os.environ["PATH"], HOME=str(work), GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+               GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=env)
+
+    git("init", "-q", "-b", "main")
+    for line in ("first", "second"):
+        (repo / "file").write_text(line + "\n")
+        git("add", "file")
+        git("commit", "-qm", line)
+    git("tag", "sample")
+    git("repack", "-ad")
+    git("pack-refs", "--all")
+    server.advertisement = b"001e# service=git-upload-pack\n0000" + git(
+        "upload-pack", "--stateless-rpc", "--advertise-refs", ".")
+    root = work / "target" / f"rootfs-{arch}"
+    dest = root / "usr/share/fixture.git"
+    # Just refs and a pack. No host hooks, identity files or local configuration.
+    (dest / "objects/pack").mkdir(parents=True)
+    (dest / "refs/heads").mkdir(parents=True)
+    (dest / "refs/tags").mkdir()
+    for name in ("HEAD", "packed-refs"):
+        (dest / name).write_bytes((repo / ".git" / name).read_bytes())
+    for item in (repo / ".git/objects/pack").iterdir():
+        if item.suffix in (".idx", ".pack"):
+            (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
+    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=32)
+    return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip()
+
+
+def exercise(proc, port, expected, head):
+    pending = b""
+
+    def expect(marker):
+        nonlocal pending
+        deadline = time.monotonic() + 120
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"no {marker!r}, tail {pending[-400:]!r}")
+            if select.select([proc.stdout], [], [], 0.2)[0]:
+                pending = (pending + os.read(proc.stdout.fileno(), 8192))[-16384:]
+        output, _, pending = pending.partition(marker)
+        return output.splitlines()
+
+    def command(line, marker=b"corgos:/home/corgi$ "):
+        proc.stdin.write(line.encode() + b"\n")
+        proc.stdin.flush()
+        return expect(marker)
+
+    expect(b"tty1 login: ")
+    command("corgi", b"Password: ")
+    command("")
+    url = f"https://10.0.2.2:{port}"
+    lines = command(f"corgit ls-remote {url}/src.git")
+    assert [line for line in lines if b"\t" in line] == expected, lines
+    lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
+    assert b"REFUSED" in lines and not any(b"\t" in line for line in lines), lines
+    print("Corgit HTTPS discovery matches git ls-remote and rejects a truncated reply")
+    lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
+    assert b"second" in lines, lines
+    assert head in command("corgit -C checkout rev-parse sample")
+    lines = command("corgit init --bare sink && corgit -C checkout push ../sink main")
+    assert head + b" -> refs/heads/main" in lines, lines
+    assert head in command("corgit -C sink rev-parse main")
+    print("Corgit packed local clone, checkout, tag and bare push passed as corgi")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
+    parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--skip-build", action="store_true")
+    args = parser.parse_args()
+    if not args.skip_build:
+        subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
+                       cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix="corgit-") as tmp, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        work = Path(tmp)
+        context = certificates(work)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        cmd = guest(args.arch, args.accel, work)
+        expected, head = fixture(work, args.arch, server)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    exercise(proc, server.server_port, expected, head)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

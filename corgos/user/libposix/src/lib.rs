@@ -852,6 +852,14 @@ pub fn rmdir(path: &str) -> i32 {
 }
 
 fn two_path_op(op: PosixOp, p1: &str, p2: &str) -> i32 {
+    for path in [p1, p2] {
+        if path.is_empty() || path.as_bytes().contains(&0) {
+            return -EINVAL;
+        }
+        if path.len() > 4095 {
+            return -ENAMETOOLONG;
+        }
+    }
     with_shm(|shm| {
         let mut buf = Vec::with_capacity(p1.len() + 1 + p2.len());
         buf.extend_from_slice(p1.as_bytes());
@@ -876,6 +884,12 @@ pub fn link(oldpath: &str, newpath: &str) -> i32 {
 
 pub fn rename(oldpath: &str, newpath: &str) -> i32 {
     two_path_op(PosixOp::Rename, oldpath, newpath)
+}
+
+/// Publish a completed file within its directory. Unsupported filesystems
+/// fail before removing the old name. Use fsync separately for durability.
+pub fn rename_atomic(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::RenameAtomic, oldpath, newpath)
 }
 
 pub fn readlink(path: &str) -> Result<String, i32> {
@@ -949,10 +963,16 @@ pub fn dns_resolve(host: &str) -> Result<u32, i32> {
 }
 
 pub fn getdents(path: &str) -> Result<Vec<PosixDirent>, i32> {
+    getdents_from(path, 0)
+}
+
+/// Resume a directory listing at an entry index in a stable directory.
+pub fn getdents_from(path: &str, start: usize) -> Result<Vec<PosixDirent>, i32> {
     with_shm(|shm| {
         let n = shm.write_path(path);
         let mut req = posix_msg(PosixOp::GetDents);
         req.words[0] = n as u64;
+        req.words[1] = start as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;

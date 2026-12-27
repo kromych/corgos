@@ -298,7 +298,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Feeds, chat, and mail | `feeds`, `irc`, `matrix`, `mail` |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
-| Packages and self-hosting | `pkgget`, `buildgit` |
+| Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
 ### Users, Limits, PKI, and Jails
