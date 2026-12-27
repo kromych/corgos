@@ -6,13 +6,20 @@ use super::{
     MAX_OBJECT,
 };
 use alloc::{collections::BTreeMap, format, vec::Vec};
+use core::cell::RefCell;
 use corgos_sha1::sha1;
 
+mod disk;
+pub(crate) use disk::check_pair;
 pub(crate) mod wire;
 
 pub(crate) const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 100_000;
+pub(crate) const MAX_DISK_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub(crate) const MAX_DISK_OBJECTS: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PACKS: usize = 64;
 const MAX_DELTAS: usize = 64;
+const TABLE: usize = 8 + 256 * 4;
 const PACK: Error = Error::Invalid("pack");
 const INDEX: Error = Error::Invalid("pack index");
 const DELTA: Error = Error::Invalid("pack delta");
@@ -20,8 +27,12 @@ const DELTA: Error = Error::Invalid("pack delta");
 pub(crate) enum Packs {
     /// Only the unpublished clone holds this immutable, fully verified pack.
     Received(Pack),
-    /// A repository opened from disk can also contain loose objects.
-    Indexed(Vec<Pack>),
+    /// Keep small, fully verified packs alongside file-backed large packs.
+    Indexed {
+        memory: Vec<Pack>,
+        disk: RefCell<Vec<disk::DiskPack>>,
+        fresh: bool,
+    },
 }
 
 pub(crate) struct Pack {
@@ -32,36 +43,66 @@ pub(crate) struct Pack {
 }
 
 impl Packs {
-    pub(crate) fn load<F: Fs>(repo: &Repository<'_, F>) -> Result<Self> {
+    pub(crate) fn load<F: Fs>(repo: &Repository<'_, F>, fresh: bool) -> Result<Self> {
         let mut packs = Vec::new();
         let dir = join(&repo.dir, "objects/pack");
-        match repo.fs.kind(&dir)? {
-            None => return Ok(Self::Indexed(packs)),
-            Some(Entry::Directory) => (),
+        let names = match repo.fs.kind(&dir)? {
+            None => Vec::new(),
+            Some(Entry::Directory) => repo.fs.list(&dir)?,
             _ => return Err(Error::Invalid("pack directory")),
-        }
+        };
         let mut bytes_left = MAX_PACK_BYTES;
         let mut objects_left = MAX_OBJECTS;
-        for name in repo.fs.list(&dir)? {
+        let mut large = Vec::new();
+        let mut disk_bytes = MAX_DISK_BYTES;
+        let mut disk_objects = MAX_DISK_OBJECTS;
+        for name in names {
             let Some(stem) = name.strip_suffix(".idx") else {
                 continue;
             };
             let id: Oid = stem.strip_prefix("pack-").ok_or(INDEX)?.parse()?;
-            if packs.len() >= 64 {
+            if packs.len() + large.len() >= MAX_PACKS {
                 return Err(Error::TooLarge);
             }
-            let idx = repo.read(&format!("objects/pack/{name}"), 1072 + 28 * objects_left)?;
-            let data = repo
-                .read(&format!("objects/pack/{stem}.pack"), bytes_left)
-                .map_err(|err| if err == Error::NotFound { PACK } else { err })?;
-            bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error::TooLarge)?;
-            let pack = Pack::parse(id, data, &idx)?;
-            objects_left = objects_left
-                .checked_sub(pack.positions.len())
-                .ok_or(Error::TooLarge)?;
-            packs.push(pack);
+            let idx_path = format!("objects/pack/{name}");
+            let pack_path = format!("objects/pack/{stem}.pack");
+            let read = || {
+                let idx = repo.read(&idx_path, 1072 + 36 * objects_left)?;
+                if idx.len() >= TABLE && be32(&idx, TABLE - 4)? > objects_left {
+                    return Err(Error::TooLarge);
+                }
+                let bytes = repo.read(&pack_path, bytes_left)?;
+                Pack::parse(id, bytes, &idx)
+            };
+            let (bytes, count) = match read() {
+                Ok(pack) => {
+                    bytes_left -= pack.bytes.len();
+                    objects_left -= pack.positions.len();
+                    let size = (pack.bytes.len() as u64, pack.positions.len());
+                    packs.push(pack);
+                    size
+                }
+                Err(Error::TooLarge) => {
+                    let pack = disk::DiskPack::open(repo, id, &idx_path, &pack_path)?;
+                    let size = (pack.bytes(), pack.count());
+                    large.push(pack);
+                    size
+                }
+                Err(Error::NotFound) => return Err(PACK),
+                Err(e) => return Err(e),
+            };
+            disk_bytes = disk_bytes.checked_sub(bytes).ok_or(Error::TooLarge)?;
+            disk_objects = disk_objects.checked_sub(count).ok_or(Error::TooLarge)?;
         }
-        Ok(Self::Indexed(packs))
+        Ok(Self::Indexed {
+            memory: packs,
+            disk: RefCell::new(large),
+            fresh,
+        })
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        matches!(self, Self::Received(_) | Self::Indexed { fresh: true, .. })
     }
 
     pub(crate) fn object(&self, id: Oid) -> Result<Object> {
@@ -72,7 +113,14 @@ impl Packs {
                 let &position = pack.positions.get(&id).ok_or(Error::NotFound)?;
                 return pack.decode(position, |_| Ok(()));
             }
-            Self::Indexed(packs) => packs,
+            Self::Indexed { memory, disk, .. } => {
+                for pack in disk.borrow_mut().iter_mut() {
+                    if let Some(obj) = pack.object(id)? {
+                        return Ok(obj);
+                    }
+                }
+                memory
+            }
         };
         for pack in indexed {
             if let Some(&position) = pack.positions.get(&id) {
@@ -92,9 +140,27 @@ fn be32(bytes: &[u8], offset: usize) -> Result<usize> {
     Ok(u32::from_be_bytes(word.try_into().map_err(|_| INDEX)?) as usize)
 }
 
+// All index arithmetic is bounded by MAX_DISK_OBJECTS, even on 32-bit hosts.
+fn wide_offsets(len: u64, count: usize) -> Result<usize> {
+    let extra = len
+        .checked_sub((TABLE + 28 * count + 40) as u64)
+        .ok_or(INDEX)?;
+    if extra % 8 != 0 || extra / 8 > count as u64 {
+        return Err(INDEX);
+    }
+    Ok((extra / 8) as usize)
+}
+
+fn wide_position(count: usize, wide: usize, encoded: usize) -> Result<usize> {
+    let slot = encoded & 0x7fff_ffff;
+    if slot >= wide {
+        return Err(INDEX);
+    }
+    Ok(TABLE + 28 * count + 8 * slot)
+}
+
 impl Pack {
     fn parse(hash: Oid, bytes: Vec<u8>, idx: &[u8]) -> Result<Self> {
-        const TABLE: usize = 8 + 256 * 4;
         if bytes.len() < 32 || &bytes[..4] != b"PACK" || !matches!(be32(&bytes, 4)?, 2 | 3) {
             return Err(PACK);
         }
@@ -103,10 +169,8 @@ impl Pack {
         if count > MAX_OBJECTS || bytes[end..] != hash.0 || sha1(&bytes[..end]) != hash.0 {
             return Err(PACK);
         }
-        // At most 64 MiB of packs can be open, so offsets over 2 GiB and
-        // the optional 64-bit offset table are outside our supported format.
-        if idx.len() != TABLE + count * 28 + 40
-            || &idx[..8] != b"\xfftOc\x00\x00\x00\x02"
+        let wide = wide_offsets(idx.len() as u64, count)?;
+        if &idx[..8] != b"\xfftOc\x00\x00\x00\x02"
             || idx[idx.len() - 40..idx.len() - 20] != hash.0
             || sha1(&idx[..idx.len() - 20]) != idx[idx.len() - 20..]
         {
@@ -118,7 +182,12 @@ impl Pack {
         for i in 0..count {
             let start = TABLE + 20 * i;
             let id = Oid(idx[start..start + 20].try_into().map_err(|_| INDEX)?);
-            let offset = be32(idx, TABLE + 24 * count + 4 * i)?;
+            let mut offset = be32(idx, TABLE + 24 * count + 4 * i)?;
+            if offset & (1 << 31) != 0 {
+                let at = wide_position(count, wide, offset)?;
+                let raw = idx[at..at + 8].try_into().map_err(|_| INDEX)?;
+                offset = usize::try_from(u64::from_be_bytes(raw)).map_err(|_| INDEX)?;
+            }
             if prev.is_some_and(|old| old >= id) || !(12..end).contains(&offset) {
                 return Err(INDEX);
             }
@@ -231,7 +300,8 @@ impl<'a> Cursor<'a> {
     fn size(&mut self, mut b: u8, mut bits: usize) -> Result<usize> {
         let mut size = b as usize & ((1 << bits) - 1);
         while b & 0x80 != 0 {
-            if bits > 24 {
+            // The exact 32 MiB bound sets bit 25 in the fifth header byte.
+            if bits > 25 {
                 return Err(Error::TooLarge);
             }
             b = self.byte()?;
@@ -246,14 +316,19 @@ impl<'a> Cursor<'a> {
 
     /// Offset deltas use a different, big-endian encoding.
     fn distance(&mut self) -> Result<usize> {
+        usize::try_from(self.distance64()?).map_err(|_| DELTA)
+    }
+
+    fn distance64(&mut self) -> Result<u64> {
         let mut b = self.byte()?;
-        let mut n = (b & 127) as usize;
+        let mut n = (b & 127) as u64;
         while b & 128 != 0 {
             b = self.byte()?;
-            n = (n + 1) * 128 + (b & 127) as usize;
-            if n > MAX_PACK_BYTES {
-                return Err(DELTA);
-            }
+            n = n
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(128))
+                .and_then(|n| n.checked_add((b & 127) as u64))
+                .ok_or(DELTA)?;
         }
         if n == 0 {
             return Err(DELTA);
@@ -314,6 +389,11 @@ mod tests {
     fn packed_stream_sizes_and_boundaries_are_exact() {
         use miniz_oxide::deflate::compress_to_vec_zlib;
 
+        assert_eq!(Cursor(&[128, 128, 128, 1]).size(0xb0, 4), Ok(MAX_OBJECT));
+        assert_eq!(
+            Cursor(&[128, 128, 128, 1]).size(0xb1, 4),
+            Err(Error::TooLarge)
+        );
         let raw = alloc::vec![7; 65_536];
         let mut first = compress_to_vec_zlib(&raw, 1);
         let second = compress_to_vec_zlib(&[], 1);

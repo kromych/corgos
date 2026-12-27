@@ -2,7 +2,7 @@
 use super::{join, text, Entry, Error, Fs, Oid, Repository, Result};
 use alloc::{collections::BTreeMap, format, string::String, vec};
 
-const MAX_REFS: usize = 16_384;
+pub(crate) const MAX_REFS: usize = 16_384;
 const HEADS: &str = "refs/heads/";
 const TAGS: &str = "refs/tags/";
 

@@ -8,6 +8,7 @@ pub const USAGE: &str = "\
 usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
        corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
+       corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
        corgit [-C DIR] fetch SOURCE [REF]
        corgit ls-remote URL
        corgit [-C DIR] commit --author 'Name <email>' -m MESSAGE FILE [FILE ...]
@@ -52,6 +53,11 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let path = join(root, path);
             Repository::init(fs, &path, bare)?;
             output(format!("Initialized Git repository in {path}\n").as_bytes())
+        }
+        ["clone", "--packed", src, dest] | ["clone", "--packed", "--bare", src, dest] => {
+            let source = Repository::open(fs, &join(root, src))?;
+            source.clone_packed(&join(root, dest), args.len() == 5, output)?;
+            output(format!("Cloned {src} into {dest}\n").as_bytes())
         }
         ["clone", src, dest] | ["clone", "--bare", src, dest] => {
             let source = Repository::open(fs, &join(root, src))?;

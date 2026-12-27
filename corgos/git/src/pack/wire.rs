@@ -288,7 +288,11 @@ mod tests {
             positions: BTreeMap::from([(wrong, 0)]),
         };
         let idx = index(&pack, hash);
-        let indexed = Packs::Indexed(vec![Pack::parse(hash, pack.bytes, &idx).unwrap()]);
+        let indexed = Packs::Indexed {
+            memory: vec![Pack::parse(hash, pack.bytes, &idx).unwrap()],
+            disk: Default::default(),
+            fresh: false,
+        };
         assert_eq!(
             indexed.object(wrong),
             Err(Error::Invalid("packed object checksum"))

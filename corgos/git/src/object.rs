@@ -1,7 +1,7 @@
 use super::{pack::Packs, text, Error, Fs, Repository, Result};
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{fmt, str::FromStr};
-use corgos_sha1::sha1;
+use corgos_sha1::{sha1, Sha1};
 use miniz_oxide::{
     deflate::compress_to_vec_zlib,
     inflate::{
@@ -10,8 +10,8 @@ use miniz_oxide::{
     },
 };
 
-/// Accommodates the largest individual files in this source tree.
-pub const MAX_OBJECT: usize = 16 * 1024 * 1024;
+/// Bound individual files and every intermediate delta result independently.
+pub const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_LOOSE: usize = MAX_OBJECT + 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq)]
@@ -85,11 +85,15 @@ pub struct Object {
 }
 
 impl Object {
-    fn encode(&self) -> Result<Vec<u8>> {
+    fn header(&self) -> Result<alloc::string::String> {
         if self.data.len() > MAX_OBJECT {
             return Err(Error::TooLarge);
         }
-        let header = format!("{} {}\0", self.kind.name(), self.data.len());
+        Ok(format!("{} {}\0", self.kind.name(), self.data.len()))
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let header = self.header()?;
         let mut raw = Vec::with_capacity(header.len() + self.data.len());
         raw.extend_from_slice(header.as_bytes());
         raw.extend_from_slice(&self.data);
@@ -97,7 +101,10 @@ impl Object {
     }
 
     pub fn id(&self) -> Result<Oid> {
-        Ok(Oid(sha1(&self.encode()?)))
+        let mut hash = Sha1::new();
+        hash.update(self.header()?.as_bytes());
+        hash.update(&self.data);
+        Ok(Oid(hash.finalize()))
     }
 
     fn decode(id: Oid, input: &[u8]) -> Result<Self> {
@@ -170,13 +177,21 @@ fn inflate_stream(mut input: &[u8], limit: usize, initial: usize) -> Result<(Vec
 }
 
 impl<F: Fs> Repository<'_, F> {
+    /// Only a newly copied, unpublished set of packs is known to have no
+    /// loose objects. Reopening always restores loose-first lookup.
+    pub(crate) fn load_fresh_packs(&self) -> Result<()> {
+        self.packs
+            .set(Packs::load(self, true)?)
+            .map_err(|_| Error::Io)
+    }
+
     pub fn object(&self, id: Oid) -> Result<Object> {
-        if !matches!(self.packs.get(), Some(Packs::Received(_))) {
+        if !self.packs.get().is_some_and(Packs::fresh) {
             if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
                 return Object::decode(id, &input);
             }
             if self.packs.get().is_none() {
-                let packs = Packs::load(self)?;
+                let packs = Packs::load(self, false)?;
                 self.packs.set(packs).map_err(|_| Error::Io)?;
             }
         }

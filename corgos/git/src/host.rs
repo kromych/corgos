@@ -1,15 +1,35 @@
-use corgos_git::{Entry, Error, Fs, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::mpsc::sync_channel,
+    thread,
 };
 
 pub struct Host;
+
+struct Reader {
+    file: File,
+    size: u64,
+}
+
+impl PackReader for Reader {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset)).map_err(err)?;
+        self.file.read_exact(buf).map_err(err)
+    }
+}
 
 pub fn err(e: io::Error) -> Error {
     match e.kind() {
         io::ErrorKind::NotFound => Error::NotFound,
         io::ErrorKind::AlreadyExists => Error::Exists,
+        io::ErrorKind::StorageFull => Error::NoSpace,
+        io::ErrorKind::QuotaExceeded => Error::Quota,
         _ => Error::Io,
     }
 }
@@ -27,6 +47,9 @@ impl Fs for Host {
 
     fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
         let file = File::open(path).map_err(err)?;
+        if file.metadata().map_err(err)?.len() > limit as u64 {
+            return Err(Error::TooLarge);
+        }
         let mut buf = Vec::new();
         file.take(limit as u64 + 1)
             .read_to_end(&mut buf)
@@ -58,25 +81,94 @@ impl Fs for Host {
         fs::create_dir(path).map_err(err)
     }
 
-    fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(if executable { 0o755 } else { 0o644 });
+    fn reserve(&self, path: &str) -> Result<()> {
+        File::create_new(path).map(drop).map_err(err)
+    }
+
+    #[cfg(unix)]
+    fn symlink(&self, target: &str, path: &str) -> Result<()> {
+        std::os::unix::fs::symlink(target, path).map_err(err)
+    }
+
+    #[cfg(unix)]
+    fn read_link(&self, path: &str) -> Result<String> {
+        fs::read_link(path)
+            .map_err(err)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::Invalid("link target"))
+    }
+
+    fn open_pack(&self, path: &str) -> Result<Box<dyn PackReader>> {
+        if self.kind(path)? != Some(Entry::File) {
+            return Err(Error::Invalid("pack file type"));
         }
-        #[cfg(not(unix))]
-        if executable {
-            return Err(Error::Unsupported("executable files"));
-        }
-        let mut file = opts.open(path).map_err(err)?;
-        if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+        let file = File::open(path).map_err(err)?;
+        let size = file.metadata().map_err(err)?.len();
+        Ok(Box::new(Reader { file, size }))
+    }
+
+    fn create_pack(
+        &self,
+        path: &str,
+        populate: impl FnOnce(&mut PackWriter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut file = File::create_new(path).map_err(err)?;
+        let result = populate(&mut |data| file.write_all(data).map_err(err))
+            .and_then(|_| file.sync_all().map_err(err));
+        if result.is_err() {
             drop(file);
             self.remove_file(path)?;
-            return Err(err(e));
         }
-        Ok(())
+        result
+    }
+
+    fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
+        write_file(path, data, executable, |file| file.sync_all().map_err(err))
+    }
+
+    fn checkout_files<T>(
+        &self,
+        _anchor: &str,
+        populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        // Keep small checkouts synchronous. For larger ones, overlap sync_all
+        // with decoding and writing, with at most one queued file per worker.
+        const WORKERS: usize = 8;
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut count = 0;
+            let mut result = populate(&mut |path, data, exec| {
+                count += 1;
+                if count <= WORKERS {
+                    return self.create(path, data, exec);
+                }
+                while workers.len() < WORKERS {
+                    let (send, recv) = sync_channel::<File>(1);
+                    let handle = thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            for file in recv {
+                                file.sync_all().map_err(err)?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(err)?;
+                    workers.push((send, handle));
+                }
+                write_file(path, data, exec, |file| {
+                    workers[count % WORKERS].0.send(file).map_err(|_| Error::Io)
+                })
+            });
+            // All accepted files are now known to the caller's rollback log.
+            // Drain and join every worker even after a write or spawn failure.
+            for (send, handle) in workers {
+                drop(send);
+                if let Err(e) = handle.join().unwrap_or(Err(Error::Io)) {
+                    result = Err(e);
+                }
+            }
+            result
+        })
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -104,4 +196,33 @@ impl Fs for Host {
     fn remove_file(&self, path: &str) -> Result<()> {
         fs::remove_file(path).map_err(err)
     }
+}
+
+fn write_file(
+    path: &str,
+    data: &[u8],
+    executable: bool,
+    finish: impl FnOnce(File) -> Result<()>,
+) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if executable { 0o755 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    if executable {
+        return Err(Error::Unsupported("executable files"));
+    }
+    let mut file = opts.open(path).map_err(err)?;
+    let result = file
+        .write_all(data)
+        .map_err(err)
+        .and_then(|()| finish(file));
+    if result.is_err() {
+        // No successful callback means this path isn't in the rollback log.
+        fs::remove_file(path).map_err(err)?;
+    }
+    result
 }

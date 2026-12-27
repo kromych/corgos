@@ -9,12 +9,12 @@ mod remote;
 #[path = "corgit/ssh.rs"]
 mod ssh;
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    PosixDirent, BLK_PROC_MAX_BYTES, EEXIST, ENAMETOOLONG, ENOENT, EOPNOTSUPP, EXDEV, O_CREAT,
-    O_EXCL, O_RDONLY, O_WRONLY, S_IFDIR, S_IFMT, S_IFREG,
+    PosixDirent, BLK_PROC_MAX_BYTES, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, EOPNOTSUPP,
+    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, S_IFDIR, S_IFMT, S_IFREG,
 };
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -22,6 +22,8 @@ fn error(code: i32) -> Error {
         ENOENT => Error::NotFound,
         EEXIST => Error::Exists,
         ENAMETOOLONG => Error::TooLarge,
+        EDQUOT => Error::Quota,
+        ENOSPC => Error::NoSpace,
         EXDEV | EOPNOTSUPP => Error::Unsupported("atomic rename on this filesystem"),
         _ => Error::Io,
     }
@@ -35,11 +37,54 @@ fn checked(rc: i32) -> Result<()> {
     }
 }
 
-fn write(fd: i32, data: &[u8]) -> Result<()> {
-    if posix::write(fd, data) == data.len() as isize {
+fn write(fd: i32, mut data: &[u8]) -> Result<()> {
+    while !data.is_empty() {
+        let n = posix::write(fd, data);
+        if n <= 0 {
+            return Err(error(n as i32));
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+struct Reader {
+    fd: i32,
+    pos: u64,
+    size: u64,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        posix::close(self.fd);
+    }
+}
+
+impl PackReader for Reader {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&mut self, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        if offset > self.size || buf.len() as u64 > self.size - offset {
+            return Err(Error::Invalid("pack read range"));
+        }
+        if offset != self.pos {
+            let target = i64::try_from(offset).map_err(|_| Error::TooLarge)?;
+            if posix::lseek(self.fd, target, SEEK_SET) != target {
+                return Err(Error::Io);
+            }
+            self.pos = offset;
+        }
+        while !buf.is_empty() {
+            let n = posix::read(self.fd, buf);
+            if n <= 0 {
+                return Err(error(n as i32));
+            }
+            self.pos += n as u64;
+            buf = &mut buf[n as usize..];
+        }
         Ok(())
-    } else {
-        Err(Error::Io)
     }
 }
 
@@ -48,8 +93,8 @@ struct Local {
 }
 
 impl Local {
-    // The path IPC slot holds 4095 bytes after normalization. A directory
-    // listing carries 63 bytes per name without a truncation indicator.
+    // Path-based operations support full ext2 names. Only list() is
+    // constrained by the smaller PosixDirent buffer used for metadata.
     fn validate(&self, path: &str) -> Result<()> {
         if path.is_empty() || path.as_bytes().contains(&0) {
             return Err(Error::Invalid("path"));
@@ -59,7 +104,7 @@ impl Local {
         } else {
             self.cwd_len + 1
         };
-        if path.len() + base > 4095 || path.split('/').any(|name| name.len() >= 63) {
+        if path.len() + base > 4095 || path.split('/').any(|name| name.len() > 255) {
             return Err(Error::TooLarge);
         }
         Ok(())
@@ -179,6 +224,52 @@ impl Fs for Local {
         self.create_file(path, data, executable, true)
     }
 
+    fn reserve(&self, path: &str) -> Result<()> {
+        self.create_file(path, &[], false, false)
+    }
+
+    fn symlink(&self, target: &str, path: &str) -> Result<()> {
+        self.validate(path)?;
+        if path.len() + target.len() + self.cwd_len + 3 > 4096 {
+            return Err(Error::TooLarge);
+        }
+        checked(posix::symlink(target, path))
+    }
+
+    fn read_link(&self, path: &str) -> Result<String> {
+        self.validate(path)?;
+        posix::readlink(path).map_err(error)
+    }
+
+    fn open_pack(&self, path: &str) -> Result<Box<dyn PackReader>> {
+        self.validate(path)?;
+        let st = posix::lstat(path).map_err(error)?;
+        if st.st_mode & S_IFMT != S_IFREG {
+            return Err(Error::Invalid("pack file type"));
+        }
+        let size = u64::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
+        let fd = posix::open(path, O_RDONLY, 0);
+        checked(fd)?;
+        Ok(Box::new(Reader { fd, size, pos: 0 }))
+    }
+
+    fn create_pack(
+        &self,
+        path: &str,
+        populate: impl FnOnce(&mut PackWriter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.validate(path)?;
+        let fd = posix::open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+        checked(fd)?;
+        let result = populate(&mut |data| write(fd, data))
+            .and_then(|_| checked(posix::fsync(fd)))
+            .and(checked(posix::close(fd)));
+        if result.is_err() {
+            self.remove_file(path)?;
+        }
+        result
+    }
+
     fn checkout_files<T>(
         &self,
         anchor: &str,
@@ -191,13 +282,13 @@ impl Fs for Local {
         checked(fd)?;
         let (mut files, mut bytes) = (0, 0);
         let result = populate(&mut |path, data, exec| {
-            self.create_file(path, data, exec, false)?;
-            files += 1;
-            bytes += data.len();
             if files >= 128 || bytes >= 4 * 1024 * 1024 {
                 checked(posix::fsync(fd))?;
                 (files, bytes) = (0, 0);
             }
+            self.create_file(path, data, exec, false)?;
+            files += 1;
+            bytes += data.len();
             Ok(())
         })
         .and_then(|value| {

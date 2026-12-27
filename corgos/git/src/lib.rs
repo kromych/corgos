@@ -16,6 +16,7 @@ mod merge_lines;
 pub mod network;
 mod object;
 mod pack;
+mod packed_clone;
 mod push;
 mod refs;
 mod repository;
@@ -23,7 +24,7 @@ mod transfer;
 mod tree;
 mod worktree;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
 pub use cli::{run, USAGE};
@@ -43,6 +44,8 @@ pub enum Error {
     Unsupported(&'static str),
     TooLarge,
     ResponseTooLarge(usize),
+    Quota,
+    NoSpace,
     IndexPending(Oid),
     Conflict(String),
 }
@@ -61,6 +64,10 @@ impl fmt::Display for Error {
                 "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
             ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
+            Self::Quota => {
+                f.write_str("user resource limit exceeded, check file size and disk quotas")
+            }
+            Self::NoSpace => f.write_str("no space left on device"),
             Self::ResponseTooLarge(limit) => {
                 write!(f, "remote response exceeds {limit} bytes")
             }
@@ -78,6 +85,17 @@ pub enum Entry {
 /// Exclusive file creation inside a freshly allocated worktree.
 pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 
+/// A regular file held open across lookups. A short read must fail.
+pub trait PackReader {
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
@@ -91,6 +109,31 @@ pub trait Fs {
     fn mkdir(&self, path: &str) -> Result<()>;
     /// Write and flush a fresh regular file. Remove it on write failure.
     fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()>;
+    /// Exclusively reserve a disposable, empty placeholder.
+    fn reserve(&self, path: &str) -> Result<()> {
+        self.create(path, &[], false)
+    }
+    fn symlink(&self, _target: &str, _path: &str) -> Result<()> {
+        Err(Error::Unsupported("symbolic links"))
+    }
+    fn read_link(&self, _path: &str) -> Result<String> {
+        Err(Error::Unsupported("symbolic links"))
+    }
+    fn open_pack(&self, _path: &str) -> Result<Box<dyn PackReader>> {
+        Err(Error::Unsupported("pack streaming"))
+    }
+    /// Exclusively create a pack or index. Flush on success and remove
+    /// the incomplete file on any error, including a failed checksum.
+    fn create_pack(
+        &self,
+        _path: &str,
+        _populate: impl FnOnce(&mut PackWriter<'_>) -> Result<()>,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        Err(Error::Unsupported("pack streaming"))
+    }
     /// Populate a new clone before publishing its index or refs. An adapter
     /// with a mount-wide barrier can group writes on the anchor's filesystem.
     /// Success must cover every created file, including a partial last batch.
