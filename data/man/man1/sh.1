@@ -4,7 +4,7 @@ NAME
     sh - interactive POSIX command shell
 
 SYNOPSIS
-    sh [--no-rc] [--pty] [--tty1] [--vt N] [-l] [-t SEC] [-c cmd]
+    sh [--no-rc] [--pty] [--tty1] [--vt N] [-l] [-c cmd]
 
 DESCRIPTION
     Reads UTF-8 commands from the active TTY, SSH PTY, or a script string. Supports Tab autocomplete for builtins, /bin commands, and paths, pipelines, redirection (<, >, >>), foreground conditionals (&&, ||), background execution (&), job control (jobs, fg, bg, Ctrl+Z), command history, and builtins (cd, pwd, clear, history, umask, screensaver, sync, wait, exit).
@@ -18,8 +18,10 @@ OPTIONS
         Run with SSH pseudo-terminal line discipline
     --tty1, --vt N
         Attach shell to a specific virtual console
-    -t, --timeout SEC
-        Configure idle screensaver timeout in seconds
+    screensaver -t [SEC|default]
+        Show or set this shell's idle timeout on the active console. Use default to follow hw.console.screensaver_sec.
+    screensaver off
+        Disable idle animation in this shell. SSH and tmux shells always keep it disabled.
 
 SEE ALSO
-    ps(1), kill(1), man(1)
+    ps(1), kill(1), man(1), screensaver(1)

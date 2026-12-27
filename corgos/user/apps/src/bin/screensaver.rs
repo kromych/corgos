@@ -104,7 +104,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("  --once                Render one frame and exit");
         pprintln!("  --frames N            Render N frames and exit");
         pprintln!("  --no-clear            Keep final frame on screen after exit");
-        pprintln!("  (In shell: 'screensaver -t SEC' sets idle timeout; 'screensaver off' disables)");
+        pprintln!("  Run manually on the console or over SSH. Idle start is console only.");
+        pprintln!("  In sh, use screensaver -t [SEC|default] or screensaver off.");
         posix::exit(0);
     }
 

@@ -945,6 +945,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 _ => false,
             };
             reply.words[0] = if is_tty { 1 } else { 0 };
+            if is_tty && msg.words[0] == 0 {
+                if let Some(timeout) = st.console_idle_timeout(pid) {
+                    reply.words[1] = 1;
+                    reply.words[2] = u64::from(timeout);
+                }
+            }
         }
         x if x == PosixOp::PtyCtl as u64 => {
             let fd = msg.words[0] as usize;
