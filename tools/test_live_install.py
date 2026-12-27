@@ -20,7 +20,8 @@ Tests on x86_64 UEFI (OVMF):
    and archives only its pending crash record. A separate shared ESP install
    must preserve the existing fallback, Windows and GRUB loaders.
 5. Boot the generated USB image via xHCI with another possible root on VirtIO.
-6. Try RAM USB slot B once, reboot into A, then retry with a damaged B archive.
+6. Try RAM USB slot B once by firmware request and once by key, verifying A
+   after each reboot. Retry with a damaged B archive.
 """
 
 from __future__ import annotations
@@ -187,8 +188,8 @@ def make_gpt_disk(
         f.write(make_hdr(last_lba, 1, backup_entries_lba))
 
 
-def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> dict[str, int]:
-    """Check FAT chains in the test ESP and return each file's first byte on disk."""
+def read_esp_files(disk: Path, paths: list[str]) -> dict[str, tuple[int, bytes]]:
+    """Read FAT chains in the test ESP and return each file's disk offset and contents."""
     with disk.open("rb") as f:
         f.seek(ESP_LBA * SECTOR)
         boot = f.read(SECTOR)
@@ -241,14 +242,24 @@ def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> dict[str, int]:
                 return (high << 16) | low, size
         raise SystemExit(f"[e2e-install] FAIL: missing ESP entry {name}")
 
-    offsets = {}
-    for path, payload in expected.items():
+    files = {}
+    for path in paths:
         cluster = root
         for name in path.split("/"):
             cluster, size = lookup(cluster, name)
-        if size != len(payload) or chain(cluster)[:size] != payload:
+        payload = bytes(chain(cluster)[:size])
+        if len(payload) != size:
+            raise SystemExit(f"[e2e-install] FAIL: short ESP file {path}")
+        files[path] = ESP_LBA * SECTOR + data + (cluster - 2) * SECTOR, payload
+    return files
+
+
+def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> dict[str, int]:
+    offsets = {}
+    for path, (offset, payload) in read_esp_files(disk, list(expected)).items():
+        if payload != expected[path]:
             raise SystemExit(f"[e2e-install] FAIL: incorrect ESP loader {path}")
-        offsets[path] = ESP_LBA * SECTOR + data + (cluster - 2) * SECTOR
+        offsets[path] = offset
     return offsets
 
 
@@ -606,6 +617,29 @@ def main() -> int:
                 raise SystemExit("[e2e-install] FAIL: selected crash record was not marked consumed")
         print("[e2e-install] Step 4 PASS: replaced x64 fallback, preserved other loaders and booted partition 33.", flush=True)
 
+        # Build Step 6's image now so this separate ISO boot can arm the trial.
+        # Only the ISO and RAM USB use the private OVMF variable store in ab.
+        (recovery,) = (tmp / "media_neg" / "ram").glob("x86_64-*/slot.json")
+        ab = tmp / "media_ab"
+        blm.build_media(
+            arch="x86_64",
+            out_dir=ab,
+            skip_build=True,
+            rc_cmd=(
+                "cat /proc/mounts\n"
+                "efivar get CorgosLiveTrial -g corgos --hex\n"
+                "echo RAM_TRIAL_B_DONE\npoweroff\n"
+            ),
+            recovery_slot=recovery.parent,
+        )
+        image = ab / "ram" / "corgos-ab-x86_64.img"
+        ini_path = "EFI/CORGOS/B/live.ini"
+        _, ini = read_esp_files(image, [ini_path])[ini_path]
+        match = re.match(rb"crc32 = ([0-9a-fA-F]{8})\n", ini)
+        if not match:
+            raise SystemExit("[e2e-install] FAIL: missing trial CRC in B/live.ini")
+        trial_crc = match[1].decode("ascii")
+
         print("[e2e-install] Step 4b: Installing alongside Windows and GRUB on a shared ESP...", flush=True)
         shared = {
             **old,
@@ -621,10 +655,12 @@ def main() -> int:
             rc_cmd=(
                 "install --list\n"
                 "install --disk /dev/vda --shared-esp --default-boot --yes\n"
-                "install --disk /dev/vda --shared-esp --yes\npoweroff\n"
+                "install --disk /dev/vda --shared-esp --yes\n"
+                f"efivar set CorgosLiveTrial --hex {trial_crc}\n"
+                "efivar get CorgosLiveTrial -g corgos --hex\npoweroff\n"
             ),
         )
-        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, shared_iso, target_disk, use_kvm=args.kvm)
+        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, ab, shared_iso, target_disk, use_kvm=args.kvm)
         before, separator, after = shared_log.partition("--shared-esp and --default-boot cannot be used together")
         if not separator or "CorgOS UEFI installation complete" in before:
             raise SystemExit("[e2e-install] FAIL: conflicting boot modes were not rejected")
@@ -634,6 +670,12 @@ def main() -> int:
                 raise SystemExit(f"[e2e-install] FAIL: shared ESP list or install missing {message!r}")
         if "CorgOS UEFI installation complete" not in after:
             raise SystemExit("[e2e-install] FAIL: shared ESP installation did not complete")
+        if (
+            "Set CorgosLiveTrial (CORGOS, attrs=0x7, 4 bytes)" not in after
+            or f"0000: {bytes.fromhex(trial_crc).hex(' ')} " not in after
+        ):
+            sys.stderr.write(shared_log)
+            raise SystemExit("[e2e-install] FAIL: ISO did not arm the requested RAM USB trial")
         check_esp_loaders(target_disk, {**shared, "EFI/CORGOS/BOOTX64.EFI": loader})
         print("[e2e-install] Step 4b PASS: preserved fallback, Windows and GRUB loaders.", flush=True)
 
@@ -657,17 +699,6 @@ def main() -> int:
         print("[e2e-install] Step 5 PASS: booted the USB root and left the VirtIO disk unchanged.", flush=True)
 
         print("[e2e-install] Step 6: Testing one-boot RAM USB trial and recovery...", flush=True)
-        # Reuse the negative fixture as A. Only B has this minimal startup script.
-        (recovery,) = (tmp / "media_neg" / "ram").glob("x86_64-*/slot.json")
-        ab = tmp / "media_ab"
-        blm.build_media(
-            arch="x86_64",
-            out_dir=ab,
-            skip_build=True,
-            rc_cmd="cat /proc/mounts\necho RAM_TRIAL_B_DONE\npoweroff\n",
-            recovery_slot=recovery.parent,
-        )
-        image = ab / "ram" / "corgos-ab-x86_64.img"
 
         def ram_boot(label: str, *, press_b: bool, expect_b: bool, reuse_vars: bool) -> None:
             log = run_qemu_uefi(
@@ -678,15 +709,22 @@ def main() -> int:
                 raise SystemExit(f"[e2e-install] FAIL: {label} modified the VirtIO disk")
             expected, unexpected = ("RAM_TRIAL_B_DONE", "NEG_DONE") if expect_b else ("NEG_DONE", "RAM_TRIAL_B_DONE")
             failed_trial = "Trial read or checksum failed. Booting A." in log
+            automatic = expect_b and not press_b
             if (
                 "/dev/ram0 / ext2" not in log
                 or expected not in log or unexpected in log
                 or failed_trial != (press_b and not expect_b)
-                or (not press_b and "Default A in 5 seconds" not in log)
+                or (expect_b and "efivar get: CorgosLiveTrial (CORGOS) failed: EFI_NOT_FOUND" not in log)
+                or (automatic and "Press B to try" in log)
+                or (not automatic and "Default A in 5 seconds" not in log)
             ):
                 sys.stderr.write(log)
                 raise SystemExit(f"[e2e-install] FAIL: {label} did not select the expected RAM root")
 
+        # Both use DEVNULL for stdin. Keep the same variable store through
+        # the second boot so a persistent request would select B again.
+        ram_boot("automatic B trial", press_b=False, expect_b=True, reuse_vars=True)
+        ram_boot("reboot after automatic B", press_b=False, expect_b=False, reuse_vars=True)
         ram_boot("B trial", press_b=True, expect_b=True, reuse_vars=False)
         ram_boot("unattended reboot", press_b=False, expect_b=False, reuse_vars=True)
 
@@ -700,7 +738,7 @@ def main() -> int:
             f.seek(offset + 128)
             f.write(bytes([trial_archive[128] ^ 1]))
         ram_boot("damaged B", press_b=True, expect_b=False, reuse_vars=True)
-        print("[e2e-install] Step 6 PASS: RAM USB booted B once, then A by default and after damage.", flush=True)
+        print("[e2e-install] Step 6 PASS: one-shot firmware and keyboard trials, default and recovery A.", flush=True)
     return 0
 
 

@@ -542,7 +542,7 @@ def build_ram_usb(
     out: Path, target: str, efi_dst: str, loader: bytes, rev: str, kernel: bytes,
     initrd: bytes, esp_mib: int, recovery_slot: Path | None, log_device: str = "fb",
 ) -> Path:
-    """A is the default on every boot. Only a local keypress can select B."""
+    """Default to A unless the operator presses B or requests this specific trial once."""
     if "LIVE.USB".encode("utf-16le") not in loader:
         raise ValueError("Rebuild with a RAM USB capable loader")
     files = {efi_dst: loader, "LIVE.USB": b"CorgOS RAM USB\n"}
@@ -588,6 +588,8 @@ def build_ram_usb(
     build_usb_flash_img(esp, None, image)
     digest = write_sha256(image)
     print(f"[media] Built RAM USB: {image} ({size} MiB ESP) sha256={digest[:16]}...", flush=True)
+    if recovery_slot is not None:
+        print(f"[media] Optional one-boot B request from CorgOS: efivar set CorgosLiveTrial --hex {checksum:08x}")
     return image
 
 

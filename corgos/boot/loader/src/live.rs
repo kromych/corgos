@@ -1,11 +1,11 @@
 //! Opt-in RAM USB media. Select one directory for all files, once per boot.
-//! A missing console, an incomplete trial or a timeout leaves A selected.
+//! Without an explicit one-shot request, a missing console or a timeout selects A.
 
 use super::{parse_config, BootLoaderConfig};
 use core::time::Duration;
 use uefi::proto::console::text::Key;
 use uefi::proto::media::file::{Directory, File, FileAttribute, FileMode};
-use uefi::{boot, cstr16, CStr16, Status};
+use uefi::{boot, cstr16, runtime, CStr16, Status};
 
 use super::loader::{read_esp_file, EspFile};
 use corgos_abi::crash::{crc32_finalize, crc32_update};
@@ -67,6 +67,21 @@ impl Slot {
     }
 }
 
+// Consume the CorgOS-specific request before opening either slot. Even a
+// failed trial, a changed image or a missing slot must not arm another boot.
+// Automatic selection requires positive confirmation that deletion persisted.
+fn take_trial() -> Option<u32> {
+    let name = cstr16!("CorgosLiveTrial");
+    let mut buf = [0u8; 4];
+    let (data, _) = runtime::get_variable(name, &super::CORGOS_VENDOR, &mut buf).ok()?;
+    let token = u32::from_be_bytes(data.try_into().ok()?);
+    runtime::delete_variable(name, &super::CORGOS_VENDOR).ok()?;
+    match runtime::get_variable(name, &super::CORGOS_VENDOR, &mut buf) {
+        Err(e) if e.status() == Status::NOT_FOUND => Some(token),
+        _ => None,
+    }
+}
+
 fn select_b(a: &BootLoaderConfig, b: &BootLoaderConfig) -> bool {
     let Some(st) = uefi::table::system_table_raw() else {
         return false;
@@ -115,16 +130,21 @@ pub fn choose(root: &mut Directory) -> Result<(BootLoaderConfig, Payload), Statu
     // Cover reads on slow or unresponsive removable storage before the
     // platform watchdog is configured by the normal boot path.
     let _ = boot::set_watchdog_timer(60, 0x10000, None);
+    let trial = take_trial();
     let a = Slot::open(root, cstr16!("EFI\\CORGOS\\A")).ok_or(Status::LOAD_ERROR)?;
     if let Some(b) = Slot::open(root, cstr16!("EFI\\CORGOS\\B")) {
-        if select_b(&a.config, &b.config) {
+        let automatic = trial == Some(b.checksum);
+        if automatic || select_b(&a.config, &b.config) {
             if let Some(trial) = b.load() {
                 return Ok(trial);
             }
-            uefi::system::with_stdout(|out| {
-                use core::fmt::Write;
-                let _ = writeln!(out, "Trial read or checksum failed. Booting A.");
-            });
+            // Only the interactive path has confirmed a working console.
+            if !automatic {
+                uefi::system::with_stdout(|out| {
+                    use core::fmt::Write;
+                    let _ = writeln!(out, "Trial read or checksum failed. Booting A.");
+                });
+            }
         }
     }
     a.load().ok_or(Status::LOAD_ERROR)

@@ -29,7 +29,9 @@ python3 tools/build_live_media.py -a x86_64 --out-dir target/x1-trial \
 
 The loader reads all files from the volume that launched it. The builder checks the recovery target, boot ABI and file hashes. The loader checks the selected configuration, kernel and initrd together with CRC32 before handing off to the kernel. A failed B read or checksum falls back to A. CRC32 detects copy errors. Use trusted images and verify the distribution hashes separately.
 
-Slot selection writes no state to the stick or firmware. It skips boot-log collection and ESP crash archival. CorgOS can still use its own UEFI crash and reboot variables. [UEFI BootNext](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) selects a firmware boot entry once. Both slots use the same entry, so there is no need to modify BootNext, BootOrder, Windows BCD or the internal ESP.
+The keyboard menu keeps no state. For one unattended trial, the builder prints an optional command to run as host root on the test machine, `efivar set CorgosLiveTrial --hex XXXXXXXX`, using B's eight-digit CRC from `live.ini`. Verify the image and stick first. Read the variable back with `efivar get CorgosLiveTrial -g corgos`. Cancel a pending request with `efivar delete CorgosLiveTrial -g corgos`. A RAM USB loader with one-shot support consumes this CorgOS vendor variable before opening either slot. It automatically selects B only after confirming deletion and matching the CRC. A mismatched request leaves the keyboard menu available. A failed trial leaves A as the next default.
+
+RAM USB skips boot-log collection and ESP crash archival. CorgOS can still use its own UEFI crash and reboot variables. [UEFI BootNext](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) selects a firmware boot entry once. Both slots use the same entry, so there is no need to modify BootNext, BootOrder, Windows BCD or the internal ESP.
 
 ## Physical boot record
 
