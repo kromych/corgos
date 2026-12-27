@@ -26,7 +26,7 @@ fn all_and_explicit_selections_distinguish_equal_addresses() {
     let all = args("--nic all");
     let plan = Plan::parse(&all, &text).unwrap();
     assert_eq!(plan.url, "https://10.0.2.2:8443");
-    assert_eq!(plan.bytes, 2048 * 1024);
+    assert!(plan.nics.iter().all(|n| n.bytes == 2048 * 1024));
     assert_eq!(plan.nics.len(), 2);
     assert_eq!(plan.nics[0].name, "eth0");
     assert_eq!(plan.nics[1].name, "usb1");
@@ -34,7 +34,7 @@ fn all_and_explicit_selections_distinguish_equal_addresses() {
     let plan = Plan::parse(&selected, &text).unwrap();
     assert_eq!(plan.nics[0].name, "usb1");
     assert_eq!(plan.nics[1].name, "eth0");
-    assert_eq!(plan.bytes, 1024);
+    assert!(plan.nics.iter().all(|n| n.bytes == 1024));
     let realtek = ETH.replace("eth0", "rtl8168-eth0");
     let named = args("--nic rtl8168-eth0");
     assert!(Plan::parse(&named, &realtek).is_ok());
@@ -56,6 +56,12 @@ fn missing_inactive_or_ambiguous_selection_never_uses_default_route() {
         "--nic eth1",
         "--nic absent",
         "--nic eth0 --nic eth0",
+        "--nic eth0=2 --nic eth0",
+        "--nic eth0=2=3",
+        "--nic eth0=",
+        "--nic eth0=0",
+        "--nic eth0=262145",
+        "--nic all=2",
         "--nic all --nic eth0",
         "--nic eth0 --nic absent",
         "0 --nic all",
@@ -84,6 +90,20 @@ fn missing_inactive_or_ambiguous_selection_never_uses_default_route() {
         let mut request = args("--nic all");
         request[1] = String::from(bad);
         assert!(Plan::parse(&request, &text).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn faster_interface_can_run_longer_transfers_without_weakening_counter_checks() {
+    let request = args("1 --nic usb1 --nic eth0=2");
+    let plan = Plan::parse(&request, &[ETH, USB].concat()).unwrap();
+    assert_eq!(plan.nics[0].bytes, 1024);
+    assert_eq!(plan.nics[1].bytes, 2048);
+    let eth = ETH.replace("100 200", "16484 16584");
+    let usb = USB.replace("500 600", "8692 8792");
+    assert!(plan.verify(&format!("{eth}{usb}")).is_ok());
+    for bad in [eth.replace("16484", "16483"), eth.replace("16584", "16583")] {
+        assert!(plan.verify(&format!("{bad}{usb}")).is_err());
     }
 }
 

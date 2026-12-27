@@ -7,12 +7,21 @@ use corgos_net::http::parse_url;
 pub const PER_DIRECTION: usize = 8;
 const MAX_INTERFACES: usize = 8;
 const USAGE: &str =
-    "usage: stresstest --https8 https://IPv4:PORT [KiB] --nic NAME [--nic NAME ...] | --nic all";
+    "usage: stresstest --https8 https://IPv4:PORT [KiB] --nic NAME[=KiB] [--nic NAME[=KiB] ...] | --nic all";
+
+fn transfer_bytes(size: &str) -> Result<u64, &'static str> {
+    size.parse::<u64>()
+        .ok()
+        .filter(|n| (1..=262144).contains(n))
+        .map(|kib| kib * 1024)
+        .ok_or(USAGE)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Interface {
     pub name: String,
     pub ip: Ipv4Addr,
+    pub bytes: u64,
     mac: String,
     rx: u64,
     tx: u64,
@@ -23,7 +32,7 @@ fn external(ip: Ipv4Addr) -> bool {
 }
 
 // NetStat mode 1 includes loopback and may include adapters awaiting DHCP.
-fn inventory(text: &str) -> Result<Vec<Interface>, &'static str> {
+fn inventory(text: &str, bytes: u64) -> Result<Vec<Interface>, &'static str> {
     let mut active = Vec::new();
     for line in text.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -49,6 +58,7 @@ fn inventory(text: &str) -> Result<Vec<Interface>, &'static str> {
         active.push(Interface {
             name: String::from(*name),
             ip,
+            bytes,
             mac: String::from(*mac),
             rx: rx.parse().map_err(|_| "invalid RX counter")?,
             tx: tx.parse().map_err(|_| "invalid TX counter")?,
@@ -59,7 +69,6 @@ fn inventory(text: &str) -> Result<Vec<Interface>, &'static str> {
 
 pub struct Plan<'a> {
     pub url: &'a str,
-    pub bytes: u64,
     pub nics: Vec<Interface>,
 }
 
@@ -75,24 +84,20 @@ impl<'a> Plan<'a> {
         let url = url.trim_end_matches('/');
         let parsed = parse_url(url).map_err(|_| USAGE)?;
         let peer = parsed.host.parse().map_err(|_| USAGE)?;
-        let mut active = inventory(text)?;
+        let mut bytes = 2048 * 1024;
+        if let [size, tail @ ..] = rest {
+            if size != "--nic" {
+                bytes = transfer_bytes(size)?;
+                rest = tail;
+            }
+        }
+        let mut active = inventory(text, bytes)?;
         if !parsed.https
             || !external(peer)
             || parsed.path.contains(['?', '#'])
             || active.iter().any(|n| n.ip == peer)
         {
             return Err("expected an external IPv4 HTTPS peer");
-        }
-        let mut kib = 2048u64;
-        if let [size, tail @ ..] = rest {
-            if size != "--nic" {
-                kib = size
-                    .parse()
-                    .ok()
-                    .filter(|n| (1..=262144).contains(n))
-                    .ok_or(USAGE)?;
-                rest = tail;
-            }
         }
         if active.is_empty() {
             return Err("no active IPv4 interfaces");
@@ -105,28 +110,30 @@ impl<'a> Plan<'a> {
                 if opt != "--nic" {
                     return Err(USAGE);
                 }
+                let (name, size) = match name.split_once('=') {
+                    Some((name, size)) => (name, transfer_bytes(size)?),
+                    None => (name.as_str(), bytes),
+                };
                 let index = active
                     .iter()
-                    .position(|n| n.name == *name)
+                    .position(|n| n.name == name)
                     .ok_or("unknown, inactive or repeated interface")?;
-                nics.push(active.remove(index));
+                let mut nic = active.remove(index);
+                nic.bytes = size;
+                nics.push(nic);
                 rest = tail;
             }
             if nics.is_empty() || !rest.is_empty() {
                 return Err(USAGE);
             }
         }
-        Ok(Self {
-            url,
-            bytes: kib * 1024,
-            nics,
-        })
+        Ok(Self { url, nics })
     }
 
     pub fn verify(&self, text: &str) -> Result<(), &'static str> {
-        let active = inventory(text)?;
-        let payload = self.bytes * PER_DIRECTION as u64;
+        let active = inventory(text, 0)?;
         for before in &self.nics {
+            let payload = before.bytes * PER_DIRECTION as u64;
             let now = active
                 .iter()
                 .find(|n| n.name == before.name && n.ip == before.ip && n.mac == before.mac)

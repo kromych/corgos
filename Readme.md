@@ -509,9 +509,12 @@ Run the duplex HTTPS test as host root with a TLS 1.3 server reachable from each
 ip addr
 stresstest --https8 https://192.0.2.10:8443 8192 --nic usb0 --nic wlan0
 stresstest --https8 https://192.0.2.10:8443 8192 --nic all
+stresstest --https8 https://192.0.2.10:8443 --nic usb0=32768 --nic wlan0=512
 ```
 
 Each selected adapter starts eight downloads and eight uploads together. `--nic all` selects all active non-loopback IPv4 interfaces. The size is KiB per transfer, default 2048. For each index 0 through 7 the server must handle concurrent `GET /dl/INDEX?bytes=N` requests returning N bytes and `POST /ul/INDEX` requests accepting N bytes and replying `OK N`, both with HTTP status 200 and no redirects.
+
+Set `--nic NAME=KiB` to override the transfer size for one adapter. For example, the last command gives each Ethernet worker 32 MiB and each Wi-Fi worker 512 KiB. Adjust the sizes until the two adapters finish at about the same time.
 
 The test reports payload Mbps separately for each interface and direction from the common start until the last corresponding worker exits, including TLS setup. Each socket stays on the requested adapter. A failed transfer, a 180-second timeout, a changed adapter address or insufficient per-interface RX or TX byte counts fails the entire run.
 

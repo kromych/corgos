@@ -70,11 +70,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        self.respond(b"D" * PAYLOAD)
+        length = int(self.path.split("?bytes=")[1])
+        assert length in (PAYLOAD, PAYLOAD * 2)
+        self.respond(b"D" * length)
 
     def do_POST(self):
         length = int(self.headers["Content-Length"])
-        assert length == PAYLOAD and len(self.rfile.read(length)) == length
+        assert length in (PAYLOAD, PAYLOAD * 2) and len(self.rfile.read(length)) == length
         self.respond(f"OK {length}".encode())
 
 
@@ -144,6 +146,7 @@ def exercise(proc, server):
     for selection, names, path in [
         ("--nic eth1", ["eth1"], ""),
         ("--nic all", ["eth0", "eth1"], ""),
+        ("--nic eth1=128 --nic eth0", ["eth1", "eth0"], ""),
         ("--nic eth0 --nic eth1", ["eth0", "eth1"], "/bad"),
         ("--nic eth1", ["eth1"], ""),
     ]:
@@ -151,16 +154,17 @@ def exercise(proc, server):
         send(f"stresstest --https8 {url}{path} 64 {selection} && echo OKAY || echo FAILED")
         output = expect(prompt)
         print(output.decode(errors="replace").strip())
+        sizes = {name: PAYLOAD * 2 if f"{name}=128" in selection else PAYLOAD for name in names}
         if path:
             assert b"[HTTPS8 PASS]" not in output and b"FAILED" in output.splitlines()
             assert b"[HTTPS8 FAIL]" in output and b"BadResponse" in output
         else:
             assert b"OKAY" in output.splitlines() and output.count(b"[HTTPS8 PASS]") == len(names)
-            for name in names:
-                assert f"[HTTPS8 PASS] nic={name} source=10.0.2.15".encode() in output
-            assert output.count(b"rx_bytes=524288 tx_bytes=524288") == len(names)
+            for name, size in sizes.items():
+                assert (f"[HTTPS8 PASS] nic={name} source=10.0.2.15 8DL+8UL "
+                        f"rx_bytes={8 * size} tx_bytes={8 * size}").encode() in output
             assert output.count(b" Mbps rx_ms=") == len(names)
-        expected = {f"/dl/{i}?bytes={PAYLOAD}": len(names) for i in range(8)}
+        expected = collections.Counter(f"/dl/{i}?bytes={size}" for size in sizes.values() for i in range(8))
         expected.update({f"/ul/{i}": len(names) for i in range(8)})
         assert server.counts == expected, server.counts
     # Preserve the original 16+16 test and its route selection.

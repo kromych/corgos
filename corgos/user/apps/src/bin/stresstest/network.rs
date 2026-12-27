@@ -157,7 +157,7 @@ pub(super) fn run(args: &[String]) -> Result<(), &'static str> {
             "[HTTPS8] nic={} source={} 8DL+8UL bytes/worker={}",
             nic.name,
             nic.ip,
-            plan.bytes
+            nic.bytes
         );
         for i in 0..GROUP {
             let pid = fork_retry_eagain();
@@ -175,7 +175,7 @@ pub(super) fn run(args: &[String]) -> Result<(), &'static str> {
                 posix::close(gate);
                 worker(
                     plan.url,
-                    plan.bytes,
+                    nic.bytes,
                     unix_secs,
                     &store,
                     Some(nic),
@@ -201,8 +201,8 @@ pub(super) fn run(args: &[String]) -> Result<(), &'static str> {
         return Err(e);
     }
     plan.verify(&posix::net_stat(1).map_err(|_| "cannot read final counters")?)?;
-    let payload = plan.bytes * PER_DIRECTION as u64;
     for (nic, [rx_ns, tx_ns]) in plan.nics.iter().zip(elapsed) {
+        let payload = nic.bytes * PER_DIRECTION as u64;
         // Tenths of a decimal megabit per second, using application bytes.
         let rx = payload * 80_000 / rx_ns;
         let tx = payload * 80_000 / tx_ns;
