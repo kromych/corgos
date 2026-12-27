@@ -124,7 +124,7 @@ impl<'a, F: Fs> Repository<'a, F> {
 
     /// All names here are constructed from validated relative components.
     /// Reject symlinks at every intermediate directory.
-    fn path(&self, rel: &str, create_dirs: bool) -> Result<String> {
+    pub(crate) fn path(&self, rel: &str, create_dirs: bool) -> Result<String> {
         let mut path = self.dir.clone();
         let mut parts = rel.split('/').peekable();
         while let Some(name) = parts.next() {

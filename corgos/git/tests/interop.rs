@@ -771,3 +771,49 @@ fn explicit_force_and_exact_leases_support_branches_and_tags() {
     );
     repo.git(&["-C", "server", "fsck", "--strict"]);
 }
+
+#[test]
+fn annotated_tags_safe_branch_deletion_and_packed_ref_cleanup() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["tag", "-a", "v1", "--author", AUTHOR, "-m", "first release"]);
+    repo.same(&["cat-file", "-p", "v1"]);
+    assert_eq!(repo.git(&["cat-file", "-t", "v1"]), b"tag\n");
+    repo.corgit(&["branch", "feature/topic", "v1"]);
+    repo.git(&["tag", "keep"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.reject(&["branch", "-D", "main"]);
+    repo.corgit(&["branch", "-d", "feature/topic"]);
+    repo.reject(&["rev-parse", "feature/topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    repo.git(&["tag", "-f", "v1"]);
+    repo.corgit(&["tag", "-d", "v1"]);
+    assert_eq!(repo.git(&["tag"]), b"keep\n");
+    repo.git(&["fsck", "--strict"]);
+    repo.git(&["branch", "future"]);
+    repo.git(&["reset", "--soft", "HEAD^"]);
+    repo.reject(&["branch", "-d", "future"]);
+    repo.corgit(&["branch", "-D", "future"]);
+    repo.same(&["show-ref"]);
+}
+
+#[test]
+fn fetch_writes_only_objects_and_fetch_head_even_from_packed_bare() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["clone", ".", "peer"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    repo.corgit(&["clone", "--bare", ".", "remote"]);
+    repo.git(&["-C", "remote", "gc", "--quiet"]);
+    let before = repo.git(&["-C", "peer", "rev-parse", "HEAD"]);
+    repo.corgit(&["-C", "peer", "fetch", "../remote"]);
+    assert_eq!(repo.git(&["-C", "peer", "rev-parse", "HEAD"]), before);
+    repo.same(&["-C", "peer", "rev-parse", "FETCH_HEAD"]);
+    assert_eq!(
+        repo.git(&["-C", "peer", "rev-parse", "FETCH_HEAD"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+    repo.git(&["-C", "peer", "fsck", "--strict"]);
+}

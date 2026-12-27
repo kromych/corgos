@@ -13,27 +13,27 @@ pub enum PushPolicy {
 impl PushPolicy {
     /// Parse the arguments after `push`. An empty lease means "must be new".
     pub fn parse<'a>(args: &[&'a str]) -> Result<(Self, &'a str, &'a str)> {
-        let usage = Error::Invalid("push arguments");
+        const USAGE: Error = Error::Invalid("push arguments");
         let (mode, dest, name) = match args {
             [dest, name] => (Self::FastForward, *dest, *name),
             ["--force", dest, name] => (Self::Force, *dest, *name),
             [flag, dest, name] => {
-                let raw = flag.strip_prefix("--force-with-lease=").ok_or(usage)?;
+                let raw = flag.strip_prefix("--force-with-lease=").ok_or(USAGE)?;
                 let expected = if raw.is_empty() {
                     None
                 } else {
                     let id = raw.parse::<Oid>()?;
                     if id.0 == [0; 20] {
-                        return Err(usage);
+                        return Err(USAGE);
                     }
                     Some(id)
                 };
                 (Self::Lease(expected), *dest, *name)
             }
-            _ => return Err(usage),
+            _ => return Err(USAGE),
         };
         if dest.starts_with('-') || dest.is_empty() || name.is_empty() {
-            return Err(usage);
+            return Err(USAGE);
         }
         Ok((mode, dest, name))
     }

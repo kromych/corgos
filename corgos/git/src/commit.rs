@@ -10,15 +10,15 @@ const STAGED: Error = Error::Unsupported("staged changes");
 const MAX_FILES: usize = 1024;
 const MAX_SELECTED_BYTES: usize = 128 * 1024 * 1024;
 
-fn validate(author: &str, message: &str, paths: &[&str]) -> Result<()> {
-    let invalid = Error::Invalid("author (expected Name <email>)");
-    if author.len() > 512 || message.len() > 65_536 || paths.len() > MAX_FILES {
+pub(crate) fn validate_metadata(author: &str, message: &str) -> Result<()> {
+    const INVALID: Error = Error::Invalid("author (expected Name <email>)");
+    if author.len() > 512 || message.len() > 65_536 {
         return Err(Error::TooLarge);
     }
     let (name, email) = author
         .strip_suffix('>')
         .and_then(|s| s.split_once(" <"))
-        .ok_or(invalid)?;
+        .ok_or(INVALID)?;
     if name.is_empty()
         || name.trim() != name
         || name.contains(['<', '>'])
@@ -29,10 +29,17 @@ fn validate(author: &str, message: &str, paths: &[&str]) -> Result<()> {
         })
         || author.chars().any(char::is_control)
     {
-        return Err(invalid);
+        return Err(INVALID);
     }
     if message.trim().is_empty() || message.contains(['\0', '\r']) {
         return Err(Error::Invalid("commit message"));
+    }
+    Ok(())
+}
+
+fn validate_paths(paths: &[&str]) -> Result<()> {
+    if paths.len() > MAX_FILES {
+        return Err(Error::TooLarge);
     }
     if paths.is_empty() {
         return Err(Error::Invalid("commit (specify files)"));
@@ -48,7 +55,15 @@ fn validate(author: &str, message: &str, paths: &[&str]) -> Result<()> {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    fn ordinary_state(&self) -> Result<()> {
+    pub(crate) fn identity(&self, author: &str) -> Result<String> {
+        let timestamp = self.fs.unix_seconds()?;
+        if timestamp > i64::MAX as u64 {
+            return Err(Error::Invalid("clock"));
+        }
+        Ok(format!("{author} {timestamp} +0000"))
+    }
+
+    pub(crate) fn ordinary_state(&self) -> Result<()> {
         for name in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -128,7 +143,8 @@ impl<F: Fs> Repository<'_, F> {
     /// index must reproduce the exact HEAD tree, including untouched modes,
     /// symlinks and Gitlinks. A missing index is valid only before commit one.
     pub fn commit(&self, root: &str, author: &str, message: &str, paths: &[&str]) -> Result<Oid> {
-        validate(author, message, paths)?;
+        validate_metadata(author, message)?;
+        validate_paths(paths)?;
         if join(root, ".git") != self.dir || self.configured_bare()? {
             return Err(Error::Unsupported("commit outside a working repository"));
         }
@@ -151,17 +167,14 @@ impl<F: Fs> Repository<'_, F> {
             None if !files.is_empty() => return Err(STAGED),
             _ => (),
         }
-        let timestamp = self.fs.unix_seconds()?;
-        if timestamp > i64::MAX as u64 {
-            return Err(Error::Invalid("clock"));
-        }
+        let identity = self.identity(author)?;
         self.collect_files(root, &mut files, paths)?;
         let tree = index::tree_id(&files, |obj| self.write_object(obj))?;
         if previous == Some(tree) {
             return Err(Error::Invalid("commit (no changes)"));
         }
         let parent_line = parent.map_or_else(String::new, |id| format!("parent {id}\n"));
-        let identity = format!("{author} {timestamp} +0000");
+
         let message = message.trim_end_matches('\n');
         let raw = format!(
             "tree {tree}\n{parent_line}author {identity}\ncommitter {identity}\n\n{message}\n"

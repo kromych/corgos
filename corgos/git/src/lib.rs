@@ -10,6 +10,7 @@ pub mod advertise;
 mod cli;
 mod commit;
 mod index;
+mod management;
 mod object;
 mod pack;
 mod push;
@@ -29,7 +30,7 @@ pub use repository::Repository;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     NotFound,
     Exists,
@@ -38,6 +39,7 @@ pub enum Error {
     Unsupported(&'static str),
     TooLarge,
     IndexPending(Oid),
+    Conflict(String),
 }
 
 impl fmt::Display for Error {
@@ -48,6 +50,7 @@ impl fmt::Display for Error {
             Self::Io => f.write_str("I/O error"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
+            Self::Conflict(path) => write!(f, "conflict at {path}"),
             Self::IndexPending(id) => write!(
                 f,
                 "committed {id}, index unchanged. Check .git/index.lock before continuing"

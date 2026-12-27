@@ -6,14 +6,17 @@ use alloc::format;
 pub const USAGE: &str = "\
 usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
+       corgit [-C DIR] fetch SOURCE [REV]
+       corgit ls-remote URL
        corgit [-C DIR] commit --author 'Name <email>' -m MESSAGE FILE [FILE ...]
        corgit [-C DIR] push [--force|--force-with-lease=OID] DEST BRANCH_OR_TAG
        corgit [-C DIR] hash-object [-w] FILE
        corgit [-C DIR] cat-file (-t|-s|-p) REV
        corgit [-C DIR] rev-parse REV
        corgit [-C DIR] show-ref
-       corgit [-C DIR] branch [NAME [REV]]
-       corgit [-C DIR] tag [NAME [REV]]
+       corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
+       corgit [-C DIR] tag [NAME [REV] | -d NAME]
+       corgit [-C DIR] tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
 ";
 
 /// Shared command entry point. Arguments exclude the executable name.
@@ -49,6 +52,19 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let paths = paths.strip_prefix(&["--"]).unwrap_or(paths);
             let id = open()?.commit(root, author, message, paths)?;
             output(format!("{id}\n").as_bytes())
+        }
+        ["fetch", src, ..] if args.len() <= 3 => {
+            let rev = args.get(2).copied().unwrap_or("HEAD");
+            let id = open()?.fetch_local(&join(root, src), rev)?;
+            output(format!("{id} -> FETCH_HEAD\n").as_bytes())
+        }
+        ["branch", flag @ ("-d" | "-D"), name] => open()?.delete_ref(false, name, *flag == "-D"),
+        ["tag", "-d", name] => open()?.delete_ref(true, name, false),
+        ["tag", "-a", name, "--author", author, "-m", message, ..] if args.len() <= 8 => {
+            let repo = open()?;
+            let id = repo.resolve(args.get(7).copied().unwrap_or("HEAD"))?;
+            repo.annotate(name, id, author, message)?;
+            Ok(())
         }
         ["push", rest @ ..] => {
             let (policy, dest, name) = PushPolicy::parse(rest)?;

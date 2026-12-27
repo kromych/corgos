@@ -42,7 +42,7 @@ pub(crate) fn links(obj: &Object, mut visit: impl FnMut(Oid, Kind) -> Result<()>
 impl<F: Fs> Repository<'_, F> {
     /// Iterative traversal bounds the pending work even with deep history.
     /// Type-check repeated edges as well as each object's first occurrence.
-    fn transfer(&self, dst: &Self, mut pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
+    pub(crate) fn transfer(&self, dst: &Self, mut pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
         let mut seen = BTreeMap::new();
         let mut remaining = MAX_TRANSFER;
         while let Some((id, expected)) = pending.pop() {
