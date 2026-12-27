@@ -73,6 +73,7 @@ impl Board {
                 report,
                 enabled: true,
                 failures: 0,
+                slow_start_logged: false,
             }),
         }
     }

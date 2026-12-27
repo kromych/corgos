@@ -14,7 +14,7 @@ pub(super) fn completed(slot: u8, result: Result<(u8, u8), i32>) -> bool {
 #[derive(Default)]
 pub(super) struct ControlPages {
     shared: Option<DmaSlice>,
-    held: Vec<(u8, DmaSlice)>,
+    held: Vec<(u8, Option<DmaSlice>)>,
 }
 
 impl ControlPages {
@@ -28,15 +28,18 @@ impl ControlPages {
         self.shared.ok_or(-ENOMEM)
     }
 
-    pub(super) fn quarantine(&mut self, slot: u8) {
-        if let Some(page) = self.shared.take() {
-            self.held.push((slot, page));
-        }
+    pub(super) fn quarantine(&mut self, slot: u8, has_data: bool) {
+        // An asynchronous no-data TD can fail after another slot has
+        // quarantined the staging page. This EP0 must still stay disabled.
+        let page = if has_data { self.shared.take() } else { None };
+        self.held.push((slot, page));
     }
 
     pub(super) fn disabled(&mut self, slot: u8, arena: &mut DmaArena) {
         if let Some(idx) = self.held.iter().position(|(s, _)| *s == slot) {
-            arena.free_pages(self.held.swap_remove(idx).1);
+            if let Some(page) = self.held.swap_remove(idx).1 {
+                arena.free_pages(page);
+            }
         }
     }
 }
@@ -63,6 +66,31 @@ impl ControlCompletion {
             has_data,
             short: None,
         }
+    }
+
+    pub(super) fn take(
+        &mut self,
+        slot: u8,
+        pending: &mut VecDeque<XhciEvent>,
+    ) -> Option<(u8, u32)> {
+        let mut matched = None;
+        pending.retain(|ev| {
+            if let XhciEvent::Transfer {
+                trb_pa,
+                slot_id,
+                dci: 1,
+                cc,
+                residual,
+            } = *ev
+            {
+                if matched.is_none() && slot_id == slot {
+                    matched = self.observe(trb_pa, cc, residual);
+                    return false;
+                }
+            }
+            true
+        });
+        matched
     }
 
     pub(super) fn observe(&mut self, trb_pa: u64, cc: u8, residual: u32) -> Option<(u8, u32)> {
@@ -137,7 +165,7 @@ mod tests {
         let mut arena = unsafe { DmaArena::new(va, 0x10000, 8192) };
         let mut pages = ControlPages::default();
         let old = pages.get(1, &mut arena).unwrap();
-        pages.quarantine(1);
+        pages.quarantine(1, true);
         assert_eq!(pages.get(1, &mut arena).unwrap_err(), -EIO);
         assert_ne!(pages.get(2, &mut arena).unwrap().pa, old.pa);
         let mut slots = alloc::vec![(1, 1), (3, 2), (3, 3), (3, 4)];
@@ -152,6 +180,27 @@ mod tests {
         assert_eq!(arena.used_pages(), 2);
         pages.disabled(1, &mut arena);
         assert_eq!(arena.used_pages(), 1);
+    }
+
+    #[test]
+    fn no_data_failure_quarantines_ep0_without_claiming_another_slots_dma() {
+        let mut backing = alloc::vec![0u8; 3 * 4096];
+        let va = (backing.as_mut_ptr() as usize + 4095) & !4095;
+        // SAFETY: backing holds two complete pages following the aligned start.
+        let mut arena = unsafe { DmaArena::new(va, 0x10000, 8192) };
+        let mut pages = ControlPages::default();
+        let shared = pages.get(1, &mut arena).unwrap();
+        pages.quarantine(1, false);
+        assert_eq!(pages.get(1, &mut arena).unwrap_err(), -EIO);
+        assert_eq!(pages.get(2, &mut arena).unwrap().pa, shared.pa);
+        pages.quarantine(2, true);
+        pages.quarantine(3, false);
+        assert_eq!(pages.get(3, &mut arena).unwrap_err(), -EIO);
+        pages.disabled(1, &mut arena);
+        pages.disabled(3, &mut arena);
+        assert_eq!(arena.used_pages(), 1);
+        pages.disabled(2, &mut arena);
+        assert_eq!(arena.used_pages(), 0);
     }
 
     #[test]
@@ -171,6 +220,26 @@ mod tests {
             let (cc, residual) = td.observe(0x1020, CC_SUCCESS, 0).unwrap();
             assert_eq!((cc, requested - residual), (CC_SUCCESS, 26));
         }
+    }
+
+    #[test]
+    fn delayed_status_matches_only_its_ep0_and_trb() {
+        let event = |slot_id, dci, trb_pa| XhciEvent::Transfer {
+            slot_id,
+            dci,
+            trb_pa,
+            cc: CC_SUCCESS,
+            residual: 0,
+        };
+        let hid = event(1, 5, 0x1020);
+        let other = event(2, 1, 0x1020);
+        let mut pending = VecDeque::from([event(1, 1, 0x1000), hid, other]);
+        let mut completion = ControlCompletion::new(0x1020, false);
+        assert_eq!(completion.take(1, &mut pending), None);
+        assert_eq!(pending, [hid, other]);
+        pending.push_back(event(1, 1, 0x1020));
+        assert_eq!(completion.take(1, &mut pending), Some((CC_SUCCESS, 0)));
+        assert_eq!(pending, [hid, other]);
     }
 
     #[test]
