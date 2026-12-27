@@ -241,6 +241,35 @@ pub trait Gen9Mmio {
     fn write32(&mut self, offset: usize, val: u32);
     fn read64(&self, offset: usize) -> u64;
     fn write64(&mut self, offset: usize, val: u64);
+    fn clock_ns(&self) -> u64;
+}
+
+/// Read after the surface write so the next frame transition proves the
+/// double-buffered update latched. A 30 Hz sink can take over 33 ms. Bound
+/// both elapsed time and polls, including when the clock or scanout stops.
+pub(crate) fn wait_for_frame<M: Gen9Mmio>(
+    mmio: &M,
+    pipe: u8,
+    delay_us: &mut impl FnMut(u64),
+) -> bool {
+    let reg = PIPE_FRMCOUNT_BASE + pipe_offset(pipe);
+    let mut start = mmio.read32(reg);
+    let deadline = mmio.clock_ns().saturating_add(75_000_000);
+    for _ in 0..75 {
+        delay_us(1_000);
+        let frame = mmio.read32(reg);
+        // A powered-down MMIO read can return all ones. Require two
+        // distinct usable samples even when the first read is invalid.
+        if start == u32::MAX {
+            start = frame;
+        } else if frame != u32::MAX && frame != start {
+            return true;
+        }
+        if mmio.clock_ns() >= deadline {
+            break;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,18 +609,18 @@ impl IntelGen9Display {
     /// non-overlapping 32-block Display Data Buffer (`CUR_BUF_CFG`) + Level-0 watermark
     /// (`CUR_WM_0`), and enable the 64x64 ARGB8888 hardware cursor plane on the active pipe.
     ///
-    /// `wait_vblank` is invoked between shrinking `PLANE_BUF_CFG_1` and enabling `CUR_BUF_CFG`
+    /// Wait for a frame between shrinking `PLANE_BUF_CFG_1` and enabling `CUR_BUF_CFG`
     /// so primary and cursor planes never overlap in the Display Data Buffer (avoiding Gen9
     /// Pipe FIFO underruns). Returns `false` if safe non-overlapping DDB allocation is not
     /// possible, allowing callers to stay on the software cursor with zero flicker.
-    pub fn enable_hw_cursor<M: Gen9Mmio, F: FnMut(&M)>(
+    pub fn enable_hw_cursor<M: Gen9Mmio, F: FnMut(u64)>(
         &mut self,
         mmio: &mut M,
         cursor_phys_base: u64,
         cursor_ggtt_addr: u32,
         init_phys_x: i32,
         init_phys_y: i32,
-        mut wait_vblank: F,
+        mut delay_us: F,
     ) -> bool {
         if (cursor_phys_base & 0xFFF) != 0 || (cursor_ggtt_addr & 0xFFF) != 0 {
             return false;
@@ -624,7 +653,11 @@ impl IntelGen9Display {
             let surf = mmio.read32(PLANE_SURF_1_BASE + off);
             mmio.write32(PLANE_BUF_CFG_1_BASE + off, encode_ddb(p_start, new_p_end));
             mmio.write32(PLANE_SURF_1_BASE + off, surf);
-            wait_vblank(mmio);
+            if !wait_for_frame(mmio, self.pipe_info.pipe, &mut delay_us) {
+                mmio.write32(PLANE_BUF_CFG_1_BASE + off, p_ddb);
+                mmio.write32(PLANE_SURF_1_BASE + off, surf);
+                return false;
+            }
             self.ddb_carved = true;
             encode_ddb(new_p_end + 1, p_end)
         } else {
@@ -826,14 +859,22 @@ mod tests {
     use alloc::collections::BTreeMap;
 
     #[derive(Default)]
-    struct MockGen9Mmio {
+    struct MockGen9Mmio<'a> {
         regs32: BTreeMap<usize, u32>,
         regs64: BTreeMap<usize, u64>,
+        elapsed_us: Option<&'a core::cell::Cell<u64>>,
     }
 
-    impl Gen9Mmio for MockGen9Mmio {
+    impl Gen9Mmio for MockGen9Mmio<'_> {
+        fn clock_ns(&self) -> u64 {
+            self.elapsed_us.map_or(0, |us| us.get() * 1_000)
+        }
         fn read32(&self, offset: usize) -> u32 {
-            *self.regs32.get(&offset).unwrap_or(&0)
+            let value = *self.regs32.get(&offset).unwrap_or(&0);
+            if offset == PIPE_FRMCOUNT_BASE {
+                return value.wrapping_add((self.clock_ns() * 30 / 1_000_000_000) as u32);
+            }
+            value
         }
         fn write32(&mut self, offset: usize, val: u32) {
             // Emulate W1C for DE_PIPE_IIR registers.
@@ -853,6 +894,24 @@ mod tests {
         fn write64(&mut self, offset: usize, val: u64) {
             self.regs64.insert(offset, val);
         }
+    }
+
+    #[test]
+    fn frame_wait_handles_30hz_wrap_and_late_wakeups() {
+        let us = core::cell::Cell::new(0);
+        let mut mmio = MockGen9Mmio {
+            elapsed_us: Some(&us),
+            ..MockGen9Mmio::default()
+        };
+        // Treat initial all-ones as unreadable. A single subsequent
+        // register value, even zero, cannot prove that a frame advanced.
+        mmio.regs32.insert(PIPE_FRMCOUNT_BASE, u32::MAX);
+        assert!(wait_for_frame(&mmio, 0, &mut |n| us.set(us.get() + n)));
+        assert_eq!(us.get(), 67_000);
+        // Frozen Pipe B with a delayed first wake hits the wall-clock cap.
+        us.set(0);
+        assert!(!wait_for_frame(&mmio, 1, &mut |_| us.set(us.get() + 80_000)));
+        assert_eq!(us.get(), 80_000);
     }
 
     #[test]
@@ -907,11 +966,19 @@ mod tests {
         assert_eq!(ggtt, 0x0050_0000);
         let (px, py) = transform_cursor_pos(100, 700, 720, 1280, Rotation::Cw90, 1);
         assert_eq!((px, py), (-44, 100));
-        let mut waited_vbl = false;
-        assert!(disp.enable_hw_cursor(&mut mmio, 0x1234_0000, ggtt, px, py, |_| {
-            waited_vbl = true;
-        }));
-        assert!(waited_vbl);
+        // A stopped counter leaves the primary DDB intact and the cursor disabled.
+        let mut polls = 0;
+        assert!(!disp.enable_hw_cursor(&mut mmio, 0x1234_0000, ggtt, px, py, |_| polls += 1));
+        assert_eq!(polls, 75);
+        assert_eq!(mmio.read32(PLANE_BUF_CFG_1_BASE), encode_ddb(0, 1019));
+        assert_eq!(mmio.read32(CUR_CTL_BASE), CUR_MODE_DISABLE);
+        assert!(mmio.regs64.is_empty());
+
+        // At 30 Hz the cursor cannot claim these blocks at the old 20 ms delay.
+        let us = core::cell::Cell::new(0);
+        mmio.elapsed_us = Some(&us);
+        assert!(disp.enable_hw_cursor(&mut mmio, 0x1234_0000, ggtt, px, py, |n| us.set(us.get() + n)));
+        assert_eq!(us.get(), 34_000);
         assert_eq!(mmio.read32(PLANE_BUF_CFG_1_BASE), encode_ddb(0, 987));
         assert_eq!(mmio.read32(CUR_BUF_CFG_BASE), encode_ddb(988, 1019));
         assert_eq!(mmio.read32(CUR_WM_0_BASE), CUR_WM_L0_64X64);

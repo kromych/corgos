@@ -31,7 +31,7 @@ use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_KP_ADD, KEY_KP_SUBTRACT};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{EINVAL, ENOMEM, ENOSYS, EPERM};
+use corgos_abi::posix::{EINVAL, EIO, ENOMEM, ENOSYS, EPERM};
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
 use corgos_gfx::blit::{
@@ -85,6 +85,10 @@ impl RawGen9Mmio {
 }
 
 impl Gen9Mmio for RawGen9Mmio {
+    fn clock_ns(&self) -> u64 {
+        sys::clock_ns()
+    }
+
     fn read32(&self, offset: usize) -> u32 {
         if offset + 4 > self.len {
             return 0;
@@ -130,6 +134,8 @@ struct IntelBackend {
     vblank_notif: Option<CapId>,
     saved_internal: SavedInternalPanel,
     ext_active: Option<ActiveExternal>,
+    // While recovery is incomplete, ext_active is only a shutdown recipe.
+    recovering: bool,
     ext_fb_cap: CapId,
     ext_fb_phys: u64,
     ext_fb_va: u64,
@@ -554,7 +560,9 @@ fn format_proc_gfx(
         let pipe_b_off = pipe_offset(EXT_PIPE);
         let trans_ddi_b = ig.mmio.read32(TRANS_DDI_FUNC_CTL_BASE + pipe_b_off);
         let pipe_conf_b = ig.mmio.read32(PIPE_CONF_BASE + pipe_b_off);
-        let output_desc = if let Some(ref ext) = ig.ext_active {
+        let output_desc = if ig.recovering {
+            String::from("recovery unconfirmed, scanout DMA retained")
+        } else if let Some(ref ext) = ig.ext_active {
             format!(
                 "external {} {} ({} {}x{}@{}Hz)",
                 ext.proto.label(),
@@ -716,6 +724,7 @@ fn init_intel_backend(
         vblank_notif,
         saved_internal: SavedInternalPanel::default(),
         ext_active: None,
+        recovering: false,
         ext_fb_cap: 0,
         ext_fb_phys: 0,
         ext_fb_va: 0,
@@ -784,10 +793,7 @@ impl ServerState {
                         ggtt,
                         px,
                         py,
-                        |_| {
-                            // Allow 1 full 60 Hz frame (~20 ms) for Primary Plane DDB shrink to latch.
-                            sys::thread_sleep_ns(20_000_000);
-                        },
+                        delay_us_sleep,
                     );
                 }
             }
@@ -1133,9 +1139,7 @@ impl ServerState {
                         ggtt,
                         px,
                         py,
-                        |_| {
-                            sys::thread_sleep_ns(20_000_000);
-                        },
+                        delay_us_sleep,
                     );
                 }
             }
@@ -1146,6 +1150,9 @@ impl ServerState {
     }
 
     fn switch_to_external(&mut self, sink: ProbedSink) -> Result<(), String> {
+        if self.internal_fb_phys == 0 || self.intel.as_ref().is_some_and(|ig| ig.ext_fb_cap != 0) {
+            return Err(String::from("no safe framebuffer handoff available"));
+        }
         let ext_bytes = sink.mode.fb_bytes();
         let ext_pages = ext_bytes.div_ceil(4096) as usize;
         if ext_pages == 0 || ext_pages > 8192 {
@@ -1190,9 +1197,22 @@ impl ServerState {
         let active = match enabled {
             Ok(a) => a,
             Err(reason) => {
+                // An unresponsive pipe can still be fetching these pages.
+                // Pin one allocation and block reuse of the external GGTT range.
+                if let Some(ig) = self.intel.as_mut().filter(|ig| ig.saved_internal.external_scanout) {
+                    ig.recovering = true;
+                    ig.cursor_ggtt = None;
+                    self.comp.hw_cursor = false;
+                    ig.ext_fb_cap = fb_cap;
+                    ig.ext_fb_phys = fb_phys;
+                    ig.ext_fb_va = fb_va;
+                    ig.ext_fb_pages = ext_pages as u64;
+                    return Err(format!("{reason}, retaining scanout DMA until reboot"));
+                }
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, fb_va, ext_pages as u64);
                 heap::release_va_range(fb_va, (ext_pages * 4096) as u64);
                 let _ = sys::cap_delete(fb_cap);
+                self.apply_active_hw_cursor();
                 return Err(reason);
             }
         };
@@ -1221,6 +1241,18 @@ impl ServerState {
             ig.ext_fb_phys = fb_phys;
             ig.ext_fb_va = fb_va;
             ig.ext_fb_pages = ext_pages as u64;
+            if sys::fb_console_reconfigure(
+                CAP_PERF_READER,
+                fb_phys,
+                new_geom.phys_w,
+                new_geom.phys_h,
+                new_geom.phys_stride,
+                FB_ROTATE_0,
+            ).is_err() {
+                ig.ext_active = Some(active);
+                self.switch_to_internal()?;
+                return Err(String::from("external framebuffer handoff failed"));
+            }
             uprintln!(
                 "[gfxd] Switched to external {} {} ({} {}x{}@{}Hz, logical={}x{} scale={}); integrated screen off",
                 active.proto.label(),
@@ -1248,36 +1280,46 @@ impl ServerState {
             .as_ref()
             .is_some_and(|ig| ig.cursor_ggtt.is_some() && ig.cursor_phys != 0);
         self.comp.resize(new_geom, hw_cur);
-        let _ = sys::fb_console_reconfigure(
-            CAP_PERF_READER,
-            fb_phys,
-            new_geom.phys_w,
-            new_geom.phys_h,
-            new_geom.phys_stride,
-            FB_ROTATE_0,
-        );
         self.apply_active_hw_cursor();
         self.notify_display_changed();
         Ok(())
     }
 
-    fn switch_to_internal(&mut self) {
+    fn switch_to_internal(&mut self) -> Result<(), String> {
         let mut old_fb: Option<(CapId, u64, u64)> = None;
         if let Some(ref mut ig) = self.intel {
-            let Some(active) = ig.ext_active.take() else {
-                return;
+            let Some(active) = ig.ext_active.as_ref() else {
+                return if ig.recovering {
+                    Err(String::from("external pipe did not stop, retaining scanout DMA"))
+                } else {
+                    Ok(())
+                };
             };
             if ig.disp.hw_cursor_visible {
                 ig.disp.disable_hw_cursor(&mut ig.mmio);
             }
+            ig.recovering = true;
+            ig.cursor_ggtt = None;
+            self.comp.hw_cursor = false;
             let mut delay = delay_us_sleep;
-            disable_external_output(
+            if !disable_external_output(
                 &mut ig.mmio,
                 ig.disp.gpu.gen,
-                &active,
+                active,
                 &mut ig.saved_internal,
                 &mut delay,
-            );
+            ) {
+                return Err(String::from("display recovery unconfirmed, retaining scanout DMA"));
+            }
+            // Keep the old allocation pinned until fbcon has also moved off it.
+            sys::fb_console_reconfigure(
+                CAP_PERF_READER,
+                self.internal_fb_phys,
+                self.internal_geom.phys_w,
+                self.internal_geom.phys_h,
+                self.internal_geom.phys_stride,
+                self.internal_geom.rotation.to_abi(),
+            ).map_err(|_| String::from("integrated framebuffer handoff failed, retaining scanout DMA"))?;
             let pi = ig.internal_pipe_info;
             ig.disp.switch_active_pipe(
                 &mut ig.mmio,
@@ -1306,19 +1348,8 @@ impl ServerState {
                 active.proto.label(),
                 active.port.name()
             );
-        }
-        // Retarget kernel `fbcon` back to the integrated framebuffer BEFORE unmapping and
-        // deleting the external `DmaFrame` cap so `KERNEL_FB_WC_BASE` never points into
-        // physical pages returned to `DefaultPageBitmap`.
-        if self.internal_fb_phys != 0 {
-            let _ = sys::fb_console_reconfigure(
-                CAP_PERF_READER,
-                self.internal_fb_phys,
-                self.internal_geom.phys_w,
-                self.internal_geom.phys_h,
-                self.internal_geom.phys_stride,
-                self.internal_geom.rotation.to_abi(),
-            );
+            ig.ext_active = None;
+            ig.recovering = false;
         }
         if let Some((cap, va, pages)) = old_fb {
             let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages);
@@ -1342,9 +1373,13 @@ impl ServerState {
         self.comp.resize(self.internal_geom, hw_cur);
         self.apply_active_hw_cursor();
         self.notify_display_changed();
+        Ok(())
     }
 
-    fn rescan_outputs(&mut self, force_external: bool) -> String {
+    fn rescan_outputs(&mut self, force_external: bool) -> Result<String, String> {
+        if self.intel.as_ref().is_some_and(|ig| ig.recovering) {
+            self.switch_to_internal()?;
+        }
         let probed = if let Some(ref mut ig) = self.intel {
             let mut delay = delay_us_sleep;
             probe_external_sink(
@@ -1355,7 +1390,7 @@ impl ServerState {
                 &mut delay,
             )
         } else {
-            return String::from("No Intel Gen9/Gen9LP hardware GPU detected (GOP/virtual display).");
+            return Ok(String::from("No Intel Gen9/Gen9LP hardware GPU detected (GOP/virtual display)."));
         };
 
         if let Some(sink) = probed {
@@ -1374,7 +1409,7 @@ impl ServerState {
                 });
                 if already_same {
                     if let Some(ext) = self.intel.as_ref().and_then(|ig| ig.ext_active.as_ref()) {
-                        return format!(
+                        return Ok(format!(
                             "Active external {} {} ({} {}x{}@{}Hz)",
                             ext.proto.label(),
                             ext.port.name(),
@@ -1382,58 +1417,40 @@ impl ServerState {
                             ext.mode.width,
                             ext.mode.height,
                             ext.mode.refresh_hz
-                        );
+                        ));
                     }
                 }
                 if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
-                    self.switch_to_internal();
+                    self.switch_to_internal()?;
                 }
-                match self.switch_to_external(sink.clone()) {
-                    Ok(()) => {
-                        if let Some(ext) = self.intel.as_ref().and_then(|ig| ig.ext_active.as_ref())
-                        {
-                            format!(
-                                "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
-                                ext.proto.label(),
-                                ext.port.name(),
-                                ext.monitor_name,
-                                ext.mode.width,
-                                ext.mode.height,
-                                ext.mode.refresh_hz
-                            )
-                        } else {
-                            format!(
-                                "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
-                                sink.proto.label(),
-                                sink.port.name(),
-                                sink.monitor_name,
-                                sink.mode.width,
-                                sink.mode.height,
-                                sink.mode.refresh_hz
-                            )
-                        }
-                    }
-                    Err(e) => {
-                        uprintln!("[gfxd] External output bringup failed ({e}); keeping integrated panel");
-                        format!("External bringup failed ({e}); kept integrated panel")
-                    }
-                }
+                self.switch_to_external(sink)?;
+                let ext = self.intel.as_ref().and_then(|ig| ig.ext_active.as_ref())
+                    .ok_or_else(|| String::from("external activation unconfirmed"))?;
+                Ok(format!(
+                    "Switched to {} {} ({} {}x{}@{}Hz); integrated panel off",
+                    ext.proto.label(),
+                    ext.port.name(),
+                    ext.monitor_name,
+                    ext.mode.width,
+                    ext.mode.height,
+                    ext.mode.refresh_hz
+                ))
             } else {
-                format!(
+                Ok(format!(
                     "External {} {} detected ({} {}x{}), staying on internal (forced)",
                     sink.proto.label(),
                     sink.port.name(),
                     sink.monitor_name,
                     sink.mode.width,
                     sink.mode.height
-                )
+                ))
             }
         } else {
             if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
-                self.switch_to_internal();
-                String::from("External monitor disconnected; restored integrated panel")
+                self.switch_to_internal()?;
+                Ok(String::from("External monitor disconnected; restored integrated panel"))
             } else {
-                String::from("No external HDMI/USB-C DisplayPort monitor connected; using integrated panel")
+                Ok(String::from("No external HDMI/USB-C DisplayPort monitor connected; using integrated panel"))
             }
         }
     }
@@ -1457,7 +1474,9 @@ impl ServerState {
                 if (hpd & DdiPort::D.bit()) != 0 { "HIGH" } else { "low" },
                 if self.force_internal { "forced-internal" } else { "auto-switch-external" },
             );
-            if let Some(ref ext) = ig.ext_active {
+            if ig.recovering {
+                out.push_str("Active Output: UNKNOWN (recovery unconfirmed, scanout DMA retained)\n");
+            } else if let Some(ref ext) = ig.ext_active {
                 out.push_str(&format!(
                     "Active Output: EXTERNAL {} {} ({})\nMode: {}x{}@{}Hz pclk={} kHz link={} kHz x{}\nLogical Desktop: {}x{} scale={}\nIntegrated Panel: STOPPED\n",
                     ext.proto.label(),
@@ -1533,7 +1552,7 @@ impl ServerState {
                     if ig.disp.vblank_enabled {
                         hw_flags |= WL_HW_FLAG_VBLANK_IRQ;
                     }
-                    if let Some(ref ext) = ig.ext_active {
+                    if let Some(ext) = ig.ext_active.as_ref().filter(|_| !ig.recovering) {
                         hw_flags |= WL_HW_FLAG_EXTERNAL_ACTIVE;
                         match ext.proto {
                             ExtProto::Hdmi => hw_flags |= WL_HW_FLAG_EXT_HDMI,
@@ -1782,15 +1801,14 @@ impl ServerState {
                 );
             }
             WL_OP_DISPLAY_CTRL => {
-                let text = match msg.words[0] {
+                let result = match msg.words[0] {
                     WL_DISP_AUTO => {
                         self.force_internal = false;
                         self.rescan_outputs(false)
                     }
                     WL_DISP_INTERNAL => {
                         self.force_internal = true;
-                        self.switch_to_internal();
-                        String::from("Active Output: INTEGRATED PANEL (forced)")
+                        self.switch_to_internal().map(|()| String::from("Active Output: INTEGRATED PANEL (forced)"))
                     }
                     WL_DISP_EXTERNAL => {
                         self.force_internal = false;
@@ -1799,14 +1817,13 @@ impl ServerState {
                     WL_DISP_TOGGLE => {
                         if self.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some()) {
                             self.force_internal = true;
-                            self.switch_to_internal();
-                            String::from("Switched to integrated panel")
+                            self.switch_to_internal().map(|()| String::from("Switched to integrated panel"))
                         } else {
                             self.force_internal = false;
                             self.rescan_outputs(true)
                         }
                     }
-                    WL_DISP_STATUS_TEXT => self.format_display_status(),
+                    WL_DISP_STATUS_TEXT => Ok(self.format_display_status()),
                     WL_DISP_SET_SCALE => {
                         let req_s = if msg.words[1] == 0 {
                             None
@@ -1814,13 +1831,17 @@ impl ServerState {
                             Some((msg.words[1] as u32).clamp(1, 4))
                         };
                         let (_, s_txt) = self.apply_scale(req_s);
-                        s_txt
+                        Ok(s_txt)
                     }
                     _ => {
                         reply.words[0] = (-EINVAL as i64) as u64;
-                        String::new()
+                        Ok(String::new())
                     }
                 };
+                let text = result.unwrap_or_else(|error| {
+                    reply.words[0] = (-EIO as i64) as u64;
+                    error
+                });
                 let bytes = text.as_bytes();
                 let n = bytes.len().min(4096);
                 if cap0 != 0
@@ -2018,7 +2039,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     // If an external HDMI or USB-C DisplayPort monitor is already plugged in at boot, switch now.
     if state.intel.is_some() {
-        let _ = state.rescan_outputs(false);
+        if let Err(e) = state.rescan_outputs(false) {
+            uprintln!("[gfxd] Boot display probe failed ({e})");
+        }
     }
 
     signal_daemon_ready();
@@ -2029,7 +2052,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let Some(timeout) = hotplug.wait_timeout(sys::clock_ns) else {
             let was_ext = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
             if !state.force_internal {
-                let _ = state.rescan_outputs(false);
+                if let Err(e) = state.rescan_outputs(false) {
+                    uprintln!("[gfxd] Display switch failed ({e})");
+                }
             }
             let ext_on = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
             hotplug.after_probe(sys::clock_ns(), was_ext || ext_on || state.force_internal);

@@ -26,7 +26,7 @@ use crate::edid::{
     parse_cea_extension, parse_edid, select_best_mode, DisplayMode, ParsedEdid, EDID_BLOCK_LEN,
 };
 use crate::intel_gen9::{
-    encode_ddb, encode_ggtt_pte, pipe_offset, Gen9Mmio, IntelGen, CUR_BASE_BASE, CUR_BUF_CFG_BASE,
+    encode_ddb, encode_ggtt_pte, pipe_offset, wait_for_frame, Gen9Mmio, IntelGen, CUR_BASE_BASE, CUR_BUF_CFG_BASE,
     CUR_CTL_BASE, CUR_MODE_DISABLE, GEN9_BAR0_SIZE, GEN9_GGTT_OFFSET, PLANE_BUF_CFG_1_BASE,
     PLANE_CTL_1_BASE, PLANE_CTL_ENABLE, PLANE_OFFSET_1_BASE, PLANE_POS_1_BASE, PLANE_SIZE_1_BASE,
     PLANE_STRIDE_1_BASE, PLANE_SURF_1_BASE, PLANE_WM_1_0_BASE, PIPE_CONF_BASE, PIPE_CONF_ENABLE,
@@ -375,6 +375,8 @@ pub struct ProbedSink {
 pub struct SavedInternalPanel {
     pub saved: bool,
     pub suspended: bool,
+    /// Pipe B may still reference its framebuffer until stop is confirmed.
+    pub external_scanout: bool,
     pub pipe: u8,
     pub plane_ctl: u32,
     pub plane_surf: u32,
@@ -1549,6 +1551,25 @@ fn dp_eq_done(status: &[u8; 6], lane_count: u8) -> bool {
     true
 }
 
+fn wait_ddi<M: Gen9Mmio>(
+    mmio: &M,
+    reg: usize,
+    mask: u32,
+    expected: u32,
+    delay_us: &mut impl FnMut(u64),
+) -> bool {
+    for poll in 0..=40 {
+        if poll != 0 {
+            delay_us(50);
+        }
+        let value = mmio.read32(reg);
+        if value != u32::MAX && value & mask == expected {
+            return true;
+        }
+    }
+    false
+}
+
 /// Run full DisplayPort 1.2 Clock Recovery (TPS1) + Channel Equalization (TPS3/TPS2)
 /// link training on `port` and transition `DP_TP_CTL` to normal video mode.
 pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
@@ -1575,13 +1596,13 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
         0
     };
 
-    // 1. Program DDI buffer translation table and initial signal level (0, 0).
+    // 1. Program DDI buffer translation table. Avoid writing DDI_BUF_CTL
+    // before sampling the old enable bit for the retrain handshake below.
     if gen != IntelGen::Gen9Lp {
         skl_program_dp_buf_trans(mmio, port);
     } else {
         glk_set_lane_latency_optim(mmio, port, lane_count);
     }
-    dp_apply_signal_level(mmio, gen, port, lane_count, 0, 0, false);
 
     // 2. Wake sink to D0.
     let _ = dp_write_dpcd(mmio, port, 0x00600, &[0x01], delay_us);
@@ -1598,21 +1619,21 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
         }
         mmio.write32(tp_ctl_reg, old_tp & !DP_TP_CTL_ENABLE);
         let _ = mmio.read32(tp_ctl_reg);
-        if was_enabled {
-            for _ in 0..40 {
-                if (mmio.read32(buf_reg) & DDI_BUF_IS_IDLE) != 0 {
-                    break;
-                }
-                delay_us(50);
-            }
+        if was_enabled && !wait_ddi(mmio, buf_reg, DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, delay_us) {
+            return Err("DP DDI failed to idle before retraining".to_string());
         }
     }
 
+    dp_apply_signal_level(mmio, gen, port, lane_count, 0, 0, false);
     mmio.write32(tp_ctl_reg, DP_TP_CTL_ENABLE | enh_flag | DP_TP_CTL_TRAIN_PAT1);
     let _ = mmio.read32(tp_ctl_reg);
     dp_apply_signal_level(mmio, gen, port, lane_count, 0, 0, true);
     // Gen9 hardware requires > 518 us for DDI_BUF_CTL to leave idle (`intel_wait_ddi_buf_active`).
     delay_us(600);
+    let mask = DDI_BUF_IS_IDLE | DDI_BUF_CTL_ENABLE;
+    if !wait_ddi(mmio, buf_reg, mask, DDI_BUF_CTL_ENABLE, delay_us) {
+        return Err("DP DDI activation timed out".to_string());
+    }
 
     // 4. Configure sink 8b/10b coding, link rate, and lane count.
     let _ = dp_write_dpcd(mmio, port, 0x00107, &[0x00, 0x01], delay_us);
@@ -1728,13 +1749,12 @@ pub fn dp_train_link<M: Gen9Mmio, D: FnMut(u64)>(
     // 7. Phase 3: Send idle patterns, clear sink training pattern, enter normal video mode.
     let tp_idle = (mmio.read32(tp_ctl_reg) & !DP_TP_CTL_TRAIN_MASK) | DP_TP_CTL_TRAIN_IDLE;
     mmio.write32(tp_ctl_reg, tp_idle);
-    for _ in 0..40 {
-        if (mmio.read32(tp_st_reg) & DP_TP_STATUS_IDLE_DONE) != 0 {
-            break;
-        }
-        delay_us(50);
+    if !wait_ddi(mmio, tp_st_reg, DP_TP_STATUS_IDLE_DONE, DP_TP_STATUS_IDLE_DONE, delay_us) {
+        return Err("DP idle patterns timed out".to_string());
     }
-    let _ = dp_write_dpcd(mmio, port, 0x00102, &[0x00], delay_us);
+    if !dp_write_dpcd(mmio, port, 0x00102, &[0x00], delay_us) {
+        return Err("DP sink failed to exit training".to_string());
+    }
     let tp_norm = (mmio.read32(tp_ctl_reg) & !DP_TP_CTL_TRAIN_MASK) | DP_TP_CTL_TRAIN_NORMAL;
     mmio.write32(tp_ctl_reg, tp_norm);
     let _ = mmio.read32(tp_ctl_reg);
@@ -1934,7 +1954,7 @@ pub fn suspend_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
     internal_pipe: u8,
     saved: &mut SavedInternalPanel,
     delay_us: &mut D,
-) {
+) -> bool {
     let off = pipe_offset(internal_pipe);
     if !saved.saved {
         saved.pipe = internal_pipe;
@@ -1947,7 +1967,7 @@ pub fn suspend_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
         saved.saved = true;
     }
     if saved.suspended {
-        return;
+        return true;
     }
     // 1. Turn off integrated panel backlight (both PCH/BXT PWM and eDP PP_CONTROL BLC bit).
     if (saved.blc_ctl1 & BLC_PWM_ENABLE) != 0 {
@@ -1965,8 +1985,8 @@ pub fn suspend_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
     mmio.write32(PLANE_CTL_1_BASE + off, 0);
     mmio.write32(PLANE_BUF_CFG_1_BASE + off, 0);
     mmio.write32(PLANE_SURF_1_BASE + off, saved.plane_surf);
-    delay_us(20_000);
     saved.suspended = true;
+    wait_for_frame(mmio, internal_pipe, delay_us)
 }
 
 /// Restore the integrated panel (Pipe A primary plane + saved backlight PWM/eDP BLC).
@@ -1974,15 +1994,16 @@ pub fn resume_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
     saved: &mut SavedInternalPanel,
     delay_us: &mut D,
-) {
+) -> bool {
     if !saved.saved || !saved.suspended {
-        return;
+        return true;
     }
     let off = pipe_offset(saved.pipe);
     mmio.write32(PLANE_BUF_CFG_1_BASE + off, saved.plane_ddb);
     mmio.write32(PLANE_CTL_1_BASE + off, saved.plane_ctl);
     mmio.write32(PLANE_SURF_1_BASE + off, saved.plane_surf);
-    delay_us(20_000);
+    // Restore the backlight even if the frame counter stops during recovery.
+    let latched = wait_for_frame(mmio, saved.pipe, delay_us);
     if (saved.blc_ctl1 & BLC_PWM_ENABLE) != 0 {
         mmio.write32(BLC_PWM_DUTY1, saved.blc_duty1);
         mmio.write32(BLC_PWM_CTL1, saved.blc_ctl1);
@@ -1991,6 +2012,7 @@ pub fn resume_internal_panel<M: Gen9Mmio, D: FnMut(u64)>(
         mmio.write32(PP_CONTROL, saved.pp_control);
     }
     saved.suspended = false;
+    latched
 }
 
 /// Program GGTT PTEs at `EXT_FB_GGTT_BASE` for a physically contiguous external framebuffer.
@@ -2156,6 +2178,9 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     saved_internal: &mut SavedInternalPanel,
     delay_us: &mut D,
 ) -> Result<ActiveExternal, String> {
+    if internal_pipe == EXT_PIPE || saved_internal.external_scanout {
+        return Err("Pipe B is already in use".to_string());
+    }
     if !map_external_fb_ggtt(mmio, ext_fb_phys, ext_fb_pages) {
         return Err("external GGTT mapping out of BAR0 range".to_string());
     }
@@ -2196,8 +2221,8 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                 if !glk_phy_init(mmio, sink.port, delay_us) {
                     return Err("GLK DPIO PHY init timeout".to_string());
                 }
-            } else {
-                let _ = set_power_well(mmio, PW_IDX_MISC_IO, true, delay_us);
+            } else if !set_power_well(mmio, PW_IDX_MISC_IO, true, delay_us) {
+                return Err("DP misc IO power well timeout".to_string());
             }
             // Build `(mode, rate, lanes)` attempts: first for `sink.mode`, then automatic
             // 2-lane and 1-lane mode downgrades so USB-C Pin Assignment D docks (2 DP lanes
@@ -2259,6 +2284,9 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
                         let tp_reg = DP_TP_CTL_BASE + sink.port.idx() * 0x100;
                         mmio.write32(buf_reg, 0);
                         mmio.write32(tp_reg, 0);
+                        if !wait_ddi(mmio, buf_reg, DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, delay_us) {
+                            return Err("DP DDI failed to idle after training failure".to_string());
+                        }
                         let _ = set_power_well(mmio, sink.port.pw_ddi_idx(), false, delay_us);
                         if gen == IntelGen::Gen9Lp {
                             glk_disable_port_pll(mmio, sink.port, delay_us);
@@ -2281,33 +2309,7 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         }
     };
 
-    // PLL / DP link is locked; stop Pipe A first so its DDB blocks are released before
-    // Pipe B claims its DDB window (avoids Pipe A/B DDB overlap when UEFI GOP owns 0..879).
-    suspend_internal_panel(mmio, internal_pipe, saved_internal, delay_us);
-
-    let (stride_px, plane_ddb) = program_pipe_b_timings_and_plane(
-        mmio,
-        gen,
-        &chosen_mode,
-        sink.proto,
-        sink.port,
-        dp_mn,
-        lane_count,
-    );
-
-    if sink.proto == ExtProto::Hdmi {
-        // Enable HDMI TMDS output buffer after Pipe B and TRANS_DDI_FUNC_CTL_B are active.
-        let buf_reg = DDI_BUF_CTL_BASE + sink.port.idx() * 0x100;
-        mmio.write32(buf_reg, DDI_BUF_CTL_ENABLE);
-        for _ in 0..40 {
-            if (mmio.read32(buf_reg) & DDI_BUF_IS_IDLE) == 0 {
-                break;
-            }
-            delay_us(50);
-        }
-    }
-
-    Ok(ActiveExternal {
+    let mut active = ActiveExternal {
         port: sink.port,
         proto: sink.proto,
         monitor_name: sink.monitor_name.clone(),
@@ -2315,36 +2317,73 @@ pub fn enable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
         link_rate_khz,
         lane_count,
         ggtt_base: EXT_FB_GGTT_BASE,
-        stride_px,
-        plane_ddb,
-    })
+        stride_px: 0,
+        plane_ddb: 0,
+    };
+    // Release the integrated plane's DDB blocks before Pipe B claims them.
+    let failure = if !suspend_internal_panel(mmio, internal_pipe, saved_internal, delay_us) {
+        "internal plane did not latch"
+    } else {
+        saved_internal.external_scanout = true;
+        (active.stride_px, active.plane_ddb) = program_pipe_b_timings_and_plane(
+            mmio, gen, &chosen_mode, sink.proto, sink.port, dp_mn, lane_count,
+        );
+        let buf_reg = DDI_BUF_CTL_BASE + sink.port.idx() * 0x100;
+        if sink.proto == ExtProto::Hdmi {
+            mmio.write32(buf_reg, DDI_BUF_CTL_ENABLE);
+        }
+        let mask = DDI_BUF_IS_IDLE | DDI_BUF_CTL_ENABLE;
+        if !wait_ddi(mmio, buf_reg, mask, DDI_BUF_CTL_ENABLE, delay_us) {
+            "external DDI activation timed out"
+        } else if !wait_for_frame(mmio, EXT_PIPE, delay_us) {
+            "external pipe did not advance"
+        } else {
+            return Ok(active);
+        }
+    };
+    if !disable_external_output(mmio, gen, &active, saved_internal, delay_us) {
+        return Err(format!("{failure}, display recovery unconfirmed"));
+    }
+    Err(failure.to_string())
 }
 
-/// Tear down Pipe B external output and resume the integrated panel.
+/// Tear down Pipe B and resume the integrated panel. On timeout the caller
+/// must retain the framebuffer while `external_scanout` is still set.
 pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     mmio: &mut M,
     gen: IntelGen,
     active: &ActiveExternal,
     saved_internal: &mut SavedInternalPanel,
     delay_us: &mut D,
-) {
+) -> bool {
     let off = pipe_offset(EXT_PIPE);
-    // 1. Disable Pipe B cursor and primary plane and release Pipe B DDB blocks.
-    mmio.write32(CUR_CTL_BASE + off, CUR_MODE_DISABLE);
-    mmio.write32(CUR_BUF_CFG_BASE + off, 0);
-    mmio.write32(CUR_BASE_BASE + off, 0);
-    mmio.write32(PLANE_CTL_1_BASE + off, 0);
-    mmio.write32(PLANE_BUF_CFG_1_BASE + off, 0);
-    mmio.write32(PLANE_SURF_1_BASE + off, 0);
-    delay_us(20_000);
-
-    // 2. Disable Pipe B transcoder and wait for PIPE_CONF_STATE_ENABLE == 0.
-    mmio.write32(PIPE_CONF_BASE + off, 0);
-    for _ in 0..50 {
-        if (mmio.read32(PIPE_CONF_BASE + off) & PIPE_CONF_STATE_ENABLE) == 0 {
-            break;
+    if saved_internal.external_scanout {
+        // Give the plane disable a chance to latch before stopping its pipe.
+        // On disconnect the counter may already be frozen. In either case
+        // require confirmation from PIPE_CONF before releasing scanout DMA.
+        mmio.write32(CUR_CTL_BASE + off, CUR_MODE_DISABLE);
+        mmio.write32(CUR_BUF_CFG_BASE + off, 0);
+        mmio.write32(CUR_BASE_BASE + off, 0);
+        mmio.write32(PLANE_CTL_1_BASE + off, 0);
+        mmio.write32(PLANE_BUF_CFG_1_BASE + off, 0);
+        mmio.write32(PLANE_SURF_1_BASE + off, 0);
+        let latched = wait_for_frame(mmio, EXT_PIPE, delay_us);
+        mmio.write32(PIPE_CONF_BASE + off, 0);
+        for poll in 0..=50 {
+            if poll != 0 {
+                delay_us(1_000);
+            }
+            if mmio.read32(PIPE_CONF_BASE + off) & (PIPE_CONF_ENABLE | PIPE_CONF_STATE_ENABLE) == 0 {
+                saved_internal.external_scanout = false;
+                break;
+            }
         }
-        delay_us(1_000);
+        if saved_internal.external_scanout {
+            if latched {
+                resume_internal_panel(mmio, saved_internal, delay_us);
+            }
+            return false;
+        }
     }
 
     // 3. Disable Video DIP, TRANS_DDI_FUNC_CTL_B, TRANS_CLK_SEL_B, DP_TP_CTL, DDI_BUF_CTL.
@@ -2356,11 +2395,9 @@ pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     }
     let buf_reg = DDI_BUF_CTL_BASE + active.port.idx() * 0x100;
     mmio.write32(buf_reg, 0);
-    for _ in 0..40 {
-        if (mmio.read32(buf_reg) & DDI_BUF_IS_IDLE) != 0 {
-            break;
-        }
-        delay_us(50);
+    if !wait_ddi(mmio, buf_reg, DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, delay_us) {
+        resume_internal_panel(mmio, saved_internal, delay_us);
+        return false;
     }
 
     // 4. Disable DDI IO power well before stopping port PLL (reverse of `intel_ddi_pre_enable`).
@@ -2373,7 +2410,7 @@ pub fn disable_external_output<M: Gen9Mmio, D: FnMut(u64)>(
     }
 
     // 5. Resume integrated panel immediately.
-    resume_internal_panel(mmio, saved_internal, delay_us);
+    resume_internal_panel(mmio, saved_internal, delay_us)
 }
 
 /// Debounce HPD and retry slow dock EDID negotiation without sleeping on the IPC thread.
@@ -2448,6 +2485,7 @@ mod tests {
         dp_i2c_pos: usize,
         dp_aux_port: DdiPort,
         require_glk_pll_for_ddi_b: bool,
+        stuck: Option<(usize, u32)>,
     }
 
     impl MockExtHw {
@@ -2471,6 +2509,7 @@ mod tests {
                 dp_i2c_pos: 0,
                 dp_aux_port,
                 require_glk_pll_for_ddi_b: false,
+                stuck: None,
             }
         }
 
@@ -2566,7 +2605,16 @@ mod tests {
     }
 
     impl Gen9Mmio for MockExtHw {
+        fn clock_ns(&self) -> u64 {
+            0
+        }
+
         fn read32(&self, offset: usize) -> u32 {
+            if let Some((reg, value)) = self.stuck {
+                if reg == offset {
+                    return value;
+                }
+            }
             if offset == GMBUS2 {
                 return GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE;
             }
@@ -2678,11 +2726,18 @@ mod tests {
     }
 
     impl Gen9Mmio for AdvancingMock {
+        fn clock_ns(&self) -> u64 {
+            0
+        }
+
         fn read32(&self, offset: usize) -> u32 {
+            use crate::intel_gen9::PIPE_FRMCOUNT_BASE;
             let mut m = self.inner.borrow_mut();
             let v = m.read32(offset);
             if offset == GMBUS3 {
                 m.gmbus_pos += 4;
+            } else if offset == PIPE_FRMCOUNT_BASE || offset == PIPE_FRMCOUNT_BASE + pipe_offset(EXT_PIPE) {
+                m.regs32.insert(offset, v.wrapping_add(1));
             }
             v
         }
@@ -2709,6 +2764,37 @@ mod tests {
             let p = glk_calc_hdmi_pll(clk).expect(label);
             assert!((4_800_000..=6_700_000).contains(&p.vco_khz));
             assert!(p.dot_khz.abs_diff(clk) <= 5, "{label}: got {}", p.dot_khz);
+        }
+    }
+
+    #[test]
+    fn failed_display_latches_and_hdmi_activation_restore_the_panel() {
+        use crate::intel_gen9::PIPE_FRMCOUNT_BASE;
+        for stuck in [
+            (PIPE_FRMCOUNT_BASE, 42),
+            (PIPE_FRMCOUNT_BASE + pipe_offset(EXT_PIPE), 42),
+            (DDI_BUF_CTL_BASE + DdiPort::B.idx() * 0x100, DDI_BUF_IS_IDLE),
+        ] {
+            let mut hw = AdvancingMock {
+                inner: core::cell::RefCell::new(MockExtHw::new(
+                    &DisplayMode::MODE_1920X1080_60, "HDMI", DdiPort::C,
+                )),
+            };
+            hw.write32(PLANE_CTL_1_BASE, PLANE_CTL_XRGB8888_LINEAR);
+            hw.write32(PLANE_BUF_CFG_1_BASE, 0x01FD_0000);
+            hw.write32(BLC_PWM_CTL1, BLC_PWM_ENABLE);
+            let mut nop = |_: u64| {};
+            let sink = probe_external_sink(&mut hw, IntelGen::Gen9Lp, 16 * 1024 * 1024, true, &mut nop).unwrap();
+            hw.inner.borrow_mut().stuck = Some(stuck);
+            let mut saved = SavedInternalPanel::default();
+            assert!(enable_external_output(
+                &mut hw, IntelGen::Gen9Lp, 0, &sink, 0x2000_0000, 2025, &mut saved, &mut nop,
+            ).is_err());
+            assert!(!saved.external_scanout && !saved.suspended);
+            assert_eq!(hw.read32(PLANE_CTL_1_BASE), PLANE_CTL_XRGB8888_LINEAR);
+            assert_eq!(hw.read32(PLANE_BUF_CFG_1_BASE), 0x01FD_0000);
+            assert_eq!(hw.read32(BLC_PWM_CTL1), BLC_PWM_ENABLE);
+            assert_eq!(hw.read32(PIPE_CONF_BASE + pipe_offset(EXT_PIPE)), 0);
         }
     }
 
@@ -2764,8 +2850,14 @@ mod tests {
         assert_eq!(hw.read32(PLANE_SURF_1_BASE + 0x1000), EXT_FB_GGTT_BASE);
         assert_ne!(hw.read32(DDI_BUF_CTL_BASE + 0x100) & DDI_BUF_CTL_ENABLE, 0);
 
-        // Unplug restores Pipe A and backlight.
-        disable_external_output(&mut hw, IntelGen::Gen9Lp, &active, &mut saved, &mut nop);
+        // Even after a plane latch, keep DMA pinned if Pipe B refuses to stop.
+        hw.inner.borrow_mut().stuck = Some((PIPE_CONF_BASE + pipe_offset(EXT_PIPE), PIPE_CONF_STATE_ENABLE));
+        assert!(!disable_external_output(&mut hw, IntelGen::Gen9Lp, &active, &mut saved, &mut nop));
+        assert!(saved.external_scanout);
+        hw.inner.borrow_mut().stuck = None;
+        // A confirmed stop permits release.
+        assert!(disable_external_output(&mut hw, IntelGen::Gen9Lp, &active, &mut saved, &mut nop));
+        assert!(!saved.external_scanout);
         assert!(!saved.suspended);
         assert_eq!(hw.read32(PLANE_CTL_1_BASE), PLANE_CTL_XRGB8888_LINEAR);
         assert_eq!(hw.read32(BLC_PWM_CTL1), BLC_PWM_ENABLE);
@@ -2814,6 +2906,15 @@ mod tests {
         assert_eq!((sink.mode.width, sink.mode.height), (3840, 2160));
 
         let mut saved = SavedInternalPanel::default();
+        // A link that fails to finish idle patterns must leave eDP untouched.
+        hw.inner.borrow_mut().stuck = Some((DP_TP_STATUS_BASE + sink.port.idx() * 0x100, 0));
+        let err = enable_external_output(
+            &mut hw, IntelGen::Gen95, 0, &sink, 0x4000_0000, 8100, &mut saved, &mut nop,
+        ).unwrap_err();
+        assert!(err.contains("idle patterns"));
+        assert!(!saved.saved && !saved.external_scanout);
+        assert_eq!(hw.read32(PP_CONTROL), EDP_BLC_ENABLE | 1);
+        hw.inner.borrow_mut().stuck = None;
         let active = enable_external_output(
             &mut hw,
             IntelGen::Gen95,
@@ -2835,7 +2936,7 @@ mod tests {
         );
         assert_ne!(hw.read32(LCPLL2_CTL) & LCPLL_PLL_ENABLE, 0);
 
-        disable_external_output(&mut hw, IntelGen::Gen95, &active, &mut saved, &mut nop);
+        assert!(disable_external_output(&mut hw, IntelGen::Gen95, &active, &mut saved, &mut nop));
         assert!(!saved.suspended);
         assert_eq!(hw.read32(PP_CONTROL), EDP_BLC_ENABLE | 1);
         assert_eq!(hw.read32(LCPLL2_CTL) & LCPLL_PLL_ENABLE, 0);
