@@ -9,11 +9,7 @@ use super::{
 };
 use crate::{require, Entry, PackReader};
 use alloc::{boxed::Box, vec};
-use miniz_oxide::inflate::{
-    core::{decompress, inflate_flags::*, DecompressorOxide},
-    TINFLStatus,
-};
-
+use zlib_rs::{Inflate, InflateFlush, Status};
 type Reader = Box<dyn PackReader>;
 
 const STRIDE: usize = 128;
@@ -23,7 +19,7 @@ const ZLIB: Error = Error::Invalid("zlib stream");
 pub(crate) struct DiskPack {
     index: Index,
     data: Data,
-    decoder: Box<DecompressorOxide>,
+    decoder: Inflate,
 }
 
 struct Index {
@@ -145,7 +141,7 @@ impl DiskPack {
                 end,
                 windows: Default::default(),
             },
-            decoder: Box::default(),
+            decoder: Inflate::new(true, 15),
         })
     }
 
@@ -304,33 +300,29 @@ impl Data {
         Ok(&slot.bytes[(offset - start) as usize..])
     }
 
-    fn inflate(
-        &mut self,
-        decoder: &mut DecompressorOxide,
-        mut at: u64,
-        size: usize,
-    ) -> Result<Vec<u8>> {
-        decoder.init();
+    fn inflate(&mut self, decoder: &mut Inflate, mut at: u64, size: usize) -> Result<Vec<u8>> {
+        decoder.reset(true);
         let mut out = vec![0; size + 1];
         let mut pos = 0;
         let start = at;
         loop {
             let input = self.window(at)?;
-            let flags = TINFL_FLAG_PARSE_ZLIB_HEADER
-                | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
-                | TINFL_FLAG_HAS_MORE_INPUT;
-            let (status, used, wrote) = decompress(decoder, input, &mut out, pos, flags);
-            at += used as u64;
-            pos += wrote;
+            let before = decoder.total_in();
+            let status = decoder
+                .decompress(input, &mut out[pos..], InflateFlush::NoFlush)
+                .map_err(|_| ZLIB)?;
+            let used = decoder.total_in() - before;
+            at += used;
+            pos = decoder.total_out() as usize;
             if pos > size || at - start > (MAX_OBJECT + 64 * 1024) as u64 {
                 return Err(Error::TooLarge);
             }
             match status {
-                TINFLStatus::Done if pos == size => {
+                Status::StreamEnd if pos == size => {
                     out.truncate(size);
                     return Ok(out);
                 }
-                TINFLStatus::NeedsMoreInput if used > 0 && at < self.end => {}
+                Status::Ok if used > 0 && at < self.end => {}
                 _ => return Err(ZLIB),
             }
         }

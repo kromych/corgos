@@ -235,7 +235,9 @@ version = "0.2.3"
 dependencies = [
  "corgos_abi",
  "corgos_sha1",
+ "libc",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -293,6 +295,9 @@ dependencies = [
 [[package]]
 name = "corgos_sha1"
 version = "0.2.3"
+dependencies = [
+ "sha1",
+]
 
 [[package]]
 name = "corgos_usb"
@@ -1054,6 +1059,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1448,6 +1464,12 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

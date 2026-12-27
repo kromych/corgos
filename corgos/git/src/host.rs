@@ -1,12 +1,32 @@
 use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     sync::mpsc::sync_channel,
     thread,
 };
 
 pub struct Host;
+
+// On macOS sync_all includes a device-wide F_FULLFSYNC. Wait for each
+// file's fsync first and request the device flush once after all workers
+// have drained. The checkout contract requires a single filesystem.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn flush_data(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: file owns this descriptor for the duration of fsync.
+        // The call takes no pointers and cannot transfer ownership.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(err(e));
+        }
+    }
+}
 
 struct Reader {
     file: File,
@@ -19,8 +39,17 @@ impl PackReader for Reader {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.file.seek(SeekFrom::Start(offset)).map_err(err)?;
-        self.file.read_exact(buf).map_err(err)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buf, offset).map_err(err)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset)).map_err(err)?;
+            self.file.read_exact(buf).map_err(err)
+        }
     }
 }
 
@@ -138,6 +167,8 @@ impl Fs for Host {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut count = 0;
+            #[cfg(target_os = "macos")]
+            let mut barrier = None;
             let mut result = populate(&mut |path, data, exec| {
                 count += 1;
                 if count <= WORKERS {
@@ -148,6 +179,9 @@ impl Fs for Host {
                     let handle = thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             for file in recv {
+                                #[cfg(target_os = "macos")]
+                                flush_data(&file)?;
+                                #[cfg(not(target_os = "macos"))]
                                 file.sync_all().map_err(err)?;
                             }
                             Ok(())
@@ -156,6 +190,10 @@ impl Fs for Host {
                     workers.push((send, handle));
                 }
                 write_file(path, data, exec, |file| {
+                    #[cfg(target_os = "macos")]
+                    if barrier.is_none() {
+                        barrier = Some(file.try_clone().map_err(err)?);
+                    }
                     workers[count % WORKERS].0.send(file).map_err(|_| Error::Io)
                 })
             });
@@ -166,6 +204,10 @@ impl Fs for Host {
                 if let Err(e) = handle.join().unwrap_or(Err(Error::Io)) {
                     result = Err(e);
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(file) = barrier {
+                file.sync_all().map_err(err)?;
             }
             result
         })

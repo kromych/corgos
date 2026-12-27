@@ -1,5 +1,5 @@
 //! Host adapter. The command parser and Git storage are shared with CorgOS.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod host;
 mod host_transport;
