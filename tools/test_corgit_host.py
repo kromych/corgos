@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the host curl adapter against a disposable local smart HTTPS server."""
+import argparse
 import http.server
 import os
 from pathlib import Path
@@ -64,11 +65,52 @@ def exercise(work, env, port):
     assert git("-C", "sink", "rev-parse", "sample^{}") == head
     client(*prefix, "fetch", dest, "main")
     assert git("-C", "copy", "rev-parse", "FETCH_HEAD") == head
+    (work / "fixture/file").write_bytes(content + b"changed")
+    git("-C", "fixture", "commit", "-qam", "next")
+    client("-C", "copy", "pull", source, "main")
+    assert (work / "copy/file").read_bytes() == content + b"changed"
     git("-C", "sink", "fsck", "--strict")
     print("Host HTTPS trust, authorization, discovery, clone, branch and tag push and fetch passed")
 
 
+def exercise_ssh(work):
+    from test_corgit_ssh import peer
+
+    corgit = ROOT / "target/release/corgit"
+    with peer(work) as (url, expected, env):
+        env["CORGIT_SSH_CONFIG"] = str(work / "client.conf")
+
+        def run(*args):
+            return subprocess.check_output(args, cwd=work, env=env, timeout=30)
+
+        assert run(corgit, "ls-remote", url) == expected
+        run(corgit, "clone", url, "copy")
+        assert (work / "copy/large").read_bytes() == (work / "src/large").read_bytes()
+        (work / "copy/file").write_text("hello CorgOS\\n")
+        new = run(corgit, "-C", "copy", "commit", "--author", "Test <test@example.invalid>",
+                  "-m", "second", "file").strip()
+        assert new in run(corgit, "-C", "copy", "push", url, "main")
+        run(corgit, "-C", "copy", "tag", "tested")
+        assert new in run(corgit, "-C", "copy", "push", url, "tested")
+        assert new in run(corgit, "-C", "src", "fetch", url, "main")
+        assert run("git", "-C", "src", "rev-parse", "FETCH_HEAD").strip() == new
+        run(corgit, "-C", "src", "pull", url, "main")
+        assert run("git", "-C", "src", "rev-parse", "HEAD").strip() == new
+        for name in ("fixture.git", "copy", "src"):
+            run("git", "-C", name, "fsck", "--strict")
+        (work / "pins").write_text("")
+        refusal = subprocess.run([corgit, "ls-remote", url], env=env, cwd=work,
+                                 timeout=30, capture_output=True)
+        assert refusal.returncode == 1 and not refusal.stdout
+        print("Host SSH clone, commit, branch and tag push, fetch, pull and unknown host rejection passed")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ssh", action="store_true", help="Also run the loopback OpenSSH fixture")
+    if parser.parse_args().ssh:
+        with tempfile.TemporaryDirectory(prefix="corgit-host-ssh-") as temp:
+            exercise_ssh(Path(temp))
     with tempfile.TemporaryDirectory(prefix="corgit-host-") as temp, \
             Server(("127.0.0.1", 0), Handler) as server:
         work = Path(temp)

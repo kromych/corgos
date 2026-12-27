@@ -9,11 +9,15 @@ cargo run --release --frozen -p corgos_git -- --help
 
 ## Repository format
 
-Corgit reads SHA-1 repositories with a regular Git directory, loose objects, pack versions 2 and 3 with v2 indexes, loose heads and tags, and `packed-refs`. A revision can be a full object ID, `HEAD`, a local branch or tag, or a full local ref name. Use the full name if a branch and tag share a name. Creating a branch requires a commit. Creating a tag writes a direct reference. Existing annotated tags keep their tag objects.
+Corgit reads SHA-1 repositories with a regular Git directory, loose objects, pack versions 2 and 3 with v2 indexes, loose heads and tags, and `packed-refs`. A revision can be a full object ID, `HEAD`, a local branch or tag, or a full local ref name. Use the full name if a branch and tag share a name. Creating a branch requires a commit. Use `tag NAME [REV]` for a direct tag or `tag -a NAME --author 'Name <email>' -m MESSAGE [REV]` to write an annotated tag. Creating a branch from an annotated tag follows it to its commit.
+
+`fetch SOURCE [REF]` copies a local branch or tag and updates only `FETCH_HEAD`. It defaults to the source HEAD. Use `branch -d NAME` to delete a branch contained in HEAD or `branch -D NAME` to explicitly discard an unmerged branch. Neither deletes the active branch. `tag -d NAME` removes a tag. Deleting a loose ref also removes its older packed value and any peeled tag entry under the Git locks.
 
 The pack reader checks the pack and index hashes, object offsets, object sizes, zlib stream boundaries and the requested object's ID. It expands offset and reference deltas iteratively. A transfer follows commit parents and trees, tag targets and tree entries. The supported checks do not replace `git fsck --strict`.
 
 A local clone needs a new destination directory. It writes the reachable objects as loose files and preserves local heads, tags and a symbolic or detached HEAD. A working clone writes an index v2 and checks out the committed files, including executable bits. Gitlinks become empty submodule directories. A bare clone can store symlink objects. Working checkouts refuse symlinks. Hooks, the source config, remote refs, staged changes and untracked files stay in the source.
+
+Use `checkout BRANCH` to switch branches, `checkout -b NAME [REV]` to create and switch, or `checkout --detach REV` to inspect a revision. `switch` accepts `-c` for branch creation. `pull SOURCE [REF]` fetches and requests a fast-forward. `merge --ff-only REV` advances the current branch without creating a merge commit. `ORIG_HEAD` records the old tip when advancing.
 
 A commit requires an attached branch, a working repository with a direct `core.bare = false` setting, an explicit identity and a list of regular files relative to the repository root. For example, `corgit commit --author 'Corgi User <corgi@example.invalid>' -m 'Add the build script' build.sh` assigns the same identity and UTC timestamp to author and committer. Corgit stores the selected files as raw bytes and takes their executable bits from the filesystem. Specify literal paths. It does not apply ignore rules, run filters or hooks, walk directories, infer deletions or stage other edits.
 
@@ -27,6 +31,8 @@ Choose a trusted root. Corgit rejects symlinks in repository metadata and create
 
 The `Fs` adapter must create files exclusively, flush complete writes and support atomic rename within one directory, including replacement of an existing regular file. A reference update creates `<ref>.lock`, rechecks the loose or packed old value while holding that lock, then renames the lock to the destination. On failure it removes its own lock. A filesystem that lacks atomic rename must report an error. Emulating rename with unlink and copy would expose missing or partial references.
 
+Switching or advancing a branch refuses staged changes and checks affected files for local edits and untracked collisions. Unrelated edits stay in place. Corgit refuses to replace a symlink, a submodule or a directory with a regular file. A changed file moves to an exclusive sibling backup before replacement. On a failed operation, Corgit restores the originals before releasing its locks. After an interruption inspect any `.corgit-*` backups and lock files. Changes to several files cannot be atomic as a group.
+
 A commit writes the proposed index to `.git/index.lock` and acquires `.git/HEAD.lock`. It rechecks the current index, HEAD and branch tip before publishing the new branch value. The final rename publishes the index. If that rename fails, `IndexPending` reports the commit ID and keeps the prepared index. Check for active writers, confirm HEAD still matches the reported ID and inspect the lock before recovery. With Git installed, `GIT_INDEX_FILE=.git/index.lock git diff --cached --exit-code HEAD` should find no differences. Only then, while the repository stays idle, replace `.git/index` with `.git/index.lock`.
 
 This gives atomic visibility for one file. It does not promise durability across power loss. A failed clone can leave an incomplete directory. HEAD is published last. A failed commit or push can leave unreachable objects. Inspect an interrupted operation before removing any stale lock.
@@ -37,4 +43,4 @@ This gives atomic visibility for one file. It does not promise durability across
 - Up to 1,024 selected files and 128 MiB per commit, 16 MiB of index data, 512 bytes of identity and 64 KiB of message text.
 - Up to 64 deltas per chain, 100,000 unique objects and 512 MiB of object contents per transfer. Checkout has its own 512 MiB limit, 100,000 entries, 8 MiB of names and a 2,048-byte path limit.
 - UTF-8 paths and refs. Tree names containing control characters or backslashes are unsupported. Ref names are limited to 1,024 bytes. The packed refs file is limited to 2 MiB. The host adapter reads at most 16,384 names per directory.
-- No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations, revision expressions or network transport.
+- No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations or revision expressions. See [network transports](../../docs/corgit.md#https-and-ssh-remotes) for wire protocol and transfer limits.

@@ -161,8 +161,8 @@ pub fn run(
         ["ls-remote", url]
         | ["clone", url, _]
         | ["clone", "--bare", url, _]
-        | ["fetch", url]
-        | ["fetch", url, _]
+        | ["fetch" | "pull", url]
+        | ["fetch" | "pull", url, _]
         | ["push", url, _]
         | ["push", _, url, _]
             if network_url(url) =>
@@ -196,14 +196,20 @@ pub fn run(
                         output(format!("Cloned into {path}\n").as_bytes())
                     }
                     _ => {
+                        let repo = open()?;
                         let id = fetch::fetch(
-                            &open()?,
+                            &repo,
                             args.get(2).copied().unwrap_or("HEAD"),
                             ad,
                             url,
                             peer,
                         )?;
-                        output(format!("{id} -> FETCH_HEAD\n").as_bytes())
+                        if args[0] == "pull" {
+                            let current = repo.fast_forward(root, &format!("{id}"))?;
+                            output(format!("HEAD at {current}\n").as_bytes())
+                        } else {
+                            output(format!("{id} -> FETCH_HEAD\n").as_bytes())
+                        }
                     }
                 }
             }

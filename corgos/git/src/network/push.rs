@@ -72,12 +72,13 @@ fn pack(
     tip: Oid,
     mut known: BTreeSet<Oid>,
     base: Option<Oid>,
+    request: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let mut budget = 512_usize * 1024 * 1024;
     if let Some(old) = base {
         mark_tree(repo, old, &mut known, &mut budget)?;
     }
-    let mut writer = Writer::new();
+    let mut writer = Writer::new(request);
     let mut pending = vec![(tip, None)];
     let mut seen = BTreeMap::new();
     while let Some((id, expected)) = pending.pop() {
@@ -153,7 +154,7 @@ pub(super) fn send(
     packet(&mut request, &format!("{old} {id} {key}\0report-status\n"))?;
     request.extend_from_slice(b"0000");
     let known = ad.refs.into_iter().map(|(_, id)| id).collect();
-    request.extend_from_slice(&pack(repo, id, known, base)?);
+    let request = pack(repo, id, known, base, request)?;
     status(&peer.exchange(url, RECEIVE, &request, MAX_STATUS)?, &key)?;
     Ok((key, id))
 }

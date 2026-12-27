@@ -179,6 +179,11 @@ impl Fs for Local {
         checked(posix::rename_atomic(from, to))
     }
 
+    fn remove_dir(&self, path: &str) -> Result<()> {
+        self.validate(path)?;
+        checked(posix::rmdir(path))
+    }
+
     fn remove_file(&self, path: &str) -> Result<()> {
         self.validate(path)?;
         checked(posix::unlink(path))

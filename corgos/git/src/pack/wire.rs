@@ -129,13 +129,18 @@ pub(crate) fn import(repo: &Repository<'_, impl Fs>, bytes: &[u8]) -> Result<BTr
 pub(crate) struct Writer {
     bytes: Vec<u8>,
     count: usize,
+    start: usize,
 }
 
 impl Writer {
-    pub(crate) fn new() -> Self {
+    /// Append directly to the request. Large pushes need only one pack buffer.
+    pub(crate) fn new(mut bytes: Vec<u8>) -> Self {
+        let start = bytes.len();
+        bytes.extend_from_slice(b"PACK\0\0\0\x02\0\0\0\0");
         Self {
-            bytes: b"PACK\0\0\0\x02\0\0\0\0".to_vec(),
+            bytes,
             count: 0,
+            start,
         }
     }
 
@@ -159,7 +164,7 @@ impl Writer {
         }
         self.bytes.push(b);
         let compressed = compress_to_vec_zlib(&obj.data, 6);
-        if self.bytes.len() + compressed.len() + 20 > MAX_PACK_BYTES {
+        if self.bytes.len() - self.start + compressed.len() + 20 > MAX_PACK_BYTES {
             return Err(Error::TooLarge);
         }
         self.bytes.extend_from_slice(&compressed);
@@ -168,8 +173,10 @@ impl Writer {
     }
 
     pub(crate) fn finish(mut self) -> Vec<u8> {
-        self.bytes[8..12].copy_from_slice(&(self.count as u32).to_be_bytes());
-        self.bytes.extend_from_slice(&sha1(&self.bytes));
+        self.bytes[self.start + 8..self.start + 12]
+            .copy_from_slice(&(self.count as u32).to_be_bytes());
+        self.bytes
+            .extend_from_slice(&sha1(&self.bytes[self.start..]));
         self.bytes
     }
 }

@@ -7,7 +7,43 @@ use corgos_git::{
     network::{authorization, service_url, Transport},
     Error, Result,
 };
-use corgos_net::http::{http_get_stream_with_headers, https_post_stream_response, HttpError};
+use corgos_net::http::{
+    http_get_stream_with_headers, https_post_stream_response, HttpConnector, HttpError, HttpStream,
+};
+use libcorgo::sys;
+
+// The ordinary client bounds each idle wait. Also bound a peer that makes
+// just enough progress to avoid the idle timeout across many TLS records.
+struct Timed<T>(T, u64);
+
+impl<T> Timed<T> {
+    fn check(&self) -> core::result::Result<(), HttpError> {
+        if sys::clock_ns() >= self.1 {
+            Err(HttpError::IoError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl HttpConnector for Timed<net_client::Connector> {
+    type Stream = Timed<net_client::TcpStream>;
+    fn connect(&mut self, host: &str, port: u16) -> core::result::Result<Self::Stream, HttpError> {
+        self.check()?;
+        Ok(Timed(self.0.connect(host, port)?, self.1))
+    }
+}
+
+impl HttpStream for Timed<net_client::TcpStream> {
+    fn read(&mut self, buf: &mut [u8]) -> core::result::Result<usize, HttpError> {
+        self.check()?;
+        self.0.read(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> core::result::Result<(), HttpError> {
+        self.check()?;
+        self.0.write_all(buf)
+    }
+}
 
 struct Secret(Vec<u8>);
 
@@ -58,6 +94,11 @@ impl<'a> Peer<'a> {
         }
         let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
         let store = load_system_trust_store();
+        let budget = if request.is_some() { 300 } else { 45 };
+        let mut connector = Timed(
+            net_client::Connector,
+            sys::clock_ns().saturating_add(budget * 1_000_000_000),
+        );
         let mut response = Vec::new();
         let size = |_: u16, n: Option<u64>, _: bool| {
             if n.is_some_and(|n| n > limit as u64) {
@@ -75,7 +116,7 @@ impl<'a> Peer<'a> {
         if let Some(data) = request {
             headers.push(("Content-Type", &mime));
             https_post_stream_response(
-                &mut net_client::Connector,
+                &mut connector,
                 &url,
                 now,
                 &store,
@@ -86,7 +127,7 @@ impl<'a> Peer<'a> {
             )
         } else {
             http_get_stream_with_headers(
-                &mut net_client::Connector,
+                &mut connector,
                 &url,
                 now,
                 Some(&store),
