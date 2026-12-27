@@ -268,6 +268,7 @@ fn test_ref_replacement(path: &str, lock: &str) {
     assert!(writer >= 0);
     assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_WRONLY, 0o600), -EEXIST);
     assert_eq!(posix::write(writer, b"new"), 3);
+    assert_eq!(posix::open(lock, O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0o600), -EEXIST);
     assert_eq!(posix::fsync(writer), 0);
     assert_eq!(posix::rename_atomic(lock, "/not-a-sibling"), -EXDEV);
     assert_eq!(posix::read_file_bytes(path).unwrap(), b"old");
