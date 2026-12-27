@@ -643,7 +643,12 @@ fn connect(cfg: &ServerBootConfig, network: Option<&network::Network>) -> Result
                     session.active()?.local,
                     net.nonce,
                 )?;
-                session.associate(dev, &peer)?;
+                let result = session.associate(dev, &peer);
+                uprintln!(
+                    "[iwlwifid] 8265 TE reply[status,id,uid,mac] notice[uid,mac,action,ok] {:?}",
+                    session.active()?.time_event
+                );
+                result?;
                 uprintln!("[iwlwifid] 8265 associated, awaiting WPA2 authorization");
                 station.authorize(session, dev, &peer)?;
                 return net.serve(dev, session, &mut station);

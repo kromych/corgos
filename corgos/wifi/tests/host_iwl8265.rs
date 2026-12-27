@@ -1029,10 +1029,43 @@ mod station {
     }
 
     #[test]
+    fn only_matching_executed_time_event_start_permits_association() {
+        let mut response = [0; 16];
+        response[8] = 42;
+        let mut notice = [0; 24];
+        notice[8] = 42;
+        notice[16] = 1;
+        notice[20] = 1;
+        let mut te = live::AssociationEvent::default();
+        assert!(te.response(&response[..12]).is_err());
+        response[4] = 1;
+        assert!(te.response(&response).is_err());
+        response[4] = 0;
+        response[0] = 1;
+        let uid = te.response(&response).unwrap();
+        assert_eq!(te.started(uid), Ok(false));
+        assert!(te.notify(&notice[..20]).is_err());
+        notice[8] = 41;
+        te.notify(&notice).unwrap();
+        assert_eq!(te.started(uid), Ok(false));
+        notice[8] = 42;
+        notice[20] = 0;
+        te.notify(&notice).unwrap();
+        assert!(te.started(uid).is_err());
+        notice[20] = 1;
+        te.notify(&notice).unwrap();
+        assert_eq!(te.started(uid), Ok(true));
+        notice[16] = 2;
+        te.notify(&notice).unwrap();
+        assert!(te.started(uid).is_err());
+    }
+
+    #[test]
     fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
         let mut bus = scan(true);
         let mut event = [0; 16];
-        event[0] = 1;
+        // The echoed status is only diagnostic. A successful START
+        // in this same page must be retained until its UID is known.
         event[8] = 42;
         let mut start = [0; 24];
         start[8] = 42;
@@ -1054,7 +1087,7 @@ mod station {
             [packet(0x29, 15, &event), packet(0x2a, 0x8000, &start)].concat(),
             [completion(5, 0), mpdu(&auth)].concat(),
             [completion(5, 1), mpdu(&assoc), first].concat(),
-            packet(0x18, 16, &[1, 0, 0, 0]),
+            packet(0x18, 16, &[1, 0, 4, 0]),
             packet(0x28, 17, &[]),
             packet(0x2c, 18, &[]),
             packet(0xd0, 19, &[]),
