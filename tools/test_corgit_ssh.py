@@ -137,6 +137,9 @@ def exercise(proc, url, expected, bulk):
     print("Verified required host pin and binary Git advertisement over SSH")
     lines = command(f"corgit clone {url} work && cat work/file")
     assert b"hello world" in lines, lines
+    original = next(line.split(b"\t")[0] for line in expected.splitlines() if line.endswith(b"\trefs/heads/main"))
+    lines = command("corgit clone --bare work before && corgit -C before rev-parse main")
+    assert original in lines, lines
     print("SSH clone with a multi-packet pack succeeded")
     for name in bulk:
         command(f"cat /usr/share/{name} > work/{name}")
@@ -148,6 +151,26 @@ def exercise(proc, url, expected, bulk):
     assert any(head in line for line in lines), lines
     lines = command(f"corgit -C work tag sent HEAD && corgit -C work push {url} sent")
     assert any(head in line for line in lines), lines
+    # Use a second writer to attempt a rewind. Check the actual advertised
+    # tip after each refusal and successful update, including an empty pack
+    # when the remote already has the new tip through its tag.
+    def check_main(tip):
+        lines = command(f"corgit ls-remote {url}")
+        assert tip + b"\trefs/heads/main" in lines, lines
+        assert head + b"\trefs/tags/sent" in lines, lines
+
+    for flag in ("", "--force-with-lease=" + original.decode()):
+        lines = command(f"corgit -C before push {flag} {url} main || echo REFUSED")
+        assert b"REFUSED" in lines, lines
+        check_main(head)
+    for flag in ("--force-with-lease=" + head.decode(), "--force"):
+        lines = command(f"corgit -C before push {flag} {url} main")
+        assert original + b" -> refs/heads/main" in lines, lines
+        check_main(original)
+        lines = command(f"corgit -C work push {url} main")
+        assert head + b" -> refs/heads/main" in lines, lines
+        check_main(head)
+    print("SSH rewind protection, explicit leases, force and tag preservation passed")
     return head
 
 
@@ -175,7 +198,7 @@ def main():
         bulk = [f"fresh{i}" for i in range(5)] if args.bulk else []
         for name in bulk:
             (files / name).write_bytes(os.urandom(4 * 1024 * 1024))
-        run.mkext2.build_ext2_image(root, work / f"disk-{args.arch}.img", size_mib=128 if bulk else 32)
+        run.mkext2.build_ext2_image(root, work / f"disk-{args.arch}.img", size_mib=128 if bulk else 48)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 head = exercise(proc, url, expected, bulk)
