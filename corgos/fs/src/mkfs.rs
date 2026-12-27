@@ -90,6 +90,21 @@ pub fn format_ext2<D: BlockDevice>(
     volume_label: &str,
     now_unix: u32,
 ) -> Result<MkfsStats, i32> {
+    format_with_uuid(dev, volume_label, now_unix, None)
+}
+
+/// Label a new raw VM test disk exactly as tools/mkext2.py does. Real
+/// partitions retain their generated filesystem UUID and GPT identity.
+pub fn format_test_root<D: BlockDevice>(dev: &mut D) -> Result<MkfsStats, i32> {
+    format_with_uuid(dev, "CorgOS-Test", 0, Some(*b"CORGOS-EXT2-ROOT"))
+}
+
+fn format_with_uuid<D: BlockDevice>(
+    dev: &mut D,
+    volume_label: &str,
+    now_unix: u32,
+    uuid: Option<[u8; 16]>,
+) -> Result<MkfsStats, i32> {
     let raw_blocks = dev.block_count().min(u32::MAX as u64) as u32;
     if raw_blocks < 128 {
         return Err(-ENOSPC);
@@ -218,6 +233,9 @@ pub fn format_ext2<D: BlockDevice>(
     sb_raw[112..120].copy_from_slice(&uuid_lo);
     sb_raw[110] = (sb_raw[110] & 0x0F) | 0x40; // UUID v4 marker
     sb_raw[112] = (sb_raw[112] & 0x3F) | 0x80;
+    if let Some(uuid) = uuid {
+        sb_raw[104..120].copy_from_slice(&uuid);
+    }
     let lbl = volume_label.as_bytes();
     let lbl_len = lbl.len().min(16);
     sb_raw[120..120 + lbl_len].copy_from_slice(&lbl[..lbl_len]);
@@ -364,6 +382,20 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn raw_test_root_marker_is_present_in_backups_only_when_requested() {
+        let mut image = SparseBlockDev::new(65536);
+        let mut buf = [0; BLOCK_SIZE];
+        format_ext2(&mut image, "real", 0).unwrap();
+        image.read_block(0, &mut buf).unwrap();
+        assert_ne!(&buf[1128..1144], b"CORGOS-EXT2-ROOT");
+        format_test_root(&mut image).unwrap();
+        image.read_block(0, &mut buf).unwrap();
+        assert_eq!(&buf[1128..1144], b"CORGOS-EXT2-ROOT");
+        image.read_block(MAX_BLOCKS_PER_GROUP, &mut buf).unwrap();
+        assert_eq!(&buf[104..120], b"CORGOS-EXT2-ROOT");
     }
 
     #[test]

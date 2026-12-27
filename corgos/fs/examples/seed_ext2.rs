@@ -3,7 +3,7 @@
 //! and only keeps a bounded cache while copying the input directory.
 #![forbid(unsafe_code)]
 
-use corgos_fs::{mkfs::format_ext2, BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE};
+use corgos_fs::{mkfs::format_test_root, BlockDevice, CachedBlockDev, ExtFs, BLOCK_SIZE};
 use std::{
     env,
     fs::{self, File},
@@ -86,7 +86,7 @@ fn main() {
             .unwrap(),
     );
     image.0.set_len(SIZE).unwrap();
-    format_ext2(&mut image, "CorgOS-Test", 0).unwrap();
+    format_test_root(&mut image).unwrap();
     let mut fs = ExtFs::mount(CachedBlockDev::new(image, 4096)).unwrap();
     populate(&mut fs, Path::new(&args[1]), "", &mut vec![0; 256 * 1024]);
     fs.device().flush_all().unwrap();
