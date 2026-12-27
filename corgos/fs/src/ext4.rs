@@ -1697,9 +1697,7 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn create_hard_link(&mut self, old_path: &str, new_path: &str) -> Result<(), i32> {
-        if self.resolve_path_nofollow(new_path).is_ok() {
-            return Err(-EEXIST);
-        }
+        let (parent_ino, name) = self.vacant_child(new_path)?;
         let target_ino = self.resolve_path_nofollow(old_path)?;
         let mut inode = self.read_inode(target_ino)?;
         if (inode.mode as u32 & S_IFMT) == S_IFDIR {
@@ -1710,8 +1708,6 @@ impl<D: BlockDevice> ExtFs<D> {
             S_IFLNK => 7,
             _ => 1,
         };
-        let (parent_path, name) = Self::split_parent(new_path)?;
-        let parent_ino = self.resolve_path(parent_path)?;
         self.add_dir_entry(parent_ino, target_ino, ftype, name)?;
         inode.links_count = inode.links_count.saturating_add(1);
         self.write_inode(&inode)

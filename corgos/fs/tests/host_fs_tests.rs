@@ -159,6 +159,30 @@ fn checkout_reuses_path_inodes() {
 }
 
 #[test]
+fn hard_link_requires_a_complete_destination_lookup() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.create_file("/source", 0o600).unwrap();
+    let dir = fs.mkdir("/dst", 0o755).unwrap();
+    for i in 0..220 {
+        fs.create_file(&format!("/dst/header{i:03}.h"), 0o644).unwrap();
+    }
+    // Make space in the first block. An insertion would succeed there even
+    // when the second block cannot be checked for a conflicting name.
+    fs.unlink("/dst/header000.h").unwrap();
+    let second = fs.read_inode(dir).unwrap().direct(1);
+    assert_ne!(second, 0);
+    let writes = fs.device().writes;
+    fs.device().unreadable.set(Some(second));
+    assert_eq!(fs.create_hard_link("/source", "/dst/link"), Err(-EIO));
+    assert_eq!(fs.device().writes, writes);
+    fs.device().unreadable.set(None);
+    assert_eq!(fs.stat_path("/source").unwrap().st_nlink, 1);
+    assert_eq!(fs.resolve_path("/dst/link"), Err(-ENOENT));
+    fs.create_hard_link("/source", "/dst/link").unwrap();
+    assert_eq!(fs.stat_path("/source").unwrap().st_nlink, 2);
+}
+
+#[test]
 fn lookup_follows_relative_links_and_preserves_the_final_component() {
     let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
     fs.mkdir("/src", 0o755).unwrap();
