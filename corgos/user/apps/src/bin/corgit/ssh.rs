@@ -192,7 +192,7 @@ impl Channel {
                             return Err(FAILED);
                         }
                         if data.len() > limit - reply.len() {
-                            return Err(Error::TooLarge);
+                            return Err(Error::ResponseTooLarge(limit));
                         }
                         reply.extend_from_slice(&data);
                     }

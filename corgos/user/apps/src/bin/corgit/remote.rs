@@ -102,13 +102,13 @@ impl<'a> Peer<'a> {
         let mut response = Vec::new();
         let size = |_: u16, n: Option<u64>, _: bool| {
             if n.is_some_and(|n| n > limit as u64) {
-                return Err(HttpError::BadResponse);
+                return Err(HttpError::CallbackFailed);
             }
             Ok(())
         };
         let collect = |chunk: &[u8]| {
             if chunk.len() > limit - response.len() {
-                return Err(HttpError::BadResponse);
+                return Err(HttpError::CallbackFailed);
             }
             response.extend_from_slice(chunk);
             Ok(())
@@ -138,6 +138,8 @@ impl<'a> Peer<'a> {
             )
         }
         .map_err(|e| match e {
+            // Both callbacks refuse only responses beyond this operation's budget.
+            HttpError::CallbackFailed => Error::ResponseTooLarge(limit),
             HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
             HttpError::HttpStatus(401 | 403) => Error::Invalid("remote authorization"),
             HttpError::HttpStatus(404) => Error::NotFound,

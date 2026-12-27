@@ -26,7 +26,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
-        match = re.fullmatch(r"/(src|cut|sink)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        match = re.fullmatch(r"/(src|cut|sink|large|stream)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
         if not match or bool(match[2]) != discovery:
             return self.send_error(404)
         if match[1] == "sink":
@@ -60,7 +60,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response = response[:-1]
         self.send_response(200)
         self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
-        if discovery or len(response) > 8 * 1024 * 1024:
+        if match[1] == "large" and not discovery:
+            # The header alone should fail, before the client notices the missing body.
+            self.send_header("Content-Length", str(64 * 1024 * 1024 + 9))
+            self.end_headers()
+        elif match[1] == "stream" and discovery:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write((b"4000\r\n" + bytes(16384) + b"\r\n") * 128 + b"1\r\nx\r\n0\r\n\r\n")
+        elif discovery or len(response) > 8 * 1024 * 1024:
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
             self.wfile.write(response)
@@ -155,6 +163,11 @@ def exercise(proc, port, expected, head, samples):
     lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
     assert b"REFUSED" in lines and not any(b"\t" in line for line in lines), lines
     print("Corgit HTTPS discovery matches git ls-remote and rejects a truncated reply")
+    lines = command(f"corgit ls-remote {url}/stream.git || echo REFUSED")
+    assert b"REFUSED" in lines and b"corgit: remote response exceeds 2097152 bytes" in lines, lines
+    lines = command(f"corgit clone {url}/large.git large || echo REFUSED")
+    assert b"REFUSED" in lines and b"corgit: remote response exceeds 67108872 bytes" in lines, lines
+    print("Corgit reports the response limit for both streamed and declared oversize replies")
     if samples:
         print("Cloning CorgOS at", head.decode(), "as corgi over loopback HTTPS", flush=True)
         start = time.monotonic()

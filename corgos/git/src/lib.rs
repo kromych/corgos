@@ -42,6 +42,7 @@ pub enum Error {
     Invalid(&'static str),
     Unsupported(&'static str),
     TooLarge,
+    ResponseTooLarge(usize),
     IndexPending(Oid),
     Conflict(String),
 }
@@ -60,6 +61,9 @@ impl fmt::Display for Error {
                 "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
             ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
+            Self::ResponseTooLarge(limit) => {
+                write!(f, "remote response exceeds {limit} bytes")
+            }
         }
     }
 }

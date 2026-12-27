@@ -73,7 +73,7 @@ impl Session {
                 .map_err(|_| FAILED)?;
             let start = result.len();
             if start + n.max(4) > MAX_ADVERTISEMENT {
-                return Err(Error::TooLarge);
+                return Err(Error::ResponseTooLarge(MAX_ADVERTISEMENT));
             }
             result.extend_from_slice(&raw);
             if n == 0 {
@@ -101,7 +101,7 @@ impl Session {
             .read_to_end(&mut bytes)
             .map_err(err)?;
         if bytes.len() > limit {
-            return Err(Error::TooLarge);
+            return Err(Error::ResponseTooLarge(limit));
         }
         let status = self
             .waiter
