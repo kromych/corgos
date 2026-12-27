@@ -2657,7 +2657,7 @@ pub extern "C" fn _start(arg: u64) -> ! {
 fn run(arg: u64) -> Result<(), &'static str> {
     // Firmware may be bundled even on an unconfigured Live system. Check
     // the station config before touching the NIC ring, IRQ, BAR or DMA.
-    let wifi_cfg = read_config().ok_or("missing or invalid /etc/wifi.conf")?;
+    let wifi_cfg = read_config(corgos_wifi::WifiCard::Qca6174).ok_or("missing or invalid /etc/wifi.conf")?;
     let fw_raw = vfs_read_all(
         "/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin",
         MAX_FW_BYTES,

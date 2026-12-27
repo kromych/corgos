@@ -47,9 +47,9 @@ impl Drop for SharedFrame {
 }
 
 /// Read credentials before enabling a station driver. No credentials are logged.
-pub fn read_config() -> Option<WifiConfig> {
+pub fn read_config(card: corgos_wifi::WifiCard) -> Option<WifiConfig> {
     let bytes = read_bounded("/etc/wifi.conf", read::CONFIG_LIMIT, 2_000_000_000)?;
-    read::config(&bytes)
+    read::config(&bytes, card)
 }
 
 /// Each firmware or board file has a single deadline, including VFS restarts.

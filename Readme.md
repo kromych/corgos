@@ -215,6 +215,20 @@ psk=Your passphrase
 
 Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
 
+For a disk used with different adapters, put each pair under its card model. Use `[iwl7265]` for the GPD, `[qca6174]` for the XPS 9370 and `[iwl8265]` for the experimental ThinkPad station driver.
+
+```ini
+[qca6174]
+ssid=Office
+psk=Office passphrase
+
+[iwl8265]
+ssid=Home
+psk=Home passphrase
+```
+
+An unlisted card stays idle unless you supply a complete `[default]` section or a pair before the first section. Each section needs both settings. Older releases only understand the flat format. Update the driver before using sections.
+
 The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
 
 The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. Keep a wired connection for networking.

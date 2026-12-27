@@ -1,15 +1,15 @@
 //! File validation independent of VFS, DMA and the selected Wi-Fi adapter.
 
 use alloc::vec::Vec;
-use corgos_wifi::{parse_wifi_conf, WifiConfig};
+use corgos_wifi::{parse_wifi_conf_for, WifiCard, WifiConfig};
 
 pub(super) const CONFIG_LIMIT: usize = 4096;
 
-pub(super) fn config(bytes: &[u8]) -> Option<WifiConfig> {
+pub(super) fn config(bytes: &[u8], card: WifiCard) -> Option<WifiConfig> {
     if bytes.len() > CONFIG_LIMIT {
         return None;
     }
-    parse_wifi_conf(core::str::from_utf8(bytes).ok()?)
+    parse_wifi_conf_for(core::str::from_utf8(bytes).ok()?, card)
 }
 
 /// A short reply need not be EOF. Require an explicit zero-length reply,
@@ -64,6 +64,7 @@ mod tests {
 
     #[test]
     fn accept_only_complete_utf8_station_configs() {
+        let config = |bytes: &[u8]| super::config(bytes, WifiCard::Intel7265);
         assert!(config(b"").is_none());
         assert!(config(b"# no network\nssid=\n").is_none());
         assert!(config(b"ssid=example\n# \xff").is_none());
