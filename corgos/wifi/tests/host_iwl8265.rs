@@ -33,6 +33,7 @@ struct MockBus {
     completed: Cell<Option<u16>>,
     cleared: RefCell<Vec<usize>>,
     transmitted: RefCell<Vec<Vec<u8>>>,
+    rates: RefCell<Vec<(u8, u8)>>,
 }
 
 impl Bus for MockBus {
@@ -134,6 +135,7 @@ impl Ring for MockBus {
         assert_eq!(p.count, (p.frame.len() as u16 + 8).div_ceil(4));
         assert_eq!(p.tfd[8], 0x4d);
         self.transmitted.borrow_mut().push(p.frame.to_vec());
+        self.rates.borrow_mut().push((p.header[16], p.header[54]));
         Ok(())
     }
     fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()> {
@@ -865,6 +867,7 @@ mod station {
         beacon.extend([0; 8]);
         beacon.extend([100, 0, 0x11, 0, 0, 7]);
         beacon.extend(b"fixture");
+        beacon.extend([1, 3, 0x8c, 0x98, 108]);
         let mut phy = [0; 24];
         phy[22] = 153;
         let mut page = packet(fw::MVM_REPLY_RX_PHY_CMD, 0x8000, &phy);
@@ -1075,6 +1078,7 @@ mod station {
         auth.extend([0, 0, 2, 0, 0, 0]);
         let mut assoc = from_ap(0x10, 0);
         assoc.extend([0x11, 0, 0, 0, 1, 0xc0]);
+        assoc.extend([1, 2, 0x8c, 0x98]);
         let (first, third, tk) = key_packets();
         bus.replies.extend([
             packet(8, 8, &[]),
@@ -1134,6 +1138,25 @@ mod station {
         group.extend(body);
         assert_eq!(station.receive(&group, &mut dst), Some(eth.len()));
         assert_eq!(station.receive(&group, &mut dst), None);
+        drop(tx);
+        // Management, EAPOL and encrypted broadcast stayed at the
+        // baseline. The AP confirmed only 6 and 12 Mbps at association.
+        assert_eq!(session.active().unwrap().rate.maximum(), 12);
+        bus.replies.push(completion(4, 2));
+        session.pump(&bus).unwrap();
+        eth[0] = 2;
+        for i in 3..=10 {
+            station.transmit(&bus, &mut session, &eth).unwrap();
+            bus.replies.push(completion(4, i));
+            session.pump(&bus).unwrap();
+        }
+        assert_eq!(*bus.rates.borrow(), [(13, 15); 13]);
+        station.transmit(&bus, &mut session, &eth).unwrap();
+        assert_eq!(bus.rates.borrow().last(), Some(&(5, 2)));
+        bus.replies.push(completion(4, 11));
+        session.pump(&bus).unwrap();
+        station.transmit(&bus, &mut session, &eth).unwrap();
+        assert_eq!(bus.rates.borrow().last(), Some(&(5, 4)));
     }
 }
 

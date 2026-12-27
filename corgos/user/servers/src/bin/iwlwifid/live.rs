@@ -5,6 +5,8 @@
 use super::{fw, Result8265, Ring, Session, MS, RX_PUBLISHED, TFD_BYTES};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use corgos_wifi::ieee80211::{parse_beacon_or_probe_resp, ScannedBss};
+#[path = "rate.rs"]
+mod rate;
 
 pub(crate) const SLOTS: usize = 32;
 pub(crate) const FRAME_BYTES: usize = 2048;
@@ -32,13 +34,14 @@ pub(crate) struct TxPacket<'a> {
     pub(crate) count: u16,
 }
 
-pub(crate) fn packet<'a>(
+fn packet<'a>(
     queue: u8,
     index: u8,
     pa: u64,
     frame: &'a [u8],
     antennas: u32,
     is_5ghz: bool,
+    attempt: Option<rate::Attempt>,
 ) -> Result8265<TxPacket<'a>> {
     queue_slot(queue)?;
     if pa == 0
@@ -81,6 +84,9 @@ pub(crate) fn packet<'a>(
     let mut rate = u32::from_le_bytes(cmd[12..16].try_into().unwrap());
     rate = (rate & !(7 << 14)) | (1 << (14 + antennas.trailing_zeros()));
     cmd[12..16].copy_from_slice(&rate.to_le_bytes());
+    if let Some(attempt) = attempt {
+        attempt.apply(&mut cmd);
+    }
     header[4..].copy_from_slice(&cmd);
     let mut tfd = [0; TFD_BYTES];
     for (offset, len) in [(0, 20), (20, 64), (84, frame.len() - 24)] {
@@ -119,7 +125,7 @@ impl Queue {
     pub(crate) fn full(&self) -> bool {
         self.pending() >= SLOTS
     }
-    fn complete(&mut self, index: u8, payload: &[u8]) -> Result8265<()> {
+    fn complete(&mut self, index: u8, payload: &[u8]) -> Result8265<bool> {
         // Single-frame gen1 TX_RSP v3: each status is followed by the SCD SSN.
         if self.pending() == 0
             || index != self.oldest
@@ -129,13 +135,14 @@ impl Queue {
         {
             return Err("invalid station TX completion");
         }
-        if matches!(payload[36], 1 | 2) {
+        let acked = matches!(payload[36], 1 | 2);
+        if acked {
             self.acked += 1;
         } else {
             self.failed += 1;
         }
         self.oldest = self.oldest.wrapping_add(1);
-        Ok(())
+        Ok(acked)
     }
     fn expired(&self, now: u64) -> bool {
         self.pending() != 0 && now >= self.deadlines[self.oldest as usize % SLOTS]
@@ -211,6 +218,7 @@ pub(crate) struct Live {
     pub(crate) dropped: u64,
     pub(crate) last_beacon: u64,
     pub(crate) time_event: AssociationEvent,
+    pub(crate) rate: rate::Control,
     channel: u8,
     antennas: u32,
     tx: [Queue; 2],
@@ -218,6 +226,7 @@ pub(crate) struct Live {
 
 impl Live {
     pub(super) fn reset_scan(&mut self) {
+        self.rate = Default::default();
         self.candidate = None;
         self.matched_ssid = false;
         self.last_beacon = 0;
@@ -238,6 +247,11 @@ impl Live {
         bus.interrupts()?;
         let index = queue.next;
         let pa = bus.tx_buffer(q, index)?;
+        let attempt = if q == DATA {
+            self.rate.choose(frame)
+        } else {
+            None
+        };
         bus.submit(packet(
             q,
             index,
@@ -245,7 +259,11 @@ impl Live {
             frame,
             self.antennas,
             self.candidate.as_ref().is_some_and(|b| b.channel > 14),
+            attempt,
         )?)?;
+        if q == DATA {
+            self.rate.sent(index, attempt);
+        }
         queue.deadlines[index as usize % SLOTS] = now.saturating_add(TX_TIMEOUT);
         queue.next = index.wrapping_add(1);
         Ok(())
@@ -254,8 +272,11 @@ impl Live {
     pub(super) fn observe(&mut self, op: u8, seq: u16, payload: &[u8], now: u64) -> Result8265<()> {
         match op {
             fw::MVM_TX_CMD => {
-                let queue = queue_slot(((seq >> 8) & 31) as u8)?;
-                self.tx[queue].complete(seq as u8, payload)?;
+                let q = ((seq >> 8) & 31) as u8;
+                let acked = self.tx[queue_slot(q)?].complete(seq as u8, payload)?;
+                if q == DATA {
+                    self.rate.complete(seq as u8, acked, payload[3]);
+                }
             }
             fw::MVM_TIME_EVENT_NOTIFICATION => self.time_event.notify(payload)?,
             fw::MVM_REPLY_RX_PHY_CMD if payload.len() >= 24 => self.channel = payload[22],
@@ -280,6 +301,7 @@ impl Live {
                             && secured(&peer.rsn_ie)
                         {
                             self.last_beacon = now;
+                            self.rate.beacon(&frame[36..]);
                             self.candidate = Some(peer);
                         }
                     }
@@ -360,6 +382,7 @@ impl Session {
             dropped: 0,
             last_beacon: 0,
             time_event: Default::default(),
+            rate: Default::default(),
             antennas: (radio.phy >> 16) & 15,
             tx: Default::default(),
         });
