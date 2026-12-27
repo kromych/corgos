@@ -1,0 +1,196 @@
+//! One bounded, receive-only UMAC scan on the signed 8265 API 36 image.
+//! Intel iwlwifi v6.12: mvm/{fw,sta,nvm,scan}.c, fw/api/{sta,nvm-reg,
+//! scan,rx}.h. This NIC uses the pre-CDB config and v7 request, with
+//! 52 channel slots and the legacy (two-band) tail.
+
+use super::{fw, Radio, Result8265, Ring, Session};
+use alloc::vec::Vec;
+
+const CFG: u8 = 0x0c;
+const REQUEST: u8 = 0x0d;
+const COMPLETE: u8 = 0x0f;
+const MCC_CHANGE: u8 = 0xc9;
+const CHANNEL_SLOTS: usize = 52;
+
+fn allowed(flags: &[u8]) -> bool {
+    // Require VALID and 20 MHz, exclude radar and indoor-only entries.
+    u16::from_le_bytes([flags[0], flags[1]]) & 0x0131 == 0x0101
+}
+
+pub(super) fn candidates(version: u32, reg: &[u8], tail: &[u8]) -> Vec<u8> {
+    // Location-aware regulatory policy must be supported and enabled.
+    let lar = 2 * if version < 0xe39 { 0x4c7 } else { 0x507 };
+    if reg.len() != 2048
+        || tail
+            .get(lar - 2048..lar - 2048 + 2)
+            .is_none_or(|b| b[0] & 7 == 0)
+    {
+        return Vec::new();
+    }
+    [1u8, 6, 11]
+        .into_iter()
+        .filter(|c| allowed(&reg[2 * usize::from(*c - 1)..]))
+        .collect()
+}
+
+fn eligible(data: &[u8], nvm: &[u8]) -> Result8265<Vec<u8>> {
+    // GET_CURRENT response v3: accept only NEW or SAME channel profiles.
+    let (header, map) = data.split_first_chunk::<16>().ok_or("short MCC response")?;
+    let count = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    if !matches!(header[..4], [0 | 1, 0, 0, 0])
+        || !(11..=51).contains(&count)
+        || map.len() != 4 * count
+    {
+        return Err("invalid MCC channel map");
+    }
+    Ok(nvm
+        .iter()
+        .copied()
+        .filter(|c| allowed(&map[4 * usize::from(*c - 1)..]))
+        .collect())
+}
+
+fn aux_station() -> [u8; 48] {
+    // ADD_STA v10. Only queue 1 belongs to the internal AUX station.
+    let mut body = [0; 48];
+    body[2..4].fill(0xff); // disable all TX TIDs
+    body[4..8].copy_from_slice(&fw::MAC_INDEX_AUX.to_le_bytes());
+    body[16] = fw::AUX_STA_ID;
+    body[35] = 4; // AUX_ACTIVITY
+    body[40..44].copy_from_slice(&(1u32 << fw::DQA_AUX_QUEUE).to_le_bytes());
+    body
+}
+
+fn config(radio: &Radio, channels: &[u8]) -> [u8; 36 + CHANNEL_SLOTS] {
+    let mut body = [0; 36 + CHANNEL_SLOTS];
+    // Activate, forbid CHUB requests, set chains, AUX, dwell, channel
+    // flags, rates and address. Disable fragmentation and passive-to-active.
+    let flags = 1 | 1 << 2 | 0xef00 | 1 << 17 | (channels.len() as u32) << 26;
+    body[..4].copy_from_slice(&flags.to_le_bytes());
+    body[4] = ((radio.phy >> 16) & 15) as u8;
+    body[8] = ((radio.phy >> 20) & 15) as u8;
+    body[12..16].copy_from_slice(&0x0fff_0fffu32.to_le_bytes());
+    body[24..28].copy_from_slice(&[10, 110, 44, 90]);
+    body[28..34].copy_from_slice(&radio.address);
+    body[34] = fw::AUX_STA_ID;
+    body[36..36 + channels.len()].copy_from_slice(channels);
+    body
+}
+
+fn request(channels: &[u8]) -> Vec<u8> {
+    // UID zero is reserved for this single request. No directed SSIDs,
+    // probes or passive-to-active channel flags. One schedule iteration.
+    let tail = 48 + 8 * CHANNEL_SLOTS;
+    let mut body = alloc::vec![0; tail+12+528+20*34];
+    body[8] = 6;
+    body[12] = (1 << 2) | (1 << 3); // PASS_ALL | PASSIVE
+    body[16..21].copy_from_slice(&[10, 110, 44, 2, 10]);
+    body[22..24].copy_from_slice(&300u16.to_le_bytes());
+    body[40] = 6;
+    body[45] = channels.len() as u8;
+    for (i, &channel) in channels.iter().enumerate() {
+        let offset = 48 + 8 * i;
+        body[offset + 4] = channel;
+        body[offset + 5] = 1;
+    }
+    body[tail + 2] = 1;
+    body
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    active: bool,
+    pub(super) done: bool,
+    beacons: usize,
+}
+
+impl Progress {
+    pub(super) fn observe(&mut self, op: u8, data: &[u8]) -> Result8265<()> {
+        match op {
+            MCC_CHANGE => return Err("regulatory profile changed"),
+            COMPLETE => {
+                if !self.active
+                    || self.done
+                    || data.len() != 16
+                    || data[..4] != [0; 4]
+                    || data[6] != 1
+                {
+                    return Err("invalid or aborted scan completion");
+                }
+                self.done = true;
+            }
+            fw::MVM_REPLY_RX_MPDU_CMD if self.active && !self.done && data.len() >= 8 => {
+                // Count good beacons only, never copy, parse or log SSIDs.
+                let len = usize::from(u16::from_le_bytes([data[0], data[1]]));
+                if len >= 36
+                    && data
+                        .get(4 + len..8 + len)
+                        .is_some_and(|status| status[0] & 3 == 3)
+                    && data[4] == 0x80
+                {
+                    self.beacons += 1;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    pub(crate) fn listen(
+        &mut self,
+        bus: &impl Ring,
+        radio: &Radio,
+    ) -> Result8265<Option<(usize, usize)>> {
+        if radio.scan_channels.is_empty() {
+            return Ok(None);
+        }
+        if self.scan.is_some() || self.calibration.done {
+            return Err("invalid scan epoch");
+        }
+        // BT coexistence v6 in network mode (MPLUT, SYNC2SCO, high-band retention).
+        self.send(bus, fw::MVM_BT_CONFIG, &[1, 0, 0, 0, 0x15, 0, 0, 0])?;
+        self.send_group(
+            bus,
+            fw::MVM_DATA_PATH_GROUP,
+            fw::MVM_DQA_ENABLE_CMD,
+            &fw::build_dqa_enable_cmd(fw::DQA_CMD_QUEUE),
+        )?;
+        bus.write(fw::HBUS_TARG_WRPTR, fw::DQA_AUX_QUEUE << 8);
+        let queue = fw::build_scd_txq_cfg_cmd(
+            fw::AUX_STA_ID,
+            8,
+            fw::DQA_AUX_QUEUE as u8,
+            true,
+            fw::TX_FIFO_MCAST,
+        );
+        if self.send(bus, fw::MVM_SCD_QUEUE_CFG, &queue)? != queue[..4] {
+            return Err("unexpected AUX queue response");
+        }
+        let status = self.send(bus, fw::MVM_ADD_STA, &aux_station())?;
+        if status.len() != 4 || status[0] != 1 {
+            return Err("AUX station rejected");
+        }
+        self.send(
+            bus,
+            fw::MVM_POWER_TABLE_CMD,
+            &fw::build_power_table_cmd(false),
+        )?;
+        self.scan = Some(Progress::default());
+        let profile = self.send(
+            bus,
+            fw::MVM_MCC_UPDATE_CMD,
+            &fw::build_mcc_update_cmd(*b"ZZ", true),
+        )?;
+        let channels = eligible(&profile, &radio.scan_channels)?;
+        if channels.is_empty() {
+            return Ok(None);
+        }
+        self.send(bus, CFG, &config(radio, &channels))?;
+        self.scan.as_mut().unwrap().active = true;
+        self.send(bus, REQUEST, &request(&channels))?;
+        self.wait(bus, None, 1500)?;
+        Ok(Some((channels.len(), self.scan.as_ref().unwrap().beacons)))
+    }
+}

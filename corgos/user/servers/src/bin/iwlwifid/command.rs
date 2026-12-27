@@ -1,9 +1,11 @@
 //! API 36 command-only scheduler and receive path. Intel iwlwifi v6.12:
 //! cfg/8000.c, pcie/tx.c, iwl-{fh,prph,scd}.h, fw/api/{cmdhdr,txq}.h.
-//! No data queue, wrapping descriptor index, or asynchronous commands.
+//! No data frames, wrapping descriptor index, or asynchronous commands.
 
 use super::{closed_index, dma_range, fw, packets, Bus, Result8265, MS, RX_PUBLISHED};
 use alloc::vec::Vec;
+#[path = "scan.rs"]
+mod scan;
 
 pub(crate) const COMMANDS: usize = 64;
 pub(crate) const TFD_BYTES: usize = 128;
@@ -28,10 +30,16 @@ fn scheduler_base(reported: u32, actual: u32) -> Result8265<u32> {
 }
 
 pub(crate) fn configure(bus: &impl Bus, tfd: u64) -> Result8265<()> {
-    if !dma_range(tfd, 8) {
+    if !dma_range(tfd, 16) {
         return Err("invalid command ring");
     }
     bus.write(fw::fh_mem_cbbc_queue(0), (tfd >> 8) as u32);
+    // Queue 1 is required by the firmware's internal AUX station. Give
+    // it an empty, zeroed ring. We never publish any frames to it.
+    bus.write(
+        fw::fh_mem_cbbc_queue(fw::DQA_AUX_QUEUE),
+        ((tfd + 8 * 4096) >> 8) as u32,
+    );
     let gp = bus.peripheral(fw::SCD_GP_CTRL)?;
     bus.write_peripheral(
         fw::SCD_GP_CTRL,
@@ -134,11 +142,22 @@ pub(crate) struct Session {
     pub(crate) last_rx: Option<(u8, u8, usize)>,
     pub(crate) calibration: Calibration,
     collecting: bool,
+    scan: Option<scan::Progress>,
     until: u64,
 }
 
 impl Session {
     pub(crate) fn send(&mut self, bus: &impl Ring, op: u8, data: &[u8]) -> Result8265<Vec<u8>> {
+        self.send_group(bus, WIDE, op, data)
+    }
+
+    fn send_group(
+        &mut self,
+        bus: &impl Ring,
+        group: u8,
+        op: u8,
+        data: &[u8],
+    ) -> Result8265<Vec<u8>> {
         if self.issued >= COMMANDS || data.len() > COMMAND_LIMIT {
             return Err("command limit exceeded");
         }
@@ -152,16 +171,16 @@ impl Session {
         self.last_op = op;
         let seq = self.issued as u16;
         let length = (data.len() as u16).to_le_bytes();
-        let header = [op, WIDE, seq as u8, 0, length[0], length[1], 0, 0];
+        let header = [op, group, seq as u8, 0, length[0], length[1], 0, 0];
         bus.publish(self.issued, header, data)?;
         self.issued += 1;
-        self.wait(bus, Some((op, seq)), 1000)
+        self.wait(bus, Some((group, op, seq)), 1000)
     }
 
     fn wait(
         &mut self,
         bus: &impl Ring,
-        expected: Option<(u8, u16)>,
+        expected: Option<(u8, u8, u16)>,
         limit_ms: u64,
     ) -> Result8265<Vec<u8>> {
         let end = bus.now().saturating_add(limit_ms * MS).min(self.until);
@@ -185,9 +204,16 @@ impl Session {
                         }
                     }
                     if seq & UNSOLICITED != 0 {
+                        if group == 0 {
+                            if let Some(scan) = &mut self.scan {
+                                scan.observe(op, payload)?;
+                            }
+                        }
                         return Ok(());
                     }
-                    if expected != Some((op, seq)) || group > WIDE || response.is_some() {
+                    // Legacy opcodes use a wide request, and may respond
+                    // with the legacy group. Data-path replies must match.
+                    if expected != Some((group.max(WIDE), op, seq)) || response.is_some() {
                         return Err("unexpected command response");
                     }
                     response = Some(payload.to_vec());
@@ -197,7 +223,9 @@ impl Session {
             if let Some(bytes) = response {
                 return Ok(bytes);
             }
-            if expected.is_none() && self.calibration.done {
+            if expected.is_none()
+                && (self.calibration.done || self.scan.as_ref().is_some_and(|s| s.done))
+            {
                 return Ok(Vec::new());
             }
             if self.consumed == RX_PUBLISHED {
@@ -206,6 +234,8 @@ impl Session {
             if bus.now() >= end {
                 return Err(if expected.is_some() {
                     "command timeout"
+                } else if self.scan.is_some() {
+                    "passive scan timeout"
                 } else {
                     "calibration timeout"
                 });
@@ -292,13 +322,15 @@ impl Calibration {
 }
 
 // Intel 8000 extended NVM layout (iwl-nvm-parse.c, fw/api/nvm-reg.h).
-// Read only the first chunk of each required cache section. No OTP or
+// Read only the required cache sections. No OTP or
 // EEPROM writes, no MAC address or other device identity in the log.
 pub(crate) struct Radio {
     pub(crate) version: u32,
     pub(crate) phy: u32,
     pub(crate) channels: usize,
     pub(crate) mac_override: bool,
+    address: [u8; 6],
+    scan_channels: Vec<u8>,
 }
 
 // Only protocol metadata is printable, never the NVM body.
@@ -312,13 +344,17 @@ pub(crate) struct NvmHeader {
 
 impl Session {
     fn nvm(&mut self, bus: &impl Ring, section: u16) -> Result8265<Vec<u8>> {
+        self.chunk(bus, section, 0)
+    }
+
+    fn chunk(&mut self, bus: &impl Ring, section: u16, requested: u16) -> Result8265<Vec<u8>> {
         const CHUNK: u16 = 2048;
         self.section = section;
         self.nvm_header = None;
         let response = self.send(
             bus,
             fw::MVM_NVM_ACCESS_CMD,
-            &fw::build_nvm_read_cmd(section, 0, CHUNK),
+            &fw::build_nvm_read_cmd(section, requested, CHUNK),
         )?;
         let (&[a, b, c, d, e, f, g, h], data) = response
             .split_first_chunk::<8>()
@@ -335,11 +371,11 @@ impl Session {
             status,
             echoed_section: u16::from_le_bytes([e, f]) == section,
         });
-        if offset != 0 {
+        if offset != requested {
             return Err("unexpected NVM offset");
         }
-        if section == 11 && status == 1 && data.len() <= CHUNK as usize {
-            return Ok(Vec::new()); // Optional MAC override absent.
+        if (section == 11 || requested != 0) && status == 1 && data.len() <= CHUNK as usize {
+            return Ok(Vec::new()); // Optional override absent or exact 2K section.
         }
         if status != 0 || size > CHUNK || data.len() < size as usize || data.len() > CHUNK as usize
         {
@@ -348,7 +384,12 @@ impl Session {
         Ok(data[..size as usize].to_vec())
     }
 
-    pub(crate) fn radio(&mut self, bus: &impl Ring, phy_sku: u32, wfmp: bool) -> Result8265<Radio> {
+    pub(crate) fn radio(
+        &mut self,
+        bus: &impl Ring,
+        phy_sku: u32,
+        wfmp: Option<[u8; 6]>,
+    ) -> Result8265<Radio> {
         let sw = self.nvm(bus, 1)?;
         let version = u32::from_le_bytes(*sw.first_chunk().ok_or("short NVM software section")?);
         if !(0x0a1d..=0xfffe).contains(&version) {
@@ -375,20 +416,32 @@ impl Session {
                 bands & band != 0 && flag[0] & 1 != 0
             })
             .count();
+        let scan_channels = if bands & 1 != 0 && reg.len() == 2048 {
+            let tail = self.chunk(bus, 3, 2048)?;
+            scan::candidates(version, &reg, &tail)
+        } else {
+            Vec::new()
+        };
         let mac = self.nvm(bus, 11)?;
-        let mac_override = mac
+        let override_mac = mac
             .get(2..8)
-            .is_some_and(|a| a[0] & 1 == 0 && a != [0; 6] && a != [2, 0xcc, 0xaa, 0xff, 0xee, 0]);
-        if !mac_override && (!wfmp || self.nvm(bus, 10)?.is_empty()) {
-            return Err("no usable MAC source");
-        }
+            .and_then(|bytes| bytes.first_chunk::<6>())
+            .copied()
+            .filter(|a| a[0] & 1 == 0 && *a != [0; 6] && *a != [2, 0xcc, 0xaa, 0xff, 0xee, 0]);
+        let address = match (override_mac, wfmp) {
+            (Some(a), _) => a,
+            (None, Some(a)) if !self.nvm(bus, 10)?.is_empty() => a,
+            _ => return Err("no usable MAC source"),
+        };
         self.section = 0;
         self.nvm_header = None;
         Ok(Radio {
             version,
             phy,
             channels,
-            mac_override,
+            mac_override: override_mac.is_some(),
+            scan_channels,
+            address,
         })
     }
 }

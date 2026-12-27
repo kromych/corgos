@@ -1,4 +1,4 @@
-//! One-shot, polled 8086:24fd INIT and runtime bring-up. No association
+//! One-shot, polled 8086:24fd bring-up and passive listening. No association
 //! or netd access. See Intel iwlwifi cfg/8000.c, mvm/fw.c,
 //! pcie/{trans,rx}.c, iwl-fh.h and iwl-prph.h for the gen1 transport.
 
@@ -22,7 +22,7 @@ const KW: usize = 2 * PAGE;
 const RX: usize = 3 * PAGE;
 const STAGE: usize = RX + RX_COUNT * PAGE;
 const TFD: usize = STAGE + FH_CHUNK_BYTES;
-const BC: usize = TFD + 256 * command::TFD_BYTES;
+const BC: usize = TFD + 2 * 256 * command::TFD_BYTES;
 const CMD: usize = BC + 5 * PAGE; // 31 x (256+64) x u16 byte counts
 const PAGING: usize = CMD + command::COMMANDS * PAGE;
 const PAGES: usize = PAGING / PAGE + 1 + 5 * 8; // API 36 CSS + five 32 KiB blocks
@@ -370,7 +370,7 @@ impl Device {
         label: &str,
         image: &image::Image<'_>,
         session: &mut Session,
-    ) -> Result8265<bool> {
+    ) -> Result8265<Option<[u8; 6]>> {
         let mut upload = Upload {
             bus: self,
             deadline: self.now().saturating_add(5_000 * MS),
@@ -385,7 +385,7 @@ impl Device {
         let alive = self.wait_alive(session)?;
         let wfmp = self.peripheral(WFMP_MAC_ADDR_0).and_then(|first| {
             self.peripheral(WFMP_MAC_ADDR_1)
-                .map(|last| probe::wfmp_address_valid(first, last))
+                .map(|last| probe::wfmp_address(first, last))
         });
         uprintln!(
             "[iwlwifid] 8265 {label} ALIVE {}.{:08x} rfkill={} WFMP MAC={}",
@@ -393,8 +393,8 @@ impl Device {
             alive.minor,
             alive.rfkill,
             match wfmp {
-                Ok(true) => "valid",
-                Ok(false) => "invalid",
+                Ok(Some(_)) => "valid",
+                Ok(None) => "invalid",
                 Err(_) => "unavailable",
             }
         );
@@ -403,7 +403,7 @@ impl Device {
         }
         self.tx_armed = true;
         command::start(self, alive.scd_base, self.pa + BC as u64)?;
-        Ok(wfmp.unwrap_or(false))
+        Ok(wfmp.ok().flatten())
     }
 
     fn paging(&self, session: &mut Session, paging: &image::Paging<'_>) -> Result8265<()> {
@@ -549,6 +549,12 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 &fw::build_phy_cfg_cmd(radio.phy, parsed.runtime_calib),
             )?;
             uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
+            match session.listen(dev, &radio)? {
+                Some((channels, beacons)) => uprintln!(
+                    "[iwlwifid] 8265 passive scan complete channels={channels} beacons={beacons}"
+                ),
+                None => uprintln!("[iwlwifid] 8265 passive scan skipped, no eligible channels"),
+            }
             Ok(())
         },
     )
@@ -559,7 +565,7 @@ fn epoch<T>(
     label: &str,
     firmware: &image::Image<'_>,
     phy: u32,
-    action: impl FnOnce(&Device, &mut Session, bool) -> Result8265<T>,
+    action: impl FnOnce(&Device, &mut Session, Option<[u8; 6]>) -> Result8265<T>,
 ) -> Result8265<T> {
     let mut device = Device::allocate(cfg)?;
     let rev = match device.claim() {

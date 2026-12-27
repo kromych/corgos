@@ -308,7 +308,9 @@ fn nvm() -> MockBus {
 fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
     let bus = nvm();
     let mut session = Session::default();
-    let radio = session.radio(&bus, 0x330018, true).unwrap();
+    let radio = session
+        .radio(&bus, 0x330018, Some([2, 3, 4, 5, 6, 7]))
+        .unwrap();
     assert_eq!(
         (radio.phy, radio.version, radio.channels),
         (0x310018, 0x0a42, 2)
@@ -324,12 +326,12 @@ fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
             [0x88, 1, seq as u8, 0, 8, 0, 0, 0, 0, 0, id, 0, 0, 0, 0, 8]
         );
     }
-    assert!(Session::default().radio(&nvm(), 0x330018, false).is_err());
+    assert!(Session::default().radio(&nvm(), 0x330018, None).is_err());
     let mut bus = nvm();
     bus.replies[3] = section(3, 11, &[0, 0, 2, 3, 4, 5, 6, 7]);
     assert!(
         Session::default()
-            .radio(&bus, 0x330018, false)
+            .radio(&bus, 0x330018, None)
             .unwrap()
             .mac_override
     );
@@ -339,14 +341,16 @@ fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
         reply[12..14].fill(0);
     }
     let mut s = Session::default();
-    let radio = s.radio(&bus, 0x330018, true).unwrap();
+    let radio = s.radio(&bus, 0x330018, Some([2, 3, 4, 5, 6, 7])).unwrap();
     assert_eq!(radio.version, 0x0a42);
     assert_eq!(s.last_rx, Some((0, 0x88, 10)));
     assert!(s.nvm_header.is_none());
     for (offset, byte) in [(5, 2), (6, 1), (8, 1), (10, 7), (14, 1)] {
         let mut bus = nvm();
         bus.replies[0][offset] = byte;
-        assert!(Session::default().radio(&bus, 0x330018, true).is_err());
+        assert!(Session::default()
+            .radio(&bus, 0x330018, Some([2, 3, 4, 5, 6, 7]))
+            .is_err());
         assert_eq!(bus.sent.borrow().len(), 1);
     }
 }
@@ -420,4 +424,127 @@ fn bounded_commands_abort_on_timeout_fault_and_exhaustion() {
     s.issued = command::COMMANDS;
     assert!(s.send(&bus, 0x88, &[]).is_err());
     assert_eq!(bus.sent.borrow().len(), 1);
+}
+
+fn calibrated_radio() -> command::Radio {
+    let mut bus = nvm();
+    let mut reg = vec![0; 2048];
+    for i in [0, 5, 10] {
+        reg[2 * i] = 1;
+        reg[2 * i + 1] = 1;
+    }
+    let mut tail = vec![0; 400];
+    tail[2 * 0x4c7 - 2048] = 1;
+    let mut rest = section(3, 3, &tail);
+    rest[8..10].copy_from_slice(&2048u16.to_le_bytes());
+    bus.replies.truncate(2);
+    bus.replies.extend([
+        section(2, 3, &reg),
+        rest,
+        section(4, 11, &[0, 0, 2, 3, 4, 5, 6, 7]),
+    ]);
+    let radio = Session::default().radio(&bus, 0x330018, None).unwrap();
+    assert_eq!(bus.sent.borrow()[3][12..14], 2048u16.to_le_bytes());
+    radio
+}
+
+fn listen_bus() -> MockBus {
+    let mut dqa = packet(0, 1, &[]);
+    dqa[5] = 5;
+    let mut profile = vec![0; 16 + 4 * 51];
+    profile[12] = 51;
+    for i in [0, 5, 10] {
+        profile[16 + 4 * i] = 1;
+        profile[17 + 4 * i] = 1;
+    }
+    profile[16 + 4 * 5] |= 16; // radar restricted, skip even though permitted by NVM
+    let mut page = packet(0x0d, 7, &[]);
+    let mut beacon = [0; 44];
+    beacon[0] = 36;
+    beacon[4] = 0x80;
+    beacon[40] = 3;
+    page.extend(packet(0xc1, 0x8000, &beacon));
+    beacon[40] = 0; // bad CRC
+    page.extend(packet(0xc1, 0x8000, &beacon));
+    beacon[0] = 72; // truncated MPDU
+    page.extend(packet(0xc1, 0x8000, &beacon));
+    let mut complete = [0; 16];
+    complete[6] = 1;
+    page.extend(packet(0x0f, 0x8000, &complete));
+    MockBus {
+        replies: vec![
+            packet(0x9b, 0, &[]),
+            dqa,
+            packet(0x1d, 2, &[0, 1, 8, 1]),
+            packet(0x18, 3, &[1, 0, 0, 0]),
+            packet(0x77, 4, &[]),
+            packet(0xc8, 5, &profile),
+            packet(0xc, 6, &[]),
+            page,
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn passive_sweep_intersects_profiles_without_active_probe_data() {
+    let bus = listen_bus();
+    let mut session = Session::default();
+    let radio = calibrated_radio();
+    assert_eq!(session.listen(&bus, &radio).unwrap(), Some((2, 1)));
+    assert!(session.listen(&bus, &radio).is_err());
+    let sent = bus.sent.borrow();
+    assert_eq!(sent.len(), 8);
+    assert_eq!(sent[1][1], 5);
+    assert_eq!(sent[3].len(), 8 + 48);
+    assert_eq!(sent[3][8 + 35], 4);
+    assert_eq!(&sent[5][8..11], b"ZZ\x10");
+    assert_eq!(sent[6][8 + 35], 0);
+    assert_eq!(&sent[6][8 + 36..8 + 39], &[1, 11, 0]);
+    let body = &sent[7][8..];
+    assert_eq!(body.len(), 1684);
+    assert_eq!(body[12], 0x0c);
+    assert_eq!(body[45], 2);
+    assert_eq!(
+        &body[48..64],
+        &[0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 11, 1, 0, 0]
+    );
+    assert_eq!(body[466], 1);
+    assert!(body[467..].iter().all(|v| *v == 0));
+}
+
+#[test]
+fn passive_sweep_rejects_unconfirmed_setup_and_stale_completions() {
+    let radio = calibrated_radio();
+    let skip = Session::default()
+        .radio(&nvm(), 0x330018, Some([2, 3, 4, 5, 6, 7]))
+        .unwrap();
+    let bus = listen_bus();
+    assert_eq!(Session::default().listen(&bus, &skip), Ok(None));
+    assert!(bus.sent.borrow().is_empty());
+    for (index, offset, byte) in [
+        (1, 5, 0),
+        (2, 9, 0),
+        (3, 8, 0),
+        (5, 8, 3),
+        (5, 20, 52),
+        (7, 264, 1),
+        (7, 270, 2),
+    ] {
+        let mut bus = listen_bus();
+        bus.replies[index][offset] = byte;
+        assert!(Session::default().listen(&bus, &radio).is_err());
+        assert_eq!(bus.sent.borrow().len(), index + 1);
+    }
+    let mut bus = listen_bus();
+    bus.replies[6].extend(packet(0xc9, 0x8000, &[]));
+    assert!(Session::default().listen(&bus, &radio).is_err());
+    assert_eq!(bus.sent.borrow().len(), 7);
+    let mut bus = listen_bus();
+    bus.replies[7].truncate(64);
+    assert_eq!(
+        Session::default().listen(&bus, &radio),
+        Err("passive scan timeout")
+    );
+    assert_eq!(bus.now(), 1500 * MS);
 }

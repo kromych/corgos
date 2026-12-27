@@ -38,8 +38,11 @@ pub(super) fn radio_config(old: u32, rev: u32, phy: u32) -> u32 {
 
 // Intel's iwl_set_hw_address_family_8000/iwl_flip_hw_address. This fallback
 // may differ from an NVM override. Don't publish or log the actual address.
-pub(super) fn wfmp_address_valid(first: u32, last: u32) -> bool {
-    first & (1 << 24) == 0 && last != u32::MAX && (first != 0 || last as u16 != 0)
+pub(super) fn wfmp_address(first: u32, last: u32) -> Option<[u8; 6]> {
+    let [a, b, c, d] = first.to_be_bytes();
+    let [e, f] = (last as u16).to_be_bytes();
+    (a & 1 == 0 && last != u32::MAX && (first != 0 || last as u16 != 0))
+        .then_some([a, b, c, d, e, f])
 }
 
 pub(super) fn closed_index(closed: u16, consumed: usize) -> Result<usize, &'static str> {
@@ -238,10 +241,10 @@ mod tests {
         assert!(!is_8265(u32::MAX));
         assert!(is_8265(0x231));
         assert_eq!(radio_config(0x8000_ff0f, 0x231, 0x0033_0018), 0x8000_9001);
-        assert!(wfmp_address_valid(0x0200_0000, 1));
-        assert!(!wfmp_address_valid(0x0100_0000, 1));
-        assert!(!wfmp_address_valid(0, 0));
-        assert!(!wfmp_address_valid(u32::MAX, u32::MAX));
+        assert_eq!(wfmp_address(0x0203_0405, 0x0607), Some([2, 3, 4, 5, 6, 7]));
+        assert_eq!(wfmp_address(0x0100_0000, 1), None);
+        assert_eq!(wfmp_address(0, 0), None);
+        assert_eq!(wfmp_address(u32::MAX, u32::MAX), None);
     }
 
     #[test]

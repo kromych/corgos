@@ -1,6 +1,6 @@
 //! Intel Wireless-AC 7265 Wi-Fi driver and optional 8265 probe (`iwlwifid`).
 //!
-//! The 8265 probe has no link to netd and stops after runtime PHY setup.
+//! The 8265 probe has no link to netd and stops after one passive scan.
 //! The 7265 path below is the only one that reads credentials or associates.
 //! Reads `/lib/firmware/iwlwifi-7265D-29.ucode` and `/etc/wifi.conf` over `SLOT_VFS_EP`,
 //! initializes BAR0 PCIe CSR/PRPH/FH/SCD DMA rings, boots INIT firmware to read the
