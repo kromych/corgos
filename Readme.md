@@ -211,7 +211,9 @@ psk=Your passphrase
 
 Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
 
-The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS 9370 or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+
+On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
 
 The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests initialization only. Keep a wired connection for networking.
 
