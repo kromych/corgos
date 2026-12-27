@@ -19,6 +19,9 @@
 
 extern crate alloc;
 
+#[path = "xhcid/events.rs"]
+mod events;
+
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -82,6 +85,7 @@ const DMA_ARENA_PAGES: usize = 768; // 3 MiB contiguous DMA arena per controller
 const MAX_BLK_BYTES: usize = 524_288; // 512 KiB (= corgos_fs::MAX_BATCH_BLOCKS * 4096)
 const MAX_BLK_PAGES: usize = MAX_BLK_BYTES / 4096;
 const MAX_USB_MSC: usize = 8;
+const MAX_HOSTS: usize = 2;
 const MAX_USB_NICS: usize = 2;
 const MAX_ACTIVE_HUBS: usize = 16;
 const HUB_INTR_STRIDE: usize = 64;
@@ -243,6 +247,8 @@ struct XhciHost {
     input_ring: Option<InputShmRing>,
     has_con_input: bool,
     pending: VecDeque<XhciEvent>,
+    ignored_events: u64,
+    hotplug_follow_up: bool,
     nics: Vec<UsbNicRuntime>,
     root_port_done: [bool; 32],
     active_hubs: Vec<ActiveHub>,
@@ -252,13 +258,17 @@ struct XhciHost {
 
 impl XhciHost {
     fn drain_irq(&mut self) {
-        let pending = &mut self.pending;
-        self.hc.drain_events_with(true, |ev| {
-            if let XhciEvent::Other { trb_type, cc } = ev {
-                uprintln!("[xhcid] xHCI event type={} cc={}", trb_type, cc);
+        let mut enqueue = |ev| {
+            if let Some((kind, cc, count)) =
+                events::queue_event(&mut self.pending, &mut self.ignored_events, ev)
+            {
+                uprintln!(
+                    "[xhcid] Bus {} ignored event type={kind} cc={cc} (total={count})",
+                    self.bus_num
+                );
             }
-            pending.push_back(ev);
-        });
+        };
+        self.hc.drain_events_with(true, &mut enqueue);
         #[cfg(target_arch = "x86_64")]
         let need_ack = !self.use_msi;
         #[cfg(not(target_arch = "x86_64"))]
@@ -269,34 +279,39 @@ impl XhciHost {
         if need_ack {
             let _ = sys::irq_ack(self.irq_cap);
         }
-        let pending = &mut self.pending;
-        self.hc.drain_events_with(false, |ev| {
-            if let XhciEvent::Other { trb_type, cc } = ev {
-                uprintln!("[xhcid] xHCI event type={} cc={}", trb_type, cc);
-            }
-            pending.push_back(ev);
-        });
+        self.hc.drain_events_with(false, enqueue);
     }
 
     /// Bounded delay via `SYS_EVENT_WAIT` that continues draining xHCI IRQs and NIC completions.
     fn sleep_and_drain(&mut self, ms: u64) {
+        Self::sleep_and_drain_hosts(core::slice::from_mut(self), ms);
+    }
+
+    fn sleep_and_drain_hosts(hosts: &mut [Self], ms: u64) {
+        if hosts.is_empty() {
+            return;
+        }
+        let mut items = [EventWaitItem::default(); MAX_HOSTS];
+        let wi = &mut items[..hosts.len()];
         let deadline = sys::clock_ns().saturating_add(ms * 1_000_000);
         loop {
-            self.drain_irq();
-            self.service_nic_events();
-            self.service_hid_events();
+            for (h, item) in hosts.iter_mut().zip(wi.iter_mut()) {
+                h.drain_irq();
+                h.service_nic_events();
+                h.service_hid_events();
+                *item = EventWaitItem {
+                    cap: h.irq_notif,
+                    kind: 0,
+                    user_data: 1,
+                    triggered_badge: 0,
+                };
+            }
             let now = sys::clock_ns();
             if now >= deadline {
                 break;
             }
             let rem = (deadline - now).min(20_000_000);
-            let mut wi = [EventWaitItem {
-                cap: self.irq_notif,
-                kind: 0,
-                user_data: 1,
-                triggered_badge: 0,
-            }];
-            let _ = sys::event_wait(&mut wi, rem);
+            let _ = sys::event_wait(wi, rem);
         }
     }
 
@@ -3053,7 +3068,7 @@ fn service_host_events(
     msc_devs: &mut [Option<UsbMscRuntime>; MAX_USB_MSC],
     nic_pool: &mut UsbNicPool,
 ) {
-    for _ in 0..4 {
+    h.hotplug_follow_up = events::service_batch(|| {
         h.drain_irq();
         h.service_nic_events();
         h.service_nic_relinks();
@@ -3064,7 +3079,7 @@ fn service_host_events(
         }
         let hubs = h.take_hub_changes();
         if !changed && hubs.is_empty() {
-            break;
+            return false;
         }
         for (slot, bitmap) in hubs {
             if let Some(idx) = h.active_hubs.iter().position(|hub| hub.slot_id == slot) {
@@ -3076,7 +3091,8 @@ fn service_host_events(
                 }
             }
         }
-    }
+        true
+    });
 }
 
 /// Drain pending xHCI events and process only root-port or external-hub status changes
@@ -3265,6 +3281,8 @@ fn init_host_from_resources(
         input_ring,
         has_con_input,
         pending: VecDeque::new(),
+        ignored_events: 0,
+        hotplug_follow_up: false,
         nics: Vec::new(),
         root_port_done: [false; 32],
         active_hubs: Vec::new(),
@@ -3876,10 +3894,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     // Even with no initialized hosts the service endpoint must answer BlkInfo
     // and return ENODEV for I/O. vfsd probes it synchronously during startup.
     // Real xHCI silicon (e.g. Intel PCH) requires ~250 ms after HCRST + port power-on
-    // before root ports debounce and assert PORTSC.CCS.
-    for h in hosts.iter_mut() {
-        h.sleep_and_drain(250);
-    }
+    // before root ports debounce and assert PORTSC.CCS. All controllers
+    // have powered their ports, so one settling interval covers both.
+    XhciHost::sleep_and_drain_hosts(&mut hosts, 250);
 
     let mut msc_devs: [Option<UsbMscRuntime>; MAX_USB_MSC] = Default::default();
     for (hi, h) in hosts.iter_mut().enumerate() {
@@ -3915,8 +3932,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         wait_count += 1;
 
-        let mut irq_slots = [usize::MAX; 2];
-        for (hi, h) in hosts.iter().enumerate().take(2) {
+        let mut irq_slots = [usize::MAX; MAX_HOSTS];
+        for (hi, h) in hosts.iter().enumerate().take(MAX_HOSTS) {
             if !h.online {
                 continue;
             }
@@ -3957,7 +3974,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
 
         let retry_at = tbt_hp.as_ref().and_then(|hp| hp.retry_at);
-        let timeout = retry_at.map_or(0, |at| at.saturating_sub(sys::clock_ns()).max(1));
+        let follow_up = hosts.iter().any(|h| h.online && h.hotplug_follow_up);
+        let retry_in = retry_at.map(|at| at.saturating_sub(sys::clock_ns()));
+        let timeout = events::wait_timeout(retry_in, follow_up);
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout);
 
         if (hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0)
@@ -3967,7 +3986,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 service_tbt_hotplug(hp, &mut hosts, &mut msc_devs, &mut nic_pool);
             }
         }
-        if irq_slots.iter().any(|&i| i < wait_count && wait_items[i].triggered_badge != 0) {
+        if follow_up || irq_slots.iter().any(|&i| i < wait_count && wait_items[i].triggered_badge != 0) {
             service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
         }
         for &tx_idx in &nic_tx_slots {
