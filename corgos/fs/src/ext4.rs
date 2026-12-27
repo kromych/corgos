@@ -12,6 +12,7 @@
 //! - Fixed 4 KiB block size (`BLOCK_SIZE`) and 32-bit block addresses (up to 16 TiB volume)
 //! - Ext3 journal feature bits are inspected, but journal replay/writes are not implemented
 //! - Writes to Ext4 extent-tree inodes return `-EACCES`
+//! - Directories are limited to 4 MiB. Oversized directory scans return `-EIO`
 
 pub mod check;
 mod previous;
@@ -30,6 +31,9 @@ const SECTORS_PER_BLOCK: u32 = (BLOCK_SIZE / 512) as u32;
 const PTRS_PER_BLOCK: usize = BLOCK_SIZE / 4; // 1024
 const DIRECT_LIMIT: usize = 12;
 const SINGLE_IND_LIMIT: usize = DIRECT_LIMIT + PTRS_PER_BLOCK;
+const MAX_DIR_BLOCKS: usize = 1024;
+// The startup checker reads at most one indirect table per directory.
+const _: () = assert!(MAX_DIR_BLOCKS <= SINGLE_IND_LIMIT);
 const DOUBLE_IND_SPAN: usize = PTRS_PER_BLOCK * PTRS_PER_BLOCK;
 const DOUBLE_IND_LIMIT: usize = SINGLE_IND_LIMIT + DOUBLE_IND_SPAN;
 const TRIPLE_IND_SPAN: usize = DOUBLE_IND_SPAN * PTRS_PER_BLOCK;
@@ -101,6 +105,16 @@ pub struct ExtInode {
 }
 
 impl ExtInode {
+    // A partial scan cannot establish that a name is absent. Check the
+    // rounded block count before narrowing the on-disk size to usize.
+    fn directory_blocks(&self) -> Result<usize, i32> {
+        let blocks = self.size.div_ceil(BLOCK_SIZE as u64);
+        if blocks > MAX_DIR_BLOCKS as u64 {
+            return Err(-EIO);
+        }
+        Ok(blocks as usize)
+    }
+
     fn xattr_sectors(&self) -> u32 {
         if self.file_acl != 0 { SECTORS_PER_BLOCK } else { 0 }
     }
@@ -817,7 +831,7 @@ impl<D: BlockDevice> ExtFs<D> {
         if (inode.mode as u32 & S_IFMT) != S_IFDIR {
             return Err(-ENOTDIR);
         }
-        let num_blks = ((inode.size as usize).div_ceil(BLOCK_SIZE)).min(1024);
+        let num_blks = inode.directory_blocks()?;
         let mut blk = [0u8; BLOCK_SIZE];
         for b in 0..num_blks {
             let phys_b = self.get_inode_block(inode, b)?;
@@ -1018,14 +1032,12 @@ impl<D: BlockDevice> ExtFs<D> {
             };
             let ftype = (inode.mode as u32) & S_IFMT;
             if ftype == S_IFDIR {
-                if let Ok(ents) = self.read_dir_entries(ino) {
-                    for (child_ino, _, name) in ents {
-                        if name == "." || name == ".." {
-                            continue;
-                        }
-                        if seen.insert(child_ino) {
-                            queue.push_back(child_ino);
-                        }
+                for (child_ino, _, name) in self.read_dir_entries(ino)? {
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if seen.insert(child_ino) {
+                        queue.push_back(child_ino);
                     }
                 }
             } else if ftype == S_IFREG {
@@ -1730,7 +1742,7 @@ impl<D: BlockDevice> ExtFs<D> {
             return Err(-ENAMETOOLONG);
         }
         let needed = (8 + name_bytes.len() + 3) & !3;
-        let num_blks = (dir.size as usize).div_ceil(BLOCK_SIZE).max(1);
+        let num_blks = dir.directory_blocks()?.max(1);
         let mut blk = [0u8; BLOCK_SIZE];
 
         // Scan existing directory blocks for slack or deleted space.
@@ -1773,7 +1785,11 @@ impl<D: BlockDevice> ExtFs<D> {
             }
         }
 
-        // Grow directory by allocating a new 4 KiB directory block.
+        // A directory at the limit can still reuse slack above. Never
+        // allocate a block that lookup and enumeration cannot scan.
+        if num_blks >= MAX_DIR_BLOCKS {
+            return Err(-ENOSPC);
+        }
         let new_lb = num_blks;
         let pb = self.ensure_inode_block(&mut dir, new_lb)?;
         blk.fill(0);
@@ -1972,7 +1988,7 @@ impl<D: BlockDevice> ExtFs<D> {
 
     fn remove_dir_entry(&mut self, dir_ino: u32, target_name: &str, expected_ino: u32) -> Result<u8, i32> {
         let dir = self.read_inode(dir_ino)?;
-        let num_blks = (dir.size as usize).div_ceil(BLOCK_SIZE);
+        let num_blks = dir.directory_blocks()?;
         let mut blk = [0u8; BLOCK_SIZE];
         for lb in 0..num_blks {
             let pb = self.get_inode_block(&dir, lb)?;

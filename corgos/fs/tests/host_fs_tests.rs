@@ -942,3 +942,77 @@ fn unlink_device_node_preserves_blocks_matching_device_number() {
 
 #[path = "host_fs_tests/rename.rs"]
 mod rename;
+
+#[test]
+fn oversized_directories_never_report_partial_results_or_vacancy() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    let dir = fs.mkdir("/dir", 0o755).unwrap();
+    fs.create_file("/dir/early", 0o600).unwrap();
+    let mut dev = fs.into_device();
+    let size = (dir as usize - 1) * 128 + 4;
+    for bytes in [4 * 1024 * 1024 + 1, u32::MAX] {
+        dev.blocks[4][size..size + 4].copy_from_slice(&bytes.to_le_bytes());
+        let mut fs = ExtFs::mount(dev).unwrap();
+        let writes = fs.device().writes;
+        assert_eq!(fs.read_dir_entries(dir), Err(-EIO));
+        assert_eq!(fs.dir_usage_bytes("/"), Err(-EIO));
+        assert_eq!(fs.resolve_path("/dir/early"), Err(-EIO));
+        assert_eq!(fs.resolve_path_nofollow("/dir/missing"), Err(-EIO));
+        assert_eq!(fs.create_file("/dir/another", 0o600), Err(-EIO));
+        assert_eq!(fs.rmdir("/dir"), Err(-EIO));
+        assert_eq!(fs.device().writes, writes);
+        dev = fs.into_device();
+    }
+}
+
+#[test]
+fn full_size_directory_can_reuse_space_but_cannot_grow() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(1200)).unwrap();
+    let target = fs.create_file("/target", 0o600).unwrap();
+    let dir = fs.create_file("/dir", 0o755).unwrap();
+
+    // Build all but the last block using the regular file writer to avoid
+    // thousands of successive directory walks. Each record fills its slot.
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut data = vec![0u8; LIMIT - BLOCK_SIZE];
+    for (i, slot) in data.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        slot[..4].copy_from_slice(&target.to_le_bytes());
+        slot[4..6].copy_from_slice(&256u16.to_le_bytes());
+        slot[6] = 248;
+        slot[7] = 1;
+        slot[8..].copy_from_slice(format!("{i:0248}").as_bytes());
+    }
+    // Split the first slot into ".", ".." and a 232-byte record.
+    for (off, ino, name) in [(0, dir, "."), (12, 2, "..")] {
+        data[off..off + 4].copy_from_slice(&ino.to_le_bytes());
+        data[off + 4..off + 6].copy_from_slice(&12u16.to_le_bytes());
+        data[off + 6] = name.len() as u8;
+        data[off + 7] = 2;
+        data[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    data[24..28].copy_from_slice(&target.to_le_bytes());
+    data[28..30].copy_from_slice(&232u16.to_le_bytes());
+    data[30] = 224;
+    data[31] = 1;
+    assert_eq!(fs.write_file("/dir", 0, &data), Ok(data.len()));
+    let mut dev = fs.into_device();
+    let mode = (dir as usize - 1) * 128;
+    dev.blocks[4][mode..mode + 2].copy_from_slice(&((S_IFDIR | 0o755) as u16).to_le_bytes());
+    let mut fs = ExtFs::mount(dev).unwrap();
+    let free = fs.free_blocks();
+    // The first insertion grows to exactly 4 MiB. The others consume
+    // remaining slack in that last block without extending the directory.
+    let mut saved = 0;
+    for i in 0..16 {
+        saved = fs.create_file(&format!("/dir/x{i:0247}"), 0o600).unwrap();
+    }
+    assert_eq!(fs.free_blocks(), free - 1);
+    let inode_bitmap = fs.device().blocks[3];
+    assert_eq!(fs.create_file("/dir/overflow", 0o600), Err(-ENOSPC));
+    assert_eq!(fs.device().blocks[3], inode_bitmap);
+    assert_eq!(fs.free_blocks(), free - 1);
+    let fs = ExtFs::mount(fs.into_device()).unwrap();
+    assert_eq!(fs.read_inode(dir).unwrap().size, LIMIT as u64);
+    assert_eq!(fs.resolve_path(&format!("/dir/x{:0247}", 15)), Ok(saved));
+    assert_eq!(fs.resolve_path("/dir/overflow"), Err(-ENOENT));
+}
