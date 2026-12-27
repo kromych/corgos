@@ -1,7 +1,7 @@
 //! Single, demand-driven camera job. The caller polls instead of holding up
 //! the POSIX and VFS servers. No client mappings are held while streaming.
 
-use super::{sys, uprintln, DmaSlice, XhciEvent, XhciHost, CC_SHORT_PACKET, CC_SUCCESS};
+use super::{sys, uprintln, DmaSlice, XhciEvent, XhciHost, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS};
 use alloc::{collections::VecDeque, string::String};
 use corgos_abi::cap::CAP_SELF_ASPACE;
 use corgos_abi::ipc::IpcMsg;
@@ -19,12 +19,23 @@ use corgos_usb::uvc::{
 const CAPTURE_NS: u64 = 3_000_000_000;
 const RETAIN_NS: u64 = 1_000_000_000;
 const CONTROL_MS: u64 = 100;
+// A sensor restart can take longer than an ordinary probe/commit. Use
+// the host's normal one-second control budget without blocking xhcid.
+const ACTIVATE_NS: u64 = 1_000_000_000;
+const POLL_NS: u64 = 20_000_000;
 
 pub(super) struct Camera {
     pub config: VideoConfig,
     pub report: String,
     pub enabled: bool,
     pub failures: u32,
+    pub slow_start_logged: bool,
+}
+
+// Kept outside Stage so diagnostics never print a TRB address.
+struct Activation {
+    status_pa: u64,
+    submitted: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +59,7 @@ pub(super) struct Job {
     proposal: Proposal,
     params: [u8; 48],
     queue: Option<Queue>,
+    activation: Option<Activation>,
     frame: Frame,
 }
 
@@ -125,10 +137,12 @@ impl Queue {
 
     fn stop(self, h: &mut XhciHost, slot: u8, interface: u8) -> Result<(), i32> {
         let dci = self.stream.endpoint.dci;
-        if h.hc.endpoint_state(slot, dci) == 1 {
+        let stop_ok = if h.hc.endpoint_state(slot, dci) == 1 {
             let cmd = h.hc.submit_stop_endpoint(slot, dci);
-            let _ = h.wait_cmd(cmd, CONTROL_MS);
-        }
+            matches!(h.wait_cmd(cmd, CONTROL_MS), Ok((s, CC_SUCCESS)) if s == slot)
+        } else {
+            true
+        };
         // USB video isochronous streams return to the zero-bandwidth alt.
         // UVC bulk streams stop by clearing the endpoint halt/data toggle.
         let idle = if self.stream.alt != 0 {
@@ -136,11 +150,15 @@ impl Queue {
         } else {
             UsbSetupPacket::clear_endpoint_halt(0x80 | (dci >> 1))
         };
-        let stopped = h.control_xfer_timeout(slot, idle, &mut [], CONTROL_MS);
+        let stopped = h
+            .check_slot_port(slot)
+            .and_then(|_| h.control_xfer_timeout(slot, idle, &mut [], CONTROL_MS));
         let cmd = h.hc.submit_drop_video(slot)?;
-        if !matches!(h.wait_cmd(cmd, CONTROL_MS), Ok((s, CC_SUCCESS)) if s == slot) {
+        let dropped = h.wait_cmd(cmd, CONTROL_MS);
+        let state = h.hc.endpoint_state(slot, dci);
+        if !matches!(dropped, Ok((s, CC_SUCCESS)) if s == slot) || state != 0 {
             // Never reuse pages if the controller may still be fetching them.
-            uprintln!("[xhcid] Camera endpoint drop failed, retaining DMA until detach");
+            uprintln!("[xhcid] Camera {}:{slot} endpoint {dci} drop={dropped:?} state={state}, retaining DMA until detach", h.bus_num);
             return Err(-EIO);
         }
         h.pending.retain(|ev| {
@@ -149,11 +167,70 @@ impl Queue {
             )
         });
         h.hc.reclaim_video_dma(slot, &mut h.arena);
-        stopped.map(|_| ())
+        stopped?;
+        if !stop_ok {
+            return Err(-EIO);
+        }
+        Ok(())
     }
 }
 
 impl Job {
+    pub(super) fn owns_ep0(&self, slot: u8) -> bool {
+        self.slot == slot && self.activation.is_some()
+    }
+
+    /// Poll only the submitted zero-data TD. Each call checks the event
+    /// ring before considering timeout, even if another waiter took the IRQ.
+    /// On cancellation either consume status or stop and retire that TD
+    /// before SET_INTERFACE(0) can use the same control endpoint.
+    fn poll_activation(&mut self, h: &mut XhciHost, active: Activation) -> Result<bool, i32> {
+        let res = h.wait_control_xfer(self.slot, active.status_pa, false, 0);
+        let now = sys::clock_ns();
+        let elapsed = now.saturating_sub(active.submitted);
+        let allowed = if self.abort || now >= self.deadline || elapsed >= ACTIVATE_NS {
+            Err(-ETIMEDOUT)
+        } else {
+            h.check_slot_port(self.slot)
+        };
+        match res {
+            Ok((CC_SUCCESS, 0)) => {
+                allowed?;
+                let queue = self.queue.as_mut().ok_or(-EIO)?;
+                if elapsed >= CONTROL_MS * 1_000_000 {
+                    if let Some(cam) = h
+                        .devices
+                        .iter_mut()
+                        .find(|dev| dev.slot_id == self.slot)
+                        .and_then(|dev| dev.camera.as_mut())
+                        .filter(|cam| !cam.slow_start_logged)
+                    {
+                        cam.slow_start_logged = true;
+                        uprintln!(
+                            "[xhcid] Camera {}:{} SET_INTERFACE({}, {}) completed in {}ms",
+                            h.bus_num,
+                            self.slot,
+                            self.proposal.interface,
+                            queue.stream.alt,
+                            elapsed / 1_000_000
+                        );
+                    }
+                }
+                queue.start(h, self.slot)?;
+                self.stage = Stage::Receive;
+            }
+            Err(e) if e == -ETIMEDOUT && allowed.is_ok() => {
+                self.activation = Some(active);
+            }
+            _ => {
+                h.recover_ep0(self.slot, !matches!(res, Ok((CC_STALL, _))), false);
+                allowed?;
+                return Err(res.err().unwrap_or(-EIO));
+            }
+        }
+        Ok(false)
+    }
+
     fn control(&mut self, h: &mut XhciHost, setup: UsbSetupPacket) -> Result<(), i32> {
         let n = h.control_xfer_timeout(self.slot, setup, &mut self.params, CONTROL_MS)?;
         if n != usize::from(setup.w_length) {
@@ -163,6 +240,12 @@ impl Job {
     }
 
     fn step(&mut self, h: &mut XhciHost) -> Result<bool, i32> {
+        if let Some(active) = self.activation.take() {
+            return self.poll_activation(h, active);
+        }
+        if self.abort || sys::clock_ns() >= self.deadline {
+            return Err(-ETIMEDOUT);
+        }
         h.check_slot_port(self.slot)?;
         self.stage = match self.stage {
             Stage::Probe => {
@@ -210,12 +293,18 @@ impl Job {
             Stage::Activate => {
                 let queue = self.queue.as_mut().ok_or(-EIO)?;
                 if queue.stream.alt != 0 {
-                    let setup =
-                        UsbSetupPacket::set_interface(self.proposal.interface, queue.stream.alt);
-                    h.control_xfer_timeout(self.slot, setup, &mut [], CONTROL_MS)?;
+                    let submitted = sys::clock_ns();
+                    let status_pa =
+                        h.submit_camera_alt(self.slot, self.proposal.interface, queue.stream.alt)?;
+                    self.activation = Some(Activation {
+                        status_pa,
+                        submitted,
+                    });
+                    Stage::Activate
+                } else {
+                    queue.start(h, self.slot)?;
+                    Stage::Receive
                 }
-                queue.start(h, self.slot)?;
-                Stage::Receive
             }
             Stage::Receive => {
                 return self
@@ -264,17 +353,22 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
     }
     if !matches!(job.stage, Stage::Done(_)) {
         let receiving = matches!(job.stage, Stage::Receive);
-        let result = if job.abort || now >= job.deadline {
-            Err(-ETIMEDOUT)
-        } else {
-            job.step(h)
-        };
+        // Observe EP0 before a failed activation resets the endpoint.
+        let activation = job.activation.as_ref().map(|a| {
+            (
+                now.saturating_sub(a.submitted) / 1_000_000,
+                h.hc.endpoint_state(job.slot, 1),
+            )
+        });
+        let result = job.step(h);
         if !matches!(result, Ok(false)) {
-            let mut outcome = result.map(|_| ());
-            if let Some(queue) = job.queue.take() {
-                let stopped = queue.stop(h, job.slot, job.proposal.interface);
-                outcome = outcome.and(stopped);
-            }
+            let stream = job.queue.as_ref().map(|q| q.stream);
+            let (elapsed, ep0) =
+                activation.unwrap_or_else(|| (0, h.hc.endpoint_state(job.slot, 1)));
+            let cleanup = job.queue.take().map_or(Ok(()), |queue| {
+                queue.stop(h, job.slot, job.proposal.interface)
+            });
+            let outcome = result.map(|_| ()).and(cleanup);
             if let Err(err) = outcome {
                 job.frame = Frame::default();
                 if let Some(cam) = h
@@ -287,11 +381,16 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
                     cam.failures = cam.failures.saturating_add(1);
                     if cam.failures.is_power_of_two() {
                         uprintln!(
-                            "[xhcid] Camera {}:{} {:?} failed (err={err}, total={})",
+                            "[xhcid] Camera {}:{} {:?} failed (err={err}, total={}, if={} alt={} payload={} activate_ms={elapsed} expired={} ep0={ep0} cleanup_err={})",
                             h.bus_num,
                             job.slot,
                             job.stage,
-                            cam.failures
+                            cam.failures,
+                            job.proposal.interface,
+                            stream.map_or(0, |s| s.alt),
+                            stream.map_or(0, |s| s.bytes),
+                            now >= job.deadline,
+                            cleanup.err().unwrap_or(0),
                         );
                     }
                 }
@@ -299,17 +398,26 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
             job.stage = Stage::Done(outcome);
             job.deadline = job.deadline.min(sys::clock_ns()).saturating_add(RETAIN_NS);
         }
-        // Synchronous commands can consume the IRQ notification for another endpoint.
-        if !receiving || !matches!(job.stage, Stage::Receive) {
+        // Polling EP0 drains other events too. Request a follow-up only
+        // when there is work, not a 1ms hotplug loop throughout startup.
+        if job.activation.is_some() {
+            h.hotplug_follow_up |= !h.pending.is_empty();
+        } else if !receiving || !matches!(job.stage, Stage::Receive) {
             h.hotplug_follow_up = true;
         }
     }
     if job.abort {
         return None;
     }
-    let wait = match job.stage {
-        Stage::Done(_) => job.deadline.checked_sub(sys::clock_ns())?.max(1),
-        Stage::Receive => job.deadline.saturating_sub(now).max(1),
+    let wait = match (job.stage, &job.activation) {
+        (Stage::Done(_), _) => job.deadline.checked_sub(sys::clock_ns())?.max(1),
+        (Stage::Activate, Some(active)) => {
+            let end = active.submitted.saturating_add(ACTIVATE_NS);
+            end.min(job.deadline)
+                .saturating_sub(sys::clock_ns())
+                .clamp(1, POLL_NS)
+        }
+        (Stage::Receive, _) => job.deadline.saturating_sub(sys::clock_ns()).max(1),
         _ => 1,
     };
     h.capture = Some(job);
@@ -378,6 +486,7 @@ pub(super) fn request(
             proposal,
             params: proposal.probe(),
             stage: Stage::Probe,
+            activation: None,
             frame: proposal.new_frame(),
             queue: None,
         });

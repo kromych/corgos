@@ -35,7 +35,7 @@ use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    BlkBatchRun, PosixOp, BLK_PROC_CAMERAS, BLK_PROC_DEFAULT, BLK_PROC_MAX_BYTES, EINVAL, EIO, ENODEV,
+    BlkBatchRun, PosixOp, BLK_PROC_CAMERAS, BLK_PROC_DEFAULT, BLK_PROC_MAX_BYTES, EBUSY, EINVAL, EIO, ENODEV,
     ENOSYS, ETIMEDOUT,
 };
 use corgos_abi::vm::VmPerms;
@@ -826,27 +826,7 @@ impl XhciHost {
         let mut completion = events::ControlCompletion::new(status_pa, has_data);
         loop {
             self.drain_irq();
-            let mut matched: Option<(u8, u32)> = None;
-            let mut keep = VecDeque::with_capacity(self.pending.len());
-            while let Some(ev) = self.pending.pop_front() {
-                if matched.is_none() {
-                    if let XhciEvent::Transfer {
-                        trb_pa,
-                        slot_id,
-                        dci,
-                        cc,
-                        residual,
-                    } = ev
-                    {
-                        if slot_id == target_slot && dci == 1 {
-                            matched = completion.observe(trb_pa, cc, residual);
-                            continue;
-                        }
-                    }
-                }
-                keep.push_back(ev);
-            }
-            self.pending = keep;
+            let matched = completion.take(target_slot, &mut self.pending);
             self.service_nic_events();
             if let Some(res) = matched {
                 return Ok(res);
@@ -920,7 +900,7 @@ impl XhciHost {
         true
     }
 
-    fn recover_ep0(&mut self, slot_id: u8, stop_first: bool) {
+    fn recover_ep0(&mut self, slot_id: u8, stop_first: bool, has_data: bool) {
         let cmd_pa = if stop_first {
             self.hc.submit_stop_endpoint(slot_id, 1)
         } else {
@@ -930,9 +910,16 @@ impl XhciHost {
             && self.hc.submit_set_tr_deq(slot_id, 1)
                 .is_ok_and(|pa| events::completed(slot_id, self.wait_cmd(pa, 250)));
         if !recovered {
-            self.control_pages.quarantine(slot_id);
-            uprintln!("[xhcid] EP0 recovery failed on slot {slot_id}, retaining control DMA");
+            self.control_pages.quarantine(slot_id, has_data);
+            uprintln!("[xhcid] EP0 recovery failed on slot {slot_id}, quarantined until detach");
         }
+    }
+
+    /// SET_INTERFACE has no Data Stage. It can stay in flight without owning
+    /// the shared staging page while other USB devices use their own EP0.
+    fn submit_camera_alt(&mut self, slot: u8, interface: u8, alt: u8) -> Result<u64, i32> {
+        self.control_pages.get(slot, &mut self.arena)?;
+        self.hc.submit_control(slot, UsbSetupPacket::set_interface(interface, alt), 0)
     }
 
     /// Execute one synchronous USB Control transfer on `slot_id`'s EP0.
@@ -952,6 +939,9 @@ impl XhciHost {
         buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<usize, i32> {
+        if self.capture.as_ref().is_some_and(|job| job.owns_ep0(slot_id)) {
+            return Err(-EBUSY);
+        }
         // submit_control programs the setup packet's wLength into the Data TRB.
         // Clipping only the CPU copy would still let DMA cross the staging page.
         let len = usize::from(setup.w_length);
@@ -975,12 +965,12 @@ impl XhciHost {
         let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, len != 0, timeout_ms) {
             Ok(v) => v,
             Err(e) => {
-                self.recover_ep0(slot_id, true);
+                self.recover_ep0(slot_id, true, len != 0);
                 return Err(e);
             }
         };
         if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
-            self.recover_ep0(slot_id, cc != CC_STALL);
+            self.recover_ep0(slot_id, cc != CC_STALL, len != 0);
             return Err(-EIO);
         }
         let got = len.checked_sub(residual as usize).ok_or(-EIO)?;
@@ -2303,6 +2293,7 @@ fn enumerate_device_tree(
             config,
             enabled: false,
             failures: 0,
+            slow_start_logged: false,
         });
     host.devices.push(UsbDeviceRecord {
         bus: host.bus_num,

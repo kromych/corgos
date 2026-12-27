@@ -5,6 +5,8 @@
 mod capture;
 #[path = "efm32.rs"]
 mod efm32;
+#[path = "../../../user/servers/src/bin/xhcid/events.rs"]
+mod events;
 
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb, UsbSetupPacket};
 use corgos_abi::ipc::IpcMsg;
@@ -13,7 +15,8 @@ use corgos_abi::posix::{
 };
 use corgos_usb::uvc::parse_config;
 use corgos_usb::xhci_hcd::{
-    DmaArena, DmaSlice, XhciController, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS,
+    DmaArena, DmaSlice, XhciController, XhciEvent, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS,
+    TRB_TYPE_CONFIGURE_EP, TRB_TYPE_STOP_EP,
 };
 use std::{collections::VecDeque, println as uprintln};
 
@@ -60,32 +63,50 @@ struct XhciHost {
     controls: Vec<UsbSetupPacket>,
     fail_cmd: bool,
     short_probe: bool,
+    delay_activation: bool,
+    active_status: Option<u64>,
+    recoveries: Vec<bool>,
+    stops: usize,
+    stuck_endpoint: bool,
+    disconnected: bool,
     isoch: bool,
     board: Option<efm32::Board>,
 }
 
 fn device(isoch: bool) -> Device {
+    let version = if isoch { 0x50 } else { 0x10 };
+    let frame_len = if isoch { 30 } else { 34 };
     #[rustfmt::skip]
     let mut descriptors = vec![
         9, 2, 0, 0, 2, 1, 0, 0x80, 50,             // Configuration
         9, 4, 0, 0, 0, 14, 1, 0, 0,               // VideoControl
-        13, 0x24, 1, 0x10, 1, 13, 0, 0, 0, 0, 0, 1, 1,
+        13, 0x24, 1, version, 1, 13, 0, 0, 0, 0, 0, 1, 1,
         9, 4, 1, 0, u8::from(!isoch), 14, 2, 0, 0, // VideoStreaming
-        14, 0x24, 1, 1, 59, 0, 0x81, 0, 1, 0, 0, 0, 1, 0,
+        14, 0x24, 1, 1, 25 + frame_len, 0, 0x81, 0, 1, 0, 0, 0, 1, 0,
         11, 0x24, 6, 2, 1, 0, 1, 0, 0, 0, 0,       // MJPEG format 2
-        34, 0x24, 7, 3, 0, 0x80, 2, 0xe0, 1,       // Frame 3, 640x480
+        frame_len, 0x24, 7, 3, 0, 0x80, 2, 0xe0, 1, // Frame 3, 640x480
     ];
     descriptors.extend_from_slice(&[0; 12]);
     descriptors.extend_from_slice(&333333u32.to_le_bytes());
-    descriptors.push(2);
+    descriptors.push(if isoch { 1 } else { 2 });
     descriptors.extend_from_slice(&333333u32.to_le_bytes());
-    descriptors.extend_from_slice(&666666u32.to_le_bytes());
     if isoch {
-        for (alt, packet) in [(1, 0x02), (2, 0x0c), (3, 0x14)] {
+        // Model the XPS 9370 Realtek 0bda:58f4 high-speed endpoint at 30 fps.
+        for (alt, size, transactions) in [
+            (1, 1024u16, 1),
+            (2, 576, 2),
+            (3, 930, 2),
+            (4, 1024, 2),
+            (5, 746, 3),
+            (6, 938, 3),
+            (7, 1024, 3),
+        ] {
+            let [lo, hi] = (size | ((transactions - 1) << 11)).to_le_bytes();
             descriptors
-                .extend_from_slice(&[9, 4, 1, alt, 1, 14, 2, 0, 0, 7, 5, 0x81, 5, 0, packet, 1]);
+                .extend_from_slice(&[9, 4, 1, alt, 1, 14, 2, 0, 0, 7, 5, 0x81, 5, lo, hi, 1]);
         }
     } else {
+        descriptors.extend_from_slice(&666666u32.to_le_bytes());
         descriptors.extend_from_slice(&[7, 5, 0x81, 2, 0, 2, 0]);
     }
     let n = descriptors.len() as u16;
@@ -100,6 +121,7 @@ fn device(isoch: bool) -> Device {
             config,
             enabled: true,
             failures: 0,
+            slow_start_logged: false,
         }),
     }
 }
@@ -112,7 +134,7 @@ impl XhciHost {
     fn with_board(backing: &mut [u8], isoch: bool, board: Option<efm32::Board>) -> Self {
         let mut arena = make_arena(backing, 96);
         let mut hc =
-            XhciController::init(MockXhciMmio::new(isoch, 0, 4), &mut arena, |_| {}).unwrap();
+            XhciController::init(MockXhciMmio::new(!isoch, 0, 4), &mut arena, |_| {}).unwrap();
         let dev = board.map_or_else(|| device(isoch), efm32::Board::device);
         hc.submit_address_device(1, 1, dev.speed, &mut arena)
             .unwrap();
@@ -128,13 +150,19 @@ impl XhciHost {
             controls: Vec::new(),
             fail_cmd: false,
             short_probe: false,
+            delay_activation: false,
+            active_status: None,
+            recoveries: Vec::new(),
+            stops: 0,
+            stuck_endpoint: false,
+            disconnected: false,
             isoch,
             board,
         }
     }
 
     fn check_slot_port(&self, id: u8) -> Result<(), i32> {
-        if id == 1 && self.online {
+        if id == 1 && self.online && !self.disconnected {
             Ok(())
         } else {
             Err(-ENODEV)
@@ -148,16 +176,22 @@ impl XhciHost {
         data: &mut [u8],
         _: u64,
     ) -> Result<usize, i32> {
+        assert!(self.active_status.is_none(), "control reused a busy EP0");
+        self.hc.submit_control(1, s, 0).unwrap();
         self.controls.push(s);
         if let Some(board) = self.board {
             board.control(s, data);
         } else if s.w_length > 0 {
-            assert_eq!((s.w_index, s.w_length), (1, 34));
+            assert_eq!(
+                (s.w_index, s.w_length),
+                (1, if self.isoch { 48 } else { 34 })
+            );
             assert_eq!(&data[..4], &[1, 0, 2, 3]);
-            assert_eq!(&data[4..8], &666666u32.to_le_bytes());
+            let ticks: u32 = if self.isoch { 333333 } else { 666666 };
+            assert_eq!(&data[4..8], &ticks.to_le_bytes());
             if s.b_request == 0x81 {
                 data[18..22].copy_from_slice(&614400u32.to_le_bytes());
-                let payload = if self.isoch { 1700u32 } else { 16384 };
+                let payload = if self.isoch { 1900u32 } else { 16384 };
                 data[22..26].copy_from_slice(&payload.to_le_bytes());
                 if self.short_probe {
                     return Ok(26);
@@ -167,12 +201,96 @@ impl XhciHost {
         Ok(s.w_length as usize)
     }
 
-    fn wait_cmd(&self, _: u64, _: u64) -> Result<(u8, u8), i32> {
-        if self.fail_cmd {
-            Err(-ETIMEDOUT)
-        } else {
-            Ok((1, CC_SUCCESS))
+    fn submit_camera_alt(&mut self, slot: u8, interface: u8, alt: u8) -> Result<u64, i32> {
+        assert!(self.active_status.is_none());
+        let setup = UsbSetupPacket::set_interface(interface, alt);
+        self.controls.push(setup);
+        let pa = self.hc.submit_control(slot, setup, 0)?;
+        self.active_status = Some(pa);
+        if !self.delay_activation {
+            self.complete(pa, CC_SUCCESS);
         }
+        Ok(pa)
+    }
+
+    fn complete(&mut self, pa: u64, cc: u8) {
+        events::queue_event(
+            &mut self.pending,
+            &mut 0,
+            XhciEvent::Transfer {
+                slot_id: 1,
+                dci: 1,
+                trb_pa: pa,
+                cc,
+                residual: 0,
+            },
+        );
+    }
+
+    fn wait_control_xfer(
+        &mut self,
+        slot: u8,
+        pa: u64,
+        data: bool,
+        timeout: u64,
+    ) -> Result<(u8, u32), i32> {
+        assert_eq!((Some(pa), data, timeout), (self.active_status, false, 0));
+        let result = events::ControlCompletion::new(pa, data).take(slot, &mut self.pending);
+        if result == Some((CC_SUCCESS, 0)) {
+            self.active_status = None;
+        }
+        result.ok_or(-ETIMEDOUT)
+    }
+
+    fn recover_ep0(&mut self, slot: u8, stop: bool, data: bool) {
+        assert_eq!((slot, data), (1, false));
+        assert!(self.active_status.take().is_some());
+        self.recoveries.push(stop);
+        if stop {
+            self.hc.submit_stop_endpoint(1, 1);
+        } else {
+            self.hc.submit_reset_endpoint(1, 1);
+        }
+        self.hc.submit_set_tr_deq(1, 1).unwrap();
+    }
+
+    fn wait_cmd(&mut self, pa: u64, _: u64) -> Result<(u8, u8), i32> {
+        if self.fail_cmd {
+            return Err(-ETIMEDOUT);
+        }
+        let base = self.hc.cmd_ring.pa;
+        assert!((base..=base + 4096 - 16).contains(&pa) && pa.is_multiple_of(16));
+        // SAFETY: the mock arena is identity-mapped and pa addresses one command TRB.
+        let command = unsafe { *(pa as *const Trb) };
+        let offset = 3 * self.hc.ctx_stride;
+        let dev = self.hc.slots[1].dev_ctx;
+        assert!(offset + 4 <= dev.len);
+        let state = (dev.va + offset) as *mut u32;
+        match command.control >> 10 & 63 {
+            TRB_TYPE_CONFIGURE_EP => {
+                // SAFETY: the first input context word holds the Drop mask.
+                let drop = unsafe { *(self.hc.input_ctx.va as *const u32) } != 0;
+                if !drop || !self.stuck_endpoint {
+                    // SAFETY: the checked output-context offset is DCI 3's first dword.
+                    unsafe { *state = u32::from(!drop) };
+                }
+            }
+            TRB_TYPE_STOP_EP => {
+                assert_eq!(command.control >> 16 & 31, 3);
+                // SAFETY: the output-context offset is checked above.
+                unsafe { *state = 3 };
+                self.stops += 1;
+                self.pending.push_back(XhciEvent::Transfer {
+                    slot_id: 1,
+                    dci: 3,
+                    trb_pa: self.hc.slots[1].rings[3].unwrap().pa,
+                    cc: 26,
+                    residual: 0, // Stopped, must not survive ring reuse
+                });
+            }
+            _ => panic!("unexpected command"),
+        }
+        Ok((1, CC_SUCCESS))
     }
 
     fn request(&mut self, token: u64, cancel: bool, out: &mut [u8]) -> (Result<(), i32>, IpcMsg) {
@@ -223,6 +341,8 @@ impl XhciHost {
         assert!(self.devices[0].camera.as_ref().unwrap().report.contains(
             if self.board.is_some() {
                 "speed=12M bcdUVC=0100"
+            } else if self.isoch {
+                "speed=480M bcdUVC=0150"
             } else {
                 "speed=480M bcdUVC=0110"
             }
@@ -234,6 +354,9 @@ impl XhciHost {
         for _ in 0..5 {
             self.advance();
         }
+        if self.isoch && !self.delay_activation {
+            self.advance();
+        }
         let controls: Vec<_> = self
             .controls
             .iter()
@@ -241,7 +364,7 @@ impl XhciHost {
             .collect();
         assert_eq!(&controls[..3], &[(1, 256), (0x81, 256), (1, 512)]);
         if self.isoch {
-            let alt = if self.board.is_some() { 1 } else { 2 };
+            let alt = if self.board.is_some() { 1 } else { 4 };
             assert_eq!(self.controls[3], UsbSetupPacket::set_interface(1, alt));
         }
         reply.words[1]
@@ -290,7 +413,7 @@ fn short_probe_never_commits_or_arms_the_camera() {
     let (result, reply) = h.request(0, false, &mut out);
     assert_eq!(result, Err(-EAGAIN));
     h.advance(); // SET_CUR
-    h.advance(); // GET_CUR returns only 26 of 34 requested bytes
+    h.advance(); // GET_CUR returns only 26 of 48 requested bytes
     assert_eq!(h.request(reply.words[1], false, &mut out).0, Err(-EIO));
     assert_eq!(h.controls.len(), 2);
     assert_eq!(h.arena.used_pages(), baseline);
@@ -331,6 +454,7 @@ fn capture_drives_both_transports_preserves_unrelated_events_and_restarts() {
             assert_eq!(&out[..6], &[0xff, 0xd8, 1, 2, 0xff, 0xd9]);
             assert_eq!(h.request(token, false, &mut out).0, Err(-ENODEV));
         }
+        assert_eq!(h.stops, 20);
     }
 }
 
@@ -405,5 +529,160 @@ fn high_bandwidth_isoch_preserves_composite_interface_and_expires_unclaimed_fram
     sys::TIME.set(sys::clock_ns() + 1_000_000_001);
     h.advance();
     assert_eq!(h.request(token, false, &mut out).0, Err(-ENODEV));
+    assert!(out.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn delayed_second_activation_reuses_ring_only_after_a_matching_status() {
+    let mut backing = alloc_aligned_dma_backing(96);
+    let mut h = XhciHost::new(&mut backing, true);
+    let baseline = h.arena.used_pages();
+    let mut out = vec![0; BLK_PROC_MAX_BYTES];
+    // Exercise EP0 wraparound and repeated reuse of the same video DMA.
+    for i in 0..24 {
+        h.delay_activation = i != 0;
+        let token = h.start(&mut out);
+        if i != 0 {
+            let pa = h.active_status.unwrap();
+            assert!(h.capture.as_ref().unwrap().owns_ep0(1));
+            assert!(!h.capture.as_ref().unwrap().owns_ep0(2));
+            // As in service_host_events, finish the synchronous configure pass.
+            h.hotplug_follow_up = events::service_batch(|| false);
+            sys::TIME.set(sys::clock_ns() + 180_000_000);
+            let wait = capture::advance(std::slice::from_mut(&mut h));
+            assert_eq!(events::wait_timeout(wait, h.hotplug_follow_up), 20_000_000);
+            assert_eq!(h.hc.slots[1].rings[3].unwrap().enq, 0);
+            assert_eq!(h.request(token, false, &mut out).0, Err(-EAGAIN));
+            // No new IRQ. Another waiter drained the status into pending.
+            h.complete(pa, CC_SUCCESS);
+            h.advance();
+            assert!(!h.capture.as_ref().unwrap().owns_ep0(1));
+        }
+        h.packet(0, &[2, 0x82, 0xff, 0xd8, i, 0xff, 0xd9]);
+        h.advance();
+        assert_eq!(h.request(token, false, &mut out).0, Ok(()));
+        assert_eq!(out[2], i);
+        assert_eq!(h.hc.endpoint_state(1, 3), 0);
+        assert_eq!(h.arena.used_pages(), baseline);
+        assert!(h.pending.is_empty());
+    }
+    assert!(h.recoveries.is_empty());
+    assert_eq!(h.stops, 24);
+    assert!(h.devices[0].camera.as_ref().unwrap().slow_start_logged);
+}
+
+#[test]
+fn timeout_retires_ep0_and_late_status_cannot_start_the_next_capture() {
+    let mut backing = alloc_aligned_dma_backing(96);
+    let mut h = XhciHost::new(&mut backing, true);
+    let baseline = h.arena.used_pages();
+    let mut out = vec![0; BLK_PROC_MAX_BYTES];
+    h.delay_activation = true;
+    let token = h.start(&mut out);
+    let old = h.active_status.unwrap();
+    sys::TIME.set(999_999_999);
+    assert_eq!(capture::advance(std::slice::from_mut(&mut h)), Some(1));
+    sys::TIME.set(1_000_000_000);
+    h.advance();
+    assert_eq!(h.request(token, false, &mut out).0, Err(-ETIMEDOUT));
+    assert_eq!(h.recoveries, [true]);
+    assert_eq!(
+        h.controls.last(),
+        Some(&UsbSetupPacket::set_interface(1, 0))
+    );
+    assert_eq!(h.arena.used_pages(), baseline);
+    let token = h.start(&mut out);
+    let new = h.active_status.unwrap();
+    assert_ne!(old, new);
+    h.complete(old, CC_SUCCESS);
+    h.advance();
+    assert_eq!(h.hc.slots[1].rings[3].unwrap().enq, 0);
+    h.complete(new, CC_SUCCESS);
+    h.advance();
+    h.packet(0, &[2, 0x82, 0xff, 0xd8, 0xff, 0xd9]);
+    h.advance();
+    assert_eq!(h.request(token, false, &mut out).0, Ok(()));
+    assert_eq!(h.arena.used_pages(), baseline);
+}
+
+#[test]
+fn pending_activation_cancellation_deadline_disconnect_and_stall_never_arm_video() {
+    for case in [
+        "cancel",
+        "cancel_ready",
+        "activation_ready_at_limit",
+        "deadline_ready",
+        "disconnect",
+        "stall",
+    ] {
+        let mut backing = alloc_aligned_dma_backing(96);
+        let mut h = XhciHost::new(&mut backing, true);
+        let baseline = h.arena.used_pages();
+        let mut out = vec![0; BLK_PROC_MAX_BYTES];
+        h.delay_activation = true;
+        let token = h.start(&mut out);
+        let status = h.active_status.unwrap();
+        let ring = h.hc.slots[1].rings[3].unwrap();
+        match case {
+            "cancel" | "cancel_ready" => {
+                if case == "cancel_ready" {
+                    h.complete(status, CC_SUCCESS);
+                }
+                h.request(token, true, &mut out).0.unwrap();
+            }
+            "activation_ready_at_limit" => {
+                sys::TIME.set(sys::clock_ns() + 1_000_000_000);
+                h.complete(status, CC_SUCCESS);
+            }
+            "deadline_ready" => {
+                sys::TIME.set(sys::clock_ns() + 3_000_000_000);
+                h.complete(status, CC_SUCCESS);
+            }
+            "disconnect" => h.disconnected = true,
+            "stall" => h.complete(status, CC_STALL),
+            _ => unreachable!(),
+        }
+        h.advance();
+        if case.starts_with("cancel") {
+            assert!(h.capture.is_none());
+        } else {
+            let expected = match case {
+                "activation_ready_at_limit" | "deadline_ready" => -ETIMEDOUT,
+                "stall" => -EIO,
+                _ => -ENODEV,
+            };
+            assert_eq!(h.request(token, false, &mut out).0, Err(expected));
+        }
+        assert!(h.active_status.is_none());
+        assert_eq!(
+            h.recoveries.as_slice(),
+            match case {
+                "cancel" | "disconnect" => &[true][..],
+                "stall" => &[false][..],
+                _ => &[][..],
+            }
+        );
+        // SAFETY: the backing vector still owns the mocked DMA page and
+        // no further allocation has occurred. A posted TRB writes control.
+        assert_eq!(unsafe { (*(ring.va as *const Trb)).control }, 0);
+        assert_eq!(h.arena.used_pages(), baseline);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn matching_drop_with_still_enabled_endpoint_does_not_recycle_dma() {
+    let mut backing = alloc_aligned_dma_backing(96);
+    let mut h = XhciHost::new(&mut backing, true);
+    let baseline = h.arena.used_pages();
+    let mut out = vec![0; BLK_PROC_MAX_BYTES];
+    let token = h.start(&mut out);
+    h.stuck_endpoint = true;
+    h.packet(0, &[2, 0x82, 0xff, 0xd8, 0xff, 0xd9]);
+    h.advance();
+    assert_eq!(h.request(token, false, &mut out).0, Err(-EIO));
+    assert_eq!(h.hc.endpoint_state(1, 3), 3);
+    assert!(h.hc.slots[1].rings[3].is_some());
+    assert!(h.arena.used_pages() > baseline);
     assert!(out.iter().all(|&b| b == 0));
 }
