@@ -5,8 +5,8 @@
 //! also walk the interrupted frame-pointer chain using non-faulting page-table reads and
 //! write stack samples into a per-CPU ring without waiting for readers.
 //!
-//! Limitations: stack unwinding relies on frame pointers (`rbp`/`x29`), skips idle CPUs,
-//! and overwrites oldest ring entries when consumers fall behind `PERF_RING_CAP`.
+//! Stack unwinding relies on frame pointers (`rbp`/`x29`). Idle CPUs only contribute
+//! samples on existing timer interrupts. A full ring overwrites its oldest entries.
 
 use crate::arch::TrapFrame;
 use crate::mm::{phys, virt};
@@ -266,13 +266,10 @@ pub fn profile_start(hz: u32) {
     let period_ns = 1_000_000_000u64 / (clamped as u64);
     let n = (total_cpus() as usize).min(MAX_CPUS);
     for c in 0..n {
-        cpu_by_id(c as u32)
-            .perf
-            .next_profile_ns
-            .store(now, Ordering::Release);
+        cpu_by_id(c as u32).perf.profile_deadline.start(now, period_ns);
     }
     PROFILE_ACTIVE.store(true, Ordering::Release);
-    crate::sched::rearm_local_timer_for_profile(now, period_ns);
+    crate::sched::rearm_local_timer_for_profile();
     let my_cpu = current_cpu().cpu_id;
     for c in 0..n as u32 {
         if c != my_cpu {
@@ -300,14 +297,9 @@ pub fn profile_reset() {
     }
 }
 
-/// Return the current profiling sampling period in nanoseconds, or `None` when inactive.
 #[inline]
-pub fn profile_period_ns() -> Option<u64> {
-    if !PROFILE_ACTIVE.load(Ordering::Relaxed) {
-        return None;
-    }
-    let hz = PROFILE_HZ.load(Ordering::Relaxed).clamp(10, 1000) as u64;
-    Some(1_000_000_000 / hz)
+pub fn profile_active() -> bool {
+    PROFILE_ACTIVE.load(Ordering::Acquire)
 }
 
 pub fn profile_status() -> PerfProfileHeader {
@@ -336,24 +328,19 @@ pub fn profile_read_cpu(
 }
 
 /// Capture an interrupt-context stack backtrace sample on the current CPU if due.
-/// Returns the next profile timer deadline (or `u64::MAX` when inactive).
-pub fn profile_sample_if_due(now_ns: u64, tf: &TrapFrame, from_user: bool) -> u64 {
-    let Some(period_ns) = profile_period_ns() else {
-        return u64::MAX;
-    };
-    let cpu = current_cpu();
-    let dl = cpu.perf.next_profile_ns.load(Ordering::Relaxed);
-    if now_ns < dl {
-        return dl;
+pub fn profile_sample_if_due(now_ns: u64, tf: &TrapFrame, from_user: bool) {
+    if !profile_active() {
+        return;
     }
-    let next_dl = now_ns.saturating_add(period_ns);
-    cpu.perf.next_profile_ns.store(next_dl, Ordering::Relaxed);
+    let hz = PROFILE_HZ.load(Ordering::Relaxed).clamp(10, 1000) as u64;
+    if !current_cpu().perf.profile_deadline.take_due(now_ns, 1_000_000_000 / hz) {
+        return;
+    }
 
     let sample = capture_stack(now_ns, tf, from_user);
     if let Some(ring) = PROFILE_RINGS.get(sample.cpu_id as usize) {
         ring.push(sample);
     }
-    next_dl
 }
 
 /// Unwind only the current CPU's interrupted context, using the same bounded

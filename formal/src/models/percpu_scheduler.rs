@@ -211,6 +211,99 @@ mod tests {
     }
 
     #[test]
+    fn formal_percpu_busy_handoffs_preserve_profile_deadline() {
+        // Each bit adds an IPC handoff before the next timer IRQ. Try every
+        // pattern for eight handoff points in a period, including a delayed
+        // start IPI reaching the CPU after it has already scheduled work.
+        for hz in [10, 199, 997, 1000] {
+            let period = 1_000_000_000u64 / hz;
+            for mask in 0..256 {
+                let timer = one_shot::TimerCache::new();
+                let profile = one_shot::ProfileDeadline::new();
+                let mut now = 42;
+                profile.start(now, period);
+                for _ in 0..4 {
+                    let due = now + period;
+                    let mut writes = 0;
+                    for i in 0..=8 {
+                        if i != 0 && mask & (1 << (i - 1)) == 0 {
+                            continue;
+                        }
+                        let handoff = now + period * i / 9;
+                        let target = profile.limit(handoff + 2 * period, true, true);
+                        timer.program(target, |at| {
+                            assert_eq!(at, due);
+                            writes += 1;
+                        });
+                        timer.shorten(profile.limit(u64::MAX, true, true), |_| {
+                            panic!("start IPI restarted an armed timer")
+                        });
+                    }
+                    assert_eq!(writes, 1);
+                    assert!(!profile.take_due(due - 1, period));
+                    timer.on_irq();
+                    assert!(profile.take_due(due, period));
+                    assert!(!profile.take_due(due, period));
+                    now = due;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn formal_percpu_profile_leaves_idle_and_earlier_timers_alone() {
+        let profile = one_shot::ProfileDeadline::new();
+        let timer = one_shot::TimerCache::new();
+        profile.start(0, 5_000_000);
+        for busy in [false, true] {
+            for active in [false, true] {
+                let target = profile.limit(1_000_000_000, busy, active);
+                assert_eq!(target, if busy && active { 5_000_000 } else { 1_000_000_000 });
+                timer.program(100_000, |_| {});
+                assert_eq!(profile.limit(100_000, busy, active), 100_000);
+                timer.shorten(profile.limit(u64::MAX, busy, active), |_| {
+                    panic!("start postponed a sleep or quantum")
+                });
+                timer.on_irq();
+                let mut written = None;
+                timer.shorten(profile.limit(u64::MAX, busy, active), |at| written = Some(at));
+                assert_eq!(written, (busy && active).then_some(5_000_000));
+                timer.on_irq();
+            }
+        }
+    }
+
+    #[test]
+    fn formal_percpu_overdue_profile_samples_once_without_countdown_restarts() {
+        const PERIOD: u64 = 5_000_000;
+        let timer = one_shot::TimerCache::new();
+        let profile = one_shot::ProfileDeadline::new();
+        profile.start(0, PERIOD);
+        // No periodic profile timer while idle. On waking 200 periods
+        // later, the LAPIC still needs its minimum 100 us countdown.
+        let wake = 1_000_000_000;
+        assert_eq!(profile.limit(wake, false, true), wake);
+        let mut fires_at = None;
+        for now in (wake..wake + 100_000).step_by(1_000) {
+            timer.program(profile.limit(now + PERIOD, true, true), |target| {
+                fires_at = Some(now + target.saturating_sub(now).max(100_000));
+            });
+        }
+        let irq = fires_at.unwrap();
+        assert_eq!(irq, wake + 100_000);
+        timer.on_irq();
+        assert!(profile.take_due(irq, PERIOD));
+        assert_eq!(profile.limit(u64::MAX, true, true), irq + PERIOD);
+        assert!(!profile.take_due(irq, PERIOD));
+        // An early comparator IRQ or restart does not consume a future sample.
+        profile.start(irq, 2 * PERIOD);
+        assert!(!profile.take_due(irq + PERIOD, 2 * PERIOD));
+        assert!(profile.take_due(irq + 2 * PERIOD, 2 * PERIOD));
+        profile.start(u64::MAX - 1, PERIOD);
+        assert!(!profile.take_due(u64::MAX, PERIOD));
+    }
+
+    #[test]
     fn formal_percpu_timer_replacement_and_early_expiry() {
         // Compare actual writes with an optional absolute deadline. Exercise
         // the boot clock origin, earlier/later replacements, and timer IRQs

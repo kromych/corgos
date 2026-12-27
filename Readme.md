@@ -518,6 +518,8 @@ Set `--nic NAME=KiB` to override the transfer size for one adapter. For example,
 
 The test reports payload Mbps separately for each interface and direction from the common start until the last corresponding worker exits, including TLS setup. Each socket stays on the requested adapter. A failed transfer, a 180-second timeout, a changed adapter address or insufficient per-interface RX or TX byte counts fails the entire run.
 
+For a profile under load, run `sudo perf stacks 5 --hz 199 --top 12` from a second console during a long transfer. The profile's busy percentage is the share of samples taken outside idle. Idle CPUs can sleep between interrupts. Use the `busy/span` values in the stress report to compare CPU time with elapsed time. These are differences between periodic per-CPU samples, so the sample windows can differ from the transfer times. `n/a` marks CPUs without two usable samples. Only CPUs counted in `delta_cpus` contribute to the reported counter changes.
+
 ### Debugging and Profiling
 
 The kernel debugger is off by default. Set `wait_for_start = true` in the boot INI for a trusted serial UART or supported x86-64 USB xHCI Debug Capability (DbC) connection. This gives the attached debugger full kernel access. It cannot be enabled after boot.
