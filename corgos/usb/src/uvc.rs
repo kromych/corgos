@@ -26,6 +26,10 @@ const MAX_CONFIG: usize = 4096;
 const MAX_ENDPOINTS: usize = 64;
 const MAX_MODES: usize = 96;
 const MAX_REPORT: usize = 16 * 1024;
+// Frame intervals in 100 ns ticks. Prefer 15 fps, bounded to 2–60 fps.
+const MIN_INTERVAL: u32 = 166_666;
+const MAX_INTERVAL: u32 = 5_000_000;
+const PREFERRED_INTERVAL: u32 = 666_667;
 
 #[derive(Debug)]
 struct Endpoint {
@@ -45,7 +49,7 @@ struct Mode {
     format: &'static str,
     format_index: u8,
     frame_index: u8,
-    interval: u32,
+    interval: Option<u32>,
     width: u16,
     height: u16,
     rates: String,
@@ -72,6 +76,18 @@ fn fps(ticks: u32) -> Option<String> {
     Some(s)
 }
 
+// Continuous descriptors still require min + n * step. Find the nearest
+// allowed n without walking a potentially enormous device-provided range.
+fn continuous_interval(min: u32, max: u32, step: u32) -> Option<u32> {
+    let first = MIN_INTERVAL.saturating_sub(min).div_ceil(step);
+    let last = max.min(MAX_INTERVAL).checked_sub(min)? / step;
+    if first > last {
+        return None;
+    }
+    let nearest = (PREFERRED_INTERVAL.saturating_sub(min) + step / 2) / step;
+    Some(min + nearest.clamp(first, last) * step)
+}
+
 fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Option<Mode> {
     let count = usize::from(*d.get(25)?);
     let width = u16::from_le_bytes([d[5], d[6]]);
@@ -82,7 +98,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
     let n = if count == 0 { 3 } else { count };
     let intervals = d.get(26..26 + n * 4)?.as_chunks::<4>().0;
     let mut rates = String::new();
-    let mut interval = u32::from_le_bytes(intervals[0]);
+    let mut interval: Option<u32> = None;
     if count == 0 {
         let min = u32::from_le_bytes(intervals[0]);
         let max = u32::from_le_bytes(intervals[1]);
@@ -92,6 +108,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
         }
         // The largest interval yields the lowest frame rate.
         rates = format!("{}-{} step_100ns={step}", fps(max)?, fps(min)?);
+        interval = continuous_interval(min, max, step);
     } else {
         for &value in intervals {
             if !rates.is_empty() {
@@ -99,8 +116,12 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
             }
             let ticks = u32::from_le_bytes(value);
             rates.push_str(&fps(ticks)?);
-            if ticks.abs_diff(666_667) < interval.abs_diff(666_667) {
-                interval = ticks;
+            if (MIN_INTERVAL..=MAX_INTERVAL).contains(&ticks)
+                && interval.is_none_or(|old| {
+                    ticks.abs_diff(PREFERRED_INTERVAL) < old.abs_diff(PREFERRED_INTERVAL)
+                })
+            {
+                interval = Some(ticks);
             }
         }
     }

@@ -189,6 +189,34 @@ fn descriptor_and_report_limits_keep_line_boundaries() {
 }
 
 #[test]
+fn capture_chooses_the_nearest_advertised_interval_in_bounds() {
+    let choose = |count: u8, ticks: &[u32]| {
+        let mode = frame(7, count, ticks);
+        let mut input = INPUT.to_vec();
+        input[4] = (input.len() + MJPEG.len() + mode.len()) as u8;
+        let raw = config(&[
+            &[9, 4, 0, 0, 0, 14, 1, 0, 0],
+            &[13, 0x24, 1, 0x10, 1, 13, 0, 0, 0, 0, 0, 1, 1],
+            STREAM, &input, MJPEG, &mode, BULK,
+        ]);
+        let camera = parse_config(&raw).unwrap();
+        // Modes outside the capture policy are still useful in the inventory.
+        assert!(camera.report(1, 7, 0, 0).contains("mode 1:7 if=1 MJPEG 640x480"));
+        let probe = camera.propose(3).ok()?.probe();
+        Some(u32::from_le_bytes(probe[4..8].try_into().unwrap()))
+    };
+    assert_eq!(choose(0, &[30_000, 2_000_000, 90_000]), Some(660_000));
+    assert_eq!(choose(0, &[100_000, 800_000, 150_000]), Some(700_000));
+    assert_eq!(choose(0, &[1, u32::MAX, 1]), Some(666_667));
+    assert_eq!(choose(0, &[100_000, 500_000, 150_000]), Some(400_000));
+    assert_eq!(choose(0, &[5_000_000, u32::MAX, u32::MAX]), Some(5_000_000));
+    assert_eq!(choose(0, &[5_000_001, u32::MAX, 1]), None);
+    assert_eq!(choose(0, &[1, u32::MAX, u32::MAX]), None);
+    assert_eq!(choose(2, &[100_000, 2_000_000]), Some(2_000_000));
+    assert_eq!(choose(2, &[100_000, 6_000_000]), None);
+}
+
+#[test]
 fn capture_requires_complete_consistent_descriptor_and_negotiation() {
     let vc = &[9, 4, 0, 0, 0, 14, 1, 0, 0];
     let alt = &[9, 4, 1, 1, 1, 14, 2, 0, 0];
@@ -217,6 +245,17 @@ fn capture_requires_complete_consistent_descriptor_and_negotiation() {
             reply[field] -= 1;
         }
     }
+}
+
+#[test]
+fn fid_change_without_eof_requires_an_intact_jpeg() {
+    use corgos_usb::uvc::capture::Frame;
+    let mut frame = Frame::default();
+    assert!(!frame.payload(&[2, 0x80, 0xff, 0xd8, 1]).unwrap()); // no EOI
+    assert!(!frame.payload(&[2, 0xc1, 0xff, 0xd8, 2, 0xff, 0xd9]).unwrap()); // ERR
+    assert!(!frame.payload(&[2, 0x80, 0xff, 0xd8, 3, 0xff, 0xd9]).unwrap());
+    assert!(frame.payload(&[2, 0x81, 0xff, 0xd8, 4]).unwrap());
+    assert_eq!(frame.bytes(), &[0xff, 0xd8, 3, 0xff, 0xd9]);
 }
 
 #[test]

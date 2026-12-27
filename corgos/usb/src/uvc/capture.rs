@@ -47,7 +47,6 @@ impl VideoConfig {
                 if m.format != "MJPEG"
                     || m.width > 1280
                     || m.height > 720
-                    || !(166_666..=5_000_000).contains(&m.interval)
                     || !self
                         .endpoints
                         .iter()
@@ -71,7 +70,7 @@ impl VideoConfig {
                     height: m.height,
                     format: m.format_index,
                     frame: m.frame_index,
-                    interval: m.interval,
+                    interval: m.interval?,
                     control_size,
                 })
             })
@@ -155,8 +154,8 @@ impl Proposal {
     }
 }
 
-/// One negotiated payload per completion. FID changes delimit frames even
-/// when EOF is missing. Discard damaged frames until the next boundary.
+/// One negotiated payload per completion. A FID change without EOF can
+/// finish an intact JPEG. Discard incomplete or damaged frames on resync.
 #[derive(Default)]
 pub struct Frame {
     fid: Option<u8>,
@@ -167,6 +166,10 @@ pub struct Frame {
 impl Frame {
     pub fn bytes(&self) -> &[u8] {
         &self.data
+    }
+
+    fn complete(&self) -> bool {
+        !self.bad && self.data.starts_with(&[0xff, 0xd8]) && self.data.ends_with(&[0xff, 0xd9])
     }
 
     fn clear(&mut self) {
@@ -188,6 +191,12 @@ impl Frame {
         }
         let fid = flags & 1;
         if self.fid != Some(fid) {
+            if self.fid.is_some() && self.complete() {
+                // A snapshot needs only the previous frame. Never append
+                // the first payload of the next frame to its JPEG.
+                self.fid = None;
+                return Ok(true);
+            }
             self.clear();
             self.bad = false;
             self.fid = Some(fid);
@@ -208,9 +217,7 @@ impl Frame {
         }
         if flags & 2 != 0 {
             self.fid = None;
-            return Ok(!self.bad
-                && self.data.starts_with(&[0xff, 0xd8])
-                && self.data.ends_with(&[0xff, 0xd9]));
+            return Ok(self.complete());
         }
         Ok(false)
     }
