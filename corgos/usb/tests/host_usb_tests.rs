@@ -1093,6 +1093,8 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
         let ring_before = hc.slots[1].rings[1].unwrap();
         let setup = if i % 2 == 0 {
             UsbSetupPacket::set_configuration(1)
+        } else if i % 4 == 1 {
+            UsbSetupPacket::get_config_desc(1, 4096)
         } else {
             UsbSetupPacket::get_device_desc(18)
         };
@@ -1114,7 +1116,9 @@ fn test_xhci_control_ring_wrap_never_straddles_link_trb() {
             let st_trb = *base.add(status_idx);
             assert_eq!(st_trb.trb_type(), TRB_TYPE_STATUS_STAGE);
             if td_slots == 3 {
-                assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_DATA_STAGE);
+                let data = *base.add(status_idx - 1);
+                assert_eq!(data.trb_type(), TRB_TYPE_DATA_STAGE);
+                assert_eq!(data.control & TRB_FLAG_ISP != 0, i % 4 == 1);
                 assert_eq!((*base.add(status_idx - 2)).trb_type(), TRB_TYPE_SETUP_STAGE);
             } else {
                 assert_eq!((*base.add(status_idx - 1)).trb_type(), TRB_TYPE_SETUP_STAGE);

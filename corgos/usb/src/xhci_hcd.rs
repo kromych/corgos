@@ -15,7 +15,7 @@ use crate::dbc::{
     ErstEntry, Trb, TRB_FLAG_CYCLE, TRB_FLAG_IOC, TRB_FLAG_TOGGLE_CYCLE, TRB_TYPE_LINK,
     TRB_TYPE_NORMAL, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_TRANSFER_EVENT,
 };
-use crate::descriptors::UsbSetupPacket;
+use crate::descriptors::{UsbSetupPacket, USB_DESC_CONFIG, USB_REQ_GET_DESCRIPTOR};
 use crate::hub::MAX_USB_HUB_DEPTH;
 use crate::xhci::{
     find_extended_cap, MmioSpace, CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1,
@@ -1355,10 +1355,19 @@ impl<M: MmioSpace> XhciController<M> {
         });
 
         if len > 0 {
+            // Only the Data Stage reports the missing byte count for a
+            // short configuration read. Still wait for Status completion.
+            let mut control = (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 };
+            if setup.bm_request_type == 0x80
+                && setup.b_request == USB_REQ_GET_DESCRIPTOR
+                && setup.w_value >> 8 == u16::from(USB_DESC_CONFIG)
+            {
+                control |= TRB_FLAG_ISP;
+            }
             ring.push(Trb {
                 param: data_pa,
                 status: len as u32,
-                control: (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 },
+                control,
             });
         }
 

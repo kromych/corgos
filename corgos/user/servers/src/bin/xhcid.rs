@@ -3,7 +3,7 @@
 //! Drives up to two PCIe xHCI controllers (`0x0C:0x03:0x30`, e.g., Intel PCH xHCI plus
 //! Thunderbolt xHCI), enumerates root-hub ports and nested USB 2.0 / SuperSpeed external
 //! hubs (up to tier 5) via interrupt-driven Event Ring handling (`SYS_EVENT_WAIT`),
-//! serves live `/proc/usb` device tables via `PosixOp::BlkProcInfo`, handles runtime
+//! serves `/proc/usb` and `/proc/cameras` via `PosixOp::BlkProcInfo`, handles runtime
 //! `PortChange` hotplug events, and provides:
 //! - USB Mass Storage Bulk-Only Transport + SCSI block storage (`BlkInfo`/`BlkRead`/`BlkWrite`
 //!   over `SLOT_SVC_EP` for `/dev/usb0`, `lsblk`, `iostat`, and `dd`)
@@ -19,6 +19,8 @@
 
 extern crate alloc;
 
+#[path = "xhcid/cameras.rs"]
+mod cameras;
 #[path = "xhcid/events.rs"]
 mod events;
 
@@ -30,7 +32,10 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::input::{InputEvent, INPUT_KEY};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{BlkBatchRun, PosixOp, EINVAL, EIO, ENODEV, ENOSYS, ETIMEDOUT};
+use corgos_abi::posix::{
+    BlkBatchRun, PosixOp, BLK_PROC_CAMERAS, BLK_PROC_DEFAULT, BLK_PROC_MAX_BYTES, EINVAL, EIO, ENODEV,
+    ENOSYS, ETIMEDOUT,
+};
 use corgos_abi::vm::VmPerms;
 use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
@@ -42,8 +47,8 @@ use corgos_servers::{
     SLOT_SVC_EP,
 };
 use corgos_usb::descriptors::{
-    decode_usb_string_desc, parse_config_descriptor, parse_mac_hex_string, usb_class_name,
-    usb_speed_name, ParsedConfig, UsbDeviceDescriptor, UsbSetupPacket,
+    decode_usb_string_desc, parse_mac_hex_string, usb_class_name, usb_speed_name,
+    UsbDeviceDescriptor, UsbSetupPacket,
 };
 use corgos_usb::hid::{
     classify_usb_hid, decode_hid_mouse_report, decode_hid_report_id_mouse,
@@ -227,6 +232,7 @@ struct UsbDeviceRecord {
     speed: u8,
     class_name: &'static str,
     label: String,
+    camera: Option<String>,
 }
 
 struct XhciHost {
@@ -806,15 +812,16 @@ impl XhciHost {
         }
     }
 
-    /// Block in `SYS_EVENT_WAIT` until a Control Transfer Event matching `status_pa`
-    /// (or an error completion on `(target_slot, 1)`) arrives, discarding stale completions.
+    /// Wait for this transfer's Status Stage or an error in its Setup or Data Stage.
     fn wait_control_xfer(
         &mut self,
         target_slot: u8,
         status_pa: u64,
+        has_data: bool,
         timeout_ms: u64,
     ) -> Result<(u8, u32), i32> {
         let deadline = sys::clock_ns().saturating_add(timeout_ms * 1_000_000);
+        let mut completion = events::ControlCompletion::new(status_pa, has_data);
         loop {
             self.drain_irq();
             let mut matched: Option<(u8, u32)> = None;
@@ -830,9 +837,7 @@ impl XhciHost {
                     } = ev
                     {
                         if slot_id == target_slot && dci == 1 {
-                            if trb_pa == status_pa || (cc != CC_SUCCESS && cc != CC_SHORT_PACKET) {
-                                matched = Some((cc, residual));
-                            }
+                            matched = completion.observe(trb_pa, cc, residual);
                             continue;
                         }
                     }
@@ -934,7 +939,12 @@ impl XhciHost {
         buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<usize, i32> {
-        let len = (setup.w_length as usize).min(buf.len()).min(4096);
+        // submit_control programs the setup packet's wLength into the Data TRB.
+        // Clipping only the CPU copy would still let DMA cross the staging page.
+        let len = usize::from(setup.w_length);
+        if len > buf.len() || len > self.ctrl_buf.len {
+            return Err(-EINVAL);
+        }
         if !setup.is_dir_in() && len > 0 {
             // SAFETY: `self.ctrl_buf.va` is a 4 KiB DMA page owned exclusively by `self`.
             unsafe {
@@ -948,7 +958,7 @@ impl XhciHost {
             }
         }
         let status_pa = self.hc.submit_control(slot_id, setup, self.ctrl_buf.pa)?;
-        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, timeout_ms) {
+        let (cc, residual) = match self.wait_control_xfer(slot_id, status_pa, len != 0, timeout_ms) {
             Ok(v) => v,
             Err(e) => {
                 self.recover_ep0(slot_id, true);
@@ -959,7 +969,7 @@ impl XhciHost {
             self.recover_ep0(slot_id, cc != CC_STALL);
             return Err(-EIO);
         }
-        let got = len.saturating_sub(residual as usize);
+        let got = len.checked_sub(residual as usize).ok_or(-EIO)?;
         if setup.is_dir_in() && got > 0 {
             // SAFETY: `self.ctrl_buf.va` holds `got <= 4096` DMA bytes received from EP0.
             unsafe {
@@ -2211,50 +2221,31 @@ fn enumerate_device_tree(
     };
 
     let num_cfgs = dev_desc.b_num_configurations.clamp(1, 4);
-    let mut all_cfgs: Vec<ParsedConfig> = Vec::new();
+    let mut all_cfgs = Vec::new();
     for cfg_idx in 0..num_cfgs {
-        let mut cfg_hdr = [0u8; 9];
-        if host
-            .control_xfer(
+        if let Some(config) = cameras::read_config(|buf| {
+            host.control_xfer(
                 slot_id,
-                UsbSetupPacket::get_config_desc(cfg_idx, 9),
-                &mut cfg_hdr,
+                UsbSetupPacket::get_config_desc(cfg_idx, buf.len() as u16),
+                buf,
             )
-            .is_ok()
-        {
-            let total_len = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]).clamp(9, 2048);
-            let mut cfg_full = vec![0u8; total_len as usize];
-            if host
-                .control_xfer(
-                    slot_id,
-                    UsbSetupPacket::get_config_desc(cfg_idx, total_len),
-                    &mut cfg_full,
-                )
-                .is_ok()
-            {
-                if let Some(parsed) = parse_config_descriptor(&cfg_full) {
-                    all_cfgs.push(parsed);
-                }
-            }
+        }) {
+            all_cfgs.push(config);
         }
     }
-    let parsed_cfg: Option<ParsedConfig> = all_cfgs
-        .iter()
-        .find(|c| {
-            classify_usb_hub(&dev_desc, c).is_some()
-                || classify_usb_msc(c).is_some()
-                || matches!(
-                    classify_usb_nic(&dev_desc, c).map(|m| m.kind),
-                    Some(UsbNicKind::Rtl8152)
-                )
-        })
-        .or_else(|| {
-            all_cfgs
-                .iter()
-                .find(|c| classify_usb_nic(&dev_desc, c).is_some())
-        })
-        .cloned()
-        .or_else(|| all_cfgs.into_iter().next());
+    // Preserve the original configuration preference. A camera on a composite
+    // device must not switch it away from its hub, storage or NIC configuration.
+    let selected = all_cfgs.into_iter().min_by_key(|(c, _)| {
+        if classify_usb_hub(&dev_desc, c).is_some() || classify_usb_msc(c).is_some() {
+            return 0;
+        }
+        match classify_usb_nic(&dev_desc, c).map(|m| m.kind) {
+            Some(UsbNicKind::Rtl8152) => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    });
+    let (parsed_cfg, raw_config) = selected.unzip();
 
     let vendor_str = host.read_usb_string(slot_id, dev_desc.i_manufacturer);
     let prod_str = host.read_usb_string(slot_id, dev_desc.i_product);
@@ -2285,6 +2276,12 @@ fn enumerate_device_tree(
     let port_path = topo.port_path_string();
     let class_name = usb_class_name(cls, sub, proto);
 
+    // Cache only descriptor-derived capabilities, never the device's string
+    // descriptors. Reading /proc/cameras does no USB transfers or streaming.
+    let camera = raw_config
+        .as_deref()
+        .and_then(corgos_usb::uvc::parse_config)
+        .map(|video| video.report(host.bus_num, slot_id, vid, pid));
     host.devices.push(UsbDeviceRecord {
         bus: host.bus_num,
         slot_id,
@@ -2294,6 +2291,7 @@ fn enumerate_device_tree(
         speed: topo.speed,
         class_name,
         label: label.clone(),
+        camera,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",
@@ -3566,9 +3564,20 @@ fn handle_blk_ipc(
                 if shm_cap == 0 {
                     return Err(-EINVAL);
                 }
-                let text = format_proc_usb(hosts);
+                let text = match msg.words[0] {
+                    BLK_PROC_DEFAULT => format_proc_usb(hosts),
+                    BLK_PROC_CAMERAS => cameras::snapshot(
+                        hosts.iter().filter(|h| h.online).flat_map(|h| {
+                            h.devices.iter().filter_map(|d| d.camera.as_deref())
+                        }),
+                    ),
+                    _ => return Err(-EINVAL),
+                };
                 let bytes = text.as_bytes();
-                let n = bytes.len().min(MAX_BLK_BYTES);
+                let n = bytes.len();
+                if n > BLK_PROC_MAX_BYTES {
+                    return Err(-EIO);
+                }
                 if n > 0 {
                     let pages = n.div_ceil(4096).clamp(1, MAX_BLK_PAGES) as u64;
                     sys::vm_map(

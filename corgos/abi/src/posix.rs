@@ -4,6 +4,12 @@
 /// BlkInfo words[1] marks a verified GPT window with partition-relative LBAs.
 pub const BLK_INFO_PARTITION: u64 = 1 << 41;
 
+/// BlkProcInfo words[0] selects the report. Zero preserves the default USB
+/// or NVMe table. All replies must fit vfsd's shared transfer window.
+pub const BLK_PROC_DEFAULT: u64 = 0;
+pub const BLK_PROC_CAMERAS: u64 = 1;
+pub const BLK_PROC_MAX_BYTES: usize = 256 * 1024;
+
 /// The primary endpoint uses 256 KiB DMA buffers for both AHCI and VirtIO.
 pub const PRIMARY_BLK_MAX_SECTORS: usize = 512;
 
