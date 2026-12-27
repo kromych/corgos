@@ -198,17 +198,20 @@ fn open_on_ext(
     if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 && fs.device().is_read_only() {
         return Err(-EROFS);
     }
-    let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
-    let lookup = if exclusive { fs.resolve_path_nofollow(path) } else { fs.resolve_path(path) };
-    match lookup {
-        Ok(_) if exclusive => return Err(-EEXIST),
-        Ok(_) if flags & O_TRUNC != 0 => fs.truncate_file(path)?,
-        // A prior writeback error must not block an unrelated read-only open.
-        Ok(_) => return Ok(0),
-        Err(e) if e == -ENOENT && flags & O_CREAT != 0 => {
-            fs.create_file_owned(path, mode, uid, gid)?;
+    if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
+        // Creation checks the final name without following symlinks. Even
+        // with O_TRUNC, an existing name must fail before any modification.
+        fs.create_file_owned(path, mode, uid, gid)?;
+    } else {
+        match fs.resolve_path(path) {
+            Ok(_) if flags & O_TRUNC != 0 => fs.truncate_file(path)?,
+            // A prior writeback error must not block an unrelated read-only open.
+            Ok(_) => return Ok(0),
+            Err(e) if e == -ENOENT && flags & O_CREAT != 0 => {
+                fs.create_file_owned(path, mode, uid, gid)?;
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     }
     if fs.device().has_dirty() {
         fs.device().flush_dirty_blocks()?;

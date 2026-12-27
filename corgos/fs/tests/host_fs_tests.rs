@@ -175,6 +175,38 @@ fn lookup_follows_relative_links_and_preserves_the_final_component() {
 }
 
 #[test]
+fn exclusive_create_checks_the_final_name_before_allocating() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.mkdir("/dir", 0o755).unwrap();
+    fs.create_symlink("/alias", "/dir").unwrap();
+    fs.create_file_owned("/alias/ref", 0o600, 41, 42).unwrap();
+    fs.write_file("/dir/ref", 0, b"old").unwrap();
+    fs.create_symlink("/dir/live", "ref").unwrap();
+    fs.create_symlink("/dir/dangling", "missing").unwrap();
+
+    // vfsd delegates O_CREAT | O_EXCL directly to this operation, even
+    // with O_TRUNC. A dangling link still occupies its directory entry.
+    let writes = fs.device().writes;
+    for (path, errno) in [
+        ("/", EEXIST),
+        ("///", EEXIST),
+        ("/dir/", EEXIST),
+        ("/alias/ref///", EEXIST),
+        ("/dir/live", EEXIST),
+        ("/alias/dangling", EEXIST),
+        ("/dir/absent/ref", ENOENT),
+        ("/dir/ref/sub", ENOTDIR),
+    ] {
+        assert_eq!(fs.create_file_owned(path, 0o644, 1, 2), Err(-errno), "{path}");
+    }
+    assert_eq!(fs.device().writes, writes);
+    assert_eq!(fs.resolve_path("/dir/missing"), Err(-ENOENT));
+    let st = fs.stat_path("/dir/ref").unwrap();
+    assert_eq!((st.st_uid, st.st_gid, st.st_mode & 0o777), (41, 42, 0o600));
+    assert_eq!(fs.read_file("/dir/ref", 0, 8).unwrap(), b"old");
+}
+
+#[test]
 fn test_multiblock_dir_symlinks_rename_and_remount() {
     let dev = MemBlockDev::format_ext2(2048);
     let mut fs = ExtFs::mount(dev).expect("mount");
