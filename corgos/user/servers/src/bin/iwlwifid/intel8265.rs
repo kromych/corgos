@@ -1,7 +1,8 @@
-//! One-shot, polled 8086:24fd INIT bring-up. No command queues, calibration,
-//! paging, association, or netd access. See Intel iwlwifi cfg/8000.c,
+//! One-shot, polled 8086:24fd INIT and runtime bring-up. No association
+//! or netd access. See Intel iwlwifi cfg/8000.c, mvm/fw.c,
 //! pcie/{trans,rx}.c, iwl-fh.h and iwl-prph.h for the gen1 transport.
 
+use super::probe::command::{self, Ring, Session};
 use super::probe::{self, Bus, Result8265, Upload, MS, RX_COUNT, RX_PUBLISHED};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -10,7 +11,7 @@ use corgos_abi::vm::VmPerms;
 use corgos_servers::wifi_files::vfs_read_all;
 use corgos_servers::{ServerBootConfig, SLOT_HW_REG, SLOT_HW_REG1, SLOT_VFS_EP};
 use corgos_wifi::iwl7265_fw as fw;
-use corgos_wifi::iwl8265_fw::{self as image, Alive, ParsedFirmware, FH_CHUNK_BYTES};
+use corgos_wifi::iwl8265_fw::{self as image, Alive, FH_CHUNK_BYTES};
 use libcorgo::{heap, pci, sys, uprintln};
 
 // One zeroed allocation. The first page holds 256 RBDs, the next two hold
@@ -20,7 +21,11 @@ const STATUS: usize = PAGE;
 const KW: usize = 2 * PAGE;
 const RX: usize = 3 * PAGE;
 const STAGE: usize = RX + RX_COUNT * PAGE;
-const PAGES: usize = (STAGE + FH_CHUNK_BYTES) / PAGE;
+const TFD: usize = STAGE + FH_CHUNK_BYTES;
+const BC: usize = TFD + 256 * command::TFD_BYTES;
+const CMD: usize = BC + 5 * PAGE; // 31 x (256+64) x u16 byte counts
+const PAGING: usize = CMD + command::COMMANDS * PAGE;
+const PAGES: usize = PAGING / PAGE + 1 + 5 * 8; // API 36 CSS + five 32 KiB blocks
 const _: () = assert!(RX_COUNT * 4 <= PAGE && FH_CHUNK_BYTES.is_multiple_of(PAGE));
 const WFMP_MAC_ADDR_0: u32 = 0x00a0_3080;
 const WFMP_MAC_ADDR_1: u32 = 0x00a0_3084;
@@ -63,6 +68,7 @@ struct Device {
     va: u64,
     pa: u64,
     dma_armed: bool,
+    tx_armed: bool,
 }
 
 impl Bus for Device {
@@ -106,6 +112,48 @@ impl Bus for Device {
         }
         fence(Ordering::SeqCst);
         self.pa + STAGE as u64
+    }
+}
+
+impl Ring for Device {
+    fn closed(&self) -> u16 {
+        // SAFETY: status occupies a dedicated, mapped DMA page.
+        unsafe { read_volatile((self.va + STATUS as u64) as *const u16) }
+    }
+
+    fn page(&self, index: usize) -> &[u8] {
+        assert!(index < RX_PUBLISHED);
+        let va = self.va + (RX + index * PAGE) as u64;
+        // SAFETY: called only after the device closes the RBD. No buffer
+        // is published a second time during this firmware epoch.
+        unsafe { core::slice::from_raw_parts(va as *const u8, PAGE) }
+    }
+
+    fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()> {
+        if index >= command::COMMANDS || data.len() > PAGE - header.len() {
+            return Err("invalid command slot");
+        }
+        let offset = CMD + index * PAGE;
+        let tfd = command::descriptor(self.pa + offset as u64, data.len() + header.len())?;
+        // SAFETY: each command uses a fresh page and TFD within the same
+        // allocation. The device sees them only after the doorbell write.
+        unsafe {
+            let base = self.va as *mut u8;
+            core::ptr::copy_nonoverlapping(header.as_ptr(), base.add(offset), header.len());
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                base.add(offset + header.len()),
+                data.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                tfd.as_ptr(),
+                base.add(TFD + index * tfd.len()),
+                tfd.len(),
+            );
+        }
+        fence(Ordering::SeqCst);
+        self.write(fw::HBUS_TARG_WRPTR, (index + 1) as u32);
+        Ok(())
     }
 }
 
@@ -157,20 +205,17 @@ impl Device {
             va,
             pa,
             dma_armed: false,
+            tx_armed: false,
         })
     }
 
     // Deliberately no Drop for DMA. Only recycle storage before enabling it or
     // after the device and PCI command register both confirm a clean stop.
-    fn release(self) {
-        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, PAGES as u64).is_ok() {
-            heap::release_va_range(self.va, (PAGES * PAGE) as u64);
-            if sys::cap_delete(self.cap).is_err() {
-                uprintln!("[iwlwifid] 8265 DMA capability release failed");
-            }
-        } else {
-            uprintln!("[iwlwifid] 8265 DMA unmap failed, pages pinned");
-        }
+    fn release(self) -> Result8265<()> {
+        sys::vm_unmap(CAP_SELF_ASPACE, self.va, PAGES as u64)
+            .map_err(|_| "DMA unmap failed, pages pinned")?;
+        heap::release_va_range(self.va, (PAGES * PAGE) as u64);
+        sys::cap_delete(self.cap).map_err(|_| "DMA capability release failed")
     }
 
     fn set(&self, reg: u32, bits: u32) -> Result8265<()> {
@@ -268,6 +313,7 @@ impl Device {
         );
         self.write_peripheral(fw::SCD_TXFACT, 0);
         self.write(fw::FH_KW_MEM_ADDR_REG, ((self.pa + KW as u64) >> 4) as u32);
+        command::configure(self, self.pa + TFD as u64)?;
         self.set(fw::CSR_MAC_SHADOW_REG_CTRL, 0x800f_ffff)?;
         self.interrupts()?;
         // A failed readback does not prove that the enable write failed.
@@ -298,50 +344,51 @@ impl Device {
         Ok(())
     }
 
-    fn wait_alive(&self) -> Result8265<Alive> {
+    fn wait_alive(&self, session: &mut Session) -> Result8265<Alive> {
         let end = self.now().saturating_add(2_000 * MS);
-        let mut consumed = 0;
         while self.now() < end {
             self.interrupts()?;
-            // SAFETY: status occupies a dedicated, mapped DMA page.
-            let closed = unsafe { read_volatile((self.va + STATUS as u64) as *const u16) };
-            let index = probe::closed_index(closed, consumed)?;
+            let index = probe::closed_index(self.closed(), session.consumed)?;
             fence(Ordering::Acquire);
-            while consumed < index {
-                let va = self.va + (RX + consumed * PAGE) as u64;
-                // SAFETY: the checked device index handed this complete page
-                // back to the CPU. No buffer is published a second time.
-                let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, PAGE) };
+            while session.consumed < index {
+                let bytes = self.page(session.consumed);
+                session.consumed += 1;
                 if let Some(alive) = probe::alive_packet(bytes)? {
                     return Ok(alive);
                 }
-                consumed += 1;
             }
-            if consumed == RX_PUBLISHED {
+            if session.consumed == RX_PUBLISHED {
                 return Err("RX exhausted before ALIVE");
             }
             self.sleep(MS);
         }
-        Err("INIT ALIVE timeout")
+        Err("ALIVE timeout")
     }
 
-    fn boot(&mut self, rev: u32, parsed: &ParsedFirmware<'_>) -> Result8265<()> {
-        self.prepare(rev, parsed.phy_sku)?;
+    fn boot(
+        &mut self,
+        label: &str,
+        image: &image::Image<'_>,
+        session: &mut Session,
+    ) -> Result8265<bool> {
         let mut upload = Upload {
             bus: self,
             deadline: self.now().saturating_add(5_000 * MS),
             chunks: 0,
         };
-        let result = parsed.init.upload(&mut upload);
-        uprintln!("[iwlwifid] 8265 INIT completed FH chunks={}", upload.chunks);
+        let result = image.upload(&mut upload);
+        uprintln!(
+            "[iwlwifid] 8265 {label} completed FH chunks={}",
+            upload.chunks
+        );
         result?;
-        let alive = self.wait_alive()?;
+        let alive = self.wait_alive(session)?;
         let wfmp = self.peripheral(WFMP_MAC_ADDR_0).and_then(|first| {
             self.peripheral(WFMP_MAC_ADDR_1)
                 .map(|last| probe::wfmp_address_valid(first, last))
         });
         uprintln!(
-            "[iwlwifid] 8265 INIT ALIVE {}.{:08x} rfkill={} WFMP MAC={}",
+            "[iwlwifid] 8265 {label} ALIVE {}.{:08x} rfkill={} WFMP MAC={}",
             alive.major,
             alive.minor,
             alive.rfkill,
@@ -351,6 +398,38 @@ impl Device {
                 Err(_) => "unavailable",
             }
         );
+        if alive.rfkill {
+            return Err("ALIVE RF kill");
+        }
+        self.tx_armed = true;
+        command::start(self, alive.scd_base, self.pa + BC as u64)?;
+        Ok(wfmp.unwrap_or(false))
+    }
+
+    fn paging(&self, session: &mut Session, paging: &image::Paging<'_>) -> Result8265<()> {
+        let mut addresses = [0; 6];
+        let blocks = paging.blocks().map_err(|_| "invalid paging blocks")?;
+        if blocks.len() != addresses.len() {
+            return Err("unexpected paging allocation");
+        }
+        let mut offset = PAGING;
+        for (addr, block) in addresses.iter_mut().zip(blocks) {
+            let len = block.allocation_bytes();
+            if len > PAGES * PAGE - offset {
+                return Err("paging allocation exhausted");
+            }
+            *addr = self.pa + offset as u64;
+            // SAFETY: distinct, checked subrange of the pinned allocation.
+            // Paging is still disabled until the command below.
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((self.va as *mut u8).add(offset), len) };
+            block.copy_into(dst).map_err(|_| "paging copy failed")?;
+            offset += len;
+        }
+        let body = paging
+            .command(&addresses)
+            .map_err(|_| "invalid paging DMA")?;
+        session.send(self, image::FW_PAGING_BLOCK_CMD, &body)?;
         Ok(())
     }
 
@@ -362,13 +441,18 @@ impl Device {
         let gp = self.read(fw::CSR_GP_CNTRL)?;
         let access =
             fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ;
-        let rx_stopped = if !self.dma_armed {
+        let stopped = if !self.dma_armed {
             Ok(())
         } else if gp & (access | fw::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP) == access {
             self.write(probe::SERVICE_CFG, 0);
+            let tx = if self.tx_armed {
+                command::stop(self)
+            } else {
+                Ok(())
+            };
             self.write(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
             let idle = fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE;
-            self.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout")
+            tx.and(self.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout"))
         } else {
             Err("MAC access lost before RX stop")
         };
@@ -386,13 +470,13 @@ impl Device {
             return Err("hardware changed on stop");
         }
         self.write(fw::CSR_INT_MASK, 0);
-        rx_stopped
+        stopped
     }
 }
 
 pub(super) fn run(cfg: &ServerBootConfig) {
     if let Err(stage) = attempt(cfg) {
-        uprintln!("[iwlwifid] 8265 INIT probe failed: {stage}");
+        uprintln!("[iwlwifid] 8265 probe failed: {stage}");
     }
     // No further register access or filesystem requests from this process.
     for slot in [SLOT_HW_REG, SLOT_HW_REG1, SLOT_VFS_EP] {
@@ -407,28 +491,119 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
         .ok_or("firmware missing, unreadable or oversized")?;
     let parsed =
         image::parse_approved_firmware(&bytes).map_err(|_| "unapproved or invalid firmware")?;
+    let (radio, calibration) = epoch(
+        cfg,
+        "INIT",
+        &parsed.init,
+        parsed.phy_sku,
+        |dev, session, wfmp| {
+            let radio = session.radio(dev, parsed.phy_sku, wfmp)?;
+            uprintln!(
+                "[iwlwifid] 8265 NVM version={:#x} antennas={:#x} channels={} MAC override={}",
+                radio.version,
+                (radio.phy >> 16) & 0xff,
+                radio.channels,
+                radio.mac_override
+            );
+            session.send(
+                dev,
+                fw::MVM_TX_ANT_CONFIGURATION_CMD,
+                &fw::build_tx_ant_cfg_cmd((radio.phy >> 16) & 15),
+            )?;
+            session.calibrate(dev, &fw::build_phy_cfg_cmd(radio.phy, parsed.init_calib))?;
+            uprintln!(
+                "[iwlwifid] 8265 INIT complete PHY_DB blocks={}",
+                session.calibration.commands().len()
+            );
+            Ok((radio, core::mem::take(&mut session.calibration)))
+        },
+    )?;
+    // No runtime reset or upload until INIT has stopped and PCI bus
+    // mastering is confirmed disabled. Runtime gets fresh, zeroed rings.
+    epoch(
+        cfg,
+        "RUNTIME",
+        &parsed.runtime,
+        parsed.phy_sku,
+        |dev, session, _| {
+            dev.paging(
+                session,
+                parsed
+                    .runtime
+                    .paging
+                    .as_ref()
+                    .ok_or("missing runtime paging")?,
+            )?;
+            uprintln!("[iwlwifid] 8265 RUNTIME paging enabled");
+            session.send(
+                dev,
+                fw::MVM_TX_ANT_CONFIGURATION_CMD,
+                &fw::build_tx_ant_cfg_cmd((radio.phy >> 16) & 15),
+            )?;
+            for data in calibration.commands() {
+                session.send(dev, fw::MVM_PHY_DB_CMD, data)?;
+            }
+            session.send(
+                dev,
+                fw::MVM_PHY_CONFIGURATION_CMD,
+                &fw::build_phy_cfg_cmd(radio.phy, parsed.runtime_calib),
+            )?;
+            uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
+            Ok(())
+        },
+    )
+}
+
+fn epoch<T>(
+    cfg: &ServerBootConfig,
+    label: &str,
+    firmware: &image::Image<'_>,
+    phy: u32,
+    action: impl FnOnce(&Device, &mut Session, bool) -> Result8265<T>,
+) -> Result8265<T> {
     let mut device = Device::allocate(cfg)?;
     let rev = match device.claim() {
         Ok(rev) => rev,
         Err(e) => {
-            device.release();
+            device.release()?;
             return Err(e);
         }
     };
     uprintln!(
-        "[iwlwifid] 8265 INIT probe HW_REV={rev:#x} API 36 CPU1={} CPU2={}",
-        parsed.init.cpu1().len(),
-        parsed.init.cpu2().len()
+        "[iwlwifid] 8265 {label} probe HW_REV={rev:#x} API 36 CPU1={} CPU2={}",
+        firmware.cpu1().len(),
+        firmware.cpu2().len()
     );
-    let result = device.boot(rev, &parsed);
+    let mut session = Session::default();
+    let result = device
+        .prepare(rev, phy)
+        .and_then(|()| device.boot(label, firmware, &mut session))
+        .and_then(|wfmp| action(&device, &mut session, wfmp));
+    if result.is_err() {
+        uprintln!(
+            "[iwlwifid] 8265 {label} op={:#x} section={} commands={} rx={} last(group,op,len)={:?} PHY_DB={}",
+            session.last_op,
+            session.section,
+            session.issued,
+            session.consumed,
+            session.last_rx,
+            session.calibration.commands().len()
+        );
+        if let Some(header) = &session.nvm_header {
+            uprintln!("[iwlwifid] 8265 {header:?}");
+        }
+    }
     let stopped = device.stop(rev);
     let disabled = bus_master(device.ecam.va, false);
     if stopped.is_ok() && disabled {
-        device.release();
-        uprintln!("[iwlwifid] 8265 stopped, PCI DMA disabled");
+        device.release()?;
+        uprintln!("[iwlwifid] 8265 {label} stopped, PCI DMA disabled");
     } else {
         uprintln!("[iwlwifid] 8265 stop={stopped:?} PCI DMA disabled={disabled}, DMA pages pinned");
     }
-    result.and(stopped)?;
-    disabled.then_some(()).ok_or("unconfirmed PCI DMA disable")
+    let value = result?;
+    stopped?;
+    disabled
+        .then_some(value)
+        .ok_or("unconfirmed PCI DMA disable")
 }

@@ -1,7 +1,9 @@
-//! Host-testable invariants of the one-shot 8265 INIT probe.
+//! Host-testable invariants of the one-shot 8265 probe.
 
 use corgos_wifi::iwl7265_fw as fw;
 use corgos_wifi::iwl8265_fw::{parse_alive_v3, Alive, FhOperation, FhTransport, FH_CHUNK_BYTES};
+#[path = "command.rs"]
+pub(super) mod command;
 
 pub(super) const RX_COUNT: usize = 256;
 // The probe never reposts a buffer. Leave one eight-entry group for the
@@ -48,9 +50,12 @@ pub(super) fn closed_index(closed: u16, consumed: usize) -> Result<usize, &'stat
     Ok(index)
 }
 
-/// One closed, not yet recycled RX buffer. A hardware ALIVE interrupt alone
-/// does not establish a successful boot. Require the actual API 36 packet.
-pub(super) fn alive_packet(mut bytes: &[u8]) -> Result<Option<Alive>, &'static str> {
+/// A completed RBD can contain multiple aligned responses and notifications.
+/// Process the entire page even when the first response completes a command.
+fn packets(
+    mut bytes: &[u8],
+    mut handle: impl FnMut(u8, u8, u16, &[u8]) -> Result8265<()>,
+) -> Result8265<()> {
     while bytes.len() >= 8 {
         let header = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if header == fw::FH_RSCSR_FRAME_INVALID || header == 0 {
@@ -58,15 +63,29 @@ pub(super) fn alive_packet(mut bytes: &[u8]) -> Result<Option<Alive>, &'static s
         }
         let size = 4 + (header & 0x3fff) as usize;
         let payload = bytes.get(8..size).ok_or("invalid RX packet length")?;
-        if bytes[4] == fw::MVM_ALIVE && bytes[5] == 0 {
-            return parse_alive_v3(payload)
-                .map(Some)
-                .map_err(|_| "invalid INIT ALIVE");
+        let (op, group) = (bytes[4], bytes[5]);
+        if group == 0 && op == 2 {
+            return Err("firmware command error");
         }
+        handle(op, group, u16::from_le_bytes([bytes[6], bytes[7]]), payload)?;
         let stride = size.next_multiple_of(fw::FH_RSCSR_FRAME_ALIGN);
         bytes = bytes.get(stride..).unwrap_or_default();
     }
-    Ok(None)
+    Ok(())
+}
+
+pub(super) fn alive_packet(bytes: &[u8]) -> Result<Option<Alive>, &'static str> {
+    let mut alive = None;
+    packets(bytes, |op, group, _, payload| {
+        if op == fw::MVM_ALIVE && group == 0 {
+            if alive.is_some() {
+                return Err("duplicate ALIVE");
+            }
+            alive = Some(parse_alive_v3(payload).map_err(|_| "invalid ALIVE")?);
+        }
+        Ok(())
+    })?;
+    Ok(alive)
 }
 
 // Intel iwlwifi pcie/trans.c (iwl_pcie_load_cpu_sections_8000) and
@@ -77,7 +96,7 @@ pub(super) const SERVICE_CFG: u32 = fw::FH_TCSR_CHNL_TX_CONFIG_BASE + fw::FH_SRV
 pub(super) const MS: u64 = 1_000_000;
 pub(super) type Result8265<T> = Result<T, &'static str>;
 
-/// Only the bootstrap FH service channel is active. The probe holds
+/// During upload only the FH service channel is active. The probe holds
 /// MAC_ACCESS_REQ while touching the peripheral and flow handler windows.
 pub(super) trait Bus {
     fn read(&self, reg: u32) -> Result8265<u32>;
@@ -127,7 +146,7 @@ impl<'a, B: Bus> FhTransport<'a> for Upload<'_, B> {
     fn execute(&mut self, op: FhOperation<'a>) -> Result8265<()> {
         let b = self.bus;
         if b.now() >= self.deadline {
-            return Err("INIT upload timeout");
+            return Err("firmware upload timeout");
         }
         let irq = b.interrupts()?;
         match op {

@@ -21,6 +21,8 @@ fn header() -> Vec<u8> {
     tlv(&mut fw, 29, &[0, 0, 0, 0, 0, 0, 0x10, 0]);
     tlv(&mut fw, 27, &2u32.to_le_bytes());
     tlv(&mut fw, 23, &0x0033_0018u32.to_le_bytes());
+    tlv(&mut fw, 22, &[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+    tlv(&mut fw, 22, &[1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]);
     tlv(&mut fw, 36, &[36, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0]);
     tlv(&mut fw, 48, &[1, 0, 3, 0]);
     fw
@@ -38,6 +40,35 @@ fn dual_cpu() -> Vec<u8> {
         section(&mut fw, 19, addr, data);
     }
     fw
+}
+
+#[test]
+fn require_distinct_calibration_profiles_before_upload() {
+    let mut bytes = dual_cpu();
+    let parsed = parse_tlv_firmware(&bytes).unwrap();
+    assert_eq!(
+        parsed.runtime_calib,
+        DefCalib {
+            flow_trigger: 1,
+            event_trigger: 2
+        }
+    );
+    assert_eq!(
+        parsed.init_calib,
+        DefCalib {
+            flow_trigger: 3,
+            event_trigger: 4
+        }
+    );
+    for bad in [&[0u8; 12][..], &[1; 11], &[3; 12]] {
+        let len = bytes.len();
+        tlv(&mut bytes, 22, bad);
+        assert_eq!(
+            parse_tlv_firmware(&bytes).unwrap_err(),
+            FirmwareError::InvalidTlv
+        );
+        bytes.truncate(len);
+    }
 }
 
 fn paged() -> Vec<u8> {

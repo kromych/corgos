@@ -100,7 +100,9 @@ python3 tools/build_live_media.py -a x86_64 --out-dir target/iwl-media \
 (cd target/iwl-media/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
 ```
 
-The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`. A successful INIT ALIVE response would confirm execution on the card. It would still leave NVM, calibration, runtime startup, scanning, association and DHCP to verify. No SSID, passphrase or captured frame data is needed for this test.
+The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`.
+
+The probe follows Intel's [two-stage startup](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/mvm/fw.c). Look for `INIT ALIVE`, the NVM summary and the number of calibration blocks. After a confirmed stop with PCI DMA disabled, the driver loads the runtime image on fresh rings. Look for `RUNTIME ALIVE`, `paging enabled`, `PHY configured` and a second confirmed stop. An unconfirmed stop keeps DMA pages pinned until reboot. If a stage fails, record the stage, opcode and section. The probe does not scan, associate or request a DHCP lease. No SSID, passphrase or captured frame data is needed for this test.
 
 ## Regression tests
 
