@@ -290,6 +290,7 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         start = time.monotonic()
         lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
         assert b"CLONED" in lines, lines
+        print(f"HTTPS clone and checkout in {time.monotonic() - start:.2f} seconds", flush=True)
         assert head in command("corgit -C repo rev-parse HEAD")
         for name, oid in samples.items():
             lines = command(f"corgit -C repo hash-object {name}")
@@ -313,14 +314,18 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         lines = command(client + "branch -a")
         assert b"* main" in lines and b"  remotes/origin/main" in lines, lines
         assert b"  origin/main" in command(client + "branch -r")
+        start = time.monotonic()
         assert b"BRANCHED" in command(client + "switch -c self-test && echo BRANCHED", timeout=300)
+        print(f"Branch switch in {time.monotonic() - start:.2f} seconds", flush=True)
         assert b"READY" in command(client + "config user.name Corgi && echo READY")
         assert b"READY" in command(client + "config user.email corgi@example.invalid && echo READY")
         path = "corgos/git/self-test.txt"
         assert b"STAGED" in command(f"echo selected > repo/{path} && {client}add {path} && echo STAGED")
         assert b"CHANGED" in command(f"echo later > repo/{path} && echo CHANGED")
+        start = time.monotonic()
         lines = command(client + "status --porcelain -uno", timeout=300)
         assert b"AM " + path.encode() in lines, lines
+        print(f"Tracked status in {time.monotonic() - start:.2f} seconds", flush=True)
         lines = command(client + "commit -m self-test", timeout=300)
         assert any(re.fullmatch(b"[a-f0-9]{40}", line) for line in lines), lines
         assert head in command(client + "rev-parse 'HEAD^'")

@@ -221,7 +221,17 @@ To exercise a large checkout in a disposable guest, run the following on an ARM6
 python3 tools/test_corgit.py -a aarch64 --accel --self-clone
 ```
 
-A temporary HTTPS server on loopback offers the current committed HEAD and its history as a single branch. The guest logs in as `corgi`, checks the advertisement, clones the repository and compares HEAD and three working files against native Git. It then creates a branch, stages a new file, edits it again, commits and checks the parent, reflog, selected blob and remaining working edit. The test excludes uncommitted host files, unrelated refs and submodule contents.
+A temporary HTTPS server on loopback offers the current committed HEAD and its history as a single branch. The guest logs in as `corgi`, checks the advertisement, clones the repository and compares HEAD and three working files against native Git. It checks the configured URLs and remote-tracking branches, creates a branch, stages a new file, edits it again, commits and checks the parent, reflog, selected blob and remaining working edit. The test excludes uncommitted host files, unrelated refs and submodule contents.
+
+Two consecutive runs on macOS used the same source at `560abcb` with 7,166 index entries, four ARM64 virtual CPUs and hardware acceleration. The second build included the shared-page, positional read and tracked-file scan changes. Times include the guest command and the return to the shell prompt.
+
+| Guest command | Before | After |
+| --- | ---: | ---: |
+| HTTPS clone and checkout | 18.03 s | 19.23 s |
+| `switch -c self-test` | 0.29 s | 0.27 s |
+| `status --porcelain -uno` | 44.95 s | 15.32 s |
+
+Across three runs per build, tracked status took 43.04–45.98 seconds before and 14.55–16.86 seconds after. Clone times overlapped and varied with host load. These runs establish a speedup for tracked status only.
 
 In an earlier ARM64 QEMU run with hardware acceleration, `corgi` cloned `54e9631` over loopback HTTPS in 414 seconds. The checkout and 15,370 loose objects used about 286 MiB and 24,529 inodes on ext2. After a guest sync and QEMU shutdown, a host check of the disk image matched 7,057 file hashes and modes, one submodule reference and all 7,058 index entries. Native Git reported a clean checkout and passed `git fsck --strict`.
 
@@ -231,7 +241,7 @@ A separate host clone over HTTPS saw 32 advertised refs and checked out the publ
 
 ### Two parallel Linux checkouts
 
-Point the test at a local Git repository containing Linux's first upstream commit, `1da177e4` (v2.6.12-rc2). This revision has 17,291 files and no parent commits. Current Linux exceeds Corgit's object, pack and checkout limits.
+Point the test at a local Git repository containing Linux's first upstream commit, `1da177e4` (v2.6.12-rc2). This revision has 17,291 files and no parent commits. For current Linux, use the [full-history tests](#two-full-linux-histories).
 
 ```sh
 python3 tools/test_corgit.py -a aarch64 --accel --linux-pair ../linux
@@ -325,6 +335,10 @@ Over loopback HTTPS each process also rebuilt the index for all 11,840,263 recor
 ## Storage and limits
 
 During a network clone, Corgit reads objects from the pack it just verified. This avoids checking the loose object directories for every file. Opening the repository again uses the normal lookup and verification rules.
+
+On CorgOS, Corgit uses `pread` to fetch a pack or index range in one request without changing the file offset. It falls back to seek and read if the POSIX server returns `ENOSYS`. The server uses one page for stat replies and omits the data window for path-only operations. The kernel updates contiguous shared page counts in one tree walk.
+
+`status` and `diff` reuse parent directory checks while scanning adjacent tracked paths. The CorgOS client gets a regular file's type, mode and size from one `lstat` and verifies the contents, including the end of file. It cannot rely on second-resolution timestamps to detect a second edit of the same size.
 
 On CorgOS a fresh checkout holds `.git/config` open. Staging a switch uses `.git/index.lock` instead. After each group of 128 files or 4 MiB, Corgit calls `fsync` on the open descriptor before starting the next file. CorgOS flushes the entire mount. The final flush and close must succeed before Corgit publishes the index or refs.
 

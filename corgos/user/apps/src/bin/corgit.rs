@@ -14,7 +14,7 @@ use corgos_abi::posix::{
     DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EPIPE,
     EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, SIGPIPE, S_IFDIR, S_IFMT, S_IFREG,
 };
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
+use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result, WorkingEntry};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -125,6 +125,33 @@ impl Local {
         Ok(())
     }
 
+    fn read_sized(&self, path: &str, length: i64, limit: usize) -> Result<Vec<u8>> {
+        let size = usize::try_from(length).map_err(|_| Error::TooLarge)?;
+        if size > limit {
+            return Err(Error::TooLarge);
+        }
+        let mut bytes = vec![0; size];
+        let fd = posix::open(path, O_RDONLY, 0);
+        checked(fd)?;
+        let result = (|| {
+            let mut offset = 0;
+            while offset < size {
+                let n = posix::read(fd, &mut bytes[offset..]);
+                if n <= 0 {
+                    return Err(Error::Io);
+                }
+                offset += n as usize;
+            }
+            if posix::read(fd, &mut [0]) != 0 {
+                return Err(Error::Io);
+            }
+            Ok(())
+        })();
+        let close = checked(posix::close(fd));
+        result.and(close)?;
+        Ok(bytes)
+    }
+
     fn create_file(&self, path: &str, data: &[u8], executable: bool, flush: bool) -> Result<()> {
         self.validate(path)?;
         let mode = if executable { 0o700 } else { 0o600 };
@@ -202,30 +229,24 @@ impl Fs for Local {
         if st.st_mode & S_IFMT != S_IFREG {
             return Err(Error::Invalid("file type"));
         }
-        let size = usize::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
-        if size > limit {
-            return Err(Error::TooLarge);
-        }
-        let mut bytes = vec![0; size];
-        let fd = posix::open(path, O_RDONLY, 0);
-        checked(fd)?;
-        let result = (|| {
-            let mut offset = 0;
-            while offset < size {
-                let n = posix::read(fd, &mut bytes[offset..]);
-                if n <= 0 {
-                    return Err(Error::Io);
-                }
-                offset += n as usize;
-            }
-            if posix::read(fd, &mut [0]) != 0 {
-                return Err(Error::Io);
-            }
-            Ok(())
-        })();
-        let close = checked(posix::close(fd));
-        result.and(close)?;
-        Ok(bytes)
+        self.read_sized(path, st.st_size, limit)
+    }
+
+    fn working_entry(&self, path: &str, limit: usize) -> Result<Option<WorkingEntry>> {
+        self.validate(path)?;
+        let st = match posix::lstat(path) {
+            Ok(st) => st,
+            Err(e) if e == -ENOENT => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
+        Ok(Some(match st.st_mode & S_IFMT {
+            S_IFREG => WorkingEntry::File {
+                executable: st.st_mode & 0o100 != 0,
+                data: self.read_sized(path, st.st_size, limit)?,
+            },
+            S_IFDIR => WorkingEntry::Directory,
+            _ => WorkingEntry::Link(self.read_link(path)?),
+        }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -287,7 +308,11 @@ impl Fs for Local {
         let size = u64::try_from(st.st_size).map_err(|_| Error::TooLarge)?;
         let fd = posix::open(path, O_RDONLY, 0);
         checked(fd)?;
-        Ok(Box::new(Reader { fd, size, legacy_pos: None }))
+        Ok(Box::new(Reader {
+            fd,
+            size,
+            legacy_pos: None,
+        }))
     }
 
     fn create_pack(

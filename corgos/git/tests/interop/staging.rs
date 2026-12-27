@@ -139,6 +139,37 @@ fn move_remove_and_restore_preserve_local_edits_and_respect_locks() {
 
 #[cfg(unix)]
 #[test]
+fn working_scans_never_follow_a_replaced_parent_for_later_siblings() {
+    use std::os::unix::fs::symlink;
+    let repo = Scratch::new();
+    let outside = Scratch::new();
+    repo.corgit(&["init"]);
+    let src = repo.0.join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    for path in ["before", "nested/a", "nested/b", "next"] {
+        fs::write(src.join(path), "tracked\n").unwrap();
+    }
+    repo.git(&["add", "src"]);
+    repo.git(&["commit", "-m", "nested files"]);
+    // Zero the stat hints so the host takes the CorgOS content-check path.
+    fs::remove_file(repo.0.join(".git/index")).unwrap();
+    repo.git(&["read-tree", "HEAD"]);
+    let target = outside.0.join("moved");
+    fs::rename(src.join("nested"), &target).unwrap();
+    symlink(&target, src.join("nested")).unwrap();
+    fs::write(src.join("next"), "changed\n").unwrap();
+    assert_eq!(
+        repo.corgit(&["status", "--porcelain", "-uno"]),
+        b" D src/nested/a\n D src/nested/b\n M src/next\n"
+    );
+    assert_eq!(
+        repo.corgit(&["diff", "--name-status"]),
+        b"D\tsrc/nested/a\nD\tsrc/nested/b\nM\tsrc/next\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn stage_relative_links_and_never_recurse_through_them() {
     use std::os::unix::fs::symlink;
     let repo = Scratch::new();

@@ -5,7 +5,7 @@ use super::{
     index::{self, Files},
     join, tree,
     worktree::Snapshot,
-    Entry, Error, Fs, Head, Kind, Object, Oid, Repository, Result, MAX_OBJECT,
+    Entry, Error, Fs, Head, Kind, Object, Oid, Repository, Result, WorkingEntry, MAX_OBJECT,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -101,23 +101,40 @@ pub(crate) fn working_file(
     rel: &str,
     previous: Option<File>,
 ) -> Result<Option<(File, Vec<u8>)>> {
-    for parent in tree::new_parents(rel, "") {
+    let Some(path) = working_path(fs, root, rel, &mut "")? else {
+        return Ok(None);
+    };
+    working_leaf(fs, &path, previous)
+}
+
+// Only read-only scans of sorted paths reuse checked directories. Never
+// remember a path with a missing or non-directory parent, even for siblings.
+fn working_path<'a>(
+    fs: &impl Fs,
+    root: &str,
+    rel: &'a str,
+    checked: &mut &'a str,
+) -> Result<Option<String>> {
+    for parent in tree::new_parents(rel, checked) {
         if fs.kind(&join(root, parent))? != Some(Entry::Directory) {
             return Ok(None);
         }
     }
-    let path = join(root, rel);
-    let (mode, data) = match fs.kind(&path)? {
-        Some(Entry::File) => {
-            let mode = if fs.executable(&path)? {
-                0o100755
-            } else {
-                0o100644
-            };
-            (mode, fs.read(&path, MAX_OBJECT)?)
+    *checked = rel;
+    Ok(Some(join(root, rel)))
+}
+
+fn working_leaf(
+    fs: &impl Fs,
+    path: &str,
+    previous: Option<File>,
+) -> Result<Option<(File, Vec<u8>)>> {
+    let (mode, data) = match fs.working_entry(path, MAX_OBJECT)? {
+        Some(WorkingEntry::File { executable, data }) => {
+            (if executable { 0o100755 } else { 0o100644 }, data)
         }
-        Some(Entry::Other) => (0o120000, fs.read_link(&path)?.into_bytes()),
-        Some(Entry::Directory) if matches!(previous, Some((0o160000, _))) => {
+        Some(WorkingEntry::Link(target)) => (0o120000, target.into_bytes()),
+        Some(WorkingEntry::Directory) if matches!(previous, Some((0o160000, _))) => {
             return Ok(previous.map(|entry| (entry, Vec::new())));
         }
         _ => return Ok(None),
@@ -182,25 +199,25 @@ impl<F: Fs> Repository<'_, F> {
                 && matches!(self.fs.index_stat(&join(&self.dir, "config")), Ok(Some(_))))
     }
 
-    // The caller visits sorted paths, so directories shared with the
-    // previous successful lookup have already been checked for links.
-    pub(crate) fn unchanged<'a>(
+    /// Supply a cached stamp only when the staged entry is also the comparison
+    /// base. On a stat hit the working bytes are unnecessary for either command.
+    pub(crate) fn tracked_file<'a>(
         &self,
         root: &str,
         path: &'a str,
-        cache: &index::Stats<'_>,
+        entry: File,
+        expected: Option<&[u32; 10]>,
         previous: &mut &'a str,
-    ) -> Result<bool> {
-        let Some(expected) = cache.get(path) else {
-            return Ok(false);
+    ) -> Result<(Option<File>, Option<Vec<u8>>)> {
+        let Some(full) = working_path(self.fs, root, path, previous)? else {
+            return Ok((None, None));
         };
-        for parent in tree::new_parents(path, previous) {
-            if self.fs.kind(&join(root, parent))? != Some(Entry::Directory) {
-                return Ok(false);
+        if let Some(&stamp) = expected {
+            if self.fs.index_stat(&full)? == Some(stamp) {
+                return Ok((Some(entry), None));
             }
         }
-        *previous = path;
-        Ok(self.fs.index_stat(&join(root, path))? == Some(*expected))
+        Ok(working_leaf(self.fs, &full, Some(entry))?.unzip())
     }
 
     pub(crate) fn stage_command(
@@ -607,11 +624,10 @@ impl<F: Fs> Repository<'_, F> {
             }
             let staged = state.files.get(path).copied();
             let x = change(head.get(path).copied(), staged);
-            let y = if staged.is_some() && !self.unchanged(root, path, &cache, &mut previous)? {
-                change(
-                    staged,
-                    working_file(self.fs, root, path, staged)?.map(|w| w.0),
-                )
+            let y = if let Some(entry) = staged {
+                let (work, _) =
+                    self.tracked_file(root, path, entry, cache.get(path.as_str()), &mut previous)?;
+                change(staged, work)
             } else {
                 ' '
             };

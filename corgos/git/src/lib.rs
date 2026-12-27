@@ -101,6 +101,13 @@ pub enum Entry {
     Other,
 }
 
+/// One working-tree lookup. Read links themselves, never their targets.
+pub enum WorkingEntry {
+    File { executable: bool, data: Vec<u8> },
+    Directory,
+    Link(String),
+}
+
 /// Exclusive file creation inside a freshly allocated worktree.
 pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 
@@ -141,6 +148,18 @@ pub trait Fs {
     fn kind(&self, path: &str) -> Result<Option<Entry>>;
     /// Refuse a file exceeding `limit` instead of returning a prefix.
     fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>>;
+    /// Adapters can reuse the same lstat for type, mode and size.
+    fn working_entry(&self, path: &str, limit: usize) -> Result<Option<WorkingEntry>> {
+        Ok(match self.kind(path)? {
+            None => None,
+            Some(Entry::Directory) => Some(WorkingEntry::Directory),
+            Some(Entry::Other) => Some(WorkingEntry::Link(self.read_link(path)?)),
+            Some(Entry::File) => Some(WorkingEntry::File {
+                executable: self.executable(path)?,
+                data: self.read(path, limit)?,
+            }),
+        })
+    }
     /// Immediate names only, excluding "." and "..".
     fn list(&self, path: &str) -> Result<Vec<String>>;
     /// Reject metadata that cannot be represented in a subsequent listing.

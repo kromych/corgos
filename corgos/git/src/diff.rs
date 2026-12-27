@@ -3,7 +3,7 @@
 use super::{
     index::{self, Files},
     merge_lines::{self, Edit},
-    staging::{change, working_file, File, Output, Paths},
+    staging::{change, File, Output, Paths},
     worktree::Snapshot,
     Error, Fs, Oid, Repository, Result,
 };
@@ -189,11 +189,13 @@ impl<'a, 'p> Diff<'a, 'p> {
             let a = left.get(name).copied();
             let b = right.get(name).copied();
             if let (Some((root, _)), Some(entry)) = (work, b) {
-                if a == b && repo.unchanged(root, name, &cache, &mut previous)? {
-                    continue;
-                }
-                let file = working_file(repo.fs, root, name, Some(entry))?;
-                self.file(repo, name, a, file.as_ref().map(|w| w.0), file.map(|w| w.1))?;
+                let expected = if a == b {
+                    cache.get(name.as_str())
+                } else {
+                    None
+                };
+                let (file, data) = repo.tracked_file(root, name, entry, expected, &mut previous)?;
+                self.file(repo, name, a, file, data)?;
             } else {
                 self.file(repo, name, a, b, None)?;
             }
