@@ -2,9 +2,12 @@ use corgos_git::{CheckoutWriter, Entry, Error, Fs, IndexedWriter, PackReader, Pa
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    sync::mpsc::sync_channel,
+    sync::{mpsc::sync_channel, Arc},
     thread,
 };
+
+#[path = "host_batch.rs"]
+mod batch;
 
 pub struct Host;
 
@@ -28,12 +31,19 @@ fn flush_data(file: &File) -> Result<()> {
     }
 }
 
+#[derive(Clone)]
 struct Reader {
-    file: File,
+    file: Arc<File>,
     size: u64,
 }
 
 impl PackReader for Reader {
+    #[cfg(unix)]
+    fn fork(&self) -> Option<Box<dyn PackReader>> {
+        // Positional I/O leaves the cursor untouched and needs no extra fd.
+        Some(Box::new(self.clone()))
+    }
+
     fn len(&self) -> u64 {
         self.size
     }
@@ -47,8 +57,9 @@ impl PackReader for Reader {
         #[cfg(not(unix))]
         {
             use std::io::{Seek, SeekFrom};
-            self.file.seek(SeekFrom::Start(offset)).map_err(err)?;
-            self.file.read_exact(buf).map_err(err)
+            let file = Arc::get_mut(&mut self.file).ok_or(Error::Io)?;
+            file.seek(SeekFrom::Start(offset)).map_err(err)?;
+            file.read_exact(buf).map_err(err)
         }
     }
 }
@@ -64,6 +75,12 @@ pub fn err(e: io::Error) -> Error {
 }
 
 impl Fs for Host {
+    fn batch_reader(
+        &self,
+        repo: &corgos_git::Repository<'_, Self>,
+    ) -> Option<Box<dyn corgos_git::BatchReader>> {
+        batch::start(repo)
+    }
     fn absolute(&self, path: &str) -> Result<Option<String>> {
         std::path::absolute(path)
             .map_err(err)?
@@ -142,7 +159,10 @@ impl Fs for Host {
         }
         let file = File::open(path).map_err(err)?;
         let size = file.metadata().map_err(err)?.len();
-        Ok(Box::new(Reader { file, size }))
+        Ok(Box::new(Reader {
+            file: Arc::new(file),
+            size,
+        }))
     }
 
     fn create_pack(

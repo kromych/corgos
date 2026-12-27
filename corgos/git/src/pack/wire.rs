@@ -289,7 +289,7 @@ mod tests {
         };
         let idx = index(&pack, hash);
         let indexed = Packs::Indexed {
-            memory: vec![Pack::parse(hash, pack.bytes, &idx).unwrap()],
+            memory: vec![Pack::parse(hash, pack.bytes, &idx).unwrap()].into(),
             disk: Default::default(),
             fresh: false,
         };

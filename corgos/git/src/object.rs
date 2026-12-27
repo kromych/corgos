@@ -19,32 +19,45 @@ pub struct Oid(pub [u8; 20]);
 
 impl fmt::Display for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        f.write_str(core::str::from_utf8(&self.hex()).map_err(|_| fmt::Error)?)
     }
 }
 
 impl FromStr for Oid {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
-        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        fn digit(b: u8) -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(Error::Invalid("object ID")),
+            }
+        }
+        if s.len() != 40 {
             return Err(Error::Invalid("object ID"));
         }
         let mut id = [0; 20];
-        for (index, byte) in id.iter_mut().enumerate() {
-            let at = index * 2;
-            *byte =
-                u8::from_str_radix(&s[at..at + 2], 16).map_err(|_| Error::Invalid("object ID"))?;
+        for (byte, &[a, b]) in id.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+            *byte = (digit(a)? << 4) | digit(b)?;
         }
         Ok(Self(id))
     }
 }
 
 impl Oid {
+    fn hex(self) -> [u8; 40] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0; 40];
+        for (pair, b) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            *pair = [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]];
+        }
+        out
+    }
+
     fn path(self) -> alloc::string::String {
-        let hex = format!("{self}");
+        let bytes = self.hex();
+        let hex = core::str::from_utf8(&bytes).expect("ASCII hex");
         format!("objects/{}/{}", &hex[..2], &hex[2..])
     }
 }
@@ -214,6 +227,23 @@ impl<F: Fs> Repository<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_ids_round_trip_every_byte_and_reject_non_hex_pairs() {
+        for b in 0..=255u8 {
+            let id = Oid([b; 20]);
+            let hex = format!("{b:02x}").repeat(20);
+            assert_eq!(format!("{id}"), hex);
+            assert_eq!(hex.parse(), Ok(id));
+            assert_eq!(hex.to_ascii_uppercase().parse(), Ok(id));
+        }
+        for bad in ["+1", "g1", "0 ", "é", ""] {
+            assert_eq!(
+                format!("{}{bad}", "0".repeat(38)).parse::<Oid>(),
+                Err(Error::Invalid("object ID"))
+            );
+        }
+    }
 
     #[test]
     fn matching_hash_cannot_hide_a_bad_header_or_oversize_stream() {

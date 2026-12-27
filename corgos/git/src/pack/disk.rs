@@ -8,7 +8,7 @@ use super::{
     TABLE,
 };
 use crate::{require, Entry, PackReader};
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, sync::Arc, vec};
 use zlib_rs::{Inflate, InflateFlush, Status};
 type Reader = Box<dyn PackReader>;
 
@@ -28,7 +28,7 @@ struct Index {
     wide: usize,
     fanout: [usize; 257],
     lookups: usize,
-    samples: Vec<Oid>,
+    samples: Arc<Vec<Oid>>,
     scratch: Vec<u8>,
 }
 
@@ -124,16 +124,24 @@ impl DiskPack {
     }
 
     fn parse(hash: Oid, mut index: Reader, mut file: Reader) -> Result<Self> {
-        let (count, wide, fanout) = layout(&mut *file, &mut *index, hash)?;
+        let header = layout(&mut *file, &mut *index, hash)?;
+        Ok(Self::from_layout(index, file, header))
+    }
+
+    fn from_layout(
+        index: Reader,
+        file: Reader,
+        (count, wide, fanout): (usize, usize, [usize; 257]),
+    ) -> Self {
         let end = file.len() - 20;
-        Ok(Self {
+        Self {
             index: Index {
                 file: index,
                 count,
                 wide,
                 fanout,
                 lookups: 0,
-                samples: Vec::new(),
+                samples: Arc::default(),
                 scratch: vec![0; STRIDE * 20],
             },
             data: Data {
@@ -142,7 +150,22 @@ impl DiskPack {
                 windows: Default::default(),
             },
             decoder: Inflate::new(true, 15),
-        })
+        }
+    }
+
+    pub(super) fn fork(&self) -> Option<Self> {
+        // Do not trigger multiple first-time scans of a cold index.
+        if self.index.count > STRIDE && self.index.samples.is_empty() {
+            return None;
+        }
+        let mut pack = Self::from_layout(
+            self.index.file.fork()?,
+            self.data.file.fork()?,
+            (self.index.count, self.index.wide, self.index.fanout),
+        );
+        pack.index.samples = Arc::clone(&self.index.samples);
+        pack.index.lookups = self.index.lookups;
+        Some(pack)
     }
 
     pub(super) fn count(&self) -> usize {
@@ -263,7 +286,7 @@ impl Index {
                 prev = Some(id);
             }
         }
-        self.samples = samples;
+        self.samples = Arc::new(samples);
         Ok(())
     }
 

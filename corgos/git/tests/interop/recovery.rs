@@ -114,6 +114,99 @@ fn batch_objects_match_git_with_binary_data_and_unterminated_input() {
 }
 
 #[test]
+fn buffered_reads_preserve_order_and_stop_on_corrupt_loose_overrides() {
+    use super::host::Host;
+    use corgos_git::{Error, Fs, Kind, Object, Repository};
+    use std::{io::Write, process::Command};
+
+    let r = Scratch::new();
+    r.corgit(&["init"]);
+    r.commit();
+    r.git(&["repack", "-ad"]);
+    let input = r.0.join("requests");
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .current_dir(&r.0)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &r.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap()
+    };
+    // Cross the 100k-object threshold with a real, compact file-backed
+    // pack next to the small in-memory pack containing HEAD.
+    let big = Object {
+        kind: Kind::Blob,
+        data: vec![0xff; 1024 * 1024 + 1],
+    };
+    let mut stream = Vec::new();
+    for i in 0..100_001 {
+        writeln!(stream, "blob\ndata 6\n{i:06}").unwrap();
+    }
+    writeln!(stream, "blob\ndata {}", big.data.len()).unwrap();
+    stream.extend_from_slice(&big.data);
+    stream.push(b'\n');
+    fs::write(&input, stream).unwrap();
+    assert!(run("git", &["fast-import", "--quiet"]).status.success());
+
+    let id = |data: &[u8]| {
+        Object {
+            kind: Kind::Blob,
+            data: data.to_vec(),
+        }
+        .id()
+        .unwrap()
+    };
+    let first = id(b"000001");
+    let last = id(b"100000");
+    let large = big.id().unwrap();
+    let warm = format!("{first}\n").repeat(650);
+    let mut requests = warm.clone();
+    requests.push_str(&format!("{large}\n{large}\nHEAD\nHEAD:hello.txt\n"));
+    requests.push_str(&format!("{last}\n{first}\n{}\n", "A".repeat(40)).repeat(98));
+    requests.push_str(&last.to_string().to_uppercase());
+    fs::write(&input, &requests).unwrap();
+    let corgit = env!("CARGO_BIN_EXE_corgit");
+    for flag in ["--batch", "--batch-check"] {
+        let args = ["cat-file", flag, "--buffer"];
+        let git = run("git", &args);
+        let ours = run(corgit, &args);
+        assert!(git.status.success() && ours.status.success());
+        assert_eq!(git.stdout.len(), ours.stdout.len());
+        assert!(git.stdout == ours.stdout);
+    }
+
+    // Abort while multiple workers may be waiting to hand off large bodies.
+    if cfg!(unix) && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        let repo = Repository::open(&Host, r.0.to_str().unwrap()).unwrap();
+        for _ in 0..128 {
+            repo.object(first).unwrap();
+        }
+        let mut reader = Host.batch_reader(&repo).unwrap();
+        assert_eq!(
+            reader.read(&[large; 16], &mut |_| Err(Error::Quota)),
+            Err(Error::Quota)
+        );
+        assert_eq!(reader.read(&[first], &mut |_| Ok(())), Err(Error::Io));
+    }
+
+    let corrupt = last.to_string();
+    let dir = r.0.join(".git/objects").join(&corrupt[..2]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(&corrupt[2..]), b"broken").unwrap();
+    fs::write(&input, format!("{warm}{last}\n{first}\n")).unwrap();
+    let failed = run(corgit, &["cat-file", "--batch-check", "--buffer"]);
+    assert!(!failed.status.success());
+    assert_eq!(
+        failed.stdout,
+        format!("{first} blob 6\n").repeat(650).as_bytes()
+    );
+}
+
+#[test]
 fn remote_overrides_and_existing_upstream_fail_before_push() {
     let r = Scratch::new();
     r.corgit(&["init"]);

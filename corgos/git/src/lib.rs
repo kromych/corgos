@@ -36,6 +36,7 @@ mod worktree;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
+pub use batch::BatchReader;
 pub use cli::USAGE;
 pub use dispatch::{execute, run};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
@@ -104,7 +105,11 @@ pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 pub type IndexedWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<Option<[u32; 10]>> + 'a;
 
 /// A regular file held open across lookups. A short read must fail.
-pub trait PackReader {
+pub trait PackReader: Send {
+    /// A separate cursor over the same file for concurrent positional reads.
+    fn fork(&self) -> Option<Box<dyn PackReader>> {
+        None
+    }
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -117,6 +122,13 @@ pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
+    /// Optional ordered reader for buffered batches on large file-backed packs.
+    fn batch_reader(&self, _repo: &Repository<'_, Self>) -> Option<Box<dyn BatchReader>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// Absolute local source path to remember in a clone made through the CLI.
     fn absolute(&self, _path: &str) -> Result<Option<String>> {
         Ok(None)

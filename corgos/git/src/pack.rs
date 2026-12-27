@@ -5,7 +5,7 @@ use super::{
     join, object::inflate_prefix, Entry, Error, Fs, Kind, Object, Oid, Repository, Result,
     MAX_OBJECT,
 };
-use alloc::{collections::BTreeMap, format, vec::Vec};
+use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 use corgos_sha1::sha1;
 
@@ -30,7 +30,7 @@ pub(crate) enum Packs {
     Received(Pack),
     /// Keep small, fully verified packs alongside file-backed large packs.
     Indexed {
-        memory: Vec<Pack>,
+        memory: Arc<Vec<Pack>>,
         disk: RefCell<Vec<disk::DiskPack>>,
         fresh: bool,
     },
@@ -96,9 +96,34 @@ impl Packs {
             disk_objects = disk_objects.checked_sub(count).ok_or(Error::TooLarge)?;
         }
         Ok(Self::Indexed {
-            memory: packs,
+            memory: Arc::new(packs),
             disk: RefCell::new(large),
             fresh,
+        })
+    }
+
+    pub(crate) fn fork(&self) -> Option<Self> {
+        let Self::Indexed {
+            memory,
+            disk,
+            fresh: false,
+        } = self
+        else {
+            return None;
+        };
+        let disk = disk.borrow();
+        // Each worker needs its own decoder and 256 KiB page cache per pack.
+        if disk.is_empty() || disk.len() > 4 {
+            return None;
+        }
+        Some(Self::Indexed {
+            memory: Arc::clone(memory),
+            disk: RefCell::new(
+                disk.iter()
+                    .map(disk::DiskPack::fork)
+                    .collect::<Option<_>>()?,
+            ),
+            fresh: false,
         })
     }
 
@@ -111,7 +136,11 @@ impl Packs {
             Self::Received(pack) => pack.positions.len(),
             Self::Indexed { memory, disk, .. } => {
                 memory.iter().map(|p| p.positions.len()).sum::<usize>()
-                    + disk.borrow().iter().map(disk::DiskPack::count).sum::<usize>()
+                    + disk
+                        .borrow()
+                        .iter()
+                        .map(disk::DiskPack::count)
+                        .sum::<usize>()
             }
         }
     }
@@ -155,7 +184,7 @@ impl Packs {
                         return Ok(obj);
                     }
                 }
-                memory
+                memory.as_slice()
             }
         };
         for pack in indexed {

@@ -26,7 +26,14 @@ pub fn execute(
         if auth {
             return Err(Error::Invalid("--auth-file requires an HTTPS remote"));
         }
-        return super::batch::read_objects(fs, root, *flag == "--batch", input, output);
+        return super::batch::read_objects(
+            fs,
+            root,
+            *flag == "--batch",
+            cmd.len() == 3,
+            input,
+            output,
+        );
     }
     dispatch(fs, args, output, |argv, remote, out| {
         let result = network::run_tracking(fs, argv, peer, out, remote);
