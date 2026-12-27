@@ -3,10 +3,14 @@
 
 #[path = "../../../user/servers/src/bin/xhcid/capture.rs"]
 mod capture;
+#[path = "efm32.rs"]
+mod efm32;
 
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb, UsbSetupPacket};
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::{BLK_PROC_MAX_BYTES, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT};
+use corgos_abi::posix::{
+    BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT,
+};
 use corgos_usb::uvc::parse_config;
 use corgos_usb::xhci_hcd::{
     DmaArena, DmaSlice, XhciController, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS,
@@ -57,6 +61,7 @@ struct XhciHost {
     fail_cmd: bool,
     short_probe: bool,
     isoch: bool,
+    board: Option<efm32::Board>,
 }
 
 fn device(isoch: bool) -> Device {
@@ -101,15 +106,21 @@ fn device(isoch: bool) -> Device {
 
 impl XhciHost {
     fn new(backing: &mut [u8], isoch: bool) -> Self {
+        Self::with_board(backing, isoch, None)
+    }
+
+    fn with_board(backing: &mut [u8], isoch: bool, board: Option<efm32::Board>) -> Self {
         let mut arena = make_arena(backing, 96);
         let mut hc =
             XhciController::init(MockXhciMmio::new(isoch, 0, 4), &mut arena, |_| {}).unwrap();
-        hc.submit_address_device(1, 1, 3, &mut arena).unwrap();
+        let dev = board.map_or_else(|| device(isoch), efm32::Board::device);
+        hc.submit_address_device(1, 1, dev.speed, &mut arena)
+            .unwrap();
         Self {
             bus_num: 1,
             online: true,
             hotplug_follow_up: false,
-            devices: vec![device(isoch)],
+            devices: vec![dev],
             hc,
             arena,
             pending: VecDeque::new(),
@@ -118,6 +129,7 @@ impl XhciHost {
             fail_cmd: false,
             short_probe: false,
             isoch,
+            board,
         }
     }
 
@@ -137,7 +149,9 @@ impl XhciHost {
         _: u64,
     ) -> Result<usize, i32> {
         self.controls.push(s);
-        if s.w_length > 0 {
+        if let Some(board) = self.board {
+            board.control(s, data);
+        } else if s.w_length > 0 {
             assert_eq!((s.w_index, s.w_length), (1, 34));
             assert_eq!(&data[..4], &[1, 0, 2, 3]);
             assert_eq!(&data[4..8], &666666u32.to_le_bytes());
@@ -162,11 +176,33 @@ impl XhciHost {
     }
 
     fn request(&mut self, token: u64, cancel: bool, out: &mut [u8]) -> (Result<(), i32>, IpcMsg) {
+        let format = if self.board.is_some() {
+            CAMERA_YUY2
+        } else {
+            CAMERA_MJPEG
+        };
+        self.request_as(token, cancel, out, format)
+    }
+
+    fn request_as(
+        &mut self,
+        token: u64,
+        cancel: bool,
+        out: &mut [u8],
+        format: u64,
+    ) -> (Result<(), i32>, IpcMsg) {
         assert_eq!(out.len(), BLK_PROC_MAX_BYTES);
         let msg = IpcMsg {
             cap_count: 1,
             caps: [9, 0, 0, 0],
-            words: [0, 0, token, cancel as u64, sys::clock_ns() + 500_000_000, 0],
+            words: [
+                0,
+                0,
+                token,
+                cancel as u64,
+                sys::clock_ns() + 500_000_000,
+                format,
+            ],
             ..IpcMsg::default()
         };
         let mut reply = IpcMsg::default();
@@ -184,12 +220,13 @@ impl XhciHost {
     }
 
     fn start(&mut self, out: &mut [u8]) -> u64 {
-        assert!(self.devices[0]
-            .camera
-            .as_ref()
-            .unwrap()
-            .report
-            .contains("speed=480M bcdUVC=0110"));
+        assert!(self.devices[0].camera.as_ref().unwrap().report.contains(
+            if self.board.is_some() {
+                "speed=12M bcdUVC=0100"
+            } else {
+                "speed=480M bcdUVC=0110"
+            }
+        ));
         self.controls.clear();
         let (r, reply) = self.request(0, false, out);
         assert_eq!(r, Err(-EAGAIN));
@@ -204,7 +241,8 @@ impl XhciHost {
             .collect();
         assert_eq!(&controls[..3], &[(1, 256), (0x81, 256), (1, 512)]);
         if self.isoch {
-            assert_eq!(self.controls[3], UsbSetupPacket::set_interface(1, 2));
+            let alt = if self.board.is_some() { 1 } else { 2 };
+            assert_eq!(self.controls[3], UsbSetupPacket::set_interface(1, alt));
         }
         reply.words[1]
     }
@@ -214,7 +252,11 @@ impl XhciHost {
         assert!(index < ring.enq);
         // SAFETY: ring is a 4 KiB page allocated in the fixture, index was posted.
         let trb = unsafe { *(ring.va as *const Trb).add(index) };
-        let len = if self.isoch { 2048 } else { 16384 };
+        let len = self
+            .board
+            .map_or(if self.isoch { 2048 } else { 16384 }, |b| {
+                u32::from(b.packet)
+            });
         assert_eq!(trb.status, len);
         assert_eq!((trb.control >> 10) & 63, if self.isoch { 5 } else { 1 });
         assert_eq!(trb.control >> 31, u32::from(self.isoch));
@@ -227,7 +269,11 @@ impl XhciHost {
         self.pending.push_back(XhciEvent::Transfer {
             slot_id: 1,
             dci: 3,
-            cc: CC_SHORT_PACKET,
+            cc: if payload.len() == len as usize {
+                CC_SUCCESS
+            } else {
+                CC_SHORT_PACKET
+            },
             trb_pa: ring.pa + index as u64 * 16,
             residual: len - payload.len() as u32,
         });
@@ -349,8 +395,8 @@ fn high_bandwidth_isoch_preserves_composite_interface_and_expires_unclaimed_fram
     assert_eq!(dw(1, 0) >> 27, 7); // preserve the higher-numbered HID endpoint
     assert_eq!(dw(4, 1), (1024 << 16) | (1 << 8) | (EP_TYPE_ISOCH_IN << 3));
     assert_eq!(dw(4, 4), (2048 << 16) | 2048);
-    assert!(h.hc.enqueue_video_in(1, 65535, 2, true).is_err());
-    assert!(h.hc.enqueue_video_in(1, usize::MAX, 1, true).is_err());
+    assert!(h.hc.enqueue_video_in(1, 65535, 2048).is_err());
+    assert!(h.hc.enqueue_video_in(1, usize::MAX, 2048).is_err());
     h.packet(0, &[2, 0x82, 0xff, 0xd8, 0xff, 0xd9]);
     h.advance();
     assert_eq!((dw(0, 0), dw(0, 1), dw(1, 0) >> 27), (1 << 3, 1, 7));

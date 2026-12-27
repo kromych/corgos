@@ -194,7 +194,7 @@ Three terminal games run over both the local console and SSH PTY sessions. Launc
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
-Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. Open it with `view photo.jpg`.
+Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. For a small uncompressed YUY2 stream, use `snout --capture photo.png`. Open it with `view photo.jpg`.
 
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 

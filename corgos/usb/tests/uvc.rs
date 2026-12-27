@@ -1,4 +1,5 @@
 //! Synthetic configuration descriptors. No controller or camera is required.
+use corgos_abi::posix::CAMERA_MJPEG;
 use corgos_usb::uvc::parse_config;
 
 const STREAM: &[u8] = &[9, 4, 1, 0, 0, 14, 2, 0, 0];
@@ -202,7 +203,7 @@ fn capture_chooses_the_nearest_advertised_interval_in_bounds() {
         let camera = parse_config(&raw).unwrap();
         // Modes outside the capture policy are still useful in the inventory.
         assert!(camera.report(1, 7, 0, 0).contains("mode 1:7 if=1 MJPEG 640x480"));
-        let probe = camera.propose(3).ok()?.probe();
+        let probe = camera.propose(3, CAMERA_MJPEG).ok()?.probe();
         Some(u32::from_le_bytes(probe[4..8].try_into().unwrap()))
     };
     assert_eq!(choose(0, &[30_000, 2_000_000, 90_000]), Some(660_000));
@@ -226,9 +227,9 @@ fn capture_requires_complete_consistent_descriptor_and_negotiation() {
         let raw = config(&[vc, header, STREAM, INPUT, MJPEG,
             &frame(7, 2, &[333_333, 666_666]), alt, iso]);
         let camera = parse_config(&raw).unwrap();
-        assert!(camera.propose(4).is_err());
-        assert!(parse_config(&raw[..raw.len()-1]).unwrap().propose(3).is_err());
-        let plan = camera.propose(3).unwrap();
+        assert!(camera.propose(4, CAMERA_MJPEG).is_err());
+        assert!(parse_config(&raw[..raw.len()-1]).unwrap().propose(3, CAMERA_MJPEG).is_err());
+        let plan = camera.propose(3, CAMERA_MJPEG).unwrap();
         assert_eq!((plan.set_probe().w_length, plan.commit().w_length), (size, size));
         let mut buf = plan.probe();
         let reply = &mut buf[..size as usize];

@@ -50,6 +50,7 @@ fn partial_snapshot_preserves_usable_details() {
     .unwrap();
     assert!(!complete);
     assert!(text.contains("incomplete") && text.contains("1 of 2 cameras omitted"));
+    assert!(text.contains("--capture photo.png") && !text.contains("photo.jpg"));
     assert!(text.contains("YUY2 320x240"));
 }
 

@@ -20,17 +20,29 @@ snout --capture photo.jpg
 view photo.jpg
 ```
 
-If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. Snout announces the request, checks the decoded JPEG against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path. On Live media the home directory is in RAM.
+If several cameras are attached, select one using the bus and slot from the list. For example, use `snout --camera 1:7 --capture second.jpg` for bus 1, slot 7. The file extension selects the input format. Use `.jpg` or `.jpeg` for MJPEG and `.png` for YUY2. Snout announces the request, checks the image against the negotiated frame size and creates a new file with mode `0600`. It refuses to overwrite an existing path. On Live media the home directory is in RAM.
 
 Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
 
 ### Camera support
 
-The first capture path supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A camera offering only raw video can still appear in the list.
+JPEG capture supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A listed mode may still exceed the available bandwidth or frame buffer.
 
 `xhcid` negotiates a mode on demand and owns the transfer buffers. It rejects incomplete frames and stops the stream after a still or a timeout. The driver restores the idle alternate setting before releasing the video endpoint. If it cannot confirm that DMA stopped, it keeps the affected buffers reserved until reset.
 
 The [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) enumerated a SunplusIT `5986:2115` camera and the [XPS 13 9370](xps_9370_bringup.md) a Realtek `0bda:58f4` camera. Both use 480 Mbit/s USB. Confirm the MJPEG modes with `snout --list` before testing capture. A physical privacy cover can stay closed for this check. Check that the indicator turns off and a second capture works while using USB Ethernet. A USB ID alone cannot confirm a working mode.
+
+### USB video development boards
+
+The [SLSTK3400A](https://github.com/kromych/slstk3400a-blink-rs/blob/134f7cb3f13da2637a11736950552b8cc4c550f8/support/efm32hg322_usb/src/video.rs) and [SLSTK3701A](https://github.com/kromych/slstk3701a-blink-rs/blob/0a204e1cd39ee0eb943456272b6fa18a0d5120af/support/efm32gg11b-usb/src/video.rs) USB video demos provide two full-speed UVC 1.0 sources without a camera sensor. Connect a board running its USB video demo, check the bus and slot, and request a PNG.
+
+```sh
+snout --list
+snout --capture board.png
+view board.png
+```
+
+Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets of up to 512 bytes. The 3701A sends 320×240 in packets of up to 1023 bytes. After the two-byte header, a 1021-byte payload can split a pixel pair across packets. Reassemble the whole frame before converting to RGB. Snout uses limited-range BT.601 and requires an even width and exactly two bytes per pixel, up to 256 KiB per frame. The host tests model the USB data and do not need the boards attached.
 
 ## Proposed calls
 

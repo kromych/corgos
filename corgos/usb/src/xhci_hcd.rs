@@ -8,7 +8,7 @@
 //! contexts, scratchpad buffer allocation, 64 KiB physical boundary TRB splitting, and
 //! interrupt-driven Event Ring draining without runtime polling.
 //!
-//! Manages Interrupter 0 directly. Isochronous support covers high-speed IN
+//! Manages Interrupter 0 directly. Isochronous support covers full- and high-speed IN
 //! endpoints only. USB bulk streams are not implemented.
 
 use crate::dbc::{
@@ -426,6 +426,31 @@ pub struct XhciEpConfig {
     pub interval: u8,
 }
 
+impl XhciEpConfig {
+    /// Apply the same USB 2 limits at mode selection and before programming
+    /// the slot. Only high-speed isochronous endpoints can use multiple
+    /// transactions in one service interval.
+    pub(crate) fn video_supported(self, speed: u8) -> bool {
+        if self.dci % 2 != 1 || !(3..MAX_DCI).contains(&(self.dci as usize)) {
+            return false;
+        }
+        match (speed, self.ep_type) {
+            (1, EP_TYPE_ISOCH_IN) => {
+                (1..=1023).contains(&self.max_packet_size)
+                    && self.max_burst == 0
+                    && (1..=16).contains(&self.interval)
+            }
+            (3, EP_TYPE_ISOCH_IN) => {
+                (1..=1024).contains(&self.max_packet_size)
+                    && self.max_burst <= 2
+                    && (1..=16).contains(&self.interval)
+            }
+            (3, EP_TYPE_BULK_IN) => self.max_packet_size == 512 && self.max_burst == 0,
+            _ => false,
+        }
+    }
+}
+
 /// USB topology coordinates encoded into an xHCI Slot Context (xHCI 1.2 §6.2.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotTopology {
@@ -521,7 +546,7 @@ pub struct SlotState {
     pub ep_mps: [u16; MAX_DCI],
     // A video transfer can still be in flight when a device is unplugged.
     // Retain its pages until Drop Endpoint or Disable Slot completes.
-    video_dma: Option<(u8, DmaSlice)>,
+    video_dma: Option<(XhciEpConfig, DmaSlice)>,
 }
 
 impl SlotState {
@@ -1262,9 +1287,7 @@ impl<M: MmioSpace> XhciController<M> {
         for ep in eps {
             let dci = ep.dci as usize;
             let is_iso = ep.ep_type == EP_TYPE_ISOCH_IN;
-            if !(2..MAX_DCI).contains(&dci) || (is_iso && (speed != 3
-                || !(1..=1024).contains(&ep.max_packet_size)
-                || ep.max_burst > 2 || !(1..=16).contains(&ep.interval))) {
+            if !(2..MAX_DCI).contains(&dci) || (is_iso && !ep.video_supported(speed)) {
                 return Err(-22);
             }
             if ep.dci > max_dci {
@@ -1284,7 +1307,11 @@ impl<M: MmioSpace> XhciController<M> {
 
             let ctx_idx = 1 + dci;
             let is_intr = ep.ep_type == EP_TYPE_INTR_IN || ep.ep_type == EP_TYPE_INTR_OUT;
-            let interval_val: u32 = if is_intr || is_iso {
+            let interval_val: u32 = if is_iso {
+                // Isochronous bInterval encodes 2^(bInterval-1) units.
+                // A full-speed frame spans eight xHCI microframes.
+                u32::from(ep.interval - 1) + if speed == 1 { 3 } else { 0 }
+            } else if is_intr {
                 if speed >= 3 {
                     ep.interval.clamp(1, 16).saturating_sub(1) as u32
                 } else {
@@ -1344,8 +1371,7 @@ impl<M: MmioSpace> XhciController<M> {
         &mut self, slot_id: u8, ep: XhciEpConfig, arena: &mut DmaArena,
     ) -> Result<(u64, DmaSlice), i32> {
         let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
-        if !slot.active || slot.speed != 3 || ep.dci % 2 != 1
-            || !matches!(ep.ep_type, EP_TYPE_ISOCH_IN | EP_TYPE_BULK_IN)
+        if !slot.active || !ep.video_supported(slot.speed)
             || !matches!(slot.rings.get(ep.dci as usize), Some(None))
             || slot.video_dma.is_some()
         {
@@ -1354,7 +1380,7 @@ impl<M: MmioSpace> XhciController<M> {
         let dma = arena.alloc_pages_aligned(32, 16).ok_or(-12)?;
         match self.submit_configure_endpoints(slot_id, &[ep], arena) {
             Ok(cmd) => {
-                self.slots[slot_id as usize].video_dma = Some((ep.dci, dma));
+                self.slots[slot_id as usize].video_dma = Some((ep, dma));
                 Ok((cmd, dma))
             }
             Err(e) => {
@@ -1364,15 +1390,17 @@ impl<M: MmioSpace> XhciController<M> {
         }
     }
 
-    /// One high-speed IN service interval per TD. SIA lets xHC schedule
+    /// One isochronous IN service interval per TD. SIA lets xHC schedule
     /// the next available interval; TBC and TLBPC are zero for USB 2.
     pub fn enqueue_video_in(
-        &mut self, slot_id: u8, offset: usize, len: usize, isoch: bool,
+        &mut self, slot_id: u8, offset: usize, len: usize,
     ) -> Result<u64, i32> {
         let slot = self.slots.get_mut(slot_id as usize).ok_or(-22)?;
-        let (dci, dma) = slot.video_dma.ok_or(-22)?;
+        let (ep, dma) = slot.video_dma.ok_or(-22)?;
+        let isoch = ep.ep_type == EP_TYPE_ISOCH_IN;
+        let service_bytes = usize::from(ep.max_packet_size) * (usize::from(ep.max_burst) + 1);
         if len == 0 || offset.checked_add(len).is_none_or(|end| end > dma.len)
-            || (offset & 0xffff) + len > 65536 || (isoch && len > 3072)
+            || (offset & 0xffff) + len > 65536 || (isoch && len != service_bytes)
         {
             return Err(-22);
         }
@@ -1381,7 +1409,7 @@ impl<M: MmioSpace> XhciController<M> {
         } else {
             TRB_TYPE_NORMAL << 10
         };
-        let ring = slot.rings[dci as usize].as_mut().ok_or(-22)?;
+        let ring = slot.rings[ep.dci as usize].as_mut().ok_or(-22)?;
         Ok(ring.push(Trb {
             param: dma.pa + offset as u64,
             status: len as u32,
@@ -1392,7 +1420,8 @@ impl<M: MmioSpace> XhciController<M> {
     /// Configure Endpoint with Drop set only for the video IN context.
     pub fn submit_drop_video(&mut self, slot_id: u8) -> Result<u64, i32> {
         let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
-        let (dci, _) = slot.video_dma.ok_or(-22)?;
+        let (ep, _) = slot.video_dma.ok_or(-22)?;
+        let dci = ep.dci;
         let last = slot.rings.iter().enumerate().rposition(|(i, ring)| {
             i != dci as usize && ring.is_some()
         }).unwrap_or(1);
@@ -1412,7 +1441,8 @@ impl<M: MmioSpace> XhciController<M> {
     /// A timed-out command does not prove DMA is quiescent.
     pub fn reclaim_video_dma(&mut self, slot_id: u8, arena: &mut DmaArena) {
         let Some(slot) = self.slots.get_mut(slot_id as usize) else { return };
-        if let Some((dci, dma)) = slot.video_dma.take() {
+        if let Some((ep, dma)) = slot.video_dma.take() {
+            let dci = ep.dci;
             // SAFETY: The controller has released this private staging area.
             // It is still mapped RW in the arena and will not be reposted.
             unsafe { core::ptr::write_bytes(dma.va as *mut u8, 0, dma.len) };

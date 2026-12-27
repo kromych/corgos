@@ -6,7 +6,8 @@ use alloc::{collections::VecDeque, string::String};
 use corgos_abi::cap::CAP_SELF_ASPACE;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{
-    BLK_PROC_MAX_BYTES, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP, ETIMEDOUT,
+    BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP,
+    ETIMEDOUT,
 };
 use corgos_abi::vm::VmPerms;
 use corgos_usb::descriptors::UsbSetupPacket;
@@ -14,7 +15,6 @@ use corgos_usb::uvc::{
     capture::{Frame, Proposal, Stream},
     VideoConfig,
 };
-use corgos_usb::xhci_hcd::EP_TYPE_ISOCH_IN;
 
 const CAPTURE_NS: u64 = 3_000_000_000;
 const RETAIN_NS: u64 = 1_000_000_000;
@@ -59,9 +59,7 @@ struct Queue {
 
 impl Queue {
     fn post(&mut self, h: &mut XhciHost, slot: u8, offset: usize) -> Result<(), i32> {
-        let iso = self.stream.endpoint.ep_type == EP_TYPE_ISOCH_IN;
-        let pa =
-            h.hc.enqueue_video_in(slot, offset, self.stream.bytes, iso)?;
+        let pa = h.hc.enqueue_video_in(slot, offset, self.stream.bytes)?;
         self.posted.push_back((pa, offset));
         Ok(())
     }
@@ -332,7 +330,9 @@ pub(super) fn request(
     );
     let token = msg.words[2];
     let cancel = msg.words[3];
+    let format = msg.words[5];
     if (selector.0 == 0) != (selector.1 == 0)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
         || cancel > 1
         || (cancel != 0 && token == 0)
         || msg.cap_count != 1
@@ -367,7 +367,7 @@ pub(super) fn request(
         if !cam.enabled {
             return Err(-EOPNOTSUPP);
         }
-        let proposal = cam.config.propose(dev.speed)?;
+        let proposal = cam.config.propose(dev.speed, format)?;
         let token = sys::random_word().max(1);
         hosts[i].capture = Some(Job {
             slot,
@@ -378,7 +378,7 @@ pub(super) fn request(
             proposal,
             params: proposal.probe(),
             stage: Stage::Probe,
-            frame: Frame::default(),
+            frame: proposal.new_frame(),
             queue: None,
         });
         reply.words[1] = token;
@@ -388,9 +388,11 @@ pub(super) fn request(
         .iter_mut()
         .find(|h| {
             h.online
-                && h.capture
-                    .as_ref()
-                    .is_some_and(|job| job.token == token && job.selector == selector)
+                && h.capture.as_ref().is_some_and(|job| {
+                    job.token == token
+                        && job.selector == selector
+                        && job.proposal.pixel_format() == format
+                })
         })
         .ok_or(-ENODEV)?;
     let job = h.capture.as_mut().ok_or(-ENODEV)?;

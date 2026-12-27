@@ -528,6 +528,15 @@ pub fn sethostname(name: &str) -> i32 {
 /// Capture one MJPEG frame from the active local terminal. (0, 0) requires
 /// exactly one camera. The result is (bytes written, width, height).
 pub fn camera_capture(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    capture_frame(bus, slot, CAMERA_MJPEG, out)
+}
+
+/// As for `camera_capture`, returning packed YUY2 (Y0 U Y1 V) without row padding.
+pub fn camera_capture_yuy2(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
+    capture_frame(bus, slot, CAMERA_YUY2, out)
+}
+
+fn capture_frame(bus: u8, slot: u8, format: u64, out: &mut [u8]) -> Result<(usize, u32, u32), i32> {
     const _: () = assert!(BLK_PROC_MAX_BYTES == SHM_BYTES);
     out.fill(0);
     if (bus == 0) != (slot == 0) {
@@ -546,6 +555,7 @@ pub fn camera_capture(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, 
     req.cap_count = 1;
     let deadline = sys::clock_ns().saturating_add(6_000_000_000);
     req.words[4] = deadline;
+    req.words[5] = format;
     let result = loop {
         let left = deadline.saturating_sub(sys::clock_ns());
         if left == 0 {
@@ -556,7 +566,7 @@ pub fn camera_capture(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, u32, 
             Err(corgos_abi::syscall::SysError::TimedOut) => break Err(-ETIMEDOUT),
             Err(_) => break Err(-EIO),
         };
-        let (n, w, h) = match camera_result(&reply) {
+        let (n, w, h) = match camera_result(&reply, format) {
             Ok(frame) => frame,
             Err(e) if e == -EAGAIN => {
                 req.words[2] = 1;
