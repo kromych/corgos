@@ -387,6 +387,12 @@ mod faults {
     }
 
     impl Fs for Inject {
+        fn executable(&self, path: &str) -> Result<bool> {
+            Host.executable(path)
+        }
+        fn unix_seconds(&self) -> Result<u64> {
+            Ok(1_700_000_000)
+        }
         fn kind(&self, path: &str) -> Result<Option<Entry>> {
             Host.kind(path)
         }
@@ -461,4 +467,226 @@ mod faults {
         repo.corgit(&["push", "server", "main"]);
         repo.git(&["-C", "server", "fsck", "--strict"]);
     }
+
+    #[test]
+    fn commit_preserves_concurrent_index_and_retains_pending_index_after_ref_publication() {
+        let repo = Scratch::new();
+        repo.corgit(&["init"]);
+        repo.commit();
+        let root = repo.0.to_str().unwrap();
+        let index = format!("{root}/.git/index");
+        let lock = repo.0.join(".git/index.lock");
+        let head_lock = repo.0.join(".git/HEAD.lock");
+        let saved = fs::read(&index).unwrap();
+        let old = repo.git(&["rev-parse", "HEAD"]);
+        fs::write(repo.0.join("hello.txt"), "next").unwrap();
+        let call = |fs: &Inject| {
+            Repository::open(fs, root).unwrap().commit(
+                root,
+                super::AUTHOR,
+                "second",
+                &["hello.txt"],
+            )
+        };
+        let mut inject = Inject {
+            target: index.clone(),
+            replace: Some(b"new index".to_vec()),
+        };
+        assert_eq!(
+            call(&inject),
+            Err(Error::Invalid("HEAD or index changed during commit"))
+        );
+        assert_eq!(fs::read(&index).unwrap(), b"new index");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), old);
+        assert!(!lock.exists() && !head_lock.exists());
+        fs::write(&index, &saved).unwrap();
+        inject.replace = None;
+        fs::write(&head_lock, b"another owner").unwrap();
+        assert_eq!(call(&inject), Err(Error::Exists));
+        assert_eq!(fs::read(&head_lock).unwrap(), b"another owner");
+        assert!(!lock.exists());
+        fs::remove_file(&head_lock).unwrap();
+        let Err(Error::IndexPending(tip)) = call(&inject) else {
+            panic!("pending index expected")
+        };
+        assert_eq!(fs::read(&index).unwrap(), saved);
+        assert!(!head_lock.exists());
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            format!("{tip}\n").as_bytes()
+        );
+        fs::rename(&lock, &index).unwrap();
+        repo.git(&["fsck", "--strict"]);
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+}
+
+const AUTHOR: &str = "Corgi Test <corgi@example.invalid>";
+
+#[test]
+fn named_commits_make_a_pushable_history_without_sweeping_the_worktree() {
+    let repo = Scratch::new();
+    repo.corgit(&["init", "work"]);
+    let work = repo.0.join("work");
+    fs::create_dir_all(work.join("src/bin")).unwrap();
+    for name in ["src/bin/app", "src/data", "src.txt", "src/bin.txt", "src0"] {
+        fs::write(work.join(name), name).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(work.join("src/bin/app"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let first = repo.corgit(&[
+        "-C",
+        "work",
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "first",
+        "src.txt",
+        "src/bin.txt",
+        "src0",
+        "src/bin/app",
+        "src/data",
+    ]);
+    assert_eq!(first, repo.git(&["-C", "work", "rev-parse", "HEAD"]));
+    assert!(repo
+        .git(&["-C", "work", "status", "--porcelain"])
+        .is_empty());
+    assert_eq!(
+        repo.git(&["-C", "work", "log", "-1", "--format=%an <%ae>/%cn <%ce> %s"]),
+        format!("{AUTHOR}/{AUTHOR} first\n").as_bytes()
+    );
+    repo.corgit(&["clone", "--bare", "work", "server"]);
+    repo.git(&["-C", "work", "gc", "--quiet"]);
+
+    fs::write(work.join("src/data"), [0u8, 255, 20]).unwrap();
+    fs::write(work.join("src/untracked"), b"private").unwrap();
+    fs::write(work.join("src.txt"), b"not selected").unwrap();
+    fs::write(work.join("added"), b"new").unwrap();
+    let second = repo.corgit(&[
+        "-C", "work", "commit", "--author", AUTHOR, "-m", "second", "src/data", "added",
+    ]);
+    assert_eq!(repo.git(&["-C", "work", "rev-parse", "HEAD^"]), first);
+    assert_eq!(
+        repo.git(&["-C", "work", "status", "--porcelain"]),
+        b" M src.txt\n?? src/untracked\n"
+    );
+    assert_eq!(
+        repo.git(&["-C", "work", "show", "HEAD:src.txt"]),
+        b"src.txt"
+    );
+    assert_eq!(
+        repo.git(&["-C", "work", "show", "HEAD:src/data"]),
+        [0u8, 255, 20]
+    );
+    repo.reject(&[
+        "-C", "work", "commit", "--author", AUTHOR, "-m", "empty", "added",
+    ]);
+    repo.corgit(&["-C", "work", "push", "../server", "main"]);
+    assert_eq!(repo.git(&["-C", "server", "rev-parse", "HEAD"]), second);
+    repo.corgit(&["clone", "server", "peer"]);
+    assert!(repo
+        .git(&["-C", "peer", "status", "--porcelain"])
+        .is_empty());
+    assert!(!repo.0.join("peer/src/untracked").exists());
+    for path in ["work", "server", "peer"] {
+        repo.git(&["-C", path, "fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn commit_refuses_staged_entries_unsupported_states_or_bad_arguments() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    repo.commit();
+    let old = repo.git(&["rev-parse", "HEAD"]);
+    let index = repo.0.join(".git/index");
+    fs::write(repo.0.join("hello.txt"), "modified").unwrap();
+    fs::write(repo.0.join("other"), "other").unwrap();
+    let commit = ["commit", "--author", AUTHOR, "-m", "change", "hello.txt"];
+    repo.git(&["add", "other"]);
+    let staged = fs::read(&index).unwrap();
+    repo.reject(&commit);
+    assert_eq!(staged, fs::read(&index).unwrap());
+    repo.git(&["restore", "--staged", "other"]);
+    repo.git(&["update-index", "--assume-unchanged", "hello.txt"]);
+    repo.reject(&commit);
+    repo.git(&["update-index", "--no-assume-unchanged", "hello.txt"]);
+    let good = fs::read(&index).unwrap();
+    let mut bad = good.clone();
+    bad[24] ^= 1;
+    fs::write(&index, &bad).unwrap();
+    repo.reject(&commit);
+    assert_eq!(fs::read(&index).unwrap(), bad);
+    fs::write(&index, &good).unwrap();
+    for path in [
+        "../outside",
+        "/absolute",
+        ".git/HEAD",
+        ".GIT/name",
+        "./hello.txt",
+        ".",
+        "hello.txt/../x",
+    ] {
+        repo.reject(&["commit", "--author", AUTHOR, "-m", "bad", path]);
+    }
+    for author in [
+        "no email",
+        "A <x@y>\ncommitter Z <x@y>",
+        " <a@b>",
+        "name <x>",
+    ] {
+        repo.reject(&["commit", "--author", author, "-m", "bad", "hello.txt"]);
+    }
+    for marker in [
+        "MERGE_HEAD",
+        "index.lock",
+        "HEAD.lock",
+        "refs/heads/main.lock",
+    ] {
+        let path = repo.0.join(".git").join(marker);
+        fs::write(&path, b"existing").unwrap();
+        repo.reject(&commit);
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(old, repo.git(&["rev-parse", "HEAD"]));
+    assert_eq!(good, fs::read(&index).unwrap());
+    repo.corgit(&commit);
+    repo.git(&["fsck", "--strict"]);
+    repo.git(&["checkout", "--detach", "HEAD"]);
+    fs::write(repo.0.join("hello.txt"), "detached").unwrap();
+    repo.reject(&commit);
+}
+
+#[cfg(unix)]
+#[test]
+fn named_commit_preserves_unselected_gitlinks_and_symlinks() {
+    let repo = Scratch::new();
+    repo.git(&["init", "-b", "main"]);
+    repo.commit();
+    std::os::unix::fs::symlink(".git", repo.0.join("pointer")).unwrap();
+    repo.git(&["add", "pointer"]);
+    let id = String::from_utf8(repo.git(&["rev-parse", "HEAD"])).unwrap();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        id.trim(),
+        "sub",
+    ]);
+    repo.git(&["commit", "-m", "special entries"]);
+    repo.reject(&["commit", "--author", AUTHOR, "-m", "bad", "pointer"]);
+    repo.reject(&["commit", "--author", AUTHOR, "-m", "bad", "pointer/HEAD"]);
+    fs::write(repo.0.join("hello.txt"), "updated").unwrap();
+    repo.corgit(&["commit", "--author", AUTHOR, "-m", "regular", "hello.txt"]);
+    assert_eq!(
+        repo.git(&["diff", "--name-only", "HEAD^", "HEAD"]),
+        b"hello.txt\n"
+    );
+    repo.git(&["fsck", "--strict"]);
 }

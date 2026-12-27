@@ -1,4 +1,4 @@
-use super::{join, require, text, Entry, Error, Fs, Result};
+use super::{join, require, text, Entry, Error, Fs, Kind, Oid, Result};
 use alloc::{format, string::String, vec::Vec};
 
 pub struct Repository<'a, F> {
@@ -75,6 +75,51 @@ impl<'a, F: Fs> Repository<'a, F> {
             }
         }
         Ok(repo)
+    }
+
+    /// For writes to an existing worktree or a push target, require a direct
+    /// [core] bare setting and no external worktree.
+    pub(crate) fn configured_bare(&self) -> Result<bool> {
+        let raw = self.read("config", 64 * 1024)?;
+        let mut core = false;
+        let mut bare = None;
+        for line in text(&raw)?.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                if line.to_ascii_lowercase().starts_with("[include") {
+                    return Err(Error::Unsupported("indirect repository configuration"));
+                }
+                core = line.eq_ignore_ascii_case("[core]");
+            } else if core {
+                if let Some((key, value)) = line.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("worktree") {
+                        return Err(Error::Unsupported("indirect repository configuration"));
+                    }
+                    if key.trim().eq_ignore_ascii_case("bare") {
+                        bare = Some(match value.trim().to_ascii_lowercase().as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(Error::Unsupported("core.bare setting")),
+                        });
+                    }
+                }
+            }
+        }
+        bare.ok_or(Error::Unsupported("missing core.bare setting"))
+    }
+
+    pub(crate) fn current_tree(&self, id: Oid) -> Result<Oid> {
+        let obj = self.object(id)?;
+        if obj.kind != Kind::Commit {
+            return Err(Error::Invalid("branch target"));
+        }
+        let header = obj
+            .data
+            .split(|&b| b == b'\n')
+            .next()
+            .and_then(|line| line.strip_prefix(b"tree "))
+            .ok_or(Error::Invalid("commit tree"))?;
+        text(header)?.parse()
     }
 
     /// All names here are constructed from validated relative components.

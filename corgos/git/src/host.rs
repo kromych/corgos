@@ -83,6 +83,20 @@ impl Fs for Host {
         fs::rename(from, to).map_err(err)
     }
 
+    #[cfg(unix)]
+    fn executable(&self, path: &str) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::symlink_metadata(path).map_err(err)?.mode() & 0o100 != 0)
+    }
+
+    fn unix_seconds(&self) -> Result<u64> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .map_err(|_| Error::Io)
+    }
+
     fn remove_file(&self, path: &str) -> Result<()> {
         fs::remove_file(path).map_err(err)
     }
