@@ -98,7 +98,10 @@ pub trait Fs {
         &self,
         _anchor: &str,
         populate: impl FnOnce(&mut CheckoutWriter<'_>) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<T>
+    where
+        Self: Sized,
+    {
         populate(&mut |path, data, exec| self.create(path, data, exec))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
