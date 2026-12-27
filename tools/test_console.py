@@ -123,6 +123,20 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
                b"snout: capture requires the active local console in the foreground", corgi)
     check_list(b"snout --preview photo.jpg",
                b"snout: output already exists, choose a new file", corgi)
+    check_list(b"snout --receive 4433 snout.key unused < photo.jpg",
+               b"snout: calling requires the active local console in the foreground", corgi)
+    send(b"snout --identity snout.key\n")
+    pin = re.search(rb"(?m)^([0-9a-f]{64})\r?$", expect(corgi))
+    assert pin, "no public Snout fingerprint"
+    check_list(b"snout --identity snout.key", pin[1], corgi)
+    check_list(b"snout --receive 4433 snout.key " + pin[1],
+               b"snout: supply the other device's fingerprint", corgi)
+    send(b"snout --receive 4433 snout.key " + b"ab" * 32 + b"\n")
+    expect(rb"\[Y\] Confirm")
+    send(b"q")
+    expect(b"snout: call ended")
+    expect(corgi)
+    check_list(b"rm snout.key && echo KEY_REMOVED", b"KEY_REMOVED", corgi)
     print("Snout missing controller, output protection and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")

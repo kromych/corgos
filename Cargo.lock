@@ -222,6 +222,7 @@ name = "corgos_gfx"
 version = "0.2.2"
 dependencies = [
  "corgos_abi",
+ "corgos_net",
  "miniz_oxide",
  "zune-core",
  "zune-jpeg",

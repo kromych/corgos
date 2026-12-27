@@ -1,12 +1,15 @@
 SNOUT(1)                   CorgOS Manual                   SNOUT(1)
 
 NAME
-    snout - list USB cameras, preview or take a photo
+    snout - preview a camera, take a photo or share one-way LAN video
 
 SYNOPSIS
     snout [-l | --list]
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
     snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
+    snout --identity KEYFILE
+    snout --receive PORT KEYFILE PEER_PIN
+    snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN
 
 DESCRIPTION
     Listing reads /proc/cameras without starting a stream. An empty list succeeds. An unavailable or incomplete report returns status 1. To take a photo, run Snout in the foreground on the active local console without redirection. SSH and tmux cannot capture. Use .jpg for high-speed USB MJPEG up to 1280x720, or .png for packed YUY2. The USB frame must fit in 256 KiB.
@@ -20,6 +23,12 @@ OPTIONS
         Save a JPEG or PNG in a new file with mode 0600
     --preview [FILE]
         Press S to save the displayed photo and exit or Q to quit without saving. Without FILE, try MJPEG then YUY2 and use a new snout-<milliseconds>.jpg or .png. Requests stop after 60 seconds, with at least 500 ms between frames. The camera light can blink.
+    --identity KEYFILE
+        On each local console, create a private key with mode 0600 if absent and print its public SHA-256 fingerprint. Verify the other device's 64 hex digits over a trusted channel and use them as PEER_PIN. Keep KEYFILE private.
+    --receive PORT KEYFILE PEER_PIN
+        Press Y to listen on all interfaces for one connection for up to 30 seconds. Choose a TCP port from 1024 to 65535. Both consoles must confirm. TLS 1.3 checks both fingerprints. Q hangs up. No recording or audio.
+    --send IPv4:PORT KEYFILE PEER_PIN
+        Press Y to share the camera with the viewer at a private IPv4 address for up to 60 seconds. Sends at most two MJPEG snapshots per second, each at most 256 KiB. The active local console and camera permission are required throughout.
     -h, --help
         Show usage
 

@@ -9,3 +9,6 @@ corgos_abi = { workspace = true }
 miniz_oxide.workspace = true
 zune-jpeg = { version = "0.5.15", default-features = false }
 zune-core = { version = "0.5", default-features = false }
+
+[dev-dependencies]
+corgos_net = { path = "../net" }

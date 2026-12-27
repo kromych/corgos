@@ -1,9 +1,11 @@
-//! Inspect USB video modes, preview locally or save a private still.
+//! Inspect USB video modes, preview, save a private still or share video.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+#[path = "snout/lan.rs"]
+mod lan;
 #[path = "snout/photo.rs"]
 mod photo;
 #[path = "snout/preview.rs"]
@@ -109,13 +111,13 @@ fn save(path: &str, mut data: &[u8]) -> Result<(), &'static str> {
             data = &data[n as usize..];
         }
         if posix::fsync(fd) < 0 {
-            return Err("cannot flush photo");
+            return Err("cannot flush output");
         }
         Ok(())
     })();
     let closed = posix::close(fd);
     let result = result.and(if closed < 0 {
-        Err("cannot close photo")
+        Err("cannot close output")
     } else {
         Ok(())
     });
@@ -186,7 +188,11 @@ fn usage() {
     pprintln!("Usage: snout [-l | --list]");
     pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
     pprintln!("       snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]");
+    pprintln!("       snout --identity KEYFILE");
+    pprintln!("       snout --receive PORT KEYFILE PEER_PIN");
+    pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
+    pprintln!("One-way LAN video. Confirm the other device's SHA-256 fingerprint first.");
 }
 
 #[no_mangle]
@@ -214,6 +220,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt, path] if opt == "--capture" => capture(camera, Some(path), false),
         [opt] if opt == "--preview" => capture(camera, None, true),
         [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
+        [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
+        [opt, port, path, pin] if opt == "--receive" && camera == (0, 0) => {
+            lan::run(camera, true, port, path, pin)
+        }
+        [opt, addr, path, pin] if opt == "--send" => lan::run(camera, false, addr, path, pin),
         _ => {
             usage();
             posix::exit(2)

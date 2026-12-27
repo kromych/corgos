@@ -200,6 +200,8 @@ Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting
 
 Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
+For a [one-way video call on a LAN](docs/snout.md#one-way-video-on-a-lan), run `snout --identity snout.key` on each CorgOS console. Exchange the displayed fingerprints over a trusted channel. Start `--receive` on the viewer and `--send` on the camera machine. Both people confirm before the call. Video uses TLS 1.3 and stops after one minute. Press **Q** to hang up earlier.
+
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
