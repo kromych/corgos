@@ -169,7 +169,8 @@ def main():
     args = parser.parse_args()
     corgit = args.corgit.resolve()
     if args.ssh:
-        with tempfile.TemporaryDirectory(prefix="corgit-host-ssh-") as temp:
+        from test_corgit_ssh import fixture_dir
+        with fixture_dir("corgit-host-ssh-") as temp:
             exercise_ssh(Path(temp), corgit, args.large)
     with tempfile.TemporaryDirectory(prefix="corgit-host-") as temp, \
             Server(("127.0.0.1", 0), Handler) as server:
