@@ -233,7 +233,7 @@ An unlisted card stays idle unless you supply a complete `[default]` section or 
 
 The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
 
-The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. Keep a wired connection for networking.
+On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build with `--iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
@@ -519,6 +519,8 @@ Set `--nic NAME=KiB` to override the transfer size for one adapter. For example,
 The test reports payload Mbps separately for each interface and direction from the common start until the last corresponding worker exits, including TLS setup. Each socket stays on the requested adapter. A failed transfer, a 180-second timeout, a changed adapter address or insufficient per-interface RX or TX byte counts fails the entire run.
 
 For a profile under load, run `sudo perf stacks 5 --hz 199 --top 12` from a second console during a long transfer. The profile's busy percentage is the share of samples taken outside idle. Idle CPUs can sleep between interrupts. Use the `busy/span` values in the stress report to compare CPU time with elapsed time. These are differences between periodic per-CPU samples, so the sample windows can differ from the transfer times. `n/a` marks CPUs without two usable samples. Only CPUs counted in `delta_cpus` contribute to the reported counter changes.
+
+To exercise SSH and the RAM filesystem together, run the [concurrent SCP test](docs/stress_scp.md) from another computer. It starts uploads and downloads together, checks every file byte for byte and removes the temporary files. Use three pairs per interface on a two-adapter host to leave four SSH sessions available.
 
 ### Debugging and Profiling
 

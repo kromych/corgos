@@ -131,7 +131,9 @@ Runs five resource-exhaustion suites concurrently with continuous 8x8 duplex NVM
 
 ## Integrated camera
 
-On the installed `5bdd203` build, `lsusb` showed the Realtek `0bda:58f4` Integrated Webcam HD on bus 1 port 5 at 480 Mbit/s. That build predates [Snout](snout.md). On a newer build, use `snout --list` to identify the current slot, video modes and endpoint settings. A port number is not a slot number. Test a still from the active local console with the USB Ethernet adapter attached.
+The Realtek `0bda:58f4` Integrated Webcam HD appeared on bus 1 port 5 at 480 Mbit/s. Use [`snout --list`](snout.md) to identify its current slot. On `d0ffc09` the UVC 1.5 camera offered four MJPEG and six YUY2 modes at 30 fps. The first photo worked. Two later attempts ten seconds apart logged `Activate failed (err=-110)` before frame reception.
+
+Build `2954c62` gives the camera up to a second to select the streaming interface while the USB service handles other devices. It checks that the endpoint is disabled before reusing its DMA buffers. At the active console, take consecutive photos with different unused filenames. If a restart fails, check `sudo dmesg | grep Camera` for the alternate setting, activation time, deadline status and cleanup result.
 
 ## Parallel Multi-GiB ISO Downloads to USB 3.0 Flash Drive (`/dev/usb0`)
 

@@ -126,11 +126,29 @@ After boot, use `sudo nano /etc/wifi.conf` on the RAM root. Give the `[iwl8265]`
 
 Check `sudo dmesg | grep 8265`, `ip addr` and `ip route`. The probe shuts down after listening. Station mode publishes the link to `netd` after WPA2 authorization. Confirm a DHCP lease on `wlan0` separately from `usb0`. A failed DMA stop pins the buffers until reboot.
 
-With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The initial 8265 transport uses 20 MHz legacy rates and software CCMP. Its fixed data rate of 6 Mbit/s limits these measurements.
+With a trusted TLS test peer, run `sudo stresstest --https8 https://192.0.2.10:8443 128 --nic usb0 --nic wlan0` using the peer's actual IP address. Requiring both interfaces prevents a wired-only result when the radio is down. Compare each interface alone with the simultaneous run. The 8265 uses a 20 MHz channel and software CCMP. For protected unicast data, the driver tries higher legacy OFDM rates advertised in both the beacon and association response. Failed transmissions or excessive retries bring it back to 6 Mbit/s.
 
 On `c0e8697` the ThinkPad started `usb0` and SSH with no profile present. After provisioning the RAM root, INIT and runtime completed. A firmware regulatory update (notification `0xc9`) interrupted the passive sweep. Both station TX queues were empty and the driver confirmed PCI DMA was off. No Wi-Fi lease was obtained.
 
 Five consecutive wired-only HTTPS runs used eight simultaneous downloads and eight uploads, each 8 MiB. Median payload rates were **588.1 Mbit/s RX** and **531.1 Mbit/s TX**. Each run transferred 64 MiB each way. All 80 requests completed, and the frame and DMA page counts stayed constant between runs. The rates include the TLS handshake and the path through the LAN peer.
+
+On `ca1ef23` the firmware refreshed the regulatory profile and the station selected channel 7. The driver then rejected the association time event. On `2ff5b2d` the driver matched the event identifier with a successful start notification. WPA2 authorization completed and DHCP assigned separate addresses to `wlan0` and `usb0`. The TLS peer saw all eight uploads and eight downloads from each address. No Wi-Fi profile, benchmark certificate or test host key was installed on the persistent root.
+
+### Simultaneous traffic on the 8265 and RTL8153
+
+The table shows median HTTPS payload rates in Mbit/s across three runs per row. Each interface used eight uploads and eight downloads. Sizes are per worker. All 32 transfers started together. The first two rows compare the same workload. The last row keeps the faster adapter busy longer.
+
+| Build | Ethernet / Wi-Fi KiB | Ethernet RX | Ethernet TX | Wi-Fi RX | Wi-Fi TX |
+|---|---:|---:|---:|---:|---:|
+| `2ff5b2d` fixed rate | 512 / 512 | 416.8 | 144.3 | 3.0 | 3.3 |
+| `3f603c8` adaptive | 512 / 512 | 469.9 | 117.8 | 8.4 | 9.0 |
+| `3f603c8` adaptive | 32768 / 512 | 661.4 | 779.0 | 7.5 | 8.2 |
+
+The short Ethernet transfers include a large share of connection setup time. Use `--nic usb0=32768 --nic wlan0=512` to repeat the longer test. The driver reached the negotiated 54 Mbit/s transmit rate and also fell back during the run. The results describe this LAN and access point. The station does not yet negotiate HT or VHT.
+
+The [SCP test](stress_scp.md) ran three uploads and three downloads per interface, with 4096 KiB files over Ethernet and 128 KiB over Wi-Fi. All 24.75 MiB matched. All ten daemons stayed ready with zero restarts. Frame and DMA allocations remained at 1167 and 2159 pages respectively, and both memory accounting deltas were zero.
+
+Stack samples on `3f603c8` frequently landed in Wi-Fi transmit and completion processing. Earlier wired-only samples on `2ff5b2d` often landed in `netd`, including kernel page release and mapping work. Frequent context switches could postpone sampling in these builds. Repeat the profile on a build with the scheduler deadline fix before comparing percentages.
 
 ## Regression tests
 
