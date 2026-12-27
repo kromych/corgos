@@ -22,18 +22,21 @@ pub(super) fn read_file(
     let capacity = limit.checked_add(1)?;
     let mut out = Vec::new();
     out.try_reserve_exact(capacity).ok()?;
+    let mut offset = 0;
     loop {
-        let offset = out.len();
+        // Keep the unused suffix initialized across short replies. Even a
+        // one-byte-at-a-time reader only zeroes each output byte once.
         let ask = chunk.min(capacity - offset);
         out.resize(offset + ask, 0);
         let n = read(offset, &mut out[offset..])?;
         if n > ask || offset + n > limit {
             return None;
         }
-        out.truncate(offset + n);
         if n == 0 {
+            out.truncate(offset);
             return (!out.is_empty()).then_some(out);
         }
+        offset += n;
     }
 }
 
@@ -51,6 +54,7 @@ mod tests {
             })
         };
         assert_eq!(read(b"abcd").as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(read(b"a").as_deref(), Some(&b"a"[..]));
         assert!(read(b"abcde").is_none());
         assert!(read(b"").is_none());
         assert!(read_file(4, 3, |off, _| (off == 0).then_some(3)).is_none());
