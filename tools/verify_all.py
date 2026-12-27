@@ -171,6 +171,7 @@ def main() -> int:
         ok_codes={0},
     )
     recovery_markers = [
+        "[RESILIENCE-TEST] PASS: timed out sync withdrawn before delivery",
         "[RESILIENCE-TEST] PASS: crash log deduplication and rotation",
         "[init] Validated 7-daemon dependency DAG:",
         "[RESILIENCE-TEST] PASS: vfsd recovered",

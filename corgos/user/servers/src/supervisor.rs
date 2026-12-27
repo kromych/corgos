@@ -656,6 +656,15 @@ impl<'a> SupervisorRuntime<'a> {
 
     /// End-to-end live resilience & durable crash-event verification mode (`test_resilience=true`).
     pub fn run_resilience_self_test(&mut self) -> ! {
+        use corgos_abi::syscall::SysError;
+        let stalled = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("test endpoint");
+        let sync = IpcMsg { tag: PosixOp::Sync as u64, ..IpcMsg::default() };
+        for _ in 0..3 {
+            assert!(matches!(sys::ipc_call_timeout(stalled, &sync, 5_000_000), Err(SysError::TimedOut)));
+            assert!(matches!(sys::ipc_try_recv(stalled), Err(SysError::WouldBlock)));
+        }
+        sys::cap_delete(stalled).expect("release test endpoint");
+        uprintln!("[RESILIENCE-TEST] PASS: timed out sync withdrawn before delivery");
         assert!(
             self.wait_all_ready(15_000_000_000),
             "[RESILIENCE-TEST] FAIL: timed out waiting for dependency-ordered boot"

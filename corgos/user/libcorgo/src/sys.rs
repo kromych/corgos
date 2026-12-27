@@ -123,6 +123,15 @@ pub fn ipc_call(ep: CapId, msg: &IpcMsg) -> Result<IpcMsg, SysError> {
     ipc_call_watched(ep, msg, 0, 0)
 }
 
+/// Bound a call by one relative deadline. An accepted message may still have
+/// effects after timeout, so do not reuse its buffers or assume rollback.
+pub fn ipc_call_timeout(ep: CapId, msg: &IpcMsg, timeout_ns: u64) -> Result<IpcMsg, SysError> {
+    if timeout_ns == 0 {
+        return Err(SysError::InvalidArg);
+    }
+    ipc_call_watched(ep, msg, 0, timeout_ns)
+}
+
 /// Return Revoked if a matching notification interrupts the call. The
 /// caller must be the sole consumer of the notification. Its bits remain
 /// pending. An accepted request may still have had side effects.

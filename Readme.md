@@ -121,7 +121,7 @@ The console banner identifies the architecture, hostname, release, Git revision 
 | `Ctrl+0` | Console and Desktop | Restore automatic display scaling |
 | `Alt++` / `Alt+-` | Global | Increase or decrease master audio volume by 5% |
 | `Alt+=` | Global | Toggle master audio mute |
-| `Ctrl+Alt+Del` | Global | Flush filesystems via `vfsd` and trigger platform reboot |
+| `Ctrl+Alt+Del` | Global | Request a filesystem sync and reboot. If the sync fails or takes more than 10 seconds, record `shutdown_sync_failed` and reset. |
 | `Ctrl+Alt+Backspace` | Desktop | Emergency release graphics mode back to console |
 | `Tab` | Shell (`/bin/sh`) | Autocomplete builtins, `/bin` commands, and file/directory paths |
 | `Up` / `Down` (`Ctrl+P`/`N`) | Shell (`/bin/sh`) | Navigate command history while preserving current draft |
@@ -545,6 +545,10 @@ panic_reboot = false
 max_cpus = 8
 max_mem_mib = 4096
 ```
+
+By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision. If a driver takes more than three seconds to signal readiness, the supervisor names the services still starting. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.
+
+Leave `console_log` unset for this summary. Set `console_log = false` for a quiet kernel or `console_log = true` for full diagnostic output. Full output can include device serial numbers and continues after login. Use it on a trusted console. Root can read the full in-memory log with `dmesg` in all three modes.
 
 Supported `log_device` targets include `com1`, `com2`, `fb`, and `dbc` (xHCI Debug Capability). For the ARMv8.4-A QEMU UART, use `log_device = "pl011@9000000"`. To stream logs over UDP, add a quoted IPv4 address and port such as `netconsole = "10.0.2.2:16666"`.
 

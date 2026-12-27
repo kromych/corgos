@@ -196,6 +196,7 @@ fn persist_summary(store: &CrashStore) {
         CrashKind::DaemonRestartStorm => BootReason::RestartStorm,
         CrashKind::BootLog if prev.reason == "auto_reboot" => BootReason::AutoReboot,
         CrashKind::BootLog if prev.reason == "reboot_save_log" => BootReason::SaveLog,
+        CrashKind::BootLog if prev.reason == "shutdown_sync_failed" => BootReason::SyncFailed,
         _ => return,
     };
     let stats = BootStats {

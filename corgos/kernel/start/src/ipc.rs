@@ -476,7 +476,10 @@ pub fn endpoint_send_or_call(
     transferred_caps: Transfer,
     expect_reply: bool,
     mut cancel: Option<(u64, u64)>,
+    timeout_ns: u64,
 ) -> Result<Delivery, SysError> {
+    let mut deadline = (expect_reply && timeout_ns != 0)
+        .then(|| crate::arch::monotonic_ns().saturating_add(timeout_ns));
     let _pin = ipc_refs::pin(CapKind::Endpoint, ep_id)?;
     let idx = index(ep_id);
     let _cancel_pin = cancel.map(|(id, _)| ipc_refs::pin(CapKind::Notification, id)).transpose()?;
@@ -529,23 +532,25 @@ pub fn endpoint_send_or_call(
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             let interrupted = cancel.is_some_and(cancel_pending);
-            if interrupted || sched::is_ipc_done(tid) || sched::is_current_killed() {
+            let expired = deadline.is_some_and(|end| crate::arch::monotonic_ns() >= end);
+            if interrupted || expired || sched::is_ipc_done(tid) || sched::is_current_killed() {
                 sched::cancel_block(tid);
             } else {
-                sched::commit_block(None);
+                sched::commit_block(deadline);
             }
             if let Some((id, _)) = cancel {
                 notif_unregister_waiter(id, tid);
             }
-            if interrupted {
+            if interrupted || expired {
                 // A queued request must not reach the replacement daemon. For
                 // an accepted request, winning the token race rejects late replies.
                 // If a reply already won, wait for its delivery to finish.
                 ENDPOINTS[idx].lock().remove_sender(tid);
                 if take_reply_caller(reply_id).is_ok() {
-                    return Err(SysError::Revoked);
+                    return Err(if expired { SysError::TimedOut } else { SysError::Revoked });
                 }
                 cancel = None;
+                deadline = None;
             }
         }
         if sched::is_current_killed() || sched::is_ipc_aborted(tid) {

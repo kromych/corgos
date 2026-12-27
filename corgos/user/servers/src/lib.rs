@@ -105,7 +105,14 @@ pub fn emergency_sync_and_reboot(has_vfs: bool) -> ! {
             tag: corgos_abi::posix::PosixOp::Sync as u64,
             ..IpcMsg::default()
         };
-        let _ = libcorgo::sys::ipc_call(SLOT_VFS_EP, &req);
+        // seriald can receive Ctrl+Alt+Del before vfsd has even started.
+        // Give storage a chance to flush, but never wait forever for a receiver.
+        if !libcorgo::sys::ipc_call_timeout(SLOT_VFS_EP, &req, 10_000_000_000)
+            .is_ok_and(|reply| reply.words[0] == 0)
+        {
+            libcorgo::uprintln!("[ctrl+alt+del] Filesystem sync failed or timed out");
+            libcorgo::sys::shutdown(corgos_abi::syscall::SHUTDOWN_SYNC_FAILED);
+        }
     }
     libcorgo::sys::shutdown(2);
 }
