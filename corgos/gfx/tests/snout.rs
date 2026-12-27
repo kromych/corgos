@@ -8,10 +8,17 @@ mod lan;
 #[cfg(unix)]
 #[path = "snout/lan_test.rs"]
 mod lan_test;
+#[cfg(unix)]
+#[path = "../../user/apps/src/bin/snout/peer.rs"]
+mod peer;
 #[path = "../../user/apps/src/bin/snout/photo.rs"]
 mod photo;
 #[path = "../../user/apps/src/bin/snout/preview.rs"]
 mod preview;
+#[path = "../../user/apps/src/bin/snout/screen.rs"]
+mod screen;
+#[cfg(unix)]
+use photo::PrivateBytes;
 
 use corgos_abi::posix::{PollFd, EOPNOTSUPP, EPERM, POLLHUP, POLLIN};
 use corgos_gfx::picture::Picture;
@@ -177,7 +184,7 @@ fn capture_error(e: i32) -> &'static str {
 
 fn save(path: &str, data: &[u8]) -> Result<(), &'static str> {
     #[cfg(unix)]
-    if path == "snout.key" {
+    if matches!(path, "snout.key" | "/tmp/bench.key") {
         return lan_test::save_key(data);
     }
     assert_eq!(path, "preview.png");
