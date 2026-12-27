@@ -54,16 +54,19 @@ use corgos_wifi::ath10k::htt::{
     HTT_TXBUF32_SEND_LEN, HTT_TXBUF32_SIZE, HTT_TX_EXT_TID_MGMT, HTT_TX_EXT_TID_NON_QOS,
     HTT_TX_PREFETCH_LEN,
 };
+use corgos_wifi::ath10k::station::{Action, Candidate, Scan};
 use corgos_wifi::ath10k::wmi_tlv::{
     build_echo_cmd, build_init_cmd, build_mgmt_tx_send_cmd, build_pdev_set_base_macaddr_cmd,
     build_pdev_set_param_cmd, build_peer_assoc_cmd_plan, build_peer_create_cmd,
-    build_peer_set_param_cmd, build_scan_chan_list_cmd, build_sta_ps_mode_cmd,
+    build_peer_delete_cmd, build_peer_set_param_cmd, build_scan_chan_list_cmd, build_sta_ps_mode_cmd,
     build_start_scan_cmd, build_vdev_create_cmd, build_vdev_delete_cmd, build_vdev_install_key_cmd,
-    build_vdev_set_param_cmd, build_vdev_start_cmd_plan, build_vdev_up_cmd, channel_to_freq_mhz,
-    freq_mhz_to_channel, parse_mgmt_rx_event, parse_mgmt_tx_compl, parse_ready_event,
-    parse_scan_event, parse_service_ready_event, parse_vdev_start_resp, plan_bss_channel,
-    split_wmi_event, ChannelPlan, HostMemChunk, ServiceReadyInfo, QCA6174_VHT_CAP_INFO_80MHZ,
-    WMI_SCAN_EVENT_COMPLETED, WMI_TLV_ECHO_EVENTID, WMI_TLV_MGMT_RX_EVENTID,
+    build_vdev_down_cmd, build_vdev_set_param_cmd, build_vdev_start_cmd_plan, build_vdev_stop_cmd,
+    build_vdev_up_cmd, freq_mhz_to_channel, parse_mgmt_rx_event, parse_mgmt_tx_compl,
+    parse_ready_event, parse_scan_event, parse_service_ready_event, parse_vdev_start_resp,
+    split_wmi_event, ChannelPlan, HostMemChunk, ScanEventInfo, ServiceReadyInfo,
+    QCA6174_VHT_CAP_INFO_80MHZ,
+    WMI_SCAN_EVENT_COMPLETED, WMI_SCAN_EVENT_DEQUEUED, WMI_SCAN_EVENT_START_FAILED,
+    WMI_TLV_ECHO_EVENTID, WMI_TLV_MGMT_RX_EVENTID,
     WMI_TLV_MGMT_TX_COMPLETION_EVENTID, WMI_TLV_PDEV_PARAM_DYNAMIC_BW,
     WMI_TLV_PDEV_PARAM_IDLE_PS_CONFIG, WMI_TLV_PDEV_PARAM_RX_CHAIN_MASK,
     WMI_TLV_PDEV_PARAM_TX_CHAIN_MASK, WMI_TLV_PEER_AUTHORIZE, WMI_TLV_PEER_CHAN_WIDTH,
@@ -71,7 +74,7 @@ use corgos_wifi::ath10k::wmi_tlv::{
     WMI_TLV_SERVICE_READY_EVENTID, WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID,
     WMI_TLV_VDEV_PARAM_CHWIDTH, WMI_TLV_VDEV_PARAM_FEATURE_WMM, WMI_TLV_VDEV_PARAM_NSS,
     WMI_TLV_VDEV_PARAM_TX_ENCAP_TYPE, WMI_TLV_VDEV_START_RESP_EVENTID, WMI_TLV_VDEV_SUBTYPE_NONE,
-    WMI_VDEV_TYPE_STA,
+    WMI_TLV_VDEV_STOPPED_EVENTID, WMI_VDEV_TYPE_STA,
 };
 use corgos_wifi::ieee80211::{
     build_assoc_req_vht, build_auth_req, parse_assoc_resp, parse_auth_resp,
@@ -241,9 +244,10 @@ struct RxEvents {
     echo_received: bool,
     vdev_start_resp: Option<(u32, u32)>,
     install_key_done: u32,
-    scan_completed: bool,
+    scan_end: Option<ScanEventInfo>,
+    vdev_stopped: bool,
     htt_ver: Option<(u8, u8)>,
-    mgmt_frames: Vec<(u8, Vec<u8>)>,
+    mgmt_frames: Vec<(u8, u32, Vec<u8>)>,
     eapol_frames: Vec<Vec<u8>>,
     rx_pushed_to_ring: usize,
 }
@@ -258,7 +262,8 @@ impl RxEvents {
             echo_received: false,
             vdev_start_resp: None,
             install_key_done: 0,
-            scan_completed: false,
+            scan_end: None,
+            vdev_stopped: false,
             htt_ver: None,
             mgmt_frames: Vec::new(),
             eapol_frames: Vec::new(),
@@ -1504,21 +1509,25 @@ impl Ath10kHw {
             WMI_TLV_VDEV_START_RESP_EVENTID => {
                 self.events.vdev_start_resp = parse_vdev_start_resp(tlvs);
             }
+            WMI_TLV_VDEV_STOPPED_EVENTID => self.events.vdev_stopped = true,
             WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID => {
                 self.events.install_key_done = self.events.install_key_done.wrapping_add(1);
             }
             WMI_TLV_SCAN_EVENTID => {
                 if let Some(ev) = parse_scan_event(tlvs) {
-                    if ev.event_type == WMI_SCAN_EVENT_COMPLETED {
-                        self.events.scan_completed = true;
+                    if ev.event_type & (WMI_SCAN_EVENT_COMPLETED | WMI_SCAN_EVENT_DEQUEUED
+                        | WMI_SCAN_EVENT_START_FAILED) != 0
+                    {
+                        self.events.scan_end = Some(ev);
                     }
                 }
             }
             WMI_TLV_MGMT_RX_EVENTID => {
                 if let Some(m) = parse_mgmt_rx_event(tlvs) {
-                    let ch = freq_mhz_to_channel(m.channel);
-                    if self.events.mgmt_frames.len() < 64 {
-                        self.events.mgmt_frames.push((ch, m.frame.to_vec()));
+                    if m.status == 0 && self.events.mgmt_frames.len() < 64 {
+                        let ch = u8::try_from(m.channel)
+                            .unwrap_or_else(|_| freq_mhz_to_channel(m.channel));
+                        self.events.mgmt_frames.push((ch, m.snr, m.frame.to_vec()));
                     }
                 }
             }
@@ -1703,9 +1712,7 @@ impl Ath10kHw {
             );
             return false;
         }
-        self.wmi_credits -= needed;
         let seq = self.wmi_seq_no;
-        self.wmi_seq_no = self.wmi_seq_no.wrapping_add(1);
         let mut frame = Vec::with_capacity(total);
         frame.extend_from_slice(&encode_htc_hdr(
             self.wmi_eid,
@@ -1714,7 +1721,13 @@ impl Ath10kHw {
             seq,
         ));
         frame.extend_from_slice(cmd);
-        self.ce_send_copy(3, &frame, self.wmi_eid as u16)
+        if !self.ce_send_copy(3, &frame, self.wmi_eid as u16) {
+            return false;
+        }
+        // A failed enqueue cannot generate a credit update from firmware.
+        self.wmi_credits -= needed;
+        self.wmi_seq_no = self.wmi_seq_no.wrapping_add(1);
+        true
     }
 
     fn alloc_msdu_id(&mut self) -> Option<usize> {
@@ -2025,15 +2038,7 @@ impl Ath10kHw {
             return false;
         }
         self.mac = mac;
-        uprintln!(
-            "[ath10kd] WMI READY MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            mac[0],
-            mac[1],
-            mac[2],
-            mac[3],
-            mac[4],
-            mac[5]
-        );
+        uprintln!("[ath10kd] WMI READY");
 
         // 6. Configure PDEV base MAC, RF chain masks, dynamic BW, and disable idle PS.
         let chain_mask = if self.num_rf_chains >= 2 { 3u32 } else { 1u32 };
@@ -2100,11 +2105,7 @@ impl Ath10kHw {
 
 /// STA connection state machine driven by the main `SYS_EVENT_WAIT` loop.
 enum StaPhase {
-    Scanning {
-        next_scan_ns: u64,
-        scan_active: bool,
-        attempts: u32,
-    },
+    Scanning,
     AuthWait {
         bss: ScannedBss,
         plan: ChannelPlan,
@@ -2131,6 +2132,7 @@ enum StaPhase {
 
 struct StaDriver {
     cfg: WifiConfig,
+    scan: Scan,
     ring: NicShmRing,
     phase: StaPhase,
     seq: u16,
@@ -2178,21 +2180,19 @@ impl StaDriver {
 
     fn start_scan(&mut self, hw: &mut Ath10kHw, scan_id: u32) {
         self.ensure_sta_vdev(hw);
-        hw.events.scan_completed = false;
+        hw.events.scan_end = None;
         let cmd = build_start_scan_cmd(0, scan_id, &SCAN_FREQS_MHZ, self.cfg.ssid.as_str());
-        let _ = hw.wmi_send(&cmd);
+        if hw.wmi_send(&cmd) {
+            // Vdev creation and credit waits preceded this scan.
+            hw.events.mgmt_frames.clear();
+            self.scan.submitted(sys::clock_ns());
+        } else {
+            self.scan.retry(sys::clock_ns(), false);
+        }
     }
 
-    fn begin_auth(&mut self, hw: &mut Ath10kHw, bss: ScannedBss) {
-        let freq_mhz = channel_to_freq_mhz(bss.channel);
-        let plan = plan_bss_channel(
-            freq_mhz,
-            bss.has_ht,
-            bss.ht_sec_chan_offset,
-            bss.has_vht,
-            bss.vht_chan_width,
-            bss.vht_center_seg0,
-        );
+    fn begin_auth(&mut self, hw: &mut Ath10kHw, candidate: Candidate) {
+        let Candidate { bss, plan, .. } = candidate;
         uprintln!(
             "[ath10kd] Found network on ch={} ({} MHz, {} MHz center1={}, ht={}, vht={}, wpa2={})",
             bss.channel,
@@ -2205,23 +2205,42 @@ impl StaDriver {
         );
 
         hw.events.vdev_start_resp = None;
-        let _ = hw.wmi_send(&build_vdev_start_cmd_plan(
+        if !hw.wmi_send(&build_vdev_start_cmd_plan(
             0,
             plan,
             bss.beacon_interval as u32,
             1,
             &bss.ssid,
-        ));
+        )) {
+            self.scan.retry(sys::clock_ns(), true);
+            return;
+        }
         let dl = sys::clock_ns().saturating_add(1_500_000_000);
         while hw.events.vdev_start_resp.is_none() && sys::clock_ns() < dl {
             hw.wait_irq_or_timeout(15);
+        }
+        match hw.events.vdev_start_resp.take() {
+            Some((0, 0)) => {}
+            Some(_) => {
+                uprintln!("[ath10kd] Channel start rejected, retrying selection");
+                self.scan.retry(sys::clock_ns(), true);
+                return;
+            }
+            None => {
+                uprintln!("[ath10kd] Channel start timed out");
+                self.retry_station(hw);
+                return;
+            }
         }
         let _ = hw.wmi_send(&build_vdev_set_param_cmd(
             0,
             WMI_TLV_VDEV_PARAM_CHWIDTH,
             plan.chwidth_param,
         ));
-        let _ = hw.wmi_send(&build_peer_create_cmd(0, bss.bssid, WMI_TLV_PEER_TYPE_BSS));
+        if !hw.wmi_send(&build_peer_create_cmd(0, bss.bssid, WMI_TLV_PEER_TYPE_BSS)) {
+            self.retry_station(hw);
+            return;
+        }
 
         let seq = self.next_seq();
         let auth = build_auth_req(hw.mac, bss.bssid, seq);
@@ -2241,7 +2260,7 @@ impl StaDriver {
         plan: ChannelPlan,
         aid: u16,
     ) {
-        let is_wpa2 = bss.has_rsn_wpa2 && !self.cfg.psk.is_empty();
+        let is_wpa2 = !self.cfg.psk.is_empty();
         let caps: u16 = if is_wpa2 { 0x0431 } else { 0x0421 };
         let _ = hw.wmi_send(&build_peer_assoc_cmd_plan(
             0,
@@ -2297,6 +2316,7 @@ impl StaDriver {
             self.ring.set_link_up(true);
             let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
             uprintln!("[ath10kd] Open link UP (AID={aid}, bw={} MHz)", plan.bw_mhz);
+            self.scan = Scan::default();
             self.phase = StaPhase::Connected {
                 bss,
                 hs: None,
@@ -2373,16 +2393,10 @@ impl StaDriver {
             while hw.tx_in_flight > 0 && sys::clock_ns() < wait_dl {
                 hw.wait_irq_or_timeout(5);
             }
-            let prev = core::mem::replace(
-                &mut self.phase,
-                StaPhase::Scanning {
-                    next_scan_ns: 0,
-                    scan_active: false,
-                    attempts: 0,
-                },
-            );
+            let prev = core::mem::replace(&mut self.phase, StaPhase::Scanning);
             if let StaPhase::HandshakeWait { bss, hs, .. } = prev {
                 self.install_wpa2_keys(hw, &bss, &hs);
+                self.scan = Scan::default();
                 self.phase = StaPhase::Connected {
                     bss,
                     hs: Some(hs),
@@ -2398,19 +2412,47 @@ impl StaDriver {
         }
     }
 
+    /// A second VDEV_START cannot change channels on a running station. Give
+    /// firmware a bounded interval to retire the previous peer and stop vdev 0.
+    fn retry_station(&mut self, hw: &mut Ath10kHw) {
+        hw.rx_data_enabled = false;
+        let mut cleanup = true;
+        if matches!(self.phase, StaPhase::HandshakeWait { .. }) {
+            cleanup &= hw.wmi_send(&build_vdev_down_cmd(0));
+        }
+        if let StaPhase::AuthWait { bss, .. }
+            | StaPhase::AssocWait { bss, .. }
+            | StaPhase::HandshakeWait { bss, .. } = &self.phase
+        {
+            cleanup &= hw.wmi_send(&build_peer_delete_cmd(0, bss.bssid));
+        }
+        hw.events.vdev_stopped = false;
+        if hw.wmi_send(&build_vdev_stop_cmd(0)) {
+            let deadline = sys::clock_ns().saturating_add(1_000_000_000);
+            while !hw.events.vdev_stopped && sys::clock_ns() < deadline {
+                hw.wait_irq_or_timeout(15);
+            }
+        }
+        cleanup &= hw.events.vdev_stopped;
+        if !cleanup {
+            uprintln!("[ath10kd] Station cleanup unconfirmed, rescanning");
+        }
+        hw.events.mgmt_frames.clear();
+        hw.events.eapol_frames.clear();
+        self.phase = StaPhase::Scanning;
+        self.scan.retry(sys::clock_ns(), cleanup);
+    }
+
     fn process_events(&mut self, hw: &mut Ath10kHw, now: u64) {
         let mgmt_list = core::mem::take(&mut hw.events.mgmt_frames);
-        for (ch_hint, frame) in mgmt_list {
-            let mut next_auth_bss: Option<ScannedBss> = None;
+        for (ch_hint, snr, frame) in mgmt_list {
             let mut next_assoc: Option<(ScannedBss, ChannelPlan)> = None;
             let mut assoc_done: Option<(ScannedBss, ChannelPlan, u16)> = None;
 
             match &self.phase {
-                StaPhase::Scanning { .. } => {
+                StaPhase::Scanning if self.scan.active() => {
                     if let Some(bss) = parse_beacon_or_probe_resp(&frame, ch_hint) {
-                        if bss.ssid == self.cfg.ssid && channel_to_freq_mhz(bss.channel) != 0 {
-                            next_auth_bss = Some(bss);
-                        }
+                        self.scan.consider(&self.cfg, bss, snr);
                     }
                 }
                 StaPhase::AuthWait { bss, plan, .. } => {
@@ -2419,6 +2461,8 @@ impl StaDriver {
                             next_assoc = Some((bss.clone(), *plan));
                         } else {
                             uprintln!("[ath10kd] Auth rejected (status={status})");
+                            self.retry_station(hw);
+                            break;
                         }
                     }
                 }
@@ -2428,16 +2472,15 @@ impl StaDriver {
                             assoc_done = Some((bss.clone(), *plan, aid));
                         } else {
                             uprintln!("[ath10kd] Assoc rejected (status={status})");
+                            self.retry_station(hw);
+                            break;
                         }
                     }
                 }
                 _ => {}
             }
 
-            if let Some(bss) = next_auth_bss {
-                self.begin_auth(hw, bss);
-                break;
-            } else if let Some((bss_c, plan)) = next_assoc {
+            if let Some((bss_c, plan)) = next_assoc {
                 let seq = self.next_seq();
                 let req = build_assoc_req_vht(
                     hw.mac,
@@ -2445,7 +2488,7 @@ impl StaDriver {
                     &bss_c.ssid,
                     seq,
                     bss_c.channel > 14,
-                    bss_c.has_rsn_wpa2 && !self.cfg.psk.is_empty(),
+                    !self.cfg.psk.is_empty(),
                     plan.has_ht,
                     plan.bw_mhz >= 40,
                     plan.has_vht,
@@ -2514,31 +2557,23 @@ impl StaDriver {
     }
 
     fn step_timers(&mut self, hw: &mut Ath10kHw, now: u64) -> u64 {
-        let mut start_scan_id: Option<u32> = None;
         let mut retry_auth: Option<([u8; 6], u32)> = None;
         let mut retry_assoc: Option<(ScannedBss, ChannelPlan)> = None;
         let mut reset_to_scan = false;
 
         let timeout = match &mut self.phase {
-            StaPhase::Scanning {
-                next_scan_ns,
-                scan_active,
-                attempts,
-            } => {
-                if *scan_active && hw.events.scan_completed {
-                    *scan_active = false;
-                    *next_scan_ns = now.saturating_add(1_500_000_000);
+            StaPhase::Scanning => {
+                match self.scan.step(now, hw.events.scan_end.take()) {
+                    Action::Start(id) => {
+                        if id.is_power_of_two() {
+                            uprintln!("[ath10kd] Scanning (attempt {id})");
+                        }
+                        self.start_scan(hw, id);
+                    }
+                    Action::Join(candidate) => self.begin_auth(hw, candidate),
+                    Action::Wait => {}
                 }
-                if !*scan_active && now >= *next_scan_ns {
-                    *attempts = attempts.saturating_add(1);
-                    start_scan_id = Some(*attempts);
-                    *scan_active = true;
-                    *next_scan_ns = now.saturating_add(6_000_000_000);
-                } else if *scan_active && now >= *next_scan_ns {
-                    *scan_active = false;
-                    *next_scan_ns = now.saturating_add(500_000_000);
-                }
-                50_000_000
+                return 50_000_000;
             }
             StaPhase::AuthWait {
                 bss,
@@ -2548,7 +2583,7 @@ impl StaDriver {
             } => {
                 if now >= *next_tx_ns {
                     if *tries >= 5 {
-                        uprintln!("[ath10kd] Auth timed out; restarting scan");
+                        uprintln!("[ath10kd] Auth timed out, retrying selection");
                         reset_to_scan = true;
                     } else {
                         *tries += 1;
@@ -2566,7 +2601,7 @@ impl StaDriver {
             } => {
                 if now >= *next_tx_ns {
                     if *tries >= 5 {
-                        uprintln!("[ath10kd] Assoc timed out; restarting scan");
+                        uprintln!("[ath10kd] Assoc timed out, retrying selection");
                         reset_to_scan = true;
                     } else {
                         *tries += 1;
@@ -2578,7 +2613,7 @@ impl StaDriver {
             }
             StaPhase::HandshakeWait { deadline_ns, .. } => {
                 if now >= *deadline_ns {
-                    uprintln!("[ath10kd] WPA2 handshake timed out; restarting scan");
+                    uprintln!("[ath10kd] WPA2 handshake timed out, retrying selection");
                     reset_to_scan = true;
                 }
                 100_000_000
@@ -2586,10 +2621,7 @@ impl StaDriver {
             StaPhase::Connected { .. } => 1_000_000_000,
         };
 
-        if let Some(id) = start_scan_id {
-            uprintln!("[ath10kd] Scanning (attempt {id})");
-            self.start_scan(hw, id);
-        } else if let Some((bssid, f)) = retry_auth {
+        if let Some((bssid, f)) = retry_auth {
             let seq = self.next_seq();
             let auth = build_auth_req(hw.mac, bssid, seq);
             let _ = hw.send_mgmt_frame(f, &auth);
@@ -2601,7 +2633,7 @@ impl StaDriver {
                 &bss_c.ssid,
                 seq,
                 bss_c.channel > 14,
-                bss_c.has_rsn_wpa2 && !self.cfg.psk.is_empty(),
+                !self.cfg.psk.is_empty(),
                 plan.has_ht,
                 plan.bw_mhz >= 40,
                 plan.has_vht,
@@ -2610,12 +2642,7 @@ impl StaDriver {
             );
             let _ = hw.send_mgmt_frame(plan.freq_mhz, &req);
         } else if reset_to_scan {
-            hw.rx_data_enabled = false;
-            self.phase = StaPhase::Scanning {
-                next_scan_ns: now,
-                scan_active: false,
-                attempts: 0,
-            };
+            self.retry_station(hw);
         }
 
         timeout
@@ -2732,11 +2759,8 @@ fn run(arg: u64) -> Result<(), &'static str> {
     let mut sta = StaDriver {
         cfg: wifi_cfg,
         ring,
-        phase: StaPhase::Scanning {
-            next_scan_ns: sys::clock_ns(),
-            scan_active: false,
-            attempts: 0,
-        },
+        phase: StaPhase::Scanning,
+        scan: Scan::default(),
         seq: 1,
         rx_pkts: 0,
         tx_pkts: 0,
@@ -2759,10 +2783,10 @@ fn run(arg: u64) -> Result<(), &'static str> {
     ];
 
     loop {
-        let now = sys::clock_ns();
-        let timeout_ns = sta.step_timers(&mut hw, now);
         hw.service_irq();
-        sta.process_events(&mut hw, now);
+        // Rank the final management batch before consuming scan completion.
+        sta.process_events(&mut hw, sys::clock_ns());
+        let timeout_ns = sta.step_timers(&mut hw, sys::clock_ns());
         sta.drain_tx_ring(&mut hw);
 
         let _ = sys::event_wait(&mut wait_items, timeout_ns);
