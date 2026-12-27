@@ -64,8 +64,9 @@ pub const SLOT_NVME_EP: CapId = 33;
 /// Secondary hardware MMIO and IRQ slots (e.g., second PCIe xHCI controller in `xhcid`).
 pub const SLOT_HW_REG1: CapId = 34;
 pub const SLOT_HW_IRQ1: CapId = 35;
-/// Wayland-style display/compositor IPC endpoint (`gfxd`).
-pub const SLOT_GFX_EP: CapId = 36;
+/// Use reserved slots below CAP_FIRST_FREE so a deferred provider's slot
+/// cannot alias a dynamically allocated frame, endpoint or reply.
+pub const SLOT_GFX_EP: CapId = corgos_abi::cap::CAP_GFX_ENDPOINT;
 /// Lock-free shared-memory hardware input ring (`seriald`/`xhcid` -> `gfxd`).
 pub const SLOT_INPUT_SHM: CapId = 37;
 pub const SLOT_INPUT_NOTIF: CapId = 38;
@@ -79,7 +80,7 @@ pub const CON_INPUT_KEYS: u64 = 1;
 /// Deliver Ctrl+Alt+Delete even when the input rings are full or the compositor is busy.
 pub const CON_INPUT_REBOOT: u64 = 2;
 /// Audio playback & mixer IPC endpoint (`audiod`).
-pub const SLOT_AUDIO_EP: CapId = 42;
+pub const SLOT_AUDIO_EP: CapId = corgos_abi::cap::CAP_AUDIO_ENDPOINT;
 /// Additional hardware MMIO and IRQ slots for multi-NIC VirtIO-Net (`eth2`, `eth3` in `netd`).
 pub const SLOT_HW_REG2: CapId = 43;
 pub const SLOT_HW_IRQ2: CapId = 44;
@@ -93,6 +94,10 @@ pub const SLOT_NIC3_TX_NOTIF: CapId = 49;
 /// when firmware advertises a supported `PNP0C0A` battery.
 pub const SLOT_EC_DATA_IO: CapId = 50;
 pub const SLOT_EC_CMD_IO: CapId = 51;
+
+/// Keep input responsive when audiod is still probing or has stalled.
+/// A timed-out adjustment or mute toggle may already have taken effect, so never retry it.
+pub const AUDIO_HOTKEY_TIMEOUT_NS: u64 = 25_000_000;
 
 /// Flush dirty ext2/3/4 blocks directly through `vfsd` (if `has_vfs`) and trigger a hardware
 /// platform reset via `SYS_SHUTDOWN(2)`. Only `seriald` handles Ctrl+Alt+Delete since

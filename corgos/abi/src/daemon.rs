@@ -209,6 +209,7 @@ impl DaemonSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DaemonSupervisor {
     slots: [DaemonSlot; MAX_DAEMONS],
+    deferred: u32,
 }
 
 impl Default for DaemonSupervisor {
@@ -220,6 +221,7 @@ impl Default for DaemonSupervisor {
 impl DaemonSupervisor {
     pub const fn new() -> Self {
         Self {
+            deferred: 0,
             slots: [
                 DaemonSlot::absent(DaemonId::Serial0),
                 DaemonSlot::absent(DaemonId::Serial1),
@@ -346,15 +348,53 @@ impl DaemonSupervisor {
         mask
     }
 
+    /// Only before either consumer has received its endpoints, allow a text
+    /// login to proceed without an unresponsive display or audio probe.
+    /// The provider stays supervised and must still signal readiness.
+    pub fn defer_media(&mut self) -> u32 {
+        if self.state(DaemonId::Vfs) != DaemonState::WaitingDeps
+            || self.state(DaemonId::Posix) != DaemonState::WaitingDeps
+        {
+            return 0;
+        }
+        let prior = self.deferred;
+        for id in [DaemonId::Gfx, DaemonId::Audio] {
+            if self.state(id) == DaemonState::Starting {
+                self.deferred |= id.bit();
+            }
+        }
+        self.deferred & !prior
+    }
+
+    pub fn deferred_mask(&self) -> u32 {
+        self.deferred
+    }
+
+    pub fn dependencies(&self, id: DaemonId) -> u32 {
+        let deps = self.slots[id as usize].spec.deps_mask;
+        if matches!(id, DaemonId::Vfs | DaemonId::Posix) {
+            deps & !self.deferred
+        } else {
+            deps
+        }
+    }
+
+    pub fn login_ready(&self) -> bool {
+        self.slots.iter().all(|s| {
+            !s.present || s.state == DaemonState::Ready || self.deferred & s.spec.id.bit() != 0
+        })
+    }
+
     /// Bitmask of `WaitingDeps` daemons whose every declared dependency is currently `Ready`.
     pub fn startable_mask(&self) -> u32 {
         let ready = self.ready_mask();
         let mut out = 0u32;
         for id in DaemonId::ALL {
             let slot = &self.slots[id as usize];
+            let deps = self.dependencies(id);
             if slot.present
                 && slot.state == DaemonState::WaitingDeps
-                && (slot.spec.deps_mask & ready) == slot.spec.deps_mask
+                && (deps & ready) == deps
             {
                 out |= id.bit();
             }
@@ -368,7 +408,7 @@ impl DaemonSupervisor {
         if !self.slots[idx].present {
             return Err(DaemonDagError::DaemonAbsent(id));
         }
-        let deps = self.slots[idx].spec.deps_mask;
+        let deps = self.dependencies(id);
         if (deps & self.ready_mask()) != deps {
             return Err(DaemonDagError::DependenciesNotReady(id));
         }
@@ -380,6 +420,7 @@ impl DaemonSupervisor {
     pub fn mark_ready(&mut self, id: DaemonId) {
         let idx = id as usize;
         if self.slots[idx].present && self.slots[idx].state == DaemonState::Starting {
+            self.deferred &= !id.bit();
             self.slots[idx].state = DaemonState::Ready;
         }
     }
@@ -499,17 +540,18 @@ impl DaemonSupervisor {
                 w,
                 "{:<12} {:<12} {:<8} {:<9} {:<12} ",
                 s.spec.name,
-                s.state.as_str(),
+                if self.deferred & id.bit() != 0 { "deferred" } else { s.state.as_str() },
                 s.restart_count,
                 s.last_exit_code,
                 pol
             );
-            if s.spec.deps_mask == 0 {
+            let deps = self.dependencies(id);
+            if deps == 0 {
                 let _ = writeln!(w, "-");
             } else {
                 let mut first = true;
                 for dep in DaemonId::ALL {
-                    if (s.spec.deps_mask & dep.bit()) != 0 {
+                    if (deps & dep.bit()) != 0 {
                         if !first {
                             let _ = write!(w, ",");
                         }

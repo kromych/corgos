@@ -546,7 +546,9 @@ max_cpus = 8
 max_mem_mib = 4096
 ```
 
-By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision. If a driver takes more than three seconds to signal readiness, the supervisor names the services still starting. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.
+By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision.
+
+After three seconds without startup progress, the supervisor names the services still starting and shows the age and activity of the latest sample from each assigned CPU. If `gfxd` or `audiod` is still probing hardware, startup can continue to a text login. Check `/proc/daemons` for deferred drivers. The supervisor connects them to `vfsd` and `posixd` when they signal readiness. Storage and console dependencies remain mandatory. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.
 
 Leave `console_log` unset for this summary. Set `console_log = false` for a quiet kernel or `console_log = true` for full diagnostic output. Full output can include device serial numbers and continues after login. Use it on a trusted console. Root can read the full in-memory log with `dmesg` in all three modes.
 

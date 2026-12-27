@@ -63,7 +63,7 @@ use corgos_gfx::wayland::{
 };
 use corgos_servers::input_ring::{InputShmRing, INPUT_RING_CAP};
 use corgos_servers::{
-    read_boot_config, signal_daemon_ready, SLOT_AUDIO_EP, SLOT_FB_MMIO,
+    read_boot_config, signal_daemon_ready, AUDIO_HOTKEY_TIMEOUT_NS, SLOT_AUDIO_EP, SLOT_FB_MMIO,
     SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
 };
 use libcorgo::{heap, sys, uprintln};
@@ -2147,7 +2147,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 None
                             };
                             if let Some(req) = audio_req {
-                                if let Ok(rep) = sys::ipc_call(SLOT_AUDIO_EP, &req) {
+                                if let Ok(rep) =
+                                    sys::ipc_call_timeout(SLOT_AUDIO_EP, &req, AUDIO_HOTKEY_TIMEOUT_NS)
+                                {
                                     let vol = (rep.words[0] as u16).min(100);
                                     let muted = rep.words[1] != 0;
                                     let _ = state.comp.push_input(InputEvent::audio_changed(vol, muted));

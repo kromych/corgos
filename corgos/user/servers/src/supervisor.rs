@@ -36,7 +36,12 @@ use corgos_abi::vm::{
 };
 use libcorgo::{heap, sys, uprintln};
 
-use crate::{ServerBootConfig, SLOT_READY_NOTIF};
+use crate::{ServerBootConfig, SLOT_AUDIO_EP, SLOT_GFX_EP, SLOT_READY_NOTIF};
+
+const MEDIA_ENDPOINTS: [(DaemonId, CapId); 2] = [
+    (DaemonId::Gfx, SLOT_GFX_EP),
+    (DaemonId::Audio, SLOT_AUDIO_EP),
+];
 
 const CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log";
 const OLD_CRASH_LOG_PATH: &str = "/var/log/corgos-crash.log.1";
@@ -173,11 +178,25 @@ impl<'a> SupervisorRuntime<'a> {
                 continue;
             };
             let ramdisk = if rt.has_ramdisk { self.live_ramdisk } else { None };
+            // Keep the original grants for a late ready signal. Withholding
+            // the endpoint makes /proc and client requests fail immediately.
+            let deferred = self.sup.deferred_mask();
+            let filtered;
+            let caps = if deferred != 0 && matches!(id, DaemonId::Vfs | DaemonId::Posix) {
+                filtered = rt.caps.iter().copied().filter(|&(_, dst)| {
+                    !MEDIA_ENDPOINTS.iter().any(|&(provider, slot)| {
+                        slot == dst && deferred & provider.bit() != 0
+                    })
+                }).collect::<Vec<_>>();
+                &filtered
+            } else {
+                &rt.caps
+            };
             let (aspace, tid) = spawn_daemon_instance(
                 self.initrd,
                 rt.binary,
                 &rt.cfg,
-                &rt.caps,
+                caps,
                 ramdisk,
                 ready_cap,
                 self.watch_notif,
@@ -234,7 +253,7 @@ impl<'a> SupervisorRuntime<'a> {
                 return WatchedEndpoint::default();
             }
             mask |= dep.bit();
-            pending |= self.sup.spec(dep).map_or(0, |s| s.deps_mask);
+            pending |= self.sup.dependencies(dep);
             pending &= !mask;
         }
         WatchedEndpoint { ep, notif: self.watch_notif, mask: u64::from(mask) }
@@ -406,6 +425,25 @@ impl<'a> SupervisorRuntime<'a> {
         }
     }
 
+    fn attach_media(&self, provider: DaemonId) {
+        let Some(&(_, slot)) = MEDIA_ENDPOINTS.iter().find(|&&(id, _)| id == provider) else {
+            return;
+        };
+        for client in [DaemonId::Vfs, DaemonId::Posix] {
+            let Some(rt) = self.daemons[client as usize].as_ref() else { continue };
+            if rt.aspace_cap == 0 {
+                continue;
+            }
+            // Each consumer gets exactly its original rights. A concurrently
+            // exiting consumer will get its grants again on restart.
+            if let Some(&(src, _)) = rt.caps.iter().find(|&&(_, dst)| dst == slot) {
+                if let Err(e) = sys::cap_copy(src, rt.aspace_cap, slot) {
+                    uprintln!("[init] Cannot attach {provider:?} to {client:?}: {e:?}");
+                }
+            }
+        }
+    }
+
     fn handle_ready_bits(&mut self, bits: u64) {
         for id in DaemonId::ALL {
             if (bits & self.ready_badges[id as usize]) == 0 {
@@ -413,6 +451,9 @@ impl<'a> SupervisorRuntime<'a> {
             }
             if self.sup.state(id) != DaemonState::Starting {
                 continue;
+            }
+            if self.sup.deferred_mask() & id.bit() != 0 {
+                self.attach_media(id);
             }
             self.sup.mark_ready(id);
             let name = self.sup.spec(id).map_or(id.default_name(), |s| s.name);
@@ -582,8 +623,8 @@ impl<'a> SupervisorRuntime<'a> {
         backlog
     }
 
-    fn report_boot_delay(&self) {
-        if self.sup.all_ready() {
+    fn report_boot_delay(&mut self) {
+        if self.sup.login_ready() {
             sys::boot_status(self.ctrl_cap, "[boot] Cannot start /bin/sh. Check the root filesystem. Retrying.\n");
             return;
         }
@@ -591,13 +632,34 @@ impl<'a> SupervisorRuntime<'a> {
         for id in DaemonId::ALL {
             // Report the providers currently starting, not the entire chain of
             // consumers waiting for them (e.g. vfsd and posixd behind xhcid).
-            if self.sup.state(id) == DaemonState::Starting {
+            if self.sup.state(id) == DaemonState::Starting && self.sup.deferred_mask() & id.bit() == 0 {
                 waiting.push(' ');
                 waiting.push_str(self.sup.spec(id).map_or(id.default_name(), |s| s.name));
             }
         }
         waiting.push('\n');
         sys::boot_status(self.ctrl_cap, &waiting);
+        for rt in self.daemons.iter().flatten() {
+            if self.sup.state(rt.id) != DaemonState::Starting || self.sup.deferred_mask() & rt.id.bit() != 0 {
+                continue;
+            }
+            let cpu = rt.cfg.target_cpu;
+            let name = rt.binary;
+            if let Ok(sample) = sys::perf_read(corgos_abi::cap::CAP_PERF_READER, cpu) {
+                let now = sample.latest;
+                let age = sys::clock_ns().saturating_sub(now.timestamp_ns) / 1_000_000;
+                let calls = now.syscalls.saturating_sub(sample.prev.syscalls);
+                let irqs = now.irqs.saturating_sub(sample.prev.irqs);
+                let switches = now.ctx_switches.saturating_sub(sample.prev.ctx_switches);
+                sys::boot_status(self.ctrl_cap, &format!(
+                    "[boot] {name} cpu={cpu} sample_age_ms={age} syscalls={calls} irqs={irqs} switches={switches}\n"
+                ));
+            }
+        }
+        if self.sup.defer_media() != 0 {
+            sys::boot_status(self.ctrl_cap, "[boot] Continuing in text mode while media drivers start.\n");
+            self.start_ready_daemons();
+        }
     }
 
     pub fn run_forever(&mut self) -> ! {
@@ -608,7 +670,7 @@ impl<'a> SupervisorRuntime<'a> {
             // Keep processing exit and ready events between retries. Allocation
             // failures may have no corresponding event, so also arm a retry.
             let mut timeout_ns = 0;
-            if self.pending_launches.contains(&true) && self.sup.all_ready() {
+            if self.pending_launches.contains(&true) && self.sup.login_ready() {
                 self.launch_shells();
                 if self.pending_launches.contains(&true) {
                     timeout_ns = 1_000_000_000;
@@ -616,14 +678,14 @@ impl<'a> SupervisorRuntime<'a> {
             }
             // A failed allocation or storage barrier may recover without
             // another daemon-ready event. Sleep between attempts.
-            if timeout_ns == 0 && self.vfs_work_pending() && self.sup.all_ready() {
+            if timeout_ns == 0 && self.vfs_work_pending() && self.sup.login_ready() {
                 timeout_ns = retry_ns;
             }
             // A machine with a stuck driver may never send another ready event.
             // Arm one wakeup per change in readiness, only until the first login.
             if self.pending_launches[0] {
                 let now = sys::clock_ns();
-                let ready = self.sup.ready_mask();
+                let ready = self.sup.ready_mask() | self.sup.deferred_mask();
                 if previous != Some(ready) {
                     previous = Some(ready);
                     report_at = Some(now.saturating_add(3_000_000_000));
@@ -632,6 +694,11 @@ impl<'a> SupervisorRuntime<'a> {
                     if now >= deadline {
                         self.report_boot_delay();
                         report_at = None;
+                        // Deferral can start vfsd without a notification. Give
+                        // that new startup stage its own diagnostic deadline.
+                        if self.sup.deferred_mask() & !ready != 0 {
+                            continue;
+                        }
                     } else if timeout_ns == 0 || deadline - now < timeout_ns {
                         timeout_ns = deadline - now;
                     }
