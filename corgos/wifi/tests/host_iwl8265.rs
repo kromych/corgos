@@ -1182,14 +1182,17 @@ fn disconnect_requires_consumer_ack_and_discards_both_directions() {
     assert_eq!(ring.read_mac(), Some([2; 6]));
     assert!(ring.push_rx(&[1, 2]));
     assert!(ring.push_tx(&[3, 4]));
-    ring.set_tx_blocked(true);
+    for _ in 2..nic_ring::NIC_RING_SLOTS {
+        assert!(ring.push_tx(&[6]));
+    }
     assert!(!ring.finish_disconnect());
     ring.begin_disconnect();
     assert!(!ring.is_link_up());
     assert!(!ring.finish_disconnect());
     assert!(ring.push_tx(&[5])); // a write already in progress in netd
+    assert!(!ring.push_tx(&[7])); // full ring requested a wakeup
     ring.acknowledge_disconnect();
-    assert_eq!(ring.tx_used(), 2);
+    assert_eq!(ring.tx_used(), nic_ring::NIC_RING_SLOTS);
     assert_eq!(ring.peek_tx_len(), Some(2));
     assert!(ring.finish_disconnect());
     assert!(!ring.take_tx_blocked());
@@ -1206,11 +1209,12 @@ fn disconnect_requires_consumer_ack_and_discards_both_directions() {
         assert!(ring.push_rx(&[9]));
     }
     for expected in [64, 64, 2, 0] {
-        let n = ring.rx_batch_len();
+        let mut n = 0;
+        ring.drain_rx_batch(|frame| {
+            assert_eq!(frame, [9]);
+            n += 1;
+        });
         assert_eq!(n, expected);
-        for _ in 0..n {
-            assert_eq!(ring.pop_rx(&mut out), Some(1));
-        }
     }
 }
 

@@ -41,6 +41,22 @@ Tested on `xps-8930.local` KVM (8x16 MiB = 256 MiB duplex, 8/8 DL, 8/8 UL, 8/8 S
 | **Combined USB SCSI + USB NIC (single `xhcid`)** | Fixed Point | **3.35 s** | **76.30 MiB/s** | Zero VirtIO-Blk and zero VirtIO-Net; storage and network sharing one `qemu-xhci` controller |
 | **Realtek RTL8168 (`rtl8168d.rs`)** | Code Review & Fixes | *(unplugged)* | *(reviewed)* | Fixed TX descriptor `DESC_OWN` check before `pop_tx`, eliminated 2 KiB stack copy via `pop_tx_with`, added `DESC_RES` RX error check, fixed edge-MSI mask/drain/`irq_ack`/unmask race, replaced spin reset with bounded sleep, expanded RX/TX rings 64 -> 256 |
 
+## Shared NIC queues
+
+Three 5 GHz SCP profiles on the XPS 9370 attributed 8.5–11.3% of busy samples to `netd`. All three showed time in `memcpy`. One also showed allocations from `VirtTxToken::consume` while TCP was sending. The samples alone cannot identify the cost of a particular copy.
+
+For local traffic, `netd` copies an incoming frame directly from the shared NIC ring into the stack's frame pool. Capturing or forwarding packets keeps the separate buffer. Each adapter gets up to 64 received frames per turn. On transmit, the stack pauses between socket scans once about one ring of frames (256) is queued. Immediate replies and a final scan can take the queue past that mark. A full ring requests a wakeup and rechecks for space once. Once the queue drains, a deferred scan can continue without waiting for another incoming packet.
+
+Run the [host benchmark](../corgos/net/tests/duplex.rs) on an otherwise idle machine.
+
+```sh
+cargo test --release --frozen -p corgos_net --test duplex -- --ignored --nocapture
+```
+
+Each sample passes 128 MiB through two in-memory TCP stacks and the NIC ring. It checks all 16 streams byte for byte. On an arm64 macOS host with Rust 1.101.0, median elapsed time fell from 60.410 ms on `e4f2a18` to 57.005 ms. Eight pairs of runs alternated the order, each with one warm-up and nine measured samples per version. Peak queued frames per adapter fell from 712 with unrestricted egress to 256, within the 512-frame reuse pool.
+
+These timings exclude TLS, SSH, the device driver and radio airtime. Use the [dual-adapter HTTPS test](x1_carbon_gen6_bringup.md#simultaneous-traffic-on-the-8265-and-rtl8153) to measure hardware throughput.
+
 ## Bare-Metal GPD MicroPC Wi-Fi (Intel 7265, 2.4 GHz HT20) Fixed-Point Optimization
 
 8x4 MiB download + 8x4 MiB upload = 64 MiB duplex from wired GbE `xps-8930.local` over 2.4 GHz HT20 2x2 MIMO AP (`ISHTY`, ch 7, -39 dBm, SATA AHCI `/dev/sda4`). Reference Fedora Linux 7.3.7 on the same machine & AP measured **4.76 MiB/s** (13/16 streams due to default `MaxStartups`).

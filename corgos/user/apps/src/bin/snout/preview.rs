@@ -26,7 +26,7 @@ pub(super) enum Exit {
     Timeout,
 }
 
-fn input(ms: i32) -> Result<Option<Exit>, &'static str> {
+pub(super) fn key(ms: i32) -> Result<Option<u8>, &'static str> {
     let mut fds = [PollFd {
         fd: 0,
         events: POLLIN | POLLHUP,
@@ -45,15 +45,23 @@ fn input(ms: i32) -> Result<Option<Exit>, &'static str> {
         return Err("cannot read console");
     }
     let keys = &keys[..n as usize];
-    Ok(
+    Ok(Some(
         if keys == [27] || keys.iter().any(|b| matches!(b, 3 | 4 | b'q' | b'Q')) {
-            Some(Exit::Quit)
-        } else if matches!(keys, [b's' | b'S']) {
-            Some(Exit::Save)
+            b'q'
+        } else if let [k] = keys {
+            k.to_ascii_lowercase()
         } else {
-            None
+            0
         },
-    )
+    ))
+}
+
+fn input(ms: i32) -> Result<Option<Exit>, &'static str> {
+    Ok(match key(ms)? {
+        Some(b'q') => Some(Exit::Quit),
+        Some(b's') => Some(Exit::Save),
+        _ => None,
+    })
 }
 
 // Most consoles use 1:2 cells, but e.g. QHD defaults to 2:3. An explicit
@@ -98,7 +106,7 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
 }
 
 #[derive(Default)]
-struct Screen {
+pub(super) struct Screen {
     size: (usize, usize, usize, usize),
     raster: (usize, usize),
     cells: Vec<[u8; 2]>,
@@ -129,7 +137,7 @@ impl Screen {
         ok.then_some(()).ok_or(DISPLAY_ERROR)
     }
 
-    fn draw(&mut self, photo: &Photo) -> Result<(), &'static str> {
+    pub(super) fn draw(&mut self, photo: &Photo, receiving: bool) -> Result<(), &'static str> {
         let pic = &photo.picture;
         let (cols, rows) = posix::tty_size(1).ok_or("cannot read console size")?;
         if cols <= CONTROLS.len() || rows < 6 {
@@ -151,11 +159,16 @@ impl Screen {
                 "\x1b[?25l\x1b[0m\x1b[H\x1b[2J\x1b[1;36m{title}   {}x{}\x1b[0m",
                 pic.width, pic.height
             );
-            if cols >= 48 {
+            if cols >= 48 && !receiving {
                 let _ = write!(self, "   60 s preview");
             }
-            let x = (cols - CONTROLS.len()) / 2 + 1;
-            let _ = write!(self, "\x1b[{rows};{x}H{CONTROLS}");
+            let controls = if receiving {
+                "Receiving    [Q] Hang up"
+            } else {
+                CONTROLS
+            };
+            let x = (cols - controls.len()) / 2 + 1;
+            let _ = write!(self, "\x1b[{rows};{x}H{controls}");
         }
         let (w, h) = self.raster;
         let left = (cols - w) / 2 + 1;
@@ -196,7 +209,7 @@ fn show(camera: (u8, u8), photo: &mut Photo) -> Result<Exit, &'static str> {
     let deadline = sys::clock_ns().saturating_add(LIMIT_NS);
     let mut screen = Screen::default();
     loop {
-        screen.draw(photo)?;
+        screen.draw(photo, false)?;
         // Wait *after* each completed capture. Slow hardware or rendering
         // must never cause a burst of catch-up requests.
         let next = sys::clock_ns().saturating_add(PAUSE_NS).min(deadline);
@@ -225,10 +238,16 @@ fn show(camera: (u8, u8), photo: &mut Photo) -> Result<Exit, &'static str> {
 pub(super) fn run(camera: (u8, u8), photo: &mut Photo) -> Result<Exit, &'static str> {
     // No terminal state changes until the foreground camera check and first
     // decode have succeeded. Return through a single cleanup path on all exits.
+    with_console(|| show(camera, photo))
+}
+
+pub(super) fn with_console<T>(
+    f: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     if posix::set_tty_mode(0, false, false) != 0 {
-        return Err("cannot enter preview mode");
+        return Err("cannot enter interactive mode");
     }
-    let result = show(camera, photo);
+    let result = f();
     let cleared = write_frame(RESET);
     if posix::set_tty_mode(0, true, true) != 0 {
         return Err("cannot restore console input");

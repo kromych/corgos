@@ -24,7 +24,7 @@ If several cameras are attached, select one using the bus and slot from the list
 
 On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
-Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive` opens a network listener.
 
 ## Preview before saving
 
@@ -61,10 +61,40 @@ view board.png
 
 Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets of up to 512 bytes. The 3701A sends 320×240 in packets of up to 1023 bytes. After the two-byte header, a 1021-byte payload can split a pixel pair across packets. Reassemble the whole frame before converting to RGB. Snout uses limited-range BT.601 and requires an even width and exactly two bytes per pixel, up to 256 KiB per frame. The host tests model the USB data and do not need the boards attached.
 
-## Proposed calls
+## One-way video on a LAN
 
-Start with two CorgOS machines on a LAN, an explicit address and a paired identity at each end. Use the existing [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) provider with client and server authentication. For a trusted connection, compare fingerprints once over a separate channel and remember the verified peer on each device. Reuse that trust on later calls. Require fresh confirmation if a key changes. Pairing never authorizes camera access. Each call still requires local acceptance before capture. Enable the listener only when the user asks to receive calls.
+Use two CorgOS machines on a trusted private IPv4 network. Only the sender needs a camera. Check `snout --preview test.jpg` on that machine and quit with **Q**. The call uses the same MJPEG capture path. Snout displays video at the receiving console. It does not record calls or use a microphone.
 
-Start with size-limited, timestamped MJPEG frames over TCP with a write deadline. Measure bandwidth and delay on the LAN before adding a video codec. An MP4 container is unnecessary for stills or live frames. Test one-way video before enabling both directions. Bound pending frames before writing to the socket. A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
+At each active local console, run this once in your home directory.
+
+```sh
+snout --identity snout.key
+```
+
+This creates a private P-256 key file with mode `0600`. Repeating the command displays the same public fingerprint. Keep the file private. Compare the entire 64-digit SHA-256 fingerprint of each device with its owner over a trusted channel. If a key changes, verify it again. Each call takes the other device's fingerprint on the command line.
+
+On the viewer, replace `SENDER_PIN` with the camera machine's fingerprint. Choose an available TCP port from 1024 through 65535.
+
+```sh
+snout --receive 4433 snout.key SENDER_PIN
+```
+
+On the sender, replace `192.168.1.2` with the viewer's private IPv4 address and `VIEWER_PIN` with the viewer's fingerprint. Add `--camera BUS:SLOT` before `--send` if needed.
+
+```sh
+snout --send 192.168.1.2:4433 snout.key VIEWER_PIN
+```
+
+Prepare both commands before confirming. Check the displayed peer fingerprint and press **Y** on the viewer first, then on the sender. Both prompts expire after 30 seconds. The viewer listens on all interfaces for up to 30 seconds and closes its listener after accepting one connection. Both machines verify the pinned public keys using [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). A failed handshake ends the call. The sender starts the camera only after a verified viewer requests a frame.
+
+Press **Q**, **Esc** or **Ctrl+C** to hang up. An outstanding TCP connect can take up to 15 seconds and a camera request up to six seconds before the key takes effect. Snout checks the foreground console again before sending a captured frame. The other console may report a disconnected peer.
+
+Calls last up to 60 seconds. Each side waits at least 500 ms between frames. Expect a series of snapshots and a blinking camera light. The viewer requests one frame at a time. Each frame carries a sequence number, elapsed milliseconds, dimensions and JPEG length. A standalone JPEG including any restored Huffman tables must fit in 256 KiB. The TLS handshake has a ten-second budget and each frame exchange has an eight-second budget.
+
+Run `cargo test --frozen -p corgos_gfx -p corgos_net --test snout` on a Unix host for a simulated camera and consoles connected over a local socket pair. These tests run the TLS and JPEG code without using a physical camera or LAN.
+
+## Further work
+
+Measure bandwidth and delay on the LAN before enabling both directions. A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
 
 Internet calling needs a separate connectivity and transport design. Evaluate [ICE](https://www.rfc-editor.org/rfc/rfc8445.html) for UDP connectivity and [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) when a direct path is unavailable. Relay operation, browser interoperability and recording are outside the initial LAN scope.

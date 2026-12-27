@@ -10,6 +10,7 @@
 //! 7. Watchdog heartbeat vs clean reboot and fatal crash recording
 //! 8. Timed call withdrawal vs server acceptance, reply and token reuse
 //! 9. Wi-Fi disconnect acknowledgment vs in-flight TX and driver reconnect
+//! 10. Full NIC TX ring vs the driver's last drain and wakeup
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -462,6 +463,33 @@ fn formal_loom_crash_store_shutdown_vs_heartbeat() {
         heartbeat.join().unwrap();
         assert_ne!(clean, fatal.join().unwrap());
         assert_eq!(store.magic.get(), if clean { 0 } else { 2 });
+    });
+}
+
+/// One full TX ring, one driver drain and no more incoming interrupts.
+/// Model NicShmRing::push_tx and take_tx_blocked. A plain producer store
+/// instead of the swap can miss the release when the driver goes first.
+#[test]
+fn nic_full_tx_ring_retries_or_observes_a_wakeup() {
+    loom::model(|| {
+        let ring = Arc::new((AtomicUsize::new(0), AtomicBool::new(false)));
+        let driver = ring.clone();
+        let notify = thread::spawn(move || {
+            let (tail, blocked) = &*driver;
+            tail.store(1, Ordering::Release);
+            blocked.swap(false, Ordering::AcqRel)
+        });
+        let (tail, blocked) = &*ring;
+        let mut sent = tail.load(Ordering::Acquire) == 1;
+        if !sent {
+            blocked.swap(true, Ordering::AcqRel);
+            sent = tail.load(Ordering::Acquire) == 1;
+            if sent {
+                blocked.store(false, Ordering::Release);
+            }
+        }
+        let wake = notify.join().unwrap();
+        assert!(sent || wake);
     });
 }
 
