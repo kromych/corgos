@@ -58,36 +58,69 @@ pub(crate) fn new_parents<'a>(path: &'a str, previous: &'a str) -> impl Iterator
         .filter_map(move |(end, _)| (!previous.starts_with(&path[..=end])).then_some(&path[..end]))
 }
 
-pub(crate) fn entries(
-    mut data: &[u8],
-    mut visit: impl FnMut(TreeEntry<'_>) -> Result<()>,
-) -> Result<()> {
+// Historical trees can name byte strings and include the old regular
+// file permission bits. Connectivity checks never create paths. Keep
+// the stricter checkout rules in entries(), including the mode whitelist.
+fn records(mut data: &[u8], mut visit: impl FnMut(&[u8], &[u8], Oid) -> Result<()>) -> Result<()> {
     while !data.is_empty() {
         let end = data
             .iter()
             .position(|&b| b == 0)
             .ok_or(Error::Invalid("tree entry"))?;
-        let (mode, name) = text(&data[..end])?
-            .split_once(' ')
+        let header = &data[..end];
+        let sep = header
+            .iter()
+            .take(7)
+            .position(|&b| b == b' ')
             .ok_or(Error::Invalid("tree mode"))?;
-        if !matches!(mode, "40000" | "100644" | "100755" | "120000" | "160000") {
-            return Err(Error::Invalid("tree mode"));
-        }
-        valid_name(name)?;
         let (raw, rest) = data[end + 1..]
             .split_first_chunk::<20>()
             .ok_or(Error::Invalid("tree ID"))?;
         if *raw == [0; 20] {
             return Err(Error::Invalid("tree ID"));
         }
-        visit(TreeEntry {
-            mode,
-            name,
-            id: Oid(*raw),
-        })?;
+        visit(&header[..sep], &header[sep + 1..], Oid(*raw))?;
         data = rest;
     }
     Ok(())
+}
+
+pub(crate) fn links(
+    data: &[u8],
+    mut visit: impl FnMut(Oid, super::Kind) -> Result<()>,
+) -> Result<()> {
+    use super::Kind;
+    records(data, |mode, name, id| {
+        if matches!(name, b"" | b"." | b"..")
+            || name.eq_ignore_ascii_case(b".git")
+            || name.contains(&b'/')
+        {
+            return Err(Error::Invalid("tree name"));
+        }
+        match mode {
+            b"40000" | b"040000" => visit(id, Kind::Tree),
+            b"160000" => Ok(()),
+            b"120000" | [b'1', b'0', b'0', b'0'..=b'7', b'0'..=b'7', b'0'..=b'7'] => {
+                visit(id, Kind::Blob)
+            }
+            _ => Err(Error::Invalid("tree mode")),
+        }
+    })
+}
+
+pub(crate) fn entries(
+    data: &[u8],
+    mut visit: impl FnMut(TreeEntry<'_>) -> Result<()>,
+) -> Result<()> {
+    records(data, |mode, name, id| {
+        let mode = text(mode)?;
+        if !matches!(mode, "40000" | "100644" | "100755" | "120000" | "160000") {
+            return Err(Error::Invalid("tree mode"));
+        }
+        let name = text(name)?;
+        valid_name(name)?;
+        visit(TreeEntry { mode, name, id })
+    })
 }
 
 pub(crate) fn print(data: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -104,6 +137,38 @@ pub(crate) fn print(data: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_modes_and_raw_names_are_links_only() {
+        for header in [
+            b"100664 file".as_slice(),
+            b"100600 private",
+            b"100644 non-utf8-\xff",
+        ] {
+            let mut raw = header.to_vec();
+            raw.push(0);
+            raw.extend([2; 20]);
+            let mut ids = Vec::new();
+            links(&raw, |id, kind| {
+                ids.push((id, kind));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ids, [(Oid([2; 20]), crate::Kind::Blob)]);
+            assert!(entries(&raw, |_| panic!()).is_err());
+        }
+        for header in [
+            "100888 invalid",
+            "100644 .git",
+            "100664 ..",
+            "100755 x/y",
+            "60000 device",
+        ] {
+            let mut raw = format!("{header}\0").into_bytes();
+            raw.extend([2; 20]);
+            assert!(links(&raw, |_, _| panic!()).is_err());
+        }
+    }
 
     #[test]
     fn relative_link_targets_must_remain_inside_the_checkout() {

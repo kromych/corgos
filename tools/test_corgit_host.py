@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the host curl adapter against a disposable local smart HTTPS server."""
+"""Check the host curl and SSH adapters against disposable loopback Git peers."""
 import argparse
 import http.server
 import os
@@ -22,7 +22,33 @@ class Server(http.server.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def exercise(work, env, port, corgit):
+def large_pack(work, env, corgit, url, source):
+    """Exceed the old 64 MiB limit on both the incremental and full transfer."""
+    def run(*args):
+        return subprocess.check_output(args, cwd=work, env=env, timeout=180).strip()
+
+    old = run("git", "-C", "copy", "rev-parse", "HEAD")
+    for i in range(9):
+        (work / source / f"blob-{i}").write_bytes(os.urandom(8 * 1024 * 1024))
+    run("git", "-C", source, "add", ".")
+    run("git", "-C", source, "commit", "-qm", "72 MiB of incompressible data")
+    if url.startswith("ssh://"):
+        run("git", "-C", source, "push", "-q", "../fixture.git", "main")
+    head = run("git", "-C", source, "rev-parse", "HEAD")
+    run(corgit, "-C", "copy", "fetch", "origin", "main")
+    assert run("git", "-C", "copy", "rev-parse", "refs/remotes/origin/main") == head
+    assert run("git", "-C", "copy", "rev-parse", "FETCH_HEAD") == head
+    assert run("git", "-C", "copy", "rev-parse", "HEAD") == old
+    run(corgit, "clone", url, "large")
+    assert run("git", "-C", "large", "rev-parse", "HEAD") == head
+    for i in range(9):
+        assert (work / "large" / f"blob-{i}").read_bytes() == (work / source / f"blob-{i}").read_bytes()
+    for repo in ("copy", "large"):
+        run("git", "-C", repo, "fsck", "--strict")
+    print(f"Host {url.split(':')[0].upper()} 72 MiB incremental fetch and working clone passed")
+
+
+def exercise(work, env, port, corgit, large):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=work, env=env).strip()
 
@@ -71,6 +97,9 @@ def exercise(work, env, port, corgit):
     (work / "fixture/file").write_bytes(content + b"changed")
     git("-C", "fixture", "commit", "-qam", "next")
     tip = git("-C", "fixture", "rev-parse", "HEAD")
+    client("-C", "copy", "fetch", base + "/short.git", "main", refuse=True)
+    assert git("-C", "copy", "rev-parse", "FETCH_HEAD") == head
+    assert not (work / "copy/.git/objects/pack/corgit-incoming.lock").exists()
     client("-C", "copy", "fetch", "origin", "main")
     assert git("-C", "copy", "rev-parse", "refs/remotes/origin/main") == tip
     assert git("-C", "copy", "rev-parse", "HEAD") == head
@@ -82,9 +111,11 @@ def exercise(work, env, port, corgit):
     assert b"Bearer fixture" not in (work / "copy/.git/config").read_bytes()
     git("-C", "sink", "fsck", "--strict")
     print("Host HTTPS trust, authorization, discovery, clone, branch and tag push and fetch passed")
+    if large:
+        large_pack(work, env, corgit, source, "fixture")
 
 
-def exercise_ssh(work, corgit):
+def exercise_ssh(work, corgit, large):
     from test_corgit_ssh import peer
 
     with peer(work) as (url, expected, env):
@@ -111,6 +142,8 @@ def exercise_ssh(work, corgit):
         assert run("git", "-C", "src", "rev-parse", "HEAD").strip() == new
         for name in ("fixture.git", "copy", "src"):
             run("git", "-C", name, "fsck", "--strict")
+        if large:
+            large_pack(work, env, corgit, url, "src")
         (work / "pins").write_text("")
         refusal = subprocess.run([corgit, "ls-remote", url], env=env, cwd=work,
                                  timeout=30, capture_output=True)
@@ -121,12 +154,13 @@ def exercise_ssh(work, corgit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh", action="store_true", help="Also run the loopback OpenSSH fixture")
+    parser.add_argument("--large", action="store_true", help="Also fetch and clone 72 MiB packs")
     parser.add_argument("--corgit", type=Path, default=ROOT / "target/release/corgit")
     args = parser.parse_args()
     corgit = args.corgit.resolve()
     if args.ssh:
         with tempfile.TemporaryDirectory(prefix="corgit-host-ssh-") as temp:
-            exercise_ssh(Path(temp), corgit)
+            exercise_ssh(Path(temp), corgit, args.large)
     with tempfile.TemporaryDirectory(prefix="corgit-host-") as temp, \
             Server(("127.0.0.1", 0), Handler) as server:
         work = Path(temp)
@@ -139,7 +173,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            exercise(work, server.env, server.server_port, corgit)
+            exercise(work, server.env, server.server_port, corgit, args.large)
         finally:
             server.shutdown()
             thread.join()

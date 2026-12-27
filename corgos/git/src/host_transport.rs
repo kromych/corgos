@@ -3,8 +3,11 @@
 use crate::host::err;
 use corgos_git::{
     advertise::MAX_ADVERTISEMENT,
-    network::{authorization, service_url, ssh_target, Transport},
-    Error, Result,
+    network::{
+        authorization, bounded_response, collect_response, service_url, ssh_target, stream_seconds,
+        Transport, EXCHANGE_SECONDS,
+    },
+    Error, PackWriter, Result,
 };
 use std::{
     io::{Read, Write},
@@ -15,13 +18,26 @@ use std::{
 };
 
 const FAILED: Error = Error::Invalid("Git transport (check trust, authorization and remote)");
+const IDLE: Duration = Duration::from_secs(EXCHANGE_SECONDS);
+
+fn read_response(mut input: impl Read, write: &mut PackWriter<'_>) -> Result<()> {
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => write(&buf[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+}
 
 /// Reap the child on short replies, failed writes, interrupted negotiations
 /// and early returns. A peer that keeps the stream open cannot block forever.
 struct Session {
     input: Option<ChildStdin>,
     output: ChildStdout,
-    stop: Sender<()>,
+    deadline: Sender<Option<Instant>>,
     waiter: Option<JoinHandle<std::io::Result<ExitStatus>>>,
 }
 
@@ -35,28 +51,30 @@ impl Session {
             .map_err(err)?;
         let input = child.stdin.take();
         let output = child.stdout.take().ok_or(FAILED)?;
-        let (stop, cancel) = mpsc::channel();
+        let (deadline, updates) = mpsc::channel();
         let waiter = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut deadline = Instant::now() + IDLE;
             loop {
                 if let Some(status) = child.try_wait()? {
                     return Ok(status);
                 }
-                if Instant::now() >= deadline
-                    || !matches!(
-                        cancel.recv_timeout(Duration::from_millis(25)),
-                        Err(RecvTimeoutError::Timeout)
-                    )
-                {
-                    let _ = child.kill();
-                    return child.wait();
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match updates.recv_timeout(Duration::from_millis(25)) {
+                    Ok(Some(next)) => deadline = next,
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            let _ = child.kill();
+            child.wait()?;
+            Err(std::io::ErrorKind::TimedOut.into())
         });
         Ok(Self {
             input,
             output,
-            stop,
+            deadline,
             waiter: Some(waiter),
         })
     }
@@ -89,20 +107,29 @@ impl Session {
         }
     }
 
-    fn finish(mut self, request: &[u8], limit: usize) -> Result<Vec<u8>> {
+    fn finish(mut self, request: &[u8], seconds: u64, write: &mut PackWriter<'_>) -> Result<()> {
+        let mut next_update = Instant::now();
+        let end = next_update + Duration::from_secs(seconds);
         self.input
             .take()
             .ok_or(FAILED)?
             .write_all(request)
             .map_err(|_| FAILED)?;
-        let mut bytes = Vec::new();
-        (&mut self.output)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(err)?;
-        if bytes.len() > limit {
-            return Err(Error::ResponseTooLarge(limit));
-        }
+        read_response(&mut self.output, &mut |chunk| {
+            // The helper remains on its original short deadline until
+            // data starts flowing. Coalesce progress updates to 1 Hz.
+            if seconds > EXCHANGE_SECONDS {
+                let now = Instant::now();
+                if now >= end {
+                    return Err(FAILED);
+                }
+                if now >= next_update {
+                    let _ = self.deadline.send(Some((now + IDLE).min(end)));
+                    next_update = now + Duration::from_secs(1);
+                }
+            }
+            write(chunk)
+        })?;
         let status = self
             .waiter
             .take()
@@ -113,14 +140,14 @@ impl Session {
         if !status.success() {
             return Err(FAILED);
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(handle) = self.waiter.take() {
-            let _ = self.stop.send(());
+            let _ = self.deadline.send(None);
             let _ = handle.join();
         }
     }
@@ -141,8 +168,9 @@ impl<'a> Peer<'a> {
         url: &str,
         service: &str,
         request: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<u8>> {
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
         let target = service_url(url, service, request.is_none())?;
         let mut cmd = Command::new("curl");
         cmd.args([
@@ -155,7 +183,7 @@ impl<'a> Peer<'a> {
             "--connect-timeout",
             "15",
             "--max-time",
-            "290",
+            &(seconds - 10).to_string(),
             "--location",
             "--max-redirs",
             "0",
@@ -190,14 +218,34 @@ impl<'a> Peer<'a> {
         cmd.arg("--header")
             .arg(format!("Accept: application/x-{service}-{kind}"));
         cmd.arg("--url").arg(target);
-        Session::open(&mut cmd)?.finish(request.unwrap_or_default(), limit)
+        Session::open(&mut cmd)?.finish(request.unwrap_or_default(), seconds, write)
+    }
+
+    fn request(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        if url.starts_with("https://") {
+            self.https(url, service, Some(request), seconds, write)
+        } else {
+            self.ssh
+                .take()
+                .ok_or(FAILED)?
+                .finish(request, seconds, write)
+        }
     }
 }
 
 impl Transport for Peer<'_> {
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
         if url.starts_with("https://") {
-            return self.https(url, service, None, MAX_ADVERTISEMENT);
+            return collect_response(MAX_ADVERTISEMENT, |write| {
+                self.https(url, service, None, EXCHANGE_SECONDS, write)
+            });
         }
         if self.auth.is_some() || !matches!(service, "git-upload-pack" | "git-receive-pack") {
             return Err(FAILED);
@@ -236,10 +284,84 @@ impl Transport for Peer<'_> {
         request: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>> {
-        if url.starts_with("https://") {
-            self.https(url, service, Some(request), limit)
-        } else {
-            self.ssh.take().ok_or(FAILED)?.finish(request, limit)
+        collect_response(limit, |write| {
+            self.request(url, service, request, EXCHANGE_SECONDS, write)
+        })
+    }
+
+    fn exchange_stream(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        self.request(
+            url,
+            service,
+            request,
+            stream_seconds(service),
+            &mut bounded_response(limit, write),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn fragmented_reply_retries_interrupted_reads() {
+        struct Fragments(&'static [u8], bool);
+        impl Read for Fragments {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(&mut buf[..1])
+            }
         }
+        let data = b"0008NAK\nPACK";
+        let reply = collect_response(data.len(), |write| {
+            read_response(Fragments(data, false), write)
+        });
+        assert_eq!(reply.unwrap(), data);
+    }
+
+    #[test]
+    fn writer_failure_stops_reading_immediately() {
+        let mut response = io::repeat(0).take(1024 * 1024);
+        let error = read_response(&mut response, &mut |_| Err(Error::NoSpace));
+        assert_eq!(error, Err(Error::NoSpace));
+        assert_eq!(response.limit(), 1024 * 1024 - 64 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_deadline_interrupts_a_silent_helper() {
+        let session = Session::open(Command::new("sleep").arg("10")).unwrap();
+        session.deadline.send(Some(Instant::now())).unwrap();
+        assert_eq!(
+            session.finish(b"", stream_seconds("git-upload-pack"), &mut |_| Ok(())),
+            Err(Error::Io)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_process_invalidates_even_a_complete_response() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf pack; exit 1"]);
+        let session = Session::open(&mut command).unwrap();
+        let mut data = Vec::new();
+        let result = session.finish(b"", EXCHANGE_SECONDS, &mut |chunk| {
+            data.extend_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(data, b"pack");
+        assert_eq!(result, Err(FAILED));
     }
 }

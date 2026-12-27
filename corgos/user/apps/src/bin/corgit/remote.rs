@@ -4,8 +4,11 @@ use alloc::{format, vec, vec::Vec};
 use corgos_apps::{load_system_trust_store, net_client};
 use corgos_git::{
     advertise::MAX_ADVERTISEMENT,
-    network::{authorization, service_url, Transport},
-    Error, Result,
+    network::{
+        authorization, bounded_response, collect_response, service_url, stream_seconds, Transport,
+        EXCHANGE_SECONDS,
+    },
+    Error, PackWriter, Result,
 };
 use corgos_net::http::{
     http_get_stream_with_headers, https_post_stream_response, HttpConnector, HttpError, HttpStream,
@@ -73,7 +76,9 @@ impl<'a> Peer<'a> {
         service: &str,
         request: Option<&[u8]>,
         limit: usize,
-    ) -> Result<Vec<u8>> {
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
         let url = service_url(remote, service, request.is_none())?;
         let kind = if request.is_none() {
             "advertisement"
@@ -94,24 +99,22 @@ impl<'a> Peer<'a> {
         }
         let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
         let store = load_system_trust_store();
-        let budget = if request.is_some() { 300 } else { 45 };
         let mut connector = Timed(
             net_client::Connector,
-            sys::clock_ns().saturating_add(budget * 1_000_000_000),
+            sys::clock_ns().saturating_add(seconds * 1_000_000_000),
         );
-        let mut response = Vec::new();
+        let mut failure = None;
         let size = |_: u16, n: Option<u64>, _: bool| {
             if n.is_some_and(|n| n > limit as u64) {
                 return Err(HttpError::CallbackFailed);
             }
             Ok(())
         };
-        let collect = |chunk: &[u8]| {
-            if chunk.len() > limit - response.len() {
-                return Err(HttpError::CallbackFailed);
-            }
-            response.extend_from_slice(chunk);
-            Ok(())
+        let receive = |chunk: &[u8]| {
+            write(chunk).map_err(|e| {
+                failure = Some(e);
+                HttpError::CallbackFailed
+            })
         };
         if let Some(data) = request {
             headers.push(("Content-Type", &mime));
@@ -123,7 +126,7 @@ impl<'a> Peer<'a> {
                 &headers,
                 data,
                 size,
-                collect,
+                receive,
             )
         } else {
             http_get_stream_with_headers(
@@ -134,26 +137,45 @@ impl<'a> Peer<'a> {
                 0,
                 &headers,
                 size,
-                collect,
+                receive,
             )
         }
         .map_err(|e| match e {
-            // Both callbacks refuse only responses beyond this operation's budget.
-            HttpError::CallbackFailed => Error::ResponseTooLarge(limit),
+            // Only the Content-Length check has no underlying writer error.
+            HttpError::CallbackFailed => failure.unwrap_or(Error::ResponseTooLarge(limit)),
             HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
             HttpError::HttpStatus(401 | 403) => Error::Invalid("remote authorization"),
             HttpError::HttpStatus(404) => Error::NotFound,
             HttpError::TlsError(_) => Error::Invalid("TLS session"),
             _ => Error::Io,
         })?;
-        Ok(response)
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        if url.starts_with("https://") {
+            self.https(url, service, Some(request), limit, seconds, write)
+        } else {
+            self.ssh
+                .exchange_stream(url, service, request, seconds, write)
+        }
     }
 }
 
 impl Transport for Peer<'_> {
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
         if url.starts_with("https://") {
-            self.https(url, service, None, MAX_ADVERTISEMENT)
+            collect_response(MAX_ADVERTISEMENT, |write| {
+                self.https(url, service, None, MAX_ADVERTISEMENT, 45, write)
+            })
         } else if self.auth.is_some() {
             Err(Error::Invalid("--auth-file requires an HTTPS remote"))
         } else {
@@ -168,10 +190,26 @@ impl Transport for Peer<'_> {
         request: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>> {
-        if url.starts_with("https://") {
-            self.https(url, service, Some(request), limit)
-        } else {
-            self.ssh.exchange(url, service, request, limit)
-        }
+        collect_response(limit, |write| {
+            self.request(url, service, request, limit, EXCHANGE_SECONDS, write)
+        })
+    }
+
+    fn exchange_stream(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        self.request(
+            url,
+            service,
+            request,
+            limit,
+            stream_seconds(service),
+            &mut bounded_response(limit, write),
+        )
     }
 }

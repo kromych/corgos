@@ -17,6 +17,7 @@ from test_https8 import ROOT, certificates, guest, run
 
 # The first upstream Linux commit is a complete repository with no parents.
 LINUX = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"
+CLONE_RESPONSE_LIMIT = 32 * 1024 ** 3 + 8  # Pack and v0 NAK packet
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -30,7 +31,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
-        match = re.fullmatch(r"/(src|cut|sink|large|stream)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        match = re.fullmatch(r"/(src|cut|sink|large|stream|short)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
         if not match or bool(match[2]) != discovery:
             return self.send_error(404)
         if match[1] == "sink":
@@ -66,8 +67,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
         if match[1] == "large" and not discovery:
             # The header alone should fail, before the client notices the missing body.
-            self.send_header("Content-Length", str(64 * 1024 * 1024 + 9))
+            self.send_header("Content-Length", str(CLONE_RESPONSE_LIMIT + 1))
             self.end_headers()
+        elif match[1] == "short" and not discovery:
+            # The Git pack is complete, but the HTTP transfer is not.
+            self.send_header("Content-Length", str(len(response) + 1))
+            self.end_headers()
+            self.wfile.write(response)
         elif match[1] == "stream" and discovery:
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
@@ -85,7 +91,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server, self_clone, linux):
+def fixture(work, arch, server, self_clone, linux, large=False):
     repo = work / "fixture"
     repo.mkdir()
     env = dict(PATH=os.environ["PATH"], HOME=str(work), GIT_CONFIG_NOSYSTEM="1",
@@ -98,6 +104,22 @@ def fixture(work, arch, server, self_clone, linux):
     server.work = work
     server.env = env
     root = work / "target" / f"rootfs-{arch}"
+    if large:
+        # Grant only this disposable test user enough space for a >64 MiB file.
+        (root / "etc/limits.conf").write_text("1000 128 256 256 128 0\n")
+        git("init", "-q", "-b", "main")
+        samples = {}
+        for i in range(9):
+            name = f"block-{i}"
+            (repo / name).write_bytes(os.urandom(8 * 1024 * 1024))
+            git("add", name)
+        git("commit", "-qm", "Nine incompressible blobs")
+        git("repack", "-ad")
+        assert next((repo / ".git/objects/pack").glob("*.pack")).stat().st_size > 64 * 1024 ** 2
+        run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=1024)
+        for path in repo.glob("block-*"):
+            samples[path.name] = git("rev-parse", "HEAD:" + path.name).strip()
+        return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), samples
     if self_clone or linux:
         # Expose just the requested commit and its history to the loopback peer.
         # Never include the developer's working files, configuration or remotes.
@@ -219,7 +241,7 @@ def linux_pair(command, url, disk, samples):
     print("Verified both Linux tips, indexes and sample files")
 
 
-def exercise(proc, port, expected, head, samples, linux_disk=None):
+def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
     pending = b""
 
     def expect(marker, timeout=120):
@@ -250,12 +272,13 @@ def exercise(proc, port, expected, head, samples, linux_disk=None):
     lines = command(f"corgit ls-remote {url}/stream.git || echo REFUSED")
     assert b"REFUSED" in lines and b"corgit: remote response exceeds 2097152 bytes" in lines, lines
     lines = command(f"corgit clone {url}/large.git large || echo REFUSED")
-    assert b"REFUSED" in lines and b"corgit: remote response exceeds 67108872 bytes" in lines, lines
+    expected_error = f"corgit: remote response exceeds {CLONE_RESPONSE_LIMIT} bytes".encode()
+    assert b"REFUSED" in lines and expected_error in lines, lines
     print("Corgit reports the response limit for both streamed and declared oversize replies")
     if linux_disk:
         return linux_pair(command, url, linux_disk, samples)
     if samples:
-        print("Cloning CorgOS at", head.decode(), "as corgi over loopback HTTPS", flush=True)
+        print("Cloning", "72 MiB fixture" if large else "CorgOS", "at", head.decode(), "as corgi over loopback HTTPS", flush=True)
         start = time.monotonic()
         lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
         assert b"CLONED" in lines, lines
@@ -265,6 +288,10 @@ def exercise(proc, port, expected, head, samples, linux_disk=None):
             assert oid in lines, (name, lines)
         assert b"SYNCED" in command("sync && echo SYNCED")
         print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
+        if large:
+            assert b"8388608" in command("corgit -C repo cat-file -s HEAD:block-8")
+            print("CorgOS large HTTPS pack, disk index and reopened object passed as corgi")
+            return
         # Edit the actual checkout as the ordinary user. Keep the upstream
         # and the developer's repository read-only throughout the test.
         client = "corgit -C repo "
@@ -429,6 +456,8 @@ def main():
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--large", action="store_true",
+                        help="Clone and check a 72 MiB packed fixture over HTTPS")
     source.add_argument("--self-clone", action="store_true",
                         help="Clone the full committed CorgOS HEAD instead of the small test fixture")
     source.add_argument("--linux-pair", type=Path, metavar="REPO",
@@ -443,16 +472,16 @@ def main():
         context = certificates(work)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
-        if args.self_clone or args.linux_pair:
+        if args.self_clone or args.linux_pair or args.large:
             cmd[cmd.index("-m") + 1] = "3072M"
-        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair)
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
-                    exercise(proc, server.server_port, expected, head, samples, disk)
+                    exercise(proc, server.server_port, expected, head, samples, disk, args.large)
                     if not samples:
                         subprocess.run(["git", "fsck", "--strict"], env=server.env,
                                        cwd=work / "sink", check=True)

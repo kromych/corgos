@@ -11,6 +11,7 @@ use corgos_sha1::sha1;
 
 mod disk;
 pub(crate) use disk::check_pair;
+pub(crate) mod stream;
 pub(crate) mod wire;
 
 pub(crate) const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;

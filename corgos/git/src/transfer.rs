@@ -18,6 +18,9 @@ fn linked_id(line: &[u8], prefix: &[u8]) -> Result<Oid> {
 }
 
 pub(crate) fn links(obj: &Object, mut visit: impl FnMut(Oid, Kind) -> Result<()>) -> Result<()> {
+    if obj.kind == Kind::Tree {
+        return tree::links(&obj.data, visit);
+    }
     named_links(obj, |id, kind, _| visit(id, kind))
 }
 

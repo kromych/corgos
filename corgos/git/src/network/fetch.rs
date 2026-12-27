@@ -1,3 +1,4 @@
+mod incoming;
 use super::{packet, Transport, UPLOAD};
 use crate::{
     advertise::{self, Advertisement},
@@ -76,7 +77,7 @@ fn verify_boundary(
 /// Single-round Git v0 negotiation. Accept exactly one ACK and only for
 /// the offered commit. A NAK still requires a complete response graph.
 fn receive(
-    repo: &Repository<'_, impl Fs>,
+    repo: &mut Repository<'_, impl Fs>,
     storage: Storage,
     have: Option<Oid>,
     wanted: &BTreeMap<&str, Oid>,
@@ -106,22 +107,18 @@ fn receive(
         packet(&mut request, &format!("have {id}\n"))?;
     }
     request.extend_from_slice(b"0009done\n");
-    let header = if have.is_some() { 49 } else { 8 };
-    let mut reply = peer.exchange(url, UPLOAD, &request, pack::MAX_PACK_BYTES + header)?;
-    let mut body = reply.as_slice();
-    let base = match (advertise::packet(&mut body)?, have) {
-        (Some(b"NAK\n"), _) => None,
-        (Some(ack), Some(id)) if ack == format!("ACK {id}\n").as_bytes() => Some(id),
-        _ => return Err(Error::Invalid("upload-pack negotiation")),
-    };
-    reply.drain(..reply.len() - body.len());
-    let mut objects = pack::wire::import(repo, reply, storage)?;
-    let mut seen = BTreeMap::new();
-    let mut missing = BTreeMap::new();
     let mut pending: Vec<_> = wanted
         .iter()
         .map(|(name, id)| (*id, is_branch(name).then_some(Kind::Commit)))
         .collect();
+    let Some((base, reply)) =
+        incoming::receive(repo, storage, have, &pending, url, &request, peer)?
+    else {
+        return Ok(());
+    };
+    let mut objects = pack::wire::import(repo, reply, storage)?;
+    let mut seen = BTreeMap::new();
+    let mut missing = BTreeMap::new();
     while let Some((id, expected)) = pending.pop() {
         let kind = if let Some(&kind) = seen.get(&id) {
             kind
@@ -213,8 +210,16 @@ pub(super) fn clone(
         _ => return Err(BAD_HEAD),
     };
     fs.mkdir(path)?;
-    let dst = Repository::prepare(fs, path, bare)?;
-    receive(&dst, Storage::NewClone, None, &wanted, ad.caps, url, peer)?;
+    let mut dst = Repository::prepare(fs, path, bare)?;
+    receive(
+        &mut dst,
+        Storage::NewClone,
+        None,
+        &wanted,
+        ad.caps,
+        url,
+        peer,
+    )?;
     if !bare {
         if let Some(id) = tip {
             dst.checkout(path, id)?;
@@ -235,7 +240,7 @@ pub(super) fn clone(
 }
 
 pub(super) fn fetch(
-    repo: &Repository<'_, impl Fs>,
+    repo: &mut Repository<'_, impl Fs>,
     name: &str,
     ad: Advertisement<'_>,
     url: &str,

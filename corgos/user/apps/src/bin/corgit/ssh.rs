@@ -6,11 +6,7 @@ use corgos_apps::{
     account_home,
     net_client::{Connector, TcpStream},
 };
-use corgos_git::{
-    advertise::MAX_ADVERTISEMENT,
-    network::{ssh_target, Transport},
-    Error, Result,
-};
+use corgos_git::{advertise::MAX_ADVERTISEMENT, network::ssh_target, Error, PackWriter, Result};
 use corgos_net::{
     http::HttpConnector,
     pki::decode_base64,
@@ -123,18 +119,23 @@ impl Channel {
         })
     }
 
-    fn transfer(&mut self, request: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+    // Only the advertisement ends at a pkt-line flush. For a pack or
+    // status report wait for the remote service to exit and close.
+    fn transfer(
+        &mut self,
+        request: Option<&[u8]>,
+        seconds: u64,
+        mut receive: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
         let fd = self.stream.fd();
         let ssh = &mut self.session;
         let mut input = request.unwrap_or_default();
         let mut sent_eof = false;
         let mut status = None;
         let mut eof = false;
-        let mut reply = Vec::new();
-        let mut cursor = 0;
+        let mut advertised = false;
         let mut buf = vec![0; CHUNK];
-        let deadline = sys::clock_ns()
-            .saturating_add(if request.is_some() { 300 } else { 45 } * 1_000_000_000);
+        let deadline = sys::clock_ns().saturating_add(seconds * 1_000_000_000);
         loop {
             if sys::clock_ns() >= deadline {
                 return Err(Error::Io);
@@ -188,13 +189,10 @@ impl Channel {
             for event in ssh.take_events() {
                 match event {
                     Event::Stdout(data) => {
-                        if eof {
+                        if eof || advertised {
                             return Err(FAILED);
                         }
-                        if data.len() > limit - reply.len() {
-                            return Err(Error::ResponseTooLarge(limit));
-                        }
-                        reply.extend_from_slice(&data);
+                        advertised = receive(&data)?;
                     }
                     Event::ExitStatus(code) if status.is_none() => status = Some(code),
                     Event::Error(_) | Event::ExitStatus(_) => return Err(FAILED),
@@ -207,15 +205,15 @@ impl Channel {
             }
             if ssh.is_closed() {
                 if sent_eof && status == Some(0) {
-                    return Ok(reply);
+                    return Ok(());
                 }
                 return Err(FAILED);
             }
-            if request.is_none() && advertisement_done(&reply, &mut cursor)? {
+            if advertised {
                 if !ssh.is_session_active() || eof {
                     return Err(FAILED);
                 }
-                return Ok(reply);
+                return Ok(());
             }
         }
     }
@@ -250,25 +248,38 @@ fn advertisement_done(data: &[u8], cursor: &mut usize) -> Result<bool> {
 #[derive(Default)]
 pub struct Ssh(Option<Channel>);
 
-impl Transport for Ssh {
-    fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+impl Ssh {
+    pub(super) fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
         self.0 = None;
         let mut channel = Channel::open(url, service)?;
-        let result = channel.transfer(None, MAX_ADVERTISEMENT)?;
+        let mut result = Vec::new();
+        let mut cursor = 0;
+        channel.transfer(None, 45, |data| {
+            if data.len() > MAX_ADVERTISEMENT - result.len() {
+                return Err(Error::ResponseTooLarge(MAX_ADVERTISEMENT));
+            }
+            result.extend_from_slice(data);
+            advertisement_done(&result, &mut cursor)
+        })?;
         self.0 = Some(channel);
         Ok(result)
     }
-    fn exchange(
+
+    pub(super) fn exchange_stream(
         &mut self,
         url: &str,
         service: &str,
         request: &[u8],
-        limit: usize,
-    ) -> Result<Vec<u8>> {
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
         let mut channel = self.0.take().ok_or(FAILED)?;
         if channel.url != url || channel.service != service {
             return Err(FAILED);
         }
-        channel.transfer(Some(request), limit)
+        channel.transfer(Some(request), seconds, |data| {
+            write(data)?;
+            Ok(false)
+        })
     }
 }

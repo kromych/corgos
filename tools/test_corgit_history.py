@@ -100,7 +100,7 @@ def check_checkout(repo, expected_refs, commit, branch):
     if others:
         raise RuntimeError(f"{repo} contains untracked files {others[:300]!r}")
 
-    # Corgit leaves stat fields zero. Hash raw files and link targets instead
+    # Ignore cached stat fields. Hash raw files and link targets instead
     # of refreshing the index or asking Git to apply working-tree filters.
     entries = git(repo, "ls-files", "--stage", "-z").split(b"\0")[:-1]
     links = 0
@@ -134,14 +134,14 @@ def stop(child):
         child.wait(timeout=10)
 
 
-def pair(phase, work, commands, timeout):
+def pair(phase, work, commands, timeout, env=ENV):
     print(f"Starting {phase}", flush=True)
     started = time.monotonic()
     with ExitStack() as cleanup:
         jobs = {}
         for repo, command in commands:
             log = cleanup.enter_context(tempfile.TemporaryFile(dir=work))
-            child = subprocess.Popen(command, cwd=work, env=ENV, stdin=subprocess.DEVNULL,
+            child = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
             cleanup.callback(stop, child)
             jobs[repo.name] = (child, log)
@@ -188,8 +188,16 @@ def benchmark(args, work):
     print(f"{expected[0]:,} packed objects, {len(expected_refs.splitlines()):,} refs, "
           f"{branch.decode()} {head.decode()}, {tag} {detached.decode()}", flush=True)
     repos = (work / "a", work / "b")
-    pair("clone", work, [(p, [args.corgit, "clone", "--packed", source, p]) for p in repos],
-         args.timeout)
+    if args.https:
+        from corgit_pack_replay import serve
+        advertisement = git(source, "upload-pack", "--stateless-rpc", "--advertise-refs", ".")
+        env = dict(ENV, CURL_CA_BUNDLE=str(work / "ca.pem"))
+        with serve(work, expected[1], advertisement) as url:
+            pair("HTTPS clone", work, [(p, [args.corgit, "clone", url, p]) for p in repos],
+                 args.timeout, env)
+    else:
+        pair("clone", work, [(p, [args.corgit, "clone", "--packed", source, p]) for p in repos],
+             args.timeout)
     for repo in repos:
         check_checkout(repo, expected_refs, head, branch)
         check_objects(repo, expected)
@@ -206,6 +214,7 @@ def benchmark(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--https", action="store_true", help="replay one complete pack over loopback HTTPS")
     parser.add_argument("--tag", required=True, help="short name of a commit tag")
     parser.add_argument("--corgit", type=Path, default=TARGET / "release/corgit")
     parser.add_argument("--work-dir", type=Path, default=TARGET, help="temporary parent (default target/)")

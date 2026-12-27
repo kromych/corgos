@@ -3,11 +3,25 @@
 mod fetch;
 mod push;
 
-use crate::{advertise, join, require, Entry, Error, Fs, PushPolicy, Repository, Result};
+use crate::{
+    advertise, join, require, Entry, Error, Fs, PackWriter, PushPolicy, Repository, Result,
+};
 use alloc::{format, string::String, vec::Vec};
 
 const UPLOAD: &str = "git-upload-pack";
 const RECEIVE: &str = "git-receive-pack";
+
+/// The standard exchange deadline also bounds an idle host helper.
+pub const EXCHANGE_SECONDS: u64 = 300;
+
+/// Only a streamed fetch may take longer than the ordinary exchange.
+pub fn stream_seconds(service: &str) -> u64 {
+    if service == UPLOAD {
+        3600
+    } else {
+        EXCHANGE_SECONDS
+    }
+}
 
 /// HTTP uses a GET followed by a POST. SSH keeps a single channel alive.
 /// Transports must bound the advertisement and exchange before buffering.
@@ -20,6 +34,55 @@ pub trait Transport {
         request: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>>;
+
+    /// Deliver the raw reply, including negotiation, in order. Stop on a
+    /// writer error. Success requires the transport to finish successfully
+    /// even when the writer has already received a complete pack.
+    fn exchange_stream(
+        &mut self,
+        url: &str,
+        service: &str,
+        request: &[u8],
+        limit: usize,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        // Keep buffered implementations bounded to one small pack and
+        // the longest possible ACK. Both native clients override this.
+        let limit = limit.min(crate::pack::MAX_PACK_BYTES + 49);
+        let reply = self.exchange(url, service, request, limit)?;
+        bounded_response(limit, write)(&reply)
+    }
+}
+
+/// Apply the wire budget before delivering each buffer, independently
+/// of Content-Length, SSH packet size and transport fragmentation.
+pub fn bounded_response(
+    limit: usize,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> impl FnMut(&[u8]) -> Result<()> {
+    let mut remaining = limit;
+    move |data| {
+        remaining = remaining
+            .checked_sub(data.len())
+            .ok_or(Error::ResponseTooLarge(limit))?;
+        for chunk in data.chunks(64 * 1024) {
+            write(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+/// Buffer a small advertisement or receive-pack status reply.
+pub fn collect_response(
+    limit: usize,
+    receive: impl FnOnce(&mut PackWriter<'_>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut reply = Vec::new();
+    receive(&mut bounded_response(limit, |data| {
+        reply.extend_from_slice(data);
+        Ok(())
+    }))?;
+    Ok(reply)
 }
 
 pub struct SshTarget<'a> {
@@ -211,9 +274,9 @@ pub(crate) fn run_tracking(
                         output(format!("Cloned into {path}\n").as_bytes())
                     }
                     _ => {
-                        let repo = open()?;
+                        let mut repo = open()?;
                         let id = fetch::fetch(
-                            &repo,
+                            &mut repo,
                             args.get(2).copied().unwrap_or("HEAD"),
                             ad,
                             url,
@@ -236,6 +299,37 @@ pub(crate) fn run_tracking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_streaming_upload_pack_has_a_long_deadline() {
+        assert_eq!(EXCHANGE_SECONDS, 300);
+        assert_eq!(stream_seconds(UPLOAD), 3600);
+        assert_eq!(stream_seconds(RECEIVE), EXCHANGE_SECONDS);
+        assert_eq!(stream_seconds("unknown"), EXCHANGE_SECONDS);
+    }
+
+    #[test]
+    fn response_budget_covers_all_fragments_before_delivery() {
+        let mut sizes = Vec::new();
+        let limit = 64 * 1024 + 7;
+        {
+            let mut write = bounded_response(limit, |chunk| {
+                sizes.push(chunk.len());
+                Ok(())
+            });
+            write(b"").unwrap();
+            write(&alloc::vec![0; limit - 1]).unwrap();
+            assert_eq!(write(b"xx"), Err(Error::ResponseTooLarge(limit)));
+        }
+        assert_eq!(sizes, [64 * 1024, 6]);
+        assert_eq!(
+            collect_response(4, |write| {
+                write(b"abc")?;
+                write(b"de")
+            }),
+            Err(Error::ResponseTooLarge(4))
+        );
+    }
 
     #[test]
     fn validate_ssh_components_before_opening_a_channel() {

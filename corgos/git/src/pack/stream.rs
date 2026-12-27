@@ -1,0 +1,273 @@
+//! Index a received, non-thin pack using space proportional to the number
+//! of records, independent of the compressed or expanded file lengths.
+mod scan;
+mod table;
+
+use super::{
+    delta, Error, Fs, Kind, Object, Oid, Repository, Result, Vec, DELTA, MAX_DELTAS, PACK,
+};
+use crate::{Entry, PackReader};
+use alloc::{collections::BTreeMap, format};
+use scan::{Scan, Source};
+use table::Table;
+
+const MISSING: Error = Error::Invalid("incomplete remote object graph");
+const ROOT: u32 = 1 << 31;
+const NONE: u32 = 0;
+const MAX_ANCESTORS: usize = 128 << 20;
+
+// Indices in the sibling list are one-based. Plain records have no
+// siblings and use that word for the row containing the validated ID.
+struct Node {
+    offset: u64,
+    first: u32,
+    next: u32,
+}
+
+struct Forest {
+    nodes: Vec<Node>,
+    refs: Vec<(Oid, u32)>,
+}
+
+impl Forest {
+    fn scan(input: &mut Scan<'_>, table: &mut Table) -> Result<Self> {
+        let mut nodes: Vec<Node> = Vec::new();
+        nodes
+            .try_reserve_exact(input.count)
+            .map_err(|_| Error::Quota)?;
+        let mut refs = Vec::new();
+        let mut offset = 12;
+        for i in 0..input.count {
+            let record = input.record(offset)?;
+            let next = match record.source {
+                Source::Plain(kind) => {
+                    let obj = Object {
+                        kind,
+                        data: record.bytes,
+                    };
+                    let pos = table.define(&obj, offset, record.crc)?;
+                    input.recycle(obj.data);
+                    ROOT | pos
+                }
+                Source::Offset(base) => {
+                    input.recycle(record.bytes);
+                    let at = nodes
+                        .binary_search_by_key(&base, |n| n.offset)
+                        .map_err(|_| DELTA)?;
+                    core::mem::replace(&mut nodes[at].first, i as u32 + 1)
+                }
+                Source::Ref(id) => {
+                    input.recycle(record.bytes);
+                    refs.try_reserve(1).map_err(|_| Error::Quota)?;
+                    refs.push((id, i as u32));
+                    NONE
+                }
+            };
+            nodes.push(Node {
+                offset,
+                first: NONE,
+                next,
+            });
+            offset = record.end;
+        }
+        input.check(offset)?;
+        refs.sort_unstable();
+        Ok(Self { nodes, refs })
+    }
+
+    // Each ID is defined at most once. Join forward REF_DELTA children
+    // only when the base has been decoded, regardless of record order.
+    fn children(&mut self, pos: usize, id: Oid) -> u32 {
+        let mut head = self.nodes[pos].first;
+        if !self.refs.is_empty() {
+            let start = self.refs.partition_point(|(key, _)| *key < id);
+            for &(key, idx) in &self.refs[start..] {
+                if key != id {
+                    break;
+                }
+                self.nodes[idx as usize].next = head;
+                head = idx + 1;
+            }
+        }
+        head
+    }
+
+    fn resolve(mut self, input: &mut Scan<'_>, table: &mut Table) -> Result<()> {
+        let mut resolved = 0usize;
+        let mut stack = Vec::new();
+        for pos in 0..self.nodes.len() {
+            let n = self.nodes[pos].next;
+            if n & ROOT == 0 {
+                continue;
+            }
+            resolved += 1;
+            let first = self.children(pos, table.id(n & !ROOT));
+            if first == NONE {
+                continue;
+            }
+            let root = input.record(self.nodes[pos].offset)?;
+            let Source::Plain(kind) = root.source else {
+                return Err(DELTA);
+            };
+            let mut live = root.bytes.len();
+            stack.push((root.bytes, first, 0));
+            while let Some((base, child, depth)) = stack.pop() {
+                if depth == MAX_DELTAS {
+                    return Err(Error::TooLarge);
+                }
+                let at = (child - 1) as usize;
+                let node = &self.nodes[at];
+                let offset = node.offset;
+                let record = input.record(offset)?;
+                let data = delta(&base, &record.bytes)?;
+                input.charge(data.len())?;
+                input.recycle(record.bytes);
+                let obj = Object { kind, data };
+                let id = table.define(&obj, offset, record.crc)?;
+                resolved += 1;
+                if node.next != NONE {
+                    stack.push((base, node.next, depth));
+                } else {
+                    live -= base.len();
+                    input.recycle(base);
+                }
+                let children = self.children(at, table.id(id));
+                if children != NONE {
+                    live += obj.data.len();
+                    if live > MAX_ANCESTORS {
+                        return Err(Error::TooLarge);
+                    }
+                    stack.push((obj.data, children, depth + 1));
+                } else {
+                    input.recycle(obj.data);
+                }
+            }
+        }
+        if resolved != input.count {
+            return Err(DELTA);
+        }
+        Ok(())
+    }
+}
+
+fn index(
+    file: &mut dyn PackReader,
+    roots: &[(Oid, Option<Kind>)],
+    incremental: bool,
+    verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
+) -> Result<(Oid, Table)> {
+    let mut scan = Scan::new(file)?;
+    let mut table = Table::new(scan.count, incremental)?;
+    let forest = Forest::scan(&mut scan, &mut table)?;
+    forest.resolve(&mut scan, &mut table)?;
+    verify(table.finish(roots, scan.count)?)?;
+    Ok((scan.hash, table))
+}
+
+fn identical(fs: &impl Fs, left: &str, right: &str) -> Result<bool> {
+    let mut a = fs.open_pack(left)?;
+    let mut b = fs.open_pack(right)?;
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let mut x = alloc::vec![0;256*1024];
+    let mut y = alloc::vec![0;256*1024];
+    let mut at = 0;
+    while at < a.len() {
+        let n = (a.len() - at).min(x.len() as u64) as usize;
+        a.read_at(at, &mut x[..n])?;
+        b.read_at(at, &mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
+}
+
+// Keep the pack set reopenable even after a sequence of large fetches.
+// Ignore unrelated temporary files and count only committed index pairs.
+fn capacity(repo: &Repository<'_, impl Fs>, size: u64, count: usize) -> Result<()> {
+    let mut objects = count;
+    let mut bytes = size;
+    let dir = repo.path("objects/pack", false)?;
+    let mut pairs = 0;
+    for name in repo.fs.list(&dir)? {
+        let Some(stem) = name.strip_suffix(".idx") else {
+            continue;
+        };
+        let hash = stem.strip_prefix("pack-").ok_or(super::INDEX)?.parse()?;
+        pairs += 1;
+        let open = |ext: &str| {
+            let path = repo.path(&format!("objects/pack/{stem}.{ext}"), false)?;
+            crate::require(repo.fs, &path, Entry::File)?;
+            repo.fs.open_pack(&path)
+        };
+        let mut file = open("pack")?;
+        let mut idx = open("idx")?;
+        objects += super::check_pair(&mut *file, &mut *idx, hash)?;
+        bytes += file.len();
+        if pairs >= super::MAX_PACKS
+            || objects > super::MAX_DISK_OBJECTS
+            || bytes > super::MAX_DISK_BYTES
+        {
+            return Err(Error::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install(
+    repo: &Repository<'_, impl Fs>,
+    temp: &str,
+    roots: &[(Oid, Option<Kind>)],
+    incremental: bool,
+    verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
+) -> Result<()> {
+    let mut own_temp = true;
+    let result = (|| {
+        let mut file = repo.fs.open_pack(temp)?;
+        let (hash, table) = index(&mut *file, roots, incremental, verify)?;
+        let size = file.len();
+        drop(file);
+        let stem = format!("objects/pack/pack-{hash}");
+        let path = repo.path(&format!("{stem}.pack"), false)?;
+        let idx = repo.path(&format!("{stem}.idx"), false)?;
+        let lock = format!("{idx}.lock");
+        let count = table.len();
+        repo.fs
+            .create_pack(&lock, |write| table.write(hash, write))?;
+        let mut own_index = true;
+        let publish = (|| {
+            match (repo.fs.kind(&idx)?, repo.fs.kind(&path)?) {
+                (None, None) => (),
+                // A NAK or a second remote can send the same complete pack.
+                // Never trust a pair merely because its filenames match.
+                (Some(Entry::File), Some(Entry::File))
+                    if identical(repo.fs, &idx, &lock)? && identical(repo.fs, &path, temp)? =>
+                {
+                    return Ok(())
+                }
+                _ => return Err(Error::Exists),
+            }
+            capacity(repo, size, count)?;
+            repo.fs.rename(temp, &path)?;
+            // Another receiver may immediately acquire the old temp name.
+            own_temp = false;
+            if let Err(err) = repo.fs.rename(&lock, &idx) {
+                repo.fs.remove_file(&path)?;
+                return Err(err);
+            }
+            own_index = false;
+            Ok(())
+        })();
+        if own_index {
+            repo.fs.remove_file(&lock)?;
+        }
+        publish
+    })();
+    if own_temp {
+        repo.fs.remove_file(temp)?;
+    }
+    result
+}
