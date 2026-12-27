@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod host;
+mod host_transport;
 use host::{err, Host};
 use std::{
     io::{self, Write},
@@ -15,10 +16,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut stdout = io::stdout().lock();
-    match corgos_git::run(&Host, &args, &mut |data| {
-        stdout.write_all(data).map_err(err)
-    })
-    .and_then(|_| stdout.flush().map_err(err))
+    let (auth, argv) = match args.as_slice() {
+        ["--auth-file", path, rest @ ..] => (Some(*path), rest),
+        args => (None, args),
+    };
+    let mut peer = host_transport::Peer::new(auth);
+    let mut emit = |data: &[u8]| stdout.write_all(data).map_err(err);
+    match corgos_git::network::run(&Host, argv, &mut peer, &mut emit)
+        .unwrap_or_else(|| {
+            if auth.is_some() {
+                return Err(corgos_git::Error::Invalid(
+                    "--auth-file requires an HTTPS remote",
+                ));
+            }
+            corgos_git::run(&Host, argv, &mut emit)
+        })
+        .and_then(|_| stdout.flush().map_err(err))
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
