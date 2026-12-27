@@ -14,6 +14,40 @@ pub const POSIX_VFS_BADGE: u64 = 1;
 pub const CAMERA_DISPATCH_NS: u64 = 500_000_000;
 pub const CAMERA_MJPEG: u64 = 0;
 pub const CAMERA_YUY2: u64 = 1;
+/// Distinct from the one-shot selectors. Old services reject this request.
+pub const CAMERA_MJPEG_STREAM: u64 = 0x100;
+
+/// The driver enforces these limits independently of POSIX. A stalled peer
+/// cannot hold the camera forever, even if a cancellation message is lost.
+#[derive(Clone, Copy)]
+pub struct CameraLease {
+    expires: u64,
+    deadline: u64,
+}
+
+impl CameraLease {
+    pub const IDLE_NS: u64 = 1_500_000_000;
+    pub const MAX_NS: u64 = 65_000_000_000;
+
+    pub fn new(now: u64) -> Self {
+        Self {
+            expires: now.saturating_add(Self::MAX_NS),
+            deadline: now.saturating_add(Self::IDLE_NS),
+        }
+    }
+
+    pub fn deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    pub fn renew(&mut self, now: u64) -> Result<u64, i32> {
+        if now >= self.deadline {
+            return Err(-ETIMEDOUT);
+        }
+        self.deadline = self.expires.min(now.saturating_add(Self::IDLE_NS));
+        Ok(self.deadline)
+    }
+}
 
 /// The primary endpoint uses 256 KiB DMA buffers for both AHCI and VirtIO.
 pub const PRIMARY_BLK_MAX_SECTORS: usize = 512;
@@ -492,12 +526,15 @@ pub enum PosixOp {
     AcquireDisplay = 73,
     /// Ask for read-only display information without granting screen access.
     DisplayStatus = 74,
-    /// Capture one frame. words[0..2] are a USB bus and slot (0,0 selects
-    /// the sole camera). Client words[2] is 0 to start or 1 to poll. Only
+    /// Capture a still or fetch the newest stream frame. words[0..2] are a USB bus and slot (0,0 selects
+    /// the sole camera). Client words[2] is 0 to start, 1 to poll a still,
+    /// or the stream session returned on -EAGAIN in reply.words[3]. Only
     /// posixd keeps the driver's token, supplied instead of the poll flag
     /// on the driver path, where words[3] requests cancellation. words[4]
     /// is the absolute monotonic deadline in ns, shortened at each relay.
-    /// words[5] selects CAMERA_MJPEG or CAMERA_YUY2 for the entire job.
+    /// words[5] selects CAMERA_MJPEG, CAMERA_YUY2 or CAMERA_MJPEG_STREAM
+    /// for the entire job. Only a stream client can poll again on success
+    /// and cancel with words[2..4] = [session,1].
     /// caps[0] is BLK_PROC_MAX_BYTES. Reply with length, width and height,
     /// or negative errno. Only driver replies include a token on -EAGAIN.
     CameraCapture = 75,
@@ -552,7 +589,7 @@ pub fn camera_selector(msg: &crate::ipc::IpcMsg) -> Result<[u64; 3], i32> {
     let [bus, slot, _, _, _, format] = msg.words;
     if msg.tag != PosixOp::CameraCapture as u64 || msg.cap_count != 1 || msg.caps[0] == 0
         || bus > 255 || slot > 255 || (bus == 0) != (slot == 0)
-        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2 | CAMERA_MJPEG_STREAM)
     {
         return Err(-EINVAL);
     }
@@ -597,7 +634,7 @@ pub fn camera_result(msg: &crate::ipc::IpcMsg, format: u64) -> Result<(usize, u3
     }
     if !(4..=BLK_PROC_MAX_BYTES as u64).contains(&n)
         || !(1..=65535).contains(&w) || !(1..=65535).contains(&h)
-        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2 | CAMERA_MJPEG_STREAM)
         || (format == CAMERA_YUY2 && camera_yuy2_len(w as u32, h as u32) != Some(n as usize))
     {
         return Err(-EIO);

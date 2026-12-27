@@ -66,7 +66,7 @@ fn input(ms: i32) -> Result<Option<Exit>, &'static str> {
 
 // Most consoles use 1:2 cells, but e.g. QHD defaults to 2:3. An explicit
 // scale overrides the default and always restores the 1:2 ratio.
-fn fit(pic: &Picture, cols: usize, rows: usize) -> (usize, usize) {
+fn fit(pic: &Picture, cols: usize, rows: usize, duplex: bool) -> (usize, usize) {
     let info = sys::sysinfo().unwrap_or_default();
     let (mut width, mut height) = (info.fb_width, info.fb_height);
     if resolve_fb_rotation(info.fb_rotation, width, height) == FB_ROTATE_CW90 {
@@ -74,8 +74,10 @@ fn fit(pic: &Picture, cols: usize, rows: usize) -> (usize, usize) {
     }
     let (sx, sy) = fb_scale_for_resolution(width, height);
     let (cw, ch) = fb_cell_size(sx, sy);
-    let w = (cols - 1).min(160);
-    let h = ((rows - 2) * 2).min(120);
+    // Bound the ANSI traffic for moving video without changing the native
+    // console's pixel aspect ratio or the larger still-image preview.
+    let w = (cols - 1).min(if duplex { 96 } else { 160 });
+    let h = ((rows - 2) * 2).min(if duplex { 72 } else { 120 });
     if width as usize / cw == cols && height as usize / ch == rows && sy != 2 * sx {
         let (w, h) = pic.fit(w, h * sy / (2 * sx));
         (w, (h * 2 * sx).div_ceil(sy))
@@ -105,8 +107,16 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
     rgb_to_xterm256(r, g, b)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    Preview,
+    Receive,
+    Duplex(u32),
+}
+
 #[derive(Default)]
 pub(super) struct Screen {
+    rate: Option<u32>,
     size: (usize, usize, usize, usize),
     raster: (usize, usize),
     cells: Vec<[u8; 2]>,
@@ -137,7 +147,7 @@ impl Screen {
         ok.then_some(()).ok_or(DISPLAY_ERROR)
     }
 
-    pub(super) fn draw(&mut self, photo: &Photo, receiving: bool) -> Result<(), &'static str> {
+    pub(super) fn draw(&mut self, photo: &Photo, view: View) -> Result<(), &'static str> {
         let pic = &photo.picture;
         let (cols, rows) = posix::tty_size(1).ok_or("cannot read console size")?;
         if cols <= CONTROLS.len() || rows < 6 {
@@ -146,7 +156,8 @@ impl Screen {
         let size = (cols, rows, pic.width, pic.height);
         if size != self.size {
             self.size = size;
-            self.raster = fit(pic, cols, rows);
+            self.raster = fit(pic, cols, rows, matches!(view, View::Duplex(_)));
+            self.rate = None;
             let (w, h) = self.raster;
             self.cells.fill([0; 2]);
             self.cells.resize(w * h.div_ceil(2), [0; 2]);
@@ -159,16 +170,28 @@ impl Screen {
                 "\x1b[?25l\x1b[0m\x1b[H\x1b[2J\x1b[1;36m{title}   {}x{}\x1b[0m",
                 pic.width, pic.height
             );
-            if cols >= 48 && !receiving {
+            if cols >= 48 && matches!(view, View::Preview) {
                 let _ = write!(self, "   60 s preview");
             }
-            let controls = if receiving {
-                "Receiving    [Q] Hang up"
-            } else {
-                CONTROLS
-            };
-            let x = (cols - controls.len()) / 2 + 1;
-            let _ = write!(self, "\x1b[{rows};{x}H{controls}");
+            if !matches!(view, View::Duplex(_)) {
+                let controls = if matches!(view, View::Receive) {
+                    "Receiving    [Q] Hang up"
+                } else {
+                    CONTROLS
+                };
+                let x = (cols - controls.len()) / 2 + 1;
+                let _ = write!(self, "\x1b[{rows};{x}H{controls}");
+            }
+        }
+        if let View::Duplex(fps) = view {
+            if self.rate != Some(fps) {
+                self.rate = Some(fps);
+                let x = (cols - 29) / 2 + 1;
+                let _ = write!(
+                    self,
+                    "\x1b[{rows};{x}H\x1b[0;1;31mCAM ON\x1b[0m   {fps:2} fps   [Q] Hang up"
+                );
+            }
         }
         let (w, h) = self.raster;
         let left = (cols - w) / 2 + 1;
@@ -209,7 +232,7 @@ fn show(camera: (u8, u8), photo: &mut Photo) -> Result<Exit, &'static str> {
     let deadline = sys::clock_ns().saturating_add(LIMIT_NS);
     let mut screen = Screen::default();
     loop {
-        screen.draw(photo, false)?;
+        screen.draw(photo, View::Preview)?;
         // Wait *after* each completed capture. Slow hardware or rendering
         // must never cause a burst of catch-up requests.
         let next = sys::clock_ns().saturating_add(PAUSE_NS).min(deadline);

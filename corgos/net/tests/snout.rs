@@ -113,3 +113,58 @@ fn rejects_inconsistent_headers_and_truncated_transfers() {
     assert!(c.receive(&mut [0; 4]).is_err());
     sender.join().unwrap();
 }
+
+#[test]
+fn duplex_peers_exchange_independent_frames_across_record_boundaries() {
+    let (tx, rx) = pair();
+    let sizes = [4, 16_367, 16_368, 16_369, MAX_JPEG, 4096];
+    let sender = thread::spawn(move || {
+        let mut c = Call::open_duplex(tx, false, id(1), id(2).fingerprint()).unwrap();
+        let mut buf = vec![0; MAX_JPEG];
+        assert!(c.await_request().is_err());
+        assert!(c.send(frame(4), &[1; 4]).is_err());
+        for (i, len) in sizes.into_iter().enumerate() {
+            let f = Frame {
+                elapsed_ms: i as u32 * 34,
+                ..frame(len)
+            };
+            let remote = c.exchange(f, &vec![i as u8; len], &mut buf).unwrap();
+            assert_eq!(remote, frame(MAX_JPEG));
+            assert!(buf.iter().all(|&x| x == 99));
+        }
+    });
+    let mut c = Call::open_duplex(rx, true, id(2), id(1).fingerprint()).unwrap();
+    let mut buf = vec![0; MAX_JPEG];
+    assert!(c.receive(&mut buf).is_err());
+    for (i, len) in sizes.into_iter().enumerate() {
+        let remote = c
+            .exchange(frame(MAX_JPEG), &vec![99; MAX_JPEG], &mut buf)
+            .unwrap();
+        assert_eq!(
+            remote,
+            Frame {
+                elapsed_ms: i as u32 * 34,
+                ..frame(len)
+            }
+        );
+        assert!(buf[..len].iter().all(|&x| x == i as u8));
+    }
+    sender.join().unwrap();
+}
+
+#[test]
+fn duplex_requires_matching_roles_and_both_fingerprints() {
+    for (legacy, viewer_pin, sender_pin) in [(true, 2, 1), (false, 3, 1), (false, 2, 3)] {
+        let (tx, rx) = pair();
+        let sender = thread::spawn(move || {
+            Call::open_duplex(tx, false, id(1), id(viewer_pin).fingerprint()).is_err()
+        });
+        let accept = if legacy {
+            Call::open
+        } else {
+            Call::open_duplex
+        };
+        assert!(accept(rx, true, id(2), id(sender_pin).fingerprint()).is_err());
+        assert!(sender.join().unwrap());
+    }
+}

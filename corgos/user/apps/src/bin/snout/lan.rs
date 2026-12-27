@@ -1,4 +1,6 @@
 //! A single, explicitly authorized point-to-point video call.
+mod video;
+
 use super::{
     check_destination, photo::PrivateBytes, posix, preview, save, sys, write_frame, Format, Photo,
 };
@@ -222,7 +224,7 @@ fn stream(mut call: Call<Socket>, camera: (u8, u8), viewer: bool) -> Result<()> 
             let f = call.receive(&mut data.0)?;
             let photo = Photo::from_jpeg(data, f.len, f.width.into(), f.height.into())?;
             check()?;
-            screen.draw(&photo, true)?;
+            screen.draw(&photo, preview::View::Receive)?;
         } else {
             call.await_request()?;
             check()?;
@@ -266,14 +268,24 @@ fn stream(mut call: Call<Socket>, camera: (u8, u8), viewer: bool) -> Result<()> 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Send,
+    Receive,
+    Call,
+    Answer,
+}
+
 pub(super) fn run(
     camera: (u8, u8),
-    viewer: bool,
+    mode: Mode,
     address: &str,
     path: &str,
     pin: &str,
 ) -> Result<()> {
     console()?;
+    let viewer = matches!(mode, Mode::Receive | Mode::Answer);
+    let duplex = matches!(mode, Mode::Call | Mode::Answer);
     let (ip, port) = if viewer {
         (None, address)
     } else {
@@ -307,9 +319,13 @@ pub(super) fn run(
         if preview::key(0)?.is_some() {
             return Err("pending console input, start the call again");
         }
-        let action = match ip {
-            Some(ip) => format!("Share your camera with {ip}:{port}"),
-            None => format!("Receive one video call on port {port} (all interfaces)"),
+        let action = match (ip, duplex) {
+            (Some(ip), true) => format!("Share your camera and receive video from {ip}:{port}"),
+            (None, true) => {
+                format!("Share your camera and receive video on port {port} (all interfaces)")
+            }
+            (Some(ip), false) => format!("Share your camera with {ip}:{port}"),
+            (None, false) => format!("Receive video only on port {port} (all interfaces)"),
         };
         display(&format!(
             "{action} for up to 60 seconds?\nPeer SHA-256\n{pin}\n[Y] Confirm   [Q] Cancel\n"
@@ -331,8 +347,11 @@ pub(super) fn run(
         check()?;
         display("Verifying peer...   [Q] Cancel\n")?;
         socket.deadline = sys::clock_ns() + 10_000 * MS;
-        let call = Call::open(socket, viewer, id, peer)?;
-        stream(call, camera, viewer)
+        if duplex {
+            video::run(Call::open_duplex(socket, viewer, id, peer)?, camera)
+        } else {
+            stream(Call::open(socket, viewer, id, peer)?, camera, viewer)
+        }
     });
     if matches!(result, Ok(()) | Err(END)) {
         display("snout: call ended\n")

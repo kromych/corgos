@@ -1,7 +1,10 @@
 //! Exercise both CLI call paths, the actual TLS provider and JPEG handling.
 //! Replace only the OS boundary. Even a failed test never opens a TCP socket.
+#[path = "video.rs"]
+mod video;
 use super::{lan, Console, PollFd, RefCell, CAMERA, MOCK};
 use corgos_abi::posix::ENOENT;
+use lan::Mode;
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -18,6 +21,7 @@ struct Device {
     revoke_on_capture: bool,
     opened: usize,
     closed: Vec<i32>,
+    video: Option<video::Camera>,
 }
 
 thread_local! {
@@ -26,6 +30,14 @@ thread_local! {
 
 pub fn active() -> bool {
     LOCAL.with_borrow(|d| d.stream.is_some())
+}
+
+pub(super) fn one_way() -> bool {
+    LOCAL.with_borrow(|d| d.stream.is_some() && d.video.is_none())
+}
+
+pub(super) fn clock() -> Option<u64> {
+    LOCAL.with_borrow(|d| d.video.as_ref()?.clock())
 }
 
 pub fn random_bytes(out: &mut [u8]) {
@@ -80,6 +92,7 @@ pub(super) fn read(buf: &mut [u8]) -> isize {
 
 pub mod posix {
     use super::*;
+    pub use video::MjpegStream;
 
     pub fn console_idle_timeout() -> Option<u32> {
         LOCAL.with_borrow(|d| (!d.revoked).then_some(0))
@@ -127,7 +140,11 @@ pub mod posix {
     }
 
     pub fn sendto(_: i32, buf: &[u8], _: u32, _: u16) -> isize {
-        let n = buf.len().min(97);
+        let n = if one_way() {
+            buf.len().min(97)
+        } else {
+            buf.len()
+        };
         LOCAL.with_borrow_mut(|d| d.stream.as_mut().unwrap().write(&buf[..n]).unwrap() as isize)
     }
 }
@@ -149,7 +166,13 @@ fn endpoint(stream: UnixStream, viewer: bool, peer: String, revoke: bool) {
     });
     MOCK.with_borrow_mut(|c| c.key = Some((10, b'y')));
     let address = if viewer { "4433" } else { "192.168.1.2:4433" };
-    let result = lan::run(CAMERA, viewer, address, "snout.key", &peer);
+    let result = lan::run(
+        CAMERA,
+        if viewer { Mode::Receive } else { Mode::Send },
+        address,
+        "snout.key",
+        &peer,
+    );
     assert_eq!(result.is_err(), revoke, "{result:?}");
     MOCK.with_borrow(|c| {
         assert_eq!(c.modes, [(false, false), (true, true)]);
@@ -185,7 +208,7 @@ fn loss_of_foreground_during_capture_discards_frame() {
 fn decline_or_bad_parameters_leave_camera_and_network_closed() {
     let own = identity(true);
     assert_eq!(identity(true), own);
-    let run = |addr, pin| lan::run(CAMERA, false, addr, "snout.key", pin);
+    let run = |addr, pin| lan::run(CAMERA, Mode::Send, addr, "snout.key", pin);
     let peer = "ab".repeat(32);
     for address in ["192.168.1.2:22", "example.net:4433", "203.0.113.3:4433"] {
         assert!(run(address, &peer).is_err());
@@ -213,7 +236,7 @@ fn unattended_listener_closes_on_deadline() {
     identity(true);
     MOCK.with_borrow_mut(|c| c.key = Some((1, b'y')));
     assert_eq!(
-        lan::run(CAMERA, true, "4433", "snout.key", &"ab".repeat(32)),
+        lan::run(CAMERA, Mode::Receive, "4433", "snout.key", &"ab".repeat(32)),
         Err("call timed out")
     );
     MOCK.with_borrow(|c| assert_eq!(c.ms, 30_001));

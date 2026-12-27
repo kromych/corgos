@@ -1,5 +1,5 @@
-//! One-way, pull-paced MJPEG calls. A viewer requests a single numbered
-//! snapshot over mutually authenticated TLS. No background reader or queue.
+//! Mutually authenticated MJPEG calls. The original snapshot protocol
+//! remains independent of two-way video. Never negotiate a fallback.
 mod auth;
 use alloc::{vec, vec::Vec};
 pub use auth::Identity;
@@ -8,6 +8,8 @@ use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
 
 pub const MAX_JPEG: usize = corgos_abi::posix::BLK_PROC_MAX_BYTES;
 pub const MAX_FRAMES: u32 = 120;
+pub const VIDEO_FPS: u32 = 30;
+pub const VIDEO_FRAMES: u32 = VIDEO_FPS * LIMIT_MS / 1000;
 pub const LIMIT_MS: u32 = 60_000;
 const TLS_ERROR: &str = "TLS failed, check both peer fingerprints";
 const INVALID: &str = "invalid Snout frame or sequence";
@@ -54,6 +56,8 @@ pub struct Call<W> {
     seq: u32,
     last: u32,
     requested: bool,
+    duplex: bool,
+    received_ms: u32,
 }
 
 impl<W> Drop for Call<W> {
@@ -127,12 +131,38 @@ impl<W: Wire> Call<W> {
     /// Seed the provider with fresh system entropy before calling. Any error
     /// terminates the call. Drop the connection instead of retrying a record.
     pub fn open(wire: W, viewer: bool, id: Identity, peer: [u8; 32]) -> Result<Self> {
+        Self::connect(wire, viewer, id, peer, false)
+    }
+
+    /// The answerer is the TLS server. Both users must have explicitly
+    /// consented to sending as well as receiving before this handshake.
+    pub fn open_duplex(wire: W, answering: bool, id: Identity, peer: [u8; 32]) -> Result<Self> {
+        let mut call = Self::connect(wire, answering, id, peer, true)?;
+        // A TLS client can write before the server verifies the client's
+        // signature. Wait for the authenticated peer in both directions
+        // before the caller can arm a camera.
+        if answering {
+            call.drive(Some(b"ANSWER"))?;
+        }
+        let mut ready = [0; 6];
+        call.read_exact(&mut ready)?;
+        if &ready != if answering { b"CALLER" } else { b"ANSWER" } || call.pos != call.plain.len() {
+            return Err(INVALID);
+        }
+        if !answering {
+            call.drive(Some(b"CALLER"))?;
+        }
+        Ok(call)
+    }
+
+    fn connect(wire: W, viewer: bool, id: Identity, peer: [u8; 32], duplex: bool) -> Result<Self> {
+        let protocol = if duplex { auth::DUPLEX } else { auth::PROTOCOL };
         if id.fingerprint() == peer {
             return Err("supply the other device's fingerprint");
         }
         let mut call = Self {
             wire,
-            tls: Tls::new(viewer, id, peer).map_err(|_| TLS_ERROR)?,
+            tls: Tls::new(viewer, id, peer, protocol).map_err(|_| TLS_ERROR)?,
             input: vec![0; RECORD * 2],
             used: 0,
             output: vec![0; RECORD * 2],
@@ -141,13 +171,15 @@ impl<W: Wire> Call<W> {
             seq: 0,
             last: 0,
             requested: false,
+            duplex,
+            received_ms: 0,
         };
         call.drive(Some(&[]))?;
         let alpn = match &call.tls {
             Tls::Sender(t) => t.alpn_protocol(),
             Tls::Viewer(t) => t.alpn_protocol(),
         };
-        if alpn != Some(auth::PROTOCOL) {
+        if alpn != Some(protocol) {
             return Err("peer does not support Snout calls");
         }
         Ok(call)
@@ -219,7 +251,7 @@ impl<W: Wire> Call<W> {
     }
 
     fn request(&self) -> Result<[u8; 8]> {
-        if self.seq >= MAX_FRAMES || self.requested {
+        if self.duplex || self.seq >= MAX_FRAMES || self.requested {
             return Err(INVALID);
         }
         let mut req = *b"NEXT\0\0\0\0";
@@ -244,7 +276,17 @@ impl<W: Wire> Call<W> {
     }
 
     pub fn send(&mut self, frame: Frame, jpeg: &[u8]) -> Result<()> {
-        if !self.requested || frame.len != jpeg.len() {
+        if self.duplex || !self.requested {
+            return Err(INVALID);
+        }
+        self.write_frame(frame, jpeg)?;
+        self.seq += 1;
+        self.requested = false;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, frame: Frame, jpeg: &[u8]) -> Result<()> {
+        if frame.len != jpeg.len() {
             return Err(INVALID);
         }
         frame.validate(self.last)?;
@@ -254,13 +296,20 @@ impl<W: Wire> Call<W> {
         h[8..10].copy_from_slice(&frame.width.to_be_bytes());
         h[10..12].copy_from_slice(&frame.height.to_be_bytes());
         h[12..].copy_from_slice(&(frame.len as u32).to_be_bytes());
-        self.drive(Some(&h))?;
-        for chunk in jpeg.chunks(RECORD) {
+        // Put the header in the first image record too. A separate tiny
+        // TCP segment can otherwise wait for a delayed ACK on every turn.
+        let (head, rest) = jpeg.split_at(jpeg.len().min(RECORD - h.len()));
+        let mut first = Vec::with_capacity(h.len() + head.len());
+        first.extend_from_slice(&h);
+        first.extend_from_slice(head);
+        let result = self.drive(Some(&first));
+        first.fill(0);
+        core::hint::black_box(&first);
+        result?;
+        for chunk in rest.chunks(RECORD) {
             self.drive(Some(chunk))?;
         }
         self.last = frame.elapsed_ms;
-        self.seq += 1;
-        self.requested = false;
         Ok(())
     }
 
@@ -271,6 +320,34 @@ impl<W: Wire> Call<W> {
             return Err(INVALID);
         }
         self.drive(Some(&self.request()?))?;
+        let frame = self.read_frame(buf)?;
+        self.seq += 1;
+        Ok(frame)
+    }
+
+    /// One pair of images per turn, with independent monotonic timestamps.
+    /// Both cameras stay active. Write the caller's image first, so even
+    /// two maximum-sized JPEGs over small TCP windows cannot deadlock.
+    pub fn exchange(&mut self, frame: Frame, jpeg: &[u8], buf: &mut [u8]) -> Result<Frame> {
+        if !self.duplex || self.seq >= VIDEO_FRAMES {
+            return Err(INVALID);
+        }
+        let remote = match self.tls {
+            Tls::Sender(_) => {
+                self.write_frame(frame, jpeg)?;
+                self.read_frame(buf)?
+            }
+            Tls::Viewer(_) => {
+                let image = self.read_frame(buf)?;
+                self.write_frame(frame, jpeg)?;
+                image
+            }
+        };
+        self.seq += 1;
+        Ok(remote)
+    }
+
+    fn read_frame(&mut self, buf: &mut [u8]) -> Result<Frame> {
         let mut h = [0; 16];
         self.read_exact(&mut h)?;
         if h[..4] != self.seq.to_be_bytes() {
@@ -282,13 +359,12 @@ impl<W: Wire> Call<W> {
             height: u16::from_be_bytes(h[10..12].try_into().unwrap()),
             len: u32::from_be_bytes(h[12..].try_into().unwrap()) as usize,
         };
-        frame.validate(self.last)?;
+        frame.validate(self.received_ms)?;
         self.read_exact(buf.get_mut(..frame.len).ok_or(INVALID)?)?;
         if self.pos != self.plain.len() {
             return Err(INVALID);
         }
-        self.seq += 1;
-        self.last = frame.elapsed_ms;
+        self.received_ms = frame.elapsed_ms;
         Ok(frame)
     }
 }

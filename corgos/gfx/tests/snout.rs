@@ -55,6 +55,10 @@ mod sys {
     }
 
     pub fn clock_ns() -> u64 {
+        #[cfg(unix)]
+        if let Some(now) = super::lan_test::clock() {
+            return now;
+        }
         super::MOCK.with_borrow(|c| c.ms * 1_000_000)
     }
 }
@@ -116,6 +120,10 @@ mod posix {
         }
         assert_eq!(fds[0].fd, 0);
         assert!((0..=500).contains(&delay));
+        #[cfg(unix)]
+        if delay > 0 && lan_test::clock().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(delay as u64));
+        }
         MOCK.with_borrow_mut(|c| {
             if c.hangup {
                 fds[0].revents = POLLHUP;
@@ -141,7 +149,7 @@ mod posix {
         keys[0] = MOCK.with_borrow_mut(|c| {
             let key = c.key.take().unwrap().1;
             #[cfg(unix)]
-            if key == b'y' && lan_test::active() {
+            if key == b'y' && lan_test::one_way() {
                 c.key = Some((c.ms + 1, b'q'));
             }
             key

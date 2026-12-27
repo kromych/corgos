@@ -1,4 +1,4 @@
-//! One foreground, authenticated terminal job can request one camera frame.
+//! One authenticated foreground terminal job may take a still or hold a short stream lease.
 //! Only posixd receives the driver's token or its writable frame. A caller's
 //! buffer is never passed to a device, including on a timed-out IPC.
 
@@ -9,7 +9,7 @@ use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{IpcMsg, IPC_MAX_WORDS};
 use corgos_abi::posix::{
     camera_relay_timeout, camera_result, camera_selector, PosixOp, BLK_PROC_MAX_BYTES, CAMERA_DISPATCH_NS,
-    CAMERA_MJPEG, EAGAIN, EBUSY, EFAULT, EINVAL, EIO, ENOMEM, EPERM, ETIMEDOUT,
+    CameraLease, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, EAGAIN, EBUSY, EFAULT, EINVAL, EIO, ENOMEM, EPERM, ETIMEDOUT,
 };
 use corgos_abi::syscall::SysError;
 use corgos_abi::vm::VmPerms;
@@ -73,11 +73,16 @@ pub(super) struct Capture {
     selector: [u64; 3],
     frame: CapId,
     token: u64,
+    lease: Option<CameraLease>,
+    session: u64,
     pub(super) deadline: u64,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        if self.lease.is_some() {
+            self.stop();
+        }
         let _ = sys::cap_delete(self.frame);
     }
 }
@@ -111,11 +116,16 @@ impl Capture {
         call(SLOT_VFS_EP, &req, timeout)
     }
 
-    fn cancel(self) {
+    fn cancel(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
         if self.token != 0 {
             // A dead server must not hold up logout or signal handling. xhcid
             // also stops abandoned streams on its own deadline.
             let _ = self.request(true);
+            self.token = 0;
         }
     }
 }
@@ -183,7 +193,10 @@ impl PosixState {
                 words: [e as u64, 0, 0, 0, 0, 0],
                 ..IpcMsg::default()
             });
-            if sys::ipc_reply(reply_cap, &reply).is_err() && reply.words[0] == (-EAGAIN) as u64 {
+            if sys::ipc_reply(reply_cap, &reply).is_err()
+                && (reply.words[0] == (-EAGAIN) as u64 || (reply.words[0] as i64) > 0)
+                && self.camera.as_ref().is_some_and(|c| c.owner.pid == pid)
+            {
                 self.cancel_camera();
             }
         }
@@ -196,16 +209,21 @@ impl PosixState {
         let caller = self.camera_owner(pid)?;
         let selector = camera_selector(msg)?;
         let [_, _, poll, abort, deadline, format] = msg.words;
-        if poll > 1 || abort != 0 {
+        let streaming = format == CAMERA_MJPEG_STREAM;
+        if (!streaming && (poll > 1 || abort != 0)) || abort > 1 || (abort != 0 && poll == 0) {
             return Err(-EINVAL);
         }
         if deadline <= sys::clock_ns() {
             return Err(-ETIMEDOUT);
         }
-        let mut capture = if poll == 1 {
+        let mut capture = if poll != 0 {
             let active = self.camera.as_ref().ok_or(-ETIMEDOUT)?;
-            if active.owner != caller || active.selector != selector {
+            if active.owner != caller || active.selector != selector || active.session != poll {
                 return Err(-EPERM);
+            }
+            if abort != 0 {
+                self.cancel_camera();
+                return Ok(IpcMsg::default());
             }
             self.camera.take().ok_or(-ETIMEDOUT)?
         } else {
@@ -229,13 +247,23 @@ impl PosixState {
                 owner: caller,
                 selector,
                 token: 0,
+                session: if streaming { sys::random_word().max(1) } else { 1 },
+                lease: streaming.then(|| CameraLease::new(sys::clock_ns())),
                 frame,
                 deadline: deadline.min(sys::clock_ns().saturating_add(SESSION_NS)),
             }
         };
+        if let Some(lease) = capture.lease.as_mut() {
+            capture.deadline = lease.renew(sys::clock_ns())?.min(deadline);
+        }
         // Never retry a failed start. A late reply can only affect the private
         // frame, which is discarded on any transport failure.
         let reply = capture.request(false)?;
+        if let Some(lease) = capture.lease {
+            // A single IPC deadline must not shorten the authorized idle
+            // period between successful fetches.
+            capture.deadline = lease.deadline();
+        }
         let [n, w, h, ..] = reply.words;
         if n == (-EAGAIN) as u64 {
             if w == 0 || (capture.token != 0 && capture.token != w) {
@@ -246,8 +274,12 @@ impl PosixState {
                 capture.cancel();
                 return Err(-EPERM);
             }
+            let session = if streaming { capture.session } else { 0 };
             self.camera = Some(capture);
-            return Err(-EAGAIN);
+            return Ok(IpcMsg {
+                words: [(-EAGAIN) as u64, 0, 0, session, 0, 0],
+                ..IpcMsg::default()
+            });
         }
         let (length, _, _) = camera_result(&reply, format)?;
         // read_client_bytes returns zeros on a failed map, indistinguishable
@@ -263,7 +295,7 @@ impl PosixState {
         // SAFETY: xhcid has finished writing, and camera_result bounded length
         // to the private frame mapped above. Only posixd holds its capability.
         let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, length) };
-        let result = if format == CAMERA_MJPEG
+        let result = if matches!(format, CAMERA_MJPEG | CAMERA_MJPEG_STREAM)
             && (!bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]))
         {
             Err(-EIO)
@@ -279,6 +311,9 @@ impl PosixState {
         };
         sys::vm_unmap(CAP_SELF_ASPACE, va, pages).map_err(|_| -EIO)?;
         heap::release_va_range(va, size);
+        if streaming && result.is_ok() && capture.token != 0 {
+            self.camera = Some(capture);
+        }
         result
     }
 }

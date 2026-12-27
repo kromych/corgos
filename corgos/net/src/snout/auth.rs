@@ -20,6 +20,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 
 pub(super) const PROTOCOL: &[u8] = b"snout/1";
+pub(super) const DUPLEX: &[u8] = b"snout/2";
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 
 pub struct Identity(Arc<CertifiedKey>);
@@ -129,13 +130,18 @@ pub(super) enum Tls {
 }
 
 impl Tls {
-    pub(super) fn new(viewer: bool, id: Identity, pin: [u8; 32]) -> Result<Self, Error> {
+    pub(super) fn new(
+        viewer: bool,
+        id: Identity,
+        pin: [u8; 32],
+        protocol: &[u8],
+    ) -> Result<Self, Error> {
         let provider = Arc::new(crypto_provider());
         // Raw public keys have no wall-clock validity interval.
         let clock = Arc::new(CorgosTimeProvider(0));
         let versions = &[&rustls::version::TLS13];
         let verifier = Arc::new(Pin(pin));
-        let protocols = vec![PROTOCOL.to_vec()];
+        let protocols = vec![protocol.to_vec()];
         if viewer {
             let mut config = ServerConfig::builder_with_details(provider, clock)
                 .with_protocol_versions(versions)?

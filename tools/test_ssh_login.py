@@ -376,7 +376,9 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"\npreview-refused", timeout=5)
                     expect(b"corgos:/root# ", timeout=5)
                     for command in (b"--identity remote.key", b"--receive 4433 remote.key unused",
-                                    b"--send 192.168.1.2:4433 remote.key unused"):
+                                    b"--send 192.168.1.2:4433 remote.key unused",
+                                    b"--answer 4433 remote.key unused",
+                                    b"--call 192.168.1.2:4433 remote.key unused"):
                         send(b"snout " + command + b" || echo call-refused\n")
                         expect(b"calling requires the active local console", timeout=5)
                         expect(b"\ncall-refused", timeout=5)
