@@ -857,12 +857,25 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(())
     }
 
-    pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, String)>, i32> {
-        let mut out = Vec::new();
+    /// Borrow names in listing order without allocating a directory-sized
+    /// vector. Only publish the result after the entire scan succeeds. A
+    /// failure in a later block still invalidates an earlier page.
+    pub fn visit_dir_entries(
+        &self,
+        dir_ino: u32,
+        mut visit: impl FnMut(u32, u8, &str),
+    ) -> Result<(), i32> {
         self.visit_dir(&self.read_inode(dir_ino)?, |ino, file_type, bytes| {
             if let Ok(name) = core::str::from_utf8(bytes) {
-                out.push((ino, file_type, String::from(name)));
+                visit(ino, file_type, name);
             }
+        })
+    }
+
+    pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, String)>, i32> {
+        let mut out = Vec::new();
+        self.visit_dir_entries(dir_ino, |ino, file_type, name| {
+            out.push((ino, file_type, String::from(name)));
         })?;
         Ok(out)
     }

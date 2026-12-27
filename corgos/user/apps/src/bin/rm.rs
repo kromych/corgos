@@ -9,14 +9,17 @@
 extern crate alloc;
 
 use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{ENOENT, S_IFDIR, S_IFMT};
+use corgos_abi::posix::{DIRENTS_LONG_MAX, ENOENT, S_IFDIR, S_IFMT};
 use libposix::{self as posix, pprintln};
 
 const MAX_DEPTH: usize = 64;
 
-fn remove_path(path: &str, recursive: bool, dir_ok: bool, force: bool, depth: usize) -> i32 {
+fn remove_path(path: &str, recursive: bool, dir_ok: bool, force: bool, depth: usize, prefix: usize) -> i32 {
+    if prefix + path.len() > 4095 {
+        pprintln!("rm: path too long '{path}'");
+        return 1;
+    }
     if depth > MAX_DEPTH {
         pprintln!("rm: maximum recursion depth exceeded at '{path}'");
         return 1;
@@ -31,23 +34,43 @@ fn remove_path(path: &str, recursive: bool, dir_ok: bool, force: bool, depth: us
         }
         Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => {
             if recursive {
-                if let Ok(ents) = posix::getdents(path) {
+                // Removing entries changes subsequent offsets. Consume the
+                // first page repeatedly and stop on any failed deletion.
+                let mut last_first = None;
+                loop {
+                    let entries = match posix::getdents_checked_from(path, 0) {
+                        Ok(entries) => entries,
+                        Err(e) => {
+                            pprintln!("rm: cannot list '{path}' (err={e})");
+                            return 1;
+                        }
+                    };
                     let mut rc = 0;
-                    for e in ents {
-                        let name =
-                            core::str::from_utf8(&e.d_name[..e.d_namlen as usize]).unwrap_or("");
-                        if name.is_empty() || name == "." || name == ".." {
+                    let mut first = true;
+                    for entry in &entries {
+                        let Ok(name) = entry.checked_name() else {
+                            pprintln!("rm: invalid entry in '{path}'");
+                            return 1;
+                        };
+                        if matches!(name, "." | "..") {
                             continue;
                         }
-                        let child: String = if path == "/" {
-                            format!("/{name}")
-                        } else {
-                            format!("{}/{name}", path.trim_end_matches('/'))
-                        };
-                        rc |= remove_path(&child, true, true, force, depth + 1);
+                        let child = format!("{}/{name}", path.trim_end_matches('/'));
+                        if first {
+                            if last_first.as_ref() == Some(&child) {
+                                pprintln!("rm: no progress in '{path}'");
+                                return 1;
+                            }
+                            last_first = Some(child.clone());
+                            first = false;
+                        }
+                        rc |= remove_path(&child, true, true, force, depth + 1, prefix);
                     }
-                    if rc != 0 && !force {
+                    if rc != 0 {
                         return rc;
+                    }
+                    if entries.len() < DIRENTS_LONG_MAX || first {
+                        break;
                     }
                 }
             } else if !dir_ok {
@@ -110,13 +133,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
     let mut code = 0;
+    let cwd = posix::getcwd().trim_end_matches('/').len() + 1;
     for p in paths {
-        if p == "/" || p == "." || p == ".." {
+        if matches!(p.trim_end_matches('/').rsplit('/').next(), Some("" | "." | "..")) {
             pprintln!("rm: refusing to remove '{p}'");
             code = 1;
             continue;
         }
-        code |= remove_path(p, recursive, dir_ok, force, 0);
+        let prefix = if p.starts_with('/') { 0 } else { cwd };
+        code |= remove_path(p, recursive, dir_ok, force, 0, prefix);
     }
     posix::exit(code);
 }

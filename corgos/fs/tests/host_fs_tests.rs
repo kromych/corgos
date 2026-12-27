@@ -159,6 +159,38 @@ fn checkout_reuses_path_inodes() {
 }
 
 #[test]
+fn directory_pages_keep_full_names_in_order_and_propagate_late_io_errors() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(512)).unwrap();
+    let dir = fs.mkdir("/entries", 0o755).unwrap();
+    let prefix = "x".repeat(251);
+    for i in 0..DIRENTS_LONG_MAX + 2 {
+        fs.create_file(&format!("/entries/{prefix}{i:04}"), 0o600).unwrap();
+    }
+    let full = fs.read_dir_entries(dir).unwrap();
+    assert_eq!(full.len(), DIRENTS_LONG_MAX + 4); // includes . and ..
+    let page = |start: usize| {
+        let mut skip = start;
+        let mut out = Vec::new();
+        fs.visit_dir_entries(dir, |ino, kind, name| {
+            if skip > 0 {
+                skip -= 1;
+            } else if out.len() < DIRENTS_LONG_MAX {
+                out.push((ino, kind, name.to_owned()));
+            }
+        })?;
+        Ok::<_, i32>(out)
+    };
+    assert_eq!(page(0).unwrap(), full[..DIRENTS_LONG_MAX]);
+    assert_eq!(page(DIRENTS_LONG_MAX).unwrap(), full[DIRENTS_LONG_MAX..]);
+    assert!(page(usize::MAX).unwrap().is_empty());
+    assert!(full[2..].iter().all(|(_, _, n)| n.len() == 255));
+    let second = fs.read_inode(dir).unwrap().direct(1);
+    fs.device().unreadable.set(Some(second));
+    assert_eq!(page(0), Err(-EIO));
+    assert_eq!(page(usize::MAX), Err(-EIO));
+}
+
+#[test]
 fn hard_link_requires_a_complete_destination_lookup() {
     let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
     fs.create_file("/source", 0o600).unwrap();

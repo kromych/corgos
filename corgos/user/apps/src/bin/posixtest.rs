@@ -284,6 +284,40 @@ fn test_ref_replacement(path: &str, lock: &str) {
     assert_eq!(posix::unlink(path), 0);
 }
 
+fn test_full_directory_names() {
+    let dir = "/testdir/names";
+    assert_eq!(posix::mkdir(dir, 0o700), 0);
+    let prefix = "f".repeat(63);
+    let last = alloc::format!("{prefix}{}", "z".repeat(192));
+    for name in [&prefix, &last] {
+        let path = alloc::format!("{dir}/{name}");
+        let fd = posix::open(&path, O_CREAT | O_WRONLY | O_EXCL, 0o600);
+        assert!(fd >= 0);
+        assert_eq!(posix::close(fd), 0);
+    }
+    let legacy = posix::getdents(dir).unwrap();
+    assert_eq!(legacy.iter().filter(|d| d.d_namlen == 63).count(), 2);
+    let full = posix::getdents_checked_from(dir, 0).unwrap();
+    assert_eq!(full.len(), legacy.len());
+    for name in [&prefix, &last] {
+        let i = full.iter().position(|d| d.checked_name() == Ok(name.as_str())).unwrap();
+        let resumed = posix::getdents_long_from(dir, i).unwrap();
+        assert_eq!(resumed[0].checked_name(), Ok(name.as_str()));
+        assert_eq!(resumed.len(), full.len() - i);
+    }
+    assert!(posix::getdents_long_from(dir, full.len()).unwrap().is_empty());
+    assert!(posix::getdents_long_from("/", usize::MAX).unwrap().is_empty());
+    let (rc, names) = capture_exec_stdout("/bin/ls", &["ls", dir]);
+    assert_eq!(rc, 0);
+    assert!(names.lines().any(|n| n == prefix));
+    assert!(names.lines().any(|n| n == last));
+    assert_eq!(posix::symlink("/testdir/file.txt", "/testdir/names/link"), 0);
+    let (rc, output) = capture_exec_stdout("/bin/rm", &["rm", "-r", dir]);
+    assert_eq!(rc, 0, "recursive removal failed: {output}");
+    assert!(posix::stat(dir).is_err());
+    assert!(posix::stat("/testdir/file.txt").is_ok());
+}
+
 fn test_ext2_storage_driver() {
     test_tmpfs_tree_and_open_files();
     test_ref_replacement("/tmp/test-ref", "/tmp/test-ref.lock");
@@ -321,6 +355,7 @@ fn test_ext2_storage_driver() {
     let ents = posix::getdents("/testdir").expect("getdents /testdir");
     assert!(ents.iter().any(|e| &e.d_name[..e.d_namlen as usize] == b"file.txt"));
 
+    test_full_directory_names();
     assert_eq!(posix::unlink("/testdir/file.txt"), 0);
     assert!(posix::stat("/testdir/file.txt").is_err());
     assert_eq!(posix::rmdir("/testdir"), 0);

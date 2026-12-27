@@ -11,8 +11,8 @@ mod ssh;
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    PosixDirent, BLK_PROC_MAX_BYTES, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, EOPNOTSUPP,
-    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, S_IFDIR, S_IFMT, S_IFREG,
+    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EXDEV,
+    O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, S_IFDIR, S_IFMT, S_IFREG,
 };
 use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result};
 use libposix::{self as posix, pprintln};
@@ -93,8 +93,6 @@ struct Local {
 }
 
 impl Local {
-    // Path-based operations support full ext2 names. Only list() is
-    // constrained by the smaller PosixDirent buffer used for metadata.
     fn validate(&self, path: &str) -> Result<()> {
         if path.is_empty() || path.as_bytes().contains(&0) {
             return Err(Error::Invalid("path"));
@@ -130,10 +128,19 @@ impl Local {
 impl Fs for Local {
     fn check_metadata_path(&self, rel: &str) -> Result<()> {
         let mut parts = rel.rsplit('/');
-        if parts.next().is_some_and(|n| n.len() + ".lock".len() >= 63)
-            || parts.any(|n| n.len() >= 63)
-        {
+        let leaf = parts.next().unwrap_or("").len() + ".lock".len();
+        let longest = leaf.max(parts.map(str::len).max().unwrap_or(0));
+        if longest > 255 {
             return Err(Error::TooLarge);
+        }
+        if longest >= 63 {
+            // Never create a ref that this installation cannot enumerate.
+            // Old servers reject the new opcode even on an empty page.
+            match posix::getdents_long_from("/", usize::MAX) {
+                Err(e) if e == -ENOSYS => return Err(Error::TooLarge),
+                Err(e) => return Err(error(e)),
+                Ok(_) => (),
+            }
         }
         Ok(())
     }
@@ -201,15 +208,10 @@ impl Fs for Local {
         let mut entries = Vec::new();
         let mut offset = 0;
         loop {
-            let batch = posix::getdents_from(path, offset).map_err(error)?;
+            let batch = posix::getdents_checked_from(path, offset).map_err(error)?;
             let count = batch.len();
             for entry in batch {
-                let n = entry.d_namlen as usize;
-                if n >= 63 {
-                    return Err(Error::TooLarge);
-                }
-                let name = core::str::from_utf8(&entry.d_name[..n])
-                    .map_err(|_| Error::Invalid("filename"))?;
+                let name = entry.checked_name().map_err(error)?;
                 if !matches!(name, "." | "..") {
                     if entries.len() >= 16_384 {
                         return Err(Error::TooLarge);
@@ -217,7 +219,7 @@ impl Fs for Local {
                     entries.push(String::from(name));
                 }
             }
-            if count < BLK_PROC_MAX_BYTES / core::mem::size_of::<PosixDirent>() {
+            if count < DIRENTS_LONG_MAX {
                 break;
             }
             offset += count;
