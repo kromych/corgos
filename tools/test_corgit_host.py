@@ -10,8 +10,8 @@ import sys
 import tempfile
 import threading
 
-from test_corgit import Handler
-from test_https8 import ROOT, certificates
+from fixture_tls import certificates
+from test_corgit import ROOT, Handler
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -23,18 +23,28 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def large_pack(work, env, corgit, url, source):
-    """Exceed the old 64 MiB limit on both the incremental and full transfer."""
+    """Exceed the old 64 MiB limit in both directions with a shared history."""
     def run(*args):
         return subprocess.check_output(args, cwd=work, env=env, timeout=180).strip()
 
     old = run("git", "-C", "copy", "rev-parse", "HEAD")
     for i in range(9):
         (work / source / f"blob-{i}").write_bytes(os.urandom(8 * 1024 * 1024))
-    run("git", "-C", source, "add", ".")
-    run("git", "-C", source, "commit", "-qm", "72 MiB of incompressible data")
-    if url.startswith("ssh://"):
-        run("git", "-C", source, "push", "-q", "../fixture.git", "main")
+        if i % 3 == 2:
+            run("git", "-C", source, "add", ".")
+            run("git", "-C", source, "commit", "-qm", f"24 MiB of incompressible data through {i}")
     head = run("git", "-C", source, "rev-parse", "HEAD")
+    if url.startswith("ssh://"):
+        remote, dest, auth = "upstream", "fixture.git", []
+    else:
+        remote, dest, auth = "backup", "sink", ["--auth-file", "token"]
+        run(corgit, "-C", source, "remote", "add", remote, url.removesuffix("/src.git") + "/sink.git")
+    assert run("git", "-C", dest, "rev-parse", "HEAD") == old
+    run(corgit, *auth, "-C", source, "push", remote, "main")
+    assert run("git", "-C", source, "rev-parse", f"refs/remotes/{remote}/main") == head
+    assert run("git", "-C", dest, "rev-parse", "HEAD") == head
+    assert not (work / source / ".git/objects/pack/corgit-outgoing.lock").exists()
+    run("git", "-C", dest, "fsck", "--strict")
     run(corgit, "-C", "copy", "fetch", "origin", "main")
     assert run("git", "-C", "copy", "rev-parse", "refs/remotes/origin/main") == head
     assert run("git", "-C", "copy", "rev-parse", "FETCH_HEAD") == head
@@ -45,7 +55,7 @@ def large_pack(work, env, corgit, url, source):
         assert (work / "large" / f"blob-{i}").read_bytes() == (work / source / f"blob-{i}").read_bytes()
     for repo in ("copy", "large"):
         run("git", "-C", repo, "fsck", "--strict")
-    print(f"Host {url.split(':')[0].upper()} 72 MiB incremental fetch and working clone passed")
+    print(f"Host {url.split(':')[0].upper()} 72 MiB push, incremental fetch and working clone passed")
 
 
 def exercise(work, env, port, corgit, large):
@@ -154,7 +164,7 @@ def exercise_ssh(work, corgit, large):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh", action="store_true", help="Also run the loopback OpenSSH fixture")
-    parser.add_argument("--large", action="store_true", help="Also fetch and clone 72 MiB packs")
+    parser.add_argument("--large", action="store_true", help="Also push, fetch and clone 72 MiB packs")
     parser.add_argument("--corgit", type=Path, default=ROOT / "target/release/corgit")
     args = parser.parse_args()
     corgit = args.corgit.resolve()

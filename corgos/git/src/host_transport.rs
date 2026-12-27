@@ -5,7 +5,7 @@ use corgos_git::{
     advertise::MAX_ADVERTISEMENT,
     network::{
         authorization, bounded_response, collect_response, service_url, ssh_target, stream_seconds,
-        Transport, EXCHANGE_SECONDS,
+        Request, Transport, EXCHANGE_SECONDS,
     },
     Error, PackWriter, Result,
 };
@@ -107,14 +107,23 @@ impl Session {
         }
     }
 
-    fn finish(mut self, request: &[u8], seconds: u64, write: &mut PackWriter<'_>) -> Result<()> {
+    fn finish(
+        mut self,
+        request: Option<&mut Request<'_>>,
+        seconds: u64,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
         let mut next_update = Instant::now();
         let end = next_update + Duration::from_secs(seconds);
-        self.input
-            .take()
-            .ok_or(FAILED)?
-            .write_all(request)
-            .map_err(|_| FAILED)?;
+        let mut input = self.input.take().ok_or(FAILED)?;
+        if let Some(request) = request {
+            let mut buf = vec![0; 64 * 1024];
+            while request.remaining() > 0 {
+                let n = request.read(&mut buf)?;
+                input.write_all(&buf[..n]).map_err(|_| FAILED)?;
+            }
+        }
+        drop(input);
         read_response(&mut self.output, &mut |chunk| {
             // The helper remains on its original short deadline until
             // data starts flowing. Coalesce progress updates to 1 Hz.
@@ -167,7 +176,7 @@ impl<'a> Peer<'a> {
         &self,
         url: &str,
         service: &str,
-        request: Option<&[u8]>,
+        request: Option<&mut Request<'_>>,
         seconds: u64,
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
@@ -208,9 +217,26 @@ impl<'a> Peer<'a> {
             validated?;
             cmd.arg("--header").arg(format!("@{path}"));
         }
-        let kind = if request.is_some() {
-            cmd.args(["--data-binary", "@-", "--header", "Expect:", "--header"])
-                .arg(format!("Content-Type: application/x-{service}-request"));
+        let kind = if let Some(body) = &request {
+            // --data-binary @- buffers all of stdin. Use curl's upload
+            // reader with a fixed length and a single POST instead.
+            cmd.args([
+                "--upload-file",
+                "-",
+                "--request",
+                "POST",
+                "--http1.1",
+                "--header",
+            ])
+            .arg(format!("Content-Length: {}", body.remaining()))
+            .args([
+                "--header",
+                "Transfer-Encoding:",
+                "--header",
+                "Expect:",
+                "--header",
+            ])
+            .arg(format!("Content-Type: application/x-{service}-request"));
             "result"
         } else {
             "advertisement"
@@ -218,14 +244,14 @@ impl<'a> Peer<'a> {
         cmd.arg("--header")
             .arg(format!("Accept: application/x-{service}-{kind}"));
         cmd.arg("--url").arg(target);
-        Session::open(&mut cmd)?.finish(request.unwrap_or_default(), seconds, write)
+        Session::open(&mut cmd)?.finish(request, seconds, write)
     }
 
     fn request(
         &mut self,
         url: &str,
         service: &str,
-        request: &[u8],
+        request: &mut Request<'_>,
         seconds: u64,
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
@@ -235,7 +261,7 @@ impl<'a> Peer<'a> {
             self.ssh
                 .take()
                 .ok_or(FAILED)?
-                .finish(request, seconds, write)
+                .finish(Some(request), seconds, write)
         }
     }
 }
@@ -285,7 +311,19 @@ impl Transport for Peer<'_> {
         limit: usize,
     ) -> Result<Vec<u8>> {
         collect_response(limit, |write| {
-            self.request(url, service, request, EXCHANGE_SECONDS, write)
+            self.request(
+                url,
+                service,
+                &mut Request::bytes(request),
+                EXCHANGE_SECONDS,
+                write,
+            )
+        })
+    }
+
+    fn upload(&mut self, url: &str, request: &mut Request<'_>, limit: usize) -> Result<Vec<u8>> {
+        collect_response(limit, |write| {
+            self.request(url, "git-receive-pack", request, EXCHANGE_SECONDS, write)
         })
     }
 
@@ -300,7 +338,7 @@ impl Transport for Peer<'_> {
         self.request(
             url,
             service,
-            request,
+            &mut Request::bytes(request),
             stream_seconds(service),
             &mut bounded_response(limit, write),
         )
@@ -345,9 +383,21 @@ mod tests {
         let session = Session::open(Command::new("sleep").arg("10")).unwrap();
         session.deadline.send(Some(Instant::now())).unwrap();
         assert_eq!(
-            session.finish(b"", stream_seconds("git-upload-pack"), &mut |_| Ok(())),
+            session.finish(None, stream_seconds("git-upload-pack"), &mut |_| Ok(())),
             Err(Error::Io)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_deadline_interrupts_a_blocked_upload() {
+        let session = Session::open(Command::new("sleep").arg("10")).unwrap();
+        let data = vec![0; 1024 * 1024];
+        let mut request = Request::bytes(&data);
+        session.deadline.send(Some(Instant::now())).unwrap();
+        assert!(session
+            .finish(Some(&mut request), EXCHANGE_SECONDS, &mut |_| Ok(()))
+            .is_err());
     }
 
     #[cfg(unix)]
@@ -357,7 +407,7 @@ mod tests {
         command.args(["-c", "printf pack; exit 1"]);
         let session = Session::open(&mut command).unwrap();
         let mut data = Vec::new();
-        let result = session.finish(b"", EXCHANGE_SECONDS, &mut |chunk| {
+        let result = session.finish(None, EXCHANGE_SECONDS, &mut |chunk| {
             data.extend_from_slice(chunk);
             Ok(())
         });

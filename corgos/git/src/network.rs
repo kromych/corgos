@@ -4,7 +4,8 @@ mod fetch;
 mod push;
 
 use crate::{
-    advertise, join, require, Entry, Error, Fs, PackWriter, PushPolicy, Repository, Result,
+    advertise, join, require, Entry, Error, Fs, PackReader, PackWriter, PushPolicy, Repository,
+    Result,
 };
 use alloc::{format, string::String, vec::Vec};
 
@@ -20,6 +21,57 @@ pub fn stream_seconds(service: &str) -> u64 {
         3600
     } else {
         EXCHANGE_SECONDS
+    }
+}
+
+/// A single forward-only request. The size is fixed before the first
+/// byte is sent, including the update command and pack checksum.
+pub struct Request<'a> {
+    source: Source<'a>,
+    remaining: u64,
+}
+
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    File(&'a mut dyn PackReader, u64),
+}
+
+impl<'a> Request<'a> {
+    pub fn bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            remaining: bytes.len() as u64,
+            source: Source::Bytes(bytes),
+        }
+    }
+
+    fn file(file: &'a mut dyn PackReader) -> Self {
+        Self {
+            remaining: file.len(),
+            source: Source::File(file, 0),
+        }
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let n = self.remaining.min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        match &mut self.source {
+            Source::File(file, offset) => {
+                file.read_at(*offset, &mut buf[..n])?;
+                *offset += n as u64;
+            }
+            Source::Bytes(bytes) => {
+                buf[..n].copy_from_slice(&bytes[..n]);
+                *bytes = &bytes[n..];
+            }
+        }
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 
@@ -51,6 +103,17 @@ pub trait Transport {
         let limit = limit.min(crate::pack::MAX_PACK_BYTES + 49);
         let reply = self.exchange(url, service, request, limit)?;
         bounded_response(limit, write)(&reply)
+    }
+
+    /// Submit one prepared receive-pack request. Never replay a write
+    /// after an ambiguous status or transport failure.
+    fn upload(&mut self, url: &str, request: &mut Request<'_>, limit: usize) -> Result<Vec<u8>> {
+        if request.remaining() > crate::pack::MAX_PACK_BYTES as u64 {
+            return Err(Error::Unsupported("streamed push"));
+        }
+        let mut data = alloc::vec![0; request.remaining() as usize];
+        request.read(&mut data)?;
+        self.exchange(url, RECEIVE, &data, limit)
     }
 }
 

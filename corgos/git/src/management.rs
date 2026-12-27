@@ -80,7 +80,7 @@ impl<F: Fs> Repository<'_, F> {
             fetch.base,
             alloc::vec![(id, expected)],
             |_| false,
-            |obj| self.write_object(obj).map(|_| ()),
+            |_, obj| self.write_object(obj).map(|_| ()),
         )?;
         self.finish_fetch(fetch, id)?;
         Ok(id)

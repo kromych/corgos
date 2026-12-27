@@ -4,6 +4,8 @@
 mod host;
 #[path = "remote/stream.rs"]
 mod stream;
+#[path = "remote/upload.rs"]
+mod upload;
 
 use corgos_git::{
     network::{run, Transport},

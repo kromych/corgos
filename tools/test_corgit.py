@@ -13,7 +13,9 @@ import tempfile
 import threading
 import time
 
-from test_https8 import ROOT, certificates, guest, run
+from fixture_tls import certificates
+
+ROOT = Path(__file__).resolve().parents[1]
 
 # The first upstream Linux commit is a complete repository with no parents.
 LINUX = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"
@@ -53,8 +55,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             if self.headers.get("Content-Type") != f"application/x-git-{service}-request":
                 return self.send_error(400)
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", ())) != 1:
+                return self.send_error(400)
             n = int(self.headers["Content-Length"])
-            if n < 1 or n > 2 ** 20:
+            limit = (80 if match[3] == "receive" else 1) * 1024 ** 2
+            if n < 1 or n > limit:
                 return self.send_error(400)
             body = self.rfile.read(n)
             response = b""
@@ -92,6 +97,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def fixture(work, arch, server, self_clone, linux, large=False):
+    from test_https8 import run
+
     repo = work / "fixture"
     repo.mkdir()
     env = dict(PATH=os.environ["PATH"], HOME=str(work), GIT_CONFIG_NOSYSTEM="1",
@@ -108,6 +115,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
         # Grant only this disposable test user enough space for a >64 MiB file.
         (root / "etc/limits.conf").write_text("1000 128 256 256 128 0\n")
         git("init", "-q", "-b", "main")
+        git("init", "--bare", "-q", "-b", "main", "../sink")
         samples = {}
         for i in range(9):
             name = f"block-{i}"
@@ -290,7 +298,10 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
         if large:
             assert b"8388608" in command("corgit -C repo cat-file -s HEAD:block-8")
-            print("CorgOS large HTTPS pack, disk index and reopened object passed as corgi")
+            command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
+            lines = command(f"corgit --auth-file token -C repo push {url}/sink.git main", timeout=600)
+            assert head + b" -> refs/heads/main" in lines, lines
+            print("CorgOS large HTTPS clone, disk index, reopened object and push passed as corgi")
             return
         # Edit the actual checkout as the ordinary user. Keep the upstream
         # and the developer's repository read-only throughout the test.
@@ -474,13 +485,15 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
 
 
 def main():
+    from test_https8 import guest
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--large", action="store_true",
-                        help="Clone and check a 72 MiB packed fixture over HTTPS")
+                        help="Clone, check and push a 72 MiB packed fixture over HTTPS")
     source.add_argument("--self-clone", action="store_true",
                         help="Clone the full committed CorgOS HEAD instead of the small test fixture")
     source.add_argument("--linux-pair", type=Path, metavar="REPO",
@@ -505,7 +518,10 @@ def main():
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
                     exercise(proc, server.server_port, expected, head, samples, disk, args.large)
-                    if not samples:
+                    if args.large:
+                        assert subprocess.check_output(["git", "rev-parse", "HEAD"], env=server.env,
+                                                       cwd=work / "sink").strip() == head
+                    if not samples or args.large:
                         subprocess.run(["git", "fsck", "--strict"], env=server.env,
                                        cwd=work / "sink", check=True)
                 finally:

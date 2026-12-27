@@ -5,13 +5,14 @@ use corgos_apps::{load_system_trust_store, net_client};
 use corgos_git::{
     advertise::MAX_ADVERTISEMENT,
     network::{
-        authorization, bounded_response, collect_response, service_url, stream_seconds, Transport,
-        EXCHANGE_SECONDS,
+        authorization, bounded_response, collect_response, service_url, stream_seconds, Request,
+        Transport, EXCHANGE_SECONDS,
     },
     Error, PackWriter, Result,
 };
 use corgos_net::http::{
-    http_get_stream_with_headers, https_post_stream_response, HttpConnector, HttpError, HttpStream,
+    http_get_stream_with_headers, https_post_stream_with_reader, HttpConnector, HttpError,
+    HttpStream,
 };
 use libcorgo::sys;
 
@@ -74,7 +75,7 @@ impl<'a> Peer<'a> {
         &self,
         remote: &str,
         service: &str,
-        request: Option<&[u8]>,
+        request: Option<&mut Request<'_>>,
         limit: usize,
         seconds: u64,
         write: &mut PackWriter<'_>,
@@ -104,6 +105,7 @@ impl<'a> Peer<'a> {
             sys::clock_ns().saturating_add(seconds * 1_000_000_000),
         );
         let mut failure = None;
+        let mut source_error = None;
         let size = |_: u16, n: Option<u64>, _: bool| {
             if n.is_some_and(|n| n > limit as u64) {
                 return Err(HttpError::CallbackFailed);
@@ -118,13 +120,19 @@ impl<'a> Peer<'a> {
         };
         if let Some(data) = request {
             headers.push(("Content-Type", &mime));
-            https_post_stream_response(
+            https_post_stream_with_reader(
                 &mut connector,
                 &url,
                 now,
                 &store,
                 &headers,
-                data,
+                data.remaining(),
+                |buf| {
+                    data.read(buf).map_err(|err| {
+                        source_error = Some(err);
+                        HttpError::CallbackFailed
+                    })
+                },
                 size,
                 receive,
             )
@@ -142,7 +150,9 @@ impl<'a> Peer<'a> {
         }
         .map_err(|e| match e {
             // Only the Content-Length check has no underlying writer error.
-            HttpError::CallbackFailed => failure.unwrap_or(Error::ResponseTooLarge(limit)),
+            HttpError::CallbackFailed => failure
+                .or(source_error)
+                .unwrap_or(Error::ResponseTooLarge(limit)),
             HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
             HttpError::HttpStatus(401 | 403) => Error::Invalid("remote authorization"),
             HttpError::HttpStatus(404) => Error::NotFound,
@@ -156,7 +166,7 @@ impl<'a> Peer<'a> {
         &mut self,
         url: &str,
         service: &str,
-        request: &[u8],
+        request: &mut Request<'_>,
         limit: usize,
         seconds: u64,
         write: &mut PackWriter<'_>,
@@ -191,7 +201,27 @@ impl Transport for Peer<'_> {
         limit: usize,
     ) -> Result<Vec<u8>> {
         collect_response(limit, |write| {
-            self.request(url, service, request, limit, EXCHANGE_SECONDS, write)
+            self.request(
+                url,
+                service,
+                &mut Request::bytes(request),
+                limit,
+                EXCHANGE_SECONDS,
+                write,
+            )
+        })
+    }
+
+    fn upload(&mut self, url: &str, request: &mut Request<'_>, limit: usize) -> Result<Vec<u8>> {
+        collect_response(limit, |write| {
+            self.request(
+                url,
+                "git-receive-pack",
+                request,
+                limit,
+                EXCHANGE_SECONDS,
+                write,
+            )
         })
     }
 
@@ -206,7 +236,7 @@ impl Transport for Peer<'_> {
         self.request(
             url,
             service,
-            request,
+            &mut Request::bytes(request),
             limit,
             stream_seconds(service),
             &mut bounded_response(limit, write),

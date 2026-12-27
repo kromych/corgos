@@ -61,7 +61,7 @@ impl<F: Fs> Repository<'_, F> {
             None,
             pending,
             |_| false,
-            |obj| dst.write_object(obj).map(|_| ()),
+            |_, obj| dst.write_object(obj).map(|_| ()),
         )
     }
 
@@ -75,7 +75,7 @@ impl<F: Fs> Repository<'_, F> {
         base: Option<Oid>,
         roots: Vec<(Oid, Option<Kind>)>,
         advertised: impl Fn(Oid) -> bool,
-        mut emit: impl FnMut(&Object) -> Result<()>,
+        mut emit: impl FnMut(Oid, &Object) -> Result<()>,
     ) -> Result<()> {
         let old_root = base.map(|id| previous.current_tree(id)).transpose()?;
         let mut pending: Vec<_> = roots
@@ -132,7 +132,7 @@ impl<F: Fs> Repository<'_, F> {
                     }
                     Ok(())
                 })?;
-                emit(&obj)?;
+                emit(id, &obj)?;
                 seen.insert(id, obj.kind);
                 obj.kind
             };
@@ -298,7 +298,7 @@ impl<F: Fs> Repository<'_, F> {
             base,
             vec![(id, branch.then_some(Kind::Commit))],
             |_| false,
-            |obj| dst.write_object(obj).map(|_| ()),
+            |_, obj| dst.write_object(obj).map(|_| ()),
         )?;
         dst.compare_and_set(key, before, id)
     }

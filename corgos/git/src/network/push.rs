@@ -1,4 +1,4 @@
-use super::{discover, packet, parse, Transport, RECEIVE};
+use super::{discover, packet, parse, Request, Transport, RECEIVE};
 use crate::{advertise, pack::wire::Writer, Error, Fs, Kind, Oid, PushPolicy, Repository, Result};
 use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 
@@ -31,16 +31,24 @@ fn pack(
     known: BTreeSet<Oid>,
     base: Option<Oid>,
     request: Vec<u8>,
-) -> Result<Vec<u8>> {
+) -> Result<(Writer, Vec<Oid>)> {
     let mut writer = Writer::new(request);
+    let mut rest = Vec::new();
     repo.walk_changes(
         repo,
         base,
         vec![(tip, None)],
         |id| known.contains(&id),
-        |obj| writer.push(obj),
+        |id, obj| {
+            if rest.is_empty() && writer.fits_prefix(obj) {
+                writer.push(obj)
+            } else {
+                rest.push(id);
+                Ok(())
+            }
+        },
     )?;
-    Ok(writer.finish())
+    Ok((writer, rest))
 }
 
 pub(super) fn send(
@@ -103,8 +111,39 @@ pub(super) fn send(
     let old = before.unwrap_or(Oid([0; 20]));
     packet(&mut request, &format!("{old} {id} {key}\0report-status\n"))?;
     request.extend_from_slice(b"0000");
-    let request = pack(repo, id, known, base, request)?;
-    status(&peer.exchange(url, RECEIVE, &request, MAX_STATUS)?, key)
+    let (writer, rest) = pack(repo, id, known, base, request)?;
+    if rest.is_empty() {
+        return status(
+            &peer.exchange(url, RECEIVE, &writer.finish(), MAX_STATUS)?,
+            key,
+        );
+    }
+
+    // No transport attempt until the complete request is flushed. Remove
+    // only a file we created, including when upload or status parsing fails.
+    let path = repo.path("objects/pack/corgit-outgoing.lock", true)?;
+    let mut size = 0;
+    repo.fs.create_pack(&path, |write| {
+        size = writer.spool(repo, &rest, write)?;
+        Ok(())
+    })?;
+    let result = (|| {
+        let mut file = repo.fs.open_pack(&path)?;
+        if file.len() != size {
+            return Err(Error::Io);
+        }
+        let mut request = Request::file(&mut *file);
+        let reply = peer.upload(url, &mut request, MAX_STATUS)?;
+        if request.remaining() != 0 {
+            return Err(BAD);
+        }
+        status(&reply, key)
+    })();
+    let cleanup = repo.fs.remove_file(&path);
+    result?;
+    cleanup.map_err(|_| {
+        Error::Invalid("push succeeded but spool cleanup failed (check remote before retrying)")
+    })
 }
 
 #[cfg(test)]

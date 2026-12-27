@@ -6,7 +6,11 @@ use corgos_apps::{
     account_home,
     net_client::{Connector, TcpStream},
 };
-use corgos_git::{advertise::MAX_ADVERTISEMENT, network::ssh_target, Error, PackWriter, Result};
+use corgos_git::{
+    advertise::MAX_ADVERTISEMENT,
+    network::{ssh_target, Request},
+    Error, PackWriter, Result,
+};
 use corgos_net::{
     http::HttpConnector,
     pki::decode_base64,
@@ -123,13 +127,12 @@ impl Channel {
     // status report wait for the remote service to exit and close.
     fn transfer(
         &mut self,
-        request: Option<&[u8]>,
+        mut request: Option<&mut Request<'_>>,
         seconds: u64,
         mut receive: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
         let fd = self.stream.fd();
         let ssh = &mut self.session;
-        let mut input = request.unwrap_or_default();
         let mut sent_eof = false;
         let mut status = None;
         let mut eof = false;
@@ -140,13 +143,16 @@ impl Channel {
             if sys::clock_ns() >= deadline {
                 return Err(Error::Io);
             }
-            if request.is_some() && !sent_eof && ssh.tx_pending().is_empty() {
-                let len = input.len().min(CHUNK).min(ssh.send_capacity());
-                if len > 0 {
-                    ssh.send_channel_data(&input[..len]);
-                    input = &input[len..];
+            if let Some(input) = request
+                .as_mut()
+                .filter(|_| !sent_eof && ssh.tx_pending().is_empty())
+            {
+                let capacity = CHUNK.min(ssh.send_capacity());
+                let n = input.read(&mut buf[..capacity])?;
+                if n > 0 {
+                    ssh.send_channel_data(&buf[..n]);
                 }
-                if input.is_empty() {
+                if input.remaining() == 0 {
                     ssh.send_eof();
                     sent_eof = true;
                 }
@@ -269,7 +275,7 @@ impl Ssh {
         &mut self,
         url: &str,
         service: &str,
-        request: &[u8],
+        request: &mut Request<'_>,
         seconds: u64,
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
