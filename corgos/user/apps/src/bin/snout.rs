@@ -1,4 +1,4 @@
-//! Inspect USB video modes or take a single local, private MJPEG still.
+//! Inspect USB video modes or take a single local, private still.
 #![no_std]
 #![no_main]
 
@@ -130,7 +130,7 @@ fn capture_error(err: i32) -> &'static str {
         ENODEV => "camera not found",
         EINVAL => "select one camera with --camera BUS:SLOT",
         EBUSY => "camera is busy",
-        EOPNOTSUPP => "no supported MJPEG mode on this camera",
+        EOPNOTSUPP => "no supported mode for this output format",
         ETIMEDOUT => "timed out waiting for a complete frame",
         ENOSPC => "frame exceeds the capture buffer",
         _ => "camera capture failed",
@@ -138,18 +138,45 @@ fn capture_error(err: i32) -> &'static str {
 }
 
 fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
+    let yuy2 = match path.rsplit_once('.') {
+        Some((_, ext)) if ext.eq_ignore_ascii_case("png") => true,
+        Some((_, ext)) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+            false
+        }
+        _ => return Err("choose .jpg for MJPEG or .png for YUY2"),
+    };
     check_destination(path)?;
     let mut frame = vec![0u8; BLK_PROC_MAX_BYTES];
     if !write_frame(b"snout: requesting one frame...\n") {
         return Err("cannot show capture indicator");
     }
     let result = (|| {
-        let (len, width, height) =
-            posix::camera_capture(bus, slot, &mut frame).map_err(capture_error)?;
-        let jpeg = frame.get(..len).ok_or("invalid frame length")?;
-        Picture::validate_camera_jpeg(jpeg, width, height).map_err(|_| "invalid JPEG frame")?;
-        save(path, jpeg)?;
-        pprintln!("snout: saved {path} ({width}x{height}, {len} bytes)");
+        let request = if yuy2 {
+            posix::camera_capture_yuy2
+        } else {
+            posix::camera_capture
+        };
+        let (len, width, height) = request(bus, slot, &mut frame).map_err(capture_error)?;
+        let data = frame.get(..len).ok_or("invalid frame length")?;
+        let written = if yuy2 {
+            let mut picture = Picture::decode_camera_yuy2(data, width, height)?;
+            let mut png = corgos_gfx::png::encode_argb_png(&picture.pixels, width, height);
+            picture.pixels.fill(0);
+            core::hint::black_box(&picture.pixels);
+            if png.is_empty() {
+                return Err("cannot encode PNG");
+            }
+            let result = save(path, &png);
+            png.fill(0);
+            core::hint::black_box(&png);
+            result?;
+            png.len()
+        } else {
+            Picture::validate_camera_jpeg(data, width, height).map_err(|_| "invalid JPEG frame")?;
+            save(path, data)?;
+            len
+        };
+        pprintln!("snout: saved {path} ({width}x{height}, {written} bytes)");
         Ok(())
     })();
     frame.fill(0);
@@ -159,7 +186,7 @@ fn capture((bus, slot): (u8, u8), path: &str) -> Result<(), &'static str> {
 
 fn usage() {
     pprintln!("Usage: snout [-l | --list]");
-    pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg");
+    pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
 }
 
 #[no_mangle]

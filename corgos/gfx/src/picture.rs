@@ -51,6 +51,33 @@ impl Picture {
         Self::decode_jpeg(data, Some((width as usize, height as usize))).map(drop)
     }
 
+    /// Convert one packed YUY2 frame. Each pair of pixels shares Cb and Cr.
+    /// Use limited-range BT.601 for these standard-definition USB sources.
+    pub fn decode_camera_yuy2(data: &[u8], width: u32, height: u32) -> Result<Self> {
+        if corgos_abi::posix::camera_yuy2_len(width, height) != Some(data.len()) {
+            return Err(INVALID);
+        }
+        let mut pixels = buffer(data.len() / 2)?;
+        let channel = |n: i32| ((n + 128) >> 8).clamp(0, 255) as u8;
+        for &[y0, cb, y1, cr] in data.as_chunks::<4>().0 {
+            let u = i32::from(cb) - 128;
+            let v = i32::from(cr) - 128;
+            for y in [y0, y1] {
+                let luma = 298 * (i32::from(y) - 16);
+                pixels.push(crate::blit::rgb(
+                    channel(luma + 409 * v),
+                    channel(luma - 100 * u - 208 * v),
+                    channel(luma + 516 * u),
+                ));
+            }
+        }
+        Ok(Self {
+            width: width as usize,
+            height: height as usize,
+            pixels,
+        })
+    }
+
     fn decode_jpeg(data: &[u8], expected: Option<(usize, usize)>) -> Result<Self> {
         if !data.starts_with(&[255, 216]) {
             return Err(INVALID);
@@ -134,6 +161,22 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_yuy2_pairs_and_png_roundtrip() {
+        let pair = [16, 128, 235, 128, 81, 90, 81, 240];
+        let picture = Picture::decode_camera_yuy2(&pair, 2, 2).unwrap();
+        assert_eq!(
+            picture.pixels,
+            [0xff000000, 0xffffffff, 0xffff0000, 0xffff0000]
+        );
+        let png = crate::png::encode_argb_png(&picture.pixels, 2, 2);
+        let decoded = Picture::decode(&png).unwrap();
+        assert_eq!(decoded.pixels, picture.pixels);
+        for (data, w, h) in [(&pair[..7], 2, 2), (&pair[..], 1, 4), (&pair[..], 2, 1)] {
+            assert!(Picture::decode_camera_yuy2(data, w, h).is_err());
+        }
+    }
 
     #[test]
     fn baseline_gray_jpeg_and_dimension_limits() {

@@ -1,17 +1,21 @@
-//! Bounded UVC VideoStreaming probe/commit and MJPEG payload reassembly.
+//! Bounded UVC VideoStreaming probe/commit and MJPEG or YUY2 reassembly.
 //! No USB access here. xhcid issues the requests only for an authorized snapshot.
 
 use super::{Endpoint, VideoConfig};
 use crate::descriptors::UsbSetupPacket;
 use crate::xhci_hcd::{XhciEpConfig, EP_TYPE_BULK_IN, EP_TYPE_ISOCH_IN};
 use alloc::vec::Vec;
-use corgos_abi::posix::{BLK_PROC_MAX_BYTES, EIO, ENOSPC, EOPNOTSUPP};
+use corgos_abi::posix::{
+    camera_yuy2_len, BLK_PROC_MAX_BYTES, CAMERA_MJPEG, CAMERA_YUY2, EINVAL, EIO, ENOSPC, EOPNOTSUPP,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Proposal {
     pub interface: u8,
     pub width: u16,
     pub height: u16,
+    speed: u8,
+    yuy2_bytes: Option<usize>,
     format: u8,
     frame: u8,
     interval: u32,
@@ -25,35 +29,64 @@ pub struct Stream {
     pub bytes: usize,
 }
 
-fn usable(ep: &Endpoint) -> bool {
-    ep.companion.is_none()
-        && if ep.isoch {
-            ep.alt != 0 && (1..=4).contains(&ep.interval)
-        } else {
-            ep.alt == 0 && ep.packet == 512
+impl Endpoint {
+    fn video_endpoint(&self, speed: u8) -> Option<XhciEpConfig> {
+        if self.companion.is_some()
+            || self.isoch != (self.alt != 0)
+            || (self.isoch && self.interval > 4)
+        {
+            return None;
         }
+        let ep = XhciEpConfig {
+            dci: (self.addr & 15) * 2 + 1,
+            ep_type: if self.isoch {
+                EP_TYPE_ISOCH_IN
+            } else {
+                EP_TYPE_BULK_IN
+            },
+            max_packet_size: self.packet,
+            max_burst: self.transactions - 1,
+            interval: self.interval,
+        };
+        ep.video_supported(speed).then_some(ep)
+    }
 }
 
 impl VideoConfig {
-    /// Initially target USB 2 high-speed cameras, preferring MJPEG at VGA
-    /// and a modest frame rate. A partial inventory cannot authorize an alt.
-    pub fn propose(&self, speed: u8) -> Result<Proposal, i32> {
-        if self.incomplete || speed != 3 {
+    /// A partial inventory cannot authorize an alt. Select only the requested
+    /// wire format, preferring VGA for JPEG and QVGA for uncompressed snapshots.
+    pub fn propose(&self, speed: u8, format: u64) -> Result<Proposal, i32> {
+        let (name, width, height) = match format {
+            CAMERA_MJPEG if speed == 3 => ("MJPEG", 640, 480),
+            CAMERA_YUY2 => ("YUY2", 320, 240),
+            CAMERA_MJPEG => return Err(-EOPNOTSUPP),
+            _ => return Err(-EINVAL),
+        };
+        if self.incomplete {
             return Err(-EOPNOTSUPP);
         }
         self.modes
             .iter()
             .filter_map(|m| {
-                if m.format != "MJPEG"
+                if m.format != name
                     || m.width > 1280
                     || m.height > 720
                     || !self
                         .endpoints
                         .iter()
-                        .any(|ep| ep.interface == m.interface && usable(ep))
+                        .any(|ep| ep.interface == m.interface && ep.video_endpoint(speed).is_some())
                 {
                     return None;
                 }
+                let yuy2_bytes = if format == CAMERA_YUY2 {
+                    let n = camera_yuy2_len(m.width.into(), m.height.into())?;
+                    if n != m.frame_bytes as usize {
+                        return None;
+                    }
+                    Some(n)
+                } else {
+                    None
+                };
                 let mut versions = self.versions.iter().filter(|(i, _)| *i == m.interface);
                 let control_size = match versions.next()?.1 {
                     0x0100 => 26,
@@ -68,13 +101,17 @@ impl VideoConfig {
                     interface: m.interface,
                     width: m.width,
                     height: m.height,
+                    speed,
+                    yuy2_bytes,
                     format: m.format_index,
                     frame: m.frame_index,
                     interval: m.interval?,
                     control_size,
                 })
             })
-            .min_by_key(|p| u32::from(p.width.abs_diff(640)) + u32::from(p.height.abs_diff(480)))
+            .min_by_key(|p| {
+                u32::from(p.width.abs_diff(width)) + u32::from(p.height.abs_diff(height))
+            })
             .ok_or(-EOPNOTSUPP)
     }
 
@@ -90,30 +127,24 @@ impl VideoConfig {
         }
         let max_frame = u32::from_le_bytes(reply[18..22].try_into().unwrap());
         let payload = u32::from_le_bytes(reply[22..26].try_into().unwrap()) as usize;
-        if max_frame == 0 || !(3..=65536).contains(&payload) {
+        if max_frame == 0
+            || request.yuy2_bytes.is_some_and(|n| n != max_frame as usize)
+            || !(3..=65536).contains(&payload)
+        {
             return Err(-EOPNOTSUPP);
         }
         self.endpoints
             .iter()
-            .filter(|e| e.interface == request.interface && usable(e))
+            .filter(|e| e.interface == request.interface)
             .filter_map(|ep| {
+                let endpoint = ep.video_endpoint(request.speed)?;
                 let bytes = if ep.isoch {
                     usize::from(ep.packet) * usize::from(ep.transactions)
                 } else {
                     payload
                 };
                 (bytes >= payload).then_some(Stream {
-                    endpoint: XhciEpConfig {
-                        dci: (ep.addr & 15) * 2 + 1,
-                        ep_type: if ep.isoch {
-                            EP_TYPE_ISOCH_IN
-                        } else {
-                            EP_TYPE_BULK_IN
-                        },
-                        max_packet_size: ep.packet,
-                        max_burst: ep.transactions - 1,
-                        interval: ep.interval,
-                    },
+                    endpoint,
                     alt: ep.alt,
                     bytes,
                 })
@@ -124,6 +155,23 @@ impl VideoConfig {
 }
 
 impl Proposal {
+    pub fn pixel_format(self) -> u64 {
+        if self.yuy2_bytes.is_some() {
+            CAMERA_YUY2
+        } else {
+            CAMERA_MJPEG
+        }
+    }
+
+    pub fn new_frame(self) -> Frame {
+        Frame {
+            yuy2_bytes: self.yuy2_bytes,
+            fid: None,
+            bad: false,
+            data: Vec::new(),
+        }
+    }
+
     pub fn probe(self) -> [u8; 48] {
         let mut buf = [0; 48];
         buf[0] = 1; // bmHint.dwFrameInterval
@@ -155,9 +203,10 @@ impl Proposal {
 }
 
 /// One negotiated payload per completion. A FID change without EOF can
-/// finish an intact JPEG. Discard incomplete or damaged frames on resync.
+/// finish an intact frame. Discard incomplete or damaged frames on resync.
 #[derive(Default)]
 pub struct Frame {
+    yuy2_bytes: Option<usize>,
     fid: Option<u8>,
     bad: bool,
     data: Vec<u8>,
@@ -169,7 +218,12 @@ impl Frame {
     }
 
     fn complete(&self) -> bool {
-        !self.bad && self.data.starts_with(&[0xff, 0xd8]) && self.data.ends_with(&[0xff, 0xd9])
+        !self.bad
+            && match self.yuy2_bytes {
+                // A pixel pair can span two packets, even at an odd byte offset.
+                Some(n) => self.data.len() == n,
+                None => self.data.starts_with(&[0xff, 0xd8]) && self.data.ends_with(&[0xff, 0xd9]),
+            }
     }
 
     fn clear(&mut self) {
@@ -193,7 +247,7 @@ impl Frame {
         if self.fid != Some(fid) {
             if self.fid.is_some() && self.complete() {
                 // A snapshot needs only the previous frame. Never append
-                // the first payload of the next frame to its JPEG.
+                // the first payload of the next frame to it.
                 self.fid = None;
                 return Ok(true);
             }
@@ -204,14 +258,13 @@ impl Frame {
         self.bad |= flags & 0x40 != 0;
         if !self.bad {
             let part = &packet[usize::from(header)..];
-            if part.len() > BLK_PROC_MAX_BYTES - self.data.len() {
+            let limit = self.yuy2_bytes.unwrap_or(BLK_PROC_MAX_BYTES);
+            if part.len() > limit - self.data.len() {
                 return Err(-ENOSPC);
             }
             // Reserve once so growing the frame never frees an unwiped copy.
-            if self.data.capacity() == 0 {
-                self.data
-                    .try_reserve_exact(BLK_PROC_MAX_BYTES)
-                    .map_err(|_| -ENOSPC)?;
+            if !part.is_empty() && self.data.capacity() == 0 {
+                self.data.try_reserve_exact(limit).map_err(|_| -ENOSPC)?;
             }
             self.data.extend_from_slice(part);
         }

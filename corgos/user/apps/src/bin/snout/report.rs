@@ -29,6 +29,7 @@ pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
     let omitted = omitted.parse::<usize>().ok()?;
     let mut complete = omitted == 0;
     let mut out = String::new();
+    let (mut mjpeg, mut yuy2) = (false, false);
     for _ in 0..count.checked_sub(omitted)? {
         let (id, usb) = lines.next()?.strip_prefix("camera ")?.split_once(' ')?;
         if id.is_empty() || usb.is_empty() {
@@ -47,7 +48,11 @@ pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
             if owner != id || fields.is_empty() || !matches!(kind, "endpoint" | "mode") {
                 return None;
             }
-            modes |= kind == "mode";
+            if kind == "mode" {
+                modes = true;
+                mjpeg |= fields.contains(" MJPEG ");
+                yuy2 |= fields.contains(" YUY2 ");
+            }
             writeln!(out, "  {kind} {fields}").ok()?;
         }
         if !modes {
@@ -66,8 +71,13 @@ pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
     }
     if count == 0 {
         out.push_str("snout: no USB video inputs reported\n");
-    } else {
-        out.push_str("Use snout --camera BUS:SLOT --capture photo.jpg at the local console.\n");
+    } else if mjpeg || yuy2 {
+        let output = match (mjpeg, yuy2) {
+            (true, true) => "photo.jpg (MJPEG) or photo.png (YUY2)",
+            (true, _) => "photo.jpg",
+            _ => "photo.png",
+        };
+        writeln!(out, "Local console: snout --camera BUS:SLOT --capture {output}").ok()?;
     }
     Some((out, complete))
 }

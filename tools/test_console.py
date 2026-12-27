@@ -94,6 +94,8 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     print("Restricted commands, denied execution, stderr redirection and missing command diagnostics passed")
     check_list(b"snout --list && echo WRONG", b"snout: USB camera inventory unavailable", corgi)
     check_list(b"snout --capture photo.jpg", b"snout: camera not found", corgi)
+    check_list(b"snout --capture board.png", b"snout: camera not found", corgi)
+    check_list(b"snout --capture video.mp4", b"snout: choose .jpg for MJPEG or .png for YUY2", corgi)
     check_list(b"cat photo.jpg", b"cat: cannot open 'photo.jpg'", corgi)
     check_list(b"snout --camera 0:0 --capture photo.jpg",
                b"snout: expected a numeric BUS:SLOT from snout --list", corgi)
@@ -307,15 +309,20 @@ def main() -> None:
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     args = parser.parse_args()
+    # The login deadline measures the guest, even on a cold compiler cache.
+    if not args.skip_build:
+        subprocess.run(
+            [sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
+            cwd=ROOT, check=True,
+        )
     disk = ROOT / "target" / f"console-{args.arch}.img"
     script = (
         "import run,sys; from pathlib import Path; "
-        "sys.argv[4]=='1' and run.build_arch(sys.argv[1], True, False); "
         "sys.exit(run.run_qemu(sys.argv[1], sys.argv[2]=='1', True, True, None, "
         "rc_cmd='echo console-test', disk_img_override=Path(sys.argv[3]), smp=4))"
     )
     proc = subprocess.Popen(
-        [sys.executable, "-Bu", "-c", script, args.arch, str(int(args.accel)), str(disk), str(int(not args.skip_build))],
+        [sys.executable, "-Bu", "-c", script, args.arch, str(int(args.accel)), str(disk)],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, start_new_session=True,
     )

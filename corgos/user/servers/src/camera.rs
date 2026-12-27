@@ -9,12 +9,12 @@ use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{IpcMsg, IPC_MAX_WORDS};
 use corgos_abi::posix::{
     camera_relay_timeout, camera_result, camera_selector, PosixOp, BLK_PROC_MAX_BYTES, CAMERA_DISPATCH_NS,
-    EAGAIN, EBUSY, EFAULT, EINVAL, EIO, ENOMEM, EPERM, ETIMEDOUT,
+    CAMERA_MJPEG, EAGAIN, EBUSY, EFAULT, EINVAL, EIO, ENOMEM, EPERM, ETIMEDOUT,
 };
 use corgos_abi::syscall::SysError;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::job_control::{foreground_camera_job, CameraJob};
-use libcorgo::sys;
+use libcorgo::{heap, sys};
 
 const SERIAL_NS: u64 = 50_000_000;
 const ABORT_NS: u64 = 25_000_000;
@@ -70,7 +70,7 @@ fn owner(procs: &BTreeMap<u32, PosixProc>, leader: u32, tty: u8, generation: u64
 
 pub(super) struct Capture {
     owner: Owner,
-    camera: [u64; 2],
+    selector: [u64; 3],
     frame: CapId,
     token: u64,
     pub(super) deadline: u64,
@@ -98,13 +98,14 @@ impl Capture {
             cap_count: 1,
             ..IpcMsg::default()
         };
+        let [bus, slot, format] = self.selector;
         req.words = [
-            self.camera[0],
-            self.camera[1],
+            bus,
+            slot,
             self.token,
             cancel as u64,
             now.saturating_add(timeout),
-            0,
+            format,
         ];
         req.caps[0] = self.frame;
         call(SLOT_VFS_EP, &req, timeout)
@@ -193,9 +194,9 @@ impl PosixState {
 
     fn camera_capture(&mut self, pid: u32, msg: &IpcMsg) -> Result<IpcMsg, i32> {
         let caller = self.camera_owner(pid)?;
-        let [bus, slot] = camera_selector(msg)?;
-        let [_, _, poll, abort, deadline, reserved] = msg.words;
-        if poll > 1 || abort != 0 || reserved != 0 {
+        let selector = camera_selector(msg)?;
+        let [_, _, poll, abort, deadline, format] = msg.words;
+        if poll > 1 || abort != 0 {
             return Err(-EINVAL);
         }
         if deadline <= sys::clock_ns() {
@@ -203,7 +204,7 @@ impl PosixState {
         }
         let mut capture = if poll == 1 {
             let active = self.camera.as_ref().ok_or(-ETIMEDOUT)?;
-            if active.owner != caller || active.camera != [bus, slot] {
+            if active.owner != caller || active.selector != selector {
                 return Err(-EPERM);
             }
             self.camera.take().ok_or(-ETIMEDOUT)?
@@ -226,7 +227,7 @@ impl PosixState {
             let (frame, _) = sys::frame_alloc(IPC_SHM_PAGES).map_err(|_| -ENOMEM)?;
             Capture {
                 owner: caller,
-                camera: [bus, slot],
+                selector,
                 token: 0,
                 frame,
                 deadline: deadline.min(sys::clock_ns().saturating_add(SESSION_NS)),
@@ -248,13 +249,27 @@ impl PosixState {
             self.camera = Some(capture);
             return Err(-EAGAIN);
         }
-        let (length, _, _) = camera_result(&reply)?;
-        let mut bytes = self.read_client_bytes(capture.frame, length);
-        let result = if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        let (length, _, _) = camera_result(&reply, format)?;
+        // read_client_bytes returns zeros on a failed map, indistinguishable
+        // from legitimate raw samples. Map the private frame separately from
+        // the caller's scratch window and avoid an extra heap copy.
+        let size = BLK_PROC_MAX_BYTES as u64;
+        let pages = IPC_SHM_PAGES as u64;
+        let va = heap::reserve_va_range(size);
+        if sys::vm_map(CAP_SELF_ASPACE, capture.frame, va, VmPerms::READ, pages).is_err() {
+            heap::release_va_range(va, size);
+            return Err(-ENOMEM);
+        }
+        // SAFETY: xhcid has finished writing, and camera_result bounded length
+        // to the private frame mapped above. Only posixd holds its capability.
+        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, length) };
+        let result = if format == CAMERA_MJPEG
+            && (!bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]))
+        {
             Err(-EIO)
         } else if self.camera_owner(pid) != Ok(caller) {
             Err(-EPERM)
-        } else if self.write_client_bytes(msg.caps[0], &bytes) != bytes.len() {
+        } else if self.write_client_bytes(msg.caps[0], bytes) != bytes.len() {
             Err(-EFAULT)
         } else {
             Ok(IpcMsg {
@@ -262,8 +277,8 @@ impl PosixState {
                 ..IpcMsg::default()
             })
         };
-        bytes.fill(0);
-        core::hint::black_box(&bytes);
+        sys::vm_unmap(CAP_SELF_ASPACE, va, pages).map_err(|_| -EIO)?;
+        heap::release_va_range(va, size);
         result
     }
 }

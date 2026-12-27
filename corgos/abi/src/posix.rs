@@ -12,6 +12,8 @@ pub const BLK_PROC_MAX_BYTES: usize = 256 * 1024;
 /// init grants this VFS endpoint badge only to posixd.
 pub const POSIX_VFS_BADGE: u64 = 1;
 pub const CAMERA_DISPATCH_NS: u64 = 500_000_000;
+pub const CAMERA_MJPEG: u64 = 0;
+pub const CAMERA_YUY2: u64 = 1;
 
 /// The primary endpoint uses 256 KiB DMA buffers for both AHCI and VirtIO.
 pub const PRIMARY_BLK_MAX_SECTORS: usize = 512;
@@ -486,11 +488,12 @@ pub enum PosixOp {
     AcquireDisplay = 73,
     /// Ask for read-only display information without granting screen access.
     DisplayStatus = 74,
-    /// Capture one JPEG. words[0..2] are a USB bus and slot (0,0 selects
+    /// Capture one frame. words[0..2] are a USB bus and slot (0,0 selects
     /// the sole camera). Client words[2] is 0 to start or 1 to poll. Only
     /// posixd keeps the driver's token, supplied instead of the poll flag
     /// on the driver path, where words[3] requests cancellation. words[4]
     /// is the absolute monotonic deadline in ns, shortened at each relay.
+    /// words[5] selects CAMERA_MJPEG or CAMERA_YUY2 for the entire job.
     /// caps[0] is BLK_PROC_MAX_BYTES. Reply with length, width and height,
     /// or negative errno. Only driver replies include a token on -EAGAIN.
     CameraCapture = 75,
@@ -537,16 +540,16 @@ pub enum PosixOp {
     ProcPublish = 122,
 }
 
-/// A camera selector is either the unambiguous default (0,0), or a
-/// one-based USB bus and slot. Reject truncating conversions at IPC edges.
-pub fn camera_selector(msg: &crate::ipc::IpcMsg) -> Result<[u64; 2], i32> {
-    let [bus, slot, ..] = msg.words;
+/// Bind the format to the selected bus and slot, including the (0,0) default.
+pub fn camera_selector(msg: &crate::ipc::IpcMsg) -> Result<[u64; 3], i32> {
+    let [bus, slot, _, _, _, format] = msg.words;
     if msg.tag != PosixOp::CameraCapture as u64 || msg.cap_count != 1 || msg.caps[0] == 0
         || bus > 255 || slot > 255 || (bus == 0) != (slot == 0)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
     {
         return Err(-EINVAL);
     }
-    Ok([bus, slot])
+    Ok([bus, slot, format])
 }
 
 /// Only the POSIX server may start, poll or cancel work through vfsd.
@@ -555,8 +558,8 @@ pub fn camera_relay_timeout(msg: &crate::ipc::IpcMsg, has_usb: bool, now_ns: u64
         return Err(-EPERM);
     }
     camera_selector(msg)?;
-    let [_, _, token, abort, deadline, reserved] = msg.words;
-    if abort > 1 || (abort != 0 && token == 0) || reserved != 0 {
+    let [_, _, token, abort, deadline, _] = msg.words;
+    if abort > 1 || (abort != 0 && token == 0) {
         return Err(-EINVAL);
     }
     if !has_usb {
@@ -568,14 +571,27 @@ pub fn camera_relay_timeout(msg: &crate::ipc::IpcMsg, has_usb: bool, now_ns: u64
     Ok((deadline - now_ns).min(CAMERA_DISPATCH_NS))
 }
 
-/// Validate the JPEG extent and dimensions before accessing the frame.
-pub fn camera_result(msg: &crate::ipc::IpcMsg) -> Result<(usize, u32, u32), i32> {
+/// Packed YUY2 stores two adjacent pixels in four bytes, with no row padding.
+pub fn camera_yuy2_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || width & 1 != 0 || width > u16::MAX as u32
+        || height == 0 || height > u16::MAX as u32
+    {
+        return None;
+    }
+    let bytes = u64::from(width) * u64::from(height) * 2;
+    (bytes <= BLK_PROC_MAX_BYTES as u64).then_some(bytes as usize)
+}
+
+/// Validate the extent against the requested format before accessing the frame.
+pub fn camera_result(msg: &crate::ipc::IpcMsg, format: u64) -> Result<(usize, u32, u32), i32> {
     let [n, w, h, ..] = msg.words;
     if (n as i64) < 0 {
         return Err(i32::try_from(n as i64).unwrap_or(-EIO));
     }
     if !(4..=BLK_PROC_MAX_BYTES as u64).contains(&n)
         || !(1..=65535).contains(&w) || !(1..=65535).contains(&h)
+        || !matches!(format, CAMERA_MJPEG | CAMERA_YUY2)
+        || (format == CAMERA_YUY2 && camera_yuy2_len(w as u32, h as u32) != Some(n as usize))
     {
         return Err(-EIO);
     }
@@ -626,7 +642,7 @@ mod tests {
         assert_eq!(camera_relay_timeout(&msg, false, 1), Err(-ENODEV));
         assert_eq!(camera_relay_timeout(&msg, true, 100), Err(-ETIMEDOUT));
         assert_eq!(camera_relay_timeout(&msg, true, 99), Ok(1));
-        for (i, value) in [(0, 1), (1, 1), (3, 1), (3, 2), (5, 1)] {
+        for (i, value) in [(0, 1), (1, 1), (3, 1), (3, 2), (5, 2), (5, u64::MAX)] {
             let mut bad = msg;
             bad.words[i] = value;
             assert_eq!(camera_relay_timeout(&bad, true, 1), Err(-EINVAL));
@@ -642,17 +658,64 @@ mod tests {
     }
 
     #[test]
+    fn camera_format_is_part_of_the_selector_for_start_poll_and_cancel() {
+        let mut msg = crate::ipc::IpcMsg {
+            tag: PosixOp::CameraCapture as u64,
+            badge: POSIX_VFS_BADGE,
+            caps: [7, 0, 0, 0],
+            cap_count: 1,
+            ..Default::default()
+        };
+        for (bus, slot) in [(0, 0), (1, 255)] {
+            for (token, cancel) in [(0, 0), (32, 0), (32, 1)] {
+                msg.words = [bus, slot, token, cancel, 100, CAMERA_MJPEG];
+                let jpeg = camera_selector(&msg).unwrap();
+                assert_eq!(jpeg, [bus, slot, CAMERA_MJPEG]);
+                assert_eq!(camera_relay_timeout(&msg, true, 1), Ok(99));
+                msg.words[5] = CAMERA_YUY2;
+                assert_ne!(camera_selector(&msg).unwrap(), jpeg);
+                assert_eq!(camera_relay_timeout(&msg, true, 1), Ok(99));
+                msg.words[5] = 1 + (1 << 32);
+                assert_eq!(camera_relay_timeout(&msg, true, 1), Err(-EINVAL));
+            }
+        }
+    }
+
+    #[test]
     fn camera_reply_has_bounded_nonzero_dimensions_and_length() {
         let max = BLK_PROC_MAX_BYTES as u64;
         let result = |n, w, h| camera_result(&crate::ipc::IpcMsg {
             words: [n, w, h, 0, 0, 0], ..Default::default()
-        });
+        }, CAMERA_MJPEG);
         assert_eq!(result(max, 640, 480), Ok((BLK_PROC_MAX_BYTES, 640, 480)));
         assert_eq!(result((-EAGAIN) as u64, u64::MAX, 0), Err(-EAGAIN));
         for (n, w, h) in [(0, 1, 1), (3, 1, 1), (max + 1, 1, 1), (4, 0, 1),
             (4, 1, 0), (4, 65536, 1), (4, 1, u64::MAX), (i64::MIN as u64, 1, 1)]
         {
             assert_eq!(result(n, w, h), Err(-EIO));
+        }
+    }
+
+    #[test]
+    fn yuy2_replies_require_complete_pixel_pairs_and_exact_length() {
+        let result = |n, w, h| camera_result(&crate::ipc::IpcMsg {
+            words: [n, w, h, 0, 0, 0], ..Default::default()
+        }, CAMERA_YUY2);
+        let max = BLK_PROC_MAX_BYTES as u64;
+        assert_eq!(result(4, 2, 1), Ok((4, 2, 1)));
+        assert_eq!(result(153600, 320, 240), Ok((153600, 320, 240)));
+        assert_eq!(result(max, 512, 256), Ok((BLK_PROC_MAX_BYTES, 512, 256)));
+        assert_eq!(result((-EAGAIN) as u64, u64::MAX, 0), Err(-EAGAIN));
+        for (n, w, h) in [
+            (153599, 320, 240), (153601, 320, 240), (12, 3, 2), (0, 0, 2), (0, 2, 0),
+            (max + 512, 512, 257), (131072, 65536, 1), (max, 2, 65536), (4, u64::MAX, 1),
+        ] {
+            assert_eq!(result(n, w, h), Err(-EIO));
+        }
+        for (w, h) in [(0, 2), (2, 0), (3, 2), (65536, 1), (2, 65536),
+            (640, 480), (65534, 65535), (u32::MAX - 1, u32::MAX)]
+        {
+            assert_eq!(camera_yuy2_len(w, h), None);
         }
     }
 

@@ -52,6 +52,7 @@ struct Mode {
     interval: Option<u32>,
     width: u16,
     height: u16,
+    frame_bytes: u32,
     rates: String,
 }
 
@@ -133,6 +134,7 @@ fn frame(d: &[u8], interface: u8, format: &'static str, format_index: u8) -> Opt
         interval,
         width,
         height,
+        frame_bytes: u32::from_le_bytes(d[17..21].try_into().ok()?),
         rates,
     })
 }
@@ -257,6 +259,10 @@ pub fn parse_config(raw: &[u8]) -> Option<VideoConfig> {
                     continue;
                 }
                 let isoch = kind == USB_EP_TYPE_ISOCH;
+                // An isochronous feedback pipe cannot carry a video stream.
+                if (isoch && d[3] & 0x30 != 0) || (!isoch && d[3] != USB_EP_TYPE_BULK) {
+                    continue;
+                }
                 let raw_packet = u16::from_le_bytes([d[4], d[5]]);
                 let packet = raw_packet & 0x7ff;
                 let extra = raw_packet >> 11;
