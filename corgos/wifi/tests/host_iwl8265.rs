@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 #[derive(Default)]
 struct MockBus {
     time: Cell<u64>,
+    clock_reads: Cell<u64>,
     interrupts: Cell<u32>,
     status_reads: Cell<usize>,
     pending: Cell<bool>,
@@ -33,6 +34,7 @@ struct MockBus {
     sent: RefCell<Vec<Vec<u8>>>,
     completed: Cell<Option<u16>>,
     cleared: RefCell<Vec<usize>>,
+    staged_tx: RefCell<Vec<(u8, u8, Vec<u8>)>>,
     transmitted: RefCell<Vec<Vec<u8>>>,
     rates: RefCell<Vec<(u8, u8)>>,
 }
@@ -88,6 +90,19 @@ impl Bus for MockBus {
 
     fn write(&self, reg: u32, value: u32) {
         self.writes.borrow_mut().push((reg, value));
+        if reg == fw::HBUS_TARG_WRPTR && matches!((value >> 8) as u8, live::DATA | live::MGMT) {
+            let mut staged = self.staged_tx.borrow_mut();
+            if let Some((q, index, _)) = staged.last() {
+                assert_eq!(
+                    value,
+                    (u32::from(*q) << 8) | u32::from(index.wrapping_add(1))
+                );
+                for (queue, _, frame) in staged.drain(..) {
+                    assert_eq!(queue, (value >> 8) as u8);
+                    self.transmitted.borrow_mut().push(frame);
+                }
+            }
+        }
         if reg == fw::CSR_INT {
             self.interrupts.set(self.interrupts.get() & !value);
         }
@@ -97,6 +112,7 @@ impl Bus for MockBus {
     }
 
     fn now(&self) -> u64 {
+        self.clock_reads.set(self.clock_reads.get() + 1);
         self.time.get()
     }
 
@@ -134,7 +150,7 @@ impl Ring for MockBus {
     fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64> {
         Ok(0xd_2000_0000 + live::queue_slot(q)? as u64 * 65536 + u64::from(index % 32) * 2048)
     }
-    fn submit(&self, p: live::TxPacket<'_>) -> Result8265<()> {
+    fn stage_tx(&self, p: live::TxPacket<'_>) -> Result8265<()> {
         assert_eq!(&p.header[..4], &[fw::MVM_TX_CMD, 0, p.index, p.queue]);
         assert_eq!(p.count, (p.frame.len() as u16 + 8).div_ceil(4));
         assert_eq!(p.tfd[8], 0x4d);
@@ -152,7 +168,9 @@ impl Ring for MockBus {
                 assert_eq!(hi >> 4, len);
             }
         }
-        self.transmitted.borrow_mut().push(p.frame.to_vec());
+        self.staged_tx
+            .borrow_mut()
+            .push((p.queue, p.index, p.frame.to_vec()));
         self.rates.borrow_mut().push((p.header[16], p.header[54]));
         Ok(())
     }
@@ -228,13 +246,40 @@ fn station_checks_status_once_per_batch_and_again_after_preemption() {
     bus.interrupts.set(fw::CSR_INT_BIT_HW_ERR);
     assert!(batch.send(session.active().unwrap(), &frame).is_err());
     assert!(live::Batch::begin(&bus).is_err());
-    assert_eq!(bus.transmitted.borrow().len(), live::SLOTS - 1);
-    bus.interrupts.set(0);
+    assert!(batch.flush().is_err());
+    assert!(bus.transmitted.borrow().is_empty());
+    assert_eq!(bus.staged_tx.borrow().len(), live::SLOTS - 1);
+}
+
+#[test]
+fn station_data_publish_rechecks_after_preemption_and_never_rings_empty_or_faulted_batches() {
+    let bus = MockBus::default();
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    let mut frame = [0u8; 64];
+    frame[..2].copy_from_slice(&[8, 0x41]);
+    let mut batch = live::Batch::begin(&bus).unwrap();
+    batch.flush().unwrap();
+    let writes = bus.writes.borrow().len();
     batch.send(session.active().unwrap(), &frame).unwrap();
+    batch.send(session.active().unwrap(), &frame).unwrap();
+    assert_eq!(bus.writes.borrow().len(), writes);
+    assert!(bus.transmitted.borrow().is_empty());
+    batch.flush().unwrap();
+    batch.flush().unwrap();
+    assert_eq!(bus.transmitted.borrow().len(), 2);
     assert_eq!(
-        batch.send(session.active().unwrap(), &frame),
-        Err("station batch exhausted")
+        &bus.writes.borrow()[writes..],
+        &[(fw::HBUS_TARG_WRPTR, 0x402)]
     );
+    batch.send(session.active().unwrap(), &frame).unwrap();
+    bus.time.set(MS / 4);
+    bus.interrupts.set(fw::CSR_INT_BIT_HW_ERR);
+    assert!(batch.flush().is_err());
+    assert_eq!(bus.transmitted.borrow().len(), 2);
+    assert_eq!(bus.writes.borrow().len(), writes + 1);
 }
 
 #[test]
@@ -307,13 +352,23 @@ fn station_tx_credit_wrap_duplicate_and_timeout() {
     frame[..2].copy_from_slice(&[8, 0x41]);
     for batch in 1..=9 {
         let station = session.active().unwrap();
+        let mut tx = live::Batch::begin(&bus).unwrap();
+        let writes = bus.writes.borrow().len();
         for _ in 0..32 {
-            station.transmit(&bus, live::DATA, &frame).unwrap();
+            tx.send(station, &frame).unwrap();
         }
+        assert_eq!(tx.send(station, &frame), Err("station batch exhausted"));
+        tx.flush().unwrap();
+        assert_eq!(
+            &bus.writes.borrow()[writes..],
+            &[(fw::HBUS_TARG_WRPTR, 0x400 | ((u32::from(batch) * 32) & 255))]
+        );
         assert!(station.transmit(&bus, live::DATA, &frame).is_err());
         assert!(station.transmit(&bus, live::MGMT, &frame).is_err());
         bus.completed.set(Some((32 * batch) & 255));
+        bus.clock_reads.set(0);
         assert_eq!(session.pump(&bus), Ok(32));
+        assert_eq!(bus.clock_reads.get(), 1); // one expiry check, no per-reply clock calls
         let q = session.active().unwrap().queue(live::DATA).unwrap();
         assert_eq!(
             (q.pending(), q.acked, q.failed),
@@ -1227,24 +1282,31 @@ mod station {
         (bus, session, station, peer, tk)
     }
 
+    fn send_data(
+        bus: &MockBus,
+        session: &mut Session,
+        station: &mut Station,
+        eth: &[u8],
+    ) -> Result8265<()> {
+        let mut batch = live::Batch::begin(bus)?;
+        station.transmit(&mut batch, session, eth)?;
+        batch.flush()
+    }
+
     #[test]
     fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
         let (mut bus, mut session, mut station, peer, tk) = exchange(false);
         let mut eth = vec![0xff; 6];
         eth.extend(LOCAL);
         eth.extend([8, 6, 1, 2, 3, 4]);
-        assert!(station
-            .transmit(&mut live::Batch::begin(&bus).unwrap(), &mut session, &eth)
-            .is_err());
+        assert!(send_data(&bus, &mut session, &mut station, &eth).is_err());
         session.associate(&bus, &peer).unwrap();
         station.authorize(&mut session, &bus, &peer).unwrap();
         assert_eq!(
             session.active().unwrap().queue(live::DATA).unwrap().acked,
             2
         );
-        station
-            .transmit(&mut live::Batch::begin(&bus).unwrap(), &mut session, &eth)
-            .unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         let tx = bus.transmitted.borrow();
         assert_eq!(tx.len(), 5);
         let sent = &tx[4];
@@ -1285,22 +1347,16 @@ mod station {
         session.pump(&bus).unwrap();
         eth[0] = 2;
         for i in 3..=10 {
-            station
-                .transmit(&mut live::Batch::begin(&bus).unwrap(), &mut session, &eth)
-                .unwrap();
+            send_data(&bus, &mut session, &mut station, &eth).unwrap();
             bus.replies.push(completion(4, i));
             session.pump(&bus).unwrap();
         }
         assert_eq!(*bus.rates.borrow(), [(13, 15); 13]);
-        station
-            .transmit(&mut live::Batch::begin(&bus).unwrap(), &mut session, &eth)
-            .unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         assert_eq!(bus.rates.borrow().last(), Some(&(5, 2)));
         bus.replies.push(completion(4, 11));
         session.pump(&bus).unwrap();
-        station
-            .transmit(&mut live::Batch::begin(&bus).unwrap(), &mut session, &eth)
-            .unwrap();
+        send_data(&bus, &mut session, &mut station, &eth).unwrap();
         assert_eq!(bus.rates.borrow().last(), Some(&(5, 4)));
     }
 }
