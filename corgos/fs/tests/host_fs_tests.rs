@@ -8,9 +8,13 @@
 
 use corgos_abi::posix::*;
 use corgos_fs::{BlockDevice, ExtFs, BLOCK_SIZE};
+use std::cell::Cell;
 
 struct MemBlockDev {
     blocks: Vec<[u8; BLOCK_SIZE]>,
+    reads: Cell<usize>,
+    writes: usize,
+    unreadable: Cell<Option<u32>>,
 }
 
 impl MemBlockDev {
@@ -82,7 +86,12 @@ impl MemBlockDev {
         rd[20] = b'.';
         rd[21] = b'.';
 
-        Self { blocks }
+        Self {
+            blocks,
+            reads: Cell::new(0),
+            writes: 0,
+            unreadable: Cell::new(None),
+        }
     }
 }
 
@@ -91,15 +100,78 @@ impl BlockDevice for MemBlockDev {
         self.blocks.len() as u64
     }
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.reads.set(self.reads.get() + 1);
+        if self.unreadable.get() == Some(blk_num) {
+            return Err(-EIO);
+        }
         let b = self.blocks.get(blk_num as usize).ok_or(-EIO)?;
         dst.copy_from_slice(b);
         Ok(())
     }
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        self.writes += 1;
         let b = self.blocks.get_mut(blk_num as usize).ok_or(-EIO)?;
         b.copy_from_slice(src);
         Ok(())
     }
+}
+
+#[test]
+fn checkout_reuses_path_inodes() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(1024)).unwrap();
+    let dir = "/home/corgi/tree/include/linux";
+    for path in [
+        "/home",
+        "/home/corgi",
+        "/home/corgi/tree",
+        "/home/corgi/tree/include",
+        dir,
+    ] {
+        fs.mkdir(path, 0o755).unwrap();
+    }
+    for i in 0..500 {
+        fs.create_file(&format!("{dir}/header{i:03}.h"), 0o644).unwrap();
+    }
+    let parent = fs.read_inode(fs.resolve_path(dir).unwrap()).unwrap();
+    assert_eq!(parent.size, 3 * BLOCK_SIZE as u64);
+
+    // Count requests at the cache boundary, including hits. A negative lookup,
+    // creation, partial write and stat used to cost 107 block reads. Four
+    // walks need 14 + 14 + 15 + 15 reads, plus 12 for the mutations.
+    let path = format!("{dir}/added.h");
+    fs.device().reads.set(0);
+    let writes = fs.device().writes;
+    assert_eq!(fs.lstat_path(&path).unwrap_err(), -ENOENT);
+    let ino = fs.create_file_owned(&path, 0o644, 1000, 1000).unwrap();
+    assert_eq!(fs.write_file(&path, 0, b"header"), Ok(6));
+    assert_eq!(fs.stat_path(&path).unwrap().st_ino, ino as u64);
+    let reads = fs.device().reads.get();
+    let writes = fs.device().writes - writes;
+    assert!(reads <= 70, "{reads} reads");
+    assert_eq!(writes, 11);
+
+    // Finding a name in block zero must not hide an error later in the directory.
+    let before = fs.device().writes;
+    fs.device().unreadable.set(Some(parent.direct(2)));
+    assert_eq!(fs.resolve_path(&format!("{dir}/header000.h")), Err(-EIO));
+    assert_eq!(fs.create_file(&path, 0o644), Err(-EIO));
+    assert_eq!(fs.device().writes, before);
+}
+
+#[test]
+fn lookup_follows_relative_links_and_preserves_the_final_component() {
+    let mut fs = ExtFs::mount(MemBlockDev::format_ext2(256)).unwrap();
+    fs.mkdir("/src", 0o755).unwrap();
+    fs.mkdir("/src/include", 0o755).unwrap();
+    fs.create_symlink("/src/inc", "include").unwrap();
+    let link = fs.create_symlink("/src/include/ref", "../header").unwrap();
+    assert_eq!(fs.create_file("/src/inc/ref", 0o644), Err(-EEXIST));
+    let file = fs.create_file("/src/header", 0o644).unwrap();
+    let path = "/./src//inc/./ref";
+    assert_eq!(fs.resolve_path(path), Ok(file));
+    assert_eq!(fs.resolve_path_nofollow(path), Ok(link));
+    fs.create_symlink("/src/loop", "loop").unwrap();
+    assert_eq!(fs.resolve_path("/src/loop"), Err(-ELOOP));
 }
 
 #[test]
