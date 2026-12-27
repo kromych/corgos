@@ -9,7 +9,7 @@ use corgos_wifi::iwl7265_fw as fw;
 use corgos_wifi::iwl8265_fw::{
     parse_approved_firmware, FhOperation, FhTransport, APPROVED_FIRMWARE_SIZE,
 };
-use probe::command::{self, Ring, Session};
+use probe::command::{self, live, Ring, Session};
 use probe::{Bus, Result8265, Upload, MS};
 use std::cell::{Cell, RefCell};
 
@@ -30,6 +30,9 @@ struct MockBus {
     sram: Cell<Option<u32>>,
     replies: Vec<Vec<u8>>,
     sent: RefCell<Vec<Vec<u8>>>,
+    completed: Cell<Option<u16>>,
+    cleared: RefCell<Vec<usize>>,
+    transmitted: RefCell<Vec<Vec<u8>>>,
 }
 
 impl Bus for MockBus {
@@ -109,13 +112,29 @@ impl Bus for MockBus {
 
 impl Ring for MockBus {
     fn closed(&self) -> u16 {
+        if let Some(done) = self.completed.get() {
+            return done;
+        }
         if self.delayed_rx && self.now() < 1000 * MS {
             return 0;
         }
-        self.sent.borrow().len().min(self.replies.len()) as u16
+        (self.sent.borrow().len() + self.transmitted.borrow().len()).min(self.replies.len()) as u16
     }
     fn page(&self, index: usize) -> &[u8] {
         &self.replies[index]
+    }
+    fn clear_rx(&self, index: usize) {
+        self.cleared.borrow_mut().push(index);
+    }
+    fn tx_buffer(&self, q: u8, index: u8) -> Result8265<u64> {
+        Ok(0xd_2000_0000 + live::queue_slot(q)? as u64 * 65536 + u64::from(index % 32) * 2048)
+    }
+    fn submit(&self, p: live::TxPacket<'_>) -> Result8265<()> {
+        assert_eq!(&p.header[..4], &[fw::MVM_TX_CMD, 0, p.index, p.queue]);
+        assert_eq!(p.count, (p.frame.len() as u16 + 8).div_ceil(4));
+        assert_eq!(p.tfd[8], 0x4d);
+        self.transmitted.borrow_mut().push(p.frame.to_vec());
+        Ok(())
     }
     fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()> {
         let mut sent = self.sent.borrow_mut();
@@ -131,6 +150,85 @@ fn transfer() -> FhOperation<'static> {
         data: &[1; 4096],
         extended: true,
     }
+}
+
+fn completion(q: u8, index: u8) -> Vec<u8> {
+    let mut payload = [0; 44];
+    payload[0] = 1;
+    payload[36] = 1;
+    payload[40] = index.wrapping_add(1);
+    packet(fw::MVM_TX_CMD, u16::from_be_bytes([q, index]), &payload)
+}
+
+#[test]
+fn live_wrap_reposts_consumed_slots_only_and_limits_batches() {
+    let bus = MockBus {
+        replies: (0..=255).map(|_| packet(0xb1, 0x8000, &[])).collect(),
+        ..Default::default()
+    };
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    bus.completed.set(Some(248));
+    assert_eq!(session.pump(&bus), Ok(32));
+    assert_eq!(*bus.cleared.borrow(), (0..32).collect::<Vec<_>>());
+    assert_eq!(
+        bus.writes.borrow().last(),
+        Some(&(fw::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, 24))
+    );
+    while session.pump(&bus).unwrap() != 0 {}
+    bus.completed.set(Some(3));
+    assert_eq!(session.pump(&bus), Ok(11));
+    assert_eq!(session.consumed, 259);
+    bus.completed.set(Some(2));
+    assert!(session.pump(&bus).is_err());
+    bus.completed.set(Some(256));
+    assert!(session.pump(&bus).is_err());
+}
+
+#[test]
+fn station_tx_credit_wrap_duplicate_and_timeout() {
+    let bus = MockBus {
+        replies: (0..=255)
+            .map(|index| completion(live::DATA, index))
+            .collect(),
+        ..Default::default()
+    };
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    let mut frame = [0u8; 64];
+    frame[..2].copy_from_slice(&[8, 0x41]);
+    for batch in 1..=9 {
+        let station = session.active().unwrap();
+        for _ in 0..32 {
+            station.transmit(&bus, live::DATA, &frame).unwrap();
+        }
+        assert!(station.transmit(&bus, live::DATA, &frame).is_err());
+        assert!(station.transmit(&bus, live::MGMT, &frame).is_err());
+        bus.completed.set(Some((32 * batch) & 255));
+        assert_eq!(session.pump(&bus), Ok(32));
+        let q = session.active().unwrap().queue(live::DATA).unwrap();
+        assert_eq!(
+            (q.pending(), q.acked, q.failed),
+            (0, u64::from(batch) * 32, 0)
+        );
+    }
+    bus.completed.set(Some(33));
+    assert_eq!(session.pump(&bus), Err("invalid station TX completion"));
+    let mut session = Session::default();
+    session
+        .start_live(&bus, "fixture", &calibrated_radio())
+        .unwrap();
+    session
+        .active()
+        .unwrap()
+        .transmit(&bus, live::DATA, &frame)
+        .unwrap();
+    bus.time.set(2000 * MS);
+    assert_eq!(session.pump(&bus), Err("station TX timeout"));
 }
 
 #[test]
@@ -474,8 +572,8 @@ fn bounded_commands_abort_on_timeout_fault_and_exhaustion() {
 fn calibrated_radio() -> command::Radio {
     let mut bus = nvm();
     let mut reg = vec![0; 2048];
-    for i in [0, 5, 10] {
-        reg[2 * i] = 1;
+    for i in [0, 5, 10, 43] {
+        reg[2 * i] = 9;
         reg[2 * i + 1] = 1;
     }
     let mut tail = vec![0; 400];
@@ -701,4 +799,173 @@ fn every_shutdown_path_disables_pci_even_if_device_stop_failed() {
         .writes
         .borrow()
         .contains(&(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0)));
+}
+
+mod station {
+    use super::*;
+    use command::station::{valid, Station};
+    use corgos_wifi::{crypto, ieee80211 as wlan, WifiConfig};
+    const AP: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const LOCAL: [u8; 6] = [2, 3, 4, 5, 6, 7];
+    fn config() -> WifiConfig {
+        WifiConfig {
+            ssid: "fixture".into(),
+            psk: "example passphrase".into(),
+        }
+    }
+    fn from_ap(kind: u8, flags: u8) -> Vec<u8> {
+        let mut f = vec![0; 24];
+        f[..2].copy_from_slice(&[kind, flags]);
+        f[4..10].copy_from_slice(&LOCAL);
+        f[10..16].copy_from_slice(&AP);
+        f[16..22].copy_from_slice(&AP);
+        f
+    }
+    fn mpdu(frame: &[u8]) -> Vec<u8> {
+        let mut data = (frame.len() as u32).to_le_bytes().to_vec();
+        data.extend(frame);
+        data.extend([3, 0, 0, 0]);
+        packet(fw::MVM_REPLY_RX_MPDU_CMD, 0x8000, &data)
+    }
+    fn scan(allowed: bool) -> MockBus {
+        let mut bus = listen_bus();
+        // Channel 153 is index 43 in the 8000 extended channel map.
+        bus.replies[5][8 + 16 + 43 * 4..8 + 18 + 43 * 4]
+            .copy_from_slice(&[if allowed { 9 } else { 1 }, 1]);
+        let mut beacon = from_ap(0x80, 0);
+        beacon.extend([0; 8]);
+        beacon.extend([100, 0, 0x11, 0, 0, 7]);
+        beacon.extend(b"fixture");
+        let mut phy = [0; 24];
+        phy[22] = 153;
+        let mut page = packet(fw::MVM_REPLY_RX_PHY_CMD, 0x8000, &phy);
+        page.extend(mpdu(&beacon)); // privacy bit only is insufficient
+        beacon.extend(wlan::WPA2_CCMP_RSN_IE);
+        page.extend(mpdu(&beacon));
+        page.extend_from_slice(&bus.replies[7]);
+        bus.replies[7] = page;
+        bus
+    }
+    fn key_packets() -> (Vec<u8>, Vec<u8>, [u8; 16]) {
+        let conf = config();
+        let mut ap = wlan::Wpa2Handshake::new(&conf.psk, &conf.ssid, AP, LOCAL, 0);
+        ap.snonce = [8; 32];
+        let mut e = vec![0; 99];
+        e[..9].copy_from_slice(&[2, 3, 0, 95, 2, 0, 0x8a, 0, 16]);
+        e[16] = 1;
+        e[17..49].fill(9);
+        ap.handle_eapol(&e).unwrap();
+        let mut f = from_ap(0x08, 2);
+        f.extend([0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]);
+        let first = mpdu(&[&f[..], &e].concat());
+        let mut kde = wlan::WPA2_CCMP_RSN_IE.to_vec();
+        kde.extend([0xdd, 22, 0, 0x0f, 0xac, 1, 1, 0]);
+        kde.extend([7; 16]);
+        kde.extend([0xdd, 0]);
+        let wrapped = crypto::aes_key_wrap(&ap.kek, &kde).unwrap();
+        e[2..4].copy_from_slice(&(95 + wrapped.len() as u16).to_be_bytes());
+        e[5..7].copy_from_slice(&0x13cau16.to_be_bytes());
+        e[16] = 2;
+        e[97..99].copy_from_slice(&(wrapped.len() as u16).to_be_bytes());
+        e.extend(wrapped);
+        let mic = crypto::hmac_sha1(&ap.kck, &e);
+        e[81..97].copy_from_slice(&mic[..16]);
+        f.extend(e);
+        (first, mpdu(&f), ap.tk)
+    }
+
+    #[test]
+    fn configured_wpa2_only_and_restricted_channel_never_transmits() {
+        assert!(!valid(&WifiConfig {
+            psk: String::new(),
+            ..config()
+        }));
+        let mut session = Session::default();
+        let bus = scan(false);
+        let radio = calibrated_radio();
+        session.start_live(&bus, "fixture", &radio).unwrap();
+        assert_eq!(session.listen(&bus, &radio), Ok(None));
+        assert!(session.configure(&bus, &radio).is_err());
+        assert!(bus.transmitted.borrow().is_empty());
+        let mut session = Session::default();
+        let bus = scan(true);
+        session.start_live(&bus, "other", &radio).unwrap();
+        session.listen(&bus, &radio).unwrap();
+        assert!(session.configure(&bus, &radio).is_err());
+        assert!(bus.transmitted.borrow().is_empty());
+    }
+
+    #[test]
+    fn authorized_station_exchanges_protected_ethernet_after_final_ack() {
+        let mut bus = scan(true);
+        let mut event = [0; 16];
+        event[0] = 1;
+        event[8] = 42;
+        let mut start = [0; 24];
+        start[8] = 42;
+        start[16] = 1;
+        start[20] = 1;
+        let mut auth = from_ap(0xb0, 0);
+        auth.extend([0, 0, 2, 0, 0, 0]);
+        let mut assoc = from_ap(0x10, 0);
+        assoc.extend([0x11, 0, 0, 0, 1, 0xc0]);
+        let (first, third, tk) = key_packets();
+        bus.replies.extend([
+            packet(8, 8, &[]),
+            packet(0x28, 9, &[]),
+            packet(0x2b, 10, &[0; 4]),
+            packet(0x18, 11, &[1, 0, 0, 0]),
+            packet(0x1d, 12, &[0, 0, 8, 5]),
+            packet(0x1d, 13, &[0, 0, 0, 4]),
+            packet(0x18, 14, &[1, 0, 0, 0]),
+            [packet(0x29, 15, &event), packet(0x2a, 0x8000, &start)].concat(),
+            [completion(5, 0), mpdu(&auth)].concat(),
+            [completion(5, 1), mpdu(&assoc), first].concat(),
+            packet(0x18, 16, &[1, 0, 0, 0]),
+            packet(0x28, 17, &[]),
+            packet(0x2c, 18, &[]),
+            packet(0xd0, 19, &[]),
+            [completion(4, 0), third.clone()].concat(),
+            [completion(4, 1), third].concat(),
+        ]);
+        let mut session = Session::default();
+        let radio = calibrated_radio();
+        session.start_live(&bus, "fixture", &radio).unwrap();
+        assert_eq!(session.listen(&bus, &radio), Ok(Some((1, 3))));
+        let peer = session.configure(&bus, &radio).unwrap();
+        assert_eq!(peer.channel, 153);
+        let mut station = Station::new(&config(), &peer, LOCAL, [8; 32]).unwrap();
+        let mut eth = vec![0xff; 6];
+        eth.extend(LOCAL);
+        eth.extend([8, 6, 1, 2, 3, 4]);
+        assert!(station.transmit(&bus, &mut session, &eth).is_err());
+        session.associate(&bus, &peer).unwrap();
+        station.authorize(&mut session, &bus, &peer).unwrap();
+        assert_eq!(
+            session.active().unwrap().queue(live::DATA).unwrap().acked,
+            2
+        );
+        station.transmit(&bus, &mut session, &eth).unwrap();
+        let tx = bus.transmitted.borrow();
+        assert_eq!(tx.len(), 5);
+        let sent = &tx[4];
+        assert_eq!(sent[1], 0x41);
+        let (llc, pn) = crypto::ccmp_decrypt(&tk, &sent[..24], &sent[24..]).unwrap();
+        assert_eq!((pn, &llc[6..]), (1, &eth[12..]));
+        let mut dst = [0; 2048];
+        let mut frame = from_ap(8, 0x42);
+        let body = crypto::ccmp_encrypt(&tk, &frame, 0, 2, &llc).unwrap();
+        frame.extend(body);
+        assert_eq!(station.receive(&frame, &mut dst), Some(eth.len()));
+        assert_eq!(&dst[12..eth.len()], &eth[12..]);
+        assert_eq!(station.receive(&frame, &mut dst), None);
+        frame[1] = 2;
+        assert_eq!(station.receive(&frame, &mut dst), None);
+        let mut group = from_ap(8, 0x42);
+        group[4..10].fill(255);
+        let body = crypto::ccmp_encrypt(&[7; 16], &group, 1, 1, &llc).unwrap();
+        group.extend(body);
+        assert_eq!(station.receive(&group, &mut dst), Some(eth.len()));
+        assert_eq!(station.receive(&group, &mut dst), None);
+    }
 }

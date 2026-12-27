@@ -1,0 +1,199 @@
+//! Station-only capabilities. The passive probe never touches the network
+//! ring, requests entropy, or reads a Wi-Fi configuration.
+use super::{
+    command::station::{self, Station},
+    fw, live, Bus, Device, Result8265, Session, MS,
+};
+use corgos_abi::{
+    cap::{CapId, CapKind, CAP_SELF_ASPACE},
+    ipc::EventWaitItem,
+    syscall::SysError,
+    vm::VmPerms,
+};
+use corgos_servers::{
+    nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_SLOT_STRIDE},
+    wifi_files::read_config,
+    ServerBootConfig, SLOT_HW_IRQ, SLOT_NIC0_RX_NOTIF, SLOT_NIC0_SHM, SLOT_NIC0_TX_NOTIF,
+};
+use corgos_wifi::WifiConfig;
+use libcorgo::{heap, sys, uprintln};
+
+pub(super) struct Network {
+    pub(super) config: WifiConfig,
+    pub(super) nonce: [u8; 32],
+    va: u64,
+    ring: NicShmRing,
+    irq: CapId,
+}
+
+impl Network {
+    pub(super) fn wait(cfg: &ServerBootConfig) -> Result8265<Self> {
+        // Daemon readiness was signalled at entry. A Live user can now
+        // provision a RAM-only configuration over the wired interface.
+        let mut logged = false;
+        let config = loop {
+            if let Some(config) = read_config().filter(station::valid) {
+                break config;
+            }
+            if !logged {
+                uprintln!("[iwlwifid] 8265 waiting for a WPA2 station configuration");
+                logged = true;
+            }
+            sys::thread_sleep_ns(3000 * MS);
+        };
+        let mut nonce = [0; 32];
+        sys::random_bytes(&mut nonce);
+        let va = heap::reserve_va_range((NIC_RING_PAGES * 4096) as u64);
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            SLOT_NIC0_SHM,
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            NIC_RING_PAGES as u64,
+        )
+        .map_err(|_| "station ring mapping failed")?;
+        // SAFETY: the full NIC ring is mapped RW above. The handle is
+        // private and all accesses end before the mapping is dropped.
+        let ring = unsafe { NicShmRing::from_mapped(va) };
+        ring.set_link_up(false);
+        let irq = match sys::cap_create(CapKind::Notification, 0, 0, 0) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, NIC_RING_PAGES as u64);
+                return Err("station IRQ notification unavailable");
+            }
+        };
+        let network = Self {
+            config,
+            nonce,
+            va,
+            ring,
+            irq,
+        };
+        sys::irq_bind(SLOT_HW_IRQ, irq, 1, cfg.target_cpu)
+            .map_err(|_| "station IRQ binding failed")?;
+        Ok(network)
+    }
+
+    fn notify(&self, badge: u64) -> Result8265<()> {
+        sys::notify_signal(SLOT_NIC0_RX_NOTIF, badge).map_err(|_| "netd notification failed")
+    }
+
+    pub(super) fn serve(
+        &self,
+        dev: &Device,
+        session: &mut Session,
+        station: &mut Station,
+    ) -> Result8265<()> {
+        self.ring.publish_mac(session.active()?.local);
+        self.ring.set_link_up(true);
+        uprintln!("[iwlwifid] 8265 WPA2 authorized, link up");
+        let result = self
+            .notify(1)
+            .and_then(|()| self.service(dev, session, station));
+        self.ring.set_link_up(false);
+        let _ = self.notify(1);
+        result
+    }
+
+    fn service(
+        &self,
+        dev: &Device,
+        session: &mut Session,
+        station: &mut Station,
+    ) -> Result8265<()> {
+        let mut items = [
+            EventWaitItem {
+                cap: self.irq,
+                kind: 0,
+                user_data: 1,
+                triggered_badge: 0,
+            },
+            EventWaitItem {
+                cap: SLOT_NIC0_TX_NOTIF,
+                kind: 0,
+                user_data: 2,
+                triggered_badge: 0,
+            },
+        ];
+        let mut eth = [0; NIC_SLOT_STRIDE];
+        loop {
+            // Acknowledge old causes before consuming the producer index.
+            // Re-arm MSI before draining to avoid a lost wakeup. A bounded
+            // wait also covers devices that close a page after their IRQ.
+            dev.write(fw::CSR_INT_MASK, 0);
+            let irq = dev.interrupts()?;
+            dev.write(fw::CSR_INT, irq);
+            dev.write(
+                fw::CSR_FH_INT_STATUS,
+                fw::CSR_FH_INT_RX_MASK | fw::CSR_FH_INT_TX_MASK,
+            );
+            sys::irq_ack(SLOT_HW_IRQ).map_err(|_| "station IRQ acknowledge failed")?;
+            dev.write(fw::CSR_INT_MASK, fw::CSR_INI_SET_MASK);
+            let n = session.pump(dev)?;
+            let active = session.active()?;
+            if dev.now().saturating_sub(active.last_beacon) > 10_000 * MS {
+                return Err("station beacon timeout");
+            }
+            let mut badge = 0;
+            for _ in 0..live::SLOTS {
+                let Some(frame) = active.incoming.pop_front() else {
+                    break;
+                };
+                if let Some(len) = station.receive(&frame, &mut eth) {
+                    if self.ring.push_rx(&eth[..len]) {
+                        badge |= 1;
+                    } else {
+                        active.dropped += 1;
+                    }
+                }
+            }
+            let had_backlog = self.ring.tx_used() >= 192;
+            for _ in 0..live::SLOTS {
+                if session.active()?.queue(live::DATA)?.full() {
+                    break;
+                }
+                let Some(len) = self.ring.pop_tx(&mut eth) else {
+                    break;
+                };
+                station.transmit(dev, session, &eth[..len])?;
+            }
+            if self.ring.tx_used() < 192 && (self.ring.take_tx_blocked() || had_backlog) {
+                badge |= 2;
+            }
+            if badge != 0 {
+                self.notify(badge)?;
+            }
+            let active = session.active()?;
+            if n >= live::RX_BUDGET
+                || !active.incoming.is_empty()
+                || (self.ring.tx_used() != 0 && !active.queue(live::DATA)?.full())
+            {
+                continue;
+            }
+            match sys::event_wait(&mut items, 50 * MS) {
+                Ok(_) | Err(SysError::TimedOut) => {}
+                Err(_) => return Err("station event wait failed"),
+            }
+        }
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, NIC_RING_PAGES as u64).is_err() {
+            uprintln!("[iwlwifid] 8265 ring unmap failed");
+        }
+        for cap in [
+            SLOT_HW_IRQ,
+            self.irq,
+            SLOT_NIC0_SHM,
+            SLOT_NIC0_RX_NOTIF,
+            SLOT_NIC0_TX_NOTIF,
+        ] {
+            if sys::cap_delete(cap).is_err() {
+                uprintln!("[iwlwifid] 8265 station capability release failed");
+            }
+        }
+    }
+}
