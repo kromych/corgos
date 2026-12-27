@@ -1,3 +1,4 @@
+use super::history::Operation;
 use super::{
     join, require, Entry, Error, Fs, Head, Kind, Object, PushPolicy, Repository, Result, MAX_OBJECT,
 };
@@ -14,7 +15,9 @@ usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] cat-file (-t|-s|-p) REV
        corgit [-C DIR] rev-parse REV
        corgit [-C DIR] show-ref
-       corgit [-C DIR] merge --ff-only REV
+       corgit [-C DIR] merge [--ff-only] REV
+       corgit [-C DIR] merge [--no-ff] --author 'Name <email>' -m MESSAGE REV
+       corgit [-C DIR] rebase --author 'Name <email>' REV
        corgit [-C DIR] pull SOURCE [REF]
        corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
        corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
@@ -68,7 +71,21 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let id = open()?.switch(root, Some(name), false, None)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
-        ["merge", "--ff-only", rev] => {
+        ["merge", "--author", author, "-m", message, rev]
+        | ["merge", "--no-ff", "--author", author, "-m", message, rev] => {
+            let mode = Operation::Merge {
+                author,
+                message,
+                no_ff: args.len() == 7,
+            };
+            let id = open()?.integrate(root, rev, mode)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["rebase", "--author", author, rev] => {
+            let id = open()?.integrate(root, rev, Operation::Rebase(author))?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["merge", rev] | ["merge", "--ff-only", rev] => {
             let id = open()?.fast_forward(root, rev)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }

@@ -107,18 +107,7 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     pub fn fast_forward(&self, root: &str, rev: &str) -> Result<Oid> {
-        let state = self.snapshot(root)?;
-        if !matches!(state.head, Head::Branch(_)) {
-            return Err(Error::Unsupported("detached HEAD"));
-        }
-        let id = self.commit_id(self.resolve(rev)?)?;
-        if let Some(old) = state.tip {
-            if id == old {
-                return Ok(old);
-            }
-            self.require_ancestor(old, id)?;
-        }
-        self.transition(root, &state, id, self.files_at(id)?, Transition::Advance)
+        self.integrate(root, rev, super::history::Operation::FastForward)
     }
 
     pub fn switch(

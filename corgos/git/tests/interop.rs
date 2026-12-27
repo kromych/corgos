@@ -937,3 +937,135 @@ fn local_pull_advances_a_branch_and_keeps_unrelated_edits() {
         b" M hello.txt\n"
     );
 }
+
+fn diverged() -> Scratch {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    let path = repo.0.join("lines");
+    fs::write(&path, b"one\ntwo\nthree\nfour\nfive\n").unwrap();
+    repo.corgit(&["commit", "--author", AUTHOR, "-m", "base", "lines"]);
+    repo.corgit(&["checkout", "-b", "topic"]);
+    fs::write(&path, b"one\ntwo\nthree\nfour\nFIVE\n").unwrap();
+    repo.git(&["commit", "-am", "last line"]);
+    fs::write(repo.0.join("topic-only"), "unique").unwrap();
+    repo.corgit(&[
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "add topic file",
+        "topic-only",
+    ]);
+    repo.corgit(&["switch", "main"]);
+    fs::write(path, b"ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+    repo.git(&["commit", "-am", "first line"]);
+    repo.git(&["gc", "--quiet"]);
+    repo
+}
+
+#[test]
+fn three_way_merge_and_linear_rebase_are_interoperable_and_protect_local_edits() {
+    for rebase in [false, true] {
+        let repo = diverged();
+        let main = repo.git(&["rev-parse", "main"]);
+        let topic = repo.git(&["rev-parse", "topic"]);
+        let args = if rebase {
+            repo.corgit(&["checkout", "topic"]);
+            vec!["rebase", "--author", AUTHOR, "main"]
+        } else {
+            repo.reject(&["merge", "--ff-only", "topic"]);
+            vec!["merge", "--author", AUTHOR, "-m", "both sides", "topic"]
+        };
+        let original = repo.git(&["rev-parse", "HEAD"]);
+        let path = repo.0.join("lines");
+        fs::write(&path, b"keep this").unwrap();
+        repo.reject(&args);
+        assert_eq!(fs::read(&path).unwrap(), b"keep this");
+        repo.git(&["add", "lines"]);
+        let before = fs::read(repo.0.join(".git/index")).unwrap();
+        repo.reject(&args);
+        assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), before);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), original);
+        repo.git(&["restore", "--staged", "--worktree", "lines"]);
+        repo.corgit(&args);
+        assert_eq!(fs::read(path).unwrap(), b"ONE\ntwo\nthree\nfour\nFIVE\n");
+        assert_eq!(fs::read(repo.0.join("topic-only")).unwrap(), b"unique");
+        assert_eq!(repo.git(&["rev-parse", "ORIG_HEAD"]), original);
+        if rebase {
+            assert_eq!(repo.git(&["rev-parse", "HEAD~2"]), main);
+            assert_eq!(
+                repo.git(&["log", "-2", "--format=%s"]),
+                b"add topic file\nlast line\n"
+            );
+            assert_eq!(
+                repo.git(&["log", "-1", "--format=%an (%ae) - %cn", "HEAD^"]),
+                b"Test (test@example.invalid) - Corgi Test\n"
+            );
+            assert_ne!(repo.git(&["rev-parse", "HEAD"]), topic);
+        } else {
+            assert_eq!(repo.git(&["rev-parse", "HEAD^1"]), main);
+            assert_eq!(repo.git(&["rev-parse", "HEAD^2"]), topic);
+            assert_eq!(repo.git(&["log", "-1", "--format=%s"]), b"both sides\n");
+        }
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+        repo.git(&["fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn conflicts_stop_before_any_ref_or_index_changes_even_late_in_rebase() {
+    let repo = diverged();
+    fs::write(repo.0.join("topic-only"), "independent").unwrap();
+    repo.corgit(&[
+        "commit",
+        "--author",
+        AUTHOR,
+        "-m",
+        "same name",
+        "topic-only",
+    ]);
+    for rebase in [false, true] {
+        let args = if rebase {
+            repo.corgit(&["switch", "topic"]);
+            vec!["rebase", "--author", AUTHOR, "main"]
+        } else {
+            vec!["merge", "--author", AUTHOR, "-m", "both", "topic"]
+        };
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let before = fs::read(repo.0.join(".git/index")).unwrap();
+        let out = repo.command(env!("CARGO_BIN_EXE_corgit"), &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("conflict at topic-only"));
+        assert_eq!(tip, repo.git(&["rev-parse", "HEAD"]));
+        assert_eq!(before, fs::read(repo.0.join(".git/index")).unwrap());
+        assert!(!repo.0.join(".git/ORIG_HEAD").exists());
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+}
+
+#[test]
+fn explicit_no_ff_creates_two_parents_and_rebase_refuses_to_flatten_a_merge() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    repo.commit();
+    repo.corgit(&["branch", "independent"]);
+    repo.corgit(&["switch", "-c", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "new"]);
+    repo.corgit(&["checkout", "main"]);
+    repo.corgit(&[
+        "merge", "--no-ff", "--author", AUTHOR, "-m", "merge", "topic",
+    ]);
+    let merged = repo.git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD^2"]),
+        repo.git(&["rev-parse", "topic"])
+    );
+    repo.corgit(&["switch", "independent"]);
+    repo.git(&["commit", "--allow-empty", "-m", "new base"]);
+    repo.corgit(&["switch", "main"]);
+    repo.reject(&["rebase", "--author", AUTHOR, "independent"]);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), merged);
+    repo.git(&["fsck", "--strict"]);
+}
