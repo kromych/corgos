@@ -68,7 +68,7 @@ Eight runs of `stresstest` passed all four phases on eight logical CPUs with zer
 
 On `c9468b9`, [Snout](snout.md) read the `5986:2115` camera as UVC 1.0, 480 Mbit/s, bus 1 slot 7. Interface 1 advertised 11 isochronous settings on endpoint `0x81`, from 192 to 3060 bytes per service interval. The camera advertised nine MJPEG and nine YUY2 modes. These include 640×480 MJPEG and 320×240 YUY2 at 30 fps. The shutter can stay closed for enumeration. The slot can change on another boot.
 
-A root SSH request for an absent test selector failed the active-console check and created no file. To check the sensor, run `snout --list` at the physical console, open the shutter, then try `snout --capture photo.jpg` and `view photo.jpg` from an ordinary account. Watch the camera light and check that it turns off. Keep the USB Ethernet adapter attached to exercise concurrent traffic. A mode listing alone does not verify a captured picture.
+Root SSH requests for an absent test selector failed the active-console check for JPEG on `c9468b9` and PNG on `49a21ad`. Neither created a file. To check the sensor, run `snout --list` at the physical console, open the shutter, then try `snout --capture photo.jpg` and `view photo.jpg` from an ordinary account. On `49a21ad` or later also try `snout --capture photo.png` for the smaller YUY2 mode. Watch the camera light and check that it turns off. Keep the USB Ethernet adapter attached to exercise concurrent traffic. A mode listing alone does not verify a captured picture.
 
 ## Follow-up checks
 
@@ -115,6 +115,10 @@ Before the second stop the driver can listen once on channels 1, 6 and 11. It re
 ### Physical trial results
 
 On `eaea077`, firmware `36.c8e8e144` completed 11 upload chunks and reached `INIT ALIVE` with the radio enabled. The first NVM read failed because the card did not echo the section number. With command sequence and offset matching in `c9468b9`, the driver reached optional section 11, which returned status `0x0100` and the requested length. Both trials stopped the card and disabled PCI DMA. The wired default route remained on `usb0`. The second boot had ten ready daemons with no restarts, 1694 DMA pages and zero accounting deltas.
+
+On `49a21ad`, the driver used the verified hardware address when the optional override was unavailable. NVM version `0x101b` reported antenna mask `0x33` and 46 channels. Calibration produced 17 blocks in 62 ms. Runtime firmware started, enabled paging, replayed all 17 blocks and configured the PHY. The passive sweep heard **12 beacons on three channels**. The same access point can send several beacons. INIT stopped after 136 ms and runtime after 484 ms. Both stops confirmed PCI DMA disabled. The system returned to 1694 DMA pages. All ten daemons stayed ready with zero restarts. The filesystem check was clean and the internal NVMe drive remained read-only.
+
+Keep the RTL8153 connected. The 8265 probe shuts the device down after listening. A working `wlan0` still requires a persistent receive and transmit path, association, key installation and link notifications to `netd`.
 
 ## Regression tests
 
