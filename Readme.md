@@ -159,7 +159,7 @@ Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configura
 
 ### Terminal Sessions
 
-Run `tmux new -s work` on the console or over SSH. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
+Run `tmux new -s work` under your own account on the console or over SSH. No `sudo` is needed. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
 
 To start a separate session in the background, use `-d`. After attaching, detach again before the final command.
 
@@ -198,7 +198,18 @@ Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) and [Dell XPS 13 9370](docs/xps_9370_bringup.md). To connect, create `/etc/wifi.conf` as root with mode `0600` and put `ssid=...` and `psk=...` on separate lines. The installer leaves the Live session's Wi-Fi settings behind. Configure the installed system separately.
+Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) and [Dell XPS 13 9370](docs/xps_9370_bringup.md).
+
+On a persistent root filesystem, run `sudo nano /etc/wifi.conf` and enter your network name and WPA2 passphrase in the editor. This keeps the passphrase out of shell history.
+
+```ini
+ssid=Your network name
+psk=Your passphrase
+```
+
+Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
+
+The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
 
 The [ThinkPad 8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests initialization only. Keep a wired connection for networking.
 
@@ -411,7 +422,7 @@ CI keeps each target's images and checksums as Actions artifacts for 14 days. Pu
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
-Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
+Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, restricted command diagnostics, private Wi-Fi configuration in `nano`, ordinary user `tmux` sessions and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
 ```sh
 python3 tools/test_live_install.py
