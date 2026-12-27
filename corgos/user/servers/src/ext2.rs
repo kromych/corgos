@@ -358,6 +358,50 @@ impl BlockDevice for BlkIpcDevice {
     }
 
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.write_many(start_blk, blocks)
+    }
+
+    fn write_block_runs(
+        &mut self,
+        runs: &[(u32, usize)],
+        blocks: &[[u8; BLOCK_SIZE]],
+    ) -> Result<(), i32> {
+        self.write_runs(runs, blocks)
+    }
+
+    fn write_cached_runs(
+        &mut self,
+        runs: &[(u32, usize)],
+        pages: &[&[u8; BLOCK_SIZE]],
+    ) -> Option<Result<(), i32>> {
+        Some(self.write_runs(runs, pages))
+    }
+
+    fn flush(&mut self) -> Result<(), i32> {
+        if self.ram_va != 0 {
+            return Ok(());
+        }
+        let mut req = IpcMsg {
+            tag: PosixOp::BlkFlush as u64,
+            ..IpcMsg::default()
+        };
+        req.words[0] = self.dev_idx;
+        match crate::ipc_call_resilient(self.blk_ep, &req) {
+            Ok(rep) => {
+                let rv = rep.words[0] as i64;
+                if rv < 0 && rv as i32 != -corgos_abi::posix::ENOSYS {
+                    Err(rv as i32)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(_) => Err(-EIO),
+        }
+    }
+}
+
+impl BlkIpcDevice {
+    fn write_many<B: core::borrow::Borrow<[u8; BLOCK_SIZE]>>(&mut self, start_blk: u32, blocks: &[B]) -> Result<(), i32> {
         let start = start_blk as u64;
         let end = start.checked_add(blocks.len() as u64).ok_or(-EIO)?;
         if end > self.total_blocks {
@@ -368,7 +412,7 @@ impl BlockDevice for BlkIpcDevice {
             // SAFETY: `init` mapped `self.total_blocks * BLOCK_SIZE` bytes RW at `self.ram_va` exclusively for `vfsd`, and `end <= self.total_blocks`.
             let dst = unsafe { core::slice::from_raw_parts_mut(base, blocks.len() * BLOCK_SIZE) };
             for (i, blk) in blocks.iter().enumerate() {
-                dst[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk);
+                dst[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk.borrow());
             }
             return Ok(());
         }
@@ -380,7 +424,7 @@ impl BlockDevice for BlkIpcDevice {
             let shm_slice =
                 unsafe { core::slice::from_raw_parts_mut(self.shm_va as *mut u8, bytes) };
             for (i, blk) in blocks[done..done + batch].iter().enumerate() {
-                shm_slice[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk);
+                shm_slice[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(blk.borrow());
             }
             let mut req = IpcMsg {
                 tag: PosixOp::BlkWrite as u64,
@@ -403,10 +447,10 @@ impl BlockDevice for BlkIpcDevice {
         Ok(())
     }
 
-    fn write_block_runs(
+    fn write_runs<B: core::borrow::Borrow<[u8; BLOCK_SIZE]>>(
         &mut self,
         runs: &[(u32, usize)],
-        blocks: &[[u8; BLOCK_SIZE]],
+        blocks: &[B],
     ) -> Result<(), i32> {
         let mut remaining = blocks.len();
         for &(start, count) in runs {
@@ -424,7 +468,7 @@ impl BlockDevice for BlkIpcDevice {
         if runs.len() == 1 || runs.len() > 16 || !self.supports_write_batch || blocks.len() > MAX_BATCH_BLOCKS {
             let mut off = 0usize;
             for &(start_blk, cnt) in runs {
-                self.write_blocks(start_blk, &blocks[off..off + cnt])?;
+                self.write_many(start_blk, &blocks[off..off + cnt])?;
                 off += cnt;
             }
             return Ok(());
@@ -450,7 +494,7 @@ impl BlockDevice for BlkIpcDevice {
             }
             let payload_base = (self.shm_va + BLOCK_SIZE as u64) as *mut u8;
             for (i, blk) in blocks.iter().enumerate() {
-                core::ptr::copy_nonoverlapping(blk.as_ptr(), payload_base.add(i * BLOCK_SIZE), BLOCK_SIZE);
+                core::ptr::copy_nonoverlapping(blk.borrow().as_ptr(), payload_base.add(i * BLOCK_SIZE), BLOCK_SIZE);
             }
         }
         let mut req = IpcMsg {
@@ -468,7 +512,7 @@ impl BlockDevice for BlkIpcDevice {
             self.supports_write_batch = false;
             let mut off = 0usize;
             for &(start_blk, cnt) in runs {
-                self.write_blocks(start_blk, &blocks[off..off + cnt])?;
+                self.write_many(start_blk, &blocks[off..off + cnt])?;
                 off += cnt;
             }
             return Ok(());
@@ -480,28 +524,6 @@ impl BlockDevice for BlkIpcDevice {
             return Err(-EIO);
         }
         Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), i32> {
-        if self.ram_va != 0 {
-            return Ok(());
-        }
-        let mut req = IpcMsg {
-            tag: PosixOp::BlkFlush as u64,
-            ..IpcMsg::default()
-        };
-        req.words[0] = self.dev_idx;
-        match crate::ipc_call_resilient(self.blk_ep, &req) {
-            Ok(rep) => {
-                let rv = rep.words[0] as i64;
-                if rv < 0 && rv as i32 != -corgos_abi::posix::ENOSYS {
-                    Err(rv as i32)
-                } else {
-                    Ok(())
-                }
-            }
-            Err(_) => Err(-EIO),
-        }
     }
 }
 

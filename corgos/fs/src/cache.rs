@@ -135,10 +135,29 @@ impl<D: BlockDevice> CacheInner<D> {
         }
     }
 
+    // The cache lock keeps pages stable until the synchronous submission
+    // completes. IPC devices can copy them straight into shared memory.
+    fn submit(&mut self, runs: &[(u32, usize)], slots: &[usize]) -> Result<(), i32> {
+        let first = self.slots[slots[0]].data.as_ref();
+        if slots.len() == 1 {
+            return self.dev.write_block(runs[0].0, first);
+        }
+        let mut pages = [first; MAX_BATCH_BLOCKS];
+        let pages = &mut pages[..slots.len()];
+        for (page, &slot) in pages.iter_mut().zip(slots) {
+            *page = self.slots[slot].data.as_ref();
+        }
+        if let Some(result) = self.dev.write_cached_runs(runs, pages) {
+            return result;
+        }
+        self.batch_buf.clear();
+        self.batch_buf.extend(pages.iter().map(|page| **page));
+        self.dev.write_block_runs(runs, &self.batch_buf)
+    }
+
     /// Coalesce and flush up to `MAX_BATCH_BLOCKS` contiguous dirty blocks starting at `start_blk`.
     fn flush_dirty_run(&mut self, start_blk: u32) -> Result<usize, i32> {
         self.require_writable()?;
-        self.batch_buf.clear();
         let mut run_slots = [0usize; MAX_BATCH_BLOCKS];
         let mut count = 0usize;
         let mut cur = start_blk;
@@ -151,7 +170,6 @@ impl<D: BlockDevice> CacheInner<D> {
             if !slot.valid || !slot.dirty {
                 break;
             }
-            self.batch_buf.push(*slot.data);
             run_slots[count] = slot_idx;
             count += 1;
             let Some(next) = cur.checked_add(1) else {
@@ -162,11 +180,7 @@ impl<D: BlockDevice> CacheInner<D> {
         if count == 0 {
             return Ok(0);
         }
-        if count == 1 {
-            self.dev.write_block(start_blk, &self.batch_buf[0])?;
-        } else {
-            self.dev.write_blocks(start_blk, &self.batch_buf[..count])?;
-        }
+        self.submit(&[(start_blk, count)], &run_slots[..count])?;
         self.flush_pending = true;
         for &slot_idx in &run_slots[..count] {
             self.slots[slot_idx].dirty = false;
@@ -248,68 +262,37 @@ impl<D: BlockDevice> CacheInner<D> {
         let mut flushed_total = 0usize;
 
         while pos < pending.len() && flushed_total < max_blocks {
-            self.batch_buf.clear();
             let mut run_count = 0usize;
             let mut total_blks = 0usize;
             let batch_cap = (max_blocks - flushed_total).min(MAX_BATCH_BLOCKS);
 
-            while pos < pending.len() && run_count < MAX_RUNS && total_blks < batch_cap {
-                let start_blk = pending[pos];
-                let Some(first_idx) = self.index.get(start_blk) else {
+            while pos < pending.len() && total_blks < batch_cap {
+                let blk = pending[pos];
+                let Some(idx) = self.index.get(blk) else {
                     pos += 1;
                     continue;
                 };
-                if !self.slots[first_idx].valid || !self.slots[first_idx].dirty {
+                if !self.slots[idx].valid || !self.slots[idx].dirty {
                     pos += 1;
                     continue;
                 }
-
-                let mut cur = start_blk;
-                let mut rlen = 0usize;
-                while pos < pending.len() && total_blks + rlen < batch_cap {
-                    if pending[pos] != cur {
-                        break;
-                    }
-                    let Some(slot_idx) = self.index.get(cur) else {
-                        pos += 1;
-                        break;
-                    };
-                    let slot = &self.slots[slot_idx];
-                    if !slot.valid || !slot.dirty {
-                        pos += 1;
-                        break;
-                    }
-                    self.batch_buf.push(*slot.data);
-                    slot_list[total_blks + rlen] = slot_idx;
-                    rlen += 1;
-                    pos += 1;
-                    match cur.checked_add(1) {
-                        Some(next) => cur = next,
-                        None => break,
+                match runs[..run_count].last_mut() {
+                    Some((start, len)) if start.checked_add(*len as u32) == Some(blk) => *len += 1,
+                    _ if run_count == MAX_RUNS => break,
+                    _ => {
+                        runs[run_count] = (blk, 1);
+                        run_count += 1;
                     }
                 }
-                if rlen > 0 {
-                    runs[run_count] = (start_blk, rlen);
-                    run_count += 1;
-                    total_blks += rlen;
-                }
+                pos += 1;
+                slot_list[total_blks] = idx;
+                total_blks += 1;
             }
 
             if total_blks == 0 {
                 break;
             }
-            let write_res = if run_count == 1 {
-                let (sb, cnt) = runs[0];
-                if cnt == 1 {
-                    self.dev.write_block(sb, &self.batch_buf[0])
-                } else {
-                    self.dev.write_blocks(sb, &self.batch_buf[..cnt])
-                }
-            } else {
-                self.dev
-                    .write_block_runs(&runs[..run_count], &self.batch_buf[..total_blks])
-            };
-            if let Err(e) = write_res {
+            if let Err(e) = self.submit(&runs[..run_count], &slot_list[..total_blks]) {
                 // Preserve any unflushed dirty blocks so a subsequent retry sees them.
                 for &idx in &slot_list[..total_blks] {
                     self.dirty_blks.push(self.slots[idx].blk_num);
@@ -370,7 +353,7 @@ impl<D: BlockDevice> CachedBlockDev<D> {
                 dirty_count: 0,
                 dirty_blks: Vec::with_capacity(MAX_BATCH_BLOCKS * 2),
                 flush_pending: false,
-                batch_buf: Vec::with_capacity(MAX_BATCH_BLOCKS),
+                batch_buf: Vec::new(),
             }),
         }
     }
@@ -547,6 +530,90 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+    use corgos_abi::posix::EIO;
+
+    #[derive(Default)]
+    struct GatherDisk {
+        attempts: Vec<Vec<(u32, usize)>>,
+        flushes: usize,
+    }
+
+    impl BlockDevice for GatherDisk {
+        fn block_count(&self) -> u64 {
+            1024
+        }
+
+        fn read_block(&self, _: u32, _: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
+            panic!("unexpected device read")
+        }
+
+        fn write_block(&mut self, block: u32, page: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+            assert_eq!(*page, [block as u8; BLOCK_SIZE]);
+            Ok(())
+        }
+
+        fn write_cached_runs(
+            &mut self,
+            runs: &[(u32, usize)],
+            pages: &[&[u8; BLOCK_SIZE]],
+        ) -> Option<Result<(), i32>> {
+            self.attempts.push(runs.to_vec());
+            let mut iter = pages.iter();
+            for &(start, len) in runs {
+                for i in 0..len {
+                    self.write_block(start + i as u32, iter.next().unwrap()).unwrap();
+                }
+            }
+            assert_eq!(iter.len(), 0);
+            Some(if self.attempts.len() == 1 { Err(-EIO) } else { Ok(()) })
+        }
+
+        fn flush(&mut self) -> Result<(), i32> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn borrowed_run_error_preserves_the_failed_batch_and_remaining_pages() {
+        let mut cache = CachedBlockDev::new(GatherDisk::default(), 64);
+        // Sixteen two-page runs, followed by a seventeenth and a singleton.
+        for n in (0..17).rev().flat_map(|n| [3 * n + 1, 3 * n]).chain([99]) {
+            cache.write_block(n, &[n as u8; BLOCK_SIZE]).unwrap();
+        }
+        assert_eq!(cache.flush_all(), Err(-EIO));
+        assert_eq!(cache.dirty_count(), 35);
+        assert_eq!(cache.inner.lock().dev.flushes, 0);
+        assert_eq!(cache.flush_dirty_up_to(34), Ok(34));
+        assert_eq!(cache.dirty_count(), 1);
+        cache.flush_all().unwrap();
+        cache.flush_all().unwrap();
+        let g = cache.inner.lock();
+        assert_eq!(g.batch_buf.capacity(), 0);
+        assert_eq!(g.dev.flushes, 1);
+        assert_eq!(g.dev.attempts.len(), 3);
+        assert_eq!(g.dev.attempts[0], g.dev.attempts[1]);
+        assert_eq!(g.dev.attempts[1].len(), 16);
+        assert_eq!(g.dev.attempts[1][15], (45, 2));
+        assert_eq!(g.dev.attempts[2], [(48, 2)]);
+    }
+
+    #[test]
+    fn failed_gather_on_eviction_does_not_replace_the_victim() {
+        let mut cache = CachedBlockDev::new(GatherDisk::default(), 16);
+        for n in 0..16 {
+            cache.write_block(n, &[n as u8; BLOCK_SIZE]).unwrap();
+        }
+        assert_eq!(cache.write_block(16, &[16; BLOCK_SIZE]), Err(-EIO));
+        assert_eq!(cache.dirty_count(), 16);
+        let mut buf = [42; BLOCK_SIZE];
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+        cache.flush_all().unwrap();
+        let g = cache.inner.lock();
+        assert_eq!(g.dev.attempts, [vec![(0, 16)], vec![(0, 16)]]);
+        assert_eq!(g.dev.flushes, 1);
+    }
 
     #[test]
     fn read_only_fence_blocks_batched_writes_flush_and_dirty_eviction() {

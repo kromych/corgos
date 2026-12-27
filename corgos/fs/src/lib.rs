@@ -72,6 +72,16 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Write the same run layout directly from borrowed cache pages. Return
+    /// `None` only before any I/O to request the contiguous buffer fallback.
+    fn write_cached_runs(
+        &mut self,
+        _runs: &[(u32, usize)],
+        _pages: &[&[u8; BLOCK_SIZE]],
+    ) -> Option<Result<(), i32>> {
+        None
+    }
+
     /// Read `dst.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
         for (i, blk) in dst.iter_mut().enumerate() {
