@@ -175,6 +175,10 @@ impl FormalModel for PerCpuSchedulerModel {
 }
 
 #[cfg(test)]
+#[path = "../../../corgos/kernel/start/src/sched/one_shot.rs"]
+mod one_shot;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model_checker::check_progress;
@@ -184,6 +188,52 @@ mod tests {
         let stats = check_progress(&PerCpuSchedulerModel, 50_000)
             .expect("PerCpuScheduler formal model check failed");
         assert!(stats.states_explored >= 15);
+    }
+
+    #[test]
+    fn formal_percpu_device_irqs_cannot_postpone_a_sleep_deadline() {
+        // Try every pattern of unrelated IRQs at 10 us intervals while a
+        // 50 us sleep waits for the LAPIC minimum countdown of 100 us.
+        // Each IRQ returns through the same idle-loop arm as the initial one.
+        for irqs in 0u32..(1 << 9) {
+            let timer = one_shot::TimerCache::new();
+            let mut fires_at = None;
+            for step in 0..10 {
+                if step == 0 || (irqs << 1) & (1 << step) != 0 {
+                    let now = step * 10_000;
+                    timer.program(50_000, |target| {
+                        fires_at = Some(now + target.saturating_sub(now).max(100_000));
+                    });
+                }
+            }
+            assert_eq!(fires_at, Some(100_000), "device IRQ mask {irqs:#x}");
+        }
+    }
+
+    #[test]
+    fn formal_percpu_timer_replacement_and_early_expiry() {
+        // Compare actual writes with an optional absolute deadline. Exercise
+        // the boot clock origin, earlier/later replacements, and timer IRQs
+        // before the requested time (ARM tick rounding or LAPIC count cap).
+        const REQUESTS: [Option<u64>; 6] = [None, Some(0), Some(1), Some(2), Some(3), Some(u64::MAX)];
+        for mut trace in 0..REQUESTS.len().pow(5) {
+            let timer = one_shot::TimerCache::new();
+            let mut armed = None;
+            for _ in 0..5 {
+                let request = REQUESTS[trace % REQUESTS.len()];
+                trace /= REQUESTS.len();
+                if let Some(ns) = request {
+                    let target = ns.max(1);
+                    let mut write = None;
+                    timer.program(ns, |deadline| write = Some(deadline));
+                    assert_eq!(write, (armed != Some(target)).then_some(target));
+                    armed = Some(target);
+                } else {
+                    timer.on_irq();
+                    armed = None;
+                }
+            }
+        }
     }
 
     /// The scheduler reserves TID zero. Fault-stack owners begin at

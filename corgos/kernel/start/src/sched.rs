@@ -9,6 +9,9 @@
 
 extern crate alloc;
 
+mod one_shot;
+pub(crate) use one_shot::TimerCache;
+
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::arch::{FpState, KernelContext, TrapFrame};
@@ -1814,7 +1817,7 @@ pub fn drain_local_inbox() {
                             .next_timer_deadline()
                             .map_or(next_perf, |t| t.min(next_perf))
                             .min(now.saturating_add(p_ns));
-                        program_timer_cached(cpu, now, next_dl);
+                        program_timer_cached(cpu, next_dl);
                     }
                 }
             }
@@ -1828,18 +1831,9 @@ pub fn drain_local_inbox() {
     }
 }
 
-/// Program the local hardware one-shot timer only when `deadline_ns` actually differs from
-/// the currently armed deadline, eliminating millions of redundant LAPIC MMIO writes/VM exits
-/// on high-frequency context switches and idle entries.
 #[inline]
-fn program_timer_cached(cpu: &crate::percpu::CpuLocal, now_ns: u64, deadline_ns: u64) {
-    let cur = cpu.programmed_timer_deadline_ns.load(Ordering::Relaxed);
-    if cur == deadline_ns && cur > now_ns {
-        return;
-    }
-    cpu.programmed_timer_deadline_ns
-        .store(deadline_ns, Ordering::Relaxed);
-    crate::arch::timer_program_deadline_ns(deadline_ns);
+fn program_timer_cached(cpu: &crate::percpu::CpuLocal, deadline_ns: u64) {
+    cpu.timer.program(deadline_ns, crate::arch::timer_program_deadline_ns);
 }
 
 /// Immediately shorten the current CPU's hardware timer deadline to begin sampling within one period.
@@ -1853,7 +1847,7 @@ pub fn rearm_local_timer_for_profile(now_ns: u64, period_ns: u64) {
         .next_timer_deadline()
         .map_or(next_perf, |t| t.min(next_perf))
         .min(now_ns.saturating_add(period_ns));
-    program_timer_cached(cpu, now_ns, next_dl);
+    program_timer_cached(cpu, next_dl);
     crate::arch::irq_restore(irq);
 }
 
@@ -1877,9 +1871,7 @@ pub fn set_aspace_name(aspace_id: u64, comm_lo: u64, comm_hi: u64) {
 /// Local timer ISR entry on each CPU: periodic perf sample + stack profiler + local timers + quantum check.
 pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     let now = crate::arch::monotonic_ns();
-    current_cpu()
-        .programmed_timer_deadline_ns
-        .store(0, Ordering::Relaxed);
+    current_cpu().timer.on_irq();
     let next_perf = perf::sample_if_due(now);
     let next_prof = perf::profile_sample_if_due(now, tf, from_user);
     drain_local_inbox();
@@ -1971,7 +1963,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
     };
     drop(s);
 
-    program_timer_cached(current_cpu(), now, final_dl);
+    program_timer_cached(current_cpu(), final_dl);
 }
 
 /// Preemption point called before returning from IRQ to userspace if `need_resched` is set.
@@ -2152,7 +2144,7 @@ fn schedule_locked(blocking: bool) {
     };
     drop(s);
 
-    program_timer_cached(cpu, now, final_dl);
+    program_timer_cached(cpu, final_dl);
 
     if next_tid == cur_tid {
         let cur = require_thread(cur_tid);
@@ -2306,7 +2298,7 @@ pub fn enter_idle_loop() -> ! {
             .map_or(next_perf, |t| t.min(next_perf));
         let idle_enter_ns = crate::arch::monotonic_ns();
         perf::account_time(idle_enter_ns, false);
-        program_timer_cached(cpu, idle_enter_ns, next_dl);
+        program_timer_cached(cpu, next_dl);
         crate::arch::cpu_enable_irqs_and_halt();
         perf::account_time(crate::arch::monotonic_ns(), true);
         cpu.is_idle.store(false, Ordering::Release);
