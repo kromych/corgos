@@ -61,7 +61,7 @@ impl Packs {
     pub(crate) fn object(&self, id: Oid) -> Result<Object> {
         for pack in &self.0 {
             if let Some(&position) = pack.positions.get(&id) {
-                let obj = pack.decode(position)?;
+                let obj = pack.decode(position, |_| Ok(()))?;
                 if obj.id()? != id {
                     return Err(Error::Invalid("packed object checksum"));
                 }
@@ -141,7 +141,11 @@ impl Pack {
 
     /// Walk back to the base with a bounded stack of compressed spans.
     /// Inflate deltas one by one, never keeping a chain of expanded blobs.
-    fn decode(&self, mut pos: usize) -> Result<Object> {
+    fn decode(
+        &self,
+        mut pos: usize,
+        mut charge: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Object> {
         let mut deltas = Vec::new();
         let mut obj = loop {
             let start = self.offsets[pos];
@@ -169,13 +173,16 @@ impl Pack {
                 }
                 _ => return Err(PACK),
             };
+            charge(size)?;
             break Object {
                 kind,
                 data: cursor.unpack(size)?,
             };
         };
         while let Some((cursor, size)) = deltas.pop() {
+            charge(size)?;
             obj.data = delta(&obj.data, &cursor.unpack(size)?)?;
+            charge(obj.data.len())?;
         }
         Ok(obj)
     }

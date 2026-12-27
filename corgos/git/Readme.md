@@ -15,6 +15,8 @@ Corgit reads SHA-1 repositories with a regular Git directory, loose objects, pac
 
 The pack reader checks the pack and index hashes, object offsets, object sizes, zlib stream boundaries and the requested object's ID. It expands offset and reference deltas iteratively. A transfer follows commit parents and trees, tag targets and tree entries. The supported checks do not replace `git fsck --strict`.
 
+An HTTPS or SSH clone keeps a single verified pack, writes a v2 index with a CRC for each record and reuses the pack in memory for checkout. Fetching into an existing repository writes missing objects as loose files.
+
 A local clone needs a new destination directory. It writes the reachable objects as loose files and preserves local heads, tags and a symbolic or detached HEAD. A working clone writes an index v2 and checks out the committed files, including executable bits. Gitlinks become empty submodule directories. A bare clone can store symlink objects. Working checkouts refuse symlinks. Hooks, the source config, remote refs, staged changes and untracked files stay in the source.
 
 Use `checkout BRANCH` to switch branches, `checkout -b NAME [REV]` to create and switch, or `checkout --detach REV` to inspect a revision. `switch` accepts `-c` for branch creation. `pull SOURCE [REF]` fetches and requests a fast-forward. `merge --ff-only REV` advances the current branch without creating a merge commit. `ORIG_HEAD` records the old tip when advancing.
@@ -47,6 +49,6 @@ This gives atomic visibility for one file. It does not promise durability across
 
 - 16 MiB per decoded object, 64 MiB of compressed packs in total, 64 packs and 100,000 index entries. Packs load on the first loose-object miss. Memory for indexes, checksums and expanded data is additional.
 - Up to 1,024 selected files and 128 MiB per commit, 16 MiB of index data, 512 bytes of identity and 64 KiB of message text.
-- Up to 64 deltas per chain, 100,000 unique objects and 512 MiB of object contents per transfer. Checkout has its own 512 MiB limit, 100,000 entries, 8 MiB of names and a 2,048-byte path limit.
+- Up to 64 deltas per chain, 100,000 unique objects and 512 MiB of object contents per transfer. Network imports allow a separate 512 MiB for rereading delta bases, including reconstruction of earlier deltas during a clone. Checkout has its own 512 MiB limit, 100,000 entries, 8 MiB of names and a 2,048-byte path limit.
 - UTF-8 paths and refs. Tree names containing control characters or backslashes are unsupported. Ref names are limited to 1,024 bytes. The packed refs file is limited to 2 MiB. The host adapter reads at most 16,384 names per directory.
 - No alternate object stores, shallow history, linked worktrees, repository extensions, SHA-256 repositories, object ID abbreviations or revision expressions. See [network transports](../../docs/corgit.md#https-and-ssh-remotes) for wire protocol and transfer limits.

@@ -5,6 +5,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+corgos_abi.workspace = true
 corgos_sha1.workspace = true
 miniz_oxide.workspace = true
 

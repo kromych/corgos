@@ -18,6 +18,7 @@ use std::{
 struct Peer {
     path: PathBuf,
     cut: bool,
+    rewrite: Option<fn(&mut Vec<u8>)>,
     exchanges: usize,
 }
 
@@ -39,6 +40,7 @@ impl Peer {
         let peer = Self {
             path,
             cut: false,
+            rewrite: None,
             exchanges: 0,
         };
         peer.git(&["init", "-qb", "main", "source"]);
@@ -79,9 +81,13 @@ impl Peer {
     }
 
     fn run(&mut self, args: &[&str]) -> Result<String> {
+        self.run_in("", args)
+    }
+
+    fn run_in(&mut self, dir: &str, args: &[&str]) -> Result<String> {
         let mut out = Vec::new();
-        let dir = self.path.to_str().unwrap().to_owned();
-        let mut argv = vec!["-C", &dir];
+        let path = self.path.join(dir);
+        let mut argv = vec!["-C", path.to_str().unwrap()];
         argv.extend(args);
         run(&host::Host, &argv, self, &mut |bytes| {
             out.extend_from_slice(bytes);
@@ -137,6 +143,9 @@ impl Transport for Peer {
         }
         assert!(out.stdout.len() <= limit);
         let mut data = out.stdout;
+        if let Some(rewrite) = self.rewrite {
+            rewrite(&mut data);
+        }
         if self.cut {
             data.pop();
         }
@@ -226,10 +235,136 @@ fn fetch_delta_packs_and_keep_the_old_tip_on_corruption() {
     assert!(peer.run(&["clone", HTTPS, "broken"]).is_err());
     assert!(!peer.path.join("broken/.git/HEAD").exists());
     assert_eq!(
+        fs::read_dir(peer.path.join("broken/.git/objects/pack"))
+            .unwrap()
+            .count(),
+        0,
+    );
+    assert_eq!(
         fs::read(peer.path.join(".git/FETCH_HEAD")).unwrap(),
         previous
     );
     peer.cut = false;
+    // A checksummed but empty pack cannot satisfy the advertised commit,
+    // even when the existing fetch destination already has that object.
+    peer.rewrite = Some(|reply| {
+        reply.truncate(16);
+        reply.extend([0; 4]);
+        reply.extend_from_slice(&corgos_sha1::sha1(&reply[8..]));
+    });
+    for command in [&["fetch", HTTPS][..], &["clone", HTTPS, "incomplete"]] {
+        assert_eq!(
+            peer.run(command),
+            Err(Error::Invalid("incomplete remote object graph"))
+        );
+    }
+    assert!(!peer.path.join("incomplete/.git/HEAD").exists());
+    assert!(!peer.path.join("incomplete/.git/refs/heads/main").exists());
+    assert_eq!(
+        fs::read(peer.path.join(".git/FETCH_HEAD")).unwrap(),
+        previous
+    );
+    peer.rewrite = None;
     peer.run(&["clone", HTTPS, "healthy"]).unwrap();
     peer.git(&["-C", "healthy", "fsck", "--strict"]);
+    let counts = peer.git(&["-C", "healthy", "count-objects", "-v"]);
+    for line in ["count: 0", "packs: 1", "in-pack: 18"] {
+        assert!(counts.lines().any(|item| item == line), "{counts}");
+    }
+    let dir = peer.path.join("healthy/.git/objects/pack");
+    let idx = fs::read_dir(&dir)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| path.extension().unwrap() == "idx")
+        .unwrap();
+    let report = peer.git(&["verify-pack", "-v", idx.to_str().unwrap()]);
+    assert!(report.lines().any(|s| s.split_whitespace().count() == 7));
+    peer.git(&[
+        "index-pack",
+        "--verify",
+        idx.with_extension("pack").to_str().unwrap(),
+    ]);
+
+    // Existing repositories retain the old pack and only add missing loose
+    // objects. Repeating a fetch must not duplicate objects or publish a pack.
+    let fetch = ["fetch", HTTPS, "main"];
+    peer.run_in("healthy", &fetch).unwrap();
+    assert_eq!(counts, peer.git(&["-C", "healthy", "count-objects", "-v"]));
+    peer.commit("new");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+    peer.run_in("healthy", &fetch).unwrap();
+    peer.run_in("healthy", &fetch).unwrap();
+    assert_eq!(peer.git(&["-C", "healthy", "rev-parse", "HEAD"]), id);
+    assert_eq!(
+        peer.git(&["-C", "healthy", "rev-parse", "FETCH_HEAD"]),
+        peer.git(&["-C", "server", "rev-parse", "HEAD"]),
+    );
+    let counts = peer.git(&["-C", "healthy", "count-objects", "-v"]);
+    assert!(counts.lines().any(|line| line == "count: 3"), "{counts}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert!(idx.exists());
+    peer.git(&["-C", "healthy", "fsck", "--strict"]);
+}
+
+// Append a forward REF_DELTA followed by an OFS_DELTA based on that delta.
+// This exercises both the in-progress map and the index reopened from disk.
+fn mixed_deltas(reply: &mut Vec<u8>, missing: bool) {
+    use corgos_git::{Kind, Object};
+    use miniz_oxide::deflate::compress_to_vec_zlib as compress;
+
+    let base = Object {
+        kind: Kind::Blob,
+        data: b"a".to_vec(),
+    }
+    .id()
+    .unwrap();
+    assert!(reply.starts_with(b"0008NAK\nPACK"));
+    reply.truncate(reply.len() - 20);
+    let n = u32::from_be_bytes(reply[16..20].try_into().unwrap());
+    reply[16..20].copy_from_slice(&(n + 3).to_be_bytes());
+    let start = reply.len();
+    reply.push(0x76);
+    reply.extend_from_slice(&base.0);
+    reply.extend(compress(&[1, 2, 0x90, 1, 1, b'b'], 6));
+    let distance = u8::try_from(reply.len() - start).unwrap();
+    reply.extend([0x66, distance]);
+    reply.extend(compress(&[2, 3, 0x90, 2, 1, b'c'], 6));
+    reply.push(0x31);
+    reply.extend(compress(if missing { b"x" } else { b"a" }, 6));
+    reply.extend_from_slice(&corgos_sha1::sha1(&reply[8..]));
+}
+
+#[test]
+fn forward_ref_and_offset_chain_requires_an_in_pack_base() {
+    let mut peer = Peer::new();
+    peer.commit("root");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+    peer.rewrite = Some(|reply| mixed_deltas(reply, true));
+    assert_eq!(
+        peer.run(&["clone", "--bare", HTTPS, "missing"]),
+        Err(Error::Invalid("pack delta")),
+    );
+    assert!(!peer.path.join("missing/HEAD").exists());
+    assert_eq!(
+        fs::read_dir(peer.path.join("missing/objects/pack"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    peer.rewrite = Some(|reply| mixed_deltas(reply, false));
+    peer.run(&["clone", "--bare", HTTPS, "mixed"]).unwrap();
+    let path = peer.path.join("mixed");
+    let object = corgos_git::Object {
+        kind: corgos_git::Kind::Blob,
+        data: b"abc".to_vec(),
+    };
+    let id = object.id().unwrap();
+    let repo = corgos_git::Repository::open(&host::Host, path.to_str().unwrap()).unwrap();
+    assert_eq!(repo.object(id).unwrap(), object);
+    assert_eq!(
+        peer.git(&["-C", "mixed", "cat-file", "-p", &id.to_string()]),
+        "abc"
+    );
+    peer.git(&["-C", "mixed", "fsck", "--strict"]);
 }
