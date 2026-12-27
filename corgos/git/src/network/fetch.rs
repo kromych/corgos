@@ -2,7 +2,8 @@ use super::{packet, Transport, UPLOAD};
 use crate::{
     advertise::{self, Advertisement},
     index::MAX_NODES,
-    pack, refs, transfer, Error, Fs, Kind, Oid, Repository, Result,
+    pack::{self, wire::Storage},
+    refs, transfer, Error, Fs, Kind, Oid, Repository, Result,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +23,7 @@ fn is_branch(name: &str) -> bool {
 /// already contains an object referenced by a broken response.
 fn receive(
     repo: &Repository<'_, impl Fs>,
+    storage: Storage,
     wanted: &BTreeMap<&str, Oid>,
     caps: &str,
     url: &str,
@@ -45,13 +47,13 @@ fn receive(
         packet(&mut request, &format!("{want}\n"))?;
     }
     request.extend_from_slice(b"00000009done\n");
-    let reply = peer.exchange(url, UPLOAD, &request, pack::MAX_PACK_BYTES + 8)?;
+    let mut reply = peer.exchange(url, UPLOAD, &request, pack::MAX_PACK_BYTES + 8)?;
     let mut body = reply.as_slice();
     if advertise::packet(&mut body)? != Some(b"NAK\n") {
         return Err(Error::Invalid("upload-pack negotiation"));
     }
-    let mut objects = pack::wire::import(repo, body)?;
-    drop(reply);
+    reply.drain(..reply.len() - body.len());
+    let mut objects = pack::wire::import(repo, reply, storage)?;
     let mut seen = BTreeMap::new();
     let mut pending: Vec<_> = wanted
         .iter()
@@ -63,13 +65,17 @@ fn receive(
         } else {
             let kind = objects.remove(&id).ok_or(MISSING)?;
             seen.insert(id, kind);
-            transfer::links(&repo.object(id)?, |id, kind| {
-                if pending.len() >= MAX_NODES {
-                    return Err(Error::TooLarge);
-                }
-                pending.push((id, Some(kind)));
-                Ok(())
-            })?;
+            // Import has already verified every blob. Only the other
+            // kinds can introduce new links into the graph.
+            if kind != Kind::Blob {
+                transfer::links(&repo.object(id)?, |id, kind| {
+                    if pending.len() >= MAX_NODES {
+                        return Err(Error::TooLarge);
+                    }
+                    pending.push((id, Some(kind)));
+                    Ok(())
+                })?;
+            }
             kind
         };
         if expected.is_some_and(|k| k != kind) {
@@ -128,7 +134,7 @@ pub(super) fn clone(
     };
     fs.mkdir(path)?;
     let dst = Repository::prepare(fs, path, bare)?;
-    receive(&dst, &wanted, ad.caps, url, peer)?;
+    receive(&dst, Storage::NewClone, &wanted, ad.caps, url, peer)?;
     if !bare {
         if let Some(id) = tip {
             dst.checkout(path, id)?;
@@ -164,7 +170,14 @@ pub(super) fn fetch(
         return Err(Error::Invalid("ambiguous fetch source"));
     }
     let old = repo.optional("FETCH_HEAD", 2 * 1024 * 1024)?;
-    receive(repo, &BTreeMap::from([(key, id)]), ad.caps, url, peer)?;
+    receive(
+        repo,
+        Storage::Fetch,
+        &BTreeMap::from([(key, id)]),
+        ad.caps,
+        url,
+        peer,
+    )?;
     repo.publish_fetch_head(old.as_deref(), id, key)?;
     Ok(id)
 }

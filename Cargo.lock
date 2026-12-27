@@ -233,6 +233,7 @@ dependencies = [
 name = "corgos_git"
 version = "0.2.2"
 dependencies = [
+ "corgos_abi",
  "corgos_sha1",
  "miniz_oxide",
 ]

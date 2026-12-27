@@ -2,10 +2,12 @@
 //! boundaries from zlib, then resolve deltas against this pack only. We never
 //! request thin packs. No remote offset or object ID is a local pathname.
 use super::{
-    be32, delta, sha1, BTreeMap, Cursor, Error, Fs, Kind, Object, Oid, Repository, Result, Vec,
-    DELTA, MAX_DELTAS, MAX_OBJECTS, MAX_PACK_BYTES, PACK,
+    be32, delta, sha1, BTreeMap, Cursor, Error, Fs, Kind, Object, Oid, Pack, Packs, Repository,
+    Result, Vec, DELTA, MAX_DELTAS, MAX_OBJECTS, MAX_PACK_BYTES, PACK,
 };
 use crate::object::inflate_prefix;
+use alloc::{format, vec};
+use corgos_abi::crash::{crc32_finalize, crc32_update};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 const MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -17,7 +19,7 @@ enum Base {
 }
 
 struct Pending<'a> {
-    offset: usize,
+    position: usize,
     compressed: &'a [u8],
     size: usize,
 }
@@ -27,28 +29,83 @@ fn charge(left: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Storage {
+    NewClone,
+    Fetch,
+}
+
+impl Storage {
+    fn record(self, repo: &Repository<'_, impl Fs>, object: &Object) -> Result<Oid> {
+        match self {
+            Self::NewClone => object.id(),
+            Self::Fetch => repo.write_object(object),
+        }
+    }
+}
+
+/// Generate a Git v2 index from the validated record boundaries. The pack
+/// size limit guarantees every offset fits the short (31-bit) offset table.
+fn index(pack: &Pack, hash: Oid) -> Vec<u8> {
+    let mut idx = Vec::with_capacity(1072 + 28 * pack.positions.len());
+    idx.extend_from_slice(b"\xfftOc\0\0\0\x02");
+    let mut fanout = [0u32; 256];
+    for id in pack.positions.keys() {
+        fanout[id.0[0] as usize] += 1;
+    }
+    let mut total = 0;
+    for n in fanout {
+        total += n;
+        idx.extend_from_slice(&total.to_be_bytes());
+    }
+    for id in pack.positions.keys() {
+        idx.extend_from_slice(&id.0);
+    }
+    for &pos in pack.positions.values() {
+        let record = &pack.bytes[pack.offsets[pos]..pack.offsets[pos + 1]];
+        idx.extend_from_slice(&crc32_finalize(crc32_update(!0, record)).to_be_bytes());
+    }
+    for &pos in pack.positions.values() {
+        idx.extend_from_slice(&(pack.offsets[pos] as u32).to_be_bytes());
+    }
+    idx.extend_from_slice(&hash.0);
+    idx.extend_from_slice(&sha1(&idx));
+    idx
+}
+
 /// Save validated objects, leaving all references and checkout paths to the
 /// caller. Failed transfers may leave unreachable objects, as in a local push.
-pub(crate) fn import(repo: &Repository<'_, impl Fs>, bytes: &[u8]) -> Result<BTreeMap<Oid, Kind>> {
+pub(crate) fn import(
+    repo: &Repository<'_, impl Fs>,
+    bytes: Vec<u8>,
+    storage: Storage,
+) -> Result<BTreeMap<Oid, Kind>> {
     if bytes.len() > MAX_PACK_BYTES {
         return Err(Error::TooLarge);
     }
-    if bytes.len() < 32 || &bytes[..4] != b"PACK" || !matches!(be32(bytes, 4)?, 2 | 3) {
+    if bytes.len() < 32 || &bytes[..4] != b"PACK" || !matches!(be32(&bytes, 4)?, 2 | 3) {
         return Err(PACK);
     }
-    let count = be32(bytes, 8)?;
+    let count = be32(&bytes, 8)?;
     let end = bytes.len() - 20;
-    if count > MAX_OBJECTS || sha1(&bytes[..end]) != bytes[end..] {
+    let hash = Oid(sha1(&bytes[..end]));
+    if count > MAX_OBJECTS || hash.0 != bytes[end..] {
         return Err(PACK);
     }
+    let mut pack = Pack {
+        bytes,
+        offsets: Vec::with_capacity(count + 1),
+        positions: BTreeMap::new(),
+    };
     let mut entries = BTreeMap::new();
     let mut ready = Vec::new();
     let mut waiting: BTreeMap<Base, Vec<Pending<'_>>> = BTreeMap::new();
-    let mut input = Cursor(&bytes[12..end]);
+    let mut input = Cursor(&pack.bytes[12..end]);
     let mut remaining = MAX_BYTES;
     let mut work = MAX_BYTES;
-    for _ in 0..count {
+    for position in 0..count {
         let offset = end - input.0.len();
+        pack.offsets.push(offset);
         let first = input.byte()?;
         let size = input.size(first, 4)?;
         charge(&mut remaining, size)?;
@@ -71,7 +128,7 @@ pub(crate) fn import(repo: &Repository<'_, impl Fs>, bytes: &[u8]) -> Result<BTr
         if let Some(key) = base {
             let compressed = &input.0[..input.0.len() - rest.len()];
             waiting.entry(key).or_default().push(Pending {
-                offset,
+                position,
                 compressed,
                 size,
             });
@@ -82,20 +139,25 @@ pub(crate) fn import(repo: &Repository<'_, impl Fs>, bytes: &[u8]) -> Result<BTr
                 3 => Kind::Blob,
                 _ => Kind::Tag,
             };
-            let id = repo.write_object(&Object { kind, data })?;
+            let id = storage.record(repo, &Object { kind, data })?;
             if entries.insert(id, kind).is_some() {
                 return Err(PACK);
             }
-            ready.push((offset, id, 0));
+            if storage == Storage::NewClone {
+                pack.positions.insert(id, position);
+            }
+            ready.push((position, id, 0));
         }
         input.0 = rest;
     }
     if !input.0.is_empty() {
         return Err(PACK);
     }
+    pack.offsets.push(end);
     // A REF_DELTA may precede its base. Visit each dependency at most once,
     // with separate budgets for expanded output and repeated base reads.
-    while let Some((offset, id, depth)) = ready.pop() {
+    while let Some((position, id, depth)) = ready.pop() {
+        let offset = pack.offsets[position];
         for key in [Base::Position(offset), Base::Id(id)] {
             let Some(children) = waiting.remove(&key) else {
                 continue;
@@ -103,23 +165,42 @@ pub(crate) fn import(repo: &Repository<'_, impl Fs>, bytes: &[u8]) -> Result<BTr
             if depth == MAX_DELTAS {
                 return Err(Error::TooLarge);
             }
-            let base = repo.object(id)?;
-            charge(&mut work, base.data.len())?;
+            let base = match storage {
+                // The chain to this base is resolved. Count the work of
+                // replaying its ancestors without retaining expanded blobs.
+                Storage::NewClone => pack.decode(position, |n| charge(&mut work, n))?,
+                Storage::Fetch => {
+                    let base = repo.object(id)?;
+                    charge(&mut work, base.data.len())?;
+                    base
+                }
+            };
             for child in children {
                 let instructions = Cursor(child.compressed).unpack(child.size)?;
                 let data = delta(&base.data, &instructions)?;
                 charge(&mut remaining, data.len())?;
                 let kind = base.kind;
-                let next = repo.write_object(&Object { kind, data })?;
+                let next = storage.record(repo, &Object { kind, data })?;
                 if entries.insert(next, kind).is_some() {
                     return Err(PACK);
                 }
-                ready.push((child.offset, next, depth + 1));
+                if storage == Storage::NewClone {
+                    pack.positions.insert(next, child.position);
+                }
+                ready.push((child.position, next, depth + 1));
             }
         }
     }
     if !waiting.is_empty() || entries.len() != count {
         return Err(DELTA);
+    }
+    if storage == Storage::NewClone {
+        // A fresh destination has no older packs to invalidate. Publish the
+        // index last and reuse the received bytes for validation and checkout.
+        let stem = format!("objects/pack/pack-{hash}");
+        repo.publish(&format!("{stem}.pack"), &pack.bytes)?;
+        repo.publish(&format!("{stem}.idx"), &index(&pack, hash))?;
+        repo.packs.set(Packs(vec![pack])).map_err(|_| Error::Io)?;
     }
     Ok(entries)
 }
