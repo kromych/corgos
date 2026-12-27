@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod cpu_check;
+mod live;
 mod loader;
 mod paging;
 mod smbios;
@@ -33,7 +34,7 @@ use corgos_abi::crash::{
 use corgos_abi::time::{civil_to_unix_secs, ClockSource, FALLBACK_UNIX_SECS, MIN_VALID_RTC_SECS};
 use corgos_abi::vm::{align_up, MAX_PHYS_MEMORY, PAGE_SIZE};
 use loader::{
-    load_initrd, load_kernel_elf, open_boot_esp_root, CORGOS_BOOTINFO_MEMORY_TYPE,
+    load_kernel_elf, open_boot_esp_root, read_esp_file, CORGOS_BOOTINFO_MEMORY_TYPE,
     CORGOS_INITRD_MEMORY_TYPE, CORGOS_KERNEL_IMAGE_MEMORY_TYPE, CORGOS_MEMORY_MAP_MEMORY_TYPE,
     CORGOS_PAGETABLE_MEMORY_TYPE, CORGOS_PAGE_BITMAP_MEMORY_TYPE,
 };
@@ -47,7 +48,7 @@ use uefi::boot::{
 };
 use uefi::mem::memory_map::{MemoryMap, MemoryMapMut};
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
-use uefi::proto::media::file::{File, FileAttribute, FileMode, RegularFile};
+use uefi::proto::media::file::{Directory, File, FileAttribute, FileMode, RegularFile};
 use uefi::runtime::{self, ResetType, VariableAttributes, VariableVendor};
 use uefi::{CStr16, Status};
 
@@ -216,27 +217,41 @@ fn parse_config(bytes: &[u8]) -> Option<BootLoaderConfig> {
     Some(config)
 }
 
-fn get_config() -> BootLoaderConfig {
-    if let Some(mut root) = open_boot_esp_root() {
-        for &ini_path in CORGOS_INI_PATHS {
-            if let Ok(file) = root.open(ini_path, FileMode::Read, FileAttribute::empty()) {
-                if let Some(mut regular) = file.into_regular_file() {
-                    let mut buf = [0u8; 4097];
-                    let mut n = 0;
-                    while n < buf.len() {
-                        let got = regular.read(&mut buf[n..]).expect("Cannot read boot INI");
-                        if got == 0 {
-                            break;
-                        }
-                        n += got;
-                    }
-                    assert!(n < buf.len(), "Boot INI exceeds 4096 bytes");
-                    return parse_config(&buf[..n]).expect("Invalid CorgOS boot INI");
-                }
-            }
+fn read_ini(mut file: RegularFile, buf: &mut [u8; 4097]) -> Option<&[u8]> {
+    let mut n = 0;
+    while n < buf.len() {
+        let got = file.read(&mut buf[n..]).ok()?;
+        if got == 0 {
+            return Some(&buf[..n]);
         }
+        n += got;
     }
-    BootLoaderConfig::default()
+    None
+}
+
+fn get_config(root: &mut Directory) -> Result<(BootLoaderConfig, Option<live::Payload>), Status> {
+    match root.open(uefi::cstr16!("LIVE.USB"), FileMode::Read, FileAttribute::empty()) {
+        Ok(marker) => {
+            drop(marker);
+            let (config, files) = live::choose(root)?;
+            return Ok((config, Some(files)));
+        }
+        Err(err) if err.status() == Status::NOT_FOUND => {}
+        Err(err) => return Err(err.status()),
+    }
+    for &ini_path in CORGOS_INI_PATHS {
+        let file = match root.open(ini_path, FileMode::Read, FileAttribute::empty()) {
+            Ok(file) => file,
+            Err(err) if err.status() == Status::NOT_FOUND => continue,
+            Err(err) => return Err(err.status()),
+        };
+        let regular = file.into_regular_file().ok_or(Status::LOAD_ERROR)?;
+        let mut buf = [0u8; 4097];
+        let bytes = read_ini(regular, &mut buf).ok_or(Status::LOAD_ERROR)?;
+        let config = parse_config(bytes).ok_or(Status::LOAD_ERROR)?;
+        return Ok((config, None));
+    }
+    Ok((BootLoaderConfig::default(), None))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -760,7 +775,7 @@ fn capture_gop_framebuffer() -> (u64, u32, u32, u32, u32) {
     (pa, w as u32, h as u32, stride as u32, fmt)
 }
 
-fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
+fn recover_and_alloc_crash_store(archive: bool) -> (u64, u64, u16) {
     use corgos_abi::previous::{BootStats, BOOT_STATS_BYTES};
     let mut previous = 0u16;
     let mut prev_crash_phys = 0u64;
@@ -798,7 +813,9 @@ fn recover_and_alloc_crash_store() -> (u64, u64, u16) {
                             );
                         }
                     }
-                    archive_crash_to_esp(rec);
+                    if archive {
+                        archive_crash_to_esp(rec);
+                    }
                     // Mark old RAM buffer consumed so a secondary reset does not duplicate it.
                     store.consume();
                 }
@@ -1005,11 +1022,21 @@ extern "efiapi" fn __chkstk() {}
 
 #[uefi::entry]
 fn main() -> Status {
-    let config = get_config();
+    let Some(mut root) = open_boot_esp_root() else {
+        return Status::LOAD_ERROR;
+    };
+    let (config, files) = match get_config(&mut root) {
+        Ok(boot) => boot,
+        Err(status) => return status,
+    };
+    let live_slot = files.is_some();
     boot_logger::setup_logger(&config);
 
-    if let Some(exit_status) = handle_collect_boot_log(&config) {
-        return exit_status;
+    // The RAM USB picker never consumes a pending collector or changes BootNext.
+    if !live_slot {
+        if let Some(exit_status) = handle_collect_boot_log(&config) {
+            return exit_status;
+        }
     }
 
     let arch_str = if cfg!(target_arch = "x86_64") {
@@ -1028,7 +1055,7 @@ fn main() -> Status {
 
     let cpu_features = cpu_check::verify_boot_cpu();
     let system_name = smbios::system_name();
-    let (crash_store_phys, prev_crash_phys, boot_generation) = recover_and_alloc_crash_store();
+    let (crash_store_phys, prev_crash_phys, boot_generation) = recover_and_alloc_crash_store(!live_slot);
     let (fb_phys, fb_width, fb_height, fb_stride, fb_pixel_format) = capture_gop_framebuffer();
     let (rsdp_phys, dtb_phys) = find_acpi_and_dtb();
 
@@ -1043,14 +1070,22 @@ fn main() -> Status {
     let layout_seed = boot_entropy();
     let layout = corgos_abi::layout::KernelLayout::from_entropy(layout_seed);
     assert!(layout.valid(), "invalid kernel layout");
-    let kernel = load_kernel_elf(CORGOS_KERNEL_PATHS, layout.image);
-    // Installed and USB media pin a persistent root and carry matching servers
-    // in the kernel. A stale Live initrd on a shared ESP must not override it.
-    let initrd = if config.root_part_guid == [0; 16] {
-        load_initrd(CORGOS_INITRD_PATHS)
+    let (elf, initrd) = if let Some(slot) = files {
+        (slot.kernel, Some(slot.initrd))
     } else {
-        None
+        let elf = read_esp_file(&mut root, CORGOS_KERNEL_PATHS)
+            .expect("Failed to read /corgos kernel ELF from ESP");
+        // Never let a stale Live initrd override a persistent root.
+        let initrd = if config.root_part_guid == [0; 16] {
+            read_esp_file(&mut root, CORGOS_INITRD_PATHS)
+        } else {
+            None
+        };
+        (elf, initrd)
     };
+    drop(root);
+    let kernel = load_kernel_elf(elf, layout.image);
+    let initrd = initrd.map(loader::EspFile::into_initrd);
 
     // Pre-allocate all boot structures using standard `LOADER_DATA` (avoids AMI UEFI issues
     // with custom memory types `>= 0x8000_0000` during `ExitBootServices`).
@@ -1337,6 +1372,9 @@ fn main() -> Status {
     }
 
     let mut boot_flags = 0u32;
+    if live_slot {
+        boot_flags |= corgos_abi::boot::BOOT_FLAG_RAM_ROOT;
+    }
     if config.wait_for_start {
         boot_flags |= BOOT_FLAG_GDB_WAIT;
     }

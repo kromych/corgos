@@ -13,6 +13,9 @@ Outputs into `target/media/` (or `--out-dir`):
    - Partition 2 (`CorgOS-Root`, persistent read/write ext2 root filesystem mounted
      directly over USB SCSI by `xhcid` + `vfsd`).
 
+3. With --ram-usb, an additional GPT USB image under ram/ with a single ESP,
+   a RAM root and an optional one-boot B slot. No boot-order changes.
+
 No external host tools (`xorriso`, `mtools`, `mkfs.vfat`, `parted`) are required.
 
 Limitations: generates UEFI-only media (no legacy BIOS MBR/isohybrid boot code);
@@ -25,7 +28,10 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import io
+import json
 import os
+import re
 import struct
 import sys
 import tarfile
@@ -398,14 +404,14 @@ def _gpt_guid_bytes(u: str) -> bytes:
     return uuid.UUID(u).bytes_le
 
 
-def build_usb_flash_img(esp_bytes: bytes, rootfs_bytes: bytes, out_img: Path) -> None:
-    """Build a UEFI-bootable GPT USB flash disk image (Partition 1: FAT32 ESP, Partition 2: ext2 rootfs)."""
+def build_usb_flash_img(esp_bytes: bytes, rootfs_bytes: bytes | None, out_img: Path) -> None:
+    """Build a UEFI GPT disk with a FAT32 ESP and an optional persistent ext2 partition."""
     p1_lba = 2048  # 1 MiB aligned
     p1_secs = (len(esp_bytes) + SECTOR - 1) // SECTOR
     p1_end = p1_lba + p1_secs - 1
     # Align Partition 2 to 1 MiB boundary
     p2_lba = ((p1_end + 1 + 2047) // 2048) * 2048
-    p2_secs = (len(rootfs_bytes) + SECTOR - 1) // SECTOR
+    p2_secs = 0 if rootfs_bytes is None else (len(rootfs_bytes) + SECTOR - 1) // SECTOR
     p2_end = p2_lba + p2_secs - 1
     # Reserve 1 MiB tail for backup GPT table + header
     total_lbas = ((p2_end + 64 + 2047) // 2048) * 2048
@@ -442,14 +448,15 @@ def build_usb_flash_img(esp_bytes: bytes, rootfs_bytes: bytes, out_img: Path) ->
         p1_end,
         "CorgOS-ESP",
     )
-    put_part(
-        1,
-        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
-        USB_ROOT_GUID,
-        p2_lba,
-        p2_end,
-        "CorgOS-Root",
-    )
+    if rootfs_bytes is not None:
+        put_part(
+            1,
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            USB_ROOT_GUID,
+            p2_lba,
+            p2_end,
+            "CorgOS-Root",
+        )
     entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
     disk_guid = _gpt_guid_bytes("C0605000-2026-4000-8000-000000000001")
 
@@ -477,8 +484,9 @@ def build_usb_flash_img(esp_bytes: bytes, rootfs_bytes: bytes, out_img: Path) ->
         f.write(entries)
         f.seek(p1_lba * SECTOR)
         f.write(esp_bytes)
-        f.seek(p2_lba * SECTOR)
-        f.write(rootfs_bytes)
+        if rootfs_bytes is not None:
+            f.seek(p2_lba * SECTOR)
+            f.write(rootfs_bytes)
         f.seek(backup_entries_lba * SECTOR)
         f.write(entries)
         f.seek(last_lba * SECTOR)
@@ -501,6 +509,88 @@ def check_release(arch: str, x86_v2: bool, rev: str) -> None:
         raise ValueError("Live inputs are stale or mixed. Rebuild without --skip-build.")
 
 
+def slot_manifest(target: str, rev: str, kernel: bytes, initrd: bytes) -> dict:
+    if not re.fullmatch(r"[a-fA-F0-9]{4,12}|dev", rev):
+        raise ValueError("Invalid RAM USB slot revision")
+    boot = (ROOT / "corgos/abi/src/boot.rs").read_text(encoding="utf-8")
+    abi = re.search(r"pub const BOOT_INFO_VERSION: u32 = (\d+);", boot)
+    if abi is None or not kernel.startswith(b"\x7fELF") or not initrd.startswith(b"\x1f\x8b\x08"):
+        raise ValueError("Invalid RAM USB slot payload")
+    return {
+        "target": target, "revision": rev, "boot_info_version": int(abi[1]),
+        "kernel_sha256": hashlib.sha256(kernel).hexdigest(),
+        "initrd_sha256": hashlib.sha256(initrd).hexdigest(),
+    }
+
+
+def read_slot(directory: Path, target: str) -> tuple[str, bytes, bytes]:
+    manifest = json.loads((directory / "slot.json").read_text(encoding="ascii"))
+    rev = manifest["revision"]
+    kernel = (directory / "corgos").read_bytes()
+    initrd = (directory / "initrd.tar.gz").read_bytes()
+    if manifest != slot_manifest(target, rev, kernel, initrd):
+        raise ValueError("RAM USB recovery payload, CPU target or boot ABI mismatch")
+    with tarfile.open(fileobj=io.BytesIO(initrd), mode="r:gz") as archive:
+        for name in ("init", "live_rootfs.img"):
+            entries = [entry for entry in archive if entry.name == name]
+            if len(entries) != 1 or not entries[0].isfile() or not entries[0].size:
+                raise ValueError(f"Invalid RAM USB recovery archive member {name}")
+    return rev, kernel, initrd
+
+
+def build_ram_usb(
+    out: Path, target: str, efi_dst: str, loader: bytes, rev: str, kernel: bytes,
+    initrd: bytes, esp_mib: int, recovery_slot: Path | None, log_device: str = "fb",
+) -> Path:
+    """A is the default on every boot. Only a local keypress can select B."""
+    if "LIVE.USB".encode("utf-16le") not in loader:
+        raise ValueError("Rebuild with a RAM USB capable loader")
+    files = {efi_dst: loader, "LIVE.USB": b"CorgOS RAM USB\n"}
+    trial = (rev, kernel, initrd)
+    manifest = slot_manifest(target, rev, kernel, initrd)
+    slots = [trial]
+    if recovery_slot is not None:
+        slots.insert(0, read_slot(recovery_slot, target))
+    for label, (version, elf, archive) in zip("AB", slots):
+        base = f"EFI/CORGOS/{label}"
+        files[f"{base}/corgos"] = elf
+        files[f"{base}/initrd.tar.gz"] = archive
+        ini = (
+            f'log_device = {log_device}\nwatchdog_sec = 30\nlog_level = info\nrevision = "{version}"\n'
+        ).encode("ascii")
+        checksum = zlib.crc32(archive, zlib.crc32(elf, zlib.crc32(ini)))
+        files[f"{base}/live.ini"] = f"crc32 = {checksum:08x}\n".encode("ascii") + ini
+    mib = 1 << 20
+    size = max(esp_mib, (sum(map(len, files.values())) + mib - 1) // mib + 4)
+    esp = build_fat32_esp(files, size, "CORGOS_RAM")
+    # Keep the source payload for a later trial, separate from the bootable image.
+    meta = json.dumps(manifest, indent=2) + "\n"
+    digest = hashlib.sha256(meta.encode("ascii")).hexdigest()[:12]
+    directory = out / f"{target}-{rev}-{digest}"
+    out.mkdir(parents=True, exist_ok=True)
+    if directory.exists():
+        if read_slot(directory, target) != trial:
+            raise ValueError("Refusing to overwrite a different RAM USB payload")
+    else:
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            stage = Path(tmp) / "slot"
+            stage.mkdir()
+            (stage / "corgos").write_bytes(kernel)
+            (stage / "initrd.tar.gz").write_bytes(initrd)
+            (stage / "slot.json").write_text(meta, encoding="ascii")
+            stage.rename(directory)
+    print(f"[media] RAM USB payload: {directory}", flush=True)
+    stem = "ab" if recovery_slot is not None else "ram"
+    image = out / f"corgos-{stem}-{target}.img"
+    partition = image.with_suffix(".esp")
+    partition.write_bytes(esp)
+    write_sha256(partition)
+    build_usb_flash_img(esp, None, image)
+    digest = write_sha256(image)
+    print(f"[media] Built RAM USB: {image} ({size} MiB ESP) sha256={digest[:16]}...", flush=True)
+    return image
+
+
 def build_media(
     arch: str,
     out_dir: Path,
@@ -509,6 +599,8 @@ def build_media(
     rootfs_mib: int = 44,
     esp_mib: int = 48,
     rc_cmd: str | None = None,
+    ram_usb: bool = False,
+    recovery_slot: Path | None = None,
 ) -> tuple[Path, Path]:
     if not skip_build:
         corgos_run.build_arch(arch, release=True, debug_pt_protect=False, x86_v2=x86_v2)
@@ -634,6 +726,11 @@ def build_media(
             f"[media] Built Live USB: {out_usb} ({out_usb.stat().st_size >> 20} MiB) sha256={usb_sha[:16]}...",
             flush=True,
         )
+        if ram_usb or recovery_slot is not None:
+            build_ram_usb(
+                out_dir / "ram", suffix, efi_dst, boot_efi_bytes, rev, kernel_bytes,
+                iso_initrd_gz, esp_mib, recovery_slot, cfg["log_device"] if rc_cmd is not None else "fb",
+            )
         return out_iso, out_usb
 
 
@@ -646,6 +743,8 @@ def main() -> int:
     ap.add_argument("--esp-mib", type=int, default=48, help="Minimum FAT32 ESP size in MiB")
     ap.add_argument("--rc-cmd", type=str, default=None, help="Optional /etc/rc.sh command for automated boot testing")
     ap.add_argument("--skip-build", action="store_true", help="Skip cargo builds and reuse existing target binaries")
+    ap.add_argument("--ram-usb", action="store_true", help="Also build a USB with an in-memory root")
+    ap.add_argument("--recovery-slot", type=Path, help="Prior RAM USB payload directory for default A, current build becomes trial B")
     args = ap.parse_args()
 
     build_media(
@@ -656,6 +755,8 @@ def main() -> int:
         rootfs_mib=args.rootfs_mib,
         esp_mib=args.esp_mib,
         rc_cmd=args.rc_cmd,
+        ram_usb=args.ram_usb,
+        recovery_slot=args.recovery_slot,
     )
     return 0
 

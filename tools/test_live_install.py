@@ -20,6 +20,7 @@ Tests on x86_64 UEFI (OVMF):
    and archives only its pending crash record. A separate shared ESP install
    must preserve the existing fallback, Windows and GRUB loaders.
 5. Boot the generated USB image via xHCI with another possible root on VirtIO.
+6. Try RAM USB slot B once, reboot into A, then retry with a damaged B archive.
 """
 
 from __future__ import annotations
@@ -186,11 +187,15 @@ def make_gpt_disk(
         f.write(make_hdr(last_lba, 1, backup_entries_lba))
 
 
-def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
-    """Check directory entries and their FAT chains in the 512-byte-cluster test ESP."""
+def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> dict[str, int]:
+    """Check FAT chains in the test ESP and return each file's first byte on disk."""
     with disk.open("rb") as f:
         f.seek(ESP_LBA * SECTOR)
-        esp = f.read(ESP_MIB << 20)
+        boot = f.read(SECTOR)
+        sectors = struct.unpack_from("<I", boot, 32)[0]
+        if boot[13] != 1 or sectors < 2 or (ESP_LBA + sectors) * SECTOR > disk.stat().st_size:
+            raise SystemExit("[e2e-install] FAIL: invalid FAT32 test ESP geometry")
+        esp = boot + f.read((sectors - 1) * SECTOR)
     fat = struct.unpack_from("<H", esp, 14)[0] * SECTOR
     data = fat + esp[16] * struct.unpack_from("<I", esp, 36)[0] * SECTOR
     root = struct.unpack_from("<I", esp, 44)[0]
@@ -236,12 +241,15 @@ def check_esp_loaders(disk: Path, expected: dict[str, bytes]) -> None:
                 return (high << 16) | low, size
         raise SystemExit(f"[e2e-install] FAIL: missing ESP entry {name}")
 
+    offsets = {}
     for path, payload in expected.items():
         cluster = root
         for name in path.split("/"):
             cluster, size = lookup(cluster, name)
         if size != len(payload) or chain(cluster)[:size] != payload:
             raise SystemExit(f"[e2e-install] FAIL: incorrect ESP loader {path}")
+        offsets[path] = ESP_LBA * SECTOR + data + (cluster - 2) * SECTOR
+    return offsets
 
 
 def sha256_file(p: Path) -> str:
@@ -263,9 +271,12 @@ def run_qemu_uefi(
     use_kvm: bool = False,
     usb_boot: Path | None = None,
     test_identity: bool = False,
+    reuse_vars: bool = False,
+    try_b: bool = False,
 ) -> str:
     vars_copy = work_dir / "ovmf_vars.fd"
-    shutil.copy2(ovmf_vars_src, vars_copy)
+    if not reuse_vars:
+        shutil.copy2(ovmf_vars_src, vars_copy)
     cmd = [
         "qemu-system-x86_64",
         "-device", "virtio-rng-pci",
@@ -320,7 +331,7 @@ def run_qemu_uefi(
             "-device", "usb-storage,drive=flash,bus=xhci.0,bootindex=1",
         ])
 
-    if serial_commands is None:
+    if serial_commands is None and not try_b:
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -341,6 +352,7 @@ def run_qemu_uefi(
     cmd_idx = 0
     seen_prompts = 0
     login_stage = 0
+    sent_b = False
     import select
     import time
 
@@ -352,6 +364,12 @@ def run_qemu_uefi(
             if not chunk:
                 break
             out_buf.extend(chunk)
+            if try_b and not sent_b and b"Press B to try" in out_buf:
+                proc.stdin.write(b"b")
+                proc.stdin.flush()
+                sent_b = True
+            if serial_commands is None:
+                continue
             text_so_far = out_buf.decode("utf-8", errors="replace")
             # Freshly installed test images require an interactive login.
             if login_stage == 0 and text_so_far.rstrip().endswith("login:"):
@@ -430,6 +448,7 @@ def main() -> int:
             out_dir=tmp / "media_neg",
             skip_build=args.skip_build,
             rc_cmd=neg_rc,
+            ram_usb=True,
         )
         for v2, revision in ((True, blm.corgos_run.get_git_rev()), (False, "stale")):
             try:
@@ -636,6 +655,52 @@ def main() -> int:
             sys.stderr.write(usb_log)
             raise SystemExit("[e2e-install] FAIL: USB boot selected or modified the wrong disk")
         print("[e2e-install] Step 5 PASS: booted the USB root and left the VirtIO disk unchanged.", flush=True)
+
+        print("[e2e-install] Step 6: Testing one-boot RAM USB trial and recovery...", flush=True)
+        # Reuse the negative fixture as A. Only B has this minimal startup script.
+        (recovery,) = (tmp / "media_neg" / "ram").glob("x86_64-*/slot.json")
+        ab = tmp / "media_ab"
+        blm.build_media(
+            arch="x86_64",
+            out_dir=ab,
+            skip_build=True,
+            rc_cmd="cat /proc/mounts\necho RAM_TRIAL_B_DONE\npoweroff\n",
+            recovery_slot=recovery.parent,
+        )
+        image = ab / "ram" / "corgos-ab-x86_64.img"
+
+        def ram_boot(label: str, *, press_b: bool, expect_b: bool, reuse_vars: bool) -> None:
+            log = run_qemu_uefi(
+                ovmf_code, ovmf_vars, ab, None, primary, use_kvm=args.kvm,
+                usb_boot=image, reuse_vars=reuse_vars, try_b=press_b,
+            )
+            if primary.read_bytes() != decoy:
+                raise SystemExit(f"[e2e-install] FAIL: {label} modified the VirtIO disk")
+            expected, unexpected = ("RAM_TRIAL_B_DONE", "NEG_DONE") if expect_b else ("NEG_DONE", "RAM_TRIAL_B_DONE")
+            failed_trial = "Trial read or checksum failed. Booting A." in log
+            if (
+                "/dev/ram0 / ext2" not in log
+                or expected not in log or unexpected in log
+                or failed_trial != (press_b and not expect_b)
+                or (not press_b and "Default A in 5 seconds" not in log)
+            ):
+                sys.stderr.write(log)
+                raise SystemExit(f"[e2e-install] FAIL: {label} did not select the expected RAM root")
+
+        ram_boot("B trial", press_b=True, expect_b=True, reuse_vars=False)
+        ram_boot("unattended reboot", press_b=False, expect_b=False, reuse_vars=True)
+
+        # Flip a byte in B's first data cluster, leaving the gzip header and A
+        # intact. This exercises payload validation after selecting the trial.
+        (trial,) = (ab / "ram").glob("x86_64-*/slot.json")
+        trial_archive = (trial.parent / "initrd.tar.gz").read_bytes()
+        path = "EFI/CORGOS/B/initrd.tar.gz"
+        offset = check_esp_loaders(image, {path: trial_archive})[path]
+        with image.open("r+b") as f:
+            f.seek(offset + 128)
+            f.write(bytes([trial_archive[128] ^ 1]))
+        ram_boot("damaged B", press_b=True, expect_b=False, reuse_vars=True)
+        print("[e2e-install] Step 6 PASS: RAM USB booted B once, then A by default and after damage.", flush=True)
     return 0
 
 

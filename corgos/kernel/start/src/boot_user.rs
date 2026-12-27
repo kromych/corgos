@@ -178,6 +178,14 @@ pub fn spawn_root_init(boot_info: &BootInfo) {
     let initrd_slice = unsafe {
         core::slice::from_raw_parts(phys_to_hhdm(initrd_phys) as *const u8, initrd_size as usize)
     };
+    if boot_info.boot_flags & corgos_abi::boot::BOOT_FLAG_RAM_ROOT != 0 {
+        assert!(
+            boot_info.initrd_phys != 0
+                && boot_info.initrd_size != 0
+                && TarIter::find(initrd_slice, "live_rootfs.img").is_some_and(|e| !e.data.is_empty()),
+            "RAM USB is missing its root filesystem"
+        );
+    }
     let init_entry = TarIter::find(initrd_slice, "init")
         .or_else(|| TarIter::find(initrd_slice, "sbin/init"))
         .expect("initrd.tar must contain `init` ELF binary");

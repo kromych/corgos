@@ -57,6 +57,8 @@ pub const BOOT_FLAG_TEST_RESILIENCE: u32 = 1 << 4;
 pub const BOOT_FLAG_CONSOLE_LOG: u32 = 1 << 5;
 /// Suppress even the public boot milestones. The in-memory log remains available.
 pub const BOOT_FLAG_QUIET: u32 = 1 << 6;
+/// A RAM USB slot must contain an external initrd with its own root.
+pub const BOOT_FLAG_RAM_ROOT: u32 = 1 << 7;
 
 /// Ordinary diagnostic messages remain private unless explicitly mirrored.
 pub const fn echo_log(flags: u32, milestone: bool) -> bool {
