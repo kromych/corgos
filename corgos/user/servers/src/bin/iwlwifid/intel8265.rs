@@ -581,12 +581,17 @@ fn epoch<T>(
         .and_then(|wfmp| action(&device, &mut session, wfmp));
     if result.is_err() {
         uprintln!(
-            "[iwlwifid] 8265 {label} op={:#x} section={} commands={} rx={}",
+            "[iwlwifid] 8265 {label} op={:#x} section={} commands={} rx={} last(group,op,len)={:?} PHY_DB={}",
             session.last_op,
             session.section,
             session.issued,
-            session.consumed
+            session.consumed,
+            session.last_rx,
+            session.calibration.commands().len()
         );
+        if let Some(header) = &session.nvm_header {
+            uprintln!("[iwlwifid] 8265 {header:?}");
+        }
     }
     let stopped = device.stop(rev);
     let disabled = bus_master(device.ecam.va, false);

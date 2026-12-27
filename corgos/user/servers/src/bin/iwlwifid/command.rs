@@ -130,6 +130,8 @@ pub(crate) struct Session {
     pub(crate) issued: usize,
     pub(crate) last_op: u8,
     pub(crate) section: u16,
+    pub(crate) nvm_header: Option<NvmHeader>,
+    pub(crate) last_rx: Option<(u8, u8, usize)>,
     pub(crate) calibration: Calibration,
     collecting: bool,
     until: u64,
@@ -172,6 +174,7 @@ impl Session {
                 let page = bus.page(self.consumed);
                 self.consumed += 1;
                 packets(page, |op, group, seq, payload| {
+                    self.last_rx = Some((group, op, payload.len()));
                     if group == 0 && self.collecting && seq & UNSOLICITED != 0 {
                         if op == fw::MVM_CALIB_RES_NOTIF_PHY_DB {
                             return self.calibration.collect(payload);
@@ -298,10 +301,20 @@ pub(crate) struct Radio {
     pub(crate) mac_override: bool,
 }
 
+// Only protocol metadata is printable, never the NVM body.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NvmHeader {
+    offset: u16,
+    size: u16,
+    status: u16,
+    echoed_section: bool,
+}
+
 impl Session {
     fn nvm(&mut self, bus: &impl Ring, section: u16) -> Result8265<Vec<u8>> {
         const CHUNK: u16 = 2048;
         self.section = section;
+        self.nvm_header = None;
         let response = self.send(
             bus,
             fw::MVM_NVM_ACCESS_CMD,
@@ -312,15 +325,23 @@ impl Session {
             .ok_or("short NVM header")?;
         let size = u16::from_le_bytes([c, d]);
         let status = u16::from_le_bytes([g, h]);
-        if [a, b] != [0; 2] || u16::from_le_bytes([e, f]) != section {
-            return Err("unexpected NVM section");
+        let offset = u16::from_le_bytes([a, b]);
+        // Like Intel iwl_nvm_read_chunk (mvm/nvm.c) and OpenBSD
+        // iwm_nvm_read_chunk, match the outstanding request by command
+        // sequence and offset. The firmware need not echo the section.
+        self.nvm_header = Some(NvmHeader {
+            offset,
+            size,
+            status,
+            echoed_section: u16::from_le_bytes([e, f]) == section,
+        });
+        if offset != 0 {
+            return Err("unexpected NVM offset");
         }
-        if section == 11 && status == 1 && data.is_empty() {
+        if section == 11 && status == 1 && data.len() <= CHUNK as usize {
             return Ok(Vec::new()); // Optional MAC override absent.
         }
-        if status != 0
-            || size > CHUNK
-            || !((size as usize)..=size as usize + 3).contains(&data.len())
+        if status != 0 || size > CHUNK || data.len() < size as usize || data.len() > CHUNK as usize
         {
             return Err("invalid NVM response");
         }
@@ -362,6 +383,7 @@ impl Session {
             return Err("no usable MAC source");
         }
         self.section = 0;
+        self.nvm_header = None;
         Ok(Radio {
             version,
             phy,

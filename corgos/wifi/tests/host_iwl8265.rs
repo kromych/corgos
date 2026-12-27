@@ -334,7 +334,16 @@ fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
             .mac_override
     );
     assert_eq!(bus.sent.borrow().len(), 4);
-    for (offset, byte) in [(5, 2), (6, 1), (8, 1), (10, 7), (12, 12), (14, 1)] {
+    let mut bus = nvm();
+    for reply in &mut bus.replies {
+        reply[12..14].fill(0);
+    }
+    let mut s = Session::default();
+    let radio = s.radio(&bus, 0x330018, true).unwrap();
+    assert_eq!(radio.version, 0x0a42);
+    assert_eq!(s.last_rx, Some((0, 0x88, 10)));
+    assert!(s.nvm_header.is_none());
+    for (offset, byte) in [(5, 2), (6, 1), (8, 1), (10, 7), (14, 1)] {
         let mut bus = nvm();
         bus.replies[0][offset] = byte;
         assert!(Session::default().radio(&bus, 0x330018, true).is_err());
