@@ -106,6 +106,8 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"dmesg --logins && echo WRONG || echo DENIED", b"DENIED", corgi)
     print("Restricted commands, denied execution, stderr redirection and missing command diagnostics passed")
     check_list(b"snout --list && echo WRONG", b"snout: USB camera inventory unavailable", corgi)
+    check_list(b"snout --preview && echo WRONG", b"snout: camera not found", corgi)
+    check_list(b"snout --camera 1:3 --preview board.png && echo WRONG", b"snout: camera not found", corgi)
     check_list(b"snout --capture photo.jpg", b"snout: camera not found", corgi)
     check_list(b"snout --capture board.png", b"snout: camera not found", corgi)
     check_list(b"snout --capture video.mp4", b"snout: choose .jpg for MJPEG or .png for YUY2", corgi)
@@ -117,6 +119,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"cat photo.jpg", b"original", corgi)
     check_list(b"snout --capture other.jpg < photo.jpg",
                b"snout: capture requires the active local console in the foreground", corgi)
+    check_list(b"snout --preview < photo.jpg",
+               b"snout: capture requires the active local console in the foreground", corgi)
+    check_list(b"snout --preview photo.jpg",
+               b"snout: output already exists, choose a new file", corgi)
     print("Snout missing controller, output protection and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")

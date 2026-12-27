@@ -37,6 +37,7 @@ fn groups_interfaces_by_camera() {
     assert!(first.contains("isochronous") && first.contains("MJPEG 640x480 fps=30,15"));
     assert!(second.contains("bulk") && second.contains("no recognized video modes"));
     assert!(second.contains("--camera BUS:SLOT --capture"));
+    assert!(second.contains("--camera BUS:SLOT --preview"));
 }
 
 #[test]

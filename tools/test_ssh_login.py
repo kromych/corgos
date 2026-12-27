@@ -370,7 +370,12 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"capture requires the active local console", timeout=5)
                     expect(b"\ncapture-refused", timeout=5)
                     expect(b"corgos:/root# ", timeout=5)
-                    print("SSH listed the camera inventory but could not request a frame")
+                    send(b"snout --preview || echo preview-refused\n")
+                    denied = expect(b"capture requires the active local console", timeout=5)
+                    assert b"\x1b[?25l" not in denied and b"\x1b[2J" not in denied
+                    expect(b"\npreview-refused", timeout=5)
+                    expect(b"corgos:/root# ", timeout=5)
+                    print("SSH listed the camera inventory but could not capture or preview")
                     check_nested_shells()
                     # A root PTY may run terminal apps, but cannot take over the display.
                     for program in (b"desktop", b"aynid", b"screenshot", b"display toggle"):

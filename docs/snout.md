@@ -24,7 +24,20 @@ If several cameras are attached, select one using the bus and slot from the list
 
 Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Snout does not use the microphone or open a network listener.
 
-### Camera support
+## Preview before saving
+
+Run `snout --preview` at the active local console. Press **S** to save the displayed frame at its original resolution and exit. Press **Q**, **Esc** or **Ctrl+C** to quit without saving. Without a file name, Snout tries MJPEG first, then YUY2 if MJPEG is unsupported. It creates a new `snout-<milliseconds>.jpg` or `.png` in the current directory only when you press **S**. The number counts milliseconds since boot.
+
+To choose the format and destination in advance, give a new file name.
+
+```sh
+snout --preview portrait.jpg
+snout --camera 1:7 --preview board.png
+```
+
+The console uses two color samples per character cell. Snout waits at least half a second after each refresh and requests each frame separately. The camera light can blink between requests. The preview stops requesting frames after 60 seconds. A key pressed during capture takes effect when the request finishes, which can take up to six seconds if the camera stalls. A failed capture ends the preview without writing a file.
+
+## Camera support
 
 JPEG capture supports high-speed USB (480 Mbit/s) [USB Video Class](https://www.usb.org/document-library/video-class-v15-document-set) cameras with MJPEG over bulk or isochronous input. It prefers a mode near 640×480, with a limit of 1280×720 and 256 KiB per compressed frame. A listed mode may still exceed the available bandwidth or frame buffer. For a baseline MJPEG frame that omits the standard Huffman tables, Snout adds them before decoding and saving a standalone JPEG. It leaves tables supplied by the camera intact.
 

@@ -47,20 +47,20 @@ impl Picture {
     /// Reserve this much extra space after the raw camera transfer window.
     pub const CAMERA_JPEG_EXTRA: usize = mjpeg::DHT.len();
 
-    /// Produce one standalone JPEG in the caller's frame buffer. Decode the
-    /// actual bytes to be saved, enforcing dimensions before surface allocation.
-    pub fn prepare_camera_jpeg(
+    /// Decode the exact standalone JPEG to be saved. Return both the preview
+    /// and the normalized bytes so displaying a photo needs no second decode.
+    pub fn decode_camera_jpeg(
         frame: &mut [u8],
         len: usize,
         width: u32,
         height: u32,
-    ) -> Result<&[u8]> {
+    ) -> Result<(Self, &[u8])> {
         if len > corgos_abi::posix::BLK_PROC_MAX_BYTES {
             return Err(INVALID);
         }
         let jpeg = mjpeg::standalone(frame, len)?;
-        Self::decode_jpeg(jpeg, Some((width as usize, height as usize)))?;
-        Ok(jpeg)
+        let picture = Self::decode_jpeg(jpeg, Some((width as usize, height as usize)))?;
+        Ok((picture, jpeg))
     }
 
     /// Convert one packed YUY2 frame. Each pair of pixels shares Cb and Cr.
@@ -206,12 +206,12 @@ mod tests {
         let original = jpeg.clone();
         let len = jpeg.len();
         assert_eq!(
-            Picture::prepare_camera_jpeg(&mut jpeg, len, 1, 1).unwrap(),
+            Picture::decode_camera_jpeg(&mut jpeg, len, 1, 1).unwrap().1,
             original
         );
-        assert!(Picture::prepare_camera_jpeg(&mut jpeg, len, 1, 2).is_err());
-        assert!(Picture::prepare_camera_jpeg(&mut jpeg, len - 1, 1, 1).is_err());
-        assert!(Picture::prepare_camera_jpeg(&mut [0xff, 0xd8, 0xff, 0xd9], 4, 1, 1).is_err());
+        assert!(Picture::decode_camera_jpeg(&mut jpeg, len, 1, 2).is_err());
+        assert!(Picture::decode_camera_jpeg(&mut jpeg, len - 1, 1, 1).is_err());
+        assert!(Picture::decode_camera_jpeg(&mut [0xff, 0xd8, 0xff, 0xd9], 4, 1, 1).is_err());
         assert_eq!(img.pixels, [0xff808080]);
         assert_eq!(img.fit(0, 0), (1, 1));
         assert_eq!(img.fit(usize::MAX, usize::MAX), (DIM_LIMIT, DIM_LIMIT));

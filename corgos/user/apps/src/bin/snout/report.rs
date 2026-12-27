@@ -78,6 +78,7 @@ pub fn render(bytes: &[u8]) -> Option<(String, bool)> {
             _ => "photo.png",
         };
         writeln!(out, "Local console: snout --camera BUS:SLOT --capture {output}").ok()?;
+        writeln!(out, "Preview with snout --camera BUS:SLOT --preview").ok()?;
     }
     Some((out, complete))
 }
