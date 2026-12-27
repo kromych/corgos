@@ -9,6 +9,7 @@ use corgos_wifi::iwl7265_fw as fw;
 use corgos_wifi::iwl8265_fw::{
     parse_approved_firmware, FhOperation, FhTransport, APPROVED_FIRMWARE_SIZE,
 };
+use probe::command::{self, Ring, Session};
 use probe::{Bus, Result8265, Upload, MS};
 use std::cell::{Cell, RefCell};
 
@@ -22,6 +23,9 @@ struct MockBus {
     hung: Cell<bool>,
     writes: RefCell<Vec<(u32, u32)>>,
     staged_bytes: Cell<usize>,
+    sram: Cell<Option<u32>>,
+    replies: Vec<Vec<u8>>,
+    sent: RefCell<Vec<Vec<u8>>>,
 }
 
 impl Bus for MockBus {
@@ -32,7 +36,15 @@ impl Bus for MockBus {
             fw::CSR_GP_CNTRL => {
                 fw::CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW | fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY
             }
-            fw::HBUS_TARG_PRPH_RDAT => 0x50,
+            fw::HBUS_TARG_PRPH_RDAT => self.sram.get().unwrap_or(0x50),
+            fw::FH_TX_CHICKEN_BITS_REG => 0,
+            command::TX_STATUS => {
+                if self.hung.get() {
+                    0
+                } else {
+                    command::IDLE
+                }
+            }
             0x1af0 => self
                 .writes
                 .borrow()
@@ -59,7 +71,7 @@ impl Bus for MockBus {
     }
 
     fn sleep(&self, ns: u64) {
-        assert!(ns > 0 && self.now() < 2000 * MS);
+        assert!(ns > 0 && self.now() <= 6000 * MS);
         self.time.set(self.now() + ns);
         if !self.hung.get() && self.pending.replace(false) {
             self.interrupts.set(fw::CSR_INT_BIT_FH_TX);
@@ -70,6 +82,21 @@ impl Bus for MockBus {
         assert!(!self.pending.get());
         self.staged_bytes.set(self.staged_bytes.get() + data.len());
         0x0a_2000_0000
+    }
+}
+
+impl Ring for MockBus {
+    fn closed(&self) -> u16 {
+        self.sent.borrow().len().min(self.replies.len()) as u16
+    }
+    fn page(&self, index: usize) -> &[u8] {
+        &self.replies[index]
+    }
+    fn publish(&self, index: usize, header: [u8; 8], data: &[u8]) -> Result8265<()> {
+        let mut sent = self.sent.borrow_mut();
+        assert_eq!(index, sent.len());
+        sent.push([&header[..], data].concat());
+        Ok(())
     }
 }
 
@@ -191,4 +218,197 @@ fn approved_init_through_mock_driver() {
     );
     assert_eq!(writes[0], (fw::HBUS_TARG_PRPH_WADDR, 0x0300_300c));
     assert_eq!(writes[1], (fw::HBUS_TARG_PRPH_WDAT, 1 << 24));
+}
+
+#[test]
+fn command_queue_validates_addresses_and_stops_all_channels() {
+    let bus = MockBus::default();
+    assert!(command::configure(&bus, 0x123).is_err());
+    assert!(command::configure(&bus, (1 << 36) - 4096).is_err());
+    assert!(bus.writes.borrow().is_empty());
+    command::configure(&bus, 0xd_1234_0000).unwrap();
+    assert!(bus.writes.borrow().contains(&(0x19d0, 0x0d12_3400)));
+    for (reported, actual) in [
+        (0x400000, 0x400100),
+        (0x1000, 0x1000),
+        (0x467ffc, 0x467ffc),
+        (0x400002, 0x400002),
+    ] {
+        bus.sram.set(Some(actual));
+        assert!(command::start(&bus, reported, 0x80000).is_err());
+        assert!(!bus
+            .writes
+            .borrow()
+            .iter()
+            .any(|(r, _)| *r == fw::HBUS_TARG_MEM_WADDR));
+    }
+    bus.sram.set(Some(0x400000));
+    command::start(&bus, 0x400000, 0x80000).unwrap();
+    assert!(bus
+        .writes
+        .borrow()
+        .contains(&(fw::HBUS_TARG_MEM_WADDR, 0x400600)));
+    command::stop(&bus).unwrap();
+    assert_eq!(bus.now(), 0);
+    bus.hung.set(true);
+    assert_eq!(command::stop(&bus), Err("TX stop timeout"));
+    assert_eq!(bus.now(), 50 * MS);
+}
+
+#[test]
+fn gen1_tfd_preserves_high_bits_and_splits_first_twenty_bytes() {
+    let addr = 0xd_1234_0000;
+    let one = command::descriptor(addr, 8).unwrap();
+    assert_eq!(&one[..10], &[0, 0, 0, 1, 0, 0, 0x34, 0x12, 0x8d, 0]);
+    let two = command::descriptor(addr, 4096).unwrap();
+    assert_eq!(
+        &two[..16],
+        &[0, 0, 0, 2, 0, 0, 0x34, 0x12, 0x4d, 1, 20, 0, 0x34, 0x12, 0xcd, 0xfe]
+    );
+    for args in [(addr, 7), (addr, 4097), (addr + 1, 32), (1 << 36, 16)] {
+        assert!(command::descriptor(args.0, args.1).is_err());
+    }
+}
+
+fn packet(op: u8, seq: u16, data: &[u8]) -> Vec<u8> {
+    let mut b = (data.len() as u32 + 4).to_le_bytes().to_vec();
+    b.extend([op, 0]);
+    b.extend(seq.to_le_bytes());
+    b.extend(data);
+    b.resize(b.len().next_multiple_of(64), 0);
+    b
+}
+
+fn section(seq: u16, id: u16, data: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0, 0];
+    payload.extend((data.len() as u16).to_le_bytes());
+    payload.extend(id.to_le_bytes());
+    payload.extend([0, 0]);
+    payload.extend(data);
+    packet(0x88, seq, &payload)
+}
+
+fn nvm() -> MockBus {
+    let mut reg = [0; 102];
+    reg[0] = 1;
+    reg[28] = 1;
+    MockBus {
+        replies: vec![
+            section(0, 1, &[0x42, 0x0a, 0, 0]),
+            section(1, 12, &[0, 0, 0, 0x71, 3, 0, 0, 0]),
+            section(2, 3, &reg),
+            section(3, 11, &[0, 0, 2, 0xcc, 0xaa, 0xff, 0xee, 0]),
+            section(4, 10, &[1, 0]),
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn nvm_reads_only_cache_and_validates_mac_source_and_response() {
+    let bus = nvm();
+    let mut session = Session::default();
+    let radio = session.radio(&bus, 0x330018, true).unwrap();
+    assert_eq!(
+        (radio.phy, radio.version, radio.channels),
+        (0x310018, 0x0a42, 2)
+    );
+    assert!(!radio.mac_override);
+    assert_eq!(
+        (session.last_op, session.section, session.issued),
+        (0x88, 0, 5)
+    );
+    for (seq, id) in [1, 12, 3, 11, 10].into_iter().enumerate() {
+        assert_eq!(
+            bus.sent.borrow()[seq],
+            [0x88, 1, seq as u8, 0, 8, 0, 0, 0, 0, 0, id, 0, 0, 0, 0, 8]
+        );
+    }
+    assert!(Session::default().radio(&nvm(), 0x330018, false).is_err());
+    let mut bus = nvm();
+    bus.replies[3] = section(3, 11, &[0, 0, 2, 3, 4, 5, 6, 7]);
+    assert!(
+        Session::default()
+            .radio(&bus, 0x330018, false)
+            .unwrap()
+            .mac_override
+    );
+    assert_eq!(bus.sent.borrow().len(), 4);
+    for (offset, byte) in [(5, 2), (6, 1), (8, 1), (10, 7), (12, 12), (14, 1)] {
+        let mut bus = nvm();
+        bus.replies[0][offset] = byte;
+        assert!(Session::default().radio(&bus, 0x330018, true).is_err());
+        assert_eq!(bus.sent.borrow().len(), 1);
+    }
+}
+
+fn calibrate_page() -> Vec<u8> {
+    let mut page = packet(0x6a, 0, &[]);
+    for (kind, group) in [(5, 1), (4, 0), (1, 0), (5, 0), (2, 0)] {
+        page.extend(packet(0x6b, 0x8000, &[kind, 0, 2, 0, group, 0]));
+    }
+    page.extend(packet(0x04, 0x8000, &[]));
+    page
+}
+
+#[test]
+fn calibration_keeps_trailing_notifications_and_orders_replay() {
+    let bus = MockBus {
+        replies: vec![calibrate_page()],
+        ..Default::default()
+    };
+    let mut session = Session::default();
+    session.calibrate(&bus, &[0; 12]).unwrap();
+    assert_eq!(
+        session
+            .calibration
+            .commands()
+            .map(|d| (d[0], d[4]))
+            .collect::<Vec<_>>(),
+        [(1, 0), (2, 0), (4, 0), (5, 0), (5, 1)]
+    );
+    for (offset, byte) in [(64 + 12, 0), (64 + 12, 2), (64 + 10, 9), (64 + 8, 3)] {
+        let mut page = calibrate_page();
+        page[offset] = byte;
+        let bus = MockBus {
+            replies: vec![page],
+            ..Default::default()
+        };
+        assert!(Session::default().calibrate(&bus, &[0; 12]).is_err());
+    }
+}
+
+#[test]
+fn bounded_commands_abort_on_timeout_fault_and_exhaustion() {
+    let bus = MockBus::default();
+    assert_eq!(
+        Session::default().send(&bus, 0x88, &[]),
+        Err("command timeout")
+    );
+    assert_eq!(bus.now(), 1000 * MS);
+    let bus = MockBus {
+        replies: vec![packet(0x6a, 0, &[])],
+        ..Default::default()
+    };
+    assert_eq!(
+        Session::default().calibrate(&bus, &[0; 12]),
+        Err("calibration timeout")
+    );
+    assert_eq!(bus.now(), 2000 * MS);
+    let bus = MockBus {
+        replies: vec![packet(0x88, 0, &[])],
+        ..Default::default()
+    };
+    let mut s = Session::default();
+    s.send(&bus, 0x88, &[]).unwrap();
+    bus.time.set(6000 * MS);
+    assert!(s.send(&bus, 0x88, &[]).is_err());
+    assert_eq!(bus.sent.borrow().len(), 1);
+    let mut s = Session::default();
+    bus.interrupts.set(fw::CSR_INT_BIT_HW_ERR);
+    assert!(s.send(&bus, 0x88, &[]).is_err());
+    bus.interrupts.set(0);
+    s.issued = command::COMMANDS;
+    assert!(s.send(&bus, 0x88, &[]).is_err());
+    assert_eq!(bus.sent.borrow().len(), 1);
 }

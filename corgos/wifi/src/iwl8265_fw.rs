@@ -6,9 +6,10 @@
 //! Only the digest-pinned image can reach the hardware transport.
 
 use super::iwl7265_fw::{
-    CPU1_CPU2_SEPARATOR_SECTION, IWL_TLV_HEADER_LEN, IWL_TLV_UCODE_MAGIC,
-    IWL_UCODE_TLV_API_CHANGES_SET, IWL_UCODE_TLV_PHY_SKU, IWL_UCODE_TLV_SEC_INIT,
-    IWL_UCODE_TLV_SEC_RT, MVM_ALIVE, MVM_ALIVE_STATUS_OK, PAGING_SEPARATOR_SECTION,
+    DefCalib, CPU1_CPU2_SEPARATOR_SECTION, IWL_TLV_HEADER_LEN, IWL_TLV_UCODE_MAGIC,
+    IWL_UCODE_TLV_API_CHANGES_SET, IWL_UCODE_TLV_DEF_CALIB, IWL_UCODE_TLV_PHY_SKU,
+    IWL_UCODE_TLV_SEC_INIT, IWL_UCODE_TLV_SEC_RT, MVM_ALIVE, MVM_ALIVE_STATUS_OK,
+    PAGING_SEPARATOR_SECTION,
 };
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
@@ -117,6 +118,8 @@ impl<'a> Image<'a> {
 pub struct ParsedFirmware<'a> {
     pub build: u32,
     pub phy_sku: u32,
+    pub init_calib: DefCalib,
+    pub runtime_calib: DefCalib,
     pub init: Image<'a>,
     pub runtime: Image<'a>,
 }
@@ -228,6 +231,7 @@ fn parse_tlv_firmware(bytes: &[u8]) -> Result<ParsedFirmware<'_>, FirmwareError>
     let mut paging_bytes = None;
     let mut new_version = None;
     let mut phy_sku = None;
+    let mut calibration = [None; 3]; // regular, INIT, WoWLAN
     let mut version_seen = false;
     let mut commands_seen = false;
     let build = word(&header[76..]);
@@ -244,6 +248,21 @@ fn parse_tlv_firmware(bytes: &[u8]) -> Result<ParsedFirmware<'_>, FirmwareError>
         match word(tlv) {
             IWL_UCODE_TLV_SEC_INIT | SECURE_SEC_INIT => init.push(body)?,
             IWL_UCODE_TLV_SEC_RT | SECURE_SEC_RT => runtime.push(body)?,
+            IWL_UCODE_TLV_DEF_CALIB => {
+                if len != 12 {
+                    return Err(FirmwareError::InvalidTlv);
+                }
+                let slot = calibration
+                    .get_mut(word(body) as usize)
+                    .ok_or(FirmwareError::InvalidTlv)?;
+                if slot.is_some() {
+                    return Err(FirmwareError::InvalidTlv);
+                }
+                *slot = Some(DefCalib {
+                    flow_trigger: word(&body[4..]),
+                    event_trigger: word(&body[8..]),
+                });
+            }
             IWL_UCODE_TLV_PHY_SKU => {
                 if len != 4 || phy_sku.is_some() || word(body) == 0 {
                     return Err(FirmwareError::InvalidTlv);
@@ -325,6 +344,8 @@ fn parse_tlv_firmware(bytes: &[u8]) -> Result<ParsedFirmware<'_>, FirmwareError>
     Ok(ParsedFirmware {
         build,
         phy_sku: phy_sku.ok_or(FirmwareError::InvalidTlv)?,
+        init_calib: calibration[1].ok_or(FirmwareError::InvalidTlv)?,
+        runtime_calib: calibration[0].ok_or(FirmwareError::InvalidTlv)?,
         init: init.finish(init_paging)?,
         runtime: runtime.finish(paging_bytes)?,
     })
