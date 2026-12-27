@@ -24,7 +24,7 @@ If several cameras are attached, select one using the bus and slot from the list
 
 On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
-Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive` opens a network listener.
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive` and `--answer` open a network listener.
 
 ## Preview before saving
 
@@ -61,9 +61,9 @@ view board.png
 
 Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets of up to 512 bytes. The 3701A sends 320×240 in packets of up to 1023 bytes. After the two-byte header, a 1021-byte payload can split a pixel pair across packets. Reassemble the whole frame before converting to RGB. Snout uses limited-range BT.601 and requires an even width and exactly two bytes per pixel, up to 256 KiB per frame. The host tests model the USB data and do not need the boards attached.
 
-## One-way video on a LAN
+## Video calls on a LAN
 
-Use two CorgOS machines on a trusted private IPv4 network. Only the sender needs a camera. Check `snout --preview test.jpg` on that machine and quit with **Q**. The call uses the same MJPEG capture path. Snout displays video at the receiving console. It does not record calls or use a microphone.
+Use two CorgOS machines on a trusted private IPv4 network. For two-way video, check `snout --preview test.jpg` on each machine and quit with **Q**. Both cameras must support MJPEG. For one-way snapshots only the sender needs a camera. Snout does not record calls or use a microphone.
 
 At each active local console, run this once in your home directory.
 
@@ -72,6 +72,28 @@ snout --identity snout.key
 ```
 
 This creates a private P-256 key file with mode `0600`. Repeating the command displays the same public fingerprint. Keep the file private. Compare the entire 64-digit SHA-256 fingerprint of each device with its owner over a trusted channel. If a key changes, verify it again. Each call takes the other device's fingerprint on the command line.
+
+### Two-way video
+
+On the answering console, replace `CALLER_PIN` with the caller's fingerprint. Choose an available TCP port from 1024 through 65535.
+
+```sh
+snout --answer 4433 snout.key CALLER_PIN
+```
+
+On the calling console, substitute the answering machine's private IPv4 address and fingerprint.
+
+```sh
+snout --call 192.168.1.2:4433 snout.key ANSWER_PIN
+```
+
+Prepare both commands. If several cameras are attached, put `--camera BUS:SLOT` before `--call` or `--answer`. Check the peer fingerprints and press **Y** on the answering console first, then on the caller. Each prompt expires after 30 seconds. The answering console listens on all interfaces for up to 30 seconds and closes its listener after accepting one connection. Both peers verify the pinned keys using TLS 1.3 and confirm two-way mode before starting either camera. A one-way command cannot enable two-way capture.
+
+The console shows **CAM ON** and the displayed frames per second. Both cameras stream continuously for up to 60 seconds. Press **Q**, **Esc** or **Ctrl+C** to hang up. An outstanding TCP connect can take up to 15 seconds before the key takes effect. Switching away from the active console cancels the camera session. A peer that hangs up can appear as a disconnect.
+
+Snout targets 30 fps, preferring a mode near 320×240 for fast console rendering. Actual rates depend on both cameras, the LAN and the consoles. The USB driver keeps only the latest complete frame while assembling the next. The caller sends first in each exchange so the two peers cannot both stall writing full frames. Each standalone JPEG including any restored Huffman tables must fit in 256 KiB. A slow peer limits both directions. The first exchange has a three-second budget and later exchanges have one second. The driver independently stops capturing after 1.5 seconds without an authorized poll, with an absolute 65-second limit even if polls continue.
+
+## One-way video on a LAN
 
 On the viewer, replace `SENDER_PIN` with the camera machine's fingerprint. Choose an available TCP port from 1024 through 65535.
 
@@ -91,10 +113,20 @@ Press **Q**, **Esc** or **Ctrl+C** to hang up. An outstanding TCP connect can ta
 
 Calls last up to 60 seconds. Each side waits at least 500 ms between frames. Expect a series of snapshots and a blinking camera light. The viewer requests one frame at a time. Each frame carries a sequence number, elapsed milliseconds, dimensions and JPEG length. A standalone JPEG including any restored Huffman tables must fit in 256 KiB. The TLS handshake has a ten-second budget and each frame exchange has an eight-second budget.
 
-Run `cargo test --frozen -p corgos_gfx -p corgos_net --test snout` on a Unix host for a simulated camera and consoles connected over a local socket pair. These tests run the TLS and JPEG code without using a physical camera or LAN.
+## Testing video
+
+Run these on a Unix host for the camera state machine, TLS transport and simulated consoles.
+
+```sh
+cargo test --frozen -p corgos_usb --test host_usb_tests --test uvc
+cargo test --frozen -p corgos_gfx -p corgos_net --test snout
+cargo test --release --frozen -p corgos_gfx --test snout measure_duplex_fps -- --ignored --nocapture
+```
+
+The last command measures 90 frames in each direction at 320×240 and 640×480, including setup. It runs the call loop, TLS, JPEG normalization, decoding and ANSI rendering on a local socket pair with synthetic grayscale frames. USB, the network interface and physical console output are simulated. Use the on-screen counter to check a real LAN call. After hanging up, check that both camera lights go out and another call works.
 
 ## Further work
 
-Measure bandwidth and delay on the LAN before enabling both directions. A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
+A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
 
 Internet calling needs a separate connectivity and transport design. Evaluate [ICE](https://www.rfc-editor.org/rfc/rfc8445.html) for UDP connectivity and [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) when a direct path is unavailable. Relay operation, browser interoperability and recording are outside the initial LAN scope.

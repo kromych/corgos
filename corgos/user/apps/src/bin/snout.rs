@@ -189,10 +189,13 @@ fn usage() {
     pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
     pprintln!("       snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]");
     pprintln!("       snout --identity KEYFILE");
+    pprintln!("       snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN");
+    pprintln!("       snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout --receive PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
-    pprintln!("One-way LAN video. Confirm the other device's SHA-256 fingerprint first.");
+    pprintln!("For two-way video use --answer and --call. Q hangs up.");
+    pprintln!("Always verify the other device's SHA-256 fingerprint first.");
 }
 
 #[no_mangle]
@@ -222,9 +225,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
         [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
         [opt, port, path, pin] if opt == "--receive" && camera == (0, 0) => {
-            lan::run(camera, true, port, path, pin)
+            lan::run(camera, lan::Mode::Receive, port, path, pin)
         }
-        [opt, addr, path, pin] if opt == "--send" => lan::run(camera, false, addr, path, pin),
+        [opt, addr, path, pin] if opt == "--send" => lan::run(camera, lan::Mode::Send, addr, path, pin),
+        [opt, addr, path, pin] if opt == "--call" => lan::run(camera, lan::Mode::Call, addr, path, pin),
+        [opt, port, path, pin] if opt == "--answer" => lan::run(camera, lan::Mode::Answer, port, path, pin),
         _ => {
             usage();
             posix::exit(2)

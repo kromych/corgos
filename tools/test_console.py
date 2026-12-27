@@ -143,13 +143,17 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"snout --identity snout.key", pin[1], corgi)
     check_list(b"snout --receive 4433 snout.key " + pin[1],
                b"snout: supply the other device's fingerprint", corgi)
-    send(b"snout --receive 4433 snout.key " + b"ab" * 32 + b"\n")
-    expect(rb"\[Y\] Confirm")
-    send(b"q")
-    expect(b"snout: call ended")
-    expect(corgi)
+    for command in (b"--receive 4433", b"--call 192.168.1.2:4433", b"--answer 4433"):
+        send(b"snout " + command + b" snout.key " + b"ab" * 32 + b"\n")
+        consent = expect(rb"\[Y\] Confirm")
+        assert (b"Share your camera" in consent) == (b"--receive" not in command)
+        send(b"q")
+        expect(b"snout: call ended")
+        expect(corgi)
+    check_list(b"snout --answer 4433 snout.key unused < photo.jpg",
+               b"snout: calling requires the active local console in the foreground", corgi)
     check_list(b"rm snout.key && echo KEY_REMOVED", b"KEY_REMOVED", corgi)
-    print("Snout missing controller, output protection and redirected input checks passed")
+    print("Snout missing camera, private identity, local consent and redirected input checks passed")
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated
