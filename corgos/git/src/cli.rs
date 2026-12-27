@@ -5,9 +5,10 @@ use super::{
 use alloc::format;
 
 pub const USAGE: &str = "\
-usage: corgit [-C DIR] init [--bare] [DIR]
+usage: corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
+       corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] clone [--bare] SOURCE DEST
-       corgit [-C DIR] fetch SOURCE [REV]
+       corgit [-C DIR] fetch SOURCE [REF]
        corgit ls-remote URL
        corgit [-C DIR] commit --author 'Name <email>' -m MESSAGE FILE [FILE ...]
        corgit [-C DIR] push [--force|--force-with-lease=OID] DEST BRANCH_OR_TAG
@@ -20,9 +21,12 @@ usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] rebase --author 'Name <email>' REV
        corgit [-C DIR] pull SOURCE [REF]
        corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
+       corgit [-C DIR] switch BRANCH | -c NAME [REV]
        corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
        corgit [-C DIR] tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
+
+Use --auth-file FILE before -C for HTTPS. See docs/corgit.md for HTTPS and SSH.
 ";
 
 /// Shared command entry point. Arguments exclude the executable name.

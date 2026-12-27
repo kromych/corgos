@@ -1,37 +1,61 @@
 CORGIT(1)                   CorgOS Manual                   CORGIT(1)
 
 NAME
-    corgit - work with local Git repositories
+    corgit - work with Git repositories
 
 SYNOPSIS
-    corgit [-C DIR] COMMAND [ARGS]
+    corgit [--auth-file FILE] [-C DIR] COMMAND [ARGS]
 
 DESCRIPTION
-    Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. Repository updates use exclusive lock files. A stale lock is never stolen. The CorgOS directory interface limits component names to 62 bytes, including the .lock suffix.
+    Operate on a Git SHA-1 repository in the current directory or DIR. Use a private, stable directory on ext2 or /tmp. The CorgOS directory interface limits components to 62 bytes including lock suffixes. Use explicit regular files for commits. Checkout and integration refuse staged changes and local edits to affected paths. Conflicts leave the current branch and working files in place.
 
 OPTIONS
     init [--bare] [DIR]
         Create a new repository
     clone [--bare] SOURCE DEST
-        Clone a local repository into a fresh directory
+        Clone into a new directory. Use --bare to skip checkout
+    fetch SOURCE [REF]
+        Download the named history to FETCH_HEAD without changing your branch
+    pull SOURCE [REF]
+        Fetch then fast-forward the current branch
+    ls-remote URL
+        List the advertised Git references
+    --auth-file FILE
+        Use an HTTPS credentials file. Place this option before -C. See docs/corgit.md for HTTPS and SSH
     commit --author 'Name <email>' -m MESSAGE FILE ...
-        Commit the named regular files at the repository root. Other paths stay unchanged
-    push BARE_DIR BRANCH
-        Publish a local branch to a bare directory, fast-forward only
-    ls-remote https://HOST/REPO.git
-        List public SHA-1 refs over HTTPS using the system trust store
+        Commit the named regular files and preserve other working edits
+    push DEST REF
+        Publish one branch or tag. Use full names when ambiguous. Local destinations must be bare
+    push --force-with-lease=OID DEST REF
+        Allow a rewrite only at the specified destination tip. An empty value requires a new ref
+    push --force DEST REF
+        Allow replacing history without specifying an expected destination tip
+    branch [NAME [REV]]
+        List branches or create one without switching
+    branch -d NAME | -D NAME
+        Remove a merged branch. -D can discard unmerged commits
+    checkout BRANCH | -b NAME [REV] | --detach REV
+        Switch branches, create and switch, or inspect a detached revision
+    switch BRANCH | -c NAME [REV]
+        Switch branches or create a new branch and switch to it
+    tag [NAME [REV]] | -d NAME
+        List, create or delete a direct tag
+    tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
+        Create an annotated tag
+    merge [--ff-only] REV
+        Integrate only when a merge commit is unnecessary
+    merge [--no-ff] --author 'Name <email>' -m MESSAGE REV
+        Integrate divergent histories. --no-ff requests a merge commit even for a fast-forward
+    rebase --author 'Name <email>' REV
+        Replay linear commits onto REV, preserving authors and using the supplied committer
     hash-object [-w] FILE
-        Print the Git blob ID and optionally write the object
+        Print the blob ID and optionally write the object
     cat-file -p|-s|-t REV
-        Show the object, its size in bytes or its type
+        Show the object, size or type
     rev-parse REV
         Resolve a full object ID or reference
     show-ref
-        List reference names and object IDs
-    branch [NAME [REV]]
-        List branches or create a branch at a commit
-    tag [NAME [REV]]
-        List tags or create an unannotated tag
+        List local branch and tag names with object IDs
 
 SEE ALSO
     buildgit(1), pkgget(1)
