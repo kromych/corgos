@@ -14,6 +14,9 @@ usage: corgit [-C DIR] init [--bare] [DIR]
        corgit [-C DIR] cat-file (-t|-s|-p) REV
        corgit [-C DIR] rev-parse REV
        corgit [-C DIR] show-ref
+       corgit [-C DIR] merge --ff-only REV
+       corgit [-C DIR] pull SOURCE [REF]
+       corgit [-C DIR] checkout BRANCH | -b NAME [REV] | --detach REV
        corgit [-C DIR] branch [NAME [REV] | -d NAME | -D NAME]
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
        corgit [-C DIR] tag -a NAME --author 'Name <email>' -m MESSAGE [REV]
@@ -52,6 +55,29 @@ pub fn run(fs: &impl Fs, args: &[&str], output: &mut dyn FnMut(&[u8]) -> Result<
             let paths = paths.strip_prefix(&["--"]).unwrap_or(paths);
             let id = open()?.commit(root, author, message, paths)?;
             output(format!("{id}\n").as_bytes())
+        }
+        ["checkout" | "switch", "--detach", rev] => {
+            let id = open()?.switch(root, None, false, Some(rev))?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["checkout", "-b", name, ..] | ["switch", "-c", name, ..] if args.len() <= 4 => {
+            let id = open()?.switch(root, Some(name), true, args.get(3).copied())?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["checkout" | "switch", name] => {
+            let id = open()?.switch(root, Some(name), false, None)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["merge", "--ff-only", rev] => {
+            let id = open()?.fast_forward(root, rev)?;
+            output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["pull", src, ..] if args.len() <= 3 => {
+            let repo = open()?;
+            let rev = args.get(2).copied().unwrap_or("HEAD");
+            let fetched = repo.fetch_local(&join(root, src), rev)?;
+            let id = repo.fast_forward(root, &format!("{fetched}"))?;
+            output(format!("HEAD at {id}\n").as_bytes())
         }
         ["fetch", src, ..] if args.len() <= 3 => {
             let rev = args.get(2).copied().unwrap_or("HEAD");

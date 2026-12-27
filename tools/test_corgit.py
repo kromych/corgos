@@ -116,6 +116,32 @@ def exercise(proc, port, expected, head):
     assert b"REFUSED" in command("corgit -C /usr/share/fixture.git push /home/corgi/sink main || echo REFUSED")
     assert new in command("corgit -C sink rev-parse main")
     print("Corgit edit, commit, fast-forward push, fresh clone and rejected rewind passed")
+    # Restore sink after checking an exact lease, then advance a local branch.
+    prefix = "corgit -C checkout "
+    fixture = "corgit -C /usr/share/fixture.git "
+    stale = "--force-with-lease=" + head.decode()
+    lease = "--force-with-lease=" + new.decode()
+    assert b"REFUSED" in command(fixture + f"push {stale} /home/corgi/sink main || echo REFUSED")
+    assert head + b" -> refs/heads/main" in command(fixture + f"push {lease} /home/corgi/sink main")
+    assert new + b" -> refs/heads/main" in command(prefix + "push ../sink main")
+    assert b"HEAD at " + head in command(prefix + "checkout -b topic sample")
+    assert b"second" in command("cat checkout/file")
+    command("echo dirty > checkout/file")
+    assert b"REFUSED" in command(prefix + "checkout main || echo REFUSED")
+    assert b"dirty" in command("cat checkout/file")
+    command("echo second > checkout/file")
+    assert b"HEAD at " + new in command(prefix + "pull ../sink main")
+    assert b"third" in command("cat checkout/file")
+    assert head in command(prefix + "rev-parse ORIG_HEAD")
+    assert new in command(prefix + "rev-parse FETCH_HEAD")
+    assert b"HEAD at " + new in command(prefix + "checkout main")
+    assert b"DONE" in command(prefix + "branch -d topic && echo DONE")
+    assert b"DONE" in command(prefix + f"tag -a release --author {author} -m release && echo DONE")
+    assert b"tag" in command(prefix + "cat-file -t release")
+    assert b"DONE" in command(prefix + "push ../sink release && echo DONE")
+    assert b"tag" in command("corgit -C sink cat-file -t release")
+    print("Corgit exact leases, checkout protection, local pull and published tag passed")
+
 
 
 def main():

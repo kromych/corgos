@@ -1,12 +1,11 @@
 //! Commit named regular files on the current branch. No traversal of
 //! untracked directories, config identity fallback, hooks or filters.
 use super::{
-    index::{self, Files, MAX_INDEX},
+    index::{self, Files},
     join, require, Entry, Error, Fs, Head, Kind, Object, Oid, Repository, Result, MAX_OBJECT,
 };
 use alloc::{collections::BTreeSet, format, string::String};
 
-const STAGED: Error = Error::Unsupported("staged changes");
 const MAX_FILES: usize = 1024;
 const MAX_SELECTED_BYTES: usize = 128 * 1024 * 1024;
 
@@ -117,15 +116,27 @@ impl<F: Fs> Repository<'_, F> {
 
     /// Write a complete index.lock before advancing the ref. If only the last
     /// rename fails, keep that index for recovery and report the committed ID.
-    fn publish_commit(&self, index: &[u8], advance: impl FnOnce() -> Result<Oid>) -> Result<Oid> {
+    /// A switch publishes HEAD.lock inside advance. Every other update
+    /// holds that lock without renaming it, including a failed switch.
+    pub(crate) fn publish_index(
+        &self,
+        index: &[u8],
+        new_head: Option<&str>,
+        advance: impl FnOnce() -> Result<Oid>,
+    ) -> Result<Oid> {
         let index_lock = join(&self.dir, "index.lock");
         let head_lock = join(&self.dir, "HEAD.lock");
         self.fs.create(&index_lock, index, false)?;
-        if let Err(e) = self.fs.create(&head_lock, &[], false) {
+        if let Err(e) = self
+            .fs
+            .create(&head_lock, new_head.unwrap_or("").as_bytes(), false)
+        {
             self.fs.remove_file(&index_lock)?;
             return Err(e);
         }
-        let result = match advance() {
+        let advanced = advance();
+        let consumed_head = new_head.is_some() && advanced.is_ok();
+        let result = match advanced {
             Ok(id) => self
                 .fs
                 .rename(&index_lock, &join(&self.dir, "index"))
@@ -133,7 +144,11 @@ impl<F: Fs> Repository<'_, F> {
                 .map_err(|_| Error::IndexPending(id)),
             Err(e) => self.fs.remove_file(&index_lock).and(Err(e)),
         };
-        let unlock = self.fs.remove_file(&head_lock);
+        let unlock = if consumed_head {
+            Ok(())
+        } else {
+            self.fs.remove_file(&head_lock)
+        };
         let id = result?;
         unlock?;
         Ok(id)
@@ -145,32 +160,17 @@ impl<F: Fs> Repository<'_, F> {
     pub fn commit(&self, root: &str, author: &str, message: &str, paths: &[&str]) -> Result<Oid> {
         validate_metadata(author, message)?;
         validate_paths(paths)?;
-        if join(root, ".git") != self.dir || self.configured_bare()? {
-            return Err(Error::Unsupported("commit outside a working repository"));
-        }
-        self.ordinary_state()?;
-        let head = self.head()?;
-        let Head::Branch(name) = &head else {
+        let mut state = self.snapshot(root)?;
+        let Head::Branch(name) = &state.head else {
             return Err(Error::Unsupported("commit on detached HEAD"));
         };
         let key = format!("refs/heads/{name}");
-        let parent = self.refs()?.get(&key).copied();
-        let old_index = self.optional("index", MAX_INDEX)?;
-        let mut files = match old_index.as_deref() {
-            Some(raw) => index::decode(raw)?,
-            None if parent.is_none() => Files::new(),
-            None => return Err(Error::Invalid("missing index")),
-        };
-        let previous = parent.map(|id| self.current_tree(id)).transpose()?;
-        match previous {
-            Some(tree) if tree != index::tree_id(&files, Object::id)? => return Err(STAGED),
-            None if !files.is_empty() => return Err(STAGED),
-            _ => (),
-        }
+        let parent = state.tip;
+        let mut files = core::mem::take(&mut state.files);
         let identity = self.identity(author)?;
         self.collect_files(root, &mut files, paths)?;
         let tree = index::tree_id(&files, |obj| self.write_object(obj))?;
-        if previous == Some(tree) {
+        if state.tree == Some(tree) {
             return Err(Error::Invalid("commit (no changes)"));
         }
         let parent_line = parent.map_or_else(String::new, |id| format!("parent {id}\n"));
@@ -183,11 +183,8 @@ impl<F: Fs> Repository<'_, F> {
             kind: Kind::Commit,
             data: raw.into_bytes(),
         })?;
-        self.publish_commit(&index::encode(files), || {
-            self.ordinary_state()?;
-            if self.head()? != head || self.optional("index", MAX_INDEX)? != old_index {
-                return Err(Error::Invalid("HEAD or index changed during commit"));
-            }
+        self.publish_index(&index::encode(files), None, || {
+            self.recheck(&state)?;
             self.compare_and_set(&key, parent, id)?;
             Ok(id)
         })
