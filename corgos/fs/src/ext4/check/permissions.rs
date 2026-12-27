@@ -45,6 +45,7 @@ const PATHS: &[(&str, u32)] = &[
     ("/etc/pki/tls/crl.pem", FILE),
     ("/etc/pki/tls/private", PRIVATE_DIR),
     ("/etc/wifi.conf", SECRET),
+    ("/etc/corgi-live", SECRET),
     ("/etc/wifi.ini", SECRET),
     ("/etc/ddns.conf", SECRET),
     ("/etc/host_secret", SECRET),

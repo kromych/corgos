@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check console login, CPU snapshots, editor and sudo in a disposable QEMU guest."""
+"""Check console accounts, file permissions, CPU snapshots, editor and sudo in a disposable QEMU guest."""
 
 import argparse
 import os
@@ -41,8 +41,15 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
 
     root = rb"corgos:/# "
     user = rb"corgos:[^\r\n]*\$ "
+    corgi = rb"corgos:/home/corgi\$ "
+
+    def check_list(command: bytes, wanted: bytes, prompt: bytes = root) -> None:
+        send(command + b"\n")
+        lines = expect(prompt).splitlines()
+        assert wanted in lines and b"WRONG" not in lines, lines[-8:]
+
     first = expect(b"login: ", 120)
-    assert not re.search(root, first), "interactive shell opened before authentication"
+    assert not re.search(root + b"|" + user, first), "interactive shell opened before authentication"
     banner = re.search(
         rb"CorgOS (\S+) on corgos v(\d+\.\d+\.\d+), git ([0-9a-f]{4,12}|dev)\r?\n tty1 login: ",
         first,
@@ -51,9 +58,38 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     arch, release, revision = banner.groups()
     assert arch.startswith(guest_arch.encode()), arch
     login_prompt = re.escape(banner.group())
-    login(b"root", b"invalid")
-    assert b"invalid" not in expect(b"Login incorrect")
+    for name in (b"root", b"corgi"):
+        login(name, b"invalid")
+        assert b"invalid" not in expect(b"Login incorrect")
+        expect(login_prompt)
+
+    # Exercise the provisioned account before root changes any group memberships.
+    login(b"corgi", b"")
+    expect(corgi)
+    identity = b"uid=1000(corgi) gid=1000(corgi)"
+    check_list(b"id", identity, corgi)
+    check_list(b"pwd", b"/home/corgi", corgi)
+    send(b"stat /home/corgi\n")
+    home = expect(corgi)
+    assert re.search(rb"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", home), home
+    check_list(b"umask 077; echo LOCAL > note && cat note", b"LOCAL", corgi)
+    send(b"stat note\n")
+    note = expect(corgi)
+    assert re.search(rb"path=note ino=\d+ mode=0o100600 uid=1000 gid=1000 ", note), note
+    check_list(b"rm note && stat note", b"stat: cannot stat 'note' (err=-2)", corgi)
+    for path in (b"/etc/shadow", b"/etc/corgi-live"):
+        send(b"cat " + path + b"\n")
+        assert b"cat: cannot open '" + path + b"'" in expect(corgi).splitlines(), path
+    check_list(b"dmesg --logins && echo WRONG || echo DENIED", b"DENIED", corgi)
+    send(b"sudo whoami\n")
+    elevated = expect(corgi + rb"|Password: ")
+    assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated
+    check_list(b"id", identity, corgi)
+    check_list(b"cat /proc/stacks", b"cat: cannot open '/proc/stacks'", corgi)
+    send(b"exit\n")
     expect(login_prompt)
+    print("Corgi login, private home and files, access restrictions and passwordless sudo passed")
+
     login(b"root", b"corgos")
     assert b"corgos\r\n" not in expect(root)
     send(b"cat /proc/stacks\n")
@@ -67,11 +103,6 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     frame = re.search(rb"#00 0x[0-9a-f]{16} rva=0x[0-9a-f]+ vfsd![^\r\n]+\+0x[0-9a-f]+", snapshot)
     assert frame, snapshot[-1500:]
     print("Login and per-CPU snapshots passed", frame[0].decode())
-
-    def check_list(command: bytes, wanted: bytes) -> None:
-        send(command + b"\n")
-        lines = expect(root).splitlines()
-        assert wanted in lines and b"WRONG" not in lines, lines[-8:]
 
     check_list(b"uname -v", revision)
     check_list(b"uname -r", release)
@@ -104,15 +135,31 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert b"print(123)" in expect(root)
     print("Interactive editor save passed")
     send(b"useradd -p sample123 alice\n")
-    created = re.search(rb"created user 'alice' \(uid=([1-9]\d*),", expect(root))
-    assert created, "useradd did not report Alice's uid"
-    alice_uid = created[1]
-    send(b"echo sudo:x:27:alice >> /etc/group\n")
-    expect(root)
+    created = re.search(rb"created user 'alice' \(uid=([1-9]\d*), gid=([1-9]\d*)\)", expect(root))
+    assert created, "useradd did not report Alice's uid and gid"
+    alice_uid, alice_gid = created.groups()
+    assert b"1000" not in (alice_uid, alice_gid)
+    # Keep a single sudo group. Alice must still authenticate for every command.
+    groups = (
+        b"root:x:0:root",
+        b"nogroup:x:65534:",
+        b"corgi:x:1000:corgi",
+        b"sudo:x:27:corgi,alice",
+        b"alice:x:" + alice_gid + b":alice",
+    )
+    for i, group in enumerate(groups):
+        send(b"echo " + group + (b" > " if i == 0 else b" >> ") + b"/etc/group\n")
+        expect(root)
+    send(b"cat /etc/group\n")
+    assert re.findall(rb"(?m)^sudo:[^\r\n]*", expect(root)) == [b"sudo:x:27:corgi,alice"]
     send(b"exit\n")
     expect(login_prompt)
     login(b"alice", b"sample123")
     expect(user)
+    send(b"su corgi -c whoami\n")
+    expect(b"Password: ")
+    send(b"\n")
+    assert b"su: authentication failure for 'corgi'" in expect(user)
     send(b"desktop --smoke --frames 1\n")
     assert b"requires the active local console" in expect(user)
     send(b"sudo whoami\n")
@@ -134,19 +181,21 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     log = expect(root)
     for result in (b"success", b"failure"):
         assert b"result=" + result + b" user=root source=console" in log
-        assert b"result=" + result + b" user=root source=sudo" in log
+        assert b"result=" + result + b" user=corgi source=console" in log
+        assert b"result=" + result + b" user=root source=sudo uid=" + alice_uid in log
+    assert b"result=success user=root source=sudo uid=1000" in log
+    assert b"result=failure user=corgi source=su uid=" + alice_uid in log
     assert b"result=success user=alice source=console" in log
     assert b"sample123" not in log and b"invalid" not in log
     print("Private login records and secret exclusion passed")
     send(b"dmesg --exec\n")
     executions = expect(root)
-    # Only the successful sudo command ran whoami as root. Alice's own
-    # whoami must not be confused with it, even though both ran on tty1.
+    # Only successful sudo commands run whoami as root, in login order.
     origins = re.findall(
         rb"(?m)^seq=\d+ unix=\d+ pid=\d+ ppid=\d+ uid=0 origin_uid=(\d+) jail=0 path=/bin/whoami\r?$",
         executions,
     )
-    assert origins == [alice_uid] and executions.count(b"path=/bin/whoami") == 1
+    assert origins == [b"1000", alice_uid] and executions.count(b"path=/bin/whoami") == 2, origins
     assert re.search(rb"(?m) uid=0 origin_uid=0 jail=0 path=/bin/useradd\r?$", executions)
     assert all(arg not in executions for arg in (b"sample123", b"alice", b"--logins"))
     print("Root execution history, sudo caller and argument exclusion passed")

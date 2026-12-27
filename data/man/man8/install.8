@@ -4,10 +4,10 @@ NAME
     install - install CorgOS from Live UEFI media onto a target disk
 
 SYNOPSIS
-    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--shared-esp] [--hostname name] [--yes]
+    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--shared-esp] [--hostname name] [--user name [--group name]] [--yes]
 
 DESCRIPTION
-    Requires a writable GPT disk with 512-byte sectors and an existing FAT32 EFI System Partition (ESP). Formats the selected root partition as ext2, erasing its contents. If --root-part is omitted, creates a partition in the largest unallocated gap. Either choice requires at least 64 MiB. Copies the system files and writes the loader, kernel and boot configuration under /EFI/CORGOS/ on the ESP. By default replaces the fallback loader at /EFI/BOOT/BOOTX64.EFI on x86-64 or /EFI/BOOT/BOOTAA64.EFI on AArch64.
+    Requires a writable GPT disk with 512-byte sectors and an existing FAT32 EFI System Partition (ESP). Formats the selected root partition as ext2, erasing its contents. If --root-part is omitted, creates a partition in the largest unallocated gap. Either choice requires at least 64 MiB. Prompts for a new administrator and primary group. Creating this account locks direct root password login and enables sudo with the new password. Leave the username empty for a root-only system. Live home directories and passwordless sudo are never installed. Copies the system files and writes the loader, kernel and boot configuration under /EFI/CORGOS/ on the ESP. By default replaces the fallback loader at /EFI/BOOT/BOOTX64.EFI on x86-64 or /EFI/BOOT/BOOTAA64.EFI on AArch64.
 
 OPTIONS
     --list
@@ -22,8 +22,12 @@ OPTIONS
         Write only under /EFI/CORGOS/ on the ESP. Boot the loader from firmware or chainload it from GRUB. Does not change the boot order or configure other boot managers.
     --hostname name
         Hostname for installed system
+    --user name
+        Create an administrator with a private home. Enter and confirm the password on a terminal.
+    --group name
+        Create a primary group for --user. The default is the username.
     -y, --yes
-        Skip confirmation of root formatting and EFI file writes
+        Skip disk confirmation and optional questions. With --user the password prompt remains. Without --user, change the default root password on first login.
 
 SEE ALSO
     lsblk(8), mkfs(8), mount(8)

@@ -9,6 +9,7 @@
 7. Live 4-CPU SMP QEMU run on `ARMv8.4-A` with `--debug-pt-protect` (R/O PT probe, 9/9 POSIX suite, Linux jail, 4/4 stresstest).
 8–9. Six daemon restarts and durable panic recovery on x86_64 and aarch64.
 10. Three x86_64 boots with a failed disk snapshot followed by a normal shutdown save.
+11. Local console login, ordinary user file access and sudo on both architectures.
 
 Known limitations:
 - Cargo uses the checked-in lockfile and vendored sources offline.
@@ -171,6 +172,7 @@ def main() -> int:
         ok_codes={0},
     )
     recovery_markers = [
+        "[RESILIENCE-TEST] PASS: fatal exit retains address space until reset",
         "[RESILIENCE-TEST] PASS: timed out sync withdrawn before delivery",
         "[RESILIENCE-TEST] PASS: crash log deduplication and rotation",
         "[init] Validated 7-daemon dependency DAG:",
@@ -244,6 +246,13 @@ reboot"""
             raise SystemExit(f"[FAIL] Missing or repeated previous-boot counters: {marker}")
     if history.count("[e2fsck] status=clean errors=0 warnings=0") != 3:
         raise SystemExit("[FAIL] Expected three clean startup checks")
+    for arch in ("x86_64", "aarch64"):
+        run_step(
+            f"11. Local console users, permissions and sudo ({arch})",
+            [sys.executable, str(ROOT / "tools/test_console.py"), "-a", arch, "--skip-build"],
+            required_substrings=["Corgi login, private home and files", "Root execution history"],
+        )
+
     print("\n============================================================")
     print("[ALL PASS] Live GDB/LLDB, dual-arch SMP, POSIX, stress, daemon and crash recovery tests passed.")
     print("============================================================")

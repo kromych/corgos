@@ -521,6 +521,13 @@ def stage_symbols(rootfs: Path, kernel_path: Path, user_dir: Path, rev: str) -> 
     _extract_maps(files, rev)
 
 
+def stage_live_account(rootfs: Path) -> None:
+    """Request the local corgi account only on fresh QEMU and Live roots."""
+    marker = rootfs / "etc/corgi-live"
+    marker.write_bytes(b"corgos-live-test-v1\n")
+    marker.chmod(0o600)
+
+
 def stage_license(rootfs: Path) -> None:
     """Include the CorgOS notice in both development and distribution images."""
     directory = rootfs / "usr/share/licenses/corgos"
@@ -668,6 +675,7 @@ def assemble_images(
         dst.write_bytes(raw)
         os.chmod(dst, 0o700 if app in ROOT_ONLY_APPS else 0o755)
     stage_motds(rootfs, arch, get_version())
+    stage_live_account(rootfs)
     host_secret = rootfs / "etc" / "host_secret"
     host_secret.write_text(
         "CORGOS-HOST-SECRET-OUTSIDE-LINUX-JAIL\n", encoding="utf-8"

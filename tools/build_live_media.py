@@ -654,6 +654,7 @@ def build_media(
         isa = "x86-64-v2" if (arch == "x86_64" and x86_v2) else ("x86-64-v3" if arch == "x86_64" else "ARMv8.4-A")
         version = corgos_run.get_version()
         corgos_run.stage_motds(rootfs_dir, arch, version)
+        corgos_run.stage_live_account(rootfs_dir)
         corgos_run.stage_hwdata(rootfs_dir)
         corgos_run.stage_manpages(rootfs_dir)
         corgos_run.stage_music(rootfs_dir, live=True)

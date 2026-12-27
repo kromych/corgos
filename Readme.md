@@ -68,6 +68,8 @@ Verify the download in the directory containing both files. For the x86-64-v3 IS
 
 Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
 
+On the local console, sign in as `corgi` and press **Enter** at the password prompt. The Live and QEMU test images give this account a private home and passwordless `sudo` on the console. Anyone at that console can administer the system. Use `id` to check your account and `sudo install --list` to inspect disks.
+
 For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). With two slots, press **B** at boot or use the builder's one-time `CorgosLiveTrial` request to try the new build unattended. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
 
 ### Installing to Disk
@@ -81,26 +83,32 @@ Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root file
 Inspect candidate disks, existing partitions, and unallocated space before writing anything.
 
 ```sh
-install --list
+sudo install --list
 ```
 
-Run `install` with no arguments for interactive selection or choose one of the following commands. To create a new `CorgOS-Root` partition in the largest unallocated gap on `/dev/vda`, omit `--root-part`.
+Run `sudo install` for interactive selection. The installer asks for a username, primary group and password before writing the disk. Press **Enter** at the group prompt to use the username. The new user owns a private home and can run `sudo` with their own password. Direct root password login is locked when you create this account.
+
+You can supply the names with `--user` and `--group`. Enter the password twice on the terminal. The installer starts with fresh accounts and home directories and leaves Live credentials, host keys and the passwordless policy behind.
+
+To create a new `CorgOS-Root` partition in the largest unallocated gap on `/dev/vda`, omit `--root-part`.
 
 ```sh
-install --disk /dev/vda --hostname workstation
+sudo install --disk /dev/vda --hostname workstation --user sam --group staff
 ```
 
 Alternatively, to use partition 1 as the ESP and **erase and reformat existing partition 2** as the root, specify both partition numbers.
 
 ```sh
-install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
+sudo install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
 ```
 
 For a disk shared with Windows or GRUB, add `--shared-esp` to leave the fallback loader in place. The following command still **erases partition 2**.
 
 ```sh
-install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
+sudo install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
 ```
+
+Leaving the username empty creates a root-only installation. With `--yes`, the installer skips disk confirmation and optional questions. It still asks for a password if you specify `--user`. Without `--user`, sign in as `root` with `corgos` after installation and immediately run `passwd`.
 
 `install --list` and the confirmation screen look for common EFI filenames and report Windows Boot Manager or GRUB when found. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
 
@@ -112,7 +120,7 @@ The installed INI identifies the root partition by its GPT GUID (`root_part_guid
 
 CorgOS provides nine UTF-8 virtual text consoles switched with `Alt+1` through `Alt+9`, rendering ASCII, Latin-1 Supplement, Cyrillic, Greek, box drawing, Braille, Katakana, and mathematical/UI symbols with RFC 3629 validation (`U+FFFD` replacement).
 
-Interactive consoles prompt for a login and password by default. On a fresh image, sign in as `root` with password `corgos` and change it with `passwd`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
+Interactive consoles prompt for a login and password by default. Use the [Live account](#booting-live-media) on installation media or your [installed account](#installing-to-disk) on disk. Live media also accept `root` with password `corgos`. The primary console runs the trusted `/etc/rc.sh` once before login. Use `exit` to return to the login prompt. SSH sessions authenticate separately.
 
 The console banner identifies the architecture, hostname, release, Git revision and terminal before each login. Run `uname -a` for the same build information from a shell. `uname -r` prints the release and `uname -v` prints the revision. The kernel records both in `dmesg` and the shutdown record. A previous build without these fields appears as `unknown`.
 
@@ -258,7 +266,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. CorgOS stores salted PBKDF2-HMAC-SHA256 password hashes in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.
 
-List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. Each invocation asks a non-root caller for their own password on a terminal. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
+List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. On installed systems each invocation asks a non-root caller for their own password on a terminal. Only a local `corgi` console session on Live or test images can skip the password. The exception requires the root-owned `/etc/corgi-live` marker and a locked password entry. It does not apply to SSH or `su`. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
 
 TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) check the certificate chain, SAN hostname, validity dates, and loaded revocation lists by default. They reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. The `pkgget` options `--ca` and `--crl` require readable, valid PEM files.
 
@@ -401,7 +409,7 @@ CI keeps each target's images and checksums as Actions artifacts for 14 days. Pu
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
-Run the installation, storage and console tests separately in QEMU. They use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
+Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, `nano` and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
 ```sh
 python3 tools/test_live_install.py

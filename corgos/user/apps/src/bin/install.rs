@@ -9,7 +9,7 @@
 //!
 //! Usage:
 //!   `install --list`
-//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--shared-esp] [--hostname NAME] [--yes]`
+//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--shared-esp] [--hostname NAME] [--user NAME [--group NAME]] [--yes]`
 //!   `install` (interactive mode)
 
 #![no_std]
@@ -28,6 +28,8 @@ use corgos_abi::posix::{
     validate_hostname, EEXIST, EIO, ENOENT, EROFS, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
     S_IFMT, S_IFREG,
 };
+use corgos_elf_posix::auth::install::{self, Accounts};
+use corgos_elf_posix::auth::{live, PBKDF2_SALT_LEN};
 use corgos_fs::gpt::{
     encode_add_gpt_partition, plan_uefi_install, read_disk_table, GptPartitionBounds, GptTable,
     InstallPlanError, RootInstallTarget, CORGOS_ROOT_LABEL, LINUX_FS_TYPE_GUID,
@@ -325,8 +327,9 @@ fn read_line_prompt(prompt: &str) -> String {
     let mut byte = [0u8; 1];
     loop {
         let n = posix::read(0, &mut byte);
-        if n <= 0 {
-            break;
+        if n <= 0 || matches!(byte[0], 3 | 4 | 26) || line.len() > 256 {
+            pprintln!("install: cancelled or invalid input");
+            posix::exit(1);
         }
         if byte[0] == b'\n' || byte[0] == b'\r' {
             break;
@@ -336,15 +339,78 @@ fn read_line_prompt(prompt: &str) -> String {
     String::from_utf8_lossy(&line).trim().into()
 }
 
+/// Authentication and home directories belong to the target. A persistent
+/// Live USB can have its own local users, SSH keys and test configuration.
 fn should_skip_path(path: &str) -> bool {
-    path.starts_with("/var/run/") || matches!(
+    [
+        "/etc/ssh/", "/etc/ssl/private/", "/etc/pki/tls/private/",
+        "/etc/.shadow-init-", "/etc/.account-init-", "/var/run/", "/var/cores/",
+        "/var/log/corgos-crash.log",
+    ].iter().any(|prefix| path.starts_with(prefix)) || matches!(
         path,
         "/etc/rc.sh"
+            | live::MARKER
+            | "/etc/passwd"
+            | "/etc/group"
+            | "/etc/shadow"
+            | "/etc/host_secret"
             | "/etc/wifi.conf"
-            | "/etc/ssh/ssh_host_ecdsa_key"
-            | "/etc/ssh/ssh_host_ecdsa_key.pub"
-            | "/var/log/corgos-crash.log"
+            | "/etc/wifi.ini"
+            | "/etc/ddns.conf"
     )
+}
+
+fn prepare_account(
+    user: Option<String>,
+    group: Option<String>,
+    assume_yes: bool,
+) -> Result<Option<Accounts>, &'static str> {
+    let user = match user {
+        Some(user) => user,
+        None if group.is_some() => return Err("--group requires --user"),
+        None if assume_yes => return Ok(None),
+        None => {
+            let name = read_line_prompt("New administrator username (empty for root only): ");
+            if name.is_empty() {
+                return Ok(None);
+            }
+            name
+        }
+    };
+    install::validate_names(&user, "")?;
+    let group = match group {
+        Some(name) if name.is_empty() => return Err("empty --group"),
+        Some(name) => name,
+        None if assume_yes => String::new(),
+        None => read_line_prompt(&format!("Primary group [{user}]: ")),
+    };
+    install::validate_names(&user, &group)?;
+    let primary = if group.is_empty() { &user } else { &group };
+    pprintln!("  Account     : {user}, primary group {primary}, sudo with own password");
+    pprintln!("  Direct root password login will be locked on the installed system.");
+    let mut salt = [0; PBKDF2_SALT_LEN];
+    sys::random_bytes(&mut salt);
+    posix::prompt_new_password(|password| install::create_accounts(&user, &group, password, &salt))
+        .map_err(|_| "passwords must match and be entered on a terminal")?
+        .map(Some)
+}
+
+fn write_account(
+    ext: &mut ExtFs<CachedBlockDev<PartitionFdBlockDev>>,
+    account: &Accounts,
+) -> Result<(), i32> {
+    ext.mkdir_owned(&account.home, 0o700, account.uid, account.gid)?;
+    for (path, mode, text) in [
+        ("/etc/shadow", 0o600, &account.shadow),
+        ("/etc/passwd", 0o644, &account.passwd),
+        ("/etc/group", 0o644, &account.group),
+    ] {
+        ext.create_file_owned(path, mode, 0, 0)?;
+        if ext.write_file(path, 0, text.as_bytes())? != text.len() {
+            return Err(-EIO);
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree_to_ext(
@@ -690,9 +756,11 @@ fn usage() {
     pprintln!("  --root-part <N>        1-based GPT partition number of pre-created Linux/CorgOS partition");
     pprintln!("                         (omit to allocate a new partition in existing unallocated GPT space)");
     pprintln!("  --hostname <name>      Hostname for the installed system (default: corgos)");
+    pprintln!("  --user <name>          Create a sudo administrator and prompt for a password");
+    pprintln!("  --group <name>         New primary group for --user (defaults to the username)");
     pprintln!("  --default-boot         Replace this architecture's fallback EFI loader (default)");
     pprintln!("  --shared-esp           Write only to /EFI/CORGOS on the ESP, keeping the fallback loader");
-    pprintln!("  --yes                  Skip interactive confirmation prompt");
+    pprintln!("  --yes                  Skip disk confirmation and optional questions, keep password prompts");
     pprintln!("");
     pprintln!("Requirements: UEFI/GPT systems only. Existing partitions are never shrunk or moved.");
     pprintln!("Installation formats the selected root. With --shared-esp, add a firmware entry or use GRUB.");
@@ -707,6 +775,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut esp_part: Option<usize> = None;
     let mut root_part: Option<usize> = None;
     let mut hostname = String::from("corgos");
+    let mut user = None;
+    let mut group = None;
     let mut assume_yes = false;
     let mut shared_esp = false;
     let mut default_boot = false;
@@ -734,6 +804,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             "--hostname" if i + 1 < args.len() => {
                 hostname = args[i + 1].clone();
                 i += 1;
+            }
+            "--user" if user.is_none() && i + 1 < args.len() => {
+                i += 1;
+                user = Some(args[i].clone());
+            }
+            "--group" if group.is_none() && i + 1 < args.len() => {
+                i += 1;
+                group = Some(args[i].clone());
             }
             "--default-boot" => default_boot = true,
             "--shared-esp" => shared_esp = true,
@@ -885,6 +963,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("  Shared ESP  : write only under /EFI/CORGOS and leave the fallback loader unchanged");
     }
 
+    let account = prepare_account(user, group, assume_yes).unwrap_or_else(|msg| {
+        posix::close(fd);
+        pprintln!("install: {msg}. Disk unchanged.");
+        posix::exit(1);
+    });
+    if account.is_none() {
+        pprintln!("  Account     : root only, change the default password at first login");
+    }
     if !assume_yes {
         let confirm = read_line_prompt("Proceed with installation? Type YES to continue: ");
         if confirm != "YES" {
@@ -993,6 +1079,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     ext.set_now(now_unix);
 
     for (dir, mode) in [
+        ("/home", 0o755),
+        ("/root", 0o700),
         ("/tmp", 0o1777),
         ("/proc", 0o555),
         ("/dev", 0o755),
@@ -1007,10 +1095,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut files_copied = 0usize;
     let mut bytes_copied = 0u64;
-    for top in ["/bin", "/etc", "/usr", "/lib", "/linux", "/root", "/home", "/var"] {
+    for top in ["/bin", "/etc", "/usr", "/lib", "/linux", "/var"] {
         if let Err(msg) = copy_tree_to_ext(&mut ext, top, &mut files_copied, &mut bytes_copied, 0) {
             posix::close(fd);
             pprintln!("install: copy failed: {msg}");
+            posix::exit(1);
+        }
+    }
+
+    if let Some(accounts) = &account {
+        if let Err(e) = write_account(&mut ext, accounts) {
+            posix::close(fd);
+            pprintln!("install: could not create account (err={e})");
             posix::exit(1);
         }
     }

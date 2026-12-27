@@ -10,7 +10,7 @@ Tests on x86_64 UEFI (OVMF):
    selector before writing.
 2. Live UEFI installation: boots the Live ISO with a 144 MiB GPT disk containing only
    a pre-existing 48 MiB FAT32 ESP and 95 MiB of unallocated space; runs
-   `install --disk /dev/vda --hostname installed-corgos --default-boot --yes`.
+   `sudo install` from the Live corgi account, then creates an administrator and group.
 3. Installed disk boot: detaches the Live ISO completely, boots UEFI directly from the
    installed GPT disk, and verifies `/etc/hostname`, `/bin/man`, `/bin/find`, `/bin/grep`,
    `/bin/xxd`, `/bin/date`, `/bin/geoip`, `/bin/ulimit`, `/bin/minesweeper`, `/bin/tetris`,
@@ -282,7 +282,7 @@ def run_qemu_uefi(
     work_dir: Path,
     iso_path: Path | None,
     disk_path: Path,
-    serial_commands: list[str] | None = None,
+    dialogue: list[tuple[str, str]] | None = None,
     timeout_sec: int = 120,
     use_kvm: bool = False,
     usb_boot: Path | None = None,
@@ -347,7 +347,7 @@ def run_qemu_uefi(
             "-device", "usb-storage,drive=flash,bus=xhci.0,bootindex=1",
         ])
 
-    if serial_commands is None and not try_b:
+    if not dialogue and not try_b:
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -366,8 +366,7 @@ def run_qemu_uefi(
     assert proc.stdin is not None and proc.stdout is not None
     out_buf = bytearray()
     cmd_idx = 0
-    seen_prompts = 0
-    login_stage = 0
+    last_response = 0
     sent_b = False
     import select
     import time
@@ -384,31 +383,19 @@ def run_qemu_uefi(
                 proc.stdin.write(b"b")
                 proc.stdin.flush()
                 sent_b = True
-            if serial_commands is None:
-                continue
-            text_so_far = out_buf.decode("utf-8", errors="replace")
-            # Freshly installed test images require an interactive login.
-            if login_stage == 0 and text_so_far.rstrip().endswith("login:"):
-                proc.stdin.write(b"root\r")
-                proc.stdin.flush()
-                login_stage = 1
-            elif login_stage == 1 and text_so_far.rstrip().endswith("Password:"):
-                proc.stdin.write(b"corgos\r")
-                proc.stdin.flush()
-                login_stage = 2
-            prompt_count = text_so_far.count(":/# ")
-            if prompt_count > seen_prompts and cmd_idx < len(serial_commands):
-                seen_prompts = prompt_count
-                time.sleep(0.05)
-                line = (serial_commands[cmd_idx] + "\r").encode("utf-8")
+            # Match only output since the previous input. A delayed password
+            # prompt cannot cause a response to land in a shell command.
+            if dialogue and cmd_idx < len(dialogue):
+                prompt, response = dialogue[cmd_idx]
+                if not out_buf[last_response:].rstrip().endswith(prompt.encode()):
+                    continue
+                last_response = len(out_buf)
+                line = (response + "\r").encode()
                 for off in range(0, len(line), 8):
                     proc.stdin.write(line[off : off + 8])
                     proc.stdin.flush()
                     time.sleep(0.02)
                 cmd_idx += 1
-            if "INSTALL_VERIFY_ALL_PASS" in text_so_far and cmd_idx >= len(serial_commands):
-                time.sleep(1.5)
-                break
         if proc.poll() is not None:
             break
     try:
@@ -417,6 +404,8 @@ def run_qemu_uefi(
     except Exception:
         proc.kill()
         proc.wait(timeout=5)
+    if dialogue and cmd_idx != len(dialogue):
+        raise SystemExit(f"[e2e-install] FAIL: expected {dialogue[cmd_idx][0]!r}, tail {out_buf[-450:]!r}")
     return out_buf.decode("utf-8", errors="replace")
 
 
@@ -526,9 +515,11 @@ def main() -> int:
             "echo test-only > /etc/wifi.conf\n"
             "chmod 600 /etc/wifi.conf\n"
             "stat /etc/wifi.conf\n"
+            "echo test-only > /etc/ssh/authorized_keys\n"
+            "chmod 600 /etc/ssh/authorized_keys\n"
+            "stat /etc/ssh/authorized_keys\n"
             "install --list\n"
-            "install --disk /dev/vda --hostname installed-corgos --default-boot --yes\n"
-            "poweroff\n"
+            "stat /etc/corgi-live\n"
         )
         inst_iso, _ = blm.build_media(
             arch="x86_64",
@@ -536,7 +527,30 @@ def main() -> int:
             skip_build=True,
             rc_cmd=inst_rc,
         )
-        inst_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm)
+        password = "temporary-test-only"
+        local = ":/home/corgi$"
+        inst_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm,
+            dialogue=[
+                ("login:", "corgi"), ("Password:", ""),
+                (local, "id"), (local, "echo local > live-only"), (local, "stat live-only"),
+                (local, "sudo install --disk /dev/vda --user corgi --group root --yes"),
+                (local, "sudo install --disk /dev/vda --user corgi --group staff --yes"),
+                ("New password:", password), ("Retype new password:", "no-match"),
+                (local, "sudo install --disk /dev/vda --hostname installed-corgos --default-boot"),
+                ("New administrator username (empty for root only):", "corgi"),
+                ("Primary group [corgi]:", "staff"),
+                ("New password:", password), ("Retype new password:", password),
+                ("Type YES to continue:", "YES"), (local, "sudo poweroff"),
+            ],
+        )
+        if password in inst_log or "uid=1000(corgi) gid=1000(corgi)" not in inst_log:
+            raise SystemExit("[e2e-install] FAIL: invalid Live account or password echoed")
+        if ("invalid or reserved primary group" not in inst_log
+                or "passwords must match" not in inst_log
+                or "path=live-only ino=" not in inst_log
+                or "path=/etc/ssh/authorized_keys ino=" not in inst_log):
+            raise SystemExit("[e2e-install] FAIL: account preflight or Live fixtures")
         check_payload(inst_log)
         check_wifi(inst_log)
         if not re.search(r"path=/etc/wifi\.conf ino=\d+ mode=0o100600 uid=0 gid=0 ", inst_log):
@@ -552,6 +566,11 @@ def main() -> int:
             *inspect_payload,
             *inspect_wifi,
             "stat /etc/wifi.conf",
+            "stat /etc/ssh/authorized_keys",
+            "stat /etc/corgi-live",
+            "stat /home/corgi/live-only",
+            "stat /home/corgi",
+            "stat /etc/shadow",
             "cat /etc/hostname",
             "hostname",
             "find /etc -name hostname",
@@ -573,15 +592,30 @@ def main() -> int:
             tmp,
             iso_path=None,
             disk_path=target_disk,
-            serial_commands=verify_cmds,
+            dialogue=[
+                ("login:", "root"), ("Password:", "corgos"),
+                ("login:", "corgi"), ("Password:", ""),
+                ("login:", "corgi"), ("Password:", password),
+                (local, "id"),
+                (local, "sudo whoami"), ("Password:", ""),
+                (local, "sudo sh"), ("Password:", password),
+                ("#", "cd /"), *((":/#", cmd) for cmd in verify_cmds),
+            ],
             timeout_sec=120,
             use_kvm=args.kvm,
         )
         check_payload(boot_log)
         check_wifi(boot_log)
-        if "cannot stat '/etc/wifi.conf' (err=-2)" not in boot_log:
-            raise SystemExit("[e2e-install] FAIL: Live Wi-Fi configuration survived installation")
+        for name in ("/etc/wifi.conf", "/etc/ssh/authorized_keys", "/etc/corgi-live", "/home/corgi/live-only"):
+            if f"cannot stat '{name}' (err=-2)" not in boot_log:
+                raise SystemExit(f"[e2e-install] FAIL: Live file survived installation: {name}")
+        if (password in boot_log or boot_log.count("Login incorrect") < 2
+                or "sudo: permission denied" not in boot_log
+                or not re.search(r"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", boot_log)
+                or not re.search(r"path=/etc/shadow ino=\d+ mode=0o100600 uid=0 gid=0 ", boot_log)):
+            raise SystemExit("[e2e-install] FAIL: installed account policy or ownership")
         required = [
+            "uid=1000(corgi) gid=1000(staff)",
             "installed-corgos",
             "/etc/hostname",
             "SYNOPSIS",
@@ -629,11 +663,17 @@ def main() -> int:
             f.write(crash_record(b"selected-volume"))
         boot_log = run_qemu_uefi(
             ovmf_code, ovmf_vars, tmp, None, target_disk,
-            serial_commands=[
-                "cat /etc/hostname", "cat /var/log/corgos-crash.log", "echo INSTALL_VERIFY_ALL_PASS", "poweroff",
+            dialogue=[
+                ("login:", "root"), ("Password:", "corgos"),
+                (":/#", "cat /etc/hostname"), (":/#", "cat /var/log/corgos-crash.log"),
+                (":/#", "stat /home/corgi"), (":/#", "stat /etc/corgi-live"),
+                (":/#", "echo INSTALL_VERIFY_ALL_PASS"), (":/#", "poweroff"),
             ],
             use_kvm=args.kvm,
         )
+        for path in ("/home/corgi", "/etc/corgi-live"):
+            if f"cannot stat '{path}' (err=-2)" not in boot_log:
+                raise SystemExit(f"[e2e-install] FAIL: unexpected Live file {path} in unattended install")
         if "wrong-volume" in boot_log or any(
             text not in boot_log for text in ("pinned-root", "selected-volume", "INSTALL_VERIFY_ALL_PASS")
         ):
