@@ -43,7 +43,7 @@ use corgos_net::stack::{
 };
 use corgos_servers::net_capture::{parse_ipv4_cidr, parse_mac_addr, CaptureTap};
 use corgos_servers::net_fwd::{VirtioRxQueue, VirtioTxQueue, PKT_STRIDE, VIRTIO_NET_HDR_LEN};
-use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
+use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES, NIC_RING_SLOTS};
 use corgos_servers::sntp_client::SntpClient;
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_IRQ1, SLOT_HW_IRQ2, SLOT_HW_IRQ3,
@@ -119,13 +119,9 @@ impl NicSlot {
         match &mut self.transport {
             NicTransport::VirtIo(v) => v.tx.tx_raw_slice_no_kick(frame),
             NicTransport::Shm(port) => {
-                if port.ring.push_tx(frame) {
-                    port.tx_pending = true;
-                    true
-                } else {
-                    port.ring.set_tx_blocked(true);
-                    false
-                }
+                let pushed = port.ring.push_tx(frame);
+                port.tx_pending |= pushed;
+                pushed
             }
             NicTransport::LoopOnly => false,
         }
@@ -170,7 +166,6 @@ impl NicSlot {
                     return;
                 }
                 let mut pushed = false;
-                let mut hit_full = false;
                 while let Some(frame) = self.stack.pop_tx_frame() {
                     if port.ring.push_tx(&frame) {
                         if tap.is_active() {
@@ -180,11 +175,9 @@ impl NicSlot {
                         self.stack.recycle_frame(frame);
                     } else {
                         self.stack.dev.tx_queue.push_front(frame);
-                        hit_full = true;
                         break;
                     }
                 }
-                port.ring.set_tx_blocked(hit_full);
                 if pushed || port.tx_pending {
                     port.tx_pending = false;
                     let _ = sys::notify_signal(port.tx_notif, 1);
@@ -1422,12 +1415,22 @@ impl NetServer {
                 ForwardDecision::Local => {}
             }
         }
+        self.ingest_local_rx(ingress_nic, frame, now, egress_kick_mask);
+        true
+    }
+
+    fn ingest_local_rx(
+        &mut self,
+        ingress_nic: usize,
+        frame: &[u8],
+        now: u64,
+        egress_kick_mask: &mut u8,
+    ) {
         if frame.len() >= 42 && frame[12] == 0x08 && frame[13] == 0x06 {
             self.neighbors.learn_from_arp(ingress_nic, frame, now);
             self.flush_pending_arp_for(ingress_nic, now, egress_kick_mask);
         }
         self.nics[ingress_nic].stack.ingest_rx_slice(frame);
-        true
     }
 
     /// Drain up to one 64-frame RX batch from VirtIO NIC `nic_idx`, returning `(any_rx, any_local)`.
@@ -1573,16 +1576,30 @@ impl NetServer {
         if tx_had_backlog {
             self.flush_nic_tx(nic_idx, now);
         }
-        let meta = self.snapshot_routing_meta();
         let mut any_local = false;
         let mut any_fwd = false;
         let mut egress_kick_mask = 0u8;
-        let mut tmp = [0u8; 2048];
-        for _ in 0..ring.rx_batch_len() {
-            let Some(flen) = ring.pop_rx(&mut tmp) else {
-                break;
-            };
-            if flen >= 14 {
+        if !self.forwarding && !self.captures.is_active() {
+            // Copy directly into the stack's pooled frame before returning
+            // the slot to the driver. ARP still updates the neighbor table.
+            ring.drain_rx_batch(|frame| {
+                if frame.len() >= 14 {
+                    self.ingest_local_rx(nic_idx, frame, now, &mut egress_kick_mask);
+                    any_local = true;
+                }
+            });
+        } else {
+            // Forwarding rewrites headers. Keep captures on this path so
+            // the tap observes the incoming frame before any rewrite.
+            let meta = self.snapshot_routing_meta();
+            let mut tmp = [0u8; 2048];
+            for _ in 0..ring.rx_batch_len() {
+                let Some(flen) = ring.pop_rx(&mut tmp) else {
+                    break;
+                };
+                if flen < 14 {
+                    continue;
+                }
                 if self.process_rx_frame(
                     nic_idx,
                     &mut tmp[..flen],
@@ -1605,7 +1622,7 @@ impl NetServer {
             }
         }
         let tx_backlog_cleared = tx_had_backlog && self.nics[nic_idx].stack.dev.tx_queue.len() < 64;
-        if any_local || tx_backlog_cleared {
+        if any_local || tx_backlog_cleared || self.nics[nic_idx].stack.tx_poll_ready() {
             let changed = self.nics[nic_idx].stack.poll(now);
             self.flush_nic_tx(nic_idx, now);
             if any_local || changed {
@@ -2144,15 +2161,12 @@ fn new_shm_nic_slot(
     default_mac: [u8; 6],
 ) -> NicSlot {
     let port = map_shm_nic(shm_cap, rx_notif, tx_notif);
+    let mut stack = CorgosNetStack::new_with_dhcp(default_mac, DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP, true);
+    stack.set_tx_watermark(NIC_RING_SLOTS);
     NicSlot {
         name,
         transport: NicTransport::Shm(port),
-        stack: CorgosNetStack::new_with_dhcp(
-            default_mac,
-            DEFAULT_LOCAL_IP,
-            DEFAULT_GATEWAY_IP,
-            true,
-        ),
+        stack,
         mac: default_mac,
         link_up: false,
         dhcp_logged: false,
@@ -2499,14 +2513,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         if virtio_count == 0 {
             srv.service_all_shm(now);
-            // A driver may have signalled just once for an entire ring.
-            // Self-wake on our otherwise idle notification rather than
-            // sleeping with unread frames or bypassing pending IPC.
-            if srv.nics.iter().any(|nic| {
-                nic.link_up && matches!(&nic.transport, NicTransport::Shm(port) if port.ring.rx_batch_len() != 0)
-            }) {
-                let _ = sys::notify_signal(irq_notif, 1);
-            }
         }
         if now >= next_housekeeping_ns {
             srv.post_poll_housekeeping(now);
@@ -2514,6 +2520,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             next_housekeeping_ns = now.saturating_add(5_000_000);
         }
         let timeout_ns = cached_timeout_ns;
+
+        // Resume a partial RX batch or a drained TX batch after giving
+        // pending IPC a turn. A blocked TX queue waits for a driver wakeup.
+        if virtio_count == 0 && srv.nics.iter().any(|nic| {
+            nic.link_up && matches!(&nic.transport, NicTransport::Shm(port)
+                if port.ring.rx_batch_len() != 0 || nic.stack.tx_poll_ready())
+        }) {
+            let _ = sys::notify_signal(irq_notif, 1);
+        }
 
         // Lock-free NAPI re-arm barrier across all VirtIO-Net RX queues before sleeping.
         if virtio_count > 0 {

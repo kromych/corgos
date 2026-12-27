@@ -193,27 +193,26 @@ impl NicShmRing {
         Some(len)
     }
 
-    /// `netd` consumer: pop one received Ethernet frame into `dst`, returning byte length.
-    pub fn pop_rx(&self, dst: &mut [u8]) -> Option<usize> {
-        let h = self.hdr();
-        let tail = h.rx_tail.load(Ordering::Relaxed);
-        let head = h.rx_head.load(Ordering::Acquire);
-        if tail == head {
-            return None;
+    /// Deliver at most one snapshot, even if the driver keeps filling
+    /// slots. Release each slot as soon as the stack has taken its copy.
+    pub fn drain_rx_batch(&self, mut consume: impl FnMut(&[u8])) {
+        for _ in 0..self.rx_batch_len() {
+            if self.pop_rx_with(&mut consume).is_none() {
+                break;
+            }
         }
-        let slot = (tail as usize) % NIC_RING_SLOTS;
-        let len = (h.rx_len[slot].load(Ordering::Acquire) as usize).min(NIC_SLOT_STRIDE);
-        let copy_len = len.min(dst.len());
-        let src = (self.base_va as usize + NIC_RX_DATA_OFF + slot * NIC_SLOT_STRIDE) as *const u8;
-        // SAFETY: `slot < NIC_RING_SLOTS` was published by producer prior to `rx_head` release.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), copy_len);
-        }
-        h.rx_tail.store(tail.wrapping_add(1), Ordering::Release);
-        Some(copy_len)
     }
 
-    /// `netd` producer: enqueue one outgoing Ethernet frame for the NIC driver.
+    /// `netd` consumer: pop one received Ethernet frame into `dst`, returning byte length.
+    pub fn pop_rx(&self, dst: &mut [u8]) -> Option<usize> {
+        self.pop_rx_with(|src| {
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        })
+        .map(|len| len.min(dst.len()))
+    }
+
+    /// Enqueue a frame or request a wakeup when the driver frees TX space.
     pub fn push_tx(&self, frame: &[u8]) -> bool {
         if frame.is_empty() || frame.len() > NIC_SLOT_STRIDE {
             return false;
@@ -222,7 +221,15 @@ impl NicShmRing {
         let head = h.tx_head.load(Ordering::Relaxed);
         let tail = h.tx_tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) as usize >= NIC_RING_SLOTS {
-            return false;
+            // The driver could free its last batch between the full check
+            // and arming the wakeup. The swaps ensure it observes our
+            // request or we acquire its published tail. Retry only once.
+            h.tx_blocked.swap(1, Ordering::AcqRel);
+            let tail = h.tx_tail.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) as usize >= NIC_RING_SLOTS {
+                return false;
+            }
+            h.tx_blocked.store(0, Ordering::Release);
         }
         let slot = (head as usize) % NIC_RING_SLOTS;
         let dst = (self.base_va as usize + NIC_TX_DATA_OFF + slot * NIC_SLOT_STRIDE) as *mut u8;
@@ -234,13 +241,6 @@ impl NicShmRing {
         h.tx_len[slot].store(frame.len() as u32, Ordering::Release);
         h.tx_head.store(head.wrapping_add(1), Ordering::Release);
         true
-    }
-
-    /// Mark whether `netd` has queued TX frames waiting for free slots in this ring.
-    pub fn set_tx_blocked(&self, blocked: bool) {
-        self.hdr()
-            .tx_blocked
-            .store(if blocked { 1 } else { 0 }, Ordering::Release);
     }
 
     /// Atomically clear and return `true` if `netd` requested a wakeup once TX slots free up.

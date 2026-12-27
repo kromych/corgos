@@ -457,13 +457,16 @@ python3 tools/test_console.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a aarch64 --accel
 python3 tools/test_ssh_login.py -a x86_64
 python3 tools/test_https8.py -a x86_64
+python3 tools/test_https8.py -a x86_64 --usb-net
 python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
 The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
-The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The server waits for all 32 transfers and deliberately sends one wrong byte count in a second run to check failure handling.
+The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The default uses VirtIO-Net. Pass `--usb-net` to exercise two CDC-ECM adapters through `xhcid` and `netd`. The server waits for all 32 transfers and deliberately sends one wrong byte count in a later run to check failure handling.
+
+The [host TCP benchmark](docs/perf_parallel_scp.md#shared-nic-queues) runs eight uploads and eight downloads through the shared NIC ring used by Wi-Fi, USB and Realtek Ethernet. It checks every byte and reports elapsed time and peak queued frames.
 
 ### Verification Gates and Coding Standards
 

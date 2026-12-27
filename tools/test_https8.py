@@ -80,16 +80,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.respond(f"OK {length}".encode())
 
 
-def guest(arch, accel, work):
+def guest(arch, accel, work, usb_net=False):
     cfg = run.ARCH_CONFIG[arch]
     esp, ovmf, disk = run.assemble_images(arch, True, False, output_dir=work, console_log=True,
-                                          rc_cmd="ip addr add eth1 10.0.2.15/24")
+                                          rc_cmd=None if usb_net else "ip addr add eth1 10.0.2.15/24")
     root = work / "target" / f"rootfs-{arch}"
     (root / "etc/ssl").mkdir(exist_ok=True)
     (root / "etc/ssl/local-roots.pem").write_bytes((work / "ca.pem").read_bytes())
     run.mkext2.build_ext2_image(root, disk, size_mib=32)
     acceleration = ["-accel", "hvf" if sys.platform == "darwin" else "kvm"] if accel else []
     semihosting = [] if accel and arch == "aarch64" else cfg["semihosting"]
+    controller = ["-device", "qemu-xhci,id=xhci"] if usb_net else []
+    nic = "usb-net,bus=xhci.0" if usb_net else "virtio-net-pci,disable-legacy=on"
     return [
         f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], *acceleration,
         "-cpu", "host" if accel else cfg["cpu"], "-m", "1024M", "-smp", "4", *semihosting,
@@ -100,13 +102,14 @@ def guest(arch, accel, work):
         "-drive", f"if=pflash,format=raw,file={ovmf / cfg['ovmf_vars'].name}",
         "-drive", f"id=disk0,file={disk},format=raw,if=none",
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
-        "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
-        "-netdev", "user,id=n1", "-device", "virtio-net-pci,netdev=n1,disable-legacy=on",
+        *controller,
+        "-netdev", "user,id=n0", "-device", f"{nic},netdev=n0",
+        "-netdev", "user,id=n1", "-device", f"{nic},netdev=n1",
         "-device", "virtio-rng-pci", "-nographic",
     ]
 
 
-def exercise(proc, server):
+def exercise(proc, server, usb_net=False):
     pending = b""
 
     def expect(marker):
@@ -130,25 +133,32 @@ def exercise(proc, server):
     send("corgos")
     prompt = b"corgos:/# "
     expect(prompt)
-    send("ip addr")
-    interfaces = expect(prompt)
+    first, second = ("usb0", "usb1") if usb_net else ("eth0", "eth1")
+    # USB enumeration and both independent DHCP leases may outlast login.
+    deadline = time.monotonic() + 20
+    while True:
+        send("ip addr")
+        interfaces = expect(prompt)
+        if interfaces.count(b"inet 10.0.2.15/24") == 2 or not usb_net or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
     assert interfaces.count(b"inet 10.0.2.15/24") == 2, interfaces
     url = f"https://10.0.2.2:{server.server_port}"
     server.begin(1)
     send(f"su corgi -c 'stresstest --https8 {url} 64 --nic all'")
     output = expect(prompt)
     assert b"stresstest: host root performance counters required" in output, output
-    for selection in ("--nic absent", "--nic lo", "--nic eth1 --nic eth1"):
+    for selection in ("--nic absent", "--nic lo", f"--nic {second} --nic {second}"):
         send(f"stresstest --https8 {url} 64 {selection} && echo WRONG")
         output = expect(prompt)
         assert b"[HTTPS8 FAIL]" in output and b"WRONG" not in output.splitlines(), output
     assert not server.counts, server.counts
     for selection, names, path in [
-        ("--nic eth1", ["eth1"], ""),
-        ("--nic all", ["eth0", "eth1"], ""),
-        ("--nic eth1=128 --nic eth0", ["eth1", "eth0"], ""),
-        ("--nic eth0 --nic eth1", ["eth0", "eth1"], "/bad"),
-        ("--nic eth1", ["eth1"], ""),
+        (f"--nic {second}", [second], ""),
+        ("--nic all", [first, second], ""),
+        (f"--nic {second}=128 --nic {first}", [second, first], ""),
+        (f"--nic {first} --nic {second}", [first, second], "/bad"),
+        (f"--nic {second}", [second], ""),
     ]:
         server.begin(len(names))
         send(f"stresstest --https8 {url}{path} 64 {selection} && echo OKAY || echo FAILED")
@@ -181,6 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--usb-net", action="store_true", help="Use two CDC-ECM adapters through xhcid and netd")
     parser.add_argument("--skip-build", action="store_true", help="Test existing release binaries")
     args = parser.parse_args()
     # assemble_images packages existing binaries. Build before starting the
@@ -196,10 +207,10 @@ def main():
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        with subprocess.Popen(guest(args.arch, args.accel, work), stdin=subprocess.PIPE,
+        with subprocess.Popen(guest(args.arch, args.accel, work, args.usb_net), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as proc:
             try:
-                exercise(proc, server)
+                exercise(proc, server, args.usb_net)
             except Exception:
                 sys.stderr.write((work / "uart.log").read_bytes()[-1200:].decode(errors="replace"))
                 raise

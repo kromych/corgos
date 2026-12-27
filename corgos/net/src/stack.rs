@@ -25,7 +25,7 @@ use corgos_abi::posix::{
     validate_hostname, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EINVAL, ENOENT, ENOTCONN, POLLHUP,
     ETIMEDOUT, POLLERR, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
 };
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken};
 use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
@@ -279,6 +279,8 @@ pub struct CorgosNetStack {
     pub dev: VirtEthDevice,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
+    tx_watermark: usize,
+    tx_deferred: bool,
     icmp_handle: SocketHandle,
     dns_handle: SocketHandle,
     mdns_handle: SocketHandle,
@@ -393,6 +395,8 @@ impl CorgosNetStack {
             dev,
             iface,
             sockets,
+            tx_watermark: 0,
+            tx_deferred: false,
             icmp_handle,
             dns_handle,
             mdns_handle,
@@ -606,6 +610,7 @@ impl CorgosNetStack {
         self.dhcp_configured = false;
         self.dev.rx_queue.clear();
         self.dev.tx_queue.clear();
+        self.tx_deferred = false;
         if let Some(h) = self.dhcp_handle {
             self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
         } else {
@@ -630,6 +635,7 @@ impl CorgosNetStack {
         self.dhcp_configured = false;
         self.dev.rx_queue.clear();
         self.dev.tx_queue.clear();
+        self.tx_deferred = false;
         if let Some(h) = self.dhcp_handle {
             self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
         }
@@ -766,6 +772,46 @@ impl CorgosNetStack {
         self.dev.recycle_frame(frame);
     }
 
+    /// For a shared NIC, queue about one hardware ring per turn. Zero
+    /// retains the normal smoltcp poll for devices without this scheduler.
+    pub fn set_tx_watermark(&mut self, frames: usize) {
+        self.tx_watermark = frames;
+        self.tx_deferred = false;
+    }
+
+    /// An empty queue after a bounded poll needs another turn even when
+    /// the peer has no more RX interrupts. A full ring waits for the driver.
+    pub fn tx_poll_ready(&self) -> bool {
+        self.tx_deferred && self.dev.tx_queue.is_empty()
+    }
+
+    fn poll_wire(&mut self, ts: Instant) -> bool {
+        if self.tx_watermark == 0 {
+            return self.iface.poll(ts, &mut self.dev, &mut self.sockets) != PollResult::None;
+        }
+        self.iface.poll_maintenance(ts);
+        let mut changed = false;
+        loop {
+            match self.iface.poll_ingress_single(ts, &mut self.dev, &mut self.sockets) {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => changed = true,
+            }
+        }
+        // Pause only between complete socket sweeps. Each socket gets a
+        // turn and transmit() can always accept a fast retransmit. Immediate
+        // ingress replies and the last sweep may exceed the watermark.
+        while self.dev.tx_queue.len() < self.tx_watermark {
+            if self.iface.poll_egress(ts, &mut self.dev, &mut self.sockets) == PollResult::None {
+                self.tx_deferred = false;
+                return changed;
+            }
+            changed = true;
+        }
+        self.tx_deferred = true;
+        changed
+    }
+
     /// Drive `smoltcp` state machines (ARP, IPv4, ICMP, UDP, RFC 793 TCP timers & retransmits).
     /// Returns `true` if any socket or ping state changed so callers can wake waiters.
     pub fn poll(&mut self, now_ns: u64) -> bool {
@@ -797,7 +843,7 @@ impl CorgosNetStack {
             }
         }
 
-        if self.iface.poll(ts, &mut self.dev, &mut self.sockets) != smoltcp::iface::PollResult::None {
+        if self.poll_wire(ts) {
             activity = true;
         }
 
@@ -856,15 +902,11 @@ impl CorgosNetStack {
             }
         }
 
-        // Service RFC 6762 mDNS responder and `.local` answer cache on UDP port 5353.
-        if self.service_mdns(now_ns) {
-            activity = true;
-        }
-        // Flush any mDNS response or announcement queued above into `self.dev.tx_queue`.
-        if activity
-            && self.iface.poll(ts, &mut self.dev, &mut self.sockets)
-                != smoltcp::iface::PollResult::None
-        {
+        // Only DHCP and mDNS can queue new work here. Avoid another scan of every socket
+        // on ordinary TCP progress, but still emit replies on this turn.
+        let mdns_activity = self.service_mdns(now_ns);
+        if mdns_activity || just_configured_dhcp {
+            self.poll_wire(ts);
             activity = true;
         }
         // Process inbound frames first: a handshake that completed on this
