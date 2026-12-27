@@ -1,4 +1,4 @@
-use super::{text, Error, Fs, Repository, Result};
+use super::{pack::Packs, text, Error, Fs, Repository, Result};
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{fmt, str::FromStr};
 use corgos_sha1::sha1;
@@ -124,8 +124,10 @@ impl Object {
 
 /// Decode one complete zlib stream. A second stream or trailing garbage
 /// is corruption even when the hash of the first object matches.
-pub(crate) fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let (data, rest) = inflate_prefix(input, limit)?;
+fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    // Loose objects have no external size. Grow only as needed.
+    let initial = (input.len() * 2).clamp(1, limit + 1);
+    let (data, rest) = inflate_stream(input, limit, initial)?;
     if !rest.is_empty() {
         return Err(Error::Invalid("zlib stream"));
     }
@@ -133,10 +135,19 @@ pub(crate) fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Packet boundaries in an unindexed pack are defined by the zlib streams.
-pub(crate) fn inflate_prefix(mut input: &[u8], limit: usize) -> Result<(Vec<u8>, &[u8])> {
+pub(crate) fn inflate_prefix(input: &[u8], size: usize) -> Result<(Vec<u8>, &[u8])> {
+    if size > MAX_OBJECT {
+        return Err(Error::TooLarge);
+    }
+    // Pack headers give the exact decoded size. Reserve one extra byte to
+    // detect overflow without growing and copying the buffer mid-stream.
+    inflate_stream(input, size, size + 1)
+}
+
+fn inflate_stream(mut input: &[u8], limit: usize, initial: usize) -> Result<(Vec<u8>, &[u8])> {
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
-    let mut out = vec![0; (input.len() * 2).clamp(1, limit + 1)];
+    let mut out = vec![0; initial];
     let mut pos = 0;
     loop {
         let (status, used, wrote) = decompress(&mut state, input, &mut out, pos, flags);
@@ -160,12 +171,14 @@ pub(crate) fn inflate_prefix(mut input: &[u8], limit: usize) -> Result<(Vec<u8>,
 
 impl<F: Fs> Repository<'_, F> {
     pub fn object(&self, id: Oid) -> Result<Object> {
-        if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
-            return Object::decode(id, &input);
-        }
-        if self.packs.get().is_none() {
-            let packs = super::pack::Packs::load(self)?;
-            self.packs.set(packs).map_err(|_| Error::Io)?;
+        if !matches!(self.packs.get(), Some(Packs::Received(_))) {
+            if let Some(input) = self.optional(&id.path(), MAX_LOOSE)? {
+                return Object::decode(id, &input);
+            }
+            if self.packs.get().is_none() {
+                let packs = Packs::load(self)?;
+                self.packs.set(packs).map_err(|_| Error::Io)?;
+            }
         }
         self.packs.get().ok_or(Error::Io)?.object(id)
     }
