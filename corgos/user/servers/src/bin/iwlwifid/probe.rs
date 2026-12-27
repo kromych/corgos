@@ -38,8 +38,11 @@ pub(super) fn radio_config(old: u32, rev: u32, phy: u32) -> u32 {
 
 // Intel's iwl_set_hw_address_family_8000/iwl_flip_hw_address. This fallback
 // may differ from an NVM override. Don't publish or log the actual address.
-pub(super) fn wfmp_address_valid(first: u32, last: u32) -> bool {
-    first & (1 << 24) == 0 && last != u32::MAX && (first != 0 || last as u16 != 0)
+pub(super) fn wfmp_address(first: u32, last: u32) -> Option<[u8; 6]> {
+    let [a, b, c, d] = first.to_be_bytes();
+    let [e, f] = (last as u16).to_be_bytes();
+    (a & 1 == 0 && last != u32::MAX && (first != 0 || last as u16 != 0))
+        .then_some([a, b, c, d, e, f])
 }
 
 pub(super) fn closed_index(closed: u16, consumed: usize) -> Result<usize, &'static str> {
@@ -105,6 +108,22 @@ pub(super) trait Bus {
     fn sleep(&self, ns: u64);
     fn stage(&self, data: &[u8]) -> u64;
 
+    fn set(&self, reg: u32, bits: u32) -> Result8265<()> {
+        self.write(reg, self.read(reg)? | bits);
+        Ok(())
+    }
+
+    fn poll(&self, reg: u32, mask: u32, want: u32, stage: &'static str) -> Result8265<()> {
+        let end = self.now().saturating_add(50 * MS);
+        while self.read(reg)? & mask != want {
+            if self.now() >= end {
+                return Err(stage);
+            }
+            self.sleep(MS);
+        }
+        Ok(())
+    }
+
     fn peripheral(&self, addr: u32) -> Result8265<u32> {
         self.write(fw::HBUS_TARG_PRPH_RADDR, (addr & 0x000f_ffff) | (3 << 24));
         self.read(fw::HBUS_TARG_PRPH_RDAT)
@@ -132,6 +151,55 @@ pub(super) trait Bus {
         }
         Ok(irq)
     }
+}
+
+// Always clear and verify PCI bus mastering, even if a device-specific
+// stop failed early. Both results must permit DMA storage to be recycled.
+pub(super) fn quiesce(
+    bus: &impl Bus,
+    rev: u32,
+    dma_armed: bool,
+    tx_armed: bool,
+    disable: impl FnOnce() -> bool,
+) -> (Result8265<()>, bool) {
+    let stopped = stop(bus, rev, dma_armed, tx_armed);
+    (stopped, disable())
+}
+
+fn stop(bus: &impl Bus, rev: u32, dma_armed: bool, tx_armed: bool) -> Result8265<()> {
+    if bus.read(fw::CSR_HW_REV)? != rev {
+        return Err("hardware changed before stop");
+    }
+    bus.write(fw::CSR_INT_MASK, 0);
+    let gp = bus.read(fw::CSR_GP_CNTRL)?;
+    let access =
+        fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ;
+    let stopped = if !dma_armed {
+        Ok(())
+    } else if gp & (access | fw::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP) == access {
+        bus.write(SERVICE_CFG, 0);
+        let tx = if tx_armed { command::stop(bus) } else { Ok(()) };
+        bus.write(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+        let idle = fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE;
+        tx.and(bus.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout"))
+    } else {
+        Err("MAC access lost before RX stop")
+    };
+    bus.set(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_STOP_MASTER)?;
+    let disabled = fw::CSR_RESET_REG_FLAG_MASTER_DISABLED;
+    bus.poll(fw::CSR_RESET, disabled, disabled, "stop master timeout")?;
+    bus.write(
+        fw::CSR_GP_CNTRL,
+        bus.read(fw::CSR_GP_CNTRL)?
+            & !(fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ | fw::CSR_GP_CNTRL_REG_FLAG_INIT_DONE),
+    );
+    bus.write(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_SW_RESET);
+    bus.sleep(5 * MS);
+    if bus.read(fw::CSR_HW_REV)? != rev {
+        return Err("hardware changed on stop");
+    }
+    bus.write(fw::CSR_INT_MASK, 0);
+    stopped
 }
 
 pub(super) struct Upload<'a, B> {
@@ -196,9 +264,12 @@ impl<'a, B: Bus> FhTransport<'a> for Upload<'_, B> {
                 );
 
                 let end = self.deadline.min(b.now().saturating_add(1000 * MS));
-                while b.interrupts()? & fw::CSR_INT_BIT_FH_TX == 0 {
+                loop {
                     if b.now() >= end {
                         return Err("FH chunk timeout");
+                    }
+                    if b.interrupts()? & fw::CSR_INT_BIT_FH_TX != 0 {
+                        break;
                     }
                     b.sleep(MS);
                 }
@@ -238,10 +309,10 @@ mod tests {
         assert!(!is_8265(u32::MAX));
         assert!(is_8265(0x231));
         assert_eq!(radio_config(0x8000_ff0f, 0x231, 0x0033_0018), 0x8000_9001);
-        assert!(wfmp_address_valid(0x0200_0000, 1));
-        assert!(!wfmp_address_valid(0x0100_0000, 1));
-        assert!(!wfmp_address_valid(0, 0));
-        assert!(!wfmp_address_valid(u32::MAX, u32::MAX));
+        assert_eq!(wfmp_address(0x0203_0405, 0x0607), Some([2, 3, 4, 5, 6, 7]));
+        assert_eq!(wfmp_address(0x0100_0000, 1), None);
+        assert_eq!(wfmp_address(0, 0), None);
+        assert_eq!(wfmp_address(u32::MAX, u32::MAX), None);
     }
 
     #[test]

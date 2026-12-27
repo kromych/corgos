@@ -1,4 +1,4 @@
-//! One-shot, polled 8086:24fd INIT and runtime bring-up. No association
+//! One-shot, polled 8086:24fd bring-up and passive listening. No association
 //! or netd access. See Intel iwlwifi cfg/8000.c, mvm/fw.c,
 //! pcie/{trans,rx}.c, iwl-fh.h and iwl-prph.h for the gen1 transport.
 
@@ -22,7 +22,7 @@ const KW: usize = 2 * PAGE;
 const RX: usize = 3 * PAGE;
 const STAGE: usize = RX + RX_COUNT * PAGE;
 const TFD: usize = STAGE + FH_CHUNK_BYTES;
-const BC: usize = TFD + 256 * command::TFD_BYTES;
+const BC: usize = TFD + 2 * 256 * command::TFD_BYTES;
 const CMD: usize = BC + 5 * PAGE; // 31 x (256+64) x u16 byte counts
 const PAGING: usize = CMD + command::COMMANDS * PAGE;
 const PAGES: usize = PAGING / PAGE + 1 + 5 * 8; // API 36 CSS + five 32 KiB blocks
@@ -218,22 +218,6 @@ impl Device {
         sys::cap_delete(self.cap).map_err(|_| "DMA capability release failed")
     }
 
-    fn set(&self, reg: u32, bits: u32) -> Result8265<()> {
-        self.write(reg, self.read(reg)? | bits);
-        Ok(())
-    }
-
-    fn poll(&self, reg: u32, mask: u32, want: u32, stage: &'static str) -> Result8265<()> {
-        let end = self.now().saturating_add(50 * MS);
-        while self.read(reg)? & mask != want {
-            if self.now() >= end {
-                return Err(stage);
-            }
-            self.sleep(MS);
-        }
-        Ok(())
-    }
-
     fn claim(&self) -> Result8265<u32> {
         let rev = self.read(fw::CSR_HW_REV)?;
         if !probe::is_8265(rev) {
@@ -370,7 +354,7 @@ impl Device {
         label: &str,
         image: &image::Image<'_>,
         session: &mut Session,
-    ) -> Result8265<bool> {
+    ) -> Result8265<Option<[u8; 6]>> {
         let mut upload = Upload {
             bus: self,
             deadline: self.now().saturating_add(5_000 * MS),
@@ -385,7 +369,7 @@ impl Device {
         let alive = self.wait_alive(session)?;
         let wfmp = self.peripheral(WFMP_MAC_ADDR_0).and_then(|first| {
             self.peripheral(WFMP_MAC_ADDR_1)
-                .map(|last| probe::wfmp_address_valid(first, last))
+                .map(|last| probe::wfmp_address(first, last))
         });
         uprintln!(
             "[iwlwifid] 8265 {label} ALIVE {}.{:08x} rfkill={} WFMP MAC={}",
@@ -393,8 +377,8 @@ impl Device {
             alive.minor,
             alive.rfkill,
             match wfmp {
-                Ok(true) => "valid",
-                Ok(false) => "invalid",
+                Ok(Some(_)) => "valid",
+                Ok(None) => "invalid",
                 Err(_) => "unavailable",
             }
         );
@@ -403,7 +387,7 @@ impl Device {
         }
         self.tx_armed = true;
         command::start(self, alive.scd_base, self.pa + BC as u64)?;
-        Ok(wfmp.unwrap_or(false))
+        Ok(wfmp.ok().flatten())
     }
 
     fn paging(&self, session: &mut Session, paging: &image::Paging<'_>) -> Result8265<()> {
@@ -431,46 +415,6 @@ impl Device {
             .map_err(|_| "invalid paging DMA")?;
         session.send(self, image::FW_PAGING_BLOCK_CMD, &body)?;
         Ok(())
-    }
-
-    fn stop(&self, rev: u32) -> Result8265<()> {
-        if self.read(fw::CSR_HW_REV)? != rev {
-            return Err("hardware changed before stop");
-        }
-        self.write(fw::CSR_INT_MASK, 0);
-        let gp = self.read(fw::CSR_GP_CNTRL)?;
-        let access =
-            fw::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ;
-        let stopped = if !self.dma_armed {
-            Ok(())
-        } else if gp & (access | fw::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP) == access {
-            self.write(probe::SERVICE_CFG, 0);
-            let tx = if self.tx_armed {
-                command::stop(self)
-            } else {
-                Ok(())
-            };
-            self.write(fw::FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
-            let idle = fw::FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE;
-            tx.and(self.poll(fw::FH_MEM_RSSR_RX_STATUS_REG, idle, idle, "RX stop timeout"))
-        } else {
-            Err("MAC access lost before RX stop")
-        };
-        self.set(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_STOP_MASTER)?;
-        let disabled = fw::CSR_RESET_REG_FLAG_MASTER_DISABLED;
-        self.poll(fw::CSR_RESET, disabled, disabled, "stop master timeout")?;
-        self.write(
-            fw::CSR_GP_CNTRL,
-            self.read(fw::CSR_GP_CNTRL)?
-                & !(fw::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ | fw::CSR_GP_CNTRL_REG_FLAG_INIT_DONE),
-        );
-        self.write(fw::CSR_RESET, fw::CSR_RESET_REG_FLAG_SW_RESET);
-        self.sleep(5 * MS);
-        if self.read(fw::CSR_HW_REV)? != rev {
-            return Err("hardware changed on stop");
-        }
-        self.write(fw::CSR_INT_MASK, 0);
-        stopped
     }
 }
 
@@ -510,10 +454,13 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
                 fw::MVM_TX_ANT_CONFIGURATION_CMD,
                 &fw::build_tx_ant_cfg_cmd((radio.phy >> 16) & 15),
             )?;
+            uprintln!("[iwlwifid] 8265 INIT antennas configured, starting calibration");
+            let start = dev.now();
             session.calibrate(dev, &fw::build_phy_cfg_cmd(radio.phy, parsed.init_calib))?;
             uprintln!(
-                "[iwlwifid] 8265 INIT complete PHY_DB blocks={}",
-                session.calibration.commands().len()
+                "[iwlwifid] 8265 INIT complete PHY_DB blocks={} elapsed_ms={}",
+                session.calibration.commands().len(),
+                dev.now().saturating_sub(start) / MS
             );
             Ok((radio, core::mem::take(&mut session.calibration)))
         },
@@ -543,12 +490,22 @@ fn attempt(cfg: &ServerBootConfig) -> Result8265<()> {
             for data in calibration.commands() {
                 session.send(dev, fw::MVM_PHY_DB_CMD, data)?;
             }
+            uprintln!(
+                "[iwlwifid] 8265 RUNTIME replayed PHY_DB blocks={}",
+                calibration.commands().len()
+            );
             session.send(
                 dev,
                 fw::MVM_PHY_CONFIGURATION_CMD,
                 &fw::build_phy_cfg_cmd(radio.phy, parsed.runtime_calib),
             )?;
             uprintln!("[iwlwifid] 8265 RUNTIME PHY configured");
+            match session.listen(dev, &radio)? {
+                Some((channels, beacons)) => uprintln!(
+                    "[iwlwifid] 8265 passive scan complete channels={channels} beacons={beacons}"
+                ),
+                None => uprintln!("[iwlwifid] 8265 passive scan skipped, no eligible channels"),
+            }
             Ok(())
         },
     )
@@ -559,7 +516,7 @@ fn epoch<T>(
     label: &str,
     firmware: &image::Image<'_>,
     phy: u32,
-    action: impl FnOnce(&Device, &mut Session, bool) -> Result8265<T>,
+    action: impl FnOnce(&Device, &mut Session, Option<[u8; 6]>) -> Result8265<T>,
 ) -> Result8265<T> {
     let mut device = Device::allocate(cfg)?;
     let rev = match device.claim() {
@@ -575,6 +532,7 @@ fn epoch<T>(
         firmware.cpu2().len()
     );
     let mut session = Session::default();
+    let start = device.now();
     let result = device
         .prepare(rev, phy)
         .and_then(|()| device.boot(label, firmware, &mut session))
@@ -593,11 +551,18 @@ fn epoch<T>(
             uprintln!("[iwlwifid] 8265 {header:?}");
         }
     }
-    let stopped = device.stop(rev);
-    let disabled = bus_master(device.ecam.va, false);
+    let (stopped, disabled) =
+        probe::quiesce(&device, rev, device.dma_armed, device.tx_armed, || {
+            bus_master(device.ecam.va, false)
+        });
     if stopped.is_ok() && disabled {
         device.release()?;
-        uprintln!("[iwlwifid] 8265 {label} stopped, PCI DMA disabled");
+        uprintln!(
+            "[iwlwifid] 8265 {label} stopped, PCI DMA disabled commands={} rx={} elapsed_ms={}",
+            session.issued,
+            session.consumed,
+            sys::clock_ns().saturating_sub(start) / MS
+        );
     } else {
         uprintln!("[iwlwifid] 8265 stop={stopped:?} PCI DMA disabled={disabled}, DMA pages pinned");
     }
