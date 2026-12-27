@@ -279,3 +279,72 @@ fn mjpeg_payloads_resync_on_fid_and_reject_bad_headers_and_oversize() {
     assert!(!frame.payload(&huge).unwrap());
     assert_eq!(frame.payload(&[2,2,1]), Err(-ENOSPC));
 }
+
+#[test]
+fn x1_gen6_selects_supported_frames_and_the_smallest_sufficient_alt() {
+    use corgos_abi::posix::CAMERA_YUY2;
+
+    // Reconstruct the modes and bandwidths from the 5986:2115 inventory on
+    // the ThinkPad. Descriptor indices and negotiation replies are synthetic.
+    let sizes: [(u16, u16); 9] = [
+        (1280, 720), (320, 180), (320, 240), (352, 288), (424, 240),
+        (640, 360), (640, 480), (848, 480), (960, 540),
+    ];
+    let mut vs = vec![15, 36, 1, 2, 0, 0, 0x81, 0, 2, 0, 0, 0, 1, 0, 0];
+    for compressed in [true, false] {
+        if compressed {
+            vs.extend_from_slice(&[11, 36, 6, 1, 9, 0, 1, 0, 0, 0, 0]);
+        } else {
+            vs.extend_from_slice(&[27, 36, 4, 2, 9]);
+            vs.extend_from_slice(b"YUY2\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71");
+            vs.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
+        }
+        for (index, (width, height)) in sizes.into_iter().enumerate() {
+            let ticks = match (compressed, width) {
+                (false, 1280) => 1_000_000,
+                (false, 960) => 666_667,
+                (false, 848) => 500_000,
+                _ => 333_333,
+            };
+            let mut mode = frame(if compressed { 7 } else { 5 }, 1, &[ticks]);
+            mode[3] = index as u8 + 1;
+            mode[5..7].copy_from_slice(&width.to_le_bytes());
+            mode[7..9].copy_from_slice(&height.to_le_bytes());
+            let n = u32::from(width) * u32::from(height) * 2;
+            mode[17..21].copy_from_slice(&n.to_le_bytes());
+            vs.extend_from_slice(&mode);
+        }
+    }
+    let len = vs.len() as u16;
+    vs[4..6].copy_from_slice(&len.to_le_bytes());
+    let capacity = [192u16, 384, 512, 640, 800, 944, 1280, 1600, 1984, 2880, 3060];
+    for (i, bytes) in capacity.into_iter().enumerate() {
+        let transactions = bytes.div_ceil(1024);
+        let [lo, hi] = ((bytes / transactions) | ((transactions - 1) << 11)).to_le_bytes();
+        vs.extend_from_slice(&[9, 4, 1, i as u8 + 1, 1, 14, 2, 0, 0, 7, 5, 0x81, 5, lo, hi, 1]);
+    }
+    let raw = config(&[
+        &[9, 4, 0, 0, 0, 14, 1, 0, 0],
+        &[13, 36, 1, 0, 1, 13, 0, 0, 0, 0, 0, 1, 1],
+        STREAM, &vs,
+    ]);
+    let camera = parse_config(&raw).unwrap();
+    for (format, w, h) in [(CAMERA_MJPEG, 640, 480), (CAMERA_YUY2, 320, 240)] {
+        let proposal = camera.propose(3, format).unwrap();
+        assert_eq!((proposal.width, proposal.height), (w, h));
+        let mut reply = proposal.probe();
+        let size = u32::from(w) * u32::from(h) * 2;
+        reply[18..22].copy_from_slice(&size.to_le_bytes());
+        let mut previous = 2;
+        for (i, bytes) in capacity.into_iter().enumerate() {
+            for n in [previous + 1, bytes] {
+                reply[22..26].copy_from_slice(&u32::from(n).to_le_bytes());
+                let stream = camera.negotiated(proposal, &reply[..26]).unwrap();
+                assert_eq!((stream.alt, stream.bytes), (i as u8 + 1, usize::from(bytes)));
+            }
+            previous = bytes;
+        }
+        reply[22..26].copy_from_slice(&3061u32.to_le_bytes());
+        assert!(camera.negotiated(proposal, &reply[..26]).is_err());
+    }
+}
