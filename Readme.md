@@ -67,6 +67,8 @@ Verify the download in the directory containing both files. For the x86-64-v3 IS
 
 Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
 
+For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). An optional second slot lets you try a new build once. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
+
 ### Installing to Disk
 
 Use `install` with a VirtIO or USB mass storage disk. It requires GPT, 512-byte logical sectors and a partition entry array of at most 256 KiB. Installation to internal AHCI and NVMe disks is not supported yet.
@@ -185,7 +187,7 @@ Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. Wi-Fi requires `/etc/wifi.conf` and device firmware under `/lib/firmware/`. Live images omit both. Intel 7265D uses `iwlwifi-7265D-29.ucode`. QCA6174 uses `firmware-6.bin` and `board-2.bin` or `board.bin` under `ath10k/QCA6174/hw3.0/`.
+Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. Wi-Fi requires `/etc/wifi.conf` and device firmware under `/lib/firmware/`. Live images omit both. Intel 7265D uses `iwlwifi-7265D-29.ucode`. QCA6174 uses `firmware-6.bin` and `board-2.bin` or `board.bin` under `ath10k/QCA6174/hw3.0/`.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
@@ -388,6 +390,8 @@ python3 tools/build_live_media.py -a aarch64
 python3 tools/check_live_media.py target/media
 ```
 
+For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
+
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
@@ -432,7 +436,9 @@ Project source and configuration files stay at or below 200,000 bytes and functi
 
 ### Bare-Metal Verification
 
-Follow the [dual-boot update and recovery procedure](docs/bare_metal_update.md). Keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
+On the [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md), keep Windows first and use F12 to boot from USB. The 8265 Wi-Fi driver is in development. Use an RTL8153 USB Ethernet adapter for SSH.
+
+For Fedora installations, follow the [dual-boot update and recovery procedure](docs/bare_metal_update.md). Keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
 
 As host root on an idle system with a writable test root, check that `/stress_io` is unused before running `stresstest`. The file I/O phase creates and removes files there. Compare the frame and DMA page counts and memory accounting deltas before and after the run.
 
@@ -535,7 +541,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 
 ### Boot Configuration
 
-The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
+The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
 revision = "v0.2.0"

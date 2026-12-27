@@ -9,6 +9,8 @@ These steps apply to the [Dell XPS 13 9370](xps_9370_bringup.md) and [GPD MicroP
 
 The identifiers above describe these installations. Verify the current values before using them. The GPD firmware can ignore UEFI BootNext.
 
+For the Windows [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md), use a removable Live RAM image with F12. Leave the internal drive and firmware boot order alone.
+
 ## Before writing
 
 1. Run the commit checks and boot the exact release files in disposable QEMU images. Use the matching instruction set. Check installation, both internal drivers and the interactive console separately. Keep the manifest with the SHA-256 of each file.
