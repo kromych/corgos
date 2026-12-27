@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for the complete, unmodified Wi-Fi distribution."""
+"""Offline checks for the complete, unmodified network firmware distribution."""
 from pathlib import Path
 import shutil
 import tempfile
@@ -32,16 +32,22 @@ class FirmwareTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp).resolve() / "input"
             shutil.copytree(wifi.SOURCE, source)
-            notice = source / wifi.QCA / "notice_ath10k_firmware-6.txt"
-            notice.write_bytes(bytes(notice.stat().st_size))
-            with self.assertRaisesRegex(ValueError, "SHA-256"):
-                wifi.load(source)
-            notice.unlink()
-            with self.assertRaisesRegex(ValueError, "regular file"):
-                wifi.load(source)
-            notice.symlink_to(wifi.SOURCE / notice.relative_to(source))
-            with self.assertRaisesRegex(ValueError, "regular file"):
-                wifi.load(source)
+            for name in ("LICENSE.r8169", f"{wifi.QCA}/notice_ath10k_firmware-6.txt",
+                         f"{wifi.QCA9377}/notice_ath10k_firmware-6.txt"):
+                with self.subTest(name=name):
+                    notice = source / name
+                    original = notice.read_bytes()
+                    notice.write_bytes(bytes(len(original)))
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        wifi.load(source)
+                    notice.unlink()
+                    with self.assertRaisesRegex(ValueError, "regular file"):
+                        wifi.load(source)
+                    notice.symlink_to(wifi.SOURCE / name)
+                    with self.assertRaisesRegex(ValueError, "regular file"):
+                        wifi.load(source)
+                    notice.unlink()
+                    notice.write_bytes(original)
 
     def test_stage_only_pinned_files(self):
         with tempfile.TemporaryDirectory() as tmp:

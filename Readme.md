@@ -231,7 +231,9 @@ psk=Home passphrase
 
 An unlisted card stays idle unless you supply a complete `[default]` section or a pair before the first section. Each section needs both settings. Older releases only understand the flat format. Update the driver before using sections.
 
-The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS 9370 or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+
+On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
 
 On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join a WPA2-Personal network in a Live RAM trial. Build with `--iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
 
@@ -438,7 +440,7 @@ python3 tools/check_live_media.py target/media
 
 For a RAM USB build, use `python3 tools/build_live_media.py -a x86_64 --ram-usb --out-dir target/x1-base`. Keep the output separate from the release set. The [ThinkPad guide](docs/x1_carbon_gen6_bringup.md) covers building and checking a two-slot image with `--recovery-slot`.
 
-The x86-64 builder verifies and copies the [vendored Wi-Fi firmware and notices](vendor/Readme.md#wi-fi-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-wifi-firmware` to omit these files. ARM images omit them by default.
+The x86-64 builder verifies and copies the [vendored network firmware and notices](vendor/Readme.md#network-firmware) into `/lib/firmware/`. It builds offline. Pass `--no-network-firmware` to omit these files. The older `--no-wifi-firmware` flag does the same. ARM images omit them by default.
 
 CI keeps each target's images and checksums as Actions artifacts for 14 days. Pushing a version tag matching the Cargo workspace version publishes all three targets together on [GitHub Releases](https://github.com/kromych/corgos/releases).
 
@@ -649,4 +651,4 @@ Early serial port, self-relocation, and page-table routines drew inspiration fro
 
 ## License
 
-CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. The Wi-Fi firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware) and [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) terms.
+CorgOS is released under the [MIT License](LICENSE). Live and installed systems carry a copy in `/usr/share/licenses/corgos/LICENSE`. Third-party libraries, data, media and firmware retain their own licenses. Network firmware is distributed under the [Intel](vendor/firmware/LICENCE.iwlwifi_firmware), [Qualcomm Atheros](vendor/firmware/LICENSE.QualcommAtheros_ath10k) and [Realtek](vendor/firmware/LICENSE.r8169) terms.
