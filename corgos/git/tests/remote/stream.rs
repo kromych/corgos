@@ -8,9 +8,13 @@ use std::{
 };
 
 fn source() -> Peer {
+    source_with_bytes(320 * 1024)
+}
+
+fn source_with_bytes(size: usize) -> Peer {
     let peer = Peer::new();
     let mut x = 1234567u32;
-    let data: Vec<u8> = (0..320 * 1024)
+    let data: Vec<u8> = (0..size)
         .map(|_| {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
             (x >> 24) as u8
@@ -21,6 +25,50 @@ fn source() -> Peer {
     peer.commit("large");
     peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
     peer
+}
+
+#[test]
+fn receive_and_checkout_cross_page_and_batch_boundaries() {
+    let mut peer = source_with_bytes(1300 * 1024);
+    let root = peer.path.join("source");
+    let parent = peer.git(&["-C", "source", "rev-parse", "HEAD"]);
+    let dir = root.join("nested");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..530 {
+        fs::write(dir.join(format!("item-{i:03}")), format!("file {i}\n")).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("item-001", dir.join("item-256-link")).unwrap();
+    peer.git(&["-C", "source", "add", "nested"]);
+    peer.git(&[
+        "-C",
+        "source",
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{parent},nested/item-300-submodule"),
+    ]);
+    peer.commit("many files");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+
+    // A complete scan must still wait for, and check, the final trailer.
+    peer.cut = true;
+    assert!(peer.run(&["clone", HTTPS, "short"]).is_err());
+    let git = peer.path.join("short/.git");
+    assert!(!git.join("HEAD").exists());
+    assert_eq!(fs::read_dir(git.join("objects/pack")).unwrap().count(), 0);
+
+    peer.cut = false;
+    peer.run(&["clone", HTTPS, "work"]).unwrap();
+    assert!(peer.path.join("work/nested/item-300-submodule").is_dir());
+    assert_eq!(
+        peer.git(&["-C", "source", "ls-files", "--stage"]),
+        peer.git(&["-C", "work", "ls-files", "--stage"])
+    );
+    assert!(peer
+        .git(&["-C", "work", "status", "--porcelain"])
+        .is_empty());
+    peer.git(&["-C", "work", "fsck", "--strict"]);
 }
 
 #[test]

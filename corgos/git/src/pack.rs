@@ -106,14 +106,14 @@ impl Packs {
         let Self::Indexed {
             memory,
             disk,
-            fresh: false,
+            fresh,
         } = self
         else {
             return None;
         };
         let disk = disk.borrow();
         // Each worker needs its own decoder and 256 KiB page cache per pack.
-        if disk.is_empty() || disk.len() > 4 {
+        if (disk.is_empty() && (!fresh || memory.is_empty())) || disk.len() > 4 {
             return None;
         }
         Some(Self::Indexed {
@@ -123,7 +123,7 @@ impl Packs {
                     .map(disk::DiskPack::fork)
                     .collect::<Option<_>>()?,
             ),
-            fresh: false,
+            fresh: *fresh,
         })
     }
 
