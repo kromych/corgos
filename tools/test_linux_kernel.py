@@ -38,6 +38,35 @@ chown chgrp hexdump du df free timeout hostname id whoami stat tee nproc seq ps 
 xxd md5sum rmdir cksum sha1sum comm patch egrep fgrep kill zcat strings fold paste split
 """.split()
 STAGES = ("smoke", "fixdep", "config", "object", "kernel")
+SMOKE_C = """\
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+int main(void) {
+    int p[2];
+    char buf[6];
+    struct iovec iov[] = {{NULL, 0}, {buf, 2}, {buf + 2, 4}};
+    if (pipe2(p, O_NONBLOCK) || write(p[1], "abcdef", 6) != 6)
+        return 1;
+    if (readv(p[0], iov, 3) != 6 || memcmp(buf, "abcdef", 6))
+        return 2;
+    if (readv(p[0], iov, 3) != -1 || errno != EAGAIN)
+        return 3;
+    if (write(p[1], "xy", 2) != 2 || readv(p[0], iov, 3) != 2 || memcmp(buf, "xy", 2))
+        return 4;
+    close(p[1]);
+    if (readv(p[0], iov, 3) != 0)
+        return 5;
+    close(p[0]);
+    puts("LINUX_CC_OK");
+    return 0;
+}
+"""
 
 
 def require(condition, message):
@@ -102,7 +131,7 @@ def tools(root: Path, cache: Path, fetch: bool) -> None:
     for folder in ("etc", "tmp", "dev", "proc", "root"):
         (root / folder).mkdir(exist_ok=True)
     (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
-    (root / "test.c").write_text('#include <stdio.h>\nint main(void) { puts("LINUX_CC_OK"); return 0; }\n')
+    (root / "test.c").write_text(SMOKE_C)
 
 
 def sources(checkout: Path, out: Path) -> None:
@@ -231,13 +260,14 @@ def exercise(send, jail: str, stage: str, expected_bytes: int | None = None) -> 
 
 
 def build(send, jail: str, stage: str) -> None:
-    def run(command: str, pattern: str | None = None):
+    def run(command: str, pattern: str | None = None) -> str:
         started = time.monotonic()
         output = send(f"jail exec {jail} {command} && echo LINUX_STEP_OK").replace("\r", "")
         print(f"Step elapsed={time.monotonic() - started:.2f}s", flush=True)
         require("LINUX_STEP_OK" in output.splitlines(), f"failed {command}")
         if pattern:
             require(re.search(pattern, output, re.MULTILINE), f"missing {pattern} after {command}")
+        return output
 
     def artifact(path: str):
         run(f"/usr/bin/readelf -h {path}", r"^\s*Class:\s+ELF64")
@@ -257,6 +287,15 @@ def build(send, jail: str, stage: str) -> None:
         "obj=scripts/basic HOSTCC=gcc 'KBUILD_HOSTCFLAGS=-O2 -Iscripts/include' scripts/basic/fixdep")
     artifact("/src/scripts/basic/fixdep")
     run("/bin/busybox test -s /src/scripts/basic/.fixdep.cmd")
+    # Bison may exit successfully even if its m4 pipe appears to return
+    # premature EOF. Check both fresh outputs, including on reused jails.
+    temp = run("/bin/mktemp -d /tmp/bison.XXXXXXXXXX")
+    match = re.search(r"^/tmp/bison\.[A-Za-z0-9]{10}$", temp, re.MULTILINE)
+    require(match, "could not create parser output directory")
+    prefix = match[0] + "/parser.tab"
+    run(f"/usr/bin/bison -o {prefix}.c --defines={prefix}.h -t -l /src/scripts/kconfig/parser.y")
+    run(f"/bin/busybox test -s {prefix}.c")
+    run(f"/bin/busybox test -s {prefix}.h")
     if stage == "fixdep":
         return
 

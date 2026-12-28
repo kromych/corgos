@@ -24,7 +24,9 @@ python3 run.py --build-only -r -a x86_64
 python3 tools/test_linux_kernel.py --fixture "$fixture" --stage fixdep
 ```
 
-The stages are cumulative. The default `smoke` compiles, links and runs a C program, then checks the Linux version through the kernel Makefile. `fixdep` builds the real Kbuild host helper and checks its generated dependency file. `config` runs `tinyconfig`, `object` builds `init/main.o`, and `kernel` requests a linked `vmlinux`. The harness checks the ELF class and prints the digest of each requested binary. A helper build alone does not verify that the kernel links. The default wall-clock timeout is 14,400 seconds per command. Use `--timeout SECONDS` for slower emulation.
+The stages are cumulative. The default `smoke` compiles, links and runs a C program that checks vectored pipe reads, then checks the Linux version through the kernel Makefile. `fixdep` builds the Kbuild host helper and checks its dependency file. It also runs Bison on the Kconfig grammar and checks both generated files to catch premature EOF on the m4 pipe.
+
+`config` runs `tinyconfig`, `object` builds `init/main.o`, and `kernel` requests a linked `vmlinux`. The harness checks the ELF class and prints the digest of each requested binary. A helper build alone does not verify that the kernel links. The default wall-clock timeout is 14,400 seconds per command. Use `--timeout SECONDS` for slower emulation.
 
 ## Repeat on a prepared system
 
