@@ -158,6 +158,8 @@ pub struct CheckoutBatch<'a, 'b> {
     ready: &'b Ready,
     source: &'b BTreeMap<Oid, Option<Oid>>,
     budget: usize,
+    done: usize,
+    total: usize,
 }
 
 /// Committed file bytes and any reliable index stamps from one writer.
@@ -182,8 +184,29 @@ impl<'a> CheckoutBatch<'a, '_> {
         self.paths.len()
     }
 
+    /// Only the owner reports checkout counts, before a transfer or after
+    /// its final update. Include paths handled in earlier batches.
+    pub fn with_progress<T>(
+        &self,
+        fs: &impl Fs,
+        run: impl FnOnce(&mut dyn FnMut(usize)) -> T,
+    ) -> T {
+        let mut meter = Meter::new(fs.clone_progress(), "Checking out files");
+        run(&mut |completed| meter.count(self.done + completed, self.total))
+    }
+
+    pub fn write_serial(&self, fs: &impl Fs) -> Result<CheckoutResult<'a>> {
+        self.with_progress(fs, |update| {
+            self.write(fs, |completed| {
+                update(completed);
+                Ok(())
+            })
+        })
+    }
+
     /// Open independent readers for previously verified packs. Decode,
     /// charge and create in order, with the normal adapter flush barrier.
+    /// Report the number of files already written before each creation.
     pub fn write(
         &self,
         fs: &impl Fs,
@@ -198,6 +221,7 @@ impl<'a> CheckoutBatch<'a, '_> {
         };
         let mut result = CheckoutResult::default();
         let mut left = self.budget;
+        let mut completed = 0;
         fs.checkout_with_stats(&join(self.dir, "config"), |create| {
             repo.checkout_entries(
                 self.paths.iter().copied(),
@@ -205,9 +229,11 @@ impl<'a> CheckoutBatch<'a, '_> {
                 self.source,
                 &mut |rel, mode, blob| {
                     let data = crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut left)?;
-                    progress(self.budget - left)?;
+                    progress(completed)?;
                     let path = join(self.dest, rel);
-                    create_regular(fs, create, &mut result.stats, rel, &path, mode, data)
+                    create_regular(fs, create, &mut result.stats, rel, &path, mode, data)?;
+                    completed += 1;
+                    Ok(())
                 },
             )
         })?;
@@ -319,6 +345,8 @@ impl<F: Fs> Repository<'_, F> {
                             ready: &ready,
                             source: &source,
                             budget: bytes,
+                            done,
+                            total: files.len(),
                         };
                         let mut next = |failed: &dyn Fn() -> bool| {
                             if ids.is_empty() {
@@ -330,7 +358,7 @@ impl<F: Fs> Repository<'_, F> {
                         let (new, written) = if pending.is_empty() {
                             (next(&|| false)?, CheckoutResult::default())
                         } else if ids.is_empty() {
-                            (None, batch.write(fs, |_| Ok(()))?)
+                            (None, batch.write_serial(fs)?)
                         } else {
                             fs.checkout_during(&batch, next)?
                         };

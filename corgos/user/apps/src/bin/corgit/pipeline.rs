@@ -8,7 +8,10 @@ use core::{
     sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 use corgos_abi::posix::{ECHILD, EINTR, WNOHANG};
-use corgos_git::{network::stream_seconds, Error, PackConsumer, PackProducer, PackSplit, Result};
+use corgos_git::{
+    network::stream_seconds, CheckoutBatch, CheckoutResult, Error, Fs, PackConsumer, PackProducer,
+    PackSplit, Result,
+};
 use libcorgo::sys;
 use libposix as posix;
 
@@ -105,8 +108,8 @@ struct Receiver {
     shared: Page<Shared>,
 }
 
-impl PackProducer for Receiver {
-    fn advance(&self, written: usize) -> Result<()> {
+impl Receiver {
+    fn check_owner(&self) -> Result<()> {
         // A killed owner cannot cancel us in Drop. Probe its liveness at
         // most once a second while the transport continues to make progress.
         let now = sys::clock_ns();
@@ -117,6 +120,13 @@ impl PackProducer for Receiver {
             self.next_check.set(now.saturating_add(SECOND));
             self.shared.progress_ns.store(now, Ordering::Release);
         }
+        Ok(())
+    }
+}
+
+impl PackProducer for Receiver {
+    fn advance(&self, written: usize) -> Result<()> {
+        self.check_owner()?;
         self.shared.written.store(written, Ordering::Release);
         Ok(())
     }
@@ -156,6 +166,35 @@ impl Scanner {
                     >= 120 * SECOND)
     }
 
+    fn wait(&self, target: usize, mut update: impl FnMut(usize)) -> Result<(usize, bool)> {
+        let mut check = 0;
+        loop {
+            if self.pid.get() == 0 {
+                return self.shared.result();
+            }
+            let finished = self.shared.complete.load(Ordering::Acquire) != PENDING;
+            let written = self.shared.written.load(Ordering::Acquire);
+            if !finished && written >= target {
+                return Ok((written, false));
+            }
+            let now = sys::clock_ns();
+            if finished || now >= check {
+                if self.reap()? {
+                    // Even a clean exit needs a published transport result.
+                    return self.shared.result();
+                }
+                update(self.shared.scanned.load(Ordering::Relaxed));
+                check = now.saturating_add(SECOND / 4);
+            }
+            if self.expired(now) {
+                return Err(Error::IoDuring(
+                    "waiting for the pack receiver (deadline exceeded)",
+                ));
+            }
+            sys::thread_sleep_ns(1_000_000);
+        }
+    }
+
     fn reap(&self) -> Result<bool> {
         let pid = self.pid.get();
         loop {
@@ -188,31 +227,7 @@ impl PackConsumer for Scanner {
     }
 
     fn available(&self, target: usize) -> Result<(usize, bool)> {
-        let mut check = 0;
-        loop {
-            if self.pid.get() == 0 {
-                return self.shared.result();
-            }
-            let finished = self.shared.complete.load(Ordering::Acquire) != PENDING;
-            let written = self.shared.written.load(Ordering::Acquire);
-            if !finished && written >= target {
-                return Ok((written, false));
-            }
-            let now = sys::clock_ns();
-            if finished || now >= check {
-                if self.reap()? {
-                    // Even a clean exit needs a published transport result.
-                    return self.shared.result();
-                }
-                check = now.saturating_add(SECOND / 4);
-            }
-            if self.expired(now) {
-                return Err(Error::IoDuring(
-                    "waiting for the pack receiver (deadline exceeded)",
-                ));
-            }
-            sys::thread_sleep_ns(1_000_000);
-        }
+        self.wait(target, |_| {})
     }
 
     fn scanned(&self) -> &AtomicUsize {
@@ -230,50 +245,65 @@ impl Drop for Scanner {
     }
 }
 
-pub(super) fn split() -> Option<PackSplit> {
-    spawn_worker(false)
+enum Worker {
+    Child(Box<Receiver>),
+    Parent(Box<Scanner>),
 }
 
-/// A verified batch can use the same producer lifecycle and error
-/// reporting as an incoming pack. Only a final, successful byte count is charged.
-/// A child writes regular files only and never touches the transport.
-pub(super) fn write_during<T>(
-    count: usize,
-    write: impl FnOnce(Option<&dyn PackProducer>) -> Result<usize>,
+pub(super) fn split() -> Option<PackSplit> {
+    Some(match spawn_worker(false)? {
+        Worker::Child(child) => PackSplit::Receiving(child),
+        Worker::Parent(parent) => PackSplit::Scanning(parent),
+    })
+}
+
+/// A verified batch uses the same producer lifecycle as an incoming pack.
+/// Only the parent writes terminal updates, after the transport has stopped.
+pub(super) fn write_during<'a, T>(
+    fs: &impl Fs,
+    batch: &CheckoutBatch<'a, '_>,
     next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-    started: impl FnOnce(),
-) -> Result<(T, usize)> {
-    // Do not spend the last process slot on a small write. The next
-    // response may itself want a receiver or delta workers.
-    let split = if count >= 16 {
-        spawn_worker(true)
-    } else {
-        None
-    };
-    match split {
-        Some(PackSplit::Receiving(worker)) => {
-            let result = write(Some(&*worker));
-            worker.finish(result.as_ref().copied().unwrap_or(0), result.map(drop))
+) -> Result<(T, CheckoutResult<'a>)> {
+    let worker = (batch.file_count() >= 16)
+        .then(|| spawn_worker(true))
+        .flatten();
+    match worker {
+        Some(Worker::Child(worker)) => {
+            let result = batch.write(fs, |count| {
+                // This writer has no scanner. Reuse its progress word for
+                // file counts, separate from the final byte count.
+                worker.check_owner()?;
+                worker.shared.scanned.store(count, Ordering::Relaxed);
+                Ok(())
+            });
+            worker.finish(result.as_ref().map_or(0, |w| w.bytes), result.map(drop))
         }
-        Some(PackSplit::Scanning(worker)) => {
-            started();
+        Some(Worker::Parent(worker)) => {
+            if let Some(progress) = fs.clone_progress() {
+                progress.write_status(b"Writing verified files during fetch...\n");
+            }
             let result = next(&|| worker.failed());
             // Reap on both success and error, so no more files can appear
             // after the owner reports a failed transfer.
-            match worker.available(usize::MAX) {
-                Ok((bytes, true)) => result.map(|value| (value, bytes)),
+            let finished = if worker.shared.complete.load(Ordering::Acquire) == PENDING {
+                batch.with_progress(fs, |update| worker.wait(usize::MAX, update))
+            } else {
+                worker.available(usize::MAX)
+            };
+            match finished {
+                Ok((bytes, true)) => Ok((result?, CheckoutResult::without_stamps(bytes))),
                 Err(e) if !matches!(e, Error::Io | Error::IoDuring(_)) => Err(e),
                 _ => Err(Error::IoDuring("writing verified checkout files")),
             }
         }
         None => {
-            let bytes = write(None)?;
-            Ok((next(&|| false)?, bytes))
+            let written = batch.write_serial(fs)?;
+            Ok((next(&|| false)?, written))
         }
     }
 }
 
-fn spawn_worker(checkout: bool) -> Option<PackSplit> {
+fn spawn_worker(checkout: bool) -> Option<Worker> {
     let slots = if checkout { 4 } else { 2 };
     let seconds = stream_seconds("git-upload-pack") + 5;
     let info = sys::sysinfo().ok()?;
@@ -302,12 +332,12 @@ fn spawn_worker(checkout: bool) -> Option<PackSplit> {
     })?;
     let deadline = sys::clock_ns().saturating_add(seconds * SECOND);
     match posix::fork() {
-        0 => Some(PackSplit::Receiving(Box::new(Receiver {
+        0 => Some(Worker::Child(Box::new(Receiver {
             parent,
             next_check: Cell::new(0),
             shared,
         }))),
-        pid if pid > 0 => Some(PackSplit::Scanning(Box::new(Scanner {
+        pid if pid > 0 => Some(Worker::Parent(Box::new(Scanner {
             pid: Cell::new(pid),
             deadline,
             checkout,

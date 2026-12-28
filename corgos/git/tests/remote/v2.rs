@@ -510,9 +510,22 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
         "refs/heads/main",
         &repeated_tip,
     ]);
-    server
-        .run(&["clone", "--filter=blob:none", HTTPS, "reused"])
-        .unwrap();
+    // Force a tick on every update. The deferred 511 paths must keep
+    // counting from the prefix, even with no transfer to overlap.
+    let adapter = super::stream::StreamFs::default();
+    let root = server.0.path.to_str().unwrap().to_owned();
+    corgos_git::network::run(
+        &adapter,
+        &["-C", &root, "clone", "--filter=blob:none", HTTPS, "reused"],
+        &mut server,
+        &mut |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let updates = String::from_utf8(adapter.progress.into_inner()).unwrap();
+    assert!(updates.contains("Checking out files  7681/8193"));
+    assert!(updates.contains("Checking out files  8191/8193"));
+    assert!(!updates.contains("Checking out files  0/511"));
     assert_eq!(server.1.exchanges.len(), 3);
     assert_eq!(fs::read(server.0.path.join("reused/b0")).unwrap(), b"first");
     assert!(server.git("reused", &["status", "--porcelain"]).is_empty());

@@ -357,7 +357,7 @@ pub trait Fs {
     where
         Self: Sized,
     {
-        let result = batch.write(self, |_| Ok(()))?;
+        let result = batch.write_serial(self)?;
         Ok((next(&|| false)?, result))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.

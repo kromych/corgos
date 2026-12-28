@@ -392,6 +392,12 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
                             timeout=600)
             assert b"DONE" in lines, lines[-8:]
             assert any(b"Writing verified files during fetch" in line for line in lines) == (name == "overlap")
+            # A long checkout should keep its own counts advancing, both
+            # while waiting for the child and in the low-memory serial path.
+            counts = [int(n) for n in re.findall(rb"Checking out files  (\d+)/8193", b"\n".join(lines))]
+            if any(re.search(rb"Checking out files  (?:[2-9]|\d{2,})\.\ds", line) for line in lines):
+                assert any(0 < n < 8192 for n in counts), lines[-8:]
+                assert counts == sorted(counts), counts
             # The repeated 12-byte blob counts once per path. Together
             # with the larger file this takes the displayed total to 4.1 MiB.
             assert b"(4.1 MiB checked out), 8193 files" in b"\n".join(lines), lines[-8:]
@@ -402,7 +408,8 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
                 assert b"shared data" in command(f"cat {name}/{path}")
             assert samples["expanded"] in command(f"corgit hash-object {name}/d63/f8065")
             assert b"last file" in command(f"cat {name}/last")
-            print(f"Verified {name} checkout and Git tree across 8193 paths", flush=True)
+            print(f"Verified {name} checkout and Git tree across 8193 paths, "
+                  f"{len(counts)} progress updates", flush=True)
         assert b"CHANGED" in command("sudo ulimit -U corgi -m 768 -f 1 && echo CHANGED")
         lines = command(f"corgit clone --depth=1 --filter=blob:none {url}/v2.git capped || echo FAILED",
                         timeout=600)

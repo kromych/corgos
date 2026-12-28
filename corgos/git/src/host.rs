@@ -5,7 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{sync_channel, RecvTimeoutError},
         Arc, OnceLock,
     },
@@ -318,18 +318,43 @@ impl Fs for Host {
         batch: &corgos_git::CheckoutBatch<'a, '_>,
         next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     ) -> Result<(T, corgos_git::CheckoutResult<'a>)> {
-        let write = || batch.write(self, |_| Ok(()));
         let failed = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let notify = self.clone_progress().map(|_| sync_channel(1));
         thread::scope(|scope| {
-            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || {
-                write().inspect_err(|_| failed.store(true, Ordering::Release))
+            let (send, recv) = notify.unzip();
+            let signal = &failed;
+            let completed = &done;
+            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, move || {
+                let result = batch.write(self, |count| {
+                    if send.is_some() {
+                        completed.store(count, Ordering::Relaxed);
+                    }
+                    Ok(())
+                });
+                if result.is_err() {
+                    signal.store(true, Ordering::Release);
+                }
+                if let Some(send) = send {
+                    let _ = send.send(());
+                }
+                result
             }) else {
-                let stamps = write()?;
-                return Ok((next(&|| false)?, stamps));
+                let written = batch.write_serial(self)?;
+                return Ok((next(&|| false)?, written));
             };
             let result = next(&|| failed.load(Ordering::Acquire));
-            let stamps = worker.join().map_err(|_| Error::Io)??;
-            Ok((result?, stamps))
+            if let Some(recv) = recv.filter(|_| !worker.is_finished()) {
+                batch.with_progress(self, |update| {
+                    while let Err(RecvTimeoutError::Timeout) =
+                        recv.recv_timeout(Duration::from_secs(1))
+                    {
+                        update(done.load(Ordering::Relaxed));
+                    }
+                });
+            }
+            let written = worker.join().map_err(|_| Error::Io)??;
+            Ok((result?, written))
         })
     }
 

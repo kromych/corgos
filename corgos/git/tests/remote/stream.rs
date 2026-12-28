@@ -149,7 +149,7 @@ pub(super) struct StreamFs {
     pub(super) probe: Option<Arc<ReadProbe>>,
     fail_rename: bool,
     ms: Cell<u64>,
-    progress: RefCell<Vec<u8>>,
+    pub(super) progress: RefCell<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -214,6 +214,16 @@ impl Fs for StreamFs {
     }
     fn create(&self, path: &str, data: &[u8], executable: bool) -> Result<()> {
         host::Host.create(path, data, executable)
+    }
+    fn symlink(&self, target: &str, path: &str) -> Result<()> {
+        host::Host.symlink(target, path)
+    }
+    fn checkout_files<T>(
+        &self,
+        anchor: &str,
+        populate: impl FnOnce(&mut corgos_git::CheckoutWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        host::Host.checkout_files(anchor, populate)
     }
     fn remove_file(&self, path: &str) -> Result<()> {
         host::Host.remove_file(path)
