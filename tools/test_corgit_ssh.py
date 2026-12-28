@@ -27,7 +27,7 @@ def fixture_dir(prefix):
 
 
 @contextlib.contextmanager
-def peer(work):
+def peer(work, rekey_limit=None):
     """Never use installed host identities, login files or a user's repositories."""
     assert not os.geteuid() == 0, "Run the loopback fixture as an ordinary user"
     user = pwd.getpwuid(os.geteuid()).pw_name
@@ -72,6 +72,7 @@ PubkeyAuthentication yes
 DisableForwarding yes
 PermitTTY no
 PermitUserRC no
+{f"RekeyLimit {rekey_limit}" if rekey_limit else ""}
 ForceCommand {shlex.quote(str(helper))}
 """)
     execute(sshd, "-t", "-f", str(config))
@@ -111,7 +112,7 @@ ForceCommand {shlex.quote(str(helper))}
             thread.join()
 
 
-def exercise(proc, url, expected, bulk, large=False):
+def exercise(proc, url, expected, bulk, expected_blob, large=False):
     pending = b""
 
     def expect(marker):
@@ -146,10 +147,11 @@ def exercise(proc, url, expected, bulk, large=False):
     print("Verified required host pin and binary Git advertisement over SSH")
     lines = command(f"corgit clone {url} work && cat work/file")
     assert b"hello world" in lines, lines
+    assert expected_blob in command("corgit hash-object work/large")
     original = next(line.split(b"\t")[0] for line in expected.splitlines() if line.endswith(b"\trefs/heads/main"))
     lines = command("corgit clone --bare work before && corgit -C before rev-parse main")
     assert original in lines, lines
-    print("SSH clone with a multi-packet pack succeeded")
+    print("Verified the cloned 1152 KiB blob against Git")
     for name in bulk:
         command(f"cat /usr/share/{name} > work/{name}")
     files = " ".join(["file", *bulk])
@@ -201,7 +203,9 @@ def main():
     if not args.skip_build:
         subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
                        cwd=ROOT, check=True)
-    with fixture_dir("corgit-ssh-") as td, peer(Path(td)) as (url, expected, env):
+    # Force the native CorgOS client through multiple rekeys in both directions.
+    limit = "2M" if args.bulk or args.large else "256K"
+    with fixture_dir("corgit-ssh-") as td, peer(Path(td), limit) as (url, expected, env):
         work = Path(td)
         certificates(work)
         cmd = guest(args.arch, args.accel, work)
@@ -222,7 +226,10 @@ def main():
         run.mkext2.build_ext2_image(root, work / f"disk-{args.arch}.img", size_mib=disk)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
-                head = exercise(proc, url, expected, bulk, args.large)
+                blob = subprocess.check_output(
+                    ["git", "-C", str(work / "fixture.git"), "rev-parse", "main:large"], env=env
+                ).strip()
+                head = exercise(proc, url, expected, bulk, blob, args.large)
             finally:
                 proc.terminate()
                 try:

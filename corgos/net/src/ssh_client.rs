@@ -8,12 +8,13 @@
 //! - User Auth: `publickey` (ECDSA P-256, OpenSSH private key PEM) and `password`
 //! - Channels: `session` (`pty-req` + `shell` for interactive terminals, or `exec` for remote commands)
 //!
-//! Limitations: opens a single `session` channel per connection; does not implement
-//! key re-exchange (`rekey`), agent forwarding, or encrypted private-key passphrases.
+//! Opens one `session` channel per connection. Supports rekeying while the
+//! channel is open. No agent forwarding or encrypted private-key passphrases.
 
 #![forbid(unsafe_code)]
 
 use crate::ssh::{
+    kex::{Exchange, Role},
     derive_ssh_key, encode_host_key_blob, mpint_to_fixed32, put_mpint, put_str, put_u32,
     OpenSshChaChaPoly, WireReader, DEFAULT_WINDOW, MAX_CHANNEL_PACKET, MAX_PACKET_LEN,
     RX_COMPACT_THRESHOLD, SSH_MSG_CHANNEL_CLOSE, SSH_MSG_CHANNEL_DATA,
@@ -222,33 +223,10 @@ fn verify_host_key_signature(k_s: &[u8], sig_outer: &[u8], hash: &[u8; 32]) -> R
     }
 }
 
-fn build_client_kexinit() -> Vec<u8> {
-    let mut p = Vec::with_capacity(256);
-    p.push(SSH_MSG_KEXINIT);
-    let mut cookie = [0u8; 16];
-    fill_random(&mut cookie);
-    p.extend_from_slice(&cookie);
-    put_str(&mut p, b"ecdh-sha2-nistp256");
-    put_str(&mut p, b"ecdsa-sha2-nistp256,rsa-sha2-256,rsa-sha2-512");
-    put_str(&mut p, b"chacha20-poly1305@openssh.com");
-    put_str(&mut p, b"chacha20-poly1305@openssh.com");
-    put_str(&mut p, b"hmac-sha2-256");
-    put_str(&mut p, b"hmac-sha2-256");
-    put_str(&mut p, b"none");
-    put_str(&mut p, b"none");
-    put_str(&mut p, b"");
-    put_str(&mut p, b"");
-    p.push(0); // first_kex_packet_follows = false
-    put_u32(&mut p, 0);
-    p
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClientPhase {
     AwaitBanner,
-    AwaitKexInit,
-    AwaitEcdhReply,
-    AwaitNewKeys,
+    InitialKex,
     AwaitServiceAccept,
     AwaitUserAuth,
     AwaitChannelOpen,
@@ -268,6 +246,7 @@ enum AuthStep {
 pub struct SshClientSession {
     cfg: SshClientConfig,
     phase: ClientPhase,
+    kex: Exchange,
     auth_step: AuthStep,
     rx_buf: Vec<u8>,
     rx_off: usize,
@@ -304,6 +283,7 @@ impl SshClientSession {
         let mut s = Self {
             cfg,
             phase: ClientPhase::AwaitBanner,
+            kex: Exchange::default(),
             auth_step: AuthStep::None,
             rx_buf: Vec::with_capacity(65536),
             rx_off: 0,
@@ -343,6 +323,20 @@ impl SshClientSession {
         self.phase == ClientPhase::Active && self.peer_channel_id.is_some()
     }
 
+    /// Drive the SSH rekey timer with monotonic nanoseconds before polling I/O.
+    pub fn poll_rekey(&mut self, now: u64) -> Result<(), &'static str> {
+        if self.kex.poll(now, self.is_session_active())? {
+            self.send_kexinit();
+        }
+        Ok(())
+    }
+
+    fn send_kexinit(&mut self) {
+        let init = Role::Client.proposal();
+        self.send_packet(&init);
+        self.client_kexinit = init;
+    }
+
     pub fn tx_pending(&self) -> &[u8] {
         &self.tx_buf
     }
@@ -368,7 +362,7 @@ impl SshClientSession {
     /// Amount that can be packetized immediately without adding to the
     /// plaintext queue. Bulk transfers should also drain pending ciphertext.
     pub fn send_capacity(&self) -> usize {
-        if !self.is_session_active() || self.eof_pending || self.eof_sent {
+        if !self.is_session_active() || !self.kex.ready() || self.eof_pending || self.eof_sent {
             return 0;
         }
         (self.peer_window as usize).saturating_sub(self.tx_channel_queue.len())
@@ -376,7 +370,7 @@ impl SshClientSession {
 
     /// Queue stdin bytes to send over the active SSH session channel.
     pub fn send_channel_data(&mut self, data: &[u8]) {
-        if self.peer_channel_id.is_none() || data.is_empty() || self.eof_sent {
+        if self.peer_channel_id.is_none() || data.is_empty() || self.eof_pending || self.eof_sent {
             return;
         }
         self.tx_channel_queue.extend(data);
@@ -418,6 +412,9 @@ impl SshClientSession {
     }
 
     fn flush_channel_tx(&mut self) {
+        if !self.kex.ready() {
+            return;
+        }
         let Some(peer_ch) = self.peer_channel_id else {
             return;
         };
@@ -436,6 +433,7 @@ impl SshClientSession {
             let (s1, s2) = self.tx_channel_queue.as_slices();
             let n1 = chunk.min(s1.len());
             let n2 = chunk - n1;
+            let before = self.tx_buf.len();
             let seq = self.tx_seq;
             self.tx_seq = self.tx_seq.wrapping_add(1);
             self.peer_window = self.peer_window.saturating_sub(chunk as u32);
@@ -465,6 +463,8 @@ impl SshClientSession {
                 self.tx_seq = self.tx_seq.wrapping_sub(1);
                 self.send_packet(&plain);
             }
+            self.kex.account(self.tx_buf.len() - before);
+            self.kex.channel_progress();
             self.tx_channel_queue.drain(..chunk);
         }
         if self.eof_pending && !self.eof_sent && self.tx_channel_queue.is_empty() {
@@ -513,10 +513,8 @@ impl SshClientSession {
             };
             if text.starts_with("SSH-2.0-") {
                 self.server_banner = String::from(text);
-                self.phase = ClientPhase::AwaitKexInit;
-                self.client_kexinit = build_client_kexinit();
-                let kex = self.client_kexinit.clone();
-                self.send_packet(&kex);
+                self.phase = ClientPhase::InitialKex;
+                self.send_kexinit();
             } else if text.starts_with("SSH-") {
                 self.fail("server does not support SSH-2.0");
                 return;
@@ -528,6 +526,9 @@ impl SshClientSession {
             let Some((abs_start, abs_end)) = self.try_pop_packet_in_place() else {
                 break;
             };
+            if self.kex.skip_guess() {
+                continue;
+            }
             let mut pkt = core::mem::take(&mut self.rx_pkt_scratch);
             pkt.clear();
             pkt.extend_from_slice(&self.rx_buf[abs_start..abs_end]);
@@ -539,8 +540,12 @@ impl SshClientSession {
 
     fn handle_packet(&mut self, payload: &[u8]) {
         let Some(&msg_type) = payload.first() else {
-            return;
+            return self.fail("empty SSH message");
         };
+        if !self.kex.permits(Role::Client, msg_type, self.rx_cipher.is_some()) {
+            self.fail("unexpected SSH packet during key exchange");
+            return;
+        }
         match msg_type {
             SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_EXT_INFO | SSH_MSG_UNIMPLEMENTED => {}
             SSH_MSG_DISCONNECT => {
@@ -562,7 +567,8 @@ impl SshClientSession {
             }
             SSH_MSG_KEXINIT => self.handle_kexinit(payload),
             SSH_MSG_KEX_ECDH_REPLY => self.handle_ecdh_reply(&payload[1..]),
-            SSH_MSG_NEWKEYS => self.handle_newkeys(),
+            SSH_MSG_NEWKEYS if payload.len() == 1 => self.handle_newkeys(),
+            SSH_MSG_NEWKEYS => self.fail("malformed SSH NEWKEYS"),
             SSH_MSG_SERVICE_ACCEPT => self.handle_service_accept(),
             SSH_MSG_USERAUTH_PK_OK => self.handle_pk_ok(),
             SSH_MSG_USERAUTH_FAILURE => self.handle_auth_failure(&payload[1..]),
@@ -627,6 +633,9 @@ impl SshClientSession {
     }
 
     fn replenish_local_window(&mut self, consumed: u32) {
+        if consumed > 0 {
+            self.kex.channel_progress();
+        }
         self.local_win_consumed = self.local_win_consumed.saturating_add(consumed);
         if self.local_win_consumed >= WINDOW_ADJUST_THRESHOLD {
             if let Some(peer_ch) = self.peer_channel_id {
@@ -642,8 +651,10 @@ impl SshClientSession {
     }
 
     fn handle_kexinit(&mut self, payload: &[u8]) {
-        if self.phase != ClientPhase::AwaitKexInit {
-            return;
+        match self.kex.receive_init(Role::Client, payload) {
+            Ok(true) => self.send_kexinit(),
+            Ok(false) => {}
+            Err(msg) => return self.fail(msg),
         }
         self.server_kexinit = payload.to_vec();
 
@@ -663,13 +674,9 @@ impl SshClientSession {
         init.push(SSH_MSG_KEX_ECDH_INIT);
         put_str(&mut init, &q_c);
         self.send_packet(&init);
-        self.phase = ClientPhase::AwaitEcdhReply;
     }
 
     fn handle_ecdh_reply(&mut self, body: &[u8]) {
-        if self.phase != ClientPhase::AwaitEcdhReply {
-            return;
-        }
         let mut r = WireReader::new(body);
         let (Some(k_s), Some(q_s), Some(sig_blob)) = (r.read_bytes(), r.read_bytes(), r.read_bytes())
         else {
@@ -707,17 +714,21 @@ impl SshClientSession {
                 return;
             }
         };
-        let host_fp: [u8; 32] = Sha256::digest(k_s).into();
-        if let Some(expected) = self.cfg.expected_host_sha256 {
-            if expected != host_fp {
-                self.fail("server host key SHA-256 fingerprint mismatch");
-                return;
-            }
+        if alg != self.kex.host_algorithm() {
+            return self.fail("unexpected SSH host key algorithm");
         }
-        self.events.push(SshClientEvent::HostKey {
-            algorithm: alg,
-            sha256: host_fp,
-        });
+        let host_fp: [u8; 32] = Sha256::digest(k_s).into();
+        // Even an interactive session without a configured pin must keep
+        // the exact key that authenticated the first exchange.
+        if *self.cfg.expected_host_sha256.get_or_insert(host_fp) != host_fp {
+            return self.fail("server host key SHA-256 fingerprint mismatch");
+        }
+        if self.session_id.is_none() {
+            self.events.push(SshClientEvent::HostKey {
+                algorithm: alg,
+                sha256: host_fp,
+            });
+        }
 
         let sid = *self.session_id.get_or_insert(h_bytes);
         self.send_packet(&[SSH_MSG_NEWKEYS]);
@@ -728,15 +739,20 @@ impl SshClientSession {
         let s2c_arr: [u8; 64] = s2c_raw.try_into().unwrap();
         self.tx_cipher = Some(OpenSshChaChaPoly::from_64(&c2s_arr));
         self.pending_s2c = Some(OpenSshChaChaPoly::from_64(&s2c_arr));
-        self.phase = ClientPhase::AwaitNewKeys;
+        self.kex.sent_newkeys();
     }
 
     fn handle_newkeys(&mut self) {
-        if self.phase != ClientPhase::AwaitNewKeys {
-            return;
+        let Some(s2c) = self.pending_s2c.take() else {
+            return self.fail("SSH NEWKEYS without a pending cipher");
+        };
+        self.rx_cipher = Some(s2c);
+        for reply in self.kex.received_newkeys() {
+            self.send_packet(&reply);
         }
-        if let Some(s2c) = self.pending_s2c.take() {
-            self.rx_cipher = Some(s2c);
+        if self.phase != ClientPhase::InitialKex {
+            self.flush_channel_tx();
+            return;
         }
         let mut req = Vec::with_capacity(24);
         req.push(SSH_MSG_SERVICE_REQUEST);
@@ -938,6 +954,7 @@ impl SshClientSession {
     }
 
     fn send_packet_parts(&mut self, parts: &[&[u8]]) {
+        let before = self.tx_buf.len();
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         if let Some(ref cipher) = self.tx_cipher {
@@ -958,9 +975,16 @@ impl SshClientSession {
             self.tx_buf.resize(start + pad_len, 0);
             fill_random(&mut self.tx_buf[start..]);
         }
+        self.kex.account(self.tx_buf.len() - before);
     }
 
     fn send_packet(&mut self, payload: &[u8]) {
+        if !self.kex.ready() && payload[0] >= SSH_MSG_USERAUTH_REQUEST {
+            if !self.kex.defer(payload) {
+                self.fail("SSH key exchange reply queue full");
+            }
+            return;
+        }
         self.send_packet_parts(&[payload]);
     }
 
@@ -982,6 +1006,7 @@ impl SshClientSession {
             if avail < total {
                 return None;
             }
+            self.kex.account(total);
             let opened = cipher.open_packet_in_place(seq, &mut self.rx_buf[off..off + total]);
             self.rx_off = off + total;
             self.rx_seq = self.rx_seq.wrapping_add(1);
@@ -1040,8 +1065,7 @@ mod tests {
         (cevs, sevs)
     }
 
-    #[test]
-    fn test_ssh_client_server_password_exec_roundtrip() {
+    fn open_exec() -> (SshClientSession, SshServerSession) {
         let srv_cfg = SshServerConfig::default_dev([0x42; 32]);
         let mut srv = SshServerSession::new(srv_cfg);
         let cli_cfg = SshClientConfig {
@@ -1059,7 +1083,12 @@ mod tests {
         assert!(cli.is_session_active());
         assert!(cevs.iter().any(|e| matches!(e, SshClientEvent::HostKey { algorithm, .. } if algorithm == "ecdsa-sha2-nistp256")));
         assert!(sevs.iter().any(|e| matches!(e, SshEvent::Exec { command, .. } if command == "uname -a")));
+        (cli, srv)
+    }
 
+    #[test]
+    fn test_ssh_client_server_password_exec_roundtrip() {
+        let (mut cli, mut srv) = open_exec();
         srv.send_channel_data(b"CorgOS SSH test\n");
         srv.send_exit_and_close(0);
         let (cevs2, _) = pump(&mut cli, &mut srv);
@@ -1074,6 +1103,98 @@ mod tests {
         }
         assert_eq!(stdout, b"CorgOS SSH test\n");
         assert_eq!(exit_code, Some(0));
+    }
+
+    #[test]
+    fn rekey_both_directions_and_simultaneously_preserves_the_session() {
+        let (mut cli, mut srv) = open_exec();
+        let sid = cli.session_id.unwrap();
+        let window = cli.send_capacity();
+        for i in 0..21u64 {
+            let now = i * 4_000_000_000_000;
+            cli.poll_rekey(now).unwrap();
+            srv.poll_rekey(now).unwrap();
+            let prev_client = cli.client_kexinit.clone();
+            let prev_server = cli.server_kexinit.clone();
+            let seq = (cli.rx_seq, cli.tx_seq);
+            if i % 3 != 1 {
+                cli.poll_rekey(now + 3_600_000_000_000).unwrap();
+                assert_eq!(cli.send_capacity(), 0);
+            }
+            if i % 3 != 0 {
+                srv.poll_rekey(now + 3_600_000_000_000).unwrap();
+                assert!(!srv.can_send_channel_data());
+                assert_eq!(srv.rekey_input_reserve(), DEFAULT_WINDOW as usize);
+            }
+            cli.send_channel_data(b"input");
+            srv.send_channel_data(b"output");
+            let (ce, se) = pump(&mut cli, &mut srv);
+            assert_eq!(ce, [SshClientEvent::Stdout(b"output".to_vec())]);
+            assert_eq!(se, [SshEvent::ChannelData { channel_id: 0, data: b"input".to_vec() }]);
+            assert_eq!(srv.rekey_input_reserve(), 0);
+            assert_eq!(cli.session_id, Some(sid));
+            assert_ne!(prev_client, cli.client_kexinit);
+            assert_ne!(prev_server, cli.server_kexinit);
+            // KEXINIT, ECDH, NEWKEYS, and one channel packet in each direction.
+            assert_eq!((cli.rx_seq, cli.tx_seq), (seq.0 + 4, seq.1 + 4));
+            assert_eq!(cli.send_capacity(), window - (i as usize + 1) * 5);
+        }
+    }
+
+    #[test]
+    fn rekey_drains_old_packets_before_queued_resize_data_and_eof() {
+        let (mut cli, mut srv) = open_exec();
+        // An entire old-key window update can arrive after our KEXINIT.
+        let bytes = vec![0x5a; WINDOW_ADJUST_THRESHOLD as usize];
+        srv.send_channel_data(&bytes);
+        cli.kex.account(1 << 30);
+        cli.poll_rekey(0).unwrap();
+        let init = cli.take_tx();
+        for chunk in srv.take_tx().chunks(137) {
+            cli.feed_rx(chunk);
+        }
+        let received: Vec<u8> = cli.take_events().into_iter().flat_map(|ev| match ev {
+            SshClientEvent::Stdout(data) => data,
+            _ => panic!("unexpected event"),
+        }).collect();
+        assert_eq!(received, bytes);
+        cli.send_window_change(132, 41);
+        cli.send_channel_data(b"tail");
+        cli.send_eof();
+        assert!(cli.tx_pending().is_empty());
+        srv.feed_rx(&init);
+        let (ce, se) = pump(&mut cli, &mut srv);
+        assert!(ce.is_empty());
+        assert_eq!(se, [
+            SshEvent::WindowChange { channel_id: 0, cols: 132, rows: 41 },
+            SshEvent::ChannelData { channel_id: 0, data: b"tail".to_vec() },
+            SshEvent::ChannelEof { channel_id: 0 },
+        ]);
+        assert_eq!(cli.send_capacity(), 0);
+
+        srv.poll_rekey(0).unwrap();
+        srv.poll_rekey(3_600_000_000_000).unwrap();
+        srv.send_channel_data(b"done");
+        srv.send_exit_and_close(3);
+        let (ce, _) = pump(&mut cli, &mut srv);
+        assert_eq!(ce, [
+            SshClientEvent::Stdout(b"done".to_vec()),
+            SshClientEvent::ExitStatus(3), SshClientEvent::Eof, SshClientEvent::Closed,
+        ]);
+    }
+
+    #[test]
+    fn rekey_requires_the_original_host_key_even_without_an_initial_pin() {
+        let (mut cli, mut srv) = open_exec();
+        assert!(cli.cfg.expected_host_sha256.is_some());
+        srv.replace_test_host_key(SshServerConfig::default_dev([0x43; 32]).host_key);
+        cli.kex.account(1 << 30);
+        cli.poll_rekey(0).unwrap();
+        cli.send_channel_data(b"queued");
+        let (ce, se) = pump(&mut cli, &mut srv);
+        assert!(cli.is_closed());
+        assert!(ce.iter().any(|ev| matches!(ev, SshClientEvent::Error(s) if s.contains("fingerprint mismatch"))));
+        assert!(!se.iter().any(|ev| matches!(ev, SshEvent::ChannelData { .. })));
     }
 
     #[test]

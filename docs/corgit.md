@@ -206,6 +206,8 @@ Use `ssh://[USER@]HOST[:PORT]/PATH` for an absolute path or `[USER@]HOST:PATH` f
 
 CorgOS reads an unencrypted OpenSSH P-256 key from `~/.ssh/id_ecdsa` and a separate host key file from `~/.ssh/corgit_known_hosts`. Here `~` means the account's home directory. Use mode `0700` on the directory and `0600` or `0400` on both files. Verify the server's public key independently before adding a line of the form `HOST ecdsa-sha2-nistp256 BASE64`. For a custom port use `[HOST]:PORT` in that line. Only exact, unambiguous pins are accepted. There is no password prompt or automatic enrollment.
 
+On CorgOS, an SSH clone, fetch or push can continue through [SSH key re-exchange](https://www.rfc-editor.org/rfc/rfc4253.html#section-9). The client responds to a server request or starts an exchange after 1 GiB of combined traffic or one hour with an open channel. It verifies the same pinned host key each time and resumes the existing Git service without a second login. An exchange has a 30-second deadline. The 15-second socket wait and the overall transfer deadline still apply.
+
 The host uses OpenSSH with strict host key checking and batch authentication. Set `CORGIT_SSH_CONFIG` to a trusted OpenSSH configuration file to select different identity and known-host files. Neither implementation forwards the SSH agent to the server.
 
 ```sh
@@ -243,7 +245,7 @@ With `--filter=blob:none`, Corgit verifies the checkout tree once and requests m
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
-The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. CorgOS SSH cannot renegotiate keys during a long session. If the server requires rekeying, use HTTPS for large transfers. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
+The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
 
 ## Build and test on the host
 
@@ -262,7 +264,7 @@ python3 tools/test_corgit.py -a x86_64 --checkout
 python3 tools/test_corgit_ssh.py -a x86_64 --large
 ```
 
-The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
+The SSH guest test sets the OpenSSH `RekeyLimit` to 256 KiB for the default clone and 2 MiB for the larger transfers. It compares the cloned blob with Git. The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
 
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
 
@@ -410,4 +412,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-Measure index construction on CorgOS with a full Linux pack. Track peak memory, writes and flushes alongside elapsed time. Other open work includes SSH key re-exchange and conflict resolution for symlinks and file/directory changes.
+Measure index construction on CorgOS with a full Linux pack. Track peak memory, writes and flushes alongside elapsed time. Conflict resolution for symlinks and file/directory changes is still open.

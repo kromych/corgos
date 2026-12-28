@@ -68,7 +68,11 @@ fn lookup_user_account(username: &str) -> Option<PasswdEntry> {
 
 fn send_all_sock(fd: i32, data: &[u8]) -> bool {
     let mut off = 0usize;
+    let deadline = sys::clock_ns().saturating_add(15_000_000_000);
     while off < data.len() {
+        if sys::clock_ns() >= deadline {
+            return false;
+        }
         let n = posix::write(fd, &data[off..]);
         if n > 0 {
             off += n as usize;
@@ -294,7 +298,13 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
     let mut pipe_buf = vec![0u8; 262_144];
 
     while !sess.is_closed() {
-        if !sess.is_authenticated() && sys::clock_ns().saturating_sub(start_ns) >= PRE_AUTH_TIMEOUT_NS {
+        let now = sys::clock_ns();
+        if sess.poll_rekey(now).is_err() {
+            // Do not wait for a blocked peer to drain a stalled transport.
+            sess.consume_tx(sess.tx_pending().len());
+            break;
+        }
+        if !sess.is_authenticated() && now.saturating_sub(start_ns) >= PRE_AUTH_TIMEOUT_NS {
             break;
         }
         // Flush any already-queued child stdin or SSH TX bytes before waiting in poll.
@@ -307,7 +317,10 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
 
         let mut pfds = Vec::with_capacity(3);
         let mut sock_ev: i16 = 0;
-        if in_queue.len() < 1024 * 1024 {
+        // A child blocked on stdout cannot drain stdin until key exchange
+        // resumes its output. Allow at most one in-flight window meanwhile.
+        let reserve = sess.rekey_input_reserve();
+        if reserve != 0 || in_queue.len() < 1024 * 1024 {
             sock_ev |= POLLIN;
         }
         if !sess.tx_pending().is_empty() {
@@ -360,7 +373,12 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
             if n <= 0 {
                 break;
             }
+            let mut overflow = false;
             sess.feed_rx_with(&rx_buf[..n as usize], |_ch, data| {
+                if in_queue.len().saturating_add(data.len()) > MAX_IN_QUEUE_BYTES + reserve {
+                    overflow = true;
+                    return;
+                }
                 if let Some((_, in_w, _)) = child {
                     if in_w >= 0 {
                         if in_queue.is_empty() {
@@ -376,11 +394,11 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                                     break;
                                 }
                             }
-                        } else if in_queue.len().saturating_add(data.len()) <= MAX_IN_QUEUE_BYTES {
+                        } else {
                             in_queue.extend(data);
                         }
                     }
-                } else if in_queue.len().saturating_add(data.len()) <= MAX_IN_QUEUE_BYTES {
+                } else {
                     // Pipelined data arrived before `SshEvent::Exec` spawned `child`.
                     in_queue.extend(data);
                 }
@@ -396,6 +414,10 @@ fn handle_client(sock: i32, cfg: SshServerConfig, verbose: bool) {
                         return;
                     }
                 }
+            }
+            if overflow {
+                sess.send_disconnect(2, "SSH input queue limit exceeded");
+                break;
             }
             // Flush protocol replies (`WINDOW_ADJUST`, `CHANNEL_SUCCESS`, etc.) right away
             // before servicing child stdin pipe backpressure.

@@ -260,6 +260,8 @@ Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect
 
 The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
+Corgit, `ssh` and `sshd` rotate session keys after 1 GiB of combined traffic or one hour with an open channel. A peer can request an earlier exchange. The shell or transfer continues on the same channel. The client checks the original host key again on every exchange.
+
 System time synchronizes over SNTP with `ntpdate`. Time zones are configured in `/etc/timezone` using IANA names or `/etc/localtime` TZif binary files. Query or update the timezone with `date` or detect location and timezone with `geoip`.
 
 ```sh

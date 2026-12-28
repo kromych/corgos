@@ -140,9 +140,11 @@ impl Channel {
         let mut buf = vec![0; CHUNK];
         let deadline = sys::clock_ns().saturating_add(seconds * 1_000_000_000);
         loop {
-            if sys::clock_ns() >= deadline {
+            let now = sys::clock_ns();
+            if now >= deadline {
                 return Err(Error::Io);
             }
+            ssh.poll_rekey(now).map_err(|_| Error::IoDuring("exchanging SSH keys"))?;
             if let Some(input) = request
                 .as_mut()
                 .filter(|_| !sent_eof && ssh.tx_pending().is_empty())
