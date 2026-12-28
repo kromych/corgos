@@ -93,14 +93,14 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
     };
     text::server(server, 443)?;
     #[cfg(feature = "matrix-device")]
-    if let ["device", dir, action @ ..] = cmd {
-        return rtc::join::device::provision(server, &request::bearer(file)?, dir, action);
-    }
-    #[cfg(feature = "matrix-device")]
     let auth = rtc::join::device::bearer(server, file)?;
     #[cfg(not(feature = "matrix-device"))]
-    let auth = request::bearer(file)?;
+    let auth = auth::authorization(request::token_file(file)?)?;
     let path = match cmd {
+        #[cfg(feature = "matrix-device")]
+        ["device", dir, action @ ..] => {
+            return rtc::join::device::provision(server, &auth, dir, action);
+        }
         #[cfg(feature = "matrix-device")]
         [mode @ ("join-secure" | "start-secure" | "wait-secure"), dir, id] => {
             return rtc::join::secure::run(server, id, &auth, dir, mode)

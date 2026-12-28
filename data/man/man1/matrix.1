@@ -6,7 +6,7 @@ NAME
 SYNOPSIS
     matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID
     matrix HOST --token FILE calls|join|wait|start ROOM_ID
-    matrix HOST --token FILE join-secure DIR ROOM_ID
+    matrix HOST --token FILE join-secure|start-secure|wait-secure DIR ROOM_ID
     matrix HOST device DIR login @USER:SERVER | logout
     matrix HOST [--token FILE] device DIR init|show|renew
     matrix HOST [--token FILE] device DIR verify|forget @USER:SERVER DEVICE
@@ -39,9 +39,11 @@ OPTIONS
     device DIR verify @USER:SERVER DEVICE
         Compare both fingerprints with the peer over a separate trusted channel. Confirm only an exact match. This pins that device locally.
     device DIR forget @USER:SERVER DEVICE
-        Remove local trust and the Olm session for that peer.
+        Remove local trust and sessions for that peer.
     join-secure DIR ROOM_ID
         Join one verified Element peer in an encrypted room. Room members can see call membership. Media requires verified end-to-end keys. A peer or policy change ends the call. See snout(1) for camera, microphone and test chart controls.
+    start-secure DIR ROOM_ID, wait-secure DIR ROOM_ID
+        Ring or wait for one pinned device in a two-person encrypted room. Only authenticated encrypted notifications and declines are accepted. A answers, D declines and Q cancels.
     device DIR logout
         Confirm sign-out of this dedicated login and removal of its local identity. External token files and other sessions are unaffected.
     --file FILE

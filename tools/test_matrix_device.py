@@ -255,6 +255,8 @@ def exercise(proc, lab):
     check(guest_session + " login " + ALICE, b"already exists")
     check(guest_session + " init", b"Ed25519", PUBLISH)
     check(f"matrix {host} --token alice/session rooms", b"!lab:example.org")
+    check(f"matrix {host} --token alice/session device alice show", b"Ed25519")
+    check("matrix 10.0.2.2:1 --token alice/session device alice show", b"different homeserver")
     check("matrix 10.0.2.2:1 --token alice/session rooms", b"different homeserver")
     check("matrix 10.0.2.2:1 device alice logout", b"different homeserver")
     check(guest_session + " renew", b"Curve25519")

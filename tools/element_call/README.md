@@ -15,6 +15,9 @@ and Python packages. No container images are involved.
 - `--secure` runs `snout --matrix-join-secure` with a dedicated device in an
   encrypted room. It checks enrollment, refusal of an unverified device,
   both fingerprints, consent, authenticated key exchange and GCM video.
+- `--login` starts a protected call with no token on the guest disk. The
+  guest signs in with a disposable password, uses the new device for the
+  call and signs out. A separate fixture device checks the server removed it.
 - `tools/test_element_controls.py` exercises answering, declining and
   starting calls, including a remote rejection in Element. Use
   `--case answer`, `--case decline`, `--case start` or `--case reject`
@@ -69,6 +72,7 @@ py="$PWD/target/element-fixture/.venv/bin/python"
 "$py" -IBu tools/test_element_call.py
 "$py" -IBu tools/test_element_guest.py
 "$py" -IBu tools/test_element_guest.py -a aarch64 --accel
+"$py" -IBu tools/test_element_guest.py -a aarch64 --accel --login
 "$py" -IBu tools/test_element_guest.py -a aarch64 --accel --secure --chart --mic --rotate
 "$py" -IBu tools/test_element_controls.py -a aarch64 --accel
 "$py" -IBu tools/test_element_controls.py -a aarch64 --accel --secure
@@ -119,7 +123,8 @@ in the browser after the activation delay.
 denies microphone consent and confirms a new challenge on the console.
 The test checks the microphone indicator, guest voice blocks, a GCM audio
 track and Element's inbound audio packet and sample counters using Chromium
-WebRTC statistics. It then mutes input and checks `/proc/audio` after Q.
+WebRTC statistics. It then opens the camera confirmation prompt, mutes
+input with M and checks `/proc/audio` after Q.
 This checks the media path and permissions. It does not measure audio
 quality or test a physical microphone or camera.
 

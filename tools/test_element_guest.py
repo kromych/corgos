@@ -50,12 +50,14 @@ class Console:
     def send(self, keys):
         self.proc.stdin.write(keys)
 
-    async def boot(self):
+    async def boot(self, provision):
         await self.expect(b"tty1 login: ", 120)
         self.send(b"corgi\n")
         await self.expect(b"Password: ")
         self.send(b"\n")
         await self.expect(PROMPT)
+        if not provision:
+            return
         self.send(b"sudo chown corgi /etc/matrix.token && echo READY\n")
         check(b"READY" in (await self.expect(PROMPT)).splitlines(), "token provisioning failed")
 
@@ -93,17 +95,19 @@ async def boot(lab, peer, args):
     # of argv, the shell history, console, QEMU command line and build trees.
     cmd = guest(args.arch, args.accel, lab.root, synthetic_input=getattr(args, "mic", False))
     fs = lab.root / "target" / f"rootfs-{args.arch}"
-    token = fs / "etc/matrix.token"
-    token.write_text(peer.token + "\n")
-    token.chmod(0o600)
-    run.mkext2.build_ext2_image(fs, lab.root / f"disk-{args.arch}.img", size_mib=64)
-    token.unlink()
+    provision = not getattr(args, "login", False)
+    if provision:
+        token = fs / "etc/matrix.token"
+        token.write_text(peer.token + "\n")
+        token.chmod(0o600)
+        run.mkext2.build_ext2_image(fs, lab.root / f"disk-{args.arch}.img", size_mib=64)
+        token.unlink()
     proc = await asyncio.create_subprocess_exec(
         *cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
     console = Console(proc)
     try:
-        await console.boot()
+        await console.boot(provision)
         lab.mark("CorgOS console ready as corgi")
         yield console
     finally:
@@ -158,8 +162,10 @@ async def chart(frame, console, lab):
 async def exercise(args):
     async with backend(LAB, LIVEKIT, guest=True) as lab:
         peer = Peer(lab)
-        element = await peer.prepare(args.protected)
+        element = await peer.prepare(args.protected, login=args.login)
         async with boot(lab, peer, args) as console, browser(lab) as page:
+            if args.login:
+                await protected.login(console, lab, peer, PROMPT)
             if args.protected:
                 await protected.enroll(console, lab, peer, PROMPT)
                 protected.watch(page, lab, peer)
@@ -237,10 +243,14 @@ async def exercise(args):
                 while await peer.left() != {peer.user, peer.element}:
                     await asyncio.sleep(0.25)
             lab.mark("Host confirmed both leaves")
+            if args.login:
+                await protected.logout(console, lab, peer, PROMPT)
             result = report(lab, media, args.arch)
             if args.protected:
                 result["room"] = "private v12 Megolm policy, room-state membership, encrypted media keys"
                 result["viewer"] += "-secure"
+            if args.login:
+                result["viewer"] += "-login"
             return result
 
 
@@ -249,6 +259,7 @@ if __name__ == "__main__":
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--login", action="store_true", help="use the guest password prompt and verify logout")
     parser.add_argument(
         "--secure", dest="protected", action="store_true", help="enroll, verify and require encrypted media"
     )
@@ -260,7 +271,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--chart", action="store_true", help="verify returning guest video in Element")
     args = parser.parse_args()
-    args.protected = args.protected or args.rotate or args.mic
+    args.protected = args.protected or args.rotate or args.mic or args.login
     args.chart = args.chart or args.rotate
     if not args.skip_build:
         subprocess.run(

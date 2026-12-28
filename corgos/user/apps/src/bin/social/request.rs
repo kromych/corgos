@@ -38,10 +38,10 @@ pub fn file(path: &str) -> Result<String, &'static str> {
     String::from_utf8(bytes).map_err(|_| "expected UTF-8")
 }
 
-pub fn bearer(path: &str) -> Result<Secret, &'static str> {
-    let data = posix::read_private_text(path)
-        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")?;
-    auth::authorization(Secret(data))
+pub fn token_file(path: &str) -> Result<Secret, &'static str> {
+    posix::read_private_text(path)
+        .map(Secret)
+        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")
 }
 
 pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {

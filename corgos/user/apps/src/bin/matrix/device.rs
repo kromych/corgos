@@ -1,7 +1,7 @@
 //! Explicit local enrollment. A provisioned token is never adopted or
 //! revoked. Only a login created by this command can be logged out here.
 use super::*;
-use crate::auth;
+use crate::{auth, request::token_file};
 use corgos_matrix_device::{Device, Error, Store, VerifiedDevice};
 
 #[path = "enroll.rs"]
@@ -111,12 +111,6 @@ fn login_body(user: &str) -> Result<Secret> {
 
 pub(super) fn identity(client: &Client<'_>) -> Result<Account> {
     Account::parse(&client.fetch(WHOAMI, true)?)
-}
-
-fn token_file(path: &str) -> Result<Secret> {
-    posix::read_private_text(path)
-        .map(Secret)
-        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")
 }
 
 pub fn bearer(server: &str, path: &str) -> Result<Secret> {

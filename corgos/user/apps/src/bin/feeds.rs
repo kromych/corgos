@@ -52,7 +52,8 @@ fn run(mut args: &[&str]) -> Result<String, &'static str> {
                 "https://api.x.com/2/users/{id}/tweets?max_results={}",
                 limit.max(5)
             );
-            return feed::x(&request::get(&url, Some(&request::bearer(path)?))?, limit);
+            let token = auth::authorization(request::token_file(path)?)?;
+            return feed::x(&request::get(&url, Some(&token))?, limit);
         }
         ([url], None) if url.contains("://") => request::get(url, None)?,
         ([path], None) if !path.starts_with('-') => request::file(path)?,

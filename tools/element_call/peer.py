@@ -68,10 +68,12 @@ class Peer:
     async def matrix(self, method, path, data=None):
         return await self.lab.request(method, self.api + path, self.token, data)
 
-    async def prepare(self, encrypted=False):
+    async def prepare(self, encrypted=False, *, login=False):
         self.encrypted = encrypted
+        self.guest_token = "observer/session" if login else "/etc/matrix.token"
         self.element, password = await self.lab.register("element")
         self.user, peer_pw = await self.lab.register("observer")
+        self.login_password = peer_pw if login else None
         login = await self.matrix(
             "POST",
             "/login",
@@ -115,12 +117,16 @@ class Peer:
             creation["room_version"] == "12" and creation["m.federate"] is False,
             "unexpected room version or federation",
         )
-        self.key = self.state + "/" + MEMBER + "/" + quote(state_key(self.user, self.device), safe="")
-        self.member = self.user + ":" + self.device
-        self.local = identity(self.user, self.member)
+        self.select_device(self.device)
         policy = "encrypted" if encrypted else "unencrypted"
         self.lab.mark(f"Disposable private {policy} room created")
         return "element", password, NAME
+
+    def select_device(self, device):
+        self.device = device
+        self.key = self.state + "/" + MEMBER + "/" + quote(state_key(self.user, device), safe="")
+        self.member = self.user + ":" + device
+        self.local = identity(self.user, self.member)
 
     def verify(self, index, user, device):
         req, sub, room = self.lab.grants[index]

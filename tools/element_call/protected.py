@@ -10,8 +10,36 @@ INIT = b"Create and publish keys for this dedicated device? [y/N] "
 VERIFY = b"Did both fingerprints match exactly? [y/N] "
 
 
-def command(lab):
-    return f"matrix {lab.name} --token /etc/matrix.token device observer"
+def command(lab, peer):
+    if peer.guest_token == "observer/session":
+        return f"matrix {lab.name} device observer"
+    return f"matrix {lab.name} --token {peer.guest_token} device observer"
+
+
+async def login(console, lab, peer, prompt):
+    console.send(f"matrix {lab.name} device observer login {peer.user}\n".encode())
+    await console.expect(b"Password (hidden, Esc cancels): ")
+    password = peer.login_password.encode()
+    peer.login_password = None
+    console.send(password + b"\n")
+    output = await console.expect(prompt)
+    check(password not in output, "console echoed a credential")
+    match = re.search(rb"Signed in as (\S+) on device ([a-zA-Z0-9]+)\r?\n", output)
+    check(match and match[1].decode() == peer.user, "unexpected account")
+    device = match[2].decode()
+    check(device != peer.device, "login reused the fixture device")
+    peer.select_device(device)
+    lab.mark("Guest signed in with a fresh device and private session")
+
+
+async def logout(console, lab, peer, prompt):
+    console.send(f"matrix {lab.name} device observer logout\n".encode())
+    await console.expect(b"Sign out and remove this session and its local identity? [y/N] ")
+    console.send(b"y")
+    check(b"Signed out of dedicated Matrix session" in await console.expect(prompt), "logout failed")
+    devices = await peer.matrix("GET", "/devices")
+    check(all(d["device_id"] != peer.device for d in devices["devices"]), "device still registered")
+    lab.mark("Synapse confirmed logout of the guest device")
 
 
 def watch(page, lab, peer):
@@ -35,7 +63,7 @@ def fingerprints(output, doc):
 
 
 async def enroll(console, lab, peer, prompt):
-    console.send((command(lab) + " init\n").encode())
+    console.send((command(lab, peer) + " init\n").encode())
     await console.expect(INIT)
     console.send(b"y")
     output = await console.expect(prompt)
@@ -47,7 +75,7 @@ async def enroll(console, lab, peer, prompt):
 async def verify(console, lab, peer, prompt):
     device = peer.browser_device["device_id"]
     check(re.fullmatch(r"[A-Za-z0-9]+", device) and device == peer.remote_device, "unexpected device")
-    console.send(f"{command(lab)} verify {peer.element} {device}\n".encode())
+    console.send(f"{command(lab, peer)} verify {peer.element} {device}\n".encode())
     output = await console.expect(VERIFY)
     fingerprints(output, peer.browser_device)
     console.send(b"y")
@@ -58,7 +86,7 @@ async def verify(console, lab, peer, prompt):
 def secure_command(lab, peer):
     check(re.fullmatch(r"![A-Za-z0-9._:+/=-]+", peer.room), "unexpected room ID")
     return (
-        f"snout --matrix-join-secure {lab.name} --token /etc/matrix.token observer '{peer.room}'\n".encode()
+        f"snout --matrix-join-secure {lab.name} --token {peer.guest_token} observer '{peer.room}'\n".encode()
     )
 
 

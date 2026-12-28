@@ -30,6 +30,7 @@ import test_livekit as lk
 import test_matrix as matrix
 from element_call.guest_proxy import guest_proxy
 from fixture_tls import certificates
+from run import X86_V2_CPU
 
 
 def mapping(first, second):
@@ -306,6 +307,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", default="x86_64", choices=("x86_64", "aarch64"))
     parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--x86-v2", action="store_true", help="build for v2 and emulate a CPU without AVX")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--audio", action="store_true", help="add synthetic Opus and verify guest playback")
@@ -315,6 +317,8 @@ async def main():
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--warmup", action="store_true", help="warm guest page tables with 512 ps launches before measuring")
     args = parser.parse_args()
+    if args.x86_v2 and (args.arch != "x86_64" or args.accel):
+        parser.error("--x86-v2 needs an emulated x86_64 guest")
     if args.audio_only:
         if args.chart or args.mute_video:
             parser.error("--chart and --mute-video require incoming video")
@@ -327,7 +331,8 @@ async def main():
             del os.environ[name]
     logging.getLogger("livekit").setLevel(logging.CRITICAL)
     if not args.skip_build:
-        subprocess.run([sys.executable, "-B", "run.py", "--build-only", "-r", "-a", args.arch],
+        flags = ["--x86-v2"] if args.x86_v2 else []
+        subprocess.run([sys.executable, "-B", "run.py", "--build-only", "-r", "-a", args.arch, *flags],
                        cwd=matrix.ROOT, check=True)
     key, secret = "key" + secrets.token_hex(12), secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="corgos-sfu-") as tmp, \
@@ -340,6 +345,8 @@ async def main():
         server.mode = "denied"  # same fixture profile, successful grant in Handler
         context = certificates(work)
         command = matrix.guest(args.arch, args.accel, work)
+        if args.x86_v2:
+            command[command.index("-cpu") + 1] = X86_V2_CPU
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

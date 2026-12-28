@@ -278,7 +278,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
     ("1", "matrix", "read Matrix rooms, manage a call device and join Element calls",
      "matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID\n"
      "    matrix HOST --token FILE calls|join|wait|start ROOM_ID\n"
-     "    matrix HOST --token FILE join-secure DIR ROOM_ID\n"
+     "    matrix HOST --token FILE join-secure|start-secure|wait-secure DIR ROOM_ID\n"
      "    matrix HOST device DIR login @USER:SERVER | logout\n"
      "    matrix HOST [--token FILE] device DIR init|show|renew\n"
      "    matrix HOST [--token FILE] device DIR verify|forget @USER:SERVER DEVICE\n"
@@ -295,8 +295,9 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("device DIR init", "Confirm publication of signing and one-time keys. With an externally provisioned token, put --token FILE before device. Use a dedicated call device because protected sync discards unrelated to-device traffic."),
       ("device DIR show | renew", "Show local fingerprints or replenish one-time keys. Use renew with the original directory after an interrupted upload."),
       ("device DIR verify @USER:SERVER DEVICE", "Compare both fingerprints with the peer over a separate trusted channel. Confirm only an exact match. This pins that device locally."),
-      ("device DIR forget @USER:SERVER DEVICE", "Remove local trust and the Olm session for that peer."),
+      ("device DIR forget @USER:SERVER DEVICE", "Remove local trust and sessions for that peer."),
       ("join-secure DIR ROOM_ID", "Join one verified Element peer in an encrypted room. Room members can see call membership. Media requires verified end-to-end keys. A peer or policy change ends the call. See snout(1) for camera, microphone and test chart controls."),
+      ("start-secure DIR ROOM_ID, wait-secure DIR ROOM_ID", "Ring or wait for one pinned device in a two-person encrypted room. Only authenticated encrypted notifications and declines are accepted. A answers, D declines and Q cancels."),
       ("device DIR logout", "Confirm sign-out of this dedicated login and removal of its local identity. External token files and other sessions are unaffected."),
       ("--file FILE", "Read saved joined_rooms or messages offline. Add calls ROOM_ID to inspect a recorded sync with state_after. Expiry refers to the recording.")],
      "irc(1), feeds(1), snout(1)"),
@@ -307,16 +308,17 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("--mobile", "Request a mobile page. Press m in the terminal or desktop to switch modes and reload. Sites may return the same page in both modes."),
       ("Limits", "HTTPS verifies the server using the system clock and trust store. Pages have a 30 second deadline, a 2 MiB input limit, up to 128 KiB of rendered ASCII text and 256 links. Sniff follows up to eight HTTPS redirects, including moves to other hosts. It verifies each destination and resolves links against the final address. It accepts UTF-8 and pages served as ISO-8859-1. No cookies, scripts, CSS, forms or automatic image requests.")],
      "desktop(1), feeds(1), more(1)"),
-    ("1", "snout", "take photos and make LAN or Matrix video calls", "snout [-l | --list]\n    snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID\n    snout --matrix-calls --file SYNC_FILE ROOM_ID\n    snout --matrix-join|--matrix-start|--matrix-wait HOST --token FILE ROOM_ID\n    snout --matrix-join-secure HOST --token FILE DIR ROOM_ID\n    snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png\n    snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]\n    snout --identity KEYFILE\n    snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT\n    snout --receive PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN",
+    ("1", "snout", "take photos and make LAN or Matrix video calls", "snout [-l | --list]\n    snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID\n    snout --matrix-calls --file SYNC_FILE ROOM_ID\n    snout --matrix-join|--matrix-start|--matrix-wait HOST --token FILE ROOM_ID\n    snout --matrix-join-secure|--matrix-start-secure|--matrix-wait-secure HOST --token FILE DIR ROOM_ID\n    snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png\n    snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]\n    snout --identity KEYFILE\n    snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT\n    snout --receive PORT KEYFILE PEER_PIN\n    snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN",
      "Listing reads /proc/cameras without starting a stream. An empty list succeeds. An unavailable or incomplete report returns status 1. To take a photo, run Snout in the foreground on the active local console without redirection. SSH and tmux cannot capture. Use .jpg for high-speed USB MJPEG up to 1280x720, or .png for packed YUY2. The USB frame must fit in 256 KiB.",
      [("-l, --list", "List USB cameras and advertised modes (the default)"),
       ("--matrix-calls", "Use matrix(1) to inspect one unencrypted room call snapshot. The command does not join or start capture. Use --file for a recorded sync."),
       ("--matrix-join", "Confirm an active call on the local console. The media server can access this call. The camera and microphone remain off."),
       ("--matrix-start, --matrix-wait", "Ring the other member of a two-person room or wait for an incoming call. A answers, D declines and Q cancels."),
       ("--matrix-join-secure", "Join one verified Element peer. First initialize a dedicated Matrix device in DIR and verify both peer fingerprints using matrix(1). Room members can see membership. Media requires end-to-end encryption."),
+      ("--matrix-start-secure, --matrix-wait-secure", "Ring or wait in an encrypted two-person room. Pin one peer device first. A answers, D declines and Q cancels."),
       ("Matrix controls", "Calls start with camera off and microphone muted. T toggles a generated chart in either mode when publishing is available. Q hangs up."),
       ("Camera", "Only in a verified protected call, press C then Y to share MJPEG camera video for up to 60 seconds. C stops the camera."),
-      ("Microphone", "Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. Half-duplex audio pauses playback while sending for up to 60 seconds. M mutes and releases the microphone."),
+      ("Microphone", "Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. The prompt stops an active camera. Use C then Y to share again. Half-duplex audio pauses playback while sending for up to 60 seconds. M mutes and releases the microphone."),
       ("--camera BUS:SLOT", "Select a camera from the listing when several are attached"),
       ("--capture FILE", "Save a JPEG or PNG in a new file with mode 0600"),
       ("--preview [FILE]", "Press S to save the displayed photo and exit or Q to quit without saving. Without FILE, try MJPEG then YUY2 and use a new snout-<milliseconds>.jpg or .png. Requests stop after 60 seconds, with at least 500 ms between frames. The camera light can blink."),

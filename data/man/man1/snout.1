@@ -8,7 +8,7 @@ SYNOPSIS
     snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID
     snout --matrix-calls --file SYNC_FILE ROOM_ID
     snout --matrix-join|--matrix-start|--matrix-wait HOST --token FILE ROOM_ID
-    snout --matrix-join-secure HOST --token FILE DIR ROOM_ID
+    snout --matrix-join-secure|--matrix-start-secure|--matrix-wait-secure HOST --token FILE DIR ROOM_ID
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
     snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
     snout --identity KEYFILE
@@ -32,12 +32,14 @@ OPTIONS
         Ring the other member of a two-person room or wait for an incoming call. A answers, D declines and Q cancels.
     --matrix-join-secure
         Join one verified Element peer. First initialize a dedicated Matrix device in DIR and verify both peer fingerprints using matrix(1). Room members can see membership. Media requires end-to-end encryption.
+    --matrix-start-secure, --matrix-wait-secure
+        Ring or wait in an encrypted two-person room. Pin one peer device first. A answers, D declines and Q cancels.
     Matrix controls
         Calls start with camera off and microphone muted. T toggles a generated chart in either mode when publishing is available. Q hangs up.
     Camera
         Only in a verified protected call, press C then Y to share MJPEG camera video for up to 60 seconds. C stops the camera.
     Microphone
-        Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. Half-duplex audio pauses playback while sending for up to 60 seconds. M mutes and releases the microphone.
+        Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. The prompt stops an active camera. Use C then Y to share again. Half-duplex audio pauses playback while sending for up to 60 seconds. M mutes and releases the microphone.
     --camera BUS:SLOT
         Select a camera from the listing when several are attached
     --capture FILE
