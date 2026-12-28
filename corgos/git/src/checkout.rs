@@ -6,7 +6,7 @@ use crate::{
     join,
     pack::Packs,
     progress::Meter,
-    tree, Error, Fs, Kind, Object, Oid, Repository, Result,
+    tree, BatchReader, Error, Fs, Kind, Object, Oid, Repository, Result,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +25,7 @@ const HOST: bool = cfg!(any(
 ));
 const MAX_BYTES: usize = if HOST { 32 << 20 } else { 8 << 20 };
 pub(crate) const MAX_BLOBS: usize = 8192;
+const READ_BATCH: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct Ready {
@@ -109,6 +110,50 @@ impl Ready {
     pub(crate) fn get(&self, id: Oid) -> Option<&Object> {
         self.blobs.get(&id)
     }
+
+    /// Pack order is independent of path order. Collect a batch of misses
+    /// across cached paths, stopping before a different pack needs a cursor.
+    fn read_batch<'a>(
+        &self,
+        reader: &mut dyn BatchReader,
+        entries: &mut core::iter::Peekable<impl Iterator<Item = (&'a str, u32, Oid)> + Clone>,
+        ids: &mut Vec<Oid>,
+        current: impl Fn(&Oid) -> bool,
+        visit: &mut impl FnMut(&'a str, u32, Option<&Object>) -> Result<()>,
+    ) -> Result<()> {
+        ids.clear();
+        ids.extend(
+            entries
+                .clone()
+                .filter_map(|(_, mode, id)| {
+                    (mode != 0o160000 && self.get(id).is_none()).then_some(id)
+                })
+                .take_while(current)
+                .take(READ_BATCH),
+        );
+        if ids.is_empty() {
+            return Err(Error::Io);
+        }
+        let mut pending = ids.iter();
+        reader.read(ids, &mut |blob| {
+            let expected = *pending.next().ok_or(Error::Io)?;
+            // Keep path validation, byte charges and writes in tree order.
+            for (path, mode, id) in entries.by_ref() {
+                if mode == 0o160000 {
+                    visit(path, mode, None)?;
+                } else if id == expected {
+                    return visit(path, mode, Some(&blob?));
+                } else {
+                    visit(path, mode, Some(self.get(id).ok_or(Error::Io)?))?;
+                }
+            }
+            Err(Error::Io)
+        })?;
+        if pending.next().is_some() {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
 }
 
 /// A regular file from an already verified tip pack. Symlinks and
@@ -148,6 +193,22 @@ struct Tail<'a> {
 }
 
 impl<'a> Tail<'a> {
+    // With no transfer to overlap, keep using the checkout's writer and
+    // its existing flush workers, including when the byte budget fills.
+    fn flush(
+        &mut self,
+        fs: &impl Fs,
+        stats: &mut index::Stats<'a>,
+        create: &mut crate::IndexedWriter<'_>,
+    ) -> Result<()> {
+        for file in self.files.drain(..) {
+            let value = create(&file.path, &file.data, file.executable)?;
+            file.stamp(fs, stats, value)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+
     fn finish<T>(
         &mut self,
         fs: &impl Fs,
@@ -162,18 +223,29 @@ impl<'a> Tail<'a> {
             return Err(Error::Io);
         }
         for (file, value) in self.files.drain(..).zip(stamps) {
-            stamp(
-                fs,
-                stats,
-                file.rel,
-                &file.path,
-                file.executable,
-                file.data.len(),
-                value,
-            )?;
+            file.stamp(fs, stats, value)?;
         }
         self.bytes = 0;
         Ok(result)
+    }
+}
+
+impl<'a> CheckoutFile<'a> {
+    fn stamp(
+        &self,
+        fs: &impl Fs,
+        stats: &mut index::Stats<'a>,
+        value: Option<[u32; 10]>,
+    ) -> Result<()> {
+        stamp(
+            fs,
+            stats,
+            self.rel,
+            &self.path,
+            self.executable,
+            self.data.len(),
+            value,
+        )
     }
 }
 
@@ -249,7 +321,7 @@ impl<F: Fs> Repository<'_, F> {
                             }
                         }
                     }
-                    tail.finish(self.fs, &mut stats, || Ok(()))?;
+                    tail.flush(self.fs, &mut stats, create)?;
                     // The writer may overlap only a suffix of regular files
                     // from the previous pack with the next fetch. Stop at
                     // every link or submodule and before publishing the index.
@@ -297,7 +369,9 @@ impl<F: Fs> Repository<'_, F> {
                                     rel,
                                 });
                             } else {
-                                tail.finish(self.fs, &mut stats, || Ok(()))?;
+                                if !tail.files.is_empty() {
+                                    tail.flush(self.fs, &mut stats, create)?;
+                                }
                                 let value = create(&path, data, executable)?;
                                 stamp(
                                     self.fs,
@@ -327,7 +401,6 @@ impl<F: Fs> Repository<'_, F> {
         source: &BTreeMap<Oid, Option<Oid>>,
         visit: &mut impl FnMut(&'a str, u32, Option<&Object>) -> Result<()>,
     ) -> Result<()> {
-        const BATCH: usize = 256;
         let mut latest = None;
         let mut previous = None;
         let mut pool = None;
@@ -375,7 +448,7 @@ impl<F: Fs> Repository<'_, F> {
                 }
                 let repo = latest.as_ref().unwrap_or(self);
                 let reader = pool.get_or_insert_with(|| {
-                    (entries.len() >= BATCH)
+                    (entries.len() >= READ_BATCH)
                         .then(|| self.fs.batch_reader(repo))
                         .flatten()
                 });
@@ -384,24 +457,13 @@ impl<F: Fs> Repository<'_, F> {
                     entries.next();
                     continue;
                 };
-                ids.clear();
-                ids.extend(entries.clone().take(BATCH).map_while(|(_, mode, id)| {
-                    (mode != 0o160000
-                        && ready.get(id).is_none()
-                        && (latest.is_none() || origin(&id) == ready.pack))
-                        .then_some(id)
-                }));
-                let mut pending = ids.iter();
-                reader.read(&ids, &mut |blob| {
-                    let (path, mode, id) = entries.next().ok_or(Error::Io)?;
-                    if pending.next() != Some(&id) {
-                        return Err(Error::Io);
-                    }
-                    visit(path, mode, Some(&blob?))
-                })?;
-                if pending.next().is_some() {
-                    return Err(Error::Io);
-                }
+                ready.read_batch(
+                    reader.as_mut(),
+                    &mut entries,
+                    &mut ids,
+                    |id| latest.is_none() || origin(id) == ready.pack,
+                    visit,
+                )?;
             }
         }
         Ok(())
@@ -411,6 +473,78 @@ impl<F: Fs> Repository<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_misses_together_and_visits_interleaved_paths_in_order() {
+        fn blob(byte: u8) -> Object {
+            Object {
+                kind: Kind::Blob,
+                data: [byte].to_vec(),
+            }
+        }
+        let a = blob(b'a').id().unwrap();
+        let b = blob(b'b').id().unwrap();
+        let c = blob(b'c').id().unwrap();
+        let older = blob(b'd').id().unwrap();
+        let mut ready = Ready::new(true);
+        ready.record(b, &blob(b'b'));
+
+        struct Reader(Vec<usize>);
+        impl BatchReader for Reader {
+            fn read(
+                &mut self,
+                ids: &[Oid],
+                emit: &mut dyn FnMut(Result<Object>) -> Result<()>,
+            ) -> Result<()> {
+                self.0.push(ids.len());
+                for (i, id) in ids.iter().enumerate() {
+                    let obj = blob(if i % 2 == 0 { b'a' } else { b'c' });
+                    assert_eq!(obj.id()?, *id);
+                    emit(Ok(obj))?;
+                }
+                Ok(())
+            }
+        }
+
+        let pattern = [
+            ("a", 0o100644, a),
+            ("b", 0o100755, b),
+            ("c", 0o160000, c),
+            ("d", 0o120000, b),
+            ("e", 0o100644, c),
+        ];
+        let barrier = ("f", 0o100644, older);
+        let paths = pattern
+            .into_iter()
+            .cycle()
+            .take(READ_BATCH / 2 * pattern.len() + 1);
+        let mut entries = paths.clone().chain([barrier, pattern[0]]).peekable();
+        let mut expected = paths;
+        let mut reader = Reader(Vec::new());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ready
+                .read_batch(
+                    &mut reader,
+                    &mut entries,
+                    &mut ids,
+                    |id| *id != older,
+                    &mut |path, mode, obj| {
+                        let (rel, wanted, id) = expected.next().unwrap();
+                        assert_eq!((path, mode), (rel, wanted));
+                        assert_eq!(
+                            obj.map(Object::id).transpose()?,
+                            (mode != 0o160000).then_some(id)
+                        );
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(reader.0, [READ_BATCH, 1]);
+        assert_eq!(expected.next(), None);
+        assert_eq!(entries.next(), Some(barrier));
+    }
 
     #[test]
     fn decoded_results_charge_bytes_and_entries_only_for_blobs() {

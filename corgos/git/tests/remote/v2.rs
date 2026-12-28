@@ -394,9 +394,13 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     };
     let first = git_input(&["hash-object", "-w", "--stdin"], b"first");
     let last = git_input(&["hash-object", "-w", "--stdin"], b"last");
+    // Fill the deferred writer's byte limit before the last file. Earlier
+    // queued paths must drain to the ordinary writer before this one.
+    let large = git_input(&["hash-object", "-w", "--stdin"], &vec![42; 4 << 20]);
     let mut entries = Vec::new();
     for i in 0..8192 {
-        writeln!(entries, "100644 blob {first}\ta{i:04}").unwrap();
+        let id = if i == 8190 { &large } else { &first };
+        writeln!(entries, "100644 blob {id}\ta{i:04}").unwrap();
     }
     writeln!(entries, "100644 blob {last}\tb0").unwrap();
     writeln!(entries, "100755 blob {first}\tb1").unwrap();
@@ -425,6 +429,8 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     let cut = server.0.path.join("cut");
     // The first batch was accepted. Its worker is joined even when the
     // second response contains the entire pack but lacks its final flush.
+    assert_eq!(fs::read(cut.join("a8189")).unwrap(), b"first");
+    assert_eq!(fs::metadata(cut.join("a8190")).unwrap().len(), 4 << 20);
     assert_eq!(fs::read(cut.join("a8191")).unwrap(), b"first");
     for name in [
         "b0",
