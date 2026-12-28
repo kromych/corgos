@@ -183,6 +183,16 @@ impl Host {
         if status == 0 && status_event != matches!(op, CREATE | DISCONNECT) {
             return Err(Error::Malformed);
         }
+        if self.state == State::Resetting {
+            if status != 0 {
+                return Err(Error::Controller(status));
+            }
+            if op != RESET || !body.is_empty() {
+                return Err(Error::Malformed);
+            }
+            self.state = State::Ready;
+            return Ok(());
+        }
         if self.state == State::Initializing {
             if status != 0 {
                 return Err(Error::Controller(status));

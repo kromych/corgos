@@ -47,6 +47,7 @@ pub enum State {
     Cancelling,
     Connected,
     Disconnecting,
+    Resetting,
     Fault,
 }
 
@@ -250,9 +251,14 @@ impl Host {
     }
 
     fn fault(&mut self, error: Error) {
+        // Only a synchronized event stream and an unambiguous command slot
+        // can carry an emergency Reset. Never speculate about lost credits.
+        let allow_reset =
+            self.event_rx.data.is_empty() && self.command.as_ref().is_none_or(|cmd| !cmd.sent);
         *self = Self {
             generation: self.generation,
             state: State::Fault,
+            credits: if allow_reset { self.credits } else { 0 },
             ..Self::default()
         };
         self.events.push_back(Event::Error(error));
@@ -322,6 +328,20 @@ impl Host {
             self.att.sent();
         }
         Some(Tx::Acl(packet))
+    }
+
+    /// The transport refused the command before submission. Restore both the
+    /// command and its reserved credit before accepting any inbound events.
+    fn retry_command(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+        let cmd = self
+            .command
+            .as_mut()
+            .filter(|cmd| cmd.sent)
+            .ok_or(Error::Malformed)?;
+        self.credits = self.credits.checked_add(1).ok_or(Error::Overflow)?;
+        cmd.sent = false;
+        cmd.bytes = bytes;
+        Ok(())
     }
 
     pub fn feed_event(&mut self, generation: u64, now_ms: u64, bytes: &[u8]) -> Result<(), Error> {

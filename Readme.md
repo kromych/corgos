@@ -518,7 +518,7 @@ The planned system Rust compiler is [badc](https://github.com/kromych/badc) once
 ### Development plans
 
 - [Cloud storage and desktop mail](docs/cloud_and_desktop_mail.md) covers provider support, shared desktop work and acceptance tests.
-- [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) covers the X1 and 9370 controllers, keyboards, headphones, headset voice and AirDrop feasibility.
+- [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) describes the Low Energy host, `btctl selftest`, software controller tests, firmware and remaining hardware work.
 
 ### Building, Running, and Media Generation
 

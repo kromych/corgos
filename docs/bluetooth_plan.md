@@ -1,6 +1,33 @@
 # Bluetooth and nearby file sharing on CorgOS
 
-**Proposal, December 2026.** Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Low Energy (LE) mouse. Then add keyboard pairing, headphone playback and headset calls, in that order. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
+## Software validation for 0.3.0
+
+The Low Energy central runs in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. Only host root can control it. No controller is claimed and no scan starts at boot.
+
+Run the first two checks from a CorgOS console and inspect the initial status.
+
+```sh
+btctl selftest
+sudo btctl daemon-selftest
+sudo btctl status
+```
+
+The two tests use a software controller. The second goes through the production control endpoint. On a development host, run the same tests on both QEMU architectures and check USB rings separately.
+
+```sh
+cargo test --release --frozen -p corgos_bluetooth
+python3 tools/test_bluetooth.py --daemon
+cargo test --release --frozen -p corgos_usb --test host_usb_tests bluetooth_transport
+python3 tools/test_wifi_firmware.py
+```
+
+The software controller exercises HCI setup, advertising, cancellation, 100 reconnects, ACL flow control, L2CAP reassembly and ATT/GATT discovery, reads and notifications. USB tests simulate device removal and ring ownership. An active controller fault triggers a bounded reset when the command channel is usable. If that reset cannot be confirmed, status reports the uncertainty. A daemon crash can leave the physical radio state unknown even after the USB lease expires.
+
+The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. Real controller revisions, vendor patch sequences, pairing, bond storage and authenticated wireless input still need validation or implementation. Simulated HID reports do not authorize input from a radio. Hardware trials are a separate step.
+
+## Roadmap
+
+Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Low Energy (LE) mouse. Then add keyboard pairing, headphone playback and headset calls, in that order. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
 
 ## What the machines already have
 
