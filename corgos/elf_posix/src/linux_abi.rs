@@ -14,6 +14,32 @@ pub const AT_EACCESS: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 
+/// Guest-visible subset of /proc/self/maps. Exec records the executable
+/// segments and full stack reservation. A core dump's resident page list
+/// would omit the unused stack pages needed to locate the guard page.
+pub fn serialize_linux_maps(
+    path: &str,
+    files: &[crate::coredump::CoreFileMapping],
+    stack: &core::ops::Range<u64>,
+) -> Vec<u8> {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
+    let path = path.replace('\n', "\\012");
+    for file in files {
+        let _ = writeln!(
+            out, "{:08x}-{:08x} r-xp {:08x} 00:00 0 {path}",
+            file.start, file.end, file.file_offset
+        );
+    }
+    if !stack.is_empty() {
+        let _ = writeln!(
+            out, "{:08x}-{:08x} rw-p 00000000 00:00 0 [stack]",
+            stack.start, stack.end
+        );
+    }
+    out.into_bytes()
+}
+
 /// Linux and FreeBSD on amd64 and arm64 share the wait4 output layout.
 /// Report scheduled process CPU as user time. The scheduler has no split
 /// between user and kernel time, and unmeasured counters remain zero.

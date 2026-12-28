@@ -180,6 +180,7 @@ pub fn handle_linux_clone(
         child.controlling_tty = parent.controlling_tty;
         child.images = parent.images;
         child.core_files.clone_from(&parent.core_files);
+        child.main_stack = parent.main_stack.clone();
     }
     child.envp = envp;
     child.umask = umask;
@@ -618,8 +619,8 @@ pub fn handle_linux_proc_misc(
             } else {
                 (a0 as u32, 0, a1)
             };
-            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            let lims = st.jails.get(jid).map(|j| j.limits).unwrap_or_default();
+            let Some(proc) = st.procs.get(&pid) else { return Some(-ESRCH as i64) };
+            let lims = st.jails.get(proc.jail_id).map(|j| j.limits).unwrap_or_default();
             let jail_ceil = match resource {
                 0 => {
                     if lims.max_cpu_ns > 0 {
@@ -642,17 +643,12 @@ pub fn handle_linux_proc_misc(
                         u64::MAX
                     }
                 }
-                3 => 8 * 1024 * 1024, // RLIMIT_STACK = 8 MiB
+                3 => proc.main_stack.end - proc.main_stack.start,
                 7 => 256,             // RLIMIT_NOFILE = 256
                 _ => u64::MAX,
             };
             if old_rlim_va != 0 {
-                let (cur, max) = if resource == 3 {
-                    (8 * 1024 * 1024, u64::MAX)
-                } else {
-                    (jail_ceil, jail_ceil)
-                };
-                let wire = serialize_linux_rlimit(cur, max);
+                let wire = serialize_linux_rlimit(jail_ceil, jail_ceil);
                 if sys::vm_write(aspace, old_rlim_va, &wire).is_err() {
                     return Some(-EFAULT as i64);
                 }

@@ -191,6 +191,11 @@ def checksum(g: Jail, name: str, path: str, data: bytes) -> None:
 def storage(g: Jail) -> None:
     for name in PEERS:
         g.check(f"jail create {name} /linux/test.tar")
+        maps = g.check(busy(name, "cat /proc/self/maps"))
+        require(r"^[0-9a-f]+-[0-9a-f]+ r-xp [0-9a-f]+ 00:00 0 /bin/busybox$", maps)
+        stack = require(r"^([0-9a-f]+)-([0-9a-f]+) rw-p 00000000 00:00 0 \[stack\]$", maps)
+        if int(stack[2], 16) - int(stack[1], 16) != 2 * 1024 * 1024:
+            raise RuntimeError("unexpected main stack reservation")
         g.check(busy(name, "cp /etc/message /tmp/pending"))
         checksum(g, name, "/tmp/pending", MESSAGE)
         g.check(busy(name, f"sh -c 'echo {name} >> /tmp/pending'"))

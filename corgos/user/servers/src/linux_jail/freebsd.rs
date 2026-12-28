@@ -50,15 +50,7 @@ pub(super) fn translate(
                 0 => lim.max_cpu_ns.div_ceil(1_000_000_000),
                 1 => lim.max_disk_bytes,
                 2 | 5 | 10 => lim.max_mem_bytes,
-                3 => {
-                    use corgos_abi::vm::{PAGE_SIZE, SMALL_STACK_PAGES, USER_STACK_PAGES};
-                    let pages = if lim.max_mem_bytes > 0 && lim.max_mem_bytes < 4 * 1024 * 1024 {
-                        SMALL_STACK_PAGES
-                    } else {
-                        USER_STACK_PAGES
-                    };
-                    (pages * PAGE_SIZE) as u64
-                }
+                3 => proc.main_stack.end - proc.main_stack.start,
                 7 => u64::from(lim.max_procs),
                 8 => crate::posix_state::MAX_FDS as u64,
                 4 | 6 | 9 | 11..=15 => 0,

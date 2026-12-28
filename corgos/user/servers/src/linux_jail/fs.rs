@@ -65,7 +65,10 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
                         .into_bytes(),
                 )
             }
-            "maps" => Some(b"00400000-00800000 r-xp 00000000 00:01 1 /bin/sh\n".to_vec()),
+            "maps" => {
+                let proc = st.procs.get(&pid)?;
+                Some(serialize_linux_maps(&proc.exe_path, &proc.core_files, &proc.main_stack))
+            }
             "cmdline" => {
                 let mut v = st
                     .procs

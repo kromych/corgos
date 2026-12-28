@@ -301,6 +301,30 @@ fn freebsd_errno_and_metadata_use_native_field_sizes() {
 }
 
 #[test]
+fn guest_maps_reports_exec_offsets_and_the_reserved_stack() {
+    use corgos_abi::vm::{SMALL_STACK_PAGES, STACK_BAND_SIZE, USER_STACK_PAGES};
+    use corgos_elf_posix::coredump::CoreFileMapping;
+    let image = CoreFileMapping {
+        start: 0x40002000,
+        end: 0x40004000,
+        file_offset: 0x2000,
+    };
+    for (top, pages) in [
+        (USER_STACK_TOP, USER_STACK_PAGES),
+        (USER_STACK_TOP - STACK_BAND_SIZE, SMALL_STACK_PAGES),
+    ] {
+        let base = top - (pages * corgos_abi::vm::PAGE_SIZE) as u64;
+        let maps = serialize_linux_maps("/bin/test\nline", &[image], &(base..top));
+        assert_eq!(
+            String::from_utf8(maps).unwrap(),
+            format!("40002000-40004000 r-xp 00002000 00:00 0 /bin/test\\012line\n\
+                     {base:x}-{top:x} rw-p 00000000 00:00 0 [stack]\n")
+        );
+    }
+    assert!(serialize_linux_maps("", &[], &(0..0)).is_empty());
+}
+
+#[test]
 fn guest_wait4_accepts_rusage_and_checks_both_copyouts() {
     use corgos_elf_posix::freebsd_abi::decode;
     for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {

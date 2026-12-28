@@ -357,6 +357,8 @@ pub struct PosixProc {
     pub exe_path: String,
     pub images: PerfImages,
     pub core_files: Vec<CoreFileMapping>,
+    /// Main stack reserved by exec, including untouched demand-zero pages.
+    pub main_stack: core::ops::Range<u64>,
     pub envp: Vec<String>,
     pub umask: u32,
     pub abi: ImageAbi,
@@ -436,6 +438,7 @@ impl PosixProc {
             exe_path: String::from("/bin/sh"),
             images: PerfImages::default(),
             core_files: Vec::new(),
+            main_stack: 0..0,
             envp: vec![
                 String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
                 String::from("HOME=/root"),
@@ -1670,6 +1673,7 @@ impl PosixState {
         } else {
             layout.stack
         };
+        let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
 
         // Map each segment demand-zero RW (`CAP_NULL`), populate non-zero runs via `vm_write`, then apply W^X perms.
         let map_res: Result<u64, i32> = (|| {
@@ -1732,7 +1736,6 @@ impl PosixState {
                     stack_pages,
                 },
             );
-            let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
                 aspace,
                 CAP_NULL,
@@ -1840,6 +1843,7 @@ impl PosixState {
             proc.abi = plan.abi;
             proc.images = images;
             proc.core_files = core_files;
+            proc.main_stack = stack_bottom..stack_top;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
             // A legacy child can exec before the parent's ForkBind arrives.
