@@ -14,7 +14,8 @@ use corgos_elf_posix::terminal::KeyEvent;
 use corgos_gfx::browser::{Browser, Ink, MAX_BODY};
 use libposix as posix;
 
-const HELP: &str = "usage: sniff [--dump] [--mobile] [https://HOST/PATH | HOST | FILE]\n\
+const HELP: &str = "usage: sniff [--dump] [--mobile] [--show-ads] [https://HOST/PATH | HOST | FILE]\n\
+--show-ads Include ad links. Press a to toggle without reloading.\n\
 --mobile Request a mobile page. Press m to toggle and reload.\n\
 g Open address   Tab/p Next/previous link   Enter Follow   b Back   r Reload\n\
 Arrows Scroll   Space/u Page down/up   t/G Top/end   Esc Cancel   q Quit\n";
@@ -120,12 +121,13 @@ fn run(args: &[&str]) -> Result<(), &'static str> {
         write_frame(HELP.as_bytes());
         return Ok(());
     }
-    let (mut dump, mut mobile) = (false, false);
+    let (mut dump, mut mobile, mut show_ads) = (false, false, false);
     let mut rest = args;
     while let Some((arg, tail)) = rest.split_first() {
         match *arg {
             "--dump" if !dump => dump = true,
             "--mobile" if !mobile => mobile = true,
+            "--show-ads" if !show_ads => show_ads = true,
             _ => break,
         }
         rest = tail;
@@ -149,6 +151,7 @@ fn run(args: &[&str]) -> Result<(), &'static str> {
         _ => return Err(HELP),
     };
     browser.set_mobile(mobile);
+    browser.show_ads(show_ads);
     if !dump && posix::isatty(0) && posix::isatty(1) {
         interactive(browser);
         return Ok(());

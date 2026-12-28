@@ -31,8 +31,24 @@ struct Page {
     title: String,
     text: String,
     links: Vec<Link>,
+    alternate: Option<(String, Vec<Link>)>,
+    filtered: usize,
+    show_ads: bool,
     scroll: usize,
     selected: Option<usize>,
+}
+
+impl Page {
+    fn show_ads(&mut self, show: bool) {
+        if self.show_ads != show {
+            self.show_ads = show;
+            if let Some((text, links)) = self.alternate.as_mut() {
+                core::mem::swap(text, &mut self.text);
+                core::mem::swap(links, &mut self.links);
+                self.selected = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +134,11 @@ impl Browser {
         self.mobile = mobile;
     }
 
+    pub fn show_ads(&mut self, show: bool) {
+        self.page.show_ads(show);
+        self.wrap();
+    }
+
     pub fn status(&self) -> &str {
         if self.pending.is_some() {
             "Loading...   Esc to cancel"
@@ -127,6 +148,10 @@ impl Browser {
             "Enter to open   Esc to cancel"
         } else if let Some(i) = self.page.selected {
             &self.page.links[i].target
+        } else if self.page.show_ads {
+            "a Hide ad links   g Open   Tab Links   b Back   m Mobile   q Quit"
+        } else if self.page.filtered != 0 {
+            "a Show ad links   g Open   Tab Links   b Back   m Mobile   q Quit"
         } else {
             "g Open   Tab Links   Enter Follow   b Back   m Mobile   q Quit"
         }
@@ -154,7 +179,8 @@ impl Browser {
                     self.error = Some("Invalid page address");
                     return;
                 };
-                let page = Page::parse(valid, &body);
+                let mut page = Page::parse(valid, &body);
+                page.show_ads(self.page.show_ads);
                 if self.back.len() == HISTORY {
                     self.back.remove(0);
                 }
@@ -324,12 +350,14 @@ impl Browser {
             b'q' | 27 => return true,
             b'g' => self.address = Some(String::new()),
             b'b' | 8 | 127 => {
-                if let Some(previous) = self.back.pop() {
+                if let Some(mut previous) = self.back.pop() {
+                    previous.show_ads(self.page.show_ads);
                     self.page = previous;
                     self.wrap();
                 }
             }
             b'r' if !self.page.url.is_empty() => self.pending = Some(self.page.url.clone()),
+            b'a' => self.show_ads(!self.page.show_ads),
             b'm' => {
                 self.mobile = !self.mobile;
                 if !self.page.url.is_empty() {
@@ -447,6 +475,31 @@ mod tests {
         b.key(27);
         b.complete(Ok(("https://bad/".into(), "stale".into())));
         assert_eq!(b.url(), BASE);
+    }
+
+    #[test]
+    fn ad_filter_keeps_links_numbered_and_reversible_offline() {
+        let mut b = Browser::new(BASE.into(), r#"
+            <a href="//Click.DoubleClick.Net.:443/ad">Offer</a>
+            <a href="/deal" rel="nofollow SPONSORED">Sponsor</a>
+            <p><a href="https://notdoubleclick.net/news">Read</a></p>
+            <a href="/about?host=doubleclick.net">About</a>"#);
+        assert_eq!(b.links().count(), 2);
+        assert!(b.text().contains("[1] Read") && b.text().contains("[2] About"));
+        b.key(b'\t');
+        assert_eq!(b.status(), "https://notdoubleclick.net/news");
+        b.key(b'a');
+        assert!(b.pending().is_none() && b.status().contains("Hide ad links"));
+        assert_eq!(b.links().count(), 4);
+        assert!(b.text().contains("[3] Read"));
+        b.key(b'a');
+        b.click(1, 1);
+        assert_eq!(b.pending(), Some("https://notdoubleclick.net/news"));
+        b.complete(Ok(("https://notdoubleclick.net/news".into(), "News".into())));
+        b.key(b'a');
+        b.key(b'b');
+        assert_eq!(b.links().count(), 4);
+        assert!(b.pending().is_none());
     }
 
     #[test]

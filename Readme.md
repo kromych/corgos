@@ -285,7 +285,9 @@ sniff --dump saved.html | more
 
 Press `g` to enter an address. Use `Tab` or `p` to select the next or previous link and `Enter` to follow it. On the desktop you can also click links and scroll with the wheel. Press `Space` for the next page, `b` to go back, `Esc` to cancel a transfer and `q` to close. The last four pages stay in memory.
 
-Try `sniff google.com` or enter a full HTTPS address. A matching local file takes precedence over a bare hostname. Sniff follows up to eight HTTPS redirects, verifies each destination and opens relative links from the final page. Use `sniff --mobile phoronix.com` or press **m** in either view to request a mobile page. Some sites return the same HTML in both modes. Sniff reads up to 2 MiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data. A page that needs JavaScript may show little text. See `man sniff` for more controls.
+Try `sniff google.com` or enter a full HTTPS address. A matching local file takes precedence over a bare hostname. Sniff follows up to eight HTTPS redirects, verifies each destination and opens relative links from the final page. Use `sniff --mobile phoronix.com` or press **m** in either view to request a mobile page. Some sites return the same HTML in both modes. Sniff reads up to 2 MiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data.
+
+Sniff removes links to common ad networks and links marked as sponsored. Their labels remain as plain text. Press **a** to switch views without another request, or use `sniff --show-ads` to keep all links. A page that needs JavaScript may show little text. See `man sniff` for more controls.
 
 ### Feeds, Chat, and Mail
 

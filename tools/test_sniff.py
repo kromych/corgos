@@ -52,6 +52,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b"<h1>Second page</h1>"
         elif self.path == "/news":
             body = b"<script>" + b"x" * 1152000 + b"</script><h1>News headlines</h1>"
+        elif self.path == "/ads":
+            body = (b"<a href='//ads.doubleclick.net/r'>Ad</a>"
+                    b"<a href='/deal' rel='sponsored'>Sponsor</a><a href='/books/two'>Article</a>")
         else:
             return self.send_error(404)
         self.send_response(200)
@@ -119,6 +122,12 @@ def exercise(proc, server, other, graphics):
     send(f"sniff --dump {url}/news\n")
     output = expect(prompt)
     assert b"News headlines" in output and b"xxxxx" not in output, output[-150:]
+    send(f"sniff --dump {url}/ads\n")
+    output = expect(prompt)
+    assert f"[1] {url}/books/two".encode() in output and b"doubleclick" not in output, output
+    send(f"sniff --show-ads --dump {url}/ads\n")
+    output = expect(prompt)
+    assert f"[3] {url}/books/two".encode() in output and b"doubleclick" in output, output
     for path in ("downgrade", "loop"):
         send(f"sniff --dump {url}/{path}\n")
         output = expect(prompt)

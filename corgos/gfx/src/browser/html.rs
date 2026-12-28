@@ -6,6 +6,23 @@ use alloc::{format, string::String};
 const MAX_TEXT: usize = 128 * 1024;
 const MAX_LINKS: usize = 256;
 
+fn ad_link(url: &str, attrs: &str) -> bool {
+    // Only match the parsed hostname (or its subdomains). A path, query
+    // string or a site like notdoubleclick.net cannot match a suffix here.
+    let host = url.strip_prefix("https://").unwrap_or_default()
+        .split(['/', ':']).next().unwrap_or_default().trim_end_matches('.');
+    const HOSTS: &[&str] = &[
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "amazon-adsystem.com", "adnxs.com", "adsrvr.org", "taboola.com", "outbrain.com",
+    ];
+    HOSTS.iter().any(|domain| {
+        let n = host.len().saturating_sub(domain.len());
+        (n == 0 || host.as_bytes()[n - 1] == b'.') && host[n..].eq_ignore_ascii_case(domain)
+    }) || attr(attrs, "rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("sponsored"))
+    })
+}
+
 /// Resolve both links and redirect targets under the same HTTPS-only policy.
 pub fn resolve(base: &str, href: &str) -> Option<String> {
     let href = href.split('#').next()?.trim();
@@ -202,6 +219,10 @@ impl Page {
                         .filter(|v| v.len() <= MAX_URL)
                         .and_then(|v| resolve(&self.url, &decode(v).collect::<String>()))
                     {
+                        if !self.show_ads && ad_link(&target, attrs) {
+                            self.filtered += 1;
+                            return;
+                        }
                         self.links.push(Link {
                             start: self.text.len(),
                             end: 0,
@@ -234,9 +255,21 @@ impl Page {
         }
     }
 
-    pub(super) fn parse(url: String, mut html: &str) -> Self {
+    pub(super) fn parse(url: String, html: &str) -> Self {
+        let mut page = Self::render(url, html, false);
+        // Keep only bounded text and link positions. No retained HTML,
+        // network request or re-parsing when toggling cached pages.
+        if page.filtered != 0 {
+            let all = Self::render(page.url.clone(), html, true);
+            page.alternate = Some((all.text, all.links));
+        }
+        page
+    }
+
+    fn render(url: String, mut html: &str, show_ads: bool) -> Self {
         let mut page = Self {
             url,
+            show_ads,
             ..Self::default()
         };
         let mut pre = false;
