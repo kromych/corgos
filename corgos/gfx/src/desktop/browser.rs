@@ -142,7 +142,8 @@ pub(super) fn draw(browser: &Browser, pal: &ThemePalette, r: Rect, canvas: &mut 
     }
     let x = r.x + LEFT;
     let (line, total) = browser.position();
-    let counter = format!("{line}/{total}");
+    let mode = if browser.mobile() { "Mobile  " } else { "" };
+    let counter = format!("{mode}{line}/{total}");
     let title = browser.title();
     let limit = cols.saturating_sub(counter.len() + 2);
     canvas.draw_text(x, y + 34, &title[..title.len().min(limit)], pal.muted);

@@ -25,6 +25,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         assert self.headers.get("Accept-Encoding") == "identity"
         assert self.headers.get("Accept") == "text/html, text/plain"
         assert not self.headers.get("Cookie") and not self.headers.get("Authorization")
+        mobile = "(Mobile) Sniff/" in self.headers["User-Agent"]
+        assert self.headers.get("Sec-CH-UA-Mobile") == ("?1" if mobile else None)
+        if mobile:
+            self.server.mobile.append(self.path)
         redirect = self.server.redirects.get(self.path)
         if redirect:
             status, target = redirect
@@ -35,7 +39,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/huge":
             self.send_response(200)
-            self.send_header("Content-Length", str(512 * 1024 + 1))
+            self.send_header("Content-Length", str(2 * 1024 * 1024 + 1))
             self.end_headers()
             return
         if self.path == "/books/index?q=1":
@@ -46,6 +50,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     b"<img src='/ignored' alt='Cover'>" + b"<!-- hidden -->" * 6000)
         elif self.path == "/books/two":
             body = b"<h1>Second page</h1>"
+        elif self.path == "/news":
+            body = b"<script>" + b"x" * 1152000 + b"</script><h1>News headlines</h1>"
         else:
             return self.send_error(404)
         self.send_response(200)
@@ -95,7 +101,7 @@ def exercise(proc, server, other, graphics):
     assert f"[1] {url}/books/two".encode() in output and b"Cover" in output, output
     send(f"sniff --dump {url}/huge && echo WRONG\n")
     output = expect(prompt)
-    assert b"Page exceeds 512 KiB" in output and b"WRONG" not in output.splitlines(), output
+    assert b"Page exceeds 2 MiB" in output and b"WRONG" not in output.splitlines(), output
     send(f"sniff {url}/books/one\n")
     expect(b"Follow me")
     send("\t\n")
@@ -105,17 +111,21 @@ def exercise(proc, server, other, graphics):
     send("q")
     expect(prompt)
     assert server.requests == ["/start", "/books/one", "/huge", "/books/one", "/books/two"], server.requests
-    send(f"sniff --dump {url}/move\n")
+    send(f"sniff --mobile --dump {url}/move\n")
     output = expect(prompt)
     assert b"Caf?" in output and f"[1] {dest}/books/two".encode() in output, output
     assert other.requests == ["/books/index", "/books/index?q=1"], other.requests
+    assert server.mobile == ["/move"] and other.mobile == other.requests
+    send(f"sniff --dump {url}/news\n")
+    output = expect(prompt)
+    assert b"News headlines" in output and b"xxxxx" not in output, output[-150:]
     for path in ("downgrade", "loop"):
         send(f"sniff --dump {url}/{path}\n")
         output = expect(prompt)
         assert b"Redirect refused" in output, output
     assert server.requests.count("/loop") == 9, server.requests
     print("Sniff as corgi passed HTTPS redirects across origins, downgrade and loop refusal, "
-          "Latin-1, body limit, interactive link and cached Back checks")
+          "Latin-1, mobile requests, large pages, body limit, interactive link and cached Back checks")
     if graphics:
         send("desktop --browser --smoke --frames 1\n")
         output = expect(prompt)
@@ -127,6 +137,7 @@ def exercise(proc, server, other, graphics):
 def site(ctx):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.requests = []
+        server.mobile = []
         server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

@@ -5,7 +5,7 @@ use crate::{load_system_trust_store, net_client};
 use alloc::{string::String, vec::Vec};
 use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, SIGKILL, WNOHANG};
 use corgos_gfx::browser::{resolve, Browser, MAX_BODY, MAX_URL};
-use corgos_net::http::{https_get_page, HttpError};
+use corgos_net::http::{https_get_page, HttpError, PageOptions};
 use libcorgo::sys;
 use libposix as posix;
 
@@ -15,21 +15,21 @@ const ERRORS: &[&str] = &[
     "Set the system clock before browsing",
     "Could not connect to site",
     "TLS verification or handshake failed",
-    "Page exceeds 512 KiB",
+    "Page exceeds 2 MiB",
     "Expected UTF-8 text",
     "Page not found",
     "Redirect refused or invalid URL",
     "Access denied",
 ];
 
-fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
+fn get(url: &str, mobile: bool) -> Result<(String, Vec<u8>), usize> {
     let mut body = Vec::new();
     let meta = https_get_page(
         &mut net_client::Connector,
         url,
         net_client::unix_seconds().map_err(|_| 1usize)?,
         &load_system_trust_store(),
-        resolve,
+        PageOptions { resolve, mobile },
         |_, len, _| {
             if len.is_some_and(|n| n > MAX_BODY as u64) {
                 return Err(HttpError::CallbackFailed);
@@ -72,8 +72,8 @@ fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
     Ok((meta.final_url, body))
 }
 
-fn worker(fd: i32, url: &str) -> ! {
-    let result = match get(url) {
+fn worker(fd: i32, url: &str, mobile: bool) -> ! {
+    let result = match get(url, mobile) {
         Ok((url, body)) => {
             let ok = [url.as_bytes(), b"\n", &body]
                 .into_iter()
@@ -90,17 +90,18 @@ struct Fetch {
     pid: i32,
     fd: i32,
     url: String,
+    mobile: bool,
     deadline: u64,
     data: Vec<u8>,
 }
 
 impl Fetch {
-    fn start(url: &str) -> Result<Self, &'static str> {
+    fn start(url: &str, mobile: bool) -> Result<Self, &'static str> {
         let (read, write) = posix::pipe().map_err(|_| "Cannot open page pipe")?;
         let pid = posix::fork();
         if pid == 0 {
             posix::close(read);
-            worker(write, url);
+            worker(write, url, mobile);
         }
         posix::close(write);
         if pid < 0 {
@@ -111,6 +112,7 @@ impl Fetch {
             pid,
             fd: read,
             url: url.into(),
+            mobile,
             deadline: sys::clock_ns().saturating_add(30_000_000_000),
             data: Vec::new(),
         })
@@ -190,7 +192,7 @@ impl Loader {
         if self
             .0
             .as_ref()
-            .is_some_and(|job| Some(job.url.as_str()) != browser.pending())
+            .is_some_and(|job| Some(job.url.as_str()) != browser.pending() || job.mobile != browser.mobile())
         {
             self.0 = None;
         }
@@ -198,7 +200,7 @@ impl Loader {
             return false;
         };
         if self.0.is_none() {
-            match Fetch::start(url) {
+            match Fetch::start(url, browser.mobile()) {
                 Ok(job) => self.0 = Some(job),
                 Err(e) => {
                     browser.complete(Err(e));

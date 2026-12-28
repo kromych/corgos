@@ -665,7 +665,13 @@ where
 enum Resource {
     Normal,
     Static,
-    Page(fn(&str, &str) -> Option<String>),
+    Page(PageOptions),
+}
+
+#[derive(Clone, Copy)]
+pub struct PageOptions {
+    pub resolve: fn(&str, &str) -> Option<String>,
+    pub mobile: bool,
 }
 
 /// An anonymous browser GET. Validate each Location as a browser link before
@@ -675,7 +681,7 @@ pub fn https_get_page<C, H, F>(
     url: &str,
     unix_secs: u64,
     trust_store: &TrustStore,
-    resolve: fn(&str, &str) -> Option<String>,
+    options: PageOptions,
     on_headers: H,
     on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -689,7 +695,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        &[], None, Resource::Page(resolve), on_headers, on_chunk,
+        &[], None, Resource::Page(options), on_headers, on_chunk,
     )
 }
 
@@ -840,10 +846,15 @@ where
             format!("{}:{}", parsed.host, parsed.port)
         };
         let method = if body.is_some() { "POST" } else { "GET" };
+        let version = corgos_abi::build_info::VERSION;
         let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{}\r\n",
-            parsed.path, host_hdr, corgos_abi::build_info::VERSION
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{version}",
+            parsed.path, host_hdr
         );
+        if matches!(resource, Resource::Page(PageOptions { mobile: true, .. })) {
+            req.push_str(&format!(" (Mobile) Sniff/{version}\r\nSec-CH-UA-Mobile: ?1"));
+        }
+        req.push_str("\r\n");
         if matches!(resource, Resource::Page(_)) {
             req.push_str("Accept: text/html, text/plain\r\nAccept-Encoding: identity\r\n");
         } else if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept")) {
@@ -902,7 +913,7 @@ where
             }
             let loc = headers.location.ok_or(HttpError::BadResponse)?;
             current_url = match resource {
-                Resource::Page(resolve) => resolve(&current_url, &loc).ok_or(HttpError::InvalidUrl)?,
+                Resource::Page(options) => (options.resolve)(&current_url, &loc).ok_or(HttpError::InvalidUrl)?,
                 _ => resolve_redirect(&parsed, &loc)?,
             };
             let next = parse_url(&current_url)?;

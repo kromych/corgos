@@ -7,7 +7,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
 
 pub const MAX_URL: usize = 1024;
-pub const MAX_BODY: usize = 512 * 1024;
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const HISTORY: usize = 4;
 const HOME: &str = "<title>Start page</title><h1>Sniff</h1>
 <p>Read the text of a web page. Press g to type an HTTPS address.</p>
@@ -51,6 +51,7 @@ pub struct Browser {
     height: usize,
     pub(crate) address: Option<String>,
     pending: Option<String>,
+    mobile: bool,
     error: Option<&'static str>,
 }
 
@@ -74,6 +75,7 @@ impl Browser {
             height: 0,
             address: None,
             pending: None,
+            mobile: false,
             error: None,
         };
         browser.resize(78, 21);
@@ -108,6 +110,14 @@ impl Browser {
         self.pending.as_deref()
     }
 
+    pub fn mobile(&self) -> bool {
+        self.mobile
+    }
+
+    pub fn set_mobile(&mut self, mobile: bool) {
+        self.mobile = mobile;
+    }
+
     pub fn status(&self) -> &str {
         if self.pending.is_some() {
             "Loading...   Esc to cancel"
@@ -118,7 +128,7 @@ impl Browser {
         } else if let Some(i) = self.page.selected {
             &self.page.links[i].target
         } else {
-            "g Open   Tab Links   Enter Follow   b Back   Space Page   q Quit"
+            "g Open   Tab Links   Enter Follow   b Back   m Mobile   q Quit"
         }
     }
 
@@ -320,6 +330,12 @@ impl Browser {
                 }
             }
             b'r' if !self.page.url.is_empty() => self.pending = Some(self.page.url.clone()),
+            b'm' => {
+                self.mobile = !self.mobile;
+                if !self.page.url.is_empty() {
+                    self.pending = Some(self.page.url.clone());
+                }
+            }
             b'j' => self.scroll(1),
             b'k' => self.scroll(-1),
             b' ' => self.scroll(self.height.saturating_sub(1).max(1) as isize),
@@ -431,6 +447,20 @@ mod tests {
         b.key(27);
         b.complete(Ok(("https://bad/".into(), "stale".into())));
         assert_eq!(b.url(), BASE);
+    }
+
+    #[test]
+    fn mobile_preference_only_reloads_remote_pages() {
+        let mut b = Browser::home();
+        b.key(b'm');
+        assert!(b.mobile() && b.pending().is_none());
+        b.navigate(BASE).unwrap();
+        b.key(b'm');
+        assert!(b.mobile());
+        b.complete(Ok((BASE.into(), "mobile".into())));
+        b.key(b'm');
+        assert!(!b.mobile());
+        assert_eq!(b.pending(), Some(BASE));
     }
 
     #[test]
