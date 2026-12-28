@@ -107,7 +107,7 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     send(b"fetch --plain\n")
     assert b"corgi@corgos" in expect(corgi)
     check_list(b"display status", b"display: operation not permitted (root required)", corgi)
-    for path in (b"/etc/shadow", b"/etc/corgi-live", b"/proc/gfx"):
+    for path in (b"/etc/shadow", b"/etc/corgi-live", b"/proc/e2fsck", b"/proc/gfx"):
         send(b"cat " + path + b"\n")
         assert b"cat: cannot open '" + path + b"'" in expect(corgi).splitlines(), path
     for app in (b"acpi", b"dmesg", b"e2fsck", b"efivar", b"perf", b"screenshot", b"sshd", b"tcpdump"):
@@ -159,6 +159,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     send(b"sudo whoami\n")
     elevated = expect(corgi + rb"|Password: ")
     assert b"Password: " not in elevated and b"root" in elevated.splitlines(), elevated
+    send(b"sudo e2fsck\n")
+    report = expect(corgi)
+    assert b"e2fsck startup status=clean errors=0 warnings=0 " in report, report
+    assert re.search(rb"elapsed_ms=\d+ mode=read-only", report), report
     check_list(b"id", identity, corgi)
     check_list(b"cat /proc/stacks", b"cat: cannot open '/proc/stacks'", corgi)
     # Enter a disposable configuration in the editor, never as shell arguments.
