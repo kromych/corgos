@@ -55,10 +55,10 @@ fn sign(v: &mut Vec<u8>, password: &str) {
     attr(v, 0x8028, &crc);
 }
 
-fn authenticated(data: &[u8], id: &[u8; 12], password: &str) -> bool {
+fn authenticated(data: &[u8], id: &[u8; 12], password: &str, request: Option<&str>) -> bool {
     if data.len() < 44
         || data.len() > 2048
-        || data[0..2] != [1, 1]
+        || data[0..2] != [u8::from(request.is_none()), 1]
         || data[4..8] != COOKIE
         || data[8..20] != *id
         || u16::from_be_bytes([data[2], data[3]]) as usize + 20 != data.len()
@@ -67,6 +67,7 @@ fn authenticated(data: &[u8], id: &[u8; 12], password: &str) -> bool {
     }
     let mut off = 20;
     let mut mapped = false;
+    let mut named = false;
     while data.len() >= off + 4 {
         let kind = u16::from_be_bytes([data[off], data[off + 1]]);
         let n = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
@@ -77,8 +78,14 @@ fn authenticated(data: &[u8], id: &[u8; 12], password: &str) -> bool {
         if kind == 0x20 && n == 8 && data[off + 5] == 1 {
             mapped = true;
         }
+        if let (6, Some(user)) = (kind, request) {
+            if named || &data[off + 4..end] != user.as_bytes() {
+                return false;
+            }
+            named = true;
+        }
         if kind == 8 {
-            if !mapped || n != 20 {
+            if (if request.is_some() { !named } else { !mapped }) || n != 20 {
                 return false;
             }
             let mut h = Hmac::<Sha1>::new_from_slice(password.as_bytes()).unwrap();
@@ -155,10 +162,29 @@ impl Ice {
         self.sent = self.sent.saturating_add(1);
         Ok(Some(v))
     }
+    /// LiveKit's publisher transport can use full ICE even if its
+    /// subscriber uses ICE-lite. Only answer an authenticated binding check
+    /// from the already selected address and port.
+    pub fn response(&self, src: (u32, u16), data: &[u8], password: &str) -> Option<Vec<u8>> {
+        let id: &[u8; 12] = data.get(8..20)?.try_into().ok()?;
+        let (remote, local) = self.username.split_once(':')?;
+        if !authenticated(data, id, password, Some(&format!("{local}:{remote}"))) {
+            return None;
+        }
+        let mut out = data[..20].to_vec();
+        out[0] = 1;
+        let mut mapped = [0; 8];
+        mapped[1] = 1;
+        mapped[2..4].copy_from_slice(&(src.1 ^ 0x2112).to_be_bytes());
+        mapped[4..8].copy_from_slice(&(src.0 ^ u32::from_be_bytes(COOKIE)).to_be_bytes());
+        attr(&mut out, 0x20, &mapped);
+        sign(&mut out, password);
+        Some(out)
+    }
     pub fn reply(&mut self, now: u64, data: &[u8]) -> bool {
         if self
             .id
-            .is_some_and(|id| authenticated(data, &id, &self.password))
+            .is_some_and(|id| authenticated(data, &id, &self.password, None))
         {
             self.id = None;
             self.since = now;
@@ -180,6 +206,17 @@ impl Drop for Ice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incoming_binding_requires_the_local_credential_and_exact_username() {
+        let addr = (0x7f000001, 7000);
+        let mut a = Ice::new("remote", "local", "right", [1; 8], 0);
+        let b = Ice::new("local", "remote", "second", [2; 8], 0);
+        let check = a.check(0, |id| id.fill(3)).unwrap().unwrap();
+        assert!(a.response(addr, &check, "right").is_none());
+        assert!(b.response(addr, &check, "wrong").is_none());
+        let ok = b.response(addr, &check, "right").unwrap();
+        assert!(a.reply(3, &ok));
+    }
     #[test]
     fn bind_checks_to_endpoint_and_transaction() {
         let peer = 0x0a000202;

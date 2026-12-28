@@ -2,8 +2,8 @@
 """Run Snout as corgi on an isolated QEMU network with a real LiveKit server.
 
 The publisher sends synthetic RGB frames only. A disposable local Matrix
-fixture issues a subscribe-only grant over HTTPS. Check the colors at the
-terminal renderer and both membership and transport cleanup on hangup.
+fixture issues a subscribe-only grant over HTTPS by default. With --chart
+verify both directions and mute/resume with no camera or microphone.
 """
 import argparse
 from array import array
@@ -91,11 +91,35 @@ def trial(console, server, joined):
     assert b"Camera off" in before and b"Mic muted" in before and b"Media server can access" in before
     # xterm's 6x6x6 color cube. Require a full cycle in sequence at the
     # guest renderer, regardless of the phase at which the guest joined.
+    header = b''.join(console.expect(b'[Q] Hang up', 5))
     for color in (160, 40, 20):
         console.expect(f";5;{color};48;5;{color}m".encode(), 10)
     # The publisher receives roster updates in batches. Keep a short call
     # open until the observer has actually seen this particular join.
     assert joined.wait(6), 'publisher did not see viewer join'
+    if server.chart:
+        assert b"[T]" in header and not server.published.is_set()
+
+        def wait(event):
+            deadline = time.monotonic() + 12
+            while not event.is_set():
+                assert time.monotonic() < deadline, "guest publication did not progress"
+                console.expect(b"\x1b[38;5;", 6)
+
+        key(b"t")
+        console.expect(b"[T] Pause", 5)
+        wait(server.colors)
+        key(b"t")
+        console.expect(b"[T] Send", 5)
+        wait(server.muted)
+        server.colors.clear()
+        key(b"t")
+        console.expect(b"[T] Pause", 5)
+        wait(server.resumed)
+        wait(server.colors)
+        print("Peer decoded guest RGB, mute and resume passed", flush=True)
+    else:
+        assert b"[T]" not in header
     stop = time.monotonic()
     key(b"q")
     console.expect(b"\x1b[0m\x1b[H\x1b[2J", 8)
@@ -114,15 +138,48 @@ async def exercise(args, server, command, key, secret, url, stun, bindings):
     from livekit import api, rtc
 
     def token(publish):
-        grant = api.VideoGrants(room_join=True, room=ROOM, can_publish=publish,
-                                can_subscribe=not publish, can_publish_data=False,
-                                can_publish_sources=["camera", "microphone"] if publish else None)
+        grant = api.VideoGrants(room_join=True, room=ROOM, can_publish=publish or args.chart,
+                                can_subscribe=not publish or args.chart, can_publish_data=False,
+                                can_publish_sources=["camera", "microphone"] if publish else
+                                ["camera"] if args.chart else None)
         return (api.AccessToken(key, secret).with_identity(SENDER if publish else VIEWER)
                 .with_grants(grant).with_ttl(timedelta(seconds=120)).to_jwt())
 
     server.grant = lambda: token(False)
     sender = rtc.Room()
     left, joined = asyncio.Event(), threading.Event()
+    server.chart = args.chart
+    async def decode(track, event):
+        stream = rtc.VideoStream(track, capacity=1, format=rtc.VideoBufferType.RGBA)
+        try:
+            phase = 0
+            async for item in stream:
+                frame = item.frame
+                assert (frame.width, frame.height) == (320, 240)
+                rgb = frame.data[:3]
+                if rgb[phase] > 180 and sum(rgb) - rgb[phase] < 60:
+                    phase = (phase + 1) % 3
+                    if phase == 0:
+                        event.set()
+        finally:
+            await stream.aclose()
+
+    @sender.on("track_subscribed")
+    def subscribed(track, publication, participant):
+        if participant.identity == VIEWER:
+            server.published.set()
+            if publication.source == rtc.TrackSource.SOURCE_CAMERA:
+                tasks.append(asyncio.create_task(decode(track, server.colors)))
+
+    @sender.on("track_muted")
+    def muted(participant, publication):
+        if participant.identity == VIEWER:
+            server.muted.set()
+
+    @sender.on("track_unmuted")
+    def resumed(participant, publication):
+        if participant.identity == VIEWER:
+            server.resumed.set()
 
     @sender.on("participant_disconnected")
     def on_leave(participant):
@@ -157,7 +214,7 @@ async def exercise(args, server, command, key, secret, url, stun, bindings):
         tasks = []
         try:
             console = await asyncio.to_thread(login, proc)
-            options = rtc.RoomOptions(auto_subscribe=False, connect_timeout=5, rtc_config=rtc.RtcConfiguration(
+            options = rtc.RoomOptions(auto_subscribe=args.chart, connect_timeout=5, rtc_config=rtc.RtcConfiguration(
                 ice_servers=[rtc.IceServer(urls=["stun:" + stun])]))
             await sender.connect(url, token(True), options)
             track = rtc.LocalVideoTrack.create_video_track("pattern", source)
@@ -170,6 +227,10 @@ async def exercise(args, server, command, key, secret, url, stun, bindings):
                     source=rtc.TrackSource.SOURCE_MICROPHONE, dtx=False, red=False))
                 tasks.append(asyncio.create_task(tone()))
             for _ in range(args.cycles):
+                server.published = threading.Event()
+                server.colors = threading.Event()
+                server.muted = threading.Event()
+                server.resumed = threading.Event()
                 joined.clear()
                 left.clear()
                 await asyncio.to_thread(trial, console, server, joined)
@@ -194,6 +255,7 @@ async def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--audio", action="store_true", help="add synthetic Opus and verify guest playback")
+    parser.add_argument("--chart", action="store_true", help="verify a guest test chart on the reference peer")
     parser.add_argument("--cycles", type=int, default=1)
     args = parser.parse_args()
     assert 1 <= args.cycles <= 100

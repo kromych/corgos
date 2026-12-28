@@ -69,7 +69,7 @@ def vpx(base):
     build.mkdir()
     subprocess.run(["../configure", "--target=generic-gnu", "--disable-examples",
                     "--disable-tools", "--disable-docs", "--disable-unit-tests",
-                    "--disable-webm-io", "--disable-vp9", "--disable-vp8-encoder",
+                    "--disable-webm-io", "--disable-vp9", "--enable-realtime-only",
                     "--disable-multithread", "--disable-runtime-cpu-detect",
                     "--disable-postproc", "--disable-libyuv", "--enable-pic"],
                    cwd=build, check=True)

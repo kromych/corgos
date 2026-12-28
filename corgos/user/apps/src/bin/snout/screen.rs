@@ -58,13 +58,14 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
 pub(crate) enum View {
     Preview,
     Receive,
-    Matrix,
+    Matrix { chart: Option<bool> },
     Duplex { fps: u32, encrypted: bool },
 }
 
 #[derive(Default)]
 pub(super) struct Screen {
     rate: Option<u32>,
+    chart: Option<bool>,
     size: (usize, usize, usize, usize),
     raster: (usize, usize),
     cells: Vec<[u8; 2]>,
@@ -104,20 +105,26 @@ impl Screen {
         view: View,
         mut write_frame: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), &'static str> {
-        if matches!(view, View::Matrix) && cols < 56 {
+        if matches!(view, View::Matrix { .. }) && cols < 56 {
             return Err("Matrix video needs 56 columns");
         }
         if cols <= CONTROLS.len() || rows < 6 {
             return Err("console too small for preview");
         }
         let size = (cols, rows, pic.width, pic.height);
-        if size != self.size {
+        let chart = if let View::Matrix { chart } = view {
+            chart
+        } else {
+            None
+        };
+        if size != self.size || self.chart != chart {
+            self.chart = chart;
             self.size = size;
             self.raster = fit(
                 pic,
                 cols,
                 rows,
-                matches!(view, View::Duplex { .. } | View::Matrix),
+                matches!(view, View::Duplex { .. } | View::Matrix { .. }),
                 info,
             );
             self.rate = None;
@@ -139,15 +146,25 @@ impl Screen {
                     pic.width, pic.height
                 );
             }
-            if matches!(view, View::Matrix) {
+            if matches!(view, View::Matrix { .. }) {
                 let _ = write!(self, "   Camera off   Mic muted");
             }
             if cols >= 48 && matches!(view, View::Preview) {
                 let _ = write!(self, "   60 s preview");
             }
             if !matches!(view, View::Duplex { .. }) {
-                let controls = if matches!(view, View::Matrix) {
-                    "Media server can access this call   [Q] Hang up"
+                let controls = if matches!(view, View::Matrix { .. }) {
+                    match (chart, cols) {
+                        (Some(true), 72..) => {
+                            "Media server can access this call   [T] Pause test chart   [Q] Hang up"
+                        }
+                        (Some(false), 72..) => {
+                            "Media server can access this call   [T] Send test chart   [Q] Hang up"
+                        }
+                        (Some(true), _) => "Media server can access this call [T] Pause [Q] Exit",
+                        (Some(false), _) => "Media server can access this call [T] Chart [Q] Exit",
+                        _ => "Media server can access this call   [Q] Hang up",
+                    }
                 } else if matches!(view, View::Receive) {
                     "Receiving    [Q] Hang up"
                 } else {

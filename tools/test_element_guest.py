@@ -120,6 +120,30 @@ async def renew(peer):
                 return
 
 
+async def chart(frame, console, lab):
+    # The synthetic Element camera has only grey bars. A moving red, green,
+    # blue sequence must have travelled from the other side of the call.
+    console.send(b"t")
+    videos = frame.locator("video")
+    phase = 0
+    async with asyncio.timeout(16):
+        while phase < 3:
+            await asyncio.sleep(0.08)
+            matches = await videos.evaluate_all("""(videos, phase) => {
+                const ctx = document.createElement("canvas").getContext("2d");
+                return videos.some(v => {
+                    if (v.readyState < 2 || v.paused || !v.videoWidth) return false;
+                    ctx.drawImage(v, 0, 0, 4, 4);
+                    const c = ctx.getImageData(1, 1, 1, 1).data;
+                    return c[phase] > 175 && c[(phase+1)%3] < 60 && c[(phase+2)%3] < 60;
+                });
+            }""", phase)
+            if matches:
+                phase += 1
+    lab.mark("Element rendered the guest RGB chart")
+    console.send(b"t")
+
+
 async def exercise(args):
     async with backend(LAB, LIVEKIT, guest=True) as lab:
         peer = Peer(lab)
@@ -133,7 +157,10 @@ async def exercise(args):
             lab.mark("Element displays corgi's observer")
             drain = asyncio.create_task(console.expect(b"Left Matrix call", 60))
             try:
-                await renew(peer)
+                if args.chart:
+                    await asyncio.gather(renew(peer), chart(frame, console, lab))
+                else:
+                    await renew(peer)
                 lab.mark("Guest renewed membership")
                 console.send(b"q")
                 output = await drain
@@ -143,6 +170,7 @@ async def exercise(args):
                 check(stats and int(stats[1]) >= int(stats[2]) >= 10, "insufficient video decoded")
                 ids = numbers(console.cells)
                 media = {"codec": "video/VP8", "frame_ids": ids, "ice_candidates": lab.guest.candidates}
+                media["returned_chart"] = args.chart
                 media.update(zip(["decoded", "displayed", "dropped", "duplicates"], map(int, stats.groups())))
                 await console.expect(PROMPT)
             finally:
@@ -163,6 +191,7 @@ if __name__ == "__main__":
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--chart", action="store_true", help="verify returning guest video in Element")
     args = parser.parse_args()
     if not args.skip_build:
         subprocess.run(

@@ -1,5 +1,5 @@
 use super::Result;
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 use core::{
     ffi::c_void,
     ptr::NonNull,
@@ -10,6 +10,7 @@ extern "C" {
     fn srtp_init() -> i32;
     fn srtp_shutdown() -> i32;
     fn rtc_new(seed: *const u8, pin: *const u8, local: *mut u8) -> *mut c_void;
+    fn rtc_pin(t: *mut c_void, pin: *const u8);
     fn rtc_step(t: *mut c_void, ms: u64, data: *const u8, len: usize) -> i32;
     fn rtc_output(t: *mut c_void, i: usize, dst: *mut u8) -> usize;
     fn rtc_destroy(t: *mut c_void);
@@ -28,11 +29,25 @@ extern "C" {
 
 static OWNED: AtomicBool = AtomicBool::new(false);
 
-/// libSRTP has a process-wide registry. Only one receiver can own it.
+struct Registry;
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // SAFETY: The final context has been destroyed. All references to the
+        // registry belong to the same thread and shutdown matches srtp_init.
+        unsafe {
+            srtp_shutdown();
+        }
+        OWNED.store(false, Ordering::Release);
+    }
+}
+
+/// libSRTP has a process-wide registry. A single task owns all its contexts.
 pub struct Transport {
     inner: NonNull<c_void>,
     pub local: [u8; 32],
     ready: bool,
+    registry: Rc<Registry>,
+    pinned: bool,
 }
 
 impl Transport {
@@ -42,32 +57,53 @@ impl Transport {
         if OWNED.swap(true, Ordering::Acquire) {
             return Err("media already active");
         }
+        // SAFETY: This task acquired exclusive ownership of the global registry.
+        if unsafe { srtp_init() } != 0 {
+            OWNED.store(false, Ordering::Release);
+            return Err("SRTP startup failed");
+        }
+        Self::create(seed, Some(remote), Rc::new(Registry))
+    }
+    fn create(
+        seed: &mut [u8; 64],
+        remote: Option<&[u8; 32]>,
+        registry: Rc<Registry>,
+    ) -> Result<Self> {
         let mut local = [0; 32];
-        // SAFETY: This thread exclusively owns the library. All three arrays
-        // have the exact C lengths. rtc_new retains none of their pointers.
+        // SAFETY: Exact-size arrays and a live registry. rtc_new retains none
+        // of their pointers. An offerer cannot start a handshake until pin().
         let inner = unsafe {
-            if srtp_init() != 0 {
-                OWNED.store(false, Ordering::Release);
-                return Err("SRTP startup failed");
-            }
-            NonNull::new(rtc_new(seed.as_ptr(), remote.as_ptr(), local.as_mut_ptr()))
+            NonNull::new(rtc_new(
+                seed.as_ptr(),
+                remote.unwrap_or(&[0; 32]).as_ptr(),
+                local.as_mut_ptr(),
+            ))
         };
         seed.fill(0);
         core::hint::black_box(seed);
-        if let Some(inner) = inner {
-            Ok(Self {
-                inner,
-                local,
-                ready: false,
-            })
-        } else {
-            // SAFETY: Matching shutdown for the successful init above.
-            unsafe {
-                srtp_shutdown();
-            }
-            OWNED.store(false, Ordering::Release);
-            Err("DTLS initialization failed")
+        Ok(Self {
+            inner: inner.ok_or("DTLS initialization failed")?,
+            local,
+            ready: false,
+            registry,
+            pinned: remote.is_some(),
+        })
+    }
+
+    pub(crate) fn publisher(&self, seed: &mut [u8; 64]) -> Result<Self> {
+        Self::create(seed, None, Rc::clone(&self.registry))
+    }
+    pub(crate) fn pin(&mut self, remote: &[u8; 32]) -> Result<()> {
+        if self.pinned {
+            return Err("publisher fingerprint changed");
         }
+        // SAFETY: Exclusive context, 32 bytes copied before returning. No
+        // handshake can have started while pinned was false.
+        unsafe {
+            rtc_pin(self.inner.as_ptr(), remote.as_ptr());
+        }
+        self.pinned = true;
+        Ok(())
     }
 
     pub fn ready(&self) -> bool {
@@ -80,7 +116,7 @@ impl Transport {
         packet: &[u8],
         mut send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if self.ready || packet.len() > 4096 {
+        if !self.pinned || self.ready || packet.len() > 4096 {
             return Err("invalid DTLS datagram");
         }
         // SAFETY: Exclusive context, immutable input consumed before returning.
@@ -120,12 +156,17 @@ impl Transport {
     }
 
     pub fn protect_control(&mut self, data: &[u8], dst: &mut [u8]) -> Result<usize> {
+        self.protect(true, data, dst)
+    }
+
+    pub(crate) fn protect(&mut self, control: bool, data: &[u8], dst: &mut [u8]) -> Result<usize> {
+        let min = if control { 8 } else { 12 };
         if !self.ready
-            || !(8..=1400).contains(&data.len())
+            || !(min..=1400).contains(&data.len())
             || dst.len() < data.len() + 148
             || dst.as_ptr().align_offset(4) != 0
         {
-            return Err("invalid outgoing RTCP");
+            return Err("invalid outgoing RTP/RTCP");
         }
         dst[..data.len()].copy_from_slice(data);
         // SAFETY: Aligned, exclusive destination with space for the maximum
@@ -134,13 +175,13 @@ impl Transport {
             rtc_packet(
                 self.inner.as_ptr(),
                 1,
-                1,
+                control as i32,
                 dst.as_mut_ptr(),
                 data.len() as i32,
             )
         };
         if n <= 0 || n as usize > dst.len() {
-            return Err("SRTCP protection failed");
+            return Err("SRTP protection failed");
         }
         Ok(n as usize)
     }
@@ -151,9 +192,7 @@ impl Drop for Transport {
         // SAFETY: Sole owner, no native callbacks run between Rust invocations.
         unsafe {
             rtc_destroy(self.inner.as_ptr());
-            srtp_shutdown();
         }
-        OWNED.store(false, Ordering::Release);
     }
 }
 

@@ -9,6 +9,9 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 
 pub trait Output {
+    fn publish(&mut self, _ip: u32, _port: u16, _data: &[u8]) -> Result<()> {
+        Err("no publisher socket")
+    }
     fn signal(&mut self, data: &[u8]) -> Result<()>;
     fn media(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()>;
 }
@@ -18,6 +21,7 @@ pub struct Datagram(pub [u8; 4096]);
 
 pub struct Receiver {
     ws: WebSocket,
+    publisher: Option<crate::publisher::Publisher>,
     signal: Signal,
     random: fn(&mut [u8]),
     local: Local,
@@ -54,6 +58,7 @@ impl Receiver {
     ) -> Result<Self> {
         Ok(Self {
             ws,
+            publisher: None,
             signal: Signal::default(),
             random,
             local: Local::new(local, random),
@@ -180,6 +185,25 @@ impl Receiver {
                             Action::Candidate(s) => {
                                 self.port = self.port.or_else(|| candidate(&s, self.peer))
                             }
+                            Action::Published(sid) => {
+                                let offer = self
+                                    .publisher
+                                    .as_mut()
+                                    .ok_or("unsolicited publication")?
+                                    .offer(sid)?;
+                                self.write(2, &offer, out)?;
+                            }
+                            Action::Answer(sdp, id) => {
+                                self.publisher
+                                    .as_mut()
+                                    .ok_or("unsolicited answer")?
+                                    .answer(sdp, id, ms)?;
+                            }
+                            Action::PublishCandidate(s) => {
+                                if let Some(tx) = &mut self.publisher {
+                                    tx.candidate(&s);
+                                }
+                            }
                             Action::Send(m) => self.write(2, &m, out)?,
                             Action::None => {}
                         }
@@ -200,6 +224,12 @@ impl Receiver {
     pub fn tick(&mut self, ms: u64, out: &mut impl Output) -> Result<()> {
         if self.decoded == 0 && ms.saturating_sub(self.start) > 15000 {
             return Err(self.stage());
+        }
+        if let Some(tx) = &mut self.publisher {
+            if !self.signal.can_publish {
+                return Err("publication permission revoked");
+            }
+            tx.tick(ms, self.random, out)?;
         }
         if let Some(ping) = self.signal.heartbeat(ms)? {
             self.write(2, &ping, out)?;
@@ -225,8 +255,8 @@ impl Receiver {
             return Ok(());
         };
         let us = u32::from_be_bytes(self.local.tie[..4].try_into().unwrap());
-        let mut buf = Datagram([0; 4096]);
         if let Some(pli) = self.frames.feedback(ms, us, stream.ssrc) {
+            let mut buf = Datagram([0; 4096]);
             let n = link.dtls.protect_control(&pli, &mut buf.0)?;
             out.media(self.peer, port, &buf.0[..n])?;
         }
@@ -234,6 +264,7 @@ impl Receiver {
             self.report_at = ms + 2000;
             let mut rr = [0x80, 201, 0, 1, 0, 0, 0, 0];
             rr[4..].copy_from_slice(&us.to_be_bytes());
+            let mut buf = Datagram([0; 4096]);
             let n = link.dtls.protect_control(&rr, &mut buf.0)?;
             out.media(self.peer, port, &buf.0[..n])?;
         }
@@ -324,6 +355,68 @@ impl Receiver {
             .and_then(|t| self.timeline.delay(t, queued_frames as u32, ms))
             .unwrap_or(0)
             .clamp(0, 60) as u64
+    }
+
+    /// Only after a deliberate test-pattern request. The media server's
+    /// publication permission alone never starts an outgoing track.
+    pub fn start_chart(&mut self, local: (u32, u16), ms: u64, out: &mut impl Output) -> Result<()> {
+        let link = self.secure.as_ref().ok_or("no subscriber transport")?;
+        if !link.dtls.ready()
+            || !self.signal.can_publish
+            || self.publisher.is_some()
+            || self.selected().is_none()
+            || local.0 != self.local.addr.0
+            || local.1 == 0
+            || local.1 == self.local.addr.1
+        {
+            return Err("publisher needs its own socket on the active interface");
+        }
+        self.publisher = Some(crate::publisher::Publisher::new(
+            &link.dtls,
+            self.peer,
+            local,
+            ms,
+            self.random,
+        )?);
+        self.write(2, &signal::add_chart(), out)
+    }
+    pub fn can_pause(&self) -> bool {
+        self.publisher.as_ref().is_some_and(|tx| tx.approved())
+    }
+    pub fn can_publish(&self) -> bool {
+        self.signal.can_publish
+    }
+    pub fn pause_chart(&mut self, paused: bool, out: &mut impl Output) -> Result<()> {
+        let mute = self
+            .publisher
+            .as_mut()
+            .ok_or("no publisher")?
+            .pause(paused)?;
+        self.write(2, &mute, out)
+    }
+    pub fn publisher_stage(&self) -> Option<&'static str> {
+        self.publisher.as_ref().map(|p| p.stage())
+    }
+    pub fn publisher_packet(
+        &mut self,
+        src: (u32, u16),
+        data: &mut [u8],
+        ms: u64,
+        out: &mut impl Output,
+    ) -> Result<()> {
+        if let Some(tx) = &mut self.publisher {
+            tx.input(src, data, ms, out)?;
+        }
+        Ok(())
+    }
+    pub fn request_frame(&self) -> Option<bool> {
+        self.publisher.as_ref()?.requested()
+    }
+    pub fn queue_chart(&mut self, data: &[u8], ms: u64) -> Result<()> {
+        self.publisher
+            .as_mut()
+            .ok_or("no publisher")?
+            .queue(data, ms)
     }
 
     pub fn leave(&self, out: &mut impl Output) -> Result<()> {

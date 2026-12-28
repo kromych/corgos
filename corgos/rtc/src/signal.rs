@@ -128,6 +128,9 @@ impl<'a> Fields<'a> {
 
 pub enum Action<'a> {
     Offer(&'a str, u64),
+    Published(&'a str),
+    Answer(&'a str, u64),
+    PublishCandidate(String),
     Candidate(String),
     Send(Vec<u8>),
     None,
@@ -144,6 +147,8 @@ pub struct Signal {
     pub track: Option<Track>,
     pub audio: Option<Track>,
     pub joined: bool,
+    pub can_publish: bool,
+    pub can_speak: bool,
     pub unrecognized: bool,
     ping_at: u64,
     interval: u64,
@@ -183,6 +188,37 @@ fn publication(peer: &Fields<'_>, audio: bool) -> Result<Option<Track>> {
     Ok(None)
 }
 
+// LiveKit can restrict a publisher to a subset of track sources. Handle
+// both protobuf encodings for a repeated enum, including split packed fields.
+fn permissions(peer: &Fields<'_>) -> Result<(bool, bool)> {
+    let grant = Fields::parse(peer.bytes(11)?)?;
+    if grant.number(2)? != 1 {
+        return Ok((false, false));
+    }
+    let mut any = false;
+    let mut video = false;
+    let mut audio = false;
+    let mut source = |id| {
+        any = true;
+        video |= id == 1;
+        audio |= id == 2;
+    };
+    for (kind, value) in grant.0 {
+        if kind == 9 {
+            match value {
+                Value::Number(n) => source(n),
+                Value::Bytes(mut bytes) if bytes.len() <= 32 => {
+                    while !bytes.is_empty() {
+                        source(var(&mut bytes)?);
+                    }
+                }
+                _ => return Err(INVALID),
+            }
+        }
+    }
+    Ok((!any || video, !any || audio))
+}
+
 impl Signal {
     fn participants<'a>(
         &mut self,
@@ -196,6 +232,7 @@ impl Signal {
             let (identity, sid) = (peer.required(2)?, peer.required(1)?);
             let gone = peer.number(3)? == 3;
             if identity == expected || sid == self.local_sid {
+                (self.can_publish, self.can_speak) = permissions(&peer)?;
                 if gone || identity != expected || sid != self.local_sid {
                     return Err("LiveKit session changed");
                 }
@@ -277,12 +314,33 @@ impl Signal {
                     return Err("unexpected LiveKit identity or server");
                 }
                 self.local_sid = me.required(1)?.into();
+                (self.can_publish, self.can_speak) = permissions(&me)?;
                 self.joined = true;
                 self.interval = join.number(11)?.clamp(1, 5) * 1000;
                 self.timeout = join.number(10)?.clamp(10, 30) * 1000;
                 self.last_pong = ms;
                 self.ping_at = ms + self.interval;
                 self.participants(join.children(3), expected, allowed)
+            }
+            2 => {
+                let answer = fields()?;
+                let sdp = answer.text(2)?;
+                if sdp.len() > 65536 || answer.text(1)? != "answer" {
+                    return Err(INVALID);
+                }
+                Ok(Action::Answer(sdp, answer.number(3)?))
+            }
+            6 => {
+                let published = fields()?;
+                let t = Fields::parse(published.bytes(2)?)?;
+                if published.required(1)? != CHART
+                    || t.number(2)? != 1
+                    || t.number(9)? != 1
+                    || t.number(16)? != 0
+                {
+                    return Err("unexpected LiveKit publication");
+                }
+                Ok(Action::Published(t.required(1)?))
             }
             3 => {
                 let offer = fields()?;
@@ -294,7 +352,7 @@ impl Signal {
             }
             4 => {
                 let msg = fields()?;
-                if msg.number(2)? != 1 {
+                if msg.number(2)? > 1 {
                     return Ok(Action::None);
                 }
                 let b = msg.bytes(1)?;
@@ -305,7 +363,11 @@ impl Signal {
                 let Some(s) = v.get("candidate").and_then(|s| s.as_str()) else {
                     return Err(INVALID);
                 };
-                Ok(Action::Candidate(s.into()))
+                Ok(if msg.number(2)? == 1 {
+                    Action::Candidate(s.into())
+                } else {
+                    Action::PublishCandidate(s.into())
+                })
             }
             5 => self.participants(fields()?.children(1), expected, allowed),
             8 | 19 | 24 => Err("LiveKit session ended"),
@@ -351,6 +413,30 @@ impl Signal {
     }
 }
 
+const CHART: &str = "snout-chart";
+pub(crate) fn add_chart() -> Vec<u8> {
+    let mut m = Message::default();
+    m.bytes(1, CHART.as_bytes());
+    m.bytes(2, b"Snout test pattern");
+    m.number(3, 1);
+    m.number(4, 320);
+    m.number(5, 240);
+    m.number(8, 1);
+    m.envelope(4)
+}
+pub(crate) fn mute(sid: &str, paused: bool) -> Vec<u8> {
+    let mut m = Message::default();
+    m.bytes(1, sid.as_bytes());
+    m.number(2, u64::from(paused));
+    m.envelope(5)
+}
+pub(crate) fn offer(sdp: &str) -> Vec<u8> {
+    let mut m = Message::default();
+    m.bytes(1, b"offer");
+    m.bytes(2, sdp.as_bytes());
+    m.number(3, 1);
+    m.envelope(1)
+}
 pub fn answer(sdp: &str, id: u64) -> Vec<u8> {
     let mut msg = Message::default();
     msg.bytes(1, b"answer");
@@ -365,6 +451,18 @@ pub fn leave() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restrict_publication_by_source() {
+        let test = |bytes: &[u8]| {
+            permissions(&Fields::parse(&Message(bytes.to_vec()).envelope(11)).unwrap())
+        };
+        assert_eq!(test(&[]), Ok((false, false)));
+        assert_eq!(test(&[16, 1]), Ok((true, true)));
+        assert_eq!(test(&[16, 1, 74, 1, 1]), Ok((true, false)));
+        assert_eq!(test(&[16, 1, 72, 2]), Ok((false, true)));
+        assert_eq!(test(&[16, 1, 74, 1, 3]), Ok((false, false)));
+        assert!(test(&[16, 1, 74, 1, 128]).is_err());
+    }
     fn join(identity: &str, encryption: u64) -> Vec<u8> {
         let mut t = Message::default();
         t.bytes(1, b"TR_1");

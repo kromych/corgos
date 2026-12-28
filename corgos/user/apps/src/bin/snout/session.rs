@@ -22,6 +22,7 @@ pub(super) struct Session {
     jwt: String,
     participants: Vec<String>,
     input: Vec<u8>,
+    toggle: bool,
 }
 
 impl Drop for Session {
@@ -117,11 +118,13 @@ impl Session {
     }
 
     fn refresh(&mut self, wait: i32) -> Result<(), &'static str> {
-        if !self.lease.owned_by(posix::getppid())
-            || posix::console_idle_timeout().is_none()
-            || preview::key(0)? == Some(b'q')
-        {
+        if !self.lease.owned_by(posix::getppid()) || posix::console_idle_timeout().is_none() {
             return Err(ENDED);
+        }
+        match preview::key(0)? {
+            Some(b'q') => return Err(ENDED),
+            Some(b't') => self.toggle = true,
+            _ => {}
         }
         let mut fds = [PollFd {
             fd: CONTROL,
@@ -162,6 +165,10 @@ impl Session {
             result?;
         }
         Err(INVALID)
+    }
+
+    pub(super) fn chart_request(&mut self) -> bool {
+        core::mem::take(&mut self.toggle)
     }
 
     pub(super) fn active(&mut self) -> bool {

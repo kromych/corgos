@@ -1,4 +1,4 @@
-//! Receive-only foreground MatrixRTC session. The media task never opens a
+//! Foreground MatrixRTC session. The media task never opens a
 //! camera or microphone. It receives only a scoped SFU grant on a private pipe.
 use super::{
     posix,
@@ -64,11 +64,20 @@ impl HttpStream for Deadline {
 struct Pipes {
     tls: TlsHttpStream<Deadline>,
     udp: posix::UdpSocket,
+    publisher: Option<posix::UdpSocket>,
 }
 impl Output for Pipes {
     fn signal(&mut self, wire: &[u8]) -> Result<()> {
         self.tls.inner().until.set(now() + 250);
         self.tls.write_all(wire).map_err(|_| CLOSED)
+    }
+    fn publish(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()> {
+        let sock = self.publisher.as_mut().ok_or("missing publisher socket")?;
+        match sock.try_send_to(data, ip, port) {
+            Ok(_) => Ok(()),
+            Err(e) if e == -EAGAIN => Ok(()),
+            _ => Err("publisher send failed"),
+        }
     }
     fn media(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()> {
         match self.udp.try_send_to(data, ip, port) {
@@ -79,7 +88,7 @@ impl Output for Pipes {
     }
 }
 
-fn show(rx: &mut Receiver, screen: &mut Screen) -> Result<()> {
+fn show(rx: &mut Receiver, screen: &mut Screen, sending: bool) -> Result<()> {
     let size = posix::tty_size(1).ok_or("cannot read console size")?;
     let (width, height) = rx.last_size.ok_or("missing video frame")?;
     let mut pic = Picture {
@@ -92,7 +101,9 @@ fn show(rx: &mut Receiver, screen: &mut Screen) -> Result<()> {
         "Snout  Matrix  VP8",
         size,
         &sys::sysinfo().unwrap_or_default(),
-        View::Matrix,
+        View::Matrix {
+            chart: rx.can_publish().then_some(sending),
+        },
         write_frame,
     );
     rx.pixels = core::mem::take(&mut pic.pixels);
@@ -116,6 +127,7 @@ impl Summary {
 }
 
 fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<Summary> {
+    let mut chart: Option<Chart> = None;
     let mut speaker = super::speaker::Speaker::default();
     let mut due: Option<u64> = None;
     let mut screen = Screen::default();
@@ -151,6 +163,21 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
         }
         if rx.decoded > 0 && now().saturating_sub(last) > 5000 {
             return Err("video stalled");
+        }
+        if session.chart_request() && rx.can_publish() && rx.decoded > 0 {
+            if let Some(c) = &mut chart {
+                if rx.can_pause() {
+                    rx.pause_chart(c.sending, pipes)?;
+                    c.sending = !c.sending;
+                    due = Some(now());
+                }
+            } else {
+                chart = Some(Chart::start(rx, pipes)?);
+                due = Some(now());
+            }
+        }
+        if let Some(c) = &mut chart {
+            c.drive(rx, pipes, &mut udp)?;
         }
         speaker.update(rx, now());
         rx.tick(now(), pipes)?;
@@ -212,7 +239,7 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
             if !session.active() || !rx.selected().is_some_and(|id| session.allows(id)) {
                 break;
             }
-            show(rx, &mut screen)?;
+            show(rx, &mut screen, chart.as_ref().is_some_and(|c| c.sending))?;
             due = None;
             shown += 1;
             last = now();
@@ -255,7 +282,11 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
     if !session.active() {
         return Ok(Summary::default());
     }
-    let mut pipes = Pipes { tls, udp };
+    let mut pipes = Pipes {
+        tls,
+        udp,
+        publisher: None,
+    };
     pipes.signal(&request.0)?;
     drop(request);
     let mut rx = Receiver::new(ws, local, remote, now(), sys::random_bytes)?;
@@ -270,4 +301,72 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
 #[no_mangle]
 extern "C" fn exit(status: i32) -> ! {
     posix::exit(status)
+}
+
+// The chart is generated from scratch. The publisher has no reference to
+// camera pixels, received pictures or application display buffers.
+struct Chart {
+    encoder: corgos_rtc::encode::Encoder,
+    pixels: alloc::vec::Vec<u32>,
+    data: alloc::vec::Vec<u8>,
+    sending: bool,
+    due: u64,
+    count: usize,
+}
+impl Chart {
+    fn start(rx: &mut Receiver, pipes: &mut Pipes) -> Result<Self> {
+        let sock = posix::UdpSocket::bind_for_tcp(pipes.tls.inner().tcp.fd(), 0)
+            .map_err(|_| "cannot bind publisher socket")?;
+        let local = sock
+            .local_addr()
+            .map_err(|_| "cannot query publisher address")?;
+        let encoder = corgos_rtc::encode::Encoder::new(320, 240, 15, 240)?;
+        pipes.publisher = Some(sock);
+        rx.start_chart(local, now(), pipes)?;
+        Ok(Self {
+            encoder,
+            pixels: vec![0; 320 * 240],
+            data: alloc::vec::Vec::new(),
+            sending: true,
+            due: 0,
+            count: 0,
+        })
+    }
+    fn drive(&mut self, rx: &mut Receiver, pipes: &mut Pipes, packet: &mut Datagram) -> Result<()> {
+        for _ in 0..8 {
+            let sock = pipes.publisher.as_mut().ok_or("missing publisher socket")?;
+            match sock.try_recv_from(&mut packet.0) {
+                Ok((n, ip, port)) => {
+                    rx.publisher_packet((ip, port), &mut packet.0[..n], now(), pipes)?
+                }
+                Err(e) if e == -EAGAIN => break,
+                Err(e) if e == -EMSGSIZE => continue,
+                Err(_) => return Err("publisher receive failed"),
+            }
+        }
+        let ms = now();
+        if !self.sending || ms < self.due {
+            return Ok(());
+        }
+        let Some(force) = rx.request_frame() else {
+            return Ok(());
+        };
+        let phase = (self.count / 6) % 3;
+        self.pixels.fill([0xdd0000, 0x00dd00, 0x0000dd][phase]);
+        let x = self.count * 4 % 300;
+        for row in self.pixels.as_chunks_mut::<320>().0.iter_mut().skip(192) {
+            row[x..x + 16].fill(0x00ffffff);
+        }
+        self.encoder.encode(
+            &self.pixels,
+            force || self.count.is_multiple_of(30),
+            &mut self.data,
+        )?;
+        if !self.data.is_empty() {
+            rx.queue_chart(&self.data, ms)?;
+        }
+        self.count = self.count.wrapping_add(1);
+        self.due = ms + 67;
+        Ok(())
+    }
 }

@@ -16,10 +16,20 @@ fn random(b: &mut [u8]) {
 struct Pipes {
     tcp: TcpStream,
     udp: UdpSocket,
+    tx: UdpSocket,
 }
 impl Output for Pipes {
     fn signal(&mut self, data: &[u8]) -> Result<()> {
         self.tcp.write_all(data).map_err(|_| "TCP write")
+    }
+    fn publish(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()> {
+        if Ipv4Addr::from(ip) != HOST {
+            return Err("nonlocal publisher");
+        }
+        self.tx
+            .send_to(data, (HOST, port))
+            .map_err(|_| "publisher write")?;
+        Ok(())
     }
     fn media(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()> {
         if Ipv4Addr::from(ip) != HOST {
@@ -43,7 +53,15 @@ fn main() -> Result<()> {
     let udp = UdpSocket::bind((HOST, 0)).map_err(|_| "UDP bind")?;
     tcp.set_nonblocking(true).unwrap();
     udp.set_nonblocking(true).unwrap();
-    let mut pipes = Pipes { tcp, udp };
+    let tx = UdpSocket::bind((HOST, 0)).unwrap();
+    tx.set_nonblocking(true).unwrap();
+    let mut pipes = Pipes { tcp, udp, tx };
+    let chart = std::env::args().nth(2).as_deref() == Some("--chart");
+    let mut pub_stage = "";
+    let mut due = 0;
+    let mut sent = 0usize;
+    let mut encoder = corgos_rtc::encode::Encoder::new(320, 240, 15, 240)?;
+    let mut data = Vec::new();
     let mut nonce = [0; 16];
     random(&mut nonce);
     let (head, ws) =
@@ -75,6 +93,47 @@ fn main() -> Result<()> {
             println!("{now} ms {stage}");
         }
         let mut datagram = Datagram([0; 4096]);
+        if chart && rx.decoded > 0 {
+            if rx.publisher_stage().is_none() {
+                rx.start_chart(
+                    (HOST.into(), pipes.tx.local_addr().unwrap().port()),
+                    now,
+                    &mut pipes,
+                )?;
+            }
+            if let Some(stage) = rx.publisher_stage() {
+                if stage != pub_stage {
+                    println!("{now} ms {stage}");
+                    pub_stage = stage;
+                }
+            }
+            for _ in 0..8 {
+                let Ok((n, SocketAddr::V4(src))) = pipes.tx.recv_from(&mut datagram.0) else {
+                    break;
+                };
+                rx.publisher_packet(
+                    ((*src.ip()).into(), src.port()),
+                    &mut datagram.0[..n],
+                    now,
+                    &mut pipes,
+                )?;
+            }
+            if rx.request_frame().is_some() && now >= due {
+                let c = [0xdd0000, 0x00dd00, 0x0000dd][sent / 5 % 3];
+                encoder.encode(
+                    &vec![c; 320 * 240],
+                    sent.is_multiple_of(5) || rx.request_frame() == Some(true),
+                    &mut data,
+                )?;
+                rx.queue_chart(&data, now)?;
+                due = now + 65;
+                sent += 1;
+                if sent == 50 && rgb == 3 {
+                    rx.leave(&mut pipes)?;
+                    return Ok(());
+                }
+            }
+        }
         for _ in 0..32 {
             let Ok((n, SocketAddr::V4(src))) = pipes.udp.recv_from(&mut datagram.0) else {
                 break;
@@ -88,10 +147,10 @@ fn main() -> Result<()> {
                 let (w, h) = rx.last_size.unwrap();
                 let [_, r, g, b] = rx.pixels[h / 2 * w + w / 2].to_be_bytes();
                 let p = [r, g, b];
-                if p[rgb] > 180 && p[(rgb + 1) % 3] < 60 && p[(rgb + 2) % 3] < 60 {
+                if rgb < 3 && p[rgb] > 180 && p[(rgb + 1) % 3] < 60 && p[(rgb + 2) % 3] < 60 {
                     println!("{now} ms VP8 {w}x{h} phase {rgb}");
                     rgb += 1;
-                    if rgb == 3 {
+                    if rgb == 3 && !chart {
                         rx.leave(&mut pipes)?;
                         println!(
                             "decoded={} loss={:?} auth_rejected={}",

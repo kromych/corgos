@@ -320,7 +320,7 @@ fn matrix_video_keeps_transport_and_capture_status_visible() {
                 "Snout  Matrix  VP8",
                 size,
                 &Default::default(),
-                screen::View::Matrix,
+                screen::View::Matrix { chart: None },
                 |bytes| {
                     output.extend_from_slice(bytes);
                     true
@@ -345,7 +345,7 @@ fn matrix_video_keeps_transport_and_capture_status_visible() {
             "Snout  Matrix  VP8",
             (40, 12),
             &Default::default(),
-            screen::View::Matrix,
+            screen::View::Matrix { chart: None },
             |_| true
         )
         .is_err());

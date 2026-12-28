@@ -26,7 +26,7 @@ pub struct Offer<'a> {
 pub struct Local {
     pub addr: (u32, u16),
     pub user: String,
-    password: String,
+    pub(crate) password: String,
     session: u64,
     version: u64,
     pub tie: [u8; 8],
@@ -241,5 +241,58 @@ impl Local {
             }
         }
         s
+    }
+}
+
+impl Local {
+    pub(crate) fn publish(&mut self, pin: &[u8; 32], ssrc: u32) -> String {
+        self.version += 1;
+        let mut fingerprint = String::new();
+        for (i, b) in pin.iter().enumerate() {
+            if i != 0 {
+                fingerprint.push(':');
+            }
+            let _ = write!(fingerprint, "{b:02X}");
+        }
+        format!(
+            concat!(
+                "v=0\r\no=- {} {} IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+                "a=group:BUNDLE 0\r\na=msid-semantic: WMS *\r\n",
+                "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n",
+                "a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:sha-256 {}\r\n",
+                "a=setup:actpass\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\n",
+                "a=rtcp-fb:96 nack pli\r\na=msid:snout snout-chart\r\n",
+                "a=ssrc:{} cname:snout\r\na=ssrc:{} msid:snout snout-chart\r\n",
+                "a=candidate:1 1 udp 2130706431 {} {} typ host\r\na=end-of-candidates\r\n"
+            ),
+            self.session,
+            self.version,
+            self.user,
+            self.password,
+            fingerprint,
+            ssrc,
+            ssrc,
+            Ipv4Addr::from(self.addr.0),
+            self.addr.1
+        )
+    }
+}
+impl Remote {
+    pub(crate) fn subscriber(s: &str) -> Result<Self> {
+        if !s.starts_with("v=0\r\n")
+            || unique(s, "a=setup:")? != "passive"
+            || unique(s, "a=mid:")? != "0"
+            || unique(s, "m=")? != "video 9 UDP/TLS/RTP/SAVPF 96"
+            || !unique(s, "a=rtpmap:96 ")?.eq_ignore_ascii_case("VP8/90000")
+            || !s.lines().any(|l| l == "a=rtcp-mux")
+            || !s.lines().any(|l| l == "a=recvonly")
+        {
+            return Err("unsupported LiveKit publisher answer");
+        }
+        Ok(Self {
+            user: credential(s, "a=ice-ufrag:", 4)?.into(),
+            password: credential(s, "a=ice-pwd:", 22)?.into(),
+            pin: fingerprint(s)?,
+        })
     }
 }

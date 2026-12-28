@@ -186,6 +186,12 @@ static int media_keys(struct transport *t) {
     return status ? -1 : 1;
 }
 
+// An offerer learns its peer's fingerprint only in the authenticated
+// answer. Rust permits installing it once, before the first handshake step.
+void rtc_pin(struct transport *t, const uint8_t *pin) {
+    memcpy(t->pin, pin, sizeof(t->pin));
+}
+
 int rtc_step(struct transport *t, uint64_t ms, const uint8_t *input, size_t len) {
     t->input = input;
     t->len = len;
