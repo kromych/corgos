@@ -36,6 +36,8 @@ The snapshot shows whether the room call slot is open. Each user ID is followed 
 
 The client never joins, sends a notification, opens a camera or contacts an advertised media service. The access token stays on the connection to the configured homeserver. Encrypted rooms and slots require key handling that CorgOS does not yet implement. Matrix audio and video playback, publishing and legacy room-state calls are unavailable. The LAN modes below use a separate protocol.
 
+The [Matrix and Element Call implementation plan](snout_matrix_plan.md) describes the proposed join flow and how to test it against Element.
+
 ### How discovery works
 
 The client checks API versions and queries [MatrixRTC transports](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv1rtctransports) before requesting one filtered [sync](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3sync) with `use_state_after=true` and `set_presence=offline`. It requires the room creation event and current member state. It does not advance a device sync cursor. Servers can split sticky events across responses, so a snapshot can miss participants. Each response is limited to 512 KiB. A snapshot accepts up to 1,024 state events and 512 timeline and sticky events combined.
