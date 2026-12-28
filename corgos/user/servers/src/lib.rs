@@ -103,6 +103,8 @@ pub const SLOT_NIC3_TX_NOTIF: CapId = 49;
 /// when firmware advertises a supported `PNP0C0A` battery.
 pub const SLOT_EC_DATA_IO: CapId = 50;
 pub const SLOT_EC_CMD_IO: CapId = 51;
+/// Private process server control endpoint. USB transport is a separate endpoint.
+pub const SLOT_BLUETOOTH_EP: CapId = 53;
 
 /// Keep input responsive when audiod is still probing or has stalled.
 /// A timed-out adjustment or mute toggle may already have taken effect, so never retry it.

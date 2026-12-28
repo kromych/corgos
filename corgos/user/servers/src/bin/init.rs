@@ -1626,6 +1626,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let mut nic3_caps = (0 as CapId, 0 as CapId, 0 as CapId);
     let mut usb_blk_ep: CapId = 0;
     let mut net_deps = 0u32;
+    let mut bluetooth_transport = None;
 
     let (mut net_cfg, net_mmio, net_irq_cap, extra_net_caps) = if let Some(d) = hw.net_devs[0] {
         let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
@@ -1975,7 +1976,14 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             use_msix: if msi_used { 1 } else { 0 },
             ..Default::default()
         };
+        let hci_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("USB Bluetooth endpoint");
+        bluetooth_transport = Some(
+            sys::cap_derive(hci_ep, CapRights::SEND | CapRights::GRANT, 0)
+                .expect("Bluetooth USB send"),
+        );
+        xhci_cfg.hw_present |= corgos_abi::bt_usb::PRESENT;
         let mut xhci_caps = vec![
+            (hci_ep, corgos_abi::bt_usb::SLOT),
             (uep, SLOT_SVC_EP),
             (mmio, SLOT_HW_REG),
             (ic, SLOT_HW_IRQ),
@@ -2291,6 +2299,41 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
         },
     );
 
+    // Only bluetoothd can reach xhcid's HCI endpoint. The host also runs
+    // without a controller for offline diagnostics and deterministic replay.
+    let bt_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("Bluetooth control");
+    // init needs GRANT to install the client endpoint in posixd.
+    let bt_send = sys::cap_derive(bt_ep, CapRights::SEND | CapRights::GRANT, 0)
+        .expect("Bluetooth send");
+    let mut bt_caps = vec![(bt_ep, SLOT_SVC_EP)];
+    let mut bt_cfg = ServerBootConfig {
+        magic: SERVER_CFG_MAGIC,
+        target_cpu: cpus.xhci,
+        ..Default::default()
+    };
+    if let Some(transport) = bluetooth_transport {
+        bt_caps.push((transport, corgos_abi::bt_usb::SLOT));
+        bt_cfg.hw_present |= corgos_abi::bt_usb::PRESENT;
+    }
+    sup.register(
+        DaemonSpec {
+            id: DaemonId::Bluetooth,
+            name: "bluetoothd",
+            deps_mask: if bluetooth_transport.is_some() { DaemonId::Xhci.bit() } else { 0 },
+            policy: RESTART_POLICY,
+            cascade_on_restart: false,
+        },
+        DaemonRuntime {
+            id: DaemonId::Bluetooth,
+            binary: "bluetoothd",
+            cfg: bt_cfg,
+            caps: bt_caps,
+            has_ramdisk: false,
+            aspace_cap: 0,
+            tid: 0,
+        },
+    );
+
     // 4. Register `Vfs` with all synchronous block and /proc providers.
     let vfs_cpu = cpus.vfs;
     let has_live_rd = live_ramdisk.is_some();
@@ -2501,6 +2544,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (net_send, SLOT_NET_EP),
                 (gfx_send, SLOT_GFX_EP),
                 (audio_send, SLOT_AUDIO_EP),
+                (bt_send, corgos_servers::SLOT_BLUETOOTH_EP),
                 (perf_srv_cap, CAP_PERF_READER),
                 (wake_wait, SLOT_WAKE_NOTIF),
                 (jail_ctrl, SLOT_JAIL_CTRL),
