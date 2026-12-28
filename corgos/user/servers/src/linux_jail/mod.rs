@@ -14,6 +14,11 @@ mod fs;
 mod mem;
 mod net;
 mod proc;
+mod poll;
+mod wait;
+
+pub use poll::PollTarget;
+pub use wait::{SocketOptions, SocketWait};
 
 use crate::posix_state::PosixState;
 use corgos_abi::cap::CapId;
@@ -48,9 +53,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
     } else {
         LinuxArch::Aarch64
     };
-    let bsd = st.procs.get(&pid).is_some_and(|p| {
-        p.abi == corgos_elf_posix::elf_loader::ImageAbi::FreeBsd
-    });
+    let bsd = freebsd::active(st, pid);
     let sc = if bsd {
         match freebsd::translate(st, pid, aspace, caller_tid, arch, &mut msg) {
             Ok(sc) => sc,
@@ -62,10 +65,16 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
     } else {
         decode_linux_syscall(arch, msg.tag)
     };
+    if wait::dispatch(st, pid, aspace, sc, msg.words, reply_cap) {
+        return;
+    }
     let [a0, a1, a2, a3, _, _] = msg.words;
 
     // 1. Syscalls that may defer reply or terminate the calling thread (`read`, `execve`, `wait4`, `futex`, `exit`).
     match sc {
+        LinuxSyscall::Poll | LinuxSyscall::PPoll | LinuxSyscall::Select | LinuxSyscall::PSelect6 => {
+            return poll::dispatch(st, pid, aspace, sc, msg.words, reply_cap);
+        }
         LinuxSyscall::Read => {
             if let Some(r) = fs::handle_linux_read(
                 st,

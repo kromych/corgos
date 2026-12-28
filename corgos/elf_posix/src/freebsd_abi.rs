@@ -53,10 +53,10 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         24 => GetUid,
         25 => GetEuid,
         29 | 133 => {
-            if a[3] & !0x80 != 0 {
+            if a[3] & !(if nr == 29 { 0x82 } else { 0x80 }) != 0 {
                 return Err(EOPNOTSUPP);
             }
-            a[3] >>= 1; // MSG_DONTWAIT
+            a[3] = (a[3] & 2) | ((a[3] & 0x80) >> 1); // MSG_PEEK and MSG_DONTWAIT
             if nr == 29 {
                 RecvFrom
             } else {

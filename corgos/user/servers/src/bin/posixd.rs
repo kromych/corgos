@@ -1026,7 +1026,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 st.deferred_io.push(DeferredIo::PollWait {
                     pid,
                     reply_cap,
-                    shm_cap: shm0,
+                    target: corgos_servers::linux_jail::PollTarget::Native(shm0),
                     pfds,
                     deadline_ns,
                 });
@@ -1171,7 +1171,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let sid = r.words[0] as u32;
-                    let meta = SocketMeta { proto, local_port: 0, peer_ip: 0, peer_port: 0 };
+                    let meta = SocketMeta { proto, ..Default::default() };
                     reply.words[0] = st.install_socket(pid, sid, meta, false) as u64;
                 }
                 Ok(r) => reply.words[0] = r.words[0],
@@ -1205,6 +1205,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 return (reply, false, false);
             }
             let meta = st.socket_meta.get(&sid).copied().unwrap_or(SocketMeta {
+                options: Default::default(),
                 proto: FILTER_PROTO_TCP,
                 local_port: 0,
                 peer_ip: 0,
@@ -1252,6 +1253,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         deferred = true;
                     } else {
                         let meta = SocketMeta {
+                            options: Default::default(),
                             proto: FILTER_PROTO_TCP,
                             local_port: meta.local_port,
                             peer_ip,

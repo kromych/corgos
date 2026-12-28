@@ -8,6 +8,10 @@ use corgos_elf_posix::{
 };
 use libcorgo::sys;
 
+pub(super) fn active(st: &PosixState, pid: u32) -> bool {
+    st.procs.get(&pid).is_some_and(|p| p.abi == ImageAbi::FreeBsd)
+}
+
 pub(super) fn stat_wire(
     st: &PosixState,
     pid: u32,

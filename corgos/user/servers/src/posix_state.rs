@@ -42,6 +42,7 @@ use corgos_elf_posix::jail::{
 use corgos_elf_posix::linux_abi::*;
 use corgos_elf_posix::pipe;
 use crate::jail_mgr::JailManager;
+use crate::linux_jail::{PollTarget, SocketOptions, SocketWait};
 use crate::{
     serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_AUDIO_EP, SLOT_GFX_EP,
     SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP,
@@ -196,6 +197,7 @@ pub fn read_queue_to_shm(
 
 #[derive(Clone, Copy, Default)]
 pub struct SocketMeta {
+    pub options: SocketOptions,
     pub proto: u8,
     pub local_port: u16,
     pub peer_ip: u32,
@@ -221,8 +223,9 @@ pub enum DeferredIo {
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
+    LinuxSocket { pid: u32, reply_cap: CapId, op: SocketWait, deadline_ns: u64 },
     /// Blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
-    PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
+    PollWait { pid: u32, reply_cap: CapId, target: PollTarget, pfds: Vec<PollFd>, deadline_ns: u64 },
 }
 
 fn cancel_dns(owner: u64) {
@@ -244,6 +247,7 @@ impl DeferredIo {
             | DeferredIo::NetDns { pid, .. }
             | DeferredIo::NetNtpSync { pid, .. }
             | DeferredIo::LinuxDelayReply { pid, .. }
+            | DeferredIo::LinuxSocket { pid, .. }
             | DeferredIo::PollWait { pid, .. } => pid,
         }
     }
@@ -258,7 +262,7 @@ impl DeferredIo {
             | DeferredIo::NetSend { reply_cap, shm_cap, .. }
             | DeferredIo::NetRecv { reply_cap, shm_cap, .. }
             | DeferredIo::NetDns { reply_cap, shm_cap, .. }
-            | DeferredIo::PollWait { reply_cap, shm_cap, .. } => {
+            | DeferredIo::PollWait { reply_cap, target: PollTarget::Native(shm_cap), .. } => {
                 if shm_cap != 0 {
                     let _ = sys::cap_delete(shm_cap);
                 }
@@ -266,7 +270,9 @@ impl DeferredIo {
                     let _ = sys::cap_delete(reply_cap);
                 }
             }
-            DeferredIo::NetAccept { reply_cap, .. }
+            DeferredIo::LinuxSocket { reply_cap, .. }
+            | DeferredIo::PollWait { reply_cap, .. }
+            | DeferredIo::NetAccept { reply_cap, .. }
             | DeferredIo::NetConnect { reply_cap, .. }
             | DeferredIo::NetPing { reply_cap, .. }
             | DeferredIo::NetNtpSync { reply_cap, .. }
@@ -1004,7 +1010,8 @@ impl PosixState {
         for item in &self.deferred_io {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
-                DeferredIo::PollWait { deadline_ns, .. }
+                DeferredIo::LinuxSocket { deadline_ns, .. }
+                | DeferredIo::PollWait { deadline_ns, .. }
                 | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. }
@@ -1038,7 +1045,8 @@ impl PosixState {
                     let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
-                DeferredIo::PollWait { deadline_ns, .. }
+                DeferredIo::LinuxSocket { deadline_ns, .. }
+                | DeferredIo::PollWait { deadline_ns, .. }
                 | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
@@ -1760,6 +1768,8 @@ impl PosixState {
             }
         };
 
+        // No outstanding reply may copy into an address space being replaced by exec.
+        self.cancel_deferred_io(pid);
         if plan.abi.confined() {
             self.close_private_fds(pid);
         }
@@ -2734,6 +2744,41 @@ impl PosixState {
             .map_or(-EIO as i64, |r| r.words[0] as i64)
     }
 
+    fn cancel_deferred_io(&mut self, target_pid: u32) {
+        if self.deferred_io.is_empty() { return; }
+        // Cancel deferred I/O owned by `target_pid` and release held reply/SHM caps.
+        let mut kept_io = Vec::with_capacity(self.deferred_io.len());
+        for item in self.deferred_io.drain(..) {
+            if item.owner_pid() == target_pid {
+                item.discard_caps();
+            } else {
+                kept_io.push(item);
+            }
+        }
+        self.deferred_io = kept_io;
+    }
+
+    /// Interrupt displaced socket waits before netd can recycle a socket number.
+    fn cancel_closed_socket_waits(&mut self, sid: u32) {
+        let mut i = 0;
+        while i < self.deferred_io.len() {
+            match &self.deferred_io[i] {
+                DeferredIo::LinuxSocket { pid, op, reply_cap, .. }
+                    if op.sid == sid && !op.valid(self, *pid) =>
+                {
+                    let mut reply = IpcMsg::default();
+                    reply.words[0] = (-EBADF as i64) as u64;
+                    let _ = sys::ipc_reply(*reply_cap, &reply);
+                    self.deferred_io.swap_remove(i);
+                    continue;
+                }
+                DeferredIo::PollWait { .. } => self.pipe_poll_pending = true,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
     pub fn close_net_socket(&self, sid: u32) {
         let mut req = IpcMsg {
             tag: PosixOp::Close as u64,
@@ -2775,6 +2820,7 @@ impl PosixState {
                 }
             }
             FdKind::Socket(sid) => {
+                self.cancel_closed_socket_waits(sid);
                 let rem = if let Some(c) = self.socket_refs.get_mut(&sid) {
                     if *c > 1 {
                         *c -= 1;
@@ -2889,16 +2935,7 @@ impl PosixState {
             let _ = sys::cap_delete(as_cap);
         }
 
-        // Cancel deferred I/O owned by `target_pid` and release held reply/SHM caps.
-        let mut kept_io = Vec::with_capacity(self.deferred_io.len());
-        for item in self.deferred_io.drain(..) {
-            if item.owner_pid() == target_pid {
-                item.discard_caps();
-            } else {
-                kept_io.push(item);
-            }
-        }
-        self.deferred_io = kept_io;
+        self.cancel_deferred_io(target_pid);
 
         // Cancel blocked pipe reads owned by `target_pid`.
         for pipe in self.pipes.values_mut() {
@@ -3535,6 +3572,7 @@ impl PosixState {
                                 continue;
                             }
                             let meta = SocketMeta {
+                                options: Default::default(),
                                 proto: corgos_abi::jail::FILTER_PROTO_TCP,
                                 local_port,
                                 peer_ip,
@@ -3580,6 +3618,13 @@ impl PosixState {
                             r.words[0] = (-EIO as i64) as u64;
                             let _ = sys::ipc_reply(reply_cap, &r);
                         }
+                    }
+                }
+                DeferredIo::LinuxSocket { pid, reply_cap, deadline_ns, op } => {
+                    if do_net || now_ns >= deadline_ns {
+                        op.retry(self, pid, reply_cap, deadline_ns, now_ns);
+                    } else {
+                        self.deferred_io.push(DeferredIo::LinuxSocket { pid, reply_cap, deadline_ns, op });
                     }
                 }
                 item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
@@ -3789,7 +3834,7 @@ impl PosixState {
                 DeferredIo::PollWait {
                     pid,
                     reply_cap,
-                    shm_cap,
+                    target,
                     mut pfds,
                     deadline_ns,
                 } => {
@@ -3800,25 +3845,14 @@ impl PosixState {
                         0
                     };
                     if ready > 0 || expired {
-                        // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
-                        let out_bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                pfds.as_ptr() as *const u8,
-                                pfds.len() * core::mem::size_of::<PollFd>(),
-                            )
-                        };
-                        self.write_client_bytes(shm_cap, out_bytes);
-                        if shm_cap != 0 {
-                            let _ = sys::cap_delete(shm_cap);
-                        }
                         let mut r = IpcMsg::default();
-                        r.words[0] = ready as u64;
+                        r.words[0] = target.complete(self, &pfds, ready) as u64;
                         let _ = sys::ipc_reply(reply_cap, &r);
                     } else {
                         self.deferred_io.push(DeferredIo::PollWait {
                             pid,
                             reply_cap,
-                            shm_cap,
+                            target,
                             pfds,
                             deadline_ns,
                         });
