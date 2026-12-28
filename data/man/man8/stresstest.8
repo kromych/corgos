@@ -4,7 +4,7 @@ NAME
     stresstest - run in-OS multi-thread, filesystem, and network load test
 
 SYNOPSIS
-    stresstest [--disk16] [--https16] [--exhaust] [--combo] [--jail]
+    stresstest [--disk16] [--scatter [keep|check]] [--https16] [--exhaust] [--combo] [--jail]
     stresstest --https8 https://IPv4:PORT [KiB] --nic NAME[=KiB] [--nic NAME[=KiB] ...]
 
 DESCRIPTION
@@ -13,6 +13,8 @@ DESCRIPTION
 OPTIONS
     --disk16
         Run 16-way concurrent disk I/O stress
+    --scatter [keep|check]
+        Time 16 MiB of fragmented writes through fsync and verify the data and adjacent file. Use keep to leave both files in /stress_scatter and check to verify them after reboot
     --https16
         Run 16-way concurrent HTTPS transfer stress
     --https8

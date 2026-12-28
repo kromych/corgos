@@ -950,6 +950,86 @@ fn fork_retry_eagain() -> i32 {
     posix::fork()
 }
 
+/// Alternate allocations to fragment one 256 KiB write across 64 runs.
+/// The neighboring file must retain its own contents across every overwrite.
+fn run_disk_scatter(args: &[String]) {
+    const COUNT: usize = 64;
+    const PAGE: usize = 4096;
+    const ROUNDS: u64 = 64;
+    let dir = "/stress_scatter";
+    let paths = ["/stress_scatter/data", "/stress_scatter/neighbor"];
+    // Check against a freshly generated pattern, even after a reboot when
+    // neither the original write buffer nor the block cache is available.
+    let verify = || {
+        let mut actual = vec![0; COUNT * PAGE];
+        for (path, fill) in paths.into_iter().zip([0xa5, 0x5a]) {
+            let fd = posix::open(path, O_RDONLY, 0);
+            assert!(fd >= 0, "scatter open {path}");
+            assert_eq!(posix::read(fd, &mut actual), actual.len() as isize);
+            assert_eq!(posix::read(fd, &mut [0]), 0, "scatter trailing data in {path}");
+            assert_eq!(posix::close(fd), 0);
+            let mut expected = [fill; PAGE];
+            for (i, page) in actual.as_chunks::<PAGE>().0.iter().enumerate() {
+                if path == paths[0] {
+                    expected[0] = i as u8;
+                    expected[1] = ROUNDS as u8;
+                } else {
+                    expected[0] = !(i as u8);
+                }
+                assert!(*page == expected, "scatter mismatch in {path} page {i}");
+            }
+        }
+    };
+    let keep = match args {
+        [] => false,
+        [arg] if arg == "keep" => true,
+        [arg] if arg == "check" => {
+            verify();
+            pprintln!("[SCATTER CHECK PASS] files=2 pages={COUNT}");
+            return;
+        }
+        _ => {
+            pprintln!("usage: stresstest --scatter [keep|check]");
+            posix::exit(1);
+        }
+    };
+    assert_eq!(posix::mkdir(dir, 0o700), 0, "scatter mkdir");
+    let files = paths.map(|path| posix::open(path, O_CREAT | O_RDWR | O_EXCL, 0o600));
+    assert!(files.iter().all(|&fd| fd >= 0), "scatter create");
+    let mut data = vec![0xa5; COUNT * PAGE];
+    let mut neighbor = vec![0x5a; COUNT * PAGE];
+    for i in 0..COUNT {
+        let at = i * PAGE;
+        data[at] = i as u8;
+        neighbor[at] = !data[at];
+        for (fd, page) in files.iter().zip([&data, &neighbor]) {
+            assert_eq!(posix::write(*fd, &page[at..at + PAGE]), PAGE as isize);
+        }
+    }
+    assert_eq!(posix::sync(), 0);
+    let start = sys::clock_ns();
+    for n in 1..=ROUNDS {
+        for page in data.as_chunks_mut::<PAGE>().0 {
+            page[1] = n as u8;
+        }
+        assert_eq!(posix::lseek(files[0], 0, SEEK_SET), 0);
+        assert_eq!(posix::write(files[0], &data), data.len() as isize);
+    }
+    assert_eq!(posix::fsync(files[0]), 0);
+    let elapsed_us = (sys::clock_ns() - start) / 1000;
+    for fd in files {
+        assert_eq!(posix::close(fd), 0);
+    }
+    verify();
+    if !keep {
+        for path in paths {
+            assert_eq!(posix::unlink(path), 0);
+        }
+        assert_eq!(posix::rmdir(dir), 0);
+    }
+    pprintln!("[SCATTER PASS] writes={ROUNDS} pages={COUNT} elapsed_us={elapsed_us}");
+}
+
 fn run_disk_duplex(workers_per_dir: usize, size_kib: usize, dir: &str) -> (u64, u64, u64) {
     let total_bytes = size_kib.checked_mul(1024).expect("disk16 size overflow");
     assert!(total_bytes > 0, "disk16 needs a nonempty workload");
@@ -1318,6 +1398,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::exit(1);
         }
         print_perf_snapshot("HTTPS8 sampled changes", &before);
+    } else if let Some(pos) = args.iter().position(|a| a == "--scatter") {
+        run_disk_scatter(&args[pos + 1..]);
     } else if let Some(pos) = args.iter().position(|a| a == "--disk16") {
         let size_kib = args
             .get(pos + 1)

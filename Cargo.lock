@@ -196,6 +196,7 @@ version = "0.2.4"
 dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
+ "corgos_nvme",
  "loom",
  "miniz_oxide",
  "page_bitmap",

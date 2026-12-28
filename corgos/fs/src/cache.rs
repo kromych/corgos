@@ -251,12 +251,12 @@ impl<D: BlockDevice> CacheInner<D> {
             return Ok(0);
         }
         self.require_writable()?;
-        const MAX_RUNS: usize = 16;
+        let max_runs = self.dev.max_write_runs().clamp(1, crate::MAX_BATCH_RUNS);
         let mut pending = core::mem::take(&mut self.dirty_blks);
         pending.sort_unstable();
         pending.dedup();
 
-        let mut runs = [(0u32, 0usize); MAX_RUNS];
+        let mut runs = [(0u32, 0usize); crate::MAX_BATCH_RUNS];
         let mut slot_list = [0usize; MAX_BATCH_BLOCKS];
         let mut pos = 0usize;
         let mut flushed_total = 0usize;
@@ -278,7 +278,7 @@ impl<D: BlockDevice> CacheInner<D> {
                 }
                 match runs[..run_count].last_mut() {
                     Some((start, len)) if start.checked_add(*len as u32) == Some(blk) => *len += 1,
-                    _ if run_count == MAX_RUNS => break,
+                    _ if run_count == max_runs => break,
                     _ => {
                         runs[run_count] = (blk, 1);
                         run_count += 1;
@@ -579,9 +579,14 @@ mod tests {
     struct GatherDisk {
         attempts: Vec<Vec<(u32, usize)>>,
         flushes: usize,
+        wide: bool,
     }
 
     impl BlockDevice for GatherDisk {
+        fn max_write_runs(&self) -> usize {
+            if self.wide { 32 } else { 16 }
+        }
+
         fn block_count(&self) -> u64 {
             1024
         }
@@ -614,6 +619,24 @@ mod tests {
         fn flush(&mut self) -> Result<(), i32> {
             self.flushes += 1;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn wider_writeback_halves_scatter_submissions_and_preserves_retries() {
+        for (wide, expected) in [(false, 8), (true, 4)] {
+            let mut cache = CachedBlockDev::new(GatherDisk { wide, ..Default::default() }, 128);
+            for n in (0..256).step_by(2) {
+                cache.write_block(n, &[n as u8; BLOCK_SIZE]).unwrap();
+            }
+            assert_eq!(cache.flush_all(), Err(-EIO));
+            assert_eq!(cache.dirty_count(), 128);
+            cache.flush_all().unwrap();
+            assert_eq!(cache.dirty_count(), 0);
+            let g = cache.inner.lock();
+            assert_eq!(g.dev.attempts.len(), expected + 1);
+            assert_eq!(g.dev.attempts[0], g.dev.attempts[1]);
+            assert_eq!(g.dev.flushes, 1);
         }
     }
 

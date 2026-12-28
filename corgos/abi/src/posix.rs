@@ -4,6 +4,9 @@
 /// BlkInfo words[1] marks a verified GPT window with partition-relative LBAs.
 pub const BLK_INFO_PARTITION: u64 = 1 << 41;
 
+/// BlkInfo words[1] permits up to 32 scattered runs in BlkWriteBatch.
+pub const BLK_INFO_BATCH32: u64 = 1 << 42;
+
 /// BlkProcInfo words[0] selects the report. Zero preserves the default USB
 /// or NVMe table. All replies must fit vfsd's shared transfer window.
 pub const BLK_PROC_DEFAULT: u64 = 0;

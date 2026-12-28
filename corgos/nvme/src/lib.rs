@@ -36,6 +36,11 @@ pub const ADMIN_OP_CREATE_IO_SQ: u8 = 0x01;
 pub const ADMIN_OP_GET_LOG_PAGE: u8 = 0x02;
 pub const ADMIN_OP_CREATE_IO_CQ: u8 = 0x05;
 pub const ADMIN_OP_IDENTIFY: u8 = 0x06;
+pub const ADMIN_OP_SET_FEATURES: u8 = 0x09;
+
+/// Half a submission ring per queue. Every command owns a distinct PRP
+/// list until the shared completion ring has retired the entire wave.
+pub const COMMANDS_PER_SQ: usize = 16;
 
 /// Standard NVMe Log Page identifiers (`Get Log Page`).
 pub const LOG_ID_SMART_HEALTH: u8 = 0x02;
@@ -80,6 +85,12 @@ impl NvmeCaps {
     #[inline]
     pub const fn cq_head_doorbell(&self, qid: u16) -> usize {
         0x1000 + ((2 * (qid as usize) + 1) * (4usize << self.dstrd))
+    }
+
+    /// A second submission queue shares CQ1. Its doorbell is the last
+    /// register needed, and the CQ must fit all 32 outstanding requests.
+    pub const fn supports_second_sq(&self, bar_bytes: usize) -> bool {
+        self.max_queue_entries >= 64 && self.sq_tail_doorbell(2) + 4 <= bar_bytes
     }
 }
 
@@ -154,6 +165,14 @@ impl NvmeSqe {
         s
     }
 
+    /// Feature 07h uses zero-based counts: request two SQs and one CQ.
+    pub const fn request_two_sqs(cid: u16) -> Self {
+        let mut s = Self::new(ADMIN_OP_SET_FEATURES, cid, 0);
+        s.cdw10 = 7;
+        s.cdw11 = 1;
+        s
+    }
+
     pub const fn create_io_sq(cid: u16, qid: u16, entries: u16, prp1: u64, cqid: u16) -> Self {
         let mut s = Self::new(ADMIN_OP_CREATE_IO_SQ, cid, 0);
         s.prp1 = prp1;
@@ -218,6 +237,24 @@ pub struct NvmeCqe {
 const _CHECK_CQE_SIZE: () = assert!(core::mem::size_of::<NvmeCqe>() == 16);
 
 impl NvmeCqe {
+    /// Set Features returns the allocated SQ count minus one in DW0[15:0].
+    pub const fn granted_second_sq(&self) -> bool {
+        // Some controllers return their full available count. We use
+        // only the requested two, never the size from the device.
+        self.is_ok() && self.dw0 as u16 >= 1 && self.dw0 as u16 != u16::MAX
+    }
+
+    /// A shared completion queue can report either SQ out of order. Match
+    /// IDs only within their submission queue, even after CID wraparound.
+    pub fn retire_io(&self, pending: &mut [u16]) -> bool {
+        let (first, second) = pending.split_at_mut(pending.len().min(COMMANDS_PER_SQ));
+        match self.sq_id {
+            1 => self.retire(1, first),
+            2 => self.retire(2, second),
+            _ => false,
+        }
+    }
+
     /// Retire exactly one of this driver's outstanding, nonzero command IDs.
     /// Completion order is arbitrary within a submission queue.
     pub fn retire(&self, queue: u16, pending: &mut [u16]) -> bool {
@@ -415,6 +452,46 @@ impl SmartHealthLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_sq_requires_room_and_controller_grant() {
+        let caps = NvmeCaps::decode(63);
+        assert!(!caps.supports_second_sq(0x1013));
+        assert!(caps.supports_second_sq(0x1014));
+        assert!(!NvmeCaps::decode(31).supports_second_sq(0x4000));
+        assert!(!NvmeCaps::decode((15 << 32) | 63).supports_second_sq(0x4000));
+        let request = NvmeSqe::request_two_sqs(21);
+        assert_eq!(request.cdw0, (21 << 16) | 9);
+        assert_eq!((request.cdw10, request.cdw11), (7, 1));
+        for (dw0, status, expected) in [
+            (0, 1, false), (1, 1, true), (1, 2, false), (0x003f_003f, 1, true), (0xffff, 1, false),
+        ] {
+            assert_eq!(NvmeCqe { dw0, status, ..NvmeCqe::default() }.granted_second_sq(), expected);
+        }
+        let second = NvmeSqe::create_io_sq(5, 2, 32, 0x3000, 1);
+        assert_eq!(second.cdw10, (31 << 16) | 2);
+        assert_eq!(second.cdw11, (1 << 16) | 1);
+    }
+
+    #[test]
+    fn interleaved_shared_completions_are_scoped_to_their_submission_queue() {
+        let mut pending: [u16; 32] = core::array::from_fn(|i| (i + 1) as u16);
+        for i in (0..COMMANDS_PER_SQ).rev() {
+            for (sq_id, cid) in [(2, i + 17), (1, i + 1)] {
+                let mut cqe = NvmeCqe { sq_id: 3 - sq_id, cid: cid as u16, ..NvmeCqe::default() };
+                assert!(!cqe.retire_io(&mut pending));
+                cqe.sq_id = sq_id;
+                assert!(cqe.retire_io(&mut pending));
+                assert!(!cqe.retire_io(&mut pending));
+            }
+        }
+        assert_eq!(pending, [0; 32]);
+        let mut only = [42];
+        for sq_id in [0, 2, 3] {
+            assert!(!NvmeCqe { sq_id, cid: 42, ..NvmeCqe::default() }.retire_io(&mut only));
+        }
+        assert_eq!(only, [42]);
+    }
 
     #[test]
     fn retire_each_command_once_even_across_cid_wrap() {
