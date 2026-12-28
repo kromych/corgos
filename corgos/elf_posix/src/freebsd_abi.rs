@@ -74,7 +74,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             Open
         }
         6 => Close,
-        7 if a[2] & !3 == 0 && a[3] == 0 => Wait4,
+        7 if a[2] & !3 == 0 => Wait4,
         9 => {
             // FreeBSD link(2) follows the source if it is a symbolic link.
             *a = [AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1], AT_SYMLINK_FOLLOW as u64, 0];

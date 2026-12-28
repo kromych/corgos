@@ -14,6 +14,29 @@ pub const AT_EACCESS: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 
+/// Linux and FreeBSD on amd64 and arm64 share the wait4 output layout.
+/// Report scheduled process CPU as user time. The scheduler has no split
+/// between user and kernel time, and unmeasured counters remain zero.
+pub fn copy_wait_result(
+    status_va: u64,
+    usage_va: u64,
+    status: i32,
+    cpu_ns: u64,
+    mut write: impl FnMut(u64, &[u8]) -> bool,
+) -> bool {
+    if status_va != 0 && !write(status_va, &status.to_le_bytes()) {
+        return false;
+    }
+    if usage_va == 0 {
+        return true;
+    }
+    // Two 64-bit timevals followed by fourteen signed longs.
+    let mut usage = [0u8; 144];
+    usage[..8].copy_from_slice(&(cpu_ns / 1_000_000_000).to_le_bytes());
+    usage[8..16].copy_from_slice(&((cpu_ns / 1_000) % 1_000_000).to_le_bytes());
+    write(usage_va, &usage)
+}
+
 /// Architecture-specific Linux `O_DIRECTORY` open flag (`0o200000` on x86_64, `0o40000` on aarch64).
 pub const fn linux_o_directory(arch: LinuxArch) -> u32 {
     match arch {

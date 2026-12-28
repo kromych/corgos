@@ -576,6 +576,12 @@ pub fn fault_bind(aspace: CapId, ep: CapId, badge: u64) -> Result<(), SysError> 
     Ok(())
 }
 
+pub fn aspace_jail_cpu_ns(aspace: CapId) -> Result<u64, SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_ASPACE_INSPECT, aspace as u64, INSPECT_OP_JAIL_CPU_NS, 0, 0, 0,
+    ))
+}
+
 /// Read the captured (or live-thread fallback) register/fault snapshot for `aspace`.
 pub fn aspace_inspect_regs(
     aspace: CapId,
