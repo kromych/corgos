@@ -64,12 +64,18 @@ pub enum GattEvent {
         handle: u16,
         value: Vec<u8>,
     },
+    Blob {
+        handle: u16,
+        offset: u16,
+        value: Vec<u8>,
+    },
     Written(u16),
     Subscribed {
         handle: u16,
         mode: Subscription,
     },
     Notification {
+        connection: ConnectionId,
         handle: u16,
         value: Vec<u8>,
     },
@@ -84,6 +90,7 @@ enum Request {
         end: u16,
     },
     Read(u16),
+    ReadBlob(u16, u16),
     Write(u16),
     Subscribe {
         value: u16,
@@ -98,6 +105,7 @@ impl Request {
             Self::Mtu => 0x02,
             Self::Discover { op, .. } => op,
             Self::Read(_) => 0x0a,
+            Self::ReadBlob(_, _) => 0x0c,
             Self::Write(_) | Self::Subscribe { .. } => 0x12,
         }
     }
@@ -128,6 +136,11 @@ impl Default for Client {
 impl Client {
     pub fn deadline(&self) -> Option<u64> {
         self.due
+    }
+
+    pub fn notifying(&self, value: u16, cccd: u16) -> bool {
+        self.subscriptions
+            .contains(&(value, cccd, Subscription::Notify))
     }
 
     pub fn sent(&mut self) {
@@ -177,6 +190,13 @@ impl Client {
                 handle,
                 value: body.to_vec(),
             },
+            Request::ReadBlob(handle, offset) if body.len() + offset as usize <= 512 => {
+                GattEvent::Blob {
+                    handle,
+                    offset,
+                    value: body.to_vec(),
+                }
+            }
             Request::Write(handle) if body.is_empty() => GattEvent::Written(handle),
             Request::Subscribe { value, cccd, mode } if body.is_empty() => {
                 self.subscriptions_update(value, cccd, mode);
@@ -313,6 +333,21 @@ impl Host {
         self.request(now, Request::Read(handle), &[0x0a, lo, hi])
     }
 
+    /// Continue a long attribute (e.g. an HID Report Map) with the offset
+    /// immediately following the previous chunk. ATT values have at most 512 bytes.
+    pub fn read_blob(&mut self, now: u64, handle: u16, offset: u16) -> Result<(), Error> {
+        if handle == 0 || offset >= 512 {
+            return Err(Error::Invalid);
+        }
+        let [lo, hi] = handle.to_le_bytes();
+        let [ol, oh] = offset.to_le_bytes();
+        self.request(
+            now,
+            Request::ReadBlob(handle, offset),
+            &[0x0c, lo, hi, ol, oh],
+        )
+    }
+
     pub fn write(&mut self, now: u64, handle: u16, value: &[u8]) -> Result<(), Error> {
         if handle == 0 || value.len() > self.att.mtu as usize - 3 {
             return Err(Error::Invalid);
@@ -379,6 +414,7 @@ impl Host {
                     .any(|s| s.0 == handle && s.2 == mode)
                 {
                     self.emit(Event::Gatt(GattEvent::Notification {
+                        connection: self.connection().ok_or(Error::Detached)?,
                         handle,
                         value: body[2..].to_vec(),
                     }))?;

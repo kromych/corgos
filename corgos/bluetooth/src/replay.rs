@@ -229,6 +229,7 @@ fn battery(host: &mut Host, id: u64, now: u64) -> Result<(), Error> {
     check(
         host.pop_event()
             == Some(Event::Gatt(GattEvent::Notification {
+                connection: host.connection().ok_or(Error::Replay)?,
                 handle: 3,
                 value: vec![85],
             })),

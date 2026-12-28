@@ -129,7 +129,7 @@ impl Host {
             0x10 if data.len() == 1 => Err(Error::Controller(data[0])),
             0x13 => self.on_completed(data),
             0x3e if !data.is_empty() => match data[0] {
-                1 if data.len() == 19 => self.connection(now, &data[1..]),
+                1 if data.len() == 19 => self.connection_complete(now, &data[1..]),
                 1 => Err(Error::Malformed),
                 2 if self.state == State::Scanning => self.reports(&data[1..]),
                 _ => Ok(()),
@@ -142,6 +142,7 @@ impl Host {
                     return Err(Error::Controller(data[0]));
                 }
                 self.handle = None;
+                self.security = hid::LinkSecurity::default();
                 self.procedure_due = None;
                 self.link = acl::Link::default();
                 self.att = gatt::Client::default();
@@ -305,7 +306,7 @@ impl Host {
         Ok(())
     }
 
-    fn connection(&mut self, now: u64, data: &[u8]) -> Result<(), Error> {
+    fn connection_complete(&mut self, now: u64, data: &[u8]) -> Result<(), Error> {
         if !matches!(self.state, State::Connecting | State::Cancelling) {
             return Ok(());
         }
@@ -350,6 +351,8 @@ impl Host {
         // An ACL completion can span a disconnect on the event endpoint.
         // Drain the rest of that frame even if the handle has been reused.
         self.acl_rx.discard = !self.acl_rx.data.is_empty();
+        self.security = hid::LinkSecurity::default();
+        self.sequence = self.sequence.checked_add(1).ok_or(Error::Overflow)?;
         self.state = State::Connected;
         self.emit(Event::Connected(self.peer))
     }

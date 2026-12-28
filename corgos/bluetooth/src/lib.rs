@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 mod acl;
 mod gatt;
 mod hci;
+pub mod hid;
 mod replay;
 
 pub use gatt::{Attribute, GattEvent, Subscription, Uuid, MAX_MTU};
@@ -56,6 +57,7 @@ pub enum Error {
     Invalid,
     Unsupported,
     PairingRequired,
+    Denied,
     Timeout,
     Controller(u8),
     Att(u8),
@@ -75,6 +77,14 @@ pub enum Tx {
 pub struct Address {
     pub random: bool,
     pub bytes: [u8; 6],
+}
+
+/// Unique within a host lifetime, including reuse of an HCI handle or address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionId {
+    generation: u64,
+    sequence: u64,
+    pub peer: Address,
 }
 
 /// Legacy advertising and scan response data in length/type/value format.
@@ -139,6 +149,8 @@ pub enum Event {
 #[derive(Default)]
 pub struct Host {
     generation: u64,
+    sequence: u64,
+    security: hid::LinkSecurity,
     state: State,
     controller: Controller,
     command: Option<hci::Command>,
@@ -174,6 +186,14 @@ impl Host {
 
     pub fn peer(&self) -> Option<Address> {
         (self.state == State::Connected).then_some(self.peer)
+    }
+
+    pub fn connection(&self) -> Option<ConnectionId> {
+        Some(ConnectionId {
+            generation: self.generation,
+            sequence: self.sequence,
+            peer: self.peer()?,
+        })
     }
 
     pub fn pop_event(&mut self) -> Option<Event> {
