@@ -11,6 +11,16 @@ Each camera has a USB bus and slot, followed by the vendor and product IDs. Matc
 
 The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
 
+## Desktop camera
+
+Open **Start > Snout Camera** or run `desktop --snout` on the local console. The camera starts off. With one MJPEG camera connected, select **Preview** or press **P**. A red **ON** indicator shows the time remaining. The preview stays local.
+
+- Press **S** to save the displayed JPEG in your home directory and stop the camera. Snout creates a new `snout-<milliseconds>.jpg` with mode `0600`. Open it in File Explorer.
+- Press **Esc** to stop without saving. Press **Esc** again to close the window.
+- Switching windows or opening Start stops the preview. It also stops after 60 seconds or if no frame arrives for five seconds. Returning to Snout leaves the camera off.
+
+For a YUY2 camera or a choice of several cameras, use `snout --camera BUS:SLOT --preview` on the console.
+
 ## Matrix room calls
 
 Check an unencrypted room you already belong to. Both commands run the same read-only Matrix client. Use the HTTPS homeserver host and a private access token file you own with mode `0400` or `0600`. Quote the full room ID.

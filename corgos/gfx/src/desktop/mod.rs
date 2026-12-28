@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod browser;
+pub mod snout;
 pub mod render;
 pub mod theme;
 
@@ -85,6 +86,7 @@ pub enum StartItemKind {
     OpenDevices,
     OpenCalendar,
     OpenBrowser,
+    OpenSnout,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -143,6 +145,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         badge: "CAL",
     },
     StartMenuItem {
+        kind: StartItemKind::OpenSnout,
+        label: "Snout Camera",
+        badge: "CAM",
+    },
+    StartMenuItem {
         kind: StartItemKind::CycleTheme,
         label: "Next Color Theme",
         badge: "THM",
@@ -189,6 +196,7 @@ pub enum WindowKind {
     Devices,
     Calendar,
     Browser,
+    Snout,
     Picture,
 }
 
@@ -204,6 +212,7 @@ impl WindowKind {
             Self::Devices => (300, 200),
             Self::Calendar => (300, 278),
             Self::Browser => (320, 200),
+            Self::Snout => (384, 240),
             Self::Picture => (200, 160),
         }
     }
@@ -401,6 +410,7 @@ pub enum DesktopAction {
     ListDir(String),
     OpenFile(String),
     OpenPicture(String),
+    SaveSnout,
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),
@@ -596,6 +606,7 @@ pub struct DesktopShell {
     pub picture: Option<crate::picture::Picture>,
     pub picture_name: String,
     pub browser: crate::browser::Browser,
+    pub snout: snout::Snout,
     calendar_offset: i32,
     pub terminal: TerminalState,
     pub bark: BarkUiState,
@@ -683,6 +694,12 @@ impl DesktopShell {
         let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Snout,
+                title: String::from("Snout Camera"),
+                rect: snout::window_rect(w, avail_h, pad),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::Browser,
                 title: String::from("Sniff Web Browser"),
@@ -795,6 +812,7 @@ impl DesktopShell {
             textpad: TextPadState::new(),
             picture: None,
             browser: crate::browser::Browser::home(),
+            snout: snout::Snout::default(),
             picture_name: String::new(),
             calendar_offset: 0,
             terminal: TerminalState::new(),
@@ -974,6 +992,7 @@ impl DesktopShell {
             win.rect = match win.kind {
                 WindowKind::Calendar => calendar_rect(w, avail_h, pad),
                 WindowKind::Picture | WindowKind::Browser => picture_rect(w, avail_h, pad),
+                WindowKind::Snout => snout::window_rect(w, avail_h, pad),
                 WindowKind::Devices => Rect::new(
                     (w - dev_w - pad).max(pad),
                     TOP_BAR_H + pad + 24,
@@ -1114,9 +1133,13 @@ impl DesktopShell {
                 }
             }
         }
+        self.stop_hidden_preview();
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Snout {
+            self.snout = snout::Snout::default();
+        }
         if kind == WindowKind::Browser {
             self.browser = crate::browser::Browser::home();
         }
@@ -1140,7 +1163,7 @@ impl DesktopShell {
     // Fit the full menu, including its shadow, on 360p logical displays.
     fn start_item_height(&self) -> i32 {
         ((self.height - TOP_BAR_H - 4 - 12 - 5) / START_MENU_ITEMS.len() as i32)
-            .clamp(20, START_ITEM_H)
+            .clamp(18, START_ITEM_H)
     }
 
     pub fn start_menu_rect(&self) -> Rect {
@@ -1237,8 +1260,14 @@ impl DesktopShell {
                     if left_down {
                         let mut dirty_union = Rect::default();
                         if let Some(w) = self.windows.iter_mut().find(|w| w.kind == kind) {
-                            let nx = (self.pointer_x - ox).clamp(-w.rect.w + 80, self.width - 80);
-                            let ny = (self.pointer_y - oy).clamp(TOP_BAR_H, self.height - 40);
+                            // Keep the camera indicator and Stop button on screen.
+                            let (left, right, bottom) = if kind == WindowKind::Snout {
+                                (0, self.width - w.rect.w, self.height - w.rect.h)
+                            } else {
+                                (-w.rect.w + 80, self.width - 80, self.height - 40)
+                            };
+                            let nx = (self.pointer_x - ox).clamp(left, right.max(left));
+                            let ny = (self.pointer_y - oy).clamp(TOP_BAR_H, bottom.max(TOP_BAR_H));
                             if w.rect.x != nx || w.rect.y != ny {
                                 let old_r = window_shadow_rect(w.rect);
                                 w.rect.x = nx;
@@ -1330,10 +1359,11 @@ impl DesktopShell {
                 }
             }
             INPUT_KEY if ev.is_pressed() && !ev.is_modifier() => {
-                self.handle_key(ev, &mut actions);
+                self.handle_key(ev, now_ms, &mut actions);
             }
             _ => {}
         }
+        self.stop_hidden_preview();
         actions
     }
 
@@ -1452,6 +1482,7 @@ impl DesktopShell {
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
             WindowKind::Browser => self.browser_click(rect, x, y),
+            WindowKind::Snout => self.snout_click(rect, x, y, now_ms, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
             WindowKind::Calendar => {
                 let dy = y - rect.y - TITLE_BAR_H;
@@ -1713,7 +1744,7 @@ impl DesktopShell {
         }
     }
 
-    fn handle_key(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+    fn handle_key(&mut self, ev: InputEvent, now_ms: u64, actions: &mut Vec<DesktopAction>) {
         if ev.ctrl() && ev.ascii().eq_ignore_ascii_case(&b'q') {
             actions.push(DesktopAction::ExitToConsole);
             return;
@@ -1780,6 +1811,7 @@ impl DesktopShell {
 
         match self.focused_window() {
             Some(WindowKind::Browser) => self.browser_key(ev),
+            Some(WindowKind::Snout) => self.snout_key(ev, now_ms, actions),
             Some(WindowKind::Calendar) => match ev.code {
                 KEY_LEFT | KEY_PGUP => self.change_month(-1),
                 KEY_RIGHT | KEY_PGDN => self.change_month(1),
@@ -2208,6 +2240,7 @@ impl DesktopShell {
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
             StartItemKind::OpenBrowser => self.focus_or_open(WindowKind::Browser),
+            StartItemKind::OpenSnout => self.focus_or_open(WindowKind::Snout),
             StartItemKind::OpenCalendar => self.focus_or_open(WindowKind::Calendar),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();

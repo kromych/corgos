@@ -440,6 +440,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenSysMon
             | StartItemKind::OpenBark
             | StartItemKind::OpenBrowser
+            | StartItemKind::OpenSnout
             | StartItemKind::OpenCalendar
             | StartItemKind::OpenDevices => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
@@ -447,7 +448,10 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             StartItemKind::ExitToConsole => pal.amber,
             StartItemKind::Reboot | StartItemKind::Poweroff => pal.red,
         };
-        canvas.fill_rounded_rect(Rect::new(row.x + 6, text_y - 2, 34, 20), 3, pal.win_input);
+        let badge_h = height.min(20);
+        canvas.fill_rounded_rect(
+            Rect::new(row.x + 6, iy + (height - badge_h) / 2, 34, badge_h), 3, pal.win_input,
+        );
         canvas.draw_text(row.x + 11, text_y, item.badge, if enabled { badge_col } else { pal.muted });
         let dyn_label;
         let lbl = if !enabled {
@@ -523,6 +527,7 @@ fn render_window(
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
             WindowKind::Devices => render_devices(shell, pal, r, canvas),
             WindowKind::Browser => super::browser::draw(&shell.browser, pal, r, canvas),
+            WindowKind::Snout => super::snout::draw(&shell.snout, pal, r, canvas),
             WindowKind::Picture => render_picture(shell, pal, r, canvas),
             WindowKind::Calendar => render_calendar(shell, pal, r, canvas),
         }
@@ -1216,7 +1221,7 @@ fn load_color(pal: &ThemePalette, pct: u8) -> u32 {
     }
 }
 
-fn trim_str(s: &str, max_chars: usize) -> &str {
+pub(super) fn trim_str(s: &str, max_chars: usize) -> &str {
     if s.len() <= max_chars {
         s
     } else {
@@ -1228,13 +1233,7 @@ fn trim_str(s: &str, max_chars: usize) -> &str {
     }
 }
 
-fn render_picture(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
-    let Some(pic) = &shell.picture else { return };
-    let inner = Rect::new(r.x + 1, r.y + TITLE_BAR_H, r.w - 2, r.h - TITLE_BAR_H - 25);
-    if inner.is_empty() {
-        return;
-    }
-    canvas.fill_rect(inner, pal.win_term_bg);
+pub(super) fn paint_picture(pic: &crate::picture::Picture, inner: Rect, canvas: &mut Canvas<'_>) {
     let (w, h) = pic.fit(inner.w as usize, inner.h as usize);
     let dst = Rect::new(
         inner.x + (inner.w - w as i32) / 2,
@@ -1249,6 +1248,16 @@ fn render_picture(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mu
             canvas.put_pixel(x, y, color);
         }
     }
+}
+
+fn render_picture(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    let Some(pic) = &shell.picture else { return };
+    let inner = Rect::new(r.x + 1, r.y + TITLE_BAR_H, r.w - 2, r.h - TITLE_BAR_H - 25);
+    if inner.is_empty() {
+        return;
+    }
+    canvas.fill_rect(inner, pal.win_term_bg);
+    paint_picture(pic, inner, canvas);
     if canvas.clip().y2() <= inner.y2() {
         return;
     }

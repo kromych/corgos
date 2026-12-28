@@ -114,6 +114,10 @@ def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
             frame = expect(user)
             if b"[desktop-smoke] PASS" not in frame or b"clipboard=ok file_copy_paste=ok" not in frame:
                 raise RuntimeError(f"ordinary desktop launch failed: {frame[-400:]!r}")
+            send(SMOKE + " --snout")
+            frame = expect(user)
+            if b"[desktop-smoke] Snout camera off" not in frame or b"[desktop-smoke] PASS" not in frame:
+                raise RuntimeError(f"Snout must launch as corgi with camera off: {frame[-400:]!r}")
             for flag in ("--screenshot", "--vram-shot"):
                 send(f"{SMOKE} {flag} /home/corgi/capture.png")
                 denied = expect(user)
