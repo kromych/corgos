@@ -1,0 +1,430 @@
+//! Single-adapter Bluetooth LE central, driven by monotonic millisecond timestamps.
+//!
+//! Use a new generation on every attach, including recovery after a transport
+//! failure. Pass it back with every completion. The transport owns the USB
+//! buffers. It reserves an output slot before take_tx and either sends the
+//! returned bytes in order or detaches. Packet type is implicit in the endpoint.
+//! Drive tick at deadline_ms even if no endpoint receives data. Drain events
+//! after every call. A fault requires transport reset and reattachment.
+//!
+//! The host uses bounded queues and the default fixed ATT bearer. No pairing,
+//! link encryption, persistent keys, or trusted keyboard input is provided.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+mod acl;
+pub mod control;
+mod gatt;
+mod hci;
+pub mod hid;
+mod replay;
+
+pub use gatt::{Attribute, GattEvent, Subscription, Uuid, MAX_MTU};
+pub use replay::self_test;
+
+pub const MAX_DEVICES: usize = 32;
+pub const MAX_EVENTS: usize = 32;
+pub const MAX_SCAN_MS: u32 = 60_000;
+pub const MAX_ACL_DATA: usize = 1024;
+pub const COMMAND_MS: u64 = 2_000;
+pub const CONNECT_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum State {
+    #[default]
+    Detached,
+    Initializing,
+    Ready,
+    StartingScan,
+    Scanning,
+    StoppingScan,
+    Connecting,
+    Cancelling,
+    Connected,
+    Disconnecting,
+    Resetting,
+    Fault,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Detached,
+    Stale,
+    Busy,
+    Invalid,
+    Unsupported,
+    PairingRequired,
+    Denied,
+    Timeout,
+    Controller(u8),
+    Att(u8),
+    Malformed,
+    Overflow,
+    Replay,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Tx {
+    Command(Vec<u8>),
+    Acl(Vec<u8>),
+}
+
+/// The first element of bytes is the least significant octet on the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Address {
+    pub random: bool,
+    pub bytes: [u8; 6],
+}
+
+/// Unique within a host lifetime, including reuse of an HCI handle or address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionId {
+    generation: u64,
+    sequence: u64,
+    pub peer: Address,
+}
+
+/// Legacy advertising and scan response data in length/type/value format.
+/// A name is untrusted remote data, including terminal control characters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Device {
+    pub address: Address,
+    pub connectable: bool,
+    pub rssi: Option<i8>,
+    pub advertising: Vec<u8>,
+    pub response: Vec<u8>,
+}
+
+impl Device {
+    /// Prefer the complete name and reject fields extending past their report.
+    pub fn name(&self) -> Option<&str> {
+        let mut short = None;
+        for mut data in [self.response.as_slice(), self.advertising.as_slice()] {
+            while let Some((&size, fields)) = data.split_first() {
+                if size == 0 || size as usize > fields.len() {
+                    break;
+                }
+                let (field, tail) = fields.split_at(size as usize);
+                if let Ok(name) = core::str::from_utf8(&field[1..]) {
+                    match field[0] {
+                        9 => return Some(name),
+                        8 => short = Some(name),
+                        _ => {}
+                    }
+                }
+                data = tail;
+            }
+        }
+        short
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Controller {
+    pub hci_version: u8,
+    pub revision: u16,
+    pub manufacturer: u16,
+    pub subversion: u16,
+    pub le_features: [u8; 8],
+    pub address: [u8; 6],
+    pub acl_length: u16,
+    pub acl_packets: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Event {
+    Ready,
+    ScanStarted,
+    ScanStopped,
+    Connected(Address),
+    ConnectCancelled,
+    Disconnected(u8),
+    Gatt(GattEvent),
+    Error(Error),
+}
+
+#[derive(Default)]
+pub struct Host {
+    generation: u64,
+    sequence: u64,
+    security: hid::LinkSecurity,
+    state: State,
+    controller: Controller,
+    command: Option<hci::Command>,
+    credits: u8,
+    procedure_due: Option<u64>,
+    scan_ms: u32,
+    peer: Address,
+    handle: Option<u16>,
+    devices: Vec<Device>,
+    events: VecDeque<Event>,
+    event_rx: Frame,
+    acl_rx: Frame,
+    link: acl::Link,
+    att: gatt::Client,
+}
+
+impl Host {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn controller(&self) -> &Controller {
+        &self.controller
+    }
+
+    pub fn devices(&self) -> &[Device] {
+        &self.devices
+    }
+
+    pub fn peer(&self) -> Option<Address> {
+        (self.state == State::Connected).then_some(self.peer)
+    }
+
+    pub fn connection(&self) -> Option<ConnectionId> {
+        Some(ConnectionId {
+            generation: self.generation,
+            sequence: self.sequence,
+            peer: self.peer()?,
+        })
+    }
+
+    pub fn pop_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn attach(&mut self, now_ms: u64) -> Result<u64, Error> {
+        if self.state != State::Detached {
+            return Err(Error::Busy);
+        }
+        self.generation = self.generation.checked_add(1).ok_or(Error::Overflow)?;
+        self.state = State::Initializing;
+        self.credits = 1;
+        self.issue(now_ms, hci::RESET, &[]);
+        Ok(self.generation)
+    }
+
+    pub fn detach(&mut self, generation: u64) -> Result<(), Error> {
+        self.check(generation)?;
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
+        Ok(())
+    }
+
+    fn check(&self, generation: u64) -> Result<(), Error> {
+        if self.generation != generation {
+            Err(Error::Stale)
+        } else if self.state == State::Detached {
+            Err(Error::Detached)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn expect(&self, state: State) -> Result<(), Error> {
+        if self.state == state {
+            Ok(())
+        } else if self.state == State::Detached || self.state == State::Fault {
+            Err(Error::Detached)
+        } else {
+            Err(Error::Busy)
+        }
+    }
+
+    fn emit(&mut self, event: Event) -> Result<(), Error> {
+        if self.events.len() == MAX_EVENTS {
+            return Err(Error::Overflow);
+        }
+        self.events.push_back(event);
+        Ok(())
+    }
+
+    fn fault(&mut self, error: Error) {
+        // Only a synchronized event stream and an unambiguous command slot
+        // can carry an emergency Reset. Never speculate about lost credits.
+        let allow_reset =
+            self.event_rx.data.is_empty() && self.command.as_ref().is_none_or(|cmd| !cmd.sent);
+        *self = Self {
+            generation: self.generation,
+            state: State::Fault,
+            credits: if allow_reset { self.credits } else { 0 },
+            ..Self::default()
+        };
+        self.events.push_back(Event::Error(error));
+    }
+
+    pub fn deadline_ms(&self) -> Option<u64> {
+        [
+            self.command.as_ref().map(|c| c.due),
+            self.procedure_due,
+            self.event_rx.due,
+            self.acl_rx.due,
+            self.link.deadline(),
+            self.att.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn tick(&mut self, now_ms: u64) {
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|command| command.due <= now_ms)
+            || [self.event_rx.due, self.acl_rx.due, self.link.deadline()]
+                .into_iter()
+                .flatten()
+                .any(|d| d <= now_ms)
+        {
+            self.fault(Error::Timeout);
+        } else if self.procedure_due.is_some_and(|due| due <= now_ms) {
+            let result = match self.state {
+                State::Scanning => self.cancel(now_ms),
+                State::Connecting => self
+                    .cancel(now_ms)
+                    .and_then(|()| self.emit(Event::Error(Error::Timeout))),
+                _ => Err(Error::Timeout),
+            };
+            if let Err(e) = result {
+                self.fault(e);
+            }
+        } else if self.att.deadline().is_some_and(|due| due <= now_ms) {
+            // A timed-out transaction retires this ATT bearer.
+            if let Err(e) = self
+                .disconnect(now_ms)
+                .and_then(|()| self.emit(Event::Error(Error::Timeout)))
+            {
+                self.fault(e);
+            }
+        }
+    }
+
+    pub fn take_tx(&mut self, now_ms: u64) -> Option<Tx> {
+        self.tick(now_ms);
+        if let Some(cmd) = self.command.as_mut() {
+            if !cmd.sent && self.credits != 0 {
+                cmd.sent = true;
+                self.credits -= 1;
+                return Some(Tx::Command(core::mem::take(&mut cmd.bytes)));
+            }
+        }
+        if self.state != State::Connected {
+            return None;
+        }
+        let (packet, request_done) = self.link.transmit(self.handle?, &self.controller)?;
+        if request_done {
+            self.att.sent();
+        }
+        Some(Tx::Acl(packet))
+    }
+
+    /// The transport refused the command before submission. Restore both the
+    /// command and its reserved credit before accepting any inbound events.
+    fn retry_command(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+        let cmd = self
+            .command
+            .as_mut()
+            .filter(|cmd| cmd.sent)
+            .ok_or(Error::Malformed)?;
+        self.credits = self.credits.checked_add(1).ok_or(Error::Overflow)?;
+        cmd.sent = false;
+        cmd.bytes = bytes;
+        Ok(())
+    }
+
+    pub fn feed_event(&mut self, generation: u64, now_ms: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.feed(generation, now_ms, bytes, false)
+    }
+
+    pub fn feed_acl(&mut self, generation: u64, now_ms: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.feed(generation, now_ms, bytes, true)
+    }
+
+    fn feed(
+        &mut self,
+        generation: u64,
+        now: u64,
+        mut bytes: &[u8],
+        acl: bool,
+    ) -> Result<(), Error> {
+        self.check(generation)?;
+        self.tick(now);
+        if self.state == State::Fault {
+            return Err(Error::Detached);
+        }
+        while !bytes.is_empty() {
+            let rx = if acl {
+                &mut self.acl_rx
+            } else {
+                &mut self.event_rx
+            };
+            let result = match rx.next(&mut bytes, now, acl) {
+                Ok(None) => break,
+                Ok(Some(_)) if core::mem::take(&mut rx.discard) => continue,
+                Ok(Some(frame)) if acl => self.on_acl(now, &frame),
+                Ok(Some(frame)) => self.on_event(now, frame[0], &frame[2..]),
+                Err(e) => Err(e),
+            };
+            if let Err(error) = result {
+                self.fault(error);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Frame {
+    discard: bool,
+    data: Vec<u8>,
+    due: Option<u64>,
+}
+
+impl Frame {
+    fn next(&mut self, bytes: &mut &[u8], now: u64, acl: bool) -> Result<Option<Vec<u8>>, Error> {
+        self.due.get_or_insert(now.saturating_add(COMMAND_MS));
+        let header = if acl { 4 } else { 2 };
+        if self.data.len() < header && !self.fill(bytes, header) {
+            return Ok(None);
+        }
+        let len = if acl {
+            word(&self.data[2..]) as usize
+        } else {
+            self.data[1] as usize
+        };
+        if len > MAX_ACL_DATA {
+            return Err(Error::Overflow);
+        }
+        if !self.fill(bytes, header + len) {
+            return Ok(None);
+        }
+        self.due = None;
+        Ok(Some(core::mem::take(&mut self.data)))
+    }
+
+    fn fill(&mut self, input: &mut &[u8], target: usize) -> bool {
+        let n = (target - self.data.len()).min(input.len());
+        self.data.extend_from_slice(&input[..n]);
+        *input = &input[n..];
+        self.data.len() == target
+    }
+}
+
+fn word(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,33 @@
 # Bluetooth and nearby file sharing on CorgOS
 
-**Proposal, December 2026.** Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Low Energy (LE) mouse. Then add keyboard pairing, headphone playback and headset calls, in that order. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
+## Software validation for 0.3.0
+
+The Low Energy central runs in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. Only host root can control it. No controller is claimed and no scan starts at boot.
+
+Run the first two checks from a CorgOS console and inspect the initial status.
+
+```sh
+btctl selftest
+sudo btctl daemon-selftest
+sudo btctl status
+```
+
+The two tests use a software controller. The second goes through the production control endpoint. On a development host, run the same tests on both QEMU architectures and check USB rings separately.
+
+```sh
+cargo test --release --frozen -p corgos_bluetooth
+python3 tools/test_bluetooth.py --daemon
+cargo test --release --frozen -p corgos_usb --test host_usb_tests bluetooth_transport
+python3 tools/test_wifi_firmware.py
+```
+
+The software controller exercises HCI setup, advertising, cancellation, 100 reconnects, ACL flow control, L2CAP reassembly and ATT/GATT discovery, reads and notifications. USB tests simulate device removal and ring ownership. An active controller fault triggers a bounded reset when the command channel is usable. If that reset cannot be confirmed, status reports the uncertainty. A daemon crash can leave the physical radio state unknown even after the USB lease expires.
+
+The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. Real controller revisions, vendor patch sequences, pairing, bond storage and authenticated wireless input still need validation or implementation. Simulated HID reports do not authorize input from a radio. Hardware trials are a separate step.
+
+## Roadmap
+
+Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Low Energy (LE) mouse. Then add keyboard pairing, headphone playback and headset calls, in that order. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
 
 ## What the machines already have
 
@@ -9,7 +36,7 @@
 | [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) | `8087:0a2b` | Intel 8265 | Compare controller identity and readiness on a cold start and a warm reboot. Keep the live USB and a wired keyboard working. |
 | [Dell XPS 13 9370](xps_9370_bringup.md) | `0489:e0a2`, port 7 in the recorded topology | Qualcomm QCA6174 | Record controller revision and firmware requirements independently of the Wi-Fi card. Test 2.4 and 5 GHz Wi-Fi while Bluetooth is active. |
 
-The [USB descriptor parser](../corgos/usb/src/descriptors.rs) recognizes the Bluetooth class. The [xHCI driver](../corgos/usb/src/xhci_hcd.rs) already handles control, interrupt, bulk and video isochronous input. The existing [firmware list](../vendor/Readme.md#network-firmware) covers Wi-Fi on these machines. Bluetooth controller startup, host protocols, pairing and profiles are new work. Enumeration alone cannot tell us if a controller needs a firmware download. Start with a standard USB adapter that works from cold boot without a vendor loader if both built-in parts need patches.
+The [USB descriptor parser](../corgos/usb/src/descriptors.rs) recognizes the Bluetooth class. The [xHCI driver](../corgos/usb/src/xhci_hcd.rs) already handles control, interrupt, bulk and video isochronous input. The [Bluetooth firmware](../vendor/Readme.md#usb-bluetooth-firmware) ships separately from the Wi-Fi files. The current host supports standard Low Energy initialization and GATT, with software-only tests for HID reports. Vendor patching, pairing and physical input remain open. Enumeration alone cannot tell us if a controller needs a firmware download. Start with a standard USB adapter that works from cold boot without a vendor loader if both built-in parts need patches.
 
 ## Delivery sequence
 

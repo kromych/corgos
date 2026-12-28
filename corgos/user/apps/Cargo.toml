@@ -190,6 +190,10 @@ name = "btop"
 path = "src/bin/btop.rs"
 
 [[bin]]
+name = "btctl"
+path = "src/bin/btctl.rs"
+
+[[bin]]
 name = "screensaver"
 path = "src/bin/screensaver.rs"
 
@@ -348,6 +352,7 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 aynid_engine = { path = "../../../vendor/aynid" }
 corgos_abi.workspace = true
 corgos_audio.workspace = true
+corgos_bluetooth.workspace = true
 corgos_elf_posix = { path = "../../elf_posix" }
 corgos_fs.workspace = true
 corgos_gfx.workspace = true

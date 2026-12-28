@@ -1708,6 +1708,35 @@ fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
         let _ = sys::ipc_reply(reply_cap, &reply);
         return;
     }
+    if msg.tag == corgos_abi::bt_control::TAG {
+        // No controller capabilities reach clients. Drop any attempted grants
+        // even on a rejected call. Forward only validated scalar arguments.
+        let result = if st.is_host_root(pid) {
+            corgos_abi::bt_control::validate(&msg).and_then(|()| {
+                let request = IpcMsg { tag: msg.tag, words: msg.words, ..IpcMsg::default() };
+                sys::ipc_call_timeout(corgos_servers::SLOT_BLUETOOTH_EP, &request, 1_500_000_000)
+                    .map_err(|_| -EIO)
+            })
+        } else {
+            Err(-EPERM)
+        };
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
+        }
+        let mut reply = IpcMsg::default();
+        match result {
+            Ok(response) if response.cap_count != 0 => {
+                for &cap in response.caps.iter().take(response.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
+                }
+                reply.words[0] = -EIO as i64 as u64;
+            }
+            Ok(response) => reply.words = response.words,
+            Err(err) => reply.words[0] = err as i64 as u64,
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        return;
+    }
     if msg.tag == PosixOp::Microphone as u64 {
         st.handle_microphone(pid, &msg, reply_cap);
         return;

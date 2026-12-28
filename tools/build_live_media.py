@@ -668,7 +668,7 @@ def build_media(
         corgos_run.stage_music(rootfs_dir, live=True)
         if with_wifi:
             wifi_firmware.stage(rootfs_dir)
-            print("[media] Verified Intel 7265D/8265, Qualcomm QCA6174/9377 and Realtek RTL8168F firmware and notices", flush=True)
+            print("[media] Verified Ethernet, Wi-Fi and Bluetooth firmware and notices", flush=True)
 
         boot_ini_bytes = (
             f'log_device = {cfg["log_device"]}\n'
@@ -765,7 +765,7 @@ def main() -> int:
     ap.add_argument("--x86-v2", action="store_true", help="Build x86-64-v2 variant (no AVX/AVX2)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "target" / "media")
     ap.add_argument("--no-network-firmware", "--no-wifi-firmware", dest="no_wifi_firmware",
-                    action="store_true", help="Omit the separately licensed x86-64 Ethernet and Wi-Fi files")
+                    action="store_true", help="Omit the separately licensed x86-64 Ethernet, Wi-Fi and Bluetooth files")
     ap.add_argument("--iwl8265-probe", action="store_true", help="Enable the experimental 8265 probe in RAM trial B only")
     ap.add_argument("--iwl8265-station", action="store_true", help="Enable the experimental 8265 station in RAM trial B only")
     ap.add_argument("--rootfs-mib", type=int, default=DEFAULT_ROOTFS_MIB, help="Root ext2 filesystem size in MiB")

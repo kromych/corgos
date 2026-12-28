@@ -1421,12 +1421,23 @@ impl<M: MmioSpace> XhciController<M> {
     pub fn submit_drop_video(&mut self, slot_id: u8) -> Result<u64, i32> {
         let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
         let (ep, _) = slot.video_dma.ok_or(-22)?;
-        let dci = ep.dci;
+        self.submit_drop_endpoints(slot_id, 1 << ep.dci)
+    }
+
+    /// Drop just the specified endpoint contexts. The caller owns their
+    /// rings until the matching successful command completion.
+    pub fn submit_drop_endpoints(&mut self, slot_id: u8, mask: u32) -> Result<u64, i32> {
+        let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
+        if !slot.active || mask == 0 || mask & 3 != 0
+            || slot.rings.iter().enumerate().any(|(i, ring)| mask & (1 << i) != 0 && ring.is_none())
+        {
+            return Err(-22);
+        }
         let last = slot.rings.iter().enumerate().rposition(|(i, ring)| {
-            i != dci as usize && ring.is_some()
+            mask & (1 << i) == 0 && ring.is_some()
         }).unwrap_or(1);
         self.clear_input_ctx();
-        self.write_ctx_dw(0, 0, 1 << dci);
+        self.write_ctx_dw(0, 0, mask);
         self.write_ctx_dw(0, 1, 1);
         self.write_slot_ctx(slot_id as usize, last as u8);
         fence(Ordering::Release);

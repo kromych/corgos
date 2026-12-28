@@ -243,6 +243,7 @@ dependencies = [
  "aynid_engine",
  "corgos_abi",
  "corgos_audio",
+ "corgos_bluetooth",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",
@@ -265,6 +266,14 @@ version = "0.2.9"
 dependencies = [
  "sori-mp3-core",
  "sori-mp3-dec",
+]
+
+[[package]]
+name = "corgos_bluetooth"
+version = "0.2.9"
+dependencies = [
+ "corgos_abi",
+ "corgos_usb",
 ]
 
 [[package]]
@@ -399,6 +408,7 @@ version = "0.2.9"
 dependencies = [
  "corgos_abi",
  "corgos_audio",
+ "corgos_bluetooth",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",

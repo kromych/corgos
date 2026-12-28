@@ -1,0 +1,10 @@
+[package]
+name = "corgos_bluetooth"
+version.workspace = true
+license.workspace = true
+authors = ["kromych"]
+edition = "2021"
+
+[dependencies]
+corgos_abi.workspace = true
+corgos_usb.workspace = true
