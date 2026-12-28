@@ -2,18 +2,16 @@
 //! already linked every sibling, so different roots can be read independently.
 //! A reference delta can name a future result and stays on the serial path.
 use super::{
-    table::Row, AtomicU64, Error, Families, Forest, Graph, Meter, Node, Object, PackReader, Result,
-    Scan, Table, Vec, DELTA, NONE, ROOT,
+    roots, table::Row, AtomicU64, Error, Families, Forest, Graph, Meter, Node, Object, PackReader,
+    Result, Scan, Table, Vec, DELTA, NONE,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
 use std::{
     sync::mpsc::{sync_channel, SyncSender},
     thread,
 };
 
-const MIN_RECORDS: usize = 4096;
 const MAX_WORKERS: usize = 4;
-const GROUP: usize = 128;
 const BATCH: usize = 1024;
 
 #[derive(Default)]
@@ -45,20 +43,10 @@ impl Worker<'_> {
 
     fn run(&mut self, input: &mut Scan<'_>, next: &AtomicUsize) -> Result<()> {
         let mut stack = Vec::new();
-        loop {
-            let start = next.fetch_add(GROUP, Ordering::Relaxed);
-            if start >= self.nodes.len() {
-                break;
-            }
-            for pos in start..(start + GROUP).min(self.nodes.len()) {
-                let node = &self.nodes[pos];
-                if node.next & ROOT == 0 {
-                    continue;
-                }
-                self.batch.resolved += 1;
-                if node.first != NONE {
-                    self.family(input, pos, node.first, &mut stack)?;
-                }
+        for (pos, first) in roots(self.nodes, next) {
+            self.batch.resolved += 1;
+            if first != NONE {
+                self.family(input, pos, first, &mut stack)?;
             }
             if self.batch.resolved >= BATCH {
                 self.flush()?;
@@ -90,20 +78,10 @@ pub(super) fn resolve(
     progress: &mut Meter<'_>,
     remaining: &AtomicU64,
 ) -> Result<bool> {
-    if !forest.refs.is_empty() || forest.nodes.len() < MIN_RECORDS {
-        return Ok(false);
-    }
     let count = thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_WORKERS);
-    if count < 2
-        || forest
-            .nodes
-            .iter()
-            .filter(|n| n.next & ROOT != 0 && n.first != NONE)
-            .nth(1)
-            .is_none()
-    {
+    if count < 2 {
         return Ok(false);
     }
     workers(forest, file, table, progress, remaining, count)
@@ -172,8 +150,9 @@ fn workers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::stream::{index, scan_pack, Incoming, Oid, PACK};
+    use crate::pack::stream::{index, scan_pack, Incoming, Oid, MIN_RECORDS, PACK};
     use alloc::{boxed::Box, sync::Arc};
+    use core::sync::atomic::Ordering;
     use corgos_sha1::sha1;
     use miniz_oxide::deflate::compress_to_vec_zlib;
 

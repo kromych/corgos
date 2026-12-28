@@ -62,6 +62,8 @@ pub enum Error {
     Exists,
     Io,
     IoDuring(&'static str),
+    /// A local child can return text, never a reference into its own heap.
+    Worker(String),
     HttpStatus(u16),
     /// The reader of the command's standard output closed its pipe.
     OutputClosed,
@@ -108,6 +110,7 @@ impl fmt::Display for Error {
             Self::Exists => f.write_str("destination or lock already exists"),
             Self::Io => f.write_str("I/O error"),
             Self::IoDuring(stage) => write!(f, "I/O error while {stage}"),
+            Self::Worker(message) => f.write_str(message),
             Self::HttpStatus(code) => write!(f, "remote returned HTTP {code}"),
             Self::OutputClosed => f.write_str("standard output pipe closed"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
@@ -161,8 +164,29 @@ pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 /// creation handle immediately after the write.
 pub type IndexedWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<Option<[u32; 10]>> + 'a;
 
+/// Independent offset-delta families for process workers. Only the
+/// parent updates the object table. Children share a work cursor and a
+/// cumulative decode budget, and return results through a bounded sink.
+pub trait DeltaJob {
+    fn work(
+        &self,
+        file: &mut dyn PackReader,
+        next: &core::sync::atomic::AtomicUsize,
+        remaining: &core::sync::atomic::AtomicU64,
+        send: &mut PackWriter<'_>,
+    ) -> Result<()>;
+
+    fn accept(&mut self, batch: &[u8]) -> Result<()>;
+}
+
 /// A regular file held open across lookups. A short read must fail.
 pub trait PackReader: Send {
+    /// Return false only if no work has begun. Join all workers before
+    /// returning, including when the receiver rejects a result.
+    fn resolve_deltas(&mut self, _job: &mut dyn DeltaJob, _budget: u64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// A separate cursor over the same file for concurrent positional reads.
     fn fork(&self) -> Option<Box<dyn PackReader>> {
         None
@@ -175,6 +199,28 @@ pub trait PackReader: Send {
 }
 
 pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
+/// Two roles after splitting a growing pack across processes. The parent
+/// retains ownership of the staging file and all publication decisions.
+pub enum PackSplit {
+    Receiving(Box<dyn PackProducer>),
+    Scanning(Box<dyn PackConsumer>),
+}
+
+pub trait PackProducer {
+    /// Publish only the end of a fully written block.
+    fn advance(&self, written: usize) -> Result<()>;
+    fn scanned(&self) -> usize;
+    /// Signal success or failure to the parent and exit the child.
+    fn finish(self: Box<Self>, written: usize, result: Result<()>) -> !;
+}
+
+pub trait PackConsumer {
+    /// Wait for the target byte count or a final result. The flag means
+    /// the transfer has finished successfully. Failure returns an error.
+    fn available(&self, target: usize) -> Result<(usize, bool)>;
+    fn scanned(&self) -> &core::sync::atomic::AtomicUsize;
+}
 
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
@@ -234,6 +280,10 @@ pub trait Fs {
     }
     fn open_pack(&self, _path: &str) -> Result<Box<dyn PackReader>> {
         Err(Error::Unsupported("pack streaming"))
+    }
+    /// Optional process split. None leaves the caller as the sole receiver.
+    fn split_pack(&self) -> Option<PackSplit> {
+        None
     }
     /// Independent cursor for a staging file that is still growing. Reads
     /// cover only bytes already accepted by the writer, even beyond the

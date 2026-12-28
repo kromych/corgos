@@ -27,10 +27,6 @@ pub(super) struct Record {
 
 pub(super) enum Reader<'a> {
     File(&'a mut dyn PackReader),
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-    ))]
     Receiving(&'a mut dyn super::Incoming),
 }
 
@@ -67,10 +63,6 @@ impl<'a> Input<'a> {
             bytes.resize(n, 0);
             match &mut self.source {
                 Reader::File(file) => file.read_at(start, bytes)?,
-                #[cfg(any(
-                    target_os = "macos",
-                    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-                ))]
                 Reader::Receiving(stream) => {
                     if self.hashed != start {
                         return Err(PACK);
@@ -119,10 +111,6 @@ fn allowance(end: u64) -> u64 {
 impl<'a> Scan<'a> {
     pub fn new(source: Reader<'a>) -> Result<Self> {
         let end = match &source {
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-            ))]
             Reader::Receiving(_) => MAX_DISK_BYTES - 20,
             Reader::File(file) => {
                 if file.len() > MAX_DISK_BYTES {
@@ -266,10 +254,6 @@ impl<'a> Scan<'a> {
                 file.read_at(at, &mut hash.0)?;
                 hash
             }
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-            ))]
             Reader::Receiving(stream) => stream.finish()?,
         };
         if core::mem::take(&mut self.input.digest).finalize() != hash.0 {

@@ -4,8 +4,14 @@
 
 extern crate alloc;
 
+#[path = "corgit/deltas.rs"]
+mod deltas;
+#[path = "corgit/pipeline.rs"]
+mod pipeline;
 #[path = "corgit/remote.rs"]
 mod remote;
+#[path = "corgit/shared.rs"]
+mod shared;
 #[path = "corgit/ssh.rs"]
 mod ssh;
 
@@ -67,6 +73,7 @@ fn write(fd: i32, mut data: &[u8]) -> Result<()> {
 struct Reader {
     fd: i32,
     legacy_pos: Option<u64>,
+    positional_only: bool,
     size: u64,
 }
 
@@ -77,6 +84,18 @@ impl Drop for Reader {
 }
 
 impl PackReader for Reader {
+    fn resolve_deltas(&mut self, job: &mut dyn corgos_git::DeltaJob, budget: u64) -> Result<bool> {
+        if self.legacy_pos.is_some() {
+            return Ok(false);
+        }
+        // Forked descriptors share a seek offset. Never fall back to seek
+        // and read in a worker, even after a POSIX service restart.
+        self.positional_only = true;
+        let result = deltas::run(self, job, budget);
+        self.positional_only = false;
+        result
+    }
+
     fn len(&self) -> u64 {
         self.size
     }
@@ -97,7 +116,7 @@ impl PackReader for Reader {
                 posix::read(self.fd, buf)
             } else {
                 let n = posix::pread(self.fd, buf, target);
-                if n == -ENOSYS as isize {
+                if n == -ENOSYS as isize && !self.positional_only {
                     // This private descriptor starts at zero. No previous
                     // positional read could have advanced it.
                     self.legacy_pos = Some(0);
@@ -339,6 +358,27 @@ impl Fs for Local {
             fd,
             size,
             legacy_pos: None,
+            positional_only: false,
+        }))
+    }
+
+    fn split_pack(&self) -> Option<corgos_git::PackSplit> {
+        pipeline::split()
+    }
+
+    fn growing_pack(&self, path: &str) -> Option<Box<dyn PackReader>> {
+        self.validate(path).ok()?;
+        let fd = posix::open(path, O_RDONLY, 0);
+        if fd < 0 {
+            return None;
+        }
+        // A separate open has its own cursor. The scanner uses only
+        // ranges the producer has published after a completed write.
+        Some(Box::new(Reader {
+            fd,
+            size: u64::MAX,
+            legacy_pos: None,
+            positional_only: false,
         }))
     }
 

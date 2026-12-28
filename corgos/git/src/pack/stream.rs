@@ -5,6 +5,7 @@
     all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
 ))]
 mod parallel;
+mod process;
 mod scan;
 mod table;
 
@@ -13,7 +14,7 @@ use super::{
 };
 use crate::{progress::Meter, Entry, PackReader};
 use alloc::{collections::BTreeMap, format};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use scan::{Reader, Scan, Source};
 use table::Table;
 
@@ -21,6 +22,8 @@ const MISSING: Error = Error::Invalid("incomplete remote object graph");
 const ROOT: u32 = 1 << 31;
 const NONE: u32 = 0;
 const MAX_ANCESTORS: usize = 128 << 20;
+const MIN_RECORDS: usize = 4096;
+const GROUP: usize = 128;
 
 // Indices in the sibling list are one-based. Plain records have no
 // siblings and use that word for the row containing the validated ID.
@@ -35,12 +38,22 @@ struct Forest {
     refs: Vec<(Oid, u32)>,
 }
 
+// The root of an offset-only family owns every descendant. Workers can
+// claim groups without synchronizing individual delta or index updates.
+fn roots<'a>(nodes: &'a [Node], next: &'a AtomicUsize) -> impl Iterator<Item = (usize, u32)> + 'a {
+    core::iter::from_fn(move || {
+        let start = next.fetch_add(GROUP, Ordering::Relaxed);
+        (start < nodes.len()).then(|| start..(start + GROUP).min(nodes.len()))
+    })
+    .flatten()
+    .filter_map(|pos| {
+        let node = &nodes[pos];
+        (node.next & ROOT != 0).then_some((pos, node.first))
+    })
+}
+
 /// A single forward scan while the receiver writes the temporary file.
 /// The source withholds the trailing 20 bytes and fills each page until EOF.
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-))]
 pub(crate) trait Incoming {
     fn next(&mut self, page: &mut [u8]) -> Result<usize>;
     /// Reject any additional body bytes and return the withheld checksum.
@@ -55,10 +68,6 @@ pub(crate) struct Scanned {
     remaining: u64,
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-))]
 pub(crate) fn scan_pack(
     input: &mut dyn Incoming,
     graph: Graph,
@@ -151,12 +160,25 @@ impl Forest {
         progress: &mut Meter<'_>,
         remaining: &AtomicU64,
     ) -> Result<()> {
-        #[cfg(any(
-            target_os = "macos",
-            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-        ))]
-        if parallel::resolve(&self, file, table, progress, remaining)? {
-            return Ok(());
+        if self.refs.is_empty()
+            && self.nodes.len() >= MIN_RECORDS
+            && self
+                .nodes
+                .iter()
+                .filter(|n| n.next & ROOT != 0 && n.first != NONE)
+                .nth(1)
+                .is_some()
+        {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            ))]
+            if parallel::resolve(&self, file, table, progress, remaining)? {
+                return Ok(());
+            }
+            if process::resolve(&self, file, table, progress, remaining)? {
+                return Ok(());
+            }
         }
         let total = self.nodes.len();
         let mut input = Scan::reread(file, total, remaining);

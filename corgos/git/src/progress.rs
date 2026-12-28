@@ -87,6 +87,14 @@ impl<'a> Meter<'a> {
         self.display(&format!("{phase}..."));
     }
 
+    /// After a fork the child owned the last terminal update. Clear its
+    /// line without replaying a stale parent timer or padding width.
+    pub(crate) fn resume(&mut self, phase: &'static str) {
+        self.write(b"\r\x1b[K");
+        self.width = 0;
+        self.stage(phase);
+    }
+
     fn finish(&mut self) -> Option<u64> {
         if let Some(stop) = self.stop.take() {
             stop();

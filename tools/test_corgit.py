@@ -15,6 +15,7 @@ import time
 
 from fixture_tls import certificates
 from test_corgit_static import StaticHandler, prepare_static
+import test_corgit_workers as workers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,6 +36,9 @@ class Handler(StaticHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
+        if self.path.startswith(("/workers.git/", "/serial.git/", "/quota-worker.git/",
+                                 "/unfinished.git/", "/bad-record.git/")):
+            return workers.serve(self, discovery)
         if self.path == "/static.pack" or self.path.startswith("/static.git/"):
             return self.serve_static(discovery)
         match = re.fullmatch(r"/(src|cut|sink|large|stream|short|quota|v2)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
@@ -125,7 +129,7 @@ class Handler(StaticHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server, self_clone, linux, large=False):
+def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
     from test_https8 import run
 
     repo = work / "fixture"
@@ -141,6 +145,9 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     server.env = env
     server.v2_fetches = []
     root = work / "target" / f"rootfs-{arch}"
+    if parallel:
+        server.workers = workers.prepare(repo, env)
+        return None, server.workers[0], server.workers
     if large:
         git("init", "-q", "-b", "main")
         git("init", "--bare", "-q", "-b", "main", "../sink")
@@ -326,6 +333,8 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
     command("corgi", b"Password: ")
     command("")
     url = f"https://10.0.2.2:{port}"
+    if expected is None:
+        return workers.check(command, url, samples)
     lines = command(f"corgit ls-remote {url}/src.git")
     assert [line for line in lines if b"\t" in line] == expected, lines
     lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
@@ -353,10 +362,17 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
         assert b"RAISED" in lines, lines
         print("Corgit reports the default file size limit and dmesg identifies the refused write")
     if samples:
+        if not large:
+            # Exercise the native delta workers with a real repository.
+            # The small fixture separately checks the installed defaults.
+            assert b"RAISED" in command("sudo ulimit -U corgi -m 1024 && echo RAISED")
         print("Cloning", "72 MiB fixture" if large else "CorgOS", "at", head.decode(), "as corgi over loopback HTTPS", flush=True)
         start = time.monotonic()
         lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
         assert b"CLONED" in lines, lines
+        for stage in (b"Receiving and indexing", b"Resolving deltas in parallel"):
+            if any(stage in line for line in lines):
+                print(stage.decode())
         print(f"HTTPS clone and checkout in {time.monotonic() - start:.2f} seconds", flush=True)
         assert head in command("corgit -C repo rev-parse HEAD")
         for name, oid in samples.items():
@@ -584,6 +600,8 @@ def main():
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--workers", action="store_true",
+                        help="Compare concurrent native indexing and its fallback to native Git")
     source.add_argument("--large", action="store_true",
                         help="Check the 64 MiB file limit, then clone, check and push a 72 MiB HTTPS fixture")
     source.add_argument("--self-clone", action="store_true",
@@ -600,9 +618,9 @@ def main():
         context = certificates(work)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
-        if args.self_clone or args.linux_pair or args.large:
+        if args.self_clone or args.linux_pair or args.large or args.workers:
             cmd[cmd.index("-m") + 1] = "3072M"
-        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large)
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large, args.workers)
         static_blob = prepare_static(server, "10.0.2.2") if not samples else None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

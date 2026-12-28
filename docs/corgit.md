@@ -214,7 +214,11 @@ Advertisements are limited to 2 MiB and 16,384 refs. Clone and fetch stream larg
 
 On a terminal, Corgit prints `Cloning linux...` as soon as it starts a clone of `linux.git`. It shows the repository name without the server or parent directories. A network clone shows ref discovery and the wait for the pack before any pack bytes arrive. The host client counts seconds during both waits. CorgOS shows the wait time for HTTPS pack data.
 
-On macOS and Linux, the indexer can start scanning complete pages while the pack is arriving. Up to four workers resolve independent offset-delta trees in large packs. Reference deltas use a serial pass. Fresh checkouts can decode blobs on four workers while the main thread creates paths in order. CorgOS currently runs these stages serially.
+On CorgOS, macOS and Linux, Corgit can start indexing a large pack while it arrives. It reads only pages the receiver has finished writing and waits for the transfer to finish before accepting the pack checksum. For packs with at least 4,096 objects and two independent offset-delta trees, workers can resolve several trees at once. Packs containing reference deltas use a serial pass.
+
+On CorgOS, the receiver runs in a child process on multicore machines with at least 192 MiB of free RAM and a user memory limit of at least 192 MiB or no limit. After reception, Corgit can start two or three delta workers. It budgets 128 MiB for the parent and 224 MiB per worker against both free memory and the user limit. If it cannot start enough workers, it continues serially. The parent alone updates the index. Checkout runs serially on CorgOS.
+
+On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also use four threads to decode blobs while the main thread creates paths in order.
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
@@ -232,14 +236,17 @@ The interoperability tests use Git in disposable local repositories. The shared 
 ```sh
 python3 tools/test_corgit_host.py --ssh --large
 python3 tools/test_corgit.py -a x86_64
+python3 tools/test_corgit.py -a x86_64 --workers
 python3 tools/test_corgit_ssh.py -a x86_64 --large
 ```
 
 The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
 
+The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
+
 ### Cloning CorgOS
 
-To exercise a large checkout in a disposable guest, run the following on an ARM64 host with hardware virtualization. On x86-64 use `-a x86_64`. Omit `--accel` for software emulation. The test reserves 3 GiB of guest RAM, builds a 1.5 GiB sparse ext2 disk and allows 20 minutes for cloning.
+To exercise a large checkout in a disposable guest, run the following on an ARM64 host with hardware virtualization. On x86-64 use `-a x86_64`. Omit `--accel` for software emulation. The test reserves 3 GiB of guest RAM, gives `corgi` a 1 GiB memory limit in that guest, builds a 1.5 GiB sparse ext2 disk and allows 20 minutes for cloning.
 
 ```sh
 python3 tools/test_corgit.py -a aarch64 --accel --self-clone

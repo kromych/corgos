@@ -6,16 +6,16 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use corgos_sha1::Sha1;
 
 pub(super) struct Row {
-    id: Oid,
+    pub(super) id: Oid,
     crc: u32,
     low: u32,
     high: u8,
-    kind: Kind,
+    pub(super) kind: Kind,
     defined: bool,
 }
 
 impl Row {
-    fn mention(id: Oid, kind: Kind) -> Self {
+    pub fn mention(id: Oid, kind: Kind) -> Self {
         Self {
             id,
             kind,
@@ -29,14 +29,18 @@ impl Row {
     // Workers can parse and hash an object independently. The table owner
     // still checks every definition and typed edge, including duplicates.
     pub fn definition(obj: &Object, offset: u64, crc: u32) -> Result<Self> {
-        Ok(Self {
-            id: obj.id()?,
-            kind: obj.kind,
+        Ok(Self::decoded(obj.id()?, obj.kind, offset, crc))
+    }
+
+    pub fn decoded(id: Oid, kind: Kind, offset: u64, crc: u32) -> Self {
+        Self {
+            id,
+            kind,
             crc,
             low: offset as u32,
             high: (offset >> 32) as u8,
             defined: true,
-        })
+        }
     }
 
     pub fn shallow(&self, graph: &Graph) -> bool {

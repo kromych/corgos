@@ -6,8 +6,10 @@ use super::{
     UPLOAD,
 };
 use crate::pack::Graph;
-use crate::{progress::Meter, PackWriter};
-use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
+use crate::{progress::Meter, PackProducer, PackSplit, PackWriter};
+use alloc::{boxed::Box, collections::BTreeMap, format, sync::Arc, vec::Vec};
+
+mod process;
 
 #[cfg(any(
     target_os = "macos",
@@ -18,6 +20,8 @@ mod pipeline;
 #[derive(Default)]
 struct Pipeline {
     count: Option<usize>,
+    receiver: Option<(Box<dyn PackProducer>, usize)>,
+    scanned: Option<pack::stream::Scanned>,
     #[cfg(any(
         target_os = "macos",
         all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
@@ -38,39 +42,63 @@ impl Pipeline {
         Ok(())
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-    ))]
     fn advance(
         &mut self,
         fs: &impl Fs,
         path: &str,
-        written: usize,
+        written: &mut usize,
         graph: impl FnOnce() -> Graph,
+        progress: &mut Meter<'_>,
     ) -> Result<()> {
         // Do not reserve for a forged object count before at least the
         // minimum possible number of bytes per record is actually on disk.
         if let Some(count) = self
             .count
-            .filter(|n| written >= (n * 9 + 32).max(4 * BLOCK))
+            .filter(|n| *written >= (n * 9 + 32).max(4 * BLOCK))
         {
             self.count = None;
-            self.job = fs
-                .growing_pack(path)
-                .and_then(|file| pipeline::Job::start(file, count, graph()));
+            let Some(file) = fs.growing_pack(path) else {
+                return Ok(());
+            };
+            // At this point both processes have the same negotiated graph
+            // (including v2 shallow boundaries and static pack identities).
+            // Only the receiver continues the live transport.
+            match fs.split_pack() {
+                Some(PackSplit::Receiving(worker)) => {
+                    progress.stage("Receiving and indexing");
+                    self.receiver = Some((worker, count));
+                }
+                Some(PackSplit::Scanning(worker)) => {
+                    let (scan, total) = process::scan(file, worker, graph(), count, progress)
+                        .map_err(|e| e.during("indexing the incoming pack"))?;
+                    *written = total;
+                    self.scanned = Some(scan);
+                    // Return through the suspended transport without reading
+                    // another byte. receive() only ignores this callback error
+                    // after a complete scan AND a successful receiver exit.
+                    return Err(HANDOFF);
+                }
+                None => {
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+                    ))]
+                    {
+                        self.job = pipeline::Job::start(file, count, graph());
+                    }
+                }
+            }
         }
+        if let Some((worker, _)) = &self.receiver {
+            return worker.advance(*written);
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+        ))]
         if let Some(job) = &self.job {
-            job.advance(written)?;
+            job.advance(*written)?;
         }
-        Ok(())
-    }
-
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
-    )))]
-    fn advance(&mut self, _: &impl Fs, _: &str, _: usize, _: impl FnOnce() -> Graph) -> Result<()> {
         Ok(())
     }
 
@@ -82,7 +110,9 @@ impl Pipeline {
         if let Some(job) = &self.job {
             return Some(job.count());
         }
-        None
+        self.receiver
+            .as_ref()
+            .map(|(worker, n)| (worker.scanned(), *n))
     }
 
     fn finish(
@@ -97,12 +127,13 @@ impl Pipeline {
         if let Some(job) = self.job {
             return job.finish(_written, _progress).map(Some);
         }
-        Ok(None)
+        Ok(self.scanned)
     }
 }
 
 const BLOCK: usize = 256 * 1024;
 const BAD: Error = Error::Invalid("upload-pack negotiation");
+const HANDOFF: Error = Error::IoDuring("handing off the pack receiver");
 
 fn begin(reply: &mut Vec<u8>, have: Option<Oid>) -> Result<Option<Oid>> {
     let mut body = reply.as_slice();
@@ -207,32 +238,54 @@ pub(super) fn receive(
         started = true;
         let limit = usize::try_from(pack::MAX_DISK_BYTES).unwrap_or(usize::MAX - header) + header;
         let mut received = 0;
-        peer.exchange_stream(url, UPLOAD, request, limit, &mut |data| {
-            if received <= header as u64 && received + data.len() as u64 > header as u64 {
-                progress.stage("Receiving pack");
-            }
-            let before = spool.written;
-            let mut first = before == 0;
-            spool.push(data, have, &mut |block| {
-                write(block)?;
-                if first {
-                    first = false;
-                    pipeline.header(block)?;
+        let transfer = peer
+            .exchange_stream(url, UPLOAD, request, limit, &mut |data| {
+                if pipeline.scanned.is_some() {
+                    return Err(BAD);
+                }
+                if received <= header as u64 && received + data.len() as u64 > header as u64 {
+                    progress.stage("Receiving pack");
+                }
+                let before = spool.written;
+                let mut first = before == 0;
+                spool.push(data, have, &mut |block| {
+                    write(block)?;
+                    if first {
+                        first = false;
+                        pipeline.header(block)?;
+                    }
+                    Ok(())
+                })?;
+                if spool.written != before {
+                    pipeline.advance(
+                        repo.fs,
+                        &path,
+                        &mut spool.written,
+                        || graph(selection, spool.base),
+                        &mut progress,
+                    )?;
+                }
+                received += data.len() as u64;
+                if received > header as u64 {
+                    progress.transfer(received - header as u64, pipeline.count());
                 }
                 Ok(())
-            })?;
-            if spool.written != before {
-                pipeline.advance(repo.fs, &path, spool.written, || {
-                    graph(selection, spool.base)
-                })?;
-            }
-            received += data.len() as u64;
-            if received > header as u64 {
-                progress.transfer(received - header as u64, pipeline.count());
-            }
-            Ok(())
-        })
-        .map_err(|e| e.during("receiving the pack"))?;
+            })
+            .map_err(|e| e.during("receiving the pack"));
+        if let Some((worker, _)) = pipeline.receiver.take() {
+            let result = transfer.and_then(|_| spool.flush(write));
+            worker.finish(spool.written, result);
+        }
+        if pipeline.scanned.is_some() {
+            // The receiver has flushed the tail. Never write the parent's
+            // stale copy or resume its socket after the child exits.
+            return match transfer {
+                Err(HANDOFF) => Ok(()),
+                Err(error) => Err(error),
+                Ok(()) => Err(BAD),
+            };
+        }
+        transfer?;
         progress.stage("Saving pack");
         if spool.written == 0 {
             spool.base = begin(&mut spool.bytes, have)?;
