@@ -425,8 +425,8 @@ impl<'a> Cursor<'a> {
     fn size(&mut self, mut b: u8, mut bits: usize) -> Result<usize> {
         let mut size = b as usize & ((1 << bits) - 1);
         while b & 0x80 != 0 {
-            // The exact 32 MiB bound sets bit 25 in the fifth header byte.
-            if bits > 25 {
+            // The fifth header byte starts at bit 25 for packed sizes.
+            if bits > MAX_OBJECT.ilog2() as usize {
                 return Err(Error::TooLarge);
             }
             b = self.byte()?;
@@ -516,11 +516,13 @@ mod tests {
     fn packed_stream_sizes_and_boundaries_are_exact() {
         use miniz_oxide::deflate::compress_to_vec_zlib;
 
-        assert_eq!(Cursor(&[128, 128, 128, 1]).size(0xb0, 4), Ok(MAX_OBJECT));
+        assert_eq!(Cursor(&[128, 128, 128, 2]).size(0xb0, 4), Ok(MAX_OBJECT));
         assert_eq!(
-            Cursor(&[128, 128, 128, 1]).size(0xb1, 4),
+            Cursor(&[128, 128, 128, 2]).size(0xb1, 4),
             Err(Error::TooLarge)
         );
+        assert_eq!(Cursor(&[128, 128, 32]).size(0x80, 7), Ok(MAX_OBJECT));
+        assert_eq!(Cursor(&[128, 128, 32]).size(0x81, 7), Err(Error::TooLarge));
         let raw = alloc::vec![7; 65_536];
         let mut first = compress_to_vec_zlib(&raw, 1);
         let second = compress_to_vec_zlib(&[], 1);

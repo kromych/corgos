@@ -38,12 +38,13 @@ fn worker_count() -> usize {
         count = count.min(limits.max_procs.saturating_sub(1) as usize);
     }
     // Leave room for the parent and copy-on-write faults. Allow each worker
-    // 128 MiB of ancestors, two 32 MiB objects, the read cache and pipe.
+    // 128 MiB of ancestors, two maximum-sized objects, the read cache and pipe.
+    const PER_WORKER: u64 = (160 << 20) + 2 * corgos_git::MAX_OBJECT as u64;
     let mut memory = info.free_ram_bytes;
     if limits.max_mem_bytes != 0 {
         memory = memory.min(limits.max_mem_bytes);
     }
-    count.min((memory.saturating_sub(128 << 20) / (224 << 20)) as usize)
+    count.min((memory.saturating_sub(128 << 20) / PER_WORKER) as usize)
 }
 
 // CorgOS pipe writes can short-write and then return EAGAIN. There is one
