@@ -24,7 +24,7 @@ python3 run.py --build-only -r -a x86_64
 python3 tools/test_linux_kernel.py --fixture "$fixture" --stage fixdep
 ```
 
-The stages are cumulative. The default `smoke` compiles, links and runs a C program that checks vectored pipe reads, then checks the Linux version through the kernel Makefile. `fixdep` builds the Kbuild host helper and checks its dependency file. It also runs Bison on the Kconfig grammar and checks both generated files to catch premature EOF on the m4 pipe.
+The stages are cumulative. The default `smoke` compiles, links and runs a C program that checks vectored pipe reads and writes. It also reads the 290,938-byte Linux UAPI `bpf.h` with `read`, `pread` and `readv`, checking data, offsets and EOF across the 256 KiB VFS transfer boundary. Prepare a fresh fixture for this check if yours predates it. The harness checks the Linux version through the kernel Makefile. `fixdep` builds the Kbuild host helper and checks its dependency file. It also runs Bison on the Kconfig grammar and checks both generated files to catch premature EOF on the m4 pipe.
 
 `config` runs `tinyconfig` and checks the x86-64 and size options. `object` builds `init/main.o`, and `kernel` requests a linked `vmlinux`. The harness checks each output's ELF class, type and machine, then prints its SHA-256 digest.
 

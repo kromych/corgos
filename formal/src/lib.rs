@@ -37,6 +37,10 @@ extern crate alloc;
 mod tmpfs;
 
 #[cfg(test)]
+#[path = "../../corgos/user/servers/src/linux_jail/file_io.rs"]
+mod file_io;
+
+#[cfg(test)]
 #[path = "../../corgos/user/servers/src/affinity.rs"]
 mod affinity;
 
