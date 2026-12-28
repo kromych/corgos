@@ -1,6 +1,8 @@
 # CorgOS
 
-CorgOS is a microkernel multi-user operating system with processes, pipes, PTYs, sockets, permissions, job control, resource limits and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
+CorgOS is a multi-user operating system built around a microkernel. It boots via UEFI on x86-64-v3, x86-64-v2 and ARMv8.4-A hardware. It supports processes, pipes, PTYs, sockets, job control and confined Linux ELF64 programs. Drivers, filesystems, networking, graphics, audio and process management run in user space. These services communicate through capability-controlled endpoints and asynchronous notifications.
+
+Security starts with a separate address space for each process. The microkernel runs in ring 0 on x86-64 and at EL1 on Arm. CorgOS [randomizes address layouts](#virtual-address-space-layout) at boot for the kernel and at launch for user programs. [Capabilities](#capability-model-and-system-calls) control access to resources, and per-user limits bound their use. [Audit logs](#users-limits-pki-and-jails) record login attempts, privileged program launches and limit violations. [Adversarial tests](docs/reliability_review.md) check permission boundaries and recovery from interrupted operations.
 
 ![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
 
@@ -186,7 +188,7 @@ tmux attach -t build
 tmux kill-session -t build
 ```
 
-Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
+Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. The process server checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
 
 Press `Ctrl+B` then `g` to see four windows in a grid. Use `Ctrl+B` then `c` three times to fill an empty session. The highlighted window receives your keystrokes. Selecting a window on the next page brings its group into view. A terminal smaller than 66 columns or 16 rows shows only the selected window until you enlarge it. Press `Ctrl+B` then `g` again to return to one window.
 
@@ -381,7 +383,7 @@ To measure one TCP stream between two machines, run `iperf -s -1` on the receive
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `record`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
-| Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
+| Power and verification | `reboot`, `poweroff`, `shutdown`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
 
@@ -397,13 +399,13 @@ The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones
 
 Manage accounts and permissions with `useradd`, `passwd`, `su`, `id`, `whoami`, `chmod`, and `chown`. CorgOS stores salted PBKDF2-HMAC-SHA256 password hashes in `/etc/shadow` with mode `0600`. Configure per-UID process, open file, memory, file size, and CPU limits in `/etc/limits.conf` or via `ulimit`.
 
-List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. On installed systems each invocation asks a non-root caller for their own password on a terminal. Only a local `corgi` console session on Live or test images can skip the password. The exception requires the root-owned `/etc/corgi-live` marker and a locked password entry. It does not apply to SSH or `su`. `posixd` starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
+List authorized accounts explicitly in the `sudo` group in `/etc/group`, for example `sudo:x:27:alice,bob` with an unused group ID. Run `sudo command [args...]` with a command in `/bin` or an absolute path. On installed systems each invocation asks a non-root caller for their own password on a terminal. Only a local `corgi` console session on Live or test images can skip the password. The exception requires the root-owned `/etc/corgi-live` marker and a locked password entry. It does not apply to SSH or `su`. The process server starts that command with a clean environment and root credentials. Jailed processes cannot use `sudo`.
 
 TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) check the certificate chain, SAN hostname, validity dates, and loaded revocation lists by default. They reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. The `pkgget` options `--ca` and `--crl` require readable, valid PEM files.
 
 Private key directories `/etc/ssh`, `/etc/ssl/private`, and `/etc/pki/tls/private` are restricted to mode `0700` owned by root. The `sshd` daemon (mode `0700`, root only) prevents duplicate listeners by binding the requested port. Its PID file `/var/run/sshd.pid` (or `/var/run/sshd-PORT.pid` for other ports) is advisory. On first boot, `sshd` generates a unique CSPRNG ECDSA P-256 host key at `/etc/ssh/ssh_host_ecdsa_key` (`0600`) and refuses private keys with permissive modes or mismatched ownership. The `ssh` client enforces the same `0600` checks on identity files.
 
-Core microkernel servers start from the initrd outside the POSIX PID table and require the `ServerBootConfig` capability page supplied by `/init`. Regular users cannot start or kill system daemons or `sshd`.
+Core microkernel servers start from the initrd outside the regular process table and require the `ServerBootConfig` capability page supplied by `/init`. Regular users cannot start or kill system daemons or `sshd`.
 
 As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
 
@@ -435,11 +437,11 @@ Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the k
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
-Host root can review console logins and unlock attempts, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
+Host root can review console logins and unlock attempts, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The process server keeps this history in memory, separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
-`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
+`dmesg --exec` shows a separate total and the last 256 programs the process server started with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
 
-`dmesg --limits` counts denied writes, descriptor allocations and forks that hit a per-user limit. Repeated attempts by the same UID against the same resource and limit share one entry for 60 seconds from the first denial. Each entry gives the first and last times in milliseconds since boot, the count and the most recent request, PID and program name. For `file_bytes`, the request is the attempted end offset in bytes. The total includes groups older than the 64 retained. These three histories are private to host root and reset when `posixd` restarts.
+`dmesg --limits` counts denied writes, descriptor allocations and forks that hit a per-user limit. Repeated attempts by the same UID against the same resource and limit share one entry for 60 seconds from the first denial. Each entry gives the first and last times in milliseconds since boot, the count and the most recent request, PID and program name. For `file_bytes`, the request is the attempted end offset in bytes. The total includes groups older than the 64 retained. These three histories are private to host root and reset when the process server restarts.
 
 A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 
@@ -507,7 +509,7 @@ The repository includes the registry packages in `Cargo.lock` under `vendor/crat
 
 ### Workspace Layout
 
-The Cargo workspace separates hardware-independent logic into host-testable `no_std` libraries (`corgos/abi`, `corgos/fs`, `corgos/net`, `corgos/matrix_device`, `corgos/rtc`, `corgos/usb`, `corgos/wifi`, `corgos/nvme`, `corgos/audio`, `corgos/gfx`, `corgos/pkg`, `corgos/gdb`, `corgos/elf_posix`, and `support/*`) so protocols, parsers, filesystems, and allocators run under host `cargo test` and fuzz suites before booting in QEMU. Bounded protocol models, bit-vector proofs, and concurrency tests live under `formal/`. The UEFI loader lives in `corgos/boot/loader`, the upper-half microkernel in `corgos/kernel/start`, core daemons in `corgos/user/servers`, user libraries in `corgos/user/libcorgo` and `corgos/user/libposix`, and CLI applications in `corgos/user/apps`. Manual pages live in `data/man/` and are regenerated by `tools/gen_manpages.py`.
+The Cargo workspace separates hardware-independent logic into host-testable `no_std` libraries (`corgos/abi`, `corgos/fs`, `corgos/net`, `corgos/matrix_device`, `corgos/rtc`, `corgos/usb`, `corgos/wifi`, `corgos/nvme`, `corgos/audio`, `corgos/gfx`, `corgos/pkg`, `corgos/gdb` and `support/*`) so protocols, parsers, filesystems, and allocators run under host `cargo test` and fuzz suites before booting in QEMU. Bounded protocol models, bit-vector proofs, and concurrency tests live under `formal/`. The UEFI loader lives in `corgos/boot/loader`, the upper-half microkernel in `corgos/kernel/start`, core daemons in `corgos/user/servers`, user libraries under `corgos/user` and CLI applications in `corgos/user/apps`. Manual pages live in `data/man/` and are regenerated by `tools/gen_manpages.py`.
 
 The planned system Rust compiler is [badc](https://github.com/kromych/badc) once its Rust frontend, currently on `exp/rust`, is ready. The current build uses `rustc` and the installed `rust-src` component.
 
@@ -529,7 +531,7 @@ Use `run.py -a` to build and boot one target under QEMU. The `-b` option builds 
 
 Add `--kernel-lto` to link the release kernel with fat LTO and one codegen unit. The loader and userspace keep their usual build settings. Inlining can change which functions appear as separate stack frames. Keep the matching kernel ELF and symbol map for each build.
 
-Run `python3 tools/verify_all.py --amd-only` to check the CPU vendor, page protections, POSIX and SMP stress results on four emulated AMD EPYC Rome CPUs. QEMU reports optional features it cannot emulate, including hardware performance counters. To see the guest console, run the same test directly.
+Run `python3 tools/verify_all.py --amd-only` to check the CPU vendor, page protections, process and file operations, and SMP stress results on four emulated AMD EPYC Rome CPUs. QEMU reports optional features it cannot emulate, including hardware performance counters. To see the guest console, run the same test directly.
 
 ```sh
 ./run.py -a x86_64 --cpu-model EPYC-Rome-v2 --smp 4 --debug-pt-protect --kernel-lto --test --timeout 120 --disk-img target/amd.img
@@ -654,7 +656,7 @@ Under QEMU, run `./run.py -a x86_64 --gdb-port 1234` and load the matching kerne
 
 As host root, inspect hardware performance counters and sampled kernel and userspace stacks with `perf top` and `perf stacks` on any console, including secondary virtual consoles. Bring-up procedures and bare-metal measurements for target hardware are documented in [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md), [gpd_micropc_bringup.md](docs/gpd_micropc_bringup.md), [xps_9370_bringup.md](docs/xps_9370_bringup.md), [xps_8930_bringup.md](docs/xps_8930_bringup.md), and [perf_analysis.md](docs/perf_analysis.md).
 
-`posixd` writes ELF64 core dumps as root with mode `0600` in `/var/cores` (`0700`). A dump is limited to 8 MiB, and the directory to 32 files and 64 MiB. Archive or remove old dumps to make room. Out-of-memory termination skips the dump.
+The process server writes ELF64 core dumps as root with mode `0600` in `/var/cores` (`0700`). A dump is limited to 8 MiB, and the directory to 32 files and 64 MiB. Archive or remove old dumps to make room. Out-of-memory termination skips the dump.
 
 The `CORGOS` note (`0x52564101`) records ten little-endian 64-bit words. They are the version, object (0 unknown, 1 program, 2 interpreter), original PC, relative virtual address (RVA), then the load bias, start and exclusive end for each object. Use the reported `rva` with the matching unstripped binary, for example `llvm-addr2line -fe target/x86_64-unknown-linux-none/release/sh 0x1234`. `NT_PRSTATUS` and `PT_LOAD` retain absolute addresses for debuggers. `perf stacks` uses relative program addresses when merging samples across launches.
 
@@ -670,7 +672,7 @@ Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample r
 
 ### Virtual Address Space Layout
 
-The kernel, `init` and `posixd` share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
+The kernel, `init` and the process server share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
 
 The loader draws separate samples from UEFI RNG or x86 RDRAND for kernel placement and the kernel ChaCha20 generator. Boot stops on missing entropy or repeated samples. QEMU supplies a VirtIO RNG device. The kernel clears its random seed from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
 
@@ -699,11 +701,11 @@ Each boot chooses fresh random bases for the kernel image and six upper-half win
 
 Per-address-space capability tables assign explicit rights to kernel resources (`READ`, `WRITE`, `EXEC`, `SEND`, `RECV`, `SIGNAL`, `WAIT`, `MAP`, `GRANT`, `DERIVE`, `REVOKE`, `CONTROL`). `SYS_CAP_DERIVE` can restrict the rights of a derived capability. `SYS_CAP_REVOKE` requires `REVOKE` and removes descendants only in the caller's capability table. Copies transferred to other address spaces remain valid.
 
-Native syscall numbers are stable. The kernel assigns each address space a role before starting it. Only `init` can launch a daemon with a designated role. Native forks and Linux clones receive the ordinary client role. Linux syscall numbers go to `posixd` through the personality endpoint.
+Native syscall numbers are stable. The kernel assigns each address space a role before starting it. Only `init` can launch a daemon with a designated role. Native forks and Linux clones receive the ordinary client role. Linux syscall numbers go to the process server through the personality endpoint.
 
-Clients use IPC, memory, thread and time services directly. `init` and `posixd` load programs, `netd` sets the clock, and only the assigned drivers can use device operations. Ordinary frame allocation returns a capability and hides the physical address from clients. Direct DMA allocation by a client requires the host diagnostic grant.
+Clients use IPC, memory, thread and time services directly. `init` and the process server load programs, `netd` sets the clock, and only the assigned drivers can use device operations. Ordinary frame allocation returns a capability and hides the physical address from clients. Direct DMA allocation by a client requires the host diagnostic grant.
 
-A native syscall outside the role's allowed set terminates the caller with `SIGSYS`, even for a root process. The fault record identifies the syscall and the instruction address. For POSIX processes `posixd` attempts a private ELF core within the existing storage limits. Supervised services report to `init`. Allowed calls still check object rights and can return ordinary errors for bad handles, arguments or permissions.
+A native syscall outside the role's allowed set terminates the caller with `SIGSYS`, even for a root process. The fault record identifies the syscall and the instruction address. For ordinary processes, the process server tries to write a private ELF core dump within the storage limits. Supervised services report to `init`. Allowed calls still check object rights and can return ordinary errors for bad handles, arguments or permissions.
 
 | Range | Syscalls | Function |
 | :--- | :--- | :--- |
@@ -724,7 +726,7 @@ Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2
 
 `init` selects a stable CPU for each driver and its interrupt route. It uses separate physical cores first, then SMT siblings, and shares CPUs when needed. With the documented XPS 9370 topology, NVMe, xHCI, Wi-Fi and audio use different cores. On the four-CPU GPD MicroPC, AHCI, xHCI, Wi-Fi and Ethernet get separate CPUs before audio shares one. Restarts reuse the assignment. Ordinary processes can still run on those CPUs.
 
-`vfsd` serves disk filesystems, tmpfs, devfs, and procfs. `netd` provides smoltcp TCP/IP, DHCPv4, DNS, mDNS, SNTP, packet capture, and jail traffic filtering. `posixd` manages POSIX processes, pipes, PTYs, authentication, per-user limits, jail confinement, Linux syscall translation, and ELF core dumps.
+`vfsd` serves disk filesystems, tmpfs, devfs, and procfs. `netd` provides smoltcp TCP/IP, DHCPv4, DNS, mDNS, SNTP, packet capture, and jail traffic filtering. The process server manages processes, pipes, PTYs, authentication, per-user limits, jail confinement, Linux syscall translation, and ELF core dumps.
 
 Each daemon has a `Restart` or `PanicReboot` policy. Only the primary block service (`blkdevd` or `ahcid`) triggers a cascading restart of its dependents. Crash archival is best effort. The kernel can preserve a crash record in reserved RAM across a warm reset. The supervisor attempts to save reports to `/var/log/corgos-crash.log` and publish the latest report at `/proc/last_crash`. The crash log rotates at 256 KiB and keeps one previous generation in `/var/log/corgos-crash.log.1`. User process faults can produce ELF64 core files under `/var/cores/`, limited to 8 MiB per dump, 32 files and 64 MiB in total.
 
@@ -753,7 +755,7 @@ The first framebuffer console keeps up to 8 KiB of complete public UEFI loader m
 
 By default the console shows the OS version and Git revision, system model when supplied by SMBIOS, CPU identity, processor count, memory and service startup progress. On x86 the CPU line includes the CPUID signature and the boot processor's microcode revision when available. ARM reports MIDR and the core revision.
 
-After three seconds without startup progress, the supervisor names the services still starting and shows the age and activity of the latest sample from each assigned CPU. If `gfxd` or `audiod` is still probing hardware, startup can continue to a text login. Check `/proc/daemons` for deferred drivers. The supervisor connects them to `vfsd` and `posixd` when they signal readiness. Storage and console dependencies remain mandatory. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.
+After three seconds without startup progress, the supervisor names the services still starting and shows the age and activity of the latest sample from each assigned CPU. If `gfxd` or `audiod` is still probing hardware, startup can continue to a text login. Check `/proc/daemons` for deferred drivers. The supervisor connects them to `vfsd` and the process server when they signal readiness. Storage and console dependencies remain mandatory. If the console echoes input without a login prompt, check for a waiting service or a failure to start `/bin/sh`.
 
 Leave `console_log` unset for this summary. Set `console_log = false` for a quiet kernel or `console_log = true` for full diagnostic output. Full output can include device serial numbers and continues after login. Use it on a trusted console. Root can read the full in-memory log with `dmesg` in all three modes.
 
