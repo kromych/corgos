@@ -554,8 +554,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                             })
                         }
                     }
-                    Ok(eff_path) => match st.vfs_call_owned(
-                        PosixOp::Open,
+                    Ok(eff_path) => match st.vfs_open_accounted(
                         &eff_path,
                         flags as u64,
                         eff_mode as u64,
@@ -869,6 +868,8 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
             }
             let result = if matches!(op, PosixOp::Unlink | PosixOp::Rmdir) {
                 st.native_descriptor_path(pid, &norm, false).and_then(|path| st.vfs_remove(op, &path))
+            } else if op == PosixOp::Truncate {
+                st.native_descriptor_path(pid, &norm, true).and_then(|path| st.vfs_truncate(&path, w1, 0))
             } else {
                 st.vfs_call_owned(op, &norm, w1, w2, w3)
             };
@@ -1496,8 +1497,9 @@ fn handle_jail_ops(
             let mut strs = raw[lim_sz..].split(|&b| b == 0);
             let name = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
             let root = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
-            let disk_used = st.jail_dir_usage(root);
-            reply.words[0] = match st.jails.create(name, root, limits, disk_used, sys::clock_ns()) {
+            let result = st.jail_dir_usage(root).and_then(|used|
+                st.jails.create(name, root, limits, used, sys::clock_ns()));
+            reply.words[0] = match result {
                 Ok(id) => id as u64,
                 Err(e) => (e as i64) as u64,
             };
@@ -1520,8 +1522,10 @@ fn handle_jail_ops(
                 .jails
                 .find_by_name(name)
                 .and_then(|id| st.jails.get(id).map(|j| j.root_path.clone()))
-                .map(|r| st.jail_dir_usage(&r));
-            reply.words[0] = match st.jails.set_limits(name, limits, disk_opt, sys::clock_ns()) {
+                .map(|r| st.jail_dir_usage(&r))
+                .transpose();
+            reply.words[0] = match disk_opt.and_then(|disk|
+                st.jails.set_limits(name, limits, disk, sys::clock_ns())) {
                 Ok(id) => id as u64,
                 Err(e) => (e as i64) as u64,
             };

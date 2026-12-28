@@ -53,6 +53,8 @@ pub const MAX_FDS: usize = 256;
 pub const MAX_PROCS: usize = 256;
 pub const MAX_PIPES: usize = 512;
 pub const MAX_OPEN_FILES: usize = 4096;
+#[path = "file_writes.rs"]
+mod file_writes;
 #[path = "open_file.rs"]
 mod open_file;
 pub use open_file::OpenFileDesc;
@@ -958,24 +960,14 @@ impl PosixState {
         }
     }
 
-    pub fn jail_dir_usage(&self, root_path: &str) -> u64 {
-        self.vfs_call(PosixOp::DirUsage, root_path, 0, 0)
-            .ok()
-            .filter(|r| (r.words[0] as i64) >= 0)
-            .map_or(0, |r| r.words[0])
+    pub fn jail_dir_usage(&self, root_path: &str) -> Result<u64, i32> {
+        let rc = self.vfs_call(PosixOp::DirUsage, root_path, 0, 0)?.words[0] as i64;
+        if rc < 0 { Err(rc as i32) } else { Ok(rc as u64) }
     }
 
     pub fn vfs_remove(&mut self, op: PosixOp, path: &str) -> Result<IpcMsg, i32> {
         let plan = self.prepare_removal(path)?;
-        let charge = self.jails.find_by_host_path(path).and_then(|jid| {
-            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
-            if (rep.words[0] as i64) < 0 {
-                return None;
-            }
-            let st = self.read_shm_stat();
-            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
-                .then_some((jid, st.st_size as u64))
-        });
+        let charge = self.removal_charge(path);
         let rep = self.vfs_call(op, path, 0, 0)?;
         if (rep.words[0] as i64) >= 0 {
             self.invalidate_symlink_cache();
@@ -987,23 +979,16 @@ impl PosixState {
         Ok(rep)
     }
 
-    pub fn account_jail_truncate(&mut self, host_path: &str, new_size: u64) -> Result<(), i32> {
-        let Some(jid) = self.jails.find_by_host_path(host_path) else {
-            return Ok(());
-        };
-        let old_size = self
-            .vfs_call(PosixOp::Stat, host_path, 0, 0)
-            .ok()
-            .filter(|r| (r.words[0] as i64) >= 0)
-            .map_or(0, |_| self.read_shm_stat().st_size.max(0) as u64);
-        if new_size > old_size {
-            if !self.jails.charge_disk(jid, new_size - old_size) {
-                return Err(-EDQUOT);
+    fn removal_charge(&self, path: &str) -> Option<(u32, u64)> {
+        self.jails.find_by_host_path(path).and_then(|jid| {
+            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
+            if (rep.words[0] as i64) < 0 {
+                return None;
             }
-        } else if old_size > new_size {
-            self.jails.release_disk(jid, old_size - new_size);
-        }
-        Ok(())
+            let st = self.read_shm_stat();
+            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
+                .then_some((jid, st.st_size as u64))
+        })
     }
 
     pub fn has_expired_timers(&self, now_ns: u64) -> bool {
@@ -1193,6 +1178,7 @@ impl PosixState {
         }
         let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
         let plan = if rename { self.prepare_removal(path2)? } else { None };
+        let replaced = if rename { self.removal_charge(path2) } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
         let len2 = self.write_shm_data(path2.as_bytes());
@@ -1209,6 +1195,9 @@ impl PosixState {
         let rep = crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)?;
         // A rename between hard links to one inode changes neither path.
         if rename && (rep.words[0] as i64) >= 0 && rep.words[1] == 0 {
+            if let Some((jid, size)) = replaced {
+                self.jails.release_disk(jid, size);
+            }
             open_file::commit(&mut self.open_files, Some(path1), path2, plan);
             for proc in self.procs.values_mut().filter(|p| p.jail_root.is_none()) {
                 open_file::move_path(&mut proc.cwd, path1, path2);
@@ -2501,157 +2490,6 @@ impl PosixState {
         n as i64
     }
 
-    /// Streaming zero-allocation `VfsFile` write directly from `client_shm` into `vfsd`'s `shm_data`.
-    pub fn vfs_file_write_from_shm(&mut self, fid: u32, client_shm: CapId, len: usize) -> i64 {
-        let n = len.min(IPC_SHM_MAX);
-        let is_unlinked = self
-            .open_files
-            .get(&fid)
-            .is_some_and(|f| f.unlinked_data.is_some());
-        if is_unlinked {
-            let data = self.read_client_bytes(client_shm, n);
-            return self.vfs_file_write(fid, None, &data);
-        }
-        let (path, mut off, flags, media_id) = match self.open_files.get(&fid) {
-            None => return -EBADF as i64,
-            Some(f) => {
-                let acc = f.flags & 3;
-                if acc != O_WRONLY && acc != O_RDWR {
-                    return -EBADF as i64;
-                }
-                (f.path.clone(), f.offset, f.flags, f.media_id)
-            }
-        };
-        let mut old_size = 0u64;
-        let check_stat = (flags & O_APPEND) != 0
-            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
-                self.jails
-                    .get(jid)
-                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
-            });
-        if check_stat {
-            old_size = match self.vfs_file_stat(fid) {
-                Ok(st) => st.st_size.max(0) as u64,
-                Err(e) => return e as i64,
-            };
-            if (flags & O_APPEND) != 0 {
-                off = old_size as usize;
-            }
-        }
-        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
-            let new_end = (off as u64).saturating_add(n as u64);
-            let growth = new_end.saturating_sub(old_size);
-            if growth > 0 {
-                if !self.jails.charge_disk(jid, growth) {
-                    return -EDQUOT as i64;
-                }
-                Some((jid, growth))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        // Direct SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
-        let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
-        match self.vfs_call_with_shm(PosixOp::Write, &path, off as u64, n as u64, media_id, target_shm) {
-            Ok(r) if (r.words[0] as i64) >= 0 => {
-                let written = r.words[0] as usize;
-                if let Some(f) = self.open_files.get_mut(&fid) {
-                    f.offset = off + written;
-                }
-                written as i64
-            }
-            Ok(r) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                r.words[0] as i64
-            }
-            Err(e) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                e as i64
-            }
-        }
-    }
-
-    pub fn vfs_file_write(
-        &mut self,
-        fid: u32,
-        explicit_off: Option<usize>,
-        data: &[u8],
-    ) -> i64 {
-        let (path, mut off, flags, media_id) = match self.open_files.get_mut(&fid) {
-            None => return -EBADF as i64,
-            Some(f) => {
-                let acc = f.flags & 3;
-                if acc != O_WRONLY && acc != O_RDWR {
-                    return -EBADF as i64;
-                }
-                if let Some(ref buf) = f.unlinked_data {
-                    return buf.write(&mut f.offset, explicit_off, f.flags, data);
-                }
-                (f.path.clone(), explicit_off.unwrap_or(f.offset), f.flags, f.media_id)
-            }
-        };
-        let mut old_size = 0u64;
-        let check_stat = (explicit_off.is_none() && (flags & O_APPEND) != 0)
-            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
-                self.jails
-                    .get(jid)
-                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
-            });
-        if check_stat {
-            old_size = match self.vfs_file_stat(fid) {
-                Ok(st) => st.st_size.max(0) as u64,
-                Err(e) => return e as i64,
-            };
-            if explicit_off.is_none() && (flags & O_APPEND) != 0 {
-                off = old_size as usize;
-            }
-        }
-        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
-            let new_end = (off as u64).saturating_add(data.len() as u64);
-            let growth = new_end.saturating_sub(old_size);
-            if growth > 0 {
-                if !self.jails.charge_disk(jid, growth) {
-                    return -EDQUOT as i64;
-                }
-                Some((jid, growth))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let n = self.write_shm_data(data);
-        match self.vfs_call_owned(PosixOp::Write, &path, off as u64, n as u64, media_id) {
-            Ok(r) if (r.words[0] as i64) >= 0 => {
-                let written = r.words[0] as usize;
-                if explicit_off.is_none() {
-                    if let Some(f) = self.open_files.get_mut(&fid) {
-                        f.offset = off + written;
-                    }
-                }
-                written as i64
-            }
-            Ok(r) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                r.words[0] as i64
-            }
-            Err(e) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                e as i64
-            }
-        }
-    }
-
     /// Changing the mount under an open path would redirect its descriptor.
     pub fn mount_busy(&self, target: &str) -> bool {
         let beneath = |p: &str| {
@@ -2741,10 +2579,7 @@ impl PosixState {
                 (f.path.clone(), f.media_id)
             }
         };
-        if let Err(e) = self.account_jail_truncate(&path, new_size) {
-            return e as i64;
-        }
-        self.vfs_call_owned(PosixOp::Truncate, &path, new_size, 0, media_id)
+        self.vfs_truncate(&path, new_size, media_id)
             .map_or(-EIO as i64, |r| r.words[0] as i64)
     }
 

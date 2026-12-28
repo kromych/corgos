@@ -244,6 +244,21 @@ def snapshot(g: Jail, *names: str) -> None:
 
 def limits(g: Jail) -> None:
     before = usage(g, "one")
+    # Multiple non-append writes must only charge the new file length, even
+    # before enabling a quota. Exercise replacement, truncation and removal.
+    for path in ("a", "b"):
+        g.check(busy("one", f"dd if=/dev/zero of=/tmp/{path} bs=4096 count=3"))
+    if usage(g, "one").disk != before.disk + 24576:
+        raise RuntimeError("jail counted previous offsets as new file growth")
+    g.check(busy("one", "mv -f /tmp/a /tmp/b"))
+    if usage(g, "one").disk != before.disk + 12288:
+        raise RuntimeError("replacing a file did not release its charge")
+    g.check(busy("one", "cp /etc/message /tmp/b"))
+    if usage(g, "one").disk != before.disk + len(MESSAGE):
+        raise RuntimeError("truncation did not release the previous length")
+    g.check(busy("one", "rm /tmp/b"))
+    if usage(g, "one").disk != before.disk:
+        raise RuntimeError("unlinked file still contributes to the jail total")
     g.check(f"jail limits one --disk {before.disk + 32}")
     g.check(busy("one", "cp /bin/busybox /tmp/large"), ok=False)
     after = usage(g, "one")

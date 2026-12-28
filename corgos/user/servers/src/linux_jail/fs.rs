@@ -898,12 +898,8 @@ pub fn handle_linux_path_ops(
                             }
                             let eff_mode = (if mode == 0 { 0o666 } else { mode & 0o777 })
                                 & !st.procs.get(&pid).map_or(0o022, |p| p.umask);
-                            if (flags & O_TRUNC) != 0 {
-                                let _ = st.account_jail_truncate(&eff_host_path, 0);
-                            }
                             let owner_word = pack_owner(st.proc_creds(pid));
-                            match st.vfs_call_owned(
-                                PosixOp::Open,
+                            match st.vfs_open_accounted(
                                 &eff_host_path,
                                 flags as u64,
                                 eff_mode as u64,
@@ -1272,11 +1268,8 @@ pub fn handle_linux_path_ops(
                     if let Err(e) = st.check_truncate_perm(pid, &host_path) {
                         return Some(e as i64);
                     }
-                    if let Err(e) = st.account_jail_truncate(&host_path, a1) {
-                        return Some(e as i64);
-                    }
                     Some(
-                        st.vfs_call(PosixOp::Truncate, &host_path, a1, 0)
+                        st.vfs_truncate(&host_path, a1, 0)
                             .map_or(-EIO as i64, |r| r.words[0] as i64),
                     )
                 }
