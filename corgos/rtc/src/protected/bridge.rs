@@ -26,9 +26,8 @@ fn decimal(s: &str) -> Result<u64> {
     s.parse().map_err(|_| BAD)
 }
 
-fn decode(s: &str, dst: &mut [u8]) -> Result<()> {
-    let len = dst.len();
-    if Base64Unpadded::decode(s, dst).map_err(|_| BAD)?.len() != len {
+fn decode(s: &str, dst: &mut [u8; 32]) -> Result<()> {
+    if s.len() != 43 || Base64Unpadded::decode(s, dst).map_err(|_| BAD)?.len() != 32 {
         return Err(BAD);
     }
     Ok(())
@@ -38,21 +37,6 @@ fn decode(s: &str, dst: &mut [u8]) -> Result<()> {
 /// key-v1, owner, generation, expiry, rx/tx, room, member, user, device,
 /// Curve25519 identity, SFU participant, index, key. Wipe the input after use.
 pub fn parse(frame: &[u8], auth: &Authority<'_>, now_ms: u64) -> Result<VerifiedKey> {
-    parse_inner(frame, auth, now_ms, false)
-}
-
-/// Only for a session explicitly using Element's legacy membership format.
-/// Older senders may use a 16-byte key. Local grants always require 32.
-pub fn parse_element(frame: &[u8], auth: &Authority<'_>, now_ms: u64) -> Result<VerifiedKey> {
-    parse_inner(frame, auth, now_ms, true)
-}
-
-fn parse_inner(
-    frame: &[u8],
-    auth: &Authority<'_>,
-    now_ms: u64,
-    legacy: bool,
-) -> Result<VerifiedKey> {
     if frame.len() > 2048
         || auth.owner <= 1
         || auth.generation == 0
@@ -117,8 +101,7 @@ fn parse_inner(
         return Err(BAD);
     }
     let mut key = Zeroizing::new([0; 32]);
-    let key_len = if !sending && legacy && encoded.len() == 22 { 16 } else { 32 };
-    decode(encoded, &mut key[..key_len])?;
+    decode(encoded, &mut key)?;
     if key.iter().all(|&v| v == 0) {
         return Err(BAD);
     }
@@ -135,7 +118,6 @@ fn parse_inner(
             participant: participant.into(),
         },
         key,
-        key_len,
         index,
         expires,
     })

@@ -56,7 +56,11 @@ fn main() -> Result<()> {
     let tx = UdpSocket::bind((HOST, 0)).unwrap();
     tx.set_nonblocking(true).unwrap();
     let mut pipes = Pipes { tcp, udp, tx };
-    let chart = std::env::args().nth(2).as_deref() == Some("--chart");
+    let voice = std::env::args().nth(2).as_deref() == Some("--tone");
+    let chart = voice || std::env::args().nth(2).as_deref() == Some("--chart");
+    let mut sound = corgos_rtc::opus::Encoder::new()?;
+    let tone: [i16; 960] = core::array::from_fn(|i| if i % 96 < 48 { 1600 } else { -1600 });
+    let mut audio_due = 0;
     let mut pub_stage = "";
     let mut due = 0;
     let mut sent = 0usize;
@@ -95,9 +99,11 @@ fn main() -> Result<()> {
         let mut datagram = Datagram([0; 4096]);
         if chart && rx.decoded > 0 {
             if rx.publisher_stage().is_none() {
-                rx.start_chart(
+                rx.start_publishing(
                     (HOST.into(), pipes.tx.local_addr().unwrap().port()),
                     now,
+                    voice,
+                    false,
                     &mut pipes,
                 )?;
             }
@@ -117,6 +123,15 @@ fn main() -> Result<()> {
                     now,
                     &mut pipes,
                 )?;
+            }
+            if voice && rx.publisher_ready() && now >= audio_due {
+                if audio_due == 0 {
+                    rx.mute_voice(false, &mut pipes)?;
+                }
+                let mut pkt = [0; 512];
+                let n = sound.encode(&tone, &mut pkt)?;
+                rx.voice(&pkt[..n], now, now, &mut pipes)?;
+                audio_due = now + 20;
             }
             if rx.request_frame().is_some() && now >= due {
                 let c = [0xdd0000, 0x00dd00, 0x0000dd][sent / 5 % 3];

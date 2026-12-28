@@ -26,7 +26,7 @@ Commit manifest changes and any additional notices with the corresponding update
 
 ## Matrix devices
 
-The optional `matrix-device` feature uses [vodozemac 0.11.2](matrix/vodozemac/) and [matrix-pickle 0.2.3](matrix/matrix-pickle/) under [Apache-2.0](matrix/vodozemac/LICENSE). The same terms cover the matrix-pickle-derive 0.2.3 proc macro. [base64 0.23.1](matrix/base64/) offers [MIT](matrix/base64/LICENSE-MIT) and [Apache-2.0](matrix/base64/LICENSE-APACHE). The registry package r-efi 7.2.0 also offers the Apache-2.0 option.
+The default `matrix-device` feature uses [vodozemac 0.11.2](matrix/vodozemac/) and [matrix-pickle 0.2.3](matrix/matrix-pickle/) under [Apache-2.0](matrix/vodozemac/LICENSE). The same terms cover the matrix-pickle-derive 0.2.3 proc macro. [base64 0.23.1](matrix/base64/) offers [MIT](matrix/base64/LICENSE-MIT) and [Apache-2.0](matrix/base64/LICENSE-APACHE). The registry package r-efi 7.2.0 also offers the Apache-2.0 option.
 
 Run `python3 tools/vendor_matrix.py` to reproduce these three library subsets. Pass `--cache DIR` to use local crate archives. The script checks the archive SHA-256 values, omits upstream programs and test fixtures, applies [the freestanding build patch](../tools/matrix-no-std.patch) and checks the resulting source digest. The patch uses core, alloc, no_std_io2 and a keyed hash table. It seeds rand's StdRng through getrandom, backed by the kernel random source on CorgOS. The device library uses the upstream Olm and signing APIs.
 
@@ -53,9 +53,9 @@ Snout builds freestanding C sources with Clang and archives the objects with LLV
 
 | Library | Use | Terms |
 | --- | --- | --- |
-| [Mbed TLS 3.6.8](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8) | DTLS 1.2 with ephemeral P-256 certificates, SRTP provider | [Apache-2.0 option](rtc/mbedtls-3.6.8-LICENSE) |
+| [Mbed TLS 3.6.8](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8) | DTLS 1.2 with ephemeral P-256 certificates, SRTP provider and GCM frame protection | [Apache-2.0 option](rtc/mbedtls-3.6.8-LICENSE) |
 | [libSRTP 2.8.3](https://github.com/cisco/libsrtp/tree/v2.8.3) | SRTP and SRTCP | [BSD](rtc/libsrtp-2.8.3-LICENSE) |
-| [libvpx 1.17.0](https://github.com/webmproject/libvpx/tree/v1.17.0) | Generic, single-threaded VP8 decoding | [BSD](rtc/libvpx-1.17.0-LICENSE), [patent grant](rtc/libvpx-1.17.0-PATENTS) |
-| [Opus 1.6.1](https://opus-codec.org/) | Fixed-point audio decoding | [BSD](rtc/opus-1.6.1-LICENSE) |
+| [libvpx 1.17.0](https://github.com/webmproject/libvpx/tree/v1.17.0) | Generic, single-threaded VP8 encoding and decoding | [BSD](rtc/libvpx-1.17.0-LICENSE), [patent grant](rtc/libvpx-1.17.0-PATENTS) |
+| [Opus 1.6.1](https://opus-codec.org/) | Fixed-point voice encoding and audio decoding | [BSD](rtc/opus-1.6.1-LICENSE) |
 
 Run `python3 tools/vendor_rtc.py` and `python3 tools/vendor_opus.py` to refresh the source subsets from the exact upstream releases. The scripts verify the original archives and omit programs, keys and test data. Review the generated file lists, generated configuration, notices and compressed SHA-256 values against `tools/rtc_sources.py` and `tools/opus_sources.py`. The build and the commit gate verify the packaged digests. Run the host codec tests and both guest builds after changes.

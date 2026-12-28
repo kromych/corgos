@@ -11,7 +11,7 @@ sha1 = { version = "0.11", default-features = false }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.13", default-features = false }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
-zeroize = { version = "1.9", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 base64ct = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(any(target_os = "none", all(target_os = "linux", target_env = "")))'.dependencies]

@@ -1,4 +1,4 @@
-//! A separate LiveKit publisher peer connection for the local test chart.
+//! A separate LiveKit publisher peer connection for local VP8 and Opus.
 //! Reuse the approved WSS destination, never subscriber keys or ICE credentials.
 //! No capture device is accessible to this crate.
 use crate::{
@@ -10,6 +10,7 @@ use alloc::{string::String, vec::Vec};
 const BAD: &str = "unexpected LiveKit publisher negotiation";
 const PAYLOAD: usize = 1090;
 const LIMIT: usize = 524288;
+mod voice;
 
 pub(crate) struct Publisher {
     local: Local,
@@ -18,6 +19,7 @@ pub(crate) struct Publisher {
     peer: u32,
     port: Option<u16>,
     sid: Option<String>,
+    voice: Option<voice::Voice>,
     reporters: Vec<[u8; 4]>,
     start: u64,
     next: u64,
@@ -55,6 +57,7 @@ impl Publisher {
             ice: None,
             port: None,
             sid: None,
+            voice: None,
             reporters: Vec::new(),
             start: ms,
             next: 0,
@@ -72,20 +75,52 @@ impl Publisher {
             next_report: 0,
         })
     }
-    pub(crate) fn offer(&mut self, sid: &str) -> Result<Vec<u8>> {
-        if self.sid.is_some() {
+    pub(crate) fn prepare(&mut self, voice: bool, paused: bool, random: fn(&mut [u8])) {
+        self.paused = paused;
+        self.voice = voice.then(|| voice::Voice::new(self.ssrc, random));
+    }
+    pub(crate) fn offers_voice(&self) -> bool {
+        self.voice.is_some()
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.dtls.ready()
+    }
+    pub(crate) fn mute_voice(&mut self, muted: bool) -> Result<Vec<u8>> {
+        let v = self.voice.as_mut().ok_or(BAD)?;
+        let sid = v.sid.as_deref().ok_or(BAD)?;
+        v.muted = muted;
+        Ok(signal::mute(sid, muted))
+    }
+    pub(crate) fn offer(&mut self, sid: &str, voice: bool) -> Result<Option<Vec<u8>>> {
+        if self.sid.as_deref() == Some(sid)
+            || self.voice.as_ref().and_then(|v| v.sid.as_deref()) == Some(sid)
+        {
             return Err(BAD);
         }
-        self.sid = Some(sid.into());
-        Ok(signal::offer(
-            &self.local.publish(&self.dtls.local, self.ssrc),
-        ))
+        let slot = if voice {
+            &mut self.voice.as_mut().ok_or(BAD)?.sid
+        } else {
+            &mut self.sid
+        };
+        if slot.is_some() {
+            return Err(BAD);
+        }
+        *slot = Some(sid.into());
+        if !self.approved() {
+            return Ok(None);
+        }
+        let voice_ssrc = self.voice.as_ref().map(|v| v.ssrc);
+        Ok(Some(signal::offer(&self.local.publish(
+            &self.dtls.local,
+            self.ssrc,
+            voice_ssrc,
+        ))))
     }
     pub(crate) fn answer(&mut self, sdp: &str, id: u64, ms: u64) -> Result<()> {
-        if self.ice.is_some() || self.sid.is_none() || (id != 0 && id != 1) {
+        if self.ice.is_some() || !self.approved() || (id != 0 && id != 1) {
             return Err(BAD);
         }
-        let remote = Remote::subscriber(sdp)?;
+        let remote = Remote::subscriber(sdp, self.voice.is_some())?;
         self.dtls.pin(&remote.pin)?;
         self.ice = Some(Ice::new(
             &remote.user,
@@ -166,7 +201,7 @@ impl Publisher {
         Ok(())
     }
     pub(crate) fn stage(&self) -> &'static str {
-        if self.sid.is_none() {
+        if !self.approved() {
             return "waiting for track approval";
         }
         if self.ice.is_none() {
@@ -184,7 +219,7 @@ impl Publisher {
         "sending VP8"
     }
     pub(crate) fn approved(&self) -> bool {
-        self.sid.is_some()
+        self.sid.is_some() && self.voice.as_ref().is_none_or(|v| v.sid.is_some())
     }
     pub(crate) fn pause(&mut self, paused: bool) -> Result<Vec<u8>> {
         let sid = self.sid.as_deref().ok_or(BAD)?;
@@ -199,7 +234,12 @@ impl Publisher {
         (!self.paused && self.dtls.ready() && self.offset == self.frame.len())
             .then_some(self.keyframe)
     }
-    pub(crate) fn queue(&mut self, encoded: &[u8], ms: u64) -> Result<()> {
+    pub(crate) fn queue(
+        &mut self,
+        encoded: &[u8],
+        ms: u64,
+        keys: Option<&mut crate::protected::Keys>,
+    ) -> Result<()> {
         if self.requested().is_none() || !(3..=LIMIT).contains(&encoded.len()) {
             return Err("invalid outgoing video frame");
         }
@@ -213,11 +253,21 @@ impl Publisher {
             .timestamp_base
             .wrapping_add((ms.saturating_sub(self.start) * 90) as u32);
         self.offset = 0;
-        self.frame.clear();
-        self.frame
-            .try_reserve_exact(encoded.len())
-            .map_err(|_| "not enough memory for video")?;
-        self.frame.extend_from_slice(encoded);
+        if let Some(keys) = keys {
+            self.frame = keys.encrypt(
+                crate::protected::Codec::Vp8,
+                self.ssrc,
+                self.timestamp,
+                encoded,
+                ms,
+            )?;
+        } else {
+            self.frame.clear();
+            self.frame
+                .try_reserve_exact(encoded.len())
+                .map_err(|_| "not enough memory for video")?;
+            self.frame.extend_from_slice(encoded);
+        }
         self.next_burst = ms;
         Ok(())
     }

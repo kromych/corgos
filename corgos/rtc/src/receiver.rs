@@ -1,5 +1,6 @@
 use crate::{
     ice::{candidate, Ice},
+    protected::{Codec, Keys, VerifiedKey},
     rtp,
     sdp::{Local, Offer, Remote, Stream},
     signal::{self, Action, Signal},
@@ -23,6 +24,7 @@ pub struct Receiver {
     ws: WebSocket,
     publisher: Option<crate::publisher::Publisher>,
     signal: Signal,
+    protection: Option<Protection>,
     random: fn(&mut [u8]),
     local: Local,
     peer: u32,
@@ -42,6 +44,14 @@ pub struct Receiver {
     report_at: u64,
     timeline: crate::sync::Timeline,
 }
+struct Protection {
+    local: String,
+    peer: String,
+    send: Keys,
+    receive: Keys,
+    received: bool,
+    provisioned: bool,
+}
 struct Link {
     remote: Remote,
     ice: Ice,
@@ -60,6 +70,7 @@ impl Receiver {
             ws,
             publisher: None,
             signal: Signal::default(),
+            protection: None,
             random,
             local: Local::new(local, random),
             peer,
@@ -79,6 +90,50 @@ impl Receiver {
             report_at: 0,
             timeline: Default::default(),
         })
+    }
+    /// Bind the call before consuming any signaling. The control pipe
+    /// carries only keys already authenticated by the Matrix device.
+    pub fn protect(&mut self, local: &str, peer: &str) -> Result<()> {
+        if self.signal.joined
+            || self.protection.is_some()
+            || local == peer
+            || peer.is_empty()
+            || local.is_empty()
+        {
+            return Err("invalid protected session");
+        }
+        self.signal.protected = true;
+        self.protection = Some(Protection {
+            local: local.into(),
+            peer: peer.into(),
+            send: Keys::default(),
+            receive: Keys::default(),
+            received: false,
+            provisioned: false,
+        });
+        Ok(())
+    }
+    pub fn install(&mut self, key: VerifiedKey, ms: u64) -> Result<()> {
+        let p = self.protection.as_mut().ok_or("unexpected media key")?;
+        if key.sending() && key.participant() == p.local {
+            p.send.install(key, ms)?;
+            p.provisioned = true;
+        } else if !key.sending() && key.participant() == p.peer {
+            p.receive.install(key, ms)?;
+            p.received = true;
+        } else {
+            return Err("media key for another participant");
+        }
+        Ok(())
+    }
+    pub fn protected(&self) -> bool {
+        self.protection.is_some()
+    }
+    pub fn verified(&self, ms: u64) -> bool {
+        self.protection
+            .as_ref()
+            .is_some_and(|p| p.send.active(ms) && p.receive.active(ms))
+            && self.decoded > 0
     }
     pub fn selected(&self) -> Option<&str> {
         self.signal.track.as_ref().map(|t| t.identity.as_str())
@@ -171,6 +226,11 @@ impl Receiver {
         allowed: &[String],
         out: &mut impl Output,
     ) -> Result<()> {
+        if let Some(p) = &self.protection {
+            if identity != p.local || allowed != core::slice::from_ref(&p.peer) {
+                return Err("protected roster changed");
+            }
+        }
         self.ws.feed(bytes)?;
         while let Some(event) = self.ws.event()? {
             match event {
@@ -185,13 +245,15 @@ impl Receiver {
                             Action::Candidate(s) => {
                                 self.port = self.port.or_else(|| candidate(&s, self.peer))
                             }
-                            Action::Published(sid) => {
+                            Action::Published(sid, voice) => {
                                 let offer = self
                                     .publisher
                                     .as_mut()
                                     .ok_or("unsolicited publication")?
-                                    .offer(sid)?;
-                                self.write(2, &offer, out)?;
+                                    .offer(sid, voice)?;
+                                if let Some(offer) = offer {
+                                    self.write(2, &offer, out)?;
+                                }
                             }
                             Action::Answer(sdp, id) => {
                                 self.publisher
@@ -222,11 +284,18 @@ impl Receiver {
         Ok(())
     }
     pub fn tick(&mut self, ms: u64, out: &mut impl Output) -> Result<()> {
+        if let Some(p) = &mut self.protection {
+            p.send.expire(ms);
+            p.receive.expire(ms);
+            if (p.received && !p.receive.active(ms)) || (p.provisioned && !p.send.active(ms)) {
+                return Err("verified media keys expired");
+            }
+        }
         if self.decoded == 0 && ms.saturating_sub(self.start) > 15000 {
             return Err(self.stage());
         }
         if let Some(tx) = &mut self.publisher {
-            if !self.signal.can_publish {
+            if !self.signal.can_publish || (tx.offers_voice() && !self.signal.can_speak) {
                 return Err("publication permission revoked");
             }
             tx.tick(ms, self.random, out)?;
@@ -323,11 +392,37 @@ impl Receiver {
                     if let (Some(sound), Some(pkt)) =
                         (&mut self.sound, rtp::Packet::parse(&data[..n]))
                     {
-                        sound.push(pkt.seq, pkt.timestamp, pkt.payload, ms);
+                        if let Some(p) = &mut self.protection {
+                            if let Ok(mut bytes) = p.receive.decrypt(Codec::Opus, pkt.payload, ms) {
+                                sound.push(pkt.seq, pkt.timestamp, &bytes, ms);
+                                bytes.fill(0);
+                                core::hint::black_box(&bytes);
+                            } else {
+                                self.rejected = self.rejected.saturating_add(1);
+                            }
+                        } else {
+                            sound.push(pkt.seq, pkt.timestamp, pkt.payload, ms);
+                        }
                     }
                     return Ok(false);
                 }
                 if let Some(frame) = self.frames.push(&data[..n], ms) {
+                    let clear;
+                    let frame = if let Some(p) = &mut self.protection {
+                        match p.receive.decrypt(Codec::Vp8, frame, ms) {
+                            Ok(bytes) => {
+                                clear = zeroize::Zeroizing::new(bytes);
+                                &clear[..]
+                            }
+                            Err(_) => {
+                                self.frames.lost();
+                                self.rejected = self.rejected.saturating_add(1);
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        frame
+                    };
                     match self.decoder.decode(frame, &mut self.pixels) {
                         Ok(Some(size)) => {
                             self.timeline.picture =
@@ -360,8 +455,22 @@ impl Receiver {
     /// Only after a deliberate test-pattern request. The media server's
     /// publication permission alone never starts an outgoing track.
     pub fn start_chart(&mut self, local: (u32, u16), ms: u64, out: &mut impl Output) -> Result<()> {
+        self.start_publishing(local, ms, false, false, out)
+    }
+    pub fn start_publishing(
+        &mut self,
+        local: (u32, u16),
+        ms: u64,
+        voice: bool,
+        paused: bool,
+        out: &mut impl Output,
+    ) -> Result<()> {
+        if voice && !self.signal.can_speak {
+            return Err("voice not allowed by server");
+        }
         let link = self.secure.as_ref().ok_or("no subscriber transport")?;
         if !link.dtls.ready()
+            || (self.protected() && !self.verified(ms))
             || !self.signal.can_publish
             || self.publisher.is_some()
             || self.selected().is_none()
@@ -378,7 +487,47 @@ impl Receiver {
             ms,
             self.random,
         )?);
-        self.write(2, &signal::add_chart(), out)
+        self.publisher
+            .as_mut()
+            .unwrap()
+            .prepare(voice, paused, self.random);
+        self.write(2, &signal::add_chart(self.protected(), paused), out)?;
+        if voice {
+            self.write(2, &signal::add_voice(self.protected()), out)?;
+        }
+        Ok(())
+    }
+    pub fn can_speak(&self) -> bool {
+        self.signal.can_speak
+    }
+    pub fn publisher_ready(&self) -> bool {
+        self.publisher.as_ref().is_some_and(|p| p.ready())
+    }
+    pub fn mute_voice(&mut self, muted: bool, out: &mut impl Output) -> Result<()> {
+        let msg = self
+            .publisher
+            .as_mut()
+            .ok_or("no publisher")?
+            .mute_voice(muted)?;
+        self.write(2, &msg, out)
+    }
+    pub fn voice(
+        &mut self,
+        encoded: &[u8],
+        captured: u64,
+        ms: u64,
+        out: &mut impl Output,
+    ) -> Result<()> {
+        if !self.signal.can_speak || (self.protected() && !self.verified(ms)) {
+            return Err("voice permission expired");
+        }
+        self.publisher.as_mut().ok_or("no publisher")?.voice(
+            encoded,
+            captured,
+            ms,
+            self.protection.as_mut().map(|p| &mut p.send),
+            out,
+        )
     }
     pub fn can_pause(&self) -> bool {
         self.publisher.as_ref().is_some_and(|tx| tx.approved())
@@ -413,10 +562,11 @@ impl Receiver {
         self.publisher.as_ref()?.requested()
     }
     pub fn queue_chart(&mut self, data: &[u8], ms: u64) -> Result<()> {
-        self.publisher
-            .as_mut()
-            .ok_or("no publisher")?
-            .queue(data, ms)
+        self.publisher.as_mut().ok_or("no publisher")?.queue(
+            data,
+            ms,
+            self.protection.as_mut().map(|p| &mut p.send),
+        )
     }
 
     pub fn leave(&self, out: &mut impl Output) -> Result<()> {

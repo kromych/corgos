@@ -128,7 +128,7 @@ impl<'a> Fields<'a> {
 
 pub enum Action<'a> {
     Offer(&'a str, u64),
-    Published(&'a str),
+    Published(&'a str, bool),
     Answer(&'a str, u64),
     PublishCandidate(String),
     Candidate(String),
@@ -149,6 +149,7 @@ pub struct Signal {
     pub joined: bool,
     pub can_publish: bool,
     pub can_speak: bool,
+    pub(crate) protected: bool,
     pub unrecognized: bool,
     ping_at: u64,
     interval: u64,
@@ -158,7 +159,7 @@ pub struct Signal {
     version: u64,
 }
 
-fn publication(peer: &Fields<'_>, audio: bool) -> Result<Option<Track>> {
+fn publication(peer: &Fields<'_>, audio: bool, protected: bool) -> Result<Option<Track>> {
     for track in peer.children(4) {
         let t = track?;
         if t.number(2)? != u64::from(!audio)
@@ -167,7 +168,11 @@ fn publication(peer: &Fields<'_>, audio: bool) -> Result<Option<Track>> {
         {
             continue;
         }
-        if t.number(16)? != 0 {
+        if protected {
+            if t.number(16)? != 1 {
+                return Err("expected protected LiveKit media");
+            }
+        } else if t.number(16)? != 0 {
             return Err("encrypted track needs verified Matrix media keys");
         }
         let mime = t.text(11)?;
@@ -238,16 +243,20 @@ impl Signal {
                 }
                 continue;
             }
+            if self.protected && !gone && !allowed.iter().any(|p| p == identity) {
+                return Err("protected call has an unexpected participant");
+            }
             if let Some(current) = &self.track {
                 if current.participant == sid || current.identity == identity {
                     let version = peer.number(10)?;
                     if version < self.version {
                         continue;
                     }
-                    if gone || publication(&peer, false)?.as_ref() != Some(current) {
+                    if gone || publication(&peer, false, self.protected)?.as_ref() != Some(current)
+                    {
                         return Err("participant left or video changed");
                     }
-                    let audio = publication(&peer, true)?;
+                    let audio = publication(&peer, true, self.protected)?;
                     if self.audio.is_some() && audio != self.audio {
                         // An old SSRC is never rebound to a new publication.
                         self.audio = None;
@@ -271,10 +280,10 @@ impl Signal {
                 self.unrecognized = true;
                 continue;
             }
-            if let Some(track) = publication(&peer, false)? {
+            if let Some(track) = publication(&peer, false, self.protected)? {
                 let mut sub = Message::default();
                 sub.bytes(1, track.sid.as_bytes());
-                self.audio = publication(&peer, true)?;
+                self.audio = publication(&peer, true, self.protected)?;
                 if let Some(t) = &self.audio {
                     sub.bytes(1, t.sid.as_bytes());
                 }
@@ -333,14 +342,18 @@ impl Signal {
             6 => {
                 let published = fields()?;
                 let t = Fields::parse(published.bytes(2)?)?;
-                if published.required(1)? != CHART
-                    || t.number(2)? != 1
-                    || t.number(9)? != 1
-                    || t.number(16)? != 0
+                let voice = match published.required(1)? {
+                    CHART => false,
+                    VOICE => true,
+                    _ => return Err("unknown publication id"),
+                };
+                if t.number(2)? != u64::from(!voice)
+                    || t.number(9)? != if voice { 2 } else { 1 }
+                    || t.number(16)? != u64::from(self.protected)
                 {
                     return Err("unexpected LiveKit publication");
                 }
-                Ok(Action::Published(t.required(1)?))
+                Ok(Action::Published(t.required(1)?, voice))
             }
             3 => {
                 let offer = fields()?;
@@ -413,15 +426,34 @@ impl Signal {
     }
 }
 
-const CHART: &str = "snout-chart";
-pub(crate) fn add_chart() -> Vec<u8> {
+const VOICE: &str = "snout-voice";
+const CHART: &str = "snout-video";
+pub(crate) fn add_voice(protected: bool) -> Vec<u8> {
+    let mut m = Message::default();
+    m.bytes(1, VOICE.as_bytes());
+    m.bytes(2, b"Snout voice");
+    m.number(6, 1); // No audio until a fresh microphone grant.
+    m.number(8, 2);
+    m.number(13, 1);
+    if protected {
+        m.number(14, 1);
+    }
+    m.envelope(4)
+}
+pub(crate) fn add_chart(protected: bool, muted: bool) -> Vec<u8> {
     let mut m = Message::default();
     m.bytes(1, CHART.as_bytes());
-    m.bytes(2, b"Snout test pattern");
+    m.bytes(2, b"Snout video");
+    if muted {
+        m.number(6, 1);
+    }
     m.number(3, 1);
     m.number(4, 320);
     m.number(5, 240);
     m.number(8, 1);
+    if protected {
+        m.number(14, 1);
+    }
     m.envelope(4)
 }
 pub(crate) fn mute(sid: &str, paused: bool) -> Vec<u8> {
@@ -505,6 +537,27 @@ mod tests {
         ));
         assert!(s.track.is_none() && s.unrecognized);
     }
+    #[test]
+    fn protected_room_requires_the_verified_participant_and_gcm() {
+        let expected = ["known".into()];
+        for (name, mode, valid) in [
+            ("known", 1, true),
+            ("known", 0, false),
+            ("known", 2, false),
+            ("unknown", 1, false),
+        ] {
+            let mut s = Signal {
+                protected: true,
+                ..Default::default()
+            };
+            let result = s
+                .receive(&join(name, mode), 0, "local", &expected)
+                .map(|a| matches!(a, Action::Send(_)));
+            assert_eq!(result == Ok(true), valid);
+            assert_eq!(s.track.is_some(), valid);
+        }
+    }
+
     #[test]
     fn reject_truncation_and_ambiguous_fields() {
         let full = join("known", 0);

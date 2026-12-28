@@ -13,7 +13,7 @@ const input = JSON.parse(readFileSync(0, 'utf8'));
 const timeout = setTimeout(() => process.exit(2), 8000);
 globalThis.self = globalThis;
 globalThis.onmessage = undefined;
-globalThis.postMessage = (m) => { if (m.kind === 'error') process.exit(3); };
+globalThis.postMessage = (m) => { if (m.kind === "error") process.exit(3); };
 await import('data:text/javascript;base64,' + Buffer.from(worker).toString('base64'));
 
 const participantIdentity = 'synthetic';
@@ -27,27 +27,42 @@ const key = await crypto.subtle.importKey('raw', Uint8Array.from(input.key), 'HK
 send('setKey', {participantIdentity, key, keyIndex: input.index, updateCurrentKeyIndex: true});
 send('enable', {participantIdentity, enabled: true});
 
-function transform(direction, item, index) {
-    return new Promise((resolve) => {
-        const frame = {
-            timestamp: 1000 + index,
-            data: Uint8Array.from(item.data).buffer,
-            getMetadata: () => ({synchronizationSource: index + 1,
-                mimeType: item.type ? 'video/VP8' : 'audio/opus'}),
-        };
-        if (item.type) frame.type = item.type;
+// Keep a single transform per stream. In particular the VP8 delta follows
+// the keyframe on the same SSRC and uses the worker's next frame counter.
+async function transform(direction, items) {
+    const output = new Array(items.length);
+    await Promise.all([false, true].map(video => new Promise(resolve => {
+        const positions = items.flatMap((item, i) => Boolean(item.type) === video ? [i] : []);
+        if (!positions.length) return resolve();
         const readableStream = new ReadableStream({
-            start(controller) { controller.enqueue(frame); controller.close(); }
+            start(controller) {
+                for (const i of positions) {
+                    const item = items[i];
+                    const frame = {
+                        timestamp: 1000 + (video ? 3000 : 960) * i,
+                        data: Uint8Array.from(item.data).buffer,
+                        getMetadata: () => ({synchronizationSource: video ? 2 : 1,
+                            mimeType: video ? 'video/VP8' : 'audio/opus'}),
+                    };
+                    if (video) frame.type = item.type;
+                    controller.enqueue(frame);
+                }
+            }
         });
+        let done = 0;
         const writableStream = new WritableStream({
-            write(output) { resolve(Array.from(new Uint8Array(output.data))); }
+            write(frame) {
+                output[positions[done++]] = Array.from(new Uint8Array(frame.data));
+                if (done === positions.length) resolve();
+            }
         });
-        send(direction, {participantIdentity, trackId: direction + index,
-            readableStream, writableStream, codec: item.type ? 'vp8' : undefined});
-    });
+        send(direction, {participantIdentity, trackId: direction + (video ? 'video' : 'audio'),
+            readableStream, writableStream, codec: video ? 'vp8' : undefined});
+    })));
+    return output;
 }
 
-const encoded = await Promise.all(input.raw.map((r, i) => transform('encode', r, i)));
-const decoded = await Promise.all(input.sealed.map((r, i) => transform('decode', r, i)));
+const encoded = await transform('encode', input.raw);
+const decoded = await transform('decode', input.sealed);
 clearTimeout(timeout);
 process.stdout.write(JSON.stringify({encoded, decoded}));

@@ -42,16 +42,11 @@ struct Binding {
 pub struct VerifiedKey {
     binding: Binding,
     key: Zeroizing<[u8; 32]>,
-    key_len: usize,
     index: u8,
     expires: u64,
 }
 
 impl VerifiedKey {
-    fn material(&self) -> &[u8] {
-        &self.key[..self.key_len]
-    }
-
     pub fn participant(&self) -> &str {
         &self.binding.participant
     }
@@ -275,6 +270,10 @@ impl Drop for Keys {
 }
 
 impl Keys {
+    pub fn active(&self, now_ms: u64) -> bool {
+        self.current.as_ref().is_some_and(|k| now_ms < k.expires)
+    }
+
     pub fn revoke(&mut self) {
         self.current = None;
         self.previous = None;
@@ -302,7 +301,7 @@ impl Keys {
             return Err(NO_KEY);
         }
         let id = grant.index;
-        let fingerprint: [u8; 32] = Sha256::digest(grant.material()).into();
+        let fingerprint: [u8; 32] = Sha256::digest(grant.key.as_slice()).into();
         if let Some(old) = &mut self.current {
             if id == old.index {
                 // Roster refreshes must not reset send counters or replay state.
@@ -320,7 +319,7 @@ impl Keys {
             return Err(BAD_KEY);
         }
         let mut aes = Zeroizing::new([0u8; 16]);
-        Hkdf::<Sha256>::new(Some(b"LKFrameEncryptionKey"), grant.material())
+        Hkdf::<Sha256>::new(Some(b"LKFrameEncryptionKey"), grant.key.as_slice())
             .expand(&[0; 128], aes.as_mut_slice())
             .map_err(|_| BAD_KEY)?;
         self.used.push(fingerprint);

@@ -245,7 +245,7 @@ impl Local {
 }
 
 impl Local {
-    pub(crate) fn publish(&mut self, pin: &[u8; 32], ssrc: u32) -> String {
+    pub(crate) fn publish(&mut self, pin: &[u8; 32], ssrc: u32, voice: Option<u32>) -> String {
         self.version += 1;
         let mut fingerprint = String::new();
         for (i, b) in pin.iter().enumerate() {
@@ -254,19 +254,20 @@ impl Local {
             }
             let _ = write!(fingerprint, "{b:02X}");
         }
-        format!(
+        let mut sdp = format!(
             concat!(
                 "v=0\r\no=- {} {} IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
-                "a=group:BUNDLE 0\r\na=msid-semantic: WMS *\r\n",
+                "a=group:BUNDLE 0{}\r\na=msid-semantic: WMS *\r\n",
                 "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n",
                 "a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:sha-256 {}\r\n",
                 "a=setup:actpass\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\n",
-                "a=rtcp-fb:96 nack pli\r\na=msid:snout snout-chart\r\n",
-                "a=ssrc:{} cname:snout\r\na=ssrc:{} msid:snout snout-chart\r\n",
+                "a=rtcp-fb:96 nack pli\r\na=msid:snout snout-video\r\n",
+                "a=ssrc:{} cname:snout\r\na=ssrc:{} msid:snout snout-video\r\n",
                 "a=candidate:1 1 udp 2130706431 {} {} typ host\r\na=end-of-candidates\r\n"
             ),
             self.session,
             self.version,
+            if voice.is_some() { " 1" } else { "" },
             self.user,
             self.password,
             fingerprint,
@@ -274,20 +275,59 @@ impl Local {
             ssrc,
             Ipv4Addr::from(self.addr.0),
             self.addr.1
-        )
+        );
+        if let Some(ssrc) = voice {
+            let _ = write!(
+                sdp,
+                concat!(
+                    "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n",
+                    "a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:sha-256 {}\r\n",
+                    "a=setup:actpass\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n",
+                    "a=fmtp:111 minptime=10;useinbandfec=1\r\na=msid:snout snout-voice\r\n",
+                    "a=ssrc:{} cname:snout\r\na=ssrc:{} msid:snout snout-voice\r\n"
+                ),
+                self.user, self.password, fingerprint, ssrc, ssrc
+            );
+        }
+        sdp
     }
 }
 impl Remote {
-    pub(crate) fn subscriber(s: &str) -> Result<Self> {
+    pub(crate) fn subscriber(s: &str, voice: bool) -> Result<Self> {
         if !s.starts_with("v=0\r\n")
             || unique(s, "a=setup:")? != "passive"
-            || unique(s, "a=mid:")? != "0"
-            || unique(s, "m=")? != "video 9 UDP/TLS/RTP/SAVPF 96"
-            || !unique(s, "a=rtpmap:96 ")?.eq_ignore_ascii_case("VP8/90000")
-            || !s.lines().any(|l| l == "a=rtcp-mux")
-            || !s.lines().any(|l| l == "a=recvonly")
+            || unique(s, "a=group:BUNDLE ")? != if voice { "0 1" } else { "0" }
         {
-            return Err("unsupported LiveKit publisher answer");
+            return Err(BAD);
+        }
+        let mut parts = s.split("\r\nm=").skip(1);
+        let expected = [
+            (
+                "0",
+                "video 9 UDP/TLS/RTP/SAVPF 96",
+                "a=rtpmap:96 ",
+                "VP8/90000",
+            ),
+            (
+                "1",
+                "audio 9 UDP/TLS/RTP/SAVPF 111",
+                "a=rtpmap:111 ",
+                "opus/48000/2",
+            ),
+        ];
+        for &(mid, kind, map, codec) in &expected[..1 + usize::from(voice)] {
+            let part = parts.next().ok_or(BAD)?;
+            if part.lines().next() != Some(kind)
+                || unique(part, "a=mid:")? != mid
+                || !unique(part, map)?.eq_ignore_ascii_case(codec)
+                || !part.lines().any(|l| l == "a=rtcp-mux")
+                || !part.lines().any(|l| l == "a=recvonly")
+            {
+                return Err("unsupported LiveKit publisher answer");
+            }
+        }
+        if parts.next().is_some() {
+            return Err(BAD);
         }
         Ok(Self {
             user: credential(s, "a=ice-ufrag:", 4)?.into(),
