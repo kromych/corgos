@@ -5,11 +5,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub struct VerifiedMessage {
     sender: Identity,
+    recipient: String,
     kind: String,
     content: Value,
 }
 
 impl VerifiedMessage {
+    pub(super) fn bound_to(&self, device: &Device) -> bool {
+        self.recipient == device.curve25519() && device.trusted.contains(&self.sender)
+    }
+
     pub fn user_id(&self) -> &str {
         &self.sender.user
     }
@@ -27,7 +32,7 @@ impl VerifiedMessage {
     }
 }
 
-fn clear(value: &mut Value) {
+pub(super) fn clear(value: &mut Value) {
     match value {
         Value::String(s) => s.zeroize(),
         Value::Object(m) => m.values_mut().for_each(clear),
@@ -169,6 +174,7 @@ impl Device {
         self.save_session(&peer, session);
         Ok(VerifiedMessage {
             sender: peer,
+            recipient: self.curve25519(),
             kind,
             content,
         })

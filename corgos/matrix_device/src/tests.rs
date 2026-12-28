@@ -1,5 +1,7 @@
 //! Fresh, disposable devices only. Verify the wire envelope against a peer that
 //! uses the upstream Olm and SAS APIs directly.
+mod ring;
+
 use super::*;
 use vodozemac::{
     olm::{OlmMessage, SessionConfig},

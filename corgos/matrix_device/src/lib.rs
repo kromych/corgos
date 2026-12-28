@@ -11,6 +11,7 @@ use vodozemac::olm::{Account, Session};
 
 mod keys;
 mod message;
+mod ring;
 #[cfg(any(feature = "corgos", test))]
 mod snapshot;
 #[cfg(feature = "corgos")]
@@ -20,6 +21,7 @@ mod tests;
 
 pub use keys::VerifiedDevice;
 pub use message::VerifiedMessage;
+pub use ring::VerifiedRoomEvent;
 #[cfg(feature = "corgos")]
 pub use store::Store;
 
@@ -34,6 +36,9 @@ pub enum Error {
     Trust,
     Limit,
     Message,
+    MissingSession,
+    Replay,
+    Unsupported,
     Storage,
     Busy,
     Corrupt,
@@ -47,6 +52,9 @@ impl Error {
             Self::Trust => "untrusted or changed Matrix device",
             Self::Limit => "Matrix device store limit exceeded",
             Self::Message => "invalid encrypted Matrix event",
+            Self::MissingSession => "missing verified Matrix room key",
+            Self::Replay => "repeated or outdated Matrix call event",
+            Self::Unsupported => "unsupported Matrix encrypted event",
             Self::Storage => "private Matrix device storage unavailable",
             Self::Busy => "Matrix device storage is busy",
             Self::Corrupt => "Matrix device storage invalid or belongs to another device",
@@ -87,6 +95,7 @@ pub struct Device {
     trusted: Vec<Identity>,
     sessions: Vec<(String, Session)>,
     cursor: Option<(String, String)>,
+    rooms: Vec<ring::Incoming>,
 }
 
 impl Device {
@@ -99,6 +108,7 @@ impl Device {
             trusted: Vec::new(),
             sessions: Vec::new(),
             cursor: None,
+            rooms: Vec::new(),
         })
     }
 
@@ -166,10 +176,12 @@ impl Device {
         Ok(())
     }
 
-    /// Drop both the pin and its Olm session after a device-list change.
+    /// Drop the pin and its Olm and Megolm sessions after a device-list change.
     pub fn revoke(&mut self, user: &str, device: &str) {
         self.trusted
             .retain(|p| p.user != user || p.device != device);
+        self.rooms
+            .retain(|r| self.trusted.iter().any(|p| p.curve == r.curve));
         self.sessions
             .retain(|(k, _)| self.trusted.iter().any(|p| p.curve == *k));
     }

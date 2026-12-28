@@ -8,6 +8,7 @@ use chacha20poly1305::{
 };
 use vodozemac::{
     base64_decode, base64_encode,
+    megolm::{InboundGroupSession, InboundGroupSessionPickle},
     olm::{AccountPickle, SessionPickle},
 };
 use zeroize::Zeroizing;
@@ -23,6 +24,8 @@ struct Snapshot {
     trusted: Vec<Identity>,
     sessions: Vec<(String, SessionPickle)>,
     cursor: Option<(String, String)>,
+    #[serde(default)]
+    rooms: Vec<(String, String, InboundGroupSessionPickle)>,
 }
 
 pub(super) struct Sealed {
@@ -44,6 +47,11 @@ impl Device {
                 .map(|(k, s)| (k.clone(), s.pickle()))
                 .collect(),
             cursor: self.cursor.clone(),
+            rooms: self
+                .rooms
+                .iter()
+                .map(|r| (r.room.clone(), r.curve.clone(), r.session.pickle()))
+                .collect(),
         };
         let plain = Zeroizing::new(serde_json::to_vec(&state).map_err(|_| Error::Storage)?);
         if plain.len() > MAX_TEXT * 3 / 4 - 40 {
@@ -88,6 +96,10 @@ impl Device {
             || state.user != user
             || state.device != device
             || state.trusted.len() > MAX_PEERS
+            || state.rooms.len() > ring::MAX_SESSIONS
+            || state.rooms.iter().any(|(id, curve, _)| {
+                !ring::room_id(id) || !state.trusted.iter().any(|p| p.curve == *curve)
+            })
             || state.sessions.len() > state.trusted.len()
             || state
                 .sessions
@@ -107,6 +119,15 @@ impl Device {
                 .map(|(k, s)| (k, Session::from_pickle(s)))
                 .collect(),
             cursor: state.cursor,
+            rooms: state
+                .rooms
+                .into_iter()
+                .map(|(room, curve, p)| ring::Incoming {
+                    room,
+                    curve,
+                    session: InboundGroupSession::from_pickle(p),
+                })
+                .collect(),
         })
     }
 }
