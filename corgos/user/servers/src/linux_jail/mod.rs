@@ -21,13 +21,39 @@ pub use poll::PollTarget;
 pub use wait::{SocketOptions, SocketWait};
 
 use crate::posix_state::PosixState;
+use alloc::vec::Vec;
 use corgos_abi::cap::CapId;
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::ENOSYS;
+use corgos_abi::posix::{EFAULT, EINVAL, ENOSYS};
 use corgos_elf_posix::linux_abi::{decode_linux_syscall, LinuxArch, LinuxSyscall};
 use libcorgo::{sys, uprintln};
 
 const MAX_SYSCALL_WARNINGS: usize = 128;
+
+/// Snapshot the descriptor array before a read can overwrite it. Socket and
+/// file descriptors share the same bounds and ELF64 iovec layout.
+fn read_iovecs(aspace: CapId, addr: u64, count: u64) -> Result<Vec<(u64, usize)>, i32> {
+    if count > 64 {
+        return Err(-EINVAL);
+    }
+    let mut spans = Vec::with_capacity(count as usize);
+    let mut total = 0usize;
+    for i in 0..count {
+        let mut iov = [0u8; 16];
+        let ptr = addr.checked_add(16 * i).ok_or(-EFAULT)?;
+        if sys::vm_read(aspace, ptr, &mut iov).ok() != Some(iov.len()) {
+            return Err(-EFAULT);
+        }
+        let va = u64::from_le_bytes(iov[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(iov[8..].try_into().unwrap()) as usize;
+        total = total.checked_add(len).ok_or(-EINVAL)?;
+        if total > isize::MAX as usize {
+            return Err(-EINVAL);
+        }
+        spans.push((va, len));
+    }
+    Ok(spans)
+}
 
 /// Primary Linux ELF64 syscall reflection dispatcher invoked by `posixd`.
 pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: CapId) {
@@ -85,6 +111,12 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
                 a2 as usize,
                 reply_cap,
             ) {
+                finish_reply(st, pid, reply_cap, r);
+            }
+            return;
+        }
+        LinuxSyscall::Readv => {
+            if let Some(r) = fs::handle_linux_readv(st, pid, aspace, msg.words, reply_cap) {
                 finish_reply(st, pid, reply_cap, r);
             }
             return;
