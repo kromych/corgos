@@ -11,7 +11,8 @@ import tempfile
 import threading
 
 from fixture_tls import certificates
-from test_corgit import ROOT, Handler
+from test_corgit import Handler, ROOT
+from test_corgit_static import exercise_static
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -185,6 +186,7 @@ def main():
         thread.start()
         try:
             exercise(work, server.env, server.server_port, corgit, args.large)
+            exercise_static(server, corgit)
         finally:
             server.shutdown()
             thread.join()

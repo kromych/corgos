@@ -11,7 +11,9 @@ pub const FB_PANIC_RGB: (u8, u8, u8) = (0xFF, 0x55, 0x55);
 
 pub const MAX_FB_COLS: usize = 320;
 pub const MAX_FB_ROWS: usize = 120;
-pub const MAX_FB_VTS: usize = 9;
+/// The tenth grid belongs to the lock prompt. Alt+1..9 only select user VTs.
+pub const FB_LOCK_VT: usize = 9;
+pub const MAX_FB_VTS: usize = FB_LOCK_VT + 1;
 
 /// Formatting and combining characters that occupy no framebuffer cell.
 pub const fn is_zero_width(cp: u32) -> bool {
@@ -534,7 +536,7 @@ impl FbTextGrid {
     }
 }
 
-/// Multi-VT framebuffer grid managing [`MAX_FB_VTS`] (`Alt+1`..`Alt+9`) independent
+/// Multi-VT framebuffer grid managing [`MAX_FB_VTS`] independent
 /// virtual consoles over one shared physical VRAM shadow for minimal-diff VT switches.
 #[derive(Debug)]
 pub struct FbVtSet {
@@ -547,6 +549,20 @@ pub struct FbVtSet {
 }
 
 impl FbVtSet {
+    /// Zero-initialized storage for a large static VT bank. Call reset()
+    /// before use to establish the viewport and initial cursor visibility.
+    pub const fn const_unconfigured() -> Self {
+        let mut bank = Self::const_empty();
+        bank.cols = 0;
+        bank.rows = 0;
+        let mut i = 0;
+        while i < MAX_FB_VTS {
+            bank.vts[i].cursor_visible = false;
+            i += 1;
+        }
+        bank
+    }
+
     pub const fn const_empty() -> Self {
         Self {
             cols: 80,
@@ -567,6 +583,13 @@ impl FbVtSet {
         }
         self.screen_row_len.fill(0);
         self.screen.fill(FbCell::BLANK);
+    }
+
+    /// Start a fresh terminal in a reused slot, including its parser state.
+    pub fn reset_vt(&mut self, vt: usize) {
+        if let Some(buf) = self.vts.get_mut(vt) {
+            buf.reset();
+        }
     }
 
     /// Resize the visible text viewport while preserving existing VT buffers and clamping cursors.

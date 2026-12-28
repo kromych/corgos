@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod browser;
 pub mod render;
 pub mod theme;
 
@@ -83,6 +84,7 @@ pub enum StartItemKind {
     OpenBark,
     OpenDevices,
     OpenCalendar,
+    OpenBrowser,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -129,6 +131,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         kind: StartItemKind::OpenDevices,
         label: "Connected Devices",
         badge: "DEV",
+    },
+    StartMenuItem {
+        kind: StartItemKind::OpenBrowser,
+        label: "Sniff Web Browser",
+        badge: "WEB",
     },
     StartMenuItem {
         kind: StartItemKind::OpenCalendar,
@@ -181,6 +188,7 @@ pub enum WindowKind {
     BarkPlayer,
     Devices,
     Calendar,
+    Browser,
     Picture,
 }
 
@@ -195,6 +203,7 @@ impl WindowKind {
             Self::BarkPlayer => (320, 240),
             Self::Devices => (300, 200),
             Self::Calendar => (300, 278),
+            Self::Browser => (320, 200),
             Self::Picture => (200, 160),
         }
     }
@@ -586,6 +595,7 @@ pub struct DesktopShell {
     pub textpad: TextPadState,
     pub picture: Option<crate::picture::Picture>,
     pub picture_name: String,
+    pub browser: crate::browser::Browser,
     calendar_offset: i32,
     pub terminal: TerminalState,
     pub bark: BarkUiState,
@@ -673,6 +683,12 @@ impl DesktopShell {
         let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Browser,
+                title: String::from("Sniff Web Browser"),
+                rect: picture_rect(w, avail_h, pad),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::Calendar,
                 title: String::from("Calendar"),
@@ -778,6 +794,7 @@ impl DesktopShell {
             explorer: ExplorerState::new(),
             textpad: TextPadState::new(),
             picture: None,
+            browser: crate::browser::Browser::home(),
             picture_name: String::new(),
             calendar_offset: 0,
             terminal: TerminalState::new(),
@@ -956,7 +973,7 @@ impl DesktopShell {
         for win in &mut self.windows {
             win.rect = match win.kind {
                 WindowKind::Calendar => calendar_rect(w, avail_h, pad),
-                WindowKind::Picture => picture_rect(w, avail_h, pad),
+                WindowKind::Picture | WindowKind::Browser => picture_rect(w, avail_h, pad),
                 WindowKind::Devices => Rect::new(
                     (w - dev_w - pad).max(pad),
                     TOP_BAR_H + pad + 24,
@@ -996,6 +1013,7 @@ impl DesktopShell {
         self.resize_win = None;
         self.textpad_sb_drag = false;
         self.textpad_clamp_scroll();
+        self.size_browser();
         self.mark_full_dirty();
     }
 
@@ -1079,6 +1097,9 @@ impl DesktopShell {
     }
 
     pub fn focus_or_open(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Browser {
+            self.size_browser();
+        }
         let prev_focus = self.focused_window();
         if let Some(pos) = self.windows.iter().position(|w| w.kind == kind) {
             let mut win = self.windows.remove(pos);
@@ -1096,6 +1117,9 @@ impl DesktopShell {
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Browser {
+            self.browser = crate::browser::Browser::home();
+        }
         if kind == WindowKind::Picture {
             self.picture = None;
         }
@@ -1113,12 +1137,18 @@ impl DesktopShell {
         }
     }
 
+    // Fit the full menu, including its shadow, on 360p logical displays.
+    fn start_item_height(&self) -> i32 {
+        ((self.height - TOP_BAR_H - 4 - 12 - 5) / START_MENU_ITEMS.len() as i32)
+            .clamp(20, START_ITEM_H)
+    }
+
     pub fn start_menu_rect(&self) -> Rect {
         Rect::new(
             6,
             TOP_BAR_H + 4,
             START_MENU_W,
-            (START_MENU_ITEMS.len() as i32) * START_ITEM_H + 12,
+            (START_MENU_ITEMS.len() as i32) * self.start_item_height() + 12,
         )
     }
 
@@ -1184,6 +1214,7 @@ impl DesktopShell {
                         }
                         if !dirty_union.is_empty() {
                             match rd.kind {
+                                WindowKind::Browser => self.size_browser(),
                                 WindowKind::TextPad => self.textpad_clamp_scroll(),
                                 WindowKind::FileExplorer => {
                                     let vis = self.explorer_visible_rows();
@@ -1224,7 +1255,7 @@ impl DesktopShell {
                 if self.start_menu_open {
                     let mr = self.start_menu_rect();
                     if mr.contains(self.pointer_x, self.pointer_y) {
-                        let idx = ((self.pointer_y - mr.y - 6) / START_ITEM_H)
+                        let idx = ((self.pointer_y - mr.y - 6) / self.start_item_height())
                             .clamp(0, START_MENU_ITEMS.len() as i32 - 1)
                             as usize;
                         if self.start_hover != idx {
@@ -1247,6 +1278,10 @@ impl DesktopShell {
                     .map(|w| w.kind)
                     .or_else(|| self.focused_window());
                 match target_kind {
+                    Some(WindowKind::Browser) => {
+                        self.browser.scroll(-3 * ev.dy.signum() as isize);
+                        self.mark_window_dirty(WindowKind::Browser);
+                    }
                     Some(WindowKind::FileExplorer) => {
                         let vis = self.explorer_visible_rows();
                         let max_s = self.explorer.entries.len().saturating_sub(vis);
@@ -1355,7 +1390,7 @@ impl DesktopShell {
         if self.start_menu_open {
             let mr = self.start_menu_rect();
             if mr.contains(x, y) {
-                let idx = ((y - mr.y - 6) / START_ITEM_H)
+                let idx = ((y - mr.y - 6) / self.start_item_height())
                     .clamp(0, START_MENU_ITEMS.len() as i32 - 1) as usize;
                 self.start_menu_open = false;
                 self.mark_start_menu_dirty();
@@ -1416,6 +1451,7 @@ impl DesktopShell {
             WindowKind::FileExplorer => self.click_explorer(rect, x, y, now_ms, actions),
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
+            WindowKind::Browser => self.browser_click(rect, x, y),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
             WindowKind::Calendar => {
                 let dy = y - rect.y - TITLE_BAR_H;
@@ -1743,6 +1779,7 @@ impl DesktopShell {
         }
 
         match self.focused_window() {
+            Some(WindowKind::Browser) => self.browser_key(ev),
             Some(WindowKind::Calendar) => match ev.code {
                 KEY_LEFT | KEY_PGUP => self.change_month(-1),
                 KEY_RIGHT | KEY_PGDN => self.change_month(1),
@@ -2170,6 +2207,7 @@ impl DesktopShell {
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
+            StartItemKind::OpenBrowser => self.focus_or_open(WindowKind::Browser),
             StartItemKind::OpenCalendar => self.focus_or_open(WindowKind::Calendar),
             StartItemKind::CycleTheme => {
                 let next = self.next_theme();

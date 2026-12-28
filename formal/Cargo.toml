@@ -11,5 +11,6 @@ corgos_elf_posix = { path = "../corgos/elf_posix" }
 page_bitmap.workspace = true
 
 [dev-dependencies]
+corgos_nvme.workspace = true
 loom = "0.7"
 miniz_oxide.workspace = true

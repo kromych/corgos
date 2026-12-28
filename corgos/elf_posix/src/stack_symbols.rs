@@ -8,15 +8,19 @@ use corgos_abi::build_info::GIT_REV;
 use corgos_abi::perf::{
     KernelId, PerfStackSnapshot, PERF_FLAG_IDLE, PERF_FLAG_KERNEL, PERF_FLAG_OFFLINE, PERF_FLAG_USER,
 };
-use corgos_abi::posix::{PosixStat, S_IFMT, S_IFREG};
+use corgos_abi::posix::{PosixStat, BLK_PROC_MAX_BYTES, S_IFMT, S_IFREG};
 
 #[cfg(target_arch = "aarch64")]
 const MACHINE: u16 = corgos_abi::elf64::EM_AARCH64;
 #[cfg(not(target_arch = "aarch64"))]
 const MACHINE: u16 = corgos_abi::elf64::EM_X86_64;
 
-const MAX_MAP_BYTES: usize = 192 * 1024;
+// Match the VFS scratch buffer and the image builder's map limits.
+const MAX_MAP_BYTES: usize = BLK_PROC_MAX_BYTES;
+const MAX_MAP_ROWS: usize = 4096;
 const MAX_MAPS: usize = 8;
+// Keep the original aggregate budget even for large programs like corgit.
+const MAX_CACHED_ROWS: usize = 16 * 1024;
 const MAX_READS: usize = 4;
 
 /// Share the same permissions and size bound between the VFS and perf.
@@ -36,10 +40,42 @@ struct Cached {
     table: SymbolTable,
 }
 
+/// Bounded LRU for snapshot and periodic profile readers. A loader returning
+/// None has deferred the read. Cache a confirmed miss as an empty table.
+#[derive(Default)]
+pub struct SymbolMaps {
+    maps: VecDeque<Cached>,
+}
+
+impl SymbolMaps {
+    pub fn get_or_load(
+        &mut self,
+        name: &str,
+        span: u64,
+        load: impl FnOnce() -> Option<SymbolTable>,
+    ) -> Option<&SymbolTable> {
+        if let Some(idx) = self.maps.iter().position(|m| m.name == name && m.span == span) {
+            let map = self.maps.remove(idx)?;
+            self.maps.push_front(map);
+        } else {
+            let mut table = load()?;
+            if table.len() > MAX_CACHED_ROWS {
+                table = SymbolTable::default();
+            }
+            let mut rows = self.maps.iter().map(|m| m.table.len()).sum::<usize>() + table.len();
+            while self.maps.len() >= MAX_MAPS || rows > MAX_CACHED_ROWS {
+                rows -= self.maps.pop_back()?.table.len();
+            }
+            self.maps.push_front(Cached { name: String::from(name), span, table });
+        }
+        Some(&self.maps.front()?.table)
+    }
+}
+
 #[derive(Default)]
 pub struct StackSymbols {
     kernel_id: KernelId,
-    maps: VecDeque<Cached>,
+    cache: SymbolMaps,
 }
 
 fn user_name(comm: &[u8; 16]) -> Option<&str> {
@@ -60,6 +96,18 @@ fn parse_map(data: &[u8], name: &str, span: u64) -> Option<SymbolTable> {
     parse_checked_map(data, &format!("# corgos {GIT_REV} {MACHINE} {name} {span}"))
 }
 
+/// Periodic samples contain RVAs and a command name but no image extent.
+/// Still validate the revision, machine, name and complete map contents.
+pub fn parse_profile_map(data: &[u8], name: &str) -> Option<SymbolTable> {
+    let header = data.split(|b| *b == b'\n').next()?;
+    let (_, extent) = core::str::from_utf8(header).ok()?.rsplit_once(' ')?;
+    let span = extent.parse::<u64>().ok()?;
+    if span == 0 || !span.is_multiple_of(4096) {
+        return None;
+    }
+    parse_map(data, name, span)
+}
+
 /// Both perf and /proc/stacks require the exact linked kernel and CPU target.
 pub fn parse_kernel_map(data: &[u8], kernel_id: KernelId) -> Option<SymbolTable> {
     if kernel_id.machine()? != MACHINE {
@@ -73,15 +121,16 @@ fn parse_checked_map(data: &[u8], expected: &str) -> Option<SymbolTable> {
         return None;
     }
     let (header, lines) = core::str::from_utf8(data).ok()?.split_once('\n')?;
-    if header != expected || !lines.ends_with('\n') {
+    if header != expected || lines.is_empty() || !lines.ends_with('\n') {
         return None;
     }
     // Reject the whole map on a bad row. Skipping a corrupt symbol could
     // incorrectly attribute its callers to the preceding function.
     for (i, row) in lines.lines().enumerate() {
         let (offset, name) = row.split_once(' ')?;
-        if i >= 2048 || name.is_empty() || name.len() > 64
+        if i >= MAX_MAP_ROWS || name.is_empty() || name.len() > 64
             || !name.bytes().all(|b| (32..=126).contains(&b))
+            || !offset.bytes().all(|b| b.is_ascii_hexdigit())
             || u32::from_str_radix(offset, 16).is_err()
         {
             return None;
@@ -101,14 +150,7 @@ impl StackSymbols {
         buf: &mut [u8],
         load: &mut impl FnMut(&str, &mut [u8]) -> Option<usize>,
     ) -> Option<&SymbolTable> {
-        if let Some(idx) = self
-            .maps
-            .iter()
-            .position(|m| m.name == name && m.span == span)
-        {
-            let map = self.maps.remove(idx)?;
-            self.maps.push_front(map);
-        } else {
+        self.cache.get_or_load(name, span, || {
             *reads = reads.checked_sub(1)?;
             let path = if span == 0 {
                 String::from("/etc/kernel.syms")
@@ -124,16 +166,8 @@ impl StackSymbols {
                     parse_map(data, name, span)
                 })
                 .unwrap_or_default();
-            if self.maps.len() == MAX_MAPS {
-                self.maps.pop_back();
-            }
-            self.maps.push_front(Cached {
-                name: String::from(name),
-                span,
-                table,
-            });
-        }
-        Some(&self.maps.front()?.table)
+            Some(table)
+        })
     }
 
     pub fn write(
@@ -145,7 +179,7 @@ impl StackSymbols {
         mut load: impl FnMut(&str, &mut [u8]) -> Option<usize>,
     ) -> fmt::Result {
         if kernel_id != self.kernel_id {
-            self.maps.retain(|m| m.span != 0);
+            self.cache.maps.retain(|m| m.span != 0);
             self.kernel_id = kernel_id;
         }
         writeln!(out, "kernel_id={kernel_id}")?;
@@ -246,6 +280,44 @@ mod tests {
         assert_eq!(text.matches("interp_rva=0xa").count(), 2);
         assert!(text.contains("#03 0x00000000000000ff\n"));
         assert!(text.contains("cpu=2 state=unavailable"));
+    }
+
+    #[test]
+    fn large_user_maps_resolve_late_functions_and_respect_cache_budget() {
+        let mut map = format!("# corgos {GIT_REV} {MACHINE} corgit 12288\n");
+        for i in 0..MAX_MAP_ROWS {
+            writeln!(map, "{:x} corgos_git::network::fetch::incoming::receive_{i}", 0x1000 + i).unwrap();
+        }
+        assert!(map.len() > 192 * 1024 && map.len() <= MAX_MAP_BYTES);
+        let bytes = map.as_bytes();
+        let table = parse_profile_map(bytes, "corgit").unwrap();
+        assert_eq!(table.len(), MAX_MAP_ROWS);
+        assert!(parse_profile_map(bytes, "other").is_none());
+        let mut snapshot = user(0x10000);
+        snapshot.sample.comm = [0; 16];
+        snapshot.sample.comm[..6].copy_from_slice(b"corgit");
+        let mut out = String::new();
+        StackSymbols::default()
+            .write(
+                &mut out, &[Some(snapshot)], KernelId::default(), &mut vec![0; MAX_MAP_BYTES],
+                |path, buf| {
+                    assert_eq!(path, "/etc/syms/corgit.syms");
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Some(bytes.len())
+                },
+            )
+            .unwrap();
+        assert!(out.contains("corgit!corgos_git::network::fetch::incoming::receive_4095+0x21"));
+
+        let mut cache = SymbolMaps::default();
+        for n in 0..MAX_MAPS {
+            cache.get_or_load("app", n as u64, || Some(table.clone())).unwrap();
+            let rows: usize = cache.maps.iter().map(|m| m.table.len()).sum();
+            assert!(rows <= MAX_CACHED_ROWS);
+        }
+        assert_eq!(cache.maps.len(), MAX_CACHED_ROWS / MAX_MAP_ROWS);
+        map.push_str("2000 extra\n");
+        assert!(parse_profile_map(map.as_bytes(), "corgit").is_none());
     }
 
     #[test]
@@ -352,7 +424,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(reads, MAX_READS);
-            assert!(cache.maps.len() <= MAX_MAPS);
+            assert!(cache.cache.maps.len() <= MAX_MAPS);
         }
     }
 }

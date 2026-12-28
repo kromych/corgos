@@ -1,8 +1,8 @@
-//! Typed runtime policy registry (`sysctl`) for non-security system parameters (`#![forbid(unsafe_code)]`, zero-alloc `no_std`).
+//! Typed runtime policy registry (`sysctl`) for system parameters (`#![forbid(unsafe_code)]`, zero-alloc `no_std`).
 //!
-//! Enforces strict separation between tunable non-security policies (`ReadWrite`) and immutable
+//! Enforces strict separation between runtime policies (`ReadWrite`) and immutable
 //! kernel/security invariants (`SecurityImmutable` / `ReadOnly`), rejecting any write attempt to
-//! security-sensitive or read-only entries with `-EPERM`.
+//! immutable or read-only entries with `-EPERM`.
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,7 @@ pub const SYSCTL_OP_SET: u64 = 2;
 /// Mutability class of a `sysctl` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysctlAccess {
-    /// Non-security policy tunable at runtime by privileged host callers.
+    /// Policy tunable at runtime by privileged host callers.
     ReadWrite,
     /// Informational kernel/OS property; never writable.
     ReadOnly,
@@ -73,7 +73,7 @@ pub enum SysctlAction {
     SetAudioVolume(u32),
 }
 
-/// Runtime non-security policy table owned by `posixd`.
+/// Runtime policy table owned by `posixd`.
 #[derive(Debug, Clone, Copy)]
 pub struct SysctlStore {
     pub hostname: HostnameBuf,
@@ -84,6 +84,7 @@ pub struct SysctlStore {
     pub cap_ring_kb: u32,
     pub display_auto_switch: bool,
     pub console_scale: u32,
+    pub console_lock_sec: u32,
     pub screensaver_sec: u32,
     pub audio_volume: u32,
     pub vfs_cache_limit_kb: u32,
@@ -106,6 +107,7 @@ impl SysctlStore {
             cap_ring_kb: 1024,
             display_auto_switch: true,
             console_scale: 0,
+            console_lock_sec: 600,
             screensaver_sec: 300,
             audio_volume: 10,
             vfs_cache_limit_kb: 8192,
@@ -126,6 +128,7 @@ impl SysctlStore {
             | "net.ipv4.mdns_enabled"
             | "net.core.cap_ring_kb"
             | "hw.display.auto_switch"
+            | "hw.console.lock_sec"
             | "hw.console.scale"
             | "hw.console.screensaver_sec"
             | "hw.audio.volume"
@@ -143,6 +146,7 @@ impl SysctlStore {
     pub const fn all_keys() -> &'static [&'static str] {
         &[
             "hw.audio.volume",
+            "hw.console.lock_sec",
             "hw.console.scale",
             "hw.console.screensaver_sec",
             "hw.display.auto_switch",
@@ -178,6 +182,7 @@ impl SysctlStore {
                 out.write_str(if self.display_auto_switch { "1" } else { "0" })
             }
             "hw.console.scale" => write!(out, "{}", self.console_scale),
+            "hw.console.lock_sec" => write!(out, "{}", self.console_lock_sec),
             "hw.console.screensaver_sec" => write!(out, "{}", self.screensaver_sec),
             "hw.audio.volume" => write!(out, "{}", self.audio_volume),
             "vm.vfs_cache_limit_kb" => write!(out, "{}", self.vfs_cache_limit_kb),
@@ -287,6 +292,14 @@ impl SysctlStore {
                 self.console_scale = n;
                 Ok(("hw.console.scale", SysctlAction::SetConsoleScale(n)))
             }
+            "hw.console.lock_sec" => {
+                let n = parse_u32_range(v, 0, 86_400)?;
+                if (1..5).contains(&n) {
+                    return Err(-EINVAL);
+                }
+                self.console_lock_sec = n;
+                Ok(("hw.console.lock_sec", SysctlAction::None))
+            }
             "hw.console.screensaver_sec" => {
                 let n = parse_u32_range(v, 0, 3600)?;
                 self.screensaver_sec = n;
@@ -353,6 +366,22 @@ mod tests {
         let mut s = std::string::String::new();
         st.write_value(k, &mut s)?;
         Ok(s)
+    }
+
+    #[test]
+    fn console_lock_is_independent_of_animation() {
+        let mut st = SysctlStore::default();
+        let key = "hw.console.lock_sec";
+        assert_eq!(read_val(&st, key), Ok("600".into()));
+        for valid in ["0", "5", "86400"] {
+            assert!(st.set(key, valid).is_ok());
+            assert_eq!(read_val(&st, key), Ok(valid.into()));
+        }
+        for bad in ["-1", "1", "4", "86401", "forever"] {
+            assert!(st.set(key, bad).is_err());
+        }
+        assert_eq!(st.console_lock_sec, 86_400);
+        assert_eq!(st.screensaver_sec, 300);
     }
 
     #[test]

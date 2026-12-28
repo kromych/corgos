@@ -71,6 +71,8 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"screensaver -t", default, corgi)
     check_list(b"screensaver -t 1", b"screensaver: idle timeout is 5s", corgi)
     expect(rb"\x1b\[\?25l\x1b\[2J\x1b\[H")
+    expect(rb"\x1b\[0m\x1b\[2J\x1b\[H")
+    assert not pending and not select.select([proc.stdout], [], [], 1)[0], "saver still drawing"
     send(b"q")
     expect(corgi)
     check_list(b"screensaver off", b"screensaver: idle auto-start disabled", corgi)
@@ -212,6 +214,27 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     check_list(b"sysctl -w hw.console.screensaver_sec=300", b"hw.console.screensaver_sec = 300")
     check_list(b"screensaver -t", default)
     print("Root console idle settings respected local overrides and the system default")
+    lock_prompt = rb"Console locked\. Login password: "
+    retry = rb"Console locked\. Try again\. Login password: "
+    check_list(b"sysctl hw.console.lock_sec", b"hw.console.lock_sec = 600")
+    check_list(b"sysctl -w hw.console.lock_sec=5", b"hw.console.lock_sec = 5")
+    # Keep a real foreground process alive. No control character may reach it.
+    send(b"cat\n")
+    expect(lock_prompt)
+    for control in (b"\x03", b"\x1a", b"\x04"):
+        send(control)
+        assert not re.search(root, expect(lock_prompt))
+    send(b"invalid\n")
+    refused = expect(retry)
+    assert b"invalid" not in refused and not re.search(root, refused)
+    send(b"corgos\n")
+    expect(rb"\x1b\[2J\x1b\[H")
+    send(b"RESUMED\n")
+    expect(rb"RESUMED\r?\nRESUMED\r?\n")
+    send(b"\x03")
+    expect(root)
+    check_list(b"sysctl -w hw.console.lock_sec=600", b"hw.console.lock_sec = 600")
+    print("Console locked during a foreground job and resumed it after password verification")
     send(b"cat /proc/stacks\n")
     snapshot = expect(root)
     target = rb"x-v[23]" if guest_arch == "x86_64" else rb"av84"
@@ -276,10 +299,20 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
         expect(root)
     send(b"cat /etc/group\n")
     assert re.findall(rb"(?m)^sudo:[^\r\n]*", expect(root)) == [b"sudo:x:27:corgi,alice"]
+    check_list(b"sysctl -w hw.console.lock_sec=7", b"hw.console.lock_sec = 7")
     send(b"exit\n")
     expect(login_prompt)
     login(b"alice", b"sample123")
     expect(user)
+    check_list(b"screensaver -t 5", b"screensaver: idle timeout is 5s", user)
+    expect(rb"\x1b\[\?25l\x1b\[2J\x1b\[H")
+    expect(lock_prompt)
+    send(b"corgos\n")  # A root password is not the original user's password.
+    expect(retry)
+    send(b"\x1b2sample123\n")
+    restored = expect(user)
+    assert b"tty2 login:" not in restored and b"sample123" not in restored
+    check_list(b"screensaver off", b"screensaver: idle auto-start disabled", user)
     send(b"su corgi -c whoami\n")
     expect(b"Password: ")
     send(b"\n")
@@ -301,6 +334,7 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     print("Logout, sudo rejection, command execution and uid restoration passed")
     login(b"root", b"corgos")
     expect(root)
+    check_list(b"sysctl -w hw.console.lock_sec=600", b"hw.console.lock_sec = 600")
     send(b"su alice -c 'desktop --smoke --frames 1'\n")
     assert b"requires the active local console" in expect(root)
     send(b"dmesg --logins\n")
@@ -312,6 +346,10 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     assert b"result=success user=root source=sudo uid=1000" in log
     assert b"result=failure user=corgi source=su uid=" + alice_uid in log
     assert b"result=success user=alice source=console" in log
+    assert b"result=success user=alice source=unlock tty=1" in log
+    assert b"result=failure user=alice source=unlock tty=1" in log
+    assert b"result=success user=root source=unlock tty=1" in log
+    assert b"result=failure user=root source=unlock tty=1" in log
     assert b"sample123" not in log and b"invalid" not in log
     print("Private login records and secret exclusion passed")
     send(b"dmesg --exec\n")

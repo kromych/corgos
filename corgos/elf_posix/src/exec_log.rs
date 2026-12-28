@@ -9,14 +9,14 @@ const PATH_BYTES: usize = 192;
 
 // Encode bytes outside the safe token alphabet, including spaces, %, '='
 // and terminal controls. Never split an escape when imposing the limit.
-struct PathToken {
+pub(crate) struct PathToken {
     bytes: [u8; PATH_BYTES],
     len: usize,
     truncated: bool,
 }
 
 impl PathToken {
-    fn new(path: &str) -> Self {
+    pub(crate) fn new(path: &str) -> Self {
         let mut token = Self {
             bytes: [0; PATH_BYTES],
             len: 0,

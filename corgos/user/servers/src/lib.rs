@@ -12,6 +12,14 @@ extern crate alloc;
 
 pub mod affinity;
 mod boot_stats;
+pub mod console_lock {
+    /// Set the mask of password-backed sessions and their idle timeout.
+    pub const CONFIG: u64 = 1;
+    /// Copy a pending attempt to a private posixd page, or request a resync.
+    pub const TAKE: u64 = 2;
+    /// Complete a particular VT's attempt only if its epoch still matches.
+    pub const RESULT: u64 = 3;
+}
 pub mod coredump_mgr;
 pub mod ext2;
 pub mod input_ring;
@@ -149,6 +157,8 @@ pub const NUM_VTS: usize = 9;
 pub const WAKE_SIGINT_SEC_BIT: u32 = 4;
 /// Notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-Z` (`SIGTSTP`) on secondary console (`tty1`).
 pub const WAKE_SIGTSTP_SEC_BIT: u32 = 5;
+/// Primary seriald has a lock request for posixd.
+pub const WAKE_LOCK_BIT: u32 = 6;
 /// Base notification bit in `SLOT_WAKE_NOTIF` for VT activation (`bit 8 + vt`, `vt in 0..9`).
 pub const WAKE_VT_BASE_BIT: u32 = 8;
 /// Base notification bit in `SLOT_WAKE_NOTIF` for `Ctrl-C` (`SIGINT`) on VT `0..9` (`bit 24 + vt`).

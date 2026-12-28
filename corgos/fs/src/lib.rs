@@ -32,12 +32,19 @@ pub use ntfs::NtfsFs;
 
 /// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (512 KiB).
 pub const MAX_BATCH_BLOCKS: usize = 128;
+/// Maximum disjoint runs in a single cache writeback.
+pub const MAX_BATCH_RUNS: usize = 32;
 
 /// 4 KiB-block storage backend trait.
 pub trait BlockDevice {
     fn block_count(&self) -> u64;
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32>;
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32>;
+
+    /// Number of disjoint runs worth gathering before a synchronous write.
+    fn max_write_runs(&self) -> usize {
+        16
+    }
 
     /// Read a block for a one-pass scan. Caches may skip insertion on a miss
     /// but must still return any pending writes to the requested block.

@@ -1194,6 +1194,7 @@ impl XhciHost {
         let mut events: Vec<InputEvent> = Vec::new();
         let mut pushed_gfx = false;
         let mut console_badge = 0;
+        let epoch = self.input_ring.map_or(0, |r| r.console_lock_epoch());
         let gfx_active = self.input_ring.is_some_and(|r| r.is_gfx_active());
 
         while let Some(ev) = self.pending.pop_front() {
@@ -1258,9 +1259,11 @@ impl XhciHost {
                                     VtKey::Forward => false,
                                 };
                                 if gfx_active && !switch {
-                                    pushed_gfx |= ring.push(ie);
+                                    if ring.console_lock_epoch() == epoch {
+                                        pushed_gfx |= ring.push(ie);
+                                    }
                                 } else if self.has_con_input && ie.kind == INPUT_KEY
-                                    && ie.is_pressed() && ring.push_console(ie)
+                                    && ie.is_pressed() && ring.push_console(ie, epoch)
                                 {
                                     console_badge |= CON_INPUT_KEYS;
                                 }

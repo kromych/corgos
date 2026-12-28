@@ -64,7 +64,7 @@ impl History {
                         deferred.push(id);
                     } else {
                         let object = budget.read(repo, id)?;
-                        node.parents = budget.parents(&object)?;
+                        node.parents = budget.parents(repo, id, &object)?;
                     }
                 }
                 node.reached |= side;
@@ -100,7 +100,7 @@ impl History {
             complete = true;
             for id in deferred.drain(..) {
                 let object = budget.read(repo, id)?;
-                let parents = budget.parents(&object)?;
+                let parents = budget.parents(repo, id, &object)?;
                 pending.extend(parents.iter().map(|&p| (p, 3)));
                 nodes
                     .get_mut(&id)
@@ -407,7 +407,7 @@ impl<F: Fs> Repository<'_, F> {
         let mut walk = WalkBudget::new();
         for (i, &id) in todo.iter().enumerate() {
             let obj = walk.read(self, id)?;
-            let parents = walk.parents(&obj)?;
+            let parents = walk.parents(self, id, &obj)?;
             let [base] = parents.as_slice() else {
                 return Err(Error::Unsupported("rebase of a merge commit"));
             };

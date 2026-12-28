@@ -72,12 +72,12 @@ fn get(raw: &str, section: &str, key: &str) -> Result<Option<String>> {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    fn config(&self) -> Result<String> {
+    pub(crate) fn config(&self) -> Result<String> {
         let raw = self.read("config", LIMIT)?;
         Ok(text(&raw)?.into())
     }
 
-    fn update_config(&self, old: &str, new: &str) -> Result<()> {
+    pub(crate) fn update_config(&self, old: &str, new: &str) -> Result<()> {
         if new.len() > LIMIT {
             return Err(Error::TooLarge);
         }

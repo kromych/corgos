@@ -5,6 +5,11 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+extern crate std;
 
 pub mod advertise;
 mod batch;
@@ -25,6 +30,7 @@ pub mod network;
 mod object;
 mod pack;
 mod packed_clone;
+mod progress;
 mod push;
 mod reflog;
 mod refs;
@@ -43,6 +49,7 @@ pub use cli::USAGE;
 use color::Colors;
 pub use dispatch::{execute, execute_with_color, run};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use progress::Progress;
 pub use push::PushPolicy;
 pub use refs::Head;
 pub use repository::Repository;
@@ -54,17 +61,43 @@ pub enum Error {
     NotFound,
     Exists,
     Io,
+    IoDuring(&'static str),
+    /// A local child can return text, never a reference into its own heap.
+    Worker(String),
+    HttpStatus(u16),
     /// The reader of the command's standard output closed its pipe.
     OutputClosed,
     Invalid(&'static str),
     Unsupported(&'static str),
     TooLarge,
     ResponseTooLarge(usize),
+    OutOfMemory,
+    FileSizeLimit(u64),
     Quota,
     NoSpace,
     IndexPending(Oid),
     IoAfterPush,
     Conflict(String),
+}
+
+impl Error {
+    /// Keep specific storage and transport errors intact when adding context.
+    pub(crate) fn during(self, stage: &'static str) -> Self {
+        match self {
+            Self::Io => Self::IoDuring(stage),
+            other => other,
+        }
+    }
+
+    /// A write can hit either a per-file limit or a storage quota. Only
+    /// attribute it to the former when the failed request exceeds that limit.
+    pub fn write_quota(offset: i64, bytes: usize, limit: u64) -> Self {
+        if offset >= 0 && limit != 0 && (offset as u64).saturating_add(bytes as u64) > limit {
+            Self::FileSizeLimit(limit)
+        } else {
+            Self::Quota
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -76,6 +109,9 @@ impl fmt::Display for Error {
             Self::NotFound => f.write_str("file, object or reference not found"),
             Self::Exists => f.write_str("destination or lock already exists"),
             Self::Io => f.write_str("I/O error"),
+            Self::IoDuring(stage) => write!(f, "I/O error while {stage}"),
+            Self::Worker(message) => f.write_str(message),
+            Self::HttpStatus(code) => write!(f, "remote returned HTTP {code}"),
             Self::OutputClosed => f.write_str("standard output pipe closed"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
@@ -85,9 +121,20 @@ impl fmt::Display for Error {
                 "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
             ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
-            Self::Quota => {
-                f.write_str("user resource limit exceeded, check file size and disk quotas")
+            Self::OutOfMemory => f.write_str("cannot allocate memory"),
+            Self::FileSizeLimit(limit) => {
+                const MIB: u64 = 1024 * 1024;
+                if limit.is_multiple_of(MIB) {
+                    write!(
+                        f,
+                        "write would exceed the {} MiB file size limit",
+                        limit / MIB
+                    )
+                } else {
+                    write!(f, "write would exceed the file size limit of {limit} bytes")
+                }
             }
+            Self::Quota => f.write_str("storage quota exceeded"),
             Self::NoSpace => f.write_str("no space left on device"),
             Self::ResponseTooLarge(limit) => {
                 write!(f, "remote response exceeds {limit} bytes")
@@ -117,8 +164,29 @@ pub type CheckoutWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<()> + 'a;
 /// creation handle immediately after the write.
 pub type IndexedWriter<'a> = dyn FnMut(&str, &[u8], bool) -> Result<Option<[u32; 10]>> + 'a;
 
+/// Independent offset-delta families for process workers. Only the
+/// parent updates the object table. Children share a work cursor and a
+/// cumulative decode budget, and return results through a bounded sink.
+pub trait DeltaJob {
+    fn work(
+        &self,
+        file: &mut dyn PackReader,
+        next: &core::sync::atomic::AtomicUsize,
+        remaining: &core::sync::atomic::AtomicU64,
+        send: &mut PackWriter<'_>,
+    ) -> Result<()>;
+
+    fn accept(&mut self, batch: &[u8]) -> Result<()>;
+}
+
 /// A regular file held open across lookups. A short read must fail.
 pub trait PackReader: Send {
+    /// Return false only if no work has begun. Join all workers before
+    /// returning, including when the receiver rejects a result.
+    fn resolve_deltas(&mut self, _job: &mut dyn DeltaJob, _budget: u64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// A separate cursor over the same file for concurrent positional reads.
     fn fork(&self) -> Option<Box<dyn PackReader>> {
         None
@@ -132,9 +200,36 @@ pub trait PackReader: Send {
 
 pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 
+/// Two roles after splitting a growing pack across processes. The parent
+/// retains ownership of the staging file and all publication decisions.
+pub enum PackSplit {
+    Receiving(Box<dyn PackProducer>),
+    Scanning(Box<dyn PackConsumer>),
+}
+
+pub trait PackProducer {
+    /// Publish only the end of a fully written block.
+    fn advance(&self, written: usize) -> Result<()>;
+    fn scanned(&self) -> usize;
+    /// Signal success or failure to the parent and exit the child.
+    fn finish(self: Box<Self>, written: usize, result: Result<()>) -> !;
+}
+
+pub trait PackConsumer {
+    /// Wait for the target byte count or a final result. The flag means
+    /// the transfer has finished successfully. Failure returns an error.
+    fn available(&self, target: usize) -> Result<(usize, bool)>;
+    fn scanned(&self) -> &core::sync::atomic::AtomicUsize;
+}
+
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
+    /// Present only for an interactive clone. Never mix progress into stdout.
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        None
+    }
+
     /// Optional ordered reader for buffered batches on large file-backed packs.
     fn batch_reader(&self, _repo: &Repository<'_, Self>) -> Option<Box<dyn BatchReader>>
     where
@@ -185,6 +280,16 @@ pub trait Fs {
     }
     fn open_pack(&self, _path: &str) -> Result<Box<dyn PackReader>> {
         Err(Error::Unsupported("pack streaming"))
+    }
+    /// Optional process split. None leaves the caller as the sole receiver.
+    fn split_pack(&self) -> Option<PackSplit> {
+        None
+    }
+    /// Independent cursor for a staging file that is still growing. Reads
+    /// cover only bytes already accepted by the writer, even beyond the
+    /// initial size. Other adapters scan the file after its final flush.
+    fn growing_pack(&self, _path: &str) -> Option<Box<dyn PackReader>> {
+        None
     }
     /// Exclusively create a pack or index. Flush on success and remove
     /// the incomplete file on any error, including a failed checksum.

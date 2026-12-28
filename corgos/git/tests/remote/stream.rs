@@ -1,13 +1,20 @@
 //! The native Git server creates the real pack. Cross the disk spooling
 //! threshold even when the server delta-compresses all other records.
 use super::{fs, host, mixed_deltas, run, Error, Peer, Result, HTTPS, SSH};
-use corgos_git::{network::Transport, Entry, Fs, PackReader, PackWriter};
-use std::path::Path;
+use corgos_git::{network::Transport, Entry, Fs, PackReader, PackWriter, Progress};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+};
 
 fn source() -> Peer {
+    source_with_bytes(320 * 1024)
+}
+
+fn source_with_bytes(size: usize) -> Peer {
     let peer = Peer::new();
     let mut x = 1234567u32;
-    let data: Vec<u8> = (0..320 * 1024)
+    let data: Vec<u8> = (0..size)
         .map(|_| {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
             (x >> 24) as u8
@@ -18,6 +25,50 @@ fn source() -> Peer {
     peer.commit("large");
     peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
     peer
+}
+
+#[test]
+fn receive_and_checkout_cross_page_and_batch_boundaries() {
+    let mut peer = source_with_bytes(1300 * 1024);
+    let root = peer.path.join("source");
+    let parent = peer.git(&["-C", "source", "rev-parse", "HEAD"]);
+    let dir = root.join("nested");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..530 {
+        fs::write(dir.join(format!("item-{i:03}")), format!("file {i}\n")).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("item-001", dir.join("item-256-link")).unwrap();
+    peer.git(&["-C", "source", "add", "nested"]);
+    peer.git(&[
+        "-C",
+        "source",
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{parent},nested/item-300-submodule"),
+    ]);
+    peer.commit("many files");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+
+    // A complete scan must still wait for, and check, the final trailer.
+    peer.cut = true;
+    assert!(peer.run(&["clone", HTTPS, "short"]).is_err());
+    let git = peer.path.join("short/.git");
+    assert!(!git.join("HEAD").exists());
+    assert_eq!(fs::read_dir(git.join("objects/pack")).unwrap().count(), 0);
+
+    peer.cut = false;
+    peer.run(&["clone", HTTPS, "work"]).unwrap();
+    assert!(peer.path.join("work/nested/item-300-submodule").is_dir());
+    assert_eq!(
+        peer.git(&["-C", "source", "ls-files", "--stage"]),
+        peer.git(&["-C", "work", "ls-files", "--stage"])
+    );
+    assert!(peer
+        .git(&["-C", "work", "status", "--porcelain"])
+        .is_empty());
+    peer.git(&["-C", "work", "fsck", "--strict"]);
 }
 
 #[test]
@@ -89,9 +140,32 @@ fn interrupted_upload_and_malformed_pack_leave_the_fetch_marker_and_locks_alone(
     }
 }
 
-struct RenameFault;
+#[derive(Default)]
+struct StreamFs {
+    fail_rename: bool,
+    ms: Cell<u64>,
+    progress: RefCell<Vec<u8>>,
+}
 
-impl Fs for RenameFault {
+impl Progress for StreamFs {
+    fn now_ms(&self) -> u64 {
+        self.ms.set(self.ms.get() + 1000);
+        self.ms.get()
+    }
+
+    fn write_status(&self, bytes: &[u8]) -> bool {
+        self.progress.borrow_mut().extend_from_slice(bytes);
+        true
+    }
+}
+
+impl Fs for StreamFs {
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        Some(self)
+    }
+    fn unix_seconds(&self) -> Result<u64> {
+        Ok(1_700_000_000)
+    }
     fn kind(&self, path: &str) -> Result<Option<Entry>> {
         host::Host.kind(path)
     }
@@ -121,7 +195,7 @@ impl Fs for RenameFault {
         host::Host.create_pack(path, populate)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        if to.ends_with(".idx") {
+        if self.fail_rename && to.ends_with(".idx") {
             let other = Path::new(to).with_file_name("corgit-incoming.lock");
             assert!(other.with_file_name("corgit-install.lock").exists());
             host::Host.create(other.to_str().unwrap(), b"other", false)?;
@@ -132,11 +206,58 @@ impl Fs for RenameFault {
 }
 
 #[test]
+fn streamed_clone_reports_phases_separately_from_command_output() {
+    let mut peer = source();
+    let fs = StreamFs::default();
+    let mut out = Vec::new();
+    let path = peer.path.to_str().unwrap().to_owned();
+    run(
+        &fs,
+        &["-C", &path, "clone", HTTPS, "copy"],
+        &mut peer,
+        &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("Cloned into {path}/copy\n")
+    );
+    let updates = String::from_utf8(fs.progress.into_inner()).unwrap();
+    assert!(updates.starts_with("Cloning repo...\n\rDiscovering remote refs..."));
+    let mut rest = updates.as_str();
+    for phase in [
+        "Waiting for pack",
+        "Receiving pack",
+        "Saving pack",
+        "Indexing objects",
+        "Resolving objects",
+        "Verifying object graph",
+        "Writing index",
+        "Reading checkout tree",
+        "Checking out files",
+        "Writing refs",
+    ] {
+        rest = rest
+            .split_once(phase)
+            .unwrap_or_else(|| panic!("missing {phase} in {rest:?}"))
+            .1;
+    }
+    assert!(!updates.contains(HTTPS) && !updates.contains(&path));
+}
+
+#[test]
 fn lost_index_rename_rolls_back_only_this_pack() {
     let mut peer = source();
     let repo = peer.path.join("failed");
     let result = run(
-        &RenameFault,
+        &StreamFs {
+            fail_rename: true,
+            ..Default::default()
+        },
         &["clone", "--bare", HTTPS, repo.to_str().unwrap()],
         &mut peer,
         &mut |_| Ok(()),

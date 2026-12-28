@@ -2,10 +2,18 @@
 
 CorgOS is an upper-half Rust microkernel operating system with POSIX userspace and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
 
-![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
+![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
+
+Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
 
 <details>
-<summary>Hardware, console and game screenshots</summary>
+<summary>Video calls, desktop, hardware, console and game screenshots</summary>
+
+![Both ends of a Snout video call with a corgi in daylight on one console and a corgi at night on the other](docs/screenshots/snout.png)
+
+Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-way-video). Simulated cameras sent 320×240 MJPEG frames over TLS 1.3. Each console measured 30 fps at the time of capture.
+
+![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
 
 ![CorgOS 2D Desktop with Bark Music Player on Dell XPS 13 9370](docs/screenshots/desktop.png)
 
@@ -30,6 +38,7 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
   - [Terminal Sessions](#terminal-sessions)
   - [Desktop, Audio, and Games](#desktop-audio-and-games)
   - [System Administration, Time, and Networking](#system-administration-time-and-networking)
+  - [Web Browser](#web-browser)
   - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
   - [Included Commands](#included-commands)
   - [Users, Limits, PKI, and Jails](#users-limits-pki-and-jails)
@@ -157,6 +166,10 @@ The shell reports a missing command with status 127. A command that exists but c
 
 Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
 
+Password-protected sessions on the primary console lock after ten minutes without input. The lock covers the foreground application and desktop. Type the original login password and press Enter to resume. A program can keep running and writing to the hidden console while locked. Switching consoles requires unlocking first. Each console has its own idle timer. SSH sessions and the secondary serial port are independent.
+
+Use `sysctl hw.console.lock_sec` to check the timeout. For five minutes, run `sudo sysctl -w hw.console.lock_sec=300`. The range is 5 to 86400 seconds. Zero disables future automatic locks. It does not unlock a session. To keep the setting across boots, put `sysctl -w hw.console.lock_sec=300` in `/etc/rc.sh`. The passwordless Live and test login for `corgi` can blank the screen but cannot lock it.
+
 ### Terminal Sessions
 
 Run `tmux new -s work` under your own account on the console or over SSH. No `sudo` is needed. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
@@ -171,6 +184,8 @@ tmux kill-session -t build
 ```
 
 Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
+
+Press `Ctrl+B` then `g` to see four windows in a grid. Use `Ctrl+B` then `c` three times to fill an empty session. The highlighted window receives your keystrokes. Selecting a window on the next page brings its group into view. A terminal smaller than 66 columns or 16 rows shows only the selected window until you enlarge it. Press `Ctrl+B` then `g` again to return to one window.
 
 ### Desktop, Audio, and Games
 
@@ -193,6 +208,8 @@ view /tmp/console.png
 Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards.
 
 Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the console, over SSH or in `tmux`. Only an idle shell directly on the active console starts it automatically. Use `screensaver -t` to check the effective timeout, `screensaver -t 180` to set three minutes for this shell, or `screensaver off` to disable it. Use `screensaver -t default` to follow `hw.console.screensaver_sec` again. The system default is 300 seconds.
+
+The automatic saver runs for five seconds at up to five frames per second, then clears the console and waits for input. On battery power it skips the animation. This stops the redraws while leaving the panel backlight on. Running `screensaver` yourself keeps the animation going until you press a key. Disabling the saver leaves the console lock timer in effect.
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
@@ -255,6 +272,19 @@ As root, use `dmesg | more` or `dmesg | less` on the console, over interactive S
 
 Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
 
+### Web Browser
+
+Open Sniff from the desktop Start menu or run `desktop --browser`. On the console and over SSH, run `sniff` for the start page or give it an HTTPS address.
+
+```sh
+sniff https://example.org/
+sniff --dump saved.html | more
+```
+
+Press `g` to enter an address. Use `Tab` or `p` to select the next or previous link and `Enter` to follow it. On the desktop you can also click links and scroll with the wheel. Press `Space` for the next page, `b` to go back, `Esc` to cancel a transfer and `q` to close. The last four pages stay in memory.
+
+Sniff verifies HTTPS certificates and follows redirects within the same origin. It reads up to 512 KiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data. A page that needs JavaScript may show little text. See `man sniff` for more controls.
+
 ### Feeds, Chat, and Mail
 
 Use `feeds` for headlines, `irc` for a live chat session and `matrix` to read or send messages in a room. The clients verify the server certificate and hostname. Check the clock with `date` before connecting. Outbound TCP handshakes time out after 15 seconds. DNS resolution and subsequent transfers have separate waits. After the last descriptor closes, TCP allows up to 30 seconds for the peer to acknowledge remaining data before freeing the buffers. Open connections have no such idle timeout.
@@ -295,13 +325,15 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
-| Feeds, chat, and mail | `feeds`, `irc`, `matrix`, `mail` |
+| Web, feeds, chat, and mail | `sniff`, `feeds`, `irc`, `matrix`, `mail` |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
+
+Corgit can index a pack as it arrives and resolve independent deltas on several CPUs. For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
 
 The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
 
@@ -330,6 +362,7 @@ Use these commands as host root on a running system.
 | `dmesg \| grep previous` | Previous build, reboot reason, uptime and last counters |
 | `dmesg --logins` | Successful and failed logins since boot |
 | `dmesg --exec` | Successful program starts with effective UID 0 |
+| `dmesg --limits` | Per-user file size, open file and process limit denials |
 | `e2fsck` | Review the startup filesystem and permission checks |
 | `free -v` | Memory use by allocation class |
 | `cat /proc/stacks` | Snapshot each processor now |
@@ -338,15 +371,19 @@ Use these commands as host root on a running system.
 
 `/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
 
-User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private symbol map adds `module!function+offset`.
+User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private map in `/etc/syms/` adds `module!function+offset`. Keep each program and its map from the same build. If a map is missing or fails validation, `/proc/stacks` still shows the numeric frames.
+
+The image builder checks generated maps against the reader limits of 4,096 symbols and 256 KiB per map. Both `/proc/stacks` and `perf stacks` use bounded caches and account for return addresses at function boundaries.
 
 Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
-Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
+Host root can review console logins and unlock attempts, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
-`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too. Both histories are private to host root and volatile.
+`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
+
+`dmesg --limits` counts denied writes, descriptor allocations and forks that hit a per-user limit. Repeated attempts by the same UID against the same resource and limit share one entry for 60 seconds from the first denial. Each entry gives the first and last times in milliseconds since boot, the count and the most recent request, PID and program name. For `file_bytes`, the request is the attempted end offset in bytes. The total includes groups older than the 64 retained. These three histories are private to host root and reset when `posixd` restarts.
 
 A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 
@@ -626,7 +663,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.4"
+revision = "v0.2.5"
 log_device = com1
 log_level = info
 wait_for_start = false

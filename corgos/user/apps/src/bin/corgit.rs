@@ -4,17 +4,26 @@
 
 extern crate alloc;
 
+#[path = "corgit/deltas.rs"]
+mod deltas;
+#[path = "corgit/pipeline.rs"]
+mod pipeline;
 #[path = "corgit/remote.rs"]
 mod remote;
+#[path = "corgit/shared.rs"]
+mod shared;
 #[path = "corgit/ssh.rs"]
 mod ssh;
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EPIPE,
-    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, SIGPIPE, S_IFDIR, S_IFMT, S_IFREG,
+    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS, EOPNOTSUPP,
+    EPIPE, EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_SET, SIGPIPE, S_IFDIR,
+    S_IFMT, S_IFREG,
 };
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result, WorkingEntry};
+use corgos_git::{
+    CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Progress, Result, WorkingEntry,
+};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -23,6 +32,7 @@ fn error(code: i32) -> Error {
         EEXIST => Error::Exists,
         ENAMETOOLONG => Error::TooLarge,
         EDQUOT => Error::Quota,
+        ENOMEM => Error::OutOfMemory,
         ENOSPC => Error::NoSpace,
         EXDEV | EOPNOTSUPP => Error::Unsupported("atomic rename on this filesystem"),
         _ => Error::Io,
@@ -43,6 +53,15 @@ fn write(fd: i32, mut data: &[u8]) -> Result<()> {
         if fd == 1 && n == -EPIPE as isize {
             return Err(Error::OutputClosed);
         }
+        if n == -EDQUOT as isize && fd != 1 {
+            // Our exclusive files are sequential, unlike redirected stdout.
+            // libposix reports any partial progress before the failed chunk.
+            if let Ok(limits) = posix::get_user_limits(posix::geteuid()) {
+                let offset = posix::lseek(fd, 0, SEEK_CUR);
+                let chunk = data.len().min(posix::SHM_BYTES);
+                return Err(Error::write_quota(offset, chunk, limits.max_file_bytes));
+            }
+        }
         if n <= 0 {
             return Err(error(n as i32));
         }
@@ -54,6 +73,7 @@ fn write(fd: i32, mut data: &[u8]) -> Result<()> {
 struct Reader {
     fd: i32,
     legacy_pos: Option<u64>,
+    positional_only: bool,
     size: u64,
 }
 
@@ -64,6 +84,18 @@ impl Drop for Reader {
 }
 
 impl PackReader for Reader {
+    fn resolve_deltas(&mut self, job: &mut dyn corgos_git::DeltaJob, budget: u64) -> Result<bool> {
+        if self.legacy_pos.is_some() {
+            return Ok(false);
+        }
+        // Forked descriptors share a seek offset. Never fall back to seek
+        // and read in a worker, even after a POSIX service restart.
+        self.positional_only = true;
+        let result = deltas::run(self, job, budget);
+        self.positional_only = false;
+        result
+    }
+
     fn len(&self) -> u64 {
         self.size
     }
@@ -84,7 +116,7 @@ impl PackReader for Reader {
                 posix::read(self.fd, buf)
             } else {
                 let n = posix::pread(self.fd, buf, target);
-                if n == -ENOSYS as isize {
+                if n == -ENOSYS as isize && !self.positional_only {
                     // This private descriptor starts at zero. No previous
                     // positional read could have advanced it.
                     self.legacy_pos = Some(0);
@@ -169,7 +201,21 @@ impl Local {
     }
 }
 
+impl Progress for Local {
+    fn now_ms(&self) -> u64 {
+        libcorgo::sys::clock_ns() / 1_000_000
+    }
+
+    fn write_status(&self, bytes: &[u8]) -> bool {
+        posix::write(2, bytes) == bytes.len() as isize
+    }
+}
+
 impl Fs for Local {
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        (posix::isatty(1) && posix::isatty(2)).then_some(self)
+    }
+
     fn absolute(&self, path: &str) -> Result<Option<String>> {
         let cwd = posix::getcwd();
         Ok(Some(if path.starts_with('/') {
@@ -312,6 +358,27 @@ impl Fs for Local {
             fd,
             size,
             legacy_pos: None,
+            positional_only: false,
+        }))
+    }
+
+    fn split_pack(&self) -> Option<corgos_git::PackSplit> {
+        pipeline::split()
+    }
+
+    fn growing_pack(&self, path: &str) -> Option<Box<dyn PackReader>> {
+        self.validate(path).ok()?;
+        let fd = posix::open(path, O_RDONLY, 0);
+        if fd < 0 {
+            return None;
+        }
+        // A separate open has its own cursor. The scanner uses only
+        // ranges the producer has published after a completed write.
+        Some(Box::new(Reader {
+            fd,
+            size: u64::MAX,
+            legacy_pos: None,
+            positional_only: false,
         }))
     }
 
@@ -327,7 +394,9 @@ impl Fs for Local {
             .and_then(|_| checked(posix::fsync(fd)))
             .and(checked(posix::close(fd)));
         if result.is_err() {
-            self.remove_file(path)?;
+            // Preserve the transfer failure if removing the incomplete
+            // pack also fails. A later exclusive create still sees the lock.
+            let _ = self.remove_file(path);
         }
         result
     }
@@ -413,6 +482,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     match result {
         Ok(()) => posix::exit(0),
         Err(Error::OutputClosed) => posix::exit(128 + SIGPIPE),
+        Err(e @ Error::FileSizeLimit(_)) => {
+            pprintln!("corgit: {e} (see ulimit -a)");
+            posix::exit(1);
+        }
         Err(e) => {
             pprintln!("corgit: {e}");
             posix::exit(1);

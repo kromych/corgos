@@ -41,7 +41,8 @@ fn posix_msg(op: PosixOp) -> IpcMsg {
 }
 
 const SHM_PAGES: usize = 64;
-const SHM_BYTES: usize = SHM_PAGES * 4096; // 256 KiB bulk IPC window
+/// Maximum bytes per bulk I/O request. Larger writes are split at this boundary.
+pub const SHM_BYTES: usize = SHM_PAGES * 4096;
 
 /// Safe exclusive handle to the per-process 256 KiB IPC shared-memory scratch buffer.
 struct ShmBuf<'a> {
@@ -271,6 +272,10 @@ pub fn login_log() -> Result<String, i32> {
 
 pub fn exec_log() -> Result<String, i32> {
     private_history(corgos_abi::perm::AUTH_OP_EXEC_LOG)
+}
+
+pub fn limit_log() -> Result<String, i32> {
+    private_history(corgos_abi::perm::AUTH_OP_LIMIT_LOG)
 }
 
 fn private_history(subop: u64) -> Result<String, i32> {

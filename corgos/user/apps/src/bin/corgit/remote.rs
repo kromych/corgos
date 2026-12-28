@@ -1,6 +1,7 @@
 //! Native smart HTTP and SSH adapters for CorgOS.
 use super::ssh::Ssh;
 use alloc::{format, vec, vec::Vec};
+use core::cell::Cell;
 use corgos_apps::{load_system_trust_store, net_client};
 use corgos_git::{
     advertise::MAX_ADVERTISEMENT,
@@ -15,14 +16,22 @@ use corgos_net::http::{
     HttpStream,
 };
 use libcorgo::sys;
+use libposix as posix;
 
-// The ordinary client bounds each idle wait. Also bound a peer that makes
-// just enough progress to avoid the idle timeout across many TLS records.
-struct Timed<T>(T, u64);
+// Large upload-pack requests can spend tens of seconds preparing the
+// first byte. Keep the whole-exchange deadline as well as an idle limit.
+struct Wait {
+    deadline: u64,
+    pack: bool,
+    terminal: bool,
+    failure: Cell<Option<&'static str>>,
+}
 
-impl<T> Timed<T> {
+struct Timed<'a, T>(T, &'a Wait);
+
+impl<T> Timed<'_, T> {
     fn check(&self) -> core::result::Result<(), HttpError> {
-        if sys::clock_ns() >= self.1 {
+        if sys::clock_ns() >= self.1.deadline {
             Err(HttpError::IoError)
         } else {
             Ok(())
@@ -30,22 +39,63 @@ impl<T> Timed<T> {
     }
 }
 
-impl HttpConnector for Timed<net_client::Connector> {
-    type Stream = Timed<net_client::TcpStream>;
+impl<'a> HttpConnector for Timed<'a, net_client::Connector> {
+    type Stream = Timed<'a, net_client::TcpStream>;
     fn connect(&mut self, host: &str, port: u16) -> core::result::Result<Self::Stream, HttpError> {
         self.check()?;
         Ok(Timed(self.0.connect(host, port)?, self.1))
     }
 }
 
-impl HttpStream for Timed<net_client::TcpStream> {
+impl HttpStream for Timed<'_, net_client::TcpStream> {
     fn read(&mut self, buf: &mut [u8]) -> core::result::Result<usize, HttpError> {
-        self.check()?;
-        self.0.read(buf)
+        let start = sys::clock_ns();
+        let idle_ns = if self.1.pack {
+            120_000_000_000
+        } else {
+            15_000_000_000
+        };
+        let deadline = self.1.deadline.min(start.saturating_add(idle_ns));
+        let mut now = start;
+        let mut displayed = false;
+        let result = loop {
+            if now >= deadline {
+                self.1
+                    .failure
+                    .set(Some("waiting for HTTPS data (idle timeout)"));
+                break Err(HttpError::IoError);
+            }
+            let mut ms = (deadline - now).div_ceil(1_000_000) as i32;
+            if self.1.terminal {
+                ms = ms.min(1_000);
+            }
+            match self.0.read_timeout(buf, ms) {
+                Ok(Some(n)) => break Ok(n),
+                Err(e) => {
+                    self.1.failure.set(Some("reading the HTTPS socket"));
+                    break Err(e);
+                }
+                Ok(None) => {
+                    now = sys::clock_ns();
+                    if self.1.terminal && now < deadline {
+                        let elapsed = now.saturating_sub(start) / 1_000_000_000;
+                        let line = format!("\rWaiting for HTTPS pack data  {elapsed:3}s\x1b[K");
+                        displayed = posix::write(2, line.as_bytes()) > 0;
+                    }
+                }
+            }
+        };
+        if displayed {
+            let _ = posix::write(2, b"\r\x1b[K");
+        }
+        result
     }
+
     fn write_all(&mut self, buf: &[u8]) -> core::result::Result<(), HttpError> {
         self.check()?;
-        self.0.write_all(buf)
+        self.0.write_all(buf).inspect_err(|_| {
+            self.1.failure.set(Some("writing the HTTPS socket"));
+        })
     }
 }
 
@@ -61,6 +111,8 @@ impl Drop for Secret {
 pub(super) struct Peer<'a> {
     auth: Option<&'a str>,
     ssh: Ssh,
+    v2: bool,
+    static_deadline: Option<u64>,
 }
 
 impl<'a> Peer<'a> {
@@ -68,6 +120,8 @@ impl<'a> Peer<'a> {
         Self {
             auth,
             ssh: Ssh::default(),
+            v2: false,
+            static_deadline: None,
         }
     }
 
@@ -89,6 +143,9 @@ impl<'a> Peer<'a> {
         let accept = format!("application/x-{service}-{kind}");
         let mime = format!("application/x-{service}-request");
         let mut headers = vec![("Accept", accept.as_str())];
+        if self.v2 {
+            headers.push(("Git-Protocol", "version=2"));
+        }
         let secret;
         if let Some(path) = self.auth {
             secret = Secret(
@@ -100,10 +157,14 @@ impl<'a> Peer<'a> {
         }
         let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
         let store = load_system_trust_store();
-        let mut connector = Timed(
-            net_client::Connector,
-            sys::clock_ns().saturating_add(seconds * 1_000_000_000),
-        );
+        let pack = request.is_some() && service == "git-upload-pack";
+        let wait = Wait {
+            deadline: sys::clock_ns().saturating_add(seconds * 1_000_000_000),
+            pack,
+            terminal: pack && posix::isatty(1) && posix::isatty(2),
+            failure: Cell::new(None),
+        };
+        let mut connector = Timed(net_client::Connector, &wait);
         let mut failure = None;
         let mut source_error = None;
         let size = |_: u16, n: Option<u64>, _: bool| {
@@ -156,8 +217,19 @@ impl<'a> Peer<'a> {
             HttpError::InvalidUrl => Error::Invalid("repository URL or redirect"),
             HttpError::HttpStatus(401 | 403) => Error::Invalid("remote authorization"),
             HttpError::HttpStatus(404) => Error::NotFound,
+            HttpError::HttpStatus(code) => Error::HttpStatus(code),
             HttpError::TlsError(_) => Error::Invalid("TLS session"),
-            _ => Error::Io,
+            HttpError::ConnectFailed => Error::IoDuring("connecting to the HTTPS server"),
+            HttpError::BadResponse => Error::Invalid("HTTPS response (malformed or truncated)"),
+            HttpError::TooManyRedirects => Error::Unsupported("HTTPS redirect"),
+            HttpError::IoError if sys::clock_ns() >= wait.deadline => {
+                Error::IoDuring("waiting for HTTPS (deadline exceeded)")
+            }
+            HttpError::IoError => Error::IoDuring(
+                wait.failure
+                    .get()
+                    .unwrap_or("transferring HTTPS data (incomplete response)"),
+            ),
         })?;
         Ok(())
     }
@@ -181,7 +253,59 @@ impl<'a> Peer<'a> {
 }
 
 impl Transport for Peer<'_> {
+    fn protocol_v2(&mut self, enabled: bool) {
+        self.v2 = enabled;
+    }
+
+    fn packfile_uris(&self) -> bool {
+        self.auth.is_none()
+    }
+
+    fn download_pack(
+        &mut self,
+        request: corgos_git::network::static_pack::Request<'_>,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
+        let start = sys::clock_ns();
+        let deadline = *self.static_deadline.get_or_insert_with(||
+            start.saturating_add(stream_seconds("git-upload-pack") * 1_000_000_000));
+        if start >= deadline {
+            return Err(Error::IoDuring("static pack deadline exceeded"));
+        }
+        let wait = Wait {
+            deadline,
+            pack: true,
+            terminal: posix::isatty(1) && posix::isatty(2),
+            failure: Cell::new(None),
+        };
+        let mut failure = None;
+        corgos_net::http::https_get_static(
+            &mut Timed(net_client::Connector, &wait),
+            request.uri(),
+            now,
+            &load_system_trust_store(),
+            request.resume(),
+            |chunk| {
+                write(chunk).map_err(|error| {
+                    failure = Some(error);
+                    HttpError::CallbackFailed
+                })
+            },
+        )
+        .map_err(|e| match e {
+            HttpError::CallbackFailed => failure.unwrap_or(Error::Invalid("static pack response")),
+            HttpError::HttpStatus(code) => Error::HttpStatus(code),
+            HttpError::IoError => Error::Io,
+            HttpError::TlsError(_) => Error::Invalid("TLS session"),
+            HttpError::ConnectFailed => Error::IoDuring("connecting to the static pack server"),
+            _ => Error::Invalid("static pack response"),
+        })?;
+        Ok(())
+    }
+
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        self.static_deadline = None;
         if url.starts_with("https://") {
             collect_response(MAX_ADVERTISEMENT, |write| {
                 self.https(url, service, None, MAX_ADVERTISEMENT, 45, write)

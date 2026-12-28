@@ -5,7 +5,7 @@
 
 use corgos_abi::cap::{CapId, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::{BlkBatchRun, PosixOp, EIO, ENOSYS};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, BLK_INFO_BATCH32, EIO, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::apfs::ApfsContainerHeader;
 use corgos_fs::fat32::Fat32Bpb;
@@ -44,6 +44,7 @@ pub struct BlkIpcDevice {
     part_start_sector: u64,
     total_blocks: u64,
     supports_write_batch: bool,
+    max_write_runs: usize,
 }
 
 impl Drop for BlkIpcDevice {
@@ -242,6 +243,11 @@ impl BlkIpcDevice {
             part_start_sector: 0,
             total_blocks: sectors / SECTORS_PER_BLOCK,
             supports_write_batch: true,
+            max_write_runs: if blk_ep == crate::SLOT_NVME_EP && info.words[1] & BLK_INFO_BATCH32 != 0 {
+                corgos_fs::MAX_BATCH_RUNS
+            } else {
+                16
+            },
         };
         let (start, count) = volume.probe(sectors, |lba, dst| {
             read_probe_sectors(blk_ep, dev_idx, shm_cap, shm_va, lba, dst)
@@ -266,6 +272,7 @@ impl BlkIpcDevice {
             part_start_sector: 0,
             total_blocks,
             supports_write_batch: false,
+            max_write_runs: 16,
         })
     }
 
@@ -299,6 +306,10 @@ impl BlkIpcDevice {
 }
 
 impl BlockDevice for BlkIpcDevice {
+    fn max_write_runs(&self) -> usize {
+        self.max_write_runs
+    }
+
     fn block_count(&self) -> u64 {
         self.total_blocks
     }
@@ -465,7 +476,7 @@ impl BlkIpcDevice {
         if runs.is_empty() {
             return Ok(());
         }
-        if runs.len() == 1 || runs.len() > 16 || !self.supports_write_batch || blocks.len() > MAX_BATCH_BLOCKS {
+        if runs.len() == 1 || runs.len() > self.max_write_runs || !self.supports_write_batch || blocks.len() > MAX_BATCH_BLOCKS {
             let mut off = 0usize;
             for &(start_blk, cnt) in runs {
                 self.write_many(start_blk, &blocks[off..off + cnt])?;

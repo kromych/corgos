@@ -14,15 +14,18 @@ import threading
 import time
 
 from fixture_tls import certificates
+from test_corgit_static import StaticHandler, prepare_static
+import test_corgit_workers as workers
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # The first upstream Linux commit is a complete repository with no parents.
 LINUX = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"
 CLONE_RESPONSE_LIMIT = 32 * 1024 ** 3 + 8  # Pack and v0 NAK packet
+STACK_REQUESTS = 224  # Keep the complete reply within expect()'s 16 KiB buffer.
 
 
-class Handler(http.server.BaseHTTPRequestHandler):
+class Handler(StaticHandler):
     def log_message(self, *_):
         pass
 
@@ -33,7 +36,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
-        match = re.fullmatch(r"/(src|cut|sink|large|stream|short)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        if self.path.startswith(("/workers.git/", "/serial.git/", "/quota-worker.git/",
+                                 "/unfinished.git/", "/bad-record.git/")):
+            return workers.serve(self, discovery)
+        if self.path == "/static.pack" or self.path.startswith("/static.git/"):
+            return self.serve_static(discovery)
+        match = re.fullmatch(r"/(src|cut|sink|large|stream|short|quota|v2)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
         if not match or bool(match[2]) != discovery:
             return self.send_error(404)
         if match[1] == "sink":
@@ -46,6 +54,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         service = match[3] + "-pack"
         command = ["git", service, "--stateless-rpc"]
+        env = self.server.env
+        if match[1] == "v2":
+            if self.headers.get("Git-Protocol") != "version=2":
+                return self.send_error(400)
+            env = dict(env, GIT_PROTOCOL="version=2")
+            command[1:1] = ["-c", "uploadpack.allowFilter=true"]
         if discovery:
             command.append("--advertise-refs")
             line = f"# service=git-{service}\n"
@@ -62,12 +76,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if n < 1 or n > limit:
                 return self.send_error(400)
             body = self.rfile.read(n)
+            if match[1] == "v2" and b"command=fetch\n" in body:
+                self.server.v2_fetches.append(body)
             response = b""
             kind = "result"
-        response += subprocess.check_output(command + ["."], env=self.server.env,
+        response += subprocess.check_output(command + ["."], env=env,
                                             cwd=self.server.work / repo, input=body, timeout=20)
         if match[1] == "cut":
             response = response[:-1]
+        elif match[1] == "quota" and not discovery:
+            # Finish the HTTP body exactly one pack byte over the default cap.
+            # The final write must fail before pack verification.
+            assert response.startswith(b"0008NAK\nPACK")
+            response = memoryview(response)[:8 + 64 * 1024 ** 2 + 1]
         self.send_response(200)
         self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
         if match[1] == "large" and not discovery:
@@ -83,6 +104,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             self.wfile.write((b"4000\r\n" + bytes(16384) + b"\r\n") * 128 + b"1\r\nx\r\n0\r\n\r\n")
+        elif match[1] == "quota" and not discovery:
+            # A server generating a large history may pause beyond the
+            # ordinary 15 s socket timeout before sending its first block.
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            time.sleep(16)
+            for off in range(0, len(response), 65536):
+                chunk = response[off:off + 65536]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode())
+                self.wfile.write(chunk)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
         elif discovery or len(response) > 8 * 1024 * 1024:
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
@@ -96,7 +129,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server, self_clone, linux, large=False):
+def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
     from test_https8 import run
 
     repo = work / "fixture"
@@ -110,10 +143,12 @@ def fixture(work, arch, server, self_clone, linux, large=False):
 
     server.work = work
     server.env = env
+    server.v2_fetches = []
     root = work / "target" / f"rootfs-{arch}"
+    if parallel:
+        server.workers = workers.prepare(repo, env)
+        return None, server.workers[0], server.workers
     if large:
-        # Grant only this disposable test user enough space for a >64 MiB file.
-        (root / "etc/limits.conf").write_text("1000 128 256 256 128 0\n")
         git("init", "-q", "-b", "main")
         git("init", "--bare", "-q", "-b", "main", "../sink")
         samples = {}
@@ -158,6 +193,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     (repo / "file").write_bytes(bytes(range(256)) * 8192 + b"corgit")
     git("commit", "-qam", "large binary")
     git("tag", "payload-id", "HEAD:file")
+    (root / "usr/share/stack-requests").write_bytes(git("rev-parse", "HEAD:file") * STACK_REQUESTS)
     git("checkout", "-q", "main")
     git("repack", "-ad")
     git("pack-refs", "--all")
@@ -172,7 +208,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     for item in (repo / ".git/objects/pack").iterdir():
         if item.suffix in (".idx", ".pack"):
             (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
-    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=32)
+    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=64)
     return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
 
 
@@ -249,7 +285,32 @@ def linux_pair(command, url, disk, samples):
     print("Verified both Linux tips, indexes and sample files")
 
 
-def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
+def check_stack_map(command):
+    # A single short job can finish between snapshots or sleep in IPC.
+    # Run two ordinary readers so a CPU can be sampled in Corgit while
+    # another reader is waiting for the filesystem.
+    frame = re.compile(rb"#\d+ 0x[0-9a-f]{16} rva=0x[0-9a-f]+ corgit!.+\+0x[0-9a-f]+")
+    for _ in range(2):
+        for job in ("a", "b"):
+            command("corgit -C /usr/share/fixture.git cat-file --batch-check "
+                    f"< /usr/share/stack-requests > lookups-{job} &")
+        for _ in range(20):
+            snapshot = command("sudo cat /proc/stacks")
+            found = next((line for line in snapshot if frame.fullmatch(line.strip())), None)
+            if found or not any(b"Running" in line for line in command("jobs -l")):
+                break
+            time.sleep(0.11)
+        command("wait")
+        for job in ("a", "b"):
+            results = command(f"cat lookups-{job}")
+            assert sum(line.endswith(b" blob 2097158") for line in results) == STACK_REQUESTS, results[-5:]
+        if found:
+            print("Corgit stack frame resolved", found.decode())
+            return
+    raise AssertionError(("no resolved Corgit frame", snapshot[-24:]))
+
+
+def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, static_blob=None):
     pending = b""
 
     def expect(marker, timeout=120):
@@ -272,6 +333,8 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
     command("corgi", b"Password: ")
     command("")
     url = f"https://10.0.2.2:{port}"
+    if expected is None:
+        return workers.check(command, url, samples)
     lines = command(f"corgit ls-remote {url}/src.git")
     assert [line for line in lines if b"\t" in line] == expected, lines
     lines = command(f"corgit ls-remote {url}/cut.git || echo REFUSED")
@@ -281,15 +344,35 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
     assert b"REFUSED" in lines and b"corgit: remote response exceeds 2097152 bytes" in lines, lines
     lines = command(f"corgit clone {url}/large.git large || echo REFUSED")
     expected_error = f"corgit: remote response exceeds {CLONE_RESPONSE_LIMIT} bytes".encode()
+    assert b"Cloning large..." in lines, lines
+    assert lines.index(b"Discovering remote refs...") < lines.index(b"Waiting for pack..."), lines
     assert b"REFUSED" in lines and expected_error in lines, lines
     print("Corgit reports the response limit for both streamed and declared oversize replies")
     if linux_disk:
         return linux_pair(command, url, linux_disk, samples)
+    if large:
+        lines = command(f"corgit clone {url}/quota.git capped || echo REFUSED", timeout=1200)
+        diagnostic = b"corgit: write would exceed the 64 MiB file size limit (see ulimit -a)"
+        assert b"REFUSED" in lines and diagnostic in lines, lines
+        assert sum(b"Waiting for HTTPS pack data" in line for line in lines) >= 2, lines
+        lines = command("sudo dmesg --limits")
+        assert any(b"uid=1000 resource=file_bytes limit=67108864 " in line
+                   and b"last_comm=corgit" in line.split() for line in lines), lines
+        lines = command("sudo ulimit -U corgi -f 128 && echo RAISED")
+        assert b"RAISED" in lines, lines
+        print("Corgit reports the default file size limit and dmesg identifies the refused write")
     if samples:
+        if not large:
+            # Exercise the native delta workers with a real repository.
+            # The small fixture separately checks the installed defaults.
+            assert b"RAISED" in command("sudo ulimit -U corgi -m 1024 && echo RAISED")
         print("Cloning", "72 MiB fixture" if large else "CorgOS", "at", head.decode(), "as corgi over loopback HTTPS", flush=True)
         start = time.monotonic()
         lines = command(f"corgit clone {url}/src.git repo && echo CLONED", timeout=1200)
         assert b"CLONED" in lines, lines
+        for stage in (b"Receiving and indexing", b"Resolving deltas in parallel"):
+            if any(stage in line for line in lines):
+                print(stage.decode())
         print(f"HTTPS clone and checkout in {time.monotonic() - start:.2f} seconds", flush=True)
         assert head in command("corgit -C repo rev-parse HEAD")
         for name, oid in samples.items():
@@ -335,6 +418,19 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         assert b"later" in command("cat repo/" + path)
         print("CorgOS self-clone branch, stage, commit and reflog passed as corgi")
         return
+    check_stack_map(command)
+    lines = command(f"corgit clone --depth 1 --filter=blob:none {url}/v2.git thin && cat thin/file")
+    assert b"second" in lines, lines
+    assert head in command("cat thin/.git/shallow")
+    lines = command("corgit -C thin rev-list HEAD")
+    assert [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)] == [head], lines
+    assert any(line.strip() == b"promisor = true" for line in command("cat thin/.git/config"))
+    print("CorgOS HTTPS Git v2 shallow filtered clone reopened with the tip checked out")
+
+    lines = command(f"corgit clone {url}/static.git resumed && corgit -C resumed hash-object file")
+    assert static_blob in lines, lines
+    print("CorgOS Git v2 static pack checkout matches the original after an interrupted GET")
+
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
     assert head in command("corgit -C checkout rev-parse sample")
@@ -504,8 +600,10 @@ def main():
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--workers", action="store_true",
+                        help="Compare concurrent native indexing and its fallback to native Git")
     source.add_argument("--large", action="store_true",
-                        help="Clone, check and push a 72 MiB packed fixture over HTTPS")
+                        help="Check the 64 MiB file limit, then clone, check and push a 72 MiB HTTPS fixture")
     source.add_argument("--self-clone", action="store_true",
                         help="Clone the full committed CorgOS HEAD instead of the small test fixture")
     source.add_argument("--linux-pair", type=Path, metavar="REPO",
@@ -520,16 +618,24 @@ def main():
         context = certificates(work)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
-        if args.self_clone or args.linux_pair or args.large:
+        if args.self_clone or args.linux_pair or args.large or args.workers:
             cmd[cmd.index("-m") + 1] = "3072M"
-        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large)
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large, args.workers)
+        static_blob = prepare_static(server, "10.0.2.2") if not samples else None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
-                    exercise(proc, server.server_port, expected, head, samples, disk, args.large)
+                    exercise(proc, server.server_port, expected, head, samples, disk, args.large, static_blob)
+                    if not samples:
+                        assert server.offsets == [0, len(server.static[1]) // 2], server.offsets
+                        initial, blobs = server.v2_fetches
+                        assert b"deepen 1\n" in initial and b"filter blob:none\n" in initial
+                        tip = subprocess.check_output(["git", "rev-parse", "HEAD:file"],
+                                                      cwd=work / "fixture", env=server.env)
+                        assert b"want " + tip in blobs and b"filter " not in blobs
                     if args.large:
                         assert subprocess.check_output(["git", "rev-parse", "HEAD"], env=server.env,
                                                        cwd=work / "sink").strip() == head

@@ -161,7 +161,7 @@ fn run(args: &[String]) -> Result<(), i32> {
 fn usage() {
     pprintln!("Usage: tmux [new [-d] [-s NAME] | ls | attach [-t NAME] | kill-session [-t NAME]]");
     pprintln!(
-        "Ctrl-B then d detach, c new, n/p next/previous, 0..7 select, & close, Ctrl-B literal"
+        "Ctrl-B then d detach, c new, g grid, n/p next/previous, 0..7 select, & close, Ctrl-B literal"
     );
 }
 

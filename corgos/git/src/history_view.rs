@@ -273,7 +273,7 @@ impl<F: Fs> Repository<'_, F> {
                 })
             }
             Kind::Commit => {
-                let parents = budget.parents(&obj)?;
+                let parents = budget.parents(self, id, &obj)?;
                 self.print_commit(id, &obj, &parents, opts, colors, output)?;
                 if !opts.no_patch && parents.len() <= 1 {
                     let mut separate = !opts.oneline;
@@ -308,7 +308,7 @@ impl<F: Fs> Repository<'_, F> {
                 continue;
             }
             let obj = budget.read(self, id)?;
-            let mut parents = budget.parents(&obj)?;
+            let mut parents = budget.parents(self, id, &obj)?;
             if parents.is_empty() {
                 seen.clear();
                 pending.clear();
@@ -316,7 +316,7 @@ impl<F: Fs> Repository<'_, F> {
                 while let Some(next) = pending.pop() {
                     if seen.insert(next) {
                         let obj = budget.read(self, next)?;
-                        pending.extend(budget.parents(&obj)?);
+                        pending.extend(budget.parents(self, next, &obj)?);
                     }
                 }
                 return Ok(seen);
@@ -369,7 +369,7 @@ impl<F: Fs> Repository<'_, F> {
             let obj = loaded
                 .remove(&id)
                 .ok_or(Error::Invalid("commit frontier"))?;
-            let parents = budget.parents(&obj)?;
+            let parents = budget.parents(self, id, &obj)?;
             let mut follow = if opts.first_parent {
                 &parents[..parents.len().min(1)]
             } else {

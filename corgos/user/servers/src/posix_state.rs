@@ -272,6 +272,8 @@ impl DeferredIo {
 mod tmux;
 #[path = "display.rs"]
 mod display;
+#[path = "session_lock.rs"]
+mod session_lock;
 #[path = "camera.rs"]
 pub mod camera;
 
@@ -603,23 +605,26 @@ pub struct PosixState {
     pub pending_bw_delay_ns: u64,
     /// Currently displayed primary virtual console (`0..NUM_VTS`, `Alt+1`..`Alt+9`).
     pub active_vt: u8,
+    seat_locked: bool,
     /// One foreground process may control scanout and physical input.
     display_pid: Option<u32>,
     camera: Option<camera::Capture>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
+    console_lock: session_lock::ConsoleLock,
     /// PID of the interactive shell on the secondary serial console (`ttyS1`, `0` = none).
     pub secondary_shell_pid: u32,
     /// PID of the detached sshd launched by init (`0` = none).
     init_sshd_pid: u32,
     /// System hostname (`gethostname` / `sethostname` / `/etc/hostname` / mDNS / DHCP Option 12).
     pub hostname: String,
-    /// Non-security runtime policy registry (`sysctl`).
+    /// Runtime policy registry (`sysctl`).
     pub sysctl: SysctlStore,
-    /// Host-root-only authentication history, separate from public terminal output.
+    /// Host-root-only histories, separate from public terminal output.
     pub exec_log: corgos_elf_posix::exec_log::ExecLog,
     pub login_log: corgos_elf_posix::login_log::LoginLog,
-    /// Failed auth by PID or, for short-lived sudo commands, (1 << 32) | UID.
+    pub limit_log: core::cell::RefCell<corgos_elf_posix::limit_log::LimitLog>,
+    /// Failed auth by PID, or by UID with separate high words for sudo (1) and unlock (2).
     pub auth_fails: BTreeMap<u64, (u64, u32)>,
     /// Per-UID resource limits loaded from `/etc/limits.conf` and updated via `PosixOp::UserLimits`.
     pub user_limits: BTreeMap<u32, corgos_abi::perm::UserResourceLimits>,
@@ -692,9 +697,11 @@ impl PosixState {
             jails: JailManager::new(),
             pending_bw_delay_ns: 0,
             active_vt: 0,
+            seat_locked: false,
             display_pid: None,
             camera: None,
             vt_shell_pids: [0; NUM_VTS],
+            console_lock: session_lock::ConsoleLock::new(),
             secondary_shell_pid: 0,
             init_sshd_pid: 0,
             hostname: String::from("corgos"),
@@ -702,6 +709,7 @@ impl PosixState {
             auth_fails: BTreeMap::new(),
             exec_log: Default::default(),
             login_log: Default::default(),
+            limit_log: Default::default(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
             pending_shutdown: None,
@@ -802,6 +810,9 @@ impl PosixState {
                 }
                 let mut updated = self.sysctl;
                 let (key, action) = updated.set_assignment(arg)?;
+                if key == "hw.console.lock_sec" {
+                    self.set_console_lock_timeout(updated.console_lock_sec)?;
+                }
                 if matches!(action, SysctlAction::SetDisplayAutoSwitch(_) | SysctlAction::SetConsoleScale(_)) {
                     self.refresh_active_vt()?;
                     if !self.foreground_console(caller_pid) {
@@ -1015,6 +1026,10 @@ impl PosixState {
         }
         if let Some(capture) = &self.camera {
             let rem = capture.deadline.saturating_sub(now_ns).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        if let Some(deadline) = self.console_lock.retry_at {
+            let rem = deadline.saturating_sub(now_ns).max(1);
             best = Some(best.map_or(rem, |b| b.min(rem)));
         }
         best.unwrap_or(0)
@@ -2180,6 +2195,9 @@ impl PosixState {
     /// foreground choice. Unlike a display grant, an idle timer is independent
     /// of user identity and requires all three standard fds on that console.
     pub fn console_idle_timeout(&self, pid: u32) -> Option<u32> {
+        if self.seat_locked {
+            return None;
+        }
         let leader = self.vt_shell_pids[self.active_vt as usize];
         let tty = tty_for_vt(self.active_vt);
         let mut current = pid;
@@ -2227,7 +2245,7 @@ impl PosixState {
 
     pub fn open_controlling_tty(&mut self, pid: u32, flags: u32) -> Result<i32, i32> {
         let proc = self.procs.get(&pid).ok_or(-ESRCH)?;
-        self.check_user_fd_limit(proc.uid, 1)?;
+        self.check_user_fd_limit(pid, 1)?;
         let kind = match proc.controlling_tty.ok_or(-ENODEV)? {
             ControllingTty::Serial(tty) => FdKind::SerialTty(tty),
             ControllingTty::Pty { input, output } => match flags & 3 {
@@ -3038,6 +3056,7 @@ impl PosixState {
         for pid in remaining {
             let _ = self.kill_process_with_reason(0, pid, SIGKILL, "logout");
         }
+        self.unregister_console_lock(leader);
         if self.secondary_shell_pid == leader {
             let args = [String::from("sh"), String::from("--tty1")];
             let _ = self.spawn_init_process(1, "/bin/sh", &args);

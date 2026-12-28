@@ -652,7 +652,7 @@ where
 {
     request_stream(
         connector, initial_url, unix_secs, trust_store, verify_mode, resume_offset,
-        extra_headers, None, on_headers, on_chunk,
+        extra_headers, None, false, on_headers, on_chunk,
     )
 }
 
@@ -719,7 +719,36 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        extra_headers, Some(PostBody { len: length, read: &mut read }), on_headers, on_chunk,
+        extra_headers, Some(PostBody { len: length, read: &mut read }), false, on_headers, on_chunk,
+    )
+}
+
+/// Retrieve one static resource over verified HTTPS. No redirects. Deliver
+/// the response head including the blank line before the body so the caller
+/// can check its exact ETag, range and length before appending any bytes.
+pub fn https_get_static<C, F>(
+    connector: &mut C,
+    url: &str,
+    unix_secs: u64,
+    trust_store: &TrustStore,
+    resume: Option<(u64, &str)>,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    if !parse_url(url)?.https {
+        return Err(HttpError::InvalidUrl);
+    }
+    let mut headers = vec![("Accept-Encoding", "identity")];
+    if let Some((_, tag)) = resume {
+        headers.push(("If-Range", tag));
+    }
+    request_stream(
+        connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict,
+        resume.map_or(0, |(offset, _)| offset), &headers, None, true,
+        |_, _, _| Ok(()), on_chunk,
     )
 }
 
@@ -733,6 +762,7 @@ fn request_stream<C, H, F>(
     resume_offset: u64,
     extra_headers: &[(&str, &str)],
     mut body: Option<PostBody<'_>>,
+    static_resource: bool,
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -828,7 +858,7 @@ where
         let leftover = hdr_buf[hdr_end..].to_vec();
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
-            if body.is_some() {
+            if body.is_some() || static_resource {
                 return Err(HttpError::HttpStatus(headers.status));
             }
             let loc = headers.location.ok_or(HttpError::BadResponse)?;
@@ -863,6 +893,12 @@ where
         } else {
             headers.content_length
         };
+        if static_resource {
+            if headers.chunked || headers.content_length.is_none() {
+                return Err(HttpError::BadResponse);
+            }
+            on_chunk(&hdr_buf[..hdr_end])?;
+        }
         on_headers(headers.status, full_size, resumed)?;
 
         let total_bytes = if headers.chunked {

@@ -1,9 +1,9 @@
-//! `/bin/sysctl` — inspect and configure non-security runtime system policies.
+//! `/bin/sysctl` — inspect and configure runtime system policies.
 //!
 //! Usage:
 //!   `sysctl -a`                 list all runtime parameters
 //!   `sysctl [-n] <key>`         read one key or subtree prefix (`-n` omits key name)
-//!   `sysctl [-w] <key>=<value>` set a non-security tunable policy (immutable security keys reject)
+//!   `sysctl [-w] <key>=<value>` set a runtime policy (immutable security keys reject)
 
 #![no_std]
 #![no_main]

@@ -4,7 +4,7 @@ NAME
     screensaver - Matrix digital rain and jumping corgi terminal screensaver
 
 SYNOPSIS
-    screensaver [-c 1..6] [--fps 5..30] [--size WxH] [--ascii] [--once] [--frames N] [--no-clear]
+    screensaver [--idle] [-c 1..6] [--fps 5..30] [--size WxH] [--ascii] [--once] [--frames N] [--no-clear]
 
 DESCRIPTION
     Animates falling Katakana columns and jumping Blue Merle Cardigan Corgi sprites. Press any key to exit. Run manually on the console, over SSH or in tmux. Only a foreground shell directly on the active console starts it automatically.
@@ -14,6 +14,8 @@ OPTIONS
         In sh, show the effective timeout or set it for this shell. Positive values are limited to 5..86400 seconds. Use default to follow hw.console.screensaver_sec (initially 300 seconds).
     screensaver off
         Disable automatic start in this shell. Equivalent to screensaver -t 0.
+    --idle
+        The automatic saver animates at up to 5 fps for five seconds, skips animation on battery, then clears the console and waits for input. The panel backlight stays on. The separate hw.console.lock_sec timer continues even with the saver disabled.
     -c, --corgis N
         Number of corgis (1..6)
     --fps N
@@ -25,7 +27,7 @@ OPTIONS
     --once, --frames N
         Render one or N frames and exit
     --no-clear
-        Do not clear screen before drawing
+        Keep the last frame on exit
 
 SEE ALSO
     desktop(1), screenshot(1)

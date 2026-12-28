@@ -36,9 +36,17 @@ impl WalkBudget {
         Ok(object)
     }
 
-    pub(crate) fn parents(&mut self, object: &Object) -> Result<Vec<Oid>> {
+    pub(crate) fn parents(
+        &mut self,
+        repo: &Repository<'_, impl Fs>,
+        id: Oid,
+        object: &Object,
+    ) -> Result<Vec<Oid>> {
         if object.kind != Kind::Commit {
             return Err(Error::Invalid("revision (expected commit)"));
+        }
+        if repo.is_shallow(id)? {
+            return Ok(Vec::new());
         }
         let mut parents = Vec::new();
         transfer::links(object, |target, kind| {
@@ -245,7 +253,10 @@ impl<F: Fs> Repository<'_, F> {
             }
             let (steps, slot) = if op == b'~' { (arg, 0) } else { (1, arg - 1) };
             for _ in 0..steps {
-                id = *budget.parents(&object)?.get(slot).ok_or(Error::NotFound)?;
+                id = *budget
+                    .parents(self, id, &object)?
+                    .get(slot)
+                    .ok_or(Error::NotFound)?;
                 object = budget.read(self, id)?;
                 if object.kind != Kind::Commit {
                     return Err(Error::Invalid("commit parent"));

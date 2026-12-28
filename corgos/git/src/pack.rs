@@ -5,7 +5,12 @@ use super::{
     join, object::inflate_prefix, Entry, Error, Fs, Kind, Object, Oid, Repository, Result,
     MAX_OBJECT,
 };
-use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    sync::Arc,
+    vec::Vec,
+};
 use core::cell::RefCell;
 use corgos_sha1::sha1;
 
@@ -24,6 +29,18 @@ const TABLE: usize = 8 + 256 * 4;
 const PACK: Error = Error::Invalid("pack");
 const INDEX: Error = Error::Invalid("pack index");
 const DELTA: Error = Error::Invalid("pack delta");
+
+/// Which edges may leave this pack. Only a negotiated partial clone may
+/// omit blobs or the parents of specific shallow commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Graph {
+    Complete,
+    Incremental,
+    Partial {
+        shallow: Arc<BTreeSet<Oid>>,
+        omit_blobs: bool,
+    },
+}
 
 pub(crate) enum Packs {
     /// Only the unpublished clone holds this immutable, fully verified pack.
@@ -106,14 +123,14 @@ impl Packs {
         let Self::Indexed {
             memory,
             disk,
-            fresh: false,
+            fresh,
         } = self
         else {
             return None;
         };
         let disk = disk.borrow();
         // Each worker needs its own decoder and 256 KiB page cache per pack.
-        if disk.is_empty() || disk.len() > 4 {
+        if (disk.is_empty() && (!fresh || memory.is_empty())) || disk.len() > 4 {
             return None;
         }
         Some(Self::Indexed {
@@ -123,7 +140,7 @@ impl Packs {
                     .map(disk::DiskPack::fork)
                     .collect::<Option<_>>()?,
             ),
-            fresh: false,
+            fresh: *fresh,
         })
     }
 
@@ -143,6 +160,28 @@ impl Packs {
                         .sum::<usize>()
             }
         }
+    }
+
+    /// Identify missing checkout blobs without decoding any file contents.
+    pub(crate) fn missing(
+        &self,
+        ids: BTreeSet<Oid>,
+        progress: &mut crate::progress::Meter<'_>,
+    ) -> Result<Vec<Oid>> {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        let packs = match self {
+            Self::Received(pack) => core::slice::from_ref(pack),
+            Self::Indexed { memory, disk, .. } => {
+                for pack in disk.borrow_mut().iter_mut() {
+                    pack.keep_missing(&mut ids, progress)?;
+                }
+                memory.as_slice()
+            }
+        };
+        for pack in packs {
+            ids.retain(|id| !pack.positions.contains_key(id));
+        }
+        Ok(ids)
     }
 
     /// Check every store, including possible copies of a single object in
@@ -421,7 +460,8 @@ fn delta(base: &[u8], instructions: &[u8]) -> Result<Vec<u8>> {
     let b = c.byte()?;
     let size = c.size(b, 7)?;
     let mut data = Vec::new();
-    data.try_reserve_exact(size).map_err(|_| Error::Quota)?;
+    data.try_reserve_exact(size)
+        .map_err(|_| Error::OutOfMemory)?;
     while !c.0.is_empty() {
         let op = c.byte()?;
         let part = match op {

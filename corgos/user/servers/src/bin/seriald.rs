@@ -20,6 +20,9 @@
 
 extern crate alloc;
 
+#[path = "seriald/lock.rs"]
+mod lock;
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
@@ -385,12 +388,8 @@ impl Ps2KbdState {
         }
         // Keypad numeric/operator keys in text console mode.
         match code {
-            0x4A => {
-                out[0] = b'-';
-                return Ps2Event::Bytes(1);
-            }
-            0x4E => {
-                out[0] = b'+';
+            0x47..=0x53 => {
+                out[0] = b"789-456+1230."[(code - 0x47) as usize];
                 return Ps2Event::Bytes(1);
             }
             0x56 => {
@@ -1325,20 +1324,28 @@ struct TtyMux {
     vt_generation: u64,
     tx_q: VecDeque<u8>,
     esc_meta_pending: bool,
+    lock: corgos_elf_posix::console_lock::ConsoleLock<NUM_VTS>,
+    attempt_deadline: Option<u64>,
+    ring: Option<InputShmRing>,
+    vt_since: u64,
     is_fb: bool,
     mirror_fb: bool,
     is_secondary: bool,
 }
 
 impl TtyMux {
-    fn new(is_fb: bool, mirror_fb: bool, is_secondary: bool) -> Self {
+    fn new(is_fb: bool, mirror_fb: bool, is_secondary: bool, ring: Option<InputShmRing>) -> Self {
         let mut vts = Vec::with_capacity(NUM_VTS);
         for _ in 0..NUM_VTS {
             vts.push(VtChannel::new());
         }
         Self {
             vts,
-            active_vt: 0,
+            active_vt: ring.map_or(0, |r| r.console_vt().min(NUM_VTS - 1)),
+            lock: corgos_elf_posix::console_lock::ConsoleLock::new(sys::clock_ns()),
+            attempt_deadline: None,
+            ring,
+            vt_since: sys::clock_ns(),
             vt_generation: 0,
             tx_q: VecDeque::new(),
             esc_meta_pending: false,
@@ -1349,12 +1356,21 @@ impl TtyMux {
     }
 
     fn switch_vt(&mut self, new_vt: usize) {
-        if new_vt >= NUM_VTS {
+        if new_vt >= NUM_VTS || self.lock.locked(self.active_vt) || !self.lock.synced() {
             return;
         }
         let changed = new_vt != self.active_vt;
         self.active_vt = new_vt;
         if changed {
+            self.vt_since = sys::clock_ns();
+            if let Some(ring) = self.ring {
+                ring.set_console_vt(new_vt);
+            }
+            self.lock.expire(new_vt, self.vt_since);
+            if self.lock.locked(new_vt) {
+                self.show_lock();
+                return;
+            }
             self.vt_generation = self.vt_generation.wrapping_add(1);
             if self.is_fb {
                 let _ = sys::fb_console_switch_vt(CAP_PERF_READER, new_vt as u8);
@@ -1373,17 +1389,29 @@ impl TtyMux {
     /// Process raw bytes from UART/VirtIO-Console/PS2/USB-HID, intercepting serial `ESC 1..9`
     /// (`Alt+1..9`) VT switches on non-PS2 backends and routing all remaining input to `vts[active_vt]`.
     fn process_raw_rx(&mut self, raw: &mut VecDeque<u8>) {
-        let mirror = if self.mirror_fb {
-            Some(self.active_vt)
-        } else {
-            None
-        };
+        if !self.is_secondary {
+            if !self.lock.synced() || self.lock.locked(self.active_vt) {
+                self.lock_input(raw);
+                return;
+            }
+            if !raw.is_empty() {
+                self.lock.activity(self.active_vt, sys::clock_ns());
+            }
+        }
         while let Some(b) = raw.pop_front() {
+            let mirror = self.mirror_fb.then_some(self.active_vt);
             if !self.is_fb {
                 if self.esc_meta_pending {
                     self.esc_meta_pending = false;
                     if (b'1'..=b'9').contains(&b) {
                         self.switch_vt((b - b'1') as usize);
+                        if self.lock.locked(self.active_vt) {
+                            self.lock_input(raw);
+                            return;
+                        }
+                        if !raw.is_empty() {
+                            self.lock.activity(self.active_vt, sys::clock_ns());
+                        }
                         continue;
                     }
                     self.vts[self.active_vt].feed_rx_byte(0x1B, &mut self.tx_q, mirror);
@@ -1406,6 +1434,10 @@ impl TtyMux {
         } else {
             if self.mirror_fb {
                 let _ = sys::fb_console_write_vt(CAP_PERF_READER, idx as u8, src);
+            }
+            if self.lock.locked(self.active_vt) {
+                self.vts[idx].record_replay(src);
+                return;
             }
             if mirror_debug {
                 let mut off = 0usize;
@@ -1478,7 +1510,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         && sys_info.fb_phys != 0
         && sys_info.fb_width > 0
         && sys_info.fb_height > 0;
-    let mut mux = TtyMux::new(is_fb, mirror_fb, is_secondary);
+    let mut mux = TtyMux::new(is_fb, mirror_fb, is_secondary, hw.input_ring);
     let mut raw_rx = VecDeque::new();
     let scratch_va = heap::reserve_va_range(4096);
 
@@ -1524,14 +1556,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let wait_len = if hw.has_con_input { 3 } else { 2 };
 
     signal_daemon_ready();
+    if !is_secondary {
+        let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1 << corgos_servers::WAKE_LOCK_BIT);
+    }
 
     loop {
         for item in wait_items.iter_mut().take(wait_len) {
             item.triggered_badge = 0;
         }
-        if sys::event_wait(&mut wait_items[..wait_len], 0).is_err() {
+        let timeout = mux.lock_deadline(&mut hw);
+        if sys::event_wait(&mut wait_items[..wait_len], timeout).is_err() {
             continue;
         }
+        mux.lock_deadline(&mut hw);
 
         // USB reboot requests bypass the ring in both text and graphics modes.
         if wait_items[2].triggered_badge & CON_INPUT_REBOOT != 0 {
@@ -1613,10 +1650,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     break;
                 };
                 let op = msg.tag;
-                if op == PosixOp::SerialActiveVt as u64 {
+                if op == PosixOp::SerialLock as u64 && !is_secondary {
+                    let reply = mux.lock_request(&msg, scratch_va);
+                    tx_dirty = true;
+                    let _ = sys::ipc_reply(reply_cap, &reply);
+                } else if op == PosixOp::SerialActiveVt as u64 {
                     let mut reply = IpcMsg::default();
                     reply.words[0] = (mux.active_vt + 1) as u64;
                     reply.words[1] = mux.vt_generation;
+                    reply.words[2] = u64::from(!is_secondary
+                        && (!mux.lock.synced() || mux.lock.locked(mux.active_vt)));
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::SerialWrite as u64 {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
@@ -1685,7 +1728,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::Poll as u64 {
                     let vt = (msg.words[0] as usize).min(NUM_VTS - 1);
                     let mut revents = corgos_abi::posix::POLLOUT as u64;
-                    if !mux.vts[vt].ready_rx.is_empty() {
+                    if mux.lock.locked(vt) {
+                        revents |= corgos_abi::posix::POLLPRI as u64;
+                    } else if !mux.vts[vt].ready_rx.is_empty() {
                         revents |= corgos_abi::posix::POLLIN as u64;
                     }
                     let mut reply = IpcMsg::default();

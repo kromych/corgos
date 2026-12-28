@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -118,13 +119,17 @@ def check_missing(cmd: list[str], disk: Path, before: str, backend: str) -> None
     print(f"[storage] PASS: {backend} refused a missing GUID and preserved the whole disk.", flush=True)
 
 
-def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: str) -> None:
+def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: str, runs: int) -> None:
     case = f"{backend} {mode}"
     disk = work / "internal.img"
     offset = make_image(disk, esp, root, backend, mode)
     store = work / "vars.fd"
     shutil.copyfile(ovmf / CFG["ovmf_vars"].name, store)
     device = "ide-hd,bus=ide.0" if backend == "ahci" else "nvme,serial=corgos-test"
+    if backend == "nvme" and mode == "legacy":
+        # A 32-entry maximum permits the original queue but excludes a
+        # 64-entry shared CQ. OVMF itself needs two I/O pairs to boot.
+        device += ",mqes=31"
     cmd = [
         "qemu-system-x86_64", "-machine", "q35", "-cpu", CFG["cpu"], "-m", "512M",
         "-smp", "2", "-display", "none", "-no-reboot", "-monitor", "none",
@@ -166,6 +171,19 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
     else:
         write = commands.rfind(b"pci_nvme_write")
         flush = commands.rfind(b"pci_nvme_flush_ns")
+        queues = 1 if mode == "legacy" else 2
+        scatter = [int(v) for v in re.findall(r"\[SCATTER PASS\] writes=64 pages=64 elapsed_us=(\d+)", log)]
+        waves = [int(v) for v in re.findall(r"io_waves: (\d+)", log)]
+        dual = [int(v) for v in re.findall(r"io_dual_waves: (\d+)", log)]
+        if (len(scatter) != runs or len(waves) != 2 or len(dual) != 2
+                or f"io_submission_queues: {queues}" not in log
+                or f"io_peak_commands: {16 * queues}" not in log
+                or "io_peak_batch_runs: 32" not in log
+                or (queues == 1 and dual[-1]) or (queues == 2 and dual[-1] <= dual[0])):
+            sys.stderr.write(log)
+            raise SystemExit(f"[storage] FAIL: {case} unexpected NVMe queue usage")
+        print(f"[storage] {case} scatter: {queues} SQ, {waves[1] - waves[0]} waves, "
+              f"{dual[1] - dual[0]} dual, median {statistics.median(scatter)} us, runs {scatter}", flush=True)
     if write < 0 or flush <= write:
         raise SystemExit(f"[storage] FAIL: {case} no cache flush after write")
     if (f"/dev/{dev} / ext2 rw" not in log or DECOY.decode() in log
@@ -175,9 +193,9 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         sys.stderr.write(log)
         raise SystemExit(f"[storage] FAIL: {case} wrong root or write missing (exit {proc.returncode})")
 
-    # Re-open the disk with a cold block cache and the same UEFI boot counter. The first
-    # line in rc.sh only powers down if /probe can actually be read back.
-    if mode == "pinned":
+    # Re-open the disk with a cold block cache. Check both interleaved
+    # files before any new writes, including the one-SQ fallback.
+    if mode == "pinned" or backend == "nvme":
         later = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=45).stdout.decode(errors="replace")
         build = re.search(r"CorgOS \([^)]+\) v([\w.\-]+), git (\w+)", log)
@@ -185,6 +203,8 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
                 or "[previous] reason=poweroff_requested" not in later
                 or not re.search(r"\[e2fsck\] status=(clean|warnings) errors=0 ", later)
                 or MARKER.decode() not in later.splitlines() or "[DISK16" in later
+                or (backend == "nvme" and "[SCATTER CHECK PASS] files=2 pages=64" not in later)
+                or "USER PANIC" in later
                 or "System is going down for poweroff" not in later
                 or outside_root(disk, offset, len(root)) != before):
             sys.stderr.write(later)
@@ -196,19 +216,28 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("ahci", "nvme"))
     parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--scatter-runs", type=int, default=1, choices=range(1, 10),
+                        help="Repeat the fragmented NVMe overwrite and report its median")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="corgos-storage-") as tmp:
         work = Path(tmp)
-        esp, ovmf, image = run.assemble_images(
-            "x86_64", True, False, output_dir=work, console_log=True, disk_mib=64,
-            rc_cmd="cat /probe && poweroff && sleep 10\ncat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\ncat /probe\nstresstest --disk16 768\nsync\npoweroff",
-        )
-        root = image.read_bytes()
-        if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):
-            raise SystemExit("[storage] Invalid test marker")
         for backend in ([args.backend] if args.backend else ["ahci", "nvme"]):
+            scatter = ""
+            remount = ""
+            if backend == "nvme":
+                scatter = ("cat /proc/nvme\n" + "stresstest --scatter\n" * (args.scatter_runs - 1)
+                           + "stresstest --scatter keep\ncat /proc/nvme\n")
+                remount = "cat /probe && stresstest --scatter check\n"
+            esp, ovmf, image = run.assemble_images(
+                "x86_64", True, False, output_dir=work, console_log=True, disk_mib=64,
+                rc_cmd=f"{remount}cat /probe && poweroff && sleep 10\ncat /proc/mounts\necho INTERNAL_WRITE_OK > /probe\n"
+                       f"cat /probe\nstresstest --disk16 768\n{scatter}sync\npoweroff",
+            )
+            root = image.read_bytes()
+            if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):
+                raise SystemExit("[storage] Invalid test marker")
             for mode in ([args.mode] if args.mode else MODES):
-                check(work, esp, ovmf, root, backend, mode)
+                check(work, esp, ovmf, root, backend, mode, args.scatter_runs)
 
 
 if __name__ == "__main__":

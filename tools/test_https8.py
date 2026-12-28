@@ -70,7 +70,7 @@ def guest(arch, accel, work, usb_net=False):
     root = work / "target" / f"rootfs-{arch}"
     (root / "etc/ssl").mkdir(exist_ok=True)
     (root / "etc/ssl/local-roots.pem").write_bytes((work / "ca.pem").read_bytes())
-    run.mkext2.build_ext2_image(root, disk, size_mib=32)
+    run.mkext2.build_ext2_image(root, disk, size_mib=64)
     acceleration = ["-accel", "hvf" if sys.platform == "darwin" else "kvm"] if accel else []
     semihosting = [] if accel and arch == "aarch64" else cfg["semihosting"]
     controller = ["-device", "qemu-xhci,id=xhci"] if usb_net else []

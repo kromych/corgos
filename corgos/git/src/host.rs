@@ -1,15 +1,55 @@
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, IndexedWriter, PackReader, PackWriter, Result};
+use corgos_git::{
+    CheckoutWriter, Entry, Error, Fs, IndexedWriter, PackReader, PackWriter, Progress, Result,
+};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    sync::{mpsc::sync_channel, Arc},
+    io::{self, IsTerminal, Read, Write},
+    sync::{
+        mpsc::{sync_channel, RecvTimeoutError},
+        Arc, OnceLock,
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 #[path = "host_batch.rs"]
 mod batch;
 
 pub struct Host;
+
+impl Progress for Host {
+    fn now_ms(&self) -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn write_status(&self, bytes: &[u8]) -> bool {
+        io::stderr().lock().write_all(bytes).is_ok()
+    }
+
+    // curl and ssh can block in a pipe read before there is a single
+    // packet to count. Keep terminal I/O off the helper's timeout thread.
+    fn start_timer(&self, phase: &'static str) -> Option<Box<dyn FnOnce()>> {
+        let (stop, cancel) = sync_channel::<()>(0);
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                let start = Instant::now();
+                while let Err(RecvTimeoutError::Timeout) =
+                    cancel.recv_timeout(Duration::from_secs(1))
+                {
+                    let elapsed = start.elapsed().as_secs();
+                    if write!(io::stderr().lock(), "\r{phase}  {elapsed}s").is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Box::new(move || {
+            drop(stop);
+            let _ = worker.join();
+        }))
+    }
+}
 
 // On macOS sync_all includes a device-wide F_FULLFSYNC. Wait for each
 // file's fsync first and request the device flush once after all workers
@@ -70,11 +110,16 @@ pub fn err(e: io::Error) -> Error {
         io::ErrorKind::AlreadyExists => Error::Exists,
         io::ErrorKind::StorageFull => Error::NoSpace,
         io::ErrorKind::QuotaExceeded => Error::Quota,
+        io::ErrorKind::OutOfMemory => Error::OutOfMemory,
         _ => Error::Io,
     }
 }
 
 impl Fs for Host {
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        (io::stdout().is_terminal() && io::stderr().is_terminal()).then_some(self)
+    }
+
     fn batch_reader(
         &self,
         repo: &corgos_git::Repository<'_, Self>,
@@ -165,6 +210,11 @@ impl Fs for Host {
         }))
     }
 
+    #[cfg(unix)]
+    fn growing_pack(&self, path: &str) -> Option<Box<dyn PackReader>> {
+        self.open_pack(path).ok()
+    }
+
     fn create_pack(
         &self,
         path: &str,
@@ -175,7 +225,9 @@ impl Fs for Host {
             .and_then(|_| file.sync_all().map_err(err));
         if result.is_err() {
             drop(file);
-            self.remove_file(path)?;
+            // Preserve the transfer failure if removing the incomplete
+            // pack also fails. A later exclusive create still sees the lock.
+            let _ = self.remove_file(path);
         }
         result
     }

@@ -32,6 +32,21 @@ For current deployments, follow the [dual-boot update and recovery procedure](ba
 
 The 32 GiB migration used a fresh ext2 filesystem with 4 KiB blocks, 256 groups of 32,768 blocks and 1,048,576 inodes. Growing the original layout in place would have required 745 block groups, above the startup checker's limit of 512. Fedora verified the restored files and permissions and read back the entire partition before the first boot. Startup `e2fsck` took 151 ms with zero errors and warnings. The four stress phases and 16-reader, 16-writer test passed. Fedora checked both unmounted roots before the trial timer was removed.
 
+## NVMe queue checks
+
+`nvmed` can submit up to 32 commands at once for a fragmented write or a transfer split by the controller's maximum transfer size. The first 16 go to SQ1. Only commands 17 through 32 use SQ2. Both queues share a completion queue, an interrupt and one driver CPU. The driver checks the submission queue and command ID for every completion. A timeout or unexpected completion takes the controller offline and keeps its DMA memory reserved until reboot.
+
+The VFS can send up to 32 disjoint runs and 512 KiB per NVMe request. The driver accepts the same request after a restart even if it has only one queue available. In that case it submits up to 16 commands at a time. A wave is one group of commands submitted before waiting for completion. Check `io_submission_queues`, `io_waves`, `io_dual_waves`, `io_peak_commands` and `io_peak_batch_runs` in `/proc/nvme` before and after a workload.
+
+For a reproducible comparison, build the x86-64 release and run `python3 tools/test_internal_storage.py --backend nvme --scatter-runs 7`. The test uses disposable GPT disks. QEMU's 32-entry queue limit exercises the fallback. Its default configuration allows both queues. Each `stresstest --scatter` run creates two files in a new `/stress_scatter` directory, alternates their allocations, then times 64 overwrites of one 256 KiB file and a final `fsync`. It verifies both files and normally removes them. The final run uses `--scatter keep` so a second boot can run `--scatter check` and verify every byte with a cold block cache.
+
+| QEMU x86-64, 2 CPUs | Median time for 16 MiB in two trials | Total waves over 7 runs | Waves using SQ2 |
+| --- | ---: | ---: | ---: |
+| One SQ, 16 commands per wave | 654.9 ms, 233.8 ms | 3,191 | 0 |
+| Two SQs, 32 commands per wave | 188.8 ms, 355.6 ms | 2,295 | 896 |
+
+Both trials used 32 runs per request and produced the same wave counts, including setup and cleanup. Timings varied with host load and the order reversed between trials. The SN730 still needs a physical comparison.
+
 ## Root Cause and Fix: Linux Mount `"structure needs cleaning"` (`EUCLEAN`)
 
 Mounting a CorgOS ext2 filesystem under Linux failed with `EUCLEAN` due to five metadata inconsistencies between `tools/mkext2.py`, `corgos/fs/src/ext4.rs`, and Linux `ext4`/`e2fsck`:

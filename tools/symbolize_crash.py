@@ -12,14 +12,17 @@ from pathlib import Path
 
 # ELF machine and BootInfo.arch for each target.
 TARGETS = {"x-v3": ("62", "1"), "av84": ("183", "2"), "x-v2": ("62", "3")}
+# Shared with image assembly. Keep in step with elf_posix::stack_symbols.
+MAX_MAP_BYTES = 256 * 1024
+MAX_MAP_ROWS = 4096
 
 
 def load_map(path: Path):
-    if path.stat().st_size > 192 * 1024:
+    if path.stat().st_size > MAX_MAP_BYTES:
         raise ValueError(f"{path}: oversized map")
     header, *rows = path.read_text(encoding="ascii").splitlines()
     match = re.fullmatch(r"# corgos (\w+) (\d+) kernel 0 ((x-v[23]|av84)-[0-9a-f]{40})", header)
-    if not match or not rows or len(rows) > 2048:
+    if not match or not rows or len(rows) > MAX_MAP_ROWS:
         raise ValueError(f"{path}: invalid kernel map")
     git, machine, identity, target = match.groups()
     expected, arch = TARGETS[target]

@@ -1,6 +1,7 @@
 //! Local Git object graph transfers. Metadata, hooks and filesystem entries
 //! from the source checkout are never copied. Only the named objects travel.
 use super::index::{self, MAX_CHECKOUT_BYTES, MAX_NODES};
+use super::progress::Meter;
 use super::{join, text, tree, Error, Fs, Head, Kind, Object, Oid, PushPolicy, Repository, Result};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -56,12 +57,19 @@ impl<F: Fs> Repository<'_, F> {
     /// Iterative traversal bounds the pending work even with deep history.
     /// Type-check repeated edges as well as each object's first occurrence.
     pub(crate) fn transfer(&self, dst: &Self, pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
+        let mut progress = Meter::new(dst.fs.clone_progress(), "Copying objects");
+        let mut copied = 0;
         self.walk_changes(
             dst,
             None,
             pending,
             |_| false,
-            |_, obj| dst.write_object(obj).map(|_| ()),
+            |_, obj| {
+                dst.write_object(obj)?;
+                copied += obj.data.len() as u64;
+                progress.bytes(copied);
+                Ok(())
+            },
         )
     }
 
@@ -200,21 +208,25 @@ impl<F: Fs> Repository<'_, F> {
         id: Oid,
         create: &mut super::IndexedWriter<'_>,
     ) -> Result<Vec<u8>> {
+        let mut progress = Meter::new(self.fs.clone_progress(), "Reading checkout tree");
         let files = self.files_at(id)?;
+        progress.stage("Checking out files");
         let mut stats = index::Stats::new();
         let mut previous = "";
         let mut bytes = MAX_CHECKOUT_BYTES;
-        for (rel, &(mode, id)) in &files {
+        let mut done = 0;
+        self.checkout_entries(&files, &mut |rel, mode, blob| {
+            progress.count(done, files.len());
+            done += 1;
             for parent in tree::new_parents(rel, previous) {
                 self.fs.mkdir(&join(dest, parent))?;
             }
             previous = rel;
             let path = join(dest, rel);
             if mode == 0o160000 {
-                self.fs.mkdir(&path)?;
-                continue;
+                return self.fs.mkdir(&path);
             }
-            let data = self.checkout_blob(id, &mut bytes)?;
+            let data = crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut bytes)?;
             if mode == 0o120000 {
                 self.create_link(dest, rel, &path, &data, &files)?;
             } else if let Some(stamp) = create(&path, &data, mode == 0o100755)? {
@@ -227,8 +239,53 @@ impl<F: Fs> Repository<'_, F> {
                     stats.insert(rel, stamp);
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(index::encode_cached(&files, &stats))
+    }
+
+    /// Decode and verify independent blobs in bounded batches. Keep all path
+    /// decisions and the single checkout byte budget in the caller's order.
+    fn checkout_entries<'a>(
+        &self,
+        files: &'a index::Files,
+        visit: &mut impl FnMut(&'a str, u32, Option<Object>) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH: usize = 256;
+        let mut pool = (files.len() >= BATCH)
+            .then(|| self.fs.batch_reader(self))
+            .flatten();
+        let mut entries = files.iter().peekable();
+        let mut ids = Vec::new();
+        while let Some(&(rel, &(mode, id))) = entries.peek() {
+            if mode == 0o160000 {
+                visit(rel, mode, None)?;
+                entries.next();
+            } else if let Some(reader) = pool.as_mut() {
+                ids.clear();
+                ids.extend(
+                    entries
+                        .clone()
+                        .take(BATCH)
+                        .map_while(|(_, &(mode, id))| (mode != 0o160000).then_some(id)),
+                );
+                let mut pending = ids.iter();
+                reader.read(&ids, &mut |blob| {
+                    let (path, &(mode, id)) = entries.next().ok_or(Error::Io)?;
+                    if pending.next() != Some(&id) {
+                        return Err(Error::Io);
+                    }
+                    visit(path, mode, Some(blob?))
+                })?;
+                if pending.next().is_some() {
+                    return Err(Error::Io);
+                }
+            } else {
+                visit(rel, mode, Some(self.object(id)?))?;
+                entries.next();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -319,6 +376,9 @@ impl<F: Fs> Repository<'_, F> {
                 break;
             }
             budget -= obj.data.len();
+            if self.is_shallow(tip)? {
+                break;
+            }
             let mut first = None;
             links(&obj, |id, kind| {
                 if kind == Kind::Commit && first.is_none() {
@@ -353,6 +413,9 @@ impl<F: Fs> Repository<'_, F> {
                 return Err(INVALID_LINK);
             }
             bytes = bytes.checked_sub(obj.data.len()).ok_or(Error::TooLarge)?;
+            if self.is_shallow(id)? {
+                continue;
+            }
             links(&obj, |child, kind| {
                 if kind == Kind::Commit {
                     if pending.len() >= MAX_NODES {

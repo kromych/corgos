@@ -1,7 +1,9 @@
-//! Git protocol v0 over smart HTTPS and SSH. No credentials appear in
+//! Git protocol v2 over HTTPS, with v0 over HTTPS and SSH. No credentials appear in
 //! repository URLs, protocol messages or errors.
 mod fetch;
 mod push;
+pub mod static_pack;
+mod v2;
 
 use crate::{
     advertise, join, require, Entry, Error, Fs, PackReader, PackWriter, PushPolicy, Repository,
@@ -78,6 +80,26 @@ impl<'a> Request<'a> {
 /// HTTP uses a GET followed by a POST. SSH keeps a single channel alive.
 /// Transports must bound the advertisement and exchange before buffering.
 pub trait Transport {
+    /// Set the Git-Protocol header on HTTPS discovery and command requests.
+    /// Legacy adapters may ignore the preference and return a v0 advertisement.
+    fn protocol_v2(&mut self, _enabled: bool) {}
+
+    /// Only advertise packfile-uris when the adapter can perform isolated
+    /// HTTPS GETs without credentials or redirects.
+    fn packfile_uris(&self) -> bool {
+        false
+    }
+
+    /// Return the HTTP response head followed by the unencoded body.
+    /// Report an interrupted connection as Io. Propagate writer errors.
+    fn download_pack(
+        &mut self,
+        _request: static_pack::Request<'_>,
+        _write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        Err(Error::Unsupported("packfile URI"))
+    }
+
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>>;
     fn exchange(
         &mut self,
@@ -239,12 +261,20 @@ pub fn service_url(url: &str, service: &str, discovery: bool) -> Result<String> 
     })
 }
 
-fn discover(peer: &mut impl Transport, url: &str, service: &str) -> Result<Vec<u8>> {
-    if url.starts_with("https://") {
+fn discover(
+    peer: &mut impl Transport,
+    url: &str,
+    service: &str,
+    terminal: Option<&dyn crate::Progress>,
+) -> Result<Vec<u8>> {
+    let path = if url.starts_with("https://") {
         advertise::discovery_url(url)?;
+        url
     } else {
-        ssh_target(url)?;
-    }
+        ssh_target(url)?.path
+    };
+    crate::progress::announce(terminal, path);
+    let _progress = crate::progress::Meter::waiting(terminal, "Discovering remote refs");
     peer.advertise(url, service)
 }
 
@@ -272,6 +302,49 @@ pub(crate) fn network_url(url: &str) -> bool {
             .is_some_and(|(host, _)| !host.contains('/'))
 }
 
+#[derive(Default)]
+struct CloneOptions {
+    bare: bool,
+    depth: Option<u32>,
+    blobs_omitted: bool,
+    v2: Option<v2::Features>,
+}
+
+impl CloneOptions {
+    fn parse(mut flags: &[&str]) -> Result<Self> {
+        let mut options = Self::default();
+        while let Some((&flag, rest)) = flags.split_first() {
+            flags = rest;
+            match flag {
+                "--bare" if !options.bare => options.bare = true,
+                "--filter=blob:none" if !options.blobs_omitted => options.blobs_omitted = true,
+                _ if flag.starts_with("--depth=") || flag == "--depth" => {
+                    let value = if let Some(value) = flag.strip_prefix("--depth=") {
+                        value
+                    } else {
+                        let (&value, rest) =
+                            flags.split_first().ok_or(Error::Invalid("clone depth"))?;
+                        flags = rest;
+                        value
+                    };
+                    if options.depth.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err(Error::Invalid("clone depth"));
+                    }
+                    options.depth = Some(
+                        value
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| (1..=i32::MAX as u32).contains(n))
+                            .ok_or(Error::Invalid("clone depth"))?,
+                    );
+                }
+                _ => return Err(Error::Invalid("clone options")),
+            }
+        }
+        Ok(options)
+    }
+}
+
 /// Return None for commands handled by the local repository client.
 pub fn run(
     fs: &impl Fs,
@@ -297,8 +370,7 @@ pub(crate) fn run_tracking(
     };
     let url = match args {
         ["ls-remote", url]
-        | ["clone", url, _]
-        | ["clone", "--bare", url, _]
+        | ["clone", .., url, _]
         | ["fetch" | "pull", url]
         | ["fetch" | "pull", url, _]
         | ["push", url, _]
@@ -322,8 +394,45 @@ pub(crate) fn run_tracking(
                 output(format!("{id} -> {key}\n").as_bytes())
             }
             _ => {
-                let bytes = discover(peer, url, UPLOAD)?;
-                let ad = parse(&bytes, url, UPLOAD)?;
+                let mut options = match args {
+                    ["clone", flags @ .., _, _] => CloneOptions::parse(flags)?,
+                    _ => CloneOptions::default(),
+                };
+                let reduced = options.depth.is_some() || options.blobs_omitted;
+                let prefer_v2 =
+                    url.starts_with("https://") && matches!(args[0], "clone" | "ls-remote");
+                if reduced && !prefer_v2 {
+                    return Err(Error::Unsupported(
+                        "shallow or filtered clone requires HTTPS",
+                    ));
+                }
+                let terminal = if args[0] == "clone" {
+                    fs.clone_progress()
+                } else {
+                    None
+                };
+                peer.protocol_v2(prefer_v2);
+                let bytes = discover(peer, url, UPLOAD, terminal);
+                peer.protocol_v2(false);
+                let bytes = bytes?;
+                if prefer_v2 {
+                    options.v2 = v2::capabilities(&bytes)?;
+                }
+                let listed;
+                let ad = if let Some(features) = options.v2 {
+                    features.check(&options)?;
+                    let _progress =
+                        crate::progress::Meter::waiting(terminal, "Listing remote refs");
+                    listed = v2::list(peer, url, args[0] == "clone", options.depth.is_some())?;
+                    listed.advertisement()
+                } else {
+                    if reduced {
+                        return Err(Error::Unsupported(
+                            "shallow or filtered clone requires Git protocol v2",
+                        ));
+                    }
+                    parse(&bytes, url, UPLOAD)?
+                };
                 match args {
                     ["ls-remote", _] => {
                         for (name, id) in ad.refs {
@@ -331,9 +440,9 @@ pub(crate) fn run_tracking(
                         }
                         Ok(())
                     }
-                    ["clone", _, dest] | ["clone", "--bare", _, dest] => {
+                    ["clone", .., dest] => {
                         let path = join(root, dest);
-                        fetch::clone(fs, &path, args.len() == 4, ad, url, peer)?;
+                        fetch::clone(fs, &path, options, ad, url, peer)?;
                         output(format!("Cloned into {path}\n").as_bytes())
                     }
                     _ => {

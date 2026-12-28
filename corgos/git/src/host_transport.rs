@@ -165,11 +165,18 @@ impl Drop for Session {
 pub struct Peer<'a> {
     auth: Option<&'a str>,
     ssh: Option<Session>,
+    v2: bool,
+    static_deadline: Option<Instant>,
 }
 
 impl<'a> Peer<'a> {
     pub fn new(auth: Option<&'a str>) -> Self {
-        Self { auth, ssh: None }
+        Self {
+            auth,
+            ssh: None,
+            v2: false,
+            static_deadline: None,
+        }
     }
 
     fn https(
@@ -197,6 +204,9 @@ impl<'a> Peer<'a> {
             "--max-redirs",
             "0",
         ]);
+        if self.v2 {
+            cmd.args(["--header", "Git-Protocol: version=2"]);
+        }
         if let Some(path) = self.auth {
             let meta = std::fs::symlink_metadata(path).map_err(err)?;
             const BAD: Error = Error::Invalid("private HTTPS authorization file");
@@ -267,7 +277,62 @@ impl<'a> Peer<'a> {
 }
 
 impl Transport for Peer<'_> {
+    fn protocol_v2(&mut self, enabled: bool) {
+        self.v2 = enabled;
+    }
+
+    fn packfile_uris(&self) -> bool {
+        self.auth.is_none()
+    }
+
+    fn download_pack(
+        &mut self,
+        request: corgos_git::network::static_pack::Request<'_>,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        // Only the static GET can be retried. Do not replay a Git POST,
+        // inherit its Authorization header or follow a remote redirect.
+        // One budget for every URI and retry advertised in this clone.
+        let now = Instant::now();
+        let end = self
+            .static_deadline
+            .get_or_insert_with(|| now + Duration::from_secs(stream_seconds("git-upload-pack")));
+        let seconds = end.saturating_duration_since(now).as_secs();
+        if seconds == 0 {
+            return Err(Error::IoDuring("static pack deadline exceeded"));
+        }
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--disable",
+            "--silent",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            &seconds.to_string(),
+            "--http1.1",
+            "--include",
+            "--suppress-connect-headers",
+            "--header",
+            "Accept-Encoding: identity",
+            "--url",
+            request.uri(),
+        ]);
+        if let Some((offset, tag)) = request.resume() {
+            cmd.arg("--range")
+                .arg(format!("{offset}-"))
+                .arg("--header")
+                .arg(format!("If-Range: {tag}"));
+        }
+        Session::open(&mut cmd)?
+            .finish(None, seconds, write)
+            .map_err(|e| if e == FAILED { Error::Io } else { e })
+    }
+
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        self.static_deadline = None;
         if url.starts_with("https://") {
             return collect_response(MAX_ADVERTISEMENT, |write| {
                 self.https(url, service, None, EXCHANGE_SECONDS, write)

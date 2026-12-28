@@ -19,11 +19,11 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
-use corgos_abi::posix::{BlkBatchRun, PosixOp, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS, EROFS};
+use corgos_abi::posix::{BlkBatchRun, PosixOp, BLK_INFO_BATCH32, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS, EROFS};
 use corgos_abi::vm::VmPerms;
-use corgos_fs::gpt::{read_disk_table, GptPartInfo, GptPartitionBounds, InternalDrive};
+use corgos_fs::{gpt::{read_disk_table, GptPartInfo, GptPartitionBounds, InternalDrive}, MAX_BATCH_RUNS};
 use corgos_nvme::{
-    build_prp_contig,
+    build_prp_contig, COMMANDS_PER_SQ,
     IdentifyControllerInfo, IdentifyNamespaceInfo, NvmeCaps, NvmeCqe, NvmeSqe, SmartHealthLog,
     CC_ENABLE_DEFAULT, CSTS_CFS, CSTS_RDY, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
     REG_INTMC, REG_INTMS, REG_VS,
@@ -34,30 +34,46 @@ use libcorgo::{heap, sys, uprintln};
 const QUEUE_ENTRIES: usize = 32;
 const MAX_TRANSFER_BYTES: usize = 524_288;
 const MAX_TRANSFER_PAGES: usize = MAX_TRANSFER_BYTES / 4096;
-const MAX_BATCH_RUNS: usize = 16;
+const _: () = assert!(MAX_BATCH_RUNS == COMMANDS_PER_SQ * 2 && COMMANDS_PER_SQ < QUEUE_ENTRIES);
 const SCRATCH_SHM_PAGES: usize = MAX_TRANSFER_PAGES + 1; // 1 header page + payload pages
 const MAX_DISPLAY_PARTS: usize = 16;
 
 struct DmaBuf {
     va: u64,
     pa: u64,
-    #[allow(dead_code)]
     cap: CapId,
+    pages: usize,
 }
 
 impl DmaBuf {
     fn alloc(pages: usize) -> Self {
-        let (cap, pa) = sys::dma_alloc(pages).expect("nvmed dma_alloc");
+        Self::try_alloc(pages).expect("nvmed dma_alloc")
+    }
+
+    fn try_alloc(pages: usize) -> Option<Self> {
+        let (cap, pa) = sys::dma_alloc(pages).ok()?;
         let va = heap::reserve_va_range((pages * 4096) as u64);
-        sys::vm_map(
+        if sys::vm_map(
             CAP_SELF_ASPACE,
             cap,
             va,
             VmPerms::READ | VmPerms::WRITE,
             pages as u64,
-        )
-        .expect("nvmed map dma");
-        Self { va, pa, cap }
+        ).is_err() {
+            heap::release_va_range(va, (pages * 4096) as u64);
+            let _ = sys::cap_delete(cap);
+            return None;
+        }
+        Some(Self { va, pa, cap, pages })
+    }
+
+    // Only a completed, rejected Create Queue command gives ownership
+    // back to us. Never recycle pages on timeout or a malformed completion.
+    fn release_rejected(self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, self.pages as u64).is_ok() {
+            let _ = sys::cap_delete(self.cap);
+            heap::release_va_range(self.va, (self.pages * 4096) as u64);
+        }
     }
 }
 
@@ -67,6 +83,7 @@ struct NvmeQueuePair {
     cq: DmaBuf,
     sq_tail: usize,
     cq_head: usize,
+    cq_entries: usize,
     cq_phase: bool,
     next_cid: u16,
 }
@@ -79,6 +96,7 @@ impl NvmeQueuePair {
             cq: DmaBuf::alloc(1),
             sq_tail: 0,
             cq_head: 0,
+            cq_entries: QUEUE_ENTRIES,
             cq_phase: true,
             next_cid: 1,
         }
@@ -91,12 +109,23 @@ impl NvmeQueuePair {
     }
 }
 
+/// SQ2 shares CQ1, vector zero and the controller's single DMA payload.
+/// Page zero holds its SQ and the following pages hold private PRP lists.
+struct ExtraQueue {
+    dma: DmaBuf,
+    tail: usize,
+}
+
 struct NvmeController {
     bar_va: u64,
     vs_raw: u32,
     caps: NvmeCaps,
     admin: NvmeQueuePair,
     io: NvmeQueuePair,
+    second: Option<ExtraQueue>,
+    io_waves: u64,
+    dual_waves: u64,
+    peak_commands: usize,
     prp_list: DmaBuf,
     data_buf: DmaBuf,
     irq_notif: CapId,
@@ -106,6 +135,10 @@ struct NvmeController {
 }
 
 impl NvmeController {
+    fn wave_limit(&self) -> usize {
+        if self.second.is_some() { MAX_BATCH_RUNS } else { COMMANDS_PER_SQ }
+    }
+
     fn r32(&self, off: usize) -> u32 {
         // SAFETY: `self.bar_va` maps at least 16 KiB of NVMe BAR0 Device MMIO exclusively owned by `nvmed`.
         unsafe { read_volatile((self.bar_va as usize + off) as *const u32) }
@@ -169,11 +202,27 @@ impl NvmeController {
     /// Submit one command or a wave of I/O commands. Drain the whole wave
     /// even on command errors so no DMA can outlive a successful wait.
     fn ring_and_wait(&mut self, use_io: bool, pending: &mut [u16], timeout_ns: u64) -> Option<NvmeCqe> {
+        if self.offline || pending.is_empty() || pending.len() > self.wave_limit() {
+            return None;
+        }
+        if use_io {
+            self.io_waves += 1;
+            self.peak_commands = self.peak_commands.max(pending.len());
+        }
         let q = if use_io { &self.io } else { &self.admin };
         let qid = q.qid;
         let cq_db = self.caps.cq_head_doorbell(qid);
+        let second_tail = if pending.len() > COMMANDS_PER_SQ {
+            Some(self.second.as_ref()?.tail as u32)
+        } else {
+            None
+        };
         fence(Ordering::SeqCst);
         self.w32(self.caps.sq_tail_doorbell(qid), q.sq_tail as u32);
+        if let Some(tail) = second_tail {
+            self.w32(self.caps.sq_tail_doorbell(2), tail);
+            self.dual_waves += 1;
+        }
 
         let deadline = sys::clock_ns().saturating_add(timeout_ns);
         let mut wi = [EventWaitItem {
@@ -195,11 +244,12 @@ impl NvmeController {
                 if cqe.phase() != q.cq_phase {
                     break;
                 }
-                if !cqe.retire(qid, pending) {
+                let retired = if use_io { cqe.retire_io(pending) } else { cqe.retire(qid, pending) };
+                if !retired {
                     self.take_offline("unexpected command completion");
                     return None;
                 }
-                q.cq_head = (q.cq_head + 1) % QUEUE_ENTRIES;
+                q.cq_head = (q.cq_head + 1) % q.cq_entries;
                 if q.cq_head == 0 {
                     q.cq_phase = !q.cq_phase;
                 }
@@ -231,6 +281,7 @@ impl NvmeController {
 
     fn init(
         bar_va: u64,
+        bar_bytes: usize,
         irq_notif: CapId,
         target_cpu: u32,
         use_msix: bool,
@@ -241,7 +292,11 @@ impl NvmeController {
             caps: NvmeCaps::decode(0),
             admin: NvmeQueuePair::new(0),
             io: NvmeQueuePair::new(1),
-            prp_list: DmaBuf::alloc(MAX_BATCH_RUNS),
+            second: None,
+            io_waves: 0,
+            dual_waves: 0,
+            peak_commands: 0,
+            prp_list: DmaBuf::alloc(COMMANDS_PER_SQ),
             data_buf: DmaBuf::alloc(MAX_TRANSFER_PAGES),
             irq_notif,
             lba_size: 512,
@@ -256,6 +311,12 @@ impl NvmeController {
         }
         ctrl.vs_raw = vs_raw;
         ctrl.caps = NvmeCaps::decode(cap_raw);
+        if ctrl.caps.max_queue_entries < QUEUE_ENTRIES as u16 || ctrl.caps.mpsmin != 0
+            || ctrl.caps.cq_head_doorbell(1) + 4 > bar_bytes
+        {
+            uprintln!("[nvmed] Unsupported queue size, page size or doorbell stride");
+            return None;
+        }
         uprintln!(
             "[nvmed] NVMe v{}.{} CAP: mqes={} dstrd={} to={}ms",
             (vs_raw >> 16) & 0xFFFF,
@@ -323,10 +384,28 @@ impl NvmeController {
         let ns_info = IdentifyNamespaceInfo::parse(&id_raw)?;
         ctrl.lba_size = ns_info.lba_size;
 
-        let cq_cqe = ctrl.submit_and_wait(
+        // Set Features must precede creation of any I/O queue. A rejected
+        // request, a one-SQ grant or scarce DMA memory keeps the old path.
+        // A timeout aborts initialization because DMA ownership is uncertain.
+        if ctrl.caps.supports_second_sq(bar_bytes)
+            && ctrl.submit_and_wait(false, NvmeSqe::request_two_sqs(0))?.granted_second_sq()
+        {
+            ctrl.io.cq_entries = 2 * QUEUE_ENTRIES;
+        }
+        let mut cq_cqe = ctrl.submit_and_wait(
             false,
-            NvmeSqe::create_io_cq(3, 1, QUEUE_ENTRIES as u16, ctrl.io.cq.pa, 0),
+            NvmeSqe::create_io_cq(3, 1, ctrl.io.cq_entries as u16, ctrl.io.cq.pa, 0),
         )?;
+        if !cq_cqe.is_ok() && ctrl.io.cq_entries > QUEUE_ENTRIES {
+            // SAFETY: a rejected Create CQ never enabled the ring. Zero
+            // the still-private, one-page mapping before retrying CQ1.
+            unsafe { core::ptr::write_bytes(ctrl.io.cq.va as *mut u8, 0, 4096) };
+            ctrl.io.cq_entries = QUEUE_ENTRIES;
+            cq_cqe = ctrl.submit_and_wait(
+                false,
+                NvmeSqe::create_io_cq(3, 1, QUEUE_ENTRIES as u16, ctrl.io.cq.pa, 0),
+            )?;
+        }
         if !cq_cqe.is_ok() {
             uprintln!("[nvmed] Create I/O CQ failed (status={:#x})", cq_cqe.status_code());
             return None;
@@ -339,6 +418,23 @@ impl NvmeController {
             uprintln!("[nvmed] Create I/O SQ failed (status={:#x})", sq_cqe.status_code());
             return None;
         }
+        // Reserve the extra SQ and PRP pages only once CQ1 and SQ1 exist.
+        let second_dma = if ctrl.io.cq_entries > QUEUE_ENTRIES {
+            DmaBuf::try_alloc(1 + COMMANDS_PER_SQ)
+        } else {
+            None
+        };
+        if let Some(dma) = second_dma {
+            let sq = NvmeSqe::create_io_sq(5, 2, QUEUE_ENTRIES as u16, dma.pa, 1);
+            let status = ctrl.submit_and_wait(false, sq)?;
+            if status.is_ok() {
+                ctrl.second = Some(ExtraQueue { dma, tail: 0 });
+            } else {
+                dma.release_rejected();
+                uprintln!("[nvmed] SQ2 rejected (status={:#x}), using SQ1", status.status_code());
+            }
+        }
+        uprintln!("[nvmed] I/O queues: sq={} cq=1 wave_limit={}", 1 + ctrl.second.is_some() as usize, ctrl.wave_limit());
 
         Some((ctrl, ctrl_info, ns_info))
     }
@@ -359,7 +455,7 @@ impl NvmeController {
     fn read_lbas(&mut self, slba: u64, count: u16) -> bool {
         let lba_sz = self.lba_size as usize;
         let total_bytes = (count as usize).saturating_mul(lba_sz);
-        if total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
+        if self.offline || total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
             return false;
         }
         let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
@@ -379,7 +475,7 @@ impl NvmeController {
     fn write_lbas(&mut self, slba: u64, count: u16) -> bool {
         let lba_sz = self.lba_size as usize;
         let total_bytes = (count as usize).saturating_mul(lba_sz);
-        if total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
+        if self.offline || total_bytes == 0 || total_bytes > MAX_TRANSFER_BYTES {
             return false;
         }
         let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
@@ -394,8 +490,8 @@ impl NvmeController {
         self.io_lbas_batch(true, &[(slba, count, 0)])
     }
 
-    /// Submit up to `MAX_BATCH_RUNS` NVMe write commands (`(abs_lba, sector_count, buf_byte_off)`)
-    /// into the I/O SQ with a single doorbell write and wait on IRQ notification for all CQEs.
+    /// The first sixteen commands share a doorbell. Only a larger wave
+    /// rings SQ2. Drain the common completion ring before reusing any PRP.
     fn write_lbas_batch(&mut self, runs: &[(u64, u16, usize)]) -> bool {
         self.io_lbas_batch(true, runs)
     }
@@ -406,7 +502,7 @@ impl NvmeController {
         }
         let lba_sz = self.lba_size as usize;
         let max_lbas = (self.max_cmd_bytes / lba_sz).max(1);
-        // Flatten into NVMe commands respecting `max_cmd_bytes`, submitting waves of up to `MAX_BATCH_RUNS`.
+        let limit = self.wave_limit();
         let mut wave_cids = [0u16; MAX_BATCH_RUNS];
         let mut wave_len = 0usize;
         let flush_wave = |ctrl: &mut Self, cids: &mut [u16]| {
@@ -420,7 +516,7 @@ impl NvmeController {
             }
             let mut done = 0usize;
             while done < total_lbas as usize {
-                if wave_len == MAX_BATCH_RUNS {
+                if wave_len == limit {
                     if !flush_wave(self, &mut wave_cids[..wave_len]) {
                         return false;
                     }
@@ -429,22 +525,29 @@ impl NvmeController {
                 let step_lbas = (total_lbas as usize - done).min(max_lbas);
                 let step_bytes = step_lbas * lba_sz;
                 let buf_pa = self.data_buf.pa + (base_off + done * lba_sz) as u64;
-                let prp_va = self.prp_list.va + (wave_len * 4096) as u64;
-                let prp_pa = self.prp_list.pa + (wave_len * 4096) as u64;
-                // SAFETY: `wave_len < MAX_BATCH_RUNS` indexes a dedicated 4 KiB page in `self.prp_list`.
+                let cid = self.io.alloc_cid();
+                let (sq, tail, lists, page) = if wave_len < COMMANDS_PER_SQ {
+                    (self.io.sq.va, &mut self.io.sq_tail, &self.prp_list, wave_len)
+                } else {
+                    let Some(second) = self.second.as_mut() else { return false };
+                    (second.dma.va, &mut second.tail, &second.dma, 1 + wave_len - COMMANDS_PER_SQ)
+                };
+                let prp_va = lists.va + (page * 4096) as u64;
+                let prp_pa = lists.pa + (page * 4096) as u64;
+                // SAFETY: each command owns page 0..15 in SQ1's PRP allocation
+                // or page 1..16 in SQ2's allocation until the whole wave completes.
                 let prp_slice = unsafe { core::slice::from_raw_parts_mut(prp_va as *mut u64, 512) };
                 let (prp1, prp2) = build_prp_contig(buf_pa, step_bytes, prp_pa, prp_slice);
-                let cid = self.io.alloc_cid();
                 let sqe = if is_write {
                     NvmeSqe::nvm_write(cid, 1, prp1, prp2, slba + done as u64, step_lbas as u16)
                 } else {
                     NvmeSqe::nvm_read(cid, 1, prp1, prp2, slba + done as u64, step_lbas as u16)
                 };
-                let sq_idx = self.io.sq_tail;
-                let sq_ptr = (self.io.sq.va as *mut NvmeSqe).wrapping_add(sq_idx);
+                let sq_idx = *tail;
+                let sq_ptr = (sq as *mut NvmeSqe).wrapping_add(sq_idx);
                 // SAFETY: `sq_idx < QUEUE_ENTRIES (32)` fits inside the 1-page DMA SQ.
                 unsafe { write_volatile(sq_ptr, sqe) };
-                self.io.sq_tail = (sq_idx + 1) % QUEUE_ENTRIES;
+                *tail = (sq_idx + 1) % QUEUE_ENTRIES;
                 wave_cids[wave_len] = cid;
                 wave_len += 1;
                 done += step_lbas;
@@ -465,6 +568,7 @@ struct NvmeCounters {
     f_ops: u64,
     r_sec: u64,
     w_sec: u64,
+    peak_batch_runs: usize,
 }
 
 fn format_proc_nvme(
@@ -501,6 +605,11 @@ fn format_proc_nvme(
             smart.media_errors,
         ));
     }
+    s.push_str(&format!(
+        "io_submission_queues: {}\nio_waves: {}\nio_dual_waves: {}\nio_peak_commands: {}\nio_peak_batch_runs: {}\n",
+        1 + ctrl.second.is_some() as usize, ctrl.io_waves, ctrl.dual_waves, ctrl.peak_commands,
+        cnt.peak_batch_runs,
+    ));
     s.push_str(&format!(
         "io_read_ops: {}\nio_write_ops: {}\nio_flush_ops: {}\nio_read_sectors: {}\nio_write_sectors: {}\ngpt_partitions: {}\n",
         cnt.r_ops,
@@ -561,7 +670,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         sys::mmio_map(CAP_SELF_ASPACE, SLOT_HW_REG, bar_va, bar_pages).expect("nvmed: map BAR0");
 
         if let Some((mut ctrl, ci, ni)) =
-            NvmeController::init(bar_va, irq_notif, cfg.target_cpu, cfg.use_msix != 0)
+            NvmeController::init(bar_va, (bar_pages * 4096) as usize, irq_notif, cfg.target_cpu, cfg.use_msix != 0)
         {
             let size_gib = ni.nsze.saturating_mul(ni.lba_size as u64) >> 30;
             uprintln!(
@@ -637,6 +746,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         f_ops: 0,
         r_sec: 0,
         w_sec: 0,
+        peak_batch_runs: 0,
     };
 
     signal_daemon_ready();
@@ -652,6 +762,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         if op == PosixOp::BlkInfo as u64 {
             reply.words[0] = if online { capacity_sectors } else { 0 };
             reply.words[1] = lba_bytes | (3u64 << 32) | if online { writable_flag } else { 0 };
+            // vfsd caches this across driver restarts. The IPC limit is
+            // independent of how many commands this controller can issue.
+            if online {
+                reply.words[1] |= BLK_INFO_BATCH32;
+            }
             reply.words[2] = cnt.r_ops;
             reply.words[3] = cnt.w_ops;
             reply.words[4] = cnt.r_sec;
@@ -793,8 +908,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         let mut confined = [(0u64, 0u16, 0usize); MAX_BATCH_RUNS];
                         let mut valid_all = true;
                         let mut tot_secs = 0u64;
+                        let mut next_lba = 0u64;
                         for (i, dst) in confined.iter_mut().take(run_cnt).enumerate() {
-                            // SAFETY: `scratch_va` maps page 0 readable containing `run_cnt <= 16` `BlkBatchRun` entries.
+                            // SAFETY: page zero holds at most 32 readable `BlkBatchRun` entries.
                             let r = unsafe {
                                 core::ptr::read_unaligned(
                                     (scratch_va as *const BlkBatchRun).add(i),
@@ -805,6 +921,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             let rbytes = sc.saturating_mul(lba_bytes as usize);
                             if sc == 0
                                 || sc > (u16::MAX as usize)
+                                || r.rel_lba < next_lba
+                                || !bo.is_multiple_of(4096)
+                                || bo != (tot_secs * lba_bytes) as usize
                                 || bo.saturating_add(rbytes) > data_bytes
                             {
                                 valid_all = false;
@@ -813,11 +932,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             if let Some(abs_lba) = bounds.checked_phys_lba(r.rel_lba, sc as u64) {
                                 *dst = (abs_lba, sc as u16, bo);
                                 tot_secs += sc as u64;
+                                next_lba = r.rel_lba + sc as u64;
                             } else {
                                 valid_all = false;
                                 break;
                             }
                         }
+                        valid_all &= tot_secs * lba_bytes == data_bytes as u64;
                         let ok = if valid_all {
                             // SAFETY: `scratch_va + 4096` maps `data_bytes <= MAX_TRANSFER_BYTES` readable, distinct from `ctrl.data_buf.va`.
                             unsafe {
@@ -831,6 +952,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             if w {
                                 cnt.w_ops += run_cnt as u64;
                                 cnt.w_sec += tot_secs;
+                                cnt.peak_batch_runs = cnt.peak_batch_runs.max(run_cnt);
                             }
                             w
                         } else {

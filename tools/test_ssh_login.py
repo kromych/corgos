@@ -153,6 +153,22 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if subprocess.check_output([*ssh, "-T", "root@127.0.0.1", "less"], input=raw, timeout=30) != raw:
         raise RuntimeError("non-interactive pager changed input bytes")
     print("SSH without a PTY streamed the boot log and passed binary input unchanged")
+    # Hold the local reader until both the SSH channel window and the
+    # guest's stdout pipe can fill. A successful exit alone misses a short write.
+    binary = next((work / "target").glob("rootfs-*/bin/corgit")).read_bytes()
+    with subprocess.Popen(
+        [*ssh, "-T", "root@127.0.0.1", "cat /bin/corgit /bin/corgit"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    ) as sender:
+        try:
+            time.sleep(1)
+            received, _ = sender.communicate(timeout=90)
+        finally:
+            if sender.poll() is None:
+                sender.kill()
+        if sender.returncode or received != binary * 2:
+            raise RuntimeError(f"SSH cat returned {len(received)} of {2 * len(binary)} expected bytes")
+    print("SSH cat preserved both binaries through a stalled reader")
     # The SFTP subsystem shares channel setup, but its streams must stay binary.
     version = subprocess.check_output(
         [*ssh, "-T", "-s", "root@127.0.0.1", "sftp"],
@@ -437,6 +453,28 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"requires the active local console")
                     expect(b"corgos:/tmp# ")
                     check_pager(b"more", b"--More--", b"corgos:/tmp# ")
+                    resize(50, 164)
+                    send(b"\x02g")
+                    expect(b"tmux  [travel:0]   active")
+                    for index in range(1, 4):
+                        send(b"\x02c")
+                        expect(f"[travel:{index}]   active".encode())
+                    send(b"\x020")
+                    expect(b"[travel:0]   active")
+                    send(b"\x02d")
+                    expect(b"[detached from travel]")
+                    expect(b"corgos:/root# ")
+                    send(b"tmux attach -t travel\n")
+                    expect(b"[travel:0]   active")
+                    expect(b"[travel:3]")
+                    resize(14, 60)
+                    expect(b"[travel:0 sh]")
+                    resize(24, 80)
+                    expect(b"[travel:0]   active")
+                    send(b"\x02g")
+                    expect(b"[travel:0 sh]")
+                    expect(b"corgos:/tmp# ")
+                    print("SSH tmux grid retained four shells and focus through reattach and resize")
                     send(b"\x02d")
                     expect(b"[detached from travel]")
                     expect(b"# ")
