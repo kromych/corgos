@@ -4,6 +4,8 @@ CorgOS is a multi-user operating system built around a microkernel. It boots via
 
 Security starts with a separate address space for each process. The microkernel runs in ring 0 on x86-64 and at EL1 on Arm. CorgOS [randomizes address layouts](#virtual-address-space-layout) at boot for the kernel and at launch for user programs. [Capabilities](#capability-model-and-system-calls) control access to resources, and per-user limits bound their use. [Audit logs](#users-limits-pki-and-jails) record login attempts, privileged program launches and limit violations. [Adversarial tests](docs/reliability_review.md) check permission boundaries and recovery from interrupted operations.
 
+As host root, you can [sample kernel and user call stacks](#debugging-and-profiling) with `perf stacks` and capture packets with `tcpdump`. When a process crashes, look for an ELF64 core dump in `/var/cores`. After a warm reboot, check `/proc/last_crash` for the latest available crash report. On a fatal error, CorgOS can also save the reboot reason, uptime and system counters in UEFI NVRAM for the next boot.
+
 ![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
 
 Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
