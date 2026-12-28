@@ -1,12 +1,44 @@
 //! Per-VT idle deadlines and non-echoed password collection for seriald.
 //! Only the trusted session owner in posixd can approve a submitted attempt.
 use crate::auth::MAX_PASSWORD_LEN;
+use corgos_abi::ipc::IpcMsg;
+
+/// Per process. Only the automatic saver opts in when it takes raw mode.
+/// A mode change by a different process or on a different tty cannot
+/// acknowledge its lock notification.
+#[derive(Default)]
+pub struct IdleWatch(Option<(u8, u64)>);
+
+impl IdleWatch {
+    pub fn set_mode(&mut self, tty: u8, mode: &IpcMsg, generation: u64) {
+        if mode.words[1] == 0 && mode.words[3] == 1 {
+            self.0 = Some((tty, generation));
+        } else if self.0.is_some_and(|(t, _)| t == tty) {
+            self.0 = None;
+        }
+    }
+
+    /// SerialRead and Poll reserve the same two words for this observation.
+    pub fn attach(&self, tty: u8, req: &mut IpcMsg) -> bool {
+        let Some((_, generation)) = self.0.filter(|&(t, _)| t == tty) else {
+            return false;
+        };
+        req.words[3] = 1;
+        req.words[4] = generation;
+        true
+    }
+
+    pub fn decode(req: &IpcMsg) -> Option<u64> {
+        (req.words[3] == 1).then_some(req.words[4])
+    }
+}
 
 pub struct ConsoleLock<const N: usize> {
     synced: bool,
     armed: u64,
     locked: u64,
     last: [u64; N],
+    generation: [u64; N],
     timeout: u64,
     epoch: u64,
     submitted: bool,
@@ -35,6 +67,7 @@ impl<const N: usize> ConsoleLock<N> {
             armed: 0,
             locked: 0,
             last: [0; N],
+            generation: [epoch; N],
             timeout: 0,
             epoch,
             submitted: false,
@@ -56,6 +89,16 @@ impl<const N: usize> ConsoleLock<N> {
         self.locked & (1 << vt) != 0
     }
 
+    /// Snapshot when the idle saver takes the terminal. Unlock and login
+    /// changes invalidate only this VT, even between two polls.
+    pub fn generation(&self, vt: usize) -> u64 {
+        self.generation[vt]
+    }
+
+    pub fn interrupted(&self, vt: usize, watch: Option<u64>) -> bool {
+        self.locked(vt) || watch.is_some_and(|seen| seen != self.generation(vt))
+    }
+
     pub fn configure(&mut self, active: usize, mask: u64, seconds: u32, now: u64) {
         // A driver restart loses the last activity times. Require fresh
         // authentication for existing sessions, even if the timer is now off.
@@ -66,6 +109,7 @@ impl<const N: usize> ConsoleLock<N> {
         for vt in 0..N {
             if (mask ^ self.armed) & (1 << vt) != 0 {
                 self.last[vt] = now;
+                self.generation[vt] = self.generation[vt].wrapping_add(1);
             }
         }
         if self.locked(active) && mask & (1 << active) == 0 {
@@ -183,6 +227,7 @@ impl<const N: usize> ConsoleLock<N> {
         if success {
             self.locked &= !(1 << vt);
             self.last[vt] = now;
+            self.generation[vt] = self.generation[vt].wrapping_add(1);
         }
         true
     }
@@ -192,6 +237,37 @@ impl<const N: usize> ConsoleLock<N> {
 mod tests {
     use super::*;
     const SEC: u64 = 1_000_000_000;
+
+    #[test]
+    fn idle_saver_observes_unlock_even_if_it_never_polled_while_locked() {
+        let mut lock = ConsoleLock::<2>::new(u64::MAX - 1);
+        lock.configure(0, 0, 5, 0);
+        lock.configure(0, 3, 5, 0);
+        let saver = Some(lock.generation(0));
+        let other = Some(lock.generation(1));
+        assert!(!lock.interrupted(0, saver));
+        lock.expire(0, 5 * SEC);
+        lock.input(b'a');
+        assert_eq!(lock.input(b'\n'), Input::Submit);
+        let (epoch, _) = lock.take(&mut [0; MAX_PASSWORD_LEN]).unwrap();
+        assert!(lock.complete(0, epoch, true, 6 * SEC));
+
+        // First poll after painting, then a pending read. Neither may
+        // consume a command typed for the restored shell.
+        assert!(lock.interrupted(0, saver));
+        assert!(lock.interrupted(0, saver));
+        assert!(!lock.interrupted(0, None));
+        assert!(!lock.interrupted(1, other));
+        let fresh = Some(lock.generation(0));
+        assert_eq!(fresh, Some(0));
+        assert!(!lock.interrupted(0, fresh));
+        lock.configure(0, 3, 60, 6 * SEC);
+        assert!(!lock.interrupted(0, fresh));
+        lock.configure(0, 2, 60, 7 * SEC);
+        lock.configure(0, 3, 60, 8 * SEC);
+        assert!(lock.interrupted(0, fresh));
+        assert!(!lock.interrupted(0, Some(lock.generation(0))));
+    }
 
     #[test]
     fn deadlines_are_independent_and_disabled_policy_cannot_unlock() {

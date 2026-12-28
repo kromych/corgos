@@ -311,7 +311,13 @@ def exercise(proc: subprocess.Popen, cpus: int, guest_arch: str) -> None:
     expect(retry)
     send(b"\x1b2sample123\n")
     restored = expect(user)
-    assert b"tty2 login:" not in restored and b"sample123" not in restored
+    assert b"tty2 login:" not in restored and b"sample123" not in restored and b"Console locked." not in restored
+    # A fresh saver on the same terminal must wait for its own wake key.
+    # A stale lock would exit immediately and leak q into the next command.
+    send(b"screensaver --idle\n")
+    expect(rb"\x1b\[\?25l\x1b\[2J\x1b\[H")
+    send(b"q")
+    expect(user)
     check_list(b"screensaver off", b"screensaver: idle auto-start disabled", user)
     send(b"su corgi -c whoami\n")
     expect(b"Password: ")
