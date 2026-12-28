@@ -18,13 +18,16 @@ mod json;
 mod lines;
 #[path = "matrix/protocol.rs"]
 mod matrix;
+#[path = "matrix/rtc.rs"]
+mod rtc;
 #[path = "social/request.rs"]
 mod request;
 #[path = "social/text.rs"]
 mod text;
 
-const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID
-       matrix --file FILE
+const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | calls ROOM_ID
+       matrix --file FILE [calls ROOM_ID]
+Calls lists one MatrixRTC snapshot without joining or starting media.
 Use a private access token file. Send reads one text line from stdin.
 Only unencrypted rooms support sending. No redirects or homeserver discovery.";
 
@@ -75,6 +78,9 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
     if let ["--file", path] = args {
         return matrix::show(&request::file(path)?);
     }
+    if let ["--file", path, "calls", id] = args {
+        return rtc::saved(id, &request::file(path)?);
+    }
     let [server, "--token", file, cmd @ ..] = args else {
         return Err(HELP);
     };
@@ -84,6 +90,15 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
         ["rooms"] => String::from("/_matrix/client/v3/joined_rooms"),
         ["read", id] => format!("{}/messages?dir=b&limit=20", matrix::room_path(id)?),
         ["send", id] => return send(server, id, &auth),
+        ["calls", id] => {
+            let deadline = (sys::clock_ns() / 1_000_000).saturating_add(rtc::BUDGET_MS);
+            return rtc::discover(
+                server,
+                id,
+                |url, private| request::get_until(url, private.then_some(&auth), deadline),
+                || sys::clock_ns() / 1_000_000,
+            )
+        }
         _ => return Err(HELP),
     };
     matrix::show(&request::get(

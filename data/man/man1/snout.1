@@ -5,6 +5,8 @@ NAME
 
 SYNOPSIS
     snout [-l | --list]
+    snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID
+    snout --matrix-calls --file SYNC_FILE ROOM_ID
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
     snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
     snout --identity KEYFILE
@@ -19,6 +21,8 @@ DESCRIPTION
 OPTIONS
     -l, --list
         List USB cameras and advertised modes (the default)
+    --matrix-calls
+        Use matrix(1) to inspect one unencrypted room call snapshot. The command does not join or start capture. Use --file for a recorded sync.
     --camera BUS:SLOT
         Select a camera from the listing when several are attached
     --capture FILE
@@ -39,4 +43,4 @@ OPTIONS
         Show usage
 
 SEE ALSO
-    lsusb(8), view(1)
+    lsusb(8), view(1), matrix(1)

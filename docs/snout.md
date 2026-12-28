@@ -11,6 +11,27 @@ Each camera has a USB bus and slot, followed by the vendor and product IDs. Matc
 
 The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
 
+## Matrix room calls
+
+Check an unencrypted room you already belong to. Both commands run the same read-only Matrix client. Use the HTTPS homeserver host and a private access token file you own with mode `0400` or `0600`. Quote the full room ID.
+
+```sh
+snout --matrix-calls chat.example.org --token /home/alice/matrix.token '!room:example.org'
+matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.org'
+```
+
+The snapshot shows whether the room call slot is open. Each user ID is followed by the number of current call memberships seen for that user. A LiveKit publisher is a membership advertising a LiveKit transport. An open slot can be empty. The homeserver’s own transport listing is independent of what other participants publish.
+
+The client never joins, sends a notification, opens a camera or contacts an advertised media service. The access token stays on the connection to the configured homeserver. Encrypted rooms and slots require key handling that CorgOS does not yet implement. Matrix audio and video playback, publishing and legacy room-state calls are unavailable. The LAN modes below use a separate protocol.
+
+### How discovery works
+
+The client checks API versions and queries [MatrixRTC transports](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv1rtctransports) before requesting one filtered [sync](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3sync) with `use_state_after=true` and `set_presence=offline`. It requires the room creation event and current member state. It does not advance a device sync cursor. Servers can split sticky events across responses, so a snapshot can miss participants. Each response is limited to 512 KiB. A snapshot accepts up to 1,024 state events and 512 timeline and sticky events combined.
+
+For the [room call application](https://github.com/matrix-org/matrix-spec-proposals/pull/4196), the slot is `m.call#room`. The client combines timeline and sticky membership events, resolves replacements and leaves, and checks the slot and room membership. It subtracts the elapsed request time from the server’s remaining sticky lifetime. See the [MatrixRTC membership rules](https://spec.matrix.org/v1.20/client-server-api/#real-time-communication-matrixrtc). The client recognizes the [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/4143-matrix-rtc.md) and [MSC4354](https://github.com/matrix-org/matrix-spec-proposals/pull/4354) aliases and checks for [LiveKit](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) WebSocket URLs.
+
+Use `matrix --file snapshot.json calls '!room:example.org'` or `snout --matrix-calls --file snapshot.json '!room:example.org'` to examine a recorded sync offline. Remaining lifetimes refer to the recording. Protect the file as private data. To exercise both commands with a disposable local HTTPS fixture, run `python3 tools/test_matrix.py -a x86_64`.
+
 ## Take a picture
 
 Log in at the active local console and run Snout in the foreground. An ordinary user can take a picture in their home directory.

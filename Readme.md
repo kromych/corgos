@@ -300,11 +300,14 @@ feeds --token /home/alice/x.token x 123456
 irc irc.example.org alice '#corgos'
 matrix chat.example.org --token /home/alice/matrix.token rooms
 matrix chat.example.org --token /home/alice/matrix.token read '!room:example.org'
+matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.org'
 ```
 
 `feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. `vfsd` checks ownership, links, mode and size on the file it reads. The clients take the file path on the command line and refuse redirects.
 
 IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. It has no end-to-end encryption support. Encrypted events appear as placeholders.
+
+Use `calls` or [`snout --matrix-calls`](docs/snout.md#matrix-room-calls) to inspect an unencrypted room’s MatrixRTC call. The snapshot lists participants and reports LiveKit availability. Matrix media and encrypted calls are still unsupported.
 
 `mail` prompts for the password on a terminal. It uses IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465, both over implicit TLS. Use printable ASCII credentials. Append `:PORT` to override either port. Use `list` to find the IMAP UID, then `read` to display the plain text without marking the message as seen. The complete raw message, including MIME encoding and headers, must fit in 256 KiB. `send` submits a UTF-8 text file up to 256 KiB to one recipient. HTML, attachments, STARTTLS and OAuth are unsupported.
 

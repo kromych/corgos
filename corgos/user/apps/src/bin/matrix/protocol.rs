@@ -10,15 +10,19 @@ pub fn room_path(room: &str) -> Result<String, &'static str> {
     {
         return Err("expected room ID beginning with !");
     }
-    let mut path = String::from("/_matrix/client/v3/rooms/");
-    for b in room.bytes() {
+    Ok(format!("/_matrix/client/v3/rooms/{}", encode(room)))
+}
+
+pub fn encode(input: &str) -> String {
+    let mut path = String::new();
+    for b in input.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             path.push(b as char);
         } else {
             let _ = write!(path, "%{b:02X}");
         }
     }
-    Ok(path)
+    path
 }
 
 pub fn show(data: &str) -> Result<String, &'static str> {

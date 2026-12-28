@@ -33,6 +33,8 @@ feeds --opml /fixtures/subscriptions.opml
 feeds /fixtures/x.json
 matrix --file /fixtures/matrix.json
 screenshot --vram /terminal.png
+matrix --file /fixtures/matrixrtc.json calls '!lab:example.org'
+snout --matrix-calls --file /fixtures/matrixrtc.json '!lab:example.org'
 tmux kill-session -t work
 irc --help
 mail --help
@@ -217,6 +219,8 @@ def exercise(work: Path, ps2: bool) -> None:
         "usage: irc", "Usage: mail", "1920x1080", "▀", "[desktop-smoke] PASS",
     ]
     missing = [tag for tag in checks if tag not in text]
+    if text.count("@ada:example.org (1)") != 2 or "  @bob:example.org (" in text:
+        missing.append("offline MatrixRTC call discovery through Matrix and Snout")
     if "1b507122" not in text.splitlines():
         missing.append("SIXEL control sequence")
     # geoip's offline fixture selects Los Angeles without making a network request.
